@@ -1776,6 +1776,7 @@ unittest
 			taskAgent: &app.taskAgent,
 			resourceTids: &app.taskResources.tids,
 			discoverResource: &app.taskResources.discoverLive,
+			applyNativeRun: &app.taskResources.applyNativeRun,
 			releaseResourceRuns: &app.taskResources.releaseRuns,
 			appendResourceEvent: (int tid, TranslatedEvent event) { childEvents[tid] ~= event; },
 			broadcastTask: (int tid, TranslatedEvent event) { assert(tid == owner); ownerEvents ~= event; },
@@ -1935,5 +1936,101 @@ unittest
 		f.confirmExit(0);
 		drainNextTicksAndDueTimers();
 		f.assertLeaseFree();
+	}
+}
+
+@("Antigravity native run watches drive taskCapabilities and persist failure on owner exit")
+unittest
+{
+	import std.algorithm : find;
+	import std.array : replace;
+	import std.file : readText, write;
+	import std.path : buildPath;
+	import std.format : format;
+	import cydo.agent.drivers.agy : AgyLifecycleFixture, assertAgyAttach, feedAgyRouteUpdate, replyAgyRoutePrompt,
+		startAgyRoutePrompt;
+	import cydo.agent.drivers.agy_subagents : edgeDiscovery, readAgySubagentEdges;
+	import cydo.agent.drivers.agy_subagents_test : depthRoot, depthChild, restoreAgyDepthFixture;
+	import cydo.agent.session : NativeRunOutcome, NativeRunView;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.runtime.config : AgentConfig;
+	import cydo.server.app_test_support : makeResourceTestApp;
+	import cydo.workflow.sessions.capabilities : taskCapabilities;
+
+	foreach (settlement; ["root reply", "managed kill", "owner exit"])
+	{
+		auto scratch = TestDir("agy-app-native-run");
+		auto f = new AgyLifecycleFixture(scratch.path);
+		scope (exit) f.assertWritesComplete();
+		f.launch.nativeHistoryProfile.driver = AgentDriver.agy;
+		auto profile = f.launch.nativeHistoryProfile;
+		restoreAgyDepthFixture(profile.root);
+		auto app = makeResourceTestApp(scratch.path);
+		app.runtimeState.testConfig.agents["agy"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.agy, true));
+		app.runtimeState.testAgentsByName["agy"] = f.agent;
+		auto owner = app.createTask("local", null, "agy");
+		app.tasks[owner].agentSessionId = depthRoot;
+		app.persistence.setAgentSessionId(owner, depthRoot);
+
+		auto edge = readAgySubagentEdges(profile.root, depthRoot)[0];
+		auto tid = app.taskResources.allocate(owner, [edgeDiscovery(edge, depthRoot)])[0];
+		auto child = app.lookupTask(tid);
+		assert(child.resource == TaskResource(TaskResourceKind.agy_subagent, depthChild));
+		f.start();
+		app.taskSessionRunner.bindResourceTestOwner(owner, f.session, f.agent, profile);
+		drainNextTicks();
+		f.reply(format(`{"sessionId":"%s"}`, depthRoot));
+		assert(!taskCapabilities(*child, f.agent, f.session.alive).interrupt);
+		startAgyRoutePrompt(f);
+		feedAgyRouteUpdate(f, depthRoot, format(
+			`{"sessionUpdate":"tool_call","toolCallId":"%s","name":"invoke_subagent","status":"completed"}`,
+			edge.toolUseId));
+		assert(child.isRunning(false) && taskCapabilities(*child, f.agent, f.session.alive).interrupt);
+		assert(app.persistence.loadTasks().find!(row => row.tid == tid)[0].status == "completed");
+		if (settlement == "owner exit")
+		{
+			f.confirmExit(3);
+			drainNextTicksAndDueTimers();
+			assert(child.resourceNativeRun == NativeRunView(false, NativeRunOutcome.failed, true));
+			assert(child.status == TaskStatus.failed);
+			assert(app.persistence.loadTasks().find!(row => row.tid == tid)[0].status == "failed");
+			f.assertLeaseFree();
+		}
+		else
+		{
+			if (settlement == "managed kill")
+			{
+				auto route = f.session.attachResource(edgeDiscovery(edge, depthRoot));
+				assert(route !is null);
+				assertAgyAttach(f, depthChild);
+				f.reply();
+				feedAgyRouteUpdate(f, depthChild,
+					`{"sessionUpdate":"tool_call","toolCallId":"command","name":"run_command","status":"in_progress"}`);
+				auto descriptor = buildPath(profile.root, "brain", depthRoot, ".system_generated",
+					"subagents", depthChild ~ ".json");
+				auto original = readText(descriptor);
+				auto killed = original.replace("SUBAGENT_STATE_ALIVE", "SUBAGENT_STATE_KILLED");
+				assert(killed != original);
+				write(descriptor, killed);
+				feedAgyRouteUpdate(f, depthRoot,
+					`{"sessionUpdate":"tool_call","toolCallId":"manage","name":"manage_subagents","status":"in_progress"}`);
+				feedAgyRouteUpdate(f, depthRoot,
+					`{"sessionUpdate":"tool_call_update","toolCallId":"manage","status":"completed"}`);
+				assert(!taskCapabilities(*child, f.agent, f.session.alive).interrupt);
+				feedAgyRouteUpdate(f, depthChild,
+					`{"sessionUpdate":"tool_call_update","toolCallId":"command","status":"failed","rawOutput":{"exit_code":-1}}`);
+				assert(!child.isRunning(false) && !taskCapabilities(*child, f.agent, f.session.alive).interrupt);
+				assert(f.session.alive && !f.server.protocolBroken);
+				assert(f.published("cydo/task_diagnostic").length == 0);
+			}
+			replyAgyRoutePrompt(f);
+			assert(f.session.alive && !taskCapabilities(*child, f.agent, f.session.alive).interrupt);
+			f.session.end(EndMode.finishTurn);
+			// The runner owns the exit callback once the session is bound.
+			assert(f.methods[$ - 1] == "session/close");
+			f.reply();
+			assert(f.server.dead);
+			f.assertLeaseFree();
+		}
 	}
 }

@@ -29,8 +29,8 @@ import ae.utils.time.types : AbsTime;
 import cydo.agent.acp;
 import cydo.agent.drivers.agy_lifecycle;
 import cydo.agent.drivers.agy_subagent_routes : AgySubagentHub, AgySubagentRoute;
-import cydo.agent.drivers.agy_subagents : agyChildConversationIds, edgeDiscovery, findAgySubagentParent,
-	readAgyOpeningPrompt, readAgySubagentEdges, scanAgySubagentTree;
+import cydo.agent.drivers.agy_subagents : AgySubagentRuns, agyChildConversationIds, edgeDiscovery, findAgySubagentParent,
+	readAgyOpeningPrompt, readAgySubagentEdges, readKilledAgySubagents, scanAgySubagentTree;
 import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
 	NativeTitleAgent, PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
@@ -38,7 +38,7 @@ import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ReadinessQueue, SandboxInitLaunch;
 import cydo.agent.session : InputState, InputStateObserver, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	betweenTurnsRejection, DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
-	NativeTitleSource, PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
+	NativeRunHost, NativeTitleSource, PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
 	ToolPermissionRequest;
 import cydo.agent.session_output : SessionOutput;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
@@ -107,17 +107,12 @@ package(cydo.agent) final class AgyUpdateTranslator
 	private struct OpenTool
 	{
 		string rawToolName;
-		uint prompt;
 		OpenToolState state;
 	}
-	// Open background/daemon tools (`running`) and one-shot post-cancel follow-up
-	// records (`cancelledBare`) for the bare -> full failed tool_call_update pair
-	// agy emits on session/cancel (7bb). A `cancelledBare` record is created only
-	// on a bare `failed` first terminal update for a tool owned by the outstanding
-	// cancelled prompt, consumed by a single non-bare `failed` follow-up, and
-	// expired when a later prompt settles.
+	// A bare failed update leaves a placeholder for one full failed follow-up.
+	// Both use the same record as the unfinished tool, regardless of cancellation
+	// scope or which root prompt is outstanding.
 	private OpenTool[string] openTools_;
-	private AgyPromptView delegate() prompts_;
 	private bool rowOpen_;
 	private string rowStep_;
 	private RowTools rowTools_;
@@ -130,9 +125,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 	private bool replayHasAssistantOutput_;
 	private string turnResultText_;
 
-	this(AgyPromptView delegate() prompts, bool replayMode = false, string initialModel = null, string initialEffort = null)
+	this(bool replayMode = false, string initialModel = null, string initialEffort = null)
 	{
-		prompts_ = prompts;
 		replayMode_ = replayMode;
 		model_ = initialModel;
 		effort_ = initialEffort;
@@ -150,11 +144,6 @@ package(cydo.agent) final class AgyUpdateTranslator
 		return upd.rawOutput.json.length == 0 && upd.content.json.length == 0;
 	}
 
-	private static bool expiredCancelledTool(const ref OpenTool tool, AgyPromptView prompt)
-	{
-		return tool.state == OpenToolState.cancelledBare && prompt.settledThrough > tool.prompt;
-	}
-
 	bool hasOpenTool(string callId) const
 	{
 		if (callId.length == 0)
@@ -163,20 +152,21 @@ package(cydo.agent) final class AgyUpdateTranslator
 		return open !is null && open.state == OpenToolState.running;
 	}
 
+	string toolName(const ref AcpSessionUpdate update) const
+	{
+		if (update.name.length)
+			return update.name;
+		auto open = update.toolCallId in openTools_;
+		return open is null ? null : open.rawToolName;
+	}
+
 	bool acceptsTerminalToolUpdate(const ref AcpSessionUpdate upd) const
 	{
-		if (upd.toolCallId.length == 0 || (upd.status != "completed" && upd.status != "failed"))
+		if (upd.sessionUpdate != "tool_call_update" || (upd.status != "completed" && upd.status != "failed"))
 			return false;
 		auto open = upd.toolCallId in openTools_;
-		if (open is null || expiredCancelledTool(*open, prompts_()))
-			return false;
-		final switch (open.state)
-		{
-		case OpenToolState.running:
-			return true;
-		case OpenToolState.cancelledBare:
-			return upd.status == "failed" && !isBareToolUpdate(upd);
-		}
+		return open !is null && (open.state == OpenToolState.running
+			|| (upd.status == "failed" && !isBareToolUpdate(upd)));
 	}
 
 	private string nextItemId(string prefix)
@@ -299,9 +289,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 	}
 
 	/// Close any open streaming block and assistant row (called at end of turn or end of replay).
-	/// Leaves openTools_ intact because background/daemon tool calls can complete
-	/// in a later turn and post-cancel follow-up records expire on the next prompt's
-	/// settlement.
+	/// Leaves openTools_ intact because terminal updates can arrive in a later turn.
 	TranslatedEvent[] flushOpenItems(UsageInfo usage = UsageInfo.init, string stopRaw = null)
 	{
 		auto out_ = closeRow(stopRaw, usage);
@@ -315,15 +303,50 @@ package(cydo.agent) final class AgyUpdateTranslator
 		return out_;
 	}
 
-	/// Close the replay row while keeping call identities, prompt
-	/// cancellation state, and context usage for subsequent live updates.
-	TranslatedEvent[] finishReplay()
+	TranslatedEvent[] closeTurn(TurnResultEvent result)
+	{
+		auto events = closeOpenRow();
+		replayHasAssistantOutput_ = false;
+		auto text = takeTurnResultText();
+		if (!result.is_error)
+		{
+			result.result = text;
+			result.num_turns = 1;
+		}
+		return events ~ TranslatedEvent(toJson(result), takeTurnRawSource());
+	}
+
+	void endReplay()
 	{
 		assert(replayMode_);
-		auto events = flushOpenItems();
 		replayMode_ = false;
 		resetTurnText();
-		return events;
+	}
+
+	TranslatedEvent[] userMessage(const ref AcpSessionUpdate upd, string rawJson)
+	{
+		auto item = upd.contentItem();
+		if (item.type == "text" && item.text.length > 0)
+		{
+			ItemStartedEvent ev;
+			ev.item_id = nextItemId("user");
+			ev.item_type = "user_message";
+			ev.text = item.text;
+			ev.content = [ContentBlock("text", item.text)];
+			ev.is_replay = replayMode_;
+			return [TranslatedEvent(toJson(ev), rawJson, AbsTime.init, 0)];
+		}
+		if (item.type == "image" && item.data.length > 0)
+		{
+			ItemStartedEvent ev;
+			ev.item_id = nextItemId("user");
+			ev.item_type = "user_message";
+			ev.content = [ContentBlock("image", null, null, null, JSONFragment.init,
+				item.data, item.mimeType)];
+			ev.is_replay = replayMode_;
+			return [TranslatedEvent(toJson(ev), rawJson, AbsTime.init, 0)];
+		}
+		return null;
 	}
 
 	TranslatedEvent[] translate(JSONFragment rawUpdate)
@@ -334,34 +357,23 @@ package(cydo.agent) final class AgyUpdateTranslator
 
 	TranslatedEvent[] translate(const ref AcpSessionUpdate upd, string rawJson)
 	{
+		if (isAgyMetadata(upd.sessionUpdate))
+		{
+			if (upd.sessionUpdate == "usage_update")
+			{
+				contextUsed_ = upd.used;
+				contextSize_ = upd.size;
+				usageSource_ ~= JSONFragment(rawJson);
+				if (rowTools_ == RowTools.called)
+					rowTools_ = RowTools.usageAfterCall;
+			}
+			return null;
+		}
+
 		switch (upd.sessionUpdate)
 		{
 		case "user_message_chunk":
-		{
-			auto out_ = flushOpenItems();
-			auto item = upd.contentItem();
-			if (item.type == "text" && item.text.length > 0)
-			{
-				ItemStartedEvent ev;
-				ev.item_id = nextItemId("user");
-				ev.item_type = "user_message";
-				ev.text = item.text;
-				ev.content = [ContentBlock("text", item.text)];
-				ev.is_replay = replayMode_;
-				out_ ~= TranslatedEvent(toJson(ev), rawJson, AbsTime.init, 0);
-			}
-			else if (item.type == "image" && item.data.length > 0)
-			{
-				ItemStartedEvent ev;
-				ev.item_id = nextItemId("user");
-				ev.item_type = "user_message";
-				ev.content = [ContentBlock("image", null, null, null, JSONFragment.init,
-					item.data, item.mimeType)];
-				ev.is_replay = replayMode_;
-				out_ ~= TranslatedEvent(toJson(ev), rawJson, AbsTime.init, 0);
-			}
-			return out_;
-		}
+			return flushOpenItems() ~ userMessage(upd, rawJson);
 
 		case "agent_message_chunk":
 			return translateStreamChunk("text", "text_delta", upd, rawJson, true);
@@ -426,7 +438,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 				out_ ~= TranslatedEvent(toJson(resEv), rawJson, AbsTime.init, 0);
 			}
 			else
-				openTools_[callId] = OpenTool(upd.name, prompts_().seq, OpenToolState.running);
+				openTools_[callId] = OpenTool(upd.name, OpenToolState.running);
 			return out_;
 		}
 
@@ -440,20 +452,13 @@ package(cydo.agent) final class AgyUpdateTranslator
 			enforce(callId.length > 0, "ACP terminal tool_call_update missing toolCallId");
 
 			auto open = callId in openTools_;
-			auto prompt = prompts_();
-			if (open !is null && expiredCancelledTool(*open, prompt))
-			{
-				openTools_.remove(callId);
-				open = null;
-			}
 			enforce(open !is null, "ACP tool_call_update for unknown toolCallId: " ~ callId);
 			final switch (open.state)
 			{
 			case OpenToolState.running:
 			{
 				auto rawToolName = open.rawToolName;
-				if (upd.status == "failed" && isBareToolUpdate(upd)
-					&& prompt.outstanding && prompt.cancelSent && open.prompt == prompt.seq)
+				if (upd.status == "failed" && isBareToolUpdate(upd))
 					open.state = OpenToolState.cancelledBare;
 				else
 					openTools_.remove(callId);
@@ -490,27 +495,6 @@ package(cydo.agent) final class AgyUpdateTranslator
 			}
 			}
 		}
-
-		// Titles are task metadata (NativeTitleSource), not transcript events.
-		case "session_info_update":
-			return null;
-
-		// Antigravity emits these snapshots in response to config RPCs, but
-		// an older notification can arrive after a newer reply.
-		case "config_option_update":
-			return null;
-
-		case "usage_update":
-			contextUsed_ = upd.used;
-			contextSize_ = upd.size;
-			usageSource_ ~= JSONFragment(rawJson);
-			if (rowTools_ == RowTools.called)
-				rowTools_ = RowTools.usageAfterCall;
-			return null;
-
-		case "available_commands_update":
-		case "current_mode_update":
-			return null;
 
 		default:
 			return [TranslatedEvent(
@@ -1003,6 +987,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	private AcpProcess server_;
 	private AgySubagentHub subagents_;
+	private AgySubagentRuns subagentRuns_;
 	private ReadinessQueue subagentsReady_;
 	private void delegate() releaseWorker_;
 	private int tid_;
@@ -1051,10 +1036,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		launch_ = launch;
 		workDir_ = launch.workDir;
 		config_ = config;
-		translator_ = new AgyUpdateTranslator(() => lifecycle_.promptView, false, config.model, config.effort);
+		translator_ = new AgyUpdateTranslator(false, config.model, config.effort);
 		output_ = new SessionOutput;
 		// agy 1.5.31 native replay emits a single failed tool_call with full output, so no cancel-pair tracking is needed.
-		replayTranslator_ = new AgyUpdateTranslator(() => lifecycle_.promptView, replayMode: true);
+		replayTranslator_ = new AgyUpdateTranslator(replayMode: true);
 		onNextTick(socketManager, { async({ startSession(spawnWorker); }).ignoreResult(); });
 	}
 
@@ -1397,8 +1382,6 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			lifecycle_.startShutdown();
 			closeTurnTools();
 			server_.cancelForShutdown();
-			if (lifecycle_.promptView.outstanding)
-				lifecycle_.noteCancelSent();
 			advance();
 			break;
 		case AgyStep.sendClose:
@@ -1533,6 +1516,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			result.end_reason = pr.stopReason == "cancelled"
 				? TurnEndReason.interrupted : TurnEndReason.completed;
 		}
+		if (subagents_ !is null && reply.kind != AcpReply.Kind.lost)
+			subagents_.settleAll(result);
 		output_.publish(TranslatedEvent(toJson(result), translator_.takeTurnRawSource(rawResponse), AbsTime.init, 0));
 
 		if (invalid !is null)
@@ -1564,8 +1549,6 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		if (server_ !is null && server_.boundSessionId.length > 0 && !server_.inputClosed)
 		{
 			server_.sendNotification("session/cancel", toJson(AcpSessionCancelParams(server_.boundSessionId)));
-			if (lifecycle_.promptView.outstanding)
-				lifecycle_.noteCancelSent();
 		}
 	}
 
@@ -1692,8 +1675,35 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private AgySubagentHub subagentHub()
 	{
 		if (subagents_ is null)
-			subagents_ = new AgySubagentHub(this, server_, workDir_);
+			subagents_ = new AgySubagentHub(this, server_, workDir_, subagentRuns());
 		return subagents_;
+	}
+
+	private AgySubagentRuns subagentRuns()
+	{
+		if (subagentRuns_ is null)
+		{
+			subagentRuns_ = new AgySubagentRuns(&interruptSubagent);
+			if (lifecycle_.phase >= AgyPhase.exited)
+				subagentRuns_.exit();
+		}
+		return subagentRuns_;
+	}
+
+	@property NativeRunHost resourceRunHost() { return subagentRuns(); }
+
+	private Promise!void interruptSubagent(string child)
+	{
+		auto result = new Promise!void;
+		if (inputClosed || lifecycle_.outstanding != AgyOp.prompt || !subagentRuns_.running(child))
+			result.reject(new Exception("Antigravity subagent cannot be interrupted"));
+		else
+		{
+			server_.sendNotification("session/cancel", toJson(AcpSessionCancelParams(child)));
+			subagents_.interrupt(child);
+			result.fulfill();
+		}
+		return result;
 	}
 
 	package @property bool admitsSubagentRoute()
@@ -1704,16 +1714,13 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	package @property bool canLoadSubagent()
 	{
-		return lifecycle_.canLoadSubagent && server_.canLoadAttachedSession;
+		return admitsSubagentRoute && lifecycle_.phase == AgyPhase.ready && server_.attachLoadIdle;
 	}
-
-	package @property AgyPromptView promptView() { return lifecycle_.promptView; }
 
 	package AgyAdmission admitAgyUpdate(const ref AcpSessionUpdate update, AgyUpdateTranslator translator)
 	{
-		const openToolCompletion = update.sessionUpdate == "tool_call_update"
-			&& translator.acceptsTerminalToolUpdate(update);
-		return lifecycle_.admit(AgyFrame(AgyFrame.Kind.update, update.sessionUpdate, openToolCompletion));
+		return lifecycle_.admit(AgyFrame(AgyFrame.Kind.update, update.sessionUpdate,
+			translator.acceptsTerminalToolUpdate(update)));
 	}
 
 	AgentSession attachResource(ResourceDiscovery identity)
@@ -1726,15 +1733,23 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	}
 
 
-	package void discoverSubagent(string parent, const ref AcpSessionUpdate update, string raw,
-		bool delegate(ref ResourceDiscovery) discover)
+	package void handleSubagentTool(string parent, const ref AcpSessionUpdate update, string name,
+		string raw, bool live, bool delegate(ref ResourceDiscovery) discover)
 	{
-		if (!isAgyToolFrame(update) || update.name != "invoke_subagent" || update.status != "completed")
+		if (!isAgyToolFrame(update) || update.status != "completed")
+			return;
+		if (name == "manage_subagents" && live)
+		{
+			auto killed = readKilledAgySubagents(launch_.nativeHistoryProfile.root, parent);
+			if (subagents_ !is null)
+				subagents_.settleKilled(killed);
+		}
+		if (name != "invoke_subagent")
 			return;
 		foreach (ref edge; readAgySubagentEdges(launch_.nativeHistoryProfile.root, parent))
 			if (edge.toolUseId == update.toolCallId)
 			{
-				subagentHub().discover(edgeDiscovery(edge, server_.boundSessionId), discover);
+				subagentHub().discover(edgeDiscovery(edge, server_.boundSessionId), discover, live);
 				return;
 			}
 		TaskDiagnosticEvent diagnostic;
@@ -1931,6 +1946,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				routeForCompoundSubagent(child, raw);
 			return;
 		}
+		auto toolName = translator_.toolName(upd);
 		final switch (admission)
 		{
 		case AgyAdmission.unsolicited:
@@ -1965,7 +1981,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				ev.turnActivity = TranslatedEvent.TurnActivity.notification;
 				output_.publish(ev);
 			}
-			discoverSubagent(server_.boundSessionId, upd, raw, resourceDiscovered);
+			handleSubagentTool(server_.boundSessionId, upd, toolName, raw, false, resourceDiscovered);
 			return;
 		case AgyAdmission.turnOutput:
 			if (resumeSessionId_.length == 0)
@@ -1974,7 +1990,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 					: replayTranslator_.translate(upd, raw));
 			foreach (ev; translator_.translate(upd, raw))
 				output_.publish(ev);
-			discoverSubagent(server_.boundSessionId, upd, raw, resourceDiscovered);
+			handleSubagentTool(server_.boundSessionId, upd, toolName, raw, true, resourceDiscovered);
 		}
 	}
 
@@ -2073,6 +2089,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	void handleServerExit(int status, Exception startupError)
 	{
 		lifecycle_.exited();
+		if (subagentRuns_ !is null)
+			subagentRuns_.exit();
 		withdrawPendingPermissions();
 		if (subagents_ !is null)
 			subagents_.finish(EndingCause.exited, "Antigravity ACP server exited", status);
@@ -2216,7 +2234,7 @@ private final class AgyHistoryLoadHandler : AgyPassiveSessionHandler
 		this.profileRoot = profileRoot;
 		this.ownerRoot = ownerRoot;
 		// agy 1.5.31 native replay emits a single failed tool_call with full output, so no cancel-pair tracking is needed.
-		translator = new AgyUpdateTranslator(() => AgyPromptView.init, replayMode: true);
+		translator = new AgyUpdateTranslator(replayMode: true);
 	}
 
 	override void handleSessionUpdate(const ref AcpSessionUpdate update, string raw)
@@ -2722,7 +2740,7 @@ private string extractUserRequestBody(string content)
 @("AgyUpdateTranslator translates live ACP chunks, tool calls, and session info")
 unittest
 {
-	auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, false, "gemini-4-neon", "high");
+	auto tr = new AgyUpdateTranslator(false, "gemini-4-neon", "high");
 
 	// Tool call with single-underscore MCP name
 	auto evs1 = tr.translate(JSONFragment(
@@ -2763,8 +2781,8 @@ unittest
 	assert(translatedEventAs!TurnStopEvent(flushed[1].translated).model == "gemini-4-neon");
 
 	// Session info updates are task metadata, not transcript events.
-	auto liveInfo = new AgyUpdateTranslator(() => AgyPromptView.init, false);
-	auto replayInfo = new AgyUpdateTranslator(() => AgyPromptView.init, true);
+	auto liveInfo = new AgyUpdateTranslator(false);
+	auto replayInfo = new AgyUpdateTranslator(true);
 	assert(liveInfo.translate(JSONFragment(
 		`{"sessionUpdate":"session_info_update","title":"Read hello.txt"}`)).length == 0);
 	assert(replayInfo.translate(JSONFragment(
@@ -2790,8 +2808,8 @@ unittest
 		`{"sessionUpdate":"tool_call_update","toolCallId":"","status":"failed","rawOutput":"err"}`))) !is null);
 
 	// Replay translator uses distinct item IDs from live translator
-	auto live = new AgyUpdateTranslator(() => AgyPromptView.init, false);
-	auto replay = new AgyUpdateTranslator(() => AgyPromptView.init, true);
+	auto live = new AgyUpdateTranslator(false);
+	auto replay = new AgyUpdateTranslator(true);
 	auto liveEv = translatedEventAs!ItemStartedEvent(live.translate(JSONFragment(
 		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}`))[0].translated);
 	auto replayEv = translatedEventAs!ItemStartedEvent(replay.translate(JSONFragment(
@@ -2910,7 +2928,7 @@ unittest
 	assert(translatedEventAs!ItemResultEvent(nextTurnEvs[1].translated).content.json == `"second"`);
 
 	// Replay of 1.5.23 run_command without structured rawOutput.exit_code falls back to text header.
-	auto replayCmd = new AgyUpdateTranslator(() => AgyPromptView.init, true);
+	auto replayCmd = new AgyUpdateTranslator(true);
 	auto replayCmdEvs = replayCmd.translate(JSONFragment(
 		`{"sessionUpdate":"tool_call","toolCallId":"call_cmd_1523","name":"run_command","rawInput":{"CommandLine":"false"},"status":"completed","content":[{"type":"content","content":{"type":"text","text":"Created At: 2026-12-15T18:46:01Z\nCompleted At: 2026-12-15T18:46:01Z\nCommand exited with code 2.\n\nCommand output:\nboom\r\n"}}]}`));
 	assert(replayCmdEvs.length == 3);
@@ -2924,7 +2942,7 @@ unittest
 @("AgyUpdateTranslator records context window usage from usage_update")
 unittest
 {
-	auto tr = new AgyUpdateTranslator(() => AgyPromptView.init);
+	auto tr = new AgyUpdateTranslator();
 	enum usage = `{"sessionUpdate":"usage_update","used":4200,"size":1048576}`;
 	enum response = `{"jsonrpc":"2.0","id":9,"result":{"stopReason":"end_turn"}}`;
 	tr.translate(JSONFragment(usage));
@@ -2936,7 +2954,7 @@ unittest
 @("AgyUpdateTranslator replays session/load user_message_chunk with is_replay")
 unittest
 {
-	auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, replayMode: true);
+	auto tr = new AgyUpdateTranslator(replayMode: true);
 	auto evs = tr.translate(JSONFragment(
 		`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Read hello.txt"}}`));
 	assert(evs.length == 1);
@@ -2944,6 +2962,29 @@ unittest
 	assert(started.item_type == "user_message" && started.text == "Read hello.txt" && started.is_replay);
 	assert(started.content.length == 1 && started.content[0].type == "text"
 		&& started.content[0].text == "Read hello.txt");
+}
+
+@("AgyUpdateTranslator separates a user row from the preceding turn boundary")
+unittest
+{
+	enum assistant = `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}`;
+	enum user = `{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"follow up"}}`;
+	enum empty = `{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":""}}`;
+	foreach (replay; [false, true])
+	{
+		auto combined = new AgyUpdateTranslator(replay);
+		auto separated = new AgyUpdateTranslator(replay);
+		combined.translate(JSONFragment(assistant));
+		separated.translate(JSONFragment(assistant));
+		auto actual = combined.translate(JSONFragment(user));
+		auto userUpdate = jsonParse!AcpSessionUpdate(user);
+		auto emptyUpdate = jsonParse!AcpSessionUpdate(empty);
+		auto expected = separated.flushOpenItems() ~ separated.userMessage(userUpdate, user);
+		assert(actual.length == expected.length);
+		foreach (i, event; actual)
+			assert(event.translated == expected[i].translated);
+		assert(separated.userMessage(emptyUpdate, empty).length == 0);
+	}
 }
 
 version (unittest) private string[] agyEventKinds(const TranslatedEvent[] events)
@@ -3008,7 +3049,7 @@ unittest
 	{
 		// Ordering 1: thought, text, usage, 2 parallel tools -> one row (no stop).
 		{
-			auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, false, "gemini-4-neon");
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
 			auto evs = feedAll(tr, [
 				`{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thought 1 before parallel"},"messageId":"step-7"}`,
 				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Checking two things"},"messageId":"step-7"}`,
@@ -3028,7 +3069,7 @@ unittest
 
 		// Ordering 2: consecutive tool-only passes with usage between -> stop emitted on second tool_call, not usage.
 		{
-			auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, false, "gemini-4-neon");
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
 			assert(tr.translate(JSONFragment(`{"sessionUpdate":"usage_update","used":120,"size":100000}`)).length == 0);
 			assert(agyEventKinds(tr.translate(JSONFragment(
 				`{"sessionUpdate":"tool_call","toolCallId":"fc_a1","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"echo step1"}}`)))
@@ -3048,7 +3089,7 @@ unittest
 
 		// Ordering 3: usage between text deltas of the same pass -> no stop.
 		{
-			auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, false, "gemini-4-neon");
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
 			auto evs = feedAll(tr, [
 				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"final-1 "},"messageId":"step-8"}`,
 				`{"sessionUpdate":"usage_update","used":415,"size":100000}`,
@@ -3059,7 +3100,7 @@ unittest
 
 		// Ordering 4: tool pass, then usage, thought, text -> one stop emitted with the thought, not at usage.
 		{
-			auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, false, "gemini-4-neon");
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
 			feedAll(tr, [
 				`{"sessionUpdate":"tool_call","toolCallId":"fc_b3","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"echo p3"}}`,
 				`{"sessionUpdate":"tool_call_update","toolCallId":"fc_b3","status":"completed","rawOutput":"p3"}`,
@@ -3084,7 +3125,7 @@ unittest
 
 		// Ordering 5: text, usage, parallel tools -> no stop.
 		{
-			auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, false, "gemini-4-neon");
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
 			auto evs = feedAll(tr, [
 				`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Running two"},"messageId":"step-1"}`,
 				`{"sessionUpdate":"usage_update","used":300,"size":100000}`,
@@ -3096,7 +3137,7 @@ unittest
 
 		// Ordering 6: tool, update, tool with no usage (1.5.23 dedup limit) -> merged.
 		{
-			auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, false, "gemini-4-neon");
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
 			auto evs = feedAll(tr, [
 				`{"sessionUpdate":"tool_call","toolCallId":"fc_1","name":"run_command","status":"in_progress","rawInput":{}}`,
 				`{"sessionUpdate":"tool_call_update","toolCallId":"fc_1","status":"completed","rawOutput":"ok"}`,
@@ -3109,7 +3150,7 @@ unittest
 		// 1.5.23 yields 3 rows (2 intermediate stops; passes 2+3 merge).
 		// Usage updates emit nothing; each stop falls on the new pass's chunk; late bg_1 emits completed + result.
 		{
-			auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, false, "gemini-4-neon");
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
 			assert(tr.translate(JSONFragment(`{"sessionUpdate":"usage_update","used":120,"size":100000}`)).length == 0);
 			assert(agyEventKinds(tr.translate(JSONFragment(
 				`{"sessionUpdate":"tool_call","toolCallId":"bg_1","name":"run_command","status":"in_progress","rawInput":{}}`)))
@@ -3146,7 +3187,7 @@ unittest
 
 		// Ordering 8: session-start used:0 and between-prompt model-switch usage_update -> no stop.
 		{
-			auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, false, "gemini-4-neon");
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
 			auto evs = feedAll(tr, [
 				`{"sessionUpdate":"usage_update","used":0,"size":100000}`,
 				`{"sessionUpdate":"tool_call","toolCallId":"t1","name":"run_command","status":"in_progress","rawInput":{}}`,
@@ -3183,7 +3224,7 @@ unittest
 
 		// Empty-text chunk after a tool -> no events, no boundary.
 		{
-			auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, false, "gemini-4-neon");
+			auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
 			feedAll(tr, [
 				`{"sessionUpdate":"tool_call","toolCallId":"t1","name":"run_command","status":"in_progress","rawInput":{}}`,
 			], withId);
@@ -3200,7 +3241,7 @@ unittest
 
 	// Turn result text resets at messageId boundary and on tool_call.
 	{
-		auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, false, "gemini-4-neon");
+		auto tr = new AgyUpdateTranslator(false, "gemini-4-neon");
 		tr.translate(JSONFragment(
 			`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pass 1"},"messageId":"step-5"}`));
 		tr.translate(JSONFragment(
@@ -3251,7 +3292,7 @@ unittest
 
 	foreach (withId; [true, false])
 	{
-		auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, replayMode: true);
+		auto tr = new AgyUpdateTranslator(replayMode: true);
 		TranslatedEvent[] evs;
 		foreach (u; replay1531)
 			evs ~= tr.translate(JSONFragment(withId ? u : stripAgyMessageId(u)));
@@ -3295,7 +3336,7 @@ unittest
 
 	// 1.5.31 messageId change separates consecutive text passes on replay.
 	{
-		auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, replayMode: true);
+		auto tr = new AgyUpdateTranslator(replayMode: true);
 		TranslatedEvent[] evs;
 		evs ~= tr.translate(JSONFragment(
 			`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"bg"}}`));
@@ -3314,7 +3355,7 @@ unittest
 
 	// A replayed user turn with no assistant output yields no stop and no turn/result.
 	{
-		auto tr = new AgyUpdateTranslator(() => AgyPromptView.init, replayMode: true);
+		auto tr = new AgyUpdateTranslator(replayMode: true);
 		auto evs = tr.translate(JSONFragment(
 			`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"unanswered"}}`));
 		evs ~= tr.flushOpenItems();
@@ -5502,7 +5543,7 @@ version (unittest) private AgyWorkerLifecycle readyAgyTestLifecycle()
 	return lifecycle;
 }
 
-@("AgyUpdateTranslator post-cancel follow-up matrix (7bb)")
+@("AgyUpdateTranslator bare and full failure pairing matrix (7bb)")
 unittest
 {
 	import core.exception : AssertError;
@@ -5560,13 +5601,10 @@ unittest
 		assert(res.content.json.indexOf("Command was terminated by signal or canceled.") >= 0);
 	}
 
-	// T1: begin, tool X, cancel, bare F(X), full F(X) without name, end.
+	// T1: Pair bare and full failures without a cancel. The old cancel gate rejected this.
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
 		auto first = t.translate(JSONFragment(bareFailed("X")));
 		assert(first.length == 2);
 		assert(translatedEventHead(first[0].translated).type == "item/completed");
@@ -5574,53 +5612,43 @@ unittest
 
 		auto second = t.translate(JSONFragment(fullFailed("X")));
 		assertFollowUpResult(second, "X");
-		lifecycle.settle(AgyOp.prompt);
+		t.closeTurn(TurnResultEvent.init);
 	}
 
 	// T2: as T1, but end before full F(X).
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
 		auto first = t.translate(JSONFragment(bareFailed("X")));
 		assert(first.length == 2);
-		lifecycle.settle(AgyOp.prompt);
+		t.closeTurn(TurnResultEvent.init);
 
 		auto second = t.translate(JSONFragment(fullFailed("X")));
 		assertFollowUpResult(second, "X");
 	}
 
-	// T3: T2, then begin (prompt 2) before full F(X).
+	// T3: A second turn starts before the full failure.
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
 		t.translate(JSONFragment(bareFailed("X")));
-		lifecycle.settle(AgyOp.prompt);
+		t.closeTurn(TurnResultEvent.init);
 
-		lifecycle.begin(AgyOp.prompt);
+		t.translate(JSONFragment(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second turn"}}`));
 		auto second = t.translate(JSONFragment(fullFailed("X")));
 		assertFollowUpResult(second, "X");
-		lifecycle.settle(AgyOp.prompt);
+		t.closeTurn(TurnResultEvent.init);
 	}
 
-	// T4: T2, then begin, end (prompt 2 settles), then full F(X) -> throws (expired).
+	// T4: Close two turns before the full failure. The old expiry rejected it.
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
 		t.translate(JSONFragment(bareFailed("X")));
-		lifecycle.settle(AgyOp.prompt);
+		t.closeTurn(TurnResultEvent.init);
 
-		lifecycle.begin(AgyOp.prompt);
-		lifecycle.settle(AgyOp.prompt);
-		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+		t.closeTurn(TurnResultEvent.init);
+		assertFollowUpResult(t.translate(JSONFragment(fullFailed("X"))), "X");
 	}
 
 	// T5: T1 or T2, then a third update (bare F, full F, C) -> each throws.
@@ -5628,161 +5656,134 @@ unittest
 	{
 		foreach (third; [bareFailed("X"), fullFailed("X"), fullCompleted("X")])
 		{
-			auto lifecycle = readyAgyTestLifecycle();
-			auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-			lifecycle.begin(AgyOp.prompt);
+			auto t = new AgyUpdateTranslator;
 			t.translate(JSONFragment(toolStart("X")));
-			lifecycle.noteCancelSent();
 			t.translate(JSONFragment(bareFailed("X")));
 			if (endBeforeFollowUp)
-				lifecycle.settle(AgyOp.prompt);
+				t.closeTurn(TurnResultEvent.init);
 			t.translate(JSONFragment(fullFailed("X")));
 			if (!endBeforeFollowUp)
-				lifecycle.settle(AgyOp.prompt);
+				t.closeTurn(TurnResultEvent.init);
 			assertThrown(t.translate(JSONFragment(third)));
 		}
 	}
 
-	// T6: tool finished before cancel (C, full F, or bare F), then cancel, then bare/full F
-	// both before and after end -> throws.
-	foreach (first; [fullCompleted("X"), fullFailed("X"), bareFailed("X")])
+	// T6: Completed and full-failed tools reject further failures across a turn boundary.
+	foreach (first; [fullCompleted("X"), fullFailed("X")])
 	{
 		foreach (dup; [bareFailed("X"), fullFailed("X")])
 		{
-			auto lifecycle = readyAgyTestLifecycle();
-			auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-			lifecycle.begin(AgyOp.prompt);
+			auto t = new AgyUpdateTranslator;
 			t.translate(JSONFragment(toolStart("X")));
 			t.translate(JSONFragment(first));
-			lifecycle.noteCancelSent();
 			assertThrown(t.translate(JSONFragment(dup)));
-			lifecycle.settle(AgyOp.prompt);
+			t.closeTurn(TurnResultEvent.init);
 			assertThrown(t.translate(JSONFragment(dup)));
 		}
 	}
+	// The old cancel gate treated a bare failure as final if it preceded cancel.
+	{
+		auto t = new AgyUpdateTranslator;
+		t.translate(JSONFragment(toolStart("X")));
+		t.translate(JSONFragment(bareFailed("X")));
+		t.closeTurn(TurnResultEvent.init);
+		assertFollowUpResult(t.translate(JSONFragment(fullFailed("X"))), "X");
+	}
 
-	// T7: begin, X, cancel, full F(X), then bare F(X) and separately full F(X) -> throws (R8 #2).
+	// T7: X, full F(X), then bare F(X) and separately full F(X) -> throws (R8 #2).
 	foreach (dup; [bareFailed("X"), fullFailed("X")])
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
 		auto first = t.translate(JSONFragment(fullFailed("X")));
 		assert(first.length == 2);
 		assert(translatedEventHead(first[0].translated).type == "item/completed");
 		assert(translatedEventHead(first[1].translated).type == "item/result");
-		assertThrown(t.translate(JSONFragment(dup)));
-		lifecycle.settle(AgyOp.prompt);
+		auto error = collectException(t.translate(JSONFragment(dup)));
+		assert(error !is null && error.msg == "ACP tool_call_update for unknown toolCallId: X");
+		t.closeTurn(TurnResultEvent.init);
 		assertThrown(t.translate(JSONFragment(dup)));
 	}
 
-	// T8: begin, X, cancel, bare C(X), then full F(X) -> throws.
+	// T8: X, bare C(X), then full F(X) -> throws.
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
 		t.translate(JSONFragment(bareCompleted("X")));
 		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
 	}
 
-	// T9: begin, X, cancel, bare F(X), then C(X) with output -> throws.
+	// T9: X, bare F(X), then C(X) with output -> throws.
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
 		t.translate(JSONFragment(bareFailed("X")));
 		assertThrown(t.translate(JSONFragment(fullCompleted("X"))));
 	}
 
-	// T10: begin, X, cancel, bare F(X), then bare F(X) -> throws (decision 2).
+	// T10: X, bare F(X), then bare F(X) -> throws (decision 2).
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
 		t.translate(JSONFragment(bareFailed("X")));
 		assertThrown(t.translate(JSONFragment(bareFailed("X"))));
 	}
 
-	// T11: begin A, daemon X, end A; begin B, cancel, bare F(X), full F(X) -> bare F completes X
-	// normally and removes it; full F throws (R8 #1 cross-prompt).
+	// T11: A daemon opened in A pairs in B. The old prompt scope rejected the full failure.
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.settle(AgyOp.prompt);
-
-		lifecycle.begin(AgyOp.prompt);
-		lifecycle.noteCancelSent();
-		auto first = t.translate(JSONFragment(bareFailed("X")));
-		assert(first.length == 2);
-		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
-		lifecycle.settle(AgyOp.prompt);
-		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
-	}
-
-	// T12: begin A, X, cancel, end A (X still running); begin B (no cancel), bare F(X), full F(X);
-	// and the same with bare F(X) arriving while idle after end A -> bare F completes normally, full F throws.
-	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
-		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
-		lifecycle.settle(AgyOp.prompt);
-
-		lifecycle.begin(AgyOp.prompt);
-		auto first = t.translate(JSONFragment(bareFailed("X")));
-		assert(first.length == 2);
-		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
-		lifecycle.settle(AgyOp.prompt);
-	}
-	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
-		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
-		lifecycle.settle(AgyOp.prompt);
+		t.closeTurn(TurnResultEvent.init);
 
 		auto first = t.translate(JSONFragment(bareFailed("X")));
 		assert(first.length == 2);
+		assertFollowUpResult(t.translate(JSONFragment(fullFailed("X"))), "X");
+		t.closeTurn(TurnResultEvent.init);
 		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
 	}
 
-	// T13: begin, X, cancel, end, then bare F(X), full F(X) -> bare F completes normally, full F throws (decision 5).
+	// T12: A tool from A pairs in B or while idle. The old cancel gate rejected the full failure.
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
-		lifecycle.settle(AgyOp.prompt);
+		t.closeTurn(TurnResultEvent.init);
+
+		t.translate(JSONFragment(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"next turn"}}`));
+		auto first = t.translate(JSONFragment(bareFailed("X")));
+		assert(first.length == 2);
+		assertFollowUpResult(t.translate(JSONFragment(fullFailed("X"))), "X");
+		t.closeTurn(TurnResultEvent.init);
+	}
+	{
+		auto t = new AgyUpdateTranslator;
+		t.translate(JSONFragment(toolStart("X")));
+		t.closeTurn(TurnResultEvent.init);
 
 		auto first = t.translate(JSONFragment(bareFailed("X")));
 		assert(first.length == 2);
-		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+		assertFollowUpResult(t.translate(JSONFragment(fullFailed("X"))), "X");
 	}
 
-	// T14: begin, X, Y, cancel, bare F(X), bare F(Y), end, full F(Y), full F(X) -> accepted once each, repeat throws.
+	// T13: Both failures arrive after the turn closes. The old cancel gate rejected the full failure.
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
+		t.translate(JSONFragment(toolStart("X")));
+		t.closeTurn(TurnResultEvent.init);
+
+		auto first = t.translate(JSONFragment(bareFailed("X")));
+		assert(first.length == 2);
+		assertFollowUpResult(t.translate(JSONFragment(fullFailed("X"))), "X");
+	}
+
+	// T14: begin, X, Y, bare F(X), bare F(Y), end, full F(Y), full F(X) -> accepted once each, repeat throws.
+	{
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
 		t.translate(JSONFragment(toolStart("Y")));
-		lifecycle.noteCancelSent();
+
 		t.translate(JSONFragment(bareFailed("X")));
 		t.translate(JSONFragment(bareFailed("Y")));
-		lifecycle.settle(AgyOp.prompt);
+		t.closeTurn(TurnResultEvent.init);
 
 		assertFollowUpResult(t.translate(JSONFragment(fullFailed("Y"))), "Y");
 		assertFollowUpResult(t.translate(JSONFragment(fullFailed("X"))), "X");
@@ -5790,40 +5791,34 @@ unittest
 		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
 	}
 
-	// T15: begin P1, X, cancel, bare F(X), end; begin P2, Y, cancel, bare F(Y), end ->
-	// X expired (throws), Y live (accepted).
+	// T15: Interleave pairs across two turns. The old expiry rejected the older full failure.
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		lifecycle.begin(AgyOp.prompt);
+		auto t = new AgyUpdateTranslator;
 		t.translate(JSONFragment(toolStart("X")));
-		lifecycle.noteCancelSent();
 		t.translate(JSONFragment(bareFailed("X")));
-		lifecycle.settle(AgyOp.prompt);
+		t.closeTurn(TurnResultEvent.init);
 
-		lifecycle.begin(AgyOp.prompt);
 		t.translate(JSONFragment(toolStart("Y")));
-		lifecycle.noteCancelSent();
-		t.translate(JSONFragment(bareFailed("Y")));
-		lifecycle.settle(AgyOp.prompt);
 
-		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+		t.translate(JSONFragment(bareFailed("Y")));
+		t.closeTurn(TurnResultEvent.init);
+
+		assertFollowUpResult(t.translate(JSONFragment(fullFailed("X"))), "X");
 		assertFollowUpResult(t.translate(JSONFragment(fullFailed("Y"))), "Y");
 	}
 
-	// T16: Replay-mode translator with no begin: tool_call X, bare F(X), full F(X) -> throws.
+	// T16: Replay pairs bare and full failures. The old cancel gate rejected the full failure.
 	{
-		auto t = new AgyUpdateTranslator(() => AgyPromptView.init, true);
+		auto t = new AgyUpdateTranslator(true);
 		t.translate(JSONFragment(toolStart("X")));
 		auto first = t.translate(JSONFragment(bareFailed("X")));
 		assert(first.length == 2);
-		assertThrown(t.translate(JSONFragment(fullFailed("X"))));
+		assertFollowUpResult(t.translate(JSONFragment(fullFailed("X"))), "X");
 	}
 
 	// T17: Precondition asserts.
 	{
 		auto lifecycle = readyAgyTestLifecycle();
-		assertThrown!AssertError(lifecycle.noteCancelSent());
 		assertThrown!AssertError(lifecycle.settle(AgyOp.prompt));
 		lifecycle.begin(AgyOp.prompt);
 		assertThrown!AssertError(lifecycle.begin(AgyOp.prompt));
@@ -5831,10 +5826,9 @@ unittest
 		assertThrown!AssertError(lifecycle.settle(AgyOp.prompt));
 	}
 
-	// T18: acceptsTerminalToolUpdate truth table matches translate non-throwing behaviour.
+	// T18: terminal admission truth table matches translate non-throwing behaviour.
 	{
-		auto lifecycle = readyAgyTestLifecycle();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
+		auto t = new AgyUpdateTranslator;
 		auto emptyUpd = parseUpdate(`{"sessionUpdate":"tool_call_update","toolCallId":"","status":"failed"}`);
 		auto unknownUpd = parseUpdate(fullFailed("unknown"));
 		assert(!t.acceptsTerminalToolUpdate(emptyUpd));
@@ -5843,7 +5837,7 @@ unittest
 		assertThrown(t.translate(unknownUpd, ""));
 
 		// Running tool: completed/failed true, in_progress false.
-		lifecycle.begin(AgyOp.prompt);
+
 		t.translate(JSONFragment(toolStart("R1")));
 		t.translate(JSONFragment(toolStart("R2")));
 		auto r1InProg = parseUpdate(inProgress("R1"));
@@ -5859,7 +5853,7 @@ unittest
 		// cancelledBare tool: no longer open (hasOpenTool is false); full F true; bare F, C, in_progress false.
 		t.translate(JSONFragment(toolStart("CB")));
 		assert(t.hasOpenTool("CB"));
-		lifecycle.noteCancelSent();
+
 		t.translate(JSONFragment(bareFailed("CB")));
 		assert(!t.hasOpenTool("CB"));
 		auto cbInProg = parseUpdate(inProgress("CB"));
@@ -5875,31 +5869,8 @@ unittest
 		assert(t.acceptsTerminalToolUpdate(cbFull));
 		assertFollowUpResult(t.translate(cbFull, ""), "CB");
 		assert(!t.acceptsTerminalToolUpdate(cbFull));
-		lifecycle.settle(AgyOp.prompt);
+		t.closeTurn(TurnResultEvent.init);
 	}
-	// A route attached after cancellation reads the current owner prompt.
-	{
-		auto lifecycle = readyAgyTestLifecycle();
-		lifecycle.begin(AgyOp.prompt);
-		lifecycle.noteCancelSent();
-		auto t = new AgyUpdateTranslator(() => lifecycle.promptView);
-		foreach (id; ["late", "expired"])
-		{
-			t.translate(JSONFragment(toolStart(id)));
-			assert(agyEventKinds(t.translate(JSONFragment(bareFailed(id)))) == ["completed", "result"]);
-		}
-		assertFollowUpResult(t.translate(JSONFragment(fullFailed("late"))), "late");
-		auto expired = parseUpdate(fullFailed("expired"));
-		lifecycle.settle(AgyOp.prompt);
-		assert(t.acceptsTerminalToolUpdate(expired));
-		lifecycle.begin(AgyOp.prompt);
-		assert(t.acceptsTerminalToolUpdate(expired));
-		lifecycle.settle(AgyOp.prompt);
-		assert(!t.acceptsTerminalToolUpdate(expired));
-		auto error = collectException(t.translate(expired, ""));
-		assert(error !is null && error.msg == "ACP tool_call_update for unknown toolCallId: expired");
-	}
-
 }
 
 @("Antigravity post-cancel follow-up session matrix (7bb)")
@@ -6162,7 +6133,7 @@ unittest
 	}
 
 	// S7: prompt A with daemon X ends with end_turn; idle interrupt() writes session/cancel;
-	// bare F(X) is normal lateToolCompletion (notification); full F(X) retires session (decision 1).
+	// bare F(X) is normal lateToolCompletion (notification); full F(X) enriches the result (previously retired the session).
 	{
 		TestDir dir;
 		auto f = startSession("agy-7bb-s7", dir);
@@ -6185,12 +6156,18 @@ unittest
 		assert(res[0].turnActivity == TranslatedEvent.TurnActivity.notification);
 
 		f.conn.feed(fullFailed("daemon-1"));
-		assertRetired(f);
-		assert(countCompletedFor(f, "daemon-1") == 1 && resultsFor(f, "daemon-1").length == 1);
+		assert(f.session.alive && !f.server.protocolBroken);
+		assert(f.published("cydo/task_diagnostic").length == 0);
+		assert(countCompletedFor(f, "daemon-1") == 1);
+		auto paired = resultsFor(f, "daemon-1");
+		assert(paired.length == 2);
+		assert(translatedEventAs!ItemResultEvent(paired[$ - 1].translated).tool_result.json == `{"exitCode":-1}`);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
 	}
 
 	// S8: prompt A with daemon X ends; prompt B; interrupt(); bare F(X) during B; reply;
-	// full F(X) retires session (R8 #1).
+	// full F(X) enriches the result (previously retired the session).
 	{
 		TestDir dir;
 		auto f = startSession("agy-7bb-s8", dir);
@@ -6210,8 +6187,14 @@ unittest
 		assert(countCompletedFor(f, "daemon-1") == 1 && resultsFor(f, "daemon-1").length == 1);
 
 		f.conn.feed(fullFailed("daemon-1"));
-		assertRetired(f);
-		assert(countCompletedFor(f, "daemon-1") == 1 && resultsFor(f, "daemon-1").length == 1);
+		assert(f.session.alive && !f.server.protocolBroken);
+		assert(f.published("cydo/task_diagnostic").length == 0);
+		assert(countCompletedFor(f, "daemon-1") == 1);
+		auto paired = resultsFor(f, "daemon-1");
+		assert(paired.length == 2);
+		assert(translatedEventAs!ItemResultEvent(paired[$ - 1].translated).tool_result.json == `{"exitCode":-1}`);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
 	}
 
 	// S9: prompt; X completes with output; interrupt(); reply cancelled; failed duplicate for X ->
@@ -6263,7 +6246,8 @@ unittest
 		assert(orig.content.json.indexOf("Command was terminated by signal or canceled.") >= 0);
 	}
 
-	// S11: S2's setup, but second turn settles BEFORE full F(X) arrives -> retired (expired).
+	// S11: S2's setup, but the second turn settles before full F(X) arrives.
+	// The full failure is accepted, where it previously expired.
 	{
 		TestDir dir;
 		auto f = startSession("agy-7bb-s11", dir);
@@ -6284,12 +6268,19 @@ unittest
 		assert(f.session.alive && f.published("cydo/task_diagnostic").length == 0);
 
 		f.conn.feed(fullFailed("call-1"));
-		assertRetired(f);
-		assert(countCompletedFor(f, "call-1") == 1 && resultsFor(f, "call-1").length == 1);
+		assert(f.session.alive && !f.server.protocolBroken);
+		assert(f.published("cydo/task_diagnostic").length == 0);
+		assert(countCompletedFor(f, "call-1") == 1);
+		auto paired = resultsFor(f, "call-1");
+		assert(paired.length == 2);
+		assert(translatedEventAs!ItemResultEvent(paired[$ - 1].translated).tool_result.json == `{"exitCode":-1}`);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
 	}
 
 	// S12: Unknown id, in_progress, completed for cancelledBare id, agent_message_chunk after cancel,
-	// and update after end_turn each trigger unsolicited protocolFailure without extra tool events.
+	// each trigger unsolicited protocolFailure without extra tool events.
+	// A full failure after an uncancelled end_turn used to fail too. It now completes the pair.
 	struct RejectCase
 	{
 		bool cancelTurn;
@@ -6319,9 +6310,23 @@ unittest
 		assert(f.published("cydo/task_diagnostic").length == 0);
 
 		f.conn.feed(tc.frame);
-		assertRetired(f);
-		assert(countCompletedFor(f, "call-1") == 1 && resultsFor(f, "call-1").length == 1);
-		assert(f.published("item/completed").length == 1 && f.published("item/result").length == 1);
+		assert(countCompletedFor(f, "call-1") == 1);
+		if (tc.cancelTurn)
+		{
+			assertRetired(f);
+			assert(resultsFor(f, "call-1").length == 1 && f.published("item/result").length == 1);
+		}
+		else
+		{
+			assert(f.session.alive && !f.server.protocolBroken);
+			assert(f.published("cydo/task_diagnostic").length == 0);
+			auto paired = resultsFor(f, "call-1");
+			assert(paired.length == 2 && f.published("item/result").length == 2);
+			assert(translatedEventAs!ItemResultEvent(paired[$ - 1].translated).tool_result.json == `{"exitCode":-1}`);
+			f.session.end(EndMode.finishTurn);
+			f.finish();
+		}
+		assert(f.published("item/completed").length == 1);
 	}
 }
 
@@ -7022,7 +7027,8 @@ unittest
 	feedAgyRouteUpdate(f, depthChild,
 		`{"sessionUpdate":"tool_call_update","toolCallId":"pending","status":"completed","rawOutput":{"exit_code":0}}`);
 	replyAgyRoutePrompt(f);
-	assert(agyEventKinds(childEvents) == ["completed", "result"]);
+	assert(agyEventKinds(childEvents) == ["completed", "result", "turn/result"]);
+	assert(translatedEventAs!TurnResultEvent(childEvents[$ - 1].translated).subtype == "success");
 	auto result = translatedEventAs!ItemResultEvent(childEvents[1].translated);
 	assert(result.item_id == "pending" && !result.is_error);
 	assert(result.tool_result.json == `{"exitCode":0}`);
@@ -7063,11 +7069,16 @@ unittest
 			feedAgyRouteUpdate(f, depthChild,
 				`{"sessionUpdate":"tool_call_update","toolCallId":"daemon","status":"failed"}`);
 			replyAgyRoutePrompt(f, "cancelled");
-			assert(agyEventKinds(childEvents) == ["completed", "result"]);
-			childEvents = null;
+			assert(agyEventKinds(childEvents) == ["completed", "result", "turn/result"]);
 		}
 		else
+		{
 			replyAgyRoutePrompt(f);
+			assert(agyEventKinds(childEvents) == ["turn/result"]);
+		}
+		assert(translatedEventAs!TurnResultEvent(childEvents[$ - 1].translated).subtype ==
+			(end == End.cancelled ? "interrupted" : "success"));
+		childEvents = null;
 		if (end == End.closing)
 			f.session.end(EndMode.finishTurn);
 		feedAgyRouteUpdate(f, depthChild, format(
@@ -7704,4 +7715,1337 @@ unittest
 		assert(exits == [0] && f.exits == [0]);
 		f.assertLeaseFree();
 	}
+}
+
+version (unittest)
+{
+	import cydo.agent.session : NativeRunOutcome, NativeRunView, NativeRunWatch;
+
+	private enum agyRunning = NativeRunView(true);
+	private enum agySettled = NativeRunView(false, NativeRunOutcome.completed);
+
+	private final class AgySubagentRunFixture
+	{
+		AgyLifecycleFixture acp;
+		NativeRunHost host;
+		NativeRunView[][string] views;
+		TranslatedEvent[][string] events;
+		AgySubagentRoute[string] routes;
+
+		this(string path, bool withSibling = false)
+		{
+			import cydo.agent.drivers.agy_subagents_test : addAgyDepthSiblingFixture;
+
+			acp = new AgyLifecycleFixture(path);
+			restoreAgyDepthFixture(acp.launch.nativeHistoryProfile.root);
+			if (withSibling)
+				addAgyDepthSiblingFixture(acp.launch.nativeHistoryProfile.root);
+			acp.start();
+			auto owner = cast(AgySession) acp.session;
+			host = owner.resourceRunHost;
+			assert(host !is null, "Antigravity owner must expose a native run host");
+			bool attach(ref ResourceDiscovery edge)
+			{
+				auto id = edge.resource.id;
+				auto watch = host.watch(id, (NativeRunView view) { views[id] ~= view; });
+				assert(watch !is null && views.get(id, null) == [agyRunning],
+					"The first watch registered in discovery must synchronously see running");
+				auto route = owner.attachResource(edge);
+				assert(route !is null && route.resourceRunHost is null);
+				routes[id] = cast(AgySubagentRoute) route;
+				events[id] = null;
+				route.onResourceDiscovered = &attach;
+				route.onOutput = (TranslatedEvent event) { events[id] ~= event; };
+				return true;
+			}
+			owner.onResourceDiscovered = &attach;
+			socketManager.loop();
+			acp.reply(toJson(AcpSessionResult(depthRoot)));
+			startAgyRoutePrompt(acp);
+		}
+
+		void spawn(string parent, string child, string call)
+		{
+			beginAttach(parent, child, call);
+			acp.reply();
+			assert(views[child] == [agyRunning]);
+		}
+
+		void beginAttach(string parent, string child, string call)
+		{
+			completeAgySpawn(acp, parent, call, "tool_call_update");
+			assertAgyAttach(acp, child);
+		}
+
+		void assertHealthy()
+		{
+			assert(acp.session.alive && !acp.server.protocolBroken);
+			assert(acp.published("cydo/task_diagnostic").length == 0);
+		}
+
+		void startCommand(string id, string route = depthChild)
+		{
+			feedAgyRouteUpdate(acp, route, format(
+				`{"sessionUpdate":"tool_call","toolCallId":"%s","name":"run_command","status":"in_progress"}`, id));
+		}
+
+		void failCommand(string id, bool full, string route = depthChild)
+		{
+			feedAgyRouteUpdate(acp, route, format(
+				`{"sessionUpdate":"tool_call_update","toolCallId":"%s","status":"failed"%s}`, id,
+				full ? `,"rawOutput":{"exit_code":-1}` : ""));
+		}
+
+		void attachFromHistory(string child)
+		{
+			import std.algorithm : filter;
+			import std.range : front;
+
+			auto edges = scanAgySubagentTree(acp.launch.nativeHistoryProfile.root, depthRoot);
+			auto edge = edges.filter!(edge => edge.descriptor.conversationId == child).front;
+			auto route = acp.session.attachResource(edgeDiscovery(edge, depthRoot));
+			assert(route !is null);
+			route.onOutput = (TranslatedEvent event) { events[child] ~= event; };
+			assertAgyAttach(acp, child);
+			acp.reply();
+			acp.update(child);
+			host.watch(child, (NativeRunView view) { views[child] ~= view; });
+			assert(views[child] == [agyRunning]);
+		}
+
+		void killWithManageTool(string parent, string child, bool completedCall = false)
+		{
+			import std.array : replace;
+			import std.file : readText, write;
+
+			auto path = buildPath(acp.launch.nativeHistoryProfile.root, "brain", parent,
+				".system_generated", "subagents", child ~ ".json");
+			auto descriptor = readText(path);
+			auto killedDescriptor = descriptor.replace("SUBAGENT_STATE_ALIVE", "SUBAGENT_STATE_KILLED");
+			assert(descriptor != killedDescriptor);
+			write(path, killedDescriptor);
+			if (completedCall)
+			{
+				feedAgyRouteUpdate(acp, parent,
+					`{"sessionUpdate":"tool_call","toolCallId":"manage","name":"manage_subagents","status":"completed"}`);
+				return;
+			}
+			feedAgyRouteUpdate(acp, parent,
+				`{"sessionUpdate":"tool_call","toolCallId":"manage","name":"manage_subagents","status":"in_progress"}`);
+			assert(views[child][$ - 1] == agyRunning);
+			feedAgyRouteUpdate(acp, parent,
+				`{"sessionUpdate":"tool_call_update","toolCallId":"manage","status":"completed"}`);
+		}
+
+		void assertInterruptedStream(string child, size_t since)
+		{
+			import std.algorithm : canFind, find;
+
+			auto stream = events[child][since .. $];
+			auto opening = stream.find!(event => translatedEventHead(event.translated).type == "item/started");
+			assert(opening.length >= 4);
+			auto start = translatedEventHead(opening[0].translated);
+			auto delta = translatedEventHead(opening[1].translated);
+			assert(start.item_type == "text" && start.item_id.length);
+			assert(delta.type == "item/delta" && delta.item_id == start.item_id);
+			assert(opening[2 .. $ - 1].canFind!((event) {
+				auto completion = translatedEventHead(event.translated);
+				return completion.type == "item/completed" && completion.item_id == start.item_id;
+			}));
+			auto result = translatedEventAs!TurnResultEvent(opening[$ - 1].translated);
+			assert(result.type == "turn/result" && result.subtype == "interrupted");
+		}
+
+		void interruptChild()
+		{
+			bool accepted;
+			host.interruptThread(depthChild).then(() { accepted = true; },
+				(Exception error) { assert(false, error.msg); }).ignoreResult();
+			socketManager.loop();
+			assert(accepted);
+		}
+
+		void close()
+		{
+			acp.session.end(EndMode.finishTurn);
+			acp.finish();
+		}
+	}
+}
+
+@("Antigravity publishes running at discovery and settles descendants on the root prompt reply")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcRequest;
+	foreach (stopReason; ["end_turn", "cancelled", "error"])
+	{
+		auto dir = TestDir("agy-runs-root-reply");
+		auto f = new AgySubagentRunFixture(dir.path);
+		scope (exit) f.acp.assertWritesComplete();
+		auto prompt = jsonParse!JsonRpcRequest(f.acp.conn.sent[$ - 1]);
+		f.spawn(depthRoot, depthChild, depthChildCall);
+		f.spawn(depthChild, depthGrandchild, depthGrandchildCall);
+		if (stopReason == "error")
+		{
+			f.acp.conn.feed(format(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"root prompt failed"}}`,
+				toJson(prompt.id)));
+			socketManager.loop();
+		}
+		else
+			replyAgyRoutePrompt(f.acp, stopReason);
+		auto settled = stopReason == "error" ? NativeRunView(false, NativeRunOutcome.failed) : agySettled;
+		foreach (child; [depthChild, depthGrandchild])
+			assert(f.views[child] == [agyRunning, settled], stopReason);
+		f.close();
+	}
+}
+
+@("Antigravity interrupts the requested subagent subtree and leaves its sibling running")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcRequest;
+
+	auto dir = TestDir("agy-runs-interrupt-subtree");
+	auto f = new AgySubagentRunFixture(dir.path, withSibling: true);
+	scope (exit) f.acp.assertWritesComplete();
+	f.spawn(depthRoot, depthChild, depthChildCall);
+	f.spawn(depthChild, depthGrandchild, depthGrandchildCall);
+	f.spawn(depthRoot, parallelB, "7cef8737-6eb6-49c6-bb61-77b2b23252b6");
+	size_t[string] beforeStream;
+	foreach (child; [depthChild, depthGrandchild, parallelB])
+	{
+		beforeStream[child] = f.events.get(child, null).length;
+		f.acp.update(child);
+	}
+
+	auto writes = f.acp.conn.sent.length;
+	f.interruptChild();
+	assert(f.acp.conn.sent.length == writes + 1);
+	auto cancel = jsonParse!JsonRpcRequest(f.acp.conn.sent[$ - 1]);
+	assert(cancel.method == "session/cancel" && cancel.isNotification);
+	assert(toJson(cancel.params) == format(`{"sessionId":"%s"}`, depthChild));
+	foreach (child; [depthChild, depthGrandchild])
+	{
+		assert(f.views[child] == [agyRunning, agySettled]);
+		f.assertInterruptedStream(child, beforeStream[child]);
+	}
+	assert(f.views[parallelB] == [agyRunning]);
+	foreach (event; f.events[parallelB])
+		assert(translatedEventHead(event.translated).type != "turn/result");
+	replyAgyRoutePrompt(f.acp);
+	f.close();
+}
+
+@("Antigravity settles killed subagents on manage_subagents completion and wakes them on live output")
+unittest
+{
+	foreach (onRoute; [false, true])
+	{
+		auto dir = TestDir("agy-runs-manage");
+		auto f = new AgySubagentRunFixture(dir.path);
+		scope (exit) f.acp.assertWritesComplete();
+		f.spawn(depthRoot, depthChild, depthChildCall);
+		f.spawn(depthChild, depthGrandchild, depthGrandchildCall);
+		auto parent = onRoute ? depthChild : depthRoot;
+		auto killed = onRoute ? depthGrandchild : depthChild;
+		f.startCommand("command", killed);
+		auto beforeText = f.events[killed].length;
+		f.acp.update(killed);
+		auto text = f.events[killed][beforeText .. $];
+		assert(agyEventKinds(text)[$ - 2 .. $] == ["started:text", "delta"]);
+		auto textId = translatedEventHead(text[$ - 2].translated).item_id;
+		auto since = f.events[killed].length;
+		f.killWithManageTool(parent, killed);
+		assert(f.views[killed] == [agyRunning, agySettled]);
+		assert(f.views[depthGrandchild] == [agyRunning, agySettled]);
+		auto settlement = f.events[killed][since .. $];
+		assert(agyEventKinds(settlement) == ["completed", "stop", "turn/result"]);
+		assert(translatedEventHead(settlement[0].translated).item_id == textId);
+		assert(translatedEventAs!TurnResultEvent(settlement[$ - 1].translated).subtype == "interrupted");
+		auto beforeTerminal = f.events[killed].length;
+		f.failCommand("command", true, killed);
+		auto terminal = f.events[killed][beforeTerminal .. $];
+		assert(agyEventKinds(terminal) == ["completed", "result"]);
+		foreach (event; terminal)
+			assert(event.turnActivity == TranslatedEvent.TurnActivity.notification);
+		assert(f.views[killed] == [agyRunning, agySettled]);
+		f.assertHealthy();
+		if (onRoute)
+			assert(f.views[depthChild] == [agyRunning]);
+		feedAgyRouteUpdate(f.acp, killed, `{"sessionUpdate":"usage_update","used":50,"size":1000}`);
+		assert(f.views[killed] == [agyRunning, agySettled]);
+		f.acp.update(killed);
+		assert(f.views[killed] == [agyRunning, agySettled, agyRunning]);
+		replyAgyRoutePrompt(f.acp);
+		f.close();
+	}
+}
+
+@("Antigravity publishes a manager wake with its child kill already settled")
+unittest
+{
+	auto dir = TestDir("agy-runs-manage-wake");
+	auto f = new AgySubagentRunFixture(dir.path);
+	scope (exit) f.acp.assertWritesComplete();
+	f.spawn(depthRoot, depthChild, depthChildCall);
+	f.spawn(depthChild, depthGrandchild, depthGrandchildCall);
+	f.interruptChild();
+	f.acp.update(depthGrandchild);
+	assert(f.views[depthChild][$ - 1] == agySettled);
+	assert(f.views[depthGrandchild][$ - 1] == agyRunning);
+
+	bool woke;
+	auto managerWatch = f.host.watch(depthChild, (NativeRunView view) {
+		if (view.running)
+		{
+			woke = true;
+			auto childWatch = f.host.watch(depthGrandchild, (NativeRunView childView) {
+				assert(childView == agySettled);
+			});
+			assert(childWatch !is null);
+			childWatch.cancel();
+		}
+	});
+	assert(managerWatch !is null);
+	f.killWithManageTool(depthChild, depthGrandchild, completedCall: true);
+	assert(woke && f.views[depthGrandchild][$ - 1] == agySettled);
+	replyAgyRoutePrompt(f.acp);
+	f.assertHealthy();
+	f.close();
+}
+
+@("Antigravity publishes failed and hostGone when the owner exits with a running subagent")
+unittest
+{
+	auto dir = TestDir("agy-runs-exit");
+	auto f = new AgySubagentRunFixture(dir.path);
+	scope (exit) f.acp.assertWritesComplete();
+	f.spawn(depthRoot, depthChild, depthChildCall);
+	f.acp.confirmExit(3);
+	socketManager.loop();
+	assert(f.views[depthChild] == [agyRunning, NativeRunView(false, NativeRunOutcome.failed, true)]);
+	assert(f.acp.exits == [3]);
+	f.acp.assertLeaseFree();
+}
+
+@("Antigravity late terminal updates leave a settled subagent idle")
+unittest
+{
+	foreach (timing; ["idle", "during next prompt", "after next prompt"])
+	{
+		auto dir = TestDir("agy-runs-late-terminal");
+		auto f = new AgySubagentRunFixture(dir.path);
+		scope (exit) f.acp.assertWritesComplete();
+		f.spawn(depthRoot, depthChild, depthChildCall);
+		feedAgyRouteUpdate(f.acp, depthChild,
+			`{"sessionUpdate":"tool_call","toolCallId":"daemon","name":"run_command","status":"in_progress"}`);
+		replyAgyRoutePrompt(f.acp);
+		assert(f.views[depthChild] == [agyRunning, agySettled]);
+		if (timing != "idle")
+			startAgyRoutePrompt(f.acp);
+		if (timing == "after next prompt")
+			replyAgyRoutePrompt(f.acp);
+		auto beforeCompletion = f.events[depthChild].length;
+		feedAgyRouteUpdate(f.acp, depthChild,
+			`{"sessionUpdate":"tool_call_update","toolCallId":"daemon","status":"completed","rawOutput":{"exit_code":0}}`);
+		assert(f.views[depthChild] == [agyRunning, agySettled]);
+		auto completion = f.events[depthChild][beforeCompletion .. $];
+		assert(completion.length == 2);
+		foreach (event; completion)
+			assert(event.turnActivity == TranslatedEvent.TurnActivity.notification);
+		auto last = f.events[depthChild][$ - 1];
+		assert(last.turnActivity == TranslatedEvent.TurnActivity.notification);
+		auto result = translatedEventAs!ItemResultEvent(last.translated);
+		assert(result.type == "item/result" && result.item_id == "daemon" && !result.is_error);
+		assert(f.acp.session.alive && !f.acp.server.protocolBroken);
+		assert(f.acp.published("cydo/task_diagnostic").length == 0);
+		if (timing == "during next prompt")
+			replyAgyRoutePrompt(f.acp);
+		f.close();
+	}
+}
+
+@("Antigravity admits a subagent's bare and full 7bb cancellation updates after child interrupt")
+unittest
+{
+	// Cover the split pair and pairs delivered entirely after root settlement.
+	foreach (timing; ["split", "idle", "next prompt"])
+	{
+		auto dir = TestDir("agy-runs-child-7bb");
+		auto f = new AgySubagentRunFixture(dir.path);
+		scope (exit) f.acp.assertWritesComplete();
+		f.spawn(depthRoot, depthChild, depthChildCall);
+		feedAgyRouteUpdate(f.acp, depthChild,
+			`{"sessionUpdate":"tool_call","toolCallId":"pending","name":"run_command","status":"in_progress"}`);
+		f.interruptChild();
+		if (timing != "split")
+			replyAgyRoutePrompt(f.acp);
+		if (timing == "next prompt")
+			startAgyRoutePrompt(f.acp);
+		auto beforeBare = f.events[depthChild].length;
+		feedAgyRouteUpdate(f.acp, depthChild,
+			`{"sessionUpdate":"tool_call_update","toolCallId":"pending","status":"failed"}`);
+		auto bare = f.events[depthChild][beforeBare .. $];
+		assert(bare.length == 2, timing);
+		foreach (event; bare)
+			assert(event.turnActivity == TranslatedEvent.TurnActivity.notification, timing);
+		assert(f.views[depthChild] == [agyRunning, agySettled], timing);
+		if (timing == "split")
+			replyAgyRoutePrompt(f.acp);
+		auto beforeFull = f.events[depthChild].length;
+		feedAgyRouteUpdate(f.acp, depthChild,
+			`{"sessionUpdate":"tool_call_update","toolCallId":"pending","status":"failed","rawOutput":{"exit_code":-1}}`);
+		assert(f.events[depthChild].length == beforeFull + 1, timing);
+		auto last = f.events[depthChild][$ - 1];
+		assert(last.turnActivity == TranslatedEvent.TurnActivity.notification, timing);
+		auto result = translatedEventAs!ItemResultEvent(last.translated);
+		assert(result.type == "item/result" && result.item_id == "pending" && result.is_error, timing);
+		assert(result.tool_result.json == `{"exitCode":-1}`, timing);
+		assert(f.views[depthChild] == [agyRunning, agySettled], timing);
+		assert(f.acp.session.alive && !f.acp.server.protocolBroken, timing);
+		assert(f.acp.published("cydo/task_diagnostic").length == 0, timing);
+		if (timing == "next prompt")
+			replyAgyRoutePrompt(f.acp);
+		f.close();
+	}
+}
+
+@("Antigravity rejects child interrupt after owner input closes")
+unittest
+{
+	auto dir = TestDir("agy-runs-interrupt-closed");
+	auto f = new AgySubagentRunFixture(dir.path);
+	scope (exit) f.acp.assertWritesComplete();
+	f.spawn(depthRoot, depthChild, depthChildCall);
+	f.acp.session.end(EndMode.finishTurn);
+	assert(f.acp.session.inputClosed);
+	auto writes = f.acp.conn.sent.length;
+	bool rejected;
+	f.host.interruptThread(depthChild).then(
+		() { assert(false, "Child interrupt unexpectedly succeeded"); },
+		(Exception error) { rejected = true; }).ignoreResult();
+	socketManager.loop();
+	assert(rejected && f.acp.conn.sent.length == writes);
+	assert(f.views[depthChild] == [agyRunning]);
+	replyAgyRoutePrompt(f.acp);
+	f.acp.finish();
+}
+
+@("Antigravity mode metadata leaves a settled subagent idle during an outstanding root prompt")
+unittest
+{
+	auto dir = TestDir("agy-runs-mode-metadata");
+	auto f = new AgySubagentRunFixture(dir.path);
+	scope (exit) f.acp.assertWritesComplete();
+	f.spawn(depthRoot, depthChild, depthChildCall);
+	f.interruptChild();
+	auto eventCount = f.events[depthChild].length;
+	feedAgyRouteUpdate(f.acp, depthChild,
+		`{"sessionUpdate":"current_mode_update","currentModeId":"fast"}`);
+	assert(f.events[depthChild].length == eventCount);
+	assert(f.views[depthChild] == [agyRunning, agySettled]);
+	replyAgyRoutePrompt(f.acp);
+	f.close();
+}
+
+@("Antigravity settles a live-discovered sibling while a history-attached child is running")
+unittest
+{
+	foreach (interrupt; [true, false])
+	{
+		auto dir = TestDir("agy-runs-history-sibling");
+		auto f = new AgySubagentRunFixture(dir.path, withSibling: true);
+		scope (exit) f.acp.assertWritesComplete();
+		f.attachFromHistory(parallelB);
+		f.spawn(depthRoot, depthChild, depthChildCall);
+		auto historyEventCount = f.events[parallelB].length;
+		auto beforeStream = f.events.get(depthChild, null).length;
+		f.acp.update(depthChild);
+		if (interrupt)
+			f.interruptChild();
+		else
+			f.killWithManageTool(depthRoot, depthChild);
+		assert(f.views[depthChild] == [agyRunning, agySettled]);
+		f.assertInterruptedStream(depthChild, beforeStream);
+		assert(f.views[parallelB] == [agyRunning]);
+		assert(f.events[parallelB].length == historyEventCount);
+		replyAgyRoutePrompt(f.acp);
+		assert(f.views[parallelB] == [agyRunning, agySettled]);
+		f.close();
+	}
+}
+
+@("Antigravity rejects synchronous sibling interrupt from a root settlement watcher")
+unittest
+{
+	auto dir = TestDir("agy-runs-settlement-watcher");
+	auto f = new AgySubagentRunFixture(dir.path, withSibling: true);
+	scope (exit) f.acp.assertWritesComplete();
+	f.spawn(depthRoot, depthChild, depthChildCall);
+	f.spawn(depthRoot, parallelB, "7cef8737-6eb6-49c6-bb61-77b2b23252b6");
+	size_t rejected;
+	void watchSibling(string child, string sibling)
+	{
+		auto watch = f.host.watch(child, (NativeRunView view) {
+			if (view == agySettled)
+			{
+				auto snapshot = f.host.watch(sibling, (NativeRunView siblingView) {
+					assert(siblingView == agySettled);
+				});
+				snapshot.cancel();
+				f.host.interruptThread(sibling).then(
+					() { assert(false, "Sibling interrupt unexpectedly succeeded"); },
+					(Exception error) { ++rejected; }).ignoreResult();
+			}
+		});
+		assert(watch !is null);
+	}
+	watchSibling(depthChild, parallelB);
+	watchSibling(parallelB, depthChild);
+	auto writes = f.acp.conn.sent.length;
+	replyAgyRoutePrompt(f.acp);
+	assert(rejected == 2 && f.acp.conn.sent.length == writes);
+	foreach (child; [depthChild, parallelB])
+		assert(f.views[child] == [agyRunning, agySettled]);
+	f.close();
+}
+
+@("Antigravity delivers wake and synchronous interrupt to both watchers in order")
+unittest
+{
+	auto dir = TestDir("agy-runs-wake-watcher");
+	auto f = new AgySubagentRunFixture(dir.path);
+	scope (exit) f.acp.assertWritesComplete();
+	f.spawn(depthRoot, depthChild, depthChildCall);
+	f.interruptChild();
+	NativeRunView[][2] observed;
+	bool interruptRequested, accepted;
+	NativeRunWatch watch(size_t observer)
+	{
+		return f.host.watch(depthChild, (NativeRunView view) {
+			observed[observer] ~= view;
+			if (view.running && !interruptRequested)
+			{
+				interruptRequested = true;
+				f.host.interruptThread(depthChild).then(() { accepted = true; },
+					(Exception error) { assert(false, error.msg); }).ignoreResult();
+			}
+		});
+	}
+	assert(watch(0) !is null && watch(1) !is null);
+
+	auto beforeStream = f.events.get(depthChild, null).length;
+	f.acp.update(depthChild);
+	assert(accepted);
+	foreach (views; observed)
+		assert(views == [agySettled, agyRunning, agySettled]);
+	f.assertInterruptedStream(depthChild, beforeStream);
+	replyAgyRoutePrompt(f.acp);
+	f.close();
+}
+
+@("Antigravity wakes a loaded idle subagent for each new activity kind")
+unittest
+{
+	foreach (kind; ["agent_message_chunk", "agent_thought_chunk", "tool_call", "user_message_chunk"])
+	{
+		auto dir = TestDir("agy-route-wake-kind");
+		auto f = new AgySubagentRunFixture(dir.path);
+		scope (exit) f.acp.assertWritesComplete();
+		f.spawn(depthRoot, depthChild, depthChildCall);
+		f.interruptChild();
+		auto before = f.events[depthChild].length;
+		if (kind == "tool_call")
+			f.startCommand("new");
+		else
+			feedAgyRouteUpdate(f.acp, depthChild, format(
+				`{"sessionUpdate":"%s","content":{"type":"text","text":"new work"}}`, kind));
+		assert(f.views[depthChild] == [agyRunning, agySettled, agyRunning], kind);
+		auto events = f.events[depthChild][before .. $];
+		assert(events.length > 0, kind);
+		foreach (event; events)
+			assert(event.turnActivity != TranslatedEvent.TurnActivity.notification, kind);
+		f.assertHealthy();
+		replyAgyRoutePrompt(f.acp);
+		f.close();
+	}
+}
+
+@("Antigravity tool updates and metadata leave a loaded settled subagent idle")
+unittest
+{
+	auto dir = TestDir("agy-route-update-kind");
+	auto f = new AgySubagentRunFixture(dir.path);
+	scope (exit) f.acp.assertWritesComplete();
+	f.spawn(depthRoot, depthChild, depthChildCall);
+	foreach (id; ["complete", "paired", "full"])
+		f.startCommand(id);
+	f.interruptChild();
+
+	foreach (index, update; [
+		`{"sessionUpdate":"tool_call_update","toolCallId":"complete","status":"in_progress"}`,
+		`{"sessionUpdate":"tool_call_update","toolCallId":"complete","status":"completed"}`,
+		`{"sessionUpdate":"tool_call_update","toolCallId":"paired","status":"failed"}`,
+		`{"sessionUpdate":"tool_call_update","toolCallId":"paired","status":"failed","rawOutput":{"exit_code":-1}}`,
+		`{"sessionUpdate":"tool_call_update","toolCallId":"full","status":"failed","rawOutput":{"exit_code":-1}}`,
+		`{"sessionUpdate":"session_info_update"}`,
+		`{"sessionUpdate":"config_option_update"}`,
+		`{"sessionUpdate":"available_commands_update","availableCommands":[]}`,
+		`{"sessionUpdate":"current_mode_update","currentModeId":"fast"}`,
+		`{"sessionUpdate":"usage_update","used":50,"size":1000}`,
+		`{"sessionUpdate":"future_update"}`,
+	])
+	{
+		auto before = f.events[depthChild].length;
+		feedAgyRouteUpdate(f.acp, depthChild, update);
+		assert(f.views[depthChild] == [agyRunning, agySettled], update);
+		auto events = f.events[depthChild][before .. $];
+		// In-progress and metadata are silent, while terminal and unknown updates publish.
+		auto expectedCounts = [0, 2, 2, 1, 2, 0, 0, 0, 0, 0, 1];
+		assert(events.length == expectedCounts[index], update);
+		foreach (event; events)
+			assert(event.turnActivity == TranslatedEvent.TurnActivity.notification, update);
+	}
+	f.assertHealthy();
+	replyAgyRoutePrompt(f.acp);
+	f.close();
+}
+
+@("Antigravity completing a replayed tool after a cross-prompt attach leaves the child idle")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcRequest;
+	auto dir = TestDir("agy-route-replayed-tool");
+	auto f = new AgySubagentRunFixture(dir.path);
+	scope (exit) f.acp.assertWritesComplete();
+	f.beginAttach(depthRoot, depthChild, depthChildCall);
+	auto load = jsonParse!JsonRpcRequest(f.acp.conn.sent[$ - 1]);
+	replyAgyRoutePrompt(f.acp);
+	startAgyRoutePrompt(f.acp);
+	f.startCommand("replayed");
+	f.acp.conn.feed(format(`{"jsonrpc":"2.0","id":%s,"result":{}}`, toJson(load.id)));
+	socketManager.loop();
+	assert(f.events[depthChild].length == 0);
+	feedAgyRouteUpdate(f.acp, depthChild,
+		`{"sessionUpdate":"tool_call_update","toolCallId":"replayed","status":"completed"}`);
+	assert(f.views[depthChild] == [agyRunning, agySettled]);
+	assert(agyEventKinds(f.events[depthChild]) == ["completed", "result"]);
+	foreach (event; f.events[depthChild])
+		assert(event.turnActivity == TranslatedEvent.TurnActivity.notification);
+	f.assertHealthy();
+	replyAgyRoutePrompt(f.acp);
+	f.close();
+}
+
+@("Antigravity admits late failure pairs on the root and child after root interrupt")
+unittest
+{
+	foreach (route; [depthRoot, depthChild])
+	{
+		foreach (timing; ["idle", "into next prompt", "out of next prompt"])
+		{
+			auto dir = TestDir("agy-root-cancel-late-pair");
+			auto f = new AgySubagentRunFixture(dir.path);
+			scope (exit) f.acp.assertWritesComplete();
+			f.spawn(depthRoot, depthChild, depthChildCall);
+			f.startCommand("late", route);
+			f.acp.session.interrupt();
+			replyAgyRoutePrompt(f.acp, "cancelled");
+			auto before = route == depthRoot ? f.acp.events.length : f.events[route].length;
+			if (timing == "out of next prompt")
+				startAgyRoutePrompt(f.acp);
+			f.failCommand("late", false, route);
+			if (timing == "into next prompt")
+				startAgyRoutePrompt(f.acp);
+			if (timing == "out of next prompt")
+				replyAgyRoutePrompt(f.acp);
+			f.failCommand("late", true, route);
+			f.assertHealthy();
+			assert(f.views[depthChild] == [agyRunning, agySettled], timing);
+			auto stream = route == depthRoot ? f.acp.events : f.events[route];
+			TranslatedEvent[] updates;
+			foreach (event; stream[before .. $])
+			{
+				auto head = translatedEventHead(event.translated);
+				if (head.item_id == "late")
+					updates ~= event;
+			}
+			assert(agyEventKinds(updates) == ["completed", "result", "result"], timing);
+			assert(translatedEventAs!ItemResultEvent(updates[$ - 1].translated).tool_result.json ==
+				`{"exitCode":-1}`, timing);
+			if (timing == "into next prompt")
+				replyAgyRoutePrompt(f.acp);
+			f.close();
+		}
+	}
+}
+
+@("Antigravity child interrupt pairs failures for current and earlier commands")
+unittest
+{
+	foreach (timing; ["same prompt", "after reply", "after another reply"])
+	{
+		auto dir = TestDir("agy-child-cancel-retained-command");
+		auto f = new AgySubagentRunFixture(dir.path);
+		scope (exit) f.acp.assertWritesComplete();
+		f.spawn(depthRoot, depthChild, depthChildCall);
+		f.spawn(depthChild, depthGrandchild, depthGrandchildCall);
+		f.startCommand("daemon");
+		replyAgyRoutePrompt(f.acp);
+		startAgyRoutePrompt(f.acp);
+		auto before = f.events[depthChild].length;
+		f.acp.update(depthChild);
+		f.acp.update(depthGrandchild);
+		f.startCommand("current");
+		f.interruptChild();
+		auto afterInterrupt = f.events[depthChild].length;
+		f.failCommand("daemon", false);
+		f.failCommand("current", false);
+		f.failCommand("current", true);
+		if (timing != "same prompt")
+			replyAgyRoutePrompt(f.acp);
+		if (timing == "after another reply")
+		{
+			startAgyRoutePrompt(f.acp);
+			replyAgyRoutePrompt(f.acp);
+		}
+		f.failCommand("daemon", true);
+		f.assertHealthy();
+		foreach (child; [depthChild, depthGrandchild])
+			assert(f.views[child] == [agyRunning, agySettled, agyRunning, agySettled], timing);
+		auto stream = f.events[depthChild][before .. $];
+		assert(translatedEventAs!TurnResultEvent(f.events[depthChild][afterInterrupt - 1].translated)
+			.subtype == "interrupted", timing);
+		size_t turnResults;
+		string[] fullResults;
+		foreach (event; stream)
+		{
+			auto head = translatedEventHead(event.translated);
+			if (head.type == "turn/result")
+				++turnResults;
+			if (head.type == "item/result")
+			{
+				auto result = translatedEventAs!ItemResultEvent(event.translated);
+				if (result.tool_result.json == `{"exitCode":-1}`)
+					fullResults ~= result.item_id;
+			}
+		}
+		assert(turnResults == 1 && fullResults == ["current", "daemon"], timing);
+		if (timing == "same prompt")
+			replyAgyRoutePrompt(f.acp);
+		f.close();
+	}
+}
+
+version (unittest) private TranslatedEvent[] loadedAgyRouteHistory(AgySubagentRoute route)
+{
+	DriverHistory history;
+	bool resolved;
+	async({
+		history = route.liveHistory();
+		resolved = true;
+	}).ignoreResult();
+	socketManager.loop();
+	assert(resolved);
+	return history.events;
+}
+
+@("Antigravity preserves an owed interruption across a detached load and reattach")
+unittest
+{
+	auto dir = TestDir("agy-runs-detached-load-owed");
+	auto f = new AgySubagentRunFixture(dir.path);
+	scope (exit) f.acp.assertWritesComplete();
+	f.beginAttach(depthRoot, depthChild, depthChildCall);
+	f.interruptChild();
+	f.routes[depthChild].end(EndMode.finishTurn);
+
+	auto edge = readAgySubagentEdges(f.acp.launch.nativeHistoryProfile.root, depthRoot)[0];
+	auto route = cast(AgySubagentRoute) f.acp.session.attachResource(edgeDiscovery(edge, depthRoot));
+	assert(route !is null);
+	TranslatedEvent[] live;
+	route.onOutput = (TranslatedEvent event) { live ~= event; };
+
+	feedAgyRouteUpdate(f.acp, depthChild,
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old detached replay"}}`);
+	f.acp.reply();
+	assertAgyAttach(f.acp, depthChild);
+	feedAgyRouteUpdate(f.acp, depthChild,
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fresh replay only"}}`);
+	f.acp.reply();
+
+	string[] transcript;
+	foreach (event; loadedAgyRouteHistory(route))
+	{
+		auto head = translatedEventHead(event.translated);
+		if (head.type == "item/delta")
+			transcript ~= translatedEventAs!ItemDeltaEvent(event.translated).content;
+		else if (head.type == "turn/result")
+			transcript ~= "result=" ~ translatedEventAs!TurnResultEvent(event.translated).subtype;
+	}
+	assert(transcript == ["fresh replay only", "result=interrupted"], toJson(transcript));
+	assert(f.views[depthChild] == [agyRunning, agySettled]);
+	replyAgyRoutePrompt(f.acp);
+	assert(live.length == 0 && f.events[depthChild].length == 0);
+	assert(f.views[depthChild] == [agyRunning, agySettled]);
+	f.assertHealthy();
+	f.close();
+}
+
+@("Antigravity loading children place the actual settlement after all replay")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcRequest;
+	foreach (cause; ["interrupt", "kill", "root reply", "root error", "interrupt then root reply"])
+	{
+		auto dir = TestDir("agy-settle-during-attach");
+		auto f = new AgySubagentRunFixture(dir.path);
+		scope (exit) f.acp.assertWritesComplete();
+		auto prompt = jsonParse!JsonRpcRequest(f.acp.conn.sent[$ - 1]);
+		f.beginAttach(depthRoot, depthChild, depthChildCall);
+		f.acp.update(depthChild);
+		switch (cause)
+		{
+		case "interrupt":
+			f.interruptChild();
+			break;
+		case "interrupt then root reply":
+			f.interruptChild();
+			assert(f.views[depthChild] == [agyRunning, agySettled]);
+			replyAgyRoutePrompt(f.acp);
+			break;
+		case "kill":
+			f.killWithManageTool(depthRoot, depthChild);
+			break;
+		case "root reply":
+			replyAgyRoutePrompt(f.acp);
+			break;
+		case "root error":
+			f.acp.conn.feed(format(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"root failed"}}`,
+				toJson(prompt.id)));
+			socketManager.loop();
+			break;
+		default:
+			assert(0);
+		}
+		auto settled = cause == "root error" ? NativeRunView(false, NativeRunOutcome.failed) : agySettled;
+		assert(f.views[depthChild] == [agyRunning, settled], cause);
+		feedAgyRouteUpdate(f.acp, depthChild,
+			`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"last replay chunk"}}`);
+		assert(f.events[depthChild].length == 0, cause);
+		f.acp.reply();
+
+		auto history = loadedAgyRouteHistory(f.routes[depthChild]);
+		auto kinds = agyEventKinds(history);
+		assert(kinds.length >= 7 && kinds[0] == "started:user_message", cause);
+		assert(kinds[$ - 6 .. $] == ["started:text", "delta", "delta", "completed", "stop", "turn/result"], cause);
+		assert(translatedEventHead(history[$ - 3].translated).item_id ==
+			translatedEventHead(history[$ - 6].translated).item_id, cause);
+		import std.algorithm : canFind, count;
+		assert(history[$ - 4].translated.canFind("last replay chunk"), cause);
+		assert(kinds.count("turn/result") == 1, cause);
+		auto result = translatedEventAs!TurnResultEvent(history[$ - 1].translated);
+		auto expected = cause == "root error" ? "error" : cause == "root reply" ? "success" : "interrupted";
+		assert(result.subtype == expected, cause);
+		if (cause == "interrupt" || cause == "kill")
+			replyAgyRoutePrompt(f.acp);
+		assert(f.events[depthChild].length == 0, cause);
+		f.assertHealthy();
+		f.close();
+	}
+}
+
+@("Antigravity loading a running route leaves its only result for live settlement")
+unittest
+{
+	import std.algorithm : canFind;
+	auto dir = TestDir("agy-load-running");
+	auto f = new AgySubagentRunFixture(dir.path);
+	scope (exit) f.acp.assertWritesComplete();
+	f.beginAttach(depthRoot, depthChild, depthChildCall);
+	f.acp.update(depthChild);
+	f.acp.reply();
+	assert(f.views[depthChild] == [agyRunning]);
+	auto prefix = agyEventKinds(loadedAgyRouteHistory(f.routes[depthChild]));
+	assert(prefix[$ - 4 .. $] == ["started:text", "delta", "completed", "stop"]);
+	assert(!prefix.canFind("turn/result"));
+	assert(f.events[depthChild].length == 0);
+	replyAgyRoutePrompt(f.acp);
+	assert(agyEventKinds(f.events[depthChild]) == ["turn/result"]);
+	assert(translatedEventAs!TurnResultEvent(f.events[depthChild][0].translated).subtype == "success");
+	assert(f.views[depthChild] == [agyRunning, agySettled]);
+	f.assertHealthy();
+	f.close();
+}
+
+@("Antigravity idle resumed owners close historical child replay with success")
+unittest
+{
+	import std.algorithm : count;
+	auto dir = TestDir("agy-historical-child-result");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	restoreAgyDepthFixture(f.launch.nativeHistoryProfile.root);
+	f.start(depthRoot);
+	AgySubagentRoute child;
+	f.session.onResourceDiscovered = (ref ResourceDiscovery edge) {
+		if (edge.resource.id == depthChild)
+			child = cast(AgySubagentRoute) f.session.attachResource(edge);
+		return true;
+	};
+	socketManager.loop();
+	f.reply();
+	assert(child !is null);
+	assertAgyAttach(f, depthChild);
+	f.update(depthChild);
+	f.reply();
+	auto history = loadedAgyRouteHistory(child);
+	assert(agyEventKinds(history).count("turn/result") == 1);
+	auto result = translatedEventAs!TurnResultEvent(history[$ - 1].translated);
+	assert(result.type == "turn/result" && result.subtype == "success");
+	assert(f.session.alive && !f.server.protocolBroken && f.published("cydo/task_diagnostic").length == 0);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+version (unittest)
+{
+	private void replayAgyChildUserMessage(AgyLifecycleFixture f, string text)
+	{
+		feedAgyRouteUpdate(f, depthChild, format(
+			`{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":%s}}`, toJson(text)));
+	}
+
+	private void assertAgyChildResult(TranslatedEvent[] stream, string outcome)
+	{
+		import std.algorithm : count;
+		auto kinds = agyEventKinds(stream);
+		assert(kinds.count("turn/result") == 1 && kinds[$ - 1] == "turn/result");
+		assert(translatedEventAs!TurnResultEvent(stream[$ - 1].translated).subtype == outcome);
+	}
+}
+
+@("Antigravity replayed user messages preserve the actual result of a running child")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcRequest;
+	import std.algorithm : canFind;
+
+	foreach (timing; ["before user message", "after user message", "after load"])
+	{
+		foreach (cause; ["interrupt", "kill", "root reply", "root error"])
+		{
+			if (timing == "after load" && cause != "root reply")
+				continue;
+			auto dir = TestDir("agy-replay-user-boundary");
+			auto f = new AgySubagentRunFixture(dir.path);
+			scope (exit) f.acp.assertWritesComplete();
+			auto prompt = jsonParse!JsonRpcRequest(f.acp.conn.sent[$ - 1]);
+			f.beginAttach(depthRoot, depthChild, depthChildCall);
+			void settle()
+			{
+				switch (cause)
+				{
+				case "interrupt": f.interruptChild(); break;
+				case "kill": f.killWithManageTool(depthRoot, depthChild); break;
+				case "root reply": replyAgyRoutePrompt(f.acp); break;
+				case "root error":
+					f.acp.conn.feed(format(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"root failed"}}`,
+						toJson(prompt.id)));
+					socketManager.loop();
+					break;
+				default: assert(0);
+				}
+			}
+
+			f.acp.update(depthChild);
+			if (timing == "before user message")
+				settle();
+			replayAgyChildUserMessage(f.acp, "mid-run delivery");
+			if (timing == "after user message")
+				settle();
+			f.acp.update(depthChild);
+			assert(f.events[depthChild].length == 0);
+			f.acp.reply();
+
+			auto history = loadedAgyRouteHistory(f.routes[depthChild]);
+			auto kinds = agyEventKinds(history);
+			auto replay = ["started:text", "delta", "completed", "stop", "started:user_message",
+				"started:text", "delta", "completed", "stop"];
+			auto running = timing == "after load";
+			if (!running)
+				replay ~= "turn/result";
+			assert(kinds.length >= replay.length && kinds[$ - replay.length .. $] == replay, timing ~ ": " ~ cause);
+			auto first = history[$ - replay.length .. $];
+			assert(translatedEventHead(first[0].translated).item_id == translatedEventHead(first[2].translated).item_id);
+			assert(translatedEventAs!ItemStartedEvent(first[4].translated).text == "mid-run delivery");
+			assert(f.events[depthChild].length == 0);
+			if (running)
+			{
+				assert(!kinds.canFind("turn/result"));
+				assert(f.views[depthChild] == [agyRunning]);
+				settle();
+				assert(agyEventKinds(f.events[depthChild]) == ["turn/result"]);
+			}
+			else
+			{
+				if (cause == "interrupt" || cause == "kill")
+					replyAgyRoutePrompt(f.acp);
+				assert(f.events[depthChild].length == 0);
+			}
+			auto outcome = cause == "root error" ? "error" : cause == "root reply" ? "success" : "interrupted";
+			assertAgyChildResult(history ~ f.events[depthChild], outcome);
+			f.assertHealthy();
+			f.close();
+		}
+	}
+}
+
+@("Antigravity publishes both actual child outcomes when a new root prompt overlaps its load")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcRequest;
+
+	auto dir = TestDir("agy-next-root-prompt-during-load");
+	auto f = new AgySubagentRunFixture(dir.path);
+	scope (exit) f.acp.assertWritesComplete();
+	f.beginAttach(depthRoot, depthChild, depthChildCall);
+	auto load = jsonParse!JsonRpcRequest(f.acp.conn.sent[$ - 1]);
+	f.acp.update(depthChild);
+	replyAgyRoutePrompt(f.acp, "cancelled");
+	assert(f.views[depthChild] == [agyRunning, agySettled]);
+
+	startAgyRoutePrompt(f.acp);
+	replayAgyChildUserMessage(f.acp, "second root prompt");
+	f.acp.update(depthChild);
+	assert(f.views[depthChild] == [agyRunning, agySettled]);
+	assert(f.events[depthChild].length == 0);
+	f.acp.conn.feed(format(`{"jsonrpc":"2.0","id":%s,"result":{}}`, toJson(load.id)));
+	socketManager.loop();
+	auto history = loadedAgyRouteHistory(f.routes[depthChild]);
+	auto suffix = ["started:user_message", "started:text", "delta", "completed", "stop", "turn/result"];
+	assert(agyEventKinds(history)[$ - suffix.length .. $] == suffix);
+	assert(translatedEventAs!ItemStartedEvent(history[$ - suffix.length].translated).text == "second root prompt");
+	assertAgyChildResult(history, "interrupted");
+	assert(f.events[depthChild].length == 0);
+
+	f.acp.update(depthChild);
+	assert(f.views[depthChild] == [agyRunning, agySettled, agyRunning]);
+	assert(agyEventKinds(f.events[depthChild]) == ["started:text", "delta"]);
+	replyAgyRoutePrompt(f.acp);
+	assert(f.views[depthChild] == [agyRunning, agySettled, agyRunning, agySettled]);
+	assertAgyChildResult(f.events[depthChild], "success");
+	f.assertHealthy();
+	f.close();
+}
+
+@("Antigravity preserves interruption from watches before route attachment")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcRequest;
+	import cydo.foundation.json : SerializedObject;
+	import std.algorithm : count;
+
+	foreach (mode; ["pre-existing", "initial push", "refused discovery"])
+	{
+		foreach (nested; [false, true])
+		{
+			if (nested && mode == "refused discovery")
+				continue;
+			auto dir = TestDir("agy-watch-before-attach");
+			auto f = new AgySubagentRunFixture(dir.path);
+			scope (exit) f.acp.assertWritesComplete();
+			if (nested)
+				f.spawn(depthRoot, depthChild, depthChildCall);
+			auto parent = nested ? depthChild : depthRoot;
+			auto child = nested ? depthGrandchild : depthChild;
+			auto call = nested ? depthGrandchildCall : depthChildCall;
+			AgentSession source = f.acp.session;
+			if (nested)
+				source = f.routes[depthChild];
+			NativeRunView[] seen;
+			bool accepted;
+			void watch()
+			{
+				auto subscription = f.host.watch(child, (NativeRunView view) {
+					seen ~= view;
+					if (view.running)
+						f.host.interruptThread(child).then(() { accepted = true; },
+							(Exception error) { assert(false, error.msg); }).ignoreResult();
+				});
+				assert(subscription !is null);
+			}
+
+			AgySubagentRoute route;
+			TranslatedEvent[] live;
+			size_t writesAtDiscovery;
+			int discoveries;
+			void attach(ref ResourceDiscovery edge)
+			{
+				route = cast(AgySubagentRoute) f.acp.session.attachResource(edge);
+				assert(route !is null);
+				route.onOutput = (TranslatedEvent event) { live ~= event; };
+				if (mode == "refused discovery")
+					route.onPreToolUse = (ToolPermissionRequest) => ToolCallRuling(ToolCallDecision.allow);
+			}
+
+			source.onResourceDiscovered = (ref ResourceDiscovery edge) {
+				assert(edge.resource.id == child);
+				if (++discoveries == 1)
+				{
+					if (mode == "initial push")
+						watch();
+					writesAtDiscovery = f.acp.conn.sent.length;
+					if (mode == "refused discovery")
+						return false;
+				}
+				attach(edge);
+				return true;
+			};
+			if (mode != "initial push")
+				watch();
+			completeAgySpawn(f.acp, parent, call, "tool_call_update");
+			auto expected = mode == "initial push" ? [agyRunning, agySettled] : [NativeRunView.init, agyRunning, agySettled];
+			assert(accepted && seen == expected && discoveries == 1, mode);
+			size_t[] cancels;
+			foreach (i, line; f.acp.conn.sent)
+			{
+				auto packet = jsonParse!(SerializedObject!(immutable char))(line);
+				if ("method" !in packet || packet["method"].deserializeTo!string() != "session/cancel")
+					continue;
+				auto cancel = packet.deserializeTo!JsonRpcRequest();
+				assert(cancel.isNotification && toJson(cancel.params) == format(`{"sessionId":"%s"}`, child));
+				cancels ~= i;
+			}
+			assert(cancels.length == 1, mode);
+			if (mode == "pre-existing")
+				assert(cancels[0] + 1 == writesAtDiscovery);
+
+			if (mode == "refused discovery")
+			{
+				assert(route is null);
+				f.acp.conn.feed(format(
+					`{"jsonrpc":"2.0","id":90,"method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"toolCallId":"%s:call","name":"read_file"},"options":[{"optionId":"allow","kind":"allow_once"}]}}`,
+					depthRoot, child));
+				socketManager.loop();
+				assert(discoveries == 2);
+			}
+			assert(route !is null);
+			string loadId;
+			foreach (i, line; f.acp.conn.sent)
+			{
+				auto packet = jsonParse!(SerializedObject!(immutable char))(line);
+				if ("method" !in packet || packet["method"].deserializeTo!string() != "session/load")
+					continue;
+				auto request = packet.deserializeTo!JsonRpcRequest();
+				if (request.params.deserializeTo!AcpSessionLoadParams().sessionId == child)
+				{
+					assert(loadId is null);
+					assert(cancels[0] < i, mode);
+					loadId = toJson(request.id);
+				}
+			}
+			assert(loadId !is null, mode);
+			f.acp.update(child);
+			f.acp.conn.feed(format(`{"jsonrpc":"2.0","id":%s,"result":{}}`, loadId));
+			socketManager.loop();
+			f.assertHealthy();
+			assertAgyChildResult(loadedAgyRouteHistory(route), "interrupted");
+			replyAgyRoutePrompt(f.acp);
+			assert(seen == expected && live.length == 0);
+			assert(f.acp.methods.count("session/cancel") == 1);
+			f.assertHealthy();
+			f.close();
+		}
+	}
+}
+
+version (unittest) private void assertAgyNestedSpawnInterrupted(bool manageKill)
+{
+	import std.algorithm : count;
+	import std.array : replace;
+	import std.file : readText, write;
+
+	auto dir = TestDir("agy-parent-watch-interrupts-nested-spawn");
+	auto f = new AgySubagentRunFixture(dir.path);
+	scope (exit) f.acp.assertWritesComplete();
+	f.spawn(depthRoot, depthChild, depthChildCall);
+	f.interruptChild();
+	assert(f.views[depthChild] == [agyRunning, agySettled]);
+	auto parentStart = f.views[depthChild].length;
+	auto methodStart = f.acp.methods.length;
+	bool triggered, accepted;
+	NativeRunView[] seen;
+	f.host.watch(depthGrandchild, (NativeRunView view) { seen ~= view; });
+	f.host.watch(depthChild, (NativeRunView view) {
+		if (view.running)
+		{
+			assert(!triggered);
+			triggered = true;
+			if (manageKill)
+			{
+				auto path = buildPath(f.acp.launch.nativeHistoryProfile.root, "brain", depthRoot,
+					".system_generated", "subagents", depthChild ~ ".json");
+				auto original = readText(path);
+				auto killed = original.replace("SUBAGENT_STATE_ALIVE", "SUBAGENT_STATE_KILLED");
+				assert(killed != original);
+				write(path, killed);
+				// Deliver the root tool update synchronously inside the run watch.
+				enum update = `{"sessionUpdate":"tool_call","toolCallId":"manage","name":"manage_subagents","status":"completed"}`;
+				auto parsed = jsonParse!AcpSessionUpdate(update);
+				(cast(AgySession) f.acp.session).handleSessionUpdate(parsed, update);
+				accepted = true;
+			}
+			else
+				f.host.interruptThread(depthChild).then(() { accepted = true; },
+					(Exception error) { assert(false, error.msg); }).ignoreResult();
+		}
+	});
+	AgySubagentRoute grandchild;
+	TranslatedEvent[] live;
+	f.routes[depthChild].onResourceDiscovered = (ref ResourceDiscovery edge) {
+		assert(edge.parentId == depthChild && edge.resource.id == depthGrandchild);
+		assert(grandchild is null);
+		grandchild = cast(AgySubagentRoute) f.acp.session.attachResource(edge);
+		assert(grandchild !is null);
+		grandchild.onOutput = (TranslatedEvent event) { live ~= event; };
+		return true;
+	};
+	// ACP can announce this tool as one completed tool_call. As a new tool
+	// it wakes its previously settled parent and announces a child at once.
+	completeAgySpawn(f.acp, depthChild, depthGrandchildCall, "tool_call");
+	assert(triggered && accepted);
+	assert(f.views[depthChild][parentStart .. $] == [agyRunning, agySettled]);
+	assert(f.acp.methods[methodStart .. $].count("session/cancel") == (manageKill ? 0 : 1));
+	auto expected = [NativeRunView.init, agyRunning, agySettled];
+	assert(seen == expected, "The parent settled without settling the grandchild spawned by the same update");
+	assert(grandchild !is null);
+	assertAgyAttach(f.acp, depthGrandchild);
+	f.acp.update(depthGrandchild);
+	f.acp.reply();
+	assertAgyChildResult(loadedAgyRouteHistory(grandchild), "interrupted");
+	assert(live.length == 0);
+	replyAgyRoutePrompt(f.acp);
+	assert(seen == expected && live.length == 0);
+	f.assertHealthy();
+	f.close();
+}
+
+@("Antigravity interrupts a nested spawn when the waking parent is interrupted by its watch")
+unittest
+{
+	assertAgyNestedSpawnInterrupted(false);
+}
+
+@("Antigravity interrupts a nested spawn when the waking parent is killed by a reentrant root tool update")
+unittest
+{
+	assertAgyNestedSpawnInterrupted(true);
+}
+
+@("Antigravity idle resumed owners close each finished turn in child replay")
+unittest
+{
+	import std.algorithm : count;
+	auto dir = TestDir("agy-historical-child-result");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	restoreAgyDepthFixture(f.launch.nativeHistoryProfile.root);
+	f.start(depthRoot);
+	AgySubagentRoute child;
+	f.session.onResourceDiscovered = (ref ResourceDiscovery edge) {
+		if (edge.resource.id == depthChild)
+			child = cast(AgySubagentRoute) f.session.attachResource(edge);
+		return true;
+	};
+	socketManager.loop();
+	f.reply();
+	assert(child !is null);
+	assertAgyAttach(f, depthChild);
+	f.update(depthChild);
+	replayAgyChildUserMessage(f, "next historical turn");
+	f.update(depthChild);
+	f.reply();
+	auto history = loadedAgyRouteHistory(child);
+	auto kinds = agyEventKinds(history);
+	auto suffix = ["turn/result", "started:user_message", "started:text", "delta", "completed", "stop", "turn/result"];
+	assert(kinds.count("turn/result") == 2 && kinds[$ - suffix.length .. $] == suffix);
+	assert(translatedEventAs!TurnResultEvent(history[$ - suffix.length].translated).subtype == "success");
+	auto result = translatedEventAs!TurnResultEvent(history[$ - 1].translated);
+	assert(result.type == "turn/result" && result.subtype == "success");
+	assert(f.session.alive && !f.server.protocolBroken && f.published("cydo/task_diagnostic").length == 0);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity keeps root and child command results independent across a cancelled child load")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcRequest;
+	import std.algorithm : count;
+
+	foreach (beforeLoad; [false, true])
+	{
+		auto dir = TestDir("agy-cancel-shared-tool-id");
+		auto f = new AgySubagentRunFixture(dir.path);
+		scope (exit) f.acp.assertWritesComplete();
+		f.startCommand("same", depthRoot);
+		f.beginAttach(depthRoot, depthChild, depthChildCall);
+		auto load = jsonParse!JsonRpcRequest(f.acp.conn.sent[$ - 1]);
+		f.acp.update(depthChild);
+		f.interruptChild();
+		f.startCommand("same");
+		f.failCommand("same", false);
+		f.failCommand("same", false, depthRoot);
+		replyAgyRoutePrompt(f.acp);
+		startAgyRoutePrompt(f.acp);
+		f.failCommand("same", true, depthRoot);
+		if (beforeLoad)
+			f.failCommand("same", true);
+		f.acp.conn.feed(format(`{"jsonrpc":"2.0","id":%s,"result":{}}`, toJson(load.id)));
+		socketManager.loop();
+		if (!beforeLoad)
+			f.failCommand("same", true);
+		auto history = loadedAgyRouteHistory(f.routes[depthChild]);
+		assertAgyChildResult(history, "interrupted");
+		assert(agyEventKinds(history ~ f.events[depthChild]).count("result") == 2);
+		assert(f.views[depthChild] == [agyRunning, agySettled]);
+		replyAgyRoutePrompt(f.acp);
+		assert(f.views[depthChild] == [agyRunning, agySettled]);
+		assert(agyEventKinds(f.events[depthChild]).count("turn/result") == 0);
+		f.assertHealthy();
+		f.close();
+	}
+}
+
+@("Antigravity registers routes during bound opening and serializes their loads")
+unittest
+{
+	auto dir = TestDir("agy-owner-route-admission");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	restoreAgyDepthFixture(f.launch.nativeHistoryProfile.root);
+	f.start(effort: "high");
+	auto owner = cast(AgySession) f.session;
+	socketManager.loop();
+	f.reply(toJson(AcpSessionResult(depthRoot)));
+	assert(f.methods[$ - 1] == "session/set_config_option");
+	assert(owner.admitsSubagentRoute && !owner.canLoadSubagent);
+	f.reply(`{"configOptions":[]}`);
+	assert(owner.admitsSubagentRoute && owner.canLoadSubagent);
+	startAgyRoutePrompt(f);
+	owner.onResourceDiscovered = (ref ResourceDiscovery edge) {
+		assert(owner.attachResource(edge) !is null);
+		return true;
+	};
+	completeAgySpawn(f, depthRoot, depthChildCall, "tool_call_update");
+	assertAgyAttach(f, depthChild);
+	assert(owner.admitsSubagentRoute && !owner.canLoadSubagent);
+	f.reply();
+	assert(owner.admitsSubagentRoute && owner.canLoadSubagent);
+	f.session.end(EndMode.finishTurn);
+	replyAgyRoutePrompt(f);
+	assert(!owner.admitsSubagentRoute && !owner.canLoadSubagent);
+	f.finish();
+	assert(f.server.inputClosed && !owner.admitsSubagentRoute && !owner.canLoadSubagent);
 }

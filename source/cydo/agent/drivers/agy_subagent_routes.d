@@ -1,5 +1,6 @@
 module cydo.agent.drivers.agy_subagent_routes;
 
+import std.algorithm : canFind;
 import std.exception : enforce;
 import std.typecons : Nullable;
 
@@ -10,7 +11,8 @@ import cydo.agent.acp;
 import cydo.agent.contract : DriverHistory, ResourceDiscovery;
 import cydo.agent.drivers.agy : AgySession, AgyUpdateTranslator, agyPermissionPrompt,
 	selectAgyPermissionOption, agyPermissionAllowed;
-import cydo.agent.drivers.agy_lifecycle : AgyAdmission;
+import cydo.agent.drivers.agy_lifecycle : AgyAdmission, startsAgyActivity;
+import cydo.agent.drivers.agy_subagents : AgySubagentRuns;
 import cydo.agent.process : ExecFailure, ReadinessQueue;
 import cydo.agent.session;
 import cydo.agent.session_output : SessionOutput;
@@ -59,37 +61,69 @@ private final class AgySubagentPermission
 package final class AgySubagentHub
 {
 	private AgySession owner;
+	private AgySubagentRuns runs;
 	private AcpProcess server;
 	private string cwd;
 	private AgySubagentRoute[string] routes;
-	private ResourceDiscovery[string] edges;
+	private struct Edge
+	{
+		ResourceDiscovery identity;
+		bool discovered;
+		// Once a run starts, it owes one result. Retain the settled outcome here
+		// so it can reach the stream even if a route has yet to open.
+		Nullable!TurnResultEvent owed;
+	}
+	private Edge[string] edges;
 	private AgySubagentPermission[string][string] permissions;
 	private AgySubagentRoute[] queued;
 
-	this(AgySession owner, AcpProcess server, string cwd)
+	this(AgySession owner, AcpProcess server, string cwd, AgySubagentRuns runs)
 	{
 		this.owner = owner;
 		this.server = server;
 		this.cwd = cwd;
+		this.runs = runs;
 	}
 
 	AgySubagentRoute route(string id) { return routes.get(id, null); }
 	bool knows(string id) { return (id in edges) !is null; }
 
-	void discover(ResourceDiscovery edge, bool delegate(ref ResourceDiscovery) publish)
+	void discover(ResourceDiscovery edge, bool delegate(ref ResourceDiscovery) publish, bool running = false)
 	{
 		auto id = edge.resource.id;
-		if (id in edges)
-			return;
-		edges[id] = edge;
-		publishDiscovery(id, publish);
+		auto known = rememberEdge(edge);
+		bool firstDiscovery = !known.discovered;
+		if (firstDiscovery)
+		{
+			known.identity = edge;
+			known.discovered = true;
+		}
+		if (running)
+			runs.start(id);
+		// Commit ancestry and running together, but attach only after the
+		// watches have seen the new run and any resulting settlement.
+		if (firstDiscovery)
+			runs.afterBatch({ publishDiscovery(id, publish); });
+	}
+
+	private Edge* rememberEdge(ResourceDiscovery edge)
+	{
+		auto id = edge.resource.id;
+		if (auto existing = id in edges)
+		{
+			assert(existing.identity.parentId == edge.parentId, "Antigravity subagent parent changed");
+			return existing;
+		}
+		assert(!edge.parentId.length || edge.parentId in edges, "Antigravity subagent parent is unknown");
+		edges[id] = Edge(edge);
+		return id in edges;
 	}
 
 	AgySubagentRoute publishDiscovery(string id, bool delegate(ref ResourceDiscovery) publish)
 	{
 		if (publish is null)
 			return null;
-		auto edge = edges[id];
+		auto edge = edges[id].identity;
 		edge.createdAt = 0;
 		edge.lastActive = 0;
 		return publish(edge) ? route(id) : null;
@@ -99,6 +133,7 @@ package final class AgySubagentHub
 	{
 		auto child = new AgySubagentRoute(this, identity.resource.id, opening);
 		assert(route(child.id) is null);
+		rememberEdge(identity);
 		routes[child.id] = child;
 		queued ~= child;
 		dispatch();
@@ -122,6 +157,88 @@ package final class AgySubagentHub
 				dispatch();
 			});
 			return;
+		}
+	}
+
+	void settleAll(const ref TurnResultEvent ownerResult)
+	{
+		TurnResultEvent result;
+		result.subtype = ownerResult.subtype;
+		result.end_reason = ownerResult.end_reason;
+		result.stop_reason = ownerResult.stop_reason;
+		result.is_error = ownerResult.is_error;
+		result.errors = ownerResult.errors.dup;
+		auto outcome = result.is_error ? NativeRunOutcome.failed : NativeRunOutcome.completed;
+		runs.settleAll(outcome, id => finishTurn(id, result));
+	}
+
+	void settleKilled(string[] killed)
+	{
+		string[] roots;
+		foreach (id; killed)
+			if (runs.running(id))
+				roots ~= id;
+		if (roots.length)
+			settleInterrupted(subtrees(roots));
+	}
+
+	void interrupt(string id)
+	{
+		settleInterrupted(subtrees([id]));
+	}
+
+	private string[] subtrees(string[] roots)
+	{
+		string[] children;
+		foreach (id; edges.byKey)
+			for (auto ancestor = id; ancestor.length; ancestor = edges[ancestor].identity.parentId)
+				if (roots.canFind(ancestor))
+				{
+					children ~= id;
+					break;
+				}
+		return children;
+	}
+
+	private void settleInterrupted(string[] children)
+	{
+		auto result = interruptedResult();
+		runs.settle(children, NativeRunOutcome.completed, id => finishTurn(id, result));
+	}
+
+	private static TurnResultEvent interruptedResult()
+	{
+		TurnResultEvent result;
+		result.subtype = "interrupted";
+		result.end_reason = TurnEndReason.interrupted;
+		return result;
+	}
+
+	private bool owes(string id)
+	{
+		return runs.running(id) || !edges[id].owed.isNull;
+	}
+
+	private Nullable!TurnResultEvent takeOwed(string id)
+	{
+		auto edge = id in edges;
+		auto owed = edge.owed;
+		edge.owed.nullify();
+		return owed;
+	}
+
+	private void finishTurn(string id, TurnResultEvent result)
+	{
+		auto child = route(id);
+		if (child !is null)
+			child.withdrawPermissions();
+		if (child !is null && child.loaded_.isOpen)
+			child.publishTurn(result);
+		else
+		{
+			auto edge = id in edges;
+			assert(edge !is null && edge.owed.isNull);
+			edge.owed = result;
 		}
 	}
 
@@ -203,7 +320,7 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 		this.hub = hub;
 		this.id = id;
 		prefix = opening;
-		translator = new AgyUpdateTranslator(() => hub.owner.promptView, replayMode: true);
+		translator = new AgyUpdateTranslator(replayMode: true);
 		output = new SessionOutput;
 	}
 
@@ -226,7 +343,14 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 		case AcpReply.Kind.result:
 			break;
 		}
-		prefix ~= translator.finishReplay();
+		auto owed = hub.takeOwed(id);
+		if (!owed.isNull)
+			prefix ~= translator.closeTurn(owed.get);
+		else if (hub.runs.running(id))
+			prefix ~= translator.closeOpenRow();
+		else
+			prefix ~= translator.flushOpenItems();
+		translator.endReplay();
 		loaded_.open();
 	}
 
@@ -245,31 +369,46 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 		auto admission = hub.owner.admitAgyUpdate(update, translator);
 		if (admission == AgyAdmission.ignore)
 			return;
+		auto toolName = translator.toolName(update);
 		if (!loaded_.isOpen)
-			prefix ~= translator.translate(update, raw);
-		else
 		{
-			final switch (admission)
-			{
-			case AgyAdmission.unsolicited:
-				hub.owner.protocolFailure("Antigravity produced subagent output without a CyDo prompt (" ~ update.sessionUpdate ~ ")", raw);
-				return;
-			case AgyAdmission.lateToolCompletion:
-				foreach (event; translator.translate(update, raw))
-				{
-					event.turnActivity = TranslatedEvent.TurnActivity.notification;
-					output.publish(event);
-				}
-				break;
-			case AgyAdmission.metadata, AgyAdmission.turnOutput:
-				foreach (event; translator.translate(update, raw))
-					output.publish(event);
-				break;
-			case AgyAdmission.replay, AgyAdmission.ignore, AgyAdmission.consult, AgyAdmission.cancel:
-				assert(false, "Unexpected admission for a loaded Antigravity subagent");
-			}
+			if (update.sessionUpdate == "user_message_chunk" && hub.owes(id))
+				prefix ~= translator.closeOpenRow() ~ translator.userMessage(update, raw);
+			else
+				prefix ~= translator.translate(update, raw);
+			hub.owner.handleSubagentTool(id, update, toolName, raw, false, resourceDiscovered);
+			return;
 		}
-		hub.owner.discoverSubagent(id, update, raw, resourceDiscovered);
+		final switch (admission)
+		{
+		case AgyAdmission.unsolicited:
+			hub.owner.protocolFailure("Antigravity produced subagent output without a CyDo prompt (" ~ update.sessionUpdate ~ ")", raw);
+			return;
+		case AgyAdmission.metadata, AgyAdmission.turnOutput, AgyAdmission.lateToolCompletion:
+			break;
+		case AgyAdmission.replay, AgyAdmission.ignore, AgyAdmission.consult, AgyAdmission.cancel:
+			assert(false, "Unexpected admission for a loaded Antigravity subagent");
+		}
+		bool live = admission == AgyAdmission.turnOutput;
+		bool wake = live && startsAgyActivity(update.sessionUpdate);
+		auto events = translator.translate(update, raw);
+		hub.runs.batch({
+			if (wake)
+				hub.runs.start(id);
+			foreach (event; events)
+			{
+				if (!wake)
+					event.turnActivity = TranslatedEvent.TurnActivity.notification;
+				output.publish(event);
+			}
+			hub.owner.handleSubagentTool(id, update, toolName, raw, live, resourceDiscovered);
+		});
+	}
+
+	private void publishTurn(TurnResultEvent result)
+	{
+		foreach (event; translator.closeTurn(result))
+			output.publish(event);
 	}
 
 	AcpPermissionResponse handlePermissionRequest(AcpPermissionRequest params, string raw)

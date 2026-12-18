@@ -272,3 +272,11 @@ unittest
 		assert(edgeDiscovery(edge, root).runState == ResourceRunState.unknown);
 	}
 }
+
+void addAgyDepthSiblingFixture(string profile)
+{
+	put(profile, descriptor!(depthRoot, parallelB),
+		capture!("parallel-identical", descriptor!(parallelRoot, parallelB)));
+	enum launch = inbox!(parallelB, "80935136-33f7-40e4-9d31-7bde0287ec86");
+	put(profile, launch, capture!("parallel-identical", launch).replace(parallelRoot, depthRoot));
+}

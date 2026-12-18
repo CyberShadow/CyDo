@@ -952,9 +952,9 @@ class AcpProcess
 		return rootOpening_ ? "ACP worker is already opening" : null;
 	}
 
-	package(cydo.agent) @property bool canLoadAttachedSession()
+	package(cydo.agent) @property bool attachLoadIdle() const
 	{
-		return !inputClosed && canChangeAttachedSessions && sessionLoadBlocker() is null;
+		return sessionLoadBlocker() is null;
 	}
 
 	package(cydo.agent) void attachSession(string sessionId, AcpSessionSink sink)
@@ -1982,6 +1982,7 @@ unittest
 		server.bindSession("R");
 		server.attachSession("C1", new TestAcpSessionSink);
 		server.attachSession("C2", new TestAcpSessionSink);
+		assert(server.attachLoadIdle);
 
 		// Unattached session load throws without writing.
 		assertThrown(server.request("session/load", `{"sessionId":"U","cwd":"/work","mcpServers":[]}`, (AcpReply) {}));
@@ -2000,6 +2001,7 @@ unittest
 		assert(conn.sent.length == 1);
 
 		// Second load while C1 is outstanding throws without writing.
+		assert(!server.attachLoadIdle);
 		assertThrown(server.request("session/load", `{"sessionId":"C2","cwd":"/work","mcpServers":[]}`, (AcpReply) {}));
 		assertThrown(server.request("session/load", `{"sessionId":"R","cwd":"/work","mcpServers":[]}`, (AcpReply) {}));
 		assert(conn.sent.length == 1);
@@ -2007,12 +2009,13 @@ unittest
 		// Reply for C1 triggers C2 load.
 		conn.feed(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"C1"}}`);
 		assert(c1Replies == 1 && conn.sent.length == 2);
+		assert(!server.attachLoadIdle);
 		auto c2Req = jsonParse!JsonRpcRequest(conn.sent[1]);
 		assert(c2Req.method == "session/load" && c2Req.params["sessionId"].deserializeTo!string() == "C2");
 
 		// Error reply for C2 clears the in-flight load so a root load can proceed.
 		conn.feed(`{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"not found"}}`);
-		assert(c2Replies == 1);
+		assert(c2Replies == 1 && server.attachLoadIdle);
 		server.request("session/load", `{"sessionId":"R","cwd":"/work","mcpServers":[]}`, (AcpReply reply) {
 			assert(reply.kind == AcpReply.Kind.result);
 			rReplies++;

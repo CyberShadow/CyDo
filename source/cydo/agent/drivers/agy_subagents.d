@@ -7,6 +7,10 @@ import std.path : baseName, buildPath, stripExtension;
 import std.stdio : File, KeepTerminator;
 import std.typecons : Nullable, nullable;
 
+import ae.utils.promise : Promise;
+import ae.utils.vec : Vec;
+
+import cydo.agent.session : NativeRunHost, NativeRunOutcome, NativeRunView, NativeRunWatch;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
 import cydo.foundation.json : JSONOptional, JSONPartial, jsonParse, toJson;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
@@ -145,6 +149,15 @@ private AgyDescriptorEdge[] readAgyDescriptorEdges(string profileRoot, string pa
 	return edges;
 }
 
+package string[] readKilledAgySubagents(string profileRoot, string parent)
+{
+	string[] killed;
+	foreach (ref edge; readAgyDescriptorEdges(profileRoot, parent))
+		if (edge.descriptor.state == "SUBAGENT_STATE_KILLED")
+			killed ~= edge.descriptor.conversationId;
+	return killed;
+}
+
 private Nullable!AgySubagentEdge readPublishedAgySubagent(string profileRoot, const ref AgyDescriptorEdge edge)
 {
 	auto child = edge.descriptor.conversationId;
@@ -263,4 +276,152 @@ ResourceDiscovery edgeDiscovery(const ref AgySubagentEdge edge, string root)
 	discovery.createdAt = edge.createdAt;
 	discovery.lastActive = edge.lastActive;
 	return discovery;
+}
+
+package final class AgySubagentRuns : NativeRunHost
+{
+	private NativeRunView[string] views;
+	private bool[Watch][string] watches;
+	private bool exited;
+	private Promise!void delegate(string) interrupt;
+
+	private struct Publication
+	{
+		Watch[] recipients;
+		NativeRunView view;
+	}
+	private Vec!Publication pending;
+	private Vec!(void delegate()) afterWatches;
+	private bool publishing;
+
+	this(Promise!void delegate(string) interrupt)
+	{
+		this.interrupt = interrupt;
+	}
+
+	private final class Watch : NativeRunWatch
+	{
+		string id;
+		void delegate(NativeRunView) push;
+
+		this(string id, void delegate(NativeRunView) push)
+		{
+			this.id = id;
+			this.push = push;
+		}
+
+		void cancel()
+		{
+			if (auto registered = id in watches)
+			{
+				(*registered).remove(this);
+				if (!(*registered).length)
+					watches.remove(id);
+			}
+			push = null;
+		}
+	}
+
+	NativeRunWatch watch(string id, void delegate(NativeRunView) push)
+	{
+		if (exited)
+		{
+			push(exitView(id));
+			return null;
+		}
+		auto handle = new Watch(id, push);
+		watches[id][handle] = true;
+		push(views.get(id, NativeRunView.init));
+		return handle;
+	}
+
+	Promise!void interruptThread(string id) { return interrupt(id); }
+
+	bool running(string id) { return views.get(id, NativeRunView.init).running; }
+
+	// Commit state and emit any route output before delivering watch callbacks.
+	// A callback can start a new batch, which appends after the current push.
+	void batch(scope void delegate() update)
+	{
+		if (publishing)
+			return update();
+		publishing = true;
+		scope (exit) publishing = false;
+		update();
+		while (pending.length || afterWatches.length)
+		{
+			while (pending.length)
+			{
+				auto publication = pending[0];
+				pending.popFront();
+				foreach (handle; publication.recipients)
+					if (handle.push)
+						handle.push(publication.view);
+			}
+			if (afterWatches.length)
+			{
+				auto publishDiscovery = afterWatches[0];
+				afterWatches.popFront();
+				publishDiscovery();
+			}
+		}
+	}
+
+	void afterBatch(void delegate() callback)
+	{
+		batch({ afterWatches ~= callback; });
+	}
+
+	void start(string id)
+	{
+		if (!running(id))
+			batch({
+				auto view = views[id] = NativeRunView(true);
+				queueView(id, view);
+			});
+	}
+
+	void settleAll(NativeRunOutcome outcome, scope void delegate(string) finish)
+	{
+		settle(views.keys, outcome, finish);
+	}
+
+	void settle(string[] ids, NativeRunOutcome outcome, scope void delegate(string) finish)
+	{
+		batch({
+			string[] settled;
+			auto view = NativeRunView(false, outcome);
+			foreach (id; ids)
+				if (running(id))
+				{
+					views[id] = view;
+					queueView(id, view);
+					settled ~= id;
+				}
+			foreach (id; settled)
+				finish(id);
+		});
+	}
+
+	void exit()
+	{
+		batch({
+			exited = true;
+			foreach (id; watches.keys)
+				queueView(id, exitView(id));
+			watches = null;
+		});
+	}
+
+	private NativeRunView exitView(string id)
+	{
+		auto view = views.get(id, NativeRunView.init);
+		return NativeRunView(false, view.running ? NativeRunOutcome.failed : view.outcome, true);
+	}
+
+	private void queueView(string id, NativeRunView view)
+	{
+		if (auto registered = id in watches)
+			pending ~= Publication((*registered).keys, view);
+	}
 }
