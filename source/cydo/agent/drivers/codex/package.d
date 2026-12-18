@@ -1746,6 +1746,37 @@ private class AppServerStartupLease
 	bool released;
 }
 
+package Promise!string defaultModel(Promise!JsonRpcResponse delegate(string, string) send, string cwd,
+	void delegate() onConfigRead)
+{
+	static struct ConfigReadParams { string cwd; }
+	return send("config/read", toJson(ConfigReadParams(cwd)))
+		.then((JsonRpcResponse response) {
+			onConfigRead();
+			auto model = response.getResult!ConfigReadResult().config.model;
+			if (!model.isNull)
+			{
+				enforce(model.get.length > 0, "Codex config returned an empty model");
+				return resolve(model.get);
+			}
+
+			return send("model/list", "{}").then((JsonRpcResponse catalog) {
+				string selected;
+				foreach (entry; catalog.getResult!ModelListResult().data)
+				{
+					if (!entry.isDefault)
+						continue;
+					enforce(selected is null, "Codex reported more than one default model");
+					enforce(entry.model.length > 0, "Codex reported an empty default model");
+					selected = entry.model;
+				}
+				enforce(selected !is null, "Codex did not report a default model");
+				return selected;
+			});
+		});
+}
+
+
 // ---------------------------------------------------------------------------
 // CodexSession — one Codex thread, implementing AgentSession.
 // ---------------------------------------------------------------------------
@@ -2708,31 +2739,9 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 
 	private Promise!string readDefaultModel(Promise!void reset)
 	{
-		static struct ConfigReadParams { string cwd; }
-		return sendCodexRequest("config/read", toJson(ConfigReadParams(workDir)))
-			.then((JsonRpcResponse response) {
-				enforce(threadRequest_ is reset, "Codex session closed during model reset");
-				auto model = response.getResult!ConfigReadResult().config.model;
-				if (!model.isNull)
-				{
-					enforce(model.get.length > 0, "Codex config returned an empty model");
-					return resolve(model.get);
-				}
-
-				return sendCodexRequest("model/list", "{}").then((JsonRpcResponse catalog) {
-					string defaultModel;
-					foreach (entry; catalog.getResult!ModelListResult().data)
-					{
-						if (!entry.isDefault)
-							continue;
-						enforce(defaultModel is null, "Codex reported more than one default model");
-						enforce(entry.model.length > 0, "Codex reported an empty default model");
-						defaultModel = entry.model;
-					}
-					enforce(defaultModel !is null, "Codex did not report a default model");
-					return defaultModel;
-				});
-			});
+		return defaultModel((string method, string params) => sendCodexRequest(method, params), workDir, () {
+			enforce(threadRequest_ is reset, "Codex session closed during model reset");
+		});
 	}
 
 	private void reportModel(string model, string rawNotification = null)
