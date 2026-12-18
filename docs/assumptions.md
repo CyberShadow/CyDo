@@ -30,6 +30,9 @@ Cases listed under "Must be handled" are real and in scope.
   arbitrary slash commands or control requests. Every control request the
   agent receives comes from CyDo's own code, so every state change it causes
   (e.g. a rewind) is one CyDo asked for. An unsolicited one is an error.
+  For Pi, extension commands the user types, and runs and custom messages
+  that extensions start, are user-caused and supported. Session replacement
+  and tree navigation end the session.
 - **Exit is a barrier.** After the process exits and its stdout is drained, no
   more frames arrive; the session files are final.
 
@@ -100,11 +103,28 @@ Cases listed under "Must be handled" are real and in scope.
 
 ## Pi
 
-**Nothing rewrites CyDo's messages.** Pi echoes and queues every message
-CyDo sends verbatim, apart from its own image notes. Pi's `/skill:` and
-prompt-template expansion of a CyDo-sent message, and extension `input`
-hooks that transform it, are unsupported. The driver ends the session with
-an explanatory error when it sees one.
+- **Nothing rewrites CyDo's messages.** Pi echoes and queues every message
+  CyDo sends verbatim, apart from its own image notes. Pi's `/skill:` and
+  prompt-template expansion of a CyDo-sent message, and extension `input`
+  hooks that transform it, are unsupported. The driver ends the session with
+  an explanatory error when it sees one.
+- **Extensions don't queue user messages into a run.** An extension that
+  queues a user message while Pi is running (`sendUserMessage` with
+  `deliverAs`) is unsupported until CyDo's server-side outbox owns queued
+  messages. CyDo records an explanatory diagnostic and ends the session.
+  Starting an extension run while CyDo resends queued messages after an
+  Interrupt and overlapping compactions also end the session. Messages Pi
+  had accepted but had yet to deliver are lost.
+- **No asynchronous or settle-hook session changes.** Replacing the session
+  through a saved command context inside an `agent_settled` hook is
+  unsupported. Pi never writes that settlement, so the task stays working
+  until Kill, a terminating End, or the next message, which ends the session.
+  Replacement or tree navigation outside a command or run boundary is
+  detected at the next run or command. A message sent before then can land
+  in the replaced session or on the new branch.
+- **Foreign runs reach `agent_start`.** A run an extension starts that fails
+  during preparation, after Pi queued a CyDo message into it, is excluded.
+  CyDo's next message ends the session.
 
 ## Codex
 
