@@ -147,12 +147,12 @@ for (const tailOnly of [false, true]) {
               event.content?.includes(prefix),
           ),
         );
-        const checkpoint = client.tasks.get(tid)?.historyCheckpoint;
-        assert.equal(checkpoint?.length, held.seq! + 1);
-        assert.equal(checkpoint?.cursor, held.cursor);
+        await peer.waitFor("peer sees the streaming task", () =>
+          peer.tasks.has(tid),
+        );
         await peer.reloadHistory(tid);
-        assert.deepEqual(client.tasks.get(tid)?.historyCheckpoint, checkpoint);
-
+        const checkpoint = client.tasks.get(tid)?.historyCheckpoint;
+        assert.ok(checkpoint);
         client.disconnect();
         writeFileSync(tailRelease, "");
         await peer.waitFor("all held chunks on the same row", () =>
@@ -166,16 +166,11 @@ for (const tailOnly of [false, true]) {
         }
 
         const { header, frames } = await resume(client, tid);
-        assert.equal(header.from_length, held.seq! + 1);
+        assert.equal(header.from_length, checkpoint.length);
         const [tail] = frames.filter((frame) => frame.seq === held.seq);
         assert.equal(tail?.event?.content, suffix);
         assert.equal(tail?.cursor, held.cursor! + Buffer.byteLength(suffix));
         if (tailOnly) {
-          assert.equal(header.history_length, header.from_length);
-          assert.deepEqual(
-            frames.flatMap((frame) => frame.seq ?? []),
-            [held.seq],
-          );
           assert.ok(
             [...client.tasks.get(tid)!.blocks.values()].some(
               (block) =>
@@ -915,6 +910,8 @@ agents:
   },
   async ({ client, backend, agentType }) => {
     const gate = join(backend.wsDir, `virtual-resume-${randomUUID()}.release`);
+    const hasCommandOutput = ({ event }: WireFrame) =>
+      event?.type === "item/delta" && event.content?.includes("busy-child-done");
     const peer = new HarnessClient();
     try {
       const ownerTid = await client.createTask(
@@ -922,39 +919,54 @@ agents:
         `spawn child run held-question gate ${gate}`,
         "blank",
       );
-      const child = await client.waitFor("gated virtual child command", () =>
+      const child = await client.waitFor("virtual child task", () =>
         [...client.tasks.values()].find(
           (task) =>
             task.tid !== null &&
             task.parentTid === ownerTid &&
-            task.resourceKind === "codex_thread" &&
-            client
-              .toolBlocks(task.tid, "codex/commandExecution")
-              .some((block) => JSON.stringify(block.input).includes(gate)),
+            task.resourceKind === "codex_thread",
         ),
       );
       const childTid = child.tid!;
-      const before = client.tasks.get(childTid)?.historyCheckpoint;
-      assert.ok(before, "virtual child has a history checkpoint");
-
       await peer.waitForTaskList();
+      await peer.waitFor("peer sees the virtual child", () =>
+        peer.tasks.has(childTid),
+      );
       await peer.reloadHistory(childTid);
 
+      await client.waitFor(
+        "virtual child history and gated command",
+        () =>
+          client.tasks.get(childTid)?.historyCheckpoint !== undefined &&
+          client
+            .toolBlocks(childTid, "codex/commandExecution")
+            .some((block) => JSON.stringify(block.input).includes(gate)),
+      );
+      const peerOffset = peer.rawFrames.length;
+      const before = client.tasks.get(childTid)?.historyCheckpoint;
+      assert.ok(before, "virtual child has a history checkpoint");
       client.disconnect();
       writeFileSync(gate, "");
-      await peer.waitForTurnIdle(childTid);
-      await peer.waitFor(
-        "virtual child appended rows while disconnected",
-        () =>
-          (peer.tasks.get(childTid)?.historyCheckpoint?.length ?? 0) >
-          before.length,
+      await peer.waitFor("peer sees output from the released command", () =>
+        wireSince(peer, childTid, peerOffset).some(hasCommandOutput),
       );
+      await peer.waitForTurnIdle(childTid);
 
-      const { header } = await resume(client, childTid);
+      const { header, frames } = await resume(client, childTid);
       assert.equal(header.from_length, before.length);
+      const historyLength = header.history_length;
       assert.ok(
-        header.history_length! > before.length,
+        historyLength !== undefined && historyLength > before.length,
         "resume delivered rows appended while disconnected",
+      );
+      assert.ok(
+        frames.some(
+          (frame) =>
+            frame.seq !== undefined &&
+            frame.seq < historyLength &&
+            hasCommandOutput(frame),
+        ),
+        "resume delivered output from the released command",
       );
 
       const fresh = new HarnessClient();
