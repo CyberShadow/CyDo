@@ -1,3 +1,4 @@
+import { openNodeWebSocket } from "../../web/src/headless/webSocket";
 import { withBackendProcess } from "../lib/backend";
 import { test, expect } from "../playwright-fixtures";
 import { randomUUID } from "node:crypto";
@@ -202,7 +203,7 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
           stdio: ["ignore", "inherit", "inherit"],
         },
         async () => {
-          const ws = new WebSocket("ws://localhost:3940/_/ws");
+          const ws = openNodeWebSocket("ws://localhost:3940/_/ws");
           await waitForOpen(ws);
 
           async function createTask(
@@ -381,7 +382,7 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
           stdio: ["ignore", "inherit", "inherit"],
         },
         async (backend) => {
-          const ws = new WebSocket("ws://localhost:3940/_/ws");
+          const ws = openNodeWebSocket("ws://localhost:3940/_/ws");
           await waitForOpen(ws);
           const correlationId = "startup-timeout";
           const created = waitForMessage(

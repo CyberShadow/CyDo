@@ -1,3 +1,4 @@
+import { openNodeWebSocket } from "../../web/src/headless/webSocket";
 import { withBackendProcess } from "../lib/backend";
 import { test as base, expect } from "../playwright-fixtures";
 import { randomUUID } from "node:crypto";
@@ -139,7 +140,7 @@ supports_websockets = false
 test("suggestion one-shot rejection keeps session responsive", async ({
   backend,
 }) => {
-  const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/_/ws`);
+  const ws = openNodeWebSocket(`${backend.baseURL.replace("http", "ws")}/_/ws`);
   await waitForOpen(ws);
 
   const createdPromise = waitForMessage(
@@ -192,7 +193,7 @@ test("suggestion one-shot rejection keeps session responsive", async ({
 test("top-level task creation rejects missing entry point", async ({
   backend,
 }) => {
-  const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/_/ws`);
+  const ws = openNodeWebSocket(`${backend.baseURL.replace("http", "ws")}/_/ws`);
   await waitForOpen(ws);
 
   const correlationId = randomUUID();

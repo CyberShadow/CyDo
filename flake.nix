@@ -1419,6 +1419,7 @@
             root = ./web;
             fileset = lib.fileset.unions [
               ./web/src/toolResultFields.ts
+              ./web/src/headless/webSocket.ts
               ./web/src/serverEndpoints.ts
               ./web/src/test-support/hangTimeout.ts
               ./web/src/toolIdentity.ts

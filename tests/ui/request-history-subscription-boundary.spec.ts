@@ -1,3 +1,4 @@
+import { openNodeWebSocket } from "../../web/src/headless/webSocket";
 import type { TaskCreatedMessage } from "../../web/src/protocol";
 import { withBackendProcess } from "../lib/backend";
 import { test as base, expect } from "../playwright-fixtures";
@@ -123,7 +124,7 @@ test("request_history replays before later live task updates on the same socket"
   await expect.poll(() => tid ?? -1).toBeGreaterThan(0);
   const taskId = tid!;
 
-  const observer = new WebSocket(`${backend.baseURL.replace(/^http/, "ws")}/_/ws`);
+  const observer = openNodeWebSocket(`${backend.baseURL.replace(/^http/, "ws")}/_/ws`);
   await waitForOpen(observer);
 
   const frames: any[] = [];

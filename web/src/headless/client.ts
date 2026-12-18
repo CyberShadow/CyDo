@@ -25,6 +25,7 @@ import { toolIs } from "../toolIdentity";
 import { hangTimeout } from "../test-support/hangTimeout";
 import { HistoryRequests, type HistoryWindowOptions } from "./historyRequests";
 import { TaskModel } from "./taskModel";
+import { openNodeWebSocket } from "./webSocket";
 
 type ReceivedFrame =
   | (Pick<TaskEventEnvelope, "tid" | "event"> &
@@ -113,7 +114,7 @@ export class HarnessClient {
   private connect({ focus }: ConnectOptions) {
     const url = new URL(`ws://127.0.0.1:3940${serverEndpoints.ws}`);
     if (focus !== undefined) url.searchParams.set("focus", String(focus));
-    const socket = new WebSocket(url.href);
+    const socket = openNodeWebSocket(url.href);
     this.socket = socket;
     const protocolGate = new ServerFrameGate(() => {
       this.failure = new Error("Server protocol fingerprint mismatch");

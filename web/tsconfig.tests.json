@@ -3,6 +3,12 @@
   "compilerOptions": {
     "types": ["vite/client", "node"]
   },
-  "include": ["src/*.d.ts", "src/**/*.test.*", "src/test-support", "src/headless/client.ts"],
+  "include": [
+    "src/*.d.ts",
+    "src/**/*.test.*",
+    "src/test-support",
+    "src/headless/client.ts",
+    "src/headless/webSocket.ts"
+  ],
   "exclude": []
 }

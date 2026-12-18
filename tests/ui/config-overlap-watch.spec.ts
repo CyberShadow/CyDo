@@ -1,3 +1,4 @@
+import { openNodeWebSocket } from "../../web/src/headless/webSocket";
 import type { ErrorMessage, TaskCreatedMessage, TaskListEntry, TasksListMessage, TaskUpdatedMessage, WorkspacesListMessage } from "../../web/src/protocol";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { withBackendProcess } from "../lib/backend";
@@ -116,7 +117,7 @@ async function requestProjectTaskTypes(
   projectPath: string,
 ): Promise<ProjectTaskTypesListMessage> {
   return new Promise<ProjectTaskTypesListMessage>((resolve, reject) => {
-    const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
+    const ws = openNodeWebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
     ws.binaryType = "arraybuffer";
     let settled = false;
     const timeout = setTimeout(() => {
@@ -178,7 +179,7 @@ async function requestInvalidProjectTaskTypes(
   projectPath: string,
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
+    const ws = openNodeWebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
     ws.binaryType = "arraybuffer";
     let settled = false;
     const timeout = setTimeout(() => {
@@ -231,7 +232,7 @@ async function requestInvalidProjectTaskTypes(
 
 async function requestInvalidTaskCreation(projectPath: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
+    const ws = openNodeWebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
     ws.binaryType = "arraybuffer";
     let settled = false;
     const timeout = setTimeout(() => {
@@ -290,7 +291,7 @@ async function rewriteConfigAndWaitForReload(
   agentType: AgentType,
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
+    const ws = openNodeWebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
     ws.binaryType = "arraybuffer";
     let settled = false;
     const timeout = setTimeout(() => {
@@ -394,7 +395,7 @@ test("config reload removing overlapping workspace does not crash project watch 
         const outsidePath = `${workDir}/outside`;
         initGitRepo(outsidePath);
         mkdirSync(`${outsidePath}/.cydo`, { recursive: true });
-        const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
+        const ws = openNodeWebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
         ws.binaryType = "arraybuffer";
         const keys = [
           { workspace: "parent", project_path: repoPath, initial: "small" },
@@ -455,7 +456,7 @@ test("config reload removing overlapping workspace does not crash project watch 
             expect(readClasses(key).at(-1)).toBe("medium");
           }
 
-          const observer = new WebSocket(ws.url);
+          const observer = openNodeWebSocket(ws.url);
           observer.binaryType = "arraybuffer";
           let notices: NoticesListMessage["notices"] | undefined;
           observer.addEventListener("message", (event) => {
@@ -552,7 +553,7 @@ test(
         backendOptions(workDir, workerHome),
         async (backend) => {
           const tid = await new Promise<number>((resolve, reject) => {
-            const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
+            const ws = openNodeWebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
             ws.binaryType = "arraybuffer";
             let createdTid: number | undefined;
             const timeout = setTimeout(() => {
@@ -595,7 +596,7 @@ test(
           await expectBackendAlive(backend);
           await backend.restart();
           const projectPath = await new Promise<string>((resolve, reject) => {
-            const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
+            const ws = openNodeWebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/_/ws`);
             ws.binaryType = "arraybuffer";
             const timeout = setTimeout(() => {
               ws.close();

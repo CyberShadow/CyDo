@@ -33,7 +33,12 @@ export default tseslint.config(
     },
   },
   {
-    files: ["src/**/*.test.*", "src/test-support/**", "src/headless/client.ts"],
+    files: [
+      "src/**/*.test.*",
+      "src/test-support/**",
+      "src/headless/client.ts",
+      "src/headless/webSocket.ts",
+    ],
     languageOptions: {
       parserOptions: {
         projectService: false,
