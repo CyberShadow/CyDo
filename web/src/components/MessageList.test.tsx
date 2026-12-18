@@ -456,6 +456,7 @@ describe("MessageList top-edge badges", () => {
       "ResizeObserver",
       class {
         observe() {}
+        unobserve() {}
         disconnect() {}
       },
     );
@@ -1966,6 +1967,33 @@ describe("MessageList approval reconciliation", () => {
   );
 });
 
+it("preserves default-visible lifecycle and stderr row classes", () => {
+  const started = reduceMessage(
+    makeTaskState(1),
+    { type: "task/started", task_id: "task-1", description: "watch logs" },
+    0,
+    undefined,
+    { base: null },
+  );
+  const task = reduceMessage(
+    started,
+    { type: "process/stderr", text: "warning" },
+    1,
+  );
+  const html = renderToString(
+    <MessageListWithTaskLinks
+      taskTid={1}
+      messages={task.messages}
+      replacementEvents={new Map()}
+      blocks={task.blocks}
+      isProcessing={false}
+      bandStatus=""
+    />,
+  );
+  expect(html).toContain('class="message task-lifecycle-message task-started"');
+  expect(html).toContain('class="message stderr-message"');
+});
+
 it("renders lifecycle notification extras once", () => {
   const started = reduceMessage(
     makeTaskState(1),
@@ -2206,6 +2234,7 @@ function stubResizeObserver() {
     "ResizeObserver",
     class {
       observe() {}
+      unobserve() {}
       disconnect() {}
     },
   );
@@ -2682,6 +2711,7 @@ describe("native task status in tool headers", () => {
       "ResizeObserver",
       class {
         observe() {}
+        unobserve() {}
         disconnect() {}
       },
     );

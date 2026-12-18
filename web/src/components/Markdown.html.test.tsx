@@ -91,6 +91,21 @@ it("renders Markdown inside a list item's details as a paragraph", async () => {
   );
 });
 
+it("marks default-open Markdown disclosures for message height tracking", async () => {
+  const root = roots.create();
+  await show(
+    root,
+    "<details open><summary>Open</summary>Body</details>\n\n" +
+      "<details data-message-default-open><summary>Closed</summary>Body</details>",
+  );
+
+  const [open, closed] = [...root.querySelectorAll("details")];
+  expect(open?.open).toBe(true);
+  expect(open?.hasAttribute("data-message-default-open")).toBe(true);
+  expect(closed?.open).toBe(false);
+  expect(closed?.hasAttribute("data-message-default-open")).toBe(false);
+});
+
 it("renders a release-note disclosure inside its list item", async () => {
   const root = roots.create();
   await show(

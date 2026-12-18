@@ -250,6 +250,7 @@ function htmlAttributes(
     ...attrs,
     "data-markdown": markdown,
     open: open === undefined ? undefined : true,
+    "data-message-default-open": open === undefined ? undefined : "",
     reversed: reversed === undefined ? undefined : true,
   };
 }

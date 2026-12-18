@@ -132,14 +132,25 @@ export async function mountAppForRenderCounts(path: string, app: VNode) {
   const pendingLayout = new Map<object, () => void>();
   stubGlobal(
     "ResizeObserver",
-    class {
-      constructor(private readonly callback: () => void) {}
+    class implements ResizeObserver {
+      private readonly targets = new Set<Element>();
 
-      observe() {
-        pendingLayout.set(this, this.callback);
+      constructor(private readonly callback: ResizeObserverCallback) {}
+
+      observe(target: Element) {
+        this.targets.add(target);
+        pendingLayout.set(this, () => {
+          this.callback([], this);
+        });
+      }
+
+      unobserve(target: Element) {
+        this.targets.delete(target);
+        if (this.targets.size === 0) pendingLayout.delete(this);
       }
 
       disconnect() {
+        this.targets.clear();
         pendingLayout.delete(this);
       }
     },
