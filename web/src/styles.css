@@ -1961,6 +1961,51 @@ button.task-bar-title {
   flex-shrink: 0;
 }
 
+/* Trailing tags take only the width the primary text leaves. */
+.tool-subtitle-tags {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: max-content;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+/* Move the header gap inside the segment so it can shrink away with the tags. */
+.tool-header[aria-expanded="false"] > .tool-subtitle-tags {
+  margin-inline-start: -8px;
+}
+
+/* The zero-width text lets Chromium ellipsize before the first whole tag. */
+.tool-header[aria-expanded="false"] > .tool-subtitle-tags::before {
+  content: "\200b";
+  padding-inline-start: 8px;
+}
+
+.tool-subtitle-tags > .tool-subtitle-tag {
+  display: inline-block;
+  vertical-align: middle;
+}
+.tool-subtitle-tags > .tool-subtitle-tag + .tool-subtitle-tag {
+  margin-inline-start: 8px;
+}
+
+:is(.tool-header[aria-expanded="true"], .permission-prompt-tool-details)
+  .tool-subtitle-tags {
+  display: contents;
+}
+
+:is(.tool-header[aria-expanded="true"], .permission-prompt-tool-details)
+  .tool-subtitle-tags
+  > .tool-subtitle-tag {
+  margin-inline-start: 0;
+}
+
+/* Let both the detail text and the row of detail items wrap. */
+.tool-header[aria-expanded="true"]:has(> .tool-subtitle-tags) {
+  flex-wrap: wrap;
+}
+
 /* Header details wrap in the expanded call and in the permission prompt. */
 :is(.tool-header[aria-expanded="true"], .permission-prompt-tool-details)
   :is(

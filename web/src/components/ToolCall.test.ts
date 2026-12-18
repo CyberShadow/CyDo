@@ -442,6 +442,7 @@ describe("default visibility", () => {
     "claude/TaskOutput": true,
     "claude/TaskStop": false,
     "claude/TaskUpdate": false,
+    "claude/ToolSearch": false,
     "claude/TeamCreate": false,
     "claude/TodoWrite": false,
     "claude/WebFetch": true,
@@ -737,11 +738,12 @@ describe("tool input views", () => {
       rendering !== undefined &&
       (rendering.absent === undefined ||
         root.querySelector(rendering.absent) === null) &&
-      Array.from(root.querySelectorAll(rendering.selector)).some(
-        (element) =>
-          rendering.text === undefined ||
-          element.textContent === rendering.text,
-      )
+      (rendering.selector === undefined ||
+        Array.from(root.querySelectorAll(rendering.selector)).some(
+          (element) =>
+            rendering.text === undefined ||
+            element.textContent === rendering.text,
+        ))
     );
   }
 
@@ -864,13 +866,17 @@ describe("tool input views", () => {
                 return JSON.stringify(leaf) === JSON.stringify(value);
               }),
             );
+          if (value === "" && fixture.emptyDefaults?.includes(dottedPath)) {
+            expect(hasRemainder(), dottedPath).toBe(false);
+            continue;
+          }
           const expectation = derived[dottedPath];
           const derivedRendering = expectation?.(value);
           const visible = () =>
             expectation
               ? derivedRendering === undefined
                 ? hasRemainder()
-                : showsDerived(root, derivedRendering)
+                : showsDerived(root, derivedRendering) && !hasRemainder()
               : hasRemainder() ||
                 ((typeof value === "number" ||
                   (typeof value === "string" && value !== "")) &&
@@ -965,6 +971,560 @@ describe("tool input views", () => {
     expect(root.querySelector(".tool-subtitle")?.textContent).toBe("(1–5)");
     expectSpecialized(root, { ...input, offset: 1 });
   });
+
+  it.each([
+    {
+      tool: "claude/Grep",
+      input: {
+        pattern: "needle",
+        path: "/src",
+        output_mode: "content",
+        "-i": true,
+        "-n": true,
+        "-A": 1,
+        "-B": 2,
+        "-C": 3,
+        type: "ts",
+        head_limit: 12,
+        offset: 4,
+        multiline: true,
+      },
+      tags: [
+        "content",
+        "-i",
+        "-n",
+        "-A 1",
+        "-B 2",
+        "-C 3",
+        "type ts",
+        "head 12",
+        "offset 4",
+        "multiline",
+      ],
+    },
+    {
+      tool: "claude/Grep",
+      input: { pattern: "needle", context: 5 },
+      tags: ["-C 5"],
+    },
+    {
+      tool: "claude/Grep",
+      input: {
+        pattern: "needle",
+        output_mode: "files_with_matches",
+        "-i": false,
+        "-n": false,
+        multiline: false,
+      },
+      tags: [],
+    },
+    {
+      tool: "pi/grep",
+      input: {
+        pattern: "needle",
+        ignoreCase: true,
+        literal: true,
+        context: 4,
+        limit: 9,
+      },
+      tags: ["-i", "literal", "-C 4", "limit 9"],
+    },
+    {
+      tool: "pi/grep",
+      input: { pattern: "needle", ignoreCase: false, literal: false },
+      tags: [],
+    },
+    {
+      tool: "pi/find",
+      input: { pattern: "*.ts", limit: 9 },
+      tags: ["limit 9"],
+    },
+    {
+      tool: "pi/ls",
+      input: { path: "/src", limit: 9 },
+      tags: ["limit 9"],
+    },
+    {
+      tool: "pi/ls",
+      input: { limit: 9 },
+      tags: ["limit 9"],
+    },
+  ])(
+    "moves $tool search flags into subtitle tags ($tags)",
+    ({ tool, input, tags }) => {
+      const root = roots.create();
+      const view = renderInput(root, toolInputFixtures[tool]!, input);
+      expect(tagsIn(root)).toEqual(tags);
+      expect(view.body).toBeUndefined();
+    },
+  );
+
+  function tagsIn(root: HTMLElement): string[] {
+    return Array.from(
+      root.querySelectorAll(".tool-subtitle-tag"),
+      (tag) => tag.textContent,
+    );
+  }
+
+  it.each([
+    {
+      tool: "codex/wait",
+      tags: ["1.5s", "max 20"],
+      leading: "cell sample-cell",
+    },
+    {
+      tool: "codex/spawnAgent",
+      tags: ["model sample-model", "effort sample-effort"],
+    },
+    {
+      tool: "claude/Agent",
+      input: { model: "haiku", effort: "low" },
+      tags: ["model haiku", "effort low"],
+      leading: "sample-agent",
+    },
+    {
+      tool: "claude/Grep",
+      input: {
+        "-n": true,
+        "-A": 2,
+        "-B": 2,
+        type: "md",
+        head_limit: 40,
+        multiline: true,
+      },
+      tags: [
+        "content",
+        "-i",
+        "-n",
+        "-A 2",
+        "-B 2",
+        "type md",
+        "head 40",
+        "multiline",
+      ],
+    },
+    { tool: "claude/ToolSearch", tags: ["max 5"] },
+  ])(
+    "groups $tool trailing tags after its primary arguments",
+    ({ tool, input, tags, leading }) => {
+      const { name, driver, toolServer, sample } = toolInputFixtures[tool]!;
+      const root = document.createElement("div");
+      root.innerHTML = renderToString(
+        withTaskLinks(
+          h(ToolCall, {
+            name,
+            driver,
+            toolServer,
+            input: { ...sample, ...input },
+          }),
+        ),
+      );
+      const header = root.querySelector(".tool-header")!;
+      expect(header.querySelector(".tool-header-subtitle")).toBeNull();
+      expect(header.querySelectorAll(".tool-subtitle-tags")).toHaveLength(1);
+      const segment = header.querySelector(".tool-subtitle-tags")!;
+      expect(header.lastElementChild).toBe(segment);
+      expect(segment.querySelector("a, button, input, [tabindex]")).toBeNull();
+      expect(Array.from(segment.children, (tag) => tag.className)).toEqual(
+        tags.map(() => "tool-subtitle-tag"),
+      );
+      expect(Array.from(segment.children, (tag) => tag.textContent)).toEqual(
+        tags,
+      );
+      expect(
+        header.querySelector(":scope > .tool-subtitle-tag")?.textContent,
+      ).toBe(leading);
+      if (header.querySelector(".tool-path-wrap")) {
+        expect(header.querySelector(":scope > .tool-path-wrap")).not.toBeNull();
+      }
+    },
+  );
+
+  it.each([
+    { tool: "claude/Read", hasPath: true },
+    {
+      tool: "claude/Edit",
+      input: {
+        file_path: "/sample/edit.txt",
+        old_string: "old",
+        new_string: "new",
+      },
+      hasPath: true,
+    },
+    { tool: "claude/Edit", fixed: ["all"], hasPath: true },
+    {
+      tool: "claude/Bash",
+      input: {
+        command: "echo sample",
+        description: "Sample shell description",
+      },
+    },
+    { tool: "claude/Bash", fixed: ["background", "12s"] },
+    { tool: "claude/TaskOutput", fixed: ["non-blocking", "23s"] },
+    { tool: "cydo:UnsandboxedCommand", fixed: ["37s"] },
+    { tool: "codex/fileChange", hasPath: true, fixed: ["Patch"] },
+    {
+      tool: "codex/wait",
+      input: { cell_id: "sample-cell" },
+      fixed: ["cell sample-cell"],
+    },
+    {
+      tool: "agy/run_command",
+      input: {
+        CommandLine: "echo sample",
+        IsDaemon: true,
+        BypassSandbox: true,
+        NotificationTimeoutSeconds: 4,
+      },
+      fixed: ["daemon", "unsandboxed", "4s"],
+    },
+    { tool: "agy/write_file", fixed: ["overwrite"], hasPath: true },
+    {
+      tool: "agy/write_file",
+      input: {
+        Path: "/sample/write.txt",
+        Content: "sample content",
+        Append: true,
+      },
+      fixed: ["append"],
+      hasPath: true,
+    },
+    {
+      tool: "agy/invoke_subagent",
+      input: {
+        TypeName: "research",
+        Prompt: "Sample prompt",
+        Workspace: "branch",
+        Model: "pro",
+      },
+      fixed: ["research", "branch workspace", "model pro"],
+    },
+    {
+      tool: "agy/schedule",
+      fixed: ["60s", "max 3", "daemon", "exact", "cancel on any"],
+    },
+    { tool: "agy/generate_image", fixed: ["16:9"] },
+    {
+      tool: "agy/define_subagent",
+      fixed: ["sample-agent", "write", "MCP", "subagents"],
+    },
+  ])(
+    "keeps the original $tool header structure without a trailing segment",
+    ({ tool, input, hasPath, fixed = [] }) => {
+      const { name, driver, toolServer, sample } = toolInputFixtures[tool]!;
+      const root = document.createElement("div");
+      root.innerHTML = renderToString(
+        withTaskLinks(
+          h(ToolCall, { name, driver, toolServer, input: input ?? sample }),
+        ),
+      );
+      const header = root.querySelector(".tool-header")!;
+      expect(
+        header.querySelector(".tool-subtitle-tags, .tool-header-subtitle"),
+      ).toBeNull();
+      expect(
+        Array.from(
+          header.querySelectorAll(":scope > .tool-subtitle-tag"),
+          (tag) => tag.textContent,
+        ),
+      ).toEqual(fixed);
+      if (hasPath)
+        expect(header.querySelector(":scope > .tool-path-wrap")).not.toBeNull();
+    },
+  );
+
+  it.each([
+    {
+      tool: "copilot/grep",
+      paths: ["/a", "/b"],
+      scope: "/a, /b",
+      flags: { "-i": true },
+    },
+    { tool: "copilot/glob", paths: "/src", scope: "/src", flags: {} },
+  ])("shows $tool paths in the subtitle", ({ tool, paths, scope, flags }) => {
+    const root = roots.create();
+    const view = renderInput(root, toolInputFixtures[tool]!, {
+      pattern: "*.ts",
+      paths,
+      ...flags,
+    });
+    expect(root.textContent).toContain(scope);
+    expect(tagsIn(root)).toEqual(tool === "copilot/grep" ? ["-i"] : []);
+    expect(view.body).toBeUndefined();
+  });
+
+  it.each([
+    { terminate: true, tags: ["cell c1", "1.5s", "terminate", "max 20"] },
+    { terminate: false, tags: ["cell c1", "1.5s", "max 20"] },
+  ])(
+    "shows cell wait options when terminate is $terminate",
+    ({ terminate, tags }) => {
+      const root = roots.create();
+      const view = renderInput(root, toolInputFixtures["codex/wait"]!, {
+        cell_id: "c1",
+        yield_time_ms: 1500,
+        max_tokens: 20,
+        terminate,
+      });
+      expect(tagsIn(root)).toEqual(expect.arrayContaining(tags));
+      expect(tagsIn(root)).toHaveLength(tags.length);
+      expect(view.body).toBeUndefined();
+    },
+  );
+
+  it("shows a ToolSearch query and maximum in the subtitle", () => {
+    const root = roots.create();
+    const view = renderInput(root, {
+      name: "ToolSearch",
+      driver: "claude",
+      sample: {
+        query: "repository search",
+        max_results: 5,
+      },
+    });
+    expect(root.querySelector(".tool-subtitle")?.textContent).toContain(
+      "repository search",
+    );
+    expect(tagsIn(root)).toEqual(["max 5"]);
+    expect(view.body).toBeUndefined();
+  });
+
+  it.each([
+    {
+      background: true,
+      tags: [
+        "Explore",
+        "model haiku",
+        "effort low",
+        "isolation worktree",
+        "background",
+      ],
+    },
+    {
+      background: false,
+      tags: ["Explore", "model haiku", "effort low", "isolation worktree"],
+    },
+  ])(
+    "shows Agent options with run_in_background $background",
+    ({ background, tags }) => {
+      const root = roots.create();
+      renderInput(root, toolInputFixtures["claude/Agent"]!, {
+        subagent_type: "Explore",
+        description: "Inspect startup",
+        prompt: "Find the server entry point",
+        model: "haiku",
+        effort: "low",
+        isolation: "worktree",
+        run_in_background: background,
+      });
+      expect(root.querySelector(".tool-subtitle")?.textContent).toBe(
+        "Inspect startup",
+      );
+      expect(tagsIn(root)).toEqual(expect.arrayContaining(tags));
+      expect(tagsIn(root)).toHaveLength(tags.length);
+      expect(root.querySelector(".markdown")?.textContent).toContain(
+        "Find the server entry point",
+      );
+      expect(fieldLabels(root)).toEqual([]);
+    },
+  );
+
+  it.each([
+    { tool: "claude/Agent", key: "agentType" },
+    { tool: "claude/Agent", key: "agent_type" },
+  ])("uses the inline prompt and $key for $tool", ({ tool, key }) => {
+    const root = roots.create();
+    const view = renderInput(root, toolInputFixtures[tool]!, {
+      [key]: "Explore",
+      prompt: "Inspect startup",
+    });
+    expect(root.querySelector(".tool-subtitle")?.textContent).toBe(
+      "Inspect startup",
+    );
+    expect(tagsIn(root)).toContain("Explore");
+    expect(view.body).toBeUndefined();
+  });
+
+  const textAtLimit = "x".repeat(80);
+  const textOverLimit = textAtLimit + "y";
+  const twoLines = "First line\n\nSecond line";
+
+  it.each([
+    { label: "80 characters", args: textAtLimit, inline: true },
+    { label: "81 characters", args: textOverLimit, inline: false },
+    { label: "multiple lines", args: twoLines, inline: false },
+  ])("renders Skill arguments with $label", ({ args, inline }) => {
+    const root = roots.create();
+    const view = renderInput(root, toolInputFixtures["claude/Skill"]!, {
+      skill: "inspect",
+      args,
+    });
+    const subtitle = root.querySelector(".tool-subtitle");
+    expect(subtitle?.textContent).toContain("inspect");
+    if (inline) {
+      expect(subtitle?.textContent).toContain(args);
+      expect(view.body).toBeUndefined();
+    } else {
+      expect(root.querySelector(".tool-input-formatted pre")?.textContent).toBe(
+        args,
+      );
+    }
+    expect(fieldLabels(root)).not.toContain("args:");
+  });
+
+  it.each([
+    {
+      name: "closeAgent",
+      input: { receiverThreadIds: ["thread-1"] },
+      subtitle: undefined,
+    },
+    { name: "wait", input: { receiverThreadIds: [] }, subtitle: undefined },
+    {
+      name: "subAgentActivity",
+      input: {
+        kind: "started",
+        agentPath: "/agent",
+        agentThreadId: "thread-1",
+      },
+      subtitle: "started /agent",
+    },
+  ])("omits redundant Codex $name input rows", ({ name, input, subtitle }) => {
+    const root = roots.create();
+    const view = renderInput(root, toolInputFixtures[`codex/${name}`]!, input);
+    expect(root.querySelector(".tool-subtitle")?.textContent).toBe(subtitle);
+    expect(view.body).toBeUndefined();
+  });
+
+  it.each([
+    {
+      label: "inline",
+      prompt: textAtLimit,
+      firstLine: textAtLimit,
+      detail: undefined,
+    },
+    {
+      label: "long",
+      prompt: textOverLimit,
+      firstLine: textOverLimit,
+      detail: textOverLimit,
+    },
+    {
+      label: "multiline",
+      prompt: twoLines,
+      firstLine: "First line",
+      detail: "Second line",
+    },
+  ])("renders a $label Codex spawn prompt", ({ prompt, firstLine, detail }) => {
+    const root = roots.create();
+    const view = renderInput(root, toolInputFixtures["codex/spawnAgent"]!, {
+      prompt,
+      receiverThreadIds: ["thread-1"],
+      model: "gpt-5",
+      reasoningEffort: "high",
+    });
+    expect(root.querySelector(".tool-subtitle")?.textContent).toBe(firstLine);
+    expect(tagsIn(root)).toEqual(["model gpt-5", "effort high"]);
+    if (detail === undefined) {
+      expect(view.body).toBeUndefined();
+    } else {
+      expect(root.querySelector(".markdown")?.textContent).toContain(detail);
+      expect(fieldLabels(root)).toEqual([]);
+    }
+  });
+
+  it("shows the CyDo Answer question ID in a tag", () => {
+    const root = roots.create();
+    renderInput(root, toolInputFixtures["cydo:Answer"]!, {
+      qid: 12,
+      message: "Proceed with the work",
+    });
+    expect(tagsIn(root)).toEqual(["Q12"]);
+    expect(root.querySelector(".markdown")?.textContent).toContain(
+      "Proceed with the work",
+    );
+    expect(fieldLabels(root)).toEqual([]);
+  });
+
+  it.each([
+    { title: undefined, prompt: "Inspect startup", bodyText: undefined },
+    {
+      title: "Fix startup",
+      prompt: "Inspect startup",
+      bodyText: "Inspect startup",
+    },
+    { title: undefined, prompt: twoLines, bodyText: "Second line" },
+  ])(
+    "renders CreateTask with title $title and prompt $prompt",
+    ({ title, prompt, bodyText }) => {
+      const root = roots.create();
+      const view = renderInput(root, toolInputFixtures["cydo:CreateTask"]!, {
+        ...(title === undefined ? {} : { title }),
+        prompt,
+        entry_point: "agentic",
+        start: true,
+      });
+      expect(root.querySelector(".tool-subtitle")?.textContent).toContain(
+        title ?? prompt.split("\n", 1)[0],
+      );
+      expect(tagsIn(root)).toEqual(["agentic", "started"]);
+      expect(fieldLabels(root)).toEqual([]);
+      if (bodyText === undefined) {
+        expect(view.body).toBeUndefined();
+      } else {
+        expect(root.querySelector(".markdown")?.textContent).toContain(
+          bodyText,
+        );
+      }
+    },
+  );
+
+  it.each([
+    {
+      tool: "codex/closeAgent",
+      input: { receiverThreadIds: ["thread-1"] },
+      hasBody: false,
+    },
+    { tool: "codex/spawnAgent", input: { prompt: twoLines }, hasBody: true },
+    {
+      tool: "claude/Skill",
+      input: { skill: "inspect", args: twoLines },
+      hasBody: true,
+    },
+    {
+      tool: "cydo:CreateTask",
+      input: { title: "Inspect startup", prompt: "Check initialization" },
+      hasBody: true,
+    },
+  ])(
+    "keeps the legacy collapsed default for $tool",
+    async ({ tool, input, hasBody }) => {
+      const { name, driver, toolServer } = toolInputFixtures[tool]!;
+      const root = roots.create();
+      roots.render(
+        withTaskLinks(
+          h(ToolCall, {
+            name,
+            driver,
+            toolServer,
+            toolUseId: "legacy-input",
+            input,
+          }),
+        ),
+        root,
+      );
+
+      const header = root.querySelector<HTMLElement>(".tool-header")!;
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+      expect(root.querySelector(".tool-input-formatted")).toBeNull();
+      await act(() => {
+        header.click();
+      });
+      expect(header.getAttribute("aria-expanded")).toBe("true");
+      expect(root.querySelector(".tool-input-formatted") !== null).toBe(
+        hasBody,
+      );
+    },
+  );
 
   const updateDiff = "@@ -1 +1 @@\n-old content\n+new content\n";
 
@@ -1365,7 +1925,7 @@ describe("tool input views", () => {
     { status: "in_progress", glyph: "▶" },
     { status: "completed", glyph: "✓" },
   ])(
-    "displays the $status glyph in TodoWrite and TaskUpdate",
+    "shows the $status glyph in TodoWrite and keeps TaskUpdate status in the subtitle",
     ({ status, glyph }) => {
       const root = roots.create();
       renderInput(root, toolInputFixtures["claude/TodoWrite"]!, {
@@ -1375,10 +1935,10 @@ describe("tool input views", () => {
         root.querySelector(`.todo-status.todo-${status}`)?.textContent,
       ).toBe(glyph);
       expect(fieldLabels(root)).not.toContain("status:");
-      renderInput(root, toolInputFixtures["claude/TaskUpdate"]!, { status });
-      expect(
-        root.querySelector(`.todo-status.todo-${status}`)?.textContent,
-      ).toBe(glyph);
+      const view = renderInput(root, toolInputFixtures["claude/TaskUpdate"]!, {
+        status,
+      });
+      expect(view.body).toBeUndefined();
       expect(root.querySelector(".tool-subtitle")?.textContent).toBe(
         ` → ${status}`,
       );
@@ -1388,10 +1948,13 @@ describe("tool input views", () => {
 
   it("displays the deleted TaskUpdate status distinctly", () => {
     const root = roots.create();
-    renderInput(root, toolInputFixtures["claude/TaskUpdate"]!, {
+    const view = renderInput(root, toolInputFixtures["claude/TaskUpdate"]!, {
       status: "deleted",
     });
-    expect(root.querySelector(".field-value")?.textContent).toBe("(deleted)");
+    expect(root.querySelector(".tool-subtitle")?.textContent).toBe(
+      " → deleted",
+    );
+    expect(view.body).toBeUndefined();
     expect(fieldLabels(root)).not.toContain("status:");
   });
 
@@ -1699,12 +2262,30 @@ describe("tool input views", () => {
     },
   );
 
-  it("shows a pending draft badge with only a CreateTask prompt", () => {
+  it("consumes explicit CreateTask defaults without adding body rows", () => {
     const root = roots.create();
-    renderInput(root, toolInputFixtures["cydo:CreateTask"]!, {
+    const view = renderInput(root, toolInputFixtures["cydo:CreateTask"]!, {
       prompt: "Sample task prompt",
+      title: "",
+      entry_point: "",
+      project: "",
+      start: false,
     });
-    expect(root.querySelector(".tool-subtitle-tag")?.textContent).toBe("draft");
+    expect(root.querySelector(".tool-subtitle")?.textContent).toContain(
+      "Sample task prompt",
+    );
+    expect(tagsIn(root)).toEqual(["draft"]);
+    expect(view.body).toBeUndefined();
+  });
+
+  it("omits a body for a Skill with empty arguments", () => {
+    const root = roots.create();
+    const view = renderInput(root, toolInputFixtures["claude/Skill"]!, {
+      skill: "inspect",
+      args: "",
+    });
+    expect(root.querySelector(".tool-subtitle")?.textContent).toBe("inspect");
+    expect(view.body).toBeUndefined();
   });
 
   it("shows a CyDo task type as text", () => {
@@ -3859,57 +4440,82 @@ function renderClaudeToolInput(
   );
 }
 
-describe("claude/TaskCreate rendering", () => {
-  it("renders subject, description, activeForm, and task id badge", () => {
+describe("Claude task identity rendering", () => {
+  function renderTask(
+    name: string,
+    input: Record<string, unknown>,
+    result?: ToolResult,
+  ) {
+    const root = document.createElement("div");
+    root.innerHTML = renderClaudeToolInput(name, input, result);
+    expect(
+      root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    return root;
+  }
+
+  it("shows a TaskCreate subject in the header without drawing an input band", () => {
+    const root = renderTask("TaskCreate", { subject: "Inspect startup" });
+    expect(root.querySelector(".tool-header")?.textContent).toContain(
+      "Inspect startup",
+    );
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
+  });
+
+  it("shows TaskCreate details without repeating the task identity", () => {
     const result: ToolResult = {
       toolUseId: "tool-1",
       content: "",
       isError: false,
-      toolResult: { task: { id: "1", subject: "X" } },
+      toolResult: { task: { id: "1", subject: "Inspect startup" } },
     };
-    const html = renderClaudeToolInput(
+    const root = renderTask(
       "TaskCreate",
-      { subject: "X", description: "Y", activeForm: "Z" },
+      {
+        subject: "Inspect startup",
+        description: "Find the server initialization",
+        activeForm: "Inspecting startup",
+      },
       result,
     );
-    expect(html).toContain("X");
-    expect(html).toContain("Y");
-    expect(html).toContain("Z");
-    expect(html).toContain("#1");
+    const header = root.querySelector(".tool-header");
+    expect(header?.textContent).toContain("#1");
+    expect(header?.textContent).toContain("Inspect startup");
+    const body = root.querySelector(".tool-input-formatted")!;
+    expect(body.textContent).toContain("Find the server initialization");
+    expect(body.textContent).toContain("Inspecting startup");
+    expect(body.textContent).not.toContain("#1");
+    expect(body.textContent).not.toContain("Inspect startup");
   });
-});
 
-describe("claude/TaskUpdate rendering", () => {
-  it("renders taskId, in-progress glyph, and todo-in_progress class", () => {
-    const html = renderClaudeToolInput("TaskUpdate", {
+  it("shows TaskUpdate identity in the header without drawing an input band", () => {
+    const root = renderTask("TaskUpdate", {
       taskId: "1",
       status: "in_progress",
     });
-    expect(html).toContain("#1");
-    expect(html).toContain("▶");
-    expect(html).toContain("todo-in_progress");
+    expect(root.querySelector(".tool-header")?.textContent).toContain("#1");
+    expect(root.querySelector(".tool-header")?.textContent).toContain(
+      "in_progress",
+    );
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
   });
 
-  it("renders (deleted) label and no status glyph for deleted status", () => {
-    const html = renderClaudeToolInput("TaskUpdate", {
-      taskId: "1",
-      status: "deleted",
-    });
-    expect(html).toContain("#1");
-    expect(html).toContain("(deleted)");
-    expect(html).not.toContain("todo-status");
-  });
-
-  it("renders extra fields via generic key/value layout", () => {
-    const html = renderClaudeToolInput("TaskUpdate", {
+  it("keeps TaskUpdate details and extra fields in the input band", () => {
+    const root = renderTask("TaskUpdate", {
       taskId: "1",
       status: "completed",
-      subject: "new subject",
+      subject: "New subject",
+      description: "Revised description",
+      activeForm: "Updating task",
       owner: "alice",
     });
-    expect(html).toContain("#1");
-    expect(html).toContain("new subject");
-    expect(html).toContain("alice");
+    const body = root.querySelector(".tool-input-formatted")!;
+    expect(body.textContent).toContain("New subject");
+    expect(body.textContent).toContain("Revised description");
+    expect(body.textContent).toContain("Updating task");
+    expect(body.textContent).toContain("owner: alice");
+    expect(body.textContent).not.toContain("#1");
+    expect(body.querySelector(".todo-status")).toBeNull();
   });
 });
 
@@ -4079,6 +4685,7 @@ describe("Antigravity native tool views", () => {
         {
           question: "Pick one",
           options: ["Alpha", "Beta"],
+          is_multi_select: false,
         },
       ],
     });
@@ -4090,6 +4697,7 @@ describe("Antigravity native tool views", () => {
     ).toEqual(["Alpha", "Beta"]);
     expect(root.querySelector(".ask-multi-hint")).toBeNull();
     expect(subtitleTexts(root)).toEqual([]);
+    expect(fieldRows(root, "is_multi_select")).toHaveLength(0);
   });
 
   it("renders multi-question ask_question with count subtitle and scoped multi-hint", () => {
@@ -4219,7 +4827,7 @@ describe("Antigravity native tool views", () => {
     expect(readAskUserQuestion(agyBlock)).toBeUndefined();
   });
 
-  it("renders invoke_subagent optional tags and keeps default workspace generic", () => {
+  it("shows non-default invoke_subagent workspace tags and consumes inherit silently", () => {
     const minimal = renderTool("invoke_subagent", {
       TypeName: "research",
       Role: "Codebase Researcher",
@@ -4249,10 +4857,19 @@ describe("Antigravity native tool views", () => {
       Workspace: "inherit",
     });
     expect(subtitleTags(inheritWs)).toEqual(["research"]);
-    const genericRows = Array.from(
-      inheritWs.querySelectorAll(".tool-input-field"),
-    ).map((el) => el.textContent.trim());
-    expect(genericRows).toContain("Workspace: inherit");
+    expect(inheritWs.querySelector(".markdown")?.textContent).toContain(
+      "Inspect the module",
+    );
+    expect(fieldLabels(inheritWs)).toEqual([]);
+
+    const branchWs = renderTool("invoke_subagent", {
+      TypeName: "research",
+      Role: "Codebase Researcher",
+      Prompt: "Inspect the module",
+      Workspace: "branch",
+    });
+    expect(subtitleTags(branchWs)).toEqual(["research", "branch workspace"]);
+    expect(fieldLabels(branchWs)).toEqual([]);
   });
 
   it("renders send_message recipient in subtitle and message in body", () => {
@@ -4352,7 +4969,7 @@ describe("Antigravity native tool views", () => {
     const genericRows = Array.from(
       neverCond.querySelectorAll(".tool-input-field"),
     ).map((el) => el.textContent.trim());
-    expect(genericRows).toContain("TimerCondition: never");
+    expect(genericRows).toEqual([]);
   });
 
   it("renders generate_image with and without optional fields and default ratio", () => {
@@ -4573,9 +5190,10 @@ describe("CreateTask", () => {
     await act(() => {
       root.querySelector<HTMLElement>(".tool-header")!.click();
     });
-    expect(root.querySelector(".tool-input-formatted")?.textContent).toContain(
-      "Fix the widget",
-    );
+    const body = root.querySelector<HTMLElement>(".tool-input-formatted")!;
+    expect(body.textContent).toContain("Fix the widget");
+    expect(body.textContent).toContain("Inspect the widget");
+    expect(fieldLabels(body)).toEqual([]);
   });
 
   it("lets the header chip click bubble without opening tool input", async () => {
@@ -4928,6 +5546,9 @@ describe("CyDo call target link", () => {
     const chip = root.querySelector(targetLink)!;
     expect(chip.querySelector(".task-link-title")?.textContent).toBe("Task #7");
     expect(chip.querySelector(".task-link-status")).toBeNull();
+    const body = root.querySelector<HTMLElement>(".tool-input-formatted")!;
+    expect(body.textContent).toContain(message);
+    expect(fieldRows(body, "tid")).toHaveLength(0);
   });
 
   it("keeps the Ask input collapsed when the target chip is clicked", async () => {

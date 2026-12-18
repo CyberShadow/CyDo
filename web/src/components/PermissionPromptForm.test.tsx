@@ -198,12 +198,7 @@ it("shows the same pending CreateTask subtitle in the prompt and transcript", ()
   );
   const body = root.querySelector(".permission-prompt-input");
   expect(body?.textContent).toContain(input.prompt);
-  expect(
-    Array.from(
-      body!.querySelectorAll(".tool-input-field"),
-      (row) => row.textContent,
-    ),
-  ).toEqual(["entry_point: agentic", "start: false"]);
+  expect(body?.querySelectorAll(".tool-input-field")).toHaveLength(0);
 });
 
 it("renders an unsandboxed shell prompt with its description, command, cwd, and timeout", async () => {

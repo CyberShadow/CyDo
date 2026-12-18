@@ -96,6 +96,7 @@ import type { PatchHunk } from "../lib/patches";
 import {
   InputFields,
   arrayOf,
+  boolean,
   number,
   object,
   oneOf,
@@ -1315,6 +1316,23 @@ function subtitleTag(value: ComponentChildren) {
   return <span class="tool-subtitle-tag">{value}</span>;
 }
 
+/** Trailing options use only the room remaining after the primary arguments. */
+function subtitleTags(...labels: (string | false | undefined)[]) {
+  const shown = labels.filter((label): label is string => !!label);
+  return shown.length === 0 ? undefined : (
+    <span class="tool-subtitle-tags">
+      {shown.map((label, index) => (
+        <span key={index} class="tool-subtitle-tag">
+          {label}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+const fitsSubtitle = (value: string) =>
+  value.length <= 80 && !value.includes("\n");
+
 const textSubtitle =
   (key: string): ToolInputView =>
   (fields) => {
@@ -1323,9 +1341,10 @@ const textSubtitle =
   };
 
 const markdownView =
-  (key: string, subtitleKey?: string): ToolInputView =>
+  (key: string, subtitleKey?: string, consume?: string): ToolInputView =>
   (fields) => {
     const value = fields.take(key, text);
+    if (consume !== undefined) fields.take(consume, number);
     const caption =
       subtitleKey === undefined ? undefined : fields.take(subtitleKey, text);
     return {
@@ -1333,6 +1352,15 @@ const markdownView =
       body: value ? <Markdown text={value} /> : undefined,
     };
   };
+
+const answerView: ToolInputView = (fields) => {
+  const qid = fields.take("qid", number);
+  const message = fields.take("message", text);
+  return {
+    subtitle: qid === undefined ? undefined : subtitleTag(`Q${qid}`),
+    body: message ? <Markdown text={message} /> : undefined,
+  };
+};
 
 const fileChangeView: ToolInputView = (fields) => {
   const changes = fields.take("changes", (raw) => {
@@ -1422,52 +1450,49 @@ const execView: ToolInputView = (fields) => {
 
 const waitView: ToolInputView = (fields) => {
   const cellId = fields.take("cell_id", text);
-  return cellId === undefined
-    ? null
-    : { subtitle: subtitleTag(`cell ${cellId}`) };
+  if (cellId === undefined) return null;
+  const yieldTime = fields.take("yield_time_ms", number);
+  const terminate = fields.take("terminate", boolean);
+  const maxTokens = fields.take("max_tokens", number);
+  return {
+    subtitle: (
+      <Fragment>
+        {subtitleTag(`cell ${cellId}`)}
+        {subtitleTags(
+          timeoutLabel(yieldTime),
+          terminate && "terminate",
+          maxTokens !== undefined && `max ${maxTokens}`,
+        )}
+      </Fragment>
+    ),
+  };
 };
-
-/** Show the recognized fields of a Codex child thread item under readable
- * labels. */
-function codexChildBody(rows: Array<[string, string | string[] | undefined]>) {
-  const fields = Object.fromEntries(
-    rows.filter(([, value]) => value !== undefined),
-  );
-  return Object.keys(fields).length > 0
-    ? formatGenericInput(fields)
-    : undefined;
-}
 
 const codexSubAgentActivityView: ToolInputView = (fields) => {
   const kind = fields.take("kind", text);
   const agentPath = fields.take("agentPath", text);
-  const agentThreadId = fields.take("agentThreadId", text);
-  return {
-    subtitle: kind && agentPath && subtitleText(`${kind} ${agentPath}`),
-    body: codexChildBody([
-      ["Activity", kind],
-      ["Agent", agentPath],
-      ["Thread ID", agentThreadId],
-    ]),
-  };
+  fields.take("agentThreadId", text);
+  const caption = [kind, agentPath].filter(Boolean).join(" ");
+  return { subtitle: caption && subtitleText(caption) };
 };
 
 const codexCollaborationView: ToolInputView = (fields) => {
   const prompt = fields.take("prompt", text);
-  const receivers = fields.take(
-    "receiverThreadIds",
-    arrayOf(text, { nonEmpty: true }),
-  );
+  fields.take("receiverThreadIds", arrayOf(text));
   const model = fields.take("model", text);
   const reasoningEffort = fields.take("reasoningEffort", text);
   return {
-    subtitle: prompt && subtitleText(prompt.split("\n", 1)[0]),
-    body: codexChildBody([
-      ["Prompt", prompt],
-      ["Receivers", receivers],
-      ["Model", model],
-      ["Reasoning effort", reasoningEffort],
-    ]),
+    subtitle: (
+      <Fragment>
+        {prompt && subtitleText(prompt.split("\n", 1)[0])}
+        {subtitleTags(
+          model && `model ${model}`,
+          reasoningEffort && `effort ${reasoningEffort}`,
+        )}
+      </Fragment>
+    ),
+    body:
+      prompt && !fitsSubtitle(prompt) ? <Markdown text={prompt} /> : undefined,
   };
 };
 
@@ -1482,7 +1507,7 @@ const editView: ToolInputView = (fields, { result }) => {
   const newString = fields.take("new_string", string);
   if (oldString === undefined || newString === undefined) return null;
   const filePath = fields.take("file_path", text);
-  const replaceAll = fields.take("replace_all", oneOf(true));
+  const replaceAll = fields.take("replace_all", boolean);
   return {
     subtitle: (
       <Fragment>
@@ -1611,25 +1636,45 @@ const askQuestionView: ToolInputView = (fields, { ask, streaming }) => {
 };
 
 const taskPromptView =
-  (typeKey: string, alternativeKey: string, agent = false): ToolInputView =>
+  (typeKeys: string[], agent = false): ToolInputView =>
   (fields) => {
     const prompt = fields.take("prompt", text);
     if (prompt === undefined) return null;
-    const taskType =
-      fields.take(typeKey, text) ?? fields.take(alternativeKey, text);
-    const description = agent
-      ? prompt.length > 80
-        ? prompt.slice(0, 80) + "…"
-        : prompt
-      : fields.take("description", text);
+    const taskType = typeKeys
+      .map((key) => fields.take(key, text))
+      .find(Boolean);
+    const description = fields.take("description", text);
+    const firstLine = prompt.split("\n", 1)[0]!;
+    const caption =
+      description ??
+      (agent
+        ? firstLine.length > 80
+          ? firstLine.slice(0, 80) + "…"
+          : firstLine
+        : undefined);
+    const model = agent ? fields.take("model", text) : undefined;
+    const effort = agent
+      ? (fields.take("effort", text) ?? fields.take("reasoning_effort", text))
+      : undefined;
+    const isolation = agent ? fields.take("isolation", text) : undefined;
+    const background = agent && fields.take("run_in_background", boolean);
     return {
       subtitle: (
         <Fragment>
           {taskType && subtitleTag(taskType)}
-          {description && subtitleText(description)}
+          {caption && subtitleText(caption)}
+          {subtitleTags(
+            model && `model ${model}`,
+            effort && `effort ${effort}`,
+            isolation && `isolation ${isolation}`,
+            background && "background",
+          )}
         </Fragment>
       ),
-      body: <Markdown text={prompt} />,
+      body:
+        agent && caption === prompt && fitsSubtitle(prompt) ? undefined : (
+          <Markdown text={prompt} />
+        ),
     };
   };
 
@@ -1655,9 +1700,14 @@ const webFetchView: ToolInputView = (fields) => {
   };
 };
 
-function timeoutTag(timeout: number | undefined) {
+function timeoutLabel(timeout: number | undefined) {
   if (timeout === undefined) return undefined;
-  return subtitleTag(timeout >= 1000 ? `${timeout / 1000}s` : `${timeout}ms`);
+  return timeout >= 1000 ? `${timeout / 1000}s` : `${timeout}ms`;
+}
+
+function timeoutTag(timeout: number | undefined) {
+  const label = timeoutLabel(timeout);
+  return label === undefined ? undefined : subtitleTag(label);
 }
 
 const shellView =
@@ -1681,7 +1731,7 @@ const shellView =
     const timeout =
       variant === undefined ? undefined : fields.take("timeout", number);
     const background =
-      variant === "bash" && fields.take("run_in_background", oneOf(true));
+      variant === "bash" && fields.take("run_in_background", boolean);
     return {
       subtitle: (
         <Fragment>
@@ -1745,21 +1795,69 @@ const copilotView: ToolInputView = (fields) => {
   };
 };
 
+function searchFlagLabels(fields: InputFields, pi: boolean) {
+  const outputMode = pi
+    ? undefined
+    : fields.take(
+        "output_mode",
+        oneOf("files_with_matches", "content", "count"),
+      );
+  const ignoreCase = fields.take(pi ? "ignoreCase" : "-i", boolean);
+  const lineNumbers = !pi && fields.take("-n", boolean);
+  const literal = pi && fields.take("literal", boolean);
+  const multiline = !pi && fields.take("multiline", boolean);
+  const tags: [string, string][] = pi
+    ? [
+        ["context", "-C"],
+        ["limit", "limit"],
+      ]
+    : [
+        ["-A", "-A"],
+        ["-B", "-B"],
+        ["-C", "-C"],
+        ["context", "-C"],
+        ["type", "type"],
+        ["head_limit", "head"],
+        ["offset", "offset"],
+      ];
+  return [
+    outputMode && outputMode !== "files_with_matches" && outputMode,
+    ignoreCase && "-i",
+    lineNumbers && "-n",
+    literal && "literal",
+    ...tags.map(([field, label]) => {
+      const value =
+        field === "type"
+          ? fields.take(field, text)
+          : fields.take(field, number);
+      return value === undefined ? undefined : `${label} ${value}`;
+    }),
+    multiline && "multiline",
+  ];
+}
+
 const fileSearchView =
-  (allowPathOnly = false): ToolInputView =>
+  (
+    driver: "claude" | "copilot" | "pi",
+    patternOptional = false,
+  ): ToolInputView =>
   (fields) => {
     const pattern = fields.take("pattern", text);
-    if (pattern === undefined && !allowPathOnly) return null;
+    if (pattern === undefined && !patternOptional) return null;
     const glob = fields.take("glob", text);
-    const path = fields.take("path", text);
-    if (pattern === undefined)
-      return path === undefined
-        ? null
-        : { subtitle: <PathDisplay path={path} /> };
+    const path =
+      fields.take("path", text) ??
+      (driver === "copilot"
+        ? fields.take(
+            "paths",
+            (raw) =>
+              text(raw) ?? arrayOf(text, { nonEmpty: true })(raw)?.join(", "),
+          )
+        : undefined);
     return {
       subtitle: (
         <Fragment>
-          <code class="tool-subtitle-pattern">{pattern}</code>
+          {pattern && <code class="tool-subtitle-pattern">{pattern}</code>}
           {glob && (
             <Fragment>
               {" in "}
@@ -1768,10 +1866,11 @@ const fileSearchView =
           )}
           {path && (
             <Fragment>
-              {" in "}
+              {pattern && " in "}
               <PathDisplay path={path} />
             </Fragment>
           )}
+          {subtitleTags(...searchFlagLabels(fields, driver === "pi"))}
         </Fragment>
       ),
     };
@@ -1792,12 +1891,33 @@ const sendMessageView: ToolInputView = (fields) => {
   };
 };
 
+const emptyOrText = (value: unknown) => (value === "" ? value : text(value));
+
 const skillView: ToolInputView = (fields) => {
   const skill = fields.take("skill", text);
-  const args = fields.take("args", text);
+  const args = fields.take("args", emptyOrText);
+  const inlineArgs = args && fitsSubtitle(args);
+  const caption = [skill, inlineArgs ? args : undefined]
+    .filter(Boolean)
+    .join(" ");
   return {
-    subtitle: skill && subtitleText(skill),
-    body: args ? <pre class="write-content">{args}</pre> : undefined,
+    subtitle: caption && subtitleText(caption),
+    body:
+      args && !inlineArgs ? <pre class="write-content">{args}</pre> : undefined,
+  };
+};
+
+const toolSearchView: ToolInputView = (fields) => {
+  const query = fields.take("query", text);
+  if (query === undefined) return null;
+  const maxResults = fields.take("max_results", number);
+  return {
+    subtitle: (
+      <Fragment>
+        {subtitleText(query)}
+        {subtitleTags(maxResults !== undefined && `max ${maxResults}`)}
+      </Fragment>
+    ),
   };
 };
 
@@ -1814,7 +1934,6 @@ const taskCreateView: ToolInputView = (fields, { result }) => {
     task !== null && typeof task === "object" && "id" in task
       ? (text(task.id) ?? number(task.id))
       : undefined;
-  const hasIdentity = id !== undefined || subject !== undefined;
   const identity = (
     <Fragment>
       {id !== undefined && subtitleTag(`#${id}`)}{" "}
@@ -1824,9 +1943,8 @@ const taskCreateView: ToolInputView = (fields, { result }) => {
   return {
     subtitle: identity,
     body:
-      hasIdentity || activeForm || description ? (
+      activeForm || description ? (
         <Fragment>
-          {hasIdentity && <div class="tool-input-field">{identity}</div>}
           {activeForm && (
             <div class="tool-input-field">
               <span class="field-label">→</span>{" "}
@@ -1849,8 +1967,6 @@ const taskUpdateView: ToolInputView = (fields) => {
   const subject = fields.take("subject", text);
   const description = fields.take("description", text);
   const activeForm = fields.take("activeForm", text);
-  const hasIdentity =
-    id !== undefined || status !== undefined || subject !== undefined;
   return {
     subtitle: (
       <Fragment>
@@ -1859,17 +1975,11 @@ const taskUpdateView: ToolInputView = (fields) => {
       </Fragment>
     ),
     body:
-      hasIdentity || activeForm || description ? (
+      subject || activeForm || description ? (
         <Fragment>
-          {hasIdentity && (
+          {subject && (
             <div class="tool-input-field">
-              {id !== undefined && subtitleTag(`#${id}`)}{" "}
-              {status === "deleted" ? (
-                <span class="field-value">(deleted)</span>
-              ) : (
-                status && renderTaskStatusGlyph(status)
-              )}
-              {subject && <span class="field-value">{subject}</span>}
+              <span class="field-value">{subject}</span>
             </div>
           )}
           {activeForm && (
@@ -1887,7 +1997,7 @@ const taskUpdateView: ToolInputView = (fields) => {
 const taskOutputView: ToolInputView = (fields) => {
   const id = fields.take("task_id", text);
   if (id === undefined) return null;
-  const block = fields.take("block", oneOf(false));
+  const block = fields.take("block", boolean);
   const timeout = fields.take("timeout", number);
   return {
     subtitle: (
@@ -1942,18 +2052,24 @@ const taskSpecsView: ToolInputView = (fields, { spawnedTids }) => {
   };
 };
 
-const createTaskView: ToolInputView = (fields, { result }, input) => {
-  const title = fields.take("title", text);
+const createTaskView: ToolInputView = (fields, { result }) => {
+  const title = fields.take("title", emptyOrText) || undefined;
   const prompt = fields.take("prompt", text);
   const createdTask =
     result && !result.isError
       ? (parseCreatedTaskResult(result.toolResult) ??
         parseCreatedTaskResult(extractResultText(result.content)))
       : undefined;
-  const entryPoint = createdTask?.entry_point ?? text(input.entry_point);
-  const status =
-    createdTask?.status ?? (input.start === true ? "started" : "draft");
+  const requestedEntry = fields.take("entry_point", emptyOrText);
+  fields.take("project", oneOf(""));
+  const start = fields.take("start", boolean);
+  const entryPoint = createdTask?.entry_point ?? requestedEntry;
+  const status = createdTask?.status ?? (start ? "started" : "draft");
   const bodyTitle = createdTask ? title : undefined;
+  const bodyPrompt =
+    prompt && (createdTask || title || !fitsSubtitle(prompt))
+      ? prompt
+      : undefined;
   return {
     subtitle: (
       <Fragment>
@@ -1972,14 +2088,14 @@ const createTaskView: ToolInputView = (fields, { result }, input) => {
       </Fragment>
     ),
     body:
-      bodyTitle || prompt ? (
+      bodyTitle || bodyPrompt ? (
         <Fragment>
           {bodyTitle && (
             <div class="tool-input-field">
               <span class="field-value">{bodyTitle}</span>
             </div>
           )}
-          {prompt && <Markdown text={prompt} />}
+          {bodyPrompt && <Markdown text={bodyPrompt} />}
         </Fragment>
       ) : undefined,
   };
@@ -1989,8 +2105,8 @@ const agyRunCommandView: ToolInputView = (fields, { streaming }) => {
   const command = fields.take("CommandLine", text);
   if (command === undefined) return null;
   const summary = fields.take("toolSummary", text);
-  const isDaemon = fields.take("IsDaemon", oneOf(true));
-  const unsandboxed = fields.take("BypassSandbox", oneOf(true));
+  const isDaemon = fields.take("IsDaemon", boolean);
+  const unsandboxed = fields.take("BypassSandbox", boolean);
   const timeoutSeconds = fields.take("NotificationTimeoutSeconds", number);
   fields.take("WaitMsBeforeAsync", number);
   return {
@@ -2039,8 +2155,8 @@ const agyWriteFileView: ToolInputView = (fields, _ctx, input) => {
   const path = fields.take("Path", text);
   const content = fields.take("Content", text);
   if (path === undefined || typeof input.Content !== "string") return null;
-  const append = fields.take("Append", oneOf(true));
-  const overwrite = fields.take("Overwrite", oneOf(true));
+  const append = fields.take("Append", boolean);
+  const overwrite = fields.take("Overwrite", boolean);
   return {
     subtitle: (
       <Fragment>
@@ -2123,7 +2239,7 @@ const agyUpdateStepsView: ToolInputView = (fields) => {
 const decodeAgyQuestion = object((fields) => {
   const question = fields.take("question", text);
   const options = fields.take("options", arrayOf(text, { nonEmpty: true }));
-  const multiSelect = fields.take("is_multi_select", oneOf(true));
+  const multiSelect = fields.take("is_multi_select", boolean);
   if (question === undefined || options === undefined) return undefined;
   return { question, options, multiSelect };
 });
@@ -2155,14 +2271,19 @@ const agyInvokeSubagentView: ToolInputView = (fields) => {
   if (prompt === undefined) return null;
   const typeName = fields.take("TypeName", text);
   const role = fields.take("Role", text);
-  const workspace = fields.take("Workspace", oneOf("branch", "share"));
+  const workspace = fields.take(
+    "Workspace",
+    oneOf("inherit", "branch", "share"),
+  );
   const model = fields.take("Model", oneOf("flash_lite", "flash", "pro"));
   return {
     subtitle: (
       <Fragment>
         {typeName && subtitleTag(typeName)}
         {role && subtitleText(role)}
-        {workspace && subtitleTag(`${workspace} workspace`)}
+        {workspace &&
+          workspace !== "inherit" &&
+          subtitleTag(`${workspace} workspace`)}
         {model && subtitleTag(`model ${model}`)}
       </Fragment>
     ),
@@ -2216,11 +2337,9 @@ const agyScheduleView: ToolInputView = (fields) => {
   const duration = fields.take("DurationSeconds", number);
   const cron = fields.take("CronExpression", text);
   const max = fields.take("MaxIterations", number);
-  const daemon = fields.take("IsDaemon", oneOf(true));
-  const exact = fields.take("ExactTiming", oneOf(true));
-  const condition = fields.take("TimerCondition", (value) =>
-    value === "never" ? undefined : text(value),
-  );
+  const daemon = fields.take("IsDaemon", boolean);
+  const exact = fields.take("ExactTiming", boolean);
+  const condition = fields.take("TimerCondition", text);
   return {
     subtitle: (
       <Fragment>
@@ -2229,7 +2348,9 @@ const agyScheduleView: ToolInputView = (fields) => {
         {max !== undefined && subtitleTag(`max ${max}`)}
         {daemon && subtitleTag("daemon")}
         {exact && subtitleTag("exact")}
-        {condition && subtitleTag(`cancel on ${condition}`)}
+        {condition &&
+          condition !== "never" &&
+          subtitleTag(`cancel on ${condition}`)}
       </Fragment>
     ),
     body: <Markdown text={prompt} />,
@@ -2270,9 +2391,9 @@ const agyDefineSubagentView: ToolInputView = (fields) => {
   if (name === undefined) return null;
   const description = fields.take("Description", text);
   const prompt = fields.take("SystemPrompt", text);
-  const write = fields.take("EnableWriteTools", oneOf(true));
-  const mcp = fields.take("EnableMCPTools", oneOf(true));
-  const subagents = fields.take("EnableSubagentTools", oneOf(true));
+  const write = fields.take("EnableWriteTools", boolean);
+  const mcp = fields.take("EnableMCPTools", boolean);
+  const subagents = fields.take("EnableSubagentTools", boolean);
   return {
     subtitle: (
       <Fragment>
@@ -2336,20 +2457,21 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     result: "confirmation",
   },
   "claude/Task": {
-    input: taskPromptView("subagent_type", "agent_type"),
+    input: taskPromptView(["subagent_type", "agent_type"]),
     result: "agent",
   },
   "claude/Agent": {
-    input: taskPromptView("agent_type", "agentType", true),
+    input: taskPromptView(["subagent_type", "agent_type", "agentType"], true),
     result: "agent",
   },
   "claude/WebSearch": { input: textSubtitle("query"), result: "remote" },
   "claude/WebFetch": { input: webFetchView, result: "remote" },
   "claude/Bash": { input: shellView("bash"), result: "command" },
   "claude/Read": { input: readView("file_path"), result: "local-read" },
-  "claude/Glob": { input: fileSearchView(), result: "local-read" },
-  "claude/Grep": { input: fileSearchView(), result: "local-read" },
+  "claude/Glob": { input: fileSearchView("claude"), result: "local-read" },
+  "claude/Grep": { input: fileSearchView("claude"), result: "local-read" },
   "claude/SendMessage": { input: sendMessageView, result: "confirmation" },
+  "claude/ToolSearch": { input: toolSearchView, result: "local-read" },
   "claude/Skill": { input: skillView, result: "confirmation" },
   "claude/TaskCreate": { input: taskCreateView, result: "confirmation" },
   "claude/TaskUpdate": { input: taskUpdateView, result: "confirmation" },
@@ -2366,13 +2488,13 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     result: "confirmation",
   },
   "copilot/task": {
-    input: taskPromptView("subagent_type", "agent_type"),
+    input: taskPromptView(["subagent_type", "agent_type"]),
     result: "agent",
   },
   "copilot/bash": { input: shellView(), result: "command" },
   "copilot/view": { input: copilotView, result: "local-read" },
-  "copilot/glob": { input: fileSearchView(), result: "local-read" },
-  "copilot/grep": { input: fileSearchView(), result: "local-read" },
+  "copilot/glob": { input: fileSearchView("copilot"), result: "local-read" },
+  "copilot/grep": { input: fileSearchView("copilot"), result: "local-read" },
   "copilot/report_intent": {
     input: textSubtitle("intent"),
     result: "confirmation",
@@ -2381,9 +2503,9 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   "pi/read": { input: readView("path"), result: "local-read" },
   "pi/write": { input: writeView("path"), result: "confirmation" },
   "pi/edit": { input: piEditView, result: "confirmation" },
-  "pi/grep": { input: fileSearchView(), result: "local-read" },
-  "pi/find": { input: fileSearchView(), result: "local-read" },
-  "pi/ls": { input: fileSearchView(true), result: "local-read" },
+  "pi/grep": { input: fileSearchView("pi"), result: "local-read" },
+  "pi/find": { input: fileSearchView("pi"), result: "local-read" },
+  "pi/ls": { input: fileSearchView("pi", true), result: "local-read" },
   "cydo:Bash": { input: shellView(), result: "command" },
   "cydo:UnsandboxedCommand": {
     input: shellView("unsandboxed"),
@@ -2391,8 +2513,11 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   },
   [cydoAskQuestionKey]: { input: askQuestionView, result: "folded" },
   "cydo:CreateTask": { input: createTaskView, result: "confirmation" },
-  "cydo:Ask": { input: markdownView("message"), result: "agent" },
-  "cydo:Answer": { input: markdownView("message"), result: "agent" },
+  "cydo:Ask": {
+    input: markdownView("message", undefined, "tid"),
+    result: "agent",
+  },
+  "cydo:Answer": { input: answerView, result: "agent" },
   "cydo:Request": { input: markdownView("message", "to"), result: "agent" },
   "cydo:Task": { input: taskSpecsView, result: "agent" },
   "cydo:Handoff": {

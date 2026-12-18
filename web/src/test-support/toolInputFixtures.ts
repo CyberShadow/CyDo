@@ -7,12 +7,13 @@ export interface ToolInputFixture {
   sample: Record<string, unknown>;
   nested?: string[];
   remainder?: string[];
+  emptyDefaults?: string[];
   derived?: Record<string, (value: unknown) => DerivedRendering | undefined>;
   ctx?: Parameters<typeof toolInputView>[4];
 }
 
 interface DerivedRendering {
-  selector: string;
+  selector?: string;
   text?: string;
   absent?: string;
 }
@@ -24,6 +25,12 @@ const tag = (text: string): DerivedRendering => ({
 
 const matchingTag = (accepted: unknown, label: string) => (value: unknown) =>
   value === accepted ? tag(label) : undefined;
+
+const hiddenText = (value: unknown): DerivedRendering | undefined =>
+  typeof value === "string" && value.trim() !== "" ? {} : undefined;
+
+const booleanTag = (label: string) => (value: unknown) =>
+  value === true ? tag(label) : value === false ? {} : undefined;
 
 const preview = (value: unknown): DerivedRendering | undefined =>
   typeof value === "string"
@@ -91,7 +98,7 @@ const questionMarkdown =
 
 const collaboration = {
   prompt: "Sample collaboration prompt",
-  receiverThreadIds: ["sample-receiver"],
+  receiverThreadIds: [],
   model: "sample-model",
   reasoningEffort: "sample-effort",
 };
@@ -174,7 +181,13 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
   "codex/wait": {
     name: "wait",
     driver: "codex",
-    sample: { cell_id: "sample-cell" },
+    sample: {
+      cell_id: "sample-cell",
+      yield_time_ms: 1500,
+      max_tokens: 20,
+      terminate: false,
+    },
+    derived: { yield_time_ms: timeout, terminate: booleanTag("terminate") },
   },
   "codex/subAgentActivity": {
     name: "subAgentActivity",
@@ -184,6 +197,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
       agentPath: "/sample/agent",
       agentThreadId: "sample-thread",
     },
+    derived: { agentThreadId: hiddenText },
   },
   "codex/spawnAgent": {
     name: "spawnAgent",
@@ -193,17 +207,19 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
   "codex/sendInput": {
     name: "sendInput",
     driver: "codex",
-    sample: collaboration,
+    sample: { prompt: "Sample follow-up prompt", receiverThreadIds: [] },
   },
   "codex/resumeAgent": {
     name: "resumeAgent",
     driver: "codex",
-    sample: collaboration,
+    sample: { receiverThreadIds: ["sample-receiver"] },
+    derived: { "receiverThreadIds.0": hiddenText },
   },
   "codex/closeAgent": {
     name: "closeAgent",
     driver: "codex",
-    sample: collaboration,
+    sample: { receiverThreadIds: ["sample-receiver"] },
+    derived: { "receiverThreadIds.0": hiddenText },
   },
   "codex/webSearch": {
     name: "webSearch",
@@ -237,7 +253,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     derived: {
       old_string: editSide(".diff-removed", "- "), // U1: empty diff side.
       new_string: editSide(".diff-added", "+ "), // U1: empty diff side.
-      replace_all: matchingTag(true, "all"), // U1: true shows the marker.
+      replace_all: booleanTag("all"), // U1: true shows the marker.
     },
   },
   "claude/Write": {
@@ -272,7 +288,8 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
   "claude/Agent": {
     name: "Agent",
     driver: "claude",
-    sample: { prompt: "Sample agent prompt", agent_type: "sample-agent" },
+    sample: { ...task, run_in_background: false },
+    derived: { run_in_background: booleanTag("background") },
   },
   "claude/WebSearch": {
     name: "WebSearch",
@@ -293,7 +310,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     sample: { ...shell, timeout: 12000, run_in_background: true },
     derived: {
       timeout, // U3: milliseconds can be displayed in seconds.
-      run_in_background: matchingTag(true, "background"), // U1: true shows the marker.
+      run_in_background: booleanTag("background"), // U1: true shows the marker.
     },
   },
   "claude/Read": {
@@ -308,7 +325,17 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     },
   },
   "claude/Glob": { name: "Glob", driver: "claude", sample: search },
-  "claude/Grep": { name: "Grep", driver: "claude", sample: search },
+  "claude/Grep": {
+    name: "Grep",
+    driver: "claude",
+    sample: { ...search, output_mode: "content", "-i": true, "-n": false },
+    derived: { "-i": booleanTag("-i"), "-n": booleanTag("-n") },
+  },
+  "claude/ToolSearch": {
+    name: "ToolSearch",
+    driver: "claude",
+    sample: { query: "sample query", max_results: 5 },
+  },
   "claude/SendMessage": {
     name: "SendMessage",
     driver: "claude",
@@ -322,6 +349,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     name: "Skill",
     driver: "claude",
     sample: { skill: "sample-skill", args: "sample arguments" },
+    emptyDefaults: ["args"],
   },
   "claude/TaskCreate": {
     name: "TaskCreate",
@@ -342,29 +370,14 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
       description: "Sample description",
       activeForm: "Running sample task",
     },
-    derived: {
-      status: (value) => {
-        switch (value) {
-          case "pending":
-            return { selector: ".todo-status.todo-pending", text: "○" };
-          case "in_progress":
-            return { selector: ".todo-status.todo-in_progress", text: "▶" };
-          case "completed":
-            return { selector: ".todo-status.todo-completed", text: "✓" };
-          case "deleted":
-            return { selector: ".field-value", text: "(deleted)" };
-          default:
-            return undefined;
-        }
-      },
-    },
   },
   "claude/TaskOutput": {
     name: "TaskOutput",
     driver: "claude",
     sample: { task_id: "sample-task", block: false, timeout: 23000 },
     derived: {
-      block: matchingTag(false, "non-blocking"), // U1: false shows the marker.
+      block: (value) =>
+        value === false ? tag("non-blocking") : value === true ? {} : undefined,
       timeout, // U3: milliseconds can be displayed in seconds.
     },
   },
@@ -409,7 +422,11 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     sample: { path: "/sample/view.txt", view_range: [17, 21] },
   },
   "copilot/glob": { name: "glob", driver: "copilot", sample: search },
-  "copilot/grep": { name: "grep", driver: "copilot", sample: search },
+  "copilot/grep": {
+    name: "grep",
+    driver: "copilot",
+    sample: { pattern: "sample-pattern", paths: ["/sample/a", "/sample/b"] },
+  },
   "copilot/report_intent": {
     name: "report_intent",
     driver: "copilot",
@@ -450,18 +467,30 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
   "agy/run_command": {
     name: "run_command",
     driver: "agy",
-    sample: { CommandLine: shell.command, toolSummary: "Echo sample" },
+    sample: {
+      CommandLine: shell.command,
+      WaitMsBeforeAsync: 5000,
+      toolSummary: "Echo sample",
+    },
+    derived: {
+      WaitMsBeforeAsync: (value) =>
+        typeof value === "number" ? {} : undefined,
+    },
   },
   "agy/read_file": {
     name: "read_file",
     driver: "agy",
-    sample: { Path: "/sample/read.txt", StartLine: 10, EndLine: 25 },
+    sample: { Path: "/sample/read.txt" },
   },
   "agy/write_file": {
     name: "write_file",
     driver: "agy",
-    sample: { Path: "/sample/write.txt", Content: "sample content\n" },
-    derived: { Content: nonEmptyPreview },
+    sample: {
+      Path: "/sample/write.txt",
+      Content: "sample content\n",
+      Overwrite: true,
+    },
+    derived: { Content: nonEmptyPreview, Overwrite: booleanTag("overwrite") },
   },
   "agy/edit_file": {
     name: "edit_file",
@@ -484,12 +513,12 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
   "agy/update_steps": {
     name: "update_steps",
     driver: "agy",
-    sample: { steps: [{ title: "Sample step", status: "failed" }] },
+    sample: { steps: [{ title: "Sample step", status: "done" }] },
     nested: ["steps.0"],
     derived: {
       "steps.0.status": (value) =>
-        value === "failed"
-          ? { selector: ".todo-status.todo-failed", text: "✗" }
+        value === "done"
+          ? { selector: ".todo-status.todo-completed", text: "✓" }
           : undefined,
     },
   },
@@ -501,7 +530,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
         {
           question: "Which sample color?",
           options: ["Sample blue", "Sample red"],
-          is_multi_select: true,
+          is_multi_select: false,
         },
       ],
     },
@@ -510,7 +539,9 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
       "questions.0.is_multi_select": (value) =>
         value === true
           ? { selector: ".ask-multi-hint", text: "Multiple selections allowed" }
-          : undefined,
+          : value === false
+            ? {}
+            : undefined,
     },
   },
   "agy/invoke_subagent": {
@@ -520,8 +551,15 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
       TypeName: "research",
       Role: "Sample Researcher",
       Prompt: "Sample subagent prompt",
-      Workspace: "branch",
-      Model: "flash",
+      Workspace: "inherit",
+    },
+    derived: {
+      Workspace: (value) =>
+        value === "inherit"
+          ? {}
+          : value === "branch" || value === "share"
+            ? tag(`${value} workspace`)
+            : undefined,
     },
   },
   "agy/send_message": {
@@ -542,7 +580,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
   "agy/manage_subagents": {
     name: "manage_subagents",
     driver: "agy",
-    sample: { Action: "kill", ConversationIds: ["sample-conversation-id"] },
+    sample: { Action: "list" },
   },
   "agy/schedule": {
     name: "schedule",
@@ -561,8 +599,8 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
         typeof value === "number" ? tag(`${value}s`) : undefined,
       MaxIterations: (value) =>
         typeof value === "number" ? tag(`max ${value}`) : undefined,
-      IsDaemon: matchingTag(true, "daemon"),
-      ExactTiming: matchingTag(true, "exact"),
+      IsDaemon: booleanTag("daemon"),
+      ExactTiming: booleanTag("exact"),
     },
   },
   "agy/generate_image": {
@@ -587,9 +625,9 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
       EnableSubagentTools: true,
     },
     derived: {
-      EnableWriteTools: matchingTag(true, "write"),
-      EnableMCPTools: matchingTag(true, "MCP"),
-      EnableSubagentTools: matchingTag(true, "subagents"),
+      EnableWriteTools: booleanTag("write"),
+      EnableMCPTools: booleanTag("MCP"),
+      EnableSubagentTools: booleanTag("subagents"),
     },
   },
   "cydo:Bash": { name: "Bash", toolServer: "cydo", sample: shell },
@@ -615,17 +653,29 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     sample: {
       title: "Sample title",
       prompt: "Sample task prompt",
+      entry_point: "sample-entry",
+      start: true,
+    },
+    emptyDefaults: ["title", "entry_point"],
+    derived: {
+      start: (value) =>
+        value === true
+          ? tag("started")
+          : value === false
+            ? tag("draft")
+            : undefined,
     },
   },
   "cydo:Ask": {
     name: "Ask",
     toolServer: "cydo",
-    sample: { message: "Sample question" },
+    sample: { message: "Sample question", tid: 12 },
+    derived: { tid: (value) => (typeof value === "number" ? {} : undefined) },
   },
   "cydo:Answer": {
     name: "Answer",
     toolServer: "cydo",
-    sample: { message: "Sample answer" },
+    sample: { message: "Sample answer", qid: 12 },
   },
   "cydo:Request": {
     name: "Request",
