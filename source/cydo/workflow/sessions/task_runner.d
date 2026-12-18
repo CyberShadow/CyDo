@@ -72,7 +72,7 @@ import cydo.domain.tasks.audience : TaskAudience, taskAudience;
 import cydo.workflow.workspace.worktree : linkCheckoutFiles, worktreeHeadStatus;
 import cydo.workflow.workspace.worktree_allocator : createWorktreeUnavailableReason;
 import cydo.domain.task_types.definition : OutputType, TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
-	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, resolveModelClass, waitUntilAllowed;
+	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, resolveModelClass, waitUntilAllowed, promptTemplateSource;
 import cydo.foundation.process : executeDetached;
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
@@ -2891,6 +2891,15 @@ public:
 		auto td = requireTask(tid, "History operation requires an existing task");
 		enforce(td.launch.nativeHistoryProfile.root.length == 0,
 			"Operation launch requires TaskData.launch to have been cleared");
+		if (destination.launch.source.history.agent.driver == AgentDriver.codex)
+		{
+			auto catalog = host_.taskTypeCatalog;
+			const audience = taskAudience(td, id => host_.getTask(id),
+				catalog.getTaskTypesForProject(td.projectPath),
+				catalog.getEntryPointsForProject(td.projectPath),
+				catalog.singletonsForProject(td.projectPath));
+			destination.launch.source.sessionConfig.agenticWaitGuidance = agenticWaitGuidance(td.projectPath, audience);
+		}
 		auto context = materializeLaunchPaths(td, destination.launch);
 		return TaskSessionLaunch(context.prepareProcessLaunch(), context.sessionConfig);
 	}
@@ -2973,6 +2982,17 @@ public:
 		return TaskSessionLaunch(processLaunch, context.sessionConfig, plan.allowPrivilegedTaskOverrides);
 	}
 
+	private string agenticWaitGuidance(string projectPath, TaskAudience audience)
+	{
+		import std.string : strip;
+
+		if (audience != TaskAudience.agentic)
+			return null;
+		auto guidance = promptTemplateSource(host_.taskTypeCatalog.promptSearchPath(projectPath),
+			"prompts/codex_agentic_waits.md").strip();
+		return guidance.length > 0 ? guidance : null;
+	}
+
 	private HistoryLaunchPlan planTaskSessionLaunch(const TaskData* td, TaskAgent selected,
 		TaskTypeDef* typeDef, GitMetadataSource gitMetadata, LaunchOwnership ownership, Nullable!string previewWorkspace,
 		HistoryOperationLaunchContext* destination, out UnsandboxedCommandExecution verdict,
@@ -3013,13 +3033,19 @@ public:
 		auto spec = launchModelSpec(td.workspace, selected.name.configured, taskAgent, typeDef, td.overrides);
 		sessionConfig.model = spec.model;
 		sessionConfig.effort = spec.effort;
-		if (rendersDeveloperPrompt && (typeDef !is null || !td.overrides.system_prompt_template.isNull))
-			sessionConfig.appendSystemPrompt = loadTaskTypeSystemPrompt(patched, taskTypes,
-				td.taskType, host_.taskTypeCatalog.promptSearchPath(td.projectPath),
-				taskAudience(td, id => host_.getTask(id), taskTypes, entryPoints, projectSingletons)
-					== TaskAudience.userFacing,
-				host_.currentConfig().suggestions, host_.outputPath(td), singletons: singletons,
-				sourceOverride: td.overrides.system_prompt_template);
+		// History children get their audience when their task row is materialized.
+		if (!historyChild)
+		{
+			const audience = taskAudience(td, id => host_.getTask(id), taskTypes, entryPoints, projectSingletons);
+			if (taskAgent.driver == AgentDriver.codex)
+				sessionConfig.agenticWaitGuidance = agenticWaitGuidance(td.projectPath, audience);
+			if (rendersDeveloperPrompt && (typeDef !is null || !td.overrides.system_prompt_template.isNull))
+				sessionConfig.appendSystemPrompt = loadTaskTypeSystemPrompt(patched, taskTypes,
+					td.taskType, host_.taskTypeCatalog.promptSearchPath(td.projectPath),
+					audience == TaskAudience.userFacing,
+					host_.currentConfig().suggestions, host_.outputPath(td), singletons: singletons,
+					sourceOverride: td.overrides.system_prompt_template);
+		}
 		sessionConfig.mcpSocketPath = host_.mcpSocketPath();
 
 		auto workDir = td.repoPath.length > 0 ? td.repoPath : null;
@@ -13294,4 +13320,95 @@ unittest
 			}
 		});
 	}
+}
+
+@("Launch planning loads Codex wait guidance for agentic tasks and their history copies")
+unittest
+{
+	import cydo.domain.task_types.definition : packagedTaskTypesPath;
+	import std.file : mkdirRecurse, readText, write;
+	import std.path : dirName;
+	import std.string : strip;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-agentic-wait-guidance", (GitMetadataLaunchFixture fixture) {
+		enum prompt = "prompts/codex_agentic_waits.md";
+		auto packaged = packagedTaskTypesPath();
+		auto defs = dirName(packaged);
+		auto shippedGuidance = readText(buildPath(defs, prompt)).strip;
+		assert(shippedGuidance.length > 0);
+		auto catalog = new TaskTypeCatalog(buildPath(fixture.root, "config"), defs, packaged, name => [name]);
+
+		TaskData[int] tasks;
+		void addTask(int tid, string type, int parent = 0, string relation = null, string entryPoint = null)
+		{
+			tasks[tid] = TaskData(tid, "local", fixture.linkedCheckout);
+			auto task = tid in tasks;
+			task.agentName = "codex";
+			task.taskType = type;
+			task.parentTid = parent;
+			task.relationType = relation;
+			task.entryPoint = entryPoint;
+		}
+		addTask(1, "conversation");
+		addTask(2, "conversation", 1, "subtask");
+		addTask(3, "integrator", 0, null, "integrator");
+		addTask(4, "conversation", 1, "fork");
+		addTask(5, "conversation", 2, "fork");
+		addTask(6, "conversation", 1, "subtask");
+		tasks[6].agentName = "claude";
+		addTask(7, "conversation", 1, "native-subagent");
+		tasks[7].resource.kind = TaskResourceKind.codex_thread;
+		addTask(8, "conversation", 7, "fork");
+
+		auto codex = new UnattachedExitTestCodexAgent;
+		auto claude = new LinkedWorktreeSandboxTestAgent;
+		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, unrestrictedLaunchTestSandbox(),
+			"", fixture.linkedCheckout, driver: AgentDriver.codex);
+		auto claudeRunner = gitMetadataTestRunner(&tasks, catalog, fixture, unrestrictedLaunchTestSandbox(),
+			"", fixture.linkedCheckout, driver: AgentDriver.claude);
+
+		string guidanceFor(int tid, bool operation = false)
+		{
+			auto task = tid in tasks;
+			auto selectedRunner = tid == 6 ? claudeRunner : runner;
+			Agent agent = tid == 6 ? cast(Agent) claude : codex;
+			auto type = catalog.getTaskTypesForProject(task.projectPath).byName(task.taskType);
+			auto launch = operation
+				? selectedRunner.prepareOperationSessionLaunch(tid, agent, type)
+				: selectedRunner.prepareTaskSessionLaunch(tid, agent, type);
+			scope (exit)
+			{
+				if (operation)
+					launchSandbox.cleanup(launch.processLaunch.sandbox);
+				else
+					selectedRunner.cleanupTaskLaunch(task);
+			}
+			return launch.sessionConfig.agenticWaitGuidance;
+		}
+
+		assert(guidanceFor(1) is null, "top-level conversation");
+		assert(guidanceFor(2) == shippedGuidance, "Codex subtask");
+		assert(guidanceFor(3) is null, "singleton");
+		assert(guidanceFor(4, true) is null, "fork of a conversation");
+		assert(guidanceFor(5, true) == shippedGuidance, "fork of a subtask");
+		assert(guidanceFor(6) is null, "non-Codex subtask");
+
+		HistoryOperationLaunchContext destination;
+		destination.history.agent = codex;
+		destination.agentName = testTaskAgent("codex", codex).name;
+		HistoryAccess source;
+		runner.captureHistoryOperationLaunch(1, source, destination, true);
+		auto nativeFork = runner.prepareHistoryOperationLaunch(8, destination);
+		scope (exit) launchSandbox.cleanup(nativeFork.processLaunch.sandbox);
+		assert(nativeFork.sessionConfig.agenticWaitGuidance == shippedGuidance
+			&& nativeFork.sessionConfig.agenticWaitGuidance == guidanceFor(8),
+			"a native child fork gets the same guidance on fork and cold resume");
+
+		auto overridePath = buildPath(fixture.linkedCheckout, ".cydo", "defs", prompt);
+		mkdirRecurse(dirName(overridePath));
+		write(overridePath, " \n\t");
+		catalog.reloadProjects();
+		assert(guidanceFor(2) is null, "blank project override");
+	});
 }

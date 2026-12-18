@@ -2431,6 +2431,7 @@
             CYDO_TEST_GIT_BIN = "${pkgs.git}/bin/git";
 
             CYDO_TEST_EXTERNAL = "1";
+            CYDO_TEST_CODEX_BIN = "${codex}/bin/codex";
             CYDO_TEST_CLAUDE_BIN = "${pkgs.claude-code}/bin/claude";
             CYDO_TEST_CLAUDE_SDK_INVENTORY = "${self.packages.${system}.claude-sdk-inventory}/inventory.json";
             CYDO_TEST_NIX_BIN = "${nixForUnitTests}/bin/nix";

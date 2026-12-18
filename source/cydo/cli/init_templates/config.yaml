@@ -996,6 +996,10 @@ workspaces: {}
 #     display_name: Codex
 #   custom-codex:
 #     driver: codex
+#     # Agentic Codex tasks (sub-tasks, excluding conversations and singletons)
+#     # replace Codex's 60-second blocking-wait guidance with prompts/codex_agentic_waits.md.
+#     # Override it in ~/.config/cydo/defs/ or a project's .cydo/defs/.
+#     # An empty file keeps Codex's stock prompt.
 #     display_name: Custom Codex
 #     sandbox:
 #       limits:

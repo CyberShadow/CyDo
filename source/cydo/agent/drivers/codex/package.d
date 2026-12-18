@@ -47,6 +47,7 @@ import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSess
 	PersistedHistoryBoundary, RewindResult, SessionConfig,
 	SessionMeta, oneShotFailure, ResourceLiveState, wholeSessionCapabilities;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
+import cydo.agent.drivers.codex.base_instructions : CodexModelCatalog, runCodexModelCatalog;
 import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
 import cydo.agent.drivers.codex.history : readThreadHistory;
 public import cydo.agent.drivers.codex.process : AppServerProcess;
@@ -199,6 +200,7 @@ class CodexAgent : DriverServedHistoryAgent
 {
 	private AppServerProcess[string] serverPool; // keyed by workspace+sandbox signature
 	private AppServerStartupGate[string] appServerStartupGates;
+	private Promise!CodexModelCatalog[string] catalogs;
 	private ModelSpec[string] modelAliasOverrides;
 	private string systemKeyword_;
 	private string lastMcpConfigPath_;
@@ -377,7 +379,8 @@ class CodexAgent : DriverServedHistoryAgent
 		// Build config override (reasoning summary + MCP tools).
 		auto configOverride = buildConfigOverride(mcpTid, config);
 
-		server.onReady(() {
+		void start(string baseInstructions)
+		{
 			if (!session.acceptsWork)
 				return;
 			void startFreshThread()
@@ -389,6 +392,8 @@ class CodexAgent : DriverServedHistoryAgent
 				tsp.sandbox = "danger-full-access";
 				if (devInstructions.length > 0)
 					tsp.developerInstructions = devInstructions;
+				// A live model switch keeps this text until the next resume.
+				tsp.baseInstructions = baseInstructions;
 				tsp.config = JSONFragment(configOverride);
 
 				session.startThread("thread/start", toJson(tsp), null, workDir);
@@ -405,6 +410,7 @@ class CodexAgent : DriverServedHistoryAgent
 				trp.sandbox = "danger-full-access";
 				if (devInstructions.length > 0)
 					trp.developerInstructions = devInstructions;
+				trp.baseInstructions = baseInstructions;
 				// The first turn/start carries the configured effort so a
 				// resident thread cannot keep a stale one.
 				trp.config = JSONFragment(configOverride);
@@ -413,6 +419,22 @@ class CodexAgent : DriverServedHistoryAgent
 			}
 			else
 				startFreshThread();
+		}
+
+		void fail(Exception e)
+		{
+			if (session.acceptsWork)
+				session.onThreadStartFailed(e);
+		}
+
+		server.onReady(() {
+			if (!session.acceptsWork)
+				return;
+			if (config.agenticWaitGuidance is null)
+				start(null);
+			else
+				agenticBaseInstructions(server, config, workDir)
+					.then(&start, &fail).ignoreResult();
 		}, &session.onThreadStartFailed);
 	}
 
@@ -549,7 +571,19 @@ class CodexAgent : DriverServedHistoryAgent
 			tfp.developerInstructions = buildDeveloperInstructions(childConfig.allowNativeSubagents);
 		}
 
-		server.onReady(() {
+		void fail(Exception e)
+		{
+			outcome.fulfill(ThreadForkOutcome(false, "", e.msg));
+		}
+
+		void sendFork(string baseInstructions)
+		{
+			if (!forkOwner.acceptsWork)
+			{
+				outcome.fulfill(ThreadForkOutcome(false, "", "Codex fork parent exited"));
+				return;
+			}
+			tfp.baseInstructions = baseInstructions;
 			server.sendRequest("thread/fork", toJson(tfp))
 				.then((JsonRpcResponse resp) {
 					ThreadStartResult result;
@@ -591,14 +625,46 @@ class CodexAgent : DriverServedHistoryAgent
 						}
 						outcome.fulfill(ThreadForkOutcome(true, result.thread.id, ""));
 					}).ignoreResult();
-				}, (Exception e) {
-					outcome.fulfill(ThreadForkOutcome(false, "", e.msg));
-				}).ignoreResult();
-		}, (Exception e) {
-			outcome.fulfill(ThreadForkOutcome(false, "", e.msg));
-		});
+				}, &fail).ignoreResult();
+		}
+
+		server.onReady(() {
+			if (turnId.length > 0 && childConfig.agenticWaitGuidance !is null && forkOwner.acceptsWork)
+				agenticBaseInstructions(server, childConfig, tfp.cwd)
+					.then(&sendFork, &fail).ignoreResult();
+			else
+				sendFork(null);
+		}, &fail);
 
 		return outcome;
+	}
+
+	private string codexBinary(ProcessLaunch launch)
+	{
+		return launch.executablePath.length > 0
+			? launch.executablePath
+			: executableName(launch.sandbox.env);
+	}
+
+	private Promise!CodexModelCatalog catalogFor(AppServerProcess server)
+	{
+		if (auto cached = server.poolKey in catalogs)
+			return *cached;
+		return catalogs[server.poolKey] = runCodexModelCatalog(server.modelCatalogLaunch());
+	}
+
+	private Promise!string agenticBaseInstructions(AppServerProcess server,
+		SessionConfig config, string cwd)
+	{
+		if (config.agenticWaitGuidance is null)
+			return resolve(cast(string) null);
+		auto model = codexRequestModel(config.model);
+		return catalogFor(server).then((CodexModelCatalog catalog) {
+			auto slug = model is null
+				? defaultModel((string method, string params) => server.sendRequest(method, params), cwd, {})
+				: resolve(model);
+			return slug.then((string selected) => catalog.agenticBaseInstructions(selected, config.agenticWaitGuidance));
+		});
 	}
 
 	private AppServerProcess getOrCreateServer(string poolKey, ProcessLaunch launch)
@@ -607,9 +673,7 @@ class CodexAgent : DriverServedHistoryAgent
 			if (!existing.dead)
 				return *existing;
 
-		auto codexBin = launch.executablePath.length > 0
-			? launch.executablePath
-			: executableName(launch.sandbox.env);
+		auto codexBin = codexBinary(launch);
 		// Disable Codex's "goals" feature. It gives the model goal tools, and
 		// an active goal makes Codex start turns on its own while idle, which
 		// breaks CyDo's ownership of turns (a waiting or blocked task must stay
@@ -620,13 +684,16 @@ class CodexAgent : DriverServedHistoryAgent
 			"app-server", "--listen", "stdio://"];
 		auto codexHome = launch.nativeHistoryProfile.root;
 		auto server = new AppServerProcess(SandboxInitLaunch(launch.wrapperPrefix, codexArgs, launch.bwrapIndex,
-			launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice));
+			launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice), poolKey);
 		serverPool[poolKey] = server;
 		AppServerStartupRequest startupRequest;
 		server.onShutdown_ = {
 			if (auto current = poolKey in serverPool)
 				if (*current is server)
+				{
 					serverPool.remove(poolKey);
+					catalogs.remove(poolKey);
+				}
 			cancelQueuedAppServerStartup(startupRequest);
 			if (auto gate = codexHome in appServerStartupGates)
 				if (auto active = (*gate).active)
@@ -726,6 +793,7 @@ class CodexAgent : DriverServedHistoryAgent
 	{
 		auto servers = serverPool.values;
 		serverPool = null;
+		catalogs = null;
 		foreach (server; servers)
 			if (mode == EndMode.terminate)
 				server.terminate();
@@ -12343,4 +12411,299 @@ unittest
 		assert(outcomes.length == 1 && !outcomes[0].ok && outcomes[0].threadId.length == 0
 			&& outcomes[0].error == "Codex fork parent exited", outcomes[0].error);
 	}
+}
+
+version (unittest) private final class AgenticInstructionsRpcFixture
+{
+	import cydo.agent.drivers.codex.base_instructions : CodexModelCatalog, interactiveWaitSentence;
+	import std.json : parseJSON;
+
+	enum guidance = "Wait once for the command to finish.";
+	enum model = "test-model";
+	enum stock = "Before\n- " ~ interactiveWaitSentence ~ "\nAfter";
+	enum patched = "Before\n- " ~ guidance ~ "\nAfter";
+
+	TestCodexConnection connection;
+	CodexAgent agent;
+	ProcessLaunch launch;
+	SessionConfig config;
+	Promise!CodexModelCatalog catalog;
+
+	this()
+	{
+		agent = new CodexAgent;
+		launch.executablePath = "unused-test-codex";
+		launch.workDir = "/test/workdir";
+		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "/test/codex-profile");
+		config.workspace = "local";
+		config.model = model;
+		config.agenticWaitGuidance = guidance;
+		seedServer();
+	}
+
+	AppServerProcess seedServer()
+	{
+		import cydo.foundation.testing : drainNextTicks;
+
+		auto env = ScopedEnv(["CODEX_API_KEY": cast(string) null, "OPENAI_API_KEY": null]);
+		connection = new TestCodexConnection;
+		AppServerProcess.spawnForTest = (string[] args) {
+			assert(args[0] == launch.executablePath);
+			return connection;
+		};
+		scope (exit) AppServerProcess.spawnForTest = null;
+
+		auto poolKey = agent.serverPoolKey(config.workspace, launch);
+		assert(poolKey !in agent.serverPool && poolKey !in agent.catalogs);
+		auto server = agent.getOrCreateServer(poolKey, launch);
+		respond("initialize", "{}");
+		drainNextTicks();
+		assert(server.state == AppServerProcess.State.ready);
+		agent.catalogs[poolKey] = catalog = new Promise!CodexModelCatalog;
+		return server;
+	}
+
+	void completeCatalog()
+	{
+		catalog.fulfill(new CodexModelCatalog(toJson(["models": [
+			["slug": model, "base_instructions": stock],
+		]])));
+	}
+
+	CodexSession start(string resume = null)
+	{
+		return cast(CodexSession) agent.createSession(31, resume, launch, config);
+	}
+
+	CodexSession openForkSource()
+	{
+		import cydo.foundation.testing : drainNextTicks;
+
+		auto sourceConfig = config;
+		sourceConfig.model = "source-model";
+		sourceConfig.agenticWaitGuidance = null;
+		auto owner = cast(CodexSession) agent.createSession(31, "source-thread", launch, sourceConfig);
+		respond("thread/resume", `{"thread":{"id":"source-thread"},"model":"source-model"}`);
+		drainNextTicks();
+		return owner;
+	}
+
+	auto takeParams(string method)
+	{
+		return parseJSON(connection.takeRequest(method).params.toJson());
+	}
+
+	void respond(string method, string result)
+	{
+		JsonRpcResponse reply;
+		reply.result = jsonParse!SO(result);
+		connection.respond(connection.takeRequest(method), reply);
+	}
+}
+
+@("Codex sends patched base instructions when starting an agentic thread")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new AgenticInstructionsRpcFixture;
+	f.completeCatalog();
+	f.start();
+	drainNextTicks();
+	assert(f.takeParams("thread/start")["baseInstructions"].str == f.patched);
+}
+
+@("Codex resends the same patched base instructions on every cold resume")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	enum threadId = "resume-thread";
+	auto f = new AgenticInstructionsRpcFixture;
+
+	string resumeAndClose(AppServerProcess server)
+	{
+		f.completeCatalog();
+		auto session = f.start(threadId);
+		assert(session.server is server);
+		drainNextTicks();
+
+		import std.json : parseJSON;
+
+		auto request = f.connection.takeRequest("thread/resume");
+		auto params = parseJSON(request.params.toJson());
+		assert(params["threadId"].str == threadId);
+		f.connection.respond(request,
+			oneShotPoolResult(`{"thread":{"id":"resume-thread"},"model":"test-model"}`));
+		drainNextTicks();
+		assert(session.currentThreadId == threadId);
+
+		session.end(EndMode.finishTurn);
+		f.respond("thread/unsubscribe", `{"status":"unsubscribed"}`);
+		f.connection.receiveThreadClosed(threadId);
+		drainNextTicks();
+		server.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+		assert(!session.alive && server.state == AppServerProcess.State.dead);
+		return params["baseInstructions"].str;
+	}
+
+	auto poolKey = f.agent.serverPoolKey(f.config.workspace, f.launch);
+	auto firstServer = f.agent.serverPool[poolKey];
+	auto firstText = resumeAndClose(firstServer);
+	assert(poolKey !in f.agent.serverPool && poolKey !in f.agent.catalogs,
+		"retiring the owning server must evict its cached catalog");
+	auto nextServer = f.seedServer();
+	assert(nextServer !is firstServer);
+	assert(firstText == f.patched);
+	assert(resumeAndClose(nextServer) == firstText);
+}
+
+@("Codex start and resume omit base instructions without guidance")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (resume; [null, "resume-thread"])
+	{
+		auto f = new AgenticInstructionsRpcFixture;
+		f.config.agenticWaitGuidance = null;
+		f.start(resume);
+		drainNextTicks();
+		assert("baseInstructions" !in f.takeParams(resume is null ? "thread/start" : "thread/resume").object);
+	}
+}
+
+@("Codex forks send patched base instructions for an agentic turn boundary")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	import std.typecons : tuple;
+
+	foreach (testCase; [tuple(true, "source-turn"), tuple(false, "source-turn"),
+		tuple(true, cast(string) null)])
+	{
+		auto f = new AgenticInstructionsRpcFixture;
+		auto owner = f.openForkSource();
+		const withGuidance = testCase[0];
+		auto turnId = testCase[1];
+		f.config.agenticWaitGuidance = withGuidance ? f.guidance : null;
+		const expectsInstructions = withGuidance && turnId !is null;
+		if (expectsInstructions)
+			f.completeCatalog();
+		f.agent.forkSession(owner, 32, "source-thread", turnId,
+			HistoryBoundaryKind.agent_turn, f.launch, f.config).ignoreResult();
+		drainNextTicks();
+		auto params = f.takeParams("thread/fork");
+		if (expectsInstructions)
+			assert(params["baseInstructions"].str == f.patched);
+		else
+			assert("baseInstructions" !in params.object);
+	}
+}
+
+@("A fork from an attached Codex thread uses the owning server's catalog")
+unittest
+{
+	import cydo.agent.contract : ResourceRunState;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new AgenticInstructionsRpcFixture;
+	f.completeCatalog();
+	auto owner = f.openForkSource();
+	auto child = cast(CodexSession) owner.attachResource(ResourceDiscovery(
+		TaskResource(TaskResourceKind.codex_thread, "native-child"), owner.currentThreadId,
+		runState: ResourceRunState.finished));
+
+	auto destination = f.launch;
+	destination.executablePath = "different-test-codex";
+	f.agent.forkSession(child, 32, "native-child", "child-turn",
+		HistoryBoundaryKind.agent_turn, destination, f.config).ignoreResult();
+	drainNextTicks();
+	auto params = f.takeParams("thread/fork");
+	assert(params["threadId"].str == "native-child");
+	assert(params["baseInstructions"].str == f.patched);
+}
+
+@("Codex starts with stock instructions when its model is absent from the catalog")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new AgenticInstructionsRpcFixture;
+	f.config.model = "unlisted-model";
+	f.completeCatalog();
+	f.start();
+	drainNextTicks();
+	assert("baseInstructions" !in f.takeParams("thread/start").object);
+}
+
+@("Codex patches its default model's instructions while leaving the start model implicit")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new AgenticInstructionsRpcFixture;
+	f.config.model = null;
+	f.completeCatalog();
+	f.start();
+	drainNextTicks();
+	f.respond("config/read", `{"config":{"model":null}}`);
+	drainNextTicks();
+	f.respond("model/list", `{"data":[{"model":"test-model","isDefault":true}]}`);
+	drainNextTicks();
+	auto params = f.takeParams("thread/start");
+	assert("model" !in params.object);
+	assert(params["baseInstructions"].str == f.patched);
+}
+
+@("Codex fails session startup when the base instructions catalog is rejected")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new AgenticInstructionsRpcFixture;
+	auto session = f.start();
+	EndingCause[] endings;
+	session.onEnding = (EndingCause cause, string reason) { endings ~= cause; };
+	f.catalog.reject(new Exception("catalog failed"));
+	drainNextTicks();
+	assert(endings == [EndingCause.startupFailed]);
+	assert(session.startupFailure == "catalog failed");
+	assert(f.connection.sentMessages.length == 0);
+}
+
+@("Codex fails a fork when the base instructions catalog is rejected")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new AgenticInstructionsRpcFixture;
+	auto owner = f.openForkSource();
+	bool failed;
+	f.agent.forkSession(owner, 32, "source-thread", "source-turn",
+		HistoryBoundaryKind.agent_turn, f.launch, f.config)
+		.then((ThreadForkOutcome outcome) {
+			assert(!outcome.ok && outcome.error == "catalog failed");
+			failed = true;
+		}, (Exception e) { assert(false, e.msg); }).ignoreResult();
+	f.catalog.reject(new Exception("catalog failed"));
+	drainNextTicks();
+	assert(failed && f.connection.sentMessages.length == 0);
+}
+
+@("Codex does not start a thread after the session ends while waiting for instructions")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new AgenticInstructionsRpcFixture;
+	auto session = f.start();
+	drainNextTicks();
+	assert(f.connection.sentMessages.length == 0);
+	session.end(EndMode.finishTurn);
+	f.completeCatalog();
+	drainNextTicks();
+	assert(f.connection.sentMessages.length == 0);
 }

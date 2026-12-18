@@ -112,6 +112,7 @@ struct ThreadStartParams
 	string approvalPolicy;
 	string sandbox;
 	@JSONOptional string developerInstructions;
+	@JSONOptional string baseInstructions;
 	@JSONOptional JSONFragment config;
 	@JSONOptional bool ephemeral;
 }
@@ -126,6 +127,7 @@ struct ThreadResumeParams
 	@JSONOptional string approvalPolicy;
 	@JSONOptional string sandbox;
 	@JSONOptional string developerInstructions;
+	@JSONOptional string baseInstructions;
 	@JSONOptional JSONFragment config;
 }
 
@@ -141,6 +143,7 @@ struct ThreadForkParams
 	@JSONOptional string approvalPolicy;
 	@JSONOptional string sandbox;
 	@JSONOptional string developerInstructions;
+	@JSONOptional string baseInstructions;
 	@JSONOptional JSONFragment config;
 }
 

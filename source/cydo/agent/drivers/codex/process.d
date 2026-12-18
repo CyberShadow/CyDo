@@ -45,6 +45,7 @@ package struct ThreadRelease
 class AppServerProcess : NativeRunHost
 {
 	private SandboxInitLaunch launch;
+	package immutable string poolKey;
 	private AgentProcess process;
 	private AgentRpcCodec codec;
 	private CodexServerRouter router;
@@ -311,9 +312,22 @@ class AppServerProcess : NativeRunHost
 		settleStoppedTrees();
 	}
 
-	this(SandboxInitLaunch launch)
+	this(SandboxInitLaunch launch, string poolKey)
 	{
 		this.launch = launch;
+		this.poolKey = poolKey;
+	}
+
+	version (unittest) this(SandboxInitLaunch launch)
+	{
+		this(launch, null);
+	}
+
+	package SandboxInitLaunch modelCatalogLaunch()
+	{
+		auto commandLaunch = launch;
+		commandLaunch.command = [launch.command[0], "debug", "models"];
+		return commandLaunch;
 	}
 
 	version (unittest) package static IConnection delegate(string[]) spawnForTest;

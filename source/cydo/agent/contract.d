@@ -36,6 +36,7 @@ struct SessionConfig
 	string agentName;          /// User-chosen agent name (config key) — populates SessionInitEvent.agent_name
 	string mcpSocketPath;      /// Absolute path to the backend's UNIX socket for MCP proxy
 	PermissionSettings permissions; /// How the workspace decides on tool calls
+	string agenticWaitGuidance; /// Codex: replaces the base prompt's 60-second wait limit in agentic tasks; null = stock base prompt
 }
 
 /// Result from a rewindFiles call.
