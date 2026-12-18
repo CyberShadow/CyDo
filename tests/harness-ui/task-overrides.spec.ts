@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "fs";
+import type { WsMessage } from "../../web/src/protocol";
 import {
   assistantText,
   enterSession,
@@ -13,8 +14,8 @@ import {
   killResumableTask,
   killTask,
 } from "./fixtures";
-type CaptureRecord = { model: string; userText: string | null };
 
+type CaptureRecord = { model: string; userText: string | null };
 function captureRecords(path: string): CaptureRecord[] {
   if (!existsSync(path)) return [];
   return readFileSync(path, "utf8")
@@ -805,27 +806,36 @@ test("a rejected pre-dispatch title keeps the text chosen at Send", async ({
   await page.locator(".btn-send:visible").click();
   await expect.poll(() => outgoingMessages).toEqual([original]);
 });
-
 // The peer-start race uses the Claude submission path.
 test(
   "a peer start preserves this tab's waiting Send",
   { tag: "@claude-only" },
-  async ({ page, context }) => {
-    type WsMessage = import("../../web/src/protocol").WsMessage;
+  async ({ page, context, agentType }) => {
     const original = "This message was waiting to send";
     const peerText = "Start this task in the peer tab";
     const checkpointTitle = "Title after the peer start";
     const laterTitle = "Title after history is visible";
     let titleWriteId: string | undefined;
-    let release: (() => void) | undefined;
+    let heldOriginalFrames: (() => void)[] | undefined = [];
+    let sawDraftTitleResult = false;
     let sawLaterWrite = false;
-    let originalSockets = 0;
     const outgoing: Pick<WsMessage, "correlation_id" | "content">[] = [];
     let peerSubmission: (typeof outgoing)[number] | undefined;
+    let heldPeerFrames: (() => void)[] | undefined = [];
+    let sawDuplicate = false;
+    const historyErrors: string[] = [];
+    const watchHistoryErrors = (tab: typeof page) => {
+      const recordHistoryError = (message: string) => {
+        if (/Invalid history sequence|does not match user message/.test(message))
+          historyErrors.push(message);
+      };
+      tab.on("pageerror", (error) => recordHistoryError(error.message));
+      tab.on("console", (message) => recordHistoryError(message.text()));
+    };
+    watchHistoryErrors(page);
     await page.routeWebSocket(
       (url) => url.pathname === "/_/ws",
       (socket) => {
-        originalSockets++;
         const server = socket.connectToServer();
         socket.onMessage((raw) => {
           const msg: WsMessage = JSON.parse(raw.toString());
@@ -838,7 +848,12 @@ test(
               correlation_id: msg.correlation_id,
               content: msg.content,
             });
-          server.send(raw);
+          if (
+            heldOriginalFrames &&
+            (heldOriginalFrames.length > 0 || msg.type === "set_task_title")
+          )
+            heldOriginalFrames.push(() => server.send(raw));
+          else server.send(raw);
         });
         server.onMessage((raw) => {
           const msg = JSON.parse(raw.toString());
@@ -846,8 +861,13 @@ test(
             msg.type === "task_write_result" &&
             msg.correlation_id === titleWriteId
           )
-            release = () => socket.send(raw);
-          else socket.send(raw);
+            sawDraftTitleResult = true;
+          if (
+            msg.type === "cydo/submission_duplicate" &&
+            msg.browser_nonce === peerSubmission?.correlation_id
+          )
+            sawDuplicate = true;
+          socket.send(raw);
         });
       },
     );
@@ -860,12 +880,13 @@ test(
     await page
       .getByRole("textbox", { name: "Title", exact: true })
       .fill("Waiting title");
-    await expect.poll(() => release !== undefined).toBe(true);
+    await expect.poll(() => heldOriginalFrames!.length).toBeGreaterThan(0);
     await taskDetailsToggle(page).click();
     await page.locator(".btn-send:visible").click();
     await expect(composer).toBeDisabled();
 
     const peer = await context.newPage();
+    watchHistoryErrors(peer);
     await peer.routeWebSocket(
       (url) => url.pathname === "/_/ws",
       (socket) => {
@@ -879,6 +900,17 @@ test(
             };
           server.send(raw);
         });
+        // Keep the shared outbox entry pending by delaying peer receipts.
+        server.onMessage((raw) => {
+          if (
+            heldPeerFrames &&
+            (heldPeerFrames.length > 0 ||
+              (peerSubmission &&
+                raw.toString().includes(peerSubmission.correlation_id)))
+          )
+            heldPeerFrames.push(() => socket.send(raw));
+          else socket.send(raw);
+        });
       },
     );
     await peer.goto(page.url());
@@ -888,9 +920,25 @@ test(
       "The task was started from another tab. This message was not sent.",
     );
     await expect(composer).toHaveValue(original);
-    release!();
+    expect(sawDraftTitleResult).toBe(false);
+    const originalFramesToRelease = heldOriginalFrames!;
+    heldOriginalFrames = undefined;
+    for (const deliver of originalFramesToRelease) deliver();
+    await expect.poll(() => sawDraftTitleResult).toBe(true);
+    await expect.poll(() => heldPeerFrames!.length).toBeGreaterThan(0);
+    await expect
+      .poll(() =>
+        outgoing.some(
+          (frame) => frame.correlation_id === peerSubmission?.correlation_id,
+        ),
+      )
+      .toBe(true);
+    const framesToRelease = heldPeerFrames!;
+    heldPeerFrames = undefined;
+    for (const deliver of framesToRelease) deliver();
+    await expect.poll(() => sawDuplicate).toBe(true);
 
-    // The title result on this socket follows the released draft title result.
+    // The next title result checkpoints handling of the draft title result.
     await error.getByRole("button", { name: "Dismiss" }).click();
     const titleButton = page.locator("button.task-bar-title:visible");
     const titleInput = page.getByRole("textbox", { name: "Title", exact: true });
@@ -903,7 +951,7 @@ test(
     await expect(composer).toHaveValue(original);
 
     await expect(assistantText(page, peerText)).toBeVisible({
-      timeout: responseTimeout("claude"),
+      timeout: responseTimeout(agentType),
     });
     await flushRendering(page);
     // Observe a later outgoing frame on the same socket before checking Sends.
@@ -911,17 +959,31 @@ test(
     await titleInput.fill(laterTitle);
     await saveTitle.click();
     await expect.poll(() => sawLaterWrite).toBe(true);
-    expect(originalSockets).toBe(1);
+    await expect(composer).toHaveValue(original);
     expect(peerSubmission).toEqual({
       correlation_id: expect.any(String),
       content: [{ type: "text", text: peerText }],
     });
+    expect(
+      outgoing.filter((frame) =>
+        JSON.stringify(frame.content).includes(original),
+      ),
+    ).toEqual([]);
     for (const frame of outgoing) expect(frame).toEqual(peerSubmission);
+
+    await expect(assistantText(peer, peerText)).toBeVisible({
+      timeout: responseTimeout(agentType),
+    });
+    expect(historyErrors).toEqual([]);
+    console.log(
+      `Original tab replayed ${peerSubmission!.correlation_id} and received cydo/submission_duplicate. Both tabs displayed the peer reply without history errors.`,
+    );
 
     await peer.reload();
     const history = peer.locator(".message.user-message:visible");
     await expect(history).toHaveCount(1);
     await expect(history).toContainText(peerText);
+    expect(historyErrors).toEqual([]);
   },
 );
 
