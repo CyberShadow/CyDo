@@ -36,7 +36,7 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 	auto runningResource = td.resource.isVirtual && td.isRunning(alive);
 	const inputState = sessionInput.isNull ? TaskInputState.stopped
 		: sessionEnding ? TaskInputState.busy : sessionInput.get.to!string.to!TaskInputState;
-	return TaskListEntry(td.tid, alive, inputState,
+	return TaskListEntry(td.tid, td.agentSessionId.length ? td.agentSessionId : "", alive, inputState,
 		td.agentSessionId.length > 0 && !alive && td.status != "importable",
 		browseOnly, td.agentBound, td.firstSubmissionAccepted,
 		td.processing || runningResource, td.ending, td.turns.endRequested, canKill, Nullable!string(killScope), td.paused, Nullable!string(pauseUnavailable), td.needsAttention, td.hasPendingQuestion, td.notificationBody,
@@ -67,10 +67,13 @@ unittest
 
 unittest
 {
+	import std.json : parseJSON;
+
 	auto task = TaskData(1, "local", "/workspace/project");
 	auto draft = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 	assert(!draft.agent_bound && !draft.first_submission_accepted);
 	assert(draft.input_state == "stopped");
+	assert(parseJSON(toJson(draft))["agent_session_id"].str == "");
 
 	task.launch.nativeHistoryProfile.root = "/task-profile";
 	auto launching = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, sessionInput: Nullable!InputState(InputState.starting));
@@ -88,6 +91,7 @@ unittest
 	auto running = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, sessionInput: Nullable!InputState(InputState.ready));
 	assert(running.agent_bound && !running.resumable && running.first_submission_accepted);
 	assert(running.input_state == "ready");
+	assert(running.agent_session_id == task.agentSessionId);
 	auto busy = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init,
 		sessionInput: Nullable!InputState(InputState.busy));
 	assert(busy.input_state == "busy");
@@ -96,6 +100,7 @@ unittest
 	assert(ending.input_state == "busy");
 	auto stopped = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
 	assert(stopped.agent_bound && stopped.resumable);
+	assert(stopped.agent_session_id == task.agentSessionId);
 }
 
 unittest
@@ -562,7 +567,7 @@ unittest
 
 
 	auto exact = buildTasksList([entry(1, 0, false, false, TaskStatus.completed, 2)], true);
-	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"input_state":"stopped","resumable":false,"browse_only":false,"agent_bound":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"paused":false,"pause_unavailable":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_agent":null,"archived":false,"archiving":false,"draft":null,"draft_rev":0,"outbox":[],"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false},"resource_id":null,"resource_missing":false,"tool_use_id":null}]}`,
+	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"agent_session_id":"","alive":false,"input_state":"stopped","resumable":false,"browse_only":false,"agent_bound":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"paused":false,"pause_unavailable":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_agent":null,"archived":false,"archiving":false,"draft":null,"draft_rev":0,"outbox":[],"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false},"resource_id":null,"resource_missing":false,"tool_use_id":null}]}`,
 		exact);
 	assert(!exact.canFind(`"stage"`), exact);
 	assert(buildTasksList([], false).canFind(`"complete":false`));

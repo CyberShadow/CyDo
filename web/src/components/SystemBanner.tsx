@@ -8,7 +8,7 @@ import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConnectionStatus } from "../connection";
 import type { CompactOperation } from "../protocol";
 import type { KillScope } from "../generated/protocol";
-import type { SessionInfo } from "../types";
+import type { SessionInfo, TaskState } from "../types";
 import type { Theme } from "../useTheme";
 import fileViewerIcon from "../icons/file-viewer.svg?raw";
 import outlineIcon from "../icons/outline.svg?raw";
@@ -38,6 +38,7 @@ function actionIcon(icon: string) {
 interface Props {
   isActive?: boolean;
   sessionInfo?: SessionInfo | null;
+  agent_session_id?: TaskState["agent_session_id"];
   livePermissionMode?: string;
   tid?: number;
   createdByTid?: number;
@@ -111,6 +112,7 @@ export function isCompactingStatus(status: string): boolean {
 export const SystemBanner = memo(function SystemBanner({
   isActive = true,
   sessionInfo,
+  agent_session_id,
   livePermissionMode,
   tid,
   createdByTid,
@@ -509,6 +511,7 @@ export const SystemBanner = memo(function SystemBanner({
           agentDisplayName={agentDisplayName}
           poolAgentLabel={poolAgentLabel}
           sessionInfo={sessionInfo}
+          agent_session_id={agent_session_id}
           livePermissionMode={livePermissionMode}
           taskType={taskType}
           entryPoint={entryPoint}

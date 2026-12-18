@@ -51,6 +51,7 @@ export function taskListEntry(
     task_type: "",
     entry_point: "",
     agent_name: "",
+    agent_session_id: "",
     driver: null,
     runtime_driver: null,
     usage_agent: "",

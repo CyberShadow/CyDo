@@ -5,6 +5,7 @@ import type {
   AgentDialogMessage,
   AskData,
   HistoryOutlineEntry,
+  TaskListEntry,
 } from "./generated/protocol";
 import type { StoredSubmissions } from "./storedSubmissions";
 // Shared display types for the UI.
@@ -484,6 +485,7 @@ export interface TaskState {
   workspace?: string;
   projectPath?: string;
   effectiveCwd?: string;
+  agent_session_id: TaskListEntry["agent_session_id"];
   /** Parent task ID (0 or undefined = no parent). */
   parentTid?: number;
   resourceKind?: Exclude<TaskResourceKind, "whole_session">;
@@ -599,6 +601,7 @@ export function makeTaskState(
     lastStderrRowId: undefined,
     replacementEvents: sharedEmptyMap,
     sessionInfo: null,
+    agent_session_id: "",
     sessionStatus: null,
     compactOutputChars: null,
     turnWorking: false,

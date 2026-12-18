@@ -2121,6 +2121,8 @@ enum TaskInputState : string
 struct TaskListEntry
 {
 	int tid;
+	@WireSemantics("The driver's native session or thread identifier used to resume the native session, such as a Claude session UUID. Empty until assigned by the agent.")
+	string agent_session_id = "";
 	bool alive;
 	TaskInputState input_state;
 	bool resumable;

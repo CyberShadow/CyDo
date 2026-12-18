@@ -882,11 +882,10 @@ class App
 			allocatePoolMember: &allocatePoolMember,
 			setAgentSessionId: (int tid, string agentSessionId) {
 				persistence.setAgentSessionId(tid, agentSessionId);
+				taskList.broadcastTaskUpdate(tid);
 			},
 			nativeSessionOwnershipChanged: &publishImportOwnershipChange,
-			broadcastTask: (int tid, TranslatedEvent ev) {
-				historyPipeline.broadcastTask(tid, ev);
-			},
+			broadcastTask: &historyPipeline.broadcastTask,
 			appendTaskEvent: &historyPipeline.appendTaskEvent,
 			discoverResource: &taskResources.discoverLive,
 			resourceTids: &taskResources.tids,

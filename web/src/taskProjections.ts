@@ -89,6 +89,7 @@ function hasOrdinaryDraft(task: TaskState) {
 
 export function taskSummary(task: TaskState) {
   return {
+    agent_session_id: task.agent_session_id,
     uuid: task.uuid,
     tid: task.tid,
     title: task.title,
@@ -391,6 +392,7 @@ export function sessionChrome(task: TaskState) {
     effectiveCwd: task.effectiveCwd,
     resumable: task.resumable,
     sessionInfo: task.sessionInfo,
+    agent_session_id: task.agent_session_id,
     livePermissionMode: task.livePermissionMode,
     status: task.status,
     taskType: task.taskType,

@@ -837,6 +837,56 @@ describe("SearchPopup", () => {
     expect(resultLinks()).toEqual([]);
   });
 
+  it.each(["project", "workspace"])(
+    "pins all exact session ID matches in sort order despite %s, archive and sub-task filters",
+    (scope) => {
+      localStorage.setItem("searchScope", scope);
+      const sessionId = "native-thread-alpha";
+      mount(
+        taskMap(
+          scopedTask(1, { title: `Notes for ${sessionId}`, lastActive: 30 }),
+          scopedTask(2, {
+            agent_session_id: sessionId,
+            archived: true,
+            lastActive: 10,
+          }),
+          scopedTask(3, {
+            agent_session_id: sessionId,
+            parentTid: 1,
+            lastActive: 20,
+          }),
+          scopedTask(4, {
+            agent_session_id: sessionId,
+            workspace: "other",
+            lastActive: 15,
+          }),
+        ),
+        true,
+        projectContext,
+      );
+
+      expect(resultLinks()).toEqual(["/task/1"]);
+      search(`  ${sessionId}  `);
+      expect(resultLinks()).toEqual([
+        "/task/3",
+        "/task/4",
+        "/task/2",
+        "/task/1",
+      ]);
+    },
+  );
+
+  it("finds a task by its full session ID and ignores a partial ID", () => {
+    const sessionId = "native-thread-alpha";
+    mount(taskMap(scopedTask(1, { agent_session_id: sessionId })), true);
+
+    search(sessionId);
+    expect(resultLinks()).toEqual(["/task/1"]);
+
+    search("native-thread");
+    expect(resultLinks()).toEqual([]);
+  });
+
   it("pins the exact task ID ahead of newer partial matches when results are capped", () => {
     const tasks = makeTasks(151, {
       tid: (index) => (index === 0 ? 5 : index * 10 + 5),

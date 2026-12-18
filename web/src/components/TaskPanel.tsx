@@ -6,20 +6,32 @@ import type { ComponentChildren, Ref } from "preact";
 import { useId, useState } from "preact/hooks";
 import editIcon from "../icons/edit.svg?raw";
 import type { SessionInfo } from "../types";
-import type { CompactOperation } from "../protocol";
+import type { CompactOperation, TaskListEntry } from "../protocol";
 import { CompactAction } from "./CompactAction";
 import { useCopyFeedback } from "./CopyButton";
 
 export function TaskId({ tid }: { tid: number }) {
-  const { copied, copyFailed, onClick } = useCopyFeedback(String(tid));
+  return <CopyId value={String(tid)} label={`#${tid}`} title="Copy task ID" />;
+}
+
+function CopyId({
+  value,
+  label = value,
+  title,
+}: {
+  value: string;
+  label?: string;
+  title: string;
+}) {
+  const { copied, copyFailed, onClick } = useCopyFeedback(value);
   return (
     <button
       type="button"
       class="task-bar-id"
       onClick={onClick}
-      title={copyFailed ? "Copy failed" : copied ? "Copied!" : "Copy task ID"}
+      title={copyFailed ? "Copy failed" : copied ? "Copied!" : title}
     >
-      <span>#{tid}</span>
+      <span>{label}</span>
       {copied && (
         <span
           class="action-icon"
@@ -52,6 +64,7 @@ interface Props {
   taskType?: string;
   entryPoint?: string;
   sessionInfo?: SessionInfo | null;
+  agent_session_id?: TaskListEntry["agent_session_id"];
   livePermissionMode?: string;
   cost?: number;
   createdAt?: number;
@@ -84,6 +97,7 @@ export function TaskPanel({
   taskType,
   entryPoint,
   sessionInfo,
+  agent_session_id,
   livePermissionMode,
   cost,
   createdAt,
@@ -272,6 +286,14 @@ export function TaskPanel({
                 <dd>{entryPoint}</dd>
               </div>
             )}
+            {agent_session_id && (
+              <div class="task-panel-row">
+                <dt>Session ID</dt>
+                <dd>
+                  <CopyId value={agent_session_id} title="Copy session ID" />
+                </dd>
+              </div>
+            )}
             {cost !== undefined && (
               <div class="task-panel-row">
                 <dt>Cost</dt>
@@ -295,10 +317,6 @@ export function TaskPanel({
             <details>
               <summary>Session</summary>
               <dl class="task-panel-info task-panel-details">
-                <div class="task-panel-row">
-                  <dt>Session ID</dt>
-                  <dd>{sessionInfo.sessionId}</dd>
-                </div>
                 {sessionInfo.version && (
                   <div class="task-panel-row">
                     <dt>Version</dt>

@@ -55,6 +55,7 @@ export function selectSearchResults<
   TaskWithTid extends Pick<
     TaskState,
     | "tid"
+    | "agent_session_id"
     | "title"
     | "status"
     | "serverDraft"
@@ -84,14 +85,18 @@ export function selectSearchResults<
   if (scope === "project" && context!.projectPath === null)
     throw new Error("Project search requires a project path");
 
-  const q = query.toLowerCase();
-  const exactTid = /^\d+$/.test(query) ? Number(query) : null;
-  let exact: TaskWithTid | undefined;
+  const trimmedQuery = query.trim();
+  const q = trimmedQuery.toLowerCase();
+  const exactTid = /^\d+$/.test(trimmedQuery) ? Number(trimmedQuery) : null;
+  const exact: TaskWithTid[] = [];
   const shown: TaskWithTid[] = [];
   let total = 0;
   for (const task of sortedTasks) {
-    if (task.tid === exactTid) {
-      exact = task;
+    if (
+      task.tid === exactTid ||
+      (trimmedQuery && task.agent_session_id === trimmedQuery)
+    ) {
+      exact.push(task);
       continue;
     }
     if (task.parentTid && !includeSubtasks) continue;
@@ -117,12 +122,11 @@ export function selectSearchResults<
     total++;
     if (shown.length < MAX_RESULTS) shown.push(task);
   }
-  if (exact) {
-    shown.unshift(exact);
-    total++;
-    if (shown.length > MAX_RESULTS) shown.pop();
-  }
-  return { shown, hiddenCount: total - shown.length };
+  const results = [
+    ...exact,
+    ...shown.slice(0, Math.max(0, MAX_RESULTS - exact.length)),
+  ];
+  return { shown: results, hiddenCount: total + exact.length - results.length };
 }
 
 export function SearchPopup({

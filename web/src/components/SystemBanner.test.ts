@@ -1144,7 +1144,6 @@ describe("task bar", () => {
     const session = panel.querySelector("details")!;
     expect(session.querySelector("summary")?.textContent).toBe("Session");
     for (const value of [
-      "session-42",
       "1.0.0",
       "/worktree",
       "acceptEdits",

@@ -784,6 +784,37 @@ it("disables approving a retry in a live browse-only task", () => {
   expect(button?.title).toBe(BROWSE_ONLY_REASON);
 });
 
+it.each([
+  { sessionId: "native-thread-alpha", expected: ["native-thread-alpha"] },
+  { sessionId: "", expected: [] },
+])(
+  "shows a Session ID row only for an assigned ID on an idle task ($sessionId)",
+  ({ sessionId, expected }) => {
+    const root = roots.create();
+    roots.render(
+      session(
+        {
+          alive: false,
+          sessionInfo: null,
+          agent_session_id: sessionId,
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        { initiallyOpenSettings: true },
+      ),
+      root,
+    );
+
+    const info = root.querySelector(".task-panel-info")!;
+    const values = [...info.querySelectorAll("dt")]
+      .filter((label) => label.textContent === "Session ID")
+      .map((label) => label.nextElementSibling?.textContent);
+    expect(values).toEqual(expected);
+  },
+);
+
 it("shows the pool assignment label until the task has a concrete agent", () => {
   const root = roots.create();
   const member = agentInfoEntry({

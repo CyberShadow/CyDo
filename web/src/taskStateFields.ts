@@ -77,6 +77,7 @@ export const taskStateFieldClasses = {
   workspace: "catalog",
   projectPath: "catalog",
   effectiveCwd: "catalog",
+  agent_session_id: "catalog",
   parentTid: "catalog",
   childCount: "catalog",
   relationType: "catalog",
