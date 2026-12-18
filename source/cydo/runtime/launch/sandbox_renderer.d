@@ -580,6 +580,68 @@ version (unittest) private ScopedEnv rendererTestGitEnv(string home = null)
 	return ScopedEnv(["HOME": home, "XDG_CONFIG_HOME": null, "GIT_CONFIG_GLOBAL": null]);
 }
 
+version (linux) version (unittest)
+private string[] expectedLinuxSandboxInitArgv()
+{
+	import std.conv : to;
+	import std.file : thisExePath;
+	import cydo.foundation.process : inheritedOpenFileSoftLimit;
+
+	return [thisExePath(), "sandbox-init", "--open-file-limit",
+		inheritedOpenFileSoftLimit().to!string, "--"];
+}
+
+version (linux) @("Linux plain launch preserves the sandbox-init argv and optional cwd")
+unittest
+{
+	ResolvedSandbox sandbox;
+	auto initArgv = expectedLinuxSandboxInitArgv();
+	assert(buildCommandPrefix(sandbox, "") == initArgv);
+	assert(buildCommandPrefix(sandbox, "/tmp/task with spaces")
+		== ["env", "-C", "/tmp/task with spaces"] ~ initArgv);
+}
+
+version (linux) @("Linux isolated env launch places HOME and NIX_PATH before the HOME override")
+unittest
+{
+	auto backendEnv = ScopedEnv(["HOME": "/tmp/backend home", "NIX_PATH": "nixpkgs=/tmp/nixpkgs"]);
+	ResolvedSandbox sandbox;
+	sandbox.isolate_environment = true;
+	sandbox.env["HOME"] = "/tmp/agent home";
+
+	assert(buildCommandPrefix(sandbox, "/tmp/task with spaces") == [
+		"env", "-i", "-C", "/tmp/task with spaces",
+		"HOME=/tmp/backend home", "NIX_PATH=nixpkgs=/tmp/nixpkgs", "HOME=/tmp/agent home",
+	] ~ expectedLinuxSandboxInitArgv());
+}
+
+version (linux) @("Linux bwrap launch preserves process isolation, environment and cwd argv")
+unittest
+{
+	import std.file : write;
+
+	auto scratch = TestDir("bwrap-argv");
+	auto backendEnv = ScopedEnv(["HOME": null, "NIX_PATH": "nixpkgs=/tmp/nixpkgs"]);
+	auto bwrap = buildPath(scratch.path, "bwrap");
+	write(bwrap, "");
+	auto control = buildPath(realPath(scratch.path), "cydo", "control");
+	ResolvedSandbox sandbox;
+	sandbox.isolate_processes = true;
+	sandbox.isolate_environment = true;
+	sandbox.bwrapCandidates = [bwrap];
+	sandbox.runtimeBase = RuntimeDirBase(scratch.path, "cydo");
+	sandbox.env["TOKEN"] = "value with spaces=and equals";
+
+	assert(buildCommandPrefix(sandbox, "/tmp/task with spaces") == [
+		bwrap, "--unshare-ipc", "--unshare-pid", "--as-pid-1", "--unshare-uts", "--unshare-cgroup",
+		"--share-net", "--die-with-parent", "--dev-bind", "/", "/",
+		"--tmpfs", control, "--remount-ro", control,
+		"--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "NIX_PATH", "nixpkgs=/tmp/nixpkgs",
+		"--setenv", "TOKEN", "value with spaces=and equals",
+		"--chdir", "/tmp/task with spaces", "--",
+	] ~ expectedLinuxSandboxInitArgv());
+}
+
 unittest
 {
 	import std.file : exists, rmdirRecurse;

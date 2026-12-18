@@ -1961,6 +1961,20 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		return args;
 	}
 
+	@("Claude one-shot preserves the complete wrapped argv")
+	unittest
+	{
+		ProcessLaunch launch;
+		launch.cmdPrefix = ["env", "-C", "/tmp/task with spaces"];
+		assert(buildOneShotArgs("/bin/claude", "two words", "opus", "xhigh", launch) == [
+			"env", "-C", "/tmp/task with spaces",
+			"/bin/claude", "-p", "two words", "--output-format", "text", "--max-turns", "1",
+			"--tools", "", "--no-session-persistence",
+			"--system-prompt", "Follow the instructions in the user message.", "--safe-mode",
+			"--model", "opus", "--effort", "xhigh",
+		]);
+	}
+
 	unittest
 	{
 		import std.algorithm : canFind, countUntil;
