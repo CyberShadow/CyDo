@@ -6,6 +6,7 @@ import { createIncremarkParser } from "@incremark/core";
 import type { BlockRange } from "../lib/rawHtml";
 import {
   CydoMarkedAstBuilder,
+  markdownBreaks,
   SuggestionMarkedAstBuilder,
 } from "../lib/markdownParser";
 import {
@@ -55,7 +56,7 @@ export const Markdown: FunctionComponent<Props> = memo(
           suggestions && !documentMode
             ? SuggestionMarkedAstBuilder
             : CydoMarkedAstBuilder,
-        breaks: !documentMode,
+        breaks: markdownBreaks(documentMode ? "document" : "chat"),
       } as Parameters<typeof createIncremarkParser>[0]);
     }, [documentMode, suggestions]);
 

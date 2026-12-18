@@ -10,6 +10,12 @@ import type {
   RootContent,
 } from "mdast";
 
+export type MarkdownMode = "chat" | "document";
+
+export function markdownBreaks(mode: MarkdownMode): boolean {
+  return mode === "chat";
+}
+
 interface BlockToken {
   raw: string;
   type: string;
