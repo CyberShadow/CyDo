@@ -69,6 +69,23 @@ export const applyPatchCompetingAliases = {
     "*** Begin Patch\n*** Add File: /second.txt\n+second\n*** End Patch",
 };
 
+// OpenCode patch input uses a context-only hunk header.
+export const opencodeRenamePatch = {
+  source: "docs/before.txt",
+  destination: "docs/after.txt",
+  input: {
+    patchText: [
+      "*** Begin Patch",
+      "*** Update File: docs/before.txt",
+      "*** Move to: docs/after.txt",
+      "@@",
+      "-old line",
+      "+new line",
+      "*** End Patch",
+    ].join("\n"),
+  },
+};
+
 const shell = {
   command: "echo sample-command",
   description: "Sample shell description",
@@ -450,6 +467,94 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
       description: "test subtask",
       prompt: "run command echo hello-child",
     },
+  },
+  // tests/data/opencode/failed-tool.sse.ndjson, session.tool.called
+  "opencode/read": {
+    name: "read",
+    driver: "opencode",
+    sample: { path: "nonexistent-file-for-fixture.txt" },
+  },
+  // tests/data/opencode/write-edit.sse.ndjson, session.tool.called
+  "opencode/write": {
+    name: "write",
+    driver: "opencode",
+    sample: { path: "notes.txt", content: "hello world" },
+    derived: { content: nonEmptyPreview },
+  },
+  // tests/data/opencode/write-edit.sse.ndjson, session.tool.called
+  "opencode/edit": {
+    name: "edit",
+    driver: "opencode",
+    sample: { path: "notes.txt", oldString: "world", newString: "opencode" },
+    derived: {
+      oldString: editSide(".diff-removed", "- "),
+      newString: editSide(".diff-added", "+ "),
+    },
+  },
+  // OpenCode v2.5.1 packages/core/src/tool/plugin/patch.ts (Input)
+  "opencode/patch": {
+    name: "patch",
+    driver: "opencode",
+    sample: { patchText: samplePatch },
+    derived: {
+      patchText: (value) =>
+        preview(
+          value === samplePatch
+            ? "*** Add File: sample.txt\n+sample patch content"
+            : value,
+        ),
+    },
+  },
+  // OpenCode v2.5.1 packages/core/src/tool/plugin/glob.ts (Input)
+  "opencode/glob": {
+    name: "glob",
+    driver: "opencode",
+    sample: { pattern: "**/*.txt", path: "docs" },
+  },
+  // OpenCode v2.5.1 packages/core/src/tool/plugin/grep.ts (Input)
+  "opencode/grep": {
+    name: "grep",
+    driver: "opencode",
+    sample: { pattern: "hello", path: "docs", include: "*.txt" },
+    derived: {
+      include: (value) =>
+        typeof value === "string" && value.trim()
+          ? tag(`include ${value}`)
+          : undefined,
+    },
+  },
+  "opencode/skill": {
+    name: "skill",
+    driver: "opencode",
+    sample: { id: "sample-skill" },
+  },
+  "opencode/todowrite": {
+    name: "todowrite",
+    driver: "opencode",
+    sample: {
+      todos: [
+        { content: "Example todo", status: "cancelled", priority: "low" },
+      ],
+    },
+    remainder: ["todos"],
+  },
+  // OpenCode v2.5.1 packages/core/src/tool/plugin/webfetch.ts (Input)
+  "opencode/webfetch": {
+    name: "webfetch",
+    driver: "opencode",
+    sample: { url: "https://example.com/notes" },
+  },
+  // OpenCode v2.5.1 packages/core/src/tool/plugin/websearch.ts (Input)
+  "opencode/websearch": {
+    name: "websearch",
+    driver: "opencode",
+    sample: { query: "sample web search" },
+  },
+  // OpenCode v2.5.1 packages/core/src/codemode/tool.ts (execute)
+  "opencode/execute": {
+    name: "execute",
+    driver: "opencode",
+    sample: { code: 'console.log("sample script")' },
   },
   "copilot/task": { name: "task", driver: "copilot", sample: task },
   "copilot/bash": { name: "bash", driver: "copilot", sample: shell },

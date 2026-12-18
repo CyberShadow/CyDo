@@ -100,7 +100,8 @@ import {
   getNormalizedFilePaths,
   decodeApplyPatchInput,
 } from "../lib/fileChanges";
-import type { PatchHunk } from "../lib/patches";
+import { parsePatchHunksFromText, type PatchHunk } from "../lib/patches";
+import { parseOpencodePatch } from "../lib/opencodePatch";
 import {
   InputFields,
   arrayOf,
@@ -197,6 +198,7 @@ const isShellTool = (
     "claude/Bash",
     "copilot/bash",
     "pi/bash",
+    "opencode/shell",
     "codex/commandExecution",
     "codex/local_shell_call",
     "codex/exec_command",
@@ -218,6 +220,7 @@ const isFileWriteTool = (
     "claude/Write",
     "codex/fileChange",
     "pi/write",
+    "opencode/write",
     "agy/write_file",
   );
 
@@ -335,6 +338,8 @@ function getToolCallFilePaths(
       "pi/read",
       "pi/edit",
       "pi/write",
+      "opencode/edit",
+      "opencode/write",
     ) && typeof input.path === "string"
       ? input.path
       : null,
@@ -491,6 +496,28 @@ interface ParsedReadRow {
   prefix: string;
   code: string;
   terminator: string;
+}
+
+function parseOpencodeReadFileResult(content: string) {
+  const [header, ...body] = Array.from(splitOutputRows(content));
+  const range = header?.text.match(/^Read file .+, lines (\d+)-\d+(?:$| \()/);
+  if (!header || !range) return null;
+  const start = Number(range[1]);
+  const rows: ParsedReadRow[] = [];
+  for (const { text, terminator } of body) {
+    const prefix = `${start + rows.length}: `;
+    if (!text.startsWith(prefix)) break;
+    rows.push({ prefix, code: text.slice(prefix.length), terminator });
+  }
+  if (rows.length === 0) return null;
+  return {
+    header: header.text,
+    rows,
+    footer: body
+      .slice(rows.length)
+      .map(({ text, terminator }) => text + terminator)
+      .join(""),
+  };
 }
 
 const agyShowingLinesRe = /^Showing lines (\d+)-(\d+) of (\d+)$/;
@@ -1324,7 +1351,11 @@ type ResultKindOf = (call: {
   result: ToolResult;
 }) => ResultKind | undefined;
 
-type ToolView = { input?: ToolInputView; result: ResultKind | ResultKindOf };
+type ToolView = {
+  input?: ToolInputView;
+  result: ResultKind | ResultKindOf;
+  shell?: { backgrounded?(result: ToolResult): boolean };
+};
 
 const resultKindVisible: Readonly<Record<ResultKind, boolean>> = {
   confirmation: false,
@@ -1471,6 +1502,32 @@ const applyPatchView: ToolInputView = (fields) => {
   };
 };
 
+const opencodePatchView: ToolInputView = (fields) => {
+  const patchText = fields.take("patchText", string);
+  if (patchText === undefined) return null;
+  const changes = parseOpencodePatch(patchText);
+  const paths = getNormalizedFilePaths(changes);
+  const single = changes.length === 1 ? changes[0] : undefined;
+  return {
+    filePaths: paths,
+    subtitle: single ? (
+      <Fragment>
+        {subtitleTag(single.label)}
+        <FileChangePathDisplay path={single.path} />
+      </Fragment>
+    ) : paths.length > 1 ? (
+      subtitleText(`${paths.length} files`)
+    ) : undefined,
+    body: (
+      <ApplyPatchChanges
+        patchText={patchText}
+        alwaysShowMeta={false}
+        changes={changes}
+      />
+    ),
+  };
+};
+
 const execView: ToolInputView = (fields) => {
   const script = fields.take("input", text);
   return script === undefined ? null : { body: <ExecInput script={script} /> };
@@ -1530,30 +1587,60 @@ const codexWaitView: ToolInputView = (fields, ctx, input) =>
     ? codexCollaborationView(fields, ctx, input)
     : waitView(fields, ctx, input);
 
-const editView: ToolInputView = (fields, { result }) => {
-  const oldString = fields.take("old_string", string);
-  const newString = fields.take("new_string", string);
-  if (oldString === undefined || newString === undefined) return null;
-  const filePath = fields.take("file_path", text);
-  const replaceAll = fields.take("replace_all", boolean);
-  return {
-    subtitle: (
-      <Fragment>
-        {filePath && <PathDisplay path={filePath} />}
-        {replaceAll && subtitleTag("all")}
-      </Fragment>
-    ),
-    body: (
-      <EditInput
-        oldString={oldString}
-        newString={newString}
-        replaceAll={replaceAll === true}
-        filePath={filePath}
-        result={result}
-      />
-    ),
+const editView =
+  (
+    pathField: string,
+    oldField: string,
+    newField: string,
+    replaceAllField: string,
+  ): ToolInputView =>
+  (fields, { result }) => {
+    const oldString = fields.take(oldField, string);
+    const newString = fields.take(newField, string);
+    if (oldString === undefined || newString === undefined) return null;
+    const filePath = fields.take(pathField, text);
+    const replaceAll = fields.take(replaceAllField, boolean);
+    const nativeEdit =
+      pathField === "path" && result && !result.isError
+        ? (
+            result.toolResult as
+              | { files?: Array<{ file: string; patch: string }> }
+              | undefined
+          )?.files?.[0]
+        : undefined;
+    return {
+      filePaths: nativeEdit ? [nativeEdit.file] : undefined,
+      subtitle: (
+        <Fragment>
+          {nativeEdit ? (
+            <PathDisplay path={nativeEdit.file} />
+          ) : (
+            filePath && <PathDisplay path={filePath} />
+          )}
+          {replaceAll && subtitleTag("all")}
+        </Fragment>
+      ),
+      body: nativeEdit ? (
+        <FileDiffPreview
+          path={nativeEdit.file}
+          source={{
+            kind: "patch",
+            patchText: nativeEdit.patch,
+            hunks: parsePatchHunksFromText(nativeEdit.patch),
+          }}
+          agentReported
+        />
+      ) : (
+        <EditInput
+          oldString={oldString}
+          newString={newString}
+          replaceAll={replaceAll === true}
+          filePath={filePath}
+          result={result}
+        />
+      ),
+    };
   };
-};
 
 const writeView =
   (pathField: "file_path" | "path"): ToolInputView =>
@@ -1707,27 +1794,53 @@ const taskPromptView =
     };
   };
 
-const webFetchView: ToolInputView = (fields) => {
-  const url = fields.take("url", text);
-  if (url === undefined) return null;
-  const prompt = fields.take("prompt", text);
-  return {
-    subtitle: (
-      <a
-        class="tool-subtitle"
-        href={url}
-        target="_blank"
-        rel="noopener noreferrer"
-        onClick={(event) => {
-          event.stopPropagation();
-        }}
-      >
-        {url}
-      </a>
-    ),
-    body: prompt ? <Markdown text={prompt} /> : undefined,
+const webFetchView =
+  (opencode = false): ToolInputView =>
+  (fields) => {
+    const url = fields.take("url", text);
+    const destination = url && webFetchDestination(url);
+    const prompt = fields.take("prompt", text);
+    const format = opencode
+      ? fields.take("format", oneOf("text", "markdown", "html"))
+      : undefined;
+    const timeout = opencode ? fields.take("timeout", number) : undefined;
+    return {
+      subtitle: (
+        <Fragment>
+          {url &&
+            (destination ? (
+              <a
+                class="tool-subtitle"
+                href={destination.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(event) => {
+                  event.stopPropagation();
+                }}
+              >
+                {url}
+              </a>
+            ) : (
+              subtitleText(url)
+            ))}
+          {format && format !== "markdown" && subtitleTag(format)}
+          {timeout !== undefined && timeoutTag(timeout * 1000)}
+        </Fragment>
+      ),
+      body: prompt ? <Markdown text={prompt} /> : undefined,
+    };
   };
-};
+
+function webFetchDestination(raw: string) {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:"
+      ? url
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function timeoutLabel(timeout: number | undefined) {
   if (timeout === undefined) return undefined;
@@ -1740,7 +1853,7 @@ function timeoutTag(timeout: number | undefined) {
 }
 
 const shellView =
-  (variant?: "bash" | "unsandboxed" | "wait"): ToolInputView =>
+  (variant?: "bash" | "opencode" | "unsandboxed" | "wait"): ToolInputView =>
   (fields, { result, streaming }) => {
     const action = extractShellActionCommand(result);
     let semanticBase: string | null = null;
@@ -1762,12 +1875,19 @@ const shellView =
     const interval =
       variant === "wait" ? fields.take("interval", number) : undefined;
     const background =
-      variant === "bash" && fields.take("run_in_background", boolean);
+      (variant === "bash" || variant === "opencode") &&
+      fields.take(
+        variant === "bash" ? "run_in_background" : "background",
+        boolean,
+      );
+    const workdir =
+      variant === "opencode" ? fields.take("workdir", text) : undefined;
     return {
       defaultCollapsed: variant === "wait" ? true : undefined,
       subtitle: (
         <Fragment>
           {description && subtitleText(description)}
+          {workdir && <PathDisplay path={workdir} />}
           {background && subtitleTag("background")}
           {variant === "wait"
             ? subtitleTags(
@@ -1796,18 +1916,22 @@ const shellView =
   };
 
 const readView =
-  (pathField: "file_path" | "path"): ToolInputView =>
+  (pathField: "file_path" | "path", relativeOffsets = false): ToolInputView =>
   (fields) => {
     const path = fields.take(pathField, text);
     if (path === undefined) return null;
-    const offset = fields.take("offset", number);
+    const requestedOffset = fields.take("offset", number);
+    const offset =
+      relativeOffsets && requestedOffset === 0 ? 1 : requestedOffset;
     const limit = fields.take("limit", number);
     const range =
-      offset !== undefined
-        ? `(${offset}–${limit === undefined ? "" : offset + limit - 1})`
-        : limit !== undefined
-          ? `(first ${limit} lines)`
-          : undefined;
+      relativeOffsets && offset !== undefined && offset < 0
+        ? `(${-offset} from end${limit === undefined ? "" : `, up to ${limit} lines`})`
+        : offset !== undefined
+          ? `(${offset}–${limit === undefined ? "" : offset + limit - 1})`
+          : limit !== undefined
+            ? `(first ${limit} lines)`
+            : undefined;
     return {
       subtitle: (
         <Fragment>
@@ -1836,7 +1960,25 @@ const copilotView: ToolInputView = (fields) => {
   };
 };
 
-function searchFlagLabels(fields: InputFields, pi: boolean) {
+function searchFlagLabels(
+  fields: InputFields,
+  driver: "claude" | "copilot" | "opencode" | "pi",
+) {
+  if (driver === "opencode") {
+    const include = fields.take("include", text);
+    const literal = fields.take("literal", boolean);
+    const caseSensitive = fields.take("caseSensitive", boolean);
+    const hidden = fields.take("hidden", boolean);
+    const limit = fields.take("limit", number);
+    return [
+      include && `include ${include}`,
+      literal && "literal",
+      caseSensitive === false && "-i",
+      hidden && "hidden",
+      limit !== undefined && `limit ${limit}`,
+    ];
+  }
+  const pi = driver === "pi";
   const outputMode = pi
     ? undefined
     : fields.take(
@@ -1879,7 +2021,7 @@ function searchFlagLabels(fields: InputFields, pi: boolean) {
 
 const fileSearchView =
   (
-    driver: "claude" | "copilot" | "pi",
+    driver: "claude" | "copilot" | "opencode" | "pi",
     patternOptional = false,
   ): ToolInputView =>
   (fields) => {
@@ -1911,7 +2053,7 @@ const fileSearchView =
               <PathDisplay path={path} />
             </Fragment>
           )}
-          {subtitleTags(...searchFlagLabels(fields, driver === "pi"))}
+          {subtitleTags(...searchFlagLabels(fields, driver))}
         </Fragment>
       ),
     };
@@ -2593,7 +2735,10 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   "codex/commandExecution": { input: shellView(), result: "command" },
   "codex/local_shell_call": { input: shellView(), result: "command" },
   "codex/exec_command": { input: shellView(), result: "command" },
-  "claude/Edit": { input: editView, result: "confirmation" },
+  "claude/Edit": {
+    input: editView("file_path", "old_string", "new_string", "replace_all"),
+    result: "confirmation",
+  },
   "claude/Write": { input: writeView("file_path"), result: "confirmation" },
   "claude/TodoWrite": { input: todoView, result: "confirmation" },
   [nativeAskQuestionKey]: { input: askQuestionView, result: "folded" },
@@ -2610,8 +2755,24 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     result: "agent",
   },
   "claude/WebSearch": { input: textSubtitle("query"), result: "remote" },
-  "claude/WebFetch": { input: webFetchView, result: "remote" },
-  "claude/Bash": { input: shellView("bash"), result: "command" },
+  "claude/WebFetch": { input: webFetchView(), result: "remote" },
+  "claude/Bash": {
+    input: shellView("bash"),
+    result: "command",
+    shell: {
+      backgrounded(result) {
+        const { toolResult } = result;
+        return (
+          toolResult != null &&
+          typeof toolResult === "object" &&
+          "stdout" in toolResult &&
+          toolResult.stdout === "" &&
+          "backgroundTaskId" in toolResult &&
+          typeof toolResult.backgroundTaskId === "string"
+        );
+      },
+    },
+  },
   "claude/Read": { input: readView("file_path"), result: "local-read" },
   "claude/Glob": { input: fileSearchView("claude"), result: "local-read" },
   "claude/Grep": { input: fileSearchView("claude"), result: "local-read" },
@@ -2702,7 +2863,52 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   },
   "copilot/manage_schedule": { result: byAction("action", ["list"]) },
   "copilot/skill": { input: skillView, result: "confirmation" },
-  "opencode/shell": { input: shellView(), result: "command" },
+  "opencode/shell": {
+    input: shellView("opencode"),
+    result: "command",
+    shell: {
+      backgrounded(result) {
+        const { toolResult } = result;
+        return (
+          toolResult != null &&
+          typeof toolResult === "object" &&
+          "status" in toolResult &&
+          toolResult.status === "running"
+        );
+      },
+    },
+  },
+  "opencode/read": { input: readView("path", true), result: "local-read" },
+  "opencode/write": { input: writeView("path"), result: "confirmation" },
+  "opencode/edit": {
+    input: editView("path", "oldString", "newString", "replaceAll"),
+    result: "confirmation",
+  },
+  "opencode/patch": { input: opencodePatchView, result: "confirmation" },
+  "opencode/glob": { input: fileSearchView("opencode"), result: "local-read" },
+  "opencode/grep": { input: fileSearchView("opencode"), result: "local-read" },
+  "opencode/skill": { input: textSubtitle("id"), result: "local-read" },
+  "opencode/todowrite": {
+    input: (fields) => {
+      const todos = fields.take("todos", (raw) =>
+        Array.isArray(raw) ? raw : undefined,
+      );
+      // Keep the generic preview collapsed until OpenCode gets a todo view.
+      return todos === undefined
+        ? null
+        : { body: formatGenericInput({ todos }), defaultCollapsed: true };
+    },
+    result: "confirmation",
+  },
+  "opencode/webfetch": { input: webFetchView(true), result: "remote" },
+  "opencode/websearch": { input: textSubtitle("query"), result: "remote" },
+  "opencode/execute": {
+    input: (fields) => {
+      const code = fields.take("code", text);
+      return code === undefined ? null : { body: <ExecInput script={code} /> };
+    },
+    result: "command",
+  },
   "pi/bash": { input: shellView(), result: "command" },
   "pi/read": { input: readView("path"), result: "local-read" },
   "pi/write": { input: writeView("path"), result: "confirmation" },
@@ -3757,11 +3963,13 @@ export const ToolCall = memo(
         getToolCallFilePaths(name, driver, toolServer, input))
       : [];
 
+    const isOpencodeRead = toolIs(name, driver, toolServer, "opencode/read");
     const filePath =
       toolIs(name, driver, toolServer, "claude/Read") &&
       typeof input.file_path === "string"
         ? input.file_path
-        : toolIs(name, driver, toolServer, "copilot/view", "pi/read") &&
+        : (isOpencodeRead ||
+              toolIs(name, driver, toolServer, "copilot/view", "pi/read")) &&
             typeof input.path === "string"
           ? input.path
           : toolIs(name, driver, toolServer, "agy/read_file") &&
@@ -3788,12 +3996,17 @@ export const ToolCall = memo(
     )
       ? getCydoTaskResultItems(result)
       : null;
-    const agyReadRows =
-      toolIs(name, driver, toolServer, "agy/read_file") &&
+    const opencodeRead =
+      isOpencodeRead && resultText != null && !result!.isError
+        ? parseOpencodeReadFileResult(resultText)
+        : null;
+    const readRows =
+      opencodeRead?.rows ??
+      (toolIs(name, driver, toolServer, "agy/read_file") &&
       resultText != null &&
       !result!.isError
         ? parseAgyReadFileResult(resultText)
-        : null;
+        : null);
     const useReadHighlight =
       ((toolIs(
         name,
@@ -3805,7 +4018,7 @@ export const ToolCall = memo(
       ) &&
         resultText?.trim() &&
         !result!.isError) ||
-        agyReadRows !== null) &&
+        readRows !== null) &&
       Boolean(filePath);
     const useExecCommandResult =
       toolIs(name, driver, toolServer, "codex/exec_command") &&
@@ -3817,23 +4030,21 @@ export const ToolCall = memo(
       !result.isError &&
       (resultText != null ||
         (result.toolResult != null && typeof result.toolResult === "object"));
-    let webFetchUrl: URL | null = null;
-    if (
-      toolIs(name, driver, toolServer, "claude/WebFetch") &&
-      result &&
-      !result.isError
-    ) {
-      if (typeof input.url !== "string") {
+    const useMarkdownFetch =
+      toolIs(name, driver, toolServer, "claude/WebFetch") ||
+      (toolIs(name, driver, toolServer, "opencode/webfetch") &&
+        (input.format === undefined || input.format === "markdown"));
+    let webFetchUrl: URL | undefined;
+    if (useMarkdownFetch && result && !result.isError) {
+      if (typeof input.url !== "string")
         throw new Error("WebFetch requires a URL string");
-      }
       webFetchUrl = new URL(input.url);
-      if (
-        webFetchUrl.protocol !== "http:" &&
-        webFetchUrl.protocol !== "https:"
-      ) {
+      if (webFetchUrl.protocol !== "http:" && webFetchUrl.protocol !== "https:")
         throw new Error("WebFetch requires an HTTP(S) URL");
-      }
     }
+    const useOpencodeSearchResult =
+      toolIs(name, driver, toolServer, "opencode/websearch") &&
+      !result?.isError;
     const useAgentResult =
       toolIs(name, driver, toolServer, "claude/Agent") &&
       result != null &&
@@ -3883,15 +4094,14 @@ export const ToolCall = memo(
     const bashResult = useBashResult
       ? (result.toolResult as Record<string, unknown>)
       : null;
-    const bashBackgroundNotice =
-      bashResult?.stdout === "" &&
-      typeof bashResult.backgroundTaskId === "string"
-        ? resultText
-        : null;
     // A third-party MCP result belongs to the server, so none of its
     // fields are inputs to harness result classification.
     const harnessResult =
       toolServer && toolServer !== "cydo" ? undefined : result;
+    const backgroundNotice =
+      harnessResult && toolViews[qKey]?.shell?.backgrounded?.(harnessResult)
+        ? resultText
+        : null;
     const shellActionCommand = isShellTool(name, driver, toolServer)
       ? extractShellActionCommand(harnessResult)
       : null;
@@ -3945,7 +4155,7 @@ export const ToolCall = memo(
     const kind = operationResultKind(
       resolveResultKind(toolViews[qKey], input, harnessResult),
       semantic && { output: view?.kind, write: semantic.kind === "write" },
-      !!bashBackgroundNotice,
+      !!backgroundNotice,
       harnessResult,
     );
     const resultOpen =
@@ -3975,7 +4185,9 @@ export const ToolCall = memo(
       : null;
     const resultImagesElement =
       result &&
-      (!useReadHighlight || toolIs(name, driver, toolServer, "pi/read"))
+      (!useReadHighlight ||
+        isOpencodeRead ||
+        toolIs(name, driver, toolServer, "pi/read"))
         ? renderResultImages(result.content)
         : null;
 
@@ -3987,11 +4199,8 @@ export const ToolCall = memo(
       ? parseExecCommandOutput(resultText)
       : null;
     const primaryResultElement = result ? (
-      bashBackgroundNotice?.trim() ? (
-        <SmartResultPre
-          content={bashBackgroundNotice}
-          isError={result.isError}
-        />
+      backgroundNotice?.trim() ? (
+        <SmartResultPre content={backgroundNotice} isError={result.isError} />
       ) : shouldRenderSemanticOutput ? (
         semanticOutputElement
       ) : semanticPlanFallbackOutput?.trim() ? (
@@ -4104,14 +4313,20 @@ export const ToolCall = memo(
       ) : execCommandOutput?.trim() ? (
         <ResultPre content={execCommandOutput} />
       ) : useExecCommandResult ||
-        agyReadRows?.length === 0 ? null : useReadHighlight ? (
+        (!opencodeRead && readRows?.length === 0) ? null : useReadHighlight ? (
         <LocalFileContext.Provider value={localFileAccess}>
+          {opencodeRead && (
+            <div class="text-content">{opencodeRead.header}</div>
+          )}
           <ReadResult
             content={resultText!}
             filePath={filePath!}
             stripLineNumberGutter={driver !== "pi"}
-            parsedRows={agyReadRows ?? undefined}
+            parsedRows={readRows ?? undefined}
           />
+          {opencodeRead?.footer && (
+            <div class="text-content">{opencodeRead.footer}</div>
+          )}
         </LocalFileContext.Provider>
       ) : useWebSearchResult ? (
         formatWebSearchResult({
@@ -4121,6 +4336,10 @@ export const ToolCall = memo(
               ? (result.toolResult as Record<string, unknown>)
               : null,
         })
+      ) : useOpencodeSearchResult && resultText?.trim() ? (
+        <div class="tool-result-blocks">
+          <Markdown text={resultText} class="text-content" />
+        </div>
       ) : webFetchUrl && resultText?.trim() ? (
         <LocalFileContext.Provider value={{ webUrl: webFetchUrl }}>
           <div class="tool-result-blocks">
@@ -4281,10 +4500,17 @@ export const ToolCall = memo(
             toolServer,
             "claude/Edit",
             "pi/edit",
+            "opencode/edit",
             "agy/edit_file",
             "agy/read_file",
           ) ||
-            toolIs(name, driver, toolServer, "codex/apply_patch") ||
+            toolIs(
+              name,
+              driver,
+              toolServer,
+              "codex/apply_patch",
+              "opencode/patch",
+            ) ||
             isFileWriteTool(name, driver, toolServer)) &&
             viewPaths.length > 0 &&
             onViewFile && (

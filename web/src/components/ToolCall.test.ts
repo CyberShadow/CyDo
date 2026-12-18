@@ -18,6 +18,7 @@ import {
 } from "../lib/fileChanges";
 import {
   applyPatchCompetingAliases,
+  opencodeRenamePatch,
   toolInputFixtures,
   type ToolInputFixture,
 } from "../test-support/toolInputFixtures";
@@ -494,6 +495,17 @@ describe("default visibility", () => {
     "cydo:WaitUntil": false,
     "opencode/shell": true,
     "opencode/subagent": true,
+    "opencode/edit": true,
+    "opencode/execute": true,
+    "opencode/glob": false,
+    "opencode/grep": false,
+    "opencode/patch": true,
+    "opencode/read": false,
+    "opencode/skill": false,
+    "opencode/todowrite": false,
+    "opencode/webfetch": false,
+    "opencode/websearch": false,
+    "opencode/write": true,
     "pi/bash": true,
     "pi/edit": true,
     "pi/find": false,
@@ -900,6 +912,17 @@ describe("default visibility", () => {
     ["cydo:WaitUntil", undefined, true],
     ["opencode/shell", "command", true],
     ["opencode/subagent", "agent", true],
+    ["opencode/edit", "confirmation", false],
+    ["opencode/execute", "command", true],
+    ["opencode/glob", "local-read", false],
+    ["opencode/grep", "local-read", false],
+    ["opencode/patch", "confirmation", false],
+    ["opencode/read", "local-read", false],
+    ["opencode/skill", "local-read", false],
+    ["opencode/todowrite", "confirmation", false],
+    ["opencode/webfetch", "remote", true],
+    ["opencode/websearch", "remote", true],
+    ["opencode/write", "confirmation", false],
     ["pi/bash", "command", true],
     ["pi/edit", "confirmation", false],
     ["pi/find", "local-read", false],
@@ -1209,6 +1232,139 @@ describe("default visibility", () => {
       ).toEqual({ unexpectedField: true });
     },
   );
+
+  it("shows OpenCode grep filters in a collapsed subtitle", () => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      h(ToolCall, {
+        name: "grep",
+        driver: "opencode",
+        input: {
+          pattern: "sample",
+          include: "*.ts",
+          literal: true,
+          caseSensitive: false,
+          limit: 20,
+        },
+      }),
+    );
+    const header = root.querySelector(".tool-header")!;
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      Array.from(
+        header.querySelectorAll(".tool-subtitle-tag"),
+        (tag) => tag.textContent,
+      ),
+    ).toEqual(["include *.ts", "literal", "-i", "limit 20"]);
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
+  });
+
+  describe.each(["claude/WebFetch", "opencode/webfetch"])("%s links", (key) => {
+    it.each([
+      [
+        "https:example.com/docs",
+        "https://example.com/docs",
+        "https://example.com/next",
+      ],
+      [
+        "https://EXAMPLE.com/docs/page",
+        "https://example.com/docs/page",
+        "https://example.com/docs/next",
+      ],
+    ])(
+      "keeps the original %s while linking to the absolute URL",
+      (url, href, relativeLink) => {
+        const root = renderResult(
+          resultFixture(key, { url, prompt: "**Find the heading**" }),
+          makeResult({}, "[Next page](next)"),
+        );
+        const link = root.querySelector<HTMLAnchorElement>("a.tool-subtitle");
+        expect(link?.textContent).toBe(url);
+        expect(link?.href).toBe(href);
+        expect(link?.getAttribute("href")).toBe(href);
+        expect(
+          root.querySelector(".tool-input-formatted strong")?.textContent,
+        ).toBe("Find the heading");
+        expect(
+          root.querySelector(".tool-result-container a")?.getAttribute("href"),
+        ).toBe(relativeLink);
+      },
+    );
+
+    it.each(["https://%", "file:///x", "mailto:a@b"])(
+      "shows %s as plain text and keeps the Markdown prompt on error",
+      (url) => {
+        const root = renderResult(
+          resultFixture(key, { url, prompt: "**Find the heading**" }),
+          makeResult({ isError: true }, "Invalid URL"),
+        );
+        const subtitle = root.querySelector(".tool-subtitle");
+        expect(subtitle?.textContent).toBe(url);
+        expect(root.querySelector("a.tool-subtitle")).toBeNull();
+        expect(
+          root.querySelector(".tool-input-formatted strong")?.textContent,
+        ).toBe("Find the heading");
+        expect(
+          root.querySelector(".tool-result-container")?.textContent,
+        ).toContain("Invalid URL");
+      },
+    );
+  });
+
+  it.each(["text", "html"])(
+    "shows OpenCode fetch format %s and timeout in the subtitle",
+    (format) => {
+      const root = renderResult(
+        resultFixture("opencode/webfetch", {
+          url: "https://example.com/docs/page",
+          format,
+          timeout: 15,
+        }),
+        makeResult({}, "[Raw content](next)"),
+      );
+      const header = root.querySelector(".tool-header")!;
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+      expect(
+        Array.from(
+          header.querySelectorAll(".tool-subtitle-tag"),
+          (tag) => tag.textContent,
+        ),
+      ).toEqual([format, "15s"]);
+      const result = root.querySelector(".tool-result-container")!;
+      expect(result.textContent).toContain("[Raw content](next)");
+      expect(result.querySelector("a")).toBeNull();
+    },
+  );
+
+  it("keeps OpenCode glob options in the collapsed subtitle", () => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      h(ToolCall, {
+        name: "glob",
+        driver: "opencode",
+        input: { pattern: "*.ts", path: "src", hidden: true, limit: 15 },
+      }),
+    );
+    const header = root.querySelector(".tool-header")!;
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      Array.from(
+        header.querySelectorAll(".tool-subtitle-tag"),
+        (tag) => tag.textContent,
+      ),
+    ).toEqual(["hidden", "limit 15"]);
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
+  });
+
+  it("renders native OpenCode search results as linked hits", () => {
+    const root = renderResult(
+      resultFixture("opencode/websearch"),
+      makeResult({}, "1. [Search hit](https://example.com/hit)"),
+    );
+    const hit = root.querySelector(".tool-result-container a");
+    expect(hit?.textContent).toBe("Search hit");
+    expect(hit?.getAttribute("href")).toBe("https://example.com/hit");
+  });
 
   it("specifies the result default for every registered tool", () => {
     expect(expectedResults.map(([key]) => key).sort()).toEqual(
@@ -3042,6 +3198,28 @@ describe("tool input views", () => {
     expect(onViewFile).toHaveBeenCalledExactlyOnceWith("/first.txt");
   });
 
+  it("opens the OpenCode patch rename destination", async () => {
+    const { input, destination } = opencodeRenamePatch;
+    const root = roots.create();
+    const onViewFile = vi.fn();
+    roots.render(
+      h(
+        HighlightGateContext.Provider,
+        { value: false },
+        h(ToolCall, { name: "patch", driver: "opencode", input, onViewFile }),
+      ),
+      root,
+    );
+
+    expect(root.querySelector(".tool-subtitle-path")?.textContent).toBe(
+      destination,
+    );
+    await act(() => {
+      root.querySelector<HTMLButtonElement>(".tool-view-file")!.click();
+    });
+    expect(onViewFile).toHaveBeenCalledExactlyOnceWith(destination);
+  });
+
   it("opens the Codex fileChange path accepted by the view", async () => {
     const root = roots.create();
     const onViewFile = vi.fn();
@@ -3133,6 +3311,301 @@ describe("tool input views", () => {
       "test subtask",
     );
     expect(root.textContent).toContain("run command echo hello-child");
+  });
+
+  it("shows the OpenCode skill id only in the subtitle", () => {
+    const root = roots.create();
+    const fixture = toolInputFixtures["opencode/skill"]!;
+    renderInput(root, fixture);
+    expect(root.querySelector(".tool-subtitle")?.textContent).toBe(
+      fixture.sample.id,
+    );
+    expect(fieldRows(root, "id")).toHaveLength(0);
+  });
+
+  it("reveals the generic OpenCode todos after opening the input", async () => {
+    const root = roots.create();
+    const { name, driver, sample } = toolInputFixtures["opencode/todowrite"]!;
+    roots.render(
+      h(ToolCall, {
+        name,
+        driver,
+        input: sample,
+        result: makeResult({}, "Todo saved"),
+      }),
+      root,
+    );
+
+    const header = root.querySelector<HTMLElement>(".tool-header")!;
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(fieldRows(root, "todos")).toHaveLength(0);
+    expect(root.querySelector(".tool-result-container")).toBeNull();
+
+    await act(() => {
+      header.click();
+    });
+
+    const rows = fieldRows(root, "todos");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.querySelector(".field-value-block")?.textContent).toBe(
+      JSON.stringify(sample.todos, null, 2),
+    );
+  });
+
+  it("opens OpenCode todowrite input by default when an extra field is present", () => {
+    const root = roots.create();
+    const { name, driver, sample } = toolInputFixtures["opencode/todowrite"]!;
+    roots.render(
+      h(ToolCall, {
+        name,
+        driver,
+        input: { ...sample, extra: "extra value" },
+      }),
+      root,
+    );
+
+    expect(
+      root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(fieldRows(root, "extra").map((row) => row.textContent)).toEqual([
+      "extra: extra value",
+    ]);
+  });
+
+  it.each([
+    ["read", ".tool-subtitle-path", "nonexistent-file-for-fixture.txt"],
+    ["write", "pre.write-content", "hello world"],
+    ["edit", ".diff-added", "+ opencode"],
+    [
+      "patch",
+      "pre.write-content",
+      "*** Add File: sample.txt\n+sample patch content",
+    ],
+    ["glob", ".tool-subtitle-pattern", "**/*.txt"],
+    ["grep", ".tool-subtitle-pattern", "hello"],
+    ["webfetch", ".tool-subtitle", "https://example.com/notes"],
+    ["websearch", ".tool-subtitle", "sample web search"],
+    ["execute", "pre", 'console.log("sample script")'],
+  ])(
+    "renders the OpenCode %s input in its specialized view",
+    (name, selector, text) => {
+      const root = roots.create();
+      renderInput(root, toolInputFixtures[`opencode/${name}`]!);
+      expect(root.querySelector(selector)?.textContent).toBe(text);
+    },
+  );
+
+  it("uses the successful OpenCode edit's recorded patch", () => {
+    const fixture = toolInputFixtures["opencode/edit"]!;
+    // session.tool.success for toolu_mock_00004 in tests/data/opencode/write-edit.sse.ndjson.
+    const result = makeResult(
+      {
+        toolResult: {
+          files: [
+            {
+              file: "notes.txt",
+              patch: [
+                "Index: notes.txt",
+                "===================================================================",
+                "--- notes.txt",
+                "+++ notes.txt",
+                "@@ -1,1 +1,1 @@",
+                "-hello world",
+                "\\ No newline at end of file",
+                "+hello opencode",
+                "\\ No newline at end of file",
+                "",
+              ].join("\n"),
+              status: "modified",
+              additions: 1,
+              deletions: 1,
+            },
+          ],
+          truncated: false,
+        },
+      },
+      "Edited notes.txt (1 replacement)",
+    );
+    const root = roots.create();
+    renderInput(root, { ...fixture, ctx: { streaming: false, result } });
+    const patch = root.querySelector("pre.write-content")?.textContent;
+    expect(patch).toContain("-hello world");
+    expect(patch).toContain("+hello opencode");
+  });
+
+  describe("OpenCode patch previews", () => {
+    const fixture = toolInputFixtures["opencode/patch"]!;
+    const wrapPatch = (body: string) =>
+      `*** Begin Patch\n${body}\n*** End Patch`;
+
+    it.each([
+      ["Add", "added.txt", "*** Add File: added.txt\n+    indented\n+\ttext"],
+      [
+        "Patch",
+        "notes.txt",
+        "*** Update File: notes.txt\n@@ heading\n-old\n+new",
+      ],
+      [
+        "Patch",
+        "tail.txt",
+        "*** Update File: tail.txt\n@@\n-old\n+new\n*** End of File",
+      ],
+      ["Delete", "gone.txt", "*** Delete File: gone.txt"],
+      [
+        "Move",
+        "after.txt",
+        "*** Update File: before.txt\n*** Move to: after.txt\n@@ heading\n-old\n+new",
+      ],
+      [
+        "Move",
+        "after.txt",
+        "*** Update File: before.txt\n*** Move to: after.txt\n@@\n unchanged",
+      ],
+    ])(
+      "renders a %s to %s from the original patch section %s",
+      (label, path, section) => {
+        const root = roots.create();
+        renderInput(root, fixture, { patchText: wrapPatch(section) });
+
+        expect(root.querySelector(".tool-subtitle-tag")?.textContent).toBe(
+          label,
+        );
+        expect(root.querySelector(".tool-subtitle-path")?.textContent).toBe(
+          path,
+        );
+        expect(root.querySelector(".filechange-list pre")?.textContent).toBe(
+          section,
+        );
+      },
+    );
+
+    it("renders each file of a multi-file patch in input order", () => {
+      const root = roots.create();
+      const add = "*** Add File: new.txt\n+new file";
+      const move =
+        "*** Update File: before.txt\n*** Move to: after.txt\n@@\n unchanged";
+      renderInput(root, fixture, { patchText: wrapPatch(`${add}\n${move}`) });
+
+      expect(root.querySelector(".tool-subtitle")?.textContent).toBe("2 files");
+      const rows = [...root.querySelectorAll(".filechange-change")];
+      expect(
+        rows.map(
+          (row) =>
+            row.querySelector(".filechange-meta .tool-subtitle-path")
+              ?.textContent,
+        ),
+      ).toEqual(["new.txt", "after.txt"]);
+      expect(rows.map((row) => row.querySelector("pre")?.textContent)).toEqual([
+        add,
+        move,
+      ]);
+    });
+
+    it("shows the full input when a patch section is invalid", () => {
+      const root = roots.create();
+      const patchText = wrapPatch(
+        "*** Add File: valid.txt\n+valid\n*** Update File: invalid.txt\n@@ heading",
+      );
+      renderInput(root, fixture, { patchText });
+
+      expect(root.querySelector(".filechange-list")).toBeNull();
+      expect(root.querySelector("pre.write-content")?.textContent).toBe(
+        patchText,
+      );
+    });
+
+    it("shows the full input for a move without a chunk", () => {
+      const root = roots.create();
+      const patchText = wrapPatch(
+        "*** Update File: before.txt\n*** Move to: after.txt",
+      );
+      renderInput(root, fixture, { patchText });
+
+      expect(root.querySelector(".tool-subtitle-tag")?.textContent).not.toBe(
+        "Move",
+      );
+      expect(root.querySelector(".filechange-list")).toBeNull();
+      expect(root.querySelector("pre.write-content")?.textContent).toBe(
+        patchText,
+      );
+    });
+
+    it("renders a CRLF patch with LF line endings in the preview", () => {
+      const root = roots.create();
+      const section = "*** Update File: notes.txt\n@@\n-old\n+new";
+      renderInput(root, fixture, {
+        patchText: wrapPatch(section).replaceAll("\n", "\r\n"),
+      });
+
+      expect(root.querySelector(".tool-subtitle-path")?.textContent).toBe(
+        "notes.txt",
+      );
+      expect(root.querySelector(".filechange-list pre")?.textContent).toBe(
+        section,
+      );
+    });
+
+    it("preserves a Unicode line separator inside patch content", () => {
+      const root = roots.create();
+      const section = "*** Add File: notes.txt\n+before\u2028after";
+      renderInput(root, fixture, { patchText: wrapPatch(section) });
+
+      expect(root.querySelector(".tool-subtitle-path")?.textContent).toBe(
+        "notes.txt",
+      );
+      expect(root.querySelector(".filechange-list pre")?.textContent).toBe(
+        section,
+      );
+    });
+
+    it("keeps the input patch preview after a successful result", () => {
+      const root = roots.create();
+      const section = "*** Update File: notes.txt\n@@ heading\n-old\n+new";
+      const result = makeResult(
+        {
+          toolResult: {
+            files: [
+              {
+                file: "notes.txt",
+                patch:
+                  "--- notes.txt\n+++ notes.txt\n@@ -3,1 +3,1 @@\n-old\n+new",
+                status: "modified",
+                additions: 1,
+                deletions: 1,
+              },
+            ],
+            truncated: false,
+          },
+        },
+        "Success. Updated the following files:\nM notes.txt",
+      );
+      const view = toolInputView(
+        "patch",
+        undefined,
+        "opencode",
+        { patchText: wrapPatch(section) },
+        { streaming: false, result },
+      );
+      roots.render(
+        h(HighlightGateContext.Provider, { value: false }, view.body),
+        root,
+      );
+
+      expect(root.querySelector(".filechange-list pre")?.textContent).toBe(
+        section,
+      );
+    });
+  });
+
+  it.each([
+    [0, "(1–2)"],
+    [-3, "(3 from end, up to 2 lines)"],
+    [4, "(4–5)"],
+  ])("labels OpenCode read offset %i", (offset, range) => {
+    const root = roots.create();
+    const fixture = toolInputFixtures["opencode/read"]!;
+    renderInput(root, fixture, { ...fixture.sample, offset, limit: 2 });
+    expect(root.querySelector(".tool-subtitle")?.textContent).toBe(range);
   });
 
   it("consumes explicit CreateTask defaults without adding body rows", () => {
@@ -4397,14 +4870,14 @@ describe("ToolCall semantic shell output", () => {
   async function mountDefaultResult(
     command: string,
     result: ToolResult,
-    driver: "claude" | "codex" | "pi" | "opencode" = "claude",
+    driver: "claude" | "codex" | "opencode" | "pi" = "claude",
   ): Promise<HTMLDivElement> {
     const root = roots.create();
     const name = {
       claude: "Bash",
       codex: "commandExecution",
-      pi: "bash",
       opencode: "shell",
+      pi: "bash",
     }[driver];
     roots.render(
       h(ToolCall, {
@@ -4423,7 +4896,7 @@ describe("ToolCall semantic shell output", () => {
   async function mountResult(
     command: string,
     result: ToolResult,
-    driver: "claude" | "codex" | "pi" | "opencode" = "claude",
+    driver: "claude" | "codex" | "opencode" | "pi" = "claude",
   ): Promise<HTMLDivElement> {
     const root = await mountDefaultResult(command, result, driver);
     if (!root.querySelector(".tool-result-container")) {
@@ -4454,42 +4927,136 @@ describe("ToolCall semantic shell output", () => {
   it("renders a recorded OpenCode shell command and output", async () => {
     const command = toolInputFixtures["opencode/shell"]!.sample
       .command as string;
-    const root = await mountResult(
-      command,
-      makeResult(
-        { toolResult: { status: "completed", truncated: false, exit: 0 } },
-        "hello-shell\n",
-      ),
-      "opencode",
+    const root = roots.create();
+    roots.render(
+      h(ToolCall, {
+        name: "shell",
+        driver: "opencode",
+        input: {
+          command,
+          workdir: "/workspace/docs",
+          background: true,
+          timeout: 2500,
+        },
+        result: makeResult(
+          { toolResult: { status: "completed", truncated: false, exit: 0 } },
+          "hello-shell\n",
+        ),
+      }),
+      root,
     );
-    expect(root.textContent).toContain(command);
+    await joinSemanticRender(command);
+    const header = root.querySelector<HTMLElement>(".tool-header")!;
+    expect(header.getAttribute("aria-expanded")).toBe("true");
+    expect(root.querySelector(".tool-input-formatted")?.textContent).toContain(
+      command,
+    );
     expect(root.querySelector(".tool-result-container")?.textContent).toContain(
       "hello-shell",
     );
+    function expectOptions() {
+      expect(header.querySelector(".tool-subtitle-path")?.textContent).toBe(
+        "/workspace/docs",
+      );
+      expect(
+        Array.from(
+          header.querySelectorAll(".tool-subtitle-tag"),
+          (tag) => tag.textContent,
+        ),
+      ).toEqual(["background", "2.5s"]);
+    }
+    expectOptions();
+    await act(() => {
+      header.click();
+    });
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
+    expectOptions();
   });
 
-  it("shows the background notice when a running semantic write is backgrounded", async () => {
-    const root = roots.create();
-    const result = makeResult(
+  const backgroundNotice = "Command moved to the background";
+  // Result data from tests/data/opencode/background-shell.sse.ndjson:15.
+  const opencodeRunningMetadata = {
+    status: "running",
+    truncated: false,
+    shellID: "sh_27b716a1e001eoGAEa7s3KBAgI",
+    pid: 350,
+  };
+  const opencodeRunningText = [
+    "Command moved to the background (shell ID: sh_27b716a1e001eoGAEa7s3KBAgI).\nPID: 350\nOutput is streaming to: /tmp/nix-shell.deGT8D/opencode-record-Vb3uGC/xdg-data/opencode/shell/2e08bfd37f4f73fc3cc06826113f9c8d9d315981/sh_27b716a1e001eoGAEa7s3KBAgI.out",
+    "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes.",
+  ].join("\n");
+  const backgroundResults = {
+    claude: makeResult(
       { toolResult: { stdout: "", backgroundTaskId: "bg-1" } },
-      "Command moved to the background",
+      backgroundNotice,
+    ),
+    opencode: makeResult(
+      { toolResult: opencodeRunningMetadata },
+      opencodeRunningText,
+    ),
+  };
+
+  it.each(
+    (["claude", "opencode"] as const).flatMap((driver) =>
+      [
+        "git show HEAD:docs/example.md",
+        "git diff",
+        "cat > README.md <<EOF\n# Title\nEOF",
+      ].map((command) => ({ driver, command })),
+    ),
+  )(
+    "opens the $driver background notice for $command",
+    async ({ driver, command }) => {
+      const result = backgroundResults[driver];
+      const root = roots.create();
+      const props = {
+        name: driver === "claude" ? "Bash" : "shell",
+        driver,
+        toolUseId: result.toolUseId,
+        input: { command },
+      };
+      roots.render(h(ToolCall, props), root);
+      await joinSemanticRender(command);
+
+      roots.render(h(ToolCall, { ...props, result }), root);
+      await actStep();
+
+      const output = root.querySelector(".tool-result-container");
+      expect(output, "result should be open by default").not.toBeNull();
+      expect(output!.textContent).toContain(backgroundNotice);
+      expect(
+        output!.querySelector(
+          '[data-testid="semantic-shell-read"], [data-testid="semantic-shell-diff"]',
+        ),
+      ).toBeNull();
+    },
+  );
+
+  it("shows an interrupted OpenCode shell error with a shell ID", async () => {
+    const message = "Command interrupted by the user.";
+    const result = makeResult(
+      {
+        isError: true,
+        toolResult: {
+          interrupted: true,
+          shellID: opencodeRunningMetadata.shellID,
+          notice: message,
+        },
+      },
+      message,
     );
-    const props = {
-      name: "Bash",
-      driver: "claude" as const,
-      toolUseId: result.toolUseId,
-      input: { command: "cat > README.md <<EOF\n# Title\nEOF" },
-    };
-
-    roots.render(h(ToolCall, props), root);
-    await joinSemanticRender(props.input.command);
+    expect(toolViews["opencode/shell"]?.shell?.backgrounded?.(result)).toBe(
+      false,
+    );
+    const root = await mountDefaultResult(
+      "git show HEAD:docs/example.md",
+      result,
+      "opencode",
+    );
     expect(
-      root.querySelector('[data-testid="semantic-shell-write"]'),
-    ).not.toBeNull();
-
-    roots.render(h(ToolCall, { ...props, result }), root);
-    await actStep();
-    expect(root.textContent).toContain("Command moved to the background");
+      root.querySelector(".tool-error .tool-result-container")?.textContent,
+    ).toContain(message);
   });
 
   it("renders historical Git object Markdown with inert local references", async () => {
@@ -4932,6 +5499,138 @@ describe("ToolCall Pi read output", () => {
       `data:image/png;base64,${data}`,
     );
   });
+});
+
+describe("ToolCall OpenCode read output", () => {
+  const roots = ownedRoots();
+
+  it.each([
+    {
+      start: 4,
+      end: 5,
+      source: "4: const x = 1;\n5: export { x };",
+      numbers: ["4: ", "5: "],
+    },
+    { start: 1, end: 1, source: "1: [line 1 is an example]", numbers: ["1: "] },
+  ])(
+    "renders numbered source rows for lines $start-$end alongside an image attachment",
+    async ({ start, end, source, numbers }) => {
+      const path = "sample.ts";
+      const data =
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAAC0lEQVR42mNgAAEAAAYAAW0oEC8AAAAASUVORK5CYII=";
+      const result = makeResult({}, [
+        {
+          type: "text",
+          text: `Read file ${path}, lines ${start}-${end}\n${source}`,
+        },
+        { type: "image", media_type: "image/png", data },
+      ]);
+      const root = roots.create();
+      await act(() => {
+        roots.render(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "read",
+              driver: "opencode",
+              toolUseId: result.toolUseId,
+              input: { path, offset: start, limit: end - start + 1 },
+              result,
+            }),
+          ),
+          root,
+        );
+      });
+      if (!root.querySelector(".tool-result-container")) {
+        await act(() => {
+          root.querySelector<HTMLElement>(".tool-result-header")!.click();
+        });
+      }
+
+      const output = root.querySelector(".tool-result-container pre");
+      expect(output?.textContent).toBe(source);
+      expect(
+        Array.from(
+          output!.querySelectorAll(".line-number"),
+          (line) => line.textContent,
+        ),
+      ).toEqual(numbers);
+      expect(
+        root.querySelector(".tool-result-images img")?.getAttribute("src"),
+      ).toBe(`data:image/png;base64,${data}`);
+    },
+  );
+
+  it.each([
+    {
+      noticeKind: "past-EOF",
+      offset: 40,
+      notice:
+        "Read file sample.ts, lines 3-3 (offset 40 is past the end; the file has 3 lines)",
+      source: "3: const tail = true;",
+      content: "const tail = true;",
+      footer: false,
+    },
+    {
+      noticeKind: "pagination",
+      offset: 0,
+      notice: "[Output truncated. Continue reading with offset: 2]",
+      source: "1: const head = true;\n",
+      content: "const head = true;\n",
+      footer: true,
+    },
+  ])(
+    "shows the native $noticeKind notice outside the highlighted and copied source",
+    async ({ offset, notice, source, content, footer }) => {
+      const path = "sample.ts";
+      const result = makeResult(
+        {},
+        footer
+          ? `Read file ${path}, lines 1-1\n${source}${notice}`
+          : `${notice}\n${source}`,
+      );
+      const root = roots.create();
+      await act(() => {
+        roots.render(
+          h(ToolCall, {
+            name: "read",
+            driver: "opencode",
+            toolUseId: result.toolUseId,
+            input: { path, offset, limit: 1 },
+            result,
+          }),
+          root,
+        );
+      });
+      if (!root.querySelector(".tool-result-container")) {
+        await act(() => {
+          root.querySelector<HTMLElement>(".tool-result-header")!.click();
+        });
+      }
+      const expanded = root.querySelector(".tool-result-container")!;
+      expect(expanded.textContent).toContain(notice);
+      await actPoll({
+        description: "highlighted OpenCode read output",
+        ready: () =>
+          expanded.querySelector("pre span[style*='color']") !== null,
+      });
+      expect(expanded.querySelector("pre")?.textContent).toBe(source);
+
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal("navigator", { clipboard: { writeText } });
+      try {
+        await act(() => {
+          expanded
+            .querySelector<HTMLButtonElement>('[title="Copy to clipboard"]')!
+            .click();
+        });
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(content);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 });
 
 describe("ToolCall Copilot view output", () => {

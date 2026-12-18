@@ -18,7 +18,10 @@ import {
   reduceUnconfirmedUserMessage,
 } from "./taskFrames";
 import { toolInputView } from "./components/ToolCall";
-import { applyPatchCompetingAliases } from "./test-support/toolInputFixtures";
+import {
+  applyPatchCompetingAliases,
+  toolInputFixtures,
+} from "./test-support/toolInputFixtures";
 import type {
   AgnosticEvent,
   AgentContextEvent,
@@ -2363,6 +2366,64 @@ describe("tracked file edits", () => {
       }).filePaths ?? [];
     expect(viewPath).toBe("/first.txt");
     expect([...next.trackedFiles.keys()]).toEqual([viewPath]);
+  });
+
+  it.each([
+    { name: "write", content: "Created file successfully: notes.txt" },
+    { name: "edit", content: "Edited notes.txt (1 replacement)" },
+    {
+      name: "patch",
+      content: "Success. Updated the following files:\nM notes.txt",
+    },
+  ])("keeps OpenCode $name out of tracked files", ({ name, content }) => {
+    const itemId = `${name}-1`;
+    const input =
+      name === "patch"
+        ? {
+            patchText:
+              "*** Begin Patch\n*** Update File: notes.txt\n@@\n-hello world\n+hello opencode\n*** End Patch",
+          }
+        : toolInputFixtures[`opencode/${name}`]!.sample;
+    const started = reduceMessage(
+      { ...makeState(), configuredDriver: "opencode" },
+      { type: "item/started", item_type: "tool_use", item_id: itemId, name },
+      0,
+      undefined,
+      { rowBase: 0 },
+    );
+    const pending = reduceMessage(
+      started,
+      { type: "item/completed", item_id: itemId, input },
+      1,
+      undefined,
+      { base: 0 },
+    );
+    expect.soft(pending.trackedFiles.size, "pending").toBe(0);
+
+    const files = [
+      {
+        file: "notes.txt",
+        patch:
+          "--- notes.txt\n+++ notes.txt\n@@ -1,1 +1,1 @@\n-hello world\n+hello opencode\n",
+        status: "modified",
+        additions: 1,
+        deletions: 1,
+      },
+    ];
+    const finished = reduceMessage(
+      pending,
+      {
+        type: "item/result",
+        item_id: itemId,
+        content: [{ type: "text", text: content }],
+        tool_result:
+          name === "write" ? { truncated: false } : { files, truncated: false },
+      },
+      2,
+      undefined,
+      { base: 0 },
+    );
+    expect(finished.trackedFiles.size, "after success").toBe(0);
   });
 
   it("keeps claude Write tracking behavior", () => {
