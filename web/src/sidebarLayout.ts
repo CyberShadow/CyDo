@@ -29,7 +29,7 @@ interface TreeNode {
 }
 
 // Walk the expanded tree so keyboard navigation can reach hidden tasks.
-// Summary rows select their parent and are omitted from this order.
+// Summary rows select their oldest folded child and are omitted from this order.
 export function flatTaskOrder(
   tasks: SidebarTask[],
   config?: SidebarUiConfig,
@@ -194,8 +194,8 @@ interface OrdinaryFlatItem {
     iconName?: string;
     statusClass: string;
   };
-  // Collapsed "(X subtasks)" summary row: selecting it navigates to this
-  // task id (the parent), and attention and draft markers aggregate over these hidden tids.
+  // The summary row navigates to the oldest folded real child, unfolding
+  // the level. Attention and draft markers aggregate over the hidden tids.
   selectId?: string;
   attentionTids?: number[];
 }
@@ -297,35 +297,35 @@ export function flattenTree(
 
     const hasLoadingChild = hasIncompleteChildren(node, tasksLoading);
 
-    // Fold the least recent run in the current sort unless the selection is
-    // the parent or inside that run. Running work always stays visible.
+    // Fold the least recent run in the current sort, stopping before running
+    // work and before the child that is or contains the selection, so the
+    // selection's ancestors and everything newer stay visible.
     const children = node.children;
-    let collapsed: TreeNode[] = [];
-    if (node.id !== activeTaskId) {
-      let count = 0;
-      while (
-        count < children.length &&
-        subtreeCollapsible(
-          children[newestFirst ? children.length - 1 - count : count]!,
-          tasksLoading,
-        )
+    let count = 0;
+    while (count < children.length) {
+      const child =
+        children[newestFirst ? children.length - 1 - count : count]!;
+      if (
+        !subtreeCollapsible(child, tasksLoading) ||
+        (activeTaskId !== null &&
+          (child.id === activeTaskId || hasDescendant(child, activeTaskId)))
       )
-        count++;
-      const run = newestFirst
-        ? children.slice(children.length - count)
-        : children.slice(0, count);
-      const selectionInRun =
-        activeTaskId !== null &&
-        run.some(
-          (c) => c.id === activeTaskId || hasDescendant(c, activeTaskId),
-        );
-      const realCount = run.filter((c) => !c.group).length;
-      if (realCount >= 2 && !selectionInRun) collapsed = run;
+        break;
+      count++;
     }
+    const run = newestFirst
+      ? children.slice(children.length - count)
+      : children.slice(0, count);
+    const realCount = run.filter((c) => !c.group).length;
+    const collapsed = realCount >= 2 ? run : [];
     const shown = newestFirst
       ? children.slice(0, children.length - collapsed.length)
       : children.slice(collapsed.length);
     function pushSummary(isLast: boolean) {
+      const oldestIndex = newestFirst ? collapsed.length - 1 : 0;
+      const target = collapsed[oldestIndex]!.group
+        ? collapsed[newestFirst ? oldestIndex - 1 : oldestIndex + 1]!
+        : collapsed[oldestIndex]!;
       const hidden = collapsed.flatMap((c) => collectTasks(c, false));
       // Color the summary icon by the hidden tasks' shared status, gray when
       // mixed. Archived tasks don't vote: they stay hidden even on expand.
@@ -337,17 +337,17 @@ export function flattenTree(
       items.push({
         kind: "ordinary",
         id: `subtasks:${t.tid}`,
-        selectId: node.id,
+        selectId: target.id,
         tid: t.tid,
         depth: depth + 1,
         guides: isLast ? guides : guides | (1 << depth),
         summary: {
           statusClass: statuses.size === 1 ? [...statuses][0]! : "",
-          title: `(${collapsed.filter((c) => !c.group).length} subtasks)`,
+          title: `(${realCount} subtasks)`,
           iconName: "subtasks",
         },
         isArchive: false,
-        routeTask: t,
+        routeTask: target.task,
         attentionTids: hidden.map((h) => h.tid),
       });
     }

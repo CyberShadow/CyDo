@@ -837,9 +837,11 @@ describe("Sidebar stale subtask collapsing", () => {
   ] as const)(
     "$sort / $order",
     ({ sort, order, visible, hidden, expanded }) => {
+      const tree = buildTree(tasks, { sort, order });
+
       function rows(activeTaskId: string | null) {
         return flattenTree(
-          buildTree(tasks, { sort, order }),
+          tree,
           activeTaskId,
           false,
           order === "newest_first",
@@ -848,22 +850,31 @@ describe("Sidebar stale subtask collapsing", () => {
 
       it("folds the stale stopped run and terminates the tree guide at the last row", () => {
         const items = rows(null);
+        const oldestId = String(
+          order === "newest_first" ? hidden.at(-1) : hidden[0],
+        );
+        const folded = items.find(({ id }) => id === summary);
         expect(
           items.map(({ id, depth, guides }) => [id, depth, guides]),
         ).toEqual(visible);
-        expect(items.find(({ id }) => id === summary)).toMatchObject({
+        expect(folded).toMatchObject({
           summary: { title: "(2 subtasks)" },
-          selectId: "1",
+          selectId: oldestId,
           attentionTids: hidden,
         });
+        const oldest = rows(oldestId).find(({ id }) => id === oldestId)!;
+        expect(folded!.routeTask).toBe(oldest.routeTask);
       });
 
-      it.each(["1", "4"])(
-        "keeps the stale run expanded when task %s is selected",
-        (activeTaskId) => {
-          expect(rows(activeTaskId).map(({ id }) => id)).toEqual(expanded);
-        },
-      );
+      it("folds the stale run when its parent is selected", () => {
+        expect(rows("1").map(({ id }) => id)).toEqual(
+          visible.map(([id]) => id),
+        );
+      });
+
+      it("keeps the stale run visible when one older sibling precedes the selected branch", () => {
+        expect(rows("4").map(({ id }) => id)).toEqual(expanded);
+      });
     },
   );
 });
@@ -882,7 +893,7 @@ describe("Sidebar subtask collapsing", () => {
     expect(flat.map((i) => i.id)).toEqual(["1", "subtasks:1"]);
     const summary = flat[1]!;
     expect(summary.summary?.title).toBe("(2 subtasks)");
-    expect(summary.selectId).toBe("1");
+    expect(summary.selectId).toBe("2");
     expect(summary.attentionTids).toEqual([2, 3]);
     expect(summary.summary?.iconName).toBe("subtasks");
     expect(summary.summary?.statusClass).toBe("completed");
@@ -917,21 +928,98 @@ describe("Sidebar subtask collapsing", () => {
     expect(items(tasks, null)[1]!.summary?.statusClass).toBe("failed");
   });
 
-  it("expands subtasks when the parent is selected", () => {
-    expect(items(parentWithTwoDone, "1").map((i) => i.id)).toEqual([
-      "1",
-      "2",
-      "3",
-    ]);
+  it("folds a selected parent's stopped subtasks", () => {
+    const tasks = [...parentWithTwoDone, task(4, { parentTid: 1, ...done })];
+    const flat = items(tasks, "1");
+    expect(flat.map(({ id }) => id)).toEqual(["1", "subtasks:1"]);
+    expect(flat[1]).toMatchObject({
+      summary: { title: "(3 subtasks)" },
+      selectId: "2",
+    });
   });
 
-  it("expands when the selection is inside the collapsed run", () => {
+  it("shows all subtasks when the summary's target is selected", () => {
+    const summary = items(parentWithTwoDone, "1")[1]!;
+    expect(
+      items(parentWithTwoDone, summary.selectId!).map(({ id }) => id),
+    ).toEqual(["1", "2", "3"]);
+  });
+
+  it("keeps a single older sibling visible before the selected subtask", () => {
     expect(items(parentWithTwoDone, "3").map((i) => i.id)).toEqual([
       "1",
       "2",
       "3",
     ]);
   });
+
+  it("folds exactly the stopped siblings older than the selected subtask", () => {
+    const tasks = [
+      ...parentWithTwoDone,
+      task(4, { parentTid: 1, ...done }),
+      task(5, { parentTid: 1, ...done }),
+    ];
+    const flat = items(tasks, "4");
+    expect(flat.map(({ id }) => id)).toEqual(["1", "subtasks:1", "4", "5"]);
+    expect(flat[1]).toMatchObject({
+      summary: { title: "(2 subtasks)" },
+      attentionTids: [2, 3],
+    });
+    expect(items(tasks, "3").map(({ id }) => id)).toEqual([
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+    ]);
+  });
+
+  it("stops folding at the sibling that contains the selected descendant", () => {
+    const tasks = [
+      ...parentWithTwoDone,
+      task(4, { parentTid: 1, ...done }),
+      task(6, { parentTid: 4, ...done }),
+    ];
+    const flat = items(tasks, "6");
+    expect(flat.map(({ id }) => id)).toEqual(["1", "subtasks:1", "4", "6"]);
+    expect(flat[1]).toMatchObject({
+      summary: { title: "(2 subtasks)" },
+      attentionTids: [2, 3],
+    });
+  });
+
+  it.each([
+    ["oldest_first", ["1", "archive:1", "2", "3"]],
+    ["newest_first", ["1", "3", "2", "archive:1"]],
+  ] as const)(
+    "shows the collapsed Archive group when the summary target is selected in %s order",
+    (order, visible) => {
+      const tasks = [
+        ...parentWithTwoDone,
+        task(5, { parentTid: 1, archived: true, ...done }),
+      ];
+      const tree = buildTree(tasks, { order });
+      function rows(activeTaskId: string | null) {
+        return flattenTree(
+          tree,
+          activeTaskId,
+          false,
+          order === "newest_first",
+        ).filter((item) => item.kind === "ordinary");
+      }
+
+      const folded = rows(null);
+      expect(folded.map(({ id }) => id)).toEqual(["1", "subtasks:1"]);
+      const summary = folded[1]!;
+      expect(summary.selectId).toBe("2");
+
+      const opened = rows(summary.selectId!);
+      expect(opened.map(({ id }) => id)).toEqual(visible);
+      expect(summary.routeTask).toBe(
+        opened.find(({ id }) => id === "2")!.routeTask,
+      );
+    },
+  );
 
   it("does not collapse an only stopped subtask", () => {
     const tasks = [task(1), task(2, { parentTid: 1, ...done })];

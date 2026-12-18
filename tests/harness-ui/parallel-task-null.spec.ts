@@ -10,11 +10,11 @@ test("parallel Task results keep request order and never render null", async ({
   // 2 task specs, both of type "research" and prompt 'reply with "parallel-ok"'.
   await sendMessage(page, 'call 2 tasks research reply with "parallel-ok"');
 
-  // Wait for both children to appear in the sidebar, then navigate back
-  // to the parent to see the Task result with batch results.
-  await page.locator('.sidebar-item[data-tid="3"]').waitFor({
-    state: "visible",
-  });
+  // The second child's row or the folded summary shows that both children exist.
+  await page
+    .locator('.sidebar-item[data-tid="3"], .sidebar-item[data-tid="subtasks:1"]')
+    .first()
+    .waitFor({ state: "visible" });
   await page.locator('.sidebar-item[data-tid="1"]').click();
   await expect(
     page.locator('.sidebar-item[data-tid="1"].active'),

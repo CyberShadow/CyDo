@@ -2,6 +2,7 @@ import type { Page } from "@playwright/test";
 import {
   assistantText,
   chooseUndo,
+  currentTaskTid,
   enterSession,
   expect,
   killSession,
@@ -84,8 +85,17 @@ test(
     await expect(lastReply).toHaveCount(0);
     await expect(page.locator(".btn-banner-stop")).toBeVisible();
 
-    // The second backup must reflect the transcript after the first cut.
+    // The completed backups fold under the owner. Open the oldest to reveal both.
     await expect.poll(() => events.backups.length).toBe(2);
+    const ownerTid = currentTaskTid(page);
+    await page
+      .locator(`.sidebar-subtasks-summary[data-tid="subtasks:${ownerTid}"]`)
+      .click();
+    await expect(
+      page.locator(`.sidebar-item[data-tid="${events.backups[0]}"].active`),
+    ).toBeVisible();
+
+    // The second backup must reflect the transcript after the first cut.
     await page.locator(`.sidebar-item[data-tid="${events.backups[1]}"]`).click();
     await expect(retainedReply).toBeVisible();
     await expect(laterReply).toHaveCount(0);
