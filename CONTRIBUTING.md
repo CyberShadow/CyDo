@@ -55,7 +55,7 @@ environment inputs set them through `ScopedEnv` or `sandbox.env`.
 
 Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
 `locator-parity`,
-`typecheck`, `layering`, `claude-inspect`, `lint`, `lint-css`, `format`,
+`typecheck`, `layering`, `claude-inspect`, `windows-semantics`, `lint`, `lint-css`, `format`,
 `tool-descriptions`, `sandbox-init`, `assistant-selector-guard`, `image-jail`,
 `release-notes`, `release-smoke`, `release-build`, `service-unit`, `gai-recorder`,
 `vm-agent-scopes` and `vm-memory-limits`. Run the VM checks with
@@ -66,6 +66,12 @@ Each e2e test is its own check, named
 `e2e-harness-ui-codex-basic-flow-L12`), so a spec or a single test can be run on
 its own. Checks build
 from the git-tracked tree: `git add` new files before running them.
+
+The `windows-semantics` check compiles the production modules in
+`scripts/windows/semantic-allowlist.txt` for Windows on Linux without linking.
+When a change ports a module to Windows, add it to the sorted allowlist.
+Remove an entry only when its module is deleted or renamed. Run the check with
+`nix build -L .#checks.x86_64-linux.windows-semantics`.
 
 **Taking screenshots**
 

@@ -2634,6 +2634,31 @@
             '';
           };
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          windows-semantics = pkgs.stdenvNoCC.mkDerivation {
+            name = "cydo-windows-semantics";
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                backendFiles
+                ./scripts/windows
+                ./web/src/testing
+              ];
+            };
+            nativeBuildInputs = [ pkgs.dub pkgs.ldc pkgs.nodejs_22 ];
+            inherit (nativeDubCache pkgs "debug") preConfigure;
+            CYDO_SKIP_VERSION_GENERATION = "1";
+
+            buildPhase = ''
+              runHook preBuild
+              time node scripts/windows/semantics.mjs
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              touch "$out"
+            '';
+          };
+
           release-smoke = pkgs.runCommand "cydo-release-smoke" {
             nativeBuildInputs = [ pkgs.nodejs_22 pkgs.bubblewrap pkgs.python3 pkgs.binutils ];
           } ''
