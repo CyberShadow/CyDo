@@ -2531,6 +2531,74 @@ unittest
 	assert(invalidations == 1 && reads == 2 && app.tasks[tid].history.length == 1);
 }
 
+@("A terminal native run refreshes an unrouted child history and preserves an attached route")
+unittest
+{
+	import cydo.agent.contract : DriverHistory;
+	import cydo.agent.drivers.codex : makeCodexResourceOwnerForTest;
+	import cydo.agent.session : NativeRunOutcome, NativeRunView;
+
+	auto scratch = TestDir("a");
+	auto app = makeResourceTestApp(scratch.path);
+	auto owner = createResourceTestOwner(app);
+	auto resource = TaskResource(TaskResourceKind.codex_thread, "child");
+	auto discovery = ResourceDiscovery(resource, null, "Child");
+	auto agent = new CodexAgent;
+	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
+	CodexResourceOwnerForTest session;
+	int reads, invalidations;
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		getTask: &app.lookupTask,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(
+			HistoryAccess.driverServed(agent, profile, app.tasks[owner].agentSessionId, HistoryTarget(resource.kind, resource.id))),
+		loadDriverHistory: (int, HistoryAccess) {
+			++reads;
+			return resolve(DriverHistory.init);
+		},
+		resourceHistoryInvalidated: (int tid, WebSocketAdapter[]) {
+			++invalidations;
+			app.historyPipeline.whenHistoryLoaded(tid, () {});
+		},
+		sendToSubscribed: (int, Data, Nullable!ulong generation, scope void delegate() onEnqueued) {},
+		resourceFeedActivity: (int) {},
+	));
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		resourceTids: &app.taskResources.tids,
+		applyNativeRun: &app.taskResources.applyNativeRun,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
+		discoverResource: &app.taskResources.discoverLive,
+		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
+		appendResourceEvent: &app.historyPipeline.appendLive,
+		publishTaskSnapshot: (int) {},
+		shuttingDown: () => false,
+	));
+	auto tid = app.taskResources.allocate(owner, [discovery])[0];
+	app.historyPipeline.whenHistoryLoaded(tid, () {});
+	drainNextTicks();
+	assert(reads == 1 && app.tasks[tid].history.isLoaded);
+	app.taskResources.applyNativeRun(tid, NativeRunView(running: true));
+	app.taskResources.applyNativeRun(tid, NativeRunView(outcome: NativeRunOutcome.completed));
+	drainNextTicks();
+	assert(invalidations == 1 && reads == 2 && app.tasks[tid].history.isLoaded);
+
+	session = cast(CodexResourceOwnerForTest)
+		makeCodexResourceOwnerForTest!CodexResourceOwnerForTest(owner, app.tasks[owner].agentSessionId);
+	app.taskSessionRunner.bindResourceTestOwner(owner, session, agent, profile);
+	assert(app.taskResources.allocate(owner, [discovery]) == [tid]);
+	drainNextTicks();
+	assert(invalidations == 1 && reads == 2 && app.tasks[tid].history.isLoaded);
+	assert(!app.tasks[tid].history.needsResourceRecheck);
+
+	assert(app.taskSessionRunner.resourceSessionForTask(app.tasks[tid]) !is null);
+	app.taskResources.applyNativeRun(tid, NativeRunView(running: true));
+	app.taskResources.applyNativeRun(tid, NativeRunView(outcome: NativeRunOutcome.completed));
+	drainNextTicks();
+	assert(invalidations == 1 && reads == 2);
+}
+
+
 @("Cold Codex discovery keeps a loaded prefix while the owner is retiring")
 unittest
 {

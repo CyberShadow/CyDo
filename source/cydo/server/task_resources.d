@@ -528,6 +528,8 @@ final class TaskResources
 				host.persistence().setStatus(tid, status);
 				task.status = status;
 			}
+			if (!view.hostGone && host.taskSessionRunner().resourceSessionForTask(*task) is null)
+				host.historyPipeline().resourceHistoryStale(tid);
 		}
 		host.taskList.broadcastTaskUpdate(tid);
 	}
