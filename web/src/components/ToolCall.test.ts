@@ -886,7 +886,7 @@ describe("default visibility", () => {
     ["cydo:SwitchMode", "confirmation", false],
     ["cydo:Task", "agent", true],
     ["cydo:UnsandboxedCommand", "command", true],
-    ["cydo:WaitUntil", "confirmation", false],
+    ["cydo:WaitUntil", undefined, true],
     ["pi/bash", "command", true],
     ["pi/edit", "confirmation", false],
     ["pi/find", "local-read", false],
@@ -942,6 +942,26 @@ describe("default visibility", () => {
         null,
     ).toBe(visible);
   }
+
+  it.each([
+    [{ status: "armed", message: "Waiting" }, "confirmation", false],
+    [undefined, undefined, true],
+    [{ status: "unrecognized" }, undefined, true],
+  ] as const)(
+    "classifies WaitUntil metadata %j as %s (visible: %s)",
+    (toolResult, kind, visible) => {
+      const fixture = resultFixture("cydo:WaitUntil");
+      const result = makeResult({ toolResult }, "Waiting");
+      expect(
+        resolveResultKind(toolViews["cydo:WaitUntil"], fixture.sample, result),
+      ).toBe(kind);
+      expect(
+        renderResult(fixture, result).querySelector(
+          ".tool-result-container",
+        ) !== null,
+      ).toBe(visible);
+    },
+  );
 
   it.each([
     [{ status: "async_launched" }, "confirmation", false],

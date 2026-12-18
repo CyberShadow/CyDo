@@ -2274,7 +2274,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 		return null;
 	}
 	PersistedHistoryBoundary[] extractPersistedHistoryBoundaries(string, int = 0) { return null; }
-	InterruptedToolCallRepair repairInterruptedToolCall(string[], string, string) { return null; }
+	InterruptedToolCallRepair repairInterruptedToolCall(string[], string, string, JSONFragment) { return null; }
 	bool forkIdMatchesLine(string, int, string) { return false; }
 	bool[int] historyLinesDependentOn(string, scope bool delegate(int), string = null) { return null; }
 	@property bool supportsJsonlMessageEditing() const { return false; }

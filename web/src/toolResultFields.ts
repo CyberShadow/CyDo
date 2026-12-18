@@ -88,6 +88,7 @@ const knownResultFields: Record<string, Set<string>> = {
     "durationMs",
   ]),
   "claude/AskUserQuestion": new Set(["questions", "answers", "annotations"]),
+  "cydo:WaitUntil": new Set(["status", "message"]),
   "cydo:AskUserQuestion": new Set([
     "questions",
     "answers",

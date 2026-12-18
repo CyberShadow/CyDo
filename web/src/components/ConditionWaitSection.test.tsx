@@ -236,7 +236,7 @@ describe("WaitUntil tool call", () => {
     },
   );
 
-  it("renders collapsed by default for both input and successful results", () => {
+  it("renders collapsed by default for input and an armed acknowledgement", () => {
     const root = document.createElement("div");
     root.innerHTML = renderToString(
       <ToolCall
@@ -251,7 +251,11 @@ describe("WaitUntil tool call", () => {
         }}
         result={{
           toolUseId: "wait-1",
-          content: "Waiting until: Test marker is ready.",
+          content:
+            "Waiting until: Test marker is ready. CyDo checks every 30 seconds. " +
+            "Yield your turn IMMEDIATELY: do not call any more tools or generate output. " +
+            "Your session will end and resume when the condition is met, the wait times out, or a message arrives.",
+          toolResult: { status: "armed" },
           isError: false,
         }}
       />,

@@ -993,7 +993,8 @@ public:
 			case ConditionCheckOutcome.unmet:
 				auto message = format("Waiting until: %s. CyDo checks every %s seconds",
 					description, spec.intervalSeconds);
-				if (interval > 0 && interval < spec.intervalSeconds)
+				const raisedInterval = interval > 0 && interval < spec.intervalSeconds;
+				if (raisedInterval)
 					message ~= format(" (raised from %s seconds; the minimum is %s seconds)", interval, spec.intervalSeconds);
 				if (!spec.timeoutSeconds.isNull)
 					message ~= format(", giving up after %s seconds", spec.timeoutSeconds.get);
@@ -1007,9 +1008,12 @@ public:
 				if (cancellation.cancelled || current.sessionIncarnation != incarnation
 					|| current.sessionEndPending || current.status == TaskStatus.completed || current.status == TaskStatus.failed)
 					return McpResult("WaitUntil was not armed because its tool call ended.", true);
+				auto result = raisedInterval
+					? McpResult(message)
+					: McpResult.structured(`{"status":"armed","message":` ~ toJson(message) ~ `}`);
 				current.pendingContinuation = new PendingContinuation(
-					PendingContinuation.Kind.waitUntil, null, null, message, spec, notice);
-				return McpResult(message);
+					PendingContinuation.Kind.waitUntil, null, null, message, spec, notice, result.structuredContent);
+				return result;
 			}
 		});
 	}
@@ -15664,6 +15668,7 @@ unittest
 unittest
 {
 	import std.algorithm : canFind;
+	import std.json : parseJSON;
 	import ae.net.asockets : socketManager;
 	import cydo.runtime.config : CydoConfig;
 	import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
@@ -15708,6 +15713,7 @@ unittest
 
 	auto already = probe("marker", "printf ready");
 	assert(!already.isError && already.text.canFind("Condition already met") && already.text.canFind("ready"));
+	assert(!already.structuredContent);
 	assert(task.pendingContinuation is null);
 	auto failed = probe("marker", "printf broken; exit 3");
 	assert(failed.isError && failed.text.canFind("exit 3") && failed.text.canFind("broken"));
@@ -15720,6 +15726,7 @@ unittest
 	task.acceptSubmission(task.turns.claim(TurnPurpose.mainWork));
 	socketManager.loop();
 	assert(overtaken.get.text.canFind("not armed because a new message arrived"));
+	assert(!overtaken.get.structuredContent);
 	assert(task.pendingContinuation is null);
 
 	renderFails = true;
@@ -15744,11 +15751,21 @@ unittest
 
 	auto accepted = probe("marker", "exit 1", 1);
 	assert(!accepted.isError && accepted.text.canFind("raised from 1 seconds"));
+	assert(!accepted.structuredContent && !task.pendingContinuation.resultStructuredContent);
 	assert(task.pendingContinuation.kind == PendingContinuation.Kind.waitUntil);
 	assert(task.pendingContinuation.wait.intervalSeconds == 60);
 	auto rejected = awaitCreateTaskResult(backend.dispatchTool("Bash", "1", null,
 		JSONFragment("{}"), new ToolCallCancellation));
 	assert(rejected.isError && rejected.text.canFind("Handoff or WaitUntil"));
+
+	task.pendingContinuation = null;
+	auto armed = probe("marker", "exit 1", 60);
+	assert(!armed.isError && armed.structuredContent);
+	assert(armed.text == armed.structuredContent.json);
+	auto structured = parseJSON(armed.structuredContent.json);
+	assert(structured["status"].str == "armed");
+	assert(structured["message"].str == task.pendingContinuation.resultText);
+	assert(task.pendingContinuation.resultStructuredContent.json == armed.structuredContent.json);
 }
 
 @("WaitUntil refuses a second call while the first preflight shell is running")

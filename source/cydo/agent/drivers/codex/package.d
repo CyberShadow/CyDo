@@ -1111,7 +1111,7 @@ class CodexAgent : DriverServedHistoryAgent
 	PersistedHistoryBoundary[] extractPersistedHistoryBoundaries(string content,
 		int lineOffset = 0) { assert(false); }
 	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string toolName,
-		string resultText) { assert(false); }
+		string resultText, JSONFragment structuredContent) { assert(false); }
 	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped, string path = null)
 	{
 		assert(false);

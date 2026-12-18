@@ -2082,6 +2082,7 @@ struct PendingContinuation
 	/// Validated and clamped WaitUntil request; only set for Kind.waitUntil.
 	ConditionWaitSpec wait;
 	string waitCancelNotice;
+	JSONFragment resultStructuredContent;
 	/// Native UUID of the structurally linked Claude interruption record removed
 	/// by the persisted repair, set only after the JSONL rewrite succeeds.
 }

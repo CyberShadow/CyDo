@@ -1890,8 +1890,8 @@ unittest
 
 		enum rewritten = `{"type":"user","uuid":"replacement","message":{"role":"user","content":"replacement"}}`;
 		assert(repairInterruptedToolCallFile(path,
-			(string[] lines, string toolName, string resultText) => new InterruptedToolCallRepair([rewritten]),
-			"mcp__cydo__SwitchMode", "RESULT", () => app.jsonlTracker.forgetClaudePromptVerdict(tid)) is null);
+			lines => new InterruptedToolCallRepair([rewritten]),
+			() => app.jsonlTracker.forgetClaudePromptVerdict(tid)) is null);
 		assert(app.tasks[tid].history.lineage == lineage);
 		auto verdict = app.jsonlTracker.persistedClaudeUserUuids(tid);
 		assert(!verdict.containsUser(persistedBrowserNonce) && verdict.containsUser("replacement"));

@@ -2470,6 +2470,15 @@ const workflowResultKind: ResultKindOf = ({ result }) => {
   return decoded.status === "async_launched" ? "confirmation" : "agent";
 };
 
+const waitUntilResultStatus = object((fields) => ({
+  status: fields.take("status", oneOf("armed")),
+}));
+
+const waitUntilResultKind: ResultKindOf = ({ result }) =>
+  waitUntilResultStatus(result.toolResult)?.status === "armed"
+    ? "confirmation"
+    : undefined;
+
 // Unverified tools stay unregistered. For OpenCode, see the classification
 // in the tool-call default expansion plan's per-tool audit.
 export const toolViews: Readonly<Record<string, ToolView>> = {
@@ -2636,7 +2645,7 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     input: shellView("unsandboxed"),
     result: "command",
   },
-  "cydo:WaitUntil": { input: shellView("wait"), result: "confirmation" },
+  "cydo:WaitUntil": { input: shellView("wait"), result: waitUntilResultKind },
   [cydoAskQuestionKey]: { input: askQuestionView, result: "folded" },
   "cydo:CreateWorktree": { result: "confirmation" },
   "cydo:CreateTask": { input: createTaskView, result: "confirmation" },

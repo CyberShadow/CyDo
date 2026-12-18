@@ -1,7 +1,7 @@
 module cydo.agent.drivers.pi;
 
 import ae.sys.file : realPath;
-import cydo.foundation.json : JSONPartial, toJson;
+import cydo.foundation.json : JSONFragment, JSONPartial, toJson;
 import ae.utils.promise : Promise, resolve;
 import ae.utils.time.types : AbsTime;
 import cydo.agent.contract;
@@ -378,7 +378,7 @@ final class PiAgent : Agent
 	{
 		assert(false, "Pi file revert is unsupported");
 	}
-	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string tool, string result)
+	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string tool, string result, JSONFragment structuredContent)
 	{
 		assert(false, "Pi history repair is unsupported");
 	}

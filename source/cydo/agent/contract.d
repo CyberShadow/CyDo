@@ -238,12 +238,13 @@ interface Agent
 	/// in-flight MCP tool call, which the harness records as a rejection or
 	/// abort. `lines` is the whole session file split into lines; `toolName` is
 	/// CyDo's canonical MCP tool name; `resultText` is the result CyDo intended
-	/// to deliver. Returns repaired lines, or null if the expected shape is not
-	/// present. Pure and non-throwing: an unrecognised shape returns null.
+	/// to deliver, with optional structured metadata. Returns repaired lines,
+	/// or null if the expected shape is not present. Pure and non-throwing:
+	/// an unrecognised shape returns null.
 	/// A matching repair may omit removedInterruptionUuid when it rewrites only
 	/// the tool result and finds no structurally linked interruption record.
 	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string toolName,
-		string resultText);
+		string resultText, JSONFragment structuredContent);
 
 	/// Check whether a raw JSONL line (at 1-based lineNum) matches a fork ID.
 	/// Used by truncation/fork logic to find the cut point.

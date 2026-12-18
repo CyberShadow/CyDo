@@ -852,7 +852,7 @@ class CopilotAgent : DriverServedHistoryAgent
 	}
 
 	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string toolName,
-		string resultText)
+		string resultText, JSONFragment structuredContent)
 	{
 		assert(false, "Copilot corrects aborted tool calls in conversation");
 	}

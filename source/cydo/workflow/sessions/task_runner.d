@@ -5096,7 +5096,8 @@ private:
 
 		repairInterruptedToolCallFile(
 			binding.agent.historyPath(binding.sessionId, binding.profile),
-			&binding.agent.repairInterruptedToolCall, toolName, pc.resultText, () {
+			lines => binding.agent.repairInterruptedToolCall(lines, toolName, pc.resultText, pc.resultStructuredContent),
+			() {
 				if (binding.agent.driver == AgentDriver.claude)
 					host_.forgetClaudePromptVerdict(tid);
 			});

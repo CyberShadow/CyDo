@@ -1824,9 +1824,9 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	}
 
 	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string toolName,
-		string resultText)
+		string resultText, JSONFragment structuredContent)
 	{
-		return repairInterruptedToolCallImpl(lines, toolName, resultText);
+		return repairInterruptedToolCallImpl(lines, toolName, resultText, structuredContent);
 	}
 
 	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped, string path = null)
@@ -2138,7 +2138,7 @@ InterruptedToolCallRepair repairShutdownToolResultImpl(string[] lines, string to
 /// continuation MCP call. Returns null when the expected call/result pair is
 /// not present, leaving the caller's file untouched.
 InterruptedToolCallRepair repairInterruptedToolCallImpl(string[] lines, string toolName,
-	string resultText)
+	string resultText, JSONFragment structuredContent = JSONFragment.init)
 {
 	string toolUseId;
 	foreach (line; lines)
@@ -2200,7 +2200,8 @@ InterruptedToolCallRepair repairInterruptedToolCallImpl(string[] lines, string t
 					content.array[0] = block;
 					message.object["content"] = content;
 					record.object["message"] = message;
-					record.object["toolUseResult"] = JSONValue(resultText);
+					record.object["toolUseResult"] = structuredContent
+						? parseJSON(structuredContent.json) : JSONValue(resultText);
 					record.object.remove("toolDenialKind");
 					resultUuid = interruptedToolCallStringAt(record, "uuid");
 					resultPromptId = interruptedToolCallStringAt(record, "promptId");
@@ -2307,8 +2308,19 @@ unittest
 	assert(resultBlock["content"].str == "RESULT");
 	assert("is_error" !in resultBlock.object);
 	assert(result["toolUseResult"].str == "RESULT");
+
 	assert("toolDenialKind" !in result.object);
 	assert(parseJSON(repaired.lines[2])["leafUuid"].str == "u1");
+
+	import std.array : replace;
+	auto wait = repairInterruptedToolCallImpl(
+		[assistant.replace("mcp__cydo__SwitchMode", "mcp__cydo__WaitUntil"), rejected],
+		"mcp__cydo__WaitUntil", "Waiting", JSONFragment(`{"status":"armed","message":"Waiting"}`));
+	assert(wait !is null);
+	auto waitResult = parseJSON(wait.lines[1]);
+	assert(waitResult["toolUseResult"]["status"].str == "armed");
+	assert(waitResult["message"]["content"][0]["content"].str == "Waiting");
+
 
 	auto older = repairInterruptedToolCallImpl([
 		assistant, rejected,

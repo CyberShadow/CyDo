@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { expect } from "../../web/src/headless/locator";
+import { taskView } from "../../web/src/headless/render";
 import { extractResultText } from "../../web/src/toolResultFields";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { harnessTest } from "../lib/harness";
@@ -38,6 +40,20 @@ harnessTest(
       tid,
       (task) => task.status === "alive" && task.alive,
     );
+    // Claude repairs the discarded acknowledgement in its saved transcript.
+    if (agentType === "claude") {
+      await client.reloadHistory(tid);
+      const [block] = client.toolBlocks(tid, "cydo:WaitUntil");
+      assert.ok(block?.result);
+      const message = extractResultText(block.result.content);
+      assert.match(message ?? "", /^Waiting until: Test marker is ready\./);
+      assert.deepEqual(block.result.toolResult, { status: "armed", message });
+      const row = taskView(client, tid).locator(
+        `[id=${JSON.stringify(`tool-${block.itemId}`)}]`,
+      );
+      await expect(row.locator(".tool-result-header")).toBeVisible();
+      await expect(row.locator(".tool-result-container")).toHaveCount(0);
+    }
     assert.ok(
       taskSnapshots(client, tid, after).some(
         (task) => task.status === "active",
