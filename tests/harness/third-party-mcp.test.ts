@@ -90,5 +90,8 @@ harnessTest(
       hasText: "structured_note",
     });
     await expect(row.locator(".tool-result-header")).toBeVisible();
+    await expect(row.locator(".tool-result-container")).toHaveText(
+      JSON.stringify({ note: "MCP fixture output", count: 1 }),
+    );
   },
 );

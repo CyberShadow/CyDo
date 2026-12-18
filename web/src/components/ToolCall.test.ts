@@ -38,7 +38,10 @@ import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { warmHighlighting } from "../test-support/highlightWarmup";
 import { isAskBlock, readAskUserQuestion } from "../askUserQuestion";
 import { toolInput } from "../toolInput";
-import { getCydoTaskResultItems } from "../toolResultFields";
+import {
+  getCydoTaskResultItems,
+  unknownToolResultFields,
+} from "../toolResultFields";
 import type { AskData, AskQuestionData } from "../generated/protocol";
 import type { AskUserQuestionAnswer } from "../protocol";
 import {
@@ -429,9 +432,11 @@ describe("default visibility", () => {
     "claude/Agent": true,
     "claude/AskUserQuestion": false,
     "claude/Bash": true,
+    "claude/CronDelete": false,
     "claude/Edit": true,
     "claude/EnterWorktree": false,
     "claude/ExitPlanMode": true,
+    "claude/ExitWorktree": false,
     "claude/Glob": false,
     "claude/Grep": false,
     "claude/Read": false,
@@ -467,6 +472,8 @@ describe("default visibility", () => {
     "copilot/glob": false,
     "copilot/grep": false,
     "copilot/report_intent": false,
+    "copilot/skill": false,
+    "copilot/stop_bash": false,
     "copilot/task": true,
     "copilot/view": false,
     "cydo:Answer": true,
@@ -753,89 +760,162 @@ describe("default visibility", () => {
     expect(root.querySelector(".tool-result-container")).not.toBeNull();
   });
 
-  const expectedResultVisible: Record<string, boolean> = {
-    "agy/ask_question": false,
-    "agy/define_subagent": false,
-    "agy/edit_file": false,
-    "agy/generate_image": true,
-    "agy/invoke_subagent": true,
-    "agy/manage_subagents": false,
-    "agy/manage_task": false,
-    "agy/read_file": false,
-    "agy/run_command": true,
-    "agy/schedule": false,
-    "agy/search_web": true,
-    "agy/send_message": false,
-    "agy/update_steps": false,
-    "agy/write_file": false,
-    "claude/Agent": true,
-    "claude/AskUserQuestion": false,
-    "claude/Bash": true,
-    "claude/Edit": false,
-    "claude/EnterWorktree": false,
-    "claude/ExitPlanMode": false,
-    "claude/Glob": false,
-    "claude/Grep": false,
-    "claude/Read": false,
-    "claude/SendMessage": false,
-    "claude/Skill": false,
-    "claude/Task": true,
-    "claude/TaskCreate": false,
-    "claude/TaskGet": true,
-    "claude/TaskList": true,
-    "claude/TaskOutput": true,
-    "claude/TaskStop": false,
-    "claude/TaskUpdate": false,
-    "claude/ToolSearch": false,
-    "claude/TeamCreate": false,
-    "claude/TodoWrite": false,
-    "claude/WebFetch": true,
-    "claude/WebSearch": true,
-    "claude/Write": false,
-    "codex/apply_patch": false,
-    "codex/closeAgent": false,
-    "codex/commandExecution": true,
-    "codex/exec": true,
-    "codex/exec_command": true,
-    "codex/fileChange": false,
-    "codex/local_shell_call": true,
-    "codex/resumeAgent": false,
-    "codex/sendInput": false,
-    "codex/spawnAgent": false,
-    "codex/subAgentActivity": false,
-    "codex/wait": true,
-    "codex/webSearch": true,
-    "copilot/bash": true,
-    "copilot/glob": false,
-    "copilot/grep": false,
-    "copilot/report_intent": false,
-    "copilot/task": true,
-    "copilot/view": false,
-    "cydo:Answer": true,
-    "cydo:Ask": true,
-    "cydo:AskUserQuestion": false,
-    "cydo:Bash": true,
-    "cydo:CreateTask": false,
-    "cydo:Handoff": false,
-    "cydo:Request": true,
-    "cydo:SwitchMode": false,
-    "cydo:Task": true,
-    "cydo:UnsandboxedCommand": true,
-    "cydo:WaitUntil": false,
-    "pi/bash": true,
-    "pi/edit": false,
-    "pi/find": false,
-    "pi/grep": false,
-    "pi/ls": false,
-    "pi/read": false,
-    "pi/write": false,
-  };
+  const expectedResults: [
+    key: string,
+    kind: ReturnType<typeof resolveResultKind>,
+    visible: boolean,
+    input?: Record<string, unknown>,
+  ][] = [
+    ["agy/ask_question", "confirmation", false],
+    ["agy/define_subagent", "confirmation", false],
+    ["agy/edit_file", "confirmation", false],
+    ["agy/generate_image", "remote", true],
+    ["agy/invoke_subagent", "agent", true],
+    ["agy/manage_subagents", "query", true],
+    ["agy/manage_task", "query", true, { Action: "list" }],
+    ["agy/read_file", "local-read", false],
+    ["agy/run_command", "command", true],
+    ["agy/schedule", "confirmation", false],
+    ["agy/search_web", "remote", true],
+    ["agy/send_message", "confirmation", false],
+    ["agy/update_steps", "confirmation", false],
+    ["agy/write_file", "confirmation", false],
+    ["claude/Agent", "agent", true],
+    ["claude/AskUserQuestion", "folded", false],
+    ["claude/Bash", "command", true],
+    ["claude/CronCreate", "confirmation", false],
+    ["claude/CronDelete", "confirmation", false],
+    ["claude/CronList", "query", true],
+    ["claude/Edit", "confirmation", false],
+    ["claude/EnterPlanMode", "confirmation", false],
+    ["claude/EnterWorktree", "confirmation", false],
+    ["claude/ExitPlanMode", "confirmation", false],
+    ["claude/ExitWorktree", "confirmation", false],
+    ["claude/Glob", "local-read", false],
+    ["claude/Grep", "local-read", false],
+    ["claude/LSP", "local-read", false],
+    ["claude/ListAgents", "query", true],
+    ["claude/ListMcpResourcesTool", "remote", true],
+    ["claude/Monitor", "confirmation", false],
+    ["claude/NotebookEdit", "confirmation", false],
+    ["claude/PowerShell", "command", true],
+    ["claude/PushNotification", "confirmation", false],
+    ["claude/Read", "local-read", false],
+    ["claude/ReadMcpResourceDirTool", "remote", true],
+    ["claude/ReadMcpResourceTool", "remote", true],
+    ["claude/RemoteTrigger", "confirmation", false, { action: "run" }],
+    ["claude/ReportFindings", "confirmation", false],
+    ["claude/ScheduleWakeup", "confirmation", false],
+    ["claude/SendMessage", "confirmation", false],
+    ["claude/Skill", "confirmation", false],
+    ["claude/Task", "agent", true],
+    ["claude/TaskCreate", "confirmation", false],
+    ["claude/TaskGet", "query", true],
+    ["claude/TaskList", "query", true],
+    ["claude/TaskOutput", "command", true],
+    ["claude/TaskStop", "confirmation", false],
+    ["claude/TaskUpdate", "confirmation", false],
+    ["claude/TeamCreate", "confirmation", false],
+    ["claude/TeamDelete", "confirmation", false],
+    ["claude/TodoWrite", "confirmation", false],
+    ["claude/ToolSearch", "local-read", false],
+    ["claude/WebFetch", "remote", true],
+    ["claude/WebSearch", "remote", true],
+    ["claude/Workflow", undefined, true],
+    ["claude/Write", "confirmation", false],
+    ["codex/apply_patch", "confirmation", false],
+    ["codex/closeAgent", "confirmation", false],
+    ["codex/commandExecution", "command", true],
+    ["codex/exec", "command", true],
+    ["codex/exec_command", "command", true],
+    ["codex/fileChange", "confirmation", false],
+    ["codex/local_shell_call", "command", true],
+    ["codex/resumeAgent", "confirmation", false],
+    ["codex/sendInput", "confirmation", false],
+    ["codex/spawnAgent", "confirmation", false],
+    ["codex/subAgentActivity", "confirmation", false],
+    ["codex/wait", "command", true],
+    ["codex/webSearch", "remote", true],
+    ["copilot/apply_patch", "confirmation", false],
+    ["copilot/ask_user", "query", true],
+    ["copilot/bash", "command", true],
+    ["copilot/context_board", "query", true, { command: "get_board" }],
+    ["copilot/create", "confirmation", false],
+    ["copilot/dynamic_workflows_manage", "query", true],
+    ["copilot/edit", "confirmation", false],
+    ["copilot/exit_plan_mode", "confirmation", false],
+    ["copilot/fetch_copilot_cli_documentation", "remote", true],
+    ["copilot/generic_tool_search", "local-read", false],
+    ["copilot/glob", "local-read", false],
+    ["copilot/grep", "local-read", false],
+    ["copilot/lexical_code_search", "remote", true],
+    ["copilot/list_agents", "query", true],
+    ["copilot/list_bash", "query", true],
+    ["copilot/manage_schedule", "query", true, { action: "list" }],
+    ["copilot/read_agent", "agent", true],
+    ["copilot/read_bash", "command", true],
+    ["copilot/read_inbox", "agent", true],
+    ["copilot/report_intent", "confirmation", false],
+    ["copilot/run_dynamic_workflow", "confirmation", false],
+    ["copilot/semantic_code_search", "remote", true],
+    ["copilot/send_inbox", "confirmation", false],
+    ["copilot/skill", "confirmation", false],
+    ["copilot/sql", "query", true],
+    ["copilot/stop_bash", "confirmation", false],
+    [
+      "copilot/str_replace_editor",
+      "local-read",
+      false,
+      { command: "view", path: "/sample.txt" },
+    ],
+    ["copilot/task", "agent", true],
+    ["copilot/task_complete", "confirmation", false],
+    ["copilot/tool_search_tool", "local-read", false],
+    ["copilot/update_todo", "confirmation", false],
+    ["copilot/view", "local-read", false],
+    ["copilot/web_fetch", "remote", true],
+    ["copilot/write_agent", "confirmation", false],
+    ["cydo:Answer", "agent", true],
+    ["cydo:Ask", "agent", true],
+    ["cydo:AskUserQuestion", "folded", false],
+    ["cydo:Bash", "command", true],
+    ["cydo:CreateTask", "confirmation", false],
+    ["cydo:CreateWorktree", "confirmation", false],
+    ["cydo:Handoff", "confirmation", false],
+    ["cydo:Request", "agent", true],
+    ["cydo:SwitchMode", "confirmation", false],
+    ["cydo:Task", "agent", true],
+    ["cydo:UnsandboxedCommand", "command", true],
+    ["cydo:WaitUntil", "confirmation", false],
+    ["pi/bash", "command", true],
+    ["pi/edit", "confirmation", false],
+    ["pi/find", "local-read", false],
+    ["pi/grep", "local-read", false],
+    ["pi/ls", "local-read", false],
+    ["pi/powershell", "command", true],
+    ["pi/read", "local-read", false],
+    ["pi/write", "confirmation", false],
+  ];
 
-  function resultIsVisible(
-    fixture: ToolInputFixture,
+  function resultFixture(
+    key: string,
+    input?: Record<string, unknown>,
+  ): ToolInputFixture {
+    const [namespace, name] = key.split(/[/:]/);
+    const fixture = toolInputFixtures[key] ?? {
+      name: name!,
+      ...(key.includes(":")
+        ? { toolServer: namespace }
+        : { driver: namespace }),
+      sample: {},
+    };
+    return { ...fixture, sample: input ?? fixture.sample };
+  }
+
+  function renderResult(
+    { name, driver, toolServer, sample }: ToolInputFixture,
     result = makeResult({}, "ok"),
-  ): boolean {
-    const { name, driver, toolServer, sample } = fixture;
+  ): HTMLDivElement {
     const root = document.createElement("div");
     root.innerHTML = renderToString(
       withTaskLinks(
@@ -843,57 +923,299 @@ describe("default visibility", () => {
       ),
     );
     expect(root.querySelector(".tool-result-header")).not.toBeNull();
-    return root.querySelector(".tool-result-container") !== null;
+    return root;
   }
 
+  function expectResultDefault(
+    key: string,
+    kind: ReturnType<typeof resolveResultKind>,
+    visible: boolean,
+    input?: Record<string, unknown>,
+  ) {
+    const fixture = resultFixture(key, input);
+    const result = makeResult({}, "ok");
+    expect(resolveResultKind(toolViews[key], fixture.sample, result)).toBe(
+      kind,
+    );
+    expect(
+      renderResult(fixture, result).querySelector(".tool-result-container") !==
+        null,
+    ).toBe(visible);
+  }
+
+  it.each([
+    [{ status: "async_launched" }, "confirmation", false],
+    [{ status: "completed" }, "agent", true],
+    [{ status: 1 }, undefined, true],
+  ] as const)(
+    "classifies Workflow's result %j as %s (visible: %s)",
+    (toolResult, kind, visible) => {
+      const fixture = resultFixture("claude/Workflow");
+      const result = makeResult({ toolResult }, "workflow output");
+      expect(
+        resolveResultKind(toolViews["claude/Workflow"], fixture.sample, result),
+      ).toBe(kind);
+      expect(
+        renderResult(fixture, result).querySelector(
+          ".tool-result-container",
+        ) !== null,
+      ).toBe(visible);
+    },
+  );
+
+  it.each([
+    ["claude", "CronList", { jobs: [] }],
+    [
+      "claude",
+      "ListAgents",
+      { listing: "No reachable agents", sections: [], notes: [] },
+    ],
+    [
+      "claude",
+      "ReadMcpResourceTool",
+      { contents: [{ text: "Sample note text" }] },
+    ],
+    ["copilot", "read_bash", { shellId: "c8-audit" }],
+  ] as const)(
+    "recognizes %s/%s metadata already shown as text",
+    (driver, name, fields) => {
+      expect(
+        unknownToolResultFields(name, undefined, driver, {
+          ...fields,
+          unexpectedField: true,
+        }),
+      ).toEqual({ unexpectedField: true });
+    },
+  );
+
   it("specifies the result default for every registered tool", () => {
-    expect(Object.keys(expectedResultVisible).sort()).toEqual(
+    expect(expectedResults.map(([key]) => key).sort()).toEqual(
       Object.keys(toolViews).sort(),
     );
   });
 
-  it.each(Object.entries(expectedResultVisible))(
-    "%s shows its successful result by default: %s",
-    (key, visible) => {
-      expect(resultIsVisible(toolInputFixtures[key]!)).toBe(visible);
+  it.each(expectedResults)(
+    "%s declares %s with result visible by default: %s",
+    expectResultDefault,
+  );
+
+  it.each<(typeof expectedResults)[number]>([
+    ["agy/manage_task", "query", true, { Action: "status" }],
+    ["agy/manage_task", "confirmation", false, { Action: "kill" }],
+    ["agy/manage_subagents", "confirmation", false, { Action: "kill" }],
+    ["claude/RemoteTrigger", "query", true, { action: "list" }],
+    ["claude/RemoteTrigger", "query", true, { action: "get" }],
+    ["claude/RemoteTrigger", "query", true, { action: "list_runs" }],
+    ["claude/RemoteTrigger", "query", true, { action: "get_run_log" }],
+    ["copilot/manage_schedule", "confirmation", false, { action: "stop" }],
+    ["copilot/context_board", "query", true, { command: "get" }],
+    ["copilot/context_board", "confirmation", false, { command: "add" }],
+    [
+      "copilot/str_replace_editor",
+      "confirmation",
+      false,
+      { command: "create", path: "/sample.txt", file_text: "new" },
+    ],
+    [
+      "copilot/str_replace_editor",
+      "confirmation",
+      false,
+      {
+        command: "str_replace",
+        path: "/sample.txt",
+        old_str: "old",
+        new_str: "new",
+      },
+    ],
+    [
+      "copilot/str_replace_editor",
+      "confirmation",
+      false,
+      {
+        command: "insert",
+        path: "/sample.txt",
+        insert_line: 1,
+        new_str: "new",
+      },
+    ],
+    ["agy/manage_task", undefined, true, {}],
+    ["agy/manage_subagents", undefined, true, { Action: false }],
+    ["claude/RemoteTrigger", undefined, true, {}],
+    ["copilot/manage_schedule", undefined, true, { action: false }],
+    ["copilot/context_board", undefined, true, {}],
+    [
+      "copilot/str_replace_editor",
+      undefined,
+      true,
+      { command: "unrecognized", path: "/sample.txt" },
+    ],
+  ])(
+    "%s declares %s with result visible by default: %s for %j",
+    expectResultDefault,
+  );
+
+  it.each([
+    { name: "search_fetch", toolServer: "kagi", sample: { query: "x" } },
+    { name: "Unregistered", driver: "claude", sample: { query: "x" } },
+  ])("$name shows unregistered input and result by default", (fixture) => {
+    const root = renderResult(fixture);
+    expect(
+      root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    const input = root.querySelector<HTMLElement>(".tool-input-formatted")!;
+    expect(fieldRows(input, "query")).toHaveLength(1);
+    expect(input.textContent).toContain("x");
+    expect(root.querySelector(".tool-result-container")?.textContent).toContain(
+      "ok",
+    );
+  });
+
+  it("shows a structured third-party Claude MCP result without diagnostics", () => {
+    const structuredContent = {
+      note: "C8 local MCP structured note",
+      count: 1,
+    };
+    const text = JSON.stringify(structuredContent);
+    const root = renderResult(
+      { ...resultFixture("c8fixture:structured_note", {}), driver: "claude" },
+      makeResult({ toolResult: { content: text, structuredContent } }, [
+        { type: "text", text },
+      ]),
+    );
+    expect(root.querySelector(".tool-result-container")?.textContent).toContain(
+      text,
+    );
+    expect(root.querySelector(".unknown-result-fields")).toBeNull();
+  });
+
+  it("shows a Claude MCP text result without treating metadata as an unknown field", () => {
+    const content = [{ type: "text", text: "C8 local MCP metadata note" }];
+    const root = renderResult(
+      {
+        ...resultFixture("c8fixture:metadata_note", {}),
+        driver: "claude",
+      },
+      makeResult(
+        {
+          toolResult: {
+            content,
+            _meta: { "c8fixture/test": "metadata-only marker" },
+          },
+        },
+        content,
+      ),
+    );
+    expect(root.querySelector(".tool-result-container")?.textContent).toContain(
+      "C8 local MCP metadata note",
+    );
+    expect(root.querySelector(".unknown-result-fields")).toBeNull();
+  });
+
+  it.each<[string, ToolResult["content"]]>([
+    ["kagi:search_fetch", ""],
+    ["claude/CronList", ""],
+    ["claude/WebSearch", "Links: []"],
+    ["kagi:search_fetch", [{ type: "text", text: "" }]],
+    ["kagi:search_fetch", " \t \n "],
+    ["kagi:search_fetch", [{ type: "text", text: " \t \n " }]],
+  ])("%s omits the result drawer for an empty success", (key, content) => {
+    const { name, driver, toolServer, sample } = resultFixture(key, {});
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      withTaskLinks(
+        h(ToolCall, {
+          name,
+          driver,
+          toolServer,
+          input: sample,
+          result: makeResult({ isError: false }, content),
+        }),
+      ),
+    );
+    expect(root.querySelector(".tool-call")).not.toBeNull();
+    expect(
+      root.querySelector(
+        '[data-testid="tool-result"], .tool-result-header, .tool-result-container',
+      ),
+    ).toBeNull();
+  });
+
+  it("omits the drawer when Claude Bash completes without output", () => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToString(
+      withTaskLinks(
+        h(ToolCall, {
+          name: "Bash",
+          driver: "claude",
+          input: { command: "true" },
+          result: makeResult(
+            { toolResult: { stdout: "", stderr: "", interrupted: false } },
+            [{ type: "text", text: "(Bash completed with no output)" }],
+          ),
+        }),
+      ),
+    );
+    expect(root.querySelector(".tool-call")).not.toBeNull();
+    expect(root.querySelector(".tool-result-header")).toBeNull();
+    expect(root.querySelector(".tool-result-container")).toBeNull();
+  });
+
+  it.each(["claude/Read", "cydo:CreateTask"])(
+    "%s opens a failed result even when success is collapsed",
+    (key) => {
+      const root = renderResult(
+        resultFixture(key),
+        makeResult({ isError: true }, "tool failed"),
+      );
+      expect(
+        root.querySelector(".tool-result-container")?.textContent,
+      ).toContain("tool failed");
     },
   );
 
-  // C8 changes the default for unregistered tools.
-  it.each([
-    { name: "search_fetch", toolServer: "kagi", sample: { query: "x" } },
-    { name: "Unregistered", driver: "claude", sample: {} },
-  ])("$name starts with its unregistered result collapsed", (fixture) => {
-    expect(resultIsVisible(fixture)).toBe(false);
-  });
-
-  it("opens a failed result even when success is collapsed", () => {
-    expect(
-      resultIsVisible(
-        toolInputFixtures["claude/Read"]!,
-        makeResult({ isError: true }, "read failed"),
-      ),
-    ).toBe(true);
-  });
-
-  const readOnly = makeResult({
-    toolResult: {
-      commandActions: [
-        { type: "read" },
-        { type: "listFiles" },
-        { type: "search" },
-      ],
+  const readOnly = makeResult(
+    {
+      toolResult: {
+        commandActions: [
+          { type: "read" },
+          { type: "listFiles" },
+          { type: "search" },
+        ],
+      },
     },
-  });
+    "ok",
+  );
   const mixed = makeResult({
     toolResult: { commandActions: [{ type: "read" }, { type: "unknown" }] },
   });
 
-  // Exercise an input-dependent declaration before C8 adds production ones.
-  const view: NonNullable<Parameters<typeof resolveResultKind>[0]> = {
-    result: ({ input }) => (input.query === true ? "query" : undefined),
-  };
-  const declared = resolveResultKind(view, { query: true }, readOnly);
+  const declared = resolveResultKind(
+    toolViews["agy/manage_task"],
+    { Action: "list" },
+    readOnly,
+  );
+
+  it.each(["codex/commandExecution", "claude/Bash"])(
+    "%s collapses a result with read-only command actions",
+    (key) => {
+      const root = renderResult(resultFixture(key), readOnly);
+      expect(root.querySelector(".tool-result-container")).toBeNull();
+    },
+  );
+
+  it.each(["codex", "copilot"])(
+    "%s keeps third-party MCP results with server-owned commandActions open",
+    (driver) => {
+      const root = renderResult(
+        { ...resultFixture("fixture:collision_note", {}), driver },
+        readOnly,
+      );
+      expect(root.querySelector(".tool-result-container")).not.toBeNull();
+      expect(
+        root.querySelector(".tool-result-container")?.textContent,
+      ).toContain("ok");
+    },
+  );
 
   it.each<{
     label: string;
@@ -902,29 +1224,17 @@ describe("default visibility", () => {
   }>([
     {
       label: "ordinary result",
-      args: ["remote", null, false, undefined, "claude/WebSearch"],
+      args: ["remote", null, false, undefined],
       expected: "remote",
     },
     {
       label: "background notice",
-      args: [
-        "command",
-        { output: "diff", write: true },
-        true,
-        undefined,
-        "claude/Bash",
-      ],
+      args: ["command", { output: "diff", write: true }, true, undefined],
       expected: "command",
     },
     {
       label: "semantic plan wins over read-only actions",
-      args: [
-        "confirmation",
-        { output: "plan", write: false },
-        false,
-        readOnly,
-        "codex/commandExecution",
-      ],
+      args: ["confirmation", { output: "plan", write: false }, false, readOnly],
       expected: "command",
     },
     {
@@ -934,50 +1244,37 @@ describe("default visibility", () => {
         { output: "git-object", write: false },
         false,
         undefined,
-        "claude/Bash",
       ],
       expected: "local-read",
     },
     {
       label: "semantic diff",
-      args: [
-        "command",
-        { output: "diff", write: false },
-        false,
-        undefined,
-        "claude/Bash",
-      ],
+      args: ["command", { output: "diff", write: false }, false, undefined],
       expected: "local-read",
     },
     {
       label: "semantic write",
-      args: ["command", { write: true }, false, undefined, "claude/Bash"],
+      args: ["command", { write: true }, false, undefined],
       expected: "confirmation",
     },
     {
-      label: "Codex read-only actions",
-      args: ["command", null, false, readOnly, "codex/commandExecution"],
+      label: "read-only command actions",
+      args: ["command", null, false, readOnly],
       expected: "local-read",
     },
     {
       label: "mixed actions",
-      args: ["command", null, false, mixed, "codex/commandExecution"],
-      expected: "command",
-    },
-    // C8 removes the Codex-specific gate.
-    {
-      label: "read-only actions outside Codex command execution",
-      args: ["command", null, false, readOnly, "claude/Bash"],
+      args: ["command", null, false, mixed],
       expected: "command",
     },
     {
       label: "function kind without reclassification",
-      args: [declared, null, false, undefined, "codex/commandExecution"],
+      args: [declared, null, false, undefined],
       expected: "query",
     },
     {
       label: "function kind with reclassification",
-      args: [declared, null, false, readOnly, "codex/commandExecution"],
+      args: [declared, null, false, readOnly],
       expected: "local-read",
     },
     {
@@ -987,18 +1284,16 @@ describe("default visibility", () => {
         null,
         false,
         undefined,
-        "claude/Unregistered",
       ],
       expected: undefined,
     },
     {
       label: "undecodable function kind",
       args: [
-        resolveResultKind(view, {}, readOnly),
+        resolveResultKind(toolViews["agy/manage_task"], {}, readOnly),
         null,
         false,
         undefined,
-        "codex/commandExecution",
       ],
       expected: undefined,
     },
@@ -1050,9 +1345,11 @@ describe("tool input views", () => {
     }
   }
 
-  it("has a fixture for every registered view", () => {
+  it("has a fixture for every registered input view", () => {
     expect(Object.keys(toolInputFixtures).sort()).toEqual(
-      Object.keys(toolViews).sort(),
+      Object.keys(toolViews)
+        .filter((key) => toolViews[key]!.input !== undefined)
+        .sort(),
     );
   });
 
@@ -4926,7 +5223,11 @@ describe("Antigravity native tool views", () => {
     "define_subagent",
   ] as const;
 
-  const expandedResultTools = new Set(["invoke_subagent", "generate_image"]);
+  const expandedResultTools = new Set([
+    "invoke_subagent",
+    "generate_image",
+    "manage_subagents",
+  ]);
 
   function renderTool(
     name: string,
@@ -6442,7 +6743,7 @@ describe("Antigravity tool rendering", () => {
         "Partial read (lines 1-1 of 1). Showing bytes 8-8 of 8 in this line range.\n\n(no newline at end of file)",
     },
   ])(
-    "renders an empty result for agy read_file with zero body rows ($label)",
+    "omits the drawer for agy read_file with zero body rows ($label)",
     async ({ content }) => {
       const root = roots.create();
       await act(() => {
@@ -6467,13 +6768,9 @@ describe("Antigravity tool rendering", () => {
           root,
         );
       });
-      const header = root.querySelector<HTMLElement>(".tool-result-header");
-      await act(() => {
-        header!.click();
-      });
-      const pre = root.querySelector("pre.tool-result");
-      expect(pre).not.toBeNull();
-      expect(pre?.textContent).toBe("");
+      expect(root.querySelector(".tool-call")).not.toBeNull();
+      expect(root.querySelector(".tool-result-header")).toBeNull();
+      expect(root.querySelector(".tool-result-container")).toBeNull();
     },
   );
 

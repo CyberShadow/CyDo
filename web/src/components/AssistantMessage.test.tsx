@@ -652,9 +652,12 @@ describe("backgrounding a foreground tool call", () => {
         />,
       );
 
-      expect(
-        root.querySelector(".tool-result-container")?.textContent.trim(),
-      ).toBe(backgrounded ? notice : "");
+      const drawer = root.querySelector(".tool-result-container");
+      if (backgrounded) {
+        expect(drawer?.textContent.trim()).toBe(notice);
+      } else {
+        expect(drawer).toBeNull();
+      }
     },
   );
 

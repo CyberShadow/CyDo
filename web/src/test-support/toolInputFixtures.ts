@@ -332,6 +332,16 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     sample: { ...search, output_mode: "content", "-i": true, "-n": false },
     derived: { "-i": booleanTag("-i"), "-n": booleanTag("-n") },
   },
+  "claude/CronDelete": {
+    name: "CronDelete",
+    driver: "claude",
+    sample: { id: "sample-job" },
+  },
+  "claude/ExitWorktree": {
+    name: "ExitWorktree",
+    driver: "claude",
+    sample: { action: "keep" },
+  },
   "claude/ToolSearch": {
     name: "ToolSearch",
     driver: "claude",
@@ -427,6 +437,16 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     name: "grep",
     driver: "copilot",
     sample: { pattern: "sample-pattern", paths: ["/sample/a", "/sample/b"] },
+  },
+  "copilot/stop_bash": {
+    name: "stop_bash",
+    driver: "copilot",
+    sample: { shellId: "sample-shell" },
+  },
+  "copilot/skill": {
+    name: "skill",
+    driver: "copilot",
+    sample: { skill: "sample-skill" },
   },
   "copilot/report_intent": {
     name: "report_intent",

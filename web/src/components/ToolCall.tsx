@@ -144,12 +144,13 @@ import { useSourceTree } from "../useSourceTree";
  * generates. Collapse only what is redundant.
  *
  * Each toolViews entry declares a result kind directly or computes it from
- * the call's input and result. An unknown kind starts collapsed on success.
+ * the call's input and result. Tools without an entry show their input
+ * and output. A kind function that cannot decode the call also leaves
+ * its result visible.
  *
  * 1. Reclassification first. The shell-semantic parser classifies semantic
  *    reads and diffs as local reads, writes as confirmations, and output
- *    plans as commands. Read-only Codex command execution actions also
- *    classify as local reads.
+ *    plans as commands. Read-only commandActions classify as local reads.
  *
  * 2. Errors are always visible by default. The result kind governs success.
  *
@@ -1093,7 +1094,7 @@ function AgentResult({
   );
 }
 
-function WebSearchResult({
+function formatWebSearchResult({
   content,
   toolResult,
 }: {
@@ -1103,9 +1104,13 @@ function WebSearchResult({
   // Try Claude text format first
   const iterations = content ? parseWebSearchResult(content) : null;
   if (iterations) {
+    const visibleIterations = iterations.filter(
+      ({ query, links, body }) => query?.trim() || links.length > 0 || body,
+    );
+    if (visibleIterations.length === 0) return null;
     return (
       <div class="tool-result-blocks">
-        {iterations.map((iter, i) => (
+        {visibleIterations.map((iter, i) => (
           <div class="web-search-iteration" key={i}>
             {iter.query && <div class="web-search-query">"{iter.query}"</div>}
             {iter.links.length > 0 && (
@@ -1133,8 +1138,8 @@ function WebSearchResult({
   // Codex structured format: toolResult has { query, queries }
   if (toolResult) {
     const queries: string[] = Array.isArray(toolResult.queries)
-      ? (toolResult.queries as string[])
-      : typeof toolResult.query === "string"
+      ? (toolResult.queries as string[]).filter((query) => query.trim())
+      : typeof toolResult.query === "string" && toolResult.query.trim()
         ? [toolResult.query]
         : [];
     if (queries.length > 0) {
@@ -1151,11 +1156,11 @@ function WebSearchResult({
   }
 
   // Fallback: raw text
-  return (
-    <CodePre class="tool-result" copyText={content ?? ""}>
-      {content ?? ""}
+  return content?.trim() ? (
+    <CodePre class="tool-result" copyText={content}>
+      {content}
     </CodePre>
-  );
+  ) : null;
 }
 
 export function formatCydoTaskResultItem(item: Record<string, unknown>): {
@@ -1215,6 +1220,14 @@ function formatGenericInput(
   );
 }
 
+function hasStandaloneToolResultArray(toolResult: unknown[]): boolean {
+  // Content blocks are already handled by the primary result renderer.
+  return toolResult.some(
+    (block) =>
+      !(typeof block === "object" && block !== null && "type" in block),
+  );
+}
+
 function formatToolUseResult(
   name: string,
   toolServer: string | undefined,
@@ -1222,14 +1235,7 @@ function formatToolUseResult(
   toolResult: Record<string, unknown> | unknown[],
 ): h.JSX.Element | null {
   if (Array.isArray(toolResult)) {
-    if (toolResult.length === 0) return null;
-    // Skip structured content blocks — already rendered by renderResultContent
-    if (
-      toolResult.every(
-        (b) => typeof b === "object" && b !== null && "type" in b,
-      )
-    )
-      return null;
+    if (!hasStandaloneToolResultArray(toolResult)) return null;
     return (
       <CodePre
         class="tool-result"
@@ -2436,6 +2442,36 @@ const agyDefineSubagentView: ToolInputView = (fields) => {
   };
 };
 
+function byAction(field: string, queries: readonly string[]): ResultKindOf {
+  return ({ input }) => {
+    const action = new InputFields(input).take(field, string);
+    if (action === undefined) return undefined;
+    return queries.includes(action) ? "query" : "confirmation";
+  };
+}
+
+const strReplaceEditorKind: ResultKindOf = ({ input }) => {
+  const command = new InputFields(input).take(
+    "command",
+    oneOf("view", "create", "str_replace", "insert"),
+  );
+  if (command === undefined) return undefined;
+  return command === "view" ? "local-read" : "confirmation";
+};
+
+const workflowResultStatus = object((fields) => {
+  const status = fields.take("status", text);
+  return status === undefined ? undefined : { status };
+});
+
+const workflowResultKind: ResultKindOf = ({ result }) => {
+  const decoded = workflowResultStatus(result.toolResult);
+  if (decoded === undefined) return undefined;
+  return decoded.status === "async_launched" ? "confirmation" : "agent";
+};
+
+// Unverified tools stay unregistered. For OpenCode, see the classification
+// in the tool-call default expansion plan's per-tool audit.
 export const toolViews: Readonly<Record<string, ToolView>> = {
   "agy/run_command": { input: agyRunCommandView, result: "command" },
   "agy/read_file": { input: agyReadFileView, result: "local-read" },
@@ -2446,10 +2482,13 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   "agy/ask_question": { input: agyAskQuestionView, result: "confirmation" },
   "agy/invoke_subagent": { input: agyInvokeSubagentView, result: "agent" },
   "agy/send_message": { input: agySendMessageView, result: "confirmation" },
-  "agy/manage_task": { input: agyManageTaskView, result: "confirmation" },
+  "agy/manage_task": {
+    input: agyManageTaskView,
+    result: byAction("Action", ["list", "status"]),
+  },
   "agy/manage_subagents": {
     input: agyManageSubagentsView,
-    result: "confirmation",
+    result: byAction("Action", ["list"]),
   },
   "agy/schedule": { input: agyScheduleView, result: "confirmation" },
   "agy/generate_image": { input: agyGenerateImageView, result: "remote" },
@@ -2515,6 +2554,30 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     input: textSubtitle("name"),
     result: "confirmation",
   },
+  "claude/NotebookEdit": { result: "confirmation" },
+  "claude/TeamDelete": { result: "confirmation" },
+  "claude/EnterPlanMode": { result: "confirmation" },
+  "claude/CronCreate": { result: "confirmation" },
+  "claude/ReportFindings": { result: "confirmation" },
+  "claude/ScheduleWakeup": { result: "confirmation" },
+  "claude/PushNotification": { result: "confirmation" },
+  "claude/CronList": { result: "query" },
+  "claude/ListAgents": { result: "query" },
+  "claude/Monitor": { result: "confirmation" },
+  "claude/PowerShell": { result: "command" },
+  "claude/Workflow": { result: workflowResultKind },
+  "claude/ListMcpResourcesTool": { result: "remote" },
+  "claude/ReadMcpResourceTool": { result: "remote" },
+  "claude/ReadMcpResourceDirTool": { result: "remote" },
+  "claude/LSP": { result: "local-read" },
+  "claude/CronDelete": { input: textSubtitle("id"), result: "confirmation" },
+  "claude/ExitWorktree": {
+    input: textSubtitle("action"),
+    result: "confirmation",
+  },
+  "claude/RemoteTrigger": {
+    result: byAction("action", ["list", "get", "list_runs", "get_run_log"]),
+  },
   "copilot/task": {
     input: taskPromptView(["subagent_type", "agent_type"]),
     result: "agent",
@@ -2527,6 +2590,39 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     input: textSubtitle("intent"),
     result: "confirmation",
   },
+  "copilot/edit": { result: "confirmation" },
+  "copilot/create": { result: "confirmation" },
+  "copilot/apply_patch": { result: "confirmation" },
+  "copilot/exit_plan_mode": { result: "confirmation" },
+  "copilot/run_dynamic_workflow": { result: "confirmation" },
+  "copilot/send_inbox": { result: "confirmation" },
+  "copilot/write_agent": { result: "confirmation" },
+  "copilot/task_complete": { result: "confirmation" },
+  "copilot/update_todo": { result: "confirmation" },
+  "copilot/read_bash": { result: "command" },
+  "copilot/list_bash": { result: "query" },
+  "copilot/ask_user": { result: "query" },
+  "copilot/dynamic_workflows_manage": { result: "query" },
+  "copilot/list_agents": { result: "query" },
+  "copilot/sql": { result: "query" },
+  "copilot/fetch_copilot_cli_documentation": { result: "remote" },
+  "copilot/web_fetch": { result: "remote" },
+  "copilot/lexical_code_search": { result: "remote" },
+  "copilot/semantic_code_search": { result: "remote" },
+  "copilot/read_inbox": { result: "agent" },
+  "copilot/read_agent": { result: "agent" },
+  "copilot/generic_tool_search": { result: "local-read" },
+  "copilot/tool_search_tool": { result: "local-read" },
+  "copilot/str_replace_editor": { result: strReplaceEditorKind },
+  "copilot/stop_bash": {
+    input: textSubtitle("shellId"),
+    result: "confirmation",
+  },
+  "copilot/context_board": {
+    result: byAction("command", ["get", "get_board"]),
+  },
+  "copilot/manage_schedule": { result: byAction("action", ["list"]) },
+  "copilot/skill": { input: skillView, result: "confirmation" },
   "pi/bash": { input: shellView(), result: "command" },
   "pi/read": { input: readView("path"), result: "local-read" },
   "pi/write": { input: writeView("path"), result: "confirmation" },
@@ -2534,6 +2630,7 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   "pi/grep": { input: fileSearchView("pi"), result: "local-read" },
   "pi/find": { input: fileSearchView("pi"), result: "local-read" },
   "pi/ls": { input: fileSearchView("pi", true), result: "local-read" },
+  "pi/powershell": { result: "command" },
   "cydo:Bash": { input: shellView(), result: "command" },
   "cydo:UnsandboxedCommand": {
     input: shellView("unsandboxed"),
@@ -2541,6 +2638,7 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   },
   "cydo:WaitUntil": { input: shellView("wait"), result: "confirmation" },
   [cydoAskQuestionKey]: { input: askQuestionView, result: "folded" },
+  "cydo:CreateWorktree": { result: "confirmation" },
   "cydo:CreateTask": { input: createTaskView, result: "confirmation" },
   "cydo:Ask": {
     input: markdownView("message", undefined, "tid"),
@@ -2637,11 +2735,6 @@ function extractShellOutput(
   return extractResultText(result.content);
 }
 
-function ExecCommandResult({ content }: { content: string }) {
-  const output = parseExecCommandOutput(content);
-  return <ResultPre content={output} />;
-}
-
 /** Extract and render image blocks from tool result content. */
 function renderResultImages(
   content: ToolResultContent | null | undefined,
@@ -2736,23 +2829,21 @@ function SmartResultPre({
 function renderResultContent(
   content: ToolResultContent | null | undefined,
   isError?: boolean,
-): h.JSX.Element {
-  if (content == null) {
-    return <pre class={`tool-result ${isError ? "error" : ""}`}>{""}</pre>;
-  }
+): h.JSX.Element | null {
+  if (content == null) return null;
   if (!Array.isArray(content)) {
-    // Unexpected shape (string or object) — render defensively
     const json =
       typeof content === "string" ? content : JSON.stringify(content, null, 2);
-    return <ResultPre content={json} isError={isError} />;
+    return json.trim() ? <ResultPre content={json} isError={isError} /> : null;
   }
-  // Standard path: extract text from content blocks, render as monospace
   const text = content
     .filter((block) => block.type === "text" && block.text)
     .map((block) => block.text!)
     .join("\n");
 
-  return <SmartResultPre content={text} isError={isError} />;
+  return text.trim() ? (
+    <SmartResultPre content={text} isError={isError} />
+  ) : null;
 }
 
 function renderThirdPartyMcpResult(
@@ -2806,6 +2897,7 @@ function formatTaskOutputResult(
       ? task.output
       : null;
 
+  if (!output && Object.keys(fields).length === 0) return null;
   return formatGenericInput(
     fields,
     output ? (
@@ -2838,12 +2930,12 @@ function formatBashResult(
   onViewFile?: (filePath: string) => void,
 ): h.JSX.Element | null {
   const fields: Record<string, unknown> = {};
-  if (typeof toolResult.stderr === "string" && toolResult.stderr.length > 0)
+  if (typeof toolResult.stderr === "string" && toolResult.stderr.trim())
     fields.stderr = toolResult.stderr;
   if (toolResult.interrupted === true) fields.interrupted = true;
   if (
     typeof toolResult.returnCodeInterpretation === "string" &&
-    toolResult.returnCodeInterpretation.length > 0
+    toolResult.returnCodeInterpretation.trim()
   )
     fields.returnCodeInterpretation = toolResult.returnCodeInterpretation;
   const bashEditDiff = getBashEditDiff(toolResult);
@@ -2950,15 +3042,13 @@ export function operationResultKind(
   shell: { output?: ShellOutputView["kind"]; write: boolean } | null,
   backgroundNotice: boolean,
   result: ToolResult | undefined,
-  qKey: string,
 ): ResultKind | undefined {
   if (backgroundNotice) return declared;
   if (shell?.output === "plan") return "command";
   if (shell?.output === "git-object" || shell?.output === "diff")
     return "local-read";
   if (shell?.write) return "confirmation";
-  if (qKey === "codex/commandExecution" && hasReadOnlyCommandActions(result))
-    return "local-read";
+  if (hasReadOnlyCommandActions(result)) return "local-read";
   return declared;
 }
 
@@ -3558,7 +3648,7 @@ export const ToolCall = memo(
         "copilot/view",
         "pi/read",
       ) &&
-        resultText != null &&
+        resultText?.trim() &&
         !result!.isError) ||
         agyReadRows !== null) &&
       Boolean(filePath);
@@ -3593,7 +3683,8 @@ export const ToolCall = memo(
       toolIs(name, driver, toolServer, "claude/Agent") &&
       result != null &&
       !result.isError &&
-      resultText != null;
+      resultText != null &&
+      resultText.trim() !== "";
     const useTaskOutputResult =
       toolIs(name, driver, toolServer, "claude/TaskOutput") &&
       result &&
@@ -3642,8 +3733,12 @@ export const ToolCall = memo(
       typeof bashResult.backgroundTaskId === "string"
         ? resultText
         : null;
+    // A third-party MCP result belongs to the server, so none of its
+    // fields are inputs to harness result classification.
+    const harnessResult =
+      toolServer && toolServer !== "cydo" ? undefined : result;
     const shellActionCommand = isShellTool(name, driver, toolServer)
-      ? extractShellActionCommand(result)
+      ? extractShellActionCommand(harnessResult)
       : null;
     const semanticCommand = isShellTool(name, driver, toolServer)
       ? extractSemanticShellCommand(
@@ -3693,16 +3788,16 @@ export const ToolCall = memo(
         ? (extractShellOutput(name, toolServer, driver, result) ?? resultText)
         : null;
     const kind = operationResultKind(
-      resolveResultKind(toolViews[qKey], input, result),
+      resolveResultKind(toolViews[qKey], input, harnessResult),
       semantic && { output: view?.kind, write: semantic.kind === "write" },
       !!bashBackgroundNotice,
-      result,
-      qKey,
+      harnessResult,
     );
     const resultOpen =
       resultOpenOverride ??
       (result?.isError === true ||
-        (kind !== undefined && resultKindVisible[kind]));
+        kind === undefined ||
+        resultKindVisible[kind]);
     const taskOutputElement = useTaskOutputResult
       ? formatTaskOutputResult(result.toolResult as Record<string, unknown>)
       : null;
@@ -3729,45 +3824,190 @@ export const ToolCall = memo(
         ? renderResultImages(result.content)
         : null;
 
-    const hasResultContent =
-      result != null &&
-      (() => {
-        if (resultText != null && resultText.length > 0) return true;
-        if (
-          result.toolResult != null &&
-          typeof result.toolResult === "object"
-        ) {
-          if (Array.isArray(result.toolResult)) {
-            if (result.toolResult.length > 0) return true;
-          } else if (useCommandExecutionResult) {
+    const genericResultElement = result
+      ? renderResultContent(result.content, result.isError)
+      : null;
+
+    const execCommandOutput = useExecCommandResult
+      ? parseExecCommandOutput(resultText)
+      : null;
+    const primaryResultElement = result ? (
+      bashBackgroundNotice?.trim() ? (
+        <SmartResultPre
+          content={bashBackgroundNotice}
+          isError={result.isError}
+        />
+      ) : shouldRenderSemanticOutput ? (
+        semanticOutputElement
+      ) : semanticPlanFallbackOutput?.trim() ? (
+        <ResultPre
+          content={semanticPlanFallbackOutput}
+          isError={result.isError}
+        />
+      ) : semanticShellStdout?.trim() && semanticShellRead != null ? (
+        <div data-testid="semantic-shell-read">
+          <ReadResult
+            content={semanticShellStdout}
+            filePath={semanticShellRead.filePath}
+            stripLineNumberGutter={driver !== "pi"}
+          />
+        </div>
+      ) : semanticShellDiffStdout?.trim() ? (
+        <div data-testid="semantic-shell-diff">
+          <DiffResult content={semanticShellDiffStdout} />
+        </div>
+      ) : cydoTaskItems ? (
+        <div class="tool-input-formatted">
+          {cydoTaskItems.map((item, i) => {
             if (
-              Object.keys(
-                unknownToolResultFields(
-                  name,
-                  toolServer,
-                  driver,
-                  result.toolResult as Record<string, unknown>,
-                ),
-              ).length > 0
-            )
-              return true;
-          } else if (Object.keys(result.toolResult).length > 0) {
-            return true;
+              typeof item !== "object" ||
+              item === null ||
+              Array.isArray(item)
+            ) {
+              const fallbackText =
+                typeof item === "string" ? item : String(item);
+              return (
+                <div key={i} class="cydo-task-spec">
+                  <div class="tool-input-field">
+                    <span class="field-label">result:</span>
+                    <span class="field-value"> {fallbackText}</span>
+                  </div>
+                </div>
+              );
+            }
+            const { fields, text } = formatCydoTaskResultItem(
+              item as Record<string, unknown>,
+            );
+            const taskType =
+              typeof fields.task_type === "string" ? fields.task_type : null;
+            const desc =
+              typeof fields.description === "string"
+                ? fields.description
+                : null;
+            const tidVal =
+              typeof fields.tid === "number"
+                ? fields.tid
+                : typeof fields.tid === "string"
+                  ? Number(fields.tid)
+                  : null;
+            const { task_type, description, tid: _tid, ...rest } = fields;
+            const caption = resultTaskCaption(qKey, fields.status);
+            const row =
+              tidVal != null && Number.isFinite(tidVal) ? (
+                <TaskLink
+                  layout="row"
+                  tid={tidVal}
+                  testId="cydo-task-spec-open"
+                />
+              ) : null;
+            return (
+              <div key={i} class="cydo-task-spec">
+                {row ? (
+                  caption ? (
+                    <TaskLinkCaption caption={caption}>{row}</TaskLinkCaption>
+                  ) : (
+                    row
+                  )
+                ) : (
+                  <div class="cydo-task-spec-header">
+                    <div class="cydo-task-spec-title">
+                      {taskType && (
+                        <span class="tool-subtitle-tag">{taskType}</span>
+                      )}
+                      {desc && <span class="field-value"> {desc}</span>}
+                    </div>
+                  </div>
+                )}
+                {Object.entries(rest)
+                  .filter(([key]) => !row || key !== "title")
+                  .map(([k, v]) => (
+                    <div key={k} class="tool-input-field">
+                      <span class="field-label">{k}:</span>
+                      <span class="field-value"> {String(v)}</span>
+                    </div>
+                  ))}
+                {text &&
+                  (qKey === "cydo:Task" ? (
+                    <TaskResultMarkdown tid={row ? tidVal : null} text={text} />
+                  ) : (
+                    <Markdown text={text} class="text-content" />
+                  ))}
+              </div>
+            );
+          })}
+        </div>
+      ) : execCommandOutput?.trim() ? (
+        <ResultPre content={execCommandOutput} />
+      ) : useExecCommandResult ||
+        agyReadRows?.length === 0 ? null : useReadHighlight ? (
+        <LocalFileContext.Provider value={localFileAccess}>
+          <ReadResult
+            content={resultText!}
+            filePath={filePath!}
+            stripLineNumberGutter={driver !== "pi"}
+            parsedRows={agyReadRows ?? undefined}
+          />
+        </LocalFileContext.Provider>
+      ) : useWebSearchResult ? (
+        formatWebSearchResult({
+          content: resultText,
+          toolResult:
+            result.toolResult != null && typeof result.toolResult === "object"
+              ? (result.toolResult as Record<string, unknown>)
+              : null,
+        })
+      ) : webFetchUrl && resultText?.trim() ? (
+        <LocalFileContext.Provider value={{ webUrl: webFetchUrl }}>
+          <div class="tool-result-blocks">
+            <Markdown text={resultText} class="text-content" />
+          </div>
+        </LocalFileContext.Provider>
+      ) : taskOutputElement ? (
+        taskOutputElement
+      ) : taskStopElement ? (
+        taskStopElement
+      ) : taskListElement ? (
+        taskListElement
+      ) : taskGetElement ? (
+        taskGetElement
+      ) : bashResult ? (
+        typeof bashResult.stdout === "string" && bashResult.stdout.trim() ? (
+          <SmartResultPre
+            content={bashResult.stdout}
+            isError={result.isError}
+          />
+        ) : null
+      ) : useAgentResult ? (
+        <AgentResult
+          resultText={resultText}
+          toolResult={
+            result.toolResult != null && typeof result.toolResult === "object"
+              ? (result.toolResult as Record<string, unknown>)
+              : null
           }
-        }
-        if (typeof result.content === "string" && result.content.length > 0)
-          return true;
-        if (Array.isArray(result.content) && result.content.length > 0)
-          return true;
-        if (cydoTaskItems) return true;
-        if (taskOutputElement) return true;
-        if (taskStopElement) return true;
-        if (taskListElement) return true;
-        if (taskGetElement) return true;
-        if (commandExecutionElement) return true;
-        if (bashElement) return true;
-        return false;
-      })();
+        />
+      ) : toolServer && toolServer !== "cydo" ? (
+        renderThirdPartyMcpResult(result, structuredMcpResult)
+      ) : resultImagesElement ? null : (
+        genericResultElement
+      )
+    ) : null;
+    const toolUseResultElement =
+      result?.toolResult != null && typeof result.toolResult === "object"
+        ? formatToolUseResult(
+            name,
+            toolServer,
+            driver,
+            result.toolResult as Record<string, unknown> | unknown[],
+          )
+        : null;
+    const hasResultContent = Boolean(
+      resultImagesElement ||
+      primaryResultElement ||
+      commandExecutionElement ||
+      bashElement ||
+      toolUseResultElement,
+    );
 
     const taskFailed =
       nativeTask?.status === "failed" ||
@@ -3934,200 +4174,11 @@ export const ToolCall = memo(
               <LocalFileContext.Provider value={null}>
                 <div class="tool-result-container">
                   {resultImagesElement}
-                  {bashBackgroundNotice ? (
-                    <SmartResultPre
-                      content={bashBackgroundNotice}
-                      isError={result.isError}
-                    />
-                  ) : shouldRenderSemanticOutput ? (
-                    semanticOutputElement
-                  ) : semanticPlanFallbackOutput ? (
-                    <ResultPre
-                      content={semanticPlanFallbackOutput}
-                      isError={result.isError}
-                    />
-                  ) : semanticShellStdout != null &&
-                    semanticShellRead != null ? (
-                    <div data-testid="semantic-shell-read">
-                      <ReadResult
-                        content={semanticShellStdout}
-                        filePath={semanticShellRead.filePath}
-                        stripLineNumberGutter={driver !== "pi"}
-                      />
-                    </div>
-                  ) : semanticShellDiffStdout != null ? (
-                    <div data-testid="semantic-shell-diff">
-                      <DiffResult content={semanticShellDiffStdout} />
-                    </div>
-                  ) : cydoTaskItems ? (
-                    <div class="tool-input-formatted">
-                      {cydoTaskItems.map((item, i) => {
-                        if (
-                          typeof item !== "object" ||
-                          item === null ||
-                          Array.isArray(item)
-                        ) {
-                          const fallbackText =
-                            typeof item === "string" ? item : String(item);
-                          return (
-                            <div key={i} class="cydo-task-spec">
-                              <div class="tool-input-field">
-                                <span class="field-label">result:</span>
-                                <span class="field-value"> {fallbackText}</span>
-                              </div>
-                            </div>
-                          );
-                        }
-                        const { fields, text } = formatCydoTaskResultItem(
-                          item as Record<string, unknown>,
-                        );
-                        const taskType =
-                          typeof fields.task_type === "string"
-                            ? fields.task_type
-                            : null;
-                        const desc =
-                          typeof fields.description === "string"
-                            ? fields.description
-                            : null;
-                        const tidVal =
-                          typeof fields.tid === "number"
-                            ? fields.tid
-                            : typeof fields.tid === "string"
-                              ? Number(fields.tid)
-                              : null;
-                        const {
-                          task_type,
-                          description,
-                          tid: _tid,
-                          ...rest
-                        } = fields;
-                        const caption = resultTaskCaption(qKey, fields.status);
-                        const row =
-                          tidVal != null && Number.isFinite(tidVal) ? (
-                            <TaskLink
-                              layout="row"
-                              tid={tidVal}
-                              testId="cydo-task-spec-open"
-                            />
-                          ) : null;
-                        return (
-                          <div key={i} class="cydo-task-spec">
-                            {row ? (
-                              caption ? (
-                                <TaskLinkCaption caption={caption}>
-                                  {row}
-                                </TaskLinkCaption>
-                              ) : (
-                                row
-                              )
-                            ) : (
-                              <div class="cydo-task-spec-header">
-                                <div class="cydo-task-spec-title">
-                                  {taskType && (
-                                    <span class="tool-subtitle-tag">
-                                      {taskType}
-                                    </span>
-                                  )}
-                                  {desc && (
-                                    <span class="field-value"> {desc}</span>
-                                  )}
-                                </div>
-                              </div>
-                            )}
-                            {Object.entries(rest)
-                              .filter(([key]) => !row || key !== "title")
-                              .map(([k, v]) => (
-                                <div key={k} class="tool-input-field">
-                                  <span class="field-label">{k}:</span>
-                                  <span class="field-value"> {String(v)}</span>
-                                </div>
-                              ))}
-                            {text &&
-                              (qKey === "cydo:Task" ? (
-                                <TaskResultMarkdown
-                                  tid={row ? tidVal : null}
-                                  text={text}
-                                />
-                              ) : (
-                                <Markdown text={text} class="text-content" />
-                              ))}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : useExecCommandResult ? (
-                    <ExecCommandResult content={resultText} />
-                  ) : useReadHighlight ? (
-                    <LocalFileContext.Provider value={localFileAccess}>
-                      <ReadResult
-                        content={resultText!}
-                        filePath={filePath!}
-                        stripLineNumberGutter={driver !== "pi"}
-                        parsedRows={agyReadRows ?? undefined}
-                      />
-                    </LocalFileContext.Provider>
-                  ) : useWebSearchResult ? (
-                    <WebSearchResult
-                      content={resultText}
-                      toolResult={
-                        result.toolResult != null &&
-                        typeof result.toolResult === "object"
-                          ? (result.toolResult as Record<string, unknown>)
-                          : null
-                      }
-                    />
-                  ) : webFetchUrl ? (
-                    <LocalFileContext.Provider value={{ webUrl: webFetchUrl }}>
-                      <div class="tool-result-blocks">
-                        <Markdown
-                          text={resultText ?? ""}
-                          class="text-content"
-                        />
-                      </div>
-                    </LocalFileContext.Provider>
-                  ) : taskOutputElement ? (
-                    taskOutputElement
-                  ) : taskStopElement ? (
-                    taskStopElement
-                  ) : taskListElement ? (
-                    taskListElement
-                  ) : taskGetElement ? (
-                    taskGetElement
-                  ) : bashResult ? (
-                    bashResult.stdout &&
-                    !useSemanticShellRead &&
-                    !useSemanticShellDiff ? (
-                      <SmartResultPre
-                        content={bashResult.stdout as string}
-                        isError={result.isError}
-                      />
-                    ) : null
-                  ) : useAgentResult ? (
-                    <AgentResult
-                      resultText={resultText}
-                      toolResult={
-                        result.toolResult != null &&
-                        typeof result.toolResult === "object"
-                          ? (result.toolResult as Record<string, unknown>)
-                          : null
-                      }
-                    />
-                  ) : toolServer && toolServer !== "cydo" ? (
-                    renderThirdPartyMcpResult(result, structuredMcpResult)
-                  ) : resultImagesElement ? null : (
-                    renderResultContent(result.content, result.isError)
-                  )}
+                  {primaryResultElement}
                 </div>
                 {commandExecutionElement}
                 {bashElement}
-                {result.toolResult != null &&
-                  typeof result.toolResult === "object" &&
-                  formatToolUseResult(
-                    name,
-                    toolServer,
-                    driver,
-                    result.toolResult as Record<string, unknown> | unknown[],
-                  )}
+                {toolUseResultElement}
               </LocalFileContext.Provider>
             )}
           </div>

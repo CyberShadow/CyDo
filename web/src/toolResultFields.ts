@@ -27,6 +27,8 @@ const knownResultFields: Record<string, Set<string>> = {
     "timedOutAfterMs",
   ]),
   "agy/run_command": new Set(["exitCode"]),
+  // The process output includes the shell ID.
+  "copilot/read_bash": new Set(["shellId"]),
   "codex/commandExecution": new Set([
     "exitCode",
     "status",
@@ -178,6 +180,12 @@ const knownResultFields: Record<string, Set<string>> = {
     // The tools-used line duplicates text in the result. No describe string found.
     "toolsUsedLine",
   ]),
+  // The result text lists the jobs, their schedules, and their prompts.
+  "claude/CronList": new Set(["jobs"]),
+  // The result text already contains the peer listing and its annotations.
+  "claude/ListAgents": new Set(["listing", "sections", "notes"]),
+  // The result text serializes the same resource contents.
+  "claude/ReadMcpResourceTool": new Set(["contents"]),
   "claude/TaskCreate": new Set(["task"]),
   "claude/TaskGet": new Set(["task"]),
   "claude/TaskList": new Set(["tasks"]),
@@ -290,7 +298,7 @@ const knownResultFields: Record<string, Set<string>> = {
 
 const thirdPartyMcpEnvelopeFields = new Map([
   // Claude preserves the MCP envelope alongside the rendered result text.
-  ["claude", new Set(["content", "structuredContent"])],
+  ["claude", new Set(["content", "structuredContent", "_meta"])],
   // Pi's MCP extension attaches tool identity and a result path.
   ["pi", new Set(["server", "tool", "fullOutputPath"])],
 ]);

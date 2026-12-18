@@ -137,6 +137,11 @@ test(
       page,
       (fifo) => `run monitor ${blockOn(fifo)} && echo monitor-event`,
     );
+    const monitor = page.locator(".tool-call").filter({
+      has: page.locator(".tool-name", { hasText: /^Monitor$/ }),
+    });
+    await expect(monitor.locator(".tool-result-header")).toBeVisible();
+    await expect(monitor.locator(".tool-result-container")).toHaveCount(0);
   },
 );
 
