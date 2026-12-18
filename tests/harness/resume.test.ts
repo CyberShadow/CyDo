@@ -22,6 +22,7 @@ import type { AgentType } from "../lib/agent";
 import {
   codexRolloutRecordsIfPresent,
   defaultBackendDbPath,
+  findTaskSession,
   historyPathForTask,
   historyRecordsIfPresent,
   queryLiveBackendDb,
@@ -1256,6 +1257,9 @@ harnessTest(
     if (deadTask.resumable) await expect(notice).toHaveCount(0);
     else await expect(notice).toBeVisible();
 
+    const sessionId = deadTask.resumable
+      ? findTaskSession(tid, defaultBackendDbPath)?.sessionId
+      : undefined;
     const reopenCursor = client.frames.length;
     const followUp = 'reply with "follow-up-replied"';
     client.sendMessage(tid, followUp);
@@ -1271,12 +1275,23 @@ harnessTest(
       (await assistantText(view, /^follow-up-replied$/).count()) > 0 ||
       reopenedExit() !== undefined,
     );
-    if (reopenedExit() && (agentType === "claude" || agentType === "copilot")) {
-      const refusal =
-        agentType === "claude" ? /No conversation found/ : /has no saved events/;
+    // Capture the refused session ID from each agent's diagnostic.
+    const resumeRefusals: Partial<Record<AgentType, RegExp>> = {
+      claude: /No conversation found with session ID: (\S+)/,
+      codex: /rollout at \S+-([0-9a-f-]{36})\.jsonl is empty|no rollout found for thread id (\S+)/,
+      copilot: /Session (\S+) has no saved events/,
+    };
+    const refusal = resumeRefusals[agentType];
+    if (reopenedExit() && refusal) {
+      assert.equal(deadTask.resumable, true, "only a stored session ID is refused");
+      assert.ok(sessionId, "expected a stored native session ID before reopening");
+      const matchesRefusal = (message: string) => {
+        const match = refusal.exec(message);
+        return (match?.[1] ?? match?.[2]) === sessionId;
+      };
       await client.waitFor("resume refusal returns the follow-up", () => {
         const task = client.tasks.get(tid);
-        return task?.serverDraft === followUp && refusal.test(task.error ?? "");
+        return task?.serverDraft === followUp && matchesRefusal(task.error ?? "");
       });
       const returned = client.frames.slice(reopenCursor).filter(
         (frame) =>
@@ -1292,11 +1307,14 @@ harnessTest(
         client.frames.slice(reloadCursor).some((frame) => {
           if (!("event" in frame) || frame.tid !== tid) return false;
           const { event } = frame;
-          return (
-            (event.type === "cydo/task_diagnostic" && refusal.test(event.body)) ||
-            (event.type === "turn/result" &&
-              event.errors?.some((error) => refusal.test(error)))
-          );
+          if (event.type === "cydo/task_diagnostic") {
+            // Startup diagnostics are escaped by markdownLiteral.
+            const message = event.body.replace(/&#(\d+);/g, (_, code: string) =>
+              String.fromCharCode(Number(code)),
+            );
+            return matchesRefusal(message);
+          }
+          return event.type === "turn/result" && event.errors?.some(matchesRefusal);
         }),
         "Reloaded history should retain the launch refusal",
       );
