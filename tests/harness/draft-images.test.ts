@@ -59,7 +59,19 @@ harnessTest(
     because: "Codex declines image input",
   },
   async ({ client, agentType }) => {
-    const tid = await client.createTask(agentType, "Reply exactly with Ready");
+    const tid = await client.createTask(agentType);
+    await client.waitFor("image refusal on the unstarted Codex task", () => {
+      const task = client.tasks.get(tid);
+      return (
+        task?.inputState === "stopped" &&
+        task.imageInputUnavailable ===
+          "This agent does not support image attachments"
+      );
+    });
+    client.sendMessage(tid, "Reply exactly with Ready");
+    await expect(
+      assistantText(messageListView(client, tid), "Ready"),
+    ).toBeVisible();
     await client.waitForTurnIdle(tid);
 
     const probe = "Reply exactly with Attachment probe";
@@ -241,6 +253,7 @@ for (const mode of ["legacy", "image-only", "sealed"] as const) {
     },
     async ({ client }) => {
       const tid = await startCopilot(client);
+      assert.equal(client.tasks.get(tid)!.imageInputUnavailable, undefined);
       const image = await uploadImage(client, tid);
       const prompt = mode === "image-only" ? "" : "Describe this image";
       const logPath = "/tmp/copilot-proxy.log";
@@ -328,6 +341,10 @@ for (const model of [haiku, opus]) {
     },
     async ({ client }) => {
       const tid = await startCopilot(client);
+      assert.equal(
+        client.tasks.get(tid)!.imageInputUnavailable,
+        `The current Copilot model (${model}) does not support image input`,
+      );
       const prompt = "Reply exactly with Attachment probe";
       client.saveDraft(tid, prompt);
       await client.waitFor(
@@ -397,6 +414,7 @@ harnessTest(
   },
   async ({ client }) => {
     const tid = await startCopilot(client);
+    assert.equal(client.tasks.get(tid)!.imageInputUnavailable, undefined);
     const view = messageListView(client, tid);
     const imageReplies = view.locator('[data-testid="assistant-text"]', {
       hasText: imageReply,
@@ -428,13 +446,25 @@ harnessTest(
     const next = await uploadImage(client, tid);
     const cursor = client.frames.length;
     const rejected = sendImage(client, tid, prompt, next.id);
-    await expectImageRefusal(client, tid, cursor, rejected, haiku);
+    const reason = await expectImageRefusal(
+      client,
+      tid,
+      cursor,
+      rejected,
+      haiku,
+    );
+    await client.waitFor(
+      "resumed Haiku advertises the image refusal",
+      () => client.tasks.get(tid)?.imageInputUnavailable === reason,
+    );
     assert.equal(client.tasks.get(tid)?.serverDraft, prompt);
     assert.deepEqual(client.tasks.get(tid)?.serverDraftImages.images, [next]);
 
     await stopAndSelect("medium");
     sendImage(client, tid, prompt, next.id);
     await expect(imageReplies).toHaveCount(2);
+    await client.waitForTurnIdle(tid);
+    assert.equal(client.tasks.get(tid)!.imageInputUnavailable, undefined);
     assert.deepEqual(client.tasks.get(tid)?.serverDraftImages.images, []);
   },
 );

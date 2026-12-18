@@ -233,6 +233,7 @@ class App
 			taskCanKill: (int tid, out string killScope, bool permitsStop) =>
 				taskSessionRunner.taskCanKill(tid, killScope, permitsStop),
 			pauseUnavailable: td => taskSessionRunner.pauseUnavailable(td, runtimeState.pauseUnavailableReason),
+			imageInputUnavailable: (ref TaskData td, AgentSession liveSession) => taskSessionRunner.imageInputRefusal(td, liveSession),
 			onTaskUpdatePublished: (int tid) { pendingPauseAvailability_.remove(tid); },
 			publishAttention: task => publishTaskAttention(clientHub, task),
 			tryEffectiveCwd: td => taskPathResolver.tryEffectiveCwd(td),

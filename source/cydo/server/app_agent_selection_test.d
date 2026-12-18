@@ -2454,7 +2454,7 @@ unittest
 	startCodexResourceTurnForTest(session.children[grandchild.id], "run");
 	auto task = &app.tasks[tid];
 	assert(task.isRunning(false));
-	auto entry = buildTaskEntry(*task, 0, false, false, task.projectPath, agent, "", false, 0, app.currentTaskCapabilities(*task));
+	auto entry = buildTaskEntry(*task, 0, false, false, task.projectPath, agent, "", false, 0, app.currentTaskCapabilities(*task), null);
 	assert(entry.status == "active" && entry.isProcessing);
 	assert(entry.capabilities.manage && !entry.capabilities.send && !entry.capabilities.stop);
 	auto row = app.persistence.loadTasks().find!(row => row.tid == tid)[0];

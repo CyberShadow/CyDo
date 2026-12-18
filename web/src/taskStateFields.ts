@@ -16,6 +16,7 @@ export const taskStateFieldClasses = {
   messageIdEpoch: "carried",
   historyRowLineage: "carried",
   pauseUnavailable: "catalog",
+  imageInputUnavailable: "catalog",
   conditionWait: "catalog",
   paused: "catalog",
   resourceId: "catalog",

@@ -37,6 +37,7 @@ export function taskListEntry(
     killScope: null,
     paused: false,
     pause_unavailable: null,
+    image_input_unavailable: null,
     needsAttention: false,
     hasPendingQuestion: false,
     notificationBody: "",

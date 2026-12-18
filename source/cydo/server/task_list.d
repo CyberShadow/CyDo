@@ -84,6 +84,7 @@ struct TaskListHost
 	AgentSession delegate(int tid) sessionForTask;
 	bool delegate(int tid, out string killScope, bool permitsStop) taskCanKill;
 	string delegate(const TaskData* td) pauseUnavailable;
+	string delegate(ref TaskData td, AgentSession liveSession) imageInputUnavailable;
 	void delegate(int tid) onTaskUpdatePublished;
 	void delegate(const TaskData* task) publishAttention;
 	string delegate(const TaskData* td) tryEffectiveCwd;
@@ -207,7 +208,8 @@ final class TaskList
 			entries ~= buildTaskEntry(*td, childCounts[tid], alive, canKill,
 				host.tryEffectiveCwd(td), agent,
 				host.usageAgent(tid), availability.nonOfferBrowseOnly,
-				host.draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(tid),
+				host.draftImageSequence(), caps, host.imageInputUnavailable(*td, alive ? session : null),
+				killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(tid),
 				host.pauseUnavailable(td),
 				snapshotInputState(session),
 				session !is null && td.sessionEndPending);
@@ -283,14 +285,16 @@ final class TaskList
 		auto canKill = host.taskCanKill(tid, killScope, caps.stop);
 		auto pauseReason = host.pauseUnavailable(&td);
 		auto session = host.sessionForTask(tid);
+		const alive = session !is null && session.alive;
 		if (excluded is null)
 			host.onTaskUpdatePublished(tid);
 		if (host.publishAttention)
 			host.publishAttention(&td);
 		host.broadcastExcept(excluded, Data(toJson(TaskUpdatedMessage("task_updated",
-			buildTaskEntry(td, (childCounts is null ? countTaskListChildrenOf(tid) : childCounts[tid]), session !is null && session.alive, canKill,
+			buildTaskEntry(td, (childCounts is null ? countTaskListChildrenOf(tid) : childCounts[tid]), alive, canKill,
 				effectiveCwd, agent, host.usageAgent(tid), availability.nonOfferBrowseOnly,
-				host.draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(tid), pauseReason,
+				host.draftImageSequence(), caps, host.imageInputUnavailable(td, alive ? session : null),
+				killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(tid), pauseReason,
 				snapshotInputState(session),
 				session !is null && td.sessionEndPending))).representation));
 	}
@@ -362,6 +366,7 @@ version (unittest) private final class TaskListFixture
 	TaskData[int] tasks;
 	TaskLaunchAvailability[int] availability;
 	TaskCapabilities[int] capabilities;
+	string[int] imageRefusals;
 	Frame[] frames;
 	TaskList list;
 
@@ -376,6 +381,7 @@ version (unittest) private final class TaskListFixture
 			sessionForTask: (int) => null,
 			taskCanKill: (int, out string, bool) => false,
 			pauseUnavailable: (const TaskData*) => cast(string) null,
+			imageInputUnavailable: (ref TaskData task, AgentSession) => imageRefusals.get(task.tid, null),
 			onTaskUpdatePublished: (int) {},
 			tryEffectiveCwd: (const TaskData* task) => task.projectPath,
 			capabilities: (ref TaskData task, Agent*, Agent*) =>
@@ -443,6 +449,26 @@ unittest
 	assert(fixture.frames.length == 4);
 	foreach (index, tid; [1, 2, 2, 1])
 		assert(fixture.taskUpdate(index, tid)["child_count"].integer == expectedCounts[tid]);
+}
+
+@("Task list publishes the image refusal and clears it with JSON null")
+unittest
+{
+	import std.json : JSONType, parseJSON;
+
+	auto fixture = new TaskListFixture;
+	fixture.tasks[1] = TaskData(1, "main", "/repo");
+	enum reason = "The current model does not support image input";
+	fixture.imageRefusals[1] = reason;
+
+	auto rows = fixture.list.buildCurrentTaskListRows([1], null);
+	assert(parseJSON(toJson(rows[0]))["image_input_unavailable"].str == reason);
+	fixture.list.broadcastTaskUpdate(1);
+	assert(fixture.taskUpdate(0, 1)["image_input_unavailable"].str == reason);
+
+	fixture.imageRefusals.remove(1);
+	fixture.list.broadcastTaskUpdate(1);
+	assert(fixture.taskUpdate(1, 1)["image_input_unavailable"].type == JSONType.null_);
 }
 
 @("Task snapshot collection defers single and batch updates")

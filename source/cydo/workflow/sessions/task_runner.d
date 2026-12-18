@@ -2560,6 +2560,27 @@ public:
 		return status == TaskStatus.active || status == TaskStatus.alive || status == TaskStatus.waiting;
 	}
 
+	string imageInputRefusal(ref TaskData task, AgentSession liveSession)
+	{
+		Agent agent;
+		if (task.resource.isVirtual)
+		{
+			if (auto route = resourceSessionForTask(task))
+				return route.imageInputRefusal;
+			agent = taskAgent(task.tid);
+		}
+		else
+		{
+			if (liveSession !is null)
+				return liveSession.imageInputRefusal;
+			auto selected = host_.taskAgent(&task);
+			if (selected.name.state == TaskAgentState.unallocatedPool)
+				return null;
+			agent = selected.agent;
+		}
+		return agent is null ? null : agent.imageInputRefusal(task.resource.kind);
+	}
+
 	string pauseUnavailable(const TaskData* task, string hostReason)
 	{
 		auto tid = task.tid;
@@ -8226,6 +8247,53 @@ unittest
 	assert(runner.taskAgent(task.tid) is codex);
 	assert(taskCapabilities(task, codex).background_tool_call);
 	assert(snapshots == 1 && historyUpdates == 1);
+}
+
+@("Stopped tasks use the configured agent's image acceptance")
+unittest
+{
+	auto task = TaskData(1, "local", "/tmp");
+	Agent selected = new CodexAgent;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int) => &task,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, selected),
+	));
+	assert(runner.imageInputRefusal(task, null) == unsupportedImageInput);
+
+	selected = new CopilotAgent;
+	assert(runner.imageInputRefusal(task, null) is null);
+}
+
+@("A live session overrides the configured agent's image acceptance")
+unittest
+{
+	auto task = TaskData(1, "local", "/tmp");
+	auto agent = new ClaudeCodeAgent;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int) => &task,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+	));
+	assert(runner.imageInputRefusal(task, null) is null);
+	runner.sessions_[task.tid] = TaskSessionRunner.SessionBinding(new YieldGateTestSession, agent);
+	assert(runner.imageInputRefusal(task, runner.sessionForTask(task.tid)) == unsupportedImageInput);
+}
+
+@("A virtual task uses the attached route's image acceptance")
+unittest
+{
+	TaskData[int] tasks = [1: TaskData(1, "local", "/tmp"), 2: TaskData(2, "local", "/tmp")];
+	auto child = &tasks[2];
+	child.parentTid = 1;
+	child.resource = TaskResource(TaskResourceKind.claude_subagent, "child");
+	auto agent = new ClaudeCodeAgent;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid in tasks,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+		agentForTask: (int) => agent,
+	));
+	assert(runner.imageInputRefusal(*child, null) is null);
+	runner.resourceSessions_[1] = [2: cast(AgentSession) new YieldGateTestSession];
+	assert(runner.imageInputRefusal(*child, null) == unsupportedImageInput);
 }
 
 version (unittest) class YieldGateTestSession : AgentSession

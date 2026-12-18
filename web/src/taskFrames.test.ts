@@ -112,6 +112,32 @@ it("initializes task state from a snapshot entry", () => {
   });
 });
 
+it("updates and clears the composer image refusal from task_updated", () => {
+  let task = taskStateFromEntry(entry, undefined, undefined);
+  const reason = "The current model does not support image input";
+  const update = (image_input_unavailable: string | null) => {
+    dispatchServerFrame(
+      { type: "task_updated", task: { ...entry, image_input_unavailable } },
+      {
+        onControlMessage: (frame) => {
+          if (frame.type !== "task_updated") throw new Error(frame.type);
+          task = taskStateFromEntry(frame.task, task, task.uuid);
+        },
+        onTaskMessage: null,
+        onUnconfirmedUserMessage: null,
+        reportClientError: (message) => {
+          throw new Error(message);
+        },
+      },
+    );
+  };
+
+  update(reason);
+  expect(composer(task).imageInputUnavailable).toBe(reason);
+  update(null);
+  expect(composer(task).imageInputUnavailable).toBeUndefined();
+});
+
 it("projects published Kill for an unpaused task without stop capability", () => {
   const snapshot = {
     ...entry,

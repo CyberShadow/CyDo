@@ -103,6 +103,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	@property string gitName() { return "Claude Code"; }
 	@property string gitEmail() { return "noreply@anthropic.com"; }
 	override @property AgentDriver driver() { return AgentDriver.claude; }
+	override string imageInputRefusal(TaskResourceKind kind) pure { return null; }
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.claude_subagent)

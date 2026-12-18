@@ -73,6 +73,7 @@ final class PiAgent : Agent
 	@property string gitName() { return "Pi"; }
 	@property string gitEmail() { return "noreply@earendil.com"; }
 	@property AgentDriver driver() { return AgentDriver.pi; }
+	override string imageInputRefusal(TaskResourceKind kind) pure { return null; }
 	@property NativeHistoryRule nativeHistoryRule()
 	{
 		return NativeHistoryRule(AgentDriver.pi, "PI_CODING_AGENT_DIR", ".pi/agent", [

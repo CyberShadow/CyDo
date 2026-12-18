@@ -153,6 +153,7 @@ export function taskStateFromEntry(
   const paused = entry.paused;
   const conditionWait = entry.condition_wait ?? undefined;
   const pauseUnavailable = entry.pause_unavailable ?? undefined;
+  const imageInputUnavailable = entry.image_input_unavailable ?? undefined;
   const importWorkspaces = entry.import_workspaces ?? undefined;
   const browseOnly =
     entry.status === "importable"
@@ -199,6 +200,7 @@ export function taskStateFromEntry(
       configuredDriver: entry.driver ?? undefined,
       paused,
       pauseUnavailable,
+      imageInputUnavailable,
       conditionWait,
       inputState: entry.input_state,
       browseOnly,
@@ -239,6 +241,7 @@ export function taskStateFromEntry(
     capabilities: entry.capabilities,
     paused,
     pauseUnavailable,
+    imageInputUnavailable,
     conditionWait,
     inputState: entry.input_state,
     alive: entry.alive,

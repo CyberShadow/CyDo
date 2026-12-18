@@ -233,6 +233,7 @@ class CopilotAgent : DriverServedHistoryAgent
 	@property string gitName() { return "GitHub Copilot"; }
 	@property string gitEmail() { return "noreply@github.com"; }
 	override @property AgentDriver driver() { return AgentDriver.copilot; }
+	override string imageInputRefusal(TaskResourceKind kind) pure { return null; }
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.copilot_subagent)
@@ -2149,6 +2150,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 					break;
 				case "session.model_change":
 					currentModel_ = event.data.deserializeTo!CpModelChange().newModel;
+					inputStateObserver_.republish();
 					publish(rows);
 					break;
 				case "session.start":
@@ -3474,6 +3476,8 @@ version (unittest) package(cydo) CopilotSession makeCopilotSubmissionSessionForT
 	auto server = makeTestSdkProcess(connection, false, false);
 	auto session = new CopilotSession(server, "shrink", "model", "/work");
 	server.registerSession("shrink", session);
+	session.currentModel_ = "model";
+	session.visionModels_ = ["model": true];
 	session.onSessionStarted("model", "/work");
 	echo = {
 		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"shrink","event":{"id":"native","timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":{"content":"prompt"}}}}`);
@@ -3521,6 +3525,8 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 		{
 			session = new CopilotSession(server, "echo-order", "model", "/work", null, null, systemKeyword);
 			server.registerSession("echo-order", session);
+			session.currentModel_ = "model";
+			session.visionModels_ = ["model": true];
 			session.onSessionStarted("model", "/work");
 		}
 		if (registerOutput)

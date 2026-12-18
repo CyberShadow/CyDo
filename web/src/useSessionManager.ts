@@ -263,6 +263,7 @@ export interface UnresolvedDraftView extends DraftViewBase {
 
 export interface DraftViewSnapshot extends DraftViewBase {
   kind: "resolved";
+  imageInputUnavailable?: string;
   title: string;
   overrides: TaskOverrides;
   settingsLocked: boolean;
@@ -521,7 +522,10 @@ function makeDraftViewSnapshot(
   removeAttachment: (editorId: EditorId, id: string) => void,
   dispatch: (event: DraftEvent) => void,
   submit: (editorId: EditorId, images: readonly DraftImage[]) => void,
-  preview: Pick<DraftViewSnapshot, "prompts" | "requestPrompts">,
+  preview: Pick<
+    DraftViewSnapshot,
+    "prompts" | "requestPrompts" | "imageInputUnavailable"
+  >,
 ): DraftViewSnapshot {
   const form =
     editor.desired.kind === "none"
@@ -4728,6 +4732,7 @@ export function useTaskManager(
     let previousManageAllowed = false;
     let previousConfigureAllowed = false;
     let previousSendAllowed = false;
+    let previousImageInputUnavailable: string | undefined;
     let view: DraftViewSnapshot | null = null;
     return {
       subscribe: (listener) => {
@@ -4740,11 +4745,15 @@ export function useTaskManager(
       },
       getSnapshot: () => {
         let state = draftStore.state;
-        const caps =
+        const task =
           draftRoute.remoteTid === null
             ? undefined
-            : store.getByTid(draftRoute.remoteTid)?.capabilities;
+            : store.getByTid(draftRoute.remoteTid);
+        const caps = task?.capabilities;
         const local = draftRoute.remoteTid === null;
+        const imageInputUnavailable = local
+          ? undefined
+          : task?.imageInputUnavailable;
         const textAllowed = local || !!caps?.draft;
         const manageAllowed = local || !!caps?.manage;
         const configureAllowed = local || !!caps?.configure;
@@ -4754,7 +4763,8 @@ export function useTaskManager(
           textAllowed === previousTextAllowed &&
           manageAllowed === previousManageAllowed &&
           configureAllowed === previousConfigureAllowed &&
-          sendAllowed === previousSendAllowed
+          sendAllowed === previousSendAllowed &&
+          imageInputUnavailable === previousImageInputUnavailable
         )
           return view;
         previousState = state;
@@ -4762,6 +4772,7 @@ export function useTaskManager(
         previousManageAllowed = manageAllowed;
         previousConfigureAllowed = configureAllowed;
         previousSendAllowed = sendAllowed;
+        previousImageInputUnavailable = imageInputUnavailable;
         // A qualifying route can render before its layout effect opens it.
         if (openPersistedEvent && !state.editors[editorId])
           state = reduceDraft(state, openPersistedEvent).state;
@@ -4785,6 +4796,7 @@ export function useTaskManager(
           dispatchDraftIntent,
           submitDraft,
           {
+            imageInputUnavailable,
             prompts: remoteTid === null ? undefined : taskPrompts[remoteTid],
             requestPrompts: () => {
               if (remoteTid !== null && editor.desired.kind !== "none")

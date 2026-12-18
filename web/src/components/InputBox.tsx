@@ -42,6 +42,7 @@ import {
 const supportsFieldSizing = CSS.supports("field-sizing", "content");
 
 interface CommonProps {
+  imageInputUnavailable?: string;
   heicConversion: HeicConversionStatus;
   getHeicConversion: () => HeicConversionStatus;
   onInterrupt?: () => void;
@@ -100,6 +101,7 @@ const SUPPORTED_IMAGE_TYPES = new Set([
 
 function useImageAttachments(
   enabled: boolean,
+  unavailable: string | undefined,
   getHeicConversion: () => HeicConversionStatus,
   resetToken?: number,
   imageStore?: ControlledImageStore,
@@ -107,6 +109,10 @@ function useImageAttachments(
   onAccepted?: (images: PendingImage[]) => void,
   onBatchStart?: () => void,
 ) {
+  const unavailableRefusal =
+    unavailable === undefined
+      ? undefined
+      : `Images can't be attached: ${unavailable}`;
   const imageEntry =
     imageStore && imageKey !== undefined && resetToken !== undefined
       ? enabled || imageStore.entries.has(imageKey)
@@ -204,7 +210,8 @@ function useImageAttachments(
     });
 
   const attachFiles = async (files: FileList | File[]) => {
-    if (!enabledRef.current || files.length === 0) return;
+    if (!enabledRef.current || unavailable !== undefined || files.length === 0)
+      return;
     const entry = imageEntry;
     const generation = entry?.generation ?? localGeneration.current;
     const isCurrent = () =>
@@ -320,6 +327,24 @@ function useImageAttachments(
     });
   };
 
+  const refuseUnavailable = () => {
+    if (unavailableRefusal === undefined) return false;
+    if (imageEntry) {
+      if (!imageEntry.refusals.includes(unavailableRefusal))
+        publishControlledImageEntry(imageEntry, imageEntry.images, [
+          ...imageEntry.refusals,
+          unavailableRefusal,
+        ]);
+    } else {
+      setLocalRefusals((previous) =>
+        previous.includes(unavailableRefusal)
+          ? previous
+          : [...previous, unavailableRefusal],
+      );
+    }
+    return true;
+  };
+
   const onPaste = (event: ClipboardEvent) => {
     const items = event.clipboardData?.items;
     if (!items) return;
@@ -327,6 +352,7 @@ function useImageAttachments(
     for (const item of Array.from(items)) {
       if (item.kind !== "file") continue;
       event.preventDefault();
+      if (refuseUnavailable()) return;
       const file = item.getAsFile();
       if (file) files.push(file);
     }
@@ -336,7 +362,10 @@ function useImageAttachments(
   const onDragOver = (event: DragEvent) => {
     if (!event.dataTransfer?.types.includes("Files")) return;
     event.preventDefault();
-    if (!enabledRef.current) return;
+    if (!enabledRef.current || unavailable !== undefined) {
+      event.dataTransfer.dropEffect = "none";
+      return;
+    }
     event.dataTransfer.dropEffect = "copy";
     setIsDragging(true);
   };
@@ -350,23 +379,32 @@ function useImageAttachments(
     const files = event.dataTransfer?.files;
     if (!files || files.length === 0) return;
     event.preventDefault();
-    addFiles(files);
+    if (!refuseUnavailable()) addFiles(files);
   };
 
+  const images =
+    entryImages ??
+    (localImagesGeneration === localGeneration.current
+      ? localImages
+      : localImagesRef.current);
+
   return {
-    images:
-      entryImages ??
-      (localImagesGeneration === localGeneration.current
-        ? localImages
-        : localImagesRef.current),
+    images,
     attachmentsBusy: (pending: readonly PendingImage[]) =>
       pending.length > 0 ||
       (imageEntry
         ? controlledIntakeCount(imageEntry) > 0
         : localReads.current.size + localImagesRef.current.length > 0),
-    isDragging: enabled && isDragging,
+    isDragging: enabled && unavailable === undefined && isDragging,
     addFiles,
-    refusals: entryRefusals ?? localRefusals,
+    refusals: (hasDraftImages: boolean) => {
+      const refusals = entryRefusals ?? localRefusals;
+      return unavailableRefusal !== undefined &&
+        (hasDraftImages || images.length > 0) &&
+        !refusals.includes(unavailableRefusal)
+        ? [...refusals, unavailableRefusal]
+        : refusals;
+    },
     clearRefusals,
     onPaste,
     onDragOver,
@@ -377,10 +415,12 @@ function useImageAttachments(
 
 function AttachButton({
   disabled,
+  title = "Attach images",
   heicAvailable,
   onFiles,
 }: {
   disabled: boolean;
+  title?: string;
   heicAvailable: boolean;
   onFiles: (files: FileList) => void;
 }) {
@@ -405,7 +445,7 @@ function AttachButton({
       <button
         type="button"
         class="btn btn-attach"
-        title="Attach images"
+        title={title}
         aria-label="Attach images"
         disabled={disabled}
         onClick={() => {
@@ -572,6 +612,7 @@ function OrdinaryInputBox({
   isProcessing,
   ending,
   disabled,
+  imageInputUnavailable,
   heicConversion,
   getHeicConversion,
   sessionId,
@@ -648,6 +689,7 @@ function OrdinaryInputBox({
     onDrop,
   } = useImageAttachments(
     !disabled && !ending && tid !== undefined,
+    imageInputUnavailable,
     getHeicConversion,
     undefined,
     undefined,
@@ -660,7 +702,10 @@ function OrdinaryInputBox({
       if (tid !== undefined) draftImageUploads.clearRefusals(tid);
     },
   );
-  const refusals = [...intakeRefusals, ...uploadRefusals];
+  const refusals = [
+    ...intakeRefusals(images.length + pending.length > 0),
+    ...uploadRefusals,
+  ];
   const clearRefusals = () => {
     clearIntakeRefusals();
     if (tid !== undefined) draftImageUploads.clearRefusals(tid);
@@ -972,7 +1017,13 @@ function OrdinaryInputBox({
       />
       <AttachButton
         key="attach"
-        disabled={disabled || !!ending || tid === undefined}
+        disabled={
+          disabled ||
+          !!ending ||
+          tid === undefined ||
+          imageInputUnavailable !== undefined
+        }
+        title={imageInputUnavailable}
         heicAvailable={heicConversion.available}
         onFiles={addFiles}
       />
@@ -999,6 +1050,7 @@ function ControlledInputBox({
   isProcessing,
   ending,
   disabled,
+  imageInputUnavailable,
   heicConversion,
   getHeicConversion,
   value,
@@ -1031,6 +1083,7 @@ function ControlledInputBox({
     onDrop,
   } = useImageAttachments(
     !disabled && !ending,
+    imageInputUnavailable,
     getHeicConversion,
     composerResetToken,
     imageStore,
@@ -1049,7 +1102,10 @@ function ControlledInputBox({
   );
   const sendBlocked = (pending: readonly PendingImage[]) =>
     disabled || submitDisabled || !!ending || attachmentsBusy(pending);
-  const allRefusals = [...refusals, ...uploadRefusals];
+  const allRefusals = [
+    ...refusals(images.length + pending.length > 0),
+    ...uploadRefusals,
+  ];
   const clearRefusals = () => {
     clearIntakeRefusals();
     if (tid !== undefined) draftImageUploads?.clearRefusals(tid);
@@ -1194,7 +1250,8 @@ function ControlledInputBox({
       />
       <AttachButton
         key="attach"
-        disabled={disabled || !!ending}
+        disabled={disabled || !!ending || imageInputUnavailable !== undefined}
+        title={imageInputUnavailable}
         heicAvailable={heicConversion.available}
         onFiles={addFiles}
       />

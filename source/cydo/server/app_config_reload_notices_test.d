@@ -203,7 +203,7 @@ unittest // Launch eligibility and task snapshots agree on the stored workspace.
 		assert(browseOnly == entry[3]);
 		auto availability = app.taskLaunchAvailability(task);
 		auto snapshot = buildTaskEntry(task, 0, false, false, task.projectPath, null, null,
-			availability.nonOfferBrowseOnly, 0, TaskCapabilities.init, null, availability.importDestinations, availability.importUnavailableReason);
+			availability.nonOfferBrowseOnly, 0, TaskCapabilities.init, null, null, availability.importDestinations, availability.importUnavailableReason);
 		assert(snapshot.browse_only == entry[3]);
 		if (task.status == TaskStatus.importable)
 		{

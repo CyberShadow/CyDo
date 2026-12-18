@@ -319,13 +319,18 @@ package(cydo.agent) struct InputStateObserver
 		bind(callback);
 	}
 
+	void republish()
+	{
+		if (handler)
+			handler();
+	}
+
 	void update(InputState state)
 	{
 		if (state != last)
 		{
 			last = state;
-			if (handler)
-				handler();
+			republish();
 		}
 	}
 }
@@ -335,7 +340,7 @@ interface AgentSession
 	/// When ready, sendMessage writes to the transport within pending event-loop
 	/// ticks without waiting for any further agent input.
 	@property InputState inputState();
-	/// Reports inputState changes before returning to the event loop.
+	/// Reports changes of inputState or imageInputRefusal before returning to the event loop.
 	@property void onInputStateChanged(void delegate() callback);
 
 	/// Called only when the agent's supportsLiveModelChange is true.

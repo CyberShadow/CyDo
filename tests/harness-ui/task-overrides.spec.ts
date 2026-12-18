@@ -610,7 +610,8 @@ restrictedTest(
   },
 );
 
-test("a U+FEFF-only title survives draft reload", async ({ page }) => {
+// Codex tasks refuse image attachments, so the composer disables attaching.
+test("a U+FEFF-only title survives draft reload", { tag: "@no-codex" }, async ({ page }) => {
   const title = "\ufeff";
   let persisted = false;
   let cleared = false;
@@ -987,7 +988,8 @@ test(
   },
 );
 
-test("settings stay locked during an attached Send", async ({ page }) => {
+// Codex tasks refuse image attachments, so the composer disables attaching.
+test("settings stay locked during an attached Send", { tag: "@no-codex" }, async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   const titleWrites: string[] = [];

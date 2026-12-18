@@ -158,6 +158,7 @@ interface Agent
 	/// (history rollback, Codex app-server teardown, Claude anchors).
 	@property AgentDriver driver();
 
+	string imageInputRefusal(TaskResourceKind kind) pure;
 	TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure;
 
 	/// Native-history profile selection declared by this concrete driver.

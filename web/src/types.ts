@@ -431,6 +431,7 @@ export interface TaskState {
   killScope?: string;
   paused: boolean;
   pauseUnavailable?: string;
+  imageInputUnavailable?: string;
   conditionWait?: ConditionWaitView;
   needsAttention: boolean;
   hasPendingQuestion: boolean;

@@ -1279,6 +1279,7 @@ unittest // Draft model overrides persist in order without a live session.
 		sessionForTask: (int) => null,
 		taskCanKill: (int, out string, bool) => false,
 		pauseUnavailable: (const TaskData*) => string.init,
+		imageInputUnavailable: (ref TaskData, AgentSession) => string.init,
 		onTaskUpdatePublished: (int) {},
 		tryEffectiveCwd: (const TaskData* td) => td.projectPath,
 		capabilities: (ref TaskData, Agent*, Agent*) => TaskCapabilities.init,

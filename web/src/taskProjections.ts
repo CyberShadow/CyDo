@@ -469,6 +469,7 @@ export function composer(task: TaskState) {
     : undefined;
   return {
     canCompose: canCompose(task),
+    imageInputUnavailable: task.imageInputUnavailable,
     capabilities: caps,
     suggestionSendAllowed:
       task.publishedReplay?.suggestionSendAllowed ??

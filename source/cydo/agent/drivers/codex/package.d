@@ -253,6 +253,11 @@ class CodexAgent : DriverServedHistoryAgent
 	@property string gitName() { return "Codex CLI"; }
 	@property string gitEmail() { return "noreply@openai.com"; }
 	override @property AgentDriver driver() { return AgentDriver.codex; }
+	override string imageInputRefusal(TaskResourceKind kind) pure
+	{
+		return kind == TaskResourceKind.whole_session || kind == TaskResourceKind.codex_thread
+			? unsupportedImageInput : null;
+	}
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.codex_thread)

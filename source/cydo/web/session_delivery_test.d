@@ -1281,7 +1281,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 			publications ~= status == "failed" ? "status:failed:" ~ resultText : "status:" ~ status;
 		},
 		publishSnapshot: (int tid) {
-			auto entry = buildTaskEntry(*task, 0, runner.taskAlive(tid), false, task.projectPath, null, null, false, 0, TaskCapabilities.init);
+			auto entry = buildTaskEntry(*task, 0, runner.taskAlive(tid), false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null);
 			publications ~= "snapshot:" ~ cast(string) task.status
 				~ ":" ~ task.error ~ ":" ~ task.resultText
 				~ (entry.agent_bound ? ":bound" : ":unbound")
@@ -1945,7 +1945,7 @@ version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown 
 	assert(f.connection.sentMessages.length == 0);
 
 	f.status("child", "active");
-	assert(buildTaskEntry(child, 0, false, false, child.projectPath, agent, "", false, 0, TaskCapabilities.init).status == "active");
+	assert(buildTaskEntry(child, 0, false, false, child.projectPath, agent, "", false, 0, TaskCapabilities.init, null).status == "active");
 
 	CodexSession replacement;
 	final switch (path)
@@ -1974,7 +1974,7 @@ version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown 
 	}
 	drainNextTicksAndDueTimers();
 	assert(f.server.dead);
-	auto entry = buildTaskEntry(child, 0, false, false, child.projectPath, agent, "", false, 0, TaskCapabilities.init);
+	auto entry = buildTaskEntry(child, 0, false, false, child.projectPath, agent, "", false, 0, TaskCapabilities.init, null);
 	assert(releases == 1 && entry.status == "completed" && !entry.isProcessing);
 	assert(runner.sessionForTask(ownerTask.tid) is replacement);
 	foreach (id; ["owner", "child", "grandchild"])

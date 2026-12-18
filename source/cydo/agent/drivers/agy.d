@@ -2154,6 +2154,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	@property string gitName() { return "Antigravity"; }
 	@property string gitEmail() { return "antigravity@google.com"; }
 	@property AgentDriver driver() { return AgentDriver.agy; }
+	string imageInputRefusal(TaskResourceKind kind) pure { return null; }
 
 	TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{

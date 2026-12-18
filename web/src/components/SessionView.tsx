@@ -1580,6 +1580,7 @@ const ComposerArea = memo(function ComposerArea({
           ending={task.ending}
           disabled={connectionStatus !== "connected"}
           sendBlocked={task.sendBlocked}
+          imageInputUnavailable={task.imageInputUnavailable}
           sessionId={task.uuid}
           tid={tid}
           recoveredDrafts={task.recoveredDrafts}
@@ -2189,6 +2190,11 @@ export function DraftSessionView({
             heicConversion={heicConversion}
             getHeicConversion={getHeicConversion}
             mode="controlled"
+            imageInputUnavailable={
+              draftView.kind === "resolved"
+                ? draftView.imageInputUnavailable
+                : undefined
+            }
             value={draftView.text}
             onChange={changeText}
             onSubmit={submit}

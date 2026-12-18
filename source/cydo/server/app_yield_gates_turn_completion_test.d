@@ -1117,7 +1117,7 @@ unittest
 	assert(parentRow.resourceId == "parent" && parentRow.parentTid == owner);
 	assert(childRow.resourceToolUseId == "tool-child" && parentRow.resourceToolUseId == "tool-parent");
 	assert(app.tasks[tids[0]].parentTid == tids[1] && app.tasks[tids[1]].parentTid == owner);
-	assert(buildTaskEntry(app.tasks[tids[0]], 0, false, false, app.tasks[tids[0]].projectPath, null, null, false, 0, TaskCapabilities.init)
+	assert(buildTaskEntry(app.tasks[tids[0]], 0, false, false, app.tasks[tids[0]].projectPath, null, null, false, 0, TaskCapabilities.init, null)
 		.tool_use_id == childRow.resourceToolUseId);
 
 	import std.exception : collectException;
@@ -1400,7 +1400,7 @@ unittest
 	discovery.runId = "child-run";
 	auto tid = app.taskResources.allocate(owner, [discovery])[0];
 	auto task = &app.tasks[tid];
-	auto entry = buildTaskEntry(*task, 0, false, false, task.projectPath, null, "", false, 0, TaskCapabilities.init);
+	auto entry = buildTaskEntry(*task, 0, false, false, task.projectPath, null, "", false, 0, TaskCapabilities.init, null);
 	assert(entry.status == "active" && entry.isProcessing);
 	assert(!entry.alive && !entry.resumable);
 	assert(entry.resource_kind == discovery.resource.kind && entry.resource_id.get == discovery.resource.id);
@@ -1466,7 +1466,7 @@ unittest
 		NativeHistoryProfile(AgentDriver.codex));
 	f.status(resource.id, "active");
 	auto tid = app.taskResources.allocate(owner, [discovery])[0];
-	auto entry = buildTaskEntry(app.tasks[tid], 0, false, false, app.tasks[tid].projectPath, f.agent, "", false, 0, app.currentTaskCapabilities(app.tasks[tid]));
+	auto entry = buildTaskEntry(app.tasks[tid], 0, false, false, app.tasks[tid].projectPath, f.agent, "", false, 0, app.currentTaskCapabilities(app.tasks[tid]), null);
 	assert(entry.status == "active" && entry.isProcessing && !entry.capabilities.fork);
 	foreach (target; [claudeTid, claudeOwner, tid, owner])
 	{

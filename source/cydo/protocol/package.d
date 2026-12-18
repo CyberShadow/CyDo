@@ -2147,6 +2147,8 @@ struct TaskListEntry
 	@WireSemantics("A fresh Claude session remains unavailable for Pause until both control initialization and native init complete; a resumed Claude session becomes available after control initialization.")
 	@WireSemantics("Queued pause availability updates publish after the queue or registry update completes unless a task snapshot already carried the new state.")
 	Nullable!string pause_unavailable;
+	@WireSemantics(`The reason the task currently refuses image attachments, or null when they are accepted or acceptance is unknown until the session reports its model. For Copilot it reflects the session's current model; it is advisory and the server re-checks at dispatch.`)
+	Nullable!string image_input_unavailable;
 	bool needsAttention;
 	bool hasPendingQuestion;
 	string notificationBody;

@@ -86,6 +86,7 @@ function mount(
   mode: "ordinary" | "controlled",
   options: {
     disabled?: boolean;
+    imageInputUnavailable?: string;
     isProcessing?: boolean;
     ending?: boolean;
     composerResetToken?: number;
@@ -278,11 +279,102 @@ it.each(modes)(
 it.each(modes)("opens the multiple-image picker in the %s composer", (mode) => {
   mount(mode);
   const openPicker = vi.spyOn(picker(), "click");
+  expect(attach().disabled).toBe(false);
   expect(picker().accept).toBe("image/*");
   expect(picker().multiple).toBe(true);
   attach().click();
   expect(openPicker).toHaveBeenCalledOnce();
 });
+
+const unsupportedModel = "The current model does not support image input";
+const imageRefusal = `Images can't be attached: ${unsupportedModel}`;
+
+it.each(modes)(
+  "disables the attach button with the refusal reason in the %s composer",
+  (mode) => {
+    mount(mode, {
+      controlledTid: tid,
+      imageInputUnavailable: unsupportedModel,
+    });
+    expect(attach().disabled).toBe(true);
+    expect(attach().title).toBe(unsupportedModel);
+  },
+);
+
+it.each(
+  modes.flatMap((mode) =>
+    (["paste", "drop"] as const).map((kind) => ({ mode, kind })),
+  ),
+)(
+  "refuses image $kind without reading or uploading files in the $mode composer",
+  async ({ mode, kind }) => {
+    const read = vi.spyOn(FileReader.prototype, "readAsDataURL");
+    const start = vi.spyOn(draftImageUploads, "start");
+    mount(mode, {
+      controlledTid: tid,
+      imageInputUnavailable: unsupportedModel,
+    });
+
+    expect(transfer(kind, [png(), png()]).defaultPrevented).toBe(true);
+    await actStep();
+
+    expect(status()?.textContent).toBe(imageRefusal);
+    expect(read).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(previews()).toHaveLength(0);
+  },
+);
+
+it("retains a file selected before a controlled draft receives its refusal", async () => {
+  const imageStore = createControlledImageStore();
+  const options = { imageStore, imageKey: "draft" };
+  const reads = holdFullReads();
+  mount("controlled", options);
+  expect(attach().disabled).toBe(false);
+  pick(png());
+  await actWaitFor("the pending image read", () => {
+    expect(reads.pending.has("photo.png")).toBe(true);
+  });
+
+  mount("controlled", {
+    ...options,
+    controlledTid: tid,
+    imageInputUnavailable: unsupportedModel,
+  });
+  expect(attach().disabled).toBe(true);
+  await reads.finish("photo.png");
+
+  expect(imageStore.entries.get("draft")?.images).toHaveLength(1);
+  expect(previews()).toHaveLength(1);
+  expect(previews()[0]?.getAttribute("src")).toBe(
+    "data:image/png;base64,aW1hZ2U=",
+  );
+  expect(status()?.textContent).toBe(imageRefusal);
+});
+
+it.each(modes)(
+  "keeps the existing image available to send in the %s composer",
+  async (mode) => {
+    const onSend = vi.fn(() => true);
+    const props = {
+      controlledTid: tid,
+      onSend,
+      serverDraftImages: { images: [draftImage], seq: 1 },
+    };
+    mount(mode, props);
+    const source = previews()[0]!.getAttribute("src");
+    mount(mode, { ...props, imageInputUnavailable: unsupportedModel });
+
+    expect(previews()).toHaveLength(1);
+    expect(previews()[0]?.getAttribute("src")).toBe(source);
+    expect(status()?.textContent).toBe(imageRefusal);
+    expect(sendButton().disabled).toBe(false);
+    await act(() => {
+      sendButton().click();
+    });
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("", [draftImage]);
+  },
+);
 
 it.each(modes)("previews picked images in the %s composer", async (mode) => {
   mount(mode);
