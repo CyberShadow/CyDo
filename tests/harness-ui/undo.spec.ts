@@ -70,9 +70,10 @@ function appendedRewindMarker(path: string, before: Buffer) {
   return markers[0];
 }
 // Pi and agy do not support conversation undo.
+// OpenCode does not support conversation undo.
 test(
   "undo moves user message text to input box",
-  { tag: ["@no-pi", "@no-agy"] },
+  { tag: ["@no-pi", "@no-agy", "@no-opencode"] },
   async ({ page, agentType }) => {
     const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
     const taskUpdates: TaskUpdatedMessage[] = [];
@@ -287,9 +288,10 @@ test(
 // Codex does not support undo at an assistant boundary (15d7792c).
 // Pi does not support conversation undo.
 // Pi and agy do not support conversation undo.
+// OpenCode does not support conversation undo.
 test(
   "offline assistant undo retains its prompt",
-  { tag: ["@no-codex", "@no-pi", "@no-agy"] },
+  { tag: ["@no-codex", "@no-pi", "@no-agy", "@no-opencode"] },
   async ({ page }) => {
     const prompt = "ASSISTANT_UNDO_PROMPT";
     const selected = "ASSISTANT_UNDO_SELECTED";

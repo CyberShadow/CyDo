@@ -2034,7 +2034,7 @@
           kinds = {
             harness    = { runner = "node";       agents = allAgents; };
             backend    = { runner = "node";       agents = [ defaultTestAgent ]; };
-            harness-ui = { runner = "playwright"; agents = lib.remove "opencode" allAgents; };
+            harness-ui = { runner = "playwright"; agents = allAgents; };
             ui         = { runner = "playwright"; agents = [ defaultTestAgent ]; };
             failure    = { runner = "playwright"; agents = [ "failure" ]; };
           };
@@ -2307,15 +2307,11 @@
                   tagAgents = onlyAgents ++ excludedAgents;
                   unknownAgents = lib.subtractLists allAgents tagAgents;
                   label = "tests/${test.file}${lib.optionalString (test ? line) ":${toString test.line}"} (${test.title})";
-                  # Unit F opts in its native-child spec before the full OpenCode UI matrix.
-                  availableAgents = lib.unique (agents ++ lib.optional
-                    (kind == "harness-ui" && builtins.elem "opencode" onlyAgents)
-                    "opencode");
                   matchingAgents = builtins.filter (agent:
                     let actualAgent = agentConfig.${agent}.agentType;
                     in (onlyAgents == [] || builtins.elem actualAgent onlyAgents)
                       && !(builtins.elem actualAgent excludedAgents)
-                  ) availableAgents;
+                  ) agents;
                 in
                 assert lib.assertMsg (runner != "node" || !(test ? only) || test.only != [])
                   "Empty only restriction on ${label}";

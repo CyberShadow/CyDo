@@ -36,14 +36,16 @@ test(
     const claude = agentType === "claude";
     const pi = agentType === "pi";
     const agy = agentType === "agy";
-    const anthropic = claude || pi;
+    const opencode = agentType === "opencode";
+    const anthropic = claude || pi || opencode;
     const model = {
       claude: "claude-opus-4-8",
       codex: "gpt-5.3-codex",
       pi: "claude-opus-4-6",
       agy: "gemini-4-carbon",
-    }[agentType as "claude" | "codex" | "pi" | "agy"];
-    const modelSetting = pi ? `anthropic/${model}` : model;
+      opencode: "claude-opus-4-6",
+    }[agentType as "claude" | "codex" | "pi" | "agy" | "opencode"];
+    const modelSetting = pi || opencode ? `anthropic/${model}` : model;
     const effort = "low";
     const captureEnv = anthropic
       ? "MOCK_ANTHROPIC_CAPTURE"
@@ -70,7 +72,7 @@ test(
     const expectRequest = async (
       prompt: string,
       expectedModel = model,
-      expectedEffort = effort,
+      expectedEffort: string | null = effort,
     ) => {
       const offset = readRequests(capturePath).length;
       await sendAndWait(prompt);
@@ -103,6 +105,14 @@ test(
     const offset = readRequests(capturePath).length;
     await enterSession(page);
     await toggle.click();
+    if (opencode) {
+      await panel
+        .getByRole("combobox", { name: "Model", exact: true })
+        .selectOption("custom");
+      await panel.getByRole("textbox", { name: "Custom model" }).fill(
+        "anthropic/claude-sonnet-4-6",
+      );
+    }
     await panel.getByLabel("Effort", { exact: true }).fill("high");
     await toggle.click();
     await sendAndWait(first);
@@ -115,7 +125,7 @@ test(
           userText.includes(first),
       );
     expect(baseline).toBeDefined();
-    if (pi) {
+    if (pi || opencode) {
       expect(baseline?.model).toBe("claude-sonnet-4-6");
     }
     expect(
@@ -145,11 +155,28 @@ test(
       exact: true,
     });
     await expect(resetEffort).toBeEnabled();
+    if (opencode) {
+      // OpenCode can restore the model's default effort. Verify the low
+      // override first, so an ignored reset cannot pass the next request.
+      await expectRequest("OpenCode live low effort");
+      await expect(panel).toBeHidden();
+      await toggle.click();
+    }
     await resetEffort.click();
-    await expect(
-      panel.getByRole("alert").filter({ hasText: "Effort can't be cleared" }),
-    ).toBeVisible({ timeout });
-    await expect(effortInput).toHaveValue(effort);
+    if (opencode) {
+      await expect(resetEffort).toHaveCount(0, { timeout });
+      await expectRequest("OpenCode live default effort", model, null);
+      await expect(panel).toBeHidden();
+      await toggle.click();
+      await effortInput.fill(effort);
+      await effortInput.press("Enter");
+      await expect(resetEffort).toBeVisible({ timeout });
+    } else {
+      await expect(
+        panel.getByRole("alert").filter({ hasText: "Effort can't be cleared" }),
+      ).toBeVisible({ timeout });
+      await expect(effortInput).toHaveValue(effort);
+    }
     await toggle.click();
     await expect(panel).toBeHidden();
     if (claude) {

@@ -15,7 +15,9 @@ function aliases(agentType: string) {
     ? ["claude-sonnet-4-6", "claude-opus-4-8"]
     : agentType === "agy"
       ? ["gemini-4-hydrogen", "gemini-4-carbon"]
-      : ["gpt-5.2-codex", "gpt-5.3-codex"];
+      : agentType === "opencode"
+        ? ["anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6"]
+        : ["gpt-5.2-codex", "gpt-5.3-codex"];
 }
 
 const test = base.extend({
@@ -57,8 +59,9 @@ test(
   async ({ page, agentType }) => {
     const claude = agentType === "claude";
     const agy = agentType === "agy";
+    const opencode = agentType === "opencode";
     const [original, replacement] = aliases(agentType);
-    const captureEnv = claude
+    const captureEnv = claude || opencode
       ? "MOCK_ANTHROPIC_CAPTURE"
       : agy
         ? "MOCK_GEMINI_CAPTURE"
@@ -110,7 +113,7 @@ test(
         userText?.startsWith("[SYSTEM: Session start:") &&
         userText.includes(first),
     );
-    expect(initialRequest?.model).toBe(original);
+    expect(initialRequest?.model).toBe(original.replace(/^anthropic\//, ""));
 
     await killTask(bar);
     const resume = bar.getByRole("button", { name: "Resume", exact: true });
@@ -140,8 +143,8 @@ test(
           ? stream === true && lastUserTextBlocks?.includes(second)
           : userText === second,
     );
-    expect(resumedRequest?.model).toBe(replacement);
-    if (claude || agy) {
+    expect(resumedRequest?.model).toBe(replacement.replace(/^anthropic\//, ""));
+    if (claude || agy || opencode) {
       expect(resumedRequest?.priorUserTextBlocks).toEqual(
         expect.arrayContaining([expect.stringContaining(first)]),
       );

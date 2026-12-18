@@ -4,7 +4,7 @@ import {
   enterSession,
   sendMessage,
   responseTimeout,
-  piPromptRequest,
+  anthropicPromptRequest,
   assistantText,
 } from "./fixtures";
 
@@ -49,7 +49,7 @@ test("system_prompt_template is sent to the LLM API", { tag: "@no-codex" }, asyn
   );
   if (agentType === "pi") {
     for (const marker of [rolePromptMarker, childSessionMarker]) {
-      const request = piPromptRequest((text) =>
+      const request = anthropicPromptRequest((text) =>
         text.includes(`\n\ncheck context contains ${marker}`),
       );
       expect(request.systemTextBlocks.join("\n")).toContain(

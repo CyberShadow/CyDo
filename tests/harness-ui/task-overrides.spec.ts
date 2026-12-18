@@ -51,6 +51,7 @@ test("a new task keeps its preset title and custom model across resume", async (
     copilot: "claude-sonnet-4.5",
     pi: "anthropic/claude-opus-4-6",
     agy: "gemini-4-carbon",
+    opencode: "anthropic/claude-opus-4-6",
   } as const;
   const timeout = responseTimeout(agentType);
   const model = models[agentType];
@@ -125,6 +126,7 @@ test(
       codex: "gpt-5.3-codex",
       pi: "anthropic/claude-opus-4-6",
       agy: "gemini-4-carbon",
+      opencode: "anthropic/claude-opus-4-6",
     };
     if (agentType === "copilot") throw new Error("Copilot has no API capture");
     const model = models[agentType];

@@ -26,7 +26,9 @@ test("tool call flow", async ({ page, agentType }) => {
         ? "run_command"
         : agentType === "pi"
           ? "bash"
-          : "Bash";
+          : agentType === "opencode"
+            ? "shell"
+            : "Bash";
 
   await expect(page.locator(".tool-name", { hasText: toolName })).toBeVisible({
     timeout,

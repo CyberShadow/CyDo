@@ -133,10 +133,10 @@ async function assertChild(
 
 // Codex native fork boundaries are covered separately (40647c8e).
 // Copilot native user forks cut before the selected prompt and restore it as a draft.
-// Pi does not support conversation forks.
+// Pi and OpenCode do not support conversation forks.
 test(
   "non-Codex fork boundaries retain the expected prefix and isolate parents",
-  { tag: ["@no-codex", "@no-pi", "@no-agy"] },
+  { tag: ["@no-codex", "@no-pi", "@no-agy", "@no-opencode"] },
   async ({ page, agentType }) => {
     const user = await createParent(page, "LIVE_USER_FORK", agentType);
     const userParentHistory = await activeHistory(page);
@@ -275,7 +275,8 @@ test(
     const statusBand = activeStatusBand(page);
     await expect(statusBand).toHaveAttribute("data-status", "idle");
     await earlierAssistant.hover();
-    if (agentType === "pi") {
+    const supportsFork = agentType !== "pi" && agentType !== "opencode";
+    if (!supportsFork) {
       await expect(forkButton).toHaveCount(0);
     } else {
       await expect(forkButton).toBeVisible();
@@ -289,7 +290,7 @@ test(
     await earlierAssistant.hover();
 
     // Native Codex and Copilot forks are unavailable during a running turn.
-    if (agentType === "codex" || agentType === "copilot" || agentType === "pi") {
+    if (agentType === "codex" || agentType === "copilot" || !supportsFork) {
       await expect(forkButton).toHaveCount(0);
     } else {
       const beforeFork = await snapshotTids(page);

@@ -184,9 +184,10 @@ function createImportWorkDir(suffix: string): {
 // Raw events are edited in an agent's history file. Codex keeps its own
 // history, which has no file for CyDo to edit, so these exclude it.
 // Codex, Copilot, Pi, and agy do not support raw event editing.
+// OpenCode does not support raw event editing.
 test(
   "edit raw JSON event persists to disk across reload",
-  { tag: ["@no-codex", "@no-copilot", "@no-pi", "@no-agy"] },
+  { tag: ["@no-codex", "@no-copilot", "@no-pi", "@no-agy", "@no-opencode"] },
   async ({ page, agentType }) => {
     const { historyPath } = await createEditableStoppedSession(page, agentType);
 
@@ -215,9 +216,10 @@ test(
 
 // Edits a writable JSONL transcript. Codex serves native conversation history.
 // Codex, Copilot, Pi, and agy do not support raw event editing.
+// OpenCode does not support raw event editing.
 test(
   "clearing raw JSON deletes the source line instead of writing null",
-  { tag: ["@no-codex", "@no-copilot", "@no-pi", "@no-agy"] },
+  { tag: ["@no-codex", "@no-copilot", "@no-pi", "@no-agy", "@no-opencode"] },
   async ({ page, agentType }) => {
     const { historyPath } = await createEditableStoppedSession(page, agentType);
     const originalFile = readHistoryFile(historyPath);
@@ -242,9 +244,10 @@ test(
 
 // Edits a writable JSONL transcript. Codex serves native conversation history.
 // Codex, Copilot, Pi, and agy do not support raw event editing.
+// OpenCode does not support raw event editing.
 test(
   "editing raw JSON to two top-level objects expands into two history lines",
-  { tag: ["@no-codex", "@no-copilot", "@no-pi", "@no-agy"] },
+  { tag: ["@no-codex", "@no-copilot", "@no-pi", "@no-agy", "@no-opencode"] },
   async ({ page, agentType }) => {
     const { historyPath } = await createEditableStoppedSession(page, agentType);
 
@@ -277,9 +280,10 @@ test(
 
 // Edits a writable JSONL transcript. Codex serves native conversation history.
 // Codex, Copilot, Pi, and agy do not support raw event editing.
+// OpenCode does not support raw event editing.
 test(
   "invalid raw JSON edit is rejected and leaves the JSONL file unchanged",
-  { tag: ["@no-codex", "@no-copilot", "@no-pi", "@no-agy"] },
+  { tag: ["@no-codex", "@no-copilot", "@no-pi", "@no-agy", "@no-opencode"] },
   async ({ page, agentType }) => {
     const { historyPath } = await createEditableStoppedSession(page, agentType);
     const originalFile = readHistoryFile(historyPath);

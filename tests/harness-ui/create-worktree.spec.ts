@@ -51,7 +51,9 @@ test("CreateWorktree creates a worktree without changing the session cwd", async
         ? "bash"
         : agentType === "agy"
           ? "run_command"
-          : "Bash";
+          : agentType === "opencode"
+            ? "shell"
+            : "Bash";
   const shell = toolCalls.filter({
     has: page.locator(".tool-name", { hasText: shellName }),
   });

@@ -422,7 +422,7 @@ export { expect } from "@playwright/test";
 export type { Locator, Page } from "@playwright/test";
 export type { AgentType };
 
-export function piPromptRequest(matches: (text: string) => boolean): {
+export function anthropicPromptRequest(matches: (text: string) => boolean): {
   userText: string;
   systemTextBlocks: string[];
 } {
@@ -435,6 +435,6 @@ export function piPromptRequest(matches: (text: string) => boolean): {
     .findLast(
       (record) => typeof record.userText === "string" && matches(record.userText),
     );
-  if (!request) throw new Error("No matching Pi provider request");
+  if (!request) throw new Error("No matching Anthropic provider request");
   return request;
 }

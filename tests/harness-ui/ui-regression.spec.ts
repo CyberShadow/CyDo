@@ -37,7 +37,9 @@ test("tool result with Bash output renders correctly", async ({
         ? "bash"
         : agentType === "agy"
           ? "run_command"
-          : "Bash";
+          : agentType === "opencode"
+            ? "shell"
+            : "Bash";
   await expect(page.locator(".tool-name", { hasText: toolName })).toBeVisible({
     timeout: responseTimeout(agentType),
   });
@@ -91,9 +93,10 @@ test("tool result with Bash output renders correctly", async ({
 });
 
 // Pi and agy do not support conversation forks.
+// OpenCode does not support conversation forks.
 test(
   "fork stays focused on forked session",
-  { tag: ["@no-pi", "@no-agy"] },
+  { tag: ["@no-pi", "@no-agy", "@no-opencode"] },
   async ({ page, agentType }) => {
     const nativeFork = agentType === "codex" || agentType === "copilot";
     const forkMechanism =

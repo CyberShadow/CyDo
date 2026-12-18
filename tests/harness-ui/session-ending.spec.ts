@@ -185,6 +185,7 @@ test("End stays held while an idle task waits for a subtask result", async ({
 test("background command output re-enters processing state", { tag: ["@no-copilot", "@no-pi"] }, async ({
   page,
   agentType,
+  backend,
 }) => {
 
   // Track task_updated isProcessing transitions via WebSocket frames.
@@ -209,6 +210,28 @@ test("background command output re-enters processing state", { tag: ["@no-copilo
 
   await enterSession(page);
 
+  const timeout = responseTimeout(agentType);
+  if (agentType === "opencode") {
+    // CyDo submits a reminder while the shell is running. Observe that turn
+    // ending with the command held, then measure the native completion wake.
+    const release = join(backend.wsDir, "session-ending-background.release");
+    try {
+      await sendMessage(
+        page,
+        `run command with timeout 1000 while [ ! -f '${release}' ]; do sleep 0.05; done; printf 'bg-done\\n'`,
+      );
+      await expect(assistantText(page, "Done.")).toHaveCount(2, { timeout });
+      await expect.poll(() => processingTransitions.slice(-3)).toEqual([false, true, false]);
+      const beforeRelease = processingTransitions.length;
+      writeFileSync(release, "");
+      await expect(assistantText(page, "Background command finished: bg-done")).toBeVisible({ timeout });
+      await expect.poll(() => processingTransitions.slice(beforeRelease)).toEqual([true, false]);
+    } finally {
+      writeFileSync(release, "");
+    }
+    return;
+  }
+
   // Use a background command with quick yield - the turn completes fast,
   // then the command continues running in the background.
   const cmd =
@@ -216,8 +239,6 @@ test("background command output re-enters processing state", { tag: ["@no-copilo
       ? "run background command sleep 3"
       : "run command with timeout 1000 sleep 5";
   await sendMessage(page, cmd);
-
-  const timeout = responseTimeout(agentType);
 
   // Wait for the turn to complete — "Done." text appears
   await expect(assistantText(page, "Done.")).toBeVisible({ timeout });

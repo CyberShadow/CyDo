@@ -24,7 +24,9 @@ async function lastShellToolCall(
         ? "bash"
         : agentType === "agy"
           ? "run_command"
-          : "Bash";
+          : agentType === "opencode"
+            ? "shell"
+            : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
@@ -57,7 +59,9 @@ test("semantic shell: heredoc write renders header/body/footer", async ({
         ? "bash"
         : agentType === "agy"
           ? "run_command"
-          : "Bash";
+          : agentType === "opencode"
+            ? "shell"
+            : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
@@ -105,7 +109,9 @@ test("semantic shell: pipe read renders through file content preview", async ({
         ? "bash"
         : agentType === "agy"
           ? "run_command"
-          : "Bash";
+          : agentType === "opencode"
+            ? "shell"
+            : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
@@ -142,7 +148,9 @@ test("semantic shell: unrecognized pipe stage falls back to normal rendering", a
         ? "bash"
         : agentType === "agy"
           ? "run_command"
-          : "Bash";
+          : agentType === "opencode"
+            ? "shell"
+            : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })

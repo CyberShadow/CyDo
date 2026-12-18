@@ -11,9 +11,10 @@ import {
 } from "./fixtures";
 
 // Pi and agy do not support conversation undo.
+// OpenCode does not support conversation undo.
 test(
   "undo restores the removed prompt when an identical prompt remains",
-  { tag: ["@no-pi", "@no-agy"] },
+  { tag: ["@no-pi", "@no-agy", "@no-opencode"] },
   async ({ page, agentType }) => {
     const timeout = responseTimeout(agentType);
     const marker = "repeat-undo-probe";

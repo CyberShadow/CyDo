@@ -21,7 +21,9 @@ test(
           ? "bash"
           : agentType === "agy"
             ? "run_command"
-            : "Bash";
+            : agentType === "opencode"
+              ? "shell"
+              : "Bash";
     const toolCall = page
       .locator(".tool-call")
       .filter({ has: page.locator(".tool-name", { hasText: toolName }) })

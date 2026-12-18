@@ -538,9 +538,10 @@ test(
 // Codex does not support assistant-boundary undo (40647c8e).
 // Pi does not support conversation undo.
 // Pi and agy do not support conversation undo.
+// OpenCode does not support conversation undo.
 test(
   "non-Codex live idle undo removes selected user or assistant history",
-  { tag: ["@no-codex", "@no-pi", "@no-agy"] },
+  { tag: ["@no-codex", "@no-pi", "@no-agy", "@no-opencode"] },
   async ({ page, agentType }) => {
     const backups: number[] = [];
     page.on("websocket", (socket) => {

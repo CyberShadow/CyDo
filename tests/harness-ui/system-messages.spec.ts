@@ -6,7 +6,7 @@ import {
   sendMessage,
   responseTimeout,
   assistantText,
-  piPromptRequest,
+  anthropicPromptRequest,
 } from "./fixtures";
 
 // Codex excluded: the original generic UI case was explicitly scheduled on
@@ -25,7 +25,7 @@ test("first message renders as collapsed system-user-message with entry point la
   });
 
   if (agentType === "pi") {
-    const request = piPromptRequest((text) =>
+    const request = anthropicPromptRequest((text) =>
       text.startsWith("[SYSTEM: Session start:"),
     );
     expect(request.userText).toContain(messageText);

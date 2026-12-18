@@ -8,6 +8,7 @@ import {
   taskPane,
   sendMessage,
   assistantText,
+  anthropicPromptRequest,
   currentTaskTid,
   historyPathForTask,
   readHistoryFile,
@@ -241,6 +242,13 @@ test("unsent steer is either recovered into input box or shown in history after 
   ).toBeVisible();
 
   await sendMessage(page, "this should be recovered");
+  if (agentType === "opencode") {
+    await expect(
+      page.locator(".user-message:not(.pending)", {
+        hasText: "this should be recovered",
+      }),
+    ).toBeVisible();
+  }
 
   await killResumableTask(page, currentTaskTid(page));
   await expect(page.locator(".btn-banner-resume")).toBeVisible();
@@ -249,9 +257,18 @@ test("unsent steer is either recovered into input box or shown in history after 
   await expect(page.locator(".btn-banner-stop")).toBeVisible();
 
   const input = page.locator(".input-textarea:visible").first();
-  const historyMessage = page.locator(".user-message", {
+  const historyMessage = page.locator(".user-message:not(.pending):visible", {
     hasText: "this should be recovered",
   });
+
+  // OpenCode holds admitted steering in its native inbox until execution wakes.
+  if (agentType === "opencode") {
+    if (await input.inputValue() === "this should be recovered") return;
+    if (await historyMessage.isVisible()) return;
+    await sendMessage(page, 'reply with "OpenCode resumed after kill"');
+    await expect(historyMessage).toBeVisible();
+    return;
+  }
 
   await expect(async () => {
     const inputValue = await input.inputValue();
@@ -425,7 +442,7 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
     expect(successor?.threadId).not.toBe(source?.threadId);
   } else if (agentType === "pi") {
     assertPiContinuationHistory(historyPathForTask(handingOffTid), "Handoff");
-  } else if (agentType === "copilot") {
+  } else if (agentType === "copilot" || agentType === "opencode") {
     const source = lookupTaskSession(handingOffTid);
     const successor = lookupTaskSession(tidC);
     expect(source.sessionId).toBeTruthy();
@@ -776,6 +793,13 @@ test("keep_context continuation injects prompt template", async ({
       historyPathForTask(currentTaskTid(page)),
       "SwitchMode",
     );
+    return;
+  }
+
+  if (agentType === "opencode") {
+    const request = anthropicPromptRequest((text) => text.startsWith(wrapper));
+    expect(request.userText).toContain(preface);
+    expect(request.userText).toContain(promptTemplate);
     return;
   }
 
