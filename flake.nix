@@ -472,6 +472,7 @@
 
       # Keys and dependency paths are relative to tests/.
       e2eSpecInputs = {
+        "harness/third-party-mcp.test.ts" = [ "third-party-mcp-fixture.mjs" ];
         "harness-ui/copilot-rotated-history.spec.ts" = [ "lib/copilotRotatedSession.ts" ];
         "harness-ui/resume.spec.ts" = [ "codex-steer-relay.mjs" ];
         "harness-ui/heic-photo.spec.ts" = [ "data/colors.heic" ];

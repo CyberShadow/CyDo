@@ -6623,3 +6623,112 @@ describe("Antigravity tool rendering", () => {
     },
   );
 });
+
+describe("third-party MCP structured results", () => {
+  const roots = ownedRoots();
+
+  it.each([
+    { driver: "codex", toolServer: "fixture", diagnostic: false },
+    { driver: "copilot", toolServer: "fixture", diagnostic: false },
+    { driver: "copilot", toolServer: undefined, diagnostic: true },
+    { driver: "copilot", toolServer: "cydo", diagnostic: true },
+  ])(
+    "separates structured content from diagnostics for $driver/$toolServer",
+    async ({ driver, toolServer, diagnostic }) => {
+      const root = roots.create();
+      const toolResult = { note: "fixture output", count: 1 };
+      roots.render(
+        withTaskLinks(
+          h(ToolCall, {
+            name: "structured_note",
+            driver,
+            toolServer,
+            input: {},
+            result: makeResult({ toolResult }, JSON.stringify(toolResult)),
+          }),
+        ),
+        root,
+      );
+      if (!root.querySelector(".tool-result-container")) {
+        await act(() => {
+          root.querySelector<HTMLElement>(".tool-result-header")!.click();
+        });
+      }
+      const result = root.querySelector<HTMLElement>(".tool-result-container")!;
+      expect(root.querySelector(".unknown-result-fields") !== null).toBe(
+        diagnostic,
+      );
+      if (!diagnostic) {
+        expect(fieldRows(result, "note")).toHaveLength(0);
+        expect(result.textContent).toContain(JSON.stringify(toolResult));
+        expect(result.textContent.match(/fixture output/g)).toHaveLength(1);
+      }
+    },
+  );
+
+  it.each([
+    { content: "Server explanation", isError: false },
+    { content: "Server error explanation", isError: true },
+    { content: "", isError: false },
+  ])(
+    "selects MCP text or the payload when text is missing ($content)",
+    async ({ content, isError }) => {
+      const root = roots.create();
+      const toolResult = { note: "fixture output" };
+      roots.render(
+        withTaskLinks(
+          h(ToolCall, {
+            name: "structured_note",
+            driver: "codex",
+            toolServer: "fixture",
+            input: {},
+            result: makeResult({ isError, toolResult }, content),
+          }),
+        ),
+        root,
+      );
+      if (!root.querySelector(".tool-result-container")) {
+        await act(() => {
+          root.querySelector<HTMLElement>(".tool-result-header")!.click();
+        });
+      }
+      const result = root.querySelector<HTMLElement>(".tool-result-container")!;
+      expect(result.textContent.trim()).toBe(content || "note: fixture output");
+    },
+  );
+
+  it("reports unknown Claude MCP envelope fields alongside structured content", async () => {
+    const root = roots.create();
+    const structuredContent = { note: "fixture output", count: 1 };
+    const content = JSON.stringify(structuredContent);
+    roots.render(
+      withTaskLinks(
+        h(ToolCall, {
+          name: "structured_note",
+          driver: "claude",
+          toolServer: "fixture",
+          input: {},
+          result: makeResult(
+            {
+              toolResult: {
+                content,
+                structuredContent,
+                unexpectedEnvelopeField: true,
+              },
+            },
+            [{ type: "text", text: content }],
+          ),
+        }),
+      ),
+      root,
+    );
+    if (!root.querySelector(".tool-result-container")) {
+      await act(() => {
+        root.querySelector<HTMLElement>(".tool-result-header")!.click();
+      });
+    }
+    const unknown = root.querySelector<HTMLElement>(".unknown-result-fields")!;
+    expect(fieldRows(unknown, "unexpectedEnvelopeField")).toHaveLength(1);
+    expect(unknown.querySelectorAll(".tool-input-field")).toHaveLength(1);
+  });
+});

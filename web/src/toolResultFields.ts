@@ -288,9 +288,31 @@ const knownResultFields: Record<string, Set<string>> = {
   "cydo:Handoff": new Set(["message"]),
 };
 
-// Pi 1.8.0's builtin MCP extension (dist/extensions/mcp/tools.js:54) attaches
-// server/tool identity and an optional fullOutputPath on every MCP toolResult.
-const piMcpResultFields = new Set(["server", "tool", "fullOutputPath"]);
+const thirdPartyMcpEnvelopeFields = new Map([
+  // Claude preserves the MCP envelope alongside the rendered result text.
+  ["claude", new Set(["content", "structuredContent"])],
+  // Pi's MCP extension attaches tool identity and a result path.
+  ["pi", new Set(["server", "tool", "fullOutputPath"])],
+]);
+
+export function thirdPartyMcpStructuredContent(
+  toolServer: string | undefined,
+  driver: string | undefined,
+  toolResult: unknown,
+): Record<string, unknown> | undefined {
+  // Codex threadItemResult and Copilot finishTool forward the inner
+  // structuredContent as tool_result. Its keys belong to the MCP server.
+  if (
+    toolServer &&
+    toolServer !== "cydo" &&
+    (driver === "codex" || driver === "copilot") &&
+    toolResult !== null &&
+    typeof toolResult === "object" &&
+    !Array.isArray(toolResult)
+  )
+    return toolResult as Record<string, unknown>;
+  return undefined;
+}
 
 export function unknownToolResultFields(
   name: string,
@@ -298,12 +320,22 @@ export function unknownToolResultFields(
   driver: string | undefined,
   toolResult: Record<string, unknown>,
 ): Record<string, unknown> {
+  const envelope = thirdPartyMcpStructuredContent(
+    toolServer,
+    driver,
+    toolResult,
+  )
+    ? {}
+    : toolResult;
+  const envelopeFields =
+    driver && toolServer && toolServer !== "cydo"
+      ? thirdPartyMcpEnvelopeFields.get(driver)
+      : undefined;
   const known =
-    driver === "pi" && toolServer && toolServer !== "cydo"
-      ? piMcpResultFields
-      : knownResultFields[qualifiedToolKey(name, toolServer, driver)];
+    envelopeFields ??
+    knownResultFields[qualifiedToolKey(name, toolServer, driver)];
   return Object.fromEntries(
-    Object.entries(toolResult).filter(([key]) => !known?.has(key)),
+    Object.entries(envelope).filter(([key]) => !known?.has(key)),
   );
 }
 

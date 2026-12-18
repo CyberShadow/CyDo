@@ -16,6 +16,7 @@ import {
   extractResultText,
   getCydoTaskResultItems,
   unknownToolResultFields,
+  thirdPartyMcpStructuredContent,
 } from "../toolResultFields";
 import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
@@ -2754,6 +2755,17 @@ function renderResultContent(
   return <SmartResultPre content={text} isError={isError} />;
 }
 
+function renderThirdPartyMcpResult(
+  result: ToolResult,
+  payload: Record<string, unknown> | undefined,
+): h.JSX.Element | null {
+  if (extractResultText(result.content)?.trim())
+    return renderResultContent(result.content, result.isError);
+  return payload && Object.keys(payload).length > 0
+    ? formatGenericInput(payload)
+    : null;
+}
+
 /**
  * Render TaskOutput result using the same label: value pattern as
  * formatGenericInput. Flattens the nested `task` object into top-level
@@ -3514,6 +3526,11 @@ export const ToolCall = memo(
               typeof input.Path === "string"
             ? input.Path
             : null;
+    const structuredMcpResult = thirdPartyMcpStructuredContent(
+      toolServer,
+      driver,
+      result?.toolResult,
+    );
     const resultText = result ? extractResultText(result.content) : null;
     const cydoTaskItems = toolIs(
       name,
@@ -4095,6 +4112,8 @@ export const ToolCall = memo(
                           : null
                       }
                     />
+                  ) : toolServer && toolServer !== "cydo" ? (
+                    renderThirdPartyMcpResult(result, structuredMcpResult)
                   ) : resultImagesElement ? null : (
                     renderResultContent(result.content, result.isError)
                   )}
