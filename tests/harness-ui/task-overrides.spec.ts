@@ -8,6 +8,8 @@ import {
   taskDetailsToggle,
   test,
   type Page,
+  currentTaskTid,
+  killResumableTask,
   killTask,
 } from "./fixtures";
 
@@ -104,7 +106,7 @@ test("a new task keeps its preset title and custom model across resume", async (
   await expect(bar.locator(".task-bar-title")).toHaveText(title);
   await expectModel(first, start, true);
 
-  await killTask(bar);
+  await killResumableTask(bar, currentTaskTid(page));
   await bar.getByRole("button", { name: "Resume", exact: true }).click();
   const resumeStart = capturePath ? captureRecords(capturePath).length : 0;
   await sendMessage(page, resumed);

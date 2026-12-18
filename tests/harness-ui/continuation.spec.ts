@@ -1,10 +1,5 @@
 import type { TaskCreatedMessage, TaskListEntry, TaskReloadMessage } from "../../web/src/protocol";
-import {
-  assertPiContinuationHistory,
-  defaultBackendDbPath,
-  findTaskSession,
-  lookupTaskSession,
-} from "../lib/history";
+import { assertPiContinuationHistory, lookupTaskSession } from "../lib/history";
 import { existsSync, readFileSync } from "node:fs";
 import {
   test,
@@ -17,7 +12,7 @@ import {
   historyPathForTask,
   readHistoryFile,
   responseTimeout,
-  killTask,
+  killResumableTask,
 } from "./fixtures";
 
 type JsonRecord = Record<string, unknown>;
@@ -247,7 +242,7 @@ test("unsent steer is either recovered into input box or shown in history after 
 
   await sendMessage(page, "this should be recovered");
 
-  await killTask(page);
+  await killResumableTask(page, currentTaskTid(page));
   await expect(page.locator(".btn-banner-resume")).toBeVisible();
 
   await page.locator(".btn-banner-resume").click();
@@ -586,12 +581,8 @@ test(
       page.locator(`.sidebar-item[data-tid="${subTaskTid}"]`),
     ).toHaveClass(/\bactive\b/);
 
-    await expect
-      .poll(() => findTaskSession(subTaskTid, defaultBackendDbPath)?.sessionId)
-      .toBeTruthy();
-
     // Other task panes stay mounted while hidden, so scope Kill to the child.
-    await killTask(taskPane(page, subTaskTid));
+    await killResumableTask(taskPane(page, subTaskTid), subTaskTid);
 
     // Wait for the sub-task to show as dead via broadcast task_updated.
     await expect(async () => {

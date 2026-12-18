@@ -3,6 +3,7 @@ import {
   expect,
   enterSession,
   sendMessage,
+  killResumableSession,
   killSession,
   responseTimeout,
   assistantText,
@@ -61,7 +62,7 @@ test("sending message to stopped session auto-resumes it", async ({
     timeout: responseTimeout(agentType),
   });
 
-  await killSession(page, agentType);
+  await killResumableSession(page);
 
   // Instead of clicking Resume, send a message directly via the input box
   await sendMessage(page, 'Please reply with "after-auto"');

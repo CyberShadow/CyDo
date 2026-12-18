@@ -5,6 +5,7 @@ import type { Locator, Page, TestInfo } from "@playwright/test";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { test as base, type AgentType } from "../playwright-fixtures";
 import { withBackend, type BackendAuth, type TestBackend } from "../lib/backend";
+import { defaultBackendDbPath, findTaskSession } from "../lib/history";
 
 export {
   codexRolloutRecords,
@@ -148,6 +149,28 @@ export async function killTask(
       exact: true,
     })
     .click();
+}
+
+/** Kill once CyDo has persisted the task's native session ID, so the killed
+ * task is resumable. Killing a new Copilot task before its first prompt is
+ * confirmed can leave it non-resumable. */
+export async function killResumableTask(
+  view: Pick<Page, "getByRole">,
+  tid: number,
+  scope?: NonNullable<WsMessage["scope"]>,
+) {
+  await expect
+    .poll(() => findTaskSession(tid, defaultBackendDbPath)?.sessionId)
+    .toBeTruthy();
+  await killTask(view, scope);
+}
+
+/** killSession for a task the test resumes afterwards. */
+export async function killResumableSession(page: Page) {
+  const tid = currentTaskTid(page);
+  const pane = taskPane(page, tid);
+  await killResumableTask(pane, tid);
+  await expect(pane.locator(".btn-banner-archive")).toBeVisible();
 }
 
 /** Kill the active session and wait for it to become inactive. */
