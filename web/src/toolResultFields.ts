@@ -40,6 +40,10 @@ const knownResultFields: Record<string, Set<string>> = {
     "timeout",
     "killed",
   ]),
+  "opencode/subagent": new Set([
+    "sessionID", // The child task chip uses the native session ID.
+    "status", // The linked task shows its current status.
+  ]),
   "opencode/edit": new Set(["files"]),
   "opencode/glob": new Set(["count"]),
   "opencode/grep": new Set(["matches"]),

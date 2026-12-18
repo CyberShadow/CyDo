@@ -376,6 +376,12 @@ function anthropicTool(res, name, input) {
         if (input.timeout !== undefined) shellInput.timeout = input.timeout;
         return { name: "shell", input: shellInput };
       }
+      case "Task":
+        return {
+          name: "subagent",
+          input: { agent: input.agent ?? "general", description: input.description, prompt: input.prompt,
+            ...(input.sessionID ? { sessionID: input.sessionID } : {}) },
+        };
       case "Read":
         return { name: "read", input: { path: input.file_path } };
       case "Write":
@@ -2414,6 +2420,27 @@ function handleMessages(req, res) {
           : Array.isArray(lastUser?.content)
             ? lastUser.content
             : [];
+      const lastText = messageTextBlocks(lastUser?.content).at(-1)?.trim();
+      if (/^<background-result kind="subagent"(?:\s|>)/.test(lastText ?? "")) {
+        streamTextResponse(res, "parent wake reply", model);
+        return;
+      }
+      const follow = /^spawn task again (.+)$/is.exec(lastText ?? "");
+      if (follow && !isToolResult) {
+        const sessionID = messages.flatMap((message) =>
+          Array.isArray(message.content)
+            ? message.content.filter((block) => block.type === "tool_result")
+                .flatMap((block) => messageTextBlocks(block.content))
+            : [],
+        ).map((text) => /\(sessionID: (ses_\w+)\)/.exec(text)?.[1]).findLast(Boolean);
+        if (!sessionID) throw new Error("OpenCode follow-up requires a prior subagent result");
+        streamToolUseResponse(res, "Task", {
+          sessionID,
+          description: "subagent follow-up",
+          prompt: follow[1].trim(),
+        }, model);
+        return;
+      }
       const bgDoneNotice =
         rawBlocks.length === 1 &&
         rawBlocks[0]?.type === "text" &&
@@ -2448,7 +2475,16 @@ function handleMessages(req, res) {
       }
     }
 
-    const intent = matchPattern(userText, messageBlocks);
+    const nativePreamble = "You are a subagent spawned by another session.\n";
+    const prompt = isOpencodeRequest(res) && userText?.startsWith(nativePreamble)
+      ? userText.slice(nativePreamble.length)
+      : userText;
+    const intent = matchPattern(prompt, messageBlocks);
+    if (isOpencodeRequest(res) && intent.type === "tool_call" && intent.name === "Task"
+        && !parsed.tools?.some((tool) => tool.name === "subagent")) {
+      streamTextResponse(res, "Subagents are unavailable.", model);
+      return;
+    }
     if (images.length && intent.type === "text") {
       const details = images.map(({ source }) => {
         const prefix = Buffer.from(source.data, "base64")

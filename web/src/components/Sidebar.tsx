@@ -4,6 +4,7 @@ const resourceIcons = {
   codex_thread: "conversation",
   copilot_subagent: "work",
   agy_subagent: "subtasks",
+  opencode_session: "subtasks",
 } as const;
 
 import { DraftIndicator } from "./TaskTypeIcon";

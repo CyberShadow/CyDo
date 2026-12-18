@@ -474,6 +474,7 @@
       e2eSpecInputs = {
         "harness/codex-compaction-reminder.test.ts" = [ "codex-steer-relay.mjs" ];
         "harness/third-party-mcp.test.ts" = [ "third-party-mcp-fixture.mjs" ];
+        "harness/opencode-children.test.ts" = [ "opencode-admission-relay.mjs" ];
         "harness/opencode-driver.test.ts" = [ "opencode-admission-relay.mjs" ];
         "harness-ui/copilot-rotated-history.spec.ts" = [ "lib/copilotRotatedSession.ts" ];
         "harness-ui/outbox.spec.ts" = [ "lib/blocked-command.ts" "lib/outbox-requests.ts" ];
@@ -2306,11 +2307,15 @@
                   tagAgents = onlyAgents ++ excludedAgents;
                   unknownAgents = lib.subtractLists allAgents tagAgents;
                   label = "tests/${test.file}${lib.optionalString (test ? line) ":${toString test.line}"} (${test.title})";
+                  # Unit F opts in its native-child spec before the full OpenCode UI matrix.
+                  availableAgents = lib.unique (agents ++ lib.optional
+                    (kind == "harness-ui" && builtins.elem "opencode" onlyAgents)
+                    "opencode");
                   matchingAgents = builtins.filter (agent:
                     let actualAgent = agentConfig.${agent}.agentType;
                     in (onlyAgents == [] || builtins.elem actualAgent onlyAgents)
                       && !(builtins.elem actualAgent excludedAgents)
-                  ) agents;
+                  ) availableAgents;
                 in
                 assert lib.assertMsg (runner != "node" || !(test ? only) || test.only != [])
                   "Empty only restriction on ${label}";

@@ -466,9 +466,10 @@ interface AgentSession
 	/// The runner never kills a route. Route implementations assert on kill.
 	/// Driver-served writable routes implement LiveTurnSession and report
 	/// each native turn immediately before its first live event. Their
-	/// driver's loadHistory omits liveTurnIds and waits for pending turn
-	/// starts before consulting those IDs. A routed user message in that
-	/// read carries the correlation_id of its live echo.
+	/// driver's loadHistory returns the prefix of the native stream ending
+	/// where the route's live rows begin. It omits liveTurnIds and waits
+	/// for pending turn starts before consulting those IDs. A routed user
+	/// message in that read carries the correlation_id of its live echo.
 	/// Returns null when this driver does not serve the kind or the owner does
 	/// not admit new routes now. The runner asks for every discovery and does
 	/// not pre-filter.

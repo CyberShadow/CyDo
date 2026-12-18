@@ -9,6 +9,7 @@ const resourceLabels = {
   codex_thread: ["child thread", "Codex"],
   copilot_subagent: ["subagent", "Copilot"],
   agy_subagent: ["subagent", "Antigravity"],
+  opencode_session: ["subagent", "OpenCode"],
 } as const;
 
 export function ResourceTaskNotice({

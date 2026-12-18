@@ -328,6 +328,9 @@ struct Persistence
 			"ALTER TABLE draft_images ADD COLUMN item_seq INTEGER;" ~
 			"CREATE TRIGGER outbox_items_task_delete AFTER DELETE ON tasks " ~
 				"BEGIN DELETE FROM outbox_items WHERE tid = OLD.tid; END;",
+
+			// Migration 47: older binaries cannot load the OpenCode resource kind.
+			"",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -1223,7 +1226,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 47);
+	assert(userVersion == 48);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -1337,7 +1340,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 47);
+	assert(userVersion == 48);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1378,7 +1381,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 47);
+	assert(userVersion == 48);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
@@ -1409,7 +1412,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 47);
+	assert(userVersion == 48);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 4, "/workspace", "Other title", true)]);
 }
@@ -1441,7 +1444,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 47);
+	assert(userVersion == 48);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
@@ -1555,7 +1558,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 47);
+	assert(userVersion == 48);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1971,7 +1974,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 47);
+		assert(userVersion == 48);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -2085,7 +2088,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [47]);
+	assert(versions == [48]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -2244,7 +2247,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 47);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 48);
 	auto tasks = migrated.loadTasks();
 	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
 	assert(migrated.loadDraftImageMetadata().length == 0);
@@ -2286,7 +2289,7 @@ unittest
 	}
 	{
 		auto migrated = Persistence(path, Durability.fast);
-		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 47);
+		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 48);
 		auto taskType = migrated.db.stmt!"SELECT task_type FROM tasks WHERE tid = ?";
 		assert(taskType.iterate(importableTid).selectValue!string == "blank");
 		assert(taskType.iterate(conversationTid).selectValue!string == "conversation");
@@ -2413,7 +2416,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 47);
+	assert(userVersion == 48);
 
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
@@ -2494,7 +2497,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 47);
+	assert(userVersion == 48);
 
 	auto rows = persistence.loadTasks();
 	auto ownerRow = rows.find!(r => r.tid == owner)[0];
@@ -2574,7 +2577,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 47);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 48);
 	auto row = migrated.loadTasks()[0];
 	assert(row.tid == tid && row.draft == "Draft before upgrade" && row.draftRev == 0);
 	assert(migrated.loadDraftImageMetadata() == [tid: [image]]);

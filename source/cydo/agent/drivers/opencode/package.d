@@ -1,9 +1,11 @@
 module cydo.agent.drivers.opencode;
 
-import ae.utils.promise : Promise, reject;
+import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 import cydo.agent.contract;
 import cydo.agent.session : AgentSession;
+import cydo.agent.drivers.opencode.children : OpencodeChildRoute;
+import cydo.agent.drivers.opencode.server : OpencodeHttpClosed;
 import cydo.agent.drivers.opencode.session;
 import cydo.foundation.json : JSONFragment;
 import cydo.protocol;
@@ -53,6 +55,10 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 
 	TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
+		if (kind == TaskResourceKind.opencode_session)
+			return TaskCapabilities(send: state.routeInputOpen, draft: state.routeInputOpen,
+				respond: state.ownerAlive && state.routeAttached,
+				interrupt: state.routeAttached && state.resourceRunning, manage: true);
 		assert(kind == TaskResourceKind.whole_session);
 		return TaskCapabilities(send: true, interrupt: true, stop: true, resume: true, draft: true,
 			configure: true, respond: true, manage: true, ask_target: true);
@@ -108,7 +114,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 
 	string historyPath(string, const ref NativeHistoryProfile, HistoryTarget target = HistoryTarget.init)
 	{
-		assert(target.isSession);
+		assert(target.isSession || target.kind == TaskResourceKind.opencode_session);
 		return null;
 	}
 
@@ -136,15 +142,35 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 		AgentSession delegate() currentOwner, const(bool[string]) delegate() liveTurnIds,
 		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
-		assert(target.isSession);
-		try
+		assert(target.isSession || target.kind == TaskResourceKind.opencode_session);
+		Promise!DriverHistory dispatch()
 		{
-			if (auto owner = cast(OpencodeSession) currentOwner())
-				return owner.readHistory(sessionId);
-			return readPassiveOpencodeHistory(obtainLaunch(), sessionId);
+			Promise!DriverHistory live;
+			Promise!void leaseExited;
+			auto current = currentOwner();
+			if (auto child = cast(OpencodeChildRoute) current)
+			{
+				live = child.readHistory(target.id, liveTurnIds);
+				leaseExited = child.leaseExited;
+			}
+			else if (auto owner = cast(OpencodeSession) current)
+			{
+				live = owner.readHistory(sessionId, target, liveTurnIds);
+				leaseExited = owner.leaseExited;
+			}
+			else
+				return readPassiveOpencodeHistory(obtainLaunch(), sessionId, target);
+
+			if (target.isSession)
+				return live;
+			return live.then(null, (Exception error) {
+				if (cast(OpencodeHttpClosed) error)
+					return leaseExited.then(&dispatch);
+				return reject!DriverHistory(error);
+			});
 		}
-		catch (Exception e)
-			return reject!DriverHistory(e);
+
+		return resolve().then(&dispatch);
 	}
 
 	Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch, string workspace)

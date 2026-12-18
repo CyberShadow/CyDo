@@ -356,6 +356,8 @@ enum TaskResourceKind : string
 	codex_thread = "codex_thread",
 	copilot_subagent = "copilot_subagent",
 	agy_subagent = "agy_subagent",
+	@WireSemantics("A native OpenCode child session. The resource ID is its OpenCode session ID.")
+	opencode_session = "opencode_session",
 }
 
 struct TaskCapabilities

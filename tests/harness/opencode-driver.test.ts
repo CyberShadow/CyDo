@@ -461,6 +461,89 @@ exec '${executable}' "$@"
   };
 }
 
+// OpenCode only: closes the native HTTP lease during a subscribed history reload.
+harnessTest(
+  "preserves subscribed child history across owner End during a native read",
+  {
+    only: ["opencode"],
+    because: "Holds a child message page on the owner's OpenCode lease.",
+    backendEnv: { CYDO_OPENCODE_BIN: admissionWrapper },
+  },
+  async ({ client, backend }) => {
+    const relay = installAdmissionRelay(backend.wsDir, "", "history");
+    const text = "durable child reply after owner End";
+    const owner = await client.createTask(
+      agent,
+      `spawn task reply with "${text}"`,
+      "blank",
+    );
+    const child = await client.waitForOne("OpenCode child task", () =>
+      [...client.tasks.values()].filter(
+        (task) =>
+          task.parentTid === owner && task.resourceKind === "opencode_session",
+      ),
+    );
+    const tid = child.tid;
+    assert.ok(tid);
+    await settledReply(client, owner, "parent wake reply");
+    await expect(reply(client, tid, text)).toHaveCount(1);
+    client.closeStdin(owner);
+    await client.waitFor(
+      "first owner lease closes",
+      () => client.tasks.get(owner)?.alive === false,
+    );
+    const releaseAutomaticReloads = client.holdHistoryReloads(tid);
+    client.resumeTask(owner);
+    await client.waitFor(
+      "child attaches to the reopened owner",
+      () => client.tasks.get(tid)?.capabilities?.send,
+    );
+    const read = client.reloadHistory(tid);
+    // Observe both outcomes immediately, including rejection before End settles.
+    let settled = false;
+    const outcome = read
+      .then(
+        (task) => ({ task }),
+        (error: unknown) => ({ error }),
+      )
+      .finally(() => {
+        settled = true;
+      });
+    try {
+      const deadline = performance.now() + 20_000;
+      await client.waitFor("native child history response held", () => {
+        const path = join(backend.wsDir, "history-held");
+        if (existsSync(path)) return readFileSync(path, "utf8") === "200";
+        assert.ok(
+          performance.now() < deadline,
+          "native history request did not reach the relay",
+        );
+        return false;
+      });
+      assert.equal(settled, false);
+      const start = client.frames.length;
+      client.closeStdin(owner);
+      await client.waitFor(
+        "owner lease closes",
+        () => client.tasks.get(owner)?.alive === false,
+      );
+      const result = await outcome;
+      if ("error" in result) throw result.error;
+      assert.ok(result.task.historyLoaded);
+      assert.deepEqual(
+        events(client, tid, start).filter(
+          (event) => event.type === "cydo/task_diagnostic",
+        ),
+        [],
+      );
+      await expect(reply(client, tid, text)).toHaveCount(1);
+    } finally {
+      relay.release();
+      releaseAutomaticReloads();
+    }
+  },
+);
+
 // OpenCode only: the relay gates the response from its native HTTP prompt endpoint.
 harnessTest(
   "accepts a steer whose native HTTP admission arrives after two Ends",

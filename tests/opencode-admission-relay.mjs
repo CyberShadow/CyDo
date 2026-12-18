@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -20,11 +20,31 @@ const { url } = JSON.parse(readiness);
 
 let heldSession;
 let completedTurns = 0;
+const savedHistoryChild = join(directory, "history-child-id");
+const rediscoveredChild =
+  holdMode === "history" && existsSync(savedHistoryChild)
+    ? readFileSync(savedHistoryChild, "utf8")
+    : undefined;
+let historyChild;
+let liveChild;
+let historyTaken = false;
 
 function publishMarker(path, value) {
   const temporary = `${path}.tmp`;
   writeFileSync(temporary, value);
   renameSync(temporary, path);
+}
+
+function countTerminal(event) {
+  if (
+    event.type === "session.execution.succeeded" &&
+    event.data.sessionID === heldSession
+  ) {
+    publishMarker(
+      join(directory, "admission-completed-turns"),
+      String(++completedTurns),
+    );
+  }
 }
 
 const relay = createServer(async (req, res) => {
@@ -35,7 +55,17 @@ const relay = createServer(async (req, res) => {
     req.method === "POST" &&
     req.url.endsWith("/prompt") &&
     JSON.parse(body.toString()).text.includes(promptMarker);
-  if (holdPrompt) heldSession = req.url.split("/").at(-2);
+  if (holdPrompt)
+    heldSession =
+      holdMode === "child-sse" ? liveChild : req.url.split("/").at(-2);
+  const holdHistory =
+    holdMode === "history" &&
+    !historyTaken &&
+    rediscoveredChild &&
+    req.method === "GET" &&
+    req.url.startsWith(`/api/session/${rediscoveredChild}/message?`) &&
+    new URL(req.url, url).searchParams.get("order") === "asc";
+  if (holdHistory) historyTaken = true;
   const upstream = request(
     new URL(req.url, url),
     {
@@ -55,12 +85,25 @@ const relay = createServer(async (req, res) => {
           await delay(15);
         if (res.destroyed) return;
       }
+      if (holdHistory) {
+        publishMarker(
+          join(directory, "history-held"),
+          String(response.statusCode),
+        );
+        while (
+          !res.destroyed &&
+          !existsSync(join(directory, "admission-release"))
+        )
+          await delay(15);
+        if (res.destroyed) return;
+      }
       if (
-        holdMode === "sse" &&
+        (holdMode === "sse" ||
+          holdMode === "child-sse" ||
+          holdMode === "echo") &&
         response.headers["content-type"]?.startsWith("text/event-stream")
       ) {
-        // Forward the admission echo, then hold the execution and everything
-        // behind it on the live stream, as in the wait-first reproduction.
+        // Hold the marked submission's echo or execution without delaying HTTP.
         res.writeHead(response.statusCode, response.headers);
         res.flushHeaders();
         const lines = createInterface({ input: response });
@@ -68,11 +111,23 @@ const relay = createServer(async (req, res) => {
         let buffered = "";
         let holding = false;
         lines.on("line", (line) => {
-          if (!holding && !existsSync(release) && line.startsWith("data:")) {
+          if (line.startsWith("data:")) {
             const event = JSON.parse(line.slice("data:".length));
             if (
-              event.type === "session.execution.started" &&
-              event.data.sessionID === heldSession
+              holdMode === "child-sse" &&
+              event.type === "session.created" &&
+              event.data.parentID
+            )
+              liveChild = event.data.sessionID;
+            if (
+              !holding &&
+              !existsSync(release) &&
+              event.data.sessionID === heldSession &&
+              (((holdMode === "sse" || holdMode === "child-sse") &&
+                event.type === "session.execution.started") ||
+                (holdMode === "echo" &&
+                  event.type === "session.inbox.enqueued" &&
+                  event.data.item.payload.text?.includes(promptMarker)))
             ) {
               holding = true;
               writeFileSync(join(directory, "execution-held"), "");
@@ -84,6 +139,7 @@ const relay = createServer(async (req, res) => {
                 buffered = "";
               })();
             }
+            if (holding) countTerminal(event);
           }
           if (holding) buffered += line + "\n";
           else if (!res.destroyed) res.write(line + "\n");
@@ -118,17 +174,18 @@ const relay = createServer(async (req, res) => {
           if (!res.destroyed) res.destroy(error);
         });
         events.on("line", (line) => {
-          if (!heldSession || !line.startsWith("data:")) return;
+          if (!line.startsWith("data:")) return;
           const event = JSON.parse(line.slice("data:".length));
-          if (
-            event.type === "session.execution.succeeded" &&
-            event.data.sessionID === heldSession
-          ) {
-            publishMarker(
-              join(directory, "admission-completed-turns"),
-              String(++completedTurns),
-            );
+          if (holdMode === "history" && !rediscoveredChild) {
+            if (event.type === "session.created" && event.data.parentID)
+              historyChild ??= event.data.sessionID;
+            if (
+              event.type === "session.execution.succeeded" &&
+              event.data.sessionID === historyChild
+            )
+              publishMarker(savedHistoryChild, historyChild);
           }
+          countTerminal(event);
         });
       }
       res.writeHead(response.statusCode, response.headers);

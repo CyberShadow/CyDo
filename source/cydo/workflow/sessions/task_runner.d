@@ -1404,6 +1404,8 @@ class TaskSessionRunner
 			return AgentDriver.copilot;
 		case TaskResourceKind.agy_subagent:
 			return AgentDriver.agy;
+		case TaskResourceKind.opencode_session:
+			return AgentDriver.opencode;
 		case TaskResourceKind.whole_session:
 			assert(0, "Whole sessions have no resource driver");
 		}
@@ -1423,6 +1425,8 @@ class TaskSessionRunner
 			return "Copilot subagent";
 		case TaskResourceKind.agy_subagent:
 			return "Antigravity subagent";
+		case TaskResourceKind.opencode_session:
+			return "OpenCode subagent";
 		case TaskResourceKind.whole_session:
 			assert(0, "Whole sessions have no resource subject");
 		}

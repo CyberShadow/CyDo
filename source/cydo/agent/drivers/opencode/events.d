@@ -1148,6 +1148,19 @@ private JSONFragment[string] parseOpaqueObject(JSONFragment metadata)
 		return null;
 }
 
+@JSONPartial package struct CydoPromptMetadata
+{
+	@JSONOptional string correlation_id;
+}
+
+package Nullable!CydoPromptMetadata cydoPromptMetadata(JSONFragment metadata)
+{
+	auto obj = parseOpaqueObject(metadata);
+	if (auto marker = "cydo" in obj)
+		return Nullable!CydoPromptMetadata(jsonParse!CydoPromptMetadata(marker.json));
+	return Nullable!CydoPromptMetadata.init;
+}
+
 /// Extract `metadata.source` (string) from an opaque synthetic message metadata object, if present.
 string extractMetadataSource(JSONFragment metadata)
 {
@@ -1304,9 +1317,12 @@ final class OpencodeSessionFold
 	}
 	private ShellRecord[string] shells_;
 
-	this(string sessionId)
+	private bool child_;
+
+	this(string sessionId, bool child = false)
 	{
 		this.sessionId_ = sessionId;
+		child_ = child;
 	}
 
 	@property string sessionId() const { return sessionId_; }
@@ -1323,7 +1339,14 @@ final class OpencodeSessionFold
 			auto row = jsonParse!InboxInfo(raw.json);
 			enforce(row.sessionID == sessionId_ && row.id.length && row.id !in pendingInbox_,
 				"Invalid OpenCode session inbox entry");
-			auto entry = inboxEntry(row.id, InboxItemDto(row.type, row.delivery, row.payload));
+			string correlation;
+			if (child_ && row.type == "user")
+			{
+				auto marker = cydoPromptMetadata(jsonParse!InboxUserPayload(row.payload.json).metadata);
+				if (!marker.isNull)
+					correlation = marker.get.correlation_id;
+			}
+			auto entry = inboxEntry(row.id, InboxItemDto(row.type, row.delivery, row.payload), correlation);
 			entry.fromSnapshot = true;
 			if (entry.message.uuid.length)
 				entry.snapshotEcho = TranslatedEvent(toJson(entry.message), raw.json.idup,
@@ -1522,7 +1545,8 @@ final class OpencodeSessionFold
 		case "user":
 			auto payload = jsonParse!InboxUserPayload(item.payload.json);
 			message = ItemStartedEvent(item_id: id, item_type: "user_message", text: payload.text,
-				content: userContentBlocks(payload.text, payload.files), uuid: id, correlation_id: correlation);
+				content: userContentBlocks(payload.text, payload.files), uuid: id, correlation_id: correlation,
+				native_origin: child_ && cydoPromptMetadata(payload.metadata).isNull ? "parent_agent" : null);
 			break;
 		case "synthetic":
 			auto payload = jsonParse!InboxSyntheticPayload(item.payload.json);

@@ -2715,6 +2715,7 @@ bool runStateFromOwnerHost(TaskResourceKind kind) pure
 	{
 	case TaskResourceKind.codex_thread:
 	case TaskResourceKind.agy_subagent:
+	case TaskResourceKind.opencode_session:
 		return true;
 	case TaskResourceKind.whole_session:
 	case TaskResourceKind.claude_subagent:

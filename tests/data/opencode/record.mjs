@@ -3,6 +3,7 @@
 //
 // Usage:
 //   nix develop -ic node tests/data/opencode/record.mjs [path/to/opencode]
+// Set OPENCODE_RECORD_CHILDREN=1 to record only the native child cases.
 //
 // If no binary path is given, builds `.#opencode-cli` via `nix build`.
 
@@ -23,6 +24,9 @@ const SUBSCRIBED_TYPES = [
   "session.inbox.enqueued",
   "session.inbox.delivered",
   "session.inbox.cancelled",
+  "session.synthetic",
+  "session.instructions.updated",
+  "session.skill.activated",
   "session.execution.started",
   "session.execution.succeeded",
   "session.execution.failed",
@@ -67,6 +71,9 @@ if (!opencodeBin) {
   }).trim();
   opencodeBin = join(out, "bin", "opencode");
 }
+
+// Record just the native child cases when updating Unit F fixtures.
+const recordChildren = process.env.OPENCODE_RECORD_CHILDREN === "1";
 
 const work = mkdtempSync(join(tmpdir(), "opencode-record-"));
 const children = new Set();
@@ -214,33 +221,44 @@ try {
       { action: "shell", resource: "*", effect: "ask" },
       { action: "mcp__cydo__*", resource: "*", effect: "allow" },
       { action: "question", resource: "*", effect: "deny" },
-      { action: "subagent", resource: "*", effect: "deny" },
+      { action: "subagent", resource: "*", effect: recordChildren ? "allow" : "deny" },
     ],
+    ...(recordChildren && {
+      experimental: { subagent_depth: 2 },
+      agents: {
+        general: {
+          permissions: [{ action: "subagent", resource: "*", effect: "allow" }],
+        },
+      },
+    }),
     update: "disable",
   };
 
   const password = "record-fixture-password";
   const auth = "Basic " + Buffer.from("opencode:" + password).toString("base64");
-  const srv = spawnManaged(opencodeBin, ["serve", "--stdio", "--port", "0"], {
-    cwd: ws,
-    env: {
-      ...process.env,
-      HOME: work,
-      XDG_CONFIG_HOME: xdgConfig,
-      XDG_DATA_HOME: xdgData,
-      XDG_STATE_HOME: xdgState,
-      XDG_CACHE_HOME: xdgCache,
-      OPENCODE_PASSWORD: password,
-      OPENCODE_CONFIG_CONTENT: JSON.stringify(inlineConfig),
-      OPENCODE_DISABLE_MODELS_FETCH: "1",
-      OPENCODE_DISABLE_AUTOUPDATE: "1",
-    },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  let srvStderr = "";
-  srv.stderr.on("data", (d) => (srvStderr += d.toString()));
-  const [readyLine] = await once(createInterface({ input: srv.stdout }), "line");
-  const { url } = JSON.parse(readyLine);
+  let srv, url;
+  async function startServer() {
+    srv = spawnManaged(opencodeBin, ["serve", "--stdio", "--port", "0"], {
+      cwd: ws,
+      env: {
+        ...process.env,
+        HOME: work,
+        XDG_CONFIG_HOME: xdgConfig,
+        XDG_DATA_HOME: xdgData,
+        XDG_STATE_HOME: xdgState,
+        XDG_CACHE_HOME: xdgCache,
+        OPENCODE_PASSWORD: password,
+        OPENCODE_CONFIG_CONTENT: JSON.stringify(inlineConfig),
+        OPENCODE_DISABLE_MODELS_FETCH: "1",
+        OPENCODE_DISABLE_AUTOUPDATE: "1",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    srv.stderr.resume();
+    const [readyLine] = await once(createInterface({ input: srv.stdout }), "line");
+    ({ url } = JSON.parse(readyLine));
+  }
+  await startServer();
 
   const apiRaw = async (method, path, body) => {
     const res = await fetch(url + path, {
@@ -254,37 +272,53 @@ try {
   };
 
   const query = SUBSCRIBED_TYPES.map((t) => "types=" + encodeURIComponent(t)).join("&");
-  const sseRes = await fetch(`${url}/api/event?${query}`, {
-    headers: { authorization: auth, accept: "text/event-stream" },
-  });
-  if (!sseRes.ok) {
-    throw new Error(`SSE subscribe failed: ${sseRes.status} ${await sseRes.text()}`);
-  }
+  let allFrames, sseLoop, connectedRaw;
+  async function subscribe() {
+    allFrames = [];
+    const sseRes = await fetch(`${url}/api/event?${query}`, {
+      headers: { authorization: auth, accept: "text/event-stream" },
+    });
+    if (!sseRes.ok) {
+      throw new Error(`SSE subscribe failed: ${sseRes.status} ${await sseRes.text()}`);
+    }
 
-  const allFrames = [];
-  const sseLoop = (async () => {
-    const decoder = new TextDecoder();
-    let buf = "";
-    for await (const chunk of sseRes.body) {
-      buf += decoder.decode(chunk, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf("\n\n")) !== -1) {
-        const frame = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        for (const line of frame.split("\n")) {
-          if (line.startsWith("data:")) {
-            const raw = line.slice(5).trim();
-            allFrames.push({ raw, parsed: JSON.parse(raw) });
+    sseLoop = (async () => {
+      const decoder = new TextDecoder();
+      let buf = "";
+      for await (const chunk of sseRes.body) {
+        buf += decoder.decode(chunk, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("data:")) {
+              const raw = line.slice(5).trim();
+              allFrames.push({ raw, parsed: JSON.parse(raw) });
+            }
           }
         }
       }
-    }
-  })().catch(() => {});
+    })().catch(() => {});
 
-  await until(() => allFrames.some((f) => f.parsed.type === "server.connected"), "server.connected");
-  const connectedRaw = allFrames.find((f) => f.parsed.type === "server.connected").raw;
+    await until(() => allFrames.some((f) => f.parsed.type === "server.connected"), "server.connected");
+    connectedRaw = allFrames[0].raw;
+  }
+  await subscribe();
+
+  async function stopServer() {
+    await apiRaw("POST", "/api/experimental/persistent-pty/shutdown").catch(() => {});
+    const exited = once(srv, "exit");
+    srv.stdin.end();
+    const [code] = await exited;
+    if (code !== 0) throw new Error(`OpenCode exited with code ${code}`);
+    await sseLoop;
+  }
 
   async function recordScenario(name, fn) {
+    if (name.startsWith("child-") !== recordChildren) return;
+    const initialFrames = allFrames;
+    const initialConnected = connectedRaw;
     const startIdx = allFrames.length;
     const created = await apiRaw("POST", "/api/session", {
       title: name,
@@ -293,11 +327,11 @@ try {
     const sid = created.json.data.id;
     const root = `/api/session/${sid}`;
 
-    const waitEvent = async (type, afterIdx = startIdx) =>
+    const waitEvent = async (type, afterIdx = startIdx, session = sid) =>
       until(() => {
         for (let i = afterIdx; i < allFrames.length; i++) {
           const ev = allFrames[i].parsed;
-          if (ev.type === type && (ev.data?.sessionID === sid || ev.data?.info?.metadata?.sessionID === sid)) {
+          if ((typeof type === "string" ? ev.type === type : type.test(ev.type)) && (ev.data?.sessionID === session || ev.data?.info?.metadata?.sessionID === session)) {
             return { index: i, event: ev };
           }
         }
@@ -318,15 +352,147 @@ try {
       return index;
     };
 
-    await fn({ sid, root, waitEvent, send, replyPermission, apiRaw });
+    const children = async (parent = sid) => {
+      const listing = await apiRaw("GET", `/api/session?parentID=${parent}`);
+      return listing.json.data;
+    };
+    await fn({ sid, root, waitEvent, send, replyPermission, apiRaw, children });
+    if (recordChildren) {
+      async function recordChildrenOf(parent, label) {
+        const listing = await apiRaw("GET", `/api/session?parentID=${parent}`);
+        writeFileSync(join(here, `${label}.children.json`), listing.raw + "\n");
+        for (const [index, child] of listing.json.data.entries()) {
+          const childLabel = `${label}.child-${index}`;
+          const history = await apiRaw("GET", `/api/session/${child.id}/message?order=asc&limit=200`);
+          writeFileSync(join(here, `${childLabel}.history.json`), history.raw + "\n");
+          if (name === "child-nested") await recordChildrenOf(child.id, childLabel);
+        }
+      }
+      await recordChildrenOf(sid, name);
+    }
 
     // Small settle so any trailing ephemeral events arrive before snapshot
     await sleep(100);
     const history = await apiRaw("GET", `${root}/message?order=asc&limit=200`);
-    const slice = allFrames.slice(startIdx).map((f) => f.raw);
-    writeFileSync(join(here, `${name}.sse.ndjson`), [connectedRaw, ...slice].join("\n") + "\n");
+    const slice = initialFrames.slice(startIdx).map((f) => f.raw);
+    writeFileSync(join(here, `${name}.sse.ndjson`), [initialConnected, ...slice].join("\n") + "\n");
     writeFileSync(join(here, `${name}.history.json`), history.raw + "\n");
     console.log(`Recorded ${name}: ${slice.length} events, ${history.json.data.length} history records`);
+  }
+
+  if (recordChildren) {
+    for (const scenario of ["approve", "deny", "interrupt", "follow-up", "owner-interrupt", "provider-failure", "nested", "instructions", "restart"]) {
+      await recordScenario(`child-${scenario}`, async ({ root, send, waitEvent, apiRaw, children }) => {
+        const terminal = /^session\.execution\.(succeeded|failed|interrupted)$/;
+        const shell = "spawn task run command echo hello-child";
+        let prompt = scenario === "nested" ? `spawn task ${shell}` : shell;
+        if (scenario === "instructions") {
+          const directory = join(ws, "instruction-fixture");
+          mkdirSync(directory);
+          writeFileSync(join(directory, "AGENTS.md"), "Use the child instruction fixture.\n");
+          const path = join(directory, "data.txt");
+          writeFileSync(path, "Contents of the child instruction fixture.\n");
+          prompt = `spawn task read file ${path}`;
+        }
+        await send(prompt, `msg_fixture_spawn_${scenario}`);
+        const [child] = await until(async () => {
+          const sessions = await children();
+          return sessions.length ? sessions : null;
+        }, "native child session");
+        const childPath = `/api/session/${child.id}`;
+        const promptChild = (id, text) => apiRaw("POST", `${childPath}/prompt`, {
+          id, text, delivery: "steer", metadata: { cydo: { source: "user", correlation_id: `correlation_${id}` } },
+        });
+        const wakeAfter = async (index) => {
+          const wake = await waitEvent("session.execution.started", index + 1);
+          return waitEvent("session.execution.succeeded", wake.index + 1);
+        };
+
+        if (scenario === "nested") {
+          const [grandchild] = await until(async () => {
+            const sessions = await children(child.id);
+            return sessions.length ? sessions : null;
+          }, "native grandchild session");
+          const permission = await waitEvent("permission.asked", undefined, grandchild.id);
+          await apiRaw("POST", `/api/session/${grandchild.id}/permission/${permission.event.data.id}/reply`, { decision: "once" });
+          const done = await waitEvent("session.execution.succeeded", permission.index, grandchild.id);
+          const childWake = await waitEvent("session.execution.succeeded", done.index + 1, child.id);
+          await wakeAfter(childWake.index);
+          return;
+        }
+
+        if (scenario === "instructions") {
+          const synthetic = await waitEvent("session.synthetic", undefined, child.id);
+          const done = await waitEvent("session.execution.succeeded", synthetic.index + 1, child.id);
+          await wakeAfter(done.index);
+          return;
+        }
+        const permission = await waitEvent("permission.asked", undefined, child.id);
+        const firstOwnerTurn = await waitEvent("session.execution.succeeded");
+        const steer = 'reply with "child steer arrived"';
+        if (scenario === "approve") {
+          const held = await apiRaw("GET", `${childPath}/message?order=asc&limit=200`);
+          writeFileSync(join(here, "child-approve.child-0.held.history.json"), held.raw + "\n");
+          await promptChild("msg_fixture_child_steer", steer);
+        }
+        if (scenario === "follow-up") {
+          await send(`spawn task again ${steer}`, "msg_fixture_parent_follow_up");
+          await waitEvent("session.inbox.enqueued", permission.index + 1, child.id);
+          await waitEvent("session.execution.succeeded", firstOwnerTurn.index + 1);
+        }
+        if (scenario === "owner-interrupt") {
+          await send("stall session before response headers", "msg_fixture_owner_interrupt");
+          await waitEvent("session.execution.started", firstOwnerTurn.index + 1);
+          await apiRaw("POST", `${root}/interrupt`);
+          await waitEvent("session.execution.interrupted", firstOwnerTurn.index + 1);
+        }
+        if (scenario === "interrupt") {
+          await apiRaw("POST", `${childPath}/interrupt`);
+        } else {
+          await apiRaw("POST", `${childPath}/permission/${permission.event.data.id}/reply`, {
+            decision: scenario === "deny" ? "reject" : "once",
+          });
+        }
+        const done = await waitEvent(terminal, permission.index, child.id);
+        await wakeAfter(done.index);
+        if (scenario === "restart") {
+          const openingPath = `${childPath}/message?order=asc&limit=200`;
+          const before = await apiRaw("GET", openingPath);
+          await stopServer();
+          await startServer();
+          await subscribe();
+          const opening = await apiRaw("GET", openingPath);
+          await sleep(500);
+          const quiescent = await apiRaw("GET", openingPath);
+          if (before.raw !== opening.raw || opening.raw !== quiescent.raw ||
+              allFrames.some(({ parsed }) => parsed.type.startsWith("session.execution."))) {
+            throw new Error("OpenCode stdio restart changed the session before a prompt");
+          }
+          const watermark = await apiRaw("GET", `${childPath}/message?order=desc&limit=1`);
+          writeFileSync(join(here, "child-restart.child-0.opening.history.json"), opening.raw + "\n");
+          writeFileSync(join(here, "child-restart.child-0.watermark.json"), watermark.raw + "\n");
+          console.log("OpenCode stdio restart stayed quiescent before the child prompt");
+          await promptChild("msg_fixture_child_restart", 'reply with "restarted child reply"');
+          const terminal = await waitEvent("session.execution.succeeded", 0, child.id);
+          await wakeAfter(terminal.index);
+          const restarted = allFrames.map(({ raw }) => raw);
+          writeFileSync(join(here, "child-restart.restarted.sse.ndjson"), restarted.join("\n") + "\n");
+        }
+        if (scenario === "approve" || scenario === "provider-failure") {
+          const fails = scenario === "provider-failure";
+          await promptChild(
+            fails ? "msg_fixture_child_failure" : "msg_fixture_child_idle",
+            fails ? "CRITICAL: Respond with TEXT ONLY. COMPACT_FAILURE_FIXTURE" : 'reply with "idle child reply"',
+          );
+          const second = await waitEvent(
+            fails ? "session.execution.failed" : "session.execution.succeeded",
+            done.index + 1,
+            child.id,
+          );
+          await wakeAfter(second.index);
+        }
+      });
+    }
   }
 
   await recordScenario("text", async ({ send, waitEvent }) => {
@@ -398,13 +564,7 @@ try {
     await waitEvent("session.execution.succeeded", first.index + 1);
   });
 
-  // Cleanly stop PTY helper and server
-  try {
-    await apiRaw("POST", "/api/experimental/persistent-pty/shutdown");
-  } catch {}
-  srv.stdin.end();
-  await once(srv, "exit");
-  await sseLoop;
+  await stopServer();
 } finally {
   await Promise.all([...children].map((c) => stopChild(c)));
   rmSync(work, { recursive: true, force: true });

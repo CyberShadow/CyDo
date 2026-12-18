@@ -5,17 +5,18 @@ import std.typecons : Nullable;
 
 import ae.utils.promise : Promise, resolve;
 
-import cydo.agent.drivers.opencode.events : AgentAttachmentInfo,
+import cydo.agent.contract : ResourceDiscovery, TaskResource;
+import cydo.agent.drivers.opencode.events : AgentAttachmentInfo, CydoPromptMetadata,
 	LocationRef, ModelRef, SessionErrorInfo, SkillAttachmentInfo, TokenUsageInfo,
-	epochMillisToAbsTime, extractMetadataSource, formatToolErrorContent,
-	formatToolResultContent, readJsonDiscriminator, reasoningItemId, textItemId,
+	cydoPromptMetadata, epochMillisToAbsTime, formatToolErrorContent,
+	formatToolResultContent, readJsonDiscriminator, reasoningItemId, skillRecordRow, syntheticRecordRow, systemRecordRow, textItemId,
 	userContentBlocks, validateCompactionReason, validateFinishReason,
 	validateJsonObject, validateOptionalJsonObject, validateShellStatus;
 import cydo.agent.drivers.opencode.server : OpencodeHttpClient;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONRequired, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, JSONRequired, jsonParse, toJson;
 import cydo.protocol : AgentNoticeEvent, ContentBlock, ItemCompletedEvent, ItemResultEvent,
 	ItemStartedEvent, SessionCompactedEvent, SessionMetadataEvent, SessionStatusEvent,
-	TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, UsageInfo,
+	TaskDiagnosticSeverity, TaskResourceKind, TranslatedEvent, TurnEndReason, TurnResultEvent, UsageInfo,
 	decomposeToolName, makeUnrecognizedEvent;
 
 // ── Projected history DTOs (packages/schema/src/session-message.ts) ──────────
@@ -327,6 +328,13 @@ final class OpencodeHistoryException : Exception
 /// CyDo `TranslatedEvent`s using the same item-ID scheme as `OpencodeSessionFold`.
 final class OpencodeHistoryTranslator
 {
+	private bool child_;
+
+	this(bool child = false)
+	{
+		child_ = child;
+	}
+
 	private int turnSteps_;
 	private string assistantText_;
 	private UsageInfo turnUsage_;
@@ -350,7 +358,8 @@ final class OpencodeHistoryTranslator
 			case "user":
 				return translateUser(jsonParse!UserMessageRecord(rawJson), rawJson);
 			case "synthetic":
-				return translateSynthetic(jsonParse!SyntheticMessageRecord(rawJson), rawJson);
+				auto rec = jsonParse!SyntheticMessageRecord(rawJson);
+				return [syntheticRecordRow(rec.id, rec.text, rec.metadata, rawJson, rec.time.created, true)];
 			case "assistant":
 				return translateAssistant(jsonParse!AssistantMessageRecord(rawJson), rawJson);
 			case "compaction":
@@ -363,13 +372,7 @@ final class OpencodeHistoryTranslator
 				return [TranslatedEvent(toJson(ev), rawJson, epochMillisToAbsTime(rec.time.created))];
 			case "system":
 				auto rec = jsonParse!SystemMessageRecord(rawJson);
-				auto notice = AgentNoticeEvent(
-					uuid: rec.id,
-					severity: TaskDiagnosticSeverity.info,
-					subject: rec.description.length > 0 ? rec.description : "System update",
-					body: rec.text,
-				);
-				return [TranslatedEvent(toJson(notice), rawJson, epochMillisToAbsTime(rec.time.created))];
+				return [systemRecordRow(rec.id, rec.description, rec.text, rawJson, rec.time.created)];
 			case "agent-switched":
 				auto rec = jsonParse!AgentSwitchedRecord(rawJson);
 				return [TranslatedEvent(
@@ -382,9 +385,7 @@ final class OpencodeHistoryTranslator
 					rawJson, epochMillisToAbsTime(rec.time.created))];
 			case "skill":
 				auto rec = jsonParse!SkillMessageRecord(rawJson);
-				return [TranslatedEvent(
-					makeUnrecognizedEvent("OpenCode history record: skill (" ~ rec.name ~ ")"),
-					rawJson, epochMillisToAbsTime(rec.time.created))];
+				return [skillRecordRow(rec.name, rawJson, rec.time.created)];
 			case "shell":
 				auto rec = jsonParse!ShellMessageRecord(rawJson);
 				validateShellStatus(rec.status);
@@ -405,6 +406,7 @@ final class OpencodeHistoryTranslator
 
 	private TranslatedEvent[] translateUser(UserMessageRecord rec, string raw)
 	{
+		auto marker = child_ ? cydoPromptMetadata(rec.metadata) : Nullable!CydoPromptMetadata.init;
 		auto item = ItemStartedEvent(
 			item_id: rec.id,
 			item_type: "user_message",
@@ -412,22 +414,8 @@ final class OpencodeHistoryTranslator
 			content: userContentBlocks(rec.text, rec.files),
 			is_replay: true,
 			uuid: rec.id,
-		);
-		return [TranslatedEvent(toJson(item), raw, epochMillisToAbsTime(rec.time.created))];
-	}
-
-	private TranslatedEvent[] translateSynthetic(SyntheticMessageRecord rec, string raw)
-	{
-		auto source = extractMetadataSource(rec.metadata);
-		auto item = ItemStartedEvent(
-			item_id: rec.id,
-			item_type: "user_message",
-			text: rec.text,
-			content: [ContentBlock("text", rec.text)],
-			is_replay: true,
-			is_synthetic: true,
-			uuid: rec.id,
-			native_origin: source,
+			native_origin: child_ && marker.isNull ? "parent_agent" : null,
+			correlation_id: marker.isNull ? null : marker.get.correlation_id,
 		);
 		return [TranslatedEvent(toJson(item), raw, epochMillisToAbsTime(rec.time.created))];
 	}
@@ -670,17 +658,19 @@ Promise!string fetchLatestIdleMessage(OpencodeHttpClient client, string sessionI
 	return fetchPage("order=desc");
 }
 
-/// Fetch all pages of `GET /api/session/:id/message?order=asc&limit=200` using
-/// `cursor.next` pagination (omitting `order` when `cursor` is supplied) and
-/// translate them into `TranslatedEvent`s.
-Promise!(TranslatedEvent[]) fetchSessionHistory(OpencodeHttpClient client, string sessionId,
-	int pageLimit = 200)
+Promise!string fetchLastRecordId(OpencodeHttpClient client, string sessionId)
+{
+	return client.requestJson!MessagePage("GET", "/api/session/" ~ sessionId ~ "/message?order=desc&limit=1")
+		.then((MessagePage page) => page.data.length ? readJsonDiscriminator(page.data[0].json, "id") : "");
+}
+
+/// Fetch the message listing in ascending order, following the native cursor.
+Promise!(JSONFragment[]) fetchSessionRecords(OpencodeHttpClient client, string sessionId, int pageLimit = 200)
 {
 	import std.uri : encodeComponent;
 
-	auto result = new Promise!(TranslatedEvent[]);
-	auto translator = new OpencodeHistoryTranslator;
-	TranslatedEvent[] events;
+	auto result = new Promise!(JSONFragment[]);
+	JSONFragment[] records;
 
 	void fetchPage(string cursor)
 	{
@@ -694,25 +684,13 @@ Promise!(TranslatedEvent[]) fetchSessionHistory(OpencodeHttpClient client, strin
 		{
 			client.requestJsonSync!MessagePage("GET", path, null,
 				(MessagePage page) {
-					try
-					{
-						foreach (ref rec; page.data)
-							events ~= translator.translateRecord(rec.json.idup);
-					}
-					catch (Exception e)
-					{
-						result.reject(e);
-						return;
-					}
-					if (page.data.length == 0 || page.cursor.next.length == 0)
-						result.fulfill(events);
-					else
+					records ~= page.data;
+					if (page.data.length && page.cursor.next.length)
 						fetchPage(page.cursor.next);
+					else
+						result.fulfill(records);
 				},
-				(Exception e) {
-					result.reject(e);
-				},
-			);
+				(Exception error) { result.reject(error); });
 		}
 		catch (Exception error)
 			result.reject(error);
@@ -722,16 +700,71 @@ Promise!(TranslatedEvent[]) fetchSessionHistory(OpencodeHttpClient client, strin
 	return result;
 }
 
+Promise!(TranslatedEvent[]) fetchSessionHistory(OpencodeHttpClient client, string sessionId,
+	int pageLimit = 200, bool child = false)
+{
+	return fetchSessionRecords(client, sessionId, pageLimit).then((JSONFragment[] records) {
+		auto translator = new OpencodeHistoryTranslator(child);
+		TranslatedEvent[] rows;
+		foreach (ref record; records)
+			rows ~= translator.translateRecord(record.json.idup);
+		return rows;
+	});
+}
+
+
+package Promise!(ResourceDiscovery[]) fetchChildResources(OpencodeHttpClient client, string ownerId)
+{
+	import std.uri : encodeComponent;
+
+	@JSONPartial static struct Child
+	{
+		@JSONRequired string id;
+		@JSONRequired string parentID;
+		@JSONRequired string title;
+	}
+	static struct Page
+	{
+		@JSONRequired Child[] data;
+		@JSONRequired MessagePageCursor cursor;
+	}
+	ResourceDiscovery[] resources;
+	Promise!void fetchPage(string parent, string cursor = null)
+	{
+		Promise!void fetchAfter(Promise!void previous, string childId)
+		{
+			return previous.then(() => fetchPage(childId));
+		}
+
+		auto query = cursor.length ? "cursor=" ~ encodeComponent(cursor) : "parentID=" ~ encodeComponent(parent);
+		return client.requestJson!Page("GET", "/api/session?" ~ query).then((Page page) {
+			auto next = resolve();
+			foreach (child; page.data)
+			{
+				import std.exception : enforce;
+				enforce(child.parentID == parent, "OpenCode returned a child for a different parent");
+				resources ~= ResourceDiscovery(TaskResource(TaskResourceKind.opencode_session, child.id),
+					parent == ownerId ? null : parent, child.title);
+				next = fetchAfter(next, child.id);
+			}
+			if (page.data.length && page.cursor.next.length)
+				next = next.then(() => fetchPage(parent, page.cursor.next));
+			return next;
+		});
+	}
+	return fetchPage(ownerId).then(() => resources);
+}
+
 // ── Unit tests on verbatim recorded OpenCode v2.5.1 fixtures ─────────────────
 
 version (unittest)
 {
-	import std.algorithm.searching : canFind;
+	import std.algorithm.searching : canFind, startsWith;
 	import std.string : splitLines, strip;
-	import cydo.agent.drivers.opencode.events : OpencodeSessionFold;
+	import cydo.agent.drivers.opencode.events : InboxEnqueuedData, InboxUserPayload, OpencodeSessionFold;
 	import cydo.protocol : ItemDeltaEvent, translatedEventHead, translatedEventAs, UserMessageConsumedEvent;
 
-	private struct ProjectedItem
+	package struct ProjectedItem
 	{
 		string itemId;
 		string uuid;
@@ -749,9 +782,12 @@ version (unittest)
 		bool resultIsError;
 		bool isSynthetic;
 		string nativeOrigin;
+		string correlationId;
+		TurnEndReason endReason;
+		UsageInfo usage;
 	}
 
-	private ProjectedItem[] projectAllItems(const TranslatedEvent[] events)
+	package ProjectedItem[] projectAllItems(const TranslatedEvent[] events, bool includeTurnResults = false)
 	{
 		ProjectedItem[] items;
 		size_t[string] byId;
@@ -776,6 +812,7 @@ version (unittest)
 				pi.finalInput = s.input.json.idup;
 				pi.isSynthetic = s.is_synthetic;
 				pi.nativeOrigin = s.native_origin;
+				pi.correlationId = s.correlation_id;
 				byId[s.item_id] = items.length;
 				items ~= pi;
 				break;
@@ -808,6 +845,13 @@ version (unittest)
 					items[*idx].resultContent = r.content.json.idup;
 					items[*idx].toolResultMeta = r.tool_result.json.idup;
 					items[*idx].resultIsError = r.is_error;
+				}
+				break;
+			case "turn/result":
+				if (includeTurnResults)
+				{
+					auto result = translatedEventAs!TurnResultEvent(ev.translated);
+					items ~= ProjectedItem(itemType: head.type, endReason: result.end_reason, usage: result.usage);
 				}
 				break;
 			default:
@@ -1758,4 +1802,154 @@ unittest
 	assert(c1.uuid == "msg_c1");
 	assert(c1.consumed_as == "cancelled");
 	assert(c1.correlation_id == "corr-c1");
+}
+
+@("Every recorded OpenCode resource preserves its live transcript in history")
+unittest
+{
+	import cydo.agent.drivers.opencode.events : decodeSessionCreatedEvent;
+
+	@JSONPartial static struct Scope
+	{
+		@JSONOptional string sessionID;
+		@JSONOptional string id;
+		@JSONOptional string inboxID;
+		@JSONOptional JSONFragment info;
+	}
+	@JSONPartial static struct Shell
+	{
+		@JSONRequired string id;
+		@JSONRequired Scope metadata;
+	}
+	@JSONPartial static struct Envelope
+	{
+		@JSONRequired string type;
+		@JSONRequired Scope data;
+	}
+
+	@JSONPartial static struct EchoEnvelope { InboxEnqueuedData data; }
+
+	static foreach (name; ["child-approve", "child-deny", "child-follow-up", "child-interrupt",
+		"child-nested", "child-owner-interrupt", "child-provider-failure", "child-instructions"])
+	{{
+		string root;
+		string[] ids;
+		OpencodeSessionFold[string] folds;
+		TranslatedEvent[][string] live;
+		string[string] shells;
+		string[string] delivered;
+		foreach (raw; fixtureEventLines(import("opencode/" ~ name ~ ".sse.ndjson")))
+		{
+			auto frame = jsonParse!Envelope(raw);
+			auto id = frame.data.sessionID;
+			switch (frame.type)
+			{
+			case "session.created":
+				auto data = decodeSessionCreatedEvent(raw).data;
+				if (!data.parentID.length)
+					root = id;
+				ids ~= id;
+				folds[id] = new OpencodeSessionFold(id, id != root);
+				break;
+			case "experimental.job.updated":
+				id = readJsonDiscriminator(frame.data.info.json, "sessionID");
+				break;
+			case "shell.created":
+				auto shell = jsonParse!Shell(frame.data.info.json);
+				id = shells[shell.id] = shell.metadata.sessionID;
+				break;
+			case "shell.exited", "shell.deleted":
+				id = shells[frame.data.id];
+				break;
+			case "session.inbox.enqueued":
+				auto echo = jsonParse!EchoEnvelope(raw).data;
+				if (id != root && echo.item.type == "user")
+				{
+					auto marker = cydoPromptMetadata(jsonParse!InboxUserPayload(echo.item.payload.json).metadata);
+					if (!marker.isNull && marker.get.correlation_id.length)
+						folds[id].expectEcho(echo.inboxID, marker.get.correlation_id);
+				}
+				break;
+			case "session.inbox.delivered":
+				delivered[frame.data.inboxID] = raw;
+				break;
+			default:
+				break;
+			}
+			live[id] ~= folds[id].fold(raw);
+		}
+
+		string[] pages = [import("opencode/" ~ name ~ ".history.json"),
+			import("opencode/" ~ name ~ ".child-0.history.json")];
+		static if (name == "child-nested")
+			pages ~= import("opencode/child-nested.child-0.child-0.history.json");
+		assert(ids.length == pages.length, name);
+		bool parentFollowup, userSteer;
+		foreach (i, id; ids)
+		{
+			auto translator = new OpencodeHistoryTranslator(id != root);
+			TranslatedEvent[] replay;
+			foreach (record; jsonParse!MessagePage(pages[i]).data)
+				replay ~= translator.translateRecord(record.json.idup);
+
+			foreach (events; [live[id], replay])
+				foreach (row; events)
+					assert(row.raw.length && translatedEventHead(row.translated).type != "agent/unrecognized", row.translated);
+
+			auto items = projectAllItems(live[id]);
+			foreach (ref item; items)
+			{
+				item.deltaText = null;
+				if (id == root)
+					item.correlationId = null;
+			}
+			auto replayItems = projectAllItems(replay);
+			assert(items.length && items == replayItems, name ~ ": " ~ id);
+			foreach (item; replayItems)
+				if (id != root && item.itemType == "user_message" && item.uuid.startsWith("msg_fixture_child_"))
+					assert(item.correlationId == "correlation_" ~ item.uuid, name);
+
+			static if (name == "child-approve")
+			if (id != root)
+				foreach (row; live[id])
+					if (translatedEventHead(row.translated).type == "user_message/consumed")
+					{
+						auto message = translatedEventAs!UserMessageConsumedEvent(row.translated);
+						if (message.uuid == "msg_fixture_child_steer")
+						{
+							assert(row.raw == delivered[message.uuid] && message.consumed_as == "steering");
+							userSteer = true;
+						}
+					}
+
+			static if (name == "child-follow-up")
+			if (id != root)
+			{
+				string[] parentIds;
+				foreach (row; live[id])
+				{
+					auto type = translatedEventHead(row.translated).type;
+					if (type == "item/started")
+					{
+						auto item = translatedEventAs!ItemStartedEvent(row.translated);
+						if (item.native_origin == "parent_agent")
+							parentIds ~= item.uuid;
+					}
+					if (type == "user_message/consumed")
+					{
+						auto message = translatedEventAs!UserMessageConsumedEvent(row.translated);
+						if (parentIds.length == 2 && message.uuid == parentIds[1])
+						{
+							assert(row.raw == delivered[message.uuid] && message.consumed_as == "steering");
+							parentFollowup = true;
+						}
+					}
+				}
+			}
+		}
+		static if (name == "child-follow-up")
+			assert(parentFollowup);
+		static if (name == "child-approve")
+			assert(userSteer);
+	}}
 }

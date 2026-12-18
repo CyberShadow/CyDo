@@ -493,6 +493,7 @@ describe("default visibility", () => {
     "cydo:UnsandboxedCommand": true,
     "cydo:WaitUntil": false,
     "opencode/shell": true,
+    "opencode/subagent": true,
     "pi/bash": true,
     "pi/edit": true,
     "pi/find": false,
@@ -898,6 +899,7 @@ describe("default visibility", () => {
     ["cydo:UnsandboxedCommand", "command", true],
     ["cydo:WaitUntil", undefined, true],
     ["opencode/shell", "command", true],
+    ["opencode/subagent", "agent", true],
     ["pi/bash", "command", true],
     ["pi/edit", "confirmation", false],
     ["pi/find", "local-read", false],
@@ -3120,6 +3122,18 @@ describe("tool input views", () => {
       ]);
     },
   );
+
+  it("renders the recorded OpenCode subagent input", () => {
+    const root = roots.create();
+    renderInput(root, toolInputFixtures["opencode/subagent"]!);
+    expect(root.querySelector(".tool-subtitle-tag")?.textContent).toBe(
+      "general",
+    );
+    expect(root.querySelector(".tool-subtitle")?.textContent).toBe(
+      "test subtask",
+    );
+    expect(root.textContent).toContain("run command echo hello-child");
+  });
 
   it("consumes explicit CreateTask defaults without adding body rows", () => {
     const root = roots.create();

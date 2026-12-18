@@ -441,6 +441,16 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     driver: "claude",
     sample: { name: "sample-worktree" },
   },
+  "opencode/subagent": {
+    name: "subagent",
+    driver: "opencode",
+    // The subagent tool input in tests/data/opencode/child-approve.sse.ndjson.
+    sample: {
+      agent: "general",
+      description: "test subtask",
+      prompt: "run command echo hello-child",
+    },
+  },
   "copilot/task": { name: "task", driver: "copilot", sample: task },
   "copilot/bash": { name: "bash", driver: "copilot", sample: shell },
   "copilot/view": {

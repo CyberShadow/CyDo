@@ -22,7 +22,11 @@ import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
 import { useState } from "preact/hooks";
 import type { AgentContextEvent, ItemPermissionStage } from "../protocol";
-import type { CarrierWait, ConditionWaitView } from "../generated/protocol";
+import type {
+  CarrierWait,
+  ConditionWaitView,
+  TaskResourceKind,
+} from "../generated/protocol";
 import type {
   ItemEnrichment,
   NativeTaskRun,
@@ -2652,6 +2656,7 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   "claude/RemoteTrigger": {
     result: byAction("action", ["list", "get", "list_runs", "get_run_log"]),
   },
+  "opencode/subagent": { input: taskPromptView(["agent"]), result: "agent" },
   "copilot/task": {
     input: taskPromptView(["subagent_type", "agent_type"]),
     result: "agent",
@@ -3586,7 +3591,16 @@ function NativeSubagentLink({
   );
 }
 
-function useCodexChildTid(taskTid: number | undefined, threadId: string) {
+type NativeChildKind = Extract<
+  TaskResourceKind,
+  "codex_thread" | "opencode_session"
+>;
+
+function useNativeChildTid(
+  taskTid: number | undefined,
+  kind: NativeChildKind,
+  resourceId: string,
+) {
   const store = useTaskStore();
   return useLayoutExternalStore(store.subscribeIndex("lineage"), () => {
     if (taskTid === undefined) return undefined;
@@ -3598,25 +3612,29 @@ function useCodexChildTid(taskTid: number | undefined, threadId: string) {
     const ownerTid = resourceOwnerTid(viewedTask, getTask);
     return ownerTid === undefined
       ? undefined
-      : (findResourceTask(
-          { tasks, getTask },
-          ownerTid,
-          "codex_thread",
-          threadId,
-        )?.tid ?? undefined);
+      : (findResourceTask({ tasks, getTask }, ownerTid, kind, resourceId)
+          ?.tid ?? undefined);
   });
 }
 
-function CodexChildLink({
+function NativeChildLink({
   taskTid,
-  threadId,
+  resourceId,
+  kind,
 }: {
   taskTid: number;
-  threadId: string;
+  resourceId: string;
+  kind: NativeChildKind;
 }) {
-  const childTid = useCodexChildTid(taskTid, threadId);
-  return childTid == null ? null : (
-    <TaskLink layout="chip" tid={childTid} testId="codex-child-open" />
+  const childTid = useNativeChildTid(taskTid, kind, resourceId);
+  return childTid === undefined ? null : (
+    <TaskLink
+      layout="chip"
+      tid={childTid}
+      testId={
+        kind === "codex_thread" ? "codex-child-open" : "opencode-child-open"
+      }
+    />
   );
 }
 
@@ -3641,7 +3659,7 @@ function CodexAgentStatesResult({
   status: string;
   message: string | null;
 }) {
-  const childTid = useCodexChildTid(taskTid, threadId);
+  const childTid = useNativeChildTid(taskTid, "codex_thread", threadId);
   return (
     <div class="cydo-task-spec">
       <TaskLinkCaption caption={codexStateCaptions.get(status) ?? status}>
@@ -3727,6 +3745,13 @@ export const ToolCall = memo(
             (id): id is string => typeof id === "string",
           )
         : [];
+    const childSessionId = toolIs(name, driver, toolServer, "opencode/subagent")
+      ? result?.toolResult &&
+        typeof result.toolResult === "object" &&
+        "sessionID" in result.toolResult
+        ? result.toolResult.sessionID
+        : input.sessionID
+      : undefined;
     const viewPaths = onViewFile
       ? (inputView.filePaths ??
         getToolCallFilePaths(name, driver, toolServer, input))
@@ -4229,12 +4254,20 @@ export const ToolCall = memo(
             )}
           {taskTid !== undefined &&
             childThreadIds.map((threadId) => (
-              <CodexChildLink
+              <NativeChildLink
                 key={threadId}
                 taskTid={taskTid}
-                threadId={threadId}
+                resourceId={threadId}
+                kind="codex_thread"
               />
             ))}
+          {taskTid !== undefined && typeof childSessionId === "string" && (
+            <NativeChildLink
+              taskTid={taskTid}
+              resourceId={childSessionId}
+              kind="opencode_session"
+            />
+          )}
           {targetTid !== undefined && (
             <TaskLink
               layout="chip"

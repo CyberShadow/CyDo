@@ -23,30 +23,33 @@ const widths = [
 ].sort((a, b) => a - b);
 
 function configuredTest(modelAlias?: string) {
-  const aliases =
-    modelAlias === undefined
-      ? ""
-      : `    model_aliases:
-      large: ${modelAlias}
-      medium: ${modelAlias}
-      small: ${modelAlias}
-`;
   return base.extend({
-    cydoConfig: `default_agent: claude
+    cydoConfig: async ({ agentType }, use) => {
+      const prefix = agentType === "opencode" ? "anthropic/" : "";
+      const aliases =
+        modelAlias === undefined
+          ? ""
+          : `    model_aliases:
+      large: ${prefix}${modelAlias}
+      medium: ${prefix}${modelAlias}
+      small: ${prefix}${modelAlias}
+`;
+      await use(`default_agent: ${agentType}
 agents:
-  claude:
-    driver: claude
+  ${agentType}:
+    driver: ${agentType}
 ${aliases}    sandbox:
       allow_privileged_task_overrides: true
 workspaces:
   local:
     root: /tmp/cydo-test-workspace
-`,
+`);
+    },
   });
 }
 
 function sweep(config: Configuration) {
-  return async ({ page }: { page: Page }) => {
+  return async ({ page, agentType }: { page: Page; agentType: string }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await enterSession(page);
     await page.locator("button.task-type-row", { hasText: "blank" }).click();
@@ -116,10 +119,12 @@ function sweep(config: Configuration) {
       if (state === "custom") {
         await model.selectOption("custom");
         const custom = form.getByRole("textbox", { name: "Custom model" });
-        const customValue =
+        const modelName =
           config === "pathological"
             ? pathologicalAlias
             : "claude-haiku-4-5-20251001";
+        const customValue =
+          agentType === "opencode" ? `anthropic/${modelName}` : modelName;
         await custom.fill(customValue);
         await custom.blur();
         await expect(model).toHaveAttribute("title", customValue);
@@ -459,10 +464,19 @@ function sweep(config: Configuration) {
             },
           };
         }, state);
-        const fit = result.fit.filter(
-          (entry) =>
-            config !== "pathological" || !entry.ellipsis || !entry.fullTitle,
-        );
+        const fit = result.fit.filter((entry) => {
+          // OpenCode's required provider prefix can make the long model alias clip.
+          const openCodeAlias =
+            agentType === "opencode" &&
+            config === "long" &&
+            entry.id.endsWith("-model_class") &&
+            entry.text.includes(`anthropic/${longAlias}`);
+          return (
+            (config !== "pathological" && !openCodeAlias) ||
+            !entry.ellipsis ||
+            !entry.fullTitle
+          );
+        });
         if (fit.length !== result.fit.length)
           allowedClipping.push({ state, width, fit: result.fit });
         if (
@@ -531,16 +545,17 @@ function sweep(config: Configuration) {
 }
 
 const claudeOnly = { tag: "@claude-only" };
+const agents = { tag: ["@claude-only", "@opencode-only"] };
 const stock = configuredTest();
 const long = configuredTest(longAlias);
 const pathological = configuredTest(pathologicalAlias);
 
-// The stock sweep launches a Claude creator and child to check their settings.
-stock("sweep task settings with stock model aliases", claudeOnly, sweep("stock"));
-// The fixture measures long Claude model aliases.
-long("sweep task settings with long model aliases", claudeOnly, sweep("long"));
-// The fixture measures pathological Claude model aliases.
-pathological("sweep task settings with pathological model aliases", claudeOnly, sweep("pathological"));
+// Both drivers support the creator and draft used by the stock sweep.
+stock("sweep task settings with stock model aliases", agents, sweep("stock"));
+// Both drivers expose the long Anthropic model aliases in their task settings.
+long("sweep task settings with long model aliases", agents, sweep("long"));
+// Both drivers expose the pathological aliases used to measure clipping.
+pathological("sweep task settings with pathological model aliases", agents, sweep("pathological"));
 
 // Use the same Claude creator and child as the stock sweep.
 stock(

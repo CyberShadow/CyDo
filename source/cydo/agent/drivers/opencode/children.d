@@ -1,0 +1,382 @@
+module cydo.agent.drivers.opencode.children;
+
+import ae.utils.promise : Promise, reject, resolve;
+import cydo.agent.contract : DriverHistory;
+import cydo.agent.drivers.opencode.events;
+import cydo.agent.drivers.opencode.history : OpencodeHistoryTranslator, fetchSessionRecords, idleMessageId;
+import cydo.agent.drivers.opencode.server : OpencodeHttpClient, OpencodeHttpClosed, OpencodeHttpException;
+import cydo.agent.drivers.opencode.session : EventScopeEnvelope, OpencodeRouteIo, isMissingSession,
+	PermissionNotFound, Prompt, isStaleSettlement, userPrompt;
+import cydo.agent.process : ExecFailure, ReadinessQueue;
+import cydo.agent.session;
+import cydo.agent.session_output : SessionOutput;
+import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallDecision, ToolCallRuling;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.protocol;
+import cydo.runtime.launch.types : MemoryKill;
+import std.exception : enforce;
+import std.typecons : Nullable;
+
+package struct OpencodeChild
+{
+	string parentId;
+	string title;
+	OpencodeSessionFold fold;
+	OpencodeChildRoute route;
+	bool ignored;
+	JSONFragment[] inbox;
+	string compactionId;
+	Nullable!string windowStart;
+}
+
+package string childRecordId(const EventScopeEnvelope event, ref string compactionId)
+{
+	if (event.type == "session.execution.succeeded" || event.type == "session.execution.failed"
+		|| event.type == "session.execution.interrupted" || event.type == "session.synthetic"
+		|| event.type == "session.instructions.updated" || event.type == "session.skill.activated")
+		return recordIdFromEvent(event.id);
+
+	@JSONPartial static struct Record
+	{
+		@JSONOptional string assistantMessageID;
+		@JSONOptional string inboxID;
+		@JSONOptional string inputID;
+	}
+	auto record = jsonParse!Record(event.data.json);
+	switch (event.type)
+	{
+	case "session.compaction.started":
+		compactionId = record.inputID.length ? record.inputID : recordIdFromEvent(event.id);
+		return compactionId;
+	case "session.compaction.delta":
+		return compactionId;
+	case "session.compaction.ended", "session.compaction.failed":
+		auto id = compactionId;
+		compactionId = null;
+		if (id.length)
+			return id;
+		return record.inputID.length ? record.inputID : recordIdFromEvent(event.id);
+	default:
+		return record.assistantMessageID.length ? record.assistantMessageID : record.inboxID;
+	}
+}
+
+package final class OpencodeRunHost : NativeRunHost
+{
+	private static final class Watch : NativeRunWatch
+	{
+		OpencodeRunHost host;
+		string id;
+		void delegate(NativeRunView) push;
+
+		void cancel()
+		{
+			if (host)
+			{
+				host.watches_.remove(id);
+				host = null;
+			}
+		}
+	}
+
+	private NativeRunView[string] views_;
+	private Watch[string] watches_;
+	private bool gone_;
+	private Promise!void delegate(string) interrupt_;
+
+	this(Promise!void delegate(string) interrupt)
+	{
+		interrupt_ = interrupt;
+	}
+
+	NativeRunWatch watch(string id, void delegate(NativeRunView) push)
+	{
+		assert(id !in watches_);
+		if (gone_)
+		{
+			push(NativeRunView(hostGone: true));
+			return null;
+		}
+		auto watch = new Watch;
+		watch.host = this;
+		watch.id = id;
+		watch.push = push;
+		watches_[id] = watch;
+		push(views_.get(id, NativeRunView.init));
+		return watch;
+	}
+
+	void update(string id, NativeRunView view)
+	{
+		views_[id] = view;
+		if (auto watch = id in watches_)
+			(*watch).push(view);
+	}
+
+	bool isRunning(string id) const
+	{
+		return !gone_ && views_.get(id, NativeRunView.init).running;
+	}
+
+	void hostGone()
+	{
+		assert(!gone_);
+		gone_ = true;
+		foreach (watch; watches_.values)
+		{
+			watch.cancel();
+			auto view = views_.get(watch.id, NativeRunView.init);
+			watch.push(NativeRunView(false,
+				view.running ? NativeRunOutcome.failed : view.outcome, true));
+		}
+	}
+
+	Promise!void interruptThread(string threadId)
+	{
+		assert(views_[threadId].running);
+		return interrupt_(threadId);
+	}
+}
+
+package Promise!DriverHistory loadOpencodeChildHistory(OpencodeHttpClient client, SessionOutput output,
+	string id, string windowStart, const(bool[string]) delegate() reportedIds, const(bool[string]) delegate() liveIds)
+{
+	auto result = new Promise!DriverHistory;
+	output.sequence({
+		resolve().then({
+			if (client.closed)
+				throw new OpencodeHttpClosed;
+			auto live = liveIds ? liveIds() : null;
+			auto reported = reportedIds();
+			bool[string] before;
+			foreach (recordId; reported.byKey)
+				if (recordId !in live)
+					before[recordId] = true;
+			if (!windowStart.length && !before.length)
+				return resolve(DriverHistory.init);
+			auto published = reported.dup;
+			return fetchSessionRecords(client, id).then((JSONFragment[] records) {
+				auto translator = new OpencodeHistoryTranslator(true);
+				TranslatedEvent[] rows;
+				size_t prefix;
+				if (windowStart.length)
+				{
+					foreach (record; records)
+					{
+						const recordId = readJsonDiscriminator(record.json, "id");
+						enforce(recordId !in published,
+							"OpenCode pre-window record was published live: " ~ recordId);
+						rows ~= translator.translateRecord(record.json.idup);
+						++prefix;
+						if (recordId == windowStart)
+							break;
+					}
+					enforce(prefix && readJsonDiscriminator(records[prefix - 1].json, "id") == windowStart,
+						"OpenCode history lacks window start record: " ~ windowStart);
+				}
+				size_t end = prefix;
+				foreach (record; records[prefix .. $])
+				{
+					auto recordId = readJsonDiscriminator(record.json, "id");
+					auto translated = translator.translateRecord(record.json.idup);
+					if (recordId !in before && translated.length)
+						break;
+					before.remove(recordId);
+					rows ~= translated;
+					++end;
+				}
+				if (end > prefix)
+					enforce(idleMessageId(records[end - 1].json).length,
+						"OpenCode history follows inside an execution at record: "
+							~ readJsonDiscriminator(records[end - 1].json, "id"));
+				foreach (recordId; before.byKey)
+					throw new Exception("OpenCode previously published record lies outside history prefix: " ~ recordId);
+				return DriverHistory(rows);
+			});
+		}).then(&result.fulfill, (Exception error) {
+			if (isMissingSession(error, id))
+				result.fulfill(DriverHistory(missingResource: true));
+			else
+				result.reject(error);
+		}).ignoreResult();
+	});
+	return result;
+}
+
+/// History is the listing prefix that precedes the route's live window.
+/// The route publishes every in-window record from its first frame and
+/// reports its native record ID as the opaque live turn ID.
+package final class OpencodeChildRoute : AgentSession, PermissionPromptSession, LiveTurnSession
+{
+	mixin ResourceSessionCallbacks;
+	mixin OpencodeRouteIo;
+
+	private string id_;
+	private string windowStart_;
+	private OpencodeSessionFold fold_;
+	private SessionOutput output_;
+	private ReadinessQueue readiness_;
+	private SessionEnding ending_;
+	private InputStateObserver state_;
+	private OpencodeHttpClient delegate() client_;
+	private bool delegate() ownerInputClosed_;
+	private Promise!void delegate(string) interrupt_;
+	private void delegate(string) fail_;
+	private void delegate() onLeaseIdle_;
+	private Promise!void leaseExited_;
+	private void delegate(TranslatedEvent) sink_;
+	private void delegate(string) liveTurn_;
+	private void delegate(int) exited_;
+	private bool[string] reported_;
+	private bool detached_;
+
+	this(OpencodeSessionFold fold, string windowStart, SessionOutput output, OpencodeHttpClient delegate() client,
+		bool delegate() ownerInputClosed, Promise!void delegate(string) interrupt,
+		void delegate(string) fail, void delegate() onLeaseIdle, Promise!void leaseExited)
+	{
+		id_ = fold.sessionId;
+		windowStart_ = windowStart;
+		fold_ = fold;
+		output_ = output;
+		client_ = client;
+		ownerInputClosed_ = ownerInputClosed;
+		interrupt_ = interrupt;
+		fail_ = fail;
+		onLeaseIdle_ = onLeaseIdle;
+		leaseExited_ = leaseExited;
+		fold_.onPermissionAsked = &askPermission;
+		fold_.onPermissionReplied = (const ref PermissionRepliedData request, string) {
+			withdrawPermission(request.requestID);
+		};
+		readiness_.open();
+	}
+
+	package @property Promise!void leaseExited() { return leaseExited_; }
+
+	private @property OpencodeHttpClient client() { return client_(); }
+	private @property string path() { return "/api/session/" ~ id_; }
+	private @property auto onLeaseIdle() { return onLeaseIdle_; }
+	private @property bool permissionsAttached() { return !detached_; }
+	private static string routeCorrelation(string correlation) { return correlation; }
+
+	private void fail(string reason) { fail_(reason); }
+
+	private void failRequest(Exception error, string raw)
+	{
+		import cydo.agent.drivers.opencode.server : OpencodeHttpClosed;
+		if (!cast(OpencodeHttpClosed) error)
+			fail(raw.length ? error.msg ~ " — " ~ raw : error.msg);
+	}
+
+	void observeAdmission(ref const EventScopeEnvelope event) { observeEcho(event); }
+
+	bool dispatchNext()
+	{
+		if (inputClosed || posted_ || !queued_.length)
+			return false;
+		dispatchSubmission();
+		return true;
+	}
+
+	void executionEnded()
+	{
+		foreach (request; permissions_.keys)
+			withdrawPermission(request);
+		if (abandoned_)
+			abandoned_();
+	}
+
+	void publish(TranslatedEvent row, string recordId = null)
+	{
+		if (detached_)
+			return;
+		if (recordId.length && recordId !in reported_)
+		{
+			reported_[recordId] = true;
+			if (liveTurn_)
+				liveTurn_(recordId);
+		}
+		if (sink_)
+			sink_(row);
+	}
+
+	void closeInput(EndingCause cause, string reason = null)
+	{
+		if (ending_.begin(cause))
+		{
+			auto error = new Exception("OpenCode child input is closed");
+			readiness_.close(error);
+			rejectQueued(error);
+			ending_.notify(reason);
+			state_.update(inputState);
+		}
+	}
+
+	Promise!DriverHistory readHistory(string id, const(bool[string]) delegate() liveIds)
+	{
+		assert(id == id_);
+		return loadOpencodeChildHistory(client, output_, id, windowStart_, () => reported_, liveIds);
+	}
+
+	@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
+	@property void onInputStateChanged(void delegate() callback) { state_.bind(inputState, callback); }
+	Promise!void setModel(ModelChange change) { assert(0, "OpenCode children have no model control"); }
+	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,
+		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
+		MessageSource source = MessageSource.harness)
+	{
+		if (inputClosed)
+			return reject!AgentSubmissionReceipt(new Exception("OpenCode child input is closed"));
+		return queueSubmission(content, correlationId, () => null, source);
+	}
+	void invalidatePendingSubmittedMessages() {}
+	@property string imageInputRefusal() { return null; }
+	void interrupt() { interrupt_(id_).except(&failInterrupt).ignoreResult(); }
+	private void failInterrupt(Exception error) { failRequest(error, null); }
+	void signalScopeKill() { assert(0, "OpenCode children share the owner's process"); }
+	bool kill() { assert(0, "OpenCode children share the owner's process"); }
+	@property bool canKill() const { return false; }
+	@property string pauseUnavailable() const { return "OpenCode children share the owner's process"; }
+	void setFrozen(bool frozen) { assert(0, "OpenCode children share the owner's process"); }
+	@property bool frozen() const { return false; }
+	@property void onHeldReaped(void delegate() callback) {}
+	@property void onPauseAvailabilityChanged(void delegate() callback) {}
+	@property void onReaped(void delegate() callback) {}
+	@property string killScope() const { return null; }
+
+	void end(EndMode mode)
+	{
+		if (detached_)
+			return;
+		detached_ = true;
+		closeInput(EndingCause.requested);
+		if (auto submission = posted_)
+		{
+			posted_ = null;
+			submission.receipt.reject(new Exception("Task exited"));
+			output_.commit(submission.barrier);
+			output_.whenIdle(onLeaseIdle);
+		}
+		permissions_ = null;
+		if (exited_)
+			exited_(0);
+	}
+
+	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
+	@property void onNativeSessionStarted(void delegate(string) callback) {}
+	@property void onNativeSessionPersisted(void delegate(string) callback) {}
+	@property void onOutput(void delegate(TranslatedEvent) callback) { sink_ = callback; }
+	@property void onStderr(void delegate(string) callback) {}
+	@property string startupFailure() { return null; }
+	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
+	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
+	@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
+	@property void onExit(void delegate(int) callback) { exited_ = callback; }
+	private void delegate() abandoned_;
+	@property void onToolCallsAbandoned(void delegate() callback) { abandoned_ = callback; }
+	@property bool alive() { return !detached_; }
+	@property bool inputClosed() { return ending_.begun || ownerInputClosed_(); }
+	@property bool toolCallsSurviveStdinClose() { return true; }
+	@property const(BackgroundWork)[] backgroundWork() { return fold_.backgroundWork(); }
+	@property void onLiveTurn(void delegate(string) callback) { liveTurn_ = callback; }
+}
