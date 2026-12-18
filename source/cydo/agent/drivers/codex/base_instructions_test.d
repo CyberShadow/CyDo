@@ -104,3 +104,96 @@ unittest
 		assert(!patched.canFind(interactiveWaitSentence), slug ~ bumpHint);
 	}
 }
+
+version (linux)
+{
+	import ae.net.asockets : socketManager;
+	import cydo.agent.drivers.codex.base_instructions : runCodexModelCatalog;
+	import cydo.agent.process : DiagnosticTestLogger, SandboxInitLaunch;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+
+	@("Codex model catalog traces lifecycle and byte counts without tracing its payload")
+	unittest
+	{
+		import std.algorithm : any, canFind, count, startsWith;
+		import std.array : replicate;
+		import std.format : format;
+
+		enum markerHead = "catalog-payload-";
+		enum markerTail = "trace-sentinel";
+		enum marker = markerHead ~ markerTail;
+		enum guidance = "Wait once.";
+		enum head = `{"models":[{"slug":"fixture","base_instructions":"` ~ markerHead;
+		enum tail = " " ~ interactiveWaitSentence ~ `"}]}`;
+		enum paddingBytes = 256_000;
+		enum stdoutBytes = head.length + markerTail.length + 1 + paddingBytes + tail.length;
+		auto script = format(`printf '%%s%%s %%0%dd%%s' "$1" "$2" 0 "$3"`, paddingBytes);
+
+		auto previousLog = stdThreadLocalLog;
+		scope (exit) stdThreadLocalLog = previousLog;
+		auto log = new DiagnosticTestLogger(LogLevel.trace);
+		stdThreadLocalLog = log;
+
+		CodexModelCatalog catalog;
+		runCodexModelCatalog(SandboxInitLaunch([], ["sh", "-c", script, "test", head, markerTail, tail]))
+			.then((CodexModelCatalog result) { catalog = result; }, (Exception e) { assert(false, e.msg); })
+			.ignoreResult();
+		socketManager.loop();
+
+		assert(catalog !is null);
+		assert(catalog.agenticBaseInstructions("fixture", guidance)
+			== marker ~ " " ~ "0".replicate(paddingBytes) ~ " " ~ guidance);
+		assert(!log.messages.any!(msg => msg.canFind(marker) || msg.startsWith("[codex-models] <")));
+		assert(log.messages.any!(msg => msg.startsWith("agent process spawned: codex-models pid ")));
+		assert(log.messages.any!(msg => msg.startsWith("agent process exited: codex-models (")));
+		assert(log.messages.count!(msg => msg.startsWith("codex debug models exit:")) == 1);
+		assert(log.messages.canFind(format("codex debug models exit: status=0 stdout=%d bytes stderr=0 bytes",
+			stdoutBytes)));
+	}
+
+	@("Codex model catalog parse failure warns with only the first 256 bytes")
+	unittest
+	{
+		import std.algorithm : all, canFind;
+		import std.array : replicate;
+		import std.exception : collectException;
+		import std.format : format;
+		import std.string : replace;
+
+		enum head = "{\"models\":t\ninvalid-catalog-head ";
+		enum tail = " invalid-catalog-tail";
+		auto padding = "x".replicate(255 - head.length);
+		auto payload = head ~ padding ~ "\xC3\xA9" ~ "x".replicate(256) ~ tail;
+		auto parseError = collectException(new CodexModelCatalog(payload));
+		assert(parseError !is null && parseError.msg.canFind('\n'));
+
+		auto previousLog = stdThreadLocalLog;
+		scope (exit) stdThreadLocalLog = previousLog;
+		auto log = new DiagnosticTestLogger(LogLevel.warning);
+		stdThreadLocalLog = log;
+
+		Exception rejection;
+		runCodexModelCatalog(SandboxInitLaunch([], ["sh", "-c", `printf '%s' "$1"`, "test", payload]))
+			.then((CodexModelCatalog) { assert(false, "Invalid catalog fulfilled"); },
+				(Exception e) { rejection = e; }).ignoreResult();
+		socketManager.loop();
+
+		assert(rejection !is null && rejection.msg == parseError.msg);
+		auto expectedWarning = format("codex debug models output did not parse (%d bytes): %s; output starts: %s",
+			payload.length, parseError.msg.replace("\n", `\x0A`), head.replace("\n", `\x0A`) ~ padding ~ `\xC3`);
+		assert(log.messages == [expectedWarning]);
+		assert((cast(const(ubyte)[]) log.messages[0]).all!(b => b >= 0x20 && b <= 0x7E));
+	}
+
+	@("Codex model catalog rejects with status and stderr on non-zero exit")
+	unittest
+	{
+		Exception rejection;
+		runCodexModelCatalog(SandboxInitLaunch([], ["sh", "-c", "echo catalog-error >&2; exit 3"]))
+			.then((CodexModelCatalog) { assert(false, "Failed catalog command fulfilled"); },
+				(Exception e) { rejection = e; }).ignoreResult();
+		socketManager.loop();
+
+		assert(rejection !is null && rejection.msg == "codex debug models exited with status 3: catalog-error");
+	}
+}

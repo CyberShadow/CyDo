@@ -604,13 +604,14 @@ class AgentProcess
 
 	/// Spawn a child process with the given arguments and optional environment/workdir.
 	/// If noStdin is true, stdin is redirected from /dev/null (no Duplex needed).
-	/// If logName is non-empty, a LoggingAdapter is inserted above the framing adapter
-	/// to trace-log logical messages at the trace level.
+	/// logName labels the process in lifecycle logs and enables message tracing.
+	/// Set traceMessages to false to keep a labelled process's stdout and stdin
+	/// out of the trace when it carries bulk non-protocol output.
 	/// Closing input preserves stdout and stderr. rawStderr bypasses line buffering.
 	this(string[] args, string[string] env = null, string workDir = null, bool noStdin = false,
 		FramingMode mode = FramingMode.ndjson, string logName = null,
 		bool rawStderr = false,
-		ProcessPurpose purpose = ProcessPurpose.agent)
+		ProcessPurpose purpose = ProcessPurpose.agent, bool traceMessages = true)
 	{
 		SetupPhase phase;
 		int execStatusFd = -1, bwrapInfoFd = -1;
@@ -620,7 +621,7 @@ class AgentProcess
 			label = setupLabel(args, logName);
 			advanceSetupPhase(phase, SetupPhase.preparing);
 			initialize(args, Config.none, env, workDir, noStdin, mode, logName,
-				rawStderr, purpose, label, phase, execStatusFd, bwrapInfoFd);
+				rawStderr, purpose, traceMessages, label, phase, execStatusFd, bwrapInfoFd);
 		}
 		catch (Exception e)
 		{
@@ -632,7 +633,7 @@ class AgentProcess
 	this(SandboxInitLaunch launch, string[string] env = null, string workDir = null,
 		bool noStdin = false, FramingMode mode = FramingMode.ndjson, string logName = null,
 		bool rawStderr = false,
-		ProcessPurpose purpose = ProcessPurpose.agent)
+		ProcessPurpose purpose = ProcessPurpose.agent, bool traceMessages = true)
 	{
 		SetupPhase phase;
 		auto label = logName;
@@ -679,7 +680,7 @@ class AgentProcess
 					resourceLimits: launch.resourceLimits)) ~ command;
 				label = setupLabel(args, logName);
 				initialize(args, Config.inheritFDs, env, workDir, noStdin, mode, logName,
-					rawStderr, purpose, label, phase, fds[0], infoFds[0], launch.command[0], childFds);
+					rawStderr, purpose, traceMessages, label, phase, fds[0], infoFds[0], launch.command[0], childFds);
 			}
 			else
 			{
@@ -688,7 +689,7 @@ class AgentProcess
 				int execStatusFd = -1, bwrapInfoFd = -1;
 				label = setupLabel(args, logName);
 				initialize(args, Config.none, env, workDir, noStdin, mode, logName,
-					rawStderr, purpose, label, phase, execStatusFd, bwrapInfoFd);
+					rawStderr, purpose, traceMessages, label, phase, execStatusFd, bwrapInfoFd);
 			}
 		}
 		catch (Exception e)
@@ -720,7 +721,8 @@ class AgentProcess
 
 	private void initialize(string[] args, Config config, string[string] env, string workDir,
 		bool noStdin, FramingMode mode, string logName, bool rawStderr,
-		ProcessPurpose purpose, string label, ref SetupPhase phase, ref int execStatusFd, ref int bwrapInfoFd,
+		ProcessPurpose purpose, bool traceMessages, string label, ref SetupPhase phase,
+		ref int execStatusFd, ref int bwrapInfoFd,
 		string executable = null, int[] childFds = null)
 	{
 		if (purpose == ProcessPurpose.agent)
@@ -786,7 +788,7 @@ class AgentProcess
 			framedConn = new ConnectionAdapter(output);
 		else
 			framedConn = new LineBufferedAdapter(output, "\n");
-		stdoutLines = logName.length ? new LoggingAdapter(framedConn, logName) : framedConn;
+		stdoutLines = logName.length && traceMessages ? new LoggingAdapter(framedConn, logName) : framedConn;
 
 		auto stderrConn = new AgentReadPipe(takeFd(stderrFd));
 		scope (failure) stderrConn.disconnect("agent setup failed", DisconnectType.requested);
@@ -2108,6 +2110,25 @@ unittest
 	assert(signalLog.signals.length == 0, "Sent SIGTERM to a failed launch");
 	assert(exits == [127]);
 	assert(child.execFailure.get == ExecFailure(executable, ENOENT));
+}
+
+version (linux)
+@("AgentProcess traces raw stdout by default when labelled")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto log = new DiagnosticTestLogger(LogLevel.trace);
+	stdThreadLocalLog = log;
+
+	auto child = new AgentProcess(["sh", "-c", "printf trace-probe"], noStdin: true,
+		mode: FramingMode.raw, logName: "raw-trace-probe");
+	socketManager.loop();
+
+	assert(log.messages.canFind("[raw-trace-probe] < trace-probe"));
 }
 
 version (linux)
