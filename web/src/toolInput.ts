@@ -19,6 +19,27 @@ export function toolInput(block: Block): Record<string, unknown> {
   return tryParsePartialJson(block.text, requireClosedObjects);
 }
 
+export function blockToolCall(block: Block) {
+  return {
+    name: block.name ?? "",
+    toolServer: block.toolServer,
+    driver: block.driver,
+    input: toolInput(block),
+    ask:
+      block.ask || block.input != null
+        ? {
+            questions: block.ask?.questions,
+            answers:
+              block.completed && !block.denial ? block.ask?.answers : undefined,
+            comment:
+              block.completed && !block.denial ? block.ask?.comment : undefined,
+          }
+        : undefined,
+    result: block.completed ? block.result : undefined,
+    streaming: !block.completed,
+  };
+}
+
 /** Best-effort parse of an incomplete JSON string by closing open delimiters.
  *
  * Returns a valid object for any non-empty input (never null). When the input

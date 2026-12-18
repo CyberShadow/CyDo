@@ -70,6 +70,7 @@ import {
   operationResultKind,
   resolveResultKind,
   toolInputView,
+  toolResultDefaultOpen,
   toolViews,
 } from "./ToolCall";
 
@@ -539,6 +540,53 @@ describe("default visibility", () => {
     },
   );
 
+  it.each([
+    [
+      "before a result",
+      { message: "Sample question", tid: 12 },
+      undefined,
+      true,
+    ],
+    [
+      "after a result",
+      { message: "Sample question", tid: 12 },
+      makeResult({}, "Reply"),
+      true,
+    ],
+    ["with only a target", { tid: 12 }, undefined, false],
+  ] as const)(
+    "sets the CyDo Ask input default %s",
+    (_, input, result, open) => {
+      expect(
+        toolInputView("Ask", "cydo", undefined, input, {
+          streaming: false,
+          result,
+        }).inputOpen,
+      ).toBe(open);
+    },
+  );
+
+  it("opens WaitUntil input with an unconsumed argument", () => {
+    const view = toolInputView(
+      "WaitUntil",
+      "cydo",
+      undefined,
+      { command: "true", interval: 60, timeout: 120, extra: "value" },
+      { streaming: false },
+    );
+    expect(view.inputOpen).toBe(true);
+  });
+
+  it.each([
+    { input: { extra: "value" }, open: true },
+    { input: {}, open: false },
+  ])("sets the generic input default for $input", ({ input, open }) => {
+    const view = toolInputView("example", "fixture", undefined, input, {
+      streaming: false,
+    });
+    expect(view.inputOpen).toBe(open);
+  });
+
   describe.each([
     { label: "Claude", driver: "claude" },
     { label: "CyDo", toolServer: "cydo" },
@@ -552,6 +600,17 @@ describe("default visibility", () => {
       },
     ];
     const result = makeResult({}, "West");
+
+    it("opens pending questions when an unconsumed argument is present", () => {
+      const view = toolInputView(
+        "AskUserQuestion",
+        identity.toolServer,
+        identity.driver,
+        { questions, extra: "value" },
+        { streaming: false, ask: { questions } },
+      );
+      expect(view.inputOpen).toBe(true);
+    });
 
     function renderQuestion(root: HTMLDivElement, answer?: ToolResult) {
       roots.render(
@@ -963,6 +1022,21 @@ describe("default visibility", () => {
     return root;
   }
 
+  function resultDefault(
+    { name, driver, toolServer, sample }: ToolInputFixture,
+    result: ToolResult,
+    shell: Parameters<typeof toolResultDefaultOpen>[0]["shell"] = null,
+  ): boolean {
+    return toolResultDefaultOpen({
+      name,
+      driver,
+      toolServer,
+      input: sample,
+      result,
+      shell,
+    });
+  }
+
   function expectResultDefault(
     key: string,
     kind: ReturnType<typeof resolveResultKind>,
@@ -974,10 +1048,11 @@ describe("default visibility", () => {
     expect(resolveResultKind(toolViews[key], fixture.sample, result)).toBe(
       kind,
     );
-    expect(
+    const renderedOpen =
       renderResult(fixture, result).querySelector(".tool-result-container") !==
-        null,
-    ).toBe(visible);
+      null;
+    expect(renderedOpen).toBe(visible);
+    expect(resultDefault(fixture, result)).toBe(renderedOpen);
   }
 
   const childThreadId = "sample-child-thread";
@@ -1178,6 +1253,7 @@ describe("default visibility", () => {
     (toolResult, kind, visible) => {
       const fixture = resultFixture("cydo:WaitUntil");
       const result = makeResult({ toolResult }, "Waiting");
+      expect(resultDefault(fixture, result)).toBe(visible);
       expect(
         resolveResultKind(toolViews["cydo:WaitUntil"], fixture.sample, result),
       ).toBe(kind);
@@ -1552,6 +1628,36 @@ describe("default visibility", () => {
     },
   );
 
+  it("opens an Edit error by default", () => {
+    expect(
+      resultDefault(
+        resultFixture("claude/Edit"),
+        makeResult({ isError: true }, "Edit failed"),
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["diff output", { output: "diff", write: false }, false],
+    ["git object output", { output: "git-object", write: false }, false],
+    ["a write", { write: true }, false],
+    ["plan output", { output: "plan", write: false }, true],
+  ] as const)("sets the Bash result default for %s", (_, shell, open) => {
+    expect(
+      resultDefault(resultFixture("claude/Bash"), makeResult({}, "ok"), shell),
+    ).toBe(open);
+  });
+
+  it("opens a Bash background notice even for a write", () => {
+    const result = makeResult(
+      { toolResult: { stdout: "", backgroundTaskId: "task-1" } },
+      "Running in the background",
+    );
+    expect(
+      resultDefault(resultFixture("claude/Bash"), result, { write: true }),
+    ).toBe(true);
+  });
+
   const readOnly = makeResult(
     {
       toolResult: {
@@ -1577,7 +1683,9 @@ describe("default visibility", () => {
   it.each(["codex/commandExecution", "claude/Bash"])(
     "%s collapses a result with read-only command actions",
     (key) => {
-      const root = renderResult(resultFixture(key), readOnly);
+      const fixture = resultFixture(key);
+      expect(resultDefault(fixture, readOnly)).toBe(false);
+      const root = renderResult(fixture, readOnly);
       expect(root.querySelector(".tool-result-container")).toBeNull();
     },
   );
@@ -1585,10 +1693,12 @@ describe("default visibility", () => {
   it.each(["codex", "copilot"])(
     "%s keeps third-party MCP results with server-owned commandActions open",
     (driver) => {
-      const root = renderResult(
-        { ...resultFixture("fixture:collision_note", {}), driver },
-        readOnly,
-      );
+      const fixture = {
+        ...resultFixture("fixture:collision_note", {}),
+        driver,
+      };
+      expect(resultDefault(fixture, readOnly)).toBe(true);
+      const root = renderResult(fixture, readOnly);
       expect(root.querySelector(".tool-result-container")).not.toBeNull();
       expect(
         root.querySelector(".tool-result-container")?.textContent,
