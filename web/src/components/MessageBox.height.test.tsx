@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
-import type { ComponentChildren } from "preact";
+import { createRef, type ComponentChildren } from "preact";
 import { useMemo, useRef } from "preact/hooks";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { DevModeContext } from "../devMode";
+import type { DisplayMessage } from "../types";
 import { estimateHeight, type HeightModel } from "../messageHeight";
 import {
   MessageListHeightContext,
@@ -9,7 +11,11 @@ import {
   useListWidth,
 } from "../messageHeightCache";
 import { actStep, ownedRoots } from "../test-support/preactAct";
+import { AssistantMessage } from "./AssistantMessage";
+import { toolViews } from "./ToolCall";
 import { MessageBox } from "./MessageBox";
+import { MessageList } from "./MessageList";
+import { withTaskLinks } from "../test-support/taskLinks";
 
 const roots = ownedRoots();
 const wide = 800;
@@ -331,4 +337,264 @@ it("stops recording after summary activation, even after another unskip", async 
   expect(TestResizeObserver.instance.observed.has(row)).toBe(false);
   await TestResizeObserver.instance.deliver(resize(row, wide, 250));
   expectHint(render(1), measured);
+});
+
+it("leaves a click-expanded turn result without an inline size at an observed list width", async () => {
+  const root = roots.create();
+  const resultData = {
+    subtype: "success",
+    isError: false,
+    numTurns: 1,
+    durationMs: 0,
+    result: "Turn result",
+    usage: { input_tokens: 0, output_tokens: 0 },
+  };
+  roots.render(
+    withTaskLinks(
+      <MessageList
+        taskTid={1}
+        taskUuid="result-height"
+        containerRef={createRef()}
+        messages={[
+          { id: "success", type: "result", content: [], resultData },
+          {
+            id: "failure",
+            type: "result",
+            content: [],
+            resultData: {
+              ...resultData,
+              subtype: "error_during_execution",
+              isError: true,
+            },
+          },
+        ]}
+        replacementEvents={new Map()}
+        isProcessing={false}
+        bandStatus=""
+      />,
+    ),
+    root,
+  );
+
+  const list = root.querySelector(".message-list-inner")!;
+  expect(TestResizeObserver.instance.observed.has(list)).toBe(true);
+  await TestResizeObserver.instance.deliver(resize(list, wide));
+  expect(
+    root.querySelector<HTMLElement>(".result-message.result-error")!.style
+      .containIntrinsicSize,
+  ).toMatch(/^auto [1-9]\d*px$/);
+
+  expect(root.querySelector(".result-message.result-success")).toBeNull();
+  const divider = root.querySelector<HTMLElement>(
+    ".result-divider.result-success",
+  )!;
+  await actStep(() => {
+    divider.click();
+  });
+
+  const opened = root.querySelector<HTMLElement>(
+    ".result-message.result-success",
+  )!;
+  expect(opened.querySelector(".result-text")?.textContent).toBe("Turn result");
+  expect(opened.style.containIntrinsicSize).toBe("");
+});
+
+it.each([
+  "system",
+  "parse_error headline",
+  "parse_error details",
+  "stderr",
+  "result",
+] as const)("sizes cold %s rows from their wrapped text", async (kind) => {
+  const root = roots.create();
+  const message = (id: string, text: string): DisplayMessage => {
+    if (kind === "result") {
+      return {
+        id,
+        type: "result",
+        content: [],
+        resultData: {
+          subtype: "error_during_execution",
+          isError: true,
+          numTurns: 1,
+          durationMs: 0,
+          result: text,
+          usage: { input_tokens: 0, output_tokens: 0 },
+        },
+      };
+    }
+    return {
+      id,
+      type: "system",
+      subtype:
+        kind === "stderr"
+          ? "stderr"
+          : kind === "system"
+            ? undefined
+            : "parse_error",
+      content: [
+        {
+          type: "text",
+          text:
+            kind === "parse_error details"
+              ? `Protocol parse error\n${text}`
+              : text,
+        },
+      ],
+    };
+  };
+  const wrapped = "0123456789".repeat(31);
+  roots.render(
+    <DevModeContext.Provider value={true}>
+      {withTaskLinks(
+        <MessageList
+          taskTid={1}
+          taskUuid={`cold-${kind}`}
+          containerRef={createRef()}
+          messages={[message("short", "one line"), message("wrapped", wrapped)]}
+          replacementEvents={new Map()}
+          isProcessing={false}
+          bandStatus=""
+        />,
+      )}
+    </DevModeContext.Provider>,
+    root,
+  );
+
+  const list = root.querySelector(".message-list-inner")!;
+  function hint(id: string) {
+    const row = root.querySelector<HTMLElement>(`#msg-${id} .message`)!;
+    const hint = row.style.containIntrinsicSize;
+    expect(hint).toMatch(/^auto [1-9]\d*px$/);
+    return Number(hint.slice(5, -2));
+  }
+
+  await TestResizeObserver.instance.deliver(resize(list, wide));
+  const wideGrowth = hint("wrapped") - hint("short");
+  await TestResizeObserver.instance.deliver(resize(list, narrow));
+  const narrowGrowth = hint("wrapped") - hint("short");
+
+  // At 800px, three lines fit the long text. Result text uses 22.5px
+  // lines, while the preformatted text uses 18px lines.
+  expect(wideGrowth).toBe(kind === "result" ? 45 : 36);
+  // At 400px, the monospace text takes seven lines.
+  if (kind === "result") {
+    expect(narrowGrowth).toBeGreaterThan(wideGrowth);
+  } else {
+    expect(narrowGrowth).toBe(108);
+  }
+});
+
+it("gives standalone stderr the same cold hint for the same printed text", async () => {
+  const root = roots.create();
+  const plain = "warning ".repeat(120);
+  const colored = "\x1b[38;2;120;150;225mwarning\x1b[0m ".repeat(120);
+  const messages: DisplayMessage[] = [plain, colored].map((text, index) => ({
+    id: `stderr-${index}`,
+    type: "system",
+    subtype: "stderr",
+    content: [{ type: "text", text }],
+  }));
+
+  roots.render(
+    <DevModeContext.Provider value={true}>
+      {withTaskLinks(
+        <MessageList
+          taskTid={1}
+          taskUuid="stderr-ansi-height"
+          containerRef={createRef()}
+          messages={messages}
+          replacementEvents={new Map()}
+          isProcessing={false}
+          bandStatus=""
+        />,
+      )}
+    </DevModeContext.Provider>,
+    root,
+  );
+
+  const list = root.querySelector(".message-list-inner")!;
+  await TestResizeObserver.instance.deliver(resize(list, 368));
+  const rows = [...root.querySelectorAll<HTMLElement>(".stderr-message")];
+  expect(rows.map((row) => row.querySelector("pre")?.textContent)).toEqual([
+    plain,
+    plain,
+  ]);
+  const [plainHint, coloredHint] = rows.map(
+    (row) => row.style.containIntrinsicSize,
+  );
+  expect(plainHint).toMatch(/^auto [1-9]\d*px$/);
+  expect(coloredHint).toBe(plainHint);
+});
+
+function UnregisteredToolBody() {
+  return <div>Unregistered tool body</div>;
+}
+
+function mountAssistantWithUnregisteredTool() {
+  const block = {
+    type: "tool_use",
+    itemId: "tool",
+    creationOrder: 1,
+    completed: true,
+    text: "",
+    name: "HeightFallback",
+    driver: "claude",
+    input: {},
+  } as const;
+  const content = [
+    {
+      type: "text" as const,
+      itemId: "text",
+      creationOrder: 0,
+      completed: true,
+      text: "Assistant text",
+    },
+    block,
+  ];
+  const root = roots.create();
+  const views = toolViews as Record<string, (typeof toolViews)[string]>;
+  views["claude/HeightFallback"] = {
+    input: () => ({ body: <UnregisteredToolBody /> }),
+    result: "confirmation",
+  };
+  try {
+    roots.render(
+      <List taskUuid="unregistered-height-tool">
+        {withTaskLinks(
+          <AssistantMessage
+            message={{ id: "assistant", type: "assistant", content }}
+            resolvedBlocks={content}
+          />,
+        )}
+      </List>,
+      root,
+    );
+    return root;
+  } finally {
+    delete views["claude/HeightFallback"];
+  }
+}
+
+it("uses the CSS fallback and skips observation for an unregistered tool body in production", async () => {
+  vi.stubEnv("MODE", "production");
+  try {
+    const root = mountAssistantWithUnregisteredTool();
+    const list = root.firstElementChild!;
+    const row = root.querySelector<HTMLElement>(".message")!;
+    expect(row.textContent).toContain("Unregistered tool body");
+    expect(TestResizeObserver.instance.observed.has(list)).toBe(true);
+    await TestResizeObserver.instance.deliver(resize(list, wide));
+    expect(row.style.containIntrinsicSize).toBe("");
+    await setSkipped(row, false);
+    expect(TestResizeObserver.instance.observed.has(row)).toBe(false);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it("names an unregistered tool body when estimating in test mode", () => {
+  expect(mountAssistantWithUnregisteredTool).toThrow(
+    "no height model for <UnregisteredToolBody>",
+  );
 });

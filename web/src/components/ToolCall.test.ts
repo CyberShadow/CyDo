@@ -18,11 +18,15 @@ import {
 } from "../lib/fileChanges";
 import {
   applyPatchCompetingAliases,
+  opencodeMultiFilePatch,
   opencodeRenamePatch,
   toolInputFixtures,
   type ToolInputFixture,
 } from "../test-support/toolInputFixtures";
-import { opencodeShellExit } from "../test-support/toolResultFixtures";
+import {
+  opencodeEditResult,
+  opencodeShellExit,
+} from "../test-support/toolResultFixtures";
 import { LocalFileContext } from "./LocalFileContext";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { act } from "preact/test-utils";
@@ -3508,35 +3512,7 @@ describe("tool input views", () => {
 
   it("uses the successful OpenCode edit's recorded patch", () => {
     const fixture = toolInputFixtures["opencode/edit"]!;
-    // session.tool.success for toolu_mock_00004 in tests/data/opencode/write-edit.sse.ndjson.
-    const result = makeResult(
-      {
-        toolResult: {
-          files: [
-            {
-              file: "notes.txt",
-              patch: [
-                "Index: notes.txt",
-                "===================================================================",
-                "--- notes.txt",
-                "+++ notes.txt",
-                "@@ -1,1 +1,1 @@",
-                "-hello world",
-                "\\ No newline at end of file",
-                "+hello opencode",
-                "\\ No newline at end of file",
-                "",
-              ].join("\n"),
-              status: "modified",
-              additions: 1,
-              deletions: 1,
-            },
-          ],
-          truncated: false,
-        },
-      },
-      "Edited notes.txt (1 replacement)",
-    );
+    const result = makeResult(opencodeEditResult);
     const root = roots.create();
     renderInput(root, { ...fixture, ctx: { streaming: false, result } });
     const patch = root.querySelector("pre.write-content")?.textContent;
@@ -3592,10 +3568,8 @@ describe("tool input views", () => {
 
     it("renders each file of a multi-file patch in input order", () => {
       const root = roots.create();
-      const add = "*** Add File: new.txt\n+new file";
-      const move =
-        "*** Update File: before.txt\n*** Move to: after.txt\n@@\n unchanged";
-      renderInput(root, fixture, { patchText: wrapPatch(`${add}\n${move}`) });
+      const { add, move, patchText } = opencodeMultiFilePatch;
+      renderInput(root, fixture, { patchText });
 
       expect(root.querySelector(".tool-subtitle")?.textContent).toBe("2 files");
       const rows = [...root.querySelectorAll(".filechange-change")];

@@ -1,3 +1,10 @@
+import { useMemo } from "preact/hooks";
+import {
+  markdownSegments,
+  messageInset,
+  proseStyle,
+  type HeightModel,
+} from "../messageHeight";
 import type { HookOutput } from "../types";
 import { MessageBox } from "./MessageBox";
 import { Markdown } from "./Markdown";
@@ -13,9 +20,25 @@ export function TaskDiagnosticView({
   body: string;
   hookOutput?: HookOutput;
 }) {
+  const height = useMemo<HeightModel | undefined>(
+    () =>
+      severity === "info"
+        ? {
+            inset: messageInset,
+            segments: [
+              { kind: "fixed", px: 20 },
+              ...markdownSegments(body, proseStyle, "chat"),
+            ],
+          }
+        : undefined,
+    [body, severity],
+  );
   if (severity === "info")
     return (
-      <MessageBox class="system-status-message diagnostic-message diagnostic-info">
+      <MessageBox
+        class="system-status-message diagnostic-message diagnostic-info"
+        height={height}
+      >
         <div class="system-message-label">{subject}</div>
         <Markdown text={body} />
       </MessageBox>

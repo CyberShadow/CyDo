@@ -86,6 +86,16 @@ export const opencodeRenamePatch = {
   },
 };
 
+const opencodeAddSection = "*** Add File: new.txt\n+new file";
+const opencodeMoveSection =
+  "*** Update File: before.txt\n*** Move to: after.txt\n@@\n unchanged";
+
+export const opencodeMultiFilePatch = {
+  add: opencodeAddSection,
+  move: opencodeMoveSection,
+  patchText: `*** Begin Patch\n${opencodeAddSection}\n${opencodeMoveSection}\n*** End Patch`,
+};
+
 const shell = {
   command: "echo sample-command",
   description: "Sample shell description",

@@ -22,7 +22,7 @@ interface AnnotatedSpan extends Pick<ThemedToken, "color" | "fontStyle"> {
 }
 
 /** Split a diffLines change value into individual line strings. */
-function splitChangeLines(value: string): string[] {
+export function splitChangeLines(value: string): string[] {
   return Array.from(splitOutputRows(value), (row) => row.text);
 }
 

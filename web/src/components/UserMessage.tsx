@@ -1,4 +1,18 @@
+import { useMemo } from "preact/hooks";
 import { draftImageUrl } from "../draftImages";
+import {
+  imageAllowance,
+  imageSegment,
+  markdownSegments,
+  multipartItemGap,
+  multipartItemPadding,
+  plainSegments,
+  proseStyle,
+  userMessageInset,
+  userTextStyle,
+  type HeightModel,
+  type Segment,
+} from "../messageHeight";
 import { useDevMode } from "../devMode";
 import { renderedUserContentTypes } from "../toolResultFields";
 import { ExtraFields } from "./ExtraFields";
@@ -33,25 +47,62 @@ export function UserImage({
 
 export function UserMessage({ message, tid, onRecall }: Props) {
   const devMode = useDevMode();
-  const textParts: string[] = [];
-  const imageBlocks: Array<{ data: string; media_type: string }> = [];
+  const { textParts, imageBlocks, isMultipart, usesMarkdown, height } =
+    useMemo(() => {
+      const textParts: string[] = [];
+      const imageBlocks: Array<{ data: string; media_type: string }> = [];
 
-  for (const block of message.content) {
-    if (block.type === "text" && typeof block.text === "string") {
-      textParts.push(block.text);
-    } else if (
-      block.type === "image" &&
-      typeof (block as Record<string, unknown>).data === "string"
-    ) {
-      imageBlocks.push(
-        block as unknown as { data: string; media_type: string },
-      );
-    }
-  }
+      for (const block of message.content) {
+        if (block.type === "text" && typeof block.text === "string") {
+          textParts.push(block.text);
+        } else if (
+          block.type === "image" &&
+          typeof (block as Record<string, unknown>).data === "string"
+        ) {
+          imageBlocks.push(
+            block as unknown as { data: string; media_type: string },
+          );
+        }
+      }
 
-  const isMultipart = textParts.length > 1;
-  const usesMarkdown =
-    message.isSynthetic || message.parentToolUseId || message.isCompactSummary;
+      const isMultipart = textParts.length > 1;
+      const usesMarkdown =
+        message.isSynthetic ||
+        message.parentToolUseId ||
+        message.isCompactSummary;
+      const segments: Segment[] = [];
+      if (message.outboxRow) {
+        segments.push({ kind: "fixed", px: 24 });
+        if (tid !== undefined && message.outboxRow.images.length) {
+          segments.push({
+            kind: "fixed",
+            px: 8 + message.outboxRow.images.length * (imageAllowance + 4),
+          });
+        }
+      }
+      if (imageBlocks.length) segments.push({ kind: "fixed", px: 8 });
+      for (const image of imageBlocks) {
+        segments.push(imageSegment(image), { kind: "fixed", px: 4 });
+      }
+      if (isMultipart) {
+        segments.push({
+          kind: "fixed",
+          px:
+            multipartItemPadding * textParts.length +
+            multipartItemGap * (textParts.length - 1),
+        });
+      }
+      for (const text of textParts) {
+        if (text || isMultipart)
+          segments.push(
+            ...(usesMarkdown
+              ? markdownSegments(text, proseStyle, "chat")
+              : plainSegments(text, userTextStyle)),
+          );
+      }
+      const height: HeightModel = { inset: userMessageInset, segments };
+      return { textParts, imageBlocks, isMultipart, usesMarkdown, height };
+    }, [message, tid]);
 
   const ackClass =
     message.ackState !== undefined ? ` ack-${message.ackState}` : "";
@@ -63,6 +114,7 @@ export function UserMessage({ message, tid, onRecall }: Props) {
 
   return (
     <MessageBox
+      height={height}
       class={`user-message${ackClass}${pendingClass}${
         isMultipart ? " multipart-user-message" : ""
       }${

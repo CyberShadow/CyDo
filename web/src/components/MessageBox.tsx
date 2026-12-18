@@ -121,6 +121,8 @@ export function MessageBox({
       {...rest}
     >
       <HighlightGateContext.Provider value={parentGate && !skipped}>
+        {/* Nested boxes keep their CSS fallback. In a sub-agent list shorter
+            than its cap, a child's unskip can briefly resize the outer row. */}
         <MessageRowContext.Provider value={null}>
           {children}
         </MessageRowContext.Provider>

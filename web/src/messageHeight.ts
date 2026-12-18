@@ -1,3 +1,4 @@
+import { isHeicType } from "./imageSniff";
 import { markdownBreaks, type MarkdownMode } from "./lib/markdownParser";
 import {
   markdownInlineMetrics,
@@ -19,9 +20,15 @@ type HeightCap = number | "half-viewport";
 export type Segment =
   | { kind: "fixed"; px: number }
   | ({ kind: "wrapped"; lines: readonly number[] } & TextStyle)
+  | ({ kind: "pre-wrapped"; lines: readonly (readonly number[])[] } & TextStyle)
   | ({ kind: "mono"; lines: number } & MonoStyle)
   | { kind: "capped"; model: HeightModel; chrome: number; cap: HeightCap }
-  | { kind: "image"; width: number; height: number };
+  | { kind: "image"; width: number; height: number }
+  | {
+      kind: "inline-flow";
+      items: readonly { width: number; height: number }[];
+      gap: number;
+    };
 
 export type HeightModel = { inset: number; segments: readonly Segment[] };
 
@@ -40,11 +47,12 @@ export const thinkingStyle: TextStyle = {
   inset: 16,
   blankLine: 7.5,
 };
+// Plain users use the 15px UI font at a 1.2 line height.
 export const userTextStyle: TextStyle = {
-  lineHeight: 19.2,
-  charWidth: 7.3,
+  lineHeight: 18,
+  charWidth: 6.8,
   inset: 0,
-  blankLine: 19.2,
+  blankLine: 18,
 };
 export const toolMonoStyle: MonoStyle = { lineHeight: 18, chrome: 0 };
 export const toolHeaderHeight = 38;
@@ -53,6 +61,18 @@ export const imageAllowance = 180;
 export const multipartItemPadding = 24;
 export const multipartItemGap = 4;
 export const toolResultCap = 400;
+
+export function imageSegment(image: Record<string, unknown>): Segment {
+  const { width, height, media_type } = image;
+  if (typeof media_type === "string" && isHeicType(media_type))
+    return { kind: "fixed", px: 20 };
+  return typeof width === "number" &&
+    width > 0 &&
+    typeof height === "number" &&
+    height > 0
+    ? { kind: "image", width, height }
+    : { kind: "fixed", px: imageAllowance };
+}
 
 function modelHeight(
   model: HeightModel,
@@ -70,8 +90,38 @@ function modelHeight(
         const available = Math.max(1, width - segment.inset);
         for (const chars of segment.lines) {
           height += chars
-            ? Math.ceil((chars * segment.charWidth) / available) *
+            ? Math.max(1, Math.ceil((chars * segment.charWidth) / available)) *
               segment.lineHeight
+            : segment.blankLine;
+        }
+        break;
+      }
+      case "pre-wrapped": {
+        const columns = Math.max(
+          1,
+          Math.floor((width - segment.inset) / segment.charWidth),
+        );
+        for (const words of segment.lines) {
+          let lines = 1;
+          let used = 0;
+          for (let i = 0; i < words.length; i += 2) {
+            const gap = words[i]!;
+            const word = words[i + 1]!;
+            if (used > 0 && used + gap + word > columns) {
+              lines++;
+              used = 0;
+            } else {
+              used += gap;
+            }
+            const overflow = Math.max(
+              0,
+              Math.ceil((used + word) / columns) - 1,
+            );
+            lines += overflow;
+            used += word - overflow * columns;
+          }
+          height += words.length
+            ? lines * segment.lineHeight
             : segment.blankLine;
         }
         break;
@@ -89,6 +139,22 @@ function modelHeight(
             segment.cap === "half-viewport" ? viewportHeight / 2 : segment.cap,
           );
         break;
+      case "inline-flow": {
+        let used = 0;
+        let rowHeight = 0;
+        for (const item of segment.items) {
+          const itemWidth = Math.min(item.width, width);
+          if (used && used + segment.gap + itemWidth > width) {
+            height += rowHeight + segment.gap;
+            used = 0;
+            rowHeight = 0;
+          }
+          used += (used ? segment.gap : 0) + itemWidth;
+          rowHeight = Math.max(rowHeight, item.height);
+        }
+        height += rowHeight;
+        break;
+      }
       case "image":
         height += Math.min(
           400,
@@ -108,14 +174,39 @@ export function estimateHeight(
   return Math.round(modelHeight(model, listWidth, viewportHeight));
 }
 
-export function plainSegments(text: string, style: TextStyle): Segment[] {
+export function plainSegments(
+  text: string,
+  style: TextStyle,
+  cap?: number,
+): Segment[] {
+  // Even an infinitely wide pane needs one display line per source line.
+  const limit =
+    cap === undefined
+      ? undefined
+      : Math.ceil(cap / Math.min(style.lineHeight, style.blankLine));
   return [
     {
       ...style,
       kind: "wrapped",
-      lines: text.split("\n").map((line) => line.length),
+      lines: text.split("\n", limit).map((line) => line.length),
     },
   ];
+}
+
+// A pre-wrapped command prefers whitespace breaks before splitting a long word.
+export function preWrappedSegment(text: string, style: TextStyle): Segment {
+  return {
+    ...style,
+    kind: "pre-wrapped",
+    lines: text
+      .split("\n")
+      .map((line) =>
+        Array.from(line.matchAll(/([ \t]*)([^ \t]+)/g), ([, gap, word]) => [
+          gap!.replaceAll("\t", "        ").length,
+          word!.length,
+        ]).flat(),
+      ),
+  };
 }
 
 const tableDelimiter = /^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?$/;
@@ -348,9 +439,9 @@ const devBlockModels = new WeakMap<Block, Segment[]>();
 
 export function blockSegments(
   block: Block,
-  toolSegments: (block: Block) => Segment[],
+  toolSegments: (block: Block) => Segment[] | null,
   devMode = false,
-): Segment[] {
+): Segment[] | null {
   if (block.type === "tool_use") return toolSegments(block);
   const memo =
     block.type === "unrecognized" && devMode ? devBlockModels : blockModels;
@@ -384,7 +475,14 @@ export function blockSegments(
       break;
     case "unrecognized":
       segments = devMode
-        ? [monoSegment(block.text, { ...toolMonoStyle, chrome: 24 })]
+        ? [
+            { kind: "fixed", px: 24 },
+            ...plainSegments(block.text, {
+              ...userTextStyle,
+              charWidth: 7.3,
+              inset: 16,
+            }),
+          ]
         : [];
       break;
     default:

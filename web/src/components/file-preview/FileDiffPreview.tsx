@@ -4,7 +4,11 @@ import {
   renderHighlightedSource,
   useHighlight,
 } from "../../highlight";
-import { selectFileDiffViews, type FileDiffSource } from "../../lib/fileDiff";
+import {
+  fileDiffSourcePreview,
+  selectFileDiffViews,
+  type FileDiffSource,
+} from "../../lib/fileDiff";
 import { CodePre } from "../CopyButton";
 import { DiffView, HunkDiffView } from "../diff/DiffView";
 import { DiffWithToggle } from "../diff/DiffWithToggle";
@@ -46,22 +50,20 @@ export function FileDiffPreview({
       />
     );
   } else {
+    const sourcePreview = fileDiffSourcePreview(source);
     let sourceView: JSX.Element;
-    if (source.kind === "patch") {
-      sourceView = <PatchSource text={source.patchText} />;
-    } else if (
-      source.kind === "fragments" ||
-      (source.kind === "texts" && !source.hunks)
-    ) {
+    if (sourcePreview.kind === "patch") {
+      sourceView = <PatchSource text={sourcePreview.patchText} />;
+    } else if (sourcePreview.kind === "fragments") {
       sourceView = (
         <DiffView
-          oldStr={source.oldText}
-          newStr={source.newText}
+          oldStr={sourcePreview.oldText}
+          newStr={sourcePreview.newText}
           filePath={path}
         />
       );
     } else {
-      sourceView = <HunkDiffView hunks={source.hunks!} filePath={path} />;
+      sourceView = <HunkDiffView hunks={sourcePreview.hunks} filePath={path} />;
     }
     const rendered = selectFileDiffViews(path, source);
     if (!rendered) {

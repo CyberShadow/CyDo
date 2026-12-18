@@ -129,7 +129,11 @@ function hasStyleProps(style: AnsiStyle): boolean {
 }
 
 export function hasAnsi(text: string): boolean {
-  return text.includes("\x1b[");
+  return text.includes("\x1b[") || text.includes("\x1b]");
+}
+
+export function stripAnsi(text: string): string {
+  return hasAnsi(text) ? text.replace(ESCAPE_RE, "") : text;
 }
 
 export function renderAnsi(text: string): h.JSX.Element {

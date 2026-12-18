@@ -17,8 +17,7 @@ function extractStructuredDiffText(content: string): string {
   return content;
 }
 
-export function DiffResult({ content }: { content: string }) {
-  const { tokens, pending } = useHighlight(content, "diff");
+export function structuredDiffResult(content: string) {
   const structuredContent = extractStructuredDiffText(content);
   const sections = parseApplyPatchSections(structuredContent);
 
@@ -59,9 +58,16 @@ export function DiffResult({ content }: { content: string }) {
     );
   }
 
+  return null;
+}
+
+export function DiffResult({ content }: { content: string }) {
+  const { tokens, pending } = useHighlight(content, "diff");
   return (
-    <ResultPre content={content} class={highlightClass(pending)}>
-      {renderHighlightedSource(content, tokens)}
-    </ResultPre>
+    structuredDiffResult(content) ?? (
+      <ResultPre content={content} class={highlightClass(pending)}>
+        {renderHighlightedSource(content, tokens)}
+      </ResultPre>
+    )
   );
 }

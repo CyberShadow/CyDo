@@ -1,3 +1,26 @@
+import { diffLines } from "diff";
+import { splitChangeLines } from "./diff/DiffView";
+import {
+  fixed,
+  sized,
+  walkHeight,
+  type WalkContext,
+  type Layout,
+} from "../vnodeHeight";
+import { fileDiffSourcePreview, type FileDiffSource } from "../lib/fileDiff";
+import { DiffWithToggle } from "./diff/DiffWithToggle";
+import { blockToolCall } from "../toolInput";
+import {
+  imageSegment,
+  markdownSegments,
+  plainSegments,
+  preWrappedSegment,
+  proseStyle,
+  toolHeaderHeight,
+  toolResultCap,
+  toolResultHeaderHeight,
+  type Segment,
+} from "../messageHeight";
 import { useLayoutExternalStore } from "../useLayoutExternalStore";
 import { useTaskStore } from "../useTaskStore";
 import { lineageLookup } from "../taskProjections";
@@ -28,6 +51,7 @@ import type {
   TaskResourceKind,
 } from "../generated/protocol";
 import type {
+  Block,
   ItemEnrichment,
   NativeTaskRun,
   TaskState,
@@ -55,7 +79,7 @@ import {
   langFromPath,
   renderHighlightedRow,
 } from "../highlight";
-import { hasAnsi, renderAnsi } from "../ansi";
+import { hasAnsi, renderAnsi, stripAnsi } from "../ansi";
 import { Markdown } from "./Markdown";
 import {
   LocalFileContext,
@@ -64,14 +88,14 @@ import {
 } from "./LocalFileContext";
 import { useTidProjection } from "../useTaskStore";
 import { ContextDisclosure } from "./ContextDisclosure";
-import { CodePre } from "./CopyButton";
+import { CodePre, CopyButton } from "./CopyButton";
 import checkIcon from "../icons/check.svg?raw";
 import errorIcon from "../icons/error.svg?raw";
 import pauseIcon from "../icons/pause.svg?raw";
 import questionIcon from "../icons/question.svg?raw";
 import { applyClaudeEdit } from "../lib/claudeEdit";
 import { FileDiffPreview } from "./file-preview/FileDiffPreview";
-import { DiffResult } from "./diff/DiffResult";
+import { DiffResult, structuredDiffResult } from "./diff/DiffResult";
 import { ResultImages } from "./ResultImages";
 import { ResultPre } from "./ResultPre";
 import {
@@ -83,6 +107,7 @@ import { SourceNodeView } from "./SourceNodeView";
 import { PathDisplay } from "./PathDisplay";
 import {
   ApplyPatchChanges,
+  ApplyPatchFallback,
   FileChangePathDisplay,
   FileChangeRow,
   ViewFileButton,
@@ -623,6 +648,23 @@ function parseAgyReadFileResult(content: string): ParsedReadRow[] | null {
   });
 }
 
+function readResultRows(
+  content: string,
+  stripLineNumberGutter: boolean,
+  parsedRows?: ParsedReadRow[],
+) {
+  // Claude Read uses arrow or tab gutters; Copilot view uses dotted numbers.
+  return (
+    parsedRows ??
+    Array.from(splitOutputRows(content), ({ text, terminator }) => {
+      const prefix = stripLineNumberGutter
+        ? (text.match(/^(?:[^\S\r\n]*\d+[\u2192\t]|\d+\.[^\S\r\n])/)?.[0] ?? "")
+        : "";
+      return { prefix, code: text.slice(prefix.length), terminator };
+    })
+  );
+}
+
 function ReadResult({
   content,
   filePath,
@@ -637,16 +679,7 @@ function ReadResult({
   const format = detectRenderableFormat(filePath);
   const lang = langFromPath(filePath);
 
-  // Claude Read uses arrow or tab gutters; Copilot view uses dotted numbers.
-  const parsed =
-    parsedRows ??
-    Array.from(splitOutputRows(content), ({ text, terminator }) => {
-      const prefix = stripLineNumberGutter
-        ? (text.match(/^(?:[^\S\r\n]*\d+[\u2192\t]|\d+\.[^\S\r\n])/)?.[0] ?? "")
-        : "";
-      return { prefix, code: text.slice(prefix.length), terminator };
-    });
-
+  const parsed = readResultRows(content, stripLineNumberGutter, parsedRows);
   const codeOnly = parsed
     .map(({ code, terminator }) => code + terminator)
     .join("");
@@ -813,7 +846,13 @@ function TaskSpecsInput({
     childTid: number | undefined;
   })[];
 }) {
-  const { taskTypes } = useTaskRoutes();
+  return taskSpecsTree(tasks, useTaskRoutes().taskTypes);
+}
+
+function taskSpecsTree(
+  tasks: Parameters<typeof TaskSpecsInput>[0]["tasks"],
+  taskTypes: ReturnType<typeof useTaskRoutes>["taskTypes"],
+) {
   return (
     <Fragment>
       {tasks.map(({ taskType, description, prompt, rest, index, childTid }) => (
@@ -1221,6 +1260,10 @@ export function formatCydoTaskResultItem(item: Record<string, unknown>): {
   return { fields: rest, text };
 }
 
+function genericFieldText(value: unknown): string {
+  return text(value) ?? JSON.stringify(value, null, 2);
+}
+
 function formatGenericInput(
   input: Record<string, unknown>,
   children?: ComponentChildren,
@@ -1230,7 +1273,7 @@ function formatGenericInput(
     <div class="tool-input-formatted">
       {entries.map(([k, v]) => {
         const visibleText = text(v);
-        const str = visibleText ?? JSON.stringify(v, null, 2);
+        const str = genericFieldText(v);
         const isMultiline = str.includes("\n");
         const isPath = k === "cwd" && visibleText !== undefined && !isMultiline;
         return (
@@ -3112,24 +3155,29 @@ function SmartResultPre({
   );
 }
 
+function displayedResultText(content: ToolResultContent): string {
+  if (!Array.isArray(content))
+    return typeof content === "string"
+      ? content
+      : JSON.stringify(content, null, 2);
+  return content
+    .filter((block) => block.type === "text" && block.text)
+    .map((block) => block.text!)
+    .join("\n");
+}
+
 function renderResultContent(
   content: ToolResultContent | null | undefined,
   isError?: boolean,
 ): h.JSX.Element | null {
   if (content == null) return null;
-  if (!Array.isArray(content)) {
-    const json =
-      typeof content === "string" ? content : JSON.stringify(content, null, 2);
-    return json.trim() ? <ResultPre content={json} isError={isError} /> : null;
-  }
-  const text = content
-    .filter((block) => block.type === "text" && block.text)
-    .map((block) => block.text!)
-    .join("\n");
-
-  return text.trim() ? (
+  const text = displayedResultText(content);
+  if (!text.trim()) return null;
+  return Array.isArray(content) ? (
     <SmartResultPre content={text} isError={isError} />
-  ) : null;
+  ) : (
+    <ResultPre content={text} isError={isError} />
+  );
 }
 
 function renderThirdPartyMcpResult(
@@ -3195,26 +3243,27 @@ function formatTaskOutputResult(
 /**
  * Render commandExecution result metadata: exit code (when non-zero) and duration.
  */
-function formatCommandExecutionResult(
-  toolResult: Record<string, unknown>,
-): h.JSX.Element | null {
+function commandExecutionResultFields(toolResult: Record<string, unknown>) {
   const fields: Record<string, unknown> = {};
   if (typeof toolResult.exitCode === "number" && toolResult.exitCode !== 0)
     fields.exit_code = toolResult.exitCode;
   if (typeof toolResult.durationMs === "number")
     fields.duration_ms = `${toolResult.durationMs}ms`;
-  if (Object.keys(fields).length === 0) return null;
-  return formatGenericInput(fields);
+  return fields;
+}
+
+function formatCommandExecutionResult(
+  toolResult: Record<string, unknown>,
+): h.JSX.Element | null {
+  const fields = commandExecutionResultFields(toolResult);
+  return Object.keys(fields).length ? formatGenericInput(fields) : null;
 }
 
 /**
  * Render Bash result supplemental fields: stderr (when non-empty), interrupted (when true),
  * and returnCodeInterpretation (when present).
  */
-function formatBashResult(
-  toolResult: Record<string, unknown>,
-  onViewFile?: (filePath: string) => void,
-): h.JSX.Element | null {
+function bashResultFields(toolResult: Record<string, unknown>) {
   const fields: Record<string, unknown> = {};
   if (typeof toolResult.stderr === "string" && toolResult.stderr.trim())
     fields.stderr = toolResult.stderr;
@@ -3224,6 +3273,14 @@ function formatBashResult(
     toolResult.returnCodeInterpretation.trim()
   )
     fields.returnCodeInterpretation = toolResult.returnCodeInterpretation;
+  return fields;
+}
+
+function formatBashResult(
+  toolResult: Record<string, unknown>,
+  onViewFile?: (filePath: string) => void,
+): h.JSX.Element | null {
+  const fields = bashResultFields(toolResult);
   const bashEditDiff = getBashEditDiff(toolResult);
   const renderDiff = bashEditDiff !== null && !bashEditDiff.skipped;
   const changes = renderDiff ? getBashEditDiffFileChanges(bashEditDiff) : [];
@@ -3387,6 +3444,108 @@ export function toolResultDefaultOpen({
   return (
     result?.isError === true || kind === undefined || resultKindVisible[kind]
   );
+}
+
+const toolHeightMemo = new WeakMap<Block, Segment[] | null>();
+const toolTextStyle = {
+  lineHeight: 18,
+  charWidth: 7.3,
+  inset: 24,
+  blankLine: 18,
+};
+const patchTextStyle = { ...toolTextStyle, lineHeight: 16.8, inset: 82 };
+
+const toolResultChrome = 17;
+const toolResultContentCap = toolResultCap - toolResultChrome;
+
+function cydoTaskResultItems(key: string, result: ToolResult | undefined) {
+  return key === "cydo:Task" ||
+    key === "cydo:Ask" ||
+    key === "cydo:Answer" ||
+    key === "cydo:Request"
+    ? getCydoTaskResultItems(result)
+    : null;
+}
+
+function cydoTaskItemFields(fields: Record<string, unknown>) {
+  const { task_type, description, tid, ...rest } = fields;
+  const tidVal =
+    typeof tid === "number" ? tid : typeof tid === "string" ? Number(tid) : NaN;
+  return {
+    taskType: typeof task_type === "string" ? task_type : undefined,
+    desc: typeof description === "string" ? description : undefined,
+    tid: Number.isFinite(tidVal) ? tidVal : null,
+    rest,
+  };
+}
+
+export function toolCallHeightSegments(
+  block: Block,
+  nestedCount: number,
+): Segment[] | null {
+  let base = toolHeightMemo.get(block);
+  if (base === undefined) {
+    base = baseToolHeightSegments(block);
+    toolHeightMemo.set(block, base);
+  }
+  if (base === null || nestedCount === 0 || !block.completed) return base;
+  return [
+    ...base,
+    {
+      kind: "capped",
+      model: { inset: 0, segments: [{ kind: "fixed", px: nestedCount * 118 }] },
+      chrome: 16,
+      cap: "half-viewport",
+    },
+  ];
+}
+
+export function toolDenialText(
+  by: NonNullable<Block["denial"]>["by"],
+  reason: string | undefined,
+) {
+  const headline = {
+    classifier: "Blocked by the auto mode classifier",
+    settingsRule: "Blocked by a deny rule in the agent's settings",
+    backgroundAgent:
+      "Blocked: this call needs approval, which the agent could not ask for",
+  }[by];
+  return reason ? `${headline}: ${reason}` : headline;
+}
+
+function toolAuxiliaryHeight(block: Block): Segment[] {
+  const segments: Segment[] = [];
+  if (block.denial) {
+    segments.push({ kind: "fixed", px: 17 });
+    // The usual classifier row leaves room for the nowrap retry button and gap.
+    const inset =
+      toolTextStyle.inset + (block.denial.by === "classifier" ? 121 : 0);
+    segments.push(
+      preWrappedSegment(toolDenialText(block.denial.by, block.denial.reason), {
+        lineHeight: 16,
+        charWidth: 6.2,
+        blankLine: 16,
+        inset,
+      }),
+    );
+  }
+  for (const stream of [block.stdin, block.result ? undefined : block.output]) {
+    if (stream)
+      segments.push({
+        kind: "capped",
+        model: {
+          inset: 0,
+          segments: plainSegments(
+            stripAnsi(stream),
+            toolTextStyle,
+            toolResultContentCap,
+          ),
+        },
+        chrome: toolResultChrome,
+        cap: toolResultContentCap,
+      });
+  }
+  return segments;
 }
 
 export function resultTaskCaption(
@@ -4006,17 +4165,7 @@ export function toolResultView(
   const codexAgents = isCodexCollaboration(name, driver, toolServer, input)
     ? decodeAgentsStates(result?.toolResult)?.agents
     : undefined;
-  const cydoTaskItems = toolIs(
-    name,
-    driver,
-    toolServer,
-    "cydo:Task",
-    "cydo:Ask",
-    "cydo:Answer",
-    "cydo:Request",
-  )
-    ? getCydoTaskResultItems(result)
-    : null;
+  const cydoTaskItems = cydoTaskResultItems(qKey, result);
   const opencodeRead =
     isOpencodeRead && resultText != null && !result!.isError
       ? parseOpencodeReadFileResult(resultText)
@@ -4242,20 +4391,15 @@ export function toolResultView(
           const { fields, text } = formatCydoTaskResultItem(
             item as Record<string, unknown>,
           );
-          const taskType =
-            typeof fields.task_type === "string" ? fields.task_type : null;
-          const desc =
-            typeof fields.description === "string" ? fields.description : null;
-          const tidVal =
-            typeof fields.tid === "number"
-              ? fields.tid
-              : typeof fields.tid === "string"
-                ? Number(fields.tid)
-                : null;
-          const { task_type, description, tid: _tid, ...rest } = fields;
+          const {
+            taskType,
+            desc,
+            tid: tidVal,
+            rest,
+          } = cydoTaskItemFields(fields);
           const caption = resultTaskCaption(qKey, fields.status);
           const row =
-            tidVal != null && Number.isFinite(tidVal) ? (
+            tidVal !== null ? (
               <TaskLink
                 layout="row"
                 tid={tidVal}
@@ -4391,6 +4535,390 @@ export function toolResultView(
       </LocalFileContext.Provider>
     ),
   };
+}
+
+const resultTextStyle = {
+  ...toolTextStyle,
+  lineHeight: 16,
+  blankLine: 16,
+  charWidth: 7.2,
+  inset: 0,
+};
+const uiTextStyle = { ...resultTextStyle, lineHeight: 15, charWidth: 6.2 };
+export const toolHostLayout: Record<string, Layout> = {
+  // Native Claude, Codex and OpenCode child links resolve in the renderer.
+  // Chip wrapping can add a line until the row's measured height is cached.
+  "tool-header-model": {
+    chrome: 30,
+    inset: 48,
+    preWrap: true,
+    text: { lineHeight: 18, blankLine: 18 },
+  },
+  "tool-input-formatted": {
+    chrome: 17,
+    inset: 24,
+    text: uiTextStyle,
+    markdown: { ...proseStyle, lineHeight: 19.2, charWidth: 6.4, blankLine: 6 },
+  },
+  "tool-input-field": { chrome: 4 },
+  "field-value-block": {
+    chrome: 16,
+    inset: 32,
+    preWrap: true,
+    text: resultTextStyle,
+  },
+  "tool-result-container": {
+    chrome: 17,
+    inset: 24,
+    cap: 383,
+    text: resultTextStyle,
+  },
+  "tool-result": { chrome: 17, inset: 24, cap: 383, preWrap: true },
+  "tool-result-blocks": { chrome: 17, inset: 24, cap: 383 },
+  "git-commit-message": { preWrap: true },
+  "cydo-task-spec": {
+    chrome: 18,
+    followingChrome: 17,
+    inset: 26,
+    preWrap: true,
+  },
+  "task-link-caption": { chrome: 5 },
+  "task-link-row": { chrome: 4 },
+  "ask-question": { chrome: 4, followingChrome: 25 },
+  "ask-question-header": { chrome: 4 },
+  "ask-options": { rowGap: 4 },
+  "ask-option": { chrome: 14, inset: 22 },
+  "ask-option-label": { chrome: 2 },
+  "ask-answer": { chrome: 6 },
+  "todo-list": { chrome: 4 },
+  "todo-item": { chrome: 4, inset: 24, text: { charWidth: 5.7 } },
+  "filechange-list": { chrome: 6, rowGap: 8, toggleInset: 22 },
+  "filechange-change": { chrome: 18, inset: 18 },
+  "filechange-meta": { chrome: 2, flowGap: 4 },
+  "tool-subtitle-path": {
+    nowrap: true,
+    ellipsis: true,
+    flowItem: { text: { lineHeight: 17, charWidth: 8 } },
+  },
+  "tool-subtitle-tag": {
+    flowOnly: true,
+    flowItem: {
+      chrome: 2,
+      inset: 10,
+      text: { lineHeight: 15, charWidth: 6.2 },
+    },
+  },
+  "tool-path-wrap": { flowOnly: true, flowItem: { inset: 24, minHeight: 20 } },
+  "web-search-link": {
+    chrome: 6,
+    inset: 18,
+    nowrap: true,
+    ellipsis: true,
+    maxInlineWidth: 400,
+  },
+  "web-search-links": { chrome: 17, flowGap: 6 },
+  "web-search-iteration": { chrome: 12 },
+  "web-search-query": { chrome: 4 },
+  "agent-result-details": { chrome: 6 },
+  "write-content": { preWrap: true, text: resultTextStyle },
+  "user-text": { preWrap: true },
+};
+
+function walkResultText(content: string, ctx: WalkContext) {
+  return plainSegments(content, { ...resultTextStyle }, ctx.cap);
+}
+
+function walkPreview(
+  content: string,
+  path: string | undefined,
+  ctx: WalkContext,
+) {
+  const format = detectRenderableFormat(path, content);
+  if (format === "svg") return [imageSegment({})];
+  if (format === "markdown")
+    return markdownSegments(content, proseStyle, "document", ctx.cap);
+  return walkResultText(content, ctx);
+}
+
+function walkDiff(
+  source: FileDiffSource,
+  path: string | undefined,
+  ctx: WalkContext,
+): Segment[] {
+  if (source.kind === "content")
+    return [fixed(16), ...walkPreview(source.content, path, ctx)];
+  const preview = fileDiffSourcePreview(source);
+  const followsFileMeta = ctx.previousHostClasses?.includes("filechange-meta");
+  if (preview.kind === "patch") {
+    ctx.visitHost?.("pre", ["write-content"]);
+    const newline = preview.patchText.indexOf("\n");
+    const first =
+      newline === -1 ? preview.patchText : preview.patchText.slice(0, newline);
+    // The copy control floats beside the first line of the source preview.
+    return [
+      fixed(followsFileMeta ? 6 : 0),
+      preWrappedSegment(first, { ...resultTextStyle, inset: 28 }),
+      ...(newline === -1
+        ? []
+        : [
+            preWrappedSegment(
+              preview.patchText.slice(newline + 1),
+              resultTextStyle,
+            ),
+          ]),
+    ];
+  }
+  ctx.visitHost?.("div", ["diff-view"]);
+  ctx.visitHost?.("div", ["diff-header"]);
+  const style = { ...patchTextStyle, inset: 58 };
+  if (preview.kind === "hunks")
+    return [
+      fixed(
+        followsFileMeta
+          ? 2 + preview.hunks.length * (style.lineHeight + 2)
+          : 36 + Math.max(0, preview.hunks.length - 1) * (style.lineHeight + 2),
+      ),
+      ...preview.hunks.flatMap((hunk) =>
+        plainSegments(hunk.lines.join("\n"), style, ctx.cap),
+      ),
+    ];
+  return [
+    fixed(36),
+    ...plainSegments(
+      diffLines(preview.oldText, preview.newText)
+        .flatMap((change) =>
+          splitChangeLines(change.value).map((line) => "  " + line),
+        )
+        .join("\n"),
+      style,
+      ctx.cap,
+    ),
+  ];
+}
+
+const toolHeightComponents = new Map([
+  sized(ToolCallLabel, { expand: ToolCallLabel }),
+  sized(Fragment, { transparent: true }),
+  sized(LocalFileContext.Provider, { transparent: true }),
+  sized(AskUserQuestionInput, { expand: AskUserQuestionInput }),
+  sized(EditInput, { expand: EditInput }),
+  sized(FileChangeRow, { expand: FileChangeRow }),
+  sized(ApplyPatchChanges, { expand: ApplyPatchChanges }),
+  sized(ApplyPatchFallback, {
+    expand: ({ patchText }) => <pre class="write-content">{patchText}</pre>,
+  }),
+  sized(TaskLinkCaption, { expand: TaskLinkCaption }),
+  sized(AgentResult, { expand: AgentResult }),
+  sized(DiffWithToggle, {
+    model: ({ children, defaultSource, rawText }, ctx) => {
+      const content = defaultSource
+        ? walkResultText(rawText, ctx)
+        : walkToolTree(children, { ...ctx, inDiffToggle: true });
+      return content && [fixed(26), ...content];
+    },
+  }),
+  sized(CopyButton, { none: true }),
+  sized(ViewFileButton, { none: true }),
+  sized(PathDisplay, { expand: PathDisplay }),
+  sized(FileChangePathDisplay, { expand: FileChangePathDisplay }),
+  sized(Markdown, {
+    model: ({ text, class: className, documentMode }, ctx) => [
+      ...(className === "ask-question-text" ? [fixed(8)] : []),
+      ...markdownSegments(
+        text,
+        className === "ask-option-desc"
+          ? { ...proseStyle, lineHeight: 19.5, charWidth: 6.2 }
+          : ctx.resultContainer || className === "ask-question-text"
+            ? { ...uiTextStyle, blankLine: 8 }
+            : (ctx.markdown ?? proseStyle),
+        documentMode ? "document" : "chat",
+        ctx.cap,
+      ),
+    ],
+  }),
+  sized(TaskResultMarkdown, {
+    model: ({ text }, ctx) =>
+      markdownSegments(text, uiTextStyle, "chat", ctx.cap),
+  }),
+  sized(ShellCommandInput, {
+    model: ({ displayCommand }) => [
+      preWrappedSegment(displayCommand, resultTextStyle),
+    ],
+  }),
+  sized(ExecInput, {
+    model: ({ script }) => [preWrappedSegment(script, resultTextStyle)],
+  }),
+  sized(CodePre, {
+    expand: ({ class: className, copyText, children }) => (
+      <pre class={className}>
+        {typeof children === "string" ? children : copyText}
+      </pre>
+    ),
+  }),
+  sized(ResultPre, {
+    expand: ({ content, class: className, isError }) => (
+      <pre
+        class={`tool-result${isError ? " error" : ""}${className ? ` ${className}` : ""}`}
+      >
+        {stripAnsi(content)}
+      </pre>
+    ),
+  }),
+  sized(SmartResultPre, {
+    expand: ({ content }) => (
+      <pre class="tool-result">{stripAnsi(content)}</pre>
+    ),
+  }),
+  sized(FileDiffPreview, {
+    model: ({ source, path }, ctx) => walkDiff(source, path, ctx),
+  }),
+  sized(FileContentPreview, {
+    model: (
+      { content, filePath, renderedView, sourceContent, defaultSource },
+      ctx,
+    ) => {
+      if (!defaultSource && renderedView)
+        return walkToolTree(renderedView, ctx);
+      if (
+        !defaultSource &&
+        detectRenderableFormat(filePath, content) === "markdown"
+      ) {
+        return [
+          fixed(22),
+          ...markdownSegments(
+            content,
+            {
+              ...proseStyle,
+              lineHeight: 19.2,
+              charWidth: 6.1,
+              inset: 16,
+              blankLine: 6,
+            },
+            "document",
+            ctx.cap,
+          ),
+        ];
+      }
+      return defaultSource
+        ? walkResultText(sourceContent ?? content, ctx)
+        : walkPreview(content, filePath, ctx);
+    },
+  }),
+  sized(TaskSpecsInput, { expand: ({ tasks }) => taskSpecsTree(tasks, []) }),
+  sized(TaskLink, {
+    model: ({ layout }, ctx) => [
+      fixed(layout === "row" ? 26 : ctx.style.lineHeight),
+    ],
+  }),
+  sized(TaskIdentity, {
+    model: () => [fixed(16)],
+  }),
+  sized(CodexAgentStatesResult, {
+    model: ({ message }, ctx) => [
+      fixed(42),
+      ...(message
+        ? markdownSegments(message, uiTextStyle, "chat", ctx.cap)
+        : []),
+    ],
+  }),
+  sized(ReadResult, {
+    model: ({ content, filePath, stripLineNumberGutter, parsedRows }, ctx) => {
+      const rendered = detectRenderableFormat(filePath);
+      if (!rendered && !parsedRows)
+        return walkToolTree(<pre class="tool-result">{content}</pre>, ctx);
+      const text = readResultRows(content, stripLineNumberGutter, parsedRows)
+        .map(
+          ({ prefix, code, terminator }) =>
+            (rendered ? "" : prefix) + code + terminator,
+        )
+        .join("");
+      return rendered
+        ? walkPreview(text, filePath, ctx)
+        : walkToolTree(<pre class="tool-result">{text}</pre>, ctx);
+    },
+  }),
+  sized(DiffResult, {
+    model: ({ content }, ctx) =>
+      walkToolTree(
+        structuredDiffResult(content) ?? <ResultPre content={content} />,
+        ctx,
+      ),
+  }),
+  sized(ContextDisclosure, {
+    model: (_props, ctx) => {
+      ctx.visitHost?.("details", [
+        "context-disclosure",
+        "context-disclosure-footer",
+      ]);
+      ctx.visitHost?.("summary", []);
+      // The closed summary ellipsizes. Footer padding and border add 7px.
+      return [fixed(23)];
+    },
+  }),
+  sized(ResultImages, {
+    model: ({ srcs }) => srcs.map(() => imageSegment({})),
+  }),
+]);
+
+export function walkToolTree(
+  node: ComponentChildren,
+  ctx: WalkContext = { style: resultTextStyle },
+): Segment[] | null {
+  return walkHeight(node, toolHeightComponents, toolHostLayout, ctx, (name) => {
+    if (import.meta.env.MODE === "test")
+      throw new Error(`no height model for <${name}>`);
+  });
+}
+
+export const toolHeightRegistry = toolHeightComponents;
+
+const noViewFileAction = () => {};
+
+function baseToolHeightSegments(block: Block): Segment[] | null {
+  if (!block.name) return [];
+  const call = blockToolCall(block);
+  const { name, toolServer, driver, input, result } = call;
+  const view = toolInputView(name, toolServer, driver, input, call);
+  const paths = view.inputOpen
+    ? (view.filePaths ?? getToolCallFilePaths(name, driver, toolServer, input))
+    : [];
+  const rv =
+    result &&
+    toolResultView(call, {
+      semantic: null,
+      localFileAccess: null,
+      onViewFile: noViewFileAction,
+    });
+  const resultOpen =
+    rv?.hasContent && toolResultDefaultOpen({ ...call, shell: null });
+  const inputParts = view.inputOpen
+    ? walkToolTree(
+        <>
+          <div class="tool-header-model">
+            <ToolCallLabel name={name} toolServer={toolServer} />{" "}
+            {view.subtitle}
+          </div>
+          {!toolIs(name, driver, toolServer, "codex/fileChange") &&
+            toolInputFileList(paths, noViewFileAction)}
+          {view.body}
+        </>,
+      )
+    : [fixed(toolHeaderHeight + 10)];
+  const resultParts = walkToolTree(
+    <>
+      {resultOpen && rv.body}
+      {block.type === "tool_use" && !!block.contextRecords?.length && (
+        <ContextDisclosure records={block.contextRecords} variant="footer" />
+      )}
+    </>,
+  );
+  if (inputParts === null || resultParts === null) return null;
+  return [
+    ...inputParts,
+    ...(rv?.hasContent ? [fixed(toolResultHeaderHeight)] : []),
+    ...resultParts,
+    ...toolAuxiliaryHeight(block),
+  ];
 }
 
 export const ToolCall = memo(

@@ -16,7 +16,7 @@ import { DiffWithToggle } from "./diff/DiffWithToggle";
 import { FileDiffPreview } from "./file-preview/FileDiffPreview";
 import { PathDisplay } from "./PathDisplay";
 
-function ApplyPatchFallback({ patchText }: { patchText: string }) {
+export function ApplyPatchFallback({ patchText }: { patchText: string }) {
   const { tokens: patchTokens, pending } = useHighlight(patchText, "diff");
   return (
     <CodePre

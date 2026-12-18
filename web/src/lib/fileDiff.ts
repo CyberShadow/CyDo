@@ -9,6 +9,16 @@ export type FileDiffSource =
   | { kind: "hunks"; hunks: PatchHunk[] }
   | { kind: "patch"; patchText: string; hunks: PatchHunk[] | null };
 
+export function fileDiffSourcePreview(
+  source: Exclude<FileDiffSource, { kind: "content" }>,
+): Exclude<FileDiffSource, { kind: "content" | "texts" }> {
+  if (source.kind !== "texts") return source;
+  const { hunks, oldText, newText } = source;
+  return hunks
+    ? { kind: "hunks", hunks }
+    : { kind: "fragments", oldText, newText };
+}
+
 export type RenderedSpec =
   | { kind: "markdown-hunks"; hunks: PatchHunk[] }
   | { kind: "markdown-fragments"; oldText: string; newText: string }

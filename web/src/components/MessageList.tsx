@@ -1,3 +1,14 @@
+import {
+  imageSegment,
+  markdownSegments,
+  messageInset,
+  plainSegments,
+  proseStyle,
+  userMessageInset,
+  userTextStyle,
+  type HeightModel,
+  type Segment,
+} from "../messageHeight";
 import { usePaneHold } from "../mountedPanes";
 import { historyBoundaryOf, nativeUuidAmbiguousOf } from "../historyBoundary";
 import { Fragment, type RefObject } from "preact";
@@ -5,6 +16,7 @@ import { TaskLink } from "./TaskLink";
 import { ExtraFields } from "./ExtraFields";
 import { memo } from "preact/compat";
 import {
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -26,7 +38,7 @@ import { useTaskBlocks, useToolChildren } from "../useTaskStore";
 import { usePendingOutbox, type PendingOutboxEntry } from "../usePendingOutbox";
 import { browserSubmissionMessageId } from "../messageId";
 import { submissionIdentities } from "../userText";
-import { hasAnsi, renderAnsi } from "../ansi";
+import { hasAnsi, renderAnsi, stripAnsi } from "../ansi";
 import { ContextDisclosure } from "./ContextDisclosure";
 import { AssistantMessage } from "./AssistantMessage";
 import { UserImage, UserMessage } from "./UserMessage";
@@ -158,9 +170,42 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
     : d.isError
       ? "result-error"
       : "result-success";
-  const [expanded, setExpanded] = useState(
-    Boolean(d.deferredToolUse) || (d.isError && !interrupted),
+  const defaultExpanded =
+    Boolean(d.deferredToolUse) || (d.isError && !interrupted);
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const height = useMemo<HeightModel>(
+    () => ({
+      inset: userMessageInset,
+      segments: [
+        { kind: "fixed", px: 40 },
+        {
+          kind: "fixed",
+          px:
+            22 *
+            [
+              d.invalidConfigFile,
+              d.invalidConfigFile?.backup_path,
+              d.deferredToolUse,
+              d.modelUsage && Object.keys(d.modelUsage).length,
+              d.permissionDenials?.length,
+              d.errors?.length,
+            ].filter(Boolean).length,
+        },
+        ...(d.result
+          ? [
+              { kind: "fixed", px: 8 } as const,
+              ...plainSegments(d.result, {
+                ...userTextStyle,
+                lineHeight: 22.5,
+                blankLine: 22.5,
+              }),
+            ]
+          : []),
+      ],
+    }),
+    [d],
   );
+  const rowId = useContext(MessageRowContext);
 
   if (!expanded) {
     return (
@@ -193,107 +238,113 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
   }
 
   return (
-    <div
-      class={`message result-message ${tone}`}
-      onClick={() => {
-        setExpanded(false);
-      }}
-    >
-      <div class="result-header">
-        {d.startupFailureReason
-          ? `Refused to start: ${d.startupFailureReason}`
-          : ((d.apiError && Object.hasOwn(apiErrorHeadlines, d.apiError)
-              ? apiErrorHeadlines[d.apiError]
-              : undefined) ??
-            (d.endReason && endReasonHeadlines[d.endReason]) ??
-            (d.isError ? "Session Failed" : "Session Complete"))}
-        <span class="result-subtype">[{d.subtype}]</span>
-      </div>
-      <div class="result-meta">
-        {d.numTurns > 0 && <span>Turns: {d.numTurns}</span>}
-        {durationSec > 0 && (
-          <span>
-            Duration: {durationSec}s{apiSec > 0 && ` (${apiSec}s API)`}
-          </span>
-        )}
-        {d.totalCostUsd !== undefined && d.totalCostUsd > 0 && (
-          <span>Cost: ${d.totalCostUsd.toFixed(4)}</span>
-        )}
+    // The opening click lands on the divider before this box mounts.
+    <MessageRowContext.Provider value={defaultExpanded ? rowId : null}>
+      <MessageBox
+        class={`result-message ${tone}`}
+        height={height}
+        onClick={() => {
+          setExpanded(false);
+        }}
+      >
+        <div class="result-header">
+          {d.startupFailureReason
+            ? `Refused to start: ${d.startupFailureReason}`
+            : ((d.apiError && Object.hasOwn(apiErrorHeadlines, d.apiError)
+                ? apiErrorHeadlines[d.apiError]
+                : undefined) ??
+              (d.endReason && endReasonHeadlines[d.endReason]) ??
+              (d.isError ? "Session Failed" : "Session Complete"))}
+          <span class="result-subtype">[{d.subtype}]</span>
+        </div>
+        <div class="result-meta">
+          {d.numTurns > 0 && <span>Turns: {d.numTurns}</span>}
+          {durationSec > 0 && (
+            <span>
+              Duration: {durationSec}s{apiSec > 0 && ` (${apiSec}s API)`}
+            </span>
+          )}
+          {d.totalCostUsd !== undefined && d.totalCostUsd > 0 && (
+            <span>Cost: ${d.totalCostUsd.toFixed(4)}</span>
+          )}
 
-        {d.stopReason && <span>Stop: {d.stopReason}</span>}
-        {d.apiError && <span>API error: {d.apiError}</span>}
-        {d.apiErrorType && <span>Type: {d.apiErrorType}</span>}
-        {d.apiErrorCode && <span>Code: {d.apiErrorCode}</span>}
-        {d.deferredToolUse && <span>Paused on: {d.deferredToolUse.name}</span>}
-      </div>
-      {d.invalidConfigFile && (
-        <div
-          class="result-meta"
-          onClick={(e) => {
-            e.stopPropagation();
-          }}
-        >
-          <Markdown
-            class="result-config-link"
-            text={`Config file: ${configFileLink(d.invalidConfigFile.path)}`}
-          />
-          {d.invalidConfigFile.backup_path && (
-            <Markdown
-              class="result-config-link"
-              text={`Backup: ${configFileLink(
-                d.invalidConfigFile.backup_path,
-              )}`}
-            />
+          {d.stopReason && <span>Stop: {d.stopReason}</span>}
+          {d.apiError && <span>API error: {d.apiError}</span>}
+          {d.apiErrorType && <span>Type: {d.apiErrorType}</span>}
+          {d.apiErrorCode && <span>Code: {d.apiErrorCode}</span>}
+          {d.deferredToolUse && (
+            <span>Paused on: {d.deferredToolUse.name}</span>
           )}
         </div>
-      )}
-      {d.deferredToolUse && (
-        <details
-          class="result-details"
-          onClick={(e) => {
-            e.stopPropagation();
-          }}
-        >
-          <summary>Deferred tool input</summary>
-          <pre>{JSON.stringify(d.deferredToolUse.input, null, 2)}</pre>
-        </details>
-      )}
-      {d.modelUsage && Object.keys(d.modelUsage).length > 0 && (
-        <details
-          class="result-details"
-          onClick={(e) => {
-            e.stopPropagation();
-          }}
-        >
-          <summary>Per-model usage</summary>
-          <pre>{JSON.stringify(d.modelUsage, null, 2)}</pre>
-        </details>
-      )}
-      {d.permissionDenials && d.permissionDenials.length > 0 && (
-        <details
-          class="result-details"
-          onClick={(e) => {
-            e.stopPropagation();
-          }}
-        >
-          <summary>Permission denials ({d.permissionDenials.length})</summary>
-          <pre>{JSON.stringify(d.permissionDenials, null, 2)}</pre>
-        </details>
-      )}
-      {d.errors && d.errors.length > 0 && (
-        <details
-          class="result-details"
-          onClick={(e) => {
-            e.stopPropagation();
-          }}
-        >
-          <summary>Errors ({d.errors.length})</summary>
-          <pre>{d.errors.join("\n\n")}</pre>
-        </details>
-      )}
-      {d.result && <div class="result-text">{d.result}</div>}
-      <ExtraFields extras={message.extraFields} />
-    </div>
+        {d.invalidConfigFile && (
+          <div
+            class="result-meta"
+            onClick={(e) => {
+              e.stopPropagation();
+            }}
+          >
+            <Markdown
+              class="result-config-link"
+              text={`Config file: ${configFileLink(d.invalidConfigFile.path)}`}
+            />
+            {d.invalidConfigFile.backup_path && (
+              <Markdown
+                class="result-config-link"
+                text={`Backup: ${configFileLink(
+                  d.invalidConfigFile.backup_path,
+                )}`}
+              />
+            )}
+          </div>
+        )}
+        {d.deferredToolUse && (
+          <details
+            class="result-details"
+            onClick={(e) => {
+              e.stopPropagation();
+            }}
+          >
+            <summary>Deferred tool input</summary>
+            <pre>{JSON.stringify(d.deferredToolUse.input, null, 2)}</pre>
+          </details>
+        )}
+        {d.modelUsage && Object.keys(d.modelUsage).length > 0 && (
+          <details
+            class="result-details"
+            onClick={(e) => {
+              e.stopPropagation();
+            }}
+          >
+            <summary>Per-model usage</summary>
+            <pre>{JSON.stringify(d.modelUsage, null, 2)}</pre>
+          </details>
+        )}
+        {d.permissionDenials && d.permissionDenials.length > 0 && (
+          <details
+            class="result-details"
+            onClick={(e) => {
+              e.stopPropagation();
+            }}
+          >
+            <summary>Permission denials ({d.permissionDenials.length})</summary>
+            <pre>{JSON.stringify(d.permissionDenials, null, 2)}</pre>
+          </details>
+        )}
+        {d.errors && d.errors.length > 0 && (
+          <details
+            class="result-details"
+            onClick={(e) => {
+              e.stopPropagation();
+            }}
+          >
+            <summary>Errors ({d.errors.length})</summary>
+            <pre>{d.errors.join("\n\n")}</pre>
+          </details>
+        )}
+        {d.result && <div class="result-text">{d.result}</div>}
+        <ExtraFields extras={message.extraFields} />
+      </MessageBox>
+    </MessageRowContext.Provider>
   );
 }
 
@@ -303,13 +354,32 @@ function SummaryMessageView({ message }: { message: DisplayMessage }) {
     .map((b) => b.text)
     .join("\n");
 
+  const height = useMemo<HeightModel>(
+    () => ({
+      inset: messageInset,
+      segments: [
+        { kind: "fixed", px: 24 },
+        ...markdownSegments(text, proseStyle, "chat"),
+      ],
+    }),
+    [text],
+  );
   return (
-    <MessageBox class="summary-message">
+    <MessageBox class="summary-message" height={height}>
       <div class="summary-header">Session Summary</div>
       <Markdown text={text} class="summary-text" />
     </MessageBox>
   );
 }
+
+const statusHeight: HeightModel = {
+  inset: messageInset,
+  segments: [{ kind: "fixed", px: 18 }],
+};
+const rateLimitHeight: HeightModel = {
+  inset: messageInset,
+  segments: [{ kind: "fixed", px: 40 }],
+};
 
 function RateLimitMessageView({ message }: { message: DisplayMessage }) {
   const info = message.rateLimitInfo!;
@@ -318,7 +388,7 @@ function RateLimitMessageView({ message }: { message: DisplayMessage }) {
     : null;
 
   return (
-    <div class="message rate-limit-message">
+    <MessageBox class="rate-limit-message" height={rateLimitHeight}>
       <div class="rate-limit-header">
         Rate Limit
         {info.status && <span class="rate-limit-badge">[{info.status}]</span>}
@@ -335,14 +405,14 @@ function RateLimitMessageView({ message }: { message: DisplayMessage }) {
           </span>
         )}
       </div>
-    </div>
+    </MessageBox>
   );
 }
 
 function CompactBoundaryMessageView({ message }: { message: DisplayMessage }) {
   const cm = message.compactMetadata;
   return (
-    <div class="message compact-boundary-message">
+    <MessageBox class="compact-boundary-message" height={statusHeight}>
       <span class="compact-label">Context Compacted</span>
       {cm?.trigger && <span class="compact-detail">[{cm.trigger}]</span>}
       {cm?.preTokens && (
@@ -350,7 +420,7 @@ function CompactBoundaryMessageView({ message }: { message: DisplayMessage }) {
           {cm.preTokens.toLocaleString()} tokens before
         </span>
       )}
-    </div>
+    </MessageBox>
   );
 }
 
@@ -381,7 +451,26 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
     </div>
   );
 
-  const display = selectSystemUserMessageDisplay(meta);
+  const display = useMemo(() => selectSystemUserMessageDisplay(meta), [meta]);
+  const height = useMemo<HeightModel | undefined>(() => {
+    if (!display) return undefined;
+    const { body, otherVars } = display;
+    const segments: Segment[] = [{ kind: "fixed", px: 48 }];
+    if (imageBlocks.length) segments.push({ kind: "fixed", px: 8 });
+    for (const image of imageBlocks) {
+      segments.push(imageSegment(image), { kind: "fixed", px: 4 });
+    }
+    if (body) {
+      segments.push(
+        ...(body.markdown
+          ? markdownSegments(body.text, proseStyle, "chat")
+          : plainSegments(body.text, userTextStyle)),
+      );
+    }
+    for (const [label, value] of otherVars)
+      segments.push(...plainSegments(`${label}: ${value}`, userTextStyle));
+    return { inset: userMessageInset, segments };
+  }, [display, message]);
 
   if (!display) {
     // Nudge-style: collapsed divider or expanded full text
@@ -437,6 +526,7 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
 
   return (
     <MessageBox
+      height={height}
       class={`user-message system-user-message${meta.severity === "error" ? " severity-error" : ""}${message.pending ? " pending" : ""}`}
     >
       <div class="system-user-header">
@@ -591,8 +681,9 @@ function TaskLifecycleView({ message }: { message: DisplayMessage }) {
     lifecycle.task_id;
 
   return (
-    <div
-      class={`message task-lifecycle-message${
+    <MessageBox
+      height={statusHeight}
+      class={`task-lifecycle-message${
         isStarted ? " task-started" : " task-notification"
       }`}
     >
@@ -608,7 +699,7 @@ function TaskLifecycleView({ message }: { message: DisplayMessage }) {
           {message.taskState.error && `: ${message.taskState.error}`}
         </span>
       )}
-    </div>
+    </MessageBox>
   );
 }
 
@@ -618,10 +709,93 @@ function ControlResponseView({ message }: { message: DisplayMessage }) {
     | undefined;
   const subtype = raw?.response?.subtype ?? "unknown";
   return (
-    <div class="message control-response-message">
+    <MessageBox class="control-response-message" height={statusHeight}>
       <span class="control-response-label">Control response</span>
       <span class="control-response-subtype">{subtype}</span>
-    </div>
+    </MessageBox>
+  );
+}
+
+function SystemTextMessage({
+  message,
+  devMode,
+}: {
+  message: DisplayMessage;
+  devMode: boolean;
+}) {
+  const { subtype } = message;
+  const { text, headline, details, height } = useMemo(() => {
+    const text = message.content
+      .filter(
+        (block): block is { type: "text"; text: string } =>
+          block.type === "text",
+      )
+      .map((block) => block.text)
+      .join("\n");
+    const [headline = "Protocol parse error", ...rest] =
+      subtype === "parse_error" ? text.split("\n") : [];
+    const details = rest.join("\n").trim();
+    const preStyle = { ...userTextStyle, charWidth: 7.3 };
+    const segments: Segment[] =
+      subtype === "stderr"
+        ? [
+            { kind: "fixed", px: 20 },
+            ...plainSegments(stripAnsi(text), preStyle),
+          ]
+        : [
+            { kind: "fixed", px: 24 },
+            ...plainSegments(
+              subtype === "parse_error" ? headline : text,
+              preStyle,
+            ),
+          ];
+    if (details) {
+      segments.push({ kind: "fixed", px: 18 });
+      if (devMode)
+        segments.push(
+          { kind: "fixed", px: 24 },
+          ...plainSegments(details, preStyle),
+        );
+    }
+    return {
+      text,
+      headline,
+      details,
+      height: { inset: userMessageInset, segments },
+    };
+  }, [message, subtype, devMode]);
+
+  if (subtype === "stderr") {
+    return (
+      <MessageBox class="stderr-message" height={height}>
+        <span class="stderr-badge">stderr</span>
+        <pre class="stderr-content">
+          {hasAnsi(text) ? renderAnsi(text) : text}
+        </pre>
+      </MessageBox>
+    );
+  }
+  if (subtype === "parse_error") {
+    if (!devMode && headline.startsWith("Unrecognized agent data")) return null;
+    return (
+      <MessageBox class="system-message" height={height}>
+        <pre>{headline}</pre>
+        {details && (
+          <details
+            open={devMode}
+            data-message-default-open={devMode ? "" : undefined}
+          >
+            <summary>Details</summary>
+            <pre>{details}</pre>
+          </details>
+        )}
+      </MessageBox>
+    );
+  }
+  return (
+    <MessageBox class="system-message" height={height}>
+      <pre>{text}</pre>
+    </MessageBox>
   );
 }
 
@@ -807,56 +981,8 @@ const MessageView = memo(
           inner = <TaskLifecycleView message={msg} />;
         } else if (msg.subtype === "control_response") {
           inner = <ControlResponseView message={msg} />;
-        } else if (msg.subtype === "stderr") {
-          const text = msg.content
-            .filter(
-              (b): b is { type: "text"; text: string } => b.type === "text",
-            )
-            .map((b) => b.text)
-            .join("\n");
-          inner = (
-            <div class="message stderr-message">
-              <span class="stderr-badge">stderr</span>
-              <pre class="stderr-content">
-                {hasAnsi(text) ? renderAnsi(text) : text}
-              </pre>
-            </div>
-          );
-        } else if (msg.subtype === "parse_error") {
-          const text = msg.content
-            .filter(
-              (b): b is { type: "text"; text: string } => b.type === "text",
-            )
-            .map((b) => b.text)
-            .join("\n");
-          const [headline = "Protocol parse error", ...rest] = text.split("\n");
-          if (!devMode && headline.startsWith("Unrecognized agent data")) {
-            break;
-          }
-          const details = rest.join("\n").trim();
-          inner = (
-            <div class="message system-message">
-              <pre>{headline}</pre>
-              {details && (
-                <details open={devMode}>
-                  <summary>Details</summary>
-                  <pre>{details}</pre>
-                </details>
-              )}
-            </div>
-          );
         } else {
-          const text = msg.content
-            .filter(
-              (b): b is { type: "text"; text: string } => b.type === "text",
-            )
-            .map((b) => b.text)
-            .join("\n");
-          inner = (
-            <div class="message system-message">
-              <pre>{text}</pre>
-            </div>
-          );
+          inner = <SystemTextMessage message={msg} devMode={devMode} />;
         }
         break;
       }

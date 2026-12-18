@@ -146,7 +146,7 @@ describe("message height estimates", () => {
       completed: false,
       creationOrder: 1,
     };
-    const model = (block: Block) => blockSegments(block, () => []);
+    const model = (block: Block) => blockSegments(block, () => [])!;
     const settledModel = model(settled);
     const partialModel = model(streaming);
     expect(model(streaming)).toBe(partialModel);

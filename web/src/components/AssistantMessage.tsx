@@ -1,15 +1,21 @@
+import {
+  blockSegments,
+  messageInset,
+  type HeightModel,
+  type Segment,
+} from "../messageHeight";
 import { SuggestionChipContext } from "./SuggestionChip";
 import { unknownBlockExtras } from "../toolResultFields";
 import { ExtraFields } from "./ExtraFields";
 import { Fragment, h } from "preact";
 import { memo } from "preact/compat";
-import { useContext, useState } from "preact/hooks";
+import { useContext, useMemo, useState } from "preact/hooks";
 import type { DisplayMessage, Block, ItemEnrichment } from "../types";
 import { itemBlockKey } from "../types";
 import type { ItemDenier } from "../protocol";
 import { Markdown } from "./Markdown";
 import { TaskDiagnosticView } from "./TaskDiagnosticView";
-import { ToolCall } from "./ToolCall";
+import { ToolCall, toolCallHeightSegments, toolDenialText } from "./ToolCall";
 import { blockToolCall } from "../toolInput";
 import {
   MessageBadges,
@@ -95,13 +101,6 @@ type Props = {
   | { taskUuid?: undefined; childrenByTool?: undefined }
 );
 
-const denierHeadlines: Record<ItemDenier, string> = {
-  classifier: "Blocked by the auto mode classifier",
-  settingsRule: "Blocked by a deny rule in the agent's settings",
-  backgroundAgent:
-    "Blocked: this call needs approval, which the agent could not ask for",
-};
-
 /** A tool call the agent refused without asking anyone. A classifier denial
  *  may be overruled: a person approves the call once for the agent to retry. */
 function ToolDenial({
@@ -118,10 +117,7 @@ function ToolDenial({
   const [approved, setApproved] = useState(false);
   return (
     <div class="tool-denial">
-      <span class="tool-denial-reason">
-        {denierHeadlines[by]}
-        {reason ? `: ${reason}` : ""}
-      </span>
+      <span class="tool-denial-reason">{toolDenialText(by, reason)}</span>
       {by === "classifier" && onApprove && (
         <button
           class="btn approve-retry-btn"
@@ -160,6 +156,24 @@ export const AssistantMessage = memo(
     const isStreaming = message.streaming === true;
     const isSynthetic = isSyntheticAssistant(message);
     const blocksToRender = resolvedBlocks;
+    const height = useMemo<HeightModel | undefined>(() => {
+      const segments: Segment[] = [];
+      for (const block of resolvedBlocks) {
+        const part = blockSegments(
+          block,
+          (tool) =>
+            toolCallHeightSegments(
+              tool,
+              childrenByTool?.get(tool.itemId)?.length ?? 0,
+            ),
+          devMode,
+        );
+        if (part === null) return undefined;
+        segments.push(...part);
+      }
+      if (message.extraFields) segments.push({ kind: "fixed", px: 24 });
+      return { inset: messageInset, segments };
+    }, [resolvedBlocks, childrenByTool, devMode, message.extraFields]);
     const assistantTextAttrs: {
       "data-testid"?: string;
       "data-block-type"?: string;
@@ -171,6 +185,7 @@ export const AssistantMessage = memo(
       : {};
     return (
       <MessageBox
+        height={height}
         class={`assistant-message${isStreaming ? " streaming" : ""}${
           isSynthetic ? " synthetic-message" : ""
         }${message.retracted ? " retracted-message" : ""}`}
@@ -320,7 +335,9 @@ export const AssistantMessage = memo(
                         as="pre"
                         class="tool-result streaming-stdin"
                       >
-                        {block.stdin}
+                        {hasAnsi(block.stdin)
+                          ? renderAnsi(block.stdin)
+                          : block.stdin}
                       </StickyScroll>
                     )}
                     {typeof block.output === "string" &&
