@@ -409,6 +409,349 @@ function inputObject(
 }
 
 describe("default visibility", () => {
+  const roots = ownedRoots();
+
+  const expectedInputOpen: Record<string, boolean> = {
+    "agy/ask_question": true,
+    "agy/define_subagent": true,
+    "agy/edit_file": true,
+    "agy/generate_image": true,
+    "agy/invoke_subagent": true,
+    "agy/manage_subagents": false,
+    "agy/manage_task": true,
+    "agy/read_file": false,
+    "agy/run_command": true,
+    "agy/schedule": true,
+    "agy/search_web": false,
+    "agy/send_message": true,
+    "agy/update_steps": true,
+    "agy/write_file": true,
+    "claude/Agent": true,
+    "claude/AskUserQuestion": false,
+    "claude/Bash": true,
+    "claude/Edit": true,
+    "claude/EnterWorktree": false,
+    "claude/ExitPlanMode": true,
+    "claude/Glob": false,
+    "claude/Grep": false,
+    "claude/Read": false,
+    "claude/SendMessage": true,
+    "claude/Skill": false,
+    "claude/Task": true,
+    "claude/TaskCreate": true,
+    "claude/TaskGet": false,
+    "claude/TaskList": false,
+    "claude/TaskOutput": false,
+    "claude/TaskStop": false,
+    "claude/TaskUpdate": true,
+    "claude/TeamCreate": false,
+    "claude/TodoWrite": true,
+    "claude/ToolSearch": false,
+    "claude/WebFetch": true,
+    "claude/WebSearch": false,
+    "claude/Write": true,
+    "codex/apply_patch": true,
+    "codex/closeAgent": false,
+    "codex/commandExecution": true,
+    "codex/exec": true,
+    "codex/exec_command": true,
+    "codex/fileChange": true,
+    "codex/local_shell_call": true,
+    "codex/resumeAgent": false,
+    "codex/sendInput": false,
+    "codex/spawnAgent": false,
+    "codex/subAgentActivity": false,
+    "codex/wait": false,
+    "codex/webSearch": false,
+    "copilot/bash": true,
+    "copilot/glob": false,
+    "copilot/grep": false,
+    "copilot/report_intent": false,
+    "copilot/task": true,
+    "copilot/view": false,
+    "cydo:Answer": true,
+    "cydo:Ask": true,
+    "cydo:AskUserQuestion": false,
+    "cydo:Bash": true,
+    "cydo:CreateTask": true,
+    "cydo:Handoff": true,
+    "cydo:Request": true,
+    "cydo:SwitchMode": false,
+    "cydo:Task": true,
+    "cydo:UnsandboxedCommand": true,
+    "pi/bash": true,
+    "pi/edit": true,
+    "pi/find": false,
+    "pi/grep": false,
+    "pi/ls": false,
+    "pi/read": false,
+    "pi/write": true,
+  };
+
+  it("specifies the input default for every registered input view", () => {
+    expect(Object.keys(expectedInputOpen).sort()).toEqual(
+      Object.keys(toolViews)
+        .filter((key) => toolViews[key]!.input !== undefined)
+        .sort(),
+    );
+  });
+
+  it.each(Object.entries(expectedInputOpen))(
+    "%s opens its sample input by default: %s",
+    (key, open) => {
+      const { name, toolServer, driver, sample, ctx } = toolInputFixtures[key]!;
+      const view = toolInputView(
+        name,
+        toolServer,
+        driver,
+        sample,
+        ctx ?? { streaming: name === "AskUserQuestion" },
+      );
+      expect(view.inputOpen).toBe(open);
+    },
+  );
+
+  describe.each([
+    { label: "Claude", driver: "claude" },
+    { label: "CyDo", toolServer: "cydo" },
+  ])("$label AskUserQuestion", ({ label: _label, ...identity }) => {
+    const questions = [
+      {
+        question: "Which region?",
+        header: "Region",
+        multiSelect: false,
+        options: [{ label: "West", description: "" }],
+      },
+    ];
+    const result = makeResult({}, "West");
+
+    function renderQuestion(root: HTMLDivElement, answer?: ToolResult) {
+      roots.render(
+        h(ToolCall, {
+          ...identity,
+          name: "AskUserQuestion",
+          input: { questions },
+          ask: { questions, answers: answer ? [{ joined: "West" }] : [] },
+          result: answer,
+        }),
+        root,
+      );
+    }
+
+    it("opens the input with its answer when the result arrives", () => {
+      const root = roots.create();
+      renderQuestion(root);
+      const header = root.querySelector(".tool-header")!;
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+      expect(root.querySelector(".tool-input-formatted")).toBeNull();
+
+      renderQuestion(root, result);
+      expect(header.getAttribute("aria-expanded")).toBe("true");
+      expect(
+        root.querySelector(".tool-input-formatted .ask-option-selected")
+          ?.textContent,
+      ).toContain("West");
+    });
+
+    it("lets a user read pending questions and keeps their selection across results", async () => {
+      const root = roots.create();
+      renderQuestion(root);
+      const header = root.querySelector<HTMLElement>(".tool-header")!;
+      await act(() => {
+        header.click();
+      });
+      expect(header.getAttribute("aria-expanded")).toBe("true");
+      expect(
+        root.querySelector(".tool-input-formatted .ask-question-text")
+          ?.textContent,
+      ).toBe("Which region?");
+
+      renderQuestion(root, result);
+      expect(header.getAttribute("aria-expanded")).toBe("true");
+      await act(() => {
+        header.click();
+      });
+      renderQuestion(root, { ...result });
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+      expect(root.querySelector(".tool-input-formatted")).toBeNull();
+    });
+
+    it("keeps a question closed on arrival if the user closed it while pending", async () => {
+      const root = roots.create();
+      renderQuestion(root);
+      const header = root.querySelector<HTMLElement>(".tool-header")!;
+      await act(() => {
+        header.click();
+      });
+      await act(() => {
+        header.click();
+      });
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+
+      renderQuestion(root, result);
+      expect(header.getAttribute("aria-expanded")).toBe("false");
+      expect(root.querySelector(".tool-input-formatted")).toBeNull();
+    });
+  });
+
+  it("keeps Grep collapsed when all arguments appear in the title bar", () => {
+    const root = roots.create();
+    roots.render(
+      h(ToolCall, {
+        name: "Grep",
+        driver: "claude",
+        input: {
+          pattern: "sample",
+          path: "/src",
+          output_mode: "content",
+          "-i": true,
+          "-n": true,
+        },
+      }),
+      root,
+    );
+    const header = root.querySelector(".tool-header")!;
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      Array.from(
+        header.querySelectorAll(".tool-subtitle-tag"),
+        (tag) => tag.textContent,
+      ),
+    ).toEqual(["content", "-i", "-n"]);
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
+  });
+
+  it.each([
+    { name: "Grep", input: { pattern: "sample", foo: 1 }, field: "foo" },
+    {
+      name: "WebSearch",
+      input: { query: "sample", allowed_domains: ["example.com"] },
+      field: "allowed_domains",
+    },
+    {
+      name: "Read",
+      input: { file_path: "/sample.pdf", pages: "2" },
+      field: "pages",
+    },
+  ])("opens $name to show $field", ({ name, input, field }) => {
+    const root = roots.create();
+    roots.render(h(ToolCall, { name, driver: "claude", input }), root);
+    expect(
+      root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    const body = root.querySelector<HTMLElement>(".tool-input-formatted")!;
+    expect(fieldRows(body, field)).toHaveLength(1);
+  });
+
+  it("omits the explicit Agent background default from the input body", () => {
+    const root = roots.create();
+    roots.render(
+      h(ToolCall, {
+        name: "Agent",
+        driver: "claude",
+        input: { prompt: "First line\nSecond line", run_in_background: false },
+      }),
+      root,
+    );
+    const body = root.querySelector<HTMLElement>(".tool-input-formatted")!;
+    expect(body.textContent).toContain("Second line");
+    expect(fieldRows(body, "run_in_background")).toHaveLength(0);
+  });
+
+  it.each([
+    { name: "Grep", text: '{"pattern":"x","path":"', open: false },
+    { name: "Read", text: '{"file_path":"', open: false },
+    { name: "Grep", text: '{"path":"/a"}', open: true },
+  ])(
+    "renders streamed $name input $text with expanded state $open",
+    ({ name, text, open }) => {
+      const root = roots.create();
+      renderStream(root, name, text);
+      expect(
+        root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+      ).toBe(String(open));
+      expect(root.querySelector(".tool-input-formatted") !== null).toBe(open);
+    },
+  );
+
+  function renderStream(root: HTMLDivElement, name: string, text: string) {
+    const input = toolInput({
+      type: "tool_use",
+      itemId: "1",
+      creationOrder: 1,
+      completed: false,
+      name,
+      driver: "claude",
+      text,
+    });
+    roots.render(
+      h(ToolCall, { name, driver: "claude", input, streaming: true }),
+      root,
+    );
+  }
+
+  it("keeps streamed Edit input open as its diff arrives", () => {
+    const root = roots.create();
+    renderStream(root, "Edit", '{"file_path":"/a"');
+    expect(
+      root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    renderStream(
+      root,
+      "Edit",
+      '{"file_path":"/a","old_string":"before","new_string":"after"}',
+    );
+    expect(
+      root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(root.querySelector(".tool-input-formatted")?.textContent).toContain(
+      "after",
+    );
+  });
+
+  it("follows streamed Grep input until the user pins it", async () => {
+    const root = roots.create();
+    renderStream(root, "Grep", '{"path":"/a"');
+    const header = root.querySelector<HTMLElement>(".tool-header")!;
+    expect(header.getAttribute("aria-expanded")).toBe("true");
+
+    renderStream(root, "Grep", '{"path":"/a","pattern":"x"}');
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    await act(() => {
+      header.click();
+    });
+    renderStream(root, "Grep", '{"path":"/a","pattern":"xy"}');
+    expect(header.getAttribute("aria-expanded")).toBe("true");
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
+  });
+
+  it("toggles the input and result independently", async () => {
+    const root = roots.create();
+    roots.render(
+      h(ToolCall, {
+        name: "Read",
+        driver: "claude",
+        input: { file_path: "/sample.pdf", pages: "2" },
+        result: makeResult({}, "sample output"),
+      }),
+      root,
+    );
+    const input = root.querySelector<HTMLElement>(".tool-header")!;
+    const result = root.querySelector<HTMLElement>(".tool-result-header")!;
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+    expect(root.querySelector(".tool-result-container")).toBeNull();
+    await act(() => {
+      result.click();
+    });
+    expect(root.querySelector(".tool-result-container")).not.toBeNull();
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+    await act(() => {
+      input.click();
+    });
+    expect(input.getAttribute("aria-expanded")).toBe("false");
+    expect(root.querySelector(".tool-result-container")).not.toBeNull();
+  });
+
   const expectedResultVisible: Record<string, boolean> = {
     "agy/ask_question": false,
     "agy/define_subagent": false,
@@ -1496,30 +1839,17 @@ describe("tool input views", () => {
       hasBody: true,
     },
   ])(
-    "keeps the legacy collapsed default for $tool",
-    async ({ tool, input, hasBody }) => {
+    "opens $tool by default when its arguments need a body: $hasBody",
+    ({ tool, input, hasBody }) => {
       const { name, driver, toolServer } = toolInputFixtures[tool]!;
       const root = roots.create();
       roots.render(
-        withTaskLinks(
-          h(ToolCall, {
-            name,
-            driver,
-            toolServer,
-            toolUseId: "legacy-input",
-            input,
-          }),
-        ),
+        withTaskLinks(h(ToolCall, { name, driver, toolServer, input })),
         root,
       );
 
-      const header = root.querySelector<HTMLElement>(".tool-header")!;
-      expect(header.getAttribute("aria-expanded")).toBe("false");
-      expect(root.querySelector(".tool-input-formatted")).toBeNull();
-      await act(() => {
-        header.click();
-      });
-      expect(header.getAttribute("aria-expanded")).toBe("true");
+      const header = root.querySelector(".tool-header")!;
+      expect(header.getAttribute("aria-expanded")).toBe(String(hasBody));
       expect(root.querySelector(".tool-input-formatted") !== null).toBe(
         hasBody,
       );
@@ -3358,7 +3688,7 @@ describe("open tool input bodies", () => {
     );
     expect(
       root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
-    ).toBe("true");
+    ).toBe("false");
     expect(root.querySelector(".tool-input-formatted")).toBeNull();
   });
 
@@ -3415,8 +3745,10 @@ describe("open tool input bodies", () => {
 
   it.each([
     { name: "search_fetch", toolServer: "kagi", input: {} },
+    { name: "CronList", driver: "claude", input: {} },
     { name: "Task", toolServer: "cydo", input: { tasks: [] } },
     { name: "CreateTask", toolServer: "cydo", input: { title: "Review" } },
+    { name: "CreateTask", toolServer: "cydo", input: { prompt: "Review" } },
     { name: "CreateTask", toolServer: "cydo", input: {}, streaming: true },
     { name: "TaskCreate", driver: "claude", input: {}, streaming: true },
     { name: "TaskUpdate", driver: "claude", input: {}, streaming: true },
@@ -3436,11 +3768,8 @@ describe("open tool input bodies", () => {
     const root = roots.create();
     roots.render(withTaskLinks(h(ToolCall, props)), root);
     const header = root.querySelector<HTMLElement>(".tool-header")!;
-    if (header.getAttribute("aria-expanded") === "true") {
-      await act(() => {
-        header.click();
-      });
-    }
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
     await act(() => {
       header.click();
     });
@@ -4448,9 +4777,6 @@ describe("Claude task identity rendering", () => {
   ) {
     const root = document.createElement("div");
     root.innerHTML = renderClaudeToolInput(name, input, result);
-    expect(
-      root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
-    ).toBe("true");
     return root;
   }
 
@@ -4459,6 +4785,9 @@ describe("Claude task identity rendering", () => {
     expect(root.querySelector(".tool-header")?.textContent).toContain(
       "Inspect startup",
     );
+    expect(
+      root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("false");
     expect(root.querySelector(".tool-input-formatted")).toBeNull();
   });
 
@@ -4497,6 +4826,9 @@ describe("Claude task identity rendering", () => {
     expect(root.querySelector(".tool-header")?.textContent).toContain(
       "in_progress",
     );
+    expect(
+      root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
+    ).toBe("false");
     expect(root.querySelector(".tool-input-formatted")).toBeNull();
   });
 
@@ -4916,7 +5248,7 @@ describe("Antigravity native tool views", () => {
     );
   });
 
-  it("renders all three manage_subagents actions collapsed by default", () => {
+  it("opens manage_subagents only when there is an extra field", () => {
     for (const action of ["list", "kill_all"] as const) {
       const root = renderTool("manage_subagents", { Action: action });
       expect(subtitleTags(root)).toEqual([action]);
@@ -4935,8 +5267,10 @@ describe("Antigravity native tool views", () => {
     expect(subtitleTexts(kill)).toEqual(["conv-1, conv-2"]);
     expect(
       kill.querySelector(".tool-header")?.getAttribute("aria-expanded"),
-    ).toBe("false");
-    expect(kill.textContent).not.toContain("body sentinel");
+    ).toBe("true");
+    expect(kill.querySelector(".tool-input-formatted")?.textContent).toContain(
+      "body sentinel",
+    );
   });
 
   it("renders schedule timer, cron, and default TimerCondition", () => {
@@ -5011,7 +5345,7 @@ describe("Antigravity native tool views", () => {
     expect(genericRows).toContain("AspectRatio: 1:1");
   });
 
-  it("renders define_subagent collapsed with flag tags and reveals system prompt on expand", async () => {
+  it("renders define_subagent flag tags and opens its system prompt by default", () => {
     const input = toolInputFixtures["agy/define_subagent"]!.sample;
     const root = roots.create();
     roots.render(
@@ -5024,7 +5358,6 @@ describe("Antigravity native tool views", () => {
       root,
     );
     const header = root.querySelector<HTMLElement>(".tool-header")!;
-    expect(header.getAttribute("aria-expanded")).toBe("false");
     expect(subtitleTags(root)).toEqual([
       "sample-agent",
       "write",
@@ -5032,11 +5365,6 @@ describe("Antigravity native tool views", () => {
       "subagents",
     ]);
     expect(subtitleTexts(root)).toEqual(["Sample description"]);
-    expect(root.querySelector(".tool-input-formatted")).toBeNull();
-
-    await act(() => {
-      header.click();
-    });
     expect(header.getAttribute("aria-expanded")).toBe("true");
     expect(root.querySelector(".tool-input-formatted")?.textContent).toContain(
       "Sample system prompt",
@@ -5184,12 +5512,9 @@ describe("CreateTask", () => {
     expect(link?.getAttribute("href")).toBe("/task/7");
   });
 
-  it("shows the requested title in the expanded inputs of a completed call", async () => {
+  it("shows the requested title in the default-open input of a completed call", () => {
     const root = roots.create();
     roots.render(createTask(createdTask), root);
-    await act(() => {
-      root.querySelector<HTMLElement>(".tool-header")!.click();
-    });
     const body = root.querySelector<HTMLElement>(".tool-input-formatted")!;
     expect(body.textContent).toContain("Fix the widget");
     expect(body.textContent).toContain("Inspect the widget");
@@ -5206,14 +5531,17 @@ describe("CreateTask", () => {
       event.preventDefault();
     });
 
-    expect(root.textContent).not.toContain("Inspect the widget");
+    await act(() => {
+      root.querySelector<HTMLElement>(".tool-header")!.click();
+    });
+    expect(root.querySelector(".tool-input-formatted")).toBeNull();
     window.addEventListener("click", onClick);
     try {
       await act(() => {
         link.click();
       });
       expect(onClick).toHaveBeenCalledOnce();
-      expect(root.textContent).not.toContain("Inspect the widget");
+      expect(root.querySelector(".tool-input-formatted")).toBeNull();
     } finally {
       window.removeEventListener("click", onClick);
     }

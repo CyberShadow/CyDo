@@ -17,7 +17,7 @@ import {
 } from "../toolResultFields";
 import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
-import { useState, useEffect } from "preact/hooks";
+import { useState } from "preact/hooks";
 import type { AgentContextEvent, ItemPermissionStage } from "../protocol";
 import type { CarrierWait } from "../generated/protocol";
 import type {
@@ -136,6 +136,9 @@ import { useSourceTree } from "../useSourceTree";
  *
  * Default Visibility Principles
  *
+ * Show everything that is new to the user, including what the model
+ * generates. Collapse only what is redundant.
+ *
  * Each toolViews entry declares a result kind directly or computes it from
  * the call's input and result. An unknown kind starts collapsed on success.
  *
@@ -156,13 +159,18 @@ import { useSourceTree } from "../useSourceTree";
  *    - agent: visible. The result contains a message from another agent.
  *    - query: visible. The result contains state or answers.
  *
- * 4. Input visibility: visible by default, collapsed when the meaningful
- *    args are already surfaced in the subtitle/header so re-displaying them
- *    in the input section would be redundant.
+ * 4. Input visibility. Input views consume arguments shown in the title
+ *    bar as text, tags, or task chips, and omit explicit defaults. Long
+ *    values and argument sets that would crowd the title bar go in the
+ *    body. The input starts open when the view renders a body or leaves
+ *    fields unconsumed. If no view can decode the input, all fields are
+ *    unconsumed. A click overrides the live default, and an empty body
+ *    never draws a band.
  *
  * 5. Folding: when input and output represent two halves of one interaction
  *    (AskUserQuestion: question in input, answer folded back in), only the
- *    merged view is shown.
+ *    merged view is shown. When the interactive form shows the pending
+ *    question, formPending keeps the input collapsed by default.
  */
 
 /** Check if tool is a shell command executor across agents. */
@@ -1280,6 +1288,7 @@ type ToolInputView = (
   subtitle?: ComponentChildren;
   body?: h.JSX.Element | h.JSX.Element[];
   filePaths?: string[];
+  formPending?: true;
 } | null;
 
 type ResultKind =
@@ -1609,7 +1618,7 @@ const todoView: ToolInputView = (fields) => {
   return todos === undefined ? null : { body: renderTodoList(todos) };
 };
 
-const askQuestionView: ToolInputView = (fields, { ask, streaming }) => {
+const askQuestionView: ToolInputView = (fields, { ask, result, streaming }) => {
   const questions = fields.take("questions", (value) =>
     ask !== undefined
       ? (ask.questions ?? undefined)
@@ -1623,6 +1632,7 @@ const askQuestionView: ToolInputView = (fields, { ask, streaming }) => {
       ? questions[0]!.header
       : `${questions.length} questions`;
   return {
+    formPending: result === undefined ? true : undefined,
     subtitle: caption && subtitleText(caption),
     body:
       questions.length > 0 || ask?.comment ? (
@@ -2539,20 +2549,22 @@ export function toolInputView(
 ): {
   subtitle: ComponentChildren | null;
   body: h.JSX.Element | undefined;
+  inputOpen: boolean;
   filePaths?: string[];
 } {
   const key = qualifiedToolKey(name, toolServer, driver);
   const fields = new InputFields(input);
   const decoded = toolViews[key]?.input?.(fields, ctx, input);
   const rest = decoded ? fields.rest() : input;
-  const body = decoded?.body;
+  const body =
+    decoded?.body === undefined && Object.keys(rest).length === 0
+      ? undefined
+      : formatGenericInput(rest, decoded?.body);
   return {
     subtitle: decoded?.subtitle ?? null,
     filePaths: decoded?.filePaths,
-    body:
-      body === undefined && Object.keys(rest).length === 0
-        ? undefined
-        : formatGenericInput(rest, body),
+    body,
+    inputOpen: body !== undefined && !decoded?.formPending,
   };
 }
 
@@ -2869,49 +2881,6 @@ function formatTaskStopResult(
   return formatGenericInput(fields);
 }
 
-const defaultExpandedTools = new Set([
-  "claude/Edit",
-  "claude/Write",
-  "pi/edit",
-  "pi/write",
-  "codex/fileChange",
-  "codex/apply_patch",
-  "codex/exec",
-  "claude/Bash",
-  "codex/commandExecution",
-  "codex/local_shell_call",
-  "codex/exec_command",
-  "claude/ExitPlanMode",
-  "claude/TodoWrite",
-  nativeAskQuestionKey,
-  "claude/WebFetch",
-  "claude/Task",
-  "claude/Agent",
-  "cydo:Task",
-  "copilot/task",
-  "cydo:Ask",
-  "cydo:Answer",
-  "cydo:Request",
-  "cydo:Handoff",
-  cydoAskQuestionKey,
-  "cydo:UnsandboxedCommand",
-  "cydo:Bash", // CyDo MCP Bash tool (used by Copilot/Codex)
-  "claude/SendMessage",
-  "claude/TaskCreate",
-  "claude/TaskUpdate",
-  "claude/NotebookEdit",
-  "copilot/bash",
-  "pi/bash",
-  "agy/run_command",
-  "agy/write_file",
-  "agy/edit_file",
-  "agy/update_steps",
-  "agy/ask_question",
-  "agy/invoke_subagent",
-  "agy/send_message",
-  "agy/schedule",
-  "agy/generate_image",
-]);
 function hasReadOnlyCommandActions(result?: ToolResult): boolean {
   const toolResult =
     result?.toolResult != null && typeof result.toolResult === "object"
@@ -2931,15 +2900,6 @@ function hasReadOnlyCommandActions(result?: ToolResult): boolean {
           (action as Record<string, unknown>).type === "search"),
     )
   );
-}
-
-function defaultInputExpanded(
-  qKey: string,
-  input: Record<string, unknown>,
-): boolean {
-  return qKey === "agy/manage_task"
-    ? typeof input.Input === "string"
-    : defaultExpandedTools.has(qKey);
 }
 
 export function resolveResultKind(
@@ -2969,8 +2929,6 @@ export function operationResultKind(
     return "local-read";
   return declared;
 }
-
-const askToolNames = new Set([nativeAskQuestionKey, cydoAskQuestionKey]);
 
 export function resultTaskCaption(
   tool: string,
@@ -3281,7 +3239,6 @@ export const ToolCall = memo(
   }: Props) {
     const localFileAccess = useLocalFileAccess();
     const nativeTask = taskRun?.foreground ? undefined : taskRun;
-    // Collapse pending AskUserQuestion input — the interactive form shows the same content
     const qKey = qualifiedToolKey(name, toolServer, driver);
     const targetTid = callTargetTid(
       name,
@@ -3290,15 +3247,10 @@ export const ToolCall = memo(
       input,
       enrichment,
     );
-    const isAsk = askToolNames.has(qKey);
     const [requested, setRequested] = useState(false);
-    const [inputOpen, setInputOpen] = useState(
-      isAsk ? !!result : defaultInputExpanded(qKey, input),
+    const [inputOpenOverride, setInputOpenOverride] = useState<boolean | null>(
+      null,
     );
-    // Auto-expand when result arrives for ask tools
-    useEffect(() => {
-      if (isAsk && result) setInputOpen(true);
-    }, [isAsk, !!result]);
     const [resultOpenOverride, setResultOpenOverride] = useState<
       boolean | null
     >(null);
@@ -3308,6 +3260,7 @@ export const ToolCall = memo(
       spawnedTids: enrichment?.spawnedTids,
       streaming: streaming ?? false,
     });
+    const inputOpen = inputOpenOverride ?? inputView.inputOpen;
     const childThreadIds = toolIs(
       name,
       driver,
@@ -3595,7 +3548,7 @@ export const ToolCall = memo(
           aria-expanded={inputOpen}
           onClick={(e) => {
             if ((e.target as Element).closest("a")) return;
-            setInputOpen(!inputOpen);
+            setInputOpenOverride(!inputOpen);
           }}
         >
           <span class="tool-icon">
