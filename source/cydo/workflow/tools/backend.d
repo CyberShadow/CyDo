@@ -3293,6 +3293,12 @@ private:
 	enum laterDelivery = "will be returned by a later blocking Task/Ask/Answer call, "
 		~ "or delivered to you as a system message when you end your turn. "
 		~ "Ending your turn does not end your task while they are pending.";
+	enum batchTogether = " The results of these tasks arrive together, once all of them have finished.";
+
+	static string batchNote(Nullable!CallOutcome outcome)
+	{
+		return !outcome.isNull && outcome.get.tasks.length > 1 ? batchTogether : "";
+	}
 
 	Nullable!CallOutcome pendingCarrierOutcome(int tid, ulong batchId, int qid,
 		MailboxEvent ev, bool noEvent)
@@ -3397,13 +3403,14 @@ private:
 			auto outcome = pendingCarrierOutcome(tid, batchId, qid, ev, ended || backgrounded);
 			if (backgrounded)
 			{
+				auto together = batchNote(outcome);
 				auto subject = outcome.isNull
 					? "Results of your outstanding sub-tasks and questions " : "Results for these ";
 				if (answeredQid)
 					outcome = Nullable!CallOutcome(CallOutcome(qid: answeredQid,
 						tid: askerTid, status: "delivered"));
 				return McpResult.structured(toJson(CarrierResult(result: outcome,
-					note: backgroundedPrefix ~ subject ~ laterDelivery)));
+					note: backgroundedPrefix ~ subject ~ laterDelivery ~ together)));
 			}
 			McpResult result;
 			if (ended)
@@ -3437,7 +3444,7 @@ private:
 			}
 			auto wrapped = CarrierResult(result: outcome, incoming_event: result.structuredContent);
 			if (!outcome.isNull)
-				wrapped.note = "Results for these " ~ laterDelivery;
+				wrapped.note = "Results for these " ~ laterDelivery ~ batchNote(outcome);
 			auto response = McpResult.structured(toJson(wrapped), result.isError);
 			if (!ended)
 				response.settleDelivery = deliveryAttempt(tid, [ev], recipient, terminalGeneration);
@@ -4492,6 +4499,54 @@ unittest
 	assert(f.persistence.loadTaskDeps().length == 0);
 	assert(secondPayload.object.length == 1,
 		"The second call's own batch was delivered and removed before this result: " ~ second[0].text);
+}
+
+@("A woken carrier's note says a multi-task batch's results arrive together")
+unittest
+{
+	import std.json : parseJSON;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	f.tasks[3] = TaskData(3, "local", f.projectPath);
+	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].firstSubmissionAccepted = true;
+	f.tasks[4] = TaskData(4, "local", f.projectPath);
+	f.tasks[4].status = TaskStatus.active;
+	f.tasks[4].firstSubmissionAccepted = true;
+	auto b = f.makeBackend();
+
+	McpResult[] first, second;
+	b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(2), LaunchedTask(3)],
+		new ToolCallCancellation).then((McpResult result) { first ~= result; }).ignoreResult();
+	b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(4)], new ToolCallCancellation)
+		.then((McpResult result) { second ~= result; }).ignoreResult();
+	drainNextTicks();
+	assert(first.length == 0 && second.length == 0);
+
+	f.tasks[4].resultText = "single batch wakes the first carrier";
+	assert(b.finalizeCompletedSubTask(4));
+	drainNextTicks();
+	assert(first.length == 1);
+	auto payload = parseJSON(first[0].text);
+	assert(payload["result"] == parseJSON(`{"tasks":[2,3],"status":"running"}`));
+	assert(payload["note"].str ==
+		"Results for these will be returned by a later blocking Task/Ask/Answer call, "
+		~ "or delivered to you as a system message when you end your turn. "
+		~ "Ending your turn does not end your task while they are pending. "
+		~ "The results of these tasks arrive together, once all of them have finished.");
+	b.onToolCallDelivered("1", first[0]);
+
+	f.tasks[2].resultText = "first of the pair";
+	assert(b.finalizeCompletedSubTask(2));
+	f.tasks[3].resultText = "second of the pair";
+	assert(b.finalizeCompletedSubTask(3));
+	drainNextTicks();
+	assert(second.length == 1 && !second[0].isError, second.length ? second[0].text : "no result");
+	assert(mailboxIncomingEvent(second[0])["tasks"].array.length == 2);
+	b.onToolCallDelivered("1", second[0]);
+	assert(f.persistence.loadTaskDeps().length == 0);
 }
 
 @("Ask result can be ready after its own answer races behind a failed batch")
