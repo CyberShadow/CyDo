@@ -3763,10 +3763,32 @@ unittest
 	}
 }
 
+@("Copilot preserves third-party MCP tool identity live and in history")
+unittest
+{
+	enum start = `{"type":"tool.execution_start","id":"start","timestamp":"2026-07-24T00:00:01Z","data":{"toolCallId":"note-call","toolName":"fixture-note","mcpToolName":"note","mcpServerName":"fixture","arguments":{}}}`;
+
+	void assertIdentity(TranslatedEvent[] rows)
+	{
+		auto tool = jsonParse!ItemStartedEvent(rows[0].translated);
+		assert(tool.item_id == "note-call" && tool.item_type == "tool_use");
+		assert(tool.name == "note" && tool.tool_source == "mcp" && tool.tool_server == "fixture");
+	}
+
+	CopilotHistoryCore live;
+	live.systemKeyword = "SYSTEM";
+	live.feed(historyTestEvent("user.message", "u", `{"content":"prompt"}`));
+	assertIdentity(live.feed(jsonParse!SdkEvent(start)));
+
+	auto replay = (new CopilotAgent).createHistoryReplay();
+	replay.translateHistoryLine(toJson(historyTestEvent("user.message", "u", `{"content":"prompt"}`)), 1);
+	assertIdentity(replay.translateHistoryLine(start, 2));
+}
+
 @("Copilot preserves structured MCP failures live and in history")
 unittest
 {
-	enum start = `{"type":"tool.execution_start","id":"start","timestamp":"2026-07-24T00:00:01Z","data":{"toolCallId":"bash-call","toolName":"cydo-Bash","mcpToolName":"Bash","arguments":{}}}`;
+	enum start = `{"type":"tool.execution_start","id":"start","timestamp":"2026-07-24T00:00:01Z","data":{"toolCallId":"bash-call","toolName":"cydo-Bash","mcpToolName":"Bash","mcpServerName":"cydo","arguments":{}}}`;
 	enum complete = `{"type":"tool.execution_complete","id":"end","timestamp":"2026-07-24T00:00:02Z","data":{"toolCallId":"bash-call","success":false,"result":{"content":"permission denied","structuredContent":{"exitCode":126}}}}`;
 
 	void assertFailure(TranslatedEvent[] events)

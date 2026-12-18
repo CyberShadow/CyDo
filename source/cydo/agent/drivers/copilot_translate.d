@@ -318,6 +318,7 @@ struct CopilotHistoryCore
 			string toolCallId;
 			string toolName;
 			string mcpToolName;
+			@JSONOptional string mcpServerName;
 			string parentToolCallId;
 			JSONFragment arguments;
 		}
@@ -329,7 +330,12 @@ struct CopilotHistoryCore
 		items ~= Item(id: id, parent: tool.parentToolCallId, input: input);
 		auto start = ItemStartedEvent(item_id: id, item_type: "tool_use", name: name,
 			parent_tool_use_id: tool.parentToolCallId, input: JSONFragment(input));
-		if (tool.toolName.startsWith("cydo-"))
+		if (tool.mcpServerName.length)
+		{
+			start.tool_server = tool.mcpServerName;
+			start.tool_source = "mcp";
+		}
+		else if (tool.toolName.startsWith("cydo-"))
 		{
 			start.name = tool.toolName[5 .. $];
 			start.tool_server = "cydo";
