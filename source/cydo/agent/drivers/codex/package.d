@@ -2078,7 +2078,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	{
 		if (ownerKind_ != RouteOwnerKind.task)
 			throw new AssertError("Only a task session can attach a Codex child route");
-		if (identity.resource.kind != TaskResourceKind.codex_thread)
+		if (identity.resource.kind != TaskResourceKind.codex_thread || inputClosed)
 			return null;
 		if (!acceptsWork)
 			throw new AssertError("Cannot attach a Codex child route to a retiring owner");

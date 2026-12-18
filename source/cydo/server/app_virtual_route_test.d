@@ -1722,3 +1722,218 @@ unittest
 	assert(f.historyFrames.length == 0);
 	assert(f.publications("cydo/submission_rejected").length == 0);
 }
+
+@("Antigravity attaches child routes through the App across root opening, End and Interrupt")
+unittest
+{
+	import std.format : format;
+	import cydo.agent.drivers.agy : AgyLifecycleFixture, AgySession, agyPermissionReply,
+		assertAgyAttach, feedAgyRouteUpdate, replyAgyRoutePrompt, startAgyRoutePrompt;
+	import cydo.agent.drivers.agy_subagents : edgeDiscovery, readAgySubagentEdges;
+	import cydo.agent.drivers.agy_subagents_test : depthRoot, depthChild, depthGrandchild, restoreAgyDepthFixture;
+	import cydo.domain.policy.permissions : PermissionSettings;
+	import cydo.domain.tasks.lifecycle : TaskNotificationChange;
+	import cydo.protocol : ItemResultEvent, translatedEventAs, translatedEventHead;
+	import cydo.runtime.config : AgentConfig;
+	import cydo.server.app_test_support : makeResourceTestApp;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.agent.session : InputState;
+
+	enum OwnerState { finishing, interrupted, resuming }
+	foreach (state; [OwnerState.finishing, OwnerState.interrupted, OwnerState.resuming])
+	{
+		auto finishTurn = state == OwnerState.finishing;
+		auto scratch = TestDir("agy-app-route");
+		auto f = new AgyLifecycleFixture(scratch.path, exitOnRetire: false);
+		scope (exit) f.assertWritesComplete();
+		f.launch.nativeHistoryProfile.driver = AgentDriver.agy;
+		auto profile = f.launch.nativeHistoryProfile;
+		restoreAgyDepthFixture(profile.root);
+		auto app = makeResourceTestApp(scratch.path);
+		app.runtimeState.testConfig.agents["agy"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.agy, true));
+		app.runtimeState.testAgentsByName["agy"] = f.agent;
+		auto owner = app.createTask("local", null, "agy");
+		TranslatedEvent[] ownerEvents;
+		TranslatedEvent[][int] childEvents;
+		int[] permissionTids;
+		bool shuttingDown;
+		auto tools = app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			getTask: &app.lookupTask,
+			permissionSettings: (const TaskData*) => PermissionSettings("ask"),
+			taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
+			entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
+			sendPermissionPrompt: (int tid, const PendingPermission pending) { permissionTids ~= tid; },
+			clearPermissionPrompt: (int) {},
+			persistNeedsAttention: (int, bool) {},
+			touchTask: (int) {},
+			persistLastActive: (int, long) {},
+			broadcastTaskUpdate: (int) {},
+		));
+		auto runner = app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: &app.lookupTask,
+			currentConfig: () => &app.runtimeState.testConfig(),
+			taskTypeCatalog: app.taskTypeCatalog,
+			taskAgent: &app.taskAgent,
+			resourceTids: &app.taskResources.tids,
+			discoverResource: &app.taskResources.discoverLive,
+			releaseResourceRuns: &app.taskResources.releaseRuns,
+			appendResourceEvent: (int tid, TranslatedEvent event) { childEvents[tid] ~= event; },
+			broadcastTask: (int tid, TranslatedEvent event) { assert(tid == owner); ownerEvents ~= event; },
+			publishTaskSnapshot: (int) {},
+			broadcastHistoryOperations: (int) {},
+			startJsonlWatch: (int) {},
+			stopJsonlWatch: (int) {},
+			setAgentSessionId: &app.persistence.setAgentSessionId,
+			openToolCalls: (int) {},
+			closeToolCalls: (int) {},
+			abandonToolCalls: (int) {},
+			shuttingDown: () => shuttingDown,
+			decideToolPermission: &tools.decideToolPermission,
+			decidePreToolUse: &tools.decidePreToolUse,
+			withdrawToolPermissionPrompt: &tools.withdrawToolPermissionPrompt,
+			failPendingPermissionPromptOnExit: &tools.failPendingPermissionPromptOnExit,
+			touchAndPersistLastActive: (int) {},
+			transitionTask: (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange) {
+				assert(app.tasks[tid].status == from);
+				app.persistence.setStatus(tid, to);
+				app.tasks[tid].status = to;
+			},
+		));
+		app.tasks[owner].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(owner), ProcessState.Alive);
+		if (state == OwnerState.resuming)
+		{
+			app.tasks[owner].agentSessionId = depthRoot;
+			app.persistence.setAgentSessionId(owner, depthRoot);
+		}
+		f.start(state == OwnerState.resuming ? depthRoot : null, policy: "ask");
+		runner.installResourceTestOwner(owner, f.session, f.agent, profile);
+		drainNextTicks();
+		if (state == OwnerState.resuming)
+		{
+			assert(f.methods == ["session/load"]);
+			auto edge = readAgySubagentEdges(profile.root, depthRoot)[0];
+			auto discovery = edgeDiscovery(edge, depthRoot);
+			discovery.createdAt = discovery.lastActive = 0;
+			assert(app.taskResources.discoverLive(owner, discovery));
+			auto rows = app.taskResources.tids(owner);
+			assert(rows.length == 1);
+			auto child = app.lookupTask(rows[0]);
+			assert(child.resource == TaskResource(TaskResourceKind.agy_subagent, depthChild));
+			assert(runner.resourceSessionForTask(*child) is null && f.methods == ["session/load"]);
+			f.reply();
+			assert(runner.resourceSessionForTask(*child) !is null);
+			assertAgyAttach(f, depthChild);
+			f.reply();
+			assertAgyAttach(f, depthGrandchild);
+			f.reply();
+			shuttingDown = true;
+			runner.requestDead(owner).ignoreResult();
+			drainNextTicks();
+			f.reply();
+			f.confirmExit(0);
+			drainNextTicksAndDueTimers();
+			f.assertLeaseFree();
+			continue;
+		}
+		f.reply(format(`{"sessionId":"%s"}`, depthRoot));
+		startAgyRoutePrompt(f);
+		if (finishTurn)
+		{
+			runner.requestDead(owner, null, EndMode.finishTurn, userEnd: true).ignoreResult();
+			drainNextTicks();
+			assert(f.session.inputClosed && f.session.inputState == InputState.busy
+				&& runner.writableSession(owner) is null);
+			assert(f.methods[$ - 1] == "session/prompt");
+		}
+		else
+		{
+			runner.interruptTask(owner);
+			assert(f.methods[$ - 1] == "session/cancel");
+		}
+		auto edge = readAgySubagentEdges(profile.root, depthRoot)[0];
+		feedAgyRouteUpdate(f, depthRoot, format(
+			`{"sessionUpdate":"tool_call","toolCallId":"%s","name":"invoke_subagent","status":"completed"}`,
+			edge.toolUseId));
+		auto children = app.taskResources.tids(owner);
+		assert(children.length == 1);
+		auto tid = children[0];
+		auto child = app.lookupTask(tid);
+		assert(child.resource == TaskResource(TaskResourceKind.agy_subagent, depthChild));
+		assert(runner.resourceSessionForTask(*child) !is null);
+		assertAgyAttach(f, depthChild);
+		feedAgyRouteUpdate(f, depthChild,
+			`{"sessionUpdate":"tool_call","toolCallId":"pending","name":"run_command","status":"pending"}`);
+		f.reply();
+		f.conn.feed(format(
+			`{"jsonrpc":"2.0","id":90,"method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"toolCallId":"%s:pending","name":"run_command","rawInput":{"CommandLine":"sleep 60"}},"options":[{"optionId":"allow","kind":"allow_once"}]}}`,
+			depthRoot, depthChild));
+		drainNextTicks();
+		if (finishTurn)
+		{
+			assert(permissionTids == [tid]);
+			tools.handlePermissionPromptResponse(WsMessage(type: "permission_prompt_response",
+				tid: tid, tool_use_id: "pending", content: JSONFragment(toJson(`{"behavior":"allow"}`))));
+			drainNextTicks();
+			assert(agyPermissionReply(f.conn, 90).outcome.optionId == "allow");
+			assert(runner.writableSession(owner) is null && f.session.inputClosed);
+			f.session.end(EndMode.cancelTurn);
+			assert(f.methods[$ - 1] == "session/cancel");
+		}
+		else
+		{
+			assert(permissionTids.length == 0);
+			assert(agyPermissionReply(f.conn, 90).outcome.outcome == "cancelled");
+		}
+
+		auto before = childEvents.get(tid, null).length;
+		feedAgyRouteUpdate(f, depthChild,
+			`{"sessionUpdate":"tool_call_update","toolCallId":"pending","status":"failed"}`);
+		assert(childEvents[tid][before .. $].map!(ev => translatedEventHead(ev.translated).type).array ==
+			["item/completed", "item/result"]);
+		feedAgyRouteUpdate(f, depthChild,
+			`{"sessionUpdate":"tool_call_update","toolCallId":"pending","status":"failed","rawOutput":{"exit_code":-1}}`);
+		assert(childEvents[tid].length == before + 3);
+		auto result = translatedEventAs!ItemResultEvent(childEvents[tid][$ - 1].translated);
+		assert(result.item_id == "pending" && result.is_error && result.tool_result.json == `{"exitCode":-1}`);
+		// Avoid unrelated task settlement work while finishing the fake process.
+		shuttingDown = true;
+		replyAgyRoutePrompt(f, "cancelled");
+		shuttingDown = false;
+		assert(!ownerEvents.canFind!(ev => translatedEventHead(ev.translated).type == "cydo/task_diagnostic"));
+
+		if (finishTurn)
+		{
+			f.reply();
+			assert(f.server.dead);
+		}
+		else
+		{
+			startAgyRoutePrompt(f);
+			shuttingDown = true;
+			replyAgyRoutePrompt(f);
+			shuttingDown = false;
+			assert(f.session.alive && !f.server.protocolBroken);
+			(cast(AgySession) f.session).protocolFailure("test failed owner", null);
+			runner.requestDead(owner).ignoreResult();
+		}
+		auto next = readAgySubagentEdges(profile.root, depthChild)[0];
+		auto discovery = edgeDiscovery(next, depthRoot);
+		discovery.createdAt = discovery.lastActive = 0;
+		auto beforeDiscovery = f.conn.sent.length;
+		assert(app.taskResources.discoverLive(owner, discovery));
+		children = app.taskResources.tids(owner);
+		assert(children.length == 2);
+		foreach (childTid; children)
+			if (app.tasks[childTid].resource.id == depthGrandchild)
+				assert(runner.resourceSessionForTask(app.tasks[childTid]) is null);
+		assert(f.conn.sent.length == beforeDiscovery);
+
+		shuttingDown = true;
+		if (!finishTurn)
+			f.reply();
+		assert(f.server.dead);
+		f.confirmExit(0);
+		drainNextTicksAndDueTimers();
+		f.assertLeaseFree();
+	}
+}

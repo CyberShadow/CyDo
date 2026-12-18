@@ -21,9 +21,9 @@ enum depthChild = "15d44061-6567-464f-ac8a-4dc2aa02f00e";
 enum depthGrandchild = "c610bb59-abbe-4a9b-aef2-dee623beee86";
 private enum mailboxRoot = "d169a5d3-6022-4929-842e-1b26dd07c7ff";
 private enum mailboxChild = "1afb14d2-42c5-4bac-ab77-72556e602dac";
-private enum parallelRoot = "facf2680-4414-4455-a76e-ac280a9bdbe6";
-private enum parallelA = "8321b877-abf9-4c29-b5f8-c3dffd7c4273";
-private enum parallelB = "cc1b5f55-91f6-4e54-be6a-236924131471";
+enum parallelRoot = "facf2680-4414-4455-a76e-ac280a9bdbe6";
+enum parallelA = "8321b877-abf9-4c29-b5f8-c3dffd7c4273";
+enum parallelB = "cc1b5f55-91f6-4e54-be6a-236924131471";
 private enum passRoot = "d32d38d3-8458-469e-918b-f90bc400f95a";
 private enum passChild = "44512b5c-22b3-454f-bcfc-7fb0b3184b07";
 
@@ -57,6 +57,13 @@ void restoreAgyDepthFixture(string profile)
 		inbox!(depthChild, "read"))(profile);
 }
 
+void restoreAgyParallelFixture(string profile)
+{
+	restore!("parallel-identical", descriptor!(parallelRoot, parallelA), descriptor!(parallelRoot, parallelB),
+		inbox!(parallelA, "ff7c582b-f127-4538-b2f2-67658cfba45a"),
+		inbox!(parallelB, "80935136-33f7-40e4-9d31-7bde0287ec86"))(profile);
+}
+
 @("Antigravity discovers nested subagents in parent-before-child order")
 unittest
 {
@@ -77,9 +84,7 @@ unittest
 unittest
 {
 	auto dir = TestDir("agy-parallel");
-	restore!("parallel-identical", descriptor!(parallelRoot, parallelA), descriptor!(parallelRoot, parallelB),
-		inbox!(parallelA, "ff7c582b-f127-4538-b2f2-67658cfba45a"),
-		inbox!(parallelB, "80935136-33f7-40e4-9d31-7bde0287ec86"))(dir.path);
+	restoreAgyParallelFixture(dir.path);
 	auto edges = scanAgySubagentTree(dir.path, parallelRoot)
 		.sort!((a, b) => a.descriptor.conversationId < b.descriptor.conversationId);
 	assert(edges.map!(e => e.descriptor.conversationId).array == [parallelA, parallelB]);
@@ -91,9 +96,7 @@ unittest
 unittest
 {
 	auto dir = TestDir("agy-breadth-first");
-	restore!("parallel-identical", descriptor!(parallelRoot, parallelA), descriptor!(parallelRoot, parallelB),
-		inbox!(parallelA, "ff7c582b-f127-4538-b2f2-67658cfba45a"),
-		inbox!(parallelB, "80935136-33f7-40e4-9d31-7bde0287ec86"))(dir.path);
+	restoreAgyParallelFixture(dir.path);
 	auto siblings = readAgySubagentEdges(dir.path, parallelRoot);
 	auto first = siblings[0].descriptor.conversationId;
 	put(dir.path, first ~ "/.system_generated/subagents/" ~ depthGrandchild ~ ".json",

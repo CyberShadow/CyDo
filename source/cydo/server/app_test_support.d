@@ -5822,7 +5822,8 @@ version (unittest) package(cydo.server) final class CodexResourceOwnerForTest : 
 	override AgentSession attachResource(ResourceDiscovery identity)
 	{
 		auto route = super.attachResource(identity);
-		children[identity.resource.id] = cast(CodexSession) route;
+		if (route !is null)
+			children[identity.resource.id] = cast(CodexSession) route;
 		return route;
 	}
 }

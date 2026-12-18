@@ -27,6 +27,23 @@ bool isAgyMetadata(string kind)
 	}
 }
 
+struct AgyPromptView
+{
+	uint seq;
+	bool outstanding;
+	bool cancelSent;
+
+	@property uint settledThrough() const { return outstanding ? seq - 1 : seq; }
+}
+
+private struct AgyPromptState
+{
+	uint seq;
+	bool outstanding;
+	bool cancelSent;
+	bool interrupted;
+}
+
 struct AgyWorkerLifecycle
 {
 	private AgyPhase phase_;
@@ -38,12 +55,25 @@ struct AgyWorkerLifecycle
 	}
 	private Nullable!EndRequest end_;
 	private bool failed_;
-	private bool promptInterrupted_;
+	private AgyPromptState prompt_;
 
 	@property AgyPhase phase() const { return phase_; }
 	@property Nullable!AgyOp outstanding() const { return op_; }
 	@property bool endRequested() const { return !end_.isNull; }
 	@property bool failed() const { return failed_; }
+
+	@property AgyPromptView promptView() const
+	{
+		return AgyPromptView(prompt_.seq, prompt_.outstanding, prompt_.cancelSent);
+	}
+
+	@property bool admitsSubagentRoute() const
+	{
+		return !failed_ && (phase_ == AgyPhase.opening || phase_ == AgyPhase.ready)
+			&& (!endRequested || (end_.get.mode == EndMode.finishTurn && !end_.get.started && prompt_.outstanding));
+	}
+
+	@property bool canLoadSubagent() const { return admitsSubagentRoute && phase_ == AgyPhase.ready; }
 
 	void leaseGranted()
 	{
@@ -67,6 +97,11 @@ struct AgyWorkerLifecycle
 			break;
 		case AgyOp.prompt, AgyOp.liveConfig:
 			assert(phase_ == AgyPhase.ready && !endRequested);
+			if (op == AgyOp.prompt)
+			{
+				++prompt_.seq;
+				prompt_.outstanding = true;
+			}
 			break;
 		case AgyOp.close:
 			assert((phase_ == AgyPhase.opening || phase_ == AgyPhase.ready) && endRequested);
@@ -81,12 +116,18 @@ struct AgyWorkerLifecycle
 		assert(phase_ < AgyPhase.exited && !op_.isNull && op_.get == op);
 		op_.nullify();
 		if (op == AgyOp.prompt)
-			promptInterrupted_ = false;
+			prompt_ = AgyPromptState(prompt_.seq);
 	}
 
 	void interruptPrompt()
 	{
-		promptInterrupted_ = !op_.isNull && op_.get == AgyOp.prompt;
+		prompt_.interrupted = prompt_.outstanding;
+	}
+
+	void noteCancelSent()
+	{
+		assert(prompt_.outstanding);
+		prompt_.cancelSent = true;
 	}
 
 	void opened()
@@ -172,13 +213,13 @@ struct AgyWorkerLifecycle
 	{
 		if (failed_)
 			return AgyAdmission.ignore;
-		auto prompt = !op_.isNull && op_.get == AgyOp.prompt;
+		auto prompt = prompt_.outstanding;
 		final switch (frame.kind)
 		{
 		case AgyFrame.Kind.permissionRequest:
 			if (!prompt)
 				return AgyAdmission.unsolicited;
-			return promptInterrupted_ || (endRequested && end_.get.mode != EndMode.finishTurn)
+			return prompt_.interrupted || (endRequested && end_.get.mode != EndMode.finishTurn)
 				? AgyAdmission.cancel : AgyAdmission.consult;
 		case AgyFrame.Kind.update:
 			if (isAgyMetadata(frame.updateKind))
@@ -321,4 +362,82 @@ unittest
 	assert(worker.fail() && worker.failed && !worker.fail());
 	assert(worker.admit(permission) == AgyAdmission.ignore);
 	assert(worker.admit(update) == AgyAdmission.ignore);
+}
+
+@("Antigravity admits new routes while opening or finishing an outstanding prompt")
+unittest
+{
+	AgyWorkerLifecycle worker;
+	void assertAdmission(bool attach, bool load)
+	{
+		assert(worker.admitsSubagentRoute == attach);
+		assert(worker.canLoadSubagent == load);
+	}
+	assertAdmission(false, false);
+	worker.leaseGranted();
+	assertAdmission(false, false);
+	worker.handshakeDone();
+	assertAdmission(true, false);
+	worker.opened();
+	assertAdmission(true, true);
+	auto ready = worker;
+	worker.begin(AgyOp.prompt);
+	worker.requestEnd(EndMode.finishTurn);
+	assertAdmission(true, true);
+	worker.settle(AgyOp.prompt);
+	assertAdmission(false, false);
+	worker.startShutdown();
+	worker.begin(AgyOp.close);
+	assertAdmission(false, false);
+	worker.settle(AgyOp.close);
+	worker.processRetiring();
+	assertAdmission(false, false);
+	worker.exited();
+	assertAdmission(false, false);
+	worker.reaped();
+	assertAdmission(false, false);
+
+	foreach (mode; [EndMode.cancelTurn, EndMode.terminate])
+	{
+		worker = ready;
+		worker.begin(AgyOp.prompt);
+		worker.requestEnd(mode);
+		assertAdmission(false, false);
+		worker.startShutdown();
+		assertAdmission(false, false);
+	}
+
+	worker = ready;
+	worker.begin(AgyOp.prompt);
+	worker.fail();
+	assertAdmission(false, false);
+}
+
+@("Antigravity owns the prompt sequence and clears cancellation on settlement")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	AgyWorkerLifecycle worker;
+	assert(worker.promptView == AgyPromptView.init && worker.promptView.settledThrough == 0);
+	assertThrown!AssertError(worker.noteCancelSent());
+	worker.leaseGranted();
+	worker.handshakeDone();
+	worker.opened();
+	foreach (uint seq; [1u, 2u])
+	{
+		worker.begin(AgyOp.prompt);
+		assert(worker.promptView == AgyPromptView(seq, true, false));
+		assert(worker.promptView.settledThrough == seq - 1);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.permissionRequest)) == AgyAdmission.consult);
+		worker.interruptPrompt();
+		worker.noteCancelSent();
+		assert(worker.promptView == AgyPromptView(seq, true, true));
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.permissionRequest)) == AgyAdmission.cancel);
+		worker.settle(AgyOp.prompt);
+		assert(worker.promptView == AgyPromptView(seq));
+		assert(worker.promptView.settledThrough == seq);
+		assertThrown!AssertError(worker.noteCancelSent());
+	}
 }

@@ -443,6 +443,9 @@ interface AgentSession
 	/// driver's loadHistory omits liveTurnIds and waits for pending turn
 	/// starts before consulting those IDs. A routed user message in that
 	/// read carries the correlation_id of its live echo.
+	/// Returns null when this driver does not serve the kind or the owner does
+	/// not admit new routes now. The runner asks for every discovery and does
+	/// not pre-filter.
 	AgentSession attachResource(ResourceDiscovery identity);
 
 	/// Accept a live discovery, completing deferred launch identity before rows are delivered.

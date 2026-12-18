@@ -1866,7 +1866,7 @@ class TaskSessionRunner
 	bool attachResourceRoute(int owner, int tid)
 	{
 		auto ownerSession = sessionForTask(owner);
-		if (ownerSession is null || ownerSession.inputClosed)
+		if (ownerSession is null)
 			return false;
 		if (auto routes = owner in resourceSessions_)
 			if (tid in *routes)
@@ -11207,8 +11207,6 @@ unittest
 @("A retiring Codex owner cannot attach new resource routes")
 unittest
 {
-	import std.exception : assertThrown;
-	import core.exception : AssertError;
 	import cydo.agent.drivers.codex : CodexChildRouteFixture;
 	import cydo.domain.tasks.model : TaskData;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
@@ -11235,7 +11233,7 @@ unittest
 	assert(runner.sessionForTask(owner.tid) is f.owner);
 	assert(!runner.attachResourceRoute(owner.tid, child.tid));
 	assert(!f.server.hasThreadRouteForTest("child") && snapshots.length == 0);
-	assertThrown!AssertError(f.owner.attachResource(ResourceDiscovery(child.resource, title: child.title)));
+	assert(f.owner.attachResource(ResourceDiscovery(child.resource, title: child.title)) is null);
 	drainNextTicksAndDueTimers();
 	assert(runner.sessionForTask(owner.tid) is null && !f.server.hasThreadRouteForTest("owner"));
 	assert(!f.server.hasThreadRouteForTest("child"));

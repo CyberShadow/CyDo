@@ -446,6 +446,8 @@ package(cydo.agent) interface AcpSessionSink
 
 package(cydo.agent) interface AcpWorkerHandler : AcpSessionSink
 {
+	AcpPermissionResponse handleDetachedPermissionRequest(AcpPermissionRequest params, string raw);
+
 	void protocolFailure(string message, string raw);
 	void handleStderr(string line);
 	void handleServerExit(int status, Exception startupError);
@@ -579,6 +581,8 @@ class AcpProcess
 
 	private AcpWorkerHandler handler_;
 	private string boundId_;
+	// A null sink keeps the native subscription reserved after local detach.
+	// Entries are bounded by the sessions attached to this worker and cleared on exit.
 	private AcpSessionSink[string] attached_;
 	private string loadingId_;
 	private bool rootOpening_;
@@ -629,14 +633,20 @@ class AcpProcess
 				onTransportDisconnect(reason);
 				break;
 			case ProcessEnding.reaped:
-				beginRetiring(Retirement.transport, EndingCause.exited,
-					options_.serverLabel ~ " exited");
+				onProcessReaped();
 				break;
 			}
 		};
 
 		sendInitialize();
 	}
+
+	private void onProcessReaped()
+	{
+		beginRetiring(Retirement.transport, EndingCause.exited, options_.serverLabel ~ " exited");
+	}
+
+	version (unittest) package(cydo.agent) void reapBeforeExitForTest() { onProcessReaped(); }
 
 	version (unittest) private this(IConnection connection, AcpWorkerHandler handler, AcpStartOptions options,
 		bool runHandshake, bool exitOnRetire)
@@ -778,13 +788,15 @@ class AcpProcess
 			enforce(request.isNotification, "ACP session/update must be a notification");
 			auto params = request.params.deserializeTo!AcpSessionUpdateParams();
 			enforce(params.update.sessionUpdate.length > 0, "Missing ACP sessionUpdate");
-			sink.handleSessionUpdate(params.update, line);
+			if (sink !is null)
+				sink.handleSessionUpdate(params.update, line);
 			return;
 		}
 
 		enforce(!request.isNotification, "ACP permission request omitted its id");
 		auto params = request.params.deserializeTo!AcpPermissionRequest();
-		auto permission = sink.handlePermissionRequest(params, line);
+		auto permission = sink is null ? handler_.handleDetachedPermissionRequest(params, line)
+			: sink.handlePermissionRequest(params, line);
 		if (permission.pending is null)
 			sendResponse(JsonRpcResponse.success(request.id, permission.result));
 		else
@@ -909,12 +921,40 @@ class AcpProcess
 		boundId_ = sessionId;
 	}
 
+	private string attachedMutationBlocker() const
+	{
+		if (dead)
+			return " on a retiring or dead ACP worker";
+		if (state_ != State.ready)
+			return " before ACP handshake completes";
+		if (rootOpening_)
+			return " while ACP root session is opening";
+		if (boundId_.length == 0)
+			return " before ACP root session is bound";
+		return null;
+	}
+
 	private void enforceAttachedMutationAllowed(string action)
 	{
-		enforce(!dead, "Cannot " ~ action ~ " session on a retiring or dead ACP worker");
-		enforce(state_ == State.ready, "Cannot " ~ action ~ " session before ACP handshake completes");
-		enforce(!rootOpening_, "Cannot " ~ action ~ " session while ACP root session is opening");
-		enforce(boundId_.length > 0, "Cannot " ~ action ~ " session before ACP root session is bound");
+		auto blocker = attachedMutationBlocker();
+		enforce(blocker is null, "Cannot " ~ action ~ " session" ~ blocker);
+	}
+
+	package(cydo.agent) @property bool canChangeAttachedSessions() const
+	{
+		return attachedMutationBlocker() is null;
+	}
+
+	private string sessionLoadBlocker() const
+	{
+		if (loadingId_.length > 0)
+			return "ACP session/load already in flight for " ~ loadingId_;
+		return rootOpening_ ? "ACP worker is already opening" : null;
+	}
+
+	package(cydo.agent) @property bool canLoadAttachedSession()
+	{
+		return !inputClosed && canChangeAttachedSessions && sessionLoadBlocker() is null;
 	}
 
 	package(cydo.agent) void attachSession(string sessionId, AcpSessionSink sink)
@@ -922,15 +962,20 @@ class AcpProcess
 		enforceAttachedMutationAllowed("attach");
 		enforce(sessionId.length > 0 && sink !is null, "Invalid ACP attached session");
 		enforce(sessionId != boundId_, "Cannot attach the ACP root session " ~ sessionId);
-		enforce((sessionId in attached_) is null, "ACP session is already attached: " ~ sessionId);
+		enforce(!hasAttachedSession(sessionId), "ACP session is already attached: " ~ sessionId);
 		attached_[sessionId] = sink;
+	}
+
+	package(cydo.agent) bool hasAttachedSession(string sessionId)
+	{
+		return attached_.get(sessionId, null) !is null;
 	}
 
 	package(cydo.agent) void detachSession(string sessionId)
 	{
 		enforceAttachedMutationAllowed("detach");
-		enforce((sessionId in attached_) !is null, "ACP session is not attached: " ~ sessionId);
-		attached_.remove(sessionId);
+		enforce(hasAttachedSession(sessionId), "ACP session is not attached: " ~ sessionId);
+		attached_[sessionId] = null;
 	}
 
 	@property string boundSessionId() const { return boundId_; }
@@ -1031,8 +1076,8 @@ class AcpProcess
 		}
 		else if (method == "session/load")
 		{
-			enforce(loadingId_.length == 0, "ACP session/load already in flight for " ~ loadingId_);
-			enforce(!rootOpening_, "ACP worker is already opening");
+			auto blocker = sessionLoadBlocker();
+			enforce(blocker is null, blocker);
 			auto address = jsonParse!SessionAddress(params);
 			enforce(address.sessionId.length > 0, "Empty ACP sessionId for session/load");
 			if (boundId_.length == 0)
@@ -1044,7 +1089,7 @@ class AcpProcess
 			else if (address.sessionId == boundId_)
 				rootOpening = true;
 			else
-				enforce((address.sessionId in attached_) !is null,
+				enforce(hasAttachedSession(address.sessionId),
 					"Cannot load unattached session " ~ address.sessionId ~ " in a bound ACP worker");
 			loadingId_ = address.sessionId;
 			loadSessionId = address.sessionId;
@@ -1369,6 +1414,11 @@ version (unittest)
 			protocolFailureMessages ~= message;
 			unrouted ~= raw;
 		}
+		AcpPermissionResponse handleDetachedPermissionRequest(AcpPermissionRequest, string)
+		{
+			return AcpPermissionResponse(AcpPermissionResult.cancelled);
+		}
+
 		AcpPermissionResponse handlePermissionRequest(AcpPermissionRequest params, string rawRequest)
 		{
 			permissionRequests ~= params;
@@ -1960,7 +2010,7 @@ unittest
 		auto c2Req = jsonParse!JsonRpcRequest(conn.sent[1]);
 		assert(c2Req.method == "session/load" && c2Req.params["sessionId"].deserializeTo!string() == "C2");
 
-		// Error reply for C2 clears loadingId_ so a root load can proceed.
+		// Error reply for C2 clears the in-flight load so a root load can proceed.
 		conn.feed(`{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"not found"}}`);
 		assert(c2Replies == 1);
 		server.request("session/load", `{"sessionId":"R","cwd":"/work","mcpServers":[]}`, (AcpReply reply) {
@@ -2123,7 +2173,7 @@ unittest
 		conn.feed(`{"jsonrpc":"2.0","id":4,"result":{"sessionId":"R"}}`);
 	}
 
-	// Bound root: root id, duplicates, unknown detach, post-detach unrouted,
+	// Bound root: root id, duplicates, unknown detach, detached traffic,
 	// and retiring/post-exit with an actually-attached id.
 	{
 		auto conn = new FakeAcpConnection;
@@ -2145,10 +2195,14 @@ unittest
 		server.detachSession("C");
 		assertMessageContains(server.detachSession("C"), "not attached");
 
-		// After detach, a frame for C is unrouted and retires the process while C-keep is still in attached_.
-		enum frame = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"C","update":{"sessionUpdate":"usage_update","used":1}}}`;
+		enum detachedFrame = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"C","update":{"sessionUpdate":"usage_update","used":1}}}`;
+		conn.feed(detachedFrame);
+		assert(sink.updates.length == 0 && handler.updates.length == 0);
+		assert(!server.protocolBroken && handler.unrouted.length == 0);
+
+		enum frame = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"unknown","update":{"sessionUpdate":"usage_update","used":1}}}`;
 		conn.feed(frame);
-		assert(sink.updates.length == 0 && handler.unrouted == [frame]);
+		assert(handler.unrouted == [frame]);
 		assert(server.state == AcpProcess.State.retiring);
 		assert(("C-keep" in server.attached_) !is null);
 
