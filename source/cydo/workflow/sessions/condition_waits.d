@@ -137,7 +137,7 @@ final class ConditionWaits
 		}
 		auto expires = deadlineAt == long.max ? Nullable!MonoTime.init
 			: Nullable!MonoTime(sampled + remaining.msecs);
-		auto probe = new ConditionProbe(launch.launch.sandboxPrefix, command, timeout,
+		auto probe = new ConditionProbe(launch.launch, command, timeout,
 			cast(size_t) host.currentConfig().wait_until.max_output_bytes, (ProbeResult result) {
 				probes.remove(tid);
 				done(result);

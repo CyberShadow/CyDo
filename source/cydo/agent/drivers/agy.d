@@ -35,7 +35,7 @@ import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, Discovered
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
 	NativeTitleAgent, PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
-import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ReadinessQueue, SandboxInitLaunch;
+import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, FramingMode, ReadinessQueue, SandboxInitLaunch, interactiveLaunch;
 import cydo.agent.session : InputState, InputStateObserver, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	betweenTurnsRejection, DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
 	NativeRunHost, NativeTitleSource, PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
@@ -795,21 +795,9 @@ private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	string memoryScopeSlice = null)
 {
 	auto profileDir = disposableProfile is null ? launch.nativeHistoryProfile.root : disposableProfile;
-	auto env = launch.sandbox.env.dup;
-	auto prefix = launch.wrapperPrefix;
+	EnvironmentEntry[] trailingEnv;
 	if (disposableProfile !is null)
-	{
-		env["ANTIGRAVITY_APP_DATA_DIR"] = disposableProfile;
-		if (launch.sandbox.useBwrap)
-		{
-			assert(prefix[$ - 1] == "--");
-			prefix = prefix[0 .. $ - 1] ~ ["--setenv", "ANTIGRAVITY_APP_DATA_DIR", disposableProfile, "--"];
-		}
-		else
-			prefix ~= "ANTIGRAVITY_APP_DATA_DIR=" ~ disposableProfile;
-	}
-	if ("BROWSER" !in env)
-		env["BROWSER"] = "false";
+		trailingEnv ~= EnvironmentEntry("ANTIGRAVITY_APP_DATA_DIR", disposableProfile);
 
 	auto exe = launch.executablePath.length > 0 ? launch.executablePath : launch.requestedExecutable;
 	auto cmd = buildAgyAcpCmd(exe, dirName(profileDir), baseName(profileDir), bypassPermissions);
@@ -824,9 +812,8 @@ private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	// Keep the memory-limit wrapper in prefix. ACP memory-kill attribution
 	// is deferred until the session can report it for OOM recovery.
 	return new AcpProcess(
-		SandboxInitLaunch(prefix, cmd, launch.bwrapIndex,
-			memoryScopeSlice, requireNonInitParent: true),
-		env, launch.workDir, processLabel, handler, opts, release);
+		interactiveLaunch(launch, cmd, memoryScopeSlice, requireNonInitParent: true, trailingEnv: trailingEnv),
+		processLabel, handler, opts, release);
 }
 
 private AcpProcess spawnAgyOneShot(ProcessLaunch launch, AcpWorkerHandler handler)
@@ -1812,17 +1799,14 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		if (!planUsageAvailable)
 			return reject!(PlanUsageReport, Exception)(new PlanUsageSourceClosed("Antigravity session closed before requesting plan usage"));
 		auto promise = new Promise!PlanUsageReport;
-		auto env = launch_.sandbox.env.dup;
-		if ("BROWSER" !in env)
-			env["BROWSER"] = "false";
 		auto exe = launch_.executablePath.length > 0 ? launch_.executablePath : launch_.requestedExecutable;
 
 		AgentProcess proc;
 		try
 		{
 			proc = new AgentProcess(
-				SandboxInitLaunch(launch_.wrapperPrefix, [exe, "usage", "--json"], launch_.bwrapIndex),
-				env, workDir_, noStdin: true, mode: FramingMode.raw,
+				interactiveLaunch(launch_, [exe, "usage", "--json"]),
+				noStdin: true, mode: FramingMode.raw,
 				logName: format("agy-usage-%d", tid_));
 		}
 		catch (Exception e)

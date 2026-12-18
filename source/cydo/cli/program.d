@@ -677,7 +677,8 @@ static:
 		import cydo.workflow.discovery.scanner : discoverProjects;
 		import std.file : getcwd;
 		import cydo.foundation.platform.path : canonicalProjectPath;
-		import std.process : browse, execute, spawnProcess;
+		import std.process : browse, execute;
+		import cydo.foundation.platform.process : prepareProcessStdio, ProcessSpec, spawnAttached;
 		import std.string : strip;
 		import cydo.web.control : requestLoginLink;
 
@@ -725,7 +726,9 @@ static:
 		if (chromiumResult.status == 0)
 		{
 			auto chromiumPath = chromiumResult.output.strip();
-			spawnProcess([chromiumPath, "--app=" ~ url]);
+			auto launch = ProcessSpec([chromiumPath, "--app=" ~ url]);
+			auto io = prepareProcessStdio(launch);
+			spawnAttached(launch, io);
 		}
 		else
 			browse(url);

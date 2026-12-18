@@ -11,6 +11,8 @@ import ae.sys.timing : Timer, TimerTask, mainTimer, setTimeout;
 
 import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.tasks.model : stdTimeToUnixMillis;
+import cydo.runtime.launch.sandbox_renderer : renderCommand, resolvedProcessSpec;
+import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol : ConditionCheck, ConditionCheckOutcome;
 
 package(cydo):
@@ -59,11 +61,21 @@ final class ConditionProbe
 	private bool cancelled;
 	private bool settled;
 
-	/// Spawns `prefix ~ ["/bin/sh", "-c", command]` as its own process group
+	/// Spawns the command in the task sandbox as its own process group
 	/// (TerminalProcess(ownProcessGroup: true), stdout+stderr combined, byte cap),
 	/// arms a wall-clock timer that SIGKILLs the group, and fulfils `done` exactly once.
 	/// `release` runs exactly once on exit, cancel, or launch failure.
+	version (unittest)
 	this(string[] prefix, string command, Duration timeout, size_t maxOutputBytes,
+		void delegate(ProbeResult) done, void delegate() release = null,
+		Nullable!MonoTime deadline = Nullable!MonoTime.init)
+	{
+		ProcessLaunch launch;
+		launch.testUnscopedCommand = prefix;
+		this(launch, command, timeout, maxOutputBytes, done, release, deadline);
+	}
+
+	this(ProcessLaunch launch, string command, Duration timeout, size_t maxOutputBytes,
 		void delegate(ProbeResult) done, void delegate() release = null,
 		Nullable!MonoTime deadline = Nullable!MonoTime.init)
 	{
@@ -72,7 +84,6 @@ final class ConditionProbe
 		this.release = release;
 		this.maxOutputBytes = maxOutputBytes;
 
-		auto args = prefix ~ ["/bin/sh", "-c", command];
 		const started = MonoTime.currTime();
 		const timeoutAt = started + timeout;
 		const expires = deadline.isNull ? timeoutAt : min(timeoutAt, deadline.get);
@@ -83,8 +94,11 @@ final class ConditionProbe
 			return;
 		}
 		try
-			proc = new TerminalProcess(args, null, "", maxOutputBytes,
+		{
+			auto spec = resolvedProcessSpec(launch, ["/bin/sh", "-c", command]);
+			proc = new TerminalProcess(renderCommand(launch, spec, false), maxOutputBytes,
 				ownProcessGroup: true, killGroupOnLeaderExit: true);
+		}
 		catch (Exception e)
 		{
 			completeWithoutProcess(ConditionCheck(outcome: ConditionCheckOutcome.error,

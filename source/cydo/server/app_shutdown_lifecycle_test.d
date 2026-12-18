@@ -2,6 +2,7 @@ module cydo.server.app_shutdown_lifecycle_test;
 
 version (unittest):
 
+import cydo.foundation.platform.process : ProcessSpec;
 import cydo.foundation.testing.websocket : TestWebSocket;
 
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
@@ -718,7 +719,7 @@ JS");
 	auto task = tid in app.tasks;
 	auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
 	auto session = cast(CopilotSession) agent.createSession(tid, "", ProcessLaunch(
-		nativeHistoryProfile: profile, workDir: root, executablePath: executable),
+		nativeHistoryProfile: profile, core: ProcessSpec(cwd: root), executablePath: executable),
 		SessionConfig(model: "model"));
 	runner.installControllableSession(tid, session, agent, profile, "");
 

@@ -2958,8 +2958,11 @@ public:
 
 		AgentProcess child;
 		try
-			child = new AgentProcess(op.launch.sandboxPrefix ~ command, null, null,
+		{
+			auto spec = launchSandbox.resolvedProcessSpec(op.launch, command);
+			child = new AgentProcess(launchSandbox.renderCommand(op.launch, spec, false),
 				noStdin: true, mode: FramingMode.raw);
+		}
 		catch (Exception e)
 		{
 			op.release();

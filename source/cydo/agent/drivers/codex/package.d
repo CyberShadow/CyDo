@@ -46,7 +46,7 @@ import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSess
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, RewindResult, SessionConfig,
 	SessionMeta, oneShotFailure, ResourceLiveState, wholeSessionCapabilities;
-import cydo.agent.process : ExecFailure, SandboxInitLaunch;
+import cydo.agent.process : ExecFailure, InteractiveLaunch, SandboxInitLaunch, interactiveLaunch, invocationIdentity;
 import cydo.agent.drivers.codex.base_instructions : CodexModelCatalog, runCodexModelCatalog;
 import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
 import cydo.agent.drivers.codex.history : readThreadHistory;
@@ -282,10 +282,16 @@ class CodexAgent : DriverServedHistoryAgent
 		return effectiveEnvValue(env, "CYDO_CODEX_BIN", "codex");
 	}
 
+	private static string serverPoolKey(string workspace, ref InteractiveLaunch invocation)
+	{
+		return workspace ~ "\n" ~ invocationIdentity(invocation);
+	}
+
+	version (unittest)
 	private string serverPoolKey(string workspace, ProcessLaunch launch)
 	{
-		auto prefixSig = launch.cmdPrefix is null ? "[]" : toJson(launch.cmdPrefix);
-		return workspace ~ "\n" ~ launch.executablePath ~ "\n" ~ prefixSig;
+		auto invocation = appServerInvocation(launch);
+		return serverPoolKey(workspace, invocation);
 	}
 
 	version (unittest) package(cydo) string serverPoolKeyForTest(string workspace, ProcessLaunch launch)
@@ -312,7 +318,7 @@ class CodexAgent : DriverServedHistoryAgent
 	{
 		config.model = codexRequestModel(config.model);
 		auto workspace = poolWorkspace(config.workspace);
-		auto server = getOrCreateServer(serverPoolKey(workspace, launch), launch);
+		auto server = getOrCreateServer(workspace, launch);
 		auto session = makeSession(server, tid, config, RouteOwnerKind.task);
 		beginSession(server, session, tid, resumeSessionId, launch, config);
 		return session;
@@ -331,7 +337,7 @@ class CodexAgent : DriverServedHistoryAgent
 			"Codex fork source owner requires a Codex launch profile");
 		config.model = codexRequestModel(config.model);
 		auto workspace = poolWorkspace(config.workspace);
-		auto server = getOrCreateServer(serverPoolKey(workspace, launch), launch);
+		auto server = getOrCreateServer(workspace, launch);
 		auto routeTid = server.reserveOperationRouteTid();
 		CodexSession session;
 		CodexForkSourceOwner owner;
@@ -479,8 +485,7 @@ class CodexAgent : DriverServedHistoryAgent
 					"Codex history for session " ~ sessionId ~ " belongs to " ~ profile.root
 					~ " but the launch resolves to " ~ launch.processLaunch.nativeHistoryProfile.root);
 				auto workspace = poolWorkspace(launch.sessionConfig.workspace);
-				server = getOrCreateServer(serverPoolKey(workspace, launch.processLaunch),
-					launch.processLaunch);
+				server = getOrCreateServer(workspace, launch.processLaunch);
 			}
 		}
 		catch (Exception e)
@@ -672,24 +677,34 @@ class CodexAgent : DriverServedHistoryAgent
 		});
 	}
 
-	private AppServerProcess getOrCreateServer(string poolKey, ProcessLaunch launch)
+	private string[] appServerArgv(ProcessLaunch launch)
 	{
-		if (auto existing = poolKey in serverPool)
-			if (!existing.dead)
-				return *existing;
-
-		auto codexBin = codexBinary(launch);
 		// Disable Codex's "goals" feature. It gives the model goal tools, and
 		// an active goal makes Codex start turns on its own while idle, which
 		// breaks CyDo's ownership of turns (a waiting or blocked task must stay
 		// idle); CyDo's tasks already cover what goals do. This has to be the
 		// app-server's own configuration: a per-thread override leaves it
 		// sending goal snapshots (thread/goal/cleared) on resume.
-		string[] codexArgs = [codexBin, "-c", "features.goals=false",
+		return [codexBinary(launch), "-c", "features.goals=false",
 			"app-server", "--listen", "stdio://"];
+	}
+
+	private InteractiveLaunch appServerInvocation(ref ProcessLaunch launch)
+	{
+		return interactiveLaunch(launch, appServerArgv(launch),
+			launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice);
+	}
+
+	private AppServerProcess getOrCreateServer(string workspace, ProcessLaunch launch)
+	{
+		auto invocation = appServerInvocation(launch);
+		auto poolKey = serverPoolKey(workspace, invocation);
+		if (auto existing = poolKey in serverPool)
+			if (!existing.dead)
+				return *existing;
+
 		auto codexHome = launch.nativeHistoryProfile.root;
-		auto server = new AppServerProcess(SandboxInitLaunch(launch.wrapperPrefix, codexArgs, launch.bwrapIndex,
-			launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice), poolKey);
+		auto server = new AppServerProcess(invocation, poolKey);
 		serverPool[poolKey] = server;
 		AppServerStartupRequest startupRequest;
 		server.onShutdown_ = {
@@ -1396,7 +1411,7 @@ class CodexAgent : DriverServedHistoryAgent
 		auto spec = resolveModelSpec(modelClass);
 		AppServerProcess server;
 		try
-			server = getOrCreateServer(serverPoolKey(poolWorkspace(workspace), launch), launch);
+			server = getOrCreateServer(poolWorkspace(workspace), launch);
 		catch (Exception error)
 			return reject!string(oneShotFailure("codex app-server is unavailable", error.msg));
 		return runCodexOneShot(server, prompt, spec.model, spec.effort,
@@ -7233,7 +7248,7 @@ unittest
 	launch.nativeHistoryProfile = startup.profile;
 	launch.executablePath = startup.workingExecutable;
 	auto key = startup.agent.serverPoolKey("replacement", launch);
-	auto original = startup.agent.getOrCreateServer(key, launch);
+	auto original = startup.agent.getOrCreateServer("replacement", launch);
 	auto initialize = startup.connection.takeRequest("initialize");
 
 	auto replacement = makeTestAppServerProcess(new TestCodexConnection);
@@ -7249,7 +7264,7 @@ unittest
 	auto pooled = key in startup.agent.serverPool;
 	assert(pooled !is null && *pooled is replacement,
 		"failed startup evicted its same-key replacement");
-	assert(startup.agent.getOrCreateServer(key, launch) is replacement);
+	assert(startup.agent.getOrCreateServer("replacement", launch) is replacement);
 	original.confirmedExit(0);
 	drainNextTicksAndDueTimers();
 	assert(startup.agent.appServerStartupGates.length == 0);
@@ -7274,7 +7289,7 @@ unittest
 	auto connection = new TestCodexConnection;
 	auto server = makeTestAppServerProcess(connection,
 		server: new AppServerProcess(SandboxInitLaunch(launch.wrapperPrefix, [launch.executablePath],
-			launch.bwrapIndex, slice)));
+			Nullable!size_t.init, slice)));
 	scope (exit)
 	{
 		server.confirmedExit(0);
@@ -7643,12 +7658,12 @@ unittest
 	launch.nativeHistoryProfile = startup.profile;
 	launch.executablePath = startup.workingExecutable;
 	auto key = startup.agent.serverPoolKey("same-key", launch);
-	auto first = startup.agent.getOrCreateServer(key, launch);
+	auto first = startup.agent.getOrCreateServer("same-key", launch);
 	startup.connection.takeRequest("initialize");
 
 	startup.connection.disconnect("gate holder EOF", DisconnectType.graceful);
 	assert(key !in startup.agent.serverPool);
-	auto replacement = startup.agent.getOrCreateServer(key, launch);
+	auto replacement = startup.agent.getOrCreateServer("same-key", launch);
 	drainNextTicks();
 	assert(startup.spawnAttempts == 1 && startup.agent.appServerStartupGates[startup.profile.root].active !is null);
 	assert(replacementConnection.sentMessages.length == 0);
@@ -7661,6 +7676,211 @@ unittest
 	replacement.confirmedExit(1);
 	drainNextTicksAndDueTimers();
 	assert(startup.agent.appServerStartupGates.length == 0);
+}
+
+@("Direct Codex launches share a live server only with matching environment and cwd")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	auto env = ScopedEnv(["CODEX_API_KEY": cast(string) null, "OPENAI_API_KEY": null]);
+	auto agent = new CodexAgent;
+	auto scratch = TestDir("codex-pool");
+	auto workspace = scratch.sub("workspace");
+	auto otherCwd = scratch.sub("other cwd");
+	auto home = scratch.sub("codex home");
+	auto otherHome = scratch.sub("other codex home");
+	TestCodexConnection[] connections;
+	AppServerProcess.spawnForTest = (string[] args) {
+		auto connection = new TestCodexConnection;
+		connections ~= connection;
+		return connection;
+	};
+	scope (exit)
+	{
+		AppServerProcess.spawnForTest = null;
+		foreach (server; agent.serverPool.values)
+			server.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+	}
+
+	AppServerProcess lookup(string codexHome, string cwd)
+	{
+		ProcessLaunch launch;
+		launch.executablePath = TestCodexStartup.workingExecutable;
+		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, codexHome);
+		launch.core.env = ["CODEX_HOME": codexHome];
+		launch.core.cwd = cwd;
+		return agent.getOrCreateServer(workspace, launch);
+	}
+
+	auto first = lookup(home, workspace);
+	connections[0].respond(connections[0].takeRequest("initialize"), oneShotPoolResult("{}"));
+	drainNextTicks();
+	assert(first.state == AppServerProcess.State.ready);
+	assert(lookup(home, workspace) is first, "matching direct launches must share a server");
+
+	auto differentHome = lookup(otherHome, workspace);
+	assert(differentHome !is first, "different CODEX_HOME must select a different server");
+	connections[1].takeRequest("initialize");
+
+	auto differentCwd = lookup(home, otherCwd);
+	assert(differentCwd !is first, "different cwd must select a different server");
+	connections[2].takeRequest("initialize");
+	assert(connections.length == 3);
+}
+
+version (linux) version (unittest)
+private string directCodexFixture(ref TestDir scratch)
+{
+	import std.conv : octal;
+	import std.file : setAttributes, write;
+	import std.path : buildPath;
+
+	auto executable = buildPath(scratch.path, "codex");
+	write(executable, "#!/bin/sh\n" ~ q"SH
+if [ "$1" = debug ]; then
+	printf '%s|%s|%s\n' "$PWD" "$CODEX_HOME" "${AMBIENT-unset}" >> "$CODEX_HOME/catalog"
+	printf '%s\n' "$0" "$@" >> "$CODEX_HOME/catalog"
+	printf '%s\n' '{"models":[{"slug":"fixture","base_instructions":"stock"}]}'
+	exit
+fi
+printf '%s|%s|%s\n' "$PWD" "$CODEX_HOME" "${AMBIENT-unset}" >> "$CODEX_HOME/record"
+IFS= read -r initialize || exit 1
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+while IFS= read -r line; do :; done
+SH");
+	setAttributes(executable, octal!700);
+	return executable;
+}
+
+version (linux) version (unittest)
+private ProcessLaunch directCodexLaunch(string executable, string home, string cwd)
+{
+	ProcessLaunch launch;
+	launch.executablePath = executable;
+	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, home);
+	launch.core.env = ["CODEX_HOME": home];
+	launch.core.cwd = cwd;
+	launch.core.replaceEnvironment = true;
+	return launch;
+}
+
+version (linux)
+@("Direct Codex app-server children preserve cwd and isolated environment across pool lookups")
+unittest
+{
+	import cydo.foundation.testing : HangGuard;
+	import std.file : exists, readText;
+	import std.path : buildPath;
+
+	auto agent = new CodexAgent;
+	auto scratch = TestDir("codex-direct-pool");
+	auto ambientHome = scratch.sub("ambient home");
+	auto env = ScopedEnv(["AMBIENT": "inherited", "CODEX_HOME": ambientHome,
+		"CODEX_API_KEY": null, "OPENAI_API_KEY": null]);
+	auto executable = directCodexFixture(scratch);
+	auto workspace = scratch.sub("workspace");
+	auto firstLaunch = directCodexLaunch(executable, scratch.sub("first home"), workspace);
+	auto secondLaunch = directCodexLaunch(executable, scratch.sub("second home"), scratch.sub("second cwd"));
+
+	auto first = agent.getOrCreateServer(workspace, firstLaunch);
+	auto second = agent.getOrCreateServer(workspace, secondLaunch);
+	auto guard = HangGuard("direct Codex app-server readiness", {
+		first.kill();
+		second.kill();
+	});
+	scope (exit) guard.cancel();
+	uint ready;
+	AppServerProcess reused;
+	Exception failure;
+	void onFailure(Exception error)
+	{
+		failure = error;
+		guard.cancel();
+		agent.shutdownAllServers(EndMode.terminate);
+	}
+	void onReady()
+	{
+		if (++ready != 2)
+			return;
+		reused = agent.getOrCreateServer(workspace, firstLaunch);
+		guard.cancel();
+		agent.shutdownAllServers(EndMode.terminate);
+	}
+	first.onReady(&onReady, &onFailure);
+	second.onReady(&onReady, &onFailure);
+	socketManager.loop();
+
+	guard.assertNotFired();
+	if (failure !is null)
+		throw failure;
+	assert(ready == 2 && first !is second && reused is first);
+	foreach (launch; [firstLaunch, secondLaunch])
+	{
+		auto home = launch.core.env["CODEX_HOME"];
+		auto expected = launch.core.cwd ~ "|" ~ home ~ "|unset\n";
+		auto record = buildPath(home, "record");
+		auto ambientRecord = buildPath(ambientHome, "record");
+		auto actual = exists(record) ? readText(record)
+			: exists(ambientRecord) ? readText(ambientRecord) : "<missing>";
+		assert(exists(record) && actual == expected,
+			format("Expected one app-server record at %s: %sObserved: %s", record, expected, actual));
+	}
+}
+
+version (linux)
+@("Direct Codex model catalog preserves the app-server cwd and isolated environment")
+unittest
+{
+	import cydo.foundation.testing : HangGuard;
+	import std.file : exists, readText;
+	import std.path : buildPath;
+
+	auto agent = new CodexAgent;
+	auto scratch = TestDir("codex-direct-catalog");
+	auto ambientHome = scratch.sub("ambient home");
+	auto env = ScopedEnv(["AMBIENT": "inherited", "CODEX_HOME": ambientHome,
+		"CODEX_API_KEY": null, "OPENAI_API_KEY": null]);
+	auto executable = directCodexFixture(scratch);
+	auto workspace = scratch.sub("workspace");
+	auto home = scratch.sub("codex home");
+	auto launch = directCodexLaunch(executable, home, workspace);
+	auto server = agent.getOrCreateServer(workspace, launch);
+	auto guard = HangGuard("direct Codex app-server readiness", { server.kill(); });
+	scope (exit) guard.cancel();
+	CodexModelCatalog catalog;
+	Exception failure;
+	void finish()
+	{
+		guard.cancel();
+		server.terminate();
+	}
+	void onFailure(Exception error)
+	{
+		failure = error;
+		finish();
+	}
+	server.onReady({
+		runCodexModelCatalog(server.modelCatalogLaunch()).then((CodexModelCatalog result) {
+			catalog = result;
+			finish();
+		}, &onFailure).ignoreResult();
+	}, &onFailure);
+	socketManager.loop();
+
+	guard.assertNotFired();
+	if (failure !is null)
+		throw failure;
+	assert(catalog !is null);
+	assert(catalog.agenticBaseInstructions("fixture", "guidance") == "stock\n\nguidance");
+	auto record = buildPath(home, "catalog");
+	auto ambientRecord = buildPath(ambientHome, "catalog");
+	auto actual = exists(record) ? readText(record)
+		: exists(ambientRecord) ? readText(ambientRecord) : "<missing>";
+	auto expected = workspace ~ "|" ~ home ~ "|unset\n" ~ executable ~ "\ndebug\nmodels\n";
+	assert(exists(record) && actual == expected,
+		format("Expected catalog record at %s: %sObserved: %s", record, expected, actual));
 }
 
 // A startup deadline releases a live initializer's lease. After EOF, the
@@ -9211,7 +9431,13 @@ private void testSharedCodexMemoryExit(bool oneShotFirst, bool holdOnReap = fals
 	write(dir ~ "/cgroup.procs", "");
 	write(dir ~ "/cgroup.freeze", "0");
 
-	ProcessLaunch launch;
+	// Prepare before adding the synthetic scope, which the fixture attaches
+	// itself without systemd-run.
+	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch;
+	import cydo.runtime.launch.types : ResolvedSandbox;
+
+	ResolvedSandbox sandbox;
+	auto launch = prepareCommandLaunch(sandbox, "");
 	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
 	launch.executablePath = buildPath(scratch.path, "app-server");
 	write(launch.executablePath, "#!/bin/sh\n" ~ q"SH
@@ -12453,14 +12679,15 @@ version (unittest) private final class AgenticInstructionsRpcFixture
 		auto env = ScopedEnv(["CODEX_API_KEY": cast(string) null, "OPENAI_API_KEY": null]);
 		connection = new TestCodexConnection;
 		AppServerProcess.spawnForTest = (string[] args) {
-			assert(args[0] == launch.executablePath);
+			assert(args == [launch.executablePath, "-c", "features.goals=false",
+				"app-server", "--listen", "stdio://"]);
 			return connection;
 		};
 		scope (exit) AppServerProcess.spawnForTest = null;
 
 		auto poolKey = agent.serverPoolKey(config.workspace, launch);
 		assert(poolKey !in agent.serverPool && poolKey !in agent.catalogs);
-		auto server = agent.getOrCreateServer(poolKey, launch);
+		auto server = agent.getOrCreateServer(config.workspace, launch);
 		respond("initialize", "{}");
 		drainNextTicks();
 		assert(server.state == AppServerProcess.State.ready);

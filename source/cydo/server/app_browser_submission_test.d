@@ -2,6 +2,7 @@ module cydo.server.app_browser_submission_test;
 
 version (unittest):
 
+import cydo.foundation.platform.process : ProcessSpec;
 import cydo.foundation.testing.websocket : TestWebSocket;
 
 import cydo.server.drafts : DraftTestLogger;
@@ -3544,7 +3545,7 @@ exit 0
 	scope (exit) guard.cancel();
 	auto profile = NativeHistoryProfile(AgentDriver.agy, project.path);
 	auto session = agent.createSession(tid, "", ProcessLaunch(
-		nativeHistoryProfile: profile, workDir: project.path, executablePath: peer));
+		nativeHistoryProfile: profile, core: ProcessSpec(cwd: project.path), executablePath: peer));
 
 	TaskSessionRunnerHost host = TaskSessionRunnerHost(
 		getTask: (int id) => id in app.tasks,

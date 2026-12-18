@@ -2,22 +2,29 @@ module cydo.agent.process;
 
 version (unittest) import cydo.foundation.testing : FixtureExitHandshake, HangGuard, TestDir;
 
-import core.sys.posix.signal : SIGKILL, SIGTERM;
-import core.sys.posix.fcntl : fcntl;
-import core.sys.posix.unistd : close;
+version (unittest) import core.sys.posix.signal : SIGKILL, SIGTERM;
+version (unittest) import core.sys.posix.unistd : close;
 import core.time : Duration, MonoTime, seconds;
 
-import std.exception : assumeWontThrow, enforce, errnoEnforce;
+import std.exception : assumeWontThrow, enforce;
+version (unittest) import std.exception : errnoEnforce;
 import std.logger : infof, tracef, warningf;
 version (unittest) import std.logger.core : Logger;
 import std.path : baseName;
-import std.process : Pid, Pipe, Redirect, Config, pipe, killProcess = kill;
-version (unittest) import std.process : spawnProcess;
-import cydo.foundation.process : F_DUPFD_CLOEXEC, spawnDetached;
-import std.stdio : File;
+import std.process : Pid, Config;
+version (unittest) import std.process : pipe;
+version (unittest) import std.process : killProcess = kill, spawnProcess;
+public import cydo.foundation.platform.process : EnvironmentEntry, ProcessSpec;
+import cydo.foundation.platform.process : closeProcessFd, describeOsProcess, dupPipe, ProcessSignal,
+	prepareProcessStdio, ProcessStream, signalAgentTree, spawnDetached;
+version (linux) import cydo.foundation.platform.process : bufferedPipeBytes, createReportPipe,
+	inheritReportPipes;
 import std.typecons : Nullable;
+version (linux) import std.sumtype : SumType, get, has, match;
 
-import cydo.runtime.launch.types : MemoryKill;
+import cydo.runtime.config : AgentDriver;
+import cydo.runtime.launch.sandbox_renderer : renderWrapper, resolvedProcessSpec, usesLinuxWrapper;
+import cydo.runtime.launch.types : LinuxLaunchRecipe, MemoryKill, ProcessLaunch;
 version (linux) import cydo.runtime.launch.scope_holder : ScopeHolder;
 
 import ae.net.asockets : ConnectionAdapter, ConnectionState, DisconnectType,
@@ -37,12 +44,216 @@ import ae.net.jsonrpc.contentlength : ContentLengthAdapter;
 /// A command launched through wrappers and sandbox-init.
 struct SandboxInitLaunch
 {
-	string[] wrapper;
-	string[] command;
+	private string[] wrapper;
+	private Nullable!LinuxLaunchRecipe recipe;
+	ProcessSpec core;
+	// These are the sandbox launcher inputs. The wrapper determines the
+	// child's environment and cwd, independently of its own.
+	string[string] launcherEnv;
+	string launcherCwd;
 	Nullable!size_t bwrapIndex;
 	string memoryScopeSlice;
 	bool requireNonInitParent;
 	ProcessResourceLimits resourceLimits;
+
+	string[] wrapperArgs()
+	{
+		return wrapper is null && !recipe.isNull ? renderWrapper(recipe.get, core) : wrapper;
+	}
+
+	@property inout(string[]) argv() inout { return core.argv; }
+	@property void argv(string[] value) { core.argv = value; }
+
+	this(string[] wrapper, ProcessSpec core, Nullable!size_t bwrapIndex = Nullable!size_t.init,
+		string memoryScopeSlice = null, bool requireNonInitParent = false,
+		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init)
+	{
+		this.wrapper = wrapper;
+		this.core = core;
+		this.bwrapIndex = bwrapIndex;
+		this.memoryScopeSlice = memoryScopeSlice;
+		this.requireNonInitParent = requireNonInitParent;
+		this.resourceLimits = resourceLimits;
+	}
+
+	this(string[] wrapper, string[] command, Nullable!size_t bwrapIndex = Nullable!size_t.init,
+		string memoryScopeSlice = null, bool requireNonInitParent = false,
+		ProcessResourceLimits resourceLimits = ProcessResourceLimits.init)
+	{
+		this(wrapper, ProcessSpec(command), bwrapIndex, memoryScopeSlice, requireNonInitParent, resourceLimits);
+	}
+}
+
+version (linux)
+	alias InteractiveLaunch = SumType!(ProcessSpec, SandboxInitLaunch);
+else
+	alias InteractiveLaunch = ProcessSpec;
+
+InteractiveLaunch interactiveLaunch(ref ProcessLaunch launch, string[] argv,
+	string memoryScopeSlice = null, bool requireNonInitParent = false,
+	bool reportBwrapChild = true, EnvironmentEntry[] trailingEnv = null)
+{
+	auto core = resolvedProcessSpec(launch, argv);
+	if (trailingEnv.length)
+		core.trailingEnv = core.trailingEnv ~ trailingEnv;
+	version (linux)
+		if (usesLinuxWrapper(launch))
+		{
+			Nullable!size_t bwrapIndex;
+			if (reportBwrapChild && launch.recipe.bwrapArgs.length)
+				bwrapIndex = launch.recipe.scopeArgs.length;
+			auto wrapped = SandboxInitLaunch(null, core, bwrapIndex, memoryScopeSlice, requireNonInitParent);
+			wrapped.recipe = launch.recipe;
+			version (unittest)
+				wrapped.wrapper = launch.testWrapper;
+			switch (launch.nativeHistoryProfile.driver)
+			{
+			case AgentDriver.agy:
+				wrapped.launcherEnv = core.env.dup;
+				foreach (entry; core.trailingEnv)
+					wrapped.launcherEnv[entry.name] = entry.value;
+				if ("BROWSER" !in wrapped.launcherEnv)
+					wrapped.launcherEnv["BROWSER"] = "false";
+				goto case AgentDriver.pi;
+			case AgentDriver.pi:
+				wrapped.launcherCwd = core.cwd;
+				break;
+			default:
+				break;
+			}
+			return InteractiveLaunch(wrapped);
+		}
+
+	if (launch.nativeHistoryProfile.driver == AgentDriver.agy && "BROWSER" !in core.env)
+		core.trailingEnv = core.trailingEnv ~ EnvironmentEntry("BROWSER", "false");
+	return InteractiveLaunch(core);
+}
+
+const(string[]) invocationArgv(ref const InteractiveLaunch launch)
+{
+	version (linux)
+		return launch.match!((ref const ProcessSpec spec) => spec.argv,
+			(ref const SandboxInitLaunch wrapped) => wrapped.argv);
+	else
+		return launch.argv;
+}
+
+InteractiveLaunch withArgv(InteractiveLaunch launch, string[] argv)
+{
+	version (linux)
+		launch.match!((ref ProcessSpec spec) { spec.argv = argv; },
+			(ref SandboxInitLaunch wrapped) { wrapped.argv = argv; });
+	else
+		launch.argv = argv;
+	return launch;
+}
+
+/// Identity of every field AgentProcess reads to spawn, excluding descriptors
+/// allocated per child and stdio set by the process owner.
+string invocationIdentity(ref InteractiveLaunch launch)
+{
+	import cydo.foundation.platform.process : nativeProcessEnvironment;
+	import cydo.foundation.json : toJson;
+	import std.algorithm : sort;
+
+	string configuration(string[] argv, const string[string] env, string cwd)
+	{
+		string[][] sortedEnv;
+		foreach (name; env.keys.sort())
+			sortedEnv ~= [name, env[name]];
+		return toJson(argv) ~ "\n" ~ toJson(sortedEnv) ~ "\n" ~ toJson(cwd);
+	}
+
+	string direct(ref ProcessSpec spec)
+	{
+		return "direct\n" ~ configuration(spec.argv, nativeProcessEnvironment(spec), spec.cwd)
+			~ "\n" ~ toJson(spec.replaceEnvironment);
+	}
+
+	version (linux)
+		return launch.match!(direct, (ref SandboxInitLaunch wrapped) {
+			return "wrapped\n" ~ configuration(wrapped.wrapperArgs() ~ wrapped.argv,
+				wrapped.launcherEnv, wrapped.launcherCwd)
+				~ "\n" ~ toJson(wrapped.bwrapIndex)
+				~ "\n" ~ toJson(wrapped.memoryScopeSlice)
+				~ "\n" ~ toJson(wrapped.requireNonInitParent)
+				~ "\n" ~ toJson(wrapped.resourceLimits);
+		});
+	else
+		return direct(launch);
+}
+
+version (linux)
+@("Interactive and command launch lowerings agree on a direct specification")
+unittest
+{
+	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch, renderCommand;
+	import cydo.runtime.launch.types : ResolvedSandbox;
+
+	ProcessLaunch launch;
+	launch.core = ProcessSpec(env: ["K": "V"], cwd: "/tmp", replaceEnvironment: true,
+		baselineEnv: [EnvironmentEntry("HOME", "/tmp")],
+		trailingEnv: [EnvironmentEntry("EXTRA", "after")]);
+	auto argv = ["/bin/true"];
+	auto command = renderCommand(launch, resolvedProcessSpec(launch, argv));
+	auto interactive = interactiveLaunch(launch, argv);
+	assert(interactive.has!ProcessSpec);
+	auto spec = interactive.get!ProcessSpec;
+	assert(spec.argv == command.argv && spec.env == command.env && spec.cwd == command.cwd);
+	assert(spec.replaceEnvironment == command.replaceEnvironment
+		&& spec.baselineEnv == command.baselineEnv && spec.trailingEnv == command.trailingEnv);
+
+	ResolvedSandbox sandbox;
+	auto prepared = prepareCommandLaunch(sandbox, "/tmp");
+	assert(interactiveLaunch(prepared, argv).has!SandboxInitLaunch);
+}
+
+version (linux)
+@("Sandbox-init rejects a recipe-less launch with native environment or cwd")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	assertThrown!AssertError(new AgentProcess(
+		SandboxInitLaunch(null, ProcessSpec(["/bin/true"], ["K": "V"], "/tmp"))));
+}
+
+version (linux)
+@("Interactive invocation identity includes direct configuration and the Linux wrapper")
+unittest
+{
+	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch;
+	import cydo.runtime.launch.types : ResolvedSandbox;
+
+	auto argv = ["/bin/true"];
+	ProcessLaunch launch;
+	launch.core.env = ["K": "V"];
+	launch.core.cwd = "/tmp";
+	string directIdentity()
+	{
+		auto invocation = interactiveLaunch(launch, argv);
+		return invocationIdentity(invocation);
+	}
+	auto original = directIdentity();
+	assert(directIdentity() == original);
+	launch.core.env = ["K": "other"];
+	assert(directIdentity() != original);
+	launch.core.env = ["K": "V"];
+	launch.core.cwd = "/";
+	assert(directIdentity() != original);
+	launch.core.cwd = "/tmp";
+	launch.core.replaceEnvironment = true;
+	assert(directIdentity() != original);
+
+	ResolvedSandbox firstSandbox, secondSandbox;
+	firstSandbox.env = ["CODEX_HOME": "/tmp/first"];
+	secondSandbox.env = ["CODEX_HOME": "/tmp/second"];
+	auto first = prepareCommandLaunch(firstSandbox, "/tmp");
+	auto second = prepareCommandLaunch(secondSandbox, "/tmp");
+	auto left = interactiveLaunch(first, argv);
+	auto right = interactiveLaunch(second, argv);
+	assert(invocationIdentity(left) != invocationIdentity(right));
 }
 
 /// The command executable as requested, and the errno reported by sandbox-init.
@@ -50,12 +261,6 @@ struct ExecFailure
 {
 	string executable;
 	int errorNumber;
-}
-
-version (linux)
-{
-	private extern (C) int pipe2(ref int[2], int) nothrow @nogc;
-	private extern (C) long syscall(long, ...) nothrow @nogc;
 }
 
 private struct AgentRegistration
@@ -85,39 +290,10 @@ struct LiveAgentProcess
 	}
 }
 
-private string describeOsProcess(int pid)
-{
-	import core.stdc.errno : errno;
-	import core.stdc.string : strerror;
-	import core.sys.posix.fcntl : O_CLOEXEC, O_RDONLY, open;
-	import core.sys.posix.unistd : read;
-	import std.format : format;
-	import std.string : fromStringz, lastIndexOf, split, toStringz;
-
-	auto fd = open(format("/proc/%s/stat", pid).toStringz, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return "unavailable: " ~ strerror(errno).fromStringz.idup;
-	scope (exit) errnoEnforce(close(fd) == 0, "close process stat");
-	char[512] buffer;
-	auto count = read(fd, buffer.ptr, buffer.length);
-	if (count < 0)
-		return "unavailable: " ~ strerror(errno).fromStringz.idup;
-	auto stat = buffer[0 .. count];
-	auto fields = stat[stat.lastIndexOf(')') + 1 .. $].split();
-	return format("state %s ppid %s pgrp %s", fields[0], fields[1], fields[2]);
-}
-
 private enum SetupPhase
 {
 	preparing, execStatusPipe, bwrapInfoPipe, waitPrepared, pipesDuplicated,
 	parentEndsClosed, transportBuilt, execStatusReader, bwrapReportReader, spawning,
-}
-
-private int dupPipe(int fd, string which)
-{
-	auto copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-	errnoEnforce(copy >= 0, "duplicate " ~ which ~ " pipe");
-	return copy;
 }
 
 private int takeFd(ref int fd) nothrow
@@ -436,12 +612,9 @@ private final class AgentReadPipe : FileConnection
 		// A live peer can keep writing without delaying the ending callback.
 		void drainAvailable()
 		{
-			import core.sys.posix.sys.ioctl : FIONREAD, ioctl;
-			import std.exception : errnoEnforce;
-
 			if (!notifyRead)
 				return;
-			errnoEnforce(ioctl(socket.handle, FIONREAD, &bufferedBytes) == 0, "agent pipe FIONREAD");
+			bufferedBytes = bufferedPipeBytes(socket.handle);
 			scope (exit) bufferedBytes = 0;
 			while (bufferedBytes > 0 && notifyRead)
 				onReadable();
@@ -613,14 +786,22 @@ class AgentProcess
 		bool rawStderr = false,
 		ProcessPurpose purpose = ProcessPurpose.agent, bool traceMessages = true)
 	{
+		this(ProcessSpec(args, env, workDir), noStdin, mode, logName, rawStderr, purpose, traceMessages);
+	}
+
+	this(ProcessSpec launch, bool noStdin = false, FramingMode mode = FramingMode.ndjson,
+		string logName = null, bool rawStderr = false, ProcessPurpose purpose = ProcessPurpose.agent,
+		bool traceMessages = true)
+	{
+		configureStdio(launch, noStdin);
 		SetupPhase phase;
 		int execStatusFd = -1, bwrapInfoFd = -1;
 		auto label = logName;
 		try
 		{
-			label = setupLabel(args, logName);
+			label = setupLabel(launch.argv, logName);
 			advanceSetupPhase(phase, SetupPhase.preparing);
-			initialize(args, Config.none, env, workDir, noStdin, mode, logName,
+			initialize(launch, Config.none, noStdin, mode, logName,
 				rawStderr, purpose, traceMessages, label, phase, execStatusFd, bwrapInfoFd);
 		}
 		catch (Exception e)
@@ -630,42 +811,55 @@ class AgentProcess
 		}
 	}
 
-	this(SandboxInitLaunch launch, string[string] env = null, string workDir = null,
-		bool noStdin = false, FramingMode mode = FramingMode.ndjson, string logName = null,
+	version (linux)
+	this(InteractiveLaunch launch, bool noStdin = false, FramingMode mode = FramingMode.ndjson,
+		string logName = null, bool rawStderr = false, ProcessPurpose purpose = ProcessPurpose.agent,
+		bool traceMessages = true)
+	{
+		if (launch.has!ProcessSpec)
+			this(launch.get!ProcessSpec, noStdin, mode, logName, rawStderr, purpose, traceMessages);
+		else
+			this(launch.get!SandboxInitLaunch, noStdin, mode, logName, rawStderr, purpose, traceMessages);
+	}
+
+	this(SandboxInitLaunch launch, bool noStdin = false, FramingMode mode = FramingMode.ndjson, string logName = null,
 		bool rawStderr = false,
 		ProcessPurpose purpose = ProcessPurpose.agent, bool traceMessages = true)
 	{
+		assert(!launch.recipe.isNull || launch.wrapper !is null
+			|| (launch.core.env.length == 0 && launch.core.cwd.length == 0
+				&& launch.core.baselineEnv.length == 0 && launch.core.trailingEnv.length == 0
+				&& !launch.core.replaceEnvironment),
+			"SandboxInitLaunch needs a wrapper to apply the core environment and cwd");
+		configureStdio(launch.core, noStdin);
 		SetupPhase phase;
 		auto label = logName;
 		try
 		{
-			label = setupLabel(launch.command, logName);
+			label = setupLabel(launch.core.argv, logName);
 			advanceSetupPhase(phase, SetupPhase.preparing);
 			version (linux)
 			{
-				import core.sys.linux.fcntl : O_CLOEXEC;
 				import std.conv : to;
-				import std.exception : errnoEnforce;
 				import cydo.foundation.process : resolveSpawnExecutable;
 				import cydo.runtime.launch.sandbox_renderer : SandboxInitArgs, sandboxInitArgs;
 
 				memoryScopeSlice = launch.memoryScopeSlice;
 				advanceSetupPhase(phase, SetupPhase.execStatusPipe);
-				int[2] fds;
-				errnoEnforce(pipe2(fds, O_CLOEXEC) == 0, "Create exec status pipe");
+				auto fds = createReportPipe("Create exec status pipe");
 				auto writer = fds[1];
-				scope (exit) close(writer);
-				scope (exit) if (fds[0] >= 0) close(fds[0]);
+				scope (exit) closeProcessFd(writer);
+				scope (exit) if (fds[0] >= 0) closeProcessFd(fds[0]);
 
-				auto wrapper = launch.wrapper;
+				auto wrapper = launch.wrapperArgs();
 				int[2] infoFds = [-1, -1];
 				scope (exit) foreach (fd; infoFds)
-					if (fd >= 0) close(fd);
+					if (fd >= 0) closeProcessFd(fd);
 				if (!launch.bwrapIndex.isNull)
 				{
 					advanceSetupPhase(phase, SetupPhase.bwrapInfoPipe);
 					auto index = launch.bwrapIndex.get + 1;
-					errnoEnforce(pipe2(infoFds, O_CLOEXEC) == 0, "Create bwrap info pipe");
+					infoFds = createReportPipe("Create bwrap info pipe");
 					wrapper = wrapper[0 .. index] ~ ["--info-fd", infoFds[1].to!string] ~ wrapper[index .. $];
 				}
 				auto childFds = [writer];
@@ -674,21 +868,25 @@ class AgentProcess
 
 				auto command = wrapper
 					~ sandboxInitArgs(SandboxInitArgs(Nullable!int(writer), launch.requireNonInitParent))
-					~ launch.command;
+					~ launch.core.argv;
 				command[0] = resolveSpawnExecutable(command[0]);
 				auto args = sandboxInitArgs(SandboxInitArgs(keepFds: childFds,
 					resourceLimits: launch.resourceLimits)) ~ command;
 				label = setupLabel(args, logName);
-				initialize(args, Config.inheritFDs, env, workDir, noStdin, mode, logName,
-					rawStderr, purpose, traceMessages, label, phase, fds[0], infoFds[0], launch.command[0], childFds);
+				auto process = ProcessSpec(args, launch.launcherEnv, launch.launcherCwd,
+					stdin: launch.core.stdin, stdout: launch.core.stdout, stderr: launch.core.stderr);
+				initialize(process, Config.inheritFDs, noStdin, mode, logName,
+					rawStderr, purpose, traceMessages, label, phase, fds[0], infoFds[0], launch.core.argv[0], childFds);
 			}
 			else
 			{
 				// A native Windows port could report CreateProcess's ERROR_FILE_NOT_FOUND.
-				auto args = launch.wrapper ~ launch.command;
+				auto args = launch.wrapperArgs() ~ launch.core.argv;
 				int execStatusFd = -1, bwrapInfoFd = -1;
 				label = setupLabel(args, logName);
-				initialize(args, Config.none, env, workDir, noStdin, mode, logName,
+				auto process = ProcessSpec(args, launch.launcherEnv, launch.launcherCwd,
+					stdin: launch.core.stdin, stdout: launch.core.stdout, stderr: launch.core.stderr);
+				initialize(process, Config.none, noStdin, mode, logName,
 					rawStderr, purpose, traceMessages, label, phase, execStatusFd, bwrapInfoFd);
 			}
 		}
@@ -719,7 +917,14 @@ class AgentProcess
 		tracef("agent process setup failed detail: %s", error.toString());
 	}
 
-	private void initialize(string[] args, Config config, string[string] env, string workDir,
+	private static void configureStdio(ref ProcessSpec launch, bool noStdin)
+	{
+		launch.stdin = noStdin ? ProcessStream.discard : ProcessStream.pipe;
+		launch.stdout = ProcessStream.pipe;
+		launch.stderr = ProcessStream.pipe;
+	}
+
+	private void initialize(ProcessSpec launch, Config config,
 		bool noStdin, FramingMode mode, string logName, bool rawStderr,
 		ProcessPurpose purpose, bool traceMessages, string label, ref SetupPhase phase,
 		ref int execStatusFd, ref int bwrapInfoFd,
@@ -738,32 +943,25 @@ class AgentProcess
 		}
 		auto reservation = prepareAsyncWait();
 		advanceSetupPhase(phase, SetupPhase.waitPrepared);
-		Pipe stdinPipe;
-		File devNull;
-		if (noStdin)
-			devNull = File("/dev/null");
-		else
-			stdinPipe = pipe();
-		auto stdoutPipe = pipe();
-		auto stderrPipe = pipe();
+		auto io = prepareProcessStdio(launch);
 
 		int stdinFd = -1, stdoutFd = -1, stderrFd = -1;
 		scope (exit)
 		{
-			if (stdinFd >= 0) close(stdinFd);
-			if (stdoutFd >= 0) close(stdoutFd);
-			if (stderrFd >= 0) close(stderrFd);
+			if (stdinFd >= 0) closeProcessFd(stdinFd);
+			if (stdoutFd >= 0) closeProcessFd(stdoutFd);
+			if (stderrFd >= 0) closeProcessFd(stderrFd);
 		}
 		if (!noStdin)
-			stdinFd = dupPipe(stdinPipe.writeEnd.fileno, "stdin");
-		stdoutFd = dupPipe(stdoutPipe.readEnd.fileno, "stdout");
-		stderrFd = dupPipe(stderrPipe.readEnd.fileno, "stderr");
+			stdinFd = dupPipe(io.parentStdin.fileno, "stdin");
+		stdoutFd = dupPipe(io.parentStdout.fileno, "stdout");
+		stderrFd = dupPipe(io.parentStderr.fileno, "stderr");
 		advanceSetupPhase(phase, SetupPhase.pipesDuplicated);
 
 		if (!noStdin)
-			stdinPipe.writeEnd.close();
-		stdoutPipe.readEnd.close();
-		stderrPipe.readEnd.close();
+			io.parentStdin.close();
+		io.parentStdout.close();
+		io.parentStderr.close();
 		advanceSetupPhase(phase, SetupPhase.parentEndsClosed);
 
 		AgentInputPipe stdinConn;
@@ -849,28 +1047,14 @@ class AgentProcess
 			advanceSetupPhase(phase, SetupPhase.bwrapReportReader);
 		}
 
-		tracef("Spawning agent process: %s", args);
+		auto argv = launch.argv;
+		auto env = launch.env;
+		tracef("Spawning agent process: %s", argv);
 		tracef("Environment: %s", env);
 		advanceSetupPhase(phase, SetupPhase.spawning);
 		version (linux)
-		{
-			import core.sys.posix.fcntl : F_SETFD, fcntl;
-			import std.exception : errnoEnforce;
-
-			// Only the event-loop thread uses inheritFDs, and these writers close
-			// when the constructor returns. Other launches close extra fds at exec.
-			foreach (fd; childFds)
-				errnoEnforce(fcntl(fd, F_SETFD, 0) == 0, "Inherit launch pipe writer");
-		}
-		auto spawned = spawnDetached(
-			args,
-			noStdin ? devNull : stdinPipe.readEnd,
-			stdoutPipe.writeEnd,
-			stderrPipe.writeEnd,
-			env,
-			config,
-			workDir,
-		);
+			inheritReportPipes(childFds);
+		auto spawned = spawnDetached(launch, io, config);
 		publish(reservation, spawned, label, noStdin);
 	}
 
@@ -1002,56 +1186,6 @@ class AgentProcess
 			settleLaunch();
 		};
 		return connection;
-	}
-
-	version (linux)
-	private void signalBwrapChild()
-	{
-		import core.stdc.errno : errno, ENOENT, ESRCH;
-		import std.algorithm : startsWith;
-		import std.conv : to;
-		import std.exception : errnoEnforce;
-		import std.file : FileException, readText;
-		import std.string : splitLines, strip;
-
-		enum SYS_pidfd_open = 434;
-		enum SYS_pidfd_send_signal = 424;
-		auto fd = cast(int) syscall(SYS_pidfd_open, bwrapChild, 0u);
-		if (fd < 0 && errno == ESRCH)
-			return;
-		errnoEnforce(fd >= 0, "Open bwrap child pidfd");
-		scope (exit) close(fd);
-
-		// An exec-in-place launcher reports its own PID, which is still
-		// unreaped. Otherwise verify that the pinned PID is bwrap's child.
-		if (bwrapChild != pid.processID)
-		{
-			string status;
-			try
-				status = readText("/proc/" ~ bwrapChild.to!string ~ "/status");
-			catch (FileException e)
-			{
-				if (e.errno == ENOENT || e.errno == ESRCH)
-					return;
-				throw e;
-			}
-			enum prefix = "PPid:";
-			int parent;
-			foreach (line; status.splitLines())
-				if (line.startsWith(prefix))
-				{
-					parent = line[prefix.length .. $].strip().to!int;
-					break;
-				}
-			if (parent != pid.processID)
-				return;
-		}
-
-		auto result = syscall(SYS_pidfd_send_signal, fd, SIGTERM, cast(void*) null, 0u);
-		if (result < 0 && errno == ESRCH)
-			return;
-		errnoEnforce(result == 0, "Signal bwrap child");
-		infof("signal SIGTERM to %s pid %s", registration.label, bwrapChild);
 	}
 
 	/// Available in and after the exit callback.
@@ -1311,12 +1445,15 @@ class AgentProcess
 	version (unittest) package(cydo.agent) void delegate(int) beforeSignal;
 	version (unittest) package(cydo.agent) void delegate() beforeInputClose;
 
-	private void signalLeader(int signal)
+	private bool signalTree(ProcessSignal signal, Nullable!int bwrapTarget = Nullable!int.init)
 	{
-		version (unittest)
-			if (beforeSignal !is null)
-				beforeSignal(signal);
-		killProcess(pid, signal);
+		return signalAgentTree(pid, signal, bwrapTarget, {
+			if (signal == ProcessSignal.terminate)
+				infof("signal SIGTERM to %s pid %s", registration.label, pid.processID);
+			version (unittest)
+				if (beforeSignal !is null)
+					beforeSignal(cast(int) signal);
+		});
 	}
 
 	/// Signal the attached scope before committing the task's user-kill state.
@@ -1346,7 +1483,7 @@ class AgentProcess
 				return true;
 		if (!canKill)
 			return false;
-		signalLeader(SIGKILL);
+		signalTree(ProcessSignal.kill);
 		infof("signal SIGKILL to %s pid %s",
 			registry is null ? "image filter" : registration.label, pid.processID);
 		return true;
@@ -1447,15 +1584,12 @@ class AgentProcess
 
 	private void signalTerminateTarget()
 	{
+		Nullable!int bwrapTarget;
 		version (linux)
-		if (bwrapReportState == BwrapReportState.settled)
-		{
-			if (bwrapChild)
-				signalBwrapChild();
-			return;
-		}
-		infof("signal SIGTERM to %s pid %s", registration.label, pid.processID);
-		signalLeader(SIGTERM);
+			if (bwrapReportState == BwrapReportState.settled)
+				bwrapTarget = bwrapChild;
+		if (signalTree(ProcessSignal.terminate, bwrapTarget) && !bwrapTarget.isNull)
+			infof("signal SIGTERM to %s pid %s", registration.label, bwrapTarget.get);
 	}
 
 	package(cydo.agent) void retire()
@@ -2201,8 +2335,9 @@ version (linux)
 			new AgentProcess(SandboxInitLaunch([missing], ["/bin/true"])));
 		assert(error !is null && error.msg == "Executable file not found: " ~ missing);
 
-		auto child = new AgentProcess(SandboxInitLaunch(["sh", "-c", `exec "$@"`, "wrapper"],
-			["/bin/sh", "-c", "exit 0"]), ["PATH": "/nonexistent/cydo-child-path"]);
+		auto launch = SandboxInitLaunch(["sh", "-c", `exec "$@"`, "wrapper"], ["/bin/sh", "-c", "exit 0"]);
+		launch.launcherEnv = ["PATH": "/nonexistent/cydo-child-path"];
+		auto child = new AgentProcess(launch);
 		int[] statuses;
 		child.onExit = (int status) { statuses ~= status; };
 		socketManager.loop();

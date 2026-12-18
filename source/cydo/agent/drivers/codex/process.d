@@ -22,7 +22,7 @@ import cydo.agent.session : EndingCause, StartupEndingHold;
 import cydo.agent.drivers.codex.app_server;
 import cydo.agent.drivers.codex.rpc;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ProcessEnding, ReadinessQueue,
-	SandboxInitLaunch, scheduleOwnerExit;
+	InteractiveLaunch, ProcessSpec, SandboxInitLaunch, invocationArgv, scheduleOwnerExit, withArgv;
 import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TranslatedEvent,
 	makeUnrecognizedEvent, markdownLiteral;
 import cydo.agent.session : NativeRunHost, NativeRunOutcome, NativeRunView, NativeRunWatch;
@@ -44,7 +44,7 @@ package struct ThreadRelease
 /// deferred behind codec continuations, closes readiness and notifies routes.
 class AppServerProcess : NativeRunHost
 {
-	private SandboxInitLaunch launch;
+	private InteractiveLaunch launch;
 	package immutable string poolKey;
 	private AgentProcess process;
 	private AgentRpcCodec codec;
@@ -312,7 +312,7 @@ class AppServerProcess : NativeRunHost
 		settleStoppedTrees();
 	}
 
-	this(SandboxInitLaunch launch, string poolKey)
+	this(InteractiveLaunch launch, string poolKey)
 	{
 		this.launch = launch;
 		this.poolKey = poolKey;
@@ -320,14 +320,12 @@ class AppServerProcess : NativeRunHost
 
 	version (unittest) this(SandboxInitLaunch launch)
 	{
-		this(launch, null);
+		this(InteractiveLaunch(launch), null);
 	}
 
-	package SandboxInitLaunch modelCatalogLaunch()
+	package InteractiveLaunch modelCatalogLaunch()
 	{
-		auto commandLaunch = launch;
-		commandLaunch.command = [launch.command[0], "debug", "models"];
-		return commandLaunch;
+		return withArgv(launch, [invocationArgv(launch)[0], "debug", "models"]);
 	}
 
 	version (unittest) package static IConnection delegate(string[]) spawnForTest;
@@ -361,7 +359,16 @@ class AppServerProcess : NativeRunHost
 		version (unittest)
 			if (spawnForTest !is null)
 			{
-				auto connection = spawnForTest(launch.wrapper ~ launch.command);
+				version (linux)
+				{
+					import std.sumtype : match;
+
+					auto argv = launch.match!((ref ProcessSpec spec) => spec.argv,
+						(ref SandboxInitLaunch wrapped) => wrapped.wrapperArgs() ~ wrapped.argv);
+				}
+				else
+					auto argv = launch.argv;
+				auto connection = spawnForTest(argv);
 				makeTestAppServerProcess(connection, true, this);
 				return;
 			}
@@ -671,7 +678,7 @@ class AppServerProcess : NativeRunHost
 		version (unittest)
 			if (codec !is null)
 				return !exitQueued_;
-		return launch.command.length != 0 && state_ == State.starting && codec is null;
+		return invocationArgv(launch).length != 0 && state_ == State.starting && codec is null;
 	}
 
 	bool kill()
@@ -684,7 +691,7 @@ class AppServerProcess : NativeRunHost
 		}
 		if (!killable)
 			return false;
-		auto queued = launch.command.length != 0 && codec is null;
+		auto queued = invocationArgv(launch).length != 0 && codec is null;
 		const started = beginRetiring(Retirement.kill);
 		if (!killed)
 		{

@@ -27,8 +27,8 @@ import cydo.domain.storage.persistence : Durability, Persistence;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.workflow.discovery.scanner : discoveryProjectName;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext;
-import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, ResolvedSandbox;
-import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryPath, prepareProcessLaunch,
+import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, ProcessLaunch, ResolvedSandbox;
+import cydo.runtime.launch.sandbox : cleanup, cydoBinaryPath, prepareCommandLaunch, prepareProcessLaunch, renderCommand,
 	resolveSandboxForDiscovery;
 import cydo.protocol : ProjectInfo, WorkspaceDiscoveryState, WorkspaceInfo;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver;
@@ -157,7 +157,7 @@ struct DiscoveryScanOutput
 struct WorkspaceDiscoveryJob
 {
 	string workspace;
-	string[] command;
+	ProcessLaunch launch;
 }
 
 struct WorkspaceDiscoveryOutcome
@@ -254,11 +254,16 @@ class DiscoveryService
 					config.sandbox, ws.sandbox, ws.root, ws.name);
 				sandbox.runtimeBase = host_.runtimeBase;
 				scope (failure) cleanup(sandbox);
-				auto cmd = buildCommandPrefix(sandbox, "/") ~ cydoBinaryPath
+				auto launch = prepareCommandLaunch(sandbox, "/");
+				import cydo.foundation.platform.process : ProcessStream;
+
+				launch.core.stdout = ProcessStream.pipe;
+				launch.core.stderr = ProcessStream.otherOutput;
+				launch.core.argv = [cydoBinaryPath]
 					~ ["discover", ws.root, ws.name, ws.project_discovery.is_project,
 						ws.project_discovery.recurse_when]
 					~ ws.exclude;
-				jobs ~= WorkspaceDiscoveryJob(ws.name, cmd);
+				jobs ~= WorkspaceDiscoveryJob(ws.name, launch);
 				sandboxes ~= sandbox;
 			}
 			catch (Exception e)
@@ -432,7 +437,8 @@ class DiscoveryService
 	{
 		try
 		{
-			auto result = executeDetached(job.command);
+			auto command = renderCommand(job.launch, job.launch.core);
+			auto result = executeDetached(command);
 			if (result.status != 0)
 				return WorkspaceDiscoveryOutcome(job.workspace, false,
 					format("exit %d: %s", result.status, result.output));
@@ -1530,7 +1536,9 @@ unittest
 	assert(parseError !is null);
 	auto test = new WorkspaceDiscoveryTest((WorkspaceDiscoveryJob[] jobs) {
 		assert(jobs.length == 1);
-		jobs[0].command = ["sh", "-c", "printf '{'"];
+		jobs[0].launch.prepared = false;
+		jobs[0].launch.core.cwd = null;
+		jobs[0].launch.core.argv = ["sh", "-c", "printf '{'"];
 		return DiscoveryService.runDiscoveryAsync(jobs);
 	});
 	auto config = testDiscoveryConfig([

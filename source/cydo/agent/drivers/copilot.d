@@ -25,7 +25,7 @@ version (unittest) import ae.sys.data : Data;
 version (unittest) import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode,
 	JsonRpcRequest;
 
-import cydo.agent.process : ExecFailure, ProcessPurpose, SandboxInitLaunch;
+import cydo.agent.process : ExecFailure, ProcessPurpose, SandboxInitLaunch, interactiveLaunch;
 import cydo.agent.sdk : SdkHost, SdkProcess, SdkSessionHandler,
 	SdkPermissionResult, HandlePermissionRequestParams,
 	SdkEvent, EmptyResult;
@@ -273,7 +273,7 @@ class CopilotAgent : DriverServedHistoryAgent
 		sharedSdkServer_ = server;
 		sharedWorkDir_ = workDir;
 		auto session = attachSession(server, tid, sessionId, resumeSessionId, model,
-			workDir, launch.cmdPrefix, config, systemKeyword_);
+			workDir, config, systemKeyword_);
 		if (!resumeSessionId.length)
 		{
 			session.firstPromptJournalPath_ = buildPath(launch.nativeHistoryProfile.root,
@@ -291,9 +291,9 @@ class CopilotAgent : DriverServedHistoryAgent
 			: executableName(launch.sandbox.env);
 		string[] copilotArgs = [copilotBin, "--headless", "--no-auto-update", "--stdio"];
 
-		return new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs, launch.bwrapIndex,
+		return new SdkProcess(interactiveLaunch(launch, copilotArgs,
 			launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice),
-			null, null, "copilot", purpose: purpose, host: host);
+			"copilot", purpose: purpose, host: host);
 	}
 
 	/// Run one operation on a stateless host and settle only after it is reaped.
@@ -406,7 +406,7 @@ class CopilotAgent : DriverServedHistoryAgent
 	{
 		config.mcpSocketPath = null;
 		return attachSession(startSdk(launch), tid, sessionId, sessionId, config.model,
-			launch.workDir, launch.cmdPrefix, config, systemKeyword_);
+			launch.workDir, config, systemKeyword_);
 	}
 
 	package(cydo) Promise!string coldForkHistory(string sessionId, HistoryBoundary boundary,
@@ -936,8 +936,8 @@ class CopilotAgent : DriverServedHistoryAgent
 				auto config = buildPath(profile, "config.json");
 				if (exists(config))
 					copy(config, buildPath(configDir, "config.json"));
-				srv = new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs),
-					null, null, "copilot", &removeConfigDir);
+				srv = new SdkProcess(interactiveLaunch(launch, copilotArgs, reportBwrapChild: false),
+					"copilot", &removeConfigDir);
 			}
 			catch (Exception e)
 			{
@@ -1117,10 +1117,10 @@ unittest
 
 private CopilotSession attachSession(SdkProcess server, int tid,
 	string sessionId, string resumeSessionId, string model, string workDir,
-	string[] cmdPrefix, SessionConfig config, string systemKeyword = "SYSTEM")
+	SessionConfig config, string systemKeyword = "SYSTEM")
 {
 	auto session = new CopilotSession(server, sessionId, model, workDir,
-		cmdPrefix, config.agentName, systemKeyword);
+		config.agentName, systemKeyword);
 
 	// Register before sending create/resume so events can be routed immediately.
 	server.registerSession(sessionId, session);
@@ -1413,7 +1413,6 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	private string sessionId;
 	private string model;
 	private string workDir;
-	private string[] cmdPrefix_;
 	private bool alive_;
 	private string startupFailure_;
 	private bool replayMode; // true during session.resume replay
@@ -1459,13 +1458,12 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	private void delegate() toolCallsAbandonedHandler_;
 
 	this(SdkProcess server, string sessionId, string model, string workDir,
-		string[] cmdPrefix = null, string agentName = null, string systemKeyword = "SYSTEM")
+		string agentName = null, string systemKeyword = "SYSTEM")
 	{
 		this.server = server;
 		this.sessionId = sessionId;
 		this.model = model;
 		this.workDir = workDir;
-		this.cmdPrefix_ = cmdPrefix;
 		this.alive_ = true;
 		this.output_ = new SessionOutput;
 		output_.onQueueSettled = &notifyInputState;
@@ -2733,7 +2731,7 @@ unittest
 		SessionConfig config;
 		config.model = "test-model";
 		auto session = attachSession(server, 1, "create-success", null,
-			"test-model", "/test/workdir", null, config);
+			"test-model", "/test/workdir", config);
 		finishAuthentication(connection, acceptedResponse(authenticated));
 		auto createRequest = connection.takeRequest("session.create");
 		auto createParams = jsonParse!SessionCreateParams(
@@ -3096,7 +3094,7 @@ unittest
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection);
 		auto session = attachSession(server, 6, "auth-failure", null,
-			"test-model", "/test/workdir", null, SessionConfig.init);
+			"test-model", "/test/workdir", SessionConfig.init);
 		int[] exitStatuses;
 		int endings;
 		session.onEnding = (EndingCause cause, string reason) {
@@ -3135,7 +3133,7 @@ unittest
 		auto sessionId = resumeSessionId.length > 0
 			? resumeSessionId : "create-failure";
 		auto session = attachSession(server, 6, sessionId, resumeSessionId,
-			"test-model", "/test/workdir", null, config);
+			"test-model", "/test/workdir", config);
 		finishAuthentication(connection, acceptedResponse(authenticated));
 		auto setupRequest = connection.takeRequest(expectedMethod);
 		if (resumeSessionId.length > 0)
@@ -3202,7 +3200,7 @@ unittest
 		config.toolPlaceholders = ["bashDescription": "Run a command"];
 		config.includeTools = ["Bash", "Ask"];
 		auto session = attachSession(server, 42, sessionId, resume ? sessionId : null,
-			"test-model", "/test/workdir", null, config);
+			"test-model", "/test/workdir", config);
 		string[] endings;
 		session.onEnding = (EndingCause cause, string reason) {
 			assert(cause == EndingCause.startupFailed);
@@ -3512,7 +3510,7 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 		{
 			import cydo.foundation.testing : drainNextTicks;
 			session = attachSession(server, 1, "echo-order", "echo-order", "model", "/work",
-				null, SessionConfig.init, systemKeyword);
+				SessionConfig.init, systemKeyword);
 			drainNextTicks();
 			connection.acceptAuthentication();
 			connection.respond(connection.takeRequest("session.resume"), success());
@@ -3523,7 +3521,7 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 		}
 		else
 		{
-			session = new CopilotSession(server, "echo-order", "model", "/work", null, null, systemKeyword);
+			session = new CopilotSession(server, "echo-order", "model", "/work", null, systemKeyword);
 			server.registerSession("echo-order", session);
 			session.currentModel_ = "model";
 			session.visionModels_ = ["model": true];
@@ -3645,7 +3643,7 @@ version (unittest) private struct TestCopilotImageSession
 		connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, false, false);
 		session = attachSession(server, 1, "image-session", resume ? "image-session" : null,
-			"requested-model", "/work", null, SessionConfig.init);
+			"requested-model", "/work", SessionConfig.init);
 		connection.acceptAuthentication();
 		auto setup = connection.takeRequest(resume ? "session.resume" : "session.create");
 		connection.respond(setup, response(model.length
@@ -3832,7 +3830,7 @@ unittest
 	auto connection = new TestCopilotConnection;
 	auto server = makeTestSdkProcess(connection, false, false);
 	enum sessionId = "correction";
-	auto session = new CopilotSession(server, sessionId, "model", "/work", null, null, "CYDO");
+	auto session = new CopilotSession(server, sessionId, "model", "/work", null, "CYDO");
 	server.registerSession(sessionId, session);
 	ItemStartedEvent[] rows;
 	session.onOutput = (TranslatedEvent event) {
@@ -4892,7 +4890,7 @@ unittest
 		auto server = makeTestSdkProcess(connection, false, false);
 		auto sessionId = resumeId.length ? resumeId : "create-after-exit";
 		auto session = attachSession(server, 1, sessionId, resumeId,
-			"model", "/work", null, SessionConfig.init);
+			"model", "/work", SessionConfig.init);
 		int[] exits;
 		session.onExit = (int status) { exits ~= status; };
 		auto queued = new TestCopilotSubmissionOutcome(session.sendBrowserMessage(
@@ -4925,7 +4923,7 @@ unittest
 		auto server = makeTestSdkProcess(connection, false, false);
 		auto sessionId = resumeId.length ? resumeId : "new-session";
 		auto session = attachSession(server, 1, sessionId, resumeId,
-			"model", "/work", null, SessionConfig.init);
+			"model", "/work", SessionConfig.init);
 		int[] exits;
 		enum error = "JSON-RPC connection closed: while setup is pending";
 		session.onExit = (int status) {
@@ -5902,7 +5900,7 @@ unittest
 		while IFS= read -r line; do :; done
 SH", "copilot-peer"]), null, null, "copilot");
 	auto session = attachSession(server, 1, "persisted-session", "persisted-session",
-		"model", scratch.path, null, SessionConfig.init);
+		"model", scratch.path, SessionConfig.init);
 	auto child = __traits(getMember, server, "process");
 	auto fixture = new FixtureProcessCleanup(child);
 	auto guard = HangGuard("Copilot held reap", &fixture.kill);
@@ -5978,7 +5976,7 @@ unittest
 			exit 137
 SH", "test-copilot", release, phase]), null, null, "copilot");
 		auto session = attachSession(server, 1, "persisted-session", "persisted-session",
-			"model", "/work", null, SessionConfig.init);
+			"model", "/work", SessionConfig.init);
 		auto child = __traits(getMember, server, "process");
 		auto fixture = new FixtureProcessCleanup(child, descendants: true);
 		auto guard = HangGuard("Copilot attributed process exit during " ~ phase, &fixture.kill);
@@ -6639,7 +6637,7 @@ unittest
 		}
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, false, false);
-		auto session = new CopilotSession(server, "corpus", "", ".", null, null, "CYDO");
+		auto session = new CopilotSession(server, "corpus", "", ".", null, "CYDO");
 		session.onSessionStarted("", ".");
 		TranslatedEvent[] live;
 		session.onOutput = (row) { live ~= row; };
@@ -7826,7 +7824,7 @@ enum pathCap = 45_000;
 		auto connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, false, false);
 		enum sessionId = "send-model";
-		auto session = new CopilotSession(server, sessionId, "model", "/work", null, null, "CYDO");
+		auto session = new CopilotSession(server, sessionId, "model", "/work", null, "CYDO");
 		server.registerSession(sessionId, session);
 		session.onSessionStarted("model", "/work");
 

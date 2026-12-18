@@ -1083,16 +1083,17 @@ public:
 		if (td is null)
 			return resolve(McpResult("Task not found", true));
 
-		string workDir;
+		import cydo.runtime.launch.sandbox_renderer : renderCommand, resolvedProcessSpec;
+
 		version (linux)
-			enforce(td.launch.cmdPrefix !is null, "Task is missing its Bash launch prefix");
-		else if (td.launch.cmdPrefix is null)
-			workDir = td.launch.workDir;
-		auto args = td.launch.cmdPrefix ~ ["/bin/sh", "-c", command];
+			enforce(td.launch.prepared, "Task is missing its Bash launch");
 
 		TerminalProcess terminal;
 		try
-			terminal = new TerminalProcess(args, null, workDir, 1024 * 1024);
+		{
+			auto commandSpec = resolvedProcessSpec(td.launch, ["/bin/sh", "-c", command]);
+			terminal = new TerminalProcess(renderCommand(td.launch, commandSpec), 1024 * 1024);
+		}
 		catch (Exception e)
 			return resolve(McpResult("Failed to start command: " ~ e.msg, true));
 
@@ -1228,10 +1229,12 @@ public:
 		{
 			try
 			{
+				import cydo.foundation.platform.process : ProcessSpec;
 				import cydo.runtime.launch.sandbox_renderer : SandboxInitArgs, sandboxInitArgs;
 
-				auto args = sandboxInitArgs(SandboxInitArgs.init) ~ [shell, "-c", command];
-				terminal = new TerminalProcess(args, null, cwd,
+				auto launch = ProcessSpec([shell, "-c", command], cwd: cwd);
+				launch.argv = sandboxInitArgs(SandboxInitArgs.init) ~ launch.argv;
+				terminal = new TerminalProcess(launch,
 					1024 * 1024, ownProcessGroup: true);
 			}
 			catch (Exception e)
@@ -10157,17 +10160,15 @@ unittest
 	import std.algorithm.searching : startsWith;
 	import std.file : exists;
 	import std.path : buildPath;
-	import cydo.runtime.launch.sandbox_renderer : buildCommandPrefix;
+	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch;
 	import cydo.runtime.launch.types : ResolvedSandbox;
 
 	auto batchScratch = TestDir("bi");
 	auto f = new BatchInvariantFixture(batchScratch.path);
 	auto workDir = buildPath(batchScratch.path, "missing");
 	assert(!exists(workDir));
-	f.tasks[1].launch.workDir = workDir;
-
 	ResolvedSandbox sandbox;
-	f.tasks[1].launch.cmdPrefix = buildCommandPrefix(sandbox, workDir);
+	f.tasks[1].launch = prepareCommandLaunch(sandbox, workDir);
 	// Make the rendered env launcher fail at spawn, before it handles the working directory.
 	auto env = ScopedEnv(["PATH": batchScratch.sub("empty-path")]);
 

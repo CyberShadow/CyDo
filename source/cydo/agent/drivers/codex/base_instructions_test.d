@@ -109,7 +109,7 @@ version (linux)
 {
 	import ae.net.asockets : socketManager;
 	import cydo.agent.drivers.codex.base_instructions : runCodexModelCatalog;
-	import cydo.agent.process : DiagnosticTestLogger, SandboxInitLaunch;
+	import cydo.agent.process : DiagnosticTestLogger, InteractiveLaunch, ProcessSpec, SandboxInitLaunch;
 	import std.logger.core : LogLevel, stdThreadLocalLog;
 
 	@("Codex model catalog traces lifecycle and byte counts without tracing its payload")
@@ -129,26 +129,32 @@ version (linux)
 		enum stdoutBytes = head.length + markerTail.length + 1 + paddingBytes + tail.length;
 		auto script = format(`printf '%%s%%s %%0%dd%%s' "$1" "$2" 0 "$3"`, paddingBytes);
 
-		auto previousLog = stdThreadLocalLog;
-		scope (exit) stdThreadLocalLog = previousLog;
-		auto log = new DiagnosticTestLogger(LogLevel.trace);
-		stdThreadLocalLog = log;
+		auto argv = ["sh", "-c", script, "test", head, markerTail, tail];
+		foreach (variant, launch; [InteractiveLaunch(ProcessSpec(argv)),
+			InteractiveLaunch(SandboxInitLaunch([], argv))])
+		{
+			auto previousLog = stdThreadLocalLog;
+			scope (exit) stdThreadLocalLog = previousLog;
+			auto log = new DiagnosticTestLogger(LogLevel.trace);
+			stdThreadLocalLog = log;
 
-		CodexModelCatalog catalog;
-		runCodexModelCatalog(SandboxInitLaunch([], ["sh", "-c", script, "test", head, markerTail, tail]))
-			.then((CodexModelCatalog result) { catalog = result; }, (Exception e) { assert(false, e.msg); })
-			.ignoreResult();
-		socketManager.loop();
+			CodexModelCatalog catalog;
+			runCodexModelCatalog(launch)
+				.then((CodexModelCatalog result) { catalog = result; }, (Exception e) { assert(false, e.msg); })
+				.ignoreResult();
+			socketManager.loop();
 
-		assert(catalog !is null);
-		assert(catalog.agenticBaseInstructions("fixture", guidance)
-			== marker ~ " " ~ "0".replicate(paddingBytes) ~ " " ~ guidance);
-		assert(!log.messages.any!(msg => msg.canFind(marker) || msg.startsWith("[codex-models] <")));
-		assert(log.messages.any!(msg => msg.startsWith("agent process spawned: codex-models pid ")));
-		assert(log.messages.any!(msg => msg.startsWith("agent process exited: codex-models (")));
-		assert(log.messages.count!(msg => msg.startsWith("codex debug models exit:")) == 1);
-		assert(log.messages.canFind(format("codex debug models exit: status=0 stdout=%d bytes stderr=0 bytes",
-			stdoutBytes)));
+			assert(catalog !is null);
+			assert(catalog.agenticBaseInstructions("fixture", guidance)
+				== marker ~ " " ~ "0".replicate(paddingBytes) ~ " " ~ guidance);
+			assert(!log.messages.any!(msg => msg.canFind(marker) || msg.startsWith("[codex-models] <")),
+				variant == 0 ? "Direct catalog traced its payload" : "Wrapped catalog traced its payload");
+			assert(log.messages.any!(msg => msg.startsWith("agent process spawned: codex-models pid ")));
+			assert(log.messages.any!(msg => msg.startsWith("agent process exited: codex-models (")));
+			assert(log.messages.count!(msg => msg.startsWith("codex debug models exit:")) == 1);
+			assert(log.messages.canFind(format("codex debug models exit: status=0 stdout=%d bytes stderr=0 bytes",
+				stdoutBytes)));
+		}
 	}
 
 	@("Codex model catalog parse failure warns with only the first 256 bytes")
@@ -173,7 +179,7 @@ version (linux)
 		stdThreadLocalLog = log;
 
 		Exception rejection;
-		runCodexModelCatalog(SandboxInitLaunch([], ["sh", "-c", `printf '%s' "$1"`, "test", payload]))
+		runCodexModelCatalog(InteractiveLaunch(SandboxInitLaunch([], ["sh", "-c", `printf '%s' "$1"`, "test", payload])))
 			.then((CodexModelCatalog) { assert(false, "Invalid catalog fulfilled"); },
 				(Exception e) { rejection = e; }).ignoreResult();
 		socketManager.loop();
@@ -189,7 +195,7 @@ version (linux)
 	unittest
 	{
 		Exception rejection;
-		runCodexModelCatalog(SandboxInitLaunch([], ["sh", "-c", "echo catalog-error >&2; exit 3"]))
+		runCodexModelCatalog(InteractiveLaunch(SandboxInitLaunch([], ["sh", "-c", "echo catalog-error >&2; exit 3"])))
 			.then((CodexModelCatalog) { assert(false, "Failed catalog command fulfilled"); },
 				(Exception e) { rejection = e; }).ignoreResult();
 		socketManager.loop();

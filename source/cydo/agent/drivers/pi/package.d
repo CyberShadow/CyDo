@@ -8,7 +8,7 @@ import cydo.agent.contract;
 import cydo.agent.drivers.pi.session : PiSession;
 import tree = cydo.agent.drivers.pi.tree;
 import translate = cydo.agent.drivers.pi.translate;
-import cydo.agent.process : AgentProcess, FramingMode, SandboxInitLaunch;
+import cydo.agent.process : AgentProcess, FramingMode, ProcessSpec, interactiveLaunch;
 import cydo.agent.session : AgentSession;
 import cydo.protocol : TaskCapabilities, TaskResourceKind, translatedEventAs;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
@@ -201,9 +201,9 @@ final class PiAgent : Agent
 			remove(rpc.extension);
 			remove(rpc.prompt);
 		}
-		auto process = new AgentProcess(SandboxInitLaunch(launch.wrapperPrefix, rpc.args,
-			launch.bwrapIndex, launch.sandbox.agentScope.isNull
-				? null : launch.sandbox.agentScope.get.host.slice), workDir: launch.workDir, logName: "pi");
+		auto process = new AgentProcess(interactiveLaunch(launch, rpc.args,
+			launch.sandbox.agentScope.isNull
+				? null : launch.sandbox.agentScope.get.host.slice), logName: "pi");
 		auto profile = launch.nativeHistoryProfile;
 		auto session = new PiSession(process, config, resumeSessionId, rpc.sessionDir, rpc.resumePath, rpc.correction,
 			() => versionFor(launch), (id, path) => registerHistoryPath(id, path, profile),
@@ -240,8 +240,7 @@ final class PiAgent : Agent
 	{
 		auto args = [launch.executablePath.length ? launch.executablePath : launch.requestedExecutable,
 			"--mode", "rpc", "--agent-dir", launch.nativeHistoryProfile.root, "--no-session"] ~ backgroundIsolationFlags;
-		return new AgentProcess(SandboxInitLaunch(launch.wrapperPrefix, args,
-			launch.bwrapIndex), workDir: launch.workDir, logName: "pi-defaults");
+		return new AgentProcess(interactiveLaunch(launch, args), logName: "pi-defaults");
 	}
 
 	private Promise!string versionFor(ProcessLaunch launch)
@@ -285,8 +284,7 @@ final class PiAgent : Agent
 		auto result = new Promise!string;
 		try
 		{
-			auto child = new AgentProcess(SandboxInitLaunch(launch.wrapperPrefix, args,
-				launch.bwrapIndex), workDir: launch.workDir, noStdin: input is null,
+			auto child = new AgentProcess(interactiveLaunch(launch, args), noStdin: input is null,
 				mode: FramingMode.raw, logName: "pi-one-shot");
 			string stdout, stderr;
 			child.onStdoutLine = (chunk) { stdout ~= chunk; };
@@ -407,7 +405,7 @@ unittest
 	auto scratch = TestDir("pi-launch");
 	auto agent = new PiAgent;
 	auto profile = NativeHistoryProfile(AgentDriver.pi, scratch.path);
-	auto launch = ProcessLaunch(nativeHistoryProfile: profile, workDir: "/workspace/job:wt",
+	auto launch = ProcessLaunch(nativeHistoryProfile: profile, core: ProcessSpec(cwd: "/workspace/job:wt"),
 		executablePath: "/bin/pi");
 	auto config = SessionConfig(appendSystemPrompt: "Read this developer prompt",
 		mcpSocketPath: "/socket", toolPlaceholders: ["first": "replacement"],
@@ -469,7 +467,7 @@ unittest
 			~ `"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time"}`;
 		// Record argv beyond sandbox-init and answer the real startup writes.
 		auto launch = ProcessLaunch(nativeHistoryProfile: NativeHistoryProfile(AgentDriver.pi, scratch.path),
-			workDir: scratch.path, executablePath: "/bin/pi", wrapperPrefix: ["bash", "-ec",
+			core: ProcessSpec(cwd: scratch.path), executablePath: "/bin/pi", testWrapper: ["bash", "-ec",
 			q"SH
 output="$1"
 state="$2"

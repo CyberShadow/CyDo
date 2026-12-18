@@ -4,18 +4,17 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.algorithm : canFind, splitter, startsWith;
 import std.exception : enforce;
-import std.file : exists, isDir, isFile, isSymlink, mkdirRecurse, readLink, tempDir;
+import std.file : exists, isDir, isSymlink, mkdirRecurse, readLink, tempDir;
 import std.logger : tracef;
-import std.path : buildPath, dirName, expandTilde, isAbsolute;
+import std.path : buildPath, dirName, isAbsolute;
 import std.process : environment;
-import std.string : toStringz;
 import std.typecons : Nullable;
-
-import core.sys.posix.unistd : X_OK, access;
 
 import ae.sys.file : realPath;
 
 import cydo.foundation.platform.path : existingPathAttributes;
+public import cydo.foundation.platform.process : isExecutableFile, resolveExecutablePath;
+import cydo.foundation.platform.process : EnvironmentEntry, ProcessSpec;
 import cydo.runtime.config : PathMode;
 import cydo.runtime.launch.control_directory : prepareControlDirectory;
 import cydo.runtime.launch.sandbox_materialization : createGitConfigOverlay, createGroupTempFile,
@@ -26,7 +25,7 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount, Plan
 	SandboxPathOrigin, SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath, planMounts;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule,
-	NativeProfileSupportGrant, NativeProfileSupportRequirement, NativeProfileSupportScope, ProcessLaunch, ResolvedSandbox;
+	NativeProfileSupportGrant, NativeProfileSupportRequirement, NativeProfileSupportScope, LinuxLaunchRecipe, ProcessLaunch, ResolvedSandbox;
 
 /// Look up an env value from the prepared launch environment, falling back to
 /// the backend process environment when the sandbox did not override it.
@@ -35,29 +34,6 @@ string effectiveEnvValue(const string[string] env, string key, string fallback =
 	if (auto value = key in env)
 		return *value;
 	return environment.get(key, fallback);
-}
-
-/// Resolve an executable using the effective launch PATH.
-/// Returns an absolute path, or "" when it cannot be found/executed.
-string resolveExecutablePath(string executable, const string[string] env)
-{
-	if (executable.length == 0)
-		return "";
-
-	auto requested = expandTilde(executable);
-	if (requested.startsWith("/"))
-		return isExecutableFile(requested) ? requested : "";
-
-	auto pathVar = effectiveEnvValue(env, "PATH", "");
-	foreach (dir; pathVar.splitter(':'))
-	{
-		if (dir.length == 0)
-			continue;
-		auto candidate = buildPath(expandTilde(dir), requested);
-		if (isExecutableFile(candidate))
-			return candidate;
-	}
-	return "";
 }
 
 /// Return directories that must be mounted for an executable path.
@@ -91,18 +67,22 @@ string[] executableMountPaths(string executablePath)
 	return mounts;
 }
 
-/// Build the command prefix for an agent, including its memory scope and sandbox.
-/// Append the inner command after the returned prefix.
-string[] buildCommandPrefix(ref ResolvedSandbox sandbox, string workDir)
+/// Prepare command resources before handing the launch to a process owner.
+ProcessLaunch prepareCommandLaunch(ref ResolvedSandbox sandbox, string workDir,
+	lazy string prefixTempDir = tempDir())
 {
-	return buildWrapperPrefix(sandbox, workDir) ~ sandboxInitArgs(SandboxInitArgs.init);
+	ProcessLaunch launch;
+	launch.core = childSpec(sandbox, workDir);
+	launch.recipe = prepareLinuxRecipe(sandbox, prefixTempDir);
+	launch.prepared = true;
+	return launch;
 }
 
-/// Build the memory scope and sandbox wrappers for a per-process launch.
-string[] buildWrapperPrefix(ref ResolvedSandbox sandbox, string workDir)
+version (unittest)
+string[] buildCommandPrefix(ref ResolvedSandbox sandbox, string workDir)
 {
-	auto scopePrefix = buildScopePrefix(sandbox);
-	return scopePrefix ~ buildSandboxPrefix(sandbox, workDir, resolveNixCurrentSystem());
+	auto launch = prepareCommandLaunch(sandbox, workDir);
+	return renderCommand(launch, launch.core).argv;
 }
 
 struct ProcessResourceLimits
@@ -155,12 +135,36 @@ private string[] buildScopePrefix(const ref ResolvedSandbox sandbox)
 		return null;
 }
 
-private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
-	string currentSystem,
+private EnvironmentEntry[] isolatedLaunchEnvironment()
+{
+	EnvironmentEntry[] entries = [EnvironmentEntry("HOME", isolatedChildHomeBaseline())];
+	auto nixPath = environment.get("NIX_PATH", "");
+	if (nixPath.length > 0)
+		entries ~= EnvironmentEntry("NIX_PATH", nixPath);
+	return entries;
+}
+
+private ProcessSpec childSpec(ref ResolvedSandbox sandbox, string workDir)
+{
+	auto spec = ProcessSpec(env: sandbox.env, cwd: workDir, replaceEnvironment: sandbox.isolate_environment);
+	if (spec.replaceEnvironment)
+		spec.baselineEnv = isolatedLaunchEnvironment();
+	return spec;
+}
+
+LinuxLaunchRecipe prepareLinuxRecipe(ref ResolvedSandbox sandbox,
 	lazy string prefixTempDir = tempDir())
 {
+	return materializeLinuxRecipe(sandbox, resolveNixCurrentSystem(), prefixTempDir);
+}
+
+private LinuxLaunchRecipe materializeLinuxRecipe(ref ResolvedSandbox sandbox,
+	string currentSystem, lazy string prefixTempDir = tempDir())
+{
+	LinuxLaunchRecipe recipe;
+	recipe.scopeArgs = buildScopePrefix(sandbox);
 	if (!sandbox.useBwrap)
-		return buildEnvPrefix(sandbox, workDir);
+		return recipe;
 
 	auto originalTemps = sandbox.tempFiles;
 	scope (failure)
@@ -331,31 +335,86 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 		args ~= ["--tmpfs", destination, "--remount-ro", destination];
 	}
 
-	// Environment
-	if (sandbox.isolate_environment)
+	recipe.bwrapArgs = args;
+	recipe.gitOverlay = gitOverlay;
+	return recipe;
+}
+
+private string[] renderSandbox(const ref LinuxLaunchRecipe recipe, ref const ProcessSpec child)
+{
+	if (recipe.bwrapArgs.length == 0)
+		return buildEnvPrefix(child);
+
+	string[] args = recipe.bwrapArgs.dup;
+	if (child.replaceEnvironment)
 	{
 		args ~= "--clearenv";
-		args ~= ["--setenv", "HOME", isolatedChildHomeBaseline()];
-
-		auto nixPath = environment.get("NIX_PATH", "");
-		if (nixPath.length > 0)
-			args ~= ["--setenv", "NIX_PATH", nixPath];
+		foreach (entry; child.baselineEnv)
+			args ~= ["--setenv", entry.name, entry.value];
 	}
+	foreach (name, value; child.env)
+		args ~= ["--setenv", name, value];
+	if (recipe.gitOverlay.length > 0)
+		args ~= ["--setenv", "GIT_CONFIG_GLOBAL", recipe.gitOverlay];
+	if (child.cwd.length > 0)
+		args ~= ["--chdir", child.cwd];
+	foreach (entry; child.trailingEnv)
+		args ~= ["--setenv", entry.name, entry.value];
+	return args ~ "--";
+}
 
-	foreach (k, v; sandbox.env)
-		args ~= ["--setenv", k, v];
+string[] renderWrapper(const ref LinuxLaunchRecipe recipe, ref const ProcessSpec child)
+{
+	return recipe.scopeArgs ~ renderSandbox(recipe, child);
+}
 
-	if (gitOverlay.length > 0)
-		args ~= ["--setenv", "GIT_CONFIG_GLOBAL", gitOverlay];
+version (unittest)
+private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
+	string currentSystem, lazy string prefixTempDir = tempDir())
+{
+	auto core = childSpec(sandbox, workDir);
+	auto recipe = materializeLinuxRecipe(sandbox, currentSystem, prefixTempDir);
+	return renderSandbox(recipe, core);
+}
 
-	// Working directory
-	if (workDir.length > 0)
-		args ~= ["--chdir", workDir];
+bool usesLinuxWrapper(ref const ProcessLaunch launch)
+{
+	version (unittest)
+		if (launch.testCommand !is null || launch.testUnscopedCommand !is null || launch.testWrapper !is null)
+			return true;
+	version (linux)
+		return launch.prepared;
+	else
+		return false;
+}
 
-	// Separator
-	args ~= "--";
+/// Attach arguments to the carried launch. Add operation environment through
+/// trailingEnv, since env aliases the launch and preserves its rendering order.
+ProcessSpec resolvedProcessSpec(ref ProcessLaunch launch, string[] argv)
+{
+	auto core = launch.core;
+	core.argv = argv;
+	return core;
+}
 
-	return args;
+/// Lower the child spec to the Linux wrapper invocation at the spawn boundary.
+/// A direct launch returns the child spec unchanged.
+ProcessSpec renderCommand(ref ProcessLaunch launch, ProcessSpec child, bool scoped = true,
+	bool launcherUsesCwd = false)
+{
+	auto cwd = launcherUsesCwd ? child.cwd : null;
+	version (unittest)
+	{
+		auto testPrefix = scoped ? launch.testCommand : launch.testUnscopedCommand;
+		if (testPrefix !is null)
+			return ProcessSpec(testPrefix ~ child.argv, cwd: cwd,
+				stdin: child.stdin, stdout: child.stdout, stderr: child.stderr);
+	}
+	if (!usesLinuxWrapper(launch))
+		return child;
+	auto prefix = scoped ? renderWrapper(launch.recipe, child) : renderSandbox(launch.recipe, child);
+	return ProcessSpec(prefix ~ sandboxInitArgs(SandboxInitArgs.init) ~ child.argv, cwd: cwd,
+		stdin: child.stdin, stdout: child.stdout, stderr: child.stderr);
 }
 
 /// Materialize a reusable process launch from a resolved sandbox and cwd.
@@ -387,21 +446,15 @@ ProcessLaunch materializeProcessLaunch(ResolvedSandbox sandbox,
 	launch.nativeHistoryRule = NativeHistoryRule(rule.driver, rule.profileEnvName,
 		rule.homeRelativeDefault, rule.homeSupportRequirements.dup);
 	launch.nativeHistoryProfile = profile;
-	launch.workDir = workDir;
 	launch.requestedExecutable = executable;
 	launch.prefixTempDir = prefixTempDir;
 
 	materializeNativeHistoryProfile(launch.sandbox, rule, profile);
 	launch.executablePath = resolveExecutablePath(executable, launch.sandbox.env);
-	auto scopePrefix = buildScopePrefix(launch.sandbox);
-	auto sandboxWrapper = buildSandboxPrefix(launch.sandbox, workDir, resolveNixCurrentSystem(),
+	launch.core = childSpec(launch.sandbox, workDir);
+	launch.recipe = prepareLinuxRecipe(launch.sandbox,
 		prefixTempDir.length ? prefixTempDir : tempDir());
-	auto initArgs = sandboxInitArgs(SandboxInitArgs.init);
-	launch.wrapperPrefix = scopePrefix ~ sandboxWrapper;
-	if (launch.sandbox.useBwrap)
-		launch.bwrapIndex = scopePrefix.length;
-	launch.sandboxPrefix = sandboxWrapper ~ initArgs;
-	launch.cmdPrefix = launch.wrapperPrefix ~ initArgs;
+	launch.prepared = true;
 	return launch;
 }
 
@@ -446,16 +499,11 @@ void materializeNativeHistoryProfile(ref ResolvedSandbox sandbox,
 	}
 }
 
-bool isExecutableFile(string path)
-{
-	return exists(path) && isFile(path) && access(toStringz(path), X_OK) == 0;
-}
-
 /// Build an env-based command prefix for non-bwrap mode.
-string[] buildEnvPrefix(ref ResolvedSandbox sandbox, string workDir)
+private string[] buildEnvPrefix(ref const ProcessSpec child)
 {
-	bool hasEnv = (sandbox.env !is null && sandbox.env.length > 0) || sandbox.isolate_environment;
-	bool hasWorkDir = workDir.length > 0;
+	bool hasEnv = child.env.length > 0 || child.replaceEnvironment || child.trailingEnv.length > 0;
+	bool hasWorkDir = child.cwd.length > 0;
 
 	if (!hasEnv && !hasWorkDir)
 		return null;
@@ -464,22 +512,20 @@ string[] buildEnvPrefix(ref ResolvedSandbox sandbox, string workDir)
 
 	// Options (-i, -C) must come before KEY=VALUE assignments;
 	// GNU env stops option parsing at the first NAME=VALUE argument.
-	if (sandbox.isolate_environment)
+	if (child.replaceEnvironment)
 		args ~= "-i";
 
 	if (hasWorkDir)
-		args ~= ["-C", workDir];
+		args ~= ["-C", child.cwd];
 
-	if (sandbox.isolate_environment)
-	{
-		args ~= "HOME=" ~ isolatedChildHomeBaseline();
-		auto nixPath = environment.get("NIX_PATH", "");
-		if (nixPath.length > 0)
-			args ~= "NIX_PATH=" ~ nixPath;
-	}
+	if (child.replaceEnvironment)
+		foreach (entry; child.baselineEnv)
+			args ~= entry.name ~ "=" ~ entry.value;
 
-	foreach (k, v; sandbox.env)
+	foreach (k, v; child.env)
 		args ~= k ~ "=" ~ v;
+	foreach (entry; child.trailingEnv)
+		args ~= entry.name ~ "=" ~ entry.value;
 
 	return args;
 }

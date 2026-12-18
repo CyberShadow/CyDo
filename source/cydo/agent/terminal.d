@@ -9,10 +9,9 @@ import core.sys.posix.unistd : close;
 import core.sys.posix.sys.types : pid_t;
 
 import std.exception : errnoEnforce;
-import std.process : Pid, Config, pipe, wait, killProcess = kill;
+import std.process : Pid, wait, killProcess = kill;
 version (unittest) import std.process : spawnProcess;
-import cydo.foundation.process : F_DUPFD_CLOEXEC, spawnDetached;
-import std.stdio : File;
+import cydo.foundation.process : F_DUPFD_CLOEXEC, prepareProcessStdio, ProcessSpec, ProcessStream, spawnDetached;
 
 import ae.net.asockets : DisconnectType, FileConnection;
 import ae.sys.data : Data;
@@ -80,20 +79,28 @@ class TerminalProcess
 	this(string[] args, string[string] env, string workDir, size_t outputByteLimit,
 		bool ownProcessGroup = false, bool killGroupOnLeaderExit = false)
 	{
+		this(ProcessSpec(args, env, workDir), outputByteLimit, ownProcessGroup, killGroupOnLeaderExit);
+	}
+
+	this(ProcessSpec launch, size_t outputByteLimit, bool ownProcessGroup = false,
+		bool killGroupOnLeaderExit = false)
+	{
 		assert(!killGroupOnLeaderExit || ownProcessGroup);
 		this.ownProcessGroup = ownProcessGroup;
 		this.killGroupOnLeaderExit = killGroupOnLeaderExit;
 		outputByteLimit_ = outputByteLimit;
 		auto reservation = prepareAsyncWait();
-		auto outPipe = pipe();
-		auto devNull = File("/dev/null");
+		launch.stdin = ProcessStream.discard;
+		launch.stdout = ProcessStream.pipe;
+		launch.stderr = ProcessStream.otherOutput;
+		auto io = prepareProcessStdio(launch);
 
-		auto outFd = fcntl(outPipe.readEnd.fileno, F_DUPFD_CLOEXEC, 0);
+		auto outFd = fcntl(io.parentStdout.fileno, F_DUPFD_CLOEXEC, 0);
 		errnoEnforce(outFd >= 0, "Cannot duplicate terminal output descriptor");
 		// FileConnection adopts the descriptor even if its constructor throws.
 		outConn = new FileConnection(outFd);
 		scope (failure) outConn.disconnect("Terminal launch failed", DisconnectType.error);
-		outPipe.readEnd.close();
+		io.parentStdout.close();
 
 		outConn.handleReadData = (Data data) {
 			if (truncated_)
@@ -116,17 +123,10 @@ class TerminalProcess
 
 		version (unittest)
 			if (launchFaultForTest !is null)
-				launchFaultForTest(outPipe.writeEnd.fileno);
+				launchFaultForTest(io.outputWriter());
 
-		pid = spawnDetached(
-			args,
-			devNull,
-			outPipe.writeEnd,
-			outPipe.writeEnd,
-			env,
-			Config.none,
-			workDir.length > 0 ? workDir : null,
-		);
+		launch.cwd = launch.cwd.length > 0 ? launch.cwd : null;
+		pid = spawnDetached(launch, io);
 		scope (failure) abortLaunch(pid, ownProcessGroup);
 
 		if (ownProcessGroup)
@@ -683,12 +683,13 @@ unittest
 	GC.disable();
 	scope (exit) GC.enable();
 
-	auto output = pipe();
-	auto pid = spawnDetached([
+	auto launch = ProcessSpec([
 		"/bin/sh", "-c", "sleep 60 >/dev/null 2>&1 & printf '%s\\n' \"$!\"; wait",
-	], File("/dev/null"), output.writeEnd, output.writeEnd, null);
-	output.writeEnd.close();
-	auto grandchild = output.readEnd.readln().strip().to!int;
+	], stdin: ProcessStream.discard, stdout: ProcessStream.pipe, stderr: ProcessStream.otherOutput);
+	auto io = prepareProcessStdio(launch);
+	auto pid = spawnDetached(launch, io);
+	io.closeChildStreams();
+	auto grandchild = io.parentStdout.readln().strip().to!int;
 	assert(grandchild > 0 && !fixtureProcessStopped(grandchild));
 	scope (failure) if (!fixtureProcessStopped(grandchild))
 		signalProcess(grandchild, SIGKILL);

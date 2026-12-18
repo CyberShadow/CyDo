@@ -32,7 +32,7 @@ import cydo.domain.usage.claude_usage : ClaudePushWindows, parseClaudeUsageRepor
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
-import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SandboxInitLaunch;
+import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, interactiveLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AgentSession, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
 	PermissionPromptSession, SubmissionHistoryCancelled, ToolPermissionRequest, betweenTurnsRejection, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
@@ -40,7 +40,7 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
 	NativeProfileSupportRequirement, NativeProfileSupportScope, ProcessLaunch, ResolvedSandbox;
-import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryDir, cydoBinaryPath,
+import cydo.runtime.launch.sandbox : cleanup, cydoBinaryDir, cydoBinaryPath,
 	effectiveEnvValue, executableMountPaths, resolveExecutablePath;
 import cydo.foundation.text.ecmascript : trimEcmaScript;
 import cydo.foundation.text.title : truncateTitle;
@@ -169,11 +169,11 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 			? launch.executablePath
 			: executableName(launch.sandbox.env);
 		auto profile = launch.nativeHistoryProfile;
-		return new ClaudeCodeSession(claudeBin, resumeSessionId, launch.wrapperPrefix,
+		return new ClaudeCodeSession(claudeBin, resumeSessionId, launch,
 			lastMcpConfigPath_, config,
 			(string sessionId, string cwd) {
 				registerLiveHistoryPath(sessionId, cwd, profile);
-			}, launch.bwrapIndex, launch.sandbox.agentScope.isNull
+			}, launch.sandbox.agentScope.isNull
 				? null : launch.sandbox.agentScope.get.host.slice);
 	}
 
@@ -1876,8 +1876,8 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 
 	RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
 	{
-		import std.process : Config;
 		import cydo.foundation.process : executeDetached;
+		import cydo.runtime.launch.sandbox_renderer : prepareLinuxRecipe, renderCommand, resolvedProcessSpec, usesLinuxWrapper;
 
 		enforce(launch.nativeHistoryProfile.driver == driver,
 			"Claude rewind launch does not carry a Claude history profile");
@@ -1899,27 +1899,25 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 			"--", sessionId, afterUuid, claudeBin,
 		];
 
-		string[] args;
-		string[string] procEnv;
 		ResolvedSandbox freshSandbox;
 		scope (exit) cleanup(freshSandbox);
-		if (launch.cmdPrefix !is null)
+		version (linux)
 		{
-			// Regenerate a fresh command prefix with new temp files,
-			// since the original ones were cleaned up after session exit.
-			freshSandbox = launch.sandbox;
-			freshSandbox.tempFiles = null;
-			args = buildCommandPrefix(freshSandbox, launch.workDir) ~ shArgs;
+			if (usesLinuxWrapper(launch))
+			{
+				// The original mount resources were cleaned up after session exit.
+				freshSandbox = launch.sandbox;
+				freshSandbox.tempFiles = null;
+				launch.recipe = prepareLinuxRecipe(freshSandbox);
+			}
 		}
-		else
-		{
-			args = shArgs;
-			procEnv = launch.sandbox.env.dup;
-			procEnv["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "1";
-		}
+		auto child = resolvedProcessSpec(launch, shArgs);
+		import cydo.foundation.platform.process : ProcessStream;
 
-		auto result = executeDetached(args, procEnv, Config.none, size_t.max,
-			launch.workDir.length > 0 ? launch.workDir : null);
+		child.stdout = ProcessStream.pipe;
+		child.stderr = ProcessStream.otherOutput;
+		auto command = renderCommand(launch, child, launcherUsesCwd: true);
+		auto result = executeDetached(command);
 
 		if (result.status != 0)
 		{
@@ -1935,8 +1933,8 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		return RewindResult(true, result.output);
 	}
 
-	private static string[] buildOneShotArgs(string claudeBin, string prompt,
-		string model, string effort, ProcessLaunch launch)
+	private static string[] oneShotArgv(string claudeBin, string prompt,
+		string model, string effort)
 	{
 		string[] args = [
 			claudeBin,
@@ -1956,9 +1954,17 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		// uses its own configured default
 		if (effort.length > 0)
 			args ~= ["--effort", effort];
-		if (launch.cmdPrefix !is null)
-			args = launch.cmdPrefix ~ args;
 		return args;
+	}
+
+	version (unittest)
+	private static string[] buildOneShotArgs(string claudeBin, string prompt,
+		string model, string effort, ProcessLaunch launch)
+	{
+		import cydo.runtime.launch.sandbox_renderer : renderCommand, resolvedProcessSpec;
+
+		auto child = resolvedProcessSpec(launch, oneShotArgv(claudeBin, prompt, model, effort));
+		return renderCommand(launch, child).argv;
 	}
 
 	@("Claude one-shot preserves the complete wrapped argv")
@@ -2027,7 +2033,6 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	Promise!string completeOneShot(string prompt, string modelClass,
 		ProcessLaunch launch, string workspace)
 	{
-		import std.process : environment;
 		import std.string : strip;
 		import ae.utils.promise : Promise;
 
@@ -2036,19 +2041,14 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 			? launch.executablePath
 			: executableName(launch.sandbox.env);
 
-		string[string] env = [
-			"PATH": environment.get("PATH", ""),
-			"HOME": environment.get("HOME", ""),
-		];
+		import cydo.runtime.launch.sandbox_renderer : renderCommand, resolvedProcessSpec;
 
 		auto spec = resolveModelSpec(modelClass);
-		auto args = buildOneShotArgs(claudeBin, prompt, spec.model, spec.effort, launch);
-
-		auto procEnv = launch.cmdPrefix is null ? env : null;
+		auto child = resolvedProcessSpec(launch, oneShotArgv(claudeBin, prompt, spec.model, spec.effort));
 
 		AgentProcess proc;
 		try
-			proc = new AgentProcess(args, procEnv, noStdin: true,
+			proc = new AgentProcess(renderCommand(launch, child), noStdin: true,
 				mode: FramingMode.raw, logName: "claude-oneshot");
 		catch (Exception e)
 		{
@@ -2847,10 +2847,21 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		resumeSessionId_ = resumeSessionId;
 	}
 
+	version (unittest)
 	this(string executablePath, string resumeSessionId = null, string[] wrapperPrefix = null,
 		string mcpConfigPath = null, SessionConfig config = SessionConfig.init,
 		void delegate(string sessionId, string cwd) historyPathRegistrar = null,
-		Nullable!size_t bwrapIndex = Nullable!size_t.init, string memoryScopeSlice = null)
+		string memoryScopeSlice = null)
+	{
+		ProcessLaunch launch;
+		launch.wrapperPrefix = wrapperPrefix;
+		this(executablePath, resumeSessionId, launch, mcpConfigPath, config,
+			historyPathRegistrar, memoryScopeSlice);
+	}
+
+	this(string executablePath, string resumeSessionId, ref ProcessLaunch launch,
+		string mcpConfigPath, SessionConfig config,
+		void delegate(string sessionId, string cwd) historyPathRegistrar, string memoryScopeSlice)
 	{
 		executablePath_ = executablePath;
 		agentName_ = config.agentName;
@@ -2859,7 +2870,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		resumeSessionId_ = resumeSessionId;
 
 		auto args = buildSessionArgs(executablePath, resumeSessionId, mcpConfigPath, config);
-		process = new AgentProcess(SandboxInitLaunch(wrapperPrefix, args, bwrapIndex, memoryScopeSlice), logName: "claude");
+		process = new AgentProcess(interactiveLaunch(launch, args, memoryScopeSlice),
+			logName: "claude");
 
 		process.onInputClosed = &notifyInputState;
 		process.onEnding = (ProcessEnding cause, string reason) {
@@ -7211,7 +7223,10 @@ SH");
 	ProcessLaunch launch;
 	launch.executablePath = executable;
 	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, scratch.path);
-	launch.cmdPrefix = buildCommandPrefix(launch.sandbox, launch.workDir);
+	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch;
+
+	launch.core = prepareCommandLaunch(launch.sandbox, launch.workDir).core;
+	launch.prepared = true;
 	auto result = agent.rewindFiles("test-session", "test-message", launch);
 	assert(result.success, result.output);
 
@@ -7224,6 +7239,77 @@ SH");
 	assert(childSession == childPid && childSession != parentSession,
 		format("Claude rewind PID %d has session %d (backend session %d)",
 			childPid, childSession, parentSession));
+}
+
+version (linux)
+@("Direct Claude one-shot preserves cwd and isolated environment")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.conv : octal;
+	import std.file : setAttributes, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("claude-direct-oneshot");
+	auto env = ScopedEnv(["AMBIENT": "inherited"]);
+	auto executable = buildPath(scratch.path, "claude");
+	write(executable, "#!/bin/sh\n" ~
+		`printf '%s|%s|%s\n' "$PWD" "$CLAUDE_CONFIG_DIR" "${AMBIENT-unset}"` ~ "\n");
+	setAttributes(executable, octal!700);
+
+	ProcessLaunch launch;
+	launch.executablePath = executable;
+	auto config = scratch.sub("claude config");
+	launch.core.env = ["CLAUDE_CONFIG_DIR": config, "PATH": "/bin"];
+	launch.core.cwd = scratch.sub("workspace");
+	launch.core.replaceEnvironment = true;
+
+	auto agent = new ClaudeCodeAgent;
+	string output;
+	Exception failure;
+	agent.completeOneShot("test prompt", "", launch, launch.core.cwd).then(
+		(string result) { output = result; },
+		(Exception error) { failure = error; }).ignoreResult();
+	socketManager.loop();
+
+	if (failure !is null)
+		throw failure;
+	auto expected = launch.core.cwd ~ "|" ~ config ~ "|unset";
+	assert(output == expected, format("Expected one-shot output %s, observed %s", expected, output));
+}
+
+version (linux)
+@("Direct Claude rewind preserves cwd and isolated checkpoint environment")
+unittest
+{
+	import std.conv : octal;
+	import std.file : setAttributes, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("claude-direct-rewind");
+	auto env = ScopedEnv(["AMBIENT": "inherited"]);
+	auto executable = buildPath(scratch.path, "claude");
+	write(executable, "#!/bin/sh\n" ~ q"SH
+[ "$1" = --resume ] && [ "$2" = test-session ] &&
+	[ "$3" = --rewind-files ] && [ "$4" = test-message ] || exit 1
+printf '%s|%s|%s|%s\n' "$PWD" "$CLAUDE_CONFIG_DIR" "$CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING" "${AMBIENT-unset}"
+SH");
+	setAttributes(executable, octal!700);
+
+	auto agent = new ClaudeCodeAgent;
+	auto config = scratch.sub("claude config");
+	ProcessLaunch launch;
+	launch.executablePath = executable;
+	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, config);
+	launch.core.env = ["CLAUDE_CONFIG_DIR": config, "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING": "1"];
+	launch.core.cwd = scratch.sub("workspace");
+	launch.core.replaceEnvironment = true;
+
+	auto result = agent.rewindFiles("test-session", "test-message", launch);
+	assert(result.success, result.output);
+	auto expected = launch.core.cwd ~ "|" ~ config ~ "|1|unset\n";
+	assert(result.output == expected,
+		format("Expected rewind output %sObserved: %s", expected, result.output));
 }
 
 @("Claude native rewind rejects non-string queue bookkeeping fields")
@@ -13578,8 +13664,15 @@ version (linux) unittest
 	import core.stdc.errno : ENOENT;
 	import ae.net.asockets : socketManager;
 
+	import cydo.runtime.launch.sandbox_renderer : prepareCommandLaunch;
+
+	// The exec-error report belongs to the wrapped launch, even with no
+	// environment, cwd, or bubblewrap settings.
+	ResolvedSandbox sandbox;
+	auto launch = prepareCommandLaunch(sandbox, "");
 	enum executable = "/nonexistent/claude";
-	AgentSession session = new ClaudeCodeSession(executable, wrapperPrefix: []);
+	AgentSession session = new ClaudeCodeSession(executable, null, launch, null,
+		SessionConfig.init, null, null);
 	int[] exits;
 	Nullable!ExecFailure failureAtExit;
 	session.onExit = (int status) {

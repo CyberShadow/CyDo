@@ -14,7 +14,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import cydo.foundation.json : SerializedObject;
 
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode,
-	ProcessEnding, ReadinessQueue, SandboxInitLaunch, scheduleOwnerExit;
+	InteractiveLaunch, ProcessEnding, ReadinessQueue, SandboxInitLaunch, scheduleOwnerExit;
 import cydo.agent.session : EndingCause;
 
 private alias SO = SerializedObject!(immutable char);
@@ -606,14 +606,23 @@ class AcpProcess
 
 	version (unittest) private bool exitOnRetireForTest;
 
+	version (unittest)
 	this(SandboxInitLaunch launch, string[string] env, string workDir, string logName,
 		AcpWorkerHandler handler,
 		AcpStartOptions options = AcpStartOptions.init,
 		void delegate() cleanup = null)
 	{
+		launch.launcherEnv = env;
+		launch.launcherCwd = workDir;
+		this(InteractiveLaunch(launch), logName, handler, options, cleanup);
+	}
+
+	this(InteractiveLaunch launch, string logName, AcpWorkerHandler handler,
+		AcpStartOptions options = AcpStartOptions.init, void delegate() cleanup = null)
+	{
 		handler_ = handler;
 		options_ = normalizeOptions(options);
-		process = new AgentProcess(launch, env, workDir, false, FramingMode.ndjson, logName: logName);
+		process = new AgentProcess(launch, logName: logName);
 
 		process.onStdoutLine = &receiveLine;
 		writeLine_ = &process.sendMessage;

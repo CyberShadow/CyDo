@@ -27,7 +27,9 @@ cydo.domain.usage.plan_usage
 cydo.domain.usage.tracker
 cydo.foundation.json
 cydo.foundation.owned_string_set
+cydo.foundation.platform.process
 cydo.foundation.platform.reverse_lines
+cydo.foundation.process
 cydo.foundation.server_epoch
 cydo.foundation.system.framing
 cydo.foundation.system.known_messages
@@ -59,6 +61,7 @@ cydo.runtime.launch.helper_jail
 cydo.runtime.launch.sandbox_init
 cydo.runtime.launch.sandbox_paths
 cydo.runtime.launch.scope_holder
+cydo.runtime.launch.types
 cydo.server.environment
 cydo.web.auth_http
 cydo.web.endpoints

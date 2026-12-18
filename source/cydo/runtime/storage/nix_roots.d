@@ -1,19 +1,13 @@
 module cydo.runtime.storage.nix_roots;
 
-import core.sys.posix.poll : POLLIN, poll, pollfd;
-import core.sys.posix.signal : SIGKILL;
 import core.sys.posix.stdlib : realpath;
-import core.sys.posix.unistd : read;
-import core.stdc.errno : errno, EACCES, EINTR, ELOOP, ENOENT, ENOTDIR;
+import core.stdc.errno : errno, EACCES, ELOOP, ENOENT, ENOTDIR;
 import core.stdc.stdlib : free;
-import core.time : MonoTime, msecs;
 import std.algorithm : startsWith;
 import std.exception : errnoEnforce;
 import std.json : JSONType, parseJSON;
 import std.path : buildPath, dirName, isAbsolute;
-import std.process : pipe, tryWait, wait, kill;
-import cydo.foundation.process : spawnDetached;
-import std.stdio : File;
+import cydo.foundation.platform.process : executeDetachedWithTimeout;
 import std.string : fromStringz, indexOf, toStringz;
 import std.typecons : Nullable;
 
@@ -32,78 +26,6 @@ struct NixClosureEntry
 struct NixClosureReport
 {
 	NixClosureEntry[] entries;
-}
-
-private struct CommandResult
-{
-	int status;
-	string output;
-	bool timedOut;
-}
-
-private CommandResult runNix(string executable, string target, int timeoutMs)
-{
-	auto stdoutPipe = pipe();
-	auto stderrPipe = pipe();
-	auto pid = spawnDetached([executable, "--extra-experimental-features", "nix-command",
-		"path-info", "-S", "--json", "--json-format", "1", target],
-		File("/dev/null"), stdoutPipe.writeEnd, stderrPipe.writeEnd);
-	stdoutPipe.writeEnd.close();
-	stderrPipe.writeEnd.close();
-	auto deadline = MonoTime.currTime + timeoutMs.msecs;
-	CommandResult result;
-	bool finished;
-	bool stdoutEOF;
-	bool stderrEOF;
-	while (!finished || !stdoutEOF || !stderrEOF)
-	{
-		if (MonoTime.currTime >= deadline)
-		{
-			if (!finished)
-			{
-				kill(pid, SIGKILL);
-				wait(pid);
-			}
-			result.timedOut = true;
-			break;
-		}
-		pollfd[2] descriptors = [
-			pollfd(stdoutEOF ? -1 : stdoutPipe.readEnd.fileno, POLLIN, 0),
-			pollfd(stderrEOF ? -1 : stderrPipe.readEnd.fileno, POLLIN, 0),
-		];
-		if (poll(descriptors.ptr, descriptors.length, 20) > 0)
-		{
-			foreach (index, descriptor; descriptors)
-			{
-				if (descriptor.revents == 0) continue;
-				char[4096] buffer;
-				auto count = read(descriptor.fd, buffer.ptr, buffer.length);
-				if (count > 0)
-				{
-					if (index == 0) result.output ~= buffer[0 .. count];
-				}
-				else if (count == 0)
-				{
-					if (index == 0) stdoutEOF = true;
-					else stderrEOF = true;
-				}
-				else if (errno == EINTR) continue;
-				else errnoEnforce(false, "read from nix pipe");
-			}
-		}
-		if (!finished)
-		{
-			auto state = tryWait(pid);
-			if (state.terminated)
-			{
-				finished = true;
-				result.status = state.status;
-			}
-		}
-	}
-	stdoutPipe.readEnd.close();
-	stderrPipe.readEnd.close();
-	return result;
 }
 
 private Nullable!long parseClosureSize(string output, string target)
@@ -159,7 +81,8 @@ NixClosureReport reportNixClosures(DiskSymlink[] links, string storePrefix, stri
 	if (executable.length == 0) return report;
 	foreach (target; orderedTargets)
 	{
-		auto command = runNix(executable, target, timeoutMs);
+		auto command = executeDetachedWithTimeout([executable, "--extra-experimental-features",
+			"nix-command", "path-info", "-S", "--json", "--json-format", "1", target], timeoutMs);
 		if (command.timedOut || command.status != 0) continue;
 		auto size = parseClosureSize(command.output, target);
 		if (size.isNull) continue;

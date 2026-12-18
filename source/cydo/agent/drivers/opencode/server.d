@@ -19,7 +19,7 @@ import ae.sys.dataset : DataVec;
 import ae.utils.array : asBytes;
 import ae.utils.promise : Promise;
 
-import cydo.agent.process : AgentProcess, FramingMode, ProcessPurpose;
+import cydo.agent.process : AgentProcess, FramingMode, ProcessPurpose, ProcessSpec;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONRequired, jsonParse, toJson;
 
 /// Explicit event-type subscription list for `GET /api/event?types=...`.
@@ -540,8 +540,13 @@ final class OpencodeServerLease
 	@property bool alive() const { return proc_ !is null && !exited_; }
 	@property AgentProcess process() { return proc_; }
 
-	void start(string[] args, string[string] env, string workDir,
-		ProcessPurpose purpose = ProcessPurpose.agent)
+	version (unittest)
+	void start(string[] args, string[string] env, string workDir)
+	{
+		start(ProcessSpec(args, env, workDir));
+	}
+
+	void start(ProcessSpec launch, ProcessPurpose purpose = ProcessPurpose.agent)
 	{
 		enforce(lifecycle_ == Lifecycle.initial,
 			lifecycle_ == Lifecycle.started
@@ -549,10 +554,10 @@ final class OpencodeServerLease
 				: "OpenCode server lease already closed");
 		lifecycle_ = Lifecycle.started;
 
-		auto mergedEnv = env.dup;
-		mergedEnv["OPENCODE_DISABLE_AUTOUPDATE"] = "1";
+		launch.env = launch.env.dup;
+		launch.env["OPENCODE_DISABLE_AUTOUPDATE"] = "1";
 
-		proc_ = new AgentProcess(args, mergedEnv, workDir,
+		proc_ = new AgentProcess(launch,
 			noStdin: false, mode: FramingMode.ndjson, logName: "opencode-serve",
 			purpose: purpose);
 		proc_.onStdoutLine = &handleStdout;

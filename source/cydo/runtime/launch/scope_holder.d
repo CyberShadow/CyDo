@@ -7,7 +7,7 @@ import core.stdc.errno : EINTR, ENODATA, ENODEV, ENOENT, ENOTSUP, ERANGE, errno;
 import core.sys.posix.fcntl : AT_FDCWD, O_CLOEXEC, O_DIRECTORY, O_RDONLY, O_WRONLY, open;
 import core.sys.posix.signal : SIGKILL;
 import core.sys.posix.unistd : _exit, close, read, write;
-import cydo.foundation.process : spawnDetached;
+import cydo.foundation.process : prepareProcessStdio, ProcessSpec, ProcessStream, spawnDetached;
 import cydo.runtime.launch.agent_scope : agentScopeCgroupPath, parseMemoryEventsLocal;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
 import cydo.runtime.launch.types : classifyMemoryKill, MemoryEventCounts, MemoryKill;
@@ -15,14 +15,13 @@ import std.conv : to;
 import std.exception : ErrnoException, errnoEnforce;
 import std.format : format;
 import std.logger : infof, warningf;
-import std.process : Config, Pid, wait;
-version (unittest) import std.process : spawnProcess;
+import std.process : Pid, wait;
+version (unittest) import cydo.foundation.platform.process : spawnAttached;
 import std.stdio : File;
 import std.string : toStringz;
 import std.typecons : Nullable;
 
 private extern (C) int openat(int, const(char)*, int, ...) nothrow @nogc;
-private extern (C) int pipe2(ref int[2], int) nothrow @nogc;
 private extern (C) ptrdiff_t fgetxattr(int, const(char)*, void*, size_t) nothrow @nogc;
 version (unittest) private extern (C) int setxattr(const(char)*, const(char)*, const(void)*, size_t, int);
 
@@ -79,7 +78,7 @@ final class ScopeHolder
 private:
 	enum cgroupRootPath = "/sys/fs/cgroup";
 	int dirFd;
-	int writer;
+	File writer;
 	int pid;
 	string path;
 	MemoryEventCounts baseline;
@@ -118,32 +117,26 @@ public:
 
 		holder.readMemoryEvents();
 
-		int[2] lifetime;
-		errnoEnforce(pipe2(lifetime, O_CLOEXEC) == 0, "Create scope holder lifetime pipe");
-		holder.writer = lifetime[1];
+		import std.algorithm.mutation : move;
+
+		auto launch = ProcessSpec([cydoBinaryPath, "scope-holder"], cwd: "/",
+			replaceEnvironment: true, stdin: ProcessStream.pipe,
+			stdout: ProcessStream.discard, stderr: ProcessStream.otherOutput);
+		auto io = prepareProcessStdio(launch, closeOnExecInput: true);
+		holder.writer = move(io.parentStdin);
 		Pid unregisteredChild;
 		// The lifetime writer must close before a synchronous wait.
 		scope (failure) if (unregisteredChild !is null) wait(unregisteredChild);
-		scope (failure) close(holder.writer);
+		scope (failure) holder.writer = File.init;
 
-		File input;
-		try
-			input.fdopen(lifetime[0]);
-		catch (Exception e)
-		{
-			close(lifetime[0]);
-			throw e;
-		}
-		auto devNull = File("/dev/null", "w");
-		unregisteredChild = spawnDetached([cydoBinaryPath, "scope-holder"], input, devNull, devNull,
-			null, Config.newEnv, "/");
+		unregisteredChild = spawnDetached(launch, io);
 		holder.pid = unregisteredChild.processID;
 		version (unittest)
 			if (beforeWait !is null)
 				beforeWait(holder.pid);
 		asyncWait(unregisteredChild, &holder.onHolderExit);
 		unregisteredChild = null;
-		input.close();
+		io.closeChildStreams();
 
 		version (unittest)
 			if (beforeJoin !is null)
@@ -182,7 +175,7 @@ public:
 
 	void release()
 	{
-		close(writer);
+		writer = File.init;
 		close(dirFd);
 	}
 
@@ -266,21 +259,21 @@ unittest
 	import ae.net.asockets : socketManager;
 	import core.sys.posix.signal : kill;
 	import cydo.foundation.testing : HangGuard;
-	import std.process : pipe;
 
 	foreach (sendByte; [false, true])
 	{
-		auto lifetime = pipe();
-		auto devNull = File("/dev/null", "w");
-		auto child = spawnProcess([cydoBinaryPath, "scope-holder"], lifetime.readEnd, devNull, devNull);
-		lifetime.readEnd.close();
+		auto launch = ProcessSpec([cydoBinaryPath, "scope-holder"], stdin: ProcessStream.pipe,
+			stdout: ProcessStream.discard, stderr: ProcessStream.otherOutput);
+		auto io = prepareProcessStdio(launch);
+		auto child = spawnAttached(launch, io);
+		io.closeChildStreams();
 		int status;
 		auto guard = HangGuard("scope-holder lifetime input", { kill(child.processID, SIGKILL); });
 		scope (exit) guard.cancel();
 		asyncWait(child, (int result) { status = result; guard.cancel(); });
 		if (sendByte)
-			lifetime.writeEnd.write("x");
-		lifetime.writeEnd.close();
+			io.parentStdin.write("x");
+		io.parentStdin.close();
 		socketManager.loop();
 		guard.assertNotFired();
 		assert(status == (sendByte ? 1 : 0));

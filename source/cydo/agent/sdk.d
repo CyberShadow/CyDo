@@ -20,7 +20,7 @@ import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.session : EndingCause, StartupEndingHold;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, FramingMode, ProcessEnding, ReadinessQueue,
-	ProcessPurpose, SandboxInitLaunch, scheduleOwnerExit;
+	InteractiveLaunch, ProcessPurpose, SandboxInitLaunch, scheduleOwnerExit;
 
 // ---------------------------------------------------------------------------
 // Param/result structs for SDK server-initiated methods.
@@ -200,12 +200,22 @@ class SdkProcess
 
 	version (unittest) private bool exitOnRetireForTest;
 
+	version (unittest)
 	this(SandboxInitLaunch launch, string[string] env, string workDir, string logName,
 		void delegate() cleanup = null, ProcessPurpose purpose = ProcessPurpose.agent,
 		SdkHost host = SdkHost.session)
 	{
+		launch.launcherEnv = env;
+		launch.launcherCwd = workDir;
+		this(InteractiveLaunch(launch), logName, cleanup, purpose, host);
+	}
+
+	this(InteractiveLaunch launch, string logName,
+		void delegate() cleanup = null, ProcessPurpose purpose = ProcessPurpose.agent,
+		SdkHost host = SdkHost.session)
+	{
 		host_ = host;
-		process = new AgentProcess(launch, env, workDir, false, FramingMode.contentLength,
+		process = new AgentProcess(launch, mode: FramingMode.contentLength,
 			logName: logName, purpose: purpose);
 
 		if (host_ == SdkHost.stateless)
