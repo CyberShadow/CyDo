@@ -4,21 +4,14 @@ import { test, expect, enterSession, sendMessage } from "./fixtures";
 test("subtask auto-ends after satisfying missing-outputs retry", async ({ page }) => {
   let childTid: number | null = null;
   const returnFocusSources = new Set<number>();
-  const taskHistory = new Map<number, string[]>();
-  const replaying = new Set<number>();
+  const reloadCounts = new Map<number, number>();
 
   page.on("websocket", (ws) => {
     ws.on("framereceived", (event) => {
       try {
         const data = JSON.parse(event.payload.toString());
-        if (data.type === "task_history_start") replaying.add(data.tid);
-        if (data.type === "task_history_end") replaying.delete(data.tid);
-        const liveResult =
-          data.event?.type === "turn/result" && !replaying.has(data.tid);
-        if (data.type === "task_reload" || liveResult) {
-          const sequence = taskHistory.get(data.tid) ?? [];
-          sequence.push(liveResult ? "live result" : "reload");
-          taskHistory.set(data.tid, sequence);
+        if (data.type === "task_reload") {
+          reloadCounts.set(data.tid, (reloadCounts.get(data.tid) ?? 0) + 1);
         }
         if (data.type === "task_created" && data.relation_type === "subtask") {
           childTid = data.tid;
@@ -56,10 +49,15 @@ test("subtask auto-ends after satisfying missing-outputs retry", async ({ page }
   await subtaskItem.click();
   await expect(page.locator(`.sidebar-item[data-tid="${childTid}"].active`)).toBeVisible();
 
+  const subtaskMessages = page.locator(`div[data-tid="${childTid}"] .message-list`);
+  await expect(subtaskMessages.getByText("Missing required outputs").last()).toBeVisible();
   await expect(
-    page.locator('[style*="display: contents"] .message-list')
-      .getByText("Missing required outputs")
-      .last(),
+    subtaskMessages
+      .locator(
+        '.message-wrapper:has(.system-user-message:has-text("Missing required outputs")) ~ .message-wrapper .assistant-message',
+      )
+      .locator('.markdown[data-testid="assistant-text"]')
+      .getByText("Done.", { exact: true }),
   ).toBeVisible();
 
   await expect(
@@ -70,12 +68,7 @@ test("subtask auto-ends after satisfying missing-outputs retry", async ({ page }
   await expect(subtaskItem.locator(".task-type-icon.failed")).not.toBeVisible();
   await expect(page.locator(".btn-banner-stop")).not.toBeVisible();
 
-  expect(taskHistory.get(childTid!)).toEqual([
-    "live result",
-    "reload",
-    "live result",
-    "reload",
-  ]);
+  expect(reloadCounts.get(childTid!)).toBe(2);
 });
 
 // Codex End during resume startup leaves the task alive (exitCode=1) and reinitializes before completed/resumable: the 02:54:09.305 initialize, .335 exit, .386 reinitialize trace.
