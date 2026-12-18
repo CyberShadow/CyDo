@@ -1,3 +1,3 @@
-Markdown source toggle no longer covers text
+Markdown reserves room for the source toggle in the leading paragraph
 
-The `Show source` / `Show rendered` button that appears when hovering rendered Markdown now reserves its corner of the message, so the first lines of text wrap around it instead of running underneath. Code blocks, tables and diff views beside the button become slightly narrower. The button looks and behaves as before.
+The `Show source` button sits in the top-right corner of rendered Markdown. When Markdown starts with a paragraph, the first lines wrap around the button. The Markdown body keeps its full width, and when a heading, list, table or code block comes first, the button can overlay the corner.

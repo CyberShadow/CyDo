@@ -2623,12 +2623,12 @@ button.task-bar-title {
   --toolbar-reserved-right: 0px;
 }
 
-/* Preserve the toggle's existing clearance and first-child margin collapse. */
-.markdown-wrap::after,
-.markdown-diff-wrap::after {
+/* Agent text starts with a paragraph. Other leading blocks may be overlaid. */
+:is(.markdown-wrap, .markdown-diff-wrap) > .markdown > p:first-child::before {
   content: "";
-  display: table;
-  clear: both;
+  float: right;
+  width: calc(var(--toolbar-reserved-right) + var(--toolbar-slot));
+  height: 22px;
 }
 
 .corner-button {
@@ -2644,8 +2644,6 @@ button.task-bar-title {
   right: var(--copy-button-right, 4px);
 }
 
-/* Positioned blocks paint above unpositioned floats. */
-.markdown-toggle-btn,
 :where(
     .code-pre-wrap:not(.source-tree-blocks):has(
         > :is(.markdown-source, .write-content):not(:empty)
@@ -2669,15 +2667,18 @@ button.task-bar-title {
 
 .markdown-toggle-btn {
   anchor-name: --corner-toggle;
-  margin-right: var(--toolbar-reserved-right);
-  margin-bottom: 0;
-  margin-left: 0;
+  position: absolute;
+  top: 0;
+  right: var(--toolbar-reserved-right);
   transition: none;
 }
 
 :is(.markdown-wrap, .markdown-diff-wrap)
   > .code-pre-wrap:where(:has(> pre:not(:empty)))
-  > .btn-copy,
+  > .btn-copy {
+  margin-right: calc(var(--toolbar-reserved-right) + var(--toolbar-slot) + 1px);
+}
+
 .source-view .code-pre-wrap > .edit-btn {
   margin-right: 1px;
 }
@@ -4063,8 +4064,19 @@ dialog.modal::backdrop {
   background: transparent;
 }
 
-.source-tree-blocks > .source-tree-rich-block > .markdown-diff-wrap {
-  --toolbar-reserved-right: calc(var(--toolbar-edge) + var(--toolbar-slot));
+:is(
+    .source-tree-blocks > .source-tree-rich-block,
+    .semantic-shell-output > .semantic-shell-structured-piece
+  )
+  > .markdown-diff-wrap {
+  --aggregate-toolbar-right: calc(var(--toolbar-edge) + var(--toolbar-slot));
+  --toolbar-reserved-right: var(--aggregate-toolbar-right);
+}
+
+.markdown-diff-wrap :is(.markdown-wrap, .markdown-diff-wrap) {
+  --toolbar-reserved-right: calc(
+    var(--aggregate-toolbar-right, 0px) + var(--toolbar-slot)
+  );
 }
 
 /* Source/rendered toggle wrapper — layout only, no container styling */
@@ -6214,12 +6226,6 @@ a.task-link:hover,
   --copy-button-right: calc(
     var(--toolbar-edge, 4px) + var(--toolbar-slot, 23px)
   );
-}
-
-.semantic-shell-output
-  > .semantic-shell-structured-piece
-  > .markdown-diff-wrap {
-  --toolbar-reserved-right: calc(var(--toolbar-edge) + var(--toolbar-slot));
 }
 
 .output-plan-structured-piece
