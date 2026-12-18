@@ -9,7 +9,7 @@ harnessTest(
   {},
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, "provider-http-400");
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
 
     const waitForResult = (since: number) =>
       client.waitFor("turn result", () =>

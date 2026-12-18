@@ -1,6 +1,7 @@
-import type { TaskListEntry } from "./protocol";
-import { taskListEntry } from "./testFixtures/controlMessages";
-import { taskStateFromEntry } from "./taskFrames";
+import {
+  type TaskSnapshotFixture,
+  taskStateFromFixture,
+} from "./test-support/taskSnapshots";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { describe, expect, it, vi } from "vitest";
 import { makeTaskState } from "./types";
@@ -12,47 +13,10 @@ vi.hoisted(() => {
 import {
   projectDraftTask,
   taskObservationFromEntry,
-  type TaskSnapshotEntry,
 } from "./useSessionManager";
 
-describe("taskStateFromEntry draft merge", () => {
-  const entry = (draft?: string) =>
-    taskListEntry({
-      capabilities: testTaskCapabilities,
-      tid: 11,
-      child_count: 0,
-      browse_only: false,
-      alive: false,
-      resumable: false,
-      agent_bound: false,
-      isProcessing: false,
-      ...(draft === undefined ? {} : { draft }),
-    });
-
-  it("applies an explicitly present newer draft, including a clear", () => {
-    const existing = { ...makeTaskState(11, false), serverDraft: "old draft" };
-
-    expect(
-      taskStateFromEntry(entry("new draft"), existing, existing.uuid)
-        .serverDraft,
-    ).toBe("new draft");
-    expect(
-      taskStateFromEntry(entry(""), existing, existing.uuid).serverDraft,
-    ).toBeUndefined();
-  });
-
-  it("clears a prior draft when a snapshot omits the field", () => {
-    const existing = { ...makeTaskState(11, false), serverDraft: "old draft" };
-
-    const { draft: _draft, ...snapshot } = entry();
-    expect(
-      taskStateFromEntry(snapshot, existing, existing.uuid).serverDraft,
-    ).toBeUndefined();
-  });
-});
-
-describe("taskStateFromEntry usage agent", () => {
-  const entry = taskListEntry({
+describe("taskStateFromFixture draft merge", () => {
+  const entry = (draft?: string) => ({
     capabilities: testTaskCapabilities,
     tid: 11,
     child_count: 0,
@@ -61,11 +25,46 @@ describe("taskStateFromEntry usage agent", () => {
     resumable: false,
     agent_bound: false,
     isProcessing: false,
+    ...(draft === undefined ? {} : { draft }),
   });
+
+  it("applies an explicitly present newer draft, including a clear", () => {
+    const existing = { ...makeTaskState(11, false), serverDraft: "old draft" };
+
+    expect(
+      taskStateFromFixture(entry("new draft"), existing, existing.uuid)
+        .serverDraft,
+    ).toBe("new draft");
+    expect(
+      taskStateFromFixture(entry(""), existing, existing.uuid).serverDraft,
+    ).toBeUndefined();
+  });
+
+  it("clears a prior draft when a snapshot omits the field", () => {
+    const existing = { ...makeTaskState(11, false), serverDraft: "old draft" };
+
+    const { draft: _draft, ...snapshot } = entry();
+    expect(
+      taskStateFromFixture(snapshot, existing, existing.uuid).serverDraft,
+    ).toBeUndefined();
+  });
+});
+
+describe("taskStateFromFixture usage agent", () => {
+  const entry = {
+    capabilities: testTaskCapabilities,
+    tid: 11,
+    child_count: 0,
+    browse_only: false,
+    alive: false,
+    resumable: false,
+    agent_bound: false,
+    isProcessing: false,
+  };
 
   it("maps the usage agent when seeding a new task from a snapshot", () => {
     expect(
-      taskStateFromEntry(
+      taskStateFromFixture(
         { ...entry, usage_agent: "work" },
         undefined,
         undefined,
@@ -78,7 +77,7 @@ describe("taskStateFromEntry usage agent", () => {
     const agent = "work";
 
     expect(
-      taskStateFromEntry(
+      taskStateFromFixture(
         { ...entry, usage_agent: agent },
         existing,
         existing.uuid,
@@ -86,7 +85,7 @@ describe("taskStateFromEntry usage agent", () => {
     ).toBe(agent);
   });
 
-  it.each([null, undefined, ""])(
+  it.each([undefined, ""])(
     "clears a previous usage agent when the snapshot agent is %j",
     (usage_agent) => {
       const existing = {
@@ -94,103 +93,46 @@ describe("taskStateFromEntry usage agent", () => {
         usageAgent: "work",
       };
 
-      const { usage_agent: _profile, ...rest } = entry;
-      const snapshot =
-        usage_agent === undefined ? rest : { ...rest, usage_agent };
       expect(
-        taskStateFromEntry(
-          // Legacy snapshots can omit the usage agent.
-          snapshot satisfies Partial<TaskListEntry> as TaskListEntry,
-          existing,
-          existing.uuid,
-        ).usageAgent,
+        taskStateFromFixture({ ...entry, usage_agent }, existing, existing.uuid)
+          .usageAgent,
       ).toBeUndefined();
     },
   );
 });
 
 describe("task observation adapter", () => {
-  const entry = (fields: Record<string, unknown> = {}) => ({
-    capabilities: testTaskCapabilities,
-    tid: 11,
-    child_count: 0,
-    browse_only: false,
-    alive: false,
-    resumable: false,
-    agent_bound: false,
-    isProcessing: false,
-    ...fields,
-  });
+  const row = { tid: 11, child_count: 0, status: "pending" } as const;
 
-  const idleFacts = {
-    tid: 11,
-    alive: false,
-    agentBound: false,
-    isProcessing: false,
-    hasMessages: false,
-  };
-
-  it("drops own-present null and undefined form facts", () => {
-    expect(
-      taskObservationFromEntry(
-        entry({
-          draft: null,
-          entry_point: undefined,
-          agent_name: null,
-          status: undefined,
-        }),
-        false,
-      ),
-    ).toEqual(idleFacts);
-  });
-
-  it("omits absent form facts", () => {
-    expect(taskObservationFromEntry(entry(), false)).toEqual({
-      ...idleFacts,
-      text: "",
-    });
-  });
-
-  it("preserves explicitly empty form strings", () => {
-    expect(
-      taskObservationFromEntry(
-        entry({
-          draft: "",
-          entry_point: "",
-          agent_name: "",
-          status: "pending",
-        }),
-        false,
-      ),
-    ).toEqual({
-      ...idleFacts,
+  it("observes launch settings and their defaults from the row", () => {
+    expect(taskObservationFromEntry(11, row, false)).toEqual({
+      tid: 11,
+      status: "pending",
+      alive: false,
+      isProcessing: false,
       entryPoint: "",
       agent: "",
-      status: "pending",
+      overrides: {},
+      agentBound: false,
+      hasMessages: false,
     });
-  });
-});
-
-describe("task observation activity facts", () => {
-  it("preserves an alive failed task with messages and no processing", () => {
     expect(
       taskObservationFromEntry(
+        11,
         {
-          tid: 11,
-          alive: true,
+          ...row,
+          entry_point: "review",
+          agent_name: "test",
           agent_bound: true,
-          isProcessing: false,
-          status: "failed",
         },
-        true,
+        false,
       ),
-    ).toEqual({
+    ).toMatchObject({ entryPoint: "review", agent: "test", agentBound: true });
+  });
+
+  it("leaves launch settings alone when receiving details only", () => {
+    expect(taskObservationFromEntry(11, undefined, true)).toEqual({
       tid: 11,
-      text: "",
-      alive: true,
-      agentBound: true,
-      isProcessing: false,
-      status: "failed",
       hasMessages: true,
     });
   });
@@ -261,8 +203,8 @@ describe("draft projection validation", () => {
   });
 });
 
-describe("taskStateFromEntry creator", () => {
-  const entry: TaskSnapshotEntry = taskListEntry({
+describe("taskStateFromFixture creator", () => {
+  const entry: TaskSnapshotFixture = {
     capabilities: testTaskCapabilities,
     tid: 11,
     alive: false,
@@ -271,17 +213,19 @@ describe("taskStateFromEntry creator", () => {
     isProcessing: false,
     child_count: 0,
     browse_only: false,
-  });
+  };
 
   it("maps the creator on new snapshots and later updates", () => {
-    const uncreated = taskStateFromEntry(entry, undefined, undefined);
+    const uncreated = taskStateFromFixture(entry, undefined, undefined);
     expect(uncreated.creatorTid).toBeUndefined();
     const snapshot = { ...entry, creator_tid: 7 };
-    expect(taskStateFromEntry(snapshot, undefined, undefined).creatorTid).toBe(
+    expect(
+      taskStateFromFixture(snapshot, undefined, undefined).creatorTid,
+    ).toBe(7);
+    const updated = taskStateFromFixture(snapshot, uncreated, uncreated.uuid);
+    expect(updated.creatorTid).toBe(7);
+    expect(taskStateFromFixture(entry, updated, updated.uuid).creatorTid).toBe(
       7,
     );
-    const updated = taskStateFromEntry(snapshot, uncreated, uncreated.uuid);
-    expect(updated.creatorTid).toBe(7);
-    expect(taskStateFromEntry(entry, updated, updated.uuid).creatorTid).toBe(7);
   });
 });

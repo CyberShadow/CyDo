@@ -1,4 +1,4 @@
-import type { TaskListEntry } from "../../web/src/protocol";
+import type { TaskCatalogRow } from "../../web/src/protocol";
 import {
   test,
   expect,
@@ -35,9 +35,8 @@ test("changing agent type after draft creation updates backend", async ({
   page,
   agentType,
 }) => {
-
   // Capture task_updated broadcasts to verify backend agent type
-  const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "agent_name">> = [];
+  const taskUpdatedEvents: Array<Pick<TaskCatalogRow, "tid" | "agent_name">> = [];
   page.on("websocket", (ws) => {
     ws.on("framereceived", (event) => {
       try {
@@ -54,7 +53,9 @@ test("changing agent type after draft creation updates backend", async ({
 
   await enterSession(page);
   const targetAgent = await page
-    .locator('.agent-picker:visible option:not(:checked):not(:disabled):not([value=""])')
+    .locator(
+      '.agent-picker:visible option:not(:checked):not(:disabled):not([value=""])',
+    )
     .first()
     .evaluate((option: HTMLOptionElement) => option.value);
   expect(targetAgent).toBeTruthy();
@@ -63,7 +64,9 @@ test("changing agent type after draft creation updates backend", async ({
   await expect(page.locator(".agent-picker")).toBeVisible();
 
   const agentPicker = (await page.locator(".agent-picker").boundingBox())!;
-  const taskTypePicker = (await page.locator(".task-type-picker").boundingBox())!;
+  const taskTypePicker = (await page
+    .locator(".task-type-picker")
+    .boundingBox())!;
   expect(agentPicker.width).toBe(taskTypePicker.width);
 
   const before = await snapshotTids(page);

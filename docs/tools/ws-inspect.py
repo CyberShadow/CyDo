@@ -221,7 +221,7 @@ def _text(raw):
 
 
 async def list_tasks():
-    """Connect, receive initial messages, print tasks list, disconnect."""
+    """Print catalog rows, decoding omitted title, alive and parent values."""
     async with _connect(_session_dir()) as ws:
         tasks = []
         while True:
@@ -233,10 +233,10 @@ async def list_tasks():
                 if not tasks:
                     print("No tasks.")
                     return
-                for t in sorted(tasks, key=lambda x: x.get("tid", 0)):
-                    tid = t.get("tid", "?")
+                for t in sorted(tasks, key=lambda x: x["tid"]):
+                    tid = t["tid"]
                     title = t.get("title", "(untitled)")
-                    status = t.get("status", "?")
+                    status = t["status"]
                     alive = t.get("alive", False)
                     parent = t.get("parent_tid", 0)
                     indicator = "*" if alive else " "

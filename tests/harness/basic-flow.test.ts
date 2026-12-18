@@ -32,7 +32,7 @@ harnessTest(
   },
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, 'Please reply with "OK"');
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     // master basic-flow.spec.ts:49
     await expect(view.locator(".message.user-message")).toBeVisible();
     // strengthen: S2 master basic-flow.spec.ts:49 (submitted prompt)

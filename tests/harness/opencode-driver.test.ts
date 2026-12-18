@@ -137,14 +137,14 @@ async function waitForExit(client: HarnessClient, tid: number, cursor = 0) {
   );
 }
 
-function reply(client: HarnessClient, tid: number, text: string) {
-  return taskView(client, tid)
+async function reply(client: HarnessClient, tid: number, text: string) {
+  return (await taskView(client, tid))
     .locator('[data-testid="assistant-text"]')
     .getByText(text, { exact: true });
 }
 
 async function settledReply(client: HarnessClient, tid: number, text: string) {
-  await expect(reply(client, tid, text)).toBeVisible();
+  await expect(await reply(client, tid, text)).toBeVisible();
   await client.waitForTurnIdle(tid);
 }
 
@@ -228,7 +228,7 @@ harnessTest(
     const result = await shellResult(client, tid, command);
     assert.equal(result.isError ?? false, false);
     assert.match(extractResultText(result.content) ?? "", /opencode-shell/);
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     const tool = view.locator(".tool-call", {
       has: view.locator(".tool-name", { hasText: /^shell$/ }),
     });
@@ -271,7 +271,7 @@ harnessTest(
     assert.ok(qid && child);
     await client.waitForTurnIdle(parent);
     client.sendMessage(parent, `call answer ${qid} opencode-mcp-answer`);
-    await expect(toolResult(taskView(client, child), "Ask")).toContainText(
+    await expect(toolResult(await taskView(client, child), "Ask")).toContainText(
       "opencode-mcp-answer",
     );
   },
@@ -478,7 +478,7 @@ harnessTest(
     const tid = child.tid;
     assert.ok(tid);
     await settledReply(client, owner, "parent wake reply");
-    await expect(reply(client, tid, text)).toHaveCount(1);
+    await expect(await reply(client, tid, text)).toHaveCount(1);
     client.closeStdin(owner);
     await client.waitFor(
       "first owner lease closes",
@@ -528,7 +528,7 @@ harnessTest(
         ),
         [],
       );
-      await expect(reply(client, tid, text)).toHaveCount(1);
+      await expect(await reply(client, tid, text)).toHaveCount(1);
     } finally {
       relay.release();
       releaseAutomaticReloads();
@@ -802,7 +802,7 @@ harnessTest(
       );
       await settledReply(client, tid, text);
       assert.equal(client.systemMessages(tid, reminder).length, 1);
-      await expect(reply(client, tid, text)).toHaveCount(1);
+      await expect(await reply(client, tid, text)).toHaveCount(1);
       const wakeTerminal = client.frames.findIndex(
         (frame) =>
           "event" in frame &&
@@ -945,7 +945,7 @@ harnessTest(
       "OpenCode before crash one",
       "OpenCode before crash two",
     ])
-      await expect(reply(client, tid, text)).toHaveCount(1);
+      await expect(await reply(client, tid, text)).toHaveCount(1);
   },
 );
 
@@ -1300,7 +1300,7 @@ harnessTest(
           ),
           [],
         );
-        await expect(reply(replay, tid, text)).toHaveCount(1);
+        await expect(await reply(replay, tid, text)).toHaveCount(1);
         assert.equal(replay.tasks.get(tid)?.alive, false);
         replay.assertHealthy();
         assert.deepEqual(replay.unknownAgentData(), []);

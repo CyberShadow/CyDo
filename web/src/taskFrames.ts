@@ -13,7 +13,8 @@ import type {
   HistoryOperations,
   SequencedUserReceipt,
   TaskCreatedMessage,
-  TaskListEntry,
+  TaskCatalogRow,
+  TaskDetails,
 } from "./protocol";
 import {
   beginTaskHistoryReplay,
@@ -36,7 +37,7 @@ import {
 } from "./sessionReducer";
 import { recordStoredSubmission } from "./storedSubmissions";
 import { browserSubmissionNonce } from "./userText";
-import { WriteBatch } from "./writeBatch";
+import { sharedEmptyArray, WriteBatch } from "./writeBatch";
 import {
   makeTaskState,
   type DisplayMessage,
@@ -67,6 +68,7 @@ export const controlDisposition = {
   task_state: "task",
   task_mcp_status: "task",
   task_status_file: "task",
+  task_details: "task",
   undo_preview: "task",
   undo_result: "task",
   agent_dialog: "task",
@@ -119,6 +121,7 @@ export const subscriberOnlyControl = {
   task_state: true,
   task_mcp_status: true,
   task_status_file: true,
+  task_details: false,
   undo_preview: false,
   undo_result: false,
   agent_dialog: true,
@@ -162,153 +165,99 @@ export function normalizeParentTid(parentTid: number | undefined) {
 }
 
 /** Build (or merge) the TaskState a tasks_list/task_updated snapshot entry seeds. */
-export function taskStateFromEntry(
-  entry: TaskListEntry,
+export function taskStateFromCatalogRow(
+  entry: TaskCatalogRow,
   existing: TaskState | undefined,
   existingUuid: string | undefined,
+  draftImagesSeq: number,
 ): TaskState {
-  const workspace = entry.workspace || "";
-  const projectPath = entry.project_path || "";
-  const usageAgent = entry.usage_agent || undefined;
-  const usageModel = entry.usage_model || undefined;
-  const paused = entry.paused;
-  const conditionWait = entry.condition_wait ?? undefined;
-  const pauseUnavailable = entry.pause_unavailable ?? undefined;
-  const imageInputUnavailable = entry.image_input_unavailable ?? undefined;
-  const importWorkspaces = entry.import_workspaces ?? undefined;
-  const browseOnly =
-    entry.status === "importable"
-      ? !importWorkspaces?.length
-      : (entry.browse_only ?? false);
-  const resource = {
+  const base = existing ?? makeTaskState(entry.tid);
+  const alive = entry.alive ?? false;
+  const resumable = entry.resumable ?? false;
+  const isProcessing = entry.isProcessing ?? false;
+  const needsHistory =
+    !base.resumable &&
+    resumable &&
+    base.historyCheckpoint === undefined &&
+    base.messages.length === 0 &&
+    base.historyLoaded;
+  const effectiveCwd =
+    entry.effective_cwd === undefined
+      ? entry.project_path
+      : entry.effective_cwd;
+  const images = entry.draft_images ?? sharedEmptyArray;
+  const serverDraftImages =
+    base.serverDraftImages.seq === draftImagesSeq &&
+    base.serverDraftImages.images === images
+      ? base.serverDraftImages
+      : { images, seq: draftImagesSeq };
+  return {
+    ...base,
+    uuid: existingUuid ?? base.uuid,
+    detailsLoaded: existing?.detailsLoaded ?? false,
+    agent_session_id: entry.agent_session_id ?? "",
+    overrides: entry.overrides,
+    configuredDriver: entry.driver || undefined,
+    agentName: entry.agent_name || undefined,
+    entryPoint: entry.entry_point || undefined,
+    error: entry.error || undefined,
+    agentBound: entry.agent_bound ?? false,
+    imageInputUnavailable: entry.image_input_unavailable,
+    paused: entry.paused ?? false,
+    canKill: entry.canKill ?? false,
+    usageAgent: entry.usage_agent || undefined,
+    usageModel: entry.usage_model || undefined,
+    capabilities: entry.capabilities,
     resourceKind: entry.resource_kind,
     resourceId: entry.resource_id || undefined,
     resourceToolUseId: entry.tool_use_id || undefined,
-    resourceMissing: entry.resource_missing || false,
-  };
-  if (!existing || !existingUuid) {
-    const base = makeTaskState(
-      entry.tid,
-      entry.alive ?? false,
-      entry.resumable ?? false,
-      entry.title ?? "",
-      false,
-      workspace,
-      projectPath,
-      entry.parent_tid || undefined,
-      entry.relation_type || undefined,
-      entry.status,
-      entry.isProcessing || false,
-      entry.ending || false,
-      entry.needsAttention || false,
-      entry.hasPendingQuestion || false,
-      entry.task_type || undefined,
-      entry.archived || false,
-      entry.created_at || undefined,
-      entry.last_active || undefined,
-      entry.agent_name || undefined,
-      entry.entry_point || undefined,
-      entry.archiving || false,
-      entry.canKill,
-
-      entry.killScope ?? undefined,
-    );
-    return {
-      ...base,
-
-      driver: entry.runtime_driver ?? undefined,
-
-      configuredDriver: entry.driver ?? undefined,
-      paused,
-      pauseUnavailable,
-      imageInputUnavailable,
-      conditionWait,
-      inputState: entry.input_state ?? "stopped",
-      browseOnly,
-      importWorkspaces,
-      importUnavailableReason: entry.import_unavailable_reason,
-      agentBound: entry.agent_bound,
-      firstSubmissionAccepted: entry.first_submission_accepted ?? false,
-      endRequested: entry.end_requested ?? false,
-      capabilities: entry.capabilities,
-      ...resource,
-      usageAgent,
-      effectiveCwd: entry.effective_cwd || undefined,
-      agent_session_id: entry.agent_session_id,
-      usageModel,
-      uuid: existingUuid ?? base.uuid,
-      overrides: entry.overrides,
-      childCount: entry.child_count,
-      creatorTid: entry.creator_tid || undefined,
-      serverDraftImages: entry.draft_images,
-      serverDraft: entry.draft || undefined,
-      draftRev: entry.draft_rev ?? 0,
-      outbox: entry.outbox ?? [],
-      error: entry.error || undefined,
-    };
-  }
-  // If a task becomes resumable but has no messages loaded,
-  // reset historyLoaded so JSONL history gets requested
-  // (e.g. forked tasks with pre-existing JSONL).
-  const needsHistory =
-    !existing.resumable &&
-    entry.resumable &&
-    existing.historyCheckpoint === undefined &&
-    existing.messages.length === 0 &&
-    existing.historyLoaded;
-  return {
-    ...existing,
-    ...resource,
-    capabilities: entry.capabilities,
-    paused,
-    pauseUnavailable,
-    imageInputUnavailable,
-    conditionWait,
-    inputState: entry.input_state ?? "stopped",
-    alive: entry.alive ?? false,
-    resumable: entry.resumable ?? false,
-    browseOnly,
-    importWorkspaces,
-    importUnavailableReason: entry.import_unavailable_reason,
-    agentBound: entry.agent_bound,
+    resourceMissing: entry.resource_missing ?? false,
+    alive,
+    resumable,
+    isProcessing,
+    browseOnly: entry.browse_only ?? false,
     firstSubmissionAccepted: entry.first_submission_accepted ?? false,
-    isProcessing: entry.isProcessing || false,
-    ending: entry.ending || false,
+    ending: entry.ending ?? false,
     endRequested: entry.end_requested ?? false,
-    canKill: entry.canKill,
-    killScope: entry.killScope ?? undefined,
-    needsAttention: entry.needsAttention || false,
-    hasPendingQuestion: entry.hasPendingQuestion || false,
-    historyLoaded: needsHistory ? false : existing.historyLoaded,
-    title: entry.title ?? "",
-    overrides: entry.overrides,
-    workspace,
-    projectPath,
-    effectiveCwd: entry.effective_cwd || undefined,
-    agent_session_id: entry.agent_session_id,
+    needsAttention: entry.needsAttention ?? false,
+    hasPendingQuestion: entry.hasPendingQuestion ?? false,
+    historyLoaded: needsHistory ? false : base.historyLoaded,
+    title: entry.title || undefined,
+    workspace: entry.workspace ?? "",
+    projectPath: entry.project_path ?? "",
+    effectiveCwd: effectiveCwd || undefined,
     parentTid: normalizeParentTid(entry.parent_tid),
     childCount: entry.child_count,
     relationType: entry.relation_type || undefined,
-    creatorTid: entry.creator_tid || existing.creatorTid,
     status: entry.status,
     taskType: entry.task_type || undefined,
-    entryPoint: entry.entry_point || existing.entryPoint,
-    agentName: entry.agent_name || existing.agentName,
-
-    driver: entry.runtime_driver ?? undefined,
-
-    configuredDriver: entry.driver ?? undefined,
-    usageAgent,
-    usageModel,
-    archived: entry.archived || false,
-    archiving: entry.archiving || false,
-    error: entry.error || undefined,
-    createdAt: entry.created_at || existing.createdAt,
+    archived: entry.archived ?? false,
+    archiving: entry.archiving ?? false,
     lastActive: entry.last_active || undefined,
-    serverDraftImages: entry.draft_images,
+    serverDraftImages,
     serverDraft: entry.draft || undefined,
     draftRev: entry.draft_rev ?? 0,
-    outbox: entry.outbox ?? [],
+    outbox: entry.outbox ?? sharedEmptyArray,
+  };
+}
+
+export function applyTaskDetails(
+  task: TaskState,
+  details: TaskDetails,
+): TaskState {
+  return {
+    ...task,
+    detailsLoaded: true,
+    inputState: details.input_state ?? "stopped",
+    conditionWait: details.condition_wait ?? undefined,
+    driver: details.runtime_driver || undefined,
+    pauseUnavailable: details.pause_unavailable || undefined,
+    killScope: details.killScope || undefined,
+    creatorTid: details.creator_tid || task.creatorTid,
+    createdAt: details.created_at || undefined,
+    importWorkspaces: details.import_workspaces ?? undefined,
+    importUnavailableReason:
+      details.import_unavailable_reason as TaskState["importUnavailableReason"],
   };
 }
 
@@ -325,7 +274,7 @@ export function taskStateFromCreated(msg: TaskCreatedMessage): TaskState {
     msg.relation_type || undefined,
     "pending",
   );
-  return { ...task, capabilities: msg.capabilities };
+  return { ...task, capabilities: msg.capabilities, detailsLoaded: false };
 }
 
 export function appendRecoveredDraft(task: TaskState, text: string): TaskState {
@@ -444,6 +393,8 @@ function mcpSnapshotFields(task: TaskState, snapshot: TaskState["mcpStatus"]) {
 
 export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
   switch (msg.type) {
+    case "task_details":
+      return applyTaskDetails(task, msg.details);
     case "title_update":
       return { ...task, title: msg.title };
     case "draft_images_updated":

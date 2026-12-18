@@ -6,7 +6,8 @@ import type { TaskManager, TypeInfo } from "./useSessionManager";
 import type {
   SequencedUserReceipt,
   TaskEventSeqEnvelope,
-  TaskListEntry,
+  TaskCatalogRow,
+  TaskDetails,
 } from "./protocol";
 import { makeTaskState } from "./types";
 import type { TaskState } from "./types";
@@ -18,10 +19,10 @@ import {
 import { WriteBatch } from "./writeBatch";
 import { createOrdinaryDraftStore } from "./ordinaryDraftStore";
 
-type ExportTaskEntry = Pick<TaskListEntry, "tid"> &
+type ExportTaskEntry = Pick<TaskCatalogRow, "tid"> &
   Partial<
     Pick<
-      TaskListEntry,
+      TaskCatalogRow & TaskDetails,
       | "alive"
       | "resumable"
       | "title"

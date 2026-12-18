@@ -48,7 +48,7 @@ harnessTest(
       const message = extractResultText(block.result.content);
       assert.match(message ?? "", /^Waiting until: Test marker is ready\./);
       assert.deepEqual(block.result.toolResult, { status: "armed", message });
-      const row = taskView(client, tid).locator(
+      const row = (await taskView(client, tid)).locator(
         `[id=${JSON.stringify(`tool-${block.itemId}`)}]`,
       );
       await expect(row.locator(".tool-result-header")).toBeVisible();

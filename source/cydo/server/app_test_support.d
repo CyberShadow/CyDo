@@ -2,9 +2,13 @@ module cydo.server.app_test_support;
 
 version (unittest) import cydo.server.runtime_state : waitForConfigReload;
 
+version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
+
 version (unittest):
 
 import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
+import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
+
 import cydo.foundation.testing.websocket : TestWebSocket;
 
 version (unittest) import cydo.workflow.sessions.task_runner : GitMetadataSource, makeTestTaskSessionRunner, withTestAdmissionDefaults;
@@ -56,7 +60,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildServerStatus, buildTaskEntry, buildTaskTypesList,
+	buildServerStatus, buildCatalogRow, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -760,6 +764,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		}
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			sendTo: &app.clientHub.sendTo,
+			sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 			clientConnected: &app.clientHub.isConnected,
 			subscribers: &app.clientHub.subscribers,
 			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -987,6 +992,7 @@ version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 		}
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			sendTo: &app.clientHub.sendTo,
+			sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 			clientConnected: &app.clientHub.isConnected,
 			getTask: (int tid) => tid in app.tasks,
 		));
@@ -2265,14 +2271,14 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(old.sendCalls == 1);
 				auto snapshots = fixture.socket.sent
 					.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated")
-					.map!(frame => jsonParse!TaskUpdatedMessage(frame).task).array;
-				auto endingSnapshots = snapshots.find!(snapshot => snapshot.ending);
+					.map!(frame => jsonParse!TaskUpdatedMessage(frame)).array;
+				auto endingSnapshots = snapshots.find!(snapshot => snapshot.task.ending);
 				auto heldSnapshotsBeforeEnding = snapshots[0 .. $ - endingSnapshots.length];
 				assert(heldSnapshotsBeforeEnding.length
-					&& heldSnapshotsBeforeEnding.all!(snapshot => snapshot.end_requested && !snapshot.ending));
-				assert(heldSnapshotsBeforeEnding[$ - 1].input_state == "busy",
+					&& heldSnapshotsBeforeEnding.all!(snapshot => snapshot.task.end_requested && !snapshot.task.ending));
+				assert(heldSnapshotsBeforeEnding[$ - 1].details.input_state == "busy",
 					"An idle End must publish busy before the exit grant");
-				assert(endingSnapshots.length && endingSnapshots.all!(snapshot => snapshot.ending));
+				assert(endingSnapshots.length && endingSnapshots.all!(snapshot => snapshot.task.ending));
 				break;
 			case "held End during turn", "held End during turn with question":
 				bool owes = scenario.endsWith("with question");
@@ -3450,7 +3456,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			assert(runner.sessionForTask(createdTid) is null && task.agentSessionId.length > 0);
 			assert(tab.sent[exitFramesStart .. $].any!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_updated"
-				&& jsonParse!TaskUpdatedMessage(frame).task.input_state == "stopped"),
+				&& jsonParse!TaskUpdatedMessage(frame).details.input_state == "stopped"),
 				"Session removal must publish stopped while Codex undo settlement is pending");
 		}
 		if (scenario == "mailbox rejected after exit" || inFlightAtLoss)
@@ -3786,9 +3792,10 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		{
 			if (jsonParse!TestPublicationProbe(payload).type != "task_updated")
 				continue;
-			auto task = jsonParse!TaskUpdatedMessage(payload).task;
+			auto taskUpdate = jsonParse!TaskUpdatedMessage(payload);
+			auto task = taskUpdate.task;
 			if (task.tid == tid)
-				return task.pause_unavailable.get(null);
+				return taskUpdate.details.pause_unavailable;
 		}
 		assert(false, "Expected a new task snapshot for Claude Undo");
 	}
@@ -3881,8 +3888,9 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
 		registerTestWebSocket(app, peer);
 		app.taskList.broadcastTaskUpdate(tid);
-		auto snapshot = jsonParse!TaskUpdatedMessage(peer.sent[$ - 1]).task;
-		assert(snapshot.tid == tid && snapshot.pause_unavailable == "Task is ending", toJson(snapshot));
+		auto snapshotUpdate = jsonParse!TaskUpdatedMessage(peer.sent[$ - 1]);
+		auto snapshot = snapshotUpdate.task;
+		assert(snapshot.tid == tid && snapshotUpdate.details.pause_unavailable == "Task is ending", toJson(snapshot));
 	}
 	else
 		assert(latestPublishedPauseReason(beforeSettlement) == initialPauseReason);
@@ -4359,6 +4367,7 @@ version (unittest) package(cydo.server) final class DriverHistoryTurnFixture
 			NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			sendTo: &app.clientHub.sendTo,
+			sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 			clientConnected: &app.clientHub.isConnected,
 			getTask: (int tid) => tid in app.tasks,
 			resolveTaskHistory: (int tid) => TaskHistoryResolution.access(access),
@@ -4436,6 +4445,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 		));
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			sendTo: &app.clientHub.sendTo,
+			sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 			clientConnected: &app.clientHub.isConnected,
 			getTask: (int taskId) => taskId in app.tasks,
 			resolveTaskHistory: &app.resolveTaskHistory,
@@ -5082,6 +5092,7 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 	app.initializeDraftImageService();
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			sendTo: &app.clientHub.sendTo,
+			sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 			clientConnected: &app.clientHub.isConnected,
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
@@ -5182,6 +5193,7 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 	));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			sendTo: &app.clientHub.sendTo,
+			sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 			clientConnected: &app.clientHub.isConnected,
 		subscribers: &app.clientHub.subscribers,
 		recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
@@ -6134,4 +6146,10 @@ unittest
 			drainNextTicks();
 		}
 	}
+}
+
+package(cydo.server) string decodedCatalogCwd(TaskCatalogRow row)
+{
+	auto cwd = row.effective_cwd.isNull ? row.project_path : row.effective_cwd.get;
+	return cwd.length ? cwd : null;
 }

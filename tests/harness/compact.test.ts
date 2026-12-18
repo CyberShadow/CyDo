@@ -55,7 +55,7 @@ harnessTest(
     const cursor = client.frames.length;
     const wireCursor = client.rawFrames.length;
     client.compactTask(tid);
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(view.locator(boundary)).toBeVisible();
     const summary = await client.waitFor("live compact summary", () =>
       client.tasks
@@ -138,7 +138,7 @@ harnessTest(
   },
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, "read file README.md");
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(lastAssistantText(view, "Done.")).toBeVisible();
     await client.waitForTurnIdle(tid);
 
@@ -202,7 +202,7 @@ async function expectCompactRejected(
   // A subsequent request on the same connection confirms the transcript
   // after the rejection.
   await client.reloadHistory(tid);
-  await expect(taskView(client, tid).locator(boundary)).toHaveCount(0);
+  await expect((await taskView(client, tid)).locator(boundary)).toHaveCount(0);
 }
 
 function assertReplayedBoundary(
@@ -237,7 +237,7 @@ harnessTest(
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType, true);
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await waitForCompactReady(client, tid, true);
 
     const cursor = client.frames.length;
@@ -384,7 +384,7 @@ agents:
       tid,
       agentType === "codex" ? undefined : "Keep COMPACT_FOCUS_MARKER",
     );
-    await expect(taskView(client, tid).locator(boundary)).toBeVisible();
+    await expect((await taskView(client, tid)).locator(boundary)).toBeVisible();
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
     assert.deepEqual(taskErrors(client, tid, requestCursor), []);
@@ -420,7 +420,7 @@ async function finishReminderCarrier(
   writeFileSync(release, "");
   try {
     await expect(
-      lastAssistantText(taskView(client, tid), expectedReply),
+      lastAssistantText(await taskView(client, tid), expectedReply),
     ).toBeVisible();
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
@@ -491,7 +491,7 @@ agents:
         `Please reply with "${initialReply}"`,
         "sysprompt_mode_a",
       );
-      const view = taskView(client, tid);
+      const view = await taskView(client, tid);
       await expect(lastAssistantText(view, initialReply)).toBeVisible();
       await client.waitForTurnIdle(tid);
       if (driver === "pi") await addPiCompactionHistory(client, tid);
@@ -638,7 +638,7 @@ harnessTest(
 
     await waitForCompactReady(client, tid, true);
     client.compactTask(tid);
-    await expect(taskView(client, tid).locator(boundary)).toContainText(
+    await expect((await taskView(client, tid)).locator(boundary)).toContainText(
       "[manual]",
     );
     await client.waitForTurnIdle(tid);
@@ -660,7 +660,7 @@ harnessTest(
     const command = `/compact ${instructions}`;
     const cursor = client.frames.length;
     client.compactTask(tid, instructions);
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     const recoveredRows = () =>
       client.tasks.get(tid)!.messages.filter(
         (message) =>
@@ -710,7 +710,7 @@ harnessTest(
     const focus = "Keep PI_COMPACT_FOCUS_MARKER";
     const cursor = client.frames.length;
     client.compactTask(tid, focus);
-    await expect(taskView(client, tid).locator(boundary)).toHaveCount(1);
+    await expect((await taskView(client, tid)).locator(boundary)).toHaveCount(1);
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
     assert.deepEqual(taskErrors(client, tid, cursor), []);
@@ -769,7 +769,7 @@ harnessTest(
     client.answerAskUserQuestion(tid, [{ selectedOptions: ["East"] }]);
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
-    await expect(taskView(client, tid).locator(boundary)).toHaveCount(0);
+    await expect((await taskView(client, tid)).locator(boundary)).toHaveCount(0);
   },
 );
 
@@ -795,7 +795,7 @@ harnessTest(
       writeFileSync(join(backend.wsDir, "pi-compact-readiness.release"), "");
     }
     await expect(
-      lastAssistantText(taskView(client, tid), "Released compact-readiness"),
+      lastAssistantText(await taskView(client, tid), "Released compact-readiness"),
     ).toBeVisible();
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
@@ -914,7 +914,7 @@ for (const { title, entryPoint } of [
         `Please reply with "${initialReply}"`,
         entryPoint,
       );
-      const view = messageListView(client, tid);
+      const view = await messageListView(client, tid);
       await expect(lastAssistantText(view, initialReply)).toBeVisible();
       await client.waitForTurnIdle(tid);
 
@@ -970,7 +970,7 @@ harnessTest(
     client.compactTask(tid);
     client.sendMessage(tid, followUpPrompt);
 
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(view.locator(boundary)).toBeVisible();
     await expect(lastAssistantText(view, followUpReply)).toBeVisible();
     await client.waitForTurnIdle(tid);
@@ -1011,7 +1011,7 @@ for (const queued of [true, false]) {
         `Please reply with "${initialReply}"`,
         "sysprompt_mode_a",
       );
-      const view = taskView(client, tid);
+      const view = await taskView(client, tid);
       await expect(lastAssistantText(view, initialReply)).toBeVisible();
       await client.waitForTurnIdle(tid);
       await waitForCompactReady(client, tid, true);
@@ -1073,7 +1073,7 @@ harnessTest(
       `Please reply with "${initialReply}"`,
       "sysprompt_mode_a",
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     const reminder = "Post-compaction task mode reminder";
     await expect(lastAssistantText(view, initialReply)).toBeVisible();
     await client.waitForTurnIdle(tid);
@@ -1169,7 +1169,7 @@ harnessTest(
       `Please reply with "${initialReply}". ${marker}`,
     );
     await expect(
-      lastAssistantText(taskView(client, tid), initialReply),
+      lastAssistantText(await taskView(client, tid), initialReply),
     ).toBeVisible();
     await client.waitForTurnIdle(tid);
     if (agentType === "pi") await addPiCompactionHistory(client, tid);
@@ -1198,7 +1198,7 @@ harnessTest(
         failed.event.errors?.join("\n") ?? "",
         /COMPACT_PROBE_REFUSED/,
       );
-      await expect(taskView(client, tid).locator(boundary)).toHaveCount(0);
+      await expect((await taskView(client, tid)).locator(boundary)).toHaveCount(0);
     }
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
@@ -1235,7 +1235,7 @@ harnessTest(
     const cursor = client.frames.length;
     const focus = "Keep COPILOT_COMPACT_FOCUS_MARKER";
     client.compactTask(tid, focus);
-    await expect(taskView(client, tid).locator(boundary)).toHaveCount(1);
+    await expect((await taskView(client, tid)).locator(boundary)).toHaveCount(1);
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
 
@@ -1268,7 +1268,7 @@ harnessTest(
       await copilotResponseGate(gate, "POST");
     }
     await expect(
-      lastAssistantText(taskView(client, tid), followUpReply),
+      lastAssistantText(await taskView(client, tid), followUpReply),
     ).toBeVisible();
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
@@ -1301,7 +1301,7 @@ harnessTest(
       assert.ok(!result.is_error);
       await client.waitForTurnIdle(tid);
       await waitForCompactReady(client, tid, true);
-      await expect(taskView(client, tid).locator(boundary)).toHaveCount(0);
+      await expect((await taskView(client, tid)).locator(boundary)).toHaveCount(0);
       assert.deepEqual(taskErrors(client, tid, cursor), []);
     } finally {
       await copilotResponseGate(gate, "POST");
@@ -1315,7 +1315,7 @@ harnessTest(
   { only: ["copilot"], because: "Uses the Copilot proxy summary response gate" },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
-    const view = messageListView(client, tid);
+    const view = await messageListView(client, tid);
     const target = "copilot-busy-undo-target";
     client.sendMessage(tid, `Please reply with "${target}"`);
     const anchor = await waitForUserHistoryAnchor(client, tid, target);
@@ -1380,7 +1380,7 @@ harnessTest(
   { only: ["copilot"], because: "Exercises Copilot native history truncation" },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
-    const view = messageListView(client, tid);
+    const view = await messageListView(client, tid);
     const target = "copilot-compact-undo-target";
     client.sendMessage(tid, `Please reply with "${target}"`);
     const anchor = await waitForUserHistoryAnchor(client, tid, target);
@@ -1424,7 +1424,7 @@ harnessTest(
       },
     );
     const tid = await client.createTask(agentType, "read file README.md");
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(lastAssistantText(view, "Done.")).toBeVisible();
     await client.waitForTurnIdle(tid);
 

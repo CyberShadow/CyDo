@@ -24,10 +24,10 @@ import cydo.workflow.tools.backend : BatchInvariantFixture, PermissionQueueTest,
 @("the processing dot follows pending and accepted work through a permission prompt")
 unittest
 {
-	import cydo.web.snapshots : buildTaskEntry;
+	import cydo.web.snapshots : buildCatalogRow;
 
 	auto test = new PermissionQueueTest(Duration.zero, false);
-	bool processing() { return buildTaskEntry(test.task, 0, true, false, test.task.projectPath, null, null, false, 0, TaskCapabilities.init, null).isProcessing; }
+	bool processing() { return buildCatalogRow(test.task, 0, true, test.task.projectPath, false).isProcessing; }
 
 	assert(!processing());
 	auto claim = test.task.claimTurn(TurnPurpose.mainWork);
@@ -47,7 +47,7 @@ unittest
 unittest
 {
 		import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
-	import cydo.web.snapshots : buildTaskEntry;
+	import cydo.web.snapshots : buildCatalogRow;
 
 	foreach (kind; ["wake", "same session", "replacement", "failure"])
 	{
@@ -99,7 +99,7 @@ unittest
 		}
 
 		assert(backend.pump(1) && task.turns.busy && !task.turns.turnOpen);
-		assert(buildTaskEntry(*task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null).isProcessing);
+		assert(buildCatalogRow(*task, 0, true, task.projectPath, false).isProcessing);
 		drainNextTicks();
 		if (kind == "wake")
 		{
@@ -138,7 +138,7 @@ unittest
 		drainNextTicks();
 
 		assert(task.turns.turnOpen == (kind != "failure"));
-		assert(buildTaskEntry(*task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null).isProcessing == task.processing);
+		assert(buildCatalogRow(*task, 0, true, task.projectPath, false).isProcessing == task.processing);
 		assert(f.recoveryDiagnosticTids.length == (kind == "failure" ? 1 : 0));
 		if (kind == "replacement")
 			assert(sends == [original, replacement] && backend.mailbox(1).empty
@@ -155,12 +155,12 @@ unittest
 {
 	import cydo.domain.tasks.model : TaskData;
 	import cydo.protocol : TaskStatus;
-	import cydo.web.snapshots : buildTaskEntry;
+	import cydo.web.snapshots : buildCatalogRow;
 	import cydo.workflow.tools.backend : testHeldEndWhileWaiting;
 
 	TaskStatus[] statuses;
 	testHeldEndWhileWaiting((ref TaskData task) {
-		auto entry = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null);
+		auto entry = buildCatalogRow(task, 0, true, task.projectPath, false);
 		assert(entry.end_requested);
 		statuses ~= task.status;
 	});

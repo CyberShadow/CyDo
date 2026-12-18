@@ -1,5 +1,6 @@
 import { readCopilotProxyLog } from "../../web/src/test-support/appendLogs";
 import { existsSync } from "node:fs";
+import type { ControlMessage, TaskCatalogRow, TaskDetails } from "../../web/src/protocol";
 import { blockedCommand } from "../lib/blocked-command";
 import { requestPromptReader } from "../lib/outbox-requests";
 import {
@@ -178,7 +179,7 @@ test(
         server.send(payload);
       });
       server.onMessage((payload) => {
-        const frame = JSON.parse(payload.toString());
+        const frame = JSON.parse(payload.toString()) as ControlMessage;
         if (frame.type === "draft_updated") {
           if (saveCorrelation && frame.correlation_id === saveCorrelation) {
             saveCorrelation = undefined;
@@ -186,8 +187,12 @@ test(
           }
           if (frame.tid === tid && frame.text === restored) restoredSaved = true;
         }
-        if (endSent && frame.type === "task_updated" && frame.task.tid === tid)
-          stopped = frame.task.input_state === "stopped" && !frame.task.alive;
+        // The Playwright manifest loads tests without the frontend runtime modules.
+        if (frame.type === "task_updated" && frame.task.tid === tid) {
+          const alive: TaskCatalogRow["alive"] = frame.task.alive;
+          const inputState: TaskDetails["input_state"] = frame.details.input_state;
+          if (endSent) stopped = (inputState ?? "stopped") === "stopped" && !(alive ?? false);
+        }
         if (holding) held.push(payload);
         else browser.send(payload);
       });

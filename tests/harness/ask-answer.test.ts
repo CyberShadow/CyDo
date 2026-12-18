@@ -9,7 +9,11 @@ import type {
   ItemResultEvent,
   ItemStartedEvent,
 } from "../../web/src/generated/protocol";
-import { follow, messageListView, taskView } from "../../web/src/headless/render";
+import {
+  follow,
+  messageListView,
+  taskView,
+} from "../../web/src/headless/render";
 import type { ToolResultContent } from "../../web/src/types";
 import {
   getCydoTaskResultItems,
@@ -107,13 +111,13 @@ function waitForItem(
   );
 }
 
-function waitForText(
+async function waitForText(
   client: HarnessClient,
   tid: number,
   text: string,
   count = 1,
 ) {
-  const replies = taskView(client, tid)
+  const replies = (await taskView(client, tid))
     .locator('[data-testid="assistant-text"]')
     .getByText(text, { exact: true });
   return client.waitFor(
@@ -353,7 +357,7 @@ harnessTest(
       (frame) =>
         "type" in frame && frame.type === "task_reload" && frame.tid === child,
     );
-    const followUpLabel = currentMessageList(taskView(client, child)).locator(
+    const followUpLabel = currentMessageList(await taskView(client, child)).locator(
       ".message.user-message.system-user-message",
       { hasText: "Follow-up from parent task" },
     );
@@ -378,7 +382,7 @@ harnessTest(
     const selected = "UNDO_SEL";
     const question = "restart-follow-up";
     const { parent, child } = await completedChild(client, agentType, initial);
-    const view = messageListView(client, child);
+    const view = await messageListView(client, child);
     await client.reloadHistory(child);
     await client.waitForTurnIdle(child);
     client.sendMessage(child, `reply with "${selected}"`);
@@ -456,7 +460,7 @@ harnessTest(
       "what approach should I use?",
     );
     assert.equal(client.childTids(parent, "subtask")[0], child);
-    const view = taskView(client, parent);
+    const view = await taskView(client, parent);
     await expect(
       view.locator(`.sidebar-item[data-tid="${child}"]`),
     ).toBeVisible();
@@ -466,7 +470,7 @@ harnessTest(
     await expect(
       currentMessageList(view).getByText("Done.", { exact: true }).last(),
     ).toBeVisible();
-    const childView = taskView(client, child);
+    const childView = await taskView(client, child);
     const ask = currentMessageList(childView).locator(".tool-call", {
       has: childView.locator(".tool-name", { hasText: /^Ask$/ }),
     });
@@ -541,7 +545,7 @@ harnessTest(
       parent,
       "interleaved question",
     );
-    const view = taskView(client, parent);
+    const view = await taskView(client, parent);
     // master ask-answer.spec.ts:710
     await expect(
       currentMessageList(view).getByText("interleaved question").last(),
@@ -644,7 +648,7 @@ harnessTest(
       note: "Read the output file for findings.",
     });
     assert.equal(match.tid, 2);
-    const view = taskView(client, parent);
+    const view = await taskView(client, parent);
     // master ask-answer.spec.ts:789
     await expect(lastTaskTool(view)).toContainText("structured-success");
     // strengthen: S1 master ask-answer.spec.ts:789
@@ -689,7 +693,7 @@ harnessTest(
     // master ask-answer.spec.ts:834
     assert.match(match.error ?? "", /invalid_type/);
     assert.match(match.error ?? "", /not in creatable_tasks/i);
-    const view = taskView(client, parent);
+    const view = await taskView(client, parent);
     // master ask-answer.spec.ts:832
     await expect(lastTaskTool(view)).toContainText(/not in creatable_tasks/i);
     // strengthen: S1 master ask-answer.spec.ts:832
@@ -713,7 +717,7 @@ harnessTest(
       tid: 2,
       summary: '{"qid":3,"message":"**Summary**\\n\\nHello"}',
     });
-    const view = taskView(client, parent);
+    const view = await taskView(client, parent);
     // master ask-answer.spec.ts:858
     await expect(lastTaskTool(view)).toContainText("qid");
     // strengthen: S1 master ask-answer.spec.ts:858
@@ -779,7 +783,7 @@ harnessTest(
     });
     assert.equal(match.tid, 2);
     assert.equal(match.tid, client.childTids(parent, "subtask")[0]);
-    const current = taskView(client, parent);
+    const current = await taskView(client, parent);
     // master ask-answer.spec.ts:1204
     await current
       .locator('.sidebar-item[data-tid="2"]')
@@ -826,7 +830,7 @@ harnessTest(
       "am I doing this right?",
     );
     assert.equal(child, 3);
-    const current = taskView(client, parent);
+    const current = await taskView(client, parent);
     // master ask-answer.spec.ts:1397
     await current
       .locator('.sidebar-item[data-tid="3"]')
@@ -856,8 +860,8 @@ harnessTest(
       view.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
     ).toBeVisible();
 
-    const answerWait = () =>
-      currentMessageList(taskView(client, parent)).locator(
+    const answerWait = async () =>
+      currentMessageList(await taskView(client, parent)).locator(
         '.tool-call [data-testid="cydo-waiting"]',
       );
     // The enriched carrier needs an MCP tool ID. agy does not send one.
@@ -870,7 +874,9 @@ harnessTest(
         message.blockIds?.some((key) => task.blocks.get(key) === taskCall),
       );
       assert.ok(Array.isArray(taskMessage?.rawSource));
-      const initialWait = (taskMessage.rawSource as CydoItemEnrichedEvent[]).find(
+      const initialWait = (
+        taskMessage.rawSource as CydoItemEnrichedEvent[]
+      ).find(
         (event) =>
           event.type === "cydo/item_enriched" &&
           event.item_id === taskCall.itemId &&
@@ -881,7 +887,7 @@ harnessTest(
       ]);
 
       async function expectAnswerWait() {
-        const waiting = answerWait();
+        const waiting = await answerWait();
         await expect(waiting).toContainText("Answer delivered, still waiting on");
         const running = waiting.locator('[data-testid="cydo-waiting-running"]');
         await expect(running).toContainText("1 of 2 finished");
@@ -893,15 +899,18 @@ harnessTest(
       await expectAnswerWait();
       client.disconnect();
       await client.reconnect();
-      await client.reloadHistory(parent);
+      await Promise.all([
+        client.reloadHistory(parent),
+        client.reloadHistory(2),
+      ]);
       await expectAnswerWait();
     } else {
-      await expect(answerWait()).toHaveCount(0);
+      await expect(await answerWait()).toHaveCount(0);
     }
 
     await killTask(client, 2);
     await waitForItem(client, parent, "cydo:Answer", { tid: 2 });
-    await expect(answerWait()).toHaveCount(0);
+    await expect(await answerWait()).toHaveCount(0);
   },
 );
 
@@ -916,7 +925,7 @@ harnessTest(
         `call held-question-test ${releasePath}`,
       );
       const child = 2;
-      const current = taskView(client, parent);
+      const current = await taskView(client, parent);
       // master ask-answer.spec.ts:1501
       await current
         .locator('.sidebar-item[data-tid="3"]')
@@ -1038,7 +1047,7 @@ harnessTest(
       agentType,
       "idle-child-ready",
     );
-    const childView = taskView(client, child);
+    const childView = await taskView(client, child);
     // master ask-answer.spec.ts:1571
     await expect(
       currentMessageList(childView)
@@ -1097,7 +1106,7 @@ harnessTest(
       "grandchild",
       () => client.childTids(parent, "subtask")[0],
     );
-    const view = taskView(client, root);
+    const view = await taskView(client, root);
     // master ask-answer.spec.ts:1642
     await view
       .locator(`.sidebar-item[data-tid="${grandchild}"]`)
@@ -1114,10 +1123,15 @@ harnessTest(
     ).toBeVisible();
     client.disconnect();
     await client.reconnect();
-    await client.reloadHistory(parent);
+    await Promise.all([
+      client.reloadHistory(root),
+      client.reloadHistory(parent),
+    ]);
+    const rootView = await taskView(client, root);
+    const restoredRow = rootView.locator(`.sidebar-item[data-tid="${parent}"]`);
     // master ask-answer.spec.ts:1658
     // strengthen: S3 master ask-answer.spec.ts:1658
-    const reloaded = await follow(row, parent);
+    const reloaded = await follow(restoredRow, parent);
     // master ask-answer.spec.ts:1659
     await expect(
       currentMessageList(reloaded)
@@ -1235,7 +1249,7 @@ harnessTest(
     // master ask-answer.spec.ts:1820
     // strengthen: S3 master ask-answer.spec.ts:1820
     await follow(
-      taskView(client, root).locator('.sidebar-item[data-tid="1"]'),
+      (await taskView(client, root)).locator('.sidebar-item[data-tid="1"]'),
       root,
     );
     client.sendMessage(root, `call answer ${match.qid} skip-level-reply`);
@@ -1272,7 +1286,7 @@ harnessTest(
       0,
       (event) => event.name === "SwitchMode",
     );
-    const view = taskView(client, parent);
+    const view = await taskView(client, parent);
     // master ask-answer.spec.ts:1869
     await expect(
       view
@@ -1340,7 +1354,7 @@ harnessTest(
       "grandchild",
       () => client.childTids(child, "subtask")[0],
     );
-    const view = taskView(client, parent);
+    const view = await taskView(client, parent);
     // master ask-answer.spec.ts:1936
     await view
       .locator('.sidebar-item[data-tid="3"]')
@@ -1444,7 +1458,7 @@ harnessTest(
           frame.event.type === "item/delta" &&
           frame.event.item_id === answer.event.item_id,
       );
-      const waiting = taskView(client, parent).locator(
+      const waiting = (await taskView(client, parent)).locator(
         `.sidebar-item[data-tid="${parent}"] .task-type-icon.waiting`,
       );
       assert.ok(
@@ -1620,7 +1634,8 @@ harnessTest(
   "Stop settles a child with an outstanding Ask",
   {
     only: ["copilot"],
-    because: "Checks Copilot native session.abort while an SDK tool is pending.",
+    because:
+      "Checks Copilot native session.abort while an SDK tool is pending.",
     allowUnknownAgentData: true,
   },
   async ({ client, agentType }) => {
@@ -1658,18 +1673,21 @@ harnessTest(
 
     client.sendMessage(parent, `call answer ${qid} late-after-stop`);
     await client.waitFor("late answer reports cancelled question", () =>
-      client.toolBlocks(parent, "cydo:Answer").some((block) =>
-        extractResultText(block.result?.content)?.includes(
-          `Question ${qid} was cancelled`,
+      client
+        .toolBlocks(parent, "cydo:Answer")
+        .some((block) =>
+          extractResultText(block.result?.content)?.includes(
+            `Question ${qid} was cancelled`,
+          ),
         ),
-      ),
     );
     const diagnostics = client.unknownAgentData();
     assert.ok(
       diagnostics.every((item) =>
         ["abort", "session.info"].some(
           (event) =>
-            item === `Task ${child}: Unrecognized agent data: "unknown copilot event: ${event}"`,
+            item ===
+            `Task ${child}: Unrecognized agent data: "unknown copilot event: ${event}"`,
         ),
       ),
       diagnostics.join("\n"),

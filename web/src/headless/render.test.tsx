@@ -55,7 +55,7 @@ describe("taskView", () => {
     const { client, task } = fixture();
     task.historyLoaded = true;
     expect(
-      await taskView(client, 1).locator(".btn-banner-archive").count(),
+      await (await taskView(client, 1)).locator(".btn-banner-archive").count(),
     ).toBe(1);
   });
 
@@ -67,7 +67,7 @@ describe("taskView", () => {
       historyLoaded: false,
       historyRequests: ["replace"],
     });
-    const view = taskView(client, 1);
+    const view = await taskView(client, 1);
     const loading = view.locator(".session-loading");
     const archive = view.locator(".btn-banner-archive");
     const resume = view.locator(".btn-banner-resume");
@@ -115,7 +115,7 @@ describe("taskView", () => {
         content: [{ type: "text", text: "Nested user" }],
       },
     ];
-    const view = taskView(client, 1);
+    const view = await taskView(client, 1);
     const result = view.locator(".tool-result-container .text-content", {
       hasText: "Done.",
     });
@@ -126,16 +126,16 @@ describe("taskView", () => {
 
   it("fails fast when server status has not arrived", async () => {
     const { client } = fixture({ devMode: undefined });
-    await expect(taskView(client, 1).activePane.count()).rejects.toThrow(
-      "server_status",
-    );
+    await expect(
+      (await taskView(client, 1)).activePane.count(),
+    ).rejects.toThrow("server_status");
   });
 });
 
 it("renders the ordinary task label in the real Sidebar", async () => {
   const { client, task } = fixture();
   task.title = "Restored task";
-  const view = taskView(client, 1);
+  const view = await taskView(client, 1);
   const label = view.locator(".sidebar-item .sidebar-label", {
     hasText: "Restored task",
   });
@@ -225,9 +225,9 @@ it("rejects a composer while the InputBox draft recovery effect is pending", asy
 
   client.tasks.set(1, withReply);
   await expect(
-    taskView(client, 1).locator(".input-textarea").count(),
+    (await taskView(client, 1)).locator(".input-textarea").count(),
   ).rejects.toThrow("pending InputBox draft recovery effect");
-  const transcript = messageListView(client, 1);
+  const transcript = await messageListView(client, 1);
   expect(await transcript.locator(".input-textarea").count()).toBe(0);
   expect(
     await transcript.locator(".assistant-message").textContent(),
@@ -280,7 +280,7 @@ function viewFixture() {
 afterAll(closeSnapshots);
 
 it("renders one active task pane alongside the real Sidebar", async () => {
-  const view = taskView(viewFixture(), 1);
+  const view = await taskView(viewFixture(), 1);
   const app = view.locator(".app.has-sidebar");
   expect(await app.locator("a.sidebar-item[data-tid='1']").count()).toBe(1);
   expect(await app.locator("div[data-tid='2']").count()).toBe(0);
@@ -309,14 +309,14 @@ it("follows a welcome link into its project task pane", async () => {
 });
 
 it("follows a Sidebar link into a different task pane", async () => {
-  const view = taskView(viewFixture(), 1);
+  const view = await taskView(viewFixture(), 1);
   const link = view.locator("a.sidebar-item[data-tid='3']");
   const destination = await follow(link, 3);
   expect(await destination.activePane.getAttribute("data-tid")).toBe("3");
 });
 
 it("rejects a Sidebar link for the wrong task", async () => {
-  const view = taskView(viewFixture(), 1);
+  const view = await taskView(viewFixture(), 1);
   const link = view.locator("a.sidebar-item[data-tid='1']");
   await expect(follow(link, 2)).rejects.toThrow(/Navigation identity/);
 });
@@ -338,7 +338,7 @@ it("follows a nested welcome label through its enclosing anchor", async () => {
 });
 
 it("follows a nested Sidebar label through its enclosing task row", async () => {
-  const view = taskView(viewFixture(), 1);
+  const view = await taskView(viewFixture(), 1);
   const label = view.locator("a.sidebar-item[data-tid='3'] .sidebar-label");
   const destination = await follow(label, 3);
   expect(await destination.activePane.getAttribute("data-tid")).toBe("3");
@@ -352,7 +352,7 @@ it("rejects a visible element with no enclosing navigation identity", async () =
 });
 
 it("rejects the active pane as a navigation target even with a matching data-tid", async () => {
-  const view = taskView(viewFixture(), 1);
+  const view = await taskView(viewFixture(), 1);
   expect(await view.activePane.getAttribute("data-tid")).toBe("1");
   await expect(follow(view.activePane, 1)).rejects.toThrow(
     /Navigation identity data-tid/,
@@ -360,14 +360,14 @@ it("rejects the active pane as a navigation target even with a matching data-tid
 });
 
 it("checks a visible selector's navigation identity before visibility", async () => {
-  const view = taskView(viewFixture(), 1);
+  const view = await taskView(viewFixture(), 1);
   await expect(
     follow(view.locator('div[data-tid="1"]:visible'), 1),
   ).rejects.toThrow(/Navigation identity data-tid missing/);
 });
 
 it("checks a wrong destination before visibility", async () => {
-  const view = taskView(viewFixture(), 1);
+  const view = await taskView(viewFixture(), 1);
   const link = view.locator("a.sidebar-item[data-tid='3']");
   const original = view.render;
   vi.spyOn(view, "render").mockImplementation(() =>

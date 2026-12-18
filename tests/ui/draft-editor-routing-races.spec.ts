@@ -7,10 +7,11 @@ import {
   assistantText,
   responseTimeout,
   killTask,
+  currentTaskTid,
 } from "./fixtures";
 import type { Page } from "./fixtures";
 import type {
-  TaskListEntry as WireTaskListEntry,
+  TaskCatalogRow as WireTaskCatalogRow,
   TasksListMessage,
   TaskCreatedMessage,
   WsMessage,
@@ -18,13 +19,13 @@ import type {
 
 type SocketMessage = string | Buffer;
 
-type TaskListEntry = Pick<
-  WireTaskListEntry,
+type TaskCatalogRow = Pick<
+  WireTaskCatalogRow,
   "tid" | "parent_tid" | "child_count" | "archived"
 >;
 
 type TaskListFrame = Pick<TasksListMessage, "type" | "complete"> & {
-  [K in keyof Pick<TasksListMessage, "tasks">]: readonly TaskListEntry[];
+  [K in keyof Pick<TasksListMessage, "tasks">]: readonly TaskCatalogRow[];
 };
 
 type ControlFrame = Partial<
@@ -54,9 +55,9 @@ interface InitialSnapshotHold {
   deleteRequests: number[];
   targetSnapshotHeld(): boolean;
   targetSnapshotDelivered(): boolean;
-  earlyTaskEntry(tid: number): TaskListEntry | null;
+  earlyTaskEntry(tid: number): TaskCatalogRow | null;
   earlyListPackets(): number;
-  heldTaskEntry(tid: number): TaskListEntry | null;
+  heldTaskEntry(tid: number): TaskCatalogRow | null;
   heldTargetPacketComplete(): boolean | null;
   terminalPacketDelivered(): boolean;
   targetFrameOrder(): number | null;
@@ -94,7 +95,7 @@ function tasksListFrame(frame: ControlFrame | null): TaskListFrame | null {
 function taskEntry(
   frame: ControlFrame | null,
   tid: number,
-): TaskListEntry | null {
+): TaskCatalogRow | null {
   return tasksListFrame(frame)?.tasks.find((task) => task.tid === tid) ?? null;
 }
 
@@ -174,8 +175,10 @@ async function waitForPersistedForm(
       return (
         recorder
           .controls("create_task")
-          .some((frame) => frame.entry_point === entryPoint && frame.agent_name === agent) &&
-        drafts.at(-1)?.content === text
+          .some(
+            (frame) =>
+              frame.entry_point === entryPoint && frame.agent_name === agent,
+          ) && drafts.at(-1)?.content === text
       );
     })
     .toBe(true);
@@ -184,10 +187,11 @@ async function waitForPersistedForm(
 async function installInitialSnapshotHold(
   page: Page,
   targetTid: number,
+  holdAt: "catalog" | "details" = "catalog",
 ): Promise<InitialSnapshotHold> {
   const createRequests: number[] = [];
   const deleteRequests: number[] = [];
-  const earlyTaskEntries = new Map<number, TaskListEntry>();
+  const earlyTaskEntries = new Map<number, TaskCatalogRow>();
   const heldServerFrames: {
     message: SocketMessage;
     frame: ControlFrame | null;
@@ -209,75 +213,89 @@ async function installInitialSnapshotHold(
     throw new Error("WebSocket route was not installed");
   };
 
-  await page.routeWebSocket((url) => url.pathname === "/_/ws", (browserSocket) => {
-    socketConnections++;
-    const serverSocket = browserSocket.connectToServer();
+  await page.routeWebSocket(
+    (url) => url.pathname === "/_/ws",
+    (browserSocket) => {
+      socketConnections++;
+      const serverSocket = browserSocket.connectToServer();
 
-    const deliverServerFrame = (
-      serverFrame: (typeof heldServerFrames)[number],
-    ) => {
-      const list = tasksListFrame(serverFrame.frame);
-      if (list?.complete) deliveredTerminalPacket = true;
-      if (taskEntry(serverFrame.frame, targetTid))
-        deliveredTargetSnapshot = true;
-      if (state === "waiting" && list) {
-        ++earlyListPackets;
-        for (const entry of list.tasks) earlyTaskEntries.set(entry.tid, entry);
-      }
-      if (replaying) releasedFrameOrder.push(serverFrame.order);
-      browserSocket.send(serverFrame.message);
-    };
-
-    const relayServerFrame = (message: SocketMessage) => {
-      const serverFrame = {
-        message,
-        frame: parseControlFrame(message),
-        order: ++nextServerFrameOrder,
+      const deliverServerFrame = (
+        serverFrame: (typeof heldServerFrames)[number],
+      ) => {
+        const list = tasksListFrame(serverFrame.frame);
+        if (list?.complete) deliveredTerminalPacket = true;
+        if (taskEntry(serverFrame.frame, targetTid))
+          deliveredTargetSnapshot = true;
+        if (state === "waiting" && list) {
+          ++earlyListPackets;
+          for (const entry of list.tasks)
+            earlyTaskEntries.set(entry.tid, entry);
+        }
+        if (replaying) releasedFrameOrder.push(serverFrame.order);
+        browserSocket.send(serverFrame.message);
       };
-      if (replaying) {
-        deferredServerFrames.push(serverFrame);
-        return;
-      }
-      if (state === "holding") {
-        heldServerFrames.push(serverFrame);
-        heldFrameOrder.push(serverFrame.order);
-        return;
-      }
-      const targetEntry = taskEntry(serverFrame.frame, targetTid);
-      if (targetEntry) {
-        state = "holding";
-        heldTargetPacketComplete = tasksListFrame(serverFrame.frame)!.complete;
-        heldTargetFrameOrder = serverFrame.order;
-        heldServerFrames.push(serverFrame);
-        heldFrameOrder.push(serverFrame.order);
-        return;
-      }
-      deliverServerFrame(serverFrame);
-    };
 
-    browserSocket.onMessage((message) => {
-      const frame = parseControlFrame(message);
-      if (frame?.type === "create_task") createRequests.push(1);
-      if (frame?.type === "delete_task") deleteRequests.push(frame.tid ?? -1);
-      serverSocket.send(message);
-    });
-    serverSocket.onMessage(relayServerFrame);
+      const relayServerFrame = (message: SocketMessage) => {
+        const serverFrame = {
+          message,
+          frame: parseControlFrame(message),
+          order: ++nextServerFrameOrder,
+        };
+        if (replaying) {
+          deferredServerFrames.push(serverFrame);
+          return;
+        }
+        if (state === "holding") {
+          heldServerFrames.push(serverFrame);
+          heldFrameOrder.push(serverFrame.order);
+          return;
+        }
+        const targetEntry = taskEntry(serverFrame.frame, targetTid);
+        const holdTarget =
+          holdAt === "catalog"
+            ? targetEntry !== null
+            : serverFrame.frame?.type === "task_details" &&
+              serverFrame.frame.tid === targetTid;
+        if (holdTarget) {
+          state = "holding";
+          heldTargetPacketComplete =
+            tasksListFrame(serverFrame.frame)?.complete ?? null;
+          heldTargetFrameOrder = serverFrame.order;
+          heldServerFrames.push(serverFrame);
+          heldFrameOrder.push(serverFrame.order);
+          return;
+        }
+        deliverServerFrame(serverFrame);
+      };
 
-    release = () => {
-      if (state !== "holding")
-        throw new Error("Target tasks_list was not held");
-      state = "released";
-      replaying = true;
-      try {
-        while (heldServerFrames.length > 0)
-          deliverServerFrame(heldServerFrames.shift()!);
-        while (deferredServerFrames.length > 0)
-          deliverServerFrame(deferredServerFrames.shift()!);
-      } finally {
-        replaying = false;
-      }
-    };
-  });
+      browserSocket.onMessage((message) => {
+        const frame = parseControlFrame(message);
+        if (frame?.type === "create_task") createRequests.push(1);
+        if (frame?.type === "delete_task") deleteRequests.push(frame.tid ?? -1);
+        serverSocket.send(message);
+      });
+      serverSocket.onMessage(relayServerFrame);
+
+      release = () => {
+        if (state !== "holding")
+          throw new Error(
+            holdAt === "catalog"
+              ? "Target tasks_list was not held"
+              : "Target task_details was not held",
+          );
+        state = "released";
+        replaying = true;
+        try {
+          while (heldServerFrames.length > 0)
+            deliverServerFrame(heldServerFrames.shift()!);
+          while (deferredServerFrames.length > 0)
+            deliverServerFrame(deferredServerFrames.shift()!);
+        } finally {
+          replaying = false;
+        }
+      };
+    },
+  );
 
   return {
     createRequests,
@@ -620,14 +638,10 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
   await parentRow.click();
   await expect(page).toHaveURL(parentURL);
   expect(proxy.connectionCount()).toBe(initialSocketCount);
-  const loadingBanner = page.locator(
-    '.task-bar[data-connection="loading"]:visible',
+  await expect(page.locator(".session-loading:visible")).toHaveText(
+    "Loading session…",
   );
-  await expect(loadingBanner).toHaveCount(1);
-  await expect(loadingBanner.locator(".task-bar-agent")).toHaveAttribute(
-    "title",
-    "Loading…",
-  );
+  await expect(page.locator(".task-bar:visible")).toBeVisible();
   await expect(
     page.locator(".sidebar").getByText("Loading…", { exact: true }),
   ).toHaveCount(0);
@@ -715,7 +729,9 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
       tid: parentTid,
       child_count: 1,
     });
-    expect(focusedProxy.heldTaskEntry(parentTid)?.archived ?? false).toBe(false);
+    expect(focusedProxy.heldTaskEntry(parentTid)?.archived ?? false).toBe(
+      false,
+    );
     expect(focusedProxy.heldTaskEntry(childTid)).toMatchObject({
       tid: childTid,
       parent_tid: parentTid,
@@ -741,4 +757,41 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
   } finally {
     await focusedContext.close();
   }
+});
+
+test("ordinary composer saves a draft before focused task details arrive", async ({
+  page,
+  browser,
+  baseURL,
+  agentType,
+}) => {
+  const seedContext = await browser.newContext({ baseURL });
+  const seedPage = await seedContext.newPage();
+  await enterSession(seedPage);
+  const reply = "composer before details";
+  await sendMessage(seedPage, `reply with "${reply}"`);
+  await expect(assistantText(seedPage, reply).last()).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+  const tid = currentTaskTid(seedPage);
+  const targetURL = await taskURLFromSidebar(seedPage, tid);
+  await seedContext.close();
+
+  const recorder = installPassiveRecorder(page);
+  const proxy = await installInitialSnapshotHold(page, tid, "details");
+  await page.goto(targetURL);
+  await expect.poll(() => proxy.releaseState()).toBe("holding");
+  expect(proxy.targetSnapshotDelivered()).toBe(true);
+
+  const draft = "Typed while task details were held";
+  const input = page.locator(".input-textarea:visible");
+  await expect(input).toBeEnabled();
+  await input.fill(draft);
+  await expect
+    .poll(() => recorder.controls("set_draft", tid).at(-1)?.content)
+    .toBe(draft);
+
+  proxy.release();
+  await expect(assistantText(page, reply).last()).toBeVisible();
+  await expect(input).toHaveValue(draft);
 });

@@ -1,3 +1,4 @@
+import { taskStateFromFixture } from "./test-support/taskSnapshots";
 import { fieldsOfClass } from "./taskStateFields";
 import { isDeepStrictEqual } from "node:util";
 import { describe, expect, it } from "vitest";
@@ -12,7 +13,6 @@ import {
   enqueueHistoryRequest,
   reduceTaskEventIn,
   reduceUnconfirmedUserMessageIn,
-  taskStateFromEntry,
 } from "./taskFrames";
 import { replayInitialState, replayStream } from "./testing/replayStreams";
 import users from "./testing/user-reference-streams.json";
@@ -405,7 +405,7 @@ describe("resume equivalence", () => {
         agent_bound: true,
         child_count: 0,
       });
-      const catalog = taskStateFromEntry(entry, undefined, "catalog-task");
+      const catalog = taskStateFromFixture(entry, undefined, "catalog-task");
       const initial = local
         ? {
             ...catalog,
@@ -420,7 +420,7 @@ describe("resume equivalence", () => {
         ? undefined
         : transcriptState(
             bundle(
-              taskStateFromEntry(entry, undefined, "fresh-task"),
+              taskStateFromFixture(entry, undefined, "fresh-task"),
               merged,
               length,
             ),
@@ -431,14 +431,18 @@ describe("resume equivalence", () => {
         if (cut.partial) partial++;
         const prefix = bundle(initial, cut.prefix, cut.length);
         const live = checked(
-          taskStateFromEntry(
+          taskStateFromFixture(
             entry,
             checked(applyTaskControl(applyRows(prefix, cut.live), snapshot)),
             prefix.uuid,
           ),
         );
         const stash = stashOf(prefix)!;
-        const seeded = taskStateFromEntry(entry, undefined, stash.carried.uuid);
+        const seeded = taskStateFromFixture(
+          entry,
+          undefined,
+          stash.carried.uuid,
+        );
         const waiting = checked(seedRetainedTask(seeded, stash));
         const empty = { ...seeded, messages: [] };
         const resumed = checked(
@@ -518,7 +522,7 @@ describe("windowed resume equivalence", () => {
     "compares every retained cut of $name",
     ({ frames, cuts: windowsAt }) => {
       const initial = () =>
-        taskStateFromEntry(
+        taskStateFromFixture(
           taskListEntry({
             tid,
             alive: true,
@@ -617,7 +621,7 @@ it.each([
     child_count: 0,
     ...catalog,
   });
-  const seeded = taskStateFromEntry(entry, undefined, "orphan-task");
+  const seeded = taskStateFromFixture(entry, undefined, "orphan-task");
   const rows = [
     eventRow(0, { ...identitylessInit, ...stored }),
     eventRow(1, identitylessInit),

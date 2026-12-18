@@ -1763,6 +1763,8 @@ enum WsRequestType : string
 	mcp_toggle = "mcp_toggle",
 	@WireSemantics("The requested entry point must be available in the requested workspace.")
 	create_task = "create_task",
+
+	@WireSemantics("For a well-formed request targeting an existing task, task_details precedes task_history_start or task_history_resume, or the request_history error.")
 	request_history = "request_history",
 	locate_question_event = "locate_question_event",
 	@WireSemantics(`Ends this socket's live delivery for the task after its earlier
@@ -2194,7 +2196,7 @@ struct HistoryOutlineEntry
 	@JSONOptional string native_origin;
 }
 
-@WireSemantics(`A full request_history reply opens with task_history_start, then sends any sequenced replay frames, one task_state snapshot, and task_history_end. Buffered frames omitted from the replay can follow before subscription. A well-formed request whose replay fails receives one error with operation "request_history". Replies follow request order on the same socket for the task.`)
+@WireSemantics(`A full request_history reply sends task_details and task_history_start, then sends any sequenced replay frames, one task_state snapshot, and task_history_end. Buffered frames omitted from the replay can follow before subscription. A well-formed request whose replay fails receives one error with operation "request_history", preceded by task_details when the task exists. Replies follow request order on the same socket for the task.`)
 struct TaskHistoryStartMessage
 {
 	string type = "task_history_start";
@@ -2258,19 +2260,29 @@ struct TaskAttentionMessage
 	string notificationBody;
 }
 
-@WireSemantics(`The first packet contains unarchived non-importable roots plus the focus task's closure (the focused task, its ancestor chain, and its direct children) when focus names an existing task. Subsequent packets include remaining unarchived descendants of alive roots, other unarchived tasks, then all remaining tasks. Only the last packet has complete=true. Each tid appears once.`)
+@WireSemantics(`The first packet contains unarchived non-importable roots plus the focus task's closure (the focused task, its ancestor chain, and its direct children) when focus names an existing task. Subsequent packets include remaining unarchived descendants of alive roots, other unarchived tasks, then all remaining tasks. Only the last packet has complete=true. Each tid appears once. Catalog rows omit details, which are sent with history or a full task update.`)
 struct TasksListMessage
 {
 	string type = "tasks_list";
 	bool complete;
-	TaskListEntry[] tasks;
+	long draft_images_seq;
+	TaskCatalogRow[] tasks;
 }
 
-@WireSemantics("Full task snapshot upsert. During initial catalog delivery, task_updated can introduce a tid before its tasks_list row arrives; the later row carries the same or newer state.")
+@WireSemantics("Full task row and details upsert. During initial catalog delivery, task_updated can introduce a tid before its tasks_list row arrives; the later row carries the same or newer state.")
 struct TaskUpdatedMessage
 {
 	string type = "task_updated";
-	TaskListEntry task;
+	long draft_images_seq;
+	TaskCatalogRow task;
+	TaskDetails details;
+}
+
+struct TaskDetailsMessage
+{
+	string type = "task_details";
+	int tid;
+	TaskDetails details;
 }
 
 struct FocusHintMessage
@@ -2301,57 +2313,46 @@ enum TaskInputState : string
 	busy = "busy",
 }
 
-@WireSemantics("Omitted fields take their defaults. An omitted creator_tid keeps the previous creator.")
-struct TaskListEntry
+@WireSemantics("Omitted fields take their defaults. Draft launch settings are available from the row before history is requested.")
+struct TaskCatalogRow
 {
 	int tid;
-	@WireSemantics("The driver's native session or thread identifier used to resume the native session, such as a Claude session UUID. Empty until assigned by the agent.")
-	string agent_session_id = "";
+	@WireSemantics("The driver's native session or thread identifier used to resume the native session, such as a Claude session UUID. Omitted until assigned by the agent.")
+	@JSONOptional string agent_session_id;
+	TaskStatus status;
+	@JSONName("child_count") size_t childCount;
+	@JSONOptional int parent_tid;
+	@JSONOptional string relation_type;
+	@JSONOptional string workspace;
+	@JSONOptional string project_path;
+	@WireSemantics("When omitted, the launch directory equals project_path. An empty value means unavailable.")
+	@JSONOptional Nullable!string effective_cwd;
+	@JSONOptional string title;
+	@JSONOptional string task_type;
+	@JSONOptional bool agent_bound;
+	@WireSemantics("Why the task failed. Set while status is failed, or on an unaccepted draft whose last launch failed. Otherwise omitted. Persisted, so it survives reconnects and server restarts. Cleared when the task leaves failed or a new session starts. Tasks that failed before this field was persisted, and virtual resource tasks, have none.")
+	@JSONOptional string error;
+	@JSONOptional string entry_point;
+	@JSONOptional string agent_name;
+	@WireSemantics("Omitted while the task names a pool.")
+	@JSONOptional string driver;
+	@WireSemantics("The reason the task currently refuses image attachments. Omitted when accepted or unknown until the session reports its model. For Copilot it reflects the current model. The server re-checks at dispatch.")
+	@JSONOptional string image_input_unavailable;
+	@JSONOptional TaskOverrides overrides;
+	@JSONOptional bool archived;
+	@WireSemantics(`true while an archive/unarchive transition is in progress`)
+	@JSONOptional bool archiving;
 	@JSONOptional bool alive;
-	@JSONOptional TaskInputState input_state;
 	@JSONOptional bool resumable;
-	@JSONOptional bool browse_only;
-	bool agent_bound;
 	@JSONOptional bool first_submission_accepted;
 	@JSONOptional bool isProcessing;
 	@JSONOptional bool ending;
 	@JSONOptional bool end_requested;
-	@WireSemantics("Current Kill admission, including tasks that have not started a process. A task can be killable without a mapped session.")
-	bool canKill;
-	Nullable!string killScope;
-	@WireSemantics("The task's own persisted pause flag. Already paused tasks stay paused across restart. With --no-resume-tasks, eligible interrupted nonvirtual tasks start paused.")
-	bool paused;
-	@WireSemantics("The current reason Pause is unavailable, or null when there is no refusal reason. Virtual resources direct Pause to their owner. A live agent requires a freezable scope.")
-	@WireSemantics("A new Copilot session remains unavailable for Pause until its native ID is persisted.")
-	@WireSemantics("A fresh Claude session remains unavailable for Pause until both control initialization and native init complete; a resumed Claude session becomes available after control initialization.")
-	@WireSemantics("Queued pause availability updates publish after the queue or registry update completes unless a task snapshot already carried the new state.")
-	Nullable!string pause_unavailable;
-	@WireSemantics(`The reason the task currently refuses image attachments, or null when they are accepted or acceptance is unknown until the session reports its model. For Copilot it reflects the session's current model; it is advisory and the server re-checks at dispatch.`)
-	Nullable!string image_input_unavailable;
 	@JSONOptional bool needsAttention;
 	@JSONOptional bool hasPendingQuestion;
-	string notificationBody;
-	@JSONOptional string title;
-	@JSONOptional string workspace;
-	@JSONOptional string project_path;
-	@JSONOptional string effective_cwd;
-	@JSONOptional int parent_tid;
-	@JSONName("child_count") size_t childCount;
-	@JSONOptional string relation_type;
-	int creator_tid;
-	TaskStatus status;
-	@JSONOptional string task_type;
-	string entry_point;
-	@WireSemantics("The stored agent name. A draft can name a pool until its first message binds a member. A sub-task or successor binds its member before framing its first prompt.")
-	string agent_name;
-	@WireSemantics("Null while the task names a pool.")
-	Nullable!string driver;
-	Nullable!string runtime_driver;
-	Nullable!string usage_agent;
-	@JSONOptional string usage_model;
-	@JSONOptional bool archived;
-	@WireSemantics(`true while an archive/unarchive transition is in progress`)
-	@JSONOptional bool archiving;
+	@JSONOptional bool browse_only;
+	@WireSemantics("For resource-backed tasks, advances and broadcasts task_updated on: an accepted live mirror batch (sent before that batch's events), a live run settling, or—for Codex child routes—each live event (sent after the event and before its boundary patch). Applies whether or not the task's history is open; cold history loads, replays and diagnostics never advance it.")
+	@JSONOptional long last_active;
 	@WireSemantics("Composer text only. An omitted draft is empty.")
 	@JSONOptional string draft;
 	@WireSemantics("Persisted composer text revision. It never decreases.")
@@ -2359,21 +2360,36 @@ struct TaskListEntry
 	@WireSemantics("Full list of immutable sealed items, oldest first.")
 	@JSONOptional OutboxEntry[] outbox;
 	@WireSemantics("Composer images only. Sealed items carry their own images.")
-	DraftImageList draft_images;
-	@WireSemantics("Why the task failed. Set while status is failed, or on an unaccepted draft whose last launch failed. Otherwise null. Persisted, so it survives reconnects and server restarts. Cleared when the task leaves failed or a new session starts. Tasks that failed before this field was persisted, and virtual resource tasks, have none.")
-	string error;
-	long created_at;
-	@WireSemantics("For resource-backed tasks, advances and broadcasts task_updated on: an accepted live mirror batch (sent before that batch's events), a live run settling, or—for Codex child routes—each live event (sent after the event and before its boundary patch). Applies whether or not the task's history is open; cold history loads, replays and diagnostics never advance it.")
-	@JSONOptional long last_active;
-	TaskOverrides overrides;
+	@JSONOptional DraftImage[] draft_images;
+	@WireSemantics("The task's own persisted pause flag. Already paused tasks stay paused across restart. With --no-resume-tasks, eligible interrupted nonvirtual tasks start paused.")
+	@JSONOptional bool paused;
+	@WireSemantics("Current Kill admission, including tasks that have not started a process. A task can be killable without a mapped session.")
+	@JSONOptional bool canKill;
+	@JSONOptional string usage_agent;
+	@JSONOptional string usage_model;
+	@JSONOptional TaskCapabilities capabilities;
+	@JSONOptional TaskResourceKind resource_kind;
+	@JSONOptional string resource_id;
+	@JSONOptional bool resource_missing;
+	@JSONOptional string tool_use_id;
+}
+
+@WireSemantics("Task details replace the previous details for the task. Omitted fields take their defaults, except that an omitted creator_tid keeps the previous creator. A row-only update leaves the details in place.")
+struct TaskDetails
+{
+	@JSONOptional TaskInputState input_state;
+	@JSONOptional Nullable!ConditionWaitView condition_wait;
+	@JSONOptional string runtime_driver;
+	@WireSemantics("The current reason Pause is unavailable. Omitted when there is no refusal reason. Virtual resources direct Pause to their owner. A live agent requires a freezable scope.")
+	@WireSemantics("A new Copilot session remains unavailable for Pause until its native ID is persisted.")
+	@WireSemantics("Queued pause availability updates publish after the queue or registry update completes unless a task snapshot already carried the new state.")
+	@WireSemantics("A fresh Claude session remains unavailable for Pause until both control initialization and native init complete; a resumed Claude session becomes available after control initialization.")
+	@JSONOptional string pause_unavailable;
+	@JSONOptional string killScope;
+	@JSONOptional int creator_tid;
+	@JSONOptional long created_at;
 	@JSONOptional Nullable!(string[]) import_workspaces;
 	@JSONOptional ImportUnavailableReason import_unavailable_reason;
-	TaskCapabilities capabilities;
-	@JSONOptional TaskResourceKind resource_kind;
-	Nullable!string resource_id;
-	bool resource_missing;
-	Nullable!string tool_use_id;
-	@JSONOptional Nullable!ConditionWaitView condition_wait;
 }
 
 struct TaskTypesListMessage

@@ -1,6 +1,11 @@
 import {
-  taskListEntry,
+  deliverTaskList,
+  taskUpdateFixture,
+  type TaskSnapshotFixture,
+} from "./test-support/taskSnapshots";
+import {
   agentInfoEntry,
+  taskListEntry,
   taskCreatedMessage,
   draftUpdatedMessage,
 } from "./testFixtures/controlMessages";
@@ -16,11 +21,7 @@ import { Markdown } from "./components/Markdown";
 import { TaskRoutesContext } from "./components/TaskLink";
 import { TaskOrigin } from "./components/TaskOrigin";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
-import type {
-  AgnosticEvent,
-  ServerStatusMessage,
-  TaskListEntry,
-} from "./protocol";
+import type { AgnosticEvent, ServerStatusMessage } from "./protocol";
 import { buildTree } from "./sidebarLayout";
 import { linkView, sidebarRow } from "./taskProjections";
 import { TaskStore, type TaskReader } from "./taskStore";
@@ -218,9 +219,9 @@ function publishWorkspaces(backgroundProjectName?: string) {
 
 function taskEntry(
   id: number,
-  overrides: Partial<TaskListEntry> = {},
-): TaskListEntry {
-  return taskListEntry({
+  overrides: Partial<TaskSnapshotFixture> = {},
+): TaskSnapshotFixture {
+  return {
     capabilities: testTaskCapabilities,
     tid: id,
     title: `Task ${id}`,
@@ -236,7 +237,7 @@ function taskEntry(
     isProcessing: false,
     status: "active",
     ...overrides,
-  });
+  };
 }
 
 const referenceStreams = new Map<
@@ -267,7 +268,7 @@ function streamBackgroundDelta() {
 
 async function mountProjectTask(
   activeTid: number,
-  tasks: TaskListEntry[],
+  tasks: TaskSnapshotFixture[],
   backgroundProjectName?: string,
 ) {
   const app = await mountAppForRenderCounts(
@@ -284,16 +285,12 @@ async function mountProjectTask(
 }
 
 function publishProject(
-  tasks: TaskListEntry[],
+  tasks: TaskSnapshotFixture[],
   backgroundProjectName?: string,
 ) {
   publishWorkspaces(backgroundProjectName);
   publishServerStatus();
-  connection.onControlMessage({
-    type: "tasks_list",
-    complete: true,
-    tasks,
-  });
+  deliverTaskList(connection.onControlMessage, tasks, true);
 }
 
 function publishServerStatus(
@@ -410,19 +407,20 @@ it("isolates new-task composer keystrokes before and after draft creation", asyn
     expect(location.pathname).toBe(`/source/project/task/${tid}`);
     expect(connection.writeComposer).not.toHaveBeenCalled();
     await flushPublication(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: taskListEntry({
-          tid,
-          workspace: "source",
-          project_path: projectPath,
-          entry_point: "entry",
-          agent_name: "agent",
-          status: "pending",
-          draft: "",
-          draft_rev: 0,
-        }),
-      });
+      connection.onControlMessage(
+        taskUpdateFixture(
+          taskListEntry({
+            tid,
+            workspace: "source",
+            project_path: projectPath,
+            entry_point: "entry",
+            agent_name: "agent",
+            status: "pending",
+            draft: "",
+            draft_rev: 0,
+          }),
+        ),
+      );
     });
     const request = connection.writeComposer.mock.lastCall?.[0];
     const writeId = request?.correlation_id;
@@ -470,7 +468,7 @@ async function mountTranscript(
     streamLastAnswer = false,
     historyWindowStart = 0,
   }: {
-    tasks?: TaskListEntry[];
+    tasks?: TaskSnapshotFixture[];
     ask?: boolean;
     streamLastAnswer?: boolean;
     historyWindowStart?: number;
@@ -659,10 +657,7 @@ it("requests initial history when the task on the current URL first arrives", as
   expect(connection.requestHistory).not.toHaveBeenCalled();
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: taskEntry(tid),
-    });
+    connection.onControlMessage(taskUpdateFixture(taskEntry(tid)));
   });
 
   expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
@@ -685,10 +680,11 @@ it("canonicalizes the active task URL when its published project changes", async
   expect(takeCounts().AppContent).toBeGreaterThan(0);
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: taskEntry(tid, { project_path: backgroundProjectPath }),
-    });
+    connection.onControlMessage(
+      taskUpdateFixture(
+        taskEntry(tid, { project_path: backgroundProjectPath }),
+      ),
+    );
   });
 
   expect(store.index("panes")).toBe(panes);
@@ -760,10 +756,9 @@ it("requests initial history when a peer starts the active adopted draft", async
   expect(connection.requestHistory).not.toHaveBeenCalled();
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: { ...draft, status: "active", alive: true, draft: "" },
-    });
+    connection.onControlMessage(
+      taskUpdateFixture({ ...draft, status: "active", alive: true, draft: "" }),
+    );
   });
   expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
     tid,
@@ -792,10 +787,9 @@ it("opens the active persisted draft when it becomes eligible", async () => {
   expect(takeCounts().AppContent).toBeGreaterThan(0);
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: { ...draft, entry_point: "entry" },
-    });
+    connection.onControlMessage(
+      taskUpdateFixture({ ...draft, entry_point: "entry" }),
+    );
   });
 
   expect(location.pathname).toBe(`/source/project/task/${tid}`);
@@ -1078,10 +1072,9 @@ it("updates the active task title without rendering AppContent", async () => {
   expect(takeCounts().AppContent).toBeGreaterThan(0);
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: taskEntry(tid, { title: "Renamed active task" }),
-    });
+    connection.onControlMessage(
+      taskUpdateFixture(taskEntry(tid, { title: "Renamed active task" })),
+    );
   });
 
   expect(document.title).toBe("Renamed active task — CyDo");
@@ -1170,9 +1163,8 @@ it.each([
       });
       for (const id of [tid, backgroundTid, 44]) {
         const isDestination = id === 44;
-        connection.onControlMessage({
-          type: "task_updated",
-          task: taskListEntry({
+        connection.onControlMessage(
+          taskUpdateFixture({
             capabilities: testTaskCapabilities,
             tid: id,
             title: `Task ${id}`,
@@ -1187,7 +1179,7 @@ it.each([
             isProcessing: false,
             status: isDestination ? "completed" : "importable",
           }),
-        });
+        );
       }
     });
 
@@ -1530,10 +1522,11 @@ it("renders only the renamed sidebar row and its two transcript links", async ()
   tree.mockClear();
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: taskEntry(backgroundTid, { title: "Renamed", isProcessing: true }),
-    });
+    connection.onControlMessage(
+      taskUpdateFixture(
+        taskEntry(backgroundTid, { title: "Renamed", isProcessing: true }),
+      ),
+    );
   });
 
   expect(row.textContent).toContain("Renamed");
@@ -1590,10 +1583,9 @@ it("renders Sidebar once when a child completes and the completed subtasks fold"
   expect(takeCounts().Sidebar).toBeGreaterThan(0);
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: { ...child, alive: false, status: "completed" },
-    });
+    connection.onControlMessage(
+      taskUpdateFixture({ ...child, alive: false, status: "completed" }),
+    );
   });
 
   const summary = sidebarRow("subtasks:44");
@@ -1608,10 +1600,9 @@ it("renders Sidebar once when a child completes and the completed subtasks fold"
   expect(takeCounts()).toMatchObject({ Sidebar: 1, SidebarItem: 1 });
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: { ...unrelated, alive: false, status: "failed" },
-    });
+    connection.onControlMessage(
+      taskUpdateFixture({ ...unrelated, alive: false, status: "failed" }),
+    );
   });
   expect(
     sidebarRow("46")?.querySelector(".task-type-icon.failed"),
@@ -1639,10 +1630,9 @@ it("keeps a nested archive group in the parent task's project", async () => {
   expect(group()).toBeNull();
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: { ...child, archived: true },
-    });
+    connection.onControlMessage(
+      taskUpdateFixture({ ...child, archived: true }),
+    );
   });
   expect(chip()?.getAttribute("href")).toBe("/source/project/task/43");
   expect(group()?.textContent).toContain("Archive (1)");
@@ -1666,13 +1656,14 @@ it("updates sidebar glow, banner and title for background attention without rend
   expect(setup.MessageView).toBe(20);
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: taskEntry(backgroundTid, {
-        needsAttention: true,
-        isProcessing: true,
-      }),
-    });
+    connection.onControlMessage(
+      taskUpdateFixture(
+        taskEntry(backgroundTid, {
+          needsAttention: true,
+          isProcessing: true,
+        }),
+      ),
+    );
   });
 
   expect(row.classList.contains("attention")).toBe(true);
@@ -1737,10 +1728,9 @@ it("updates asking rows and summaries without rebuilding Sidebar for live questi
     [hidden, summary],
   ] as const) {
     await flushPublication(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: { ...task, hasPendingQuestion: true },
-      });
+      connection.onControlMessage(
+        taskUpdateFixture({ ...task, hasPendingQuestion: true }),
+      );
     });
     expect(element.classList.contains("asking")).toBe(true);
     expect(
@@ -1758,10 +1748,9 @@ it("updates asking rows and summaries without rebuilding Sidebar for live questi
     expect(sidebarList.getAttribute("data-glow-below")).toBe("asking");
 
     await flushPublication(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: { ...task, hasPendingQuestion: false },
-      });
+      connection.onControlMessage(
+        taskUpdateFixture({ ...task, hasPendingQuestion: false }),
+      );
     });
     expect(element.classList.contains("asking")).toBe(false);
     expect(observed.has(element)).toBe(false);
@@ -1982,10 +1971,9 @@ it("keeps chips draggable across an AskUserQuestion and refocuses the restored c
   const chip = root.querySelector<HTMLElement>(".suggestion-chip")!;
   expect(chip.getAttribute("aria-disabled")).toBe("false");
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: taskEntry(tid, { isProcessing: true }),
-    });
+    connection.onControlMessage(
+      taskUpdateFixture(taskEntry(tid, { isProcessing: true })),
+    );
     connection.onControlMessage({
       type: "ask_user_question",
       tid,
@@ -2082,10 +2070,9 @@ it("keeps chips draggable across an AskUserQuestion and refocuses the restored c
   expect(chip.getAttribute("aria-disabled")).toBe("true");
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: taskEntry(tid, { isProcessing: false }),
-    });
+    connection.onControlMessage(
+      taskUpdateFixture(taskEntry(tid, { isProcessing: false })),
+    );
   });
   expect(root.querySelector(".suggestion-chip")).toBe(chip);
   expect(chip.getAttribute("aria-disabled")).toBe("false");
@@ -2251,10 +2238,9 @@ it("updates the draft creator when the draft's keyed snapshot changes", async ()
   expect(takeCounts().DraftSessionView).toBeGreaterThan(0);
 
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: { ...draft, creator_tid: 44 },
-    });
+    connection.onControlMessage(
+      taskUpdateFixture({ ...draft, creator_tid: 44 }),
+    );
   });
 
   expect(
@@ -2304,23 +2290,23 @@ it("canonicalizes an ownership change even when route fields contain delimiters"
         },
       ],
     });
-    connection.onControlMessage({
-      type: "task_updated",
-      task: taskEntry(tid, {
-        workspace: alternateWorkspace,
-        project_path: oldPath,
-      }),
-    });
+    connection.onControlMessage(
+      taskUpdateFixture(
+        taskEntry(tid, {
+          workspace: alternateWorkspace,
+          project_path: oldPath,
+        }),
+      ),
+    );
   });
   expect(location.pathname).toBe(`/source/project/task/${tid}`);
   const previous = store.getByTid(tid)!;
   expect(previous.workspace).toBe(alternateWorkspace);
   expect(previous.projectPath).toBe(oldPath);
   await flushPublication(() => {
-    connection.onControlMessage({
-      type: "task_updated",
-      task: taskEntry(tid, { project_path: newPath }),
-    });
+    connection.onControlMessage(
+      taskUpdateFixture(taskEntry(tid, { project_path: newPath })),
+    );
   });
   const updated = store.getByTid(tid)!;
   expect(updated.uuid).toBe(previous.uuid);

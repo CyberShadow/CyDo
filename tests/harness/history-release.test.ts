@@ -21,7 +21,7 @@ harnessTest(
       agentType,
       'Please reply with "release-ready"',
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(assistantText(view, "release-ready")).toBeVisible();
     await waitForSettledTurnHistory(client, tid, agentType);
     const live = await client.waitFor("idle live session", () => {
@@ -68,6 +68,7 @@ harnessTest(
     const resumed = client.tasks.get(tid);
     assert.ok(resumed?.historyLoaded);
     assert.deepEqual(historyTexts(resumed), expected);
-    await expect(assistantText(view, "release-ready")).toBeVisible();
+    const restoredView = await taskView(client, tid);
+    await expect(assistantText(restoredView, "release-ready")).toBeVisible();
   },
 );

@@ -9,8 +9,13 @@ import {
   type ProbeView,
 } from "../../web/src/headless/locator";
 import type { HarnessClient } from "../../web/src/headless/client";
-import { follow, messageListView, taskView, welcomeView } from "../../web/src/headless/render";
-import type { TaskListEntry } from "../../web/src/protocol";
+import {
+  follow,
+  messageListView,
+  taskView,
+  welcomeView,
+} from "../../web/src/headless/render";
+import type { TaskCatalogRow } from "../../web/src/protocol";
 import { computeStatusClass } from "../../web/src/taskStatus";
 import {
   extractResultText,
@@ -51,7 +56,7 @@ import { fillComposer } from "../lib/session-lifecycle";
 async function reconnectAndRestore(client: HarnessClient, ...tids: number[]) {
   const cursor = client.frames.length;
   await client.reconnect();
-  const restored = new Map<number, TaskListEntry>();
+  const restored = new Map<number, TaskCatalogRow>();
   for (const frame of client.frames.slice(cursor)) {
     if (!("type" in frame) || frame.type !== "tasks_list") continue;
     for (const task of frame.tasks) restored.set(task.tid, task);
@@ -240,7 +245,7 @@ async function waitForChildWithTitle(
   parent: number,
   title: string,
 ) {
-  const row = sidebarTaskByLabel(taskView(client, parent), title);
+  const row = sidebarTaskByLabel(await taskView(client, parent), title);
   // master resume.spec.ts:233
   await expect(row).toBeVisible();
   const tid = Number(await row.getAttribute("data-tid"));
@@ -348,7 +353,7 @@ harnessTest(
       agentType,
       'Please reply with "restart-alive"',
     );
-    let view = taskView(client, tid);
+    let view = await taskView(client, tid);
     // master resume.spec.ts:297
     await expect(assistantText(view, "restart-alive")).toBeVisible();
     // master resume.spec.ts:300
@@ -442,7 +447,7 @@ harnessTest(
     const tid = await client.createTask(agentType, 'reply with "mcp-ready"');
     // master resume.spec.ts:366
     await expect(
-      assistantText(taskView(client, tid), "mcp-ready"),
+      assistantText(await taskView(client, tid), "mcp-ready"),
     ).toBeVisible();
     // The mcp-ready reply anchors the turn that must finish before restart.
     await client.waitForTurnIdle(tid);
@@ -492,7 +497,7 @@ harnessTest(
       "call task research call ask restart-interrupted-question",
     );
     const child = await waitForChild(client, parent);
-    let view = taskView(client, parent);
+    let view = await taskView(client, parent);
     // master resume.spec.ts:451
     await expect(view.locator('.sidebar-item[data-tid="2"]')).toBeVisible();
     // master resume.spec.ts:452
@@ -519,6 +524,7 @@ harnessTest(
     const beforeRestart = backend.pid;
     await restart(client, backend, parent, child);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
+    view = await taskView(client, parent);
     // master resume.spec.ts:464
     await expect(view.locator('.sidebar-item[data-tid="1"]')).toBeVisible();
     // master resume.spec.ts:465
@@ -621,11 +627,15 @@ harnessTest(
     const tid = await client.createTask(agentType, prompt);
     // master resume.spec.ts:515
     await expect(
-      taskView(client, tid).locator(".tool-call", { hasText: "sleep 20" }),
+      (await taskView(client, tid)).locator(".tool-call", {
+        hasText: "sleep 20",
+      }),
     ).toBeVisible();
     // strengthen: wait for the command-start marker before restarting
     await expect(
-      taskView(client, tid).locator(".tool-call", { hasText: command.started }),
+      (await taskView(client, tid)).locator(".tool-call", {
+        hasText: command.started,
+      }),
     ).toBeVisible();
     await command.waitForStart(client);
     assert.equal(
@@ -699,7 +709,7 @@ harnessTest(
         agentType,
         `run detached command mkfifo ${fifo} && read r < ${fifo}`,
       );
-      let view = taskView(client, tid);
+      let view = await taskView(client, tid);
       // master resume.spec.ts:557
       await expect(
         view.locator(".sidebar-item .task-type-icon.waiting"),
@@ -756,13 +766,13 @@ harnessTest(
     const child = await waitForChild(client, parent);
     // master resume.spec.ts:596
     await expect(
-      taskView(client, child).locator(".tool-call:visible", {
+      (await taskView(client, child)).locator(".tool-call:visible", {
         hasText: "sleep 10",
       }),
     ).toBeVisible();
     // strengthen: wait for the command-start marker before restarting
     await expect(
-      taskView(client, child).locator(".tool-call", {
+      (await taskView(client, child)).locator(".tool-call", {
         hasText: command.started,
       }),
     ).toBeVisible();
@@ -841,7 +851,9 @@ harnessTest(
     );
     // master resume.spec.ts:633
     await expect(
-      taskView(client, parent).locator(".sidebar-item:not(.sidebar-new-task)"),
+      (await taskView(client, parent)).locator(
+        ".sidebar-item:not(.sidebar-new-task)",
+      ),
     ).toHaveCount(3);
     // master resume.spec.ts:636
     await waitForRunningChild(client, parent, "Test task 1");
@@ -928,7 +940,9 @@ harnessTest(
       "Fast child",
     );
     await expect(
-      taskView(client, parent).locator(".sidebar-item:not(.sidebar-new-task)"),
+      (await taskView(client, parent)).locator(
+        ".sidebar-item:not(.sidebar-new-task)",
+      ),
     ).toHaveCount(3);
     await waitForPersistedCompletion(client, backend, fast);
     await waitForSettlement(client, fast);
@@ -959,18 +973,24 @@ harnessTest(
       'reply with "restart-parent-ready"',
     );
     await expect(
-      taskView(client, parent).locator('[data-testid="assistant-text"]', {
-        hasText: "restart-parent-ready",
-      }),
+      (await taskView(client, parent)).locator(
+        '[data-testid="assistant-text"]',
+        {
+          hasText: "restart-parent-ready",
+        },
+      ),
     ).toBeVisible();
     const answerer = await client.createTask(
       agentType,
       'reply with "restart-answerer-ready"',
     );
     await expect(
-      taskView(client, answerer).locator('[data-testid="assistant-text"]', {
-        hasText: "restart-answerer-ready",
-      }),
+      (await taskView(client, answerer)).locator(
+        '[data-testid="assistant-text"]',
+        {
+          hasText: "restart-answerer-ready",
+        },
+      ),
     ).toBeVisible();
     await client.createTask(
       agentType,
@@ -1072,7 +1092,7 @@ harnessTest(
     );
     // master resume.spec.ts:838
     await expect(
-      assistantText(taskView(client, parent), "parent-ready"),
+      assistantText(await taskView(client, parent), "parent-ready"),
     ).toBeVisible();
     const beforeRestart = backend.pid;
     client.disconnect();
@@ -1120,7 +1140,7 @@ harnessTest(
       agentType,
       'reply with "deferred-history-check"',
     );
-    let view = taskView(client, tid);
+    let view = await taskView(client, tid);
     // master resume.spec.ts:885
     await expect(assistantText(view, "deferred-history-check")).toBeVisible();
     // master resume.spec.ts:887
@@ -1210,7 +1230,9 @@ harnessTest(
     );
     // master resume.spec.ts:987
     await expect(
-      taskView(client, parent).locator(".sidebar-item:not(.sidebar-new-task)"),
+      (await taskView(client, parent)).locator(
+        ".sidebar-item:not(.sidebar-new-task)",
+      ),
     ).toHaveCount(3);
     // master resume.spec.ts:988
     await waitForRunningChild(client, parent, "Test task 1");
@@ -1294,29 +1316,33 @@ harnessTest(
 
     const killCursor = client.frames.length;
     client.killTask(tid, "task");
-    const deadTask = await client.waitFor("terminal killed task update", () =>
-      client.frames.slice(killCursor).flatMap((frame) =>
-        "type" in frame &&
-        frame.type === "task_updated" &&
-        frame.task.tid === tid &&
-        !frame.task.alive &&
-        frame.task.status === "failed"
-          ? [frame.task]
-          : [],
-      )[0],
+    const deadTask = await client.waitFor(
+      "terminal killed task update",
+      () =>
+        client.frames
+          .slice(killCursor)
+          .flatMap((frame) =>
+            "type" in frame &&
+            frame.type === "task_updated" &&
+            frame.task.tid === tid &&
+            !frame.task.alive &&
+            frame.task.status === "failed"
+              ? [frame.task]
+              : [],
+          )[0],
     );
 
     if (agentType === "pi") assert.equal(deadTask.resumable ?? false, false);
 
-    const view = messageListView(client, tid);
+    const view = await messageListView(client, tid);
     // The terminal task update can arrive before the history replay containing
     // the notice. Read the rendered history after that replay completes.
-    await client.reloadHistory(tid);
+    const reopened = await client.reloadHistory(tid);
     const notice = deadTask.resumable
       ? view.getByText("Conversation not saved", { exact: true })
       : view.getByText(
           "The agent stopped before it saved this conversation. " +
-            (deadTask.error
+            (reopened.error
               ? "The earlier prompt was not delivered."
               : "Your next message starts a new conversation without the earlier prompt."),
           { exact: true },

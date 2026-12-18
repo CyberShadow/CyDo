@@ -451,7 +451,7 @@ harnessTest(
         unlinkSync(gate);
       }
     }
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     // Codex discards the tool block when the interrupted turn is reloaded.
     if (agentType !== "codex") {
       // master continuation.spec.ts:250
@@ -639,7 +639,7 @@ harnessTest(
   {},
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, "call switchmode implement");
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     // master continuation.spec.ts:344
     await expect(
       view.locator(".result-divider.system-user-message", {
@@ -659,7 +659,7 @@ harnessTest(
   {},
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, "call switchmode plan");
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     // master continuation.spec.ts:363
     await expect(
       assistantText(view, "SwitchMode to plan successful."),
@@ -668,9 +668,10 @@ harnessTest(
     client.disconnect();
     await client.reconnect();
     await client.reloadHistory(tid);
+    const restoredView = await taskView(client, tid);
     // master continuation.spec.ts:369
     await expect(
-      view.locator(".result-divider.system-user-message", {
+      restoredView.locator(".result-divider.system-user-message", {
         hasText: "Mode switch: plan",
       }),
     ).toBeVisible();
@@ -986,7 +987,7 @@ async function expectNativeSubagentRequest(
     "blank",
   );
   await expect(
-    assistantText(taskView(client, tid), /^spawn child done$/),
+    assistantText(await taskView(client, tid), /^spawn child done$/),
   ).toBeVisible();
 
   const parent = captured().find((request) =>

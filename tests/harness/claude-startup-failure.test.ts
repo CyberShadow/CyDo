@@ -48,7 +48,7 @@ harnessTest(
     });
     await client.reloadHistory(tid);
 
-    const view = messageListView(client, tid);
+    const view = await messageListView(client, tid);
     const result = view.locator(".result-message");
     async function expectRefusal() {
       await expect(result).toHaveCount(1);

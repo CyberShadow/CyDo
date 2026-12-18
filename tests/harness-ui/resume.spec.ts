@@ -2,7 +2,7 @@ import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
 import type { ToolResultContent } from "../../web/src/types";
 import { requestPromptReader } from "../lib/outbox-requests";
-import type { TaskUpdatedMessage, TaskListEntry, TaskEventEnvelope, AgnosticEvent, ItemResultEvent } from "../../web/src/protocol";
+import type { TaskUpdatedMessage, TaskCatalogRow, TaskEventEnvelope, AgnosticEvent, ItemResultEvent } from "../../web/src/protocol";
 import type { Locator, Page } from "@playwright/test";
 import { execFileSync, execSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -441,7 +441,7 @@ test(
         try {
           const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type"> & Pick<TaskEventEnvelope, "tid">> & {
             event?: Partial<Pick<AgnosticEvent, "type"> & Pick<ItemResultEvent, "is_error" | "content" | "tool_result">>;
-            task?: Partial<Pick<TaskListEntry, "tid" | "status" | "isProcessing">>;
+            task?: Partial<Pick<TaskCatalogRow, "tid" | "status" | "isProcessing">>;
           };
           if (data.tid === 1 && data.event?.type === "turn/result") {
             ++parentTurnResults;

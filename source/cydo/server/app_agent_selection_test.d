@@ -1,9 +1,13 @@
 module cydo.server.app_agent_selection_test;
 
+version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
+
 version (unittest):
 
 import cydo.server.task_resources : ResourceDiscoveryOrigin;
 import cydo.server.task_creation : outsideWorkspaceReason;
+
+import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
@@ -56,7 +60,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildServerStatus, buildTaskEntry, buildTaskTypesList,
+	buildServerStatus, buildCatalogRow, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -220,7 +224,7 @@ unittest
 	assert(fixture.base.socket.sent.length == 1);
 	auto update = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]);
 	assert(update.type == "task_updated" && update.task.tid == fixture.tid
-		&& update.task.usage_agent.get == "target");
+		&& update.task.usage_agent == "target");
 }
 
 @("A started task refuses agent changes that cannot keep its native history")
@@ -485,7 +489,7 @@ unittest
 
 	string[] observed;
 	foreach (frame; fixture.socket.sent)
-		observed ~= jsonParse!TaskUpdatedMessage(frame).task.input_state;
+		observed ~= jsonParse!TaskUpdatedMessage(frame).details.input_state;
 	assert(observed == ["starting", "ready", "busy", "ready"], toJson(observed));
 }
 
@@ -507,14 +511,14 @@ unittest
 		task.installProcessQueue(new TaskProcessQueue((ProcessState) => stopped, ProcessState.Alive));
 
 		app.taskList.broadcastTaskUpdate(tid);
-		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.input_state == "ready");
+		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).details.input_state == "ready");
 		bool granted;
 		void onGrant() { granted = true; }
 		auto request = waitOnly ? runner.waitForTaskExit(tid, &onGrant) : runner.requestDead(tid, &onGrant);
 		request.ignoreResult();
 		assert(task.processQueue.deadPending && !task.ending && !granted);
 		assert(fixture.session.inputState == InputState.ready);
-		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.input_state == "busy");
+		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).details.input_state == "busy");
 
 		app.taskSessionRunner = new GatedSubmissionRunner(app, null);
 		stopped.fulfill(ProcessState.Dead);
@@ -1148,7 +1152,7 @@ unittest
 	assert(socket.sent.length == 2, toJson(socket.sent));
 	auto error = jsonParse!ErrorMessage(socket.sent[0]);
 	auto update = jsonParse!TaskUpdatedMessage(socket.sent[1]);
-	assert(update.task.tid == tid && update.task.import_workspaces.get.length == 0);
+	assert(update.task.tid == tid && update.details.import_workspaces.get.length == 0);
 	assert(error.tid == tid && error.message == outsideWorkspaceReason);
 	assert(app.tasks[tid].status == TaskStatus.importable && app.persistence.loadTasks() == rows);
 
@@ -1202,8 +1206,8 @@ unittest // A native session cannot switch to a pool. A draft can, without selec
 	assert(reply.notice.canFind("Effort" ~ reason) && reply.notice.canFind("Filesystem isolation" ~ reason),
 		reply.notice);
 	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]).task;
-	assert(snapshot.agent_name == "pool" && snapshot.driver.isNull);
-	assert(snapshot.usage_agent.isNull && snapshot.usage_model is null);
+	assert(snapshot.agent_name == "pool" && snapshot.driver is null);
+	assert(snapshot.usage_agent is null && snapshot.usage_model is null);
 	assert(snapshot.capabilities.send && snapshot.capabilities.draft && snapshot.capabilities.configure);
 	assert(fixture.task.overrides == TaskOverrides.init);
 	auto row = fixture.app.persistence.loadTasks()[0];
@@ -2570,7 +2574,7 @@ unittest
 	startCodexResourceTurnForTest(session.children[grandchild.id], "run");
 	auto task = &app.tasks[tid];
 	assert(task.isRunning(false));
-	auto entry = buildTaskEntry(*task, 0, false, false, task.projectPath, agent, "", false, 0, app.currentTaskCapabilities(*task), null);
+	auto entry = buildCatalogRow(*task, 0, false, task.projectPath, false, app.currentTaskCapabilities(*task));
 	assert(entry.status == "active" && entry.isProcessing);
 	assert(entry.capabilities.manage && !entry.capabilities.send && !entry.capabilities.stop);
 	auto row = app.persistence.loadTasks().find!(row => row.tid == tid)[0];
@@ -2595,6 +2599,7 @@ unittest
 	int reads, invalidations;
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
@@ -2736,6 +2741,7 @@ unittest
 	int reads;
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
@@ -3410,6 +3416,7 @@ unittest
 	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: (int tid) => TaskHistoryResolution.access(

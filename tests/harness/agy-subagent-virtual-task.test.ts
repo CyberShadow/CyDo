@@ -31,20 +31,20 @@ async function expectHistory(
   prompt: string,
   reply: string
 ) {
-  const view = taskView(client, tid);
+  const view = await taskView(client, tid);
   const promptRow = view.locator(".user-message", { hasText: prompt });
   await expect(promptRow).toHaveCount(1);
   await expect(promptRow).toBeVisible();
   await expect(assistantText(view, reply)).toBeVisible();
 }
 
-function expectSubagentLink(
+async function expectSubagentLink(
   client: HarnessClient,
   parentTid: number,
   childTid: number
 ) {
   return expect(
-    taskView(client, parentTid).locator('[data-testid="agy-subagent-open"]')
+    (await taskView(client, parentTid)).locator('[data-testid="agy-subagent-open"]')
   ).toHaveAttribute("href", `/task/${childTid}`);
 }
 
@@ -64,14 +64,14 @@ async function expectCommandResult(
       )
   );
   assert.equal(client.toolBlocks(tid, "agy/run_command").length, 1);
-  const result = taskView(client, tid).locator('[data-testid="tool-result"]');
+  const result = (await taskView(client, tid)).locator('[data-testid="tool-result"]');
   await expect(result).toHaveCount(1);
   await expect(result).toContainText(output);
 }
 
 async function expectOwnerIdle(client: HarnessClient, tid: number) {
   await expect(
-    assistantText(taskView(client, tid), "spawn child done")
+    assistantText(await taskView(client, tid), "spawn child done")
   ).toBeVisible();
   await client.waitForTurnIdle(tid, (task) => task.alive);
 }

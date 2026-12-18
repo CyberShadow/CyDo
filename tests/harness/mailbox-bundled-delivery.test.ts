@@ -106,7 +106,7 @@ async function expectMultipart(
   second: string,
   askerTids?: [number, number]
 ) {
-  const list = currentMessageList(taskView(client, tid));
+  const list = currentMessageList(await taskView(client, tid));
   const bundle = list.locator(".multipart-user-message");
   assert.equal(await bundle.count(), 1, "Expected one multipart user message");
   const parts = bundle.locator(".user-content-items > .system-user-message");
@@ -228,7 +228,7 @@ harnessTest(
             diagnostic
           );
 
-          const list = currentMessageList(taskView(replay, receiver));
+          const list = currentMessageList(await taskView(replay, receiver));
           await expect(list.locator(".multipart-user-message")).toHaveCount(0);
           const rows = list.locator(".message-wrapper");
           const rowCount = await rows.count();

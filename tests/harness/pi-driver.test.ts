@@ -405,7 +405,7 @@ async function reply(client: HarnessClient, tid: number, text: string) {
 
 async function expectReply(client: HarnessClient, tid: number, text: string) {
   await expect(
-    messageListView(client, tid)
+    (await messageListView(client, tid))
       .locator('[data-testid="assistant-text"]')
       .getByText(text, { exact: true }),
   ).toBeVisible();
@@ -936,7 +936,7 @@ harnessTest(
       rejection.error ?? "",
       /native history in a different location/,
     );
-    assert.equal(client.tasks.get(main)!.agentName, "pi");
+    assert.equal((await client.waitForTaskDetails(main)).agentName, "pi");
 
     const altHistory = await restartedHistory(client, backend, alt);
     const rows = transcript(altHistory);
@@ -1390,7 +1390,7 @@ harnessTest(
     );
     for (const prompt of steers) {
       await expect(
-        messageListView(client, tid).locator(".user-message", {
+        (await messageListView(client, tid)).locator(".user-message", {
           hasText: prompt,
         }),
       ).toBeVisible();

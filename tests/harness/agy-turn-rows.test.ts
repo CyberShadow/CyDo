@@ -3,7 +3,7 @@ import { messageListView, taskView } from "../../web/src/headless/render";
 import { harnessTest } from "../lib/harness";
 import { endTask } from "../lib/session-lifecycle";
 
-type RowView = ReturnType<typeof taskView> | ReturnType<typeof messageListView>;
+type RowView = Awaited<ReturnType<typeof taskView>>;
 
 async function assertRows(view: RowView) {
   const rows = view.locator(".message.assistant-message");
@@ -42,7 +42,7 @@ harnessTest(
     client.sendMessage(tid, "run command echo agy-rows");
     await client.waitForTurnIdle(tid, () => countDoneBlocks(tid) >= 2);
 
-    await assertRows(taskView(client, tid));
+    await assertRows(await taskView(client, tid));
 
     const beforeEnd = client.frames.length;
     await endTask(client, tid);
@@ -58,6 +58,6 @@ harnessTest(
     );
     await client.waitForHistory();
 
-    await assertRows(messageListView(client, tid));
+    await assertRows(await messageListView(client, tid));
   },
 );

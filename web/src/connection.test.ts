@@ -111,7 +111,12 @@ function emitVisibilityChange() {
 }
 
 function tasksList(complete: unknown, tasks: unknown = []) {
-  return JSON.stringify({ type: "tasks_list", complete, tasks });
+  return JSON.stringify({
+    type: "tasks_list",
+    complete,
+    draft_images_seq: 0,
+    tasks,
+  });
 }
 
 function taskEvent(tid: number) {
@@ -698,7 +703,7 @@ describe("Connection client behavior", () => {
     expect(onStatus).toHaveBeenCalledExactlyOnceWith("connected");
     expect(onControl.mock.calls).toEqual([
       [matchingServerStatus],
-      [{ type: "tasks_list", complete: true, tasks: [] }],
+      [{ type: "tasks_list", complete: true, draft_images_seq: 0, tasks: [] }],
     ]);
     expect(onMismatch).toHaveBeenCalledOnce();
   });

@@ -1,5 +1,6 @@
 module cydo.web.session_delivery_test;
 
+version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner;
 
 version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
@@ -388,6 +389,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				normalizeKnownSystemMessageMeta: (string event, int tid) => event,
 				sendToSubscribed: &hub.sendToSubscribed,
 				subscribe: &hub.subscribe,
+				sendTaskDetails: (Client socket, int tid) => hub.sendTo(socket, taskDetailsFrameForTest(tid)),
 				taskState: (int tid) => TaskStateMessage(tid: tid),
 			));
 			addTestClient(hub, ws);
@@ -597,8 +599,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				auto announcement = jsonParse!ReloadProbe(ws.sent[0]);
 				assert(announcement.type == "task_reload" && announcement.tid == 2 && announcement.reason == TaskReloadReason.exit);
 				pipeline.handleRequestHistory(ws.client, 2);
-				assert(ws.sent.length == 4);
-				assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).tid == 2);
+				assert(ws.sent.length == 5);
+				assert(jsonParse!TaskHistoryStartMessage(ws.sent[2]).tid == 2);
 			}
 			if (probe.restartDuringDiskScan)
 			{
@@ -1252,7 +1254,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import cydo.foundation.client : Client;
 	import cydo.web.client_hub : ClientHub, addTestClient;
 	import cydo.protocol : HistoryOperations;
-	import cydo.web.snapshots : buildTaskEntry;
+	import cydo.web.snapshots : buildCatalogRow;
+	import cydo.protocol : ImportUnavailableReason;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.tasks.model : Watermark, parseRawTaskEnvelope, watermarkFromPath;
 	import cydo.protocol : TaskHistoryEndMessage, TaskHistoryStartMessage;
@@ -1299,7 +1302,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 			publications ~= status == "failed" ? "status:failed:" ~ failureText ~ ":" ~ resultText : "status:" ~ status;
 		},
 		publishSnapshot: (int tid) {
-			auto entry = buildTaskEntry(*task, 0, runner.taskAlive(tid), false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null);
+			auto entry = buildCatalogRow(*task, 0, false, task.projectPath, false);
 			publications ~= "snapshot:" ~ cast(string) task.status
 				~ ":" ~ task.failureText ~ ":" ~ task.resultText
 				~ (entry.agent_bound ? ":bound" : ":unbound")
@@ -1338,6 +1341,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		historyOperations: (int tid, Agent agent) => HistoryOperations.init,
 		broadcastHistoryOperations: (int tid) {},
 		normalizeKnownSystemMessageMeta: (string event, int tid) => event,
+		sendTaskDetails: (Client socket, int tid) => hub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		taskState: (int tid) => TaskStateMessage(tid: tid),
 		makeTaskDiagnosticEventJson: (string subject, string body) =>
 			toJson(TaskDiagnosticEvent("cydo/task_diagnostic",
@@ -1525,11 +1529,11 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		auto start = ws.sent.length;
 		historyPipeline.handleRequestHistory(ws.client, 1);
 		auto frames = ws.sent[start .. $];
-		assert(frames.length == 4);
-		assert(jsonParse!TaskHistoryStartMessage(frames[0]).type == "task_history_start");
+		assert(frames.length == 5);
+		assert(jsonParse!TaskHistoryStartMessage(frames[1]).type == "task_history_start");
 		assert(jsonParse!TaskHistoryEndMessage(frames[$ - 1]).type == "task_history_end");
 		assert(task.history.length == 1);
-		auto event = parseRawTaskEnvelope(frames[1]).event;
+		auto event = parseRawTaskEnvelope(frames[2]).event;
 		assert(event == parseRawTaskEnvelope(cast(string) task.history[0].toGC()).event);
 		return event;
 	}
@@ -1892,7 +1896,7 @@ version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown 
 	import cydo.agent.drivers.codex.rpc : ThreadUnsubscribeParams;
 	import cydo.agent.session : NativeRunView;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.web.snapshots : buildTaskEntry;
+	import cydo.web.snapshots : buildCatalogRow;
 	import cydo.domain.tasks.model : TaskData, Watermark;
 	import cydo.protocol : TaskStatus;
 	import cydo.agent.contract : TaskResource;
@@ -1967,7 +1971,7 @@ version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown 
 	assert(f.connection.sentMessages.length == 0);
 
 	f.status("child", "active");
-	assert(buildTaskEntry(child, 0, false, false, child.projectPath, agent, "", false, 0, TaskCapabilities.init, null).status == "active");
+	assert(buildCatalogRow(child, 0, false, child.projectPath, false).status == "active");
 
 	CodexSession replacement;
 	final switch (path)
@@ -1996,7 +2000,7 @@ version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown 
 	}
 	drainNextTicksAndDueTimers();
 	assert(f.server.dead);
-	auto entry = buildTaskEntry(child, 0, false, false, child.projectPath, agent, "", false, 0, TaskCapabilities.init, null);
+	auto entry = buildCatalogRow(child, 0, false, child.projectPath, false);
 	assert(releases == 1 && entry.status == "completed" && !entry.isProcessing);
 	assert(runner.sessionForTask(ownerTask.tid) is replacement);
 	foreach (id; ["owner", "child", "grandchild"])

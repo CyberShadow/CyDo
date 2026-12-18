@@ -1,6 +1,10 @@
 module cydo.server.app_yield_gates_turn_completion_test;
 
+version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
+
 version (unittest):
+
+import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
@@ -53,7 +57,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildServerStatus, buildTaskEntry, buildTaskTypesList,
+	buildServerStatus, buildCatalogRow, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -1102,7 +1106,7 @@ unittest
 	assert(parentRow.resourceId == "parent" && parentRow.parentTid == owner);
 	assert(childRow.resourceToolUseId == "tool-child" && parentRow.resourceToolUseId == "tool-parent");
 	assert(app.tasks[tids[0]].parentTid == tids[1] && app.tasks[tids[1]].parentTid == owner);
-	assert(buildTaskEntry(app.tasks[tids[0]], 0, false, false, app.tasks[tids[0]].projectPath, null, null, false, 0, TaskCapabilities.init, null)
+	assert(buildCatalogRow(app.tasks[tids[0]], 0, false, app.tasks[tids[0]].projectPath, false, TaskCapabilities.init)
 		.tool_use_id == childRow.resourceToolUseId);
 
 	import std.exception : collectException;
@@ -1385,10 +1389,10 @@ unittest
 	discovery.runId = "child-run";
 	auto tid = app.taskResources.allocate(owner, [discovery])[0];
 	auto task = &app.tasks[tid];
-	auto entry = buildTaskEntry(*task, 0, false, false, task.projectPath, null, "", false, 0, TaskCapabilities.init, null);
+	auto entry = buildCatalogRow(*task, 0, false, task.projectPath, false, TaskCapabilities.init);
 	assert(entry.status == "active" && entry.isProcessing);
 	assert(!entry.alive && !entry.resumable);
-	assert(entry.resource_kind == discovery.resource.kind && entry.resource_id.get == discovery.resource.id);
+	assert(entry.resource_kind == discovery.resource.kind && entry.resource_id == discovery.resource.id);
 	auto row = app.persistence.loadTasks().find!(row => row.tid == tid)[0];
 	assert(row.status == "completed" && task.status == TaskStatus.completed);
 	assert(row.agentSessionId.length == 0 && row.worktreeTid == 0);
@@ -1451,7 +1455,7 @@ unittest
 		NativeHistoryProfile(AgentDriver.codex));
 	f.status(resource.id, "active");
 	auto tid = app.taskResources.allocate(owner, [discovery])[0];
-	auto entry = buildTaskEntry(app.tasks[tid], 0, false, false, app.tasks[tid].projectPath, f.agent, "", false, 0, app.currentTaskCapabilities(app.tasks[tid]), null);
+	auto entry = buildCatalogRow(app.tasks[tid], 0, false, app.tasks[tid].projectPath, false, app.currentTaskCapabilities(app.tasks[tid]));
 	assert(entry.status == "active" && entry.isProcessing && !entry.capabilities.fork);
 	foreach (target; [claudeTid, claudeOwner, tid, owner])
 	{
@@ -1726,6 +1730,7 @@ unittest
 		NativeHistoryProfile(AgentDriver.claude, root));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
@@ -1815,6 +1820,7 @@ unittest
 		NativeHistoryProfile(AgentDriver.claude, root));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
@@ -1916,6 +1922,7 @@ unittest
 		NativeHistoryProfile(AgentDriver.claude, root));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
@@ -2086,6 +2093,7 @@ unittest
 		NativeHistoryProfile(AgentDriver.claude, root));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
@@ -2249,6 +2257,7 @@ unittest
 			NativeHistoryProfile(AgentDriver.claude, root));
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			sendTo: &app.clientHub.sendTo,
+			sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 			clientConnected: &app.clientHub.isConnected,
 			subscribers: (int) => cast(Client[]) null,
 			getTask: &app.lookupTask,
@@ -2355,6 +2364,7 @@ unittest
 
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
@@ -2535,6 +2545,7 @@ unittest
 		void delegate(ref TaskHistoryResolution) afterProbe;
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			sendTo: &app.clientHub.sendTo,
+			sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 			clientConnected: &app.clientHub.isConnected,
 			subscribers: &app.clientHub.subscribers,
 			recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
@@ -2773,7 +2784,7 @@ unittest
 			app.taskResources.testIndex = null;
 			app.taskResources.initializeLoaded();
 			import cydo.web.snapshots : buildTasksList;
-			auto packet = buildTasksList(app.taskList.buildCurrentTaskListRows(app.tasks.keys, fixture.socket.client), true);
+			auto packet = buildTasksList(app.taskList.buildCurrentTaskListRows(app.tasks.keys, fixture.socket.client), true, 0);
 			assert(app.tasks[tid].resourceMissing);
 			assert(jsonParse!TasksListMessage(packet).tasks.any!(entry =>
 				entry.tid == tid && entry.resource_missing));
@@ -3124,10 +3135,10 @@ unittest
 		assert(access.path == ownerAccess.path && access.byteLimit.get == markers[i].offset);
 		fixture.socket.sent.length = 0;
 		app.handleWsMessage(fixture.socket.client, format!`{"type":"request_history","tid":%d,"max_events":1}`(tid));
-		auto header = jsonParse!TaskHistoryStartMessage(fixture.socket.sent[0]);
+		auto header = jsonParse!TaskHistoryStartMessage(fixture.socket.sent[1]);
 		assert(header.type == "task_history_start" && header.tid == tid);
 		assert(header.window_start > 0 && header.total < header.history_length);
-		assert(fixture.socket.sent.length == header.total + 3); // Start, operations, end.
+		assert(fixture.socket.sent.length == header.total + 4); // Details, start, state, end.
 		assert(fixture.socket.sent[$ - 1] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
 
 		assert(rewindSourceHost(view.history, markers[i].source) == size_t.max);
@@ -3163,7 +3174,7 @@ unittest
 		assert(reference.history.length > 0 && view.history.length == reference.history.length);
 		assert(header.history_length == reference.history.length);
 		size_t next = header.window_start;
-		foreach (payload; fixture.socket.sent[1 .. 1 + header.total])
+		foreach (payload; fixture.socket.sent[2 .. 2 + header.total])
 		{
 			auto frame = jsonParse!TaskEventSeqEnvelope(payload);
 			assert(frame.tid == tid && frame.seq >= 0 && frame.seq < reference.history.length);
@@ -3209,6 +3220,7 @@ unittest
 	task.history.reset(watermarkFromPath(access.path));
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
@@ -3615,6 +3627,7 @@ unittest
 	assert(app.resolveTaskHistory(owner).requireAccess().agent is agent);
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
@@ -3717,6 +3730,7 @@ unittest
 	app.runtimeState.testAgentsByName["claude"] = agent;
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
@@ -3838,6 +3852,7 @@ unittest
 		TaskHistoryResolution.access(HistoryAccess(agent, profile, task.agentSessionId, path)));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
@@ -4008,6 +4023,7 @@ unittest
 		TaskHistoryResolution.access(HistoryAccess(agent, profile, task.agentSessionId, path)));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
@@ -4387,6 +4403,7 @@ unittest
 		NativeHistoryProfile(AgentDriver.claude, root));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		subscribers: &app.clientHub.subscribers,
 		isSubscribed: &app.clientHub.isSubscribed,

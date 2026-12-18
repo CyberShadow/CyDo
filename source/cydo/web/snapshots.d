@@ -17,24 +17,78 @@ import cydo.domain.tasks.model : TaskData, stdTimeToUnixMillis, taskArchiveState
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName,
 	resolveModelClass, isInteractive;
 
-import cydo.protocol : ConditionWaitView, TaskResourceKind, DraftImageList, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage, AgentInfoEntry, AgentsListMessage, Notice, NoticesListMessage, ProjectTaskTypesListMessage, TaskListEntry, TaskTypesListMessage, TasksListMessage, ImportUnavailableReason, TaskInputState, TaskStatus;
+import cydo.protocol : TaskResourceKind, ConditionWaitView, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage, AgentInfoEntry, AgentsListMessage, Notice, NoticesListMessage, ProjectTaskTypesListMessage, TaskCatalogRow, TaskDetails, TaskTypesListMessage, TasksListMessage, ImportUnavailableReason, TaskInputState, TaskStatus;
 import cydo.runtime.config : CydoConfig, configPath, configWorkspaceName;
 import cydo.agent.session : InputState;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
 import cydo.protocol.fingerprint : serverProtocolFingerprint;
 import cydo.protocol : HeicConversionStatus, ServerAgenticConfigUi, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, TaskCapabilities, serverPathPrefix;
 
-TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
-	bool canKill, string effectiveCwd, Agent agent, string usageAgent, bool nonOfferBrowseOnly, long draftImagesSeq, TaskCapabilities capabilities, string imageInputUnavailable,
-	string killScope = null, Nullable!(string[]) importWorkspaces = Nullable!(string[]).init,
-	ImportUnavailableReason importUnavailableReason = ImportUnavailableReason.none, Agent runtimeAgent = null, string usageModel = null, string pauseUnavailable = null,
+private string omitEmpty(string value)
+{
+	return value.length ? value : null;
+}
+
+TaskCatalogRow buildCatalogRow(ref TaskData td, size_t childCount, bool alive,
+	string effectiveCwd, bool browseOnly, TaskCapabilities capabilities = TaskCapabilities.init,
+	bool canKill = false, string usageAgent = null, string usageModel = null,
+	string driver = null, string imageInputUnavailable = null)
+{
+	auto runningResource = td.resource.isVirtual && td.isRunning(alive);
+	return TaskCatalogRow(
+		tid: td.tid,
+		agent_session_id: omitEmpty(td.agentSessionId),
+		status: runningResource ? TaskStatus.active : td.status,
+		childCount: childCount,
+		parent_tid: td.parentTid,
+		relation_type: omitEmpty(td.relationType),
+		workspace: omitEmpty(td.workspace),
+		project_path: omitEmpty(td.projectPath),
+		// Explicit empty means unavailable, while absence uses the project path.
+		effective_cwd: effectiveCwd == td.projectPath ? Nullable!string.init : Nullable!string(effectiveCwd.length ? effectiveCwd : ""),
+		title: omitEmpty(td.title),
+		task_type: omitEmpty(td.taskType),
+		agent_bound: td.agentBound,
+		error: omitEmpty(td.failureText),
+		entry_point: omitEmpty(td.entryPoint),
+		agent_name: omitEmpty(td.agentName),
+		driver: omitEmpty(driver),
+		image_input_unavailable: omitEmpty(imageInputUnavailable),
+		overrides: td.overrides,
+		archived: td.archiving ? td.archivingTo : td.archived,
+		archiving: td.archiving,
+		alive: alive,
+		resumable: td.agentSessionId.length > 0 && !alive && td.status != TaskStatus.importable && td.status != TaskStatus.sleeping,
+		first_submission_accepted: td.firstSubmissionAccepted,
+		isProcessing: td.processing || runningResource,
+		ending: td.ending,
+		end_requested: td.turns.endRequested,
+		needsAttention: td.needsAttention,
+		hasPendingQuestion: td.hasPendingQuestion,
+		browse_only: browseOnly,
+		last_active: stdTimeToUnixMillis(td.lastActive),
+		draft: omitEmpty(td.draft),
+		draft_rev: td.draftRev,
+		outbox: td.outboxEntries(),
+		draft_images: td.draftImages.dup,
+		paused: td.paused,
+		canKill: canKill,
+		usage_agent: omitEmpty(usageAgent),
+		usage_model: omitEmpty(usageModel),
+		capabilities: capabilities,
+		resource_kind: td.resource.kind,
+		resource_id: omitEmpty(td.resource.id),
+		resource_missing: td.resourceMissing,
+		tool_use_id: omitEmpty(td.resourceToolUseId));
+}
+
+TaskDetails buildTaskDetails(ref TaskData td,
+	Nullable!(string[]) importWorkspaces, ImportUnavailableReason importUnavailableReason,
+	string runtimeDriver = null, string pauseUnavailable = null, string killScope = null,
 	Nullable!InputState sessionInput = Nullable!InputState.init, bool sessionEnding = false)
 {
-	assert(importWorkspaces.isNull == (td.status != "importable"));
-	const browseOnly = importWorkspaces.isNull ? nonOfferBrowseOnly : importWorkspaces.get.length == 0;
-	auto driver = agent is null ? null : to!string(agent.driver);
-	auto runningResource = td.resource.isVirtual && td.isRunning(alive);
-	const inputState = sessionInput.isNull ? TaskInputState.stopped
+	assert(importWorkspaces.isNull == (td.status != TaskStatus.importable));
+	auto inputState = sessionInput.isNull ? TaskInputState.stopped
 		: sessionEnding ? TaskInputState.busy : sessionInput.get.to!string.to!TaskInputState;
 	Nullable!ConditionWaitView conditionWait;
 	if (!td.conditionWait.isNull)
@@ -47,74 +101,71 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 			state.spec.intervalSeconds, state.startedAt, deadline, state.lastCheckAt,
 			state.nextCheckAt, state.checking, state.checkCount, state.consecutiveErrors, state.lastCheck);
 	}
-	return TaskListEntry(td.tid, td.agentSessionId.length ? td.agentSessionId : "", alive, inputState,
-		td.agentSessionId.length > 0 && !alive && td.status != "importable" && td.status != TaskStatus.sleeping,
-		browseOnly, td.agentBound, td.firstSubmissionAccepted,
-		td.processing || runningResource, td.ending, td.turns.endRequested, canKill, Nullable!string(killScope), td.paused, Nullable!string(pauseUnavailable), Nullable!string(imageInputUnavailable), td.needsAttention, td.hasPendingQuestion, td.notificationBody,
-		td.title, td.workspace, td.projectPath, effectiveCwd, td.parentTid, childCount, td.relationType,
-		td.creatorTid, runningResource ? TaskStatus.active : td.status,
-		td.taskType, td.entryPoint, td.agentName, Nullable!string(driver), Nullable!string(runtimeAgent is null ? null : to!string(runtimeAgent.driver)), Nullable!string(usageAgent), usageModel,
-		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, td.draftRev, td.outboxEntries(), DraftImageList(td.draftImages.dup, draftImagesSeq), td.failureText,
-		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides,
-		importWorkspaces, importUnavailableReason, capabilities, td.resource.kind, Nullable!string(td.resource.id), td.resourceMissing, Nullable!string(td.resourceToolUseId), conditionWait);
+	return TaskDetails(inputState, conditionWait, omitEmpty(runtimeDriver),
+		omitEmpty(pauseUnavailable), omitEmpty(killScope),
+		td.creatorTid, stdTimeToUnixMillis(td.createdAt),
+		// Explicit empty means an import offer has no eligible destinations.
+		importWorkspaces, importUnavailableReason);
 }
 
 @("Task snapshots preserve pause state and the live pause refusal reason")
 unittest
 {
-	import std.json : JSONType, parseJSON;
-
 	auto task = TaskData(1, "local", "/workspace/project");
 	task.paused = true;
-	auto dormant = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null);
-	assert(dormant.paused && parseJSON(toJson(dormant))["pause_unavailable"].type == JSONType.null_);
+	auto dormant = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none);
+	assert(buildCatalogRow(task, 0, false, task.projectPath, false).paused && dormant.pause_unavailable is null);
 
 	task.paused = false;
 	enum reason = "Task is starting";
-	auto starting = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null,
+	auto starting = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none,
 		pauseUnavailable: reason);
-	assert(!starting.paused && parseJSON(toJson(starting))["pause_unavailable"].str == reason);
+	assert(!buildCatalogRow(task, 0, true, task.projectPath, false).paused && starting.pause_unavailable == reason);
 }
 
 unittest
 {
-	import std.json : parseJSON;
-
 	auto task = TaskData(1, "local", "/workspace/project");
-	auto draft = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null);
-	assert(!draft.agent_bound && !draft.first_submission_accepted);
+	auto draft = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none);
+	auto draftRow = buildCatalogRow(task, 0, false, task.projectPath, false);
+	assert(!draftRow.agent_bound && !draftRow.first_submission_accepted);
 	assert(draft.input_state == "stopped");
-	assert(parseJSON(toJson(draft))["agent_session_id"].str == "");
 
-	auto updatedLaunch = task.copyLaunch();
-	updatedLaunch.nativeHistoryProfile.root = "/task-profile";
-	task.installLaunch(updatedLaunch);
-	auto launching = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null, sessionInput: Nullable!InputState(InputState.starting));
-	assert(launching.agent_bound && !launching.resumable);
+	{
+		auto updatedLaunch = task.copyLaunch();
+		updatedLaunch.nativeHistoryProfile.root = "/task-profile";
+		task.installLaunch(updatedLaunch);
+	}
+	auto launching = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none, sessionInput: Nullable!InputState(InputState.starting));
+	assert(buildCatalogRow(task, 0, false, task.projectPath, false).agent_bound && !buildCatalogRow(task, 0, true, task.projectPath, false).resumable);
 	assert(launching.input_state == "starting");
-	auto failedLaunch = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null,
+	auto failedLaunch = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none,
 		sessionInput: Nullable!InputState(InputState.starting), sessionEnding: true);
 	assert(failedLaunch.input_state == "busy");
-	auto stoppedWithProfile = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null);
+	auto stoppedWithProfile = buildCatalogRow(task, 0, false, task.projectPath, false);
 	assert(stoppedWithProfile.agent_bound && !stoppedWithProfile.resumable);
 
-	updatedLaunch.nativeHistoryProfile.root = null;
-	task.installLaunch(updatedLaunch);
+	{
+		auto updatedLaunch = task.copyLaunch();
+		updatedLaunch.nativeHistoryProfile.root = null;
+		task.installLaunch(updatedLaunch);
+	}
 	task.agentSessionId = "native-session";
 	task.firstSubmissionAccepted = true;
-	auto running = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null, sessionInput: Nullable!InputState(InputState.ready));
-	assert(running.agent_bound && !running.resumable && running.first_submission_accepted);
+	auto running = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none, sessionInput: Nullable!InputState(InputState.ready));
+	assert(buildCatalogRow(task, 0, false, task.projectPath, false).agent_bound && !buildCatalogRow(task, 0, true, task.projectPath, false).resumable
+		&& buildCatalogRow(task, 0, true, task.projectPath, false).first_submission_accepted);
 	assert(running.input_state == "ready");
-	assert(running.agent_session_id == task.agentSessionId);
-	auto busy = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null,
+	assert(buildCatalogRow(task, 0, true, task.projectPath, false).agent_session_id == task.agentSessionId);
+	auto busy = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none,
 		sessionInput: Nullable!InputState(InputState.busy));
 	assert(busy.input_state == "busy");
-	auto ending = buildTaskEntry(task, 0, true, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null,
+	auto ending = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none,
 		sessionInput: Nullable!InputState(InputState.ready), sessionEnding: true);
 	assert(ending.input_state == "busy");
-	auto stopped = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null);
-	assert(stopped.agent_bound && stopped.resumable);
-	assert(stopped.agent_session_id == task.agentSessionId);
+	auto stopped = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none);
+	auto stoppedRow = buildCatalogRow(task, 0, false, task.projectPath, false);
+	assert(stoppedRow.agent_bound && stoppedRow.resumable && stoppedRow.agent_session_id == task.agentSessionId);
 }
 
 unittest
@@ -122,13 +173,13 @@ unittest
 	import std.json : parseJSON;
 
 	auto task = TaskData(1, "local", "/workspace/project");
-	auto entry = buildTaskEntry(task, 0, true, false, task.projectPath, null, "/work", false, 0, TaskCapabilities.init, null, usageModel: "opus");
+	auto entry = buildCatalogRow(task, 0, true, task.projectPath, false, usageAgent: "/work", usageModel: "opus");
 	assert(parseJSON(toJson(entry))["usage_model"].str == "opus");
 }
 
-string buildTasksList(TaskListEntry[] entries, bool complete)
+string buildTasksList(TaskCatalogRow[] entries, bool complete, long draftImagesSeq)
 {
-	return toJson(TasksListMessage("tasks_list", complete, entries));
+	return toJson(TasksListMessage("tasks_list", complete, draftImagesSeq, entries));
 }
 
 struct TaskListPlacement
@@ -601,65 +652,27 @@ unittest // A queued archive exposes its requested state in the task list.
 	task.archiving = true;
 	task.archivingTo = true;
 
-	auto entry = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null);
+	auto entry = buildCatalogRow(task, 0, false, task.projectPath, false);
 	assert(entry.archived && entry.archiving);
 }
 
-@("Task list packets retain populated catalog fields")
+@("Catalog packets retain populated outbox fields and the shared image sequence")
 unittest
 {
-	import cydo.protocol : ConditionWaitView, OutboxEntry, OutboxItemState;
+	import cydo.protocol : OutboxEntry, OutboxItemState;
 
-	TaskListEntry entry;
-	entry.tid = 7;
-	entry.canKill = true;
-	entry.creator_tid = 3;
-	entry.status = TaskStatus.sleeping;
-	entry.title = "Wait for build";
-	entry.workspace = "work";
-	entry.project_path = "/repo";
-	entry.parent_tid = 3;
-	entry.driver = Nullable!string("codex");
-	entry.first_submission_accepted = true;
-	entry.draft = "Next prompt";
-	entry.draft_rev = 4;
-	entry.outbox = [OutboxEntry("sealed-1", "Queued", [], OutboxItemState.queued)];
-	entry.draft_images = DraftImageList([], 5);
-	entry.condition_wait = Nullable!ConditionWaitView(ConditionWaitView(
-		"Build ready", "test -f build.done", 10, 1000));
+	TaskCatalogRow row;
+	row.tid = 7;
+	row.status = TaskStatus.sleeping;
+	row.draft = "Next prompt";
+	row.draft_rev = 4;
+	row.outbox = [OutboxEntry("sealed-1", "Queued", [], OutboxItemState.queued)];
 
-	TaskListEntry live;
-	live.tid = 8;
-	live.alive = true;
-	live.input_state = TaskInputState.ready;
-	live.status = TaskStatus.active;
-
-	auto packet = buildTasksList([entry, live], true);
+	auto packet = buildTasksList([row], true, 5);
 	assert(packet ==
-		`{"type":"tasks_list","complete":true,"tasks":[`
-		~ `{"tid":7,"agent_session_id":"","agent_bound":false,"first_submission_accepted":true,"canKill":true,"killScope":null,`
-		~ `"paused":false,"pause_unavailable":null,"image_input_unavailable":null,"notificationBody":null,"title":"Wait for build",`
-		~ `"workspace":"work","project_path":"/repo","parent_tid":3,"child_count":0,"creator_tid":3,`
-		~ `"status":"sleeping","entry_point":null,"agent_name":null,"driver":"codex","runtime_driver":null,`
-		~ `"usage_agent":null,"draft":"Next prompt","draft_rev":4,`
-		~ `"outbox":[{"id":"sealed-1","text":"Queued","images":[],"state":"queued"}],`
-		~ `"draft_images":{"images":[],"seq":5},"error":null,"created_at":0,"overrides":{},`
-		~ `"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,`
-		~ `"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"send_now":false,"draft":false,`
-		~ `"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,`
-		~ `"ask_target":false,"file_revert":false,"background_tool_call":false,"mcp_status":false,"mcp_reconnect":false,"mcp_toggle":false},`
-		~ `"resource_id":null,"resource_missing":false,"tool_use_id":null,`
-		~ `"condition_wait":{"description":"Build ready","command":"test -f build.done","interval_seconds":10,`
-		~ `"started_at":1000,"checking":false,"check_count":0,"consecutive_errors":0}},`
-		~ `{"tid":8,"agent_session_id":"","alive":true,"input_state":"ready","agent_bound":false,"canKill":false,"killScope":null,`
-		~ `"paused":false,"pause_unavailable":null,"image_input_unavailable":null,"notificationBody":null,"child_count":0,"creator_tid":0,`
-		~ `"status":"active","entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,`
-		~ `"usage_agent":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"overrides":{},`
-		~ `"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,`
-		~ `"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"send_now":false,"draft":false,`
-		~ `"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,`
-		~ `"ask_target":false,"file_revert":false,"background_tool_call":false,"mcp_status":false,"mcp_reconnect":false,"mcp_toggle":false},`
-		~ `"resource_id":null,"resource_missing":false,"tool_use_id":null}]}`, packet);
+		`{"type":"tasks_list","complete":true,"draft_images_seq":5,"tasks":[`
+		~ `{"tid":7,"status":"sleeping","child_count":0,"draft":"Next prompt","draft_rev":4,`
+		~ `"outbox":[{"id":"sealed-1","text":"Queued","images":[],"state":"queued"}]}]}`, packet);
 }
 
 unittest
@@ -667,25 +680,24 @@ unittest
 	import std.algorithm : canFind;
 	import std.exception : assertThrown;
 
-	TaskListEntry entry(int tid, int parentTid = 0, bool alive = false,
+	TaskCatalogRow entry(int tid, int parentTid = 0, bool alive = false,
 		bool archived = false, TaskStatus status = TaskStatus.completed, size_t childCount = 0)
 	{
-		TaskListEntry result;
+		TaskCatalogRow result;
 		result.tid = tid;
 		result.parent_tid = parentTid;
 		result.alive = alive;
-		result.input_state = alive ? TaskInputState.ready : TaskInputState.stopped;
 		result.archived = archived;
 		result.status = status;
 		result.childCount = childCount;
 		return result;
 	}
 
-	auto exact = buildTasksList([entry(1, 0, false, false, TaskStatus.completed, 2)], true);
-	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"agent_session_id":"","agent_bound":false,"canKill":false,"killScope":null,"paused":false,"pause_unavailable":null,"image_input_unavailable":null,"notificationBody":null,"child_count":2,"creator_tid":0,"status":"completed","entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_agent":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"send_now":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false,"mcp_status":false,"mcp_reconnect":false,"mcp_toggle":false},"resource_id":null,"resource_missing":false,"tool_use_id":null}]}`,
+	auto exact = buildTasksList([entry(1, 0, false, false, TaskStatus.completed, 2)], true, 0);
+	assert(exact == `{"type":"tasks_list","complete":true,"draft_images_seq":0,"tasks":[{"tid":1,"status":"completed","child_count":2}]}`,
 		exact);
 	assert(!exact.canFind(`"stage"`), exact);
-	assert(buildTasksList([], false).canFind(`"complete":false`));
+	assert(buildTasksList([], false, 0).canFind(`"complete":false`));
 
 	auto entries = [
 		entry(21, 20, false, false, TaskStatus.completed, 0),
@@ -724,7 +736,7 @@ unittest
 	{
 		assert(bucket.length == 0);
 		auto complete = index + 1 == emptyBuckets.length;
-		assert(buildTasksList([], complete).canFind(complete ? `"complete":true` : `"complete":false`));
+		assert(buildTasksList([], complete, 0).canFind(complete ? `"complete":true` : `"complete":false`));
 	}
 
 	assertThrown!Exception(planTaskListPackets([TaskListPlacement(0)]));
@@ -742,9 +754,8 @@ unittest
 	task.status = TaskStatus.sleeping;
 	task.agentSessionId = "saved-session";
 	task.conditionWait = Nullable!ConditionWaitState(ConditionWaitState(ConditionWaitSpec("marker", "test -e marker", 60), 1000));
-	auto entry = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false,
-		0, TaskCapabilities.init, null);
-	assert(!entry.resumable);
+	assert(!buildCatalogRow(task, 0, false, task.projectPath, false).resumable);
+	auto entry = buildTaskDetails(task, Nullable!(string[]).init, ImportUnavailableReason.none);
 	assert(entry.condition_wait.get.description == "marker");
 	assert(entry.condition_wait.get.interval_seconds == 60);
 }
@@ -754,7 +765,7 @@ unittest
 {
 	import cydo.domain.storage.persistence : Persistence;
 	import cydo.domain.tasks.model : loadedTask;
-	import std.json : JSONType, parseJSON;
+	import std.json : parseJSON;
 
 	foreach (status; ["failed", "completed", "pending"])
 	{
@@ -762,10 +773,9 @@ unittest
 		auto row = Persistence.TaskRow(tid: 1, workspace: "local", status: status,
 			overrides: "{}", firstSubmissionAccepted: true, failureText: reason is null ? "" : reason);
 		auto task = loadedTask(row, null);
-		auto entry = buildTaskEntry(task, 0, false, false, task.projectPath, null, null,
-			false, 0, TaskCapabilities.init, null);
+		auto entry = buildCatalogRow(task, 0, false, task.projectPath, false);
 		assert(task.failureText == reason && entry.error == reason);
 		if (reason is null)
-			assert(parseJSON(toJson(entry))["error"].type == JSONType.null_);
+			assert("error" !in parseJSON(toJson(entry)));
 	}
 }

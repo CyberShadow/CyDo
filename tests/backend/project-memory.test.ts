@@ -38,7 +38,7 @@ harnessTest(
     // rescope: V1 master project-memory.spec.ts:103
     await expect(
       rescope(
-        taskView(client, tid)
+        (await taskView(client, tid))
           .activePane.locator(".tool-result-container .text-content:visible", {
             hasText: "context-check-passed",
           })
@@ -98,7 +98,7 @@ harnessTest(
       // rescope: V1 master project-memory.spec.ts:208
       await expect(
         rescope(
-          taskView(client, tid)
+          (await taskView(client, tid))
             .activePane.locator(
               ".tool-result-container .text-content:visible",
               { hasText: "context-check-passed" },

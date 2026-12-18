@@ -19,11 +19,12 @@ harnessTest(
     const subscriber = new HarnessClient();
     try {
       await subscriber.waitForTaskList();
+      await subscriber.reloadHistory(tid);
       const pencil = ".task-type-icon-draft-pencil";
       const welcomeRow = welcomeView(subscriber).locator(
         `.project-card-sessions a[href$="/task/${tid}"]`,
       );
-      const sidebarRow = taskView(subscriber, tid).locator(
+      const sidebarRow = (await taskView(subscriber, tid)).locator(
         `.sidebar-item[data-tid="${tid}"]`,
       );
 

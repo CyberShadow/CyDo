@@ -217,7 +217,7 @@ harnessTest(
     assert.equal(task.usageModel, task.model);
     assert.notEqual(task.usageModel, spark);
 
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(view.locator(".account-usage-label")).toHaveCount(2);
     assert.match(
       (await view.locator(".account-usage").getAttribute("title")) ?? "",
@@ -267,7 +267,7 @@ harnessTest(
           frame.agent === agent,
       ),
     );
-    await expect(taskView(client, tid).locator(".sidebar-account")).toHaveCount(
+    await expect((await taskView(client, tid)).locator(".sidebar-account")).toHaveCount(
       0,
     );
   },

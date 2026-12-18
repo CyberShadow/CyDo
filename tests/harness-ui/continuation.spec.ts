@@ -1,5 +1,5 @@
 import { readMockCapture } from "../../web/src/test-support/appendLogs";
-import type { TaskCreatedMessage, TaskListEntry, TaskReloadMessage } from "../../web/src/protocol";
+import type { TaskCreatedMessage, TaskCatalogRow, TaskReloadMessage } from "../../web/src/protocol";
 import { assertPiContinuationHistory, lookupTaskSession } from "../lib/history";
 import {
   test,
@@ -280,7 +280,7 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
   const captured = agentType === "codex" ? responsesCapture() : null;
   const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid" | "parent_tid"> & Partial<Pick<TaskCreatedMessage, "relation_type">>> = [];
   const continuationReloads: ContinuationReload[] = [];
-  const taskStatusUpdates: Array<Pick<TaskListEntry, "tid" | "status">> = [];
+  const taskStatusUpdates: Array<Pick<TaskCatalogRow, "tid" | "status">> = [];
   const focusHints: Array<{ fromTid: number; toTid: number }> = [];
   const routeTids: Array<number | null> = [];
   page.on("framenavigated", (frame) => {
@@ -315,7 +315,7 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
         ) {
           taskStatusUpdates.push({
             tid: frame.task.tid,
-            status: frame.task.status as TaskListEntry["status"],
+            status: frame.task.status as TaskCatalogRow["status"],
           });
         } else if (
           frame.type === "focus_hint" &&
@@ -540,7 +540,7 @@ test(
     // is not yet deterministic enough to keep the child stalled until kill assertion.
 
     const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid" | "parent_tid" | "relation_type">> = [];
-    const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "alive" | "status" | "resumable">> = [];
+    const taskUpdatedEvents: Array<Pick<TaskCatalogRow, "tid" | "alive" | "status" | "resumable">> = [];
     const returnFocusSources = new Set<number>();
     const messageTargets: number[] = [];
     page.on("websocket", (ws) => {

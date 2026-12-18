@@ -3,7 +3,7 @@ import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 
 export async function killTask(client: HarnessClient, tid: number) {
-  const view = taskView(client, tid);
+  const view = await taskView(client, tid);
   await expect(view.locator(".btn-banner-stop")).toBeEnabled();
   // master fixtures.ts:206
   client.killTask(tid, "task");
@@ -12,7 +12,7 @@ export async function killTask(client: HarnessClient, tid: number) {
 }
 
 export async function endTask(client: HarnessClient, tid: number) {
-  const view = taskView(client, tid);
+  const view = await taskView(client, tid);
   await expect(view.locator(".btn-banner-end")).toBeEnabled();
   client.closeStdin(tid);
   await expect(view.locator(".btn-banner-archive")).toBeVisible();
@@ -23,7 +23,7 @@ export async function fillComposer(
   tid: number,
   text: string,
 ) {
-  const view = taskView(client, tid);
+  const view = await taskView(client, tid);
   await expect(view.activePane.locator(".input-textarea")).toBeEnabled();
   client.saveDraft(tid, text);
   await client.waitFor("saved composer text", () =>

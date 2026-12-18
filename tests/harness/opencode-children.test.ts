@@ -116,7 +116,7 @@ async function expectChildReplies(
   tid: number,
   ...texts: string[]
 ) {
-  const replies = taskView(client, tid).locator(
+  const replies = (await taskView(client, tid)).locator(
     '[data-testid="assistant-text"]',
   );
   await expect(replies).toHaveCount(texts.length);
@@ -126,7 +126,7 @@ async function expectChildReplies(
 
 async function wake(client: HarnessClient, owner: number, count = 1) {
   await expect(
-    taskView(client, owner).getByText("parent wake reply", { exact: true }),
+    (await taskView(client, owner)).getByText("parent wake reply", { exact: true }),
   ).toHaveCount(count);
   await client.waitForTurnIdle(owner);
 }
@@ -175,13 +175,13 @@ harnessTest(
     assert.ok(client.toolBlocks(child, "opencode/shell")[0]?.result);
     assert.deepEqual(outcomes(client, child), ["completed"]);
     await expect(
-      taskView(client, owner).locator('[data-testid="opencode-child-open"]'),
+      (await taskView(client, owner)).locator('[data-testid="opencode-child-open"]'),
     ).toHaveAttribute("href", `/task/${child}`);
 
     const prompt = 'reply with "idle child response"';
     const correlation = sealTaskMessage(client, child, prompt);
     await expect(
-      taskView(client, child).getByText("idle child response", { exact: true }),
+      (await taskView(client, child)).getByText("idle child response", { exact: true }),
     ).toBeVisible();
     await wake(client, owner, 2);
     assert.equal(wakeResults().length, 2);
@@ -214,7 +214,7 @@ harnessTest(
     const child = await childTask(client, owner);
     await wake(client, owner);
     assert.equal(client.tasks.get(child)?.historyLoaded, false);
-    const replies = taskView(client, child).locator(
+    const replies = (await taskView(client, child)).locator(
       '[data-testid="assistant-text"]',
     );
     try {
@@ -276,7 +276,7 @@ for (const sender of ["user", "parent"] as const) {
         if (sender === "user") await allowPermission(client, child);
         await held.waitForStart(client);
         const prompt = `reply with "${reply}"`;
-        const pending = taskView(client, child)
+        const pending = (await taskView(client, child))
           .locator(".user-message.pending")
           .filter({ hasText: prompt });
         const correlation =
@@ -295,7 +295,7 @@ for (const sender of ["user", "parent"] as const) {
         if (sender === "user") {
           assert.equal(echo.correlation_id, correlation);
           await expect(
-            taskView(client, child)
+            (await taskView(client, child))
               .locator(".user-message")
               .filter({ hasText: prompt }),
           ).toHaveCount(1);
@@ -312,7 +312,7 @@ for (const sender of ["user", "parent"] as const) {
         held.release();
         await wake(client, owner);
         await expect(
-          taskView(client, child).getByText("child steer delivered", {
+          (await taskView(client, child)).getByText("child steer delivered", {
             exact: true,
           }),
         ).toBeVisible();
@@ -422,7 +422,7 @@ harnessTest(
       await wake(client, owner);
       assert.deepEqual(outcomes(client, child), ["interrupted"]);
       await expect(
-        taskView(client, child).locator('.result-divider[title="Interrupted"]'),
+        (await taskView(client, child)).locator('.result-divider[title="Interrupted"]'),
       ).toHaveCount(1);
       const result = client.tasks
         .get(child)
@@ -494,7 +494,7 @@ for (const action of ["interrupt", "end"] as const) {
           assert.equal(client.tasks.get(child)?.status, "completed");
           assert.ok(client.toolBlocks(child, "opencode/shell")[0]?.result);
           await expect(
-            taskView(client, child).getByText(held.prompt),
+            (await taskView(client, child)).getByText(held.prompt),
           ).toHaveCount(1);
         }
       } finally {
@@ -641,7 +641,7 @@ harnessTest(
       1,
     );
     await expect(
-      taskView(client, tid)
+      (await taskView(client, tid))
         .locator('[data-testid="assistant-text"]')
         .getByText(reply, { exact: true }),
     ).toHaveCount(1);
@@ -659,7 +659,7 @@ harnessTest(
     const followUpPrompt = `reply with "${followUp}"`;
     sealTaskMessage(client, tid, followUpPrompt);
     await expect(
-      taskView(client, tid).getByText(followUp, { exact: true }),
+      (await taskView(client, tid)).getByText(followUp, { exact: true }),
     ).toHaveCount(1);
     await client.waitFor("restarted child finishes the follow-up", () =>
       events(client, tid).some(
@@ -705,7 +705,7 @@ harnessTest(
     await client.waitForTurnIdle(owner);
     client.sendMessage(owner, `spawn task ${childPrompt}`);
     await expect(
-      taskView(client, owner).getByText("Subagents are unavailable.", {
+      (await taskView(client, owner)).getByText("Subagents are unavailable.", {
         exact: true,
       }),
     ).toBeVisible();
@@ -727,7 +727,7 @@ harnessTest(
       `spawn task ${childPrompt}`,
     );
     await expect(
-      taskView(client, owner).getByText("Subagents are unavailable.", {
+      (await taskView(client, owner)).getByText("Subagents are unavailable.", {
         exact: true,
       }),
     ).toBeVisible();
@@ -788,7 +788,7 @@ harnessTest(
       await client.reconnect();
       client.sendMessage(owner, 'reply with "restarted owner"');
       await expect(
-        taskView(client, owner).getByText("restarted owner", { exact: true }),
+        (await taskView(client, owner)).getByText("restarted owner", { exact: true }),
       ).toBeVisible();
       await client.waitFor(
         "resumed child route",
@@ -830,7 +830,7 @@ harnessTest(
         "Live snapshot echo after an interrupted execution gained a boundary",
       );
       await expect(
-        taskView(client, child).getByText("restarted child", { exact: true }),
+        (await taskView(client, child)).getByText("restarted child", { exact: true }),
       ).toBeVisible();
       await client.waitForTurnIdle(child);
       client.closeStdin(owner);

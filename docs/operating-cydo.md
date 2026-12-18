@@ -88,6 +88,19 @@ The TID must be a positive integer. An unknown TID leaves the usual packet
 order in place. A live `task_updated` may precede the task's list row while
 the list is incomplete. Apply both as upserts in arrival order.
 
+Each catalog row requires `tid`, `status` and `child_count`. Other row fields
+omit their defaults. A missing `effective_cwd` uses `project_path`, and an
+empty value indicates that no effective directory is available. The optional
+`draft_images` array uses the enclosing message's `draft_images_seq`.
+
+A live `task_updated` carries a catalog row in `task` and per-task metadata
+in `details`. Rows carry the entry point, saved agent and binding, configured
+driver, overrides, and launch and attachment errors so a pending draft can
+open before requesting history. The catalog list carries rows only. The server sends `task_details`
+for the requested task immediately before `task_history_start`,
+`task_history_resume`, or the history error if the task still exists. Keep
+those details when a later catalog row arrives on the same connection.
+
 Raw WebSocket clients send messages with `seal_draft`.
 
 The notification worker connects to `/_/ws?feed=attention` with the same session

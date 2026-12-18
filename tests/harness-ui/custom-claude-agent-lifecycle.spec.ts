@@ -1,4 +1,4 @@
-import type { SessionInitEvent, TaskEventEnvelope, TaskListEntry, WsMessage } from "../../web/src/protocol";
+import type { SessionInitEvent, TaskEventEnvelope, WsMessage } from "../../web/src/protocol";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
 import { test as base } from "../playwright-fixtures";
@@ -74,10 +74,13 @@ workspaces:
     "custom Claude agent keeps configured name across draft, init, and reload",
     { tag: "@claude-only" },
     async ({ page, agentType }) => {
-      const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "agent_name">> = [];
-      const initEvents: Array<Pick<TaskEventEnvelope, "tid"> & Pick<SessionInitEvent, "agent_name" | "agent">> =
-        [];
-      const selectionFrames: Array<Pick<WsMessage, "tid" | "agent_name">> = [];
+      const taskUpdatedEvents: Array<{ tid: number; agent_name: string }> = [];
+      const initEvents: Array<{
+        tid: number;
+        agent_name?: string;
+        agent?: string;
+      }> = [];
+      const selectionFrames: Array<{ tid: number; agent_name: string }> = [];
       page.on("websocket", (ws) => {
         ws.on("framesent", (event) => {
           try {
@@ -335,18 +338,19 @@ const profiledTest = base.extend<{ profileBackend: ProfiledClaudeBackend }>({
 
     await withBackendProcess(
       profiledBackendOptions(workDir, workerHome, backendProfileA),
-      ({ start, stop, restart }) => use({
-        baseURL: PROFILE_BASE_URL,
-        workDir,
-        workerHome,
-        configPath,
-        backendProfileA,
-        profileB,
-        profileC,
-        stop,
-        start,
-        restart,
-      }),
+      ({ start, stop, restart }) =>
+        use({
+          baseURL: PROFILE_BASE_URL,
+          workDir,
+          workerHome,
+          configPath,
+          backendProfileA,
+          profileB,
+          profileC,
+          stop,
+          start,
+          restart,
+        }),
       { baseURL: PROFILE_BASE_URL },
     );
   },
@@ -363,25 +367,23 @@ async function findNativeJsonlContaining(
   const projectsDir = join(root, "projects");
   let found: string | undefined;
   await expect
-    .poll(
-      () => {
-        if (!existsSync(projectsDir)) return 0;
-        const matches: string[] = [];
-        for (const entry of readdirSync(projectsDir, {
-          recursive: true,
-        }) as string[]) {
-          if (!entry.endsWith(".jsonl")) continue;
-          const full = join(projectsDir, entry);
-          try {
-            if (readFileSync(full, "utf8").includes(marker)) matches.push(full);
-          } catch {
-            // file may be mid-write; retry on next poll
-          }
+    .poll(() => {
+      if (!existsSync(projectsDir)) return 0;
+      const matches: string[] = [];
+      for (const entry of readdirSync(projectsDir, {
+        recursive: true,
+      }) as string[]) {
+        if (!entry.endsWith(".jsonl")) continue;
+        const full = join(projectsDir, entry);
+        try {
+          if (readFileSync(full, "utf8").includes(marker)) matches.push(full);
+        } catch {
+          // file may be mid-write; retry on next poll
         }
-        found = matches.length === 1 ? matches[0] : undefined;
-        return matches.length;
-      },
-    )
+      }
+      found = matches.length === 1 ? matches[0] : undefined;
+      return matches.length;
+    })
     .toBe(1);
   return found!;
 }
@@ -534,9 +536,7 @@ profiledTest(
     await expect(assistantText(page, marker2)).toBeVisible();
     await endSession(page);
 
-    await expect
-      .poll(() => readFileOrEmpty(realFile))
-      .toContain(marker2);
+    await expect.poll(() => readFileOrEmpty(realFile)).toContain(marker2);
     const finalContent = readFileOrEmpty(realFile);
     expect(finalContent).toContain(marker1);
     expect(finalContent).not.toContain(poisonMarker);
@@ -746,9 +746,7 @@ profiledTest(
     await endSession(page);
 
     const cFile = join(profileBackend.profileC, relPath);
-    await expect
-      .poll(() => readFileOrEmpty(cFile))
-      .toContain(afterMarker);
+    await expect.poll(() => readFileOrEmpty(cFile)).toContain(afterMarker);
     const finalCContent = readFileOrEmpty(cFile);
     expect(finalCContent).toContain(beforeMarker);
     expect(finalCContent).not.toContain(aPoisonMarker);

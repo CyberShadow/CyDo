@@ -1,5 +1,10 @@
 import { recordStoredSubmission } from "./storedSubmissions";
 import {
+  taskStateFromFixture,
+  taskUpdateFixture,
+  type TaskSnapshotFixture,
+} from "./test-support/taskSnapshots";
+import {
   taskListEntry,
   taskCreatedMessage,
 } from "./testFixtures/controlMessages";
@@ -19,20 +24,20 @@ import type {
   ControlMessage,
   ItemStartedEvent,
   SystemInitMessage,
-  TaskListEntry,
 } from "./protocol";
 import {
   reduceTaskEvent,
   acknowledgeRecoveredDrafts,
   appendRecoveredDraft,
   applyTaskControl,
+  applyTaskDetails,
+  taskStateFromCatalogRow,
   assertHistorySync,
   reduceUnconfirmedUserMessage,
   reduceTaskEvent as reduceStoredEvent,
   enqueueHistoryRequest,
   taskStateFromCreated,
   settleHistoryRequestError,
-  taskStateFromEntry,
 } from "./taskFrames";
 import { settlePromptDraft } from "./promptControls";
 import {
@@ -89,7 +94,7 @@ it.each(["", " \t\n", "\r\n"])("rejects a blank recovered draft %j", (text) => {
 });
 
 const tid = 1;
-const entry: TaskListEntry = taskListEntry({
+const entry: TaskSnapshotFixture = taskListEntry({
   tid,
   alive: true,
   input_state: "ready",
@@ -122,7 +127,7 @@ const userEvent: ItemStartedEvent = {
 };
 
 it("initializes task state from a snapshot entry", () => {
-  expect(taskStateFromEntry(entry, undefined, undefined)).toMatchObject({
+  expect(taskStateFromFixture(entry, undefined, undefined)).toMatchObject({
     tid,
     title: entry.title,
     agentBound: true,
@@ -143,15 +148,23 @@ it("initializes task state from a snapshot entry", () => {
 });
 
 it("updates and clears the composer image refusal from task_updated", () => {
-  let task = taskStateFromEntry(entry, undefined, undefined);
+  let task = taskStateFromFixture(entry, undefined, undefined);
   const reason = "The current model does not support image input";
-  const update = (image_input_unavailable: string | null) => {
+  const update = (image_input_unavailable?: string) => {
     dispatchServerFrame(
-      { type: "task_updated", task: { ...entry, image_input_unavailable } },
+      { ...taskUpdateFixture({ ...entry, image_input_unavailable }) },
       {
         onControlMessage: (frame) => {
           if (frame.type !== "task_updated") throw new Error(frame.type);
-          task = taskStateFromEntry(frame.task, task, task.uuid);
+          task = applyTaskDetails(
+            taskStateFromCatalogRow(
+              frame.task,
+              task,
+              task.uuid,
+              frame.draft_images_seq,
+            ),
+            frame.details,
+          );
         },
         onTaskMessage: null,
         onUnconfirmedUserMessage: null,
@@ -164,7 +177,7 @@ it("updates and clears the composer image refusal from task_updated", () => {
 
   update(reason);
   expect(composer(task).imageInputUnavailable).toBe(reason);
-  update(null);
+  update();
   expect(composer(task).imageInputUnavailable).toBeUndefined();
 });
 
@@ -176,7 +189,7 @@ it("projects published Kill for an unpaused task without stop capability", () =>
     canKill: true,
     capabilities: { ...testTaskCapabilities, stop: false },
   };
-  const task = taskStateFromEntry(snapshot, undefined, undefined);
+  const task = taskStateFromFixture(snapshot, undefined, undefined);
   expect(sessionChrome(task).canKill).toBe(true);
 });
 
@@ -193,7 +206,7 @@ const codexInit = {
 } satisfies Parameters<typeof reduceTaskEvent>[1];
 
 it("seeds configured identity from the first snapshot before the runtime is known", () => {
-  const task = taskStateFromEntry(
+  const task = taskStateFromFixture(
     { ...entry, driver: "claude" },
     undefined,
     undefined,
@@ -204,7 +217,7 @@ it("seeds configured identity from the first snapshot before the runtime is know
 });
 
 it("displays the configured driver after replaying init from the previous runtime", () => {
-  const task = taskStateFromEntry(
+  const task = taskStateFromFixture(
     { ...entry, driver: "claude" },
     undefined,
     undefined,
@@ -229,11 +242,11 @@ it("displays the configured driver after replaying init from the previous runtim
 
 it("clears the configured driver when a later snapshot publishes null", () => {
   const task = reduceTaskEvent(
-    taskStateFromEntry({ ...entry, driver: "codex" }, undefined, undefined),
+    taskStateFromFixture({ ...entry, driver: "codex" }, undefined, undefined),
     codexInit,
   );
   const snapshot = { ...entry, driver: null, runtime_driver: "codex" };
-  const cleared = taskStateFromEntry(snapshot, task, task.uuid);
+  const cleared = taskStateFromFixture(snapshot, task, task.uuid);
 
   expect(cleared.configuredDriver).toBeUndefined();
   expect(cleared.driver).toBe("codex");
@@ -243,7 +256,7 @@ it("clears the configured driver when a later snapshot publishes null", () => {
 
 it("reconciles a Codex native user echo by correlation ID after reclassification to Claude", () => {
   const task = reduceTaskEvent(
-    taskStateFromEntry({ ...entry, driver: "codex" }, undefined, undefined),
+    taskStateFromFixture({ ...entry, driver: "codex" }, undefined, undefined),
     codexInit,
   );
   const correlationId = "codex-correlation";
@@ -257,7 +270,7 @@ it("reconciles a Codex native user echo by correlation ID after reclassification
     correlationId,
     null,
   );
-  const reclassified = taskStateFromEntry(
+  const reclassified = taskStateFromFixture(
     { ...entry, driver: "claude", runtime_driver: "codex" },
     pending,
     pending.uuid,
@@ -296,27 +309,27 @@ it.each(["stopped", "starting", "ready", "busy"] as const)(
       inputState:
         input_state === "ready" ? ("busy" as const) : ("ready" as const),
     };
-    expect(taskStateFromEntry(snapshot, undefined, undefined).inputState).toBe(
-      input_state,
-    );
     expect(
-      taskStateFromEntry(snapshot, previous, previous.uuid).inputState,
+      taskStateFromFixture(snapshot, undefined, undefined).inputState,
+    ).toBe(input_state);
+    expect(
+      taskStateFromFixture(snapshot, previous, previous.uuid).inputState,
     ).toBe(input_state);
   },
 );
 
 it("maps browse-only status on the first snapshot and on later updates", () => {
-  const initial = taskStateFromEntry(
+  const initial = taskStateFromFixture(
     { ...entry, browse_only: true },
     undefined,
     undefined,
   );
   expect(initial.browseOnly).toBe(true);
 
-  const launchable = taskStateFromEntry(entry, initial, initial.uuid);
+  const launchable = taskStateFromFixture(entry, initial, initial.uuid);
   expect(launchable.browseOnly).toBe(false);
 
-  const restricted = taskStateFromEntry(
+  const restricted = taskStateFromFixture(
     { ...entry, browse_only: true },
     launchable,
     launchable.uuid,
@@ -330,7 +343,7 @@ it("invalidates empty loaded history when a task becomes resumable", () => {
     historyLoaded: true,
   };
   expect(
-    taskStateFromEntry(
+    taskStateFromFixture(
       { ...entry, isProcessing: true },
       previous,
       previous.uuid,
@@ -352,7 +365,7 @@ it("keeps a completed empty replay loaded when the task is already resumable", (
     everLoaded: true,
   };
   expect(
-    taskStateFromEntry(
+    taskStateFromFixture(
       { ...entry, isProcessing: true },
       previous,
       previous.uuid,
@@ -1744,16 +1757,16 @@ it("leaves a receipt row unchanged when a later receipt carries no acknowledgeme
 
 it("maps and clears a held End in task snapshots", () => {
   const snapshot = { ...entry, end_requested: true };
-  const initiallyHeld = taskStateFromEntry(snapshot, undefined, undefined);
+  const initiallyHeld = taskStateFromFixture(snapshot, undefined, undefined);
   expect(initiallyHeld.endRequested).toBe(true);
-  expect(taskStateFromEntry(entry, undefined, undefined).endRequested).toBe(
+  expect(taskStateFromFixture(entry, undefined, undefined).endRequested).toBe(
     false,
   );
 
   const existing = makeTaskState(tid);
-  const updated = taskStateFromEntry(snapshot, existing, existing.uuid);
+  const updated = taskStateFromFixture(snapshot, existing, existing.uuid);
   expect(updated.endRequested).toBe(true);
-  expect(taskStateFromEntry(entry, updated, updated.uuid).endRequested).toBe(
+  expect(taskStateFromFixture(entry, updated, updated.uuid).endRequested).toBe(
     false,
   );
 });
@@ -1790,7 +1803,7 @@ it("maps ordered draft image metadata from a task snapshot", () => {
     { id: "z", name: "photo.png", media_type: "image/png" },
     { id: "a", name: "scan.heic", media_type: "image/jpeg" },
   ];
-  const task = taskStateFromEntry(
+  const task = taskStateFromFixture(
     { ...entry, draft_images: { images, seq: 1 } },
     undefined,
     undefined,
@@ -2183,7 +2196,7 @@ it.each(["before", "after"] as const)(
       { base: null },
     );
     const promote = (task: TaskState) =>
-      taskStateFromEntry(
+      taskStateFromFixture(
         { ...entry, status: "completed", workspace: "local" },
         task,
         task.uuid,
@@ -2452,7 +2465,7 @@ it("keeps an awaiting candidate across catalog updates and a second disconnect",
     child_count: 0,
   });
   const update = (task: TaskState) => {
-    const next = taskStateFromEntry(entry, task, task.uuid);
+    const next = taskStateFromFixture(entry, task, task.uuid);
     assertHistorySync(next);
     return next;
   };
@@ -2460,7 +2473,7 @@ it("keeps an awaiting candidate across catalog updates and a second disconnect",
   const awaiting = update(
     enqueueHistoryRequest(
       seedRetainedTask(
-        taskStateFromEntry(entry, undefined, loaded.uuid),
+        taskStateFromFixture(entry, undefined, loaded.uuid),
         candidate,
       ),
       "resume",

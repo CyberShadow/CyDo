@@ -38,7 +38,7 @@ export async function addPiCompactionHistory(client: HarnessClient, tid: number)
   // A second turn leaves Pi an earlier complete turn to summarize.
   client.sendMessage(tid, `Please reply with "${piRetainedReply}"`);
   await expect(
-    lastAssistantText(taskView(client, tid), piRetainedReply),
+    lastAssistantText(await taskView(client, tid), piRetainedReply),
   ).toBeVisible();
   await client.waitForTurnIdle(tid);
 }
@@ -54,7 +54,7 @@ export async function startIdleTask(
     `Please reply with "${initialReply}"`,
   );
   await expect(
-    lastAssistantText(taskView(client, tid), initialReply),
+    lastAssistantText(await taskView(client, tid), initialReply),
   ).toBeVisible();
   await client.waitForTurnIdle(tid);
   if (withCompactionHistory && agentType === "pi")

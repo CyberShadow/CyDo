@@ -1,3 +1,5 @@
+import { applyTaskDetails, taskStateFromCatalogRow } from "../taskFrames";
+import { draftBannerMetadata } from "../taskProjections";
 import { agentInfoEntry } from "../testFixtures/controlMessages";
 import { OverlayProvider } from "../overlay";
 /**
@@ -642,6 +644,38 @@ describe("DraftSessionView draft availability", () => {
       archiveButton()!.click();
     });
     expect(onSetArchived).toHaveBeenCalledOnce();
+  });
+
+  it("waits for details before offering Kill in the draft banner", () => {
+    const view = { ...settingsDraft(), lifecycle: "present" } as const;
+    const catalogTask = taskStateFromCatalogRow(
+      {
+        tid: view.remoteTid!,
+        child_count: 0,
+        status: "pending",
+        canKill: true,
+      },
+      undefined,
+      undefined,
+      0,
+    );
+    const kill = () =>
+      container.querySelector<HTMLButtonElement>(".btn-banner-stop");
+    const onKill = vi.fn();
+
+    mount(view, undefined, undefined, undefined, {
+      ...draftBannerMetadata(catalogTask),
+      onKill,
+    });
+    expect(kill()).toBeNull();
+
+    mount(view, undefined, undefined, undefined, {
+      ...draftBannerMetadata(
+        applyTaskDetails(catalogTask, { killScope: "Kill draft process" }),
+      ),
+      onKill,
+    });
+    expect(kill()?.title).toBe("Kill draft process");
   });
 
   it("offers Kill in the bound draft and in the mobile header", async () => {

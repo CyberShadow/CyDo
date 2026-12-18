@@ -244,7 +244,7 @@ export function draftBannerMetadata(task: TaskState) {
     workspace: task.workspace,
     projectPath: task.projectPath,
     serverDraftImages: task.serverDraftImages,
-    canKill: task.canKill,
+    canKill: task.detailsLoaded && task.canKill,
     killScope: task.killScope,
     archived: task.archived,
     archiving: task.archiving,
@@ -367,7 +367,11 @@ function canCompose(task: TaskState): boolean {
     (!task.resourceKind || caps.send) &&
     !task.browseOnly &&
     task.status !== "importable" &&
-    !(task.error && !task.alive && !task.resumable)
+    (task.alive ||
+      task.resumable ||
+      (!task.error &&
+        (task.detailsLoaded ||
+          (task.status === "pending" && !task.firstSubmissionAccepted))))
   );
 }
 
@@ -391,6 +395,7 @@ export function canTaskActivateSuggestion(
 export function sessionChrome(task: TaskState) {
   return {
     canCompose: canCompose(task),
+    detailsLoaded: task.detailsLoaded,
     browseOnly: task.browseOnly,
     agentBound: task.agentBound,
     firstSubmissionAccepted: task.firstSubmissionAccepted,
@@ -398,8 +403,8 @@ export function sessionChrome(task: TaskState) {
     alive: task.alive,
     archived: task.archived,
     archiving: task.archiving,
-    canKill: task.canKill,
-    canConfigure: !!task.capabilities?.configure,
+    canKill: task.detailsLoaded && task.canKill,
+    canConfigure: task.detailsLoaded && !!task.capabilities?.configure,
     canRequestMcp: !!task.capabilities?.mcp_status,
     canReconnectMcp: !!task.capabilities?.mcp_reconnect,
     canToggleMcp: !!task.capabilities?.mcp_toggle,
@@ -516,6 +521,7 @@ export function composer(task: TaskState) {
   return {
     canCompose: canCompose(task),
     imageInputUnavailable: task.imageInputUnavailable,
+    detailsLoaded: task.detailsLoaded,
     capabilities: caps,
     suggestionSendAllowed:
       task.publishedReplay?.suggestionSendAllowed ??

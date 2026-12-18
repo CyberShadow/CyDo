@@ -32,7 +32,7 @@ async function eventRow(
   const keys = resolveHistoryOrigin(client.tasks.get(tid)!, origin);
   assert.ok(keys, `no rendered row at origin ${origin}`);
   const key = keys.blockKey ?? keys.messageKey;
-  return currentMessageList(taskView(client, tid)).locator(
+  return currentMessageList(await taskView(client, tid)).locator(
     `[data-outline-key=${JSON.stringify(key)}]`,
   );
 }

@@ -1,5 +1,7 @@
 module cydo.server.app_history_replay_test;
 
+version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
+
 version (unittest):
 
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
@@ -50,7 +52,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildServerStatus, buildTaskEntry, buildTaskTypesList,
+	buildServerStatus, buildCatalogRow, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -1635,6 +1637,7 @@ version (unittest)
 
 			app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 				sendTo: &app.clientHub.sendTo,
+				sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 				clientConnected: &app.clientHub.isConnected,
 				getTask: &app.lookupTask,
 				resolveTaskHistory: &app.resolveTaskHistory,
@@ -1702,7 +1705,7 @@ unittest
 	auto test = new IdleHistoryTest(scratch.path);
 	scope (exit) test.disconnect(test.socket);
 	test.loadFile();
-	auto header = jsonParse!TaskHistoryStartMessage(test.socket.sent[0]);
+	auto header = jsonParse!TaskHistoryStartMessage(test.socket.sent[1]);
 	auto point = ResumePoint(header.epoch, header.generation, header.history_length);
 	test.socket.sent = null;
 
@@ -1710,7 +1713,7 @@ unittest
 	auto release = test.scheduledRelease();
 	assert(!test.app.clientHub.isSubscribed(test.socket.client, test.tid));
 	test.request(test.socket, Nullable!ResumePoint(point));
-	assert(jsonParse!TaskHistoryResumeMessage(test.socket.sent[0]).type == "task_history_resume");
+	assert(jsonParse!TaskHistoryResumeMessage(test.socket.sent[1]).type == "task_history_resume");
 	assert(!release.isWaiting() && test.app.historyLineage.pendingTimer(test.tid) is null);
 
 	unsubscribeHistory(test.app, test.socket, test.tid);
@@ -1719,7 +1722,7 @@ unittest
 	test.socket.sent = null;
 	test.request(test.socket, Nullable!ResumePoint(point));
 	drainNextTicks();
-	auto freshHeader = jsonParse!TaskHistoryStartMessage(test.socket.sent[0]);
+	auto freshHeader = jsonParse!TaskHistoryStartMessage(test.socket.sent[1]);
 	assert(freshHeader.type == "task_history_start" && freshHeader.generation != point.generation);
 	assert(jsonParse!TaskHistoryEndMessage(test.socket.sent[$ - 1]).type == "task_history_end");
 }
@@ -1732,7 +1735,7 @@ unittest
 	auto scratch = TestDir("idle-history");
 	auto test = new IdleHistoryTest(scratch.path);
 	test.loadFile();
-	auto header = jsonParse!TaskHistoryStartMessage(test.socket.sent[0]);
+	auto header = jsonParse!TaskHistoryStartMessage(test.socket.sent[1]);
 	auto point = ResumePoint(header.epoch, header.generation, header.history_length);
 	auto disconnectedAt = MonoTime.currTime;
 	test.disconnect(test.socket);
@@ -1748,8 +1751,8 @@ unittest
 	scope (exit) test.disconnect(fresh);
 	test.request(fresh, Nullable!ResumePoint(point));
 	drainNextTicks();
-	assert(fresh.sent.length == 3);
-	assert(jsonParse!TaskHistoryResumeMessage(fresh.sent[0]) ==
+	assert(fresh.sent.length == 4);
+	assert(jsonParse!TaskHistoryResumeMessage(fresh.sent[1]) ==
 		TaskHistoryResumeMessage("task_history_resume", test.tid, point.epoch,
 			point.generation, point.length, point.length));
 	assert(jsonParse!TaskHistoryEndMessage(fresh.sent[$ - 1]).type == "task_history_end");
@@ -1767,7 +1770,7 @@ unittest
 	auto lineage = test.task.history.lineage;
 	auto replay = test.socket.sent.dup;
 	assert(replay.length > 3);
-	auto header = jsonParse!TaskHistoryStartMessage(replay[0]);
+	auto header = jsonParse!TaskHistoryStartMessage(replay[1]);
 	auto point = ResumePoint(header.epoch, header.generation, header.history_length);
 
 	test.disconnect(test.socket);
@@ -1781,11 +1784,11 @@ unittest
 	test.request(fresh, Nullable!ResumePoint(point));
 	drainNextTicks();
 	assert(test.task.history.isLoaded);
-	auto freshHeader = jsonParse!TaskHistoryStartMessage(fresh.sent[0]);
+	auto freshHeader = jsonParse!TaskHistoryStartMessage(fresh.sent[1]);
 	assert(freshHeader.generation != header.generation);
 	header.generation = freshHeader.generation;
 	assert(freshHeader == header && freshHeader.type == "task_history_start");
-	assert(fresh.sent[1 .. $] == replay[1 .. $]);
+	assert(fresh.sent[2 .. $] == replay[2 .. $]);
 }
 
 @("A title generation failure is replayed once after idle history release")
@@ -2075,7 +2078,7 @@ version (unittest) private final class ResumeFixture
 		requestHistory();
 		driver.reads[0].fulfill(DriverHistory.init);
 		drainNextTicks();
-		auto header = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
+		auto header = jsonParse!TaskHistoryStartMessage(ws.sent[1]);
 		assert(header.type == "task_history_start" && header.epoch.length == 32);
 		ws.sent = null;
 		return header;
@@ -2100,7 +2103,7 @@ version (unittest) private final class ResumeFixture
 			pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(event, null, AbsTime(123)));
 		disconnectHistory();
 		requestHistory(1);
-		auto header = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
+		auto header = jsonParse!TaskHistoryStartMessage(ws.sent[1]);
 		assert(header.type == "task_history_start" && header.window_start == 2 && header.history_length == 3);
 		assert(header.outline.length == 1);
 		assert(header.outline[0].kind == HistoryOutlineKind.agent && header.outline[0].origin == 0);
@@ -2122,8 +2125,8 @@ version (unittest) private final class ResumeFixture
 
 	TaskHistoryResumeMessage assertBundle(ResumePoint point, int length, size_t frameCount)
 	{
-		assert(ws.sent.length == frameCount + 3);
-		auto header = jsonParse!TaskHistoryResumeMessage(ws.sent[0]);
+		assert(ws.sent.length == frameCount + 4);
+		auto header = jsonParse!TaskHistoryResumeMessage(ws.sent[1]);
 		assert(header.type == "task_history_resume" && header.tid == tid && header.epoch == point.epoch);
 		assert(header.generation == point.generation && header.from_length == point.length
 			&& header.history_length == length);
@@ -2173,7 +2176,7 @@ unittest
 
 	f.resume(point);
 	f.assertBundle(point, point.length + 1, 1);
-	assert(f.assertDelta(f.ws.sent[1], point.length, 6) == "missed");
+	assert(f.assertDelta(f.ws.sent[2], point.length, 6) == "missed");
 }
 
 @("Explicit unsubscribe waits for a preceding queued history bundle")
@@ -2188,12 +2191,12 @@ unittest
 	assert(f.ws.sent.length == 0);
 	f.driver.reads[0].fulfill(DriverHistory.init);
 	drainNextTicks();
-	assert(f.ws.sent.length == 3);
-	assert(jsonParse!TaskHistoryStartMessage(f.ws.sent[0]).type == "task_history_start");
+	assert(f.ws.sent.length == 4);
+	assert(jsonParse!TaskHistoryStartMessage(f.ws.sent[1]).type == "task_history_start");
 	assert(jsonParse!TaskHistoryEndMessage(f.ws.sent[$ - 1]).type == "task_history_end");
 	assert(!f.hub.isSubscribed(f.ws.client, f.tid));
 	f.delta("after bundle");
-	assert(f.ws.sent.length == 3);
+	assert(f.ws.sent.length == 4);
 }
 
 @("Explicit unsubscribe is silent for unknown, never subscribed, and inactive tasks")
@@ -2257,12 +2260,12 @@ unittest
 	auto point = ResumePoint(start.epoch, start.generation, start.history_length);
 	f.resume(point);
 
-	assert(f.ws.sent.length == 3);
-	assert(jsonParse!TaskHistoryResumeMessage(f.ws.sent[0]).type == "task_history_resume");
-	auto state = jsonParse!TaskStateMessage(f.ws.sent[1]);
+	assert(f.ws.sent.length == 4);
+	assert(jsonParse!TaskHistoryResumeMessage(f.ws.sent[1]).type == "task_history_resume");
+	auto state = jsonParse!TaskStateMessage(f.ws.sent[2]);
 	assert(state.tid == f.tid && state.agent_dialog.get ==
 		AgentDialogPayload(dialog_id: "head", title: "Pick", options: ["a", "b"]));
-	assert(jsonParse!TaskHistoryEndMessage(f.ws.sent[2]).type == "task_history_end");
+	assert(jsonParse!TaskHistoryEndMessage(f.ws.sent[3]).type == "task_history_end");
 }
 
 @("resume refreshes the unloaded outline after a late delta")
@@ -2285,7 +2288,7 @@ unittest
 
 	f.disconnectHistory();
 	f.requestHistory(2);
-	auto replayed = jsonParse!TaskHistoryStartMessage(f.ws.sent[0]);
+	auto replayed = jsonParse!TaskHistoryStartMessage(f.ws.sent[1]);
 	assert(replayed.type == "task_history_start" && replayed.generation == start.generation);
 	assert(replayed.window_start == start.window_start);
 	assert(replayed.outline == resumed.outline);
@@ -2343,8 +2346,8 @@ unittest
 	f.assertBundle(point, 1, 0);
 
 	f.delta("post-cut", "next-item");
-	assert(f.ws.sent.length == 4);
-	assert(f.assertDelta(f.ws.sent[3], 1, 8) == "post-cut");
+	assert(f.ws.sent.length == 5);
+	assert(f.assertDelta(f.ws.sent[4], 1, 8) == "post-cut");
 }
 
 @("publishing a task reload invalidates resume points without resetting history")
@@ -2362,9 +2365,9 @@ unittest
 	assert(!f.task.history.isIssued(0, point.cursor.get));
 	f.ws.sent = null;
 	f.resume(point);
-	auto start = jsonParse!TaskHistoryStartMessage(f.ws.sent[0]);
+	auto start = jsonParse!TaskHistoryStartMessage(f.ws.sent[1]);
 	assert(start.type == "task_history_start" && start.generation != point.generation);
-	assert(f.assertDelta(f.ws.sent[1], 0, 4) == "kept");
+	assert(f.assertDelta(f.ws.sent[2], 0, 4) == "kept");
 	assert(jsonParse!TaskHistoryEndMessage(f.ws.sent[$-1]).type == "task_history_end");
 	assert(f.hub.isSubscribed(f.ws.client, f.tid));
 	assert(f.hub.lastHistoryDelivery(f.ws.client, f.tid).get.generation == start.generation);
@@ -2397,12 +2400,12 @@ unittest
 	auto point = ResumePoint(header.epoch, header.generation, 1, Nullable!ulong(prefix.length));
 	f.resume(point);
 	f.assertBundle(point, 1, 1);
-	auto tail = f.assertDelta(f.ws.sent[1], 0, prefix.length + suffix.length);
+	auto tail = f.assertDelta(f.ws.sent[2], 0, prefix.length + suffix.length);
 	assert(tail == suffix);
 
 	f.disconnectHistory();
 	f.requestHistory();
-	assert(f.assertDelta(f.ws.sent[1], 0, prefix.length + suffix.length) == prefixOnWire ~ tail);
+	assert(f.assertDelta(f.ws.sent[2], 0, prefix.length + suffix.length) == prefixOnWire ~ tail);
 }
 
 @("resume joins a UTF-8 sequence split across missed chunks like full replay")
@@ -2424,12 +2427,12 @@ unittest
 	auto point = ResumePoint(header.epoch, header.generation, 1, Nullable!ulong(prefix.length));
 	f.resume(point);
 	f.assertBundle(point, 1, 1);
-	auto tail = f.assertDelta(f.ws.sent[1], 0, cursor);
+	auto tail = f.assertDelta(f.ws.sent[2], 0, cursor);
 	assert(tail == joined);
 
 	f.disconnectHistory();
 	f.requestHistory();
-	assert(f.assertDelta(f.ws.sent[1], 0, cursor) == prefixOnWire ~ tail);
+	assert(f.assertDelta(f.ws.sent[2], 0, cursor) == prefixOnWire ~ tail);
 }
 
 @("resume the partial row before ordered suffix rows")
@@ -2448,11 +2451,11 @@ unittest
 	auto point = ResumePoint(header.epoch, header.generation, 1, Nullable!ulong(3));
 	f.resume(point, 2);
 	f.assertBundle(point, 3, 3);
-	assert(f.assertDelta(f.ws.sent[1], 0, 7) == "+two");
-	auto middle = jsonParse!TaskEventSeqEnvelope(f.ws.sent[2]);
+	assert(f.assertDelta(f.ws.sent[2], 0, 7) == "+two");
+	auto middle = jsonParse!TaskEventSeqEnvelope(f.ws.sent[3]);
 	assert(middle.seq == 1 && middle.cursor.isNull);
 	assert(jsonParse!HistoryBoundaryEvent(middle.event.json).type == "process/stderr");
-	assert(f.assertDelta(f.ws.sent[3], 2, 4) == "next");
+	assert(f.assertDelta(f.ws.sent[4], 2, 4) == "next");
 }
 
 @("invalid resume checkpoints fall back to a normal history bundle")
@@ -2473,7 +2476,7 @@ unittest
 			f.disconnectHistory();
 		f.ws.sent = null;
 		f.resume(point, maxEvents);
-		assert(jsonParse!TaskHistoryStartMessage(f.ws.sent[0]).type == "task_history_start", name);
+		assert(jsonParse!TaskHistoryStartMessage(f.ws.sent[1]).type == "task_history_start", name);
 		assert(jsonParse!TaskHistoryEndMessage(f.ws.sent[$-1]).type == "task_history_end", name);
 	}
 
@@ -2521,7 +2524,7 @@ unittest
 	auto point = ResumePoint(serverEpoch(), generation, 1, Nullable!ulong(3));
 	f.resume(point);
 	f.assertBundle(point, 1, 1);
-	assert(f.assertDelta(f.ws.sent[1], 0, 5) == "de");
+	assert(f.assertDelta(f.ws.sent[2], 0, 5) == "de");
 
 	f.disconnectHistory();
 	point.cursor = 5;
@@ -2539,8 +2542,8 @@ unittest
 	f.driver.reads[0].fulfill(DriverHistory([TranslatedEvent(
 		toJson(ItemDeltaEvent(item_id: "x", delta_type: "text_delta", content: "stored")), null)], 1));
 	drainNextTicks();
-	auto header = jsonParse!TaskHistoryStartMessage(f.ws.sent[0]);
-	assert(f.assertDelta(f.ws.sent[1], 0, 6) == "stored");
+	auto header = jsonParse!TaskHistoryStartMessage(f.ws.sent[1]);
+	assert(f.assertDelta(f.ws.sent[2], 0, 6) == "stored");
 
 	f.disconnectHistory();
 	auto point = ResumePoint(header.epoch, header.generation, 1, Nullable!ulong(6));
@@ -2563,17 +2566,17 @@ unittest
 		`{"type":"process/stderr","text":"checkpoint prefix"}`, null)], 0));
 	drainNextTicks();
 	f.assertBundle(point, 2, 1);
-	assert(f.assertDelta(f.ws.sent[1], 1, 8) == "buffered");
+	assert(f.assertDelta(f.ws.sent[2], 1, 8) == "buffered");
 	f.delta("after", "next-item");
-	assert(f.ws.sent.length == 5);
-	assert(f.assertDelta(f.ws.sent[4], 2, 5) == "after");
+	assert(f.ws.sent.length == 6);
+	assert(f.assertDelta(f.ws.sent[5], 2, 5) == "after");
 
 	f.disconnectHistory();
 	point.length = 2;
 	point.cursor = 8;
 	f.resume(point);
 	f.assertBundle(point, 3, 1);
-	assert(f.assertDelta(f.ws.sent[1], 2, 5) == "after");
+	assert(f.assertDelta(f.ws.sent[2], 2, 5) == "after");
 }
 
 @("resume falls back for a cursor from a live delta with no subscribers")
@@ -2588,7 +2591,7 @@ unittest
 	f.delta(" plus more");
 	assert(!f.task.history.isIssued(0, 5));
 	f.resume(ResumePoint(header.epoch, header.generation, 1, Nullable!ulong(5)));
-	assert(jsonParse!TaskHistoryStartMessage(f.ws.sent[0]).type == "task_history_start");
+	assert(jsonParse!TaskHistoryStartMessage(f.ws.sent[1]).type == "task_history_start");
 }
 
 @("resume falls back for a buffered cursor after its requester disconnects")
@@ -2605,7 +2608,7 @@ unittest
 	assert(!f.task.history.isIssued(0, 5));
 	f.delta(" plus more");
 	f.resume(ResumePoint(serverEpoch(), f.task.history.generation, 1, Nullable!ulong(5)));
-	assert(jsonParse!TaskHistoryStartMessage(f.ws.sent[0]).type == "task_history_start");
+	assert(jsonParse!TaskHistoryStartMessage(f.ws.sent[1]).type == "task_history_start");
 }
 
 @("an unavailable driver watermark reloads with a diagnostic through request_history")
@@ -2630,17 +2633,17 @@ unittest
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 
 		auto frames = fixture.socket.sent;
-		assert(frames.length == 5, toJson(frames));
+		assert(frames.length == 6, toJson(frames));
 		auto reload = jsonParse!TaskReloadMessage(frames[0]);
 		assert(reload.tid == tid && reload.reason == TaskReloadReason.history_unavailable);
-		auto start = jsonParse!TaskHistoryStartMessage(frames[1]);
+		auto start = jsonParse!TaskHistoryStartMessage(frames[2]);
 		assert(start.type == "task_history_start" && start.history_length == 1);
 		assert(start.generation == task.history.deliveryGeneration && start.generation != generation);
-		auto event = jsonParse!TaskEventSeqEnvelope(frames[2]);
+		auto event = jsonParse!TaskEventSeqEnvelope(frames[3]);
 		auto diagnostic = jsonParse!TaskDiagnosticEvent(event.event.json);
 		assert(diagnostic.subject == "Failed to load session history"
 			&& diagnostic.body.canFind("workspace removed"));
-		assert(jsonParse!TaskHistoryEndMessage(frames[4]).type == "task_history_end");
+		assert(jsonParse!TaskHistoryEndMessage(frames[5]).type == "task_history_end");
 	}
 }
 

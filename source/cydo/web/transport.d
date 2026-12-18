@@ -1957,17 +1957,17 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 
 version (unittest) private void assertTaskListOverWebSocket(PerMessageDeflate mode, string expectedExtension)
 {
-	import cydo.protocol : TaskListEntry;
+	import cydo.protocol : TaskCatalogRow, TaskStatus;
 	import cydo.web.snapshots : buildTasksList;
 
-	auto tasks = new TaskListEntry[256];
+	auto tasks = new TaskCatalogRow[1024];
 	foreach (i, ref task; tasks)
 	{
 		task.tid = cast(int) i + 1;
 		task.title = "Completed task";
 		task.status = TaskStatus.completed;
 	}
-	auto payload = buildTasksList(tasks, true);
+	auto payload = buildTasksList(tasks, true, 0);
 	assert(payload.length > 64 * 1024);
 
 	auto response = requestOverUnixSocket(false, webSocketResource, "localhost:3940",

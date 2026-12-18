@@ -21,7 +21,7 @@ harnessTest(
     // master undo-steering.spec.ts:15
     // master undo-steering.spec.ts:19
     const tid = await client.createTask(agentType, "run command sleep 5");
-    const view = messageListView(client, tid);
+    const view = await messageListView(client, tid);
     // master undo-steering.spec.ts:20
     await expect(
       view.locator(".tool-call", { hasText: "sleep 5" }),

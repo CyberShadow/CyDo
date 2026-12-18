@@ -895,7 +895,8 @@ startingTest(
               drop = true;
           }
           // The draft view needs the project catalog to enable Send, independently of the lost echoes.
-          if (!drop || frame.type === "project_task_types_list") socket.send(data);
+          if (!drop || frame.type === "project_task_types_list" || frame.type === "task_details")
+            socket.send(data);
         });
       },
     );

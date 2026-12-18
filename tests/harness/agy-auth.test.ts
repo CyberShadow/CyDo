@@ -24,8 +24,8 @@ function waitForAgy(client: HarnessClient, name: string) {
   });
 }
 
-function diagnosticBody(client: HarnessClient, tid: number) {
-  return messageListView(client, tid).locator(
+async function diagnosticBody(client: HarnessClient, tid: number) {
+  return (await messageListView(client, tid)).locator(
     ".diagnostic-error .error-block p",
   );
 }
@@ -125,7 +125,7 @@ harnessTest(
         "Sign in to Antigravity with a Google account by running `agy acp --login` in a terminal, then retry.";
       const nativeError =
         "No browser is available here (no graphical display is available to open a browser). Run `agy acp --login` in a terminal on this machine (personal Google accounts), then retry; or use a Gemini API key or Gemini Enterprise Agent Platform.";
-      await expect(diagnosticBody(client, tid)).toHaveText(
+      await expect(await diagnosticBody(client, tid)).toHaveText(
         `${instruction} ${nativeError}`,
       );
       await expectSealedPromptReturn(client, tid, cursor, prompt);
@@ -207,7 +207,7 @@ harnessTest(
       ),
     );
     await expect(
-      taskView(client, tid).locator(".sidebar-account .account-usage-error"),
+      (await taskView(client, tid)).locator(".sidebar-account .account-usage-error"),
     ).toHaveText(
       "usage unavailable: agy can only report quota for its default profile",
     );
@@ -284,7 +284,7 @@ workspaces:
       expectedRows.map((r) => r.hasReset),
     );
 
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     const rows = view.locator(".sidebar-account .account-usage-row");
     await expect(rows).toHaveCount(expectedRows.length);
     for (const [i, expected] of expectedRows.entries()) {
@@ -408,7 +408,7 @@ workspaces:
         }
       }
 
-      const history = messageListView(client, imported.tid);
+      const history = await messageListView(client, imported.tid);
       for (const reply of replies) {
         const user = history.locator(".message.user-message", {
           hasText: `Please reply with "${reply}"`,

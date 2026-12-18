@@ -1,4 +1,4 @@
-import type { TaskListEntry, TaskUpdatedMessage } from "../../web/src/protocol";
+import type { TaskCatalogRow, TaskUpdatedMessage } from "../../web/src/protocol";
 import { supportsMcpCallCorrelation } from "../lib/agent";
 import { test, expect, enterSession, sendMessage, taskPane } from "./fixtures";
 import {
@@ -33,7 +33,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
   const completedTasks: { tid: number; eventIndex: number }[] = [];
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
-      const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type">> & { task?: Pick<TaskListEntry, "tid" | "status"> };
+      const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type">> & { task?: Pick<TaskCatalogRow, "tid" | "status"> };
       if (data.type === "task_updated" && data.task?.status === "completed") {
         completedTasks.push({
           tid: data.task.tid,

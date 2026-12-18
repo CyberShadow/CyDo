@@ -844,16 +844,16 @@ unittest
 	drainNextTicks();
 
 	f.assertInstalled(2);
-	assert(f.frames.length == 5);
-	auto start = jsonParse!TaskHistoryStartMessage(f.frames[0]);
+	assert(f.frames.length == 6);
+	auto start = jsonParse!TaskHistoryStartMessage(f.frames[1]);
 	assert(start.type == "task_history_start" && start.tid == f.task.tid);
 	assert(start.total == 1 && start.window_start == 1 && start.history_length == 2);
-	assert(f.itemAt(f.frames[1], 1).correlation_id == f.nonce);
-	auto state = jsonParse!TaskStateMessage(f.frames[2]);
+	assert(f.itemAt(f.frames[2], 1).correlation_id == f.nonce);
+	auto state = jsonParse!TaskStateMessage(f.frames[3]);
 	assert(state.type == "task_state" && state.tid == f.task.tid);
-	auto end = jsonParse!TaskHistoryEndMessage(f.frames[3]);
+	auto end = jsonParse!TaskHistoryEndMessage(f.frames[4]);
 	assert(end.type == "task_history_end" && end.tid == f.task.tid);
-	f.assertReceipt(f.frames[4], 0);
+	f.assertReceipt(f.frames[5], 0);
 }
 
 @("A virtual history undo reload sends its anchor to a subscribed client")

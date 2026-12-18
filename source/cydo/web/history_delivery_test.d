@@ -2,6 +2,7 @@ module cydo.web.history_delivery_test;
 
 import cydo.protocol : TaskReloadReason;
 
+version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
 version (unittest):
 
 import std.algorithm : canFind;
@@ -90,6 +91,7 @@ unittest
 	size_t subscribeCalls;
 	HistoryEventPipelineHost host;
 	host.sendTo = &hub.sendTo;
+	host.sendTaskDetails = (Client socket, int tid) => hub.sendTo(socket, taskDetailsFrameForTest(tid));
 	host.clientConnected = &hub.isConnected;
 	host.getTask = (int t) => t == tid ? &td : null;
 	host.resolveTaskHistory = (int t) => resolution;
@@ -118,13 +120,13 @@ unittest
 	auto pipeline = new HistoryEventPipeline(host);
 	void assertBundle(int start, bool earlierUser, string[] expectedFrames)
 	{
-		auto header = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
+		auto header = jsonParse!TaskHistoryStartMessage(ws.sent[1]);
 		assert(header.type == "task_history_start" && header.tid == tid);
 		assert(header.total == expectedFrames.length);
 		assert(header.window_start == start && header.history_length == frames.length);
 		assert(header.user_before_window == earlierUser);
-		assert(ws.sent.length == expectedFrames.length + 4);
-		assert(ws.sent[1 .. expectedFrames.length + 1] == expectedFrames);
+		assert(ws.sent.length == expectedFrames.length + 5);
+		assert(ws.sent[2 .. expectedFrames.length + 2] == expectedFrames);
 		auto snapshot = parseJSON(ws.sent[$ - 3]);
 		assert(snapshot["type"].str == "task_state" && snapshot["tid"].integer == tid);
 		assert(snapshot["history_operations"] == parseJSON(toJson(operations)));
@@ -192,6 +194,7 @@ unittest
 	hub.subscribe(ws.client, tid, Nullable!HistoryOperations.init, td.history.generation);
 	HistoryEventPipelineHost host;
 	host.sendTo = &hub.sendTo;
+	host.sendTaskDetails = (Client socket, int tid) => hub.sendTo(socket, taskDetailsFrameForTest(tid));
 	host.clientConnected = &hub.isConnected;
 	host.getTask = (int t) => t == tid ? &td : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.noSession();
@@ -257,8 +260,8 @@ unittest
 	auto live = ws.sent;
 	ws.sent = null;
 	pipeline.handleRequestHistory(ws.client, tid);
-	assert(ws.sent.length == 6, "replay must send start, three events, task state, and end");
-	assert(jsonParse!TaskHistoryStartMessage(ws.sent[0]).type == "task_history_start");
+	assert(ws.sent.length == 7, "replay must send details, start, three events, task state, and end");
+	assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).type == "task_history_start");
 	assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]).type == "task_history_end");
 	assert(parseJSON(ws.sent[$ - 2]) == parseJSON(`{
 		"type":"task_state",
@@ -274,7 +277,7 @@ unittest
 		"mcp_status":null,
 		"status_file":null
 	}`));
-	assert(ws.sent[1 .. $ - 2] == live,
+	assert(ws.sent[2 .. $ - 2] == live,
 		"live and replay must have the same stderr and intervening diagnostic");
 	@JSONPartial static struct ReplayProbe
 	{
@@ -283,7 +286,7 @@ unittest
 		long ts;
 		JSONFragment event;
 	}
-	auto replayEnvelope = jsonParse!ReplayProbe(ws.sent[2]);
+	auto replayEnvelope = jsonParse!ReplayProbe(ws.sent[3]);
 	auto replayedDiagnostic = jsonParse!DiagnosticProbe(replayEnvelope.event.json);
 	assert(replayEnvelope.tid == tid && replayEnvelope.seq == 1,
 		"diagnostic must replay before later task output");
@@ -381,7 +384,7 @@ unittest
 		}
 		else
 			assert(fixture.reports.length == 0);
-		assert(jsonParse!TaskHistoryStartMessage(replayFrames[0]).type == "task_history_start");
+		assert(jsonParse!TaskHistoryStartMessage(replayFrames[1]).type == "task_history_start");
 		assert(jsonParse!TaskHistoryEndMessage(replayFrames[$ - 1]).type == "task_history_end");
 
 		string[] types(string[] frames)
@@ -532,10 +535,10 @@ unittest
 
 	ws.sent = null;
 	pipeline.handleRequestHistory(ws.client, f.tid);
-	auto header = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
+	auto header = jsonParse!TaskHistoryStartMessage(ws.sent[1]);
 	assert(header.total == 2, "replay must keep different delta types in separate frames");
-	assertDelta(ws.sent[1], 0, "text_delta", "first second");
-	assertDelta(ws.sent[2], 1, "output_delta", "tool output");
+	assertDelta(ws.sent[2], 0, "text_delta", "first second");
+	assertDelta(ws.sent[3], 1, "output_delta", "tool output");
 	assertDelta(mixedTypeLiveFrame, 1, "output_delta", "tool output");
 }
 
@@ -593,10 +596,10 @@ version (unittest) private final class ResourceHistoryTabs
 
 	static void assertReply(int tid, string[] frames, string[] expected, bool hasOperations = true)
 	{
-		assert(frames.length == expected.length + 3);
-		auto start = jsonParse!TaskHistoryStartMessage(frames[0]);
+		assert(frames.length == expected.length + 4);
+		auto start = jsonParse!TaskHistoryStartMessage(frames[1]);
 		assert(start.type == "task_history_start" && start.tid == tid && start.total == expected.length);
-		assertRows(tid, frames[1 .. 1 + expected.length], expected);
+		assertRows(tid, frames[2 .. 2 + expected.length], expected);
 		auto state = jsonParse!TaskStateMessage(frames[$ - 2]);
 		assert(state.type == "task_state" && state.tid == tid);
 		assert(state.history_operations.isNull == !hasOperations);
@@ -722,6 +725,7 @@ unittest
 		broadcastHistoryOperations: (int) {},
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		historyOperations: (int, Agent) => HistoryOperations.init,
+		sendTaskDetails: (Client socket, int tid) => hub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		taskState: (int tid) => TaskStateMessage(tid: tid),
 		lastHistoryDelivery: &hub.lastHistoryDelivery,
 		recordHistoryDelivery: &hub.recordHistoryDelivery,
@@ -730,14 +734,14 @@ unittest
 
 	void assertReplay(int start, bool earlierUser, string[] expected)
 	{
-		assert(ws.sent.length == expected.length + 3);
-		auto header = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
+		assert(ws.sent.length == expected.length + 4);
+		auto header = jsonParse!TaskHistoryStartMessage(ws.sent[1]);
 		assert(header.type == "task_history_start" && header.tid == tid);
 		assert(header.window_start == start && header.history_length == events.length);
 		assert(header.user_before_window == earlierUser && header.total == expected.length);
 		foreach (i, event; expected)
 		{
-			auto frame = jsonParse!TaskEventSeqEnvelope(ws.sent[i + 1]);
+			auto frame = jsonParse!TaskEventSeqEnvelope(ws.sent[i + 2]);
 			assert(frame.seq == (i == 0 ? 0 : start + i - 1));
 			enum namedInit = `{"type":"session/init","agent_name":"claude"}`;
 			assert(frame.event.json == (i == 0 ? namedInit : event));
@@ -973,7 +977,7 @@ unittest
 	f.reads[0].fulfill(DriverHistory(recheckResource: true));
 	drainNextTicks();
 	tabs.assertReply(f.tid, detached.sent, []);
-	auto start = jsonParse!TaskHistoryStartMessage(detached.sent[0]);
+	auto start = jsonParse!TaskHistoryStartMessage(detached.sent[1]);
 	auto point = ResumePoint(start.epoch, start.generation, start.history_length);
 	detached.sent = null;
 	pipeline.unsubscribe(detached.client, f.tid, &tabs.hub.unsubscribe);
@@ -988,7 +992,7 @@ unittest
 
 	pipeline.handleRequestHistory(detached.client, f.tid, resume: Nullable!ResumePoint(point));
 	tabs.assertReply(f.tid, detached.sent, [current]);
-	auto replacement = jsonParse!TaskHistoryStartMessage(detached.sent[0]);
+	auto replacement = jsonParse!TaskHistoryStartMessage(detached.sent[1]);
 	assert(replacement.generation != start.generation);
 	assert(tabs.hub.isSubscribed(detached.client, f.tid));
 }
@@ -1108,9 +1112,9 @@ unittest
 			tabs.assertReply(f.tid, tabs.requester.sent, [current]);
 		else
 		{
-			assert(tabs.requester.sent.length == 2 && tabs.requester.sent[1] == reload);
+			assert(tabs.requester.sent.length == 3 && tabs.requester.sent[2] == reload);
 			assert(!tabs.hub.isSubscribed(tabs.requester.client, f.tid));
-			auto error = jsonParse!ErrorMessage(tabs.requester.sent[0]);
+			auto error = jsonParse!ErrorMessage(tabs.requester.sent[1]);
 			assert(error.type == "error" && error.operation == "request_history");
 			if (reply == Reply.normalizationFault)
 				assert(error.message.canFind("replay normalization fault"));
@@ -1156,8 +1160,8 @@ unittest
 		assert(!tabs.hub.isSubscribed(tabs.survivor.client, f.tid));
 		if (changeResolution)
 		{
-			assert(tabs.requester.sent.length == 2 && tabs.requester.sent[1] == reload);
-			assert(jsonParse!ErrorMessage(tabs.requester.sent[0]).operation == "request_history");
+			assert(tabs.requester.sent.length == 3 && tabs.requester.sent[2] == reload);
+			assert(jsonParse!ErrorMessage(tabs.requester.sent[1]).operation == "request_history");
 			assert(!tabs.hub.isSubscribed(tabs.requester.client, f.tid));
 		}
 		else
@@ -1221,7 +1225,7 @@ unittest
 	drainNextTicks();
 	tabs.assertReply(f.tid, first.sent, []);
 	assert(requests == 1 && tabs.hub.isSubscribed(first.client, f.tid));
-	auto firstHeader = jsonParse!TaskHistoryStartMessage(first.sent[0]);
+	auto firstHeader = jsonParse!TaskHistoryStartMessage(first.sent[1]);
 	first.sent = null;
 
 	pipeline.handleRequestHistory(requester.client, f.tid);
@@ -1229,7 +1233,7 @@ unittest
 	assert(requests == 2 && f.task.history.needsResourceRecheck);
 	assert(first.sent == [reload] && !tabs.hub.isSubscribed(first.client, f.tid));
 	tabs.assertReply(f.tid, requester.sent, []);
-	auto replacement = jsonParse!TaskHistoryStartMessage(requester.sent[0]);
+	auto replacement = jsonParse!TaskHistoryStartMessage(requester.sent[1]);
 	assert(firstHeader.generation < replacement.generation);
 	assert(tabs.hub.isSubscribed(requester.client, f.tid));
 
@@ -1279,9 +1283,9 @@ unittest
 
 		auto reload = resourceHistoryReloadFrame(f.tid);
 		assert(tabs.survivor.sent == [reload]);
-		assert(requester.sent.length == 2 && requester.sent[1] == reload,
+		assert(requester.sent.length == 3 && requester.sent[2] == reload,
 			"A rejected expansion must send the error before the reload, got: " ~ to!string(requester.sent));
-		auto error = jsonParse!ErrorMessage(requester.sent[0]);
+		auto error = jsonParse!ErrorMessage(requester.sent[1]);
 		assert(error.type == "error" && error.operation == "request_history");
 		assert(error.message == "History start_before exceeds history length");
 		assert(!tabs.hub.isSubscribed(requester.client, f.tid));

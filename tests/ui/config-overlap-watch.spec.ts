@@ -1,5 +1,5 @@
 import { openNodeWebSocket } from "../../web/src/headless/webSocket";
-import type { ErrorMessage, TaskCreatedMessage, TaskListEntry, TasksListMessage, TaskUpdatedMessage, WorkspacesListMessage } from "../../web/src/protocol";
+import type { ErrorMessage, TaskCreatedMessage, TaskCatalogRow, TasksListMessage, TaskUpdatedMessage, WorkspacesListMessage } from "../../web/src/protocol";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
@@ -574,7 +574,7 @@ test(
             ws.addEventListener("message", (ev) => {
               const msg = JSON.parse(decodeWebSocketData(ev.data)) as Partial<Pick<TaskCreatedMessage, "type" | "tid">> | {
                 type: TaskUpdatedMessage["type"];
-                task?: Pick<TaskListEntry, "tid" | "project_path">;
+                task?: Pick<TaskCatalogRow, "tid" | "project_path">;
               };
               if (msg.type === "task_created" && msg.tid !== undefined) {
                 createdTid = msg.tid;
@@ -604,7 +604,7 @@ test(
             }, hangTimeout);
             ws.addEventListener("message", (ev) => {
               const msg = JSON.parse(decodeWebSocketData(ev.data)) as Partial<Pick<TasksListMessage, "type" | "complete">> & {
-                tasks?: Pick<TaskListEntry, "tid" | "project_path">[];
+                tasks?: Pick<TaskCatalogRow, "tid" | "project_path">[];
               };
               const task = msg.tasks?.find((entry) => entry.tid === tid);
               if (msg.type === "tasks_list" && task) {

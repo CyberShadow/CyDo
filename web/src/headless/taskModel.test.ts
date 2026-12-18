@@ -1,4 +1,9 @@
 import {
+  tasksListFixture,
+  taskUpdateFixture,
+  type TaskSnapshotFixture,
+} from "../test-support/taskSnapshots";
+import {
   taskListEntry,
   taskCreatedMessage,
 } from "../testFixtures/controlMessages";
@@ -11,7 +16,6 @@ import {
   PROTOCOL_FINGERPRINT,
   type ItemStartedEvent,
 } from "../generated/protocol";
-import type { TaskListEntry } from "../protocol";
 import type { TaskState } from "../types";
 import { TaskModel } from "./taskModel";
 import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
@@ -38,10 +42,11 @@ describe("TaskModel", () => {
       ];
       const after =
         op === "drain" ? [{ ...item, state: "sending" } as const] : [];
-      model.applyControl({
-        type: "task_updated",
-        task: taskListEntry({ tid, draft, draft_rev: 1, outbox: before }),
-      });
+      model.applyControl(
+        taskUpdateFixture(
+          taskListEntry({ tid, draft, draft_rev: 1, outbox: before }),
+        ),
+      );
       const { uuid } = model.tasks.get(tid)!;
 
       model.applyControl({
@@ -98,6 +103,9 @@ describe("TaskModel", () => {
     model.applyEvent(1, userMessage("Parent prompt"), 1, 1000, { base: null });
     model.applyEvent(2, userMessage("Child prompt"), 1, 2000, { base: null });
 
+    expect(model.tasks.get(2)?.detailsLoaded).toBe(false);
+    expect(model.tasks.get(2)?.configuredDriver).toBeUndefined();
+
     expect(model.tasks.get(1)?.messages).toMatchObject([
       { type: "user", content: [{ text: "Parent prompt" }], seq: 1, ts: 1000 },
     ]);
@@ -122,9 +130,8 @@ describe("TaskModel", () => {
 
   it("rebuilds the transcript on replay while preserving task metadata", () => {
     const model = new TaskModel();
-    model.applyControl({
-      type: "task_updated",
-      task: taskListEntry({
+    model.applyControl(
+      taskUpdateFixture({
         tid: 2,
         parent_tid: 1,
         child_count: 0,
@@ -137,7 +144,7 @@ describe("TaskModel", () => {
         driver: "claude",
         title: "Child task",
       }),
-    });
+    );
     model.applyEvent(
       2,
       {
@@ -355,7 +362,7 @@ it("tracks permission and Ask User forms until their control frames clear them",
 
 it("loads a task list and merges a later snapshot into the same task", () => {
   const model = new TaskModel();
-  const entry: TaskListEntry = taskListEntry({
+  const entry: TaskSnapshotFixture = {
     tid: 1,
     title: "Initial title",
     child_count: 0,
@@ -365,17 +372,16 @@ it("loads a task list and merges a later snapshot into the same task", () => {
     agent_bound: true,
     isProcessing: false,
     capabilities: testTaskCapabilities,
-  });
-  model.applyControl({ type: "tasks_list", complete: true, tasks: [entry] });
+  };
+  model.applyControl(tasksListFixture([entry], true));
   expect(model.tasks.get(1)).toMatchObject({
     title: "Initial title",
     resumable: true,
   });
   const uuid = model.tasks.get(1)!.uuid;
-  model.applyControl({
-    type: "task_updated",
-    task: { ...entry, title: "Updated title", isProcessing: true },
-  });
+  model.applyControl(
+    taskUpdateFixture({ ...entry, title: "Updated title", isProcessing: true }),
+  );
   expect(model.tasks.get(1)).toMatchObject({
     uuid,
     title: "Updated title",
@@ -466,7 +472,11 @@ it.each([
         tid: 1,
       }),
     );
-    model.tasks.set(1, { ...model.tasks.get(1)!, driver: "claude" });
+    model.applyControl({
+      type: "task_details",
+      tid: 1,
+      details: { runtime_driver: "claude" },
+    });
     model.applyEvent(
       1,
       { ...userMessage("Omitted prompt"), uuid: "submitted", pending },
@@ -514,10 +524,9 @@ it.each([false, true])(
       }),
     );
     const uuid = model.tasks.get(1)!.uuid;
-    model.applyControl({
-      type: "task_updated",
-      task: taskListEntry({ tid: 1, draft: "Before" }),
-    });
+    model.applyControl(
+      taskUpdateFixture(taskListEntry({ tid: 1, draft: "Before" })),
+    );
     if (reload) {
       model.applyControl({ type: "task_reload", tid: 1, reason: "exit" });
       expect(model.tasks.get(1)?.serverDraft).toBe("Before");
@@ -547,10 +556,9 @@ it("removes the deleted task and retires its draft", () => {
     }),
   );
   const uuid = model.tasks.get(1)!.uuid;
-  model.applyControl({
-    type: "task_updated",
-    task: taskListEntry({ tid: 1, draft: "Draft" }),
-  });
+  model.applyControl(
+    taskUpdateFixture(taskListEntry({ tid: 1, draft: "Draft" })),
+  );
   expect(model.draftStore.read(uuid)).toBe("Draft");
   model.applyControl({ type: "task_deleted", tid: 1 });
   expect([...model.tasks.keys()]).toEqual([2]);
@@ -679,23 +687,19 @@ it("loads draft image metadata from the headless task list", () => {
   const images = [
     { id: "existing", name: "photo.webp", media_type: "image/webp" },
   ];
-  model.applyControl({
-    type: "tasks_list",
-    complete: true,
-    tasks: [
-      taskListEntry({
-        tid: 1,
-        alive: false,
-        resumable: false,
-        browse_only: false,
-        agent_bound: false,
-        isProcessing: false,
-        child_count: 0,
-        draft_images: { images, seq: 1 },
-        capabilities: testTaskCapabilities,
-      }),
-    ],
-  });
+  model.applyControl(
+    tasksListFixture(
+      [
+        {
+          tid: 1,
+          child_count: 0,
+          draft_images: { images, seq: 1 },
+          capabilities: testTaskCapabilities,
+        },
+      ],
+      true,
+    ),
+  );
   expect(model.tasks.get(1)?.serverDraftImages).toEqual({ images, seq: 1 });
 });
 
@@ -805,11 +809,12 @@ it("bounds receipt copies in headless live delivery and history replay", () => {
 describe("TaskModel stashed history for an adopted task", () => {
   function adoptStashedTask(tid: number) {
     const initial = new TaskModel();
-    initial.applyControl({
-      type: "tasks_list",
-      complete: true,
-      tasks: [taskListEntry({ tid, title: "Before reconnect" })],
-    });
+    initial.applyControl(
+      tasksListFixture(
+        [taskListEntry({ tid, title: "Before reconnect" })],
+        true,
+      ),
+    );
     initial.requestHistory(tid, "replace");
     initial.applyControl({
       type: "task_history_start",
@@ -829,11 +834,9 @@ describe("TaskModel stashed history for an adopted task", () => {
     const stashed = initial.stashHistory();
     const original = stashed.get(tid)!;
     const model = new TaskModel(stashed);
-    model.applyControl({
-      type: "tasks_list",
-      complete: true,
-      tasks: [taskListEntry({ tid, title: "Adopted row" })],
-    });
+    model.applyControl(
+      tasksListFixture([taskListEntry({ tid, title: "Adopted row" })], true),
+    );
     return { model, original };
   }
 
@@ -862,11 +865,12 @@ describe("TaskModel stashed history for an adopted task", () => {
 describe("TaskModel stashed history during deferred task-list bootstrap", () => {
   function stashTask(tid: number) {
     const model = new TaskModel();
-    model.applyControl({
-      type: "tasks_list",
-      complete: true,
-      tasks: [taskListEntry({ tid, title: "Before reconnect" })],
-    });
+    model.applyControl(
+      tasksListFixture(
+        [taskListEntry({ tid, title: "Before reconnect" })],
+        true,
+      ),
+    );
     model.requestHistory(tid, "replace");
     model.applyControl({
       type: "task_history_start",
@@ -890,16 +894,13 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
   it("consumes the stash once when task_updated precedes the task's list row", () => {
     const { uuid, stashed } = stashTask(2);
     const reconnected = new TaskModel(stashed);
-    reconnected.applyControl({
-      type: "tasks_list",
-      complete: false,
-      tasks: [taskListEntry({ tid: 1, title: "Root" })],
-    });
+    reconnected.applyControl(
+      tasksListFixture([taskListEntry({ tid: 1, title: "Root" })], false),
+    );
 
-    reconnected.applyControl({
-      type: "task_updated",
-      task: taskListEntry({ tid: 2, title: "Live update" }),
-    });
+    reconnected.applyControl(
+      taskUpdateFixture(taskListEntry({ tid: 2, title: "Live update" })),
+    );
     expect(reconnected.tasks.get(2)?.uuid).toBe(uuid);
     expect(reconnected.tasks.get(2)?.resume?.phase).toBe("awaiting");
     expect(reconnected.tasks.get(2)?.title).toBe("Live update");
@@ -907,11 +908,9 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
     reconnected.requestHistory(2, "resume");
     expect(reconnected.tasks.get(2)?.historyRequests).toEqual(["resume"]);
 
-    reconnected.applyControl({
-      type: "tasks_list",
-      complete: true,
-      tasks: [taskListEntry({ tid: 2, title: "Catalog row" })],
-    });
+    reconnected.applyControl(
+      tasksListFixture([taskListEntry({ tid: 2, title: "Catalog row" })], true),
+    );
     expect(reconnected.tasks.get(2)?.uuid).toBe(uuid);
     expect(reconnected.tasks.get(2)?.resume?.phase).toBe("awaiting");
     expect(reconnected.tasks.get(2)?.title).toBe("Catalog row");
@@ -921,18 +920,14 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
   it("drops the stash when task_deleted precedes the task's list row", () => {
     const { uuid, stashed } = stashTask(2);
     const reconnected = new TaskModel(stashed);
-    reconnected.applyControl({
-      type: "tasks_list",
-      complete: false,
-      tasks: [taskListEntry({ tid: 1, title: "Root" })],
-    });
+    reconnected.applyControl(
+      tasksListFixture([taskListEntry({ tid: 1, title: "Root" })], false),
+    );
 
     reconnected.applyControl({ type: "task_deleted", tid: 2 });
-    reconnected.applyControl({
-      type: "tasks_list",
-      complete: true,
-      tasks: [taskListEntry({ tid: 2, title: "Fresh row" })],
-    });
+    reconnected.applyControl(
+      tasksListFixture([taskListEntry({ tid: 2, title: "Fresh row" })], true),
+    );
     expect(reconnected.tasks.get(2)?.uuid).not.toBe(uuid);
     expect(reconnected.tasks.get(2)?.resume).toBeUndefined();
   });
@@ -940,18 +935,17 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
   it("drops the stash when task_reload precedes the task's list row", () => {
     const { uuid, stashed } = stashTask(2);
     const reconnected = new TaskModel(stashed);
-    reconnected.applyControl({
-      type: "tasks_list",
-      complete: false,
-      tasks: [taskListEntry({ tid: 1, title: "Root" })],
-    });
+    reconnected.applyControl(
+      tasksListFixture([taskListEntry({ tid: 1, title: "Root" })], false),
+    );
 
     reconnected.applyControl({ type: "task_reload", tid: 2, reason: "exit" });
-    reconnected.applyControl({
-      type: "tasks_list",
-      complete: true,
-      tasks: [taskListEntry({ tid: 2, title: "Reloaded row" })],
-    });
+    reconnected.applyControl(
+      tasksListFixture(
+        [taskListEntry({ tid: 2, title: "Reloaded row" })],
+        true,
+      ),
+    );
     expect(reconnected.tasks.get(2)?.uuid).not.toBe(uuid);
     expect(reconnected.tasks.get(2)?.resume).toBeUndefined();
   });
@@ -959,26 +953,21 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
   it("gives a fresh uuid after task_updated adoption is followed by task_reload and reconnect", () => {
     const { uuid, stashed } = stashTask(2);
     const reconnected = new TaskModel(stashed);
-    reconnected.applyControl({
-      type: "tasks_list",
-      complete: false,
-      tasks: [taskListEntry({ tid: 1, title: "Root" })],
-    });
+    reconnected.applyControl(
+      tasksListFixture([taskListEntry({ tid: 1, title: "Root" })], false),
+    );
 
-    reconnected.applyControl({
-      type: "task_updated",
-      task: taskListEntry({ tid: 2, title: "Live update" }),
-    });
+    reconnected.applyControl(
+      taskUpdateFixture(taskListEntry({ tid: 2, title: "Live update" })),
+    );
     expect(reconnected.tasks.get(2)?.uuid).toBe(uuid);
     reconnected.applyControl({ type: "task_reload", tid: 2, reason: "exit" });
     expect(reconnected.stashHistory().has(2)).toBe(false);
 
     const nextConnection = new TaskModel(reconnected.stashHistory());
-    nextConnection.applyControl({
-      type: "tasks_list",
-      complete: true,
-      tasks: [taskListEntry({ tid: 2, title: "Fresh row" })],
-    });
+    nextConnection.applyControl(
+      tasksListFixture([taskListEntry({ tid: 2, title: "Fresh row" })], true),
+    );
     expect(nextConnection.tasks.get(2)?.uuid).not.toBe(uuid);
     expect(nextConnection.tasks.get(2)?.resume).toBeUndefined();
   });

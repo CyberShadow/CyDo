@@ -4,6 +4,8 @@ version (unittest):
 
 import cydo.server.task_creation : outsideWorkspaceReason, taskCreationRefusal;
 
+import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
+
 import cydo.foundation.testing.websocket : TestWebSocket;
 
 import cydo.server.drafts : DraftTestLogger;
@@ -57,7 +59,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildServerStatus, buildTaskEntry, buildTaskTypesList,
+	buildServerStatus, buildCatalogRow, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -1587,7 +1589,7 @@ unittest
 		assert(updated["type"].str == "task_updated");
 		auto snapshot = updated["task"];
 		assert(snapshot["tid"].integer == tid && snapshot["draft"].str == spec.draft
-			&& snapshot["creator_tid"].integer == spec.creatorTid);
+			&& updated["details"]["creator_tid"].integer == spec.creatorTid);
 
 		fixture.app.handleDeleteTaskMsg(WsMessage(type: WsRequestType.delete_task, tid: tid));
 		assert(tid !in fixture.app.tasks);

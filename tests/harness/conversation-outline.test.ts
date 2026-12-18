@@ -95,7 +95,7 @@ harnessTest(
       tid,
       "outline-undone",
     );
-    await waitForReplyBoundary(client, tid, messageListView(client, tid), "outline-undone");
+    await waitForReplyBoundary(client, tid, await messageListView(client, tid), "outline-undone");
     const preview = await previewUndo(client, tid, anchor);
     await confirmConversationUndo(client, tid, preview);
     assert.deepEqual(overview(client.tasks.get(tid)!), kept);

@@ -77,14 +77,14 @@ async function responseGate(name: string, method: "GET" | "POST") {
   assert.equal(response.status, 204);
 }
 
-function expectPrompt(client: HarnessClient, tid: number, prompt: string) {
+async function expectPrompt(client: HarnessClient, tid: number, prompt: string) {
   return expect(
-    taskView(client, tid).locator(".user-message", { hasText: prompt }),
+    (await taskView(client, tid)).locator(".user-message", { hasText: prompt }),
   ).toBeVisible();
 }
 
-function expectReply(client: HarnessClient, tid: number, reply: string) {
-  return expect(assistantText(taskView(client, tid), reply)).toBeVisible();
+async function expectReply(client: HarnessClient, tid: number, reply: string) {
+  return expect(assistantText(await taskView(client, tid), reply)).toBeVisible();
 }
 
 const syncSpawnLog = "/tmp/cydo-copilot-sync-spawn-backend.log";
@@ -141,7 +141,7 @@ workspaces:
     await expectReply(client, child, reply);
     await expectReply(client, owner, "spawn child done");
     await client.waitForTurnIdle(owner);
-    const ownerView = taskView(client, owner);
+    const ownerView = await taskView(client, owner);
     await expect(
       ownerView.locator(".user-message", { hasText: ownerPrompt }),
     ).toHaveCount(1);
@@ -252,13 +252,13 @@ for (const mode of ["sync", "background"]) {
         });
         if (mode === "background") {
           await expect(
-            taskView(client, owner).locator(".btn-background", {
+            (await taskView(client, owner)).locator(".btn-background", {
               hasText: "Background",
             }),
           ).toHaveCount(0);
         }
         const prompt = 'reply with "queued-before-interrupt"';
-        const view = taskView(client, child);
+        const view = await taskView(client, child);
         const pending = view.locator(".user-message.pending", {
           hasText: prompt,
         });
@@ -342,7 +342,7 @@ harnessTest(
         task.capabilities.interrupt === false,
     );
     await expect(
-      taskView(client, child).locator(".btn-banner-end"),
+      (await taskView(client, child)).locator(".btn-banner-end"),
     ).toBeVisible();
     client.closeStdin(child);
     await client.waitForTurnIdle(
@@ -587,8 +587,8 @@ harnessTest(
       "blank",
     );
     await responseGate(gate, "GET");
-    function card(viewClient: HarnessClient, itemId: string) {
-      return taskView(viewClient, owner).locator(
+    async function card(viewClient: HarnessClient, itemId: string) {
+      return (await taskView(viewClient, owner)).locator(
         `.tool-call[id=${JSON.stringify(`tool-${itemId}`)}]`,
       );
     }
@@ -606,7 +606,7 @@ harnessTest(
             ),
       );
       assert.equal(completed.nativeTask?.foreground, false);
-      const icon = card(client, itemId).locator(
+      const icon = (await card(client, itemId)).locator(
         ".tool-header .tool-icon > .action-icon",
       );
       await expect(icon).toHaveAttribute("title", "Task completed");
@@ -625,7 +625,7 @@ harnessTest(
       );
       itemId = call.itemId;
       assert.equal(call.result, undefined);
-      const ownerCard = card(client, itemId);
+      const ownerCard = await card(client, itemId);
       const button = ownerCard.locator(".btn-background", {
         hasText: "Background",
       });
@@ -695,13 +695,13 @@ for (const mode of ["promoted", "background"]) {
           client
             .toolBlocks(owner, "copilot/task")
             .find((block) => block.itemId === itemId)?.nativeTask;
-        const clock = taskView(client, owner).locator(
+        const clock = (await taskView(client, owner)).locator(
           '[title="Running in background"]',
         );
 
         if (mode === "promoted") {
           await expect(
-            taskView(client, owner).locator(".btn-background", {
+            (await taskView(client, owner)).locator(".btn-background", {
               hasText: "Background",
             }),
           ).toBeVisible();
@@ -879,12 +879,12 @@ harnessTest(
 
     assert.equal((await client.reloadHistory(removed)).resourceMissing, true);
     await expect(
-      assistantText(taskView(client, removed), "removed-child"),
+      assistantText(await taskView(client, removed), "removed-child"),
     ).toHaveCount(0);
     assert.equal((await client.reloadHistory(kept)).resourceMissing, false);
     await expectPrompt(client, kept, initialPrompt);
     await expectReply(client, kept, "kept-child-initial");
-    const keptView = taskView(client, kept);
+    const keptView = await taskView(client, kept);
     await expect(
       keptView.locator(".user-message", { hasText: followup }),
     ).toHaveCount(0);
@@ -987,7 +987,7 @@ harnessTest(
       `copilot subagent background explore: reply with "background-clock-child" copilot-response-gate=${gate}`,
       "blank",
     );
-    const running = taskView(client, owner).locator(
+    const running = (await taskView(client, owner)).locator(
       '[title="Running in background"]',
     );
     try {

@@ -19,7 +19,7 @@ harnessTest(
       "child is launched",
       () => client.childTids(parent, "subtask")[0],
     );
-    const childMessages = currentMessageList(taskView(client, child));
+    const childMessages = currentMessageList(await taskView(client, child));
     await client.waitFor(
       "child's Ask is blocked and parent awaits the user",
       () =>
@@ -38,7 +38,7 @@ harnessTest(
     await client.reloadHistory(child);
     await client.reloadHistory(parent);
 
-    const waiting = currentMessageList(taskView(client, child)).locator(
+    const waiting = currentMessageList(await taskView(client, child)).locator(
       waitingRow,
     );
     await client.waitFor(

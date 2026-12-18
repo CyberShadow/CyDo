@@ -1,6 +1,12 @@
 import { sidebarRow } from "./taskProjections";
-import { taskListEntry, agentInfoEntry } from "./testFixtures/controlMessages";
+import { agentInfoEntry } from "./testFixtures/controlMessages";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import {
+  deliverTaskList,
+  tasksListFixture,
+  taskUpdateFixture,
+  type TaskSnapshotFixture,
+} from "./test-support/taskSnapshots";
 /** @vitest-environment jsdom */
 
 import { useContext } from "preact/hooks";
@@ -26,7 +32,7 @@ import { waitFor } from "./test-support/waitFor";
 import type { ControlledImageStore } from "./controlledImageStore";
 import { resetTaskForReload } from "./historyReplayReset";
 import { BROWSE_ONLY_REASON } from "./browseOnly";
-import type { ControlMessage, TaskListEntry } from "./protocol";
+import type { ControlMessage } from "./protocol";
 import type {
   DraftView,
   DraftViewSnapshot,
@@ -954,11 +960,10 @@ describe("server command errors", () => {
     const receive = liveManager.receive!;
     const currentTask = () => liveManager.manager!.getByTid(tid);
     await actStep(() => {
-      receive({
-        type: "tasks_list",
-        complete: true,
-        tasks: [
-          taskListEntry({
+      deliverTaskList(
+        receive,
+        [
+          {
             capabilities: testTaskCapabilities,
             tid,
             alive: false,
@@ -967,9 +972,10 @@ describe("server command errors", () => {
             isProcessing: false,
             child_count: 0,
             browse_only: false,
-          }),
+          },
         ],
-      });
+        true,
+      );
     });
     await actPoll({
       description: "task snapshot received",
@@ -2563,7 +2569,7 @@ describe("project routes", () => {
     return root;
   }
 
-  const stoppedTask: TaskListEntry = taskListEntry({
+  const stoppedTask: TaskSnapshotFixture = {
     capabilities: testTaskCapabilities,
     tid: 7,
     alive: false,
@@ -2573,7 +2579,7 @@ describe("project routes", () => {
     child_count: 0,
     status: "completed",
     browse_only: true,
-  });
+  };
 
   it("updates the composer and Resume in place on an unscoped task route", async () => {
     const root = mountRoute("/task/7");
@@ -2615,7 +2621,7 @@ describe("project routes", () => {
       root.querySelector<HTMLButtonElement>(".btn-banner-resume");
 
     await actStep(() => {
-      receive({ type: "tasks_list", complete: true, tasks: [stoppedTask] });
+      deliverTaskList(receive, [stoppedTask], true);
     });
     await actPoll({
       description: "browse-only task snapshot published",
@@ -2660,10 +2666,7 @@ describe("project routes", () => {
     expect(resume()?.disabled).toBe(true);
 
     await actStep(() => {
-      receive({
-        type: "task_updated",
-        task: { ...stoppedTask, browse_only: false },
-      });
+      receive(taskUpdateFixture({ ...stoppedTask, browse_only: false }));
     });
     await actPoll({
       description: "launchable task snapshot published",
@@ -2674,7 +2677,7 @@ describe("project routes", () => {
     expect(resume()?.disabled).toBe(false);
 
     await actStep(() => {
-      receive({ type: "task_updated", task: stoppedTask });
+      receive(taskUpdateFixture(stoppedTask));
     });
     await actPoll({
       description: "browse-only task snapshot published",
@@ -2693,27 +2696,28 @@ describe("project routes", () => {
     const root = mountRoute("/task/7");
     await actStep(() => {
       liveManager.receive!({ type: "workspaces_list", workspaces: [] });
-      liveManager.receive!({
-        type: "tasks_list",
-        complete: true,
-        tasks: [
-          {
-            ...stoppedTask,
-            status: "pending",
-            resumable: false,
-            browse_only: false,
-            first_submission_accepted: false,
-            outbox: [
-              {
-                id: "opening-prompt",
-                text: "First prompt",
-                images: [],
-                state: "queued",
-              },
-            ],
-          },
-        ],
-      });
+      liveManager.receive!(
+        tasksListFixture(
+          [
+            {
+              ...stoppedTask,
+              status: "pending",
+              resumable: false,
+              browse_only: false,
+              first_submission_accepted: false,
+              outbox: [
+                {
+                  id: "opening-prompt",
+                  text: "First prompt",
+                  images: [],
+                  state: "queued",
+                },
+              ],
+            },
+          ],
+          true,
+        ),
+      );
     });
     await actPoll({
       description: "starting queue renders in the conversation",
@@ -2734,11 +2738,12 @@ describe("project routes", () => {
       liveManager.receive!({ type: "workspaces_list", workspaces: [] });
     });
     await actStep(() => {
-      liveManager.receive!({
-        type: "tasks_list",
-        complete: true,
-        tasks: [{ ...stoppedTask, status: "pending", resumable: false }],
-      });
+      liveManager.receive!(
+        tasksListFixture(
+          [{ ...stoppedTask, status: "pending", resumable: false }],
+          true,
+        ),
+      );
     });
     await actPoll({
       description: "pending task snapshot published",
@@ -2763,7 +2768,7 @@ describe("project routes", () => {
       default_task_type: "",
       discovery: "ready",
     } as const;
-    const offer: TaskListEntry = {
+    const offer: TaskSnapshotFixture = {
       ...stoppedTask,
       status: "importable",
       capabilities: { ...testTaskCapabilities, promote: true },
@@ -2825,16 +2830,16 @@ describe("project routes", () => {
           });
         });
         await actStep(() => {
-          receive({
-            type: "tasks_list",
-            complete: true,
-            tasks: [
+          deliverTaskList(
+            receive,
+            [
               {
                 ...offer,
                 import_unavailable_reason: reason,
               },
             ],
-          });
+            true,
+          );
         });
         await actPoll({
           description: "import preview rendered",
@@ -2883,11 +2888,11 @@ describe("project routes", () => {
           });
         });
         await actStep(() => {
-          receive({
-            type: "tasks_list",
-            complete: true,
-            tasks: [{ ...offer, import_unavailable_reason: "uncovered" }],
-          });
+          deliverTaskList(
+            receive,
+            [{ ...offer, import_unavailable_reason: "uncovered" }],
+            true,
+          );
         });
         await actPoll({
           description: "import preview rendered",
@@ -2910,14 +2915,13 @@ describe("project routes", () => {
           });
         });
         await actStep(() => {
-          receive({
-            type: "task_updated",
-            task: {
+          receive(
+            taskUpdateFixture({
               ...offer,
               browse_only: false,
               import_workspaces: destinations,
-            },
-          });
+            }),
+          );
         });
         await actPoll({
           description: "the workspace and updated import offer are published",
@@ -2968,11 +2972,7 @@ describe("project routes", () => {
         });
       });
       await actStep(() => {
-        receive({
-          type: "tasks_list",
-          complete: true,
-          tasks: [importableOffer],
-        });
+        deliverTaskList(receive, [importableOffer], true);
       });
       await actPoll({
         description: "import is enabled in the covered workspace",
@@ -2991,15 +2991,14 @@ describe("project routes", () => {
         receive({ type: "error", message, tid: offer.tid });
       });
       await actStep(() => {
-        receive({
-          type: "task_updated",
-          task: {
+        receive(
+          taskUpdateFixture({
             ...importableOffer,
             import_workspaces: [],
             browse_only: true,
             import_unavailable_reason: "other",
-          },
-        });
+          }),
+        );
       });
       const dialog = () => root.querySelector(".command-error-dialog");
       await actPoll({
@@ -3036,13 +3035,11 @@ describe("project routes", () => {
         receive({ type: "workspaces_list", workspaces: [removed, retained] });
       });
       await actStep(() => {
-        receive({
-          type: "tasks_list",
-          complete: true,
-          tasks: [
-            { ...importableOffer, import_workspaces: ["removed", "retained"] },
-          ],
-        });
+        deliverTaskList(
+          receive,
+          [{ ...importableOffer, import_workspaces: ["removed", "retained"] }],
+          true,
+        );
       });
       await actPoll({
         description: "import is enabled in the original workspace",
@@ -3053,10 +3050,12 @@ describe("project routes", () => {
         receive({ type: "workspaces_list", workspaces: [retained] });
       });
       await actStep(() => {
-        receive({
-          type: "task_updated",
-          task: { ...importableOffer, import_workspaces: ["retained"] },
-        });
+        receive(
+          taskUpdateFixture({
+            ...importableOffer,
+            import_workspaces: ["retained"],
+          }),
+        );
       });
       await actPoll({
         description: "the offer no longer lists the removed workspace",

@@ -25,6 +25,7 @@ import type {
   AgentContextEvent,
   ItemStartedEvent,
 } from "./protocol";
+import { applyTaskDetails, taskStateFromCatalogRow } from "./taskFrames";
 import bashEditDiff from "./testFixtures/claude-bash-edit-diff.json";
 
 function asEvent(event: object): Parameters<typeof reduceMessage>[1] {
@@ -90,6 +91,18 @@ describe("session/status reducer", () => {
     expect(next.driver).toBe("codex");
     expect(next.sessionInfo?.agent_name).toBe("work-codex");
     expect(next.sessionInfo?.agent).toBe("codex");
+
+    const row = taskStateFromCatalogRow(
+      { tid: 1, child_count: 0, status: "active", agent_name: "replaced" },
+      next,
+      next.uuid,
+      0,
+    );
+    const refreshed = applyTaskDetails(row, { runtime_driver: "codex" });
+    expect(refreshed.configuredDriver).toBeUndefined();
+    expect(refreshed.agentName).toBe("replaced");
+    expect(refreshed.driver).toBe("codex");
+    expect(refreshed.sessionInfo).toBe(next.sessionInfo);
   });
 
   it("updates transient status and permission mode without transcript messages", () => {

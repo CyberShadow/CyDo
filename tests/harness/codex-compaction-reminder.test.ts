@@ -54,7 +54,7 @@ agents:
       "trigger compaction",
       "sysprompt_mode_a",
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     const frames = () => taskFrames(client, tid);
     const results = () =>
       frames().filter(

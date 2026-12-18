@@ -8,7 +8,6 @@ import type {
   HistoryOutlineEntry,
   McpServerStatus,
   McpStatusSnapshot,
-  TaskListEntry,
   TaskStatusFile,
 } from "./generated/protocol";
 import type { StoredSubmissions } from "./storedSubmissions";
@@ -38,11 +37,12 @@ import type {
   SystemTaskStartedMessage,
   SystemTaskNotificationMessage,
   TaskInputState,
+  ConditionWaitView,
   UndoCountUnit,
   ImportUnavailableReason,
   TaskHistoryStartMessage,
 } from "./protocol";
-import type { CarrierWait, ConditionWaitView } from "./generated/protocol";
+import type { CarrierWait } from "./generated/protocol";
 import type { PatchChunk, PatchHunk } from "./lib/patches";
 import { sharedEmptyArray, sharedEmptyMap } from "./writeBatch";
 
@@ -446,7 +446,6 @@ export interface TaskState {
   paused: boolean;
   pauseUnavailable?: string;
   imageInputUnavailable?: string;
-  conditionWait?: ConditionWaitView;
   needsAttention: boolean;
   hasPendingQuestion: boolean;
   totalCost?: number;
@@ -464,6 +463,8 @@ export interface TaskState {
   importUnavailableReason?: ImportUnavailableReason;
   agentBound: boolean;
   firstSubmissionAccepted: boolean;
+  detailsLoaded: boolean;
+  conditionWait?: ConditionWaitView;
   msgIdCounter: number;
   messageIdEpoch: number;
   historyRowLineage?: Pick<TaskHistoryStartMessage, "epoch" | "generation">;
@@ -507,7 +508,7 @@ export interface TaskState {
   workspace?: string;
   projectPath?: string;
   effectiveCwd?: string;
-  agent_session_id: TaskListEntry["agent_session_id"];
+  agent_session_id: string;
   /** Parent task ID (0 or undefined = no parent). */
   parentTid?: number;
   resourceKind?: Exclude<TaskResourceKind, "whole_session">;
@@ -533,7 +534,7 @@ export interface TaskState {
   configuredDriver?: string;
   archived?: boolean;
   archiving?: boolean;
-  /** Why the task failed (catalog field, persisted; see TaskListEntry.error) */
+  /** Why the task failed (catalog field, persisted; see TaskCatalogRow.error) */
   error?: string;
   /** Task creation timestamp (unix millis), undefined if not set. */
   createdAt?: number;
@@ -646,6 +647,7 @@ export function makeTaskState(
     browseOnly: false,
     agentBound: false,
     firstSubmissionAccepted: false,
+    detailsLoaded: true,
     msgIdCounter: 0,
     messageIdEpoch: 0,
     historyWindowStart: 0,

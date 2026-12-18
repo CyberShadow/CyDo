@@ -1,12 +1,16 @@
 // @vitest-environment jsdom
 
-import { taskListEntry } from "./testFixtures/controlMessages";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import {
+  deliverTaskList,
+  taskUpdateFixture,
+  type TaskSnapshotFixture,
+} from "./test-support/taskSnapshots";
 import type { Connection } from "./connection";
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ControlMessage, TaskListEntry } from "./protocol";
+import type { ControlMessage } from "./protocol";
 import type { TaskManager } from "./useSessionManager";
 
 const testState = vi.hoisted(() => {
@@ -165,7 +169,7 @@ describe("agent usage", () => {
 });
 
 describe("task promotion", () => {
-  const offer = taskListEntry({
+  const offer = {
     capabilities: testTaskCapabilities,
     tid: 42,
     child_count: 0,
@@ -176,7 +180,7 @@ describe("task promotion", () => {
     isProcessing: false,
     status: "importable",
     import_workspaces: ["destination"],
-  }) satisfies TaskListEntry;
+  } satisfies TaskSnapshotFixture;
 
   it("uses the current workspace without optimistically promoting the task", async () => {
     const connection = await seedImportableTask();
@@ -219,10 +223,12 @@ describe("task promotion", () => {
     const connection = await seedImportableTask();
 
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...offer, import_workspaces: ["retained"] },
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskUpdateFixture({
+          ...offer,
+          import_workspaces: ["retained"],
+        }) satisfies ControlMessage,
+      );
     });
     const currentManager = await renderManager();
 
@@ -241,11 +247,7 @@ describe("task promotion", () => {
     await renderManager();
     const connection = testState.connection!;
     await act(() => {
-      connection.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [offer],
-      } satisfies ControlMessage);
+      deliverTaskList(connection.onControlMessage, [offer]);
     });
 
     return connection;

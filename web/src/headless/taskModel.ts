@@ -13,10 +13,12 @@ import type {
   AgentUsageMessage,
   AgnosticEvent,
   ControlMessage,
-  TaskListEntry,
+  TaskCatalogRow,
+  TaskDetails,
 } from "../protocol";
 import {
   applyAgentUsage,
+  applyTaskDetails,
   applyTaskControl,
   assertHistorySync,
   assertNever,
@@ -25,7 +27,7 @@ import {
   enqueueHistoryRequest,
   settleHistoryRequestError,
   taskStateFromCreated,
-  taskStateFromEntry,
+  taskStateFromCatalogRow,
 } from "../taskFrames";
 import {
   makeTaskState,
@@ -86,7 +88,12 @@ export class TaskModel {
   }
 
   update(tid: number, update: (state: TaskState) => TaskState) {
-    this.set(tid, update(this.tasks.get(tid) ?? makeTaskState(tid)));
+    this.set(
+      tid,
+      update(
+        this.tasks.get(tid) ?? { ...makeTaskState(tid), detailsLoaded: false },
+      ),
+    );
   }
 
   applyEvent(
@@ -137,17 +144,23 @@ export class TaskModel {
     this.set(tid, enqueueHistoryRequest(task, kind));
   }
 
-  private snapshot(entry: TaskListEntry) {
+  private snapshot(
+    entry: TaskCatalogRow,
+    draftImagesSeq: number,
+    details?: TaskDetails,
+  ) {
     const stash =
       entry.status === "importable"
         ? undefined
         : this.stashedHistory.get(entry.tid);
     const previous = this.tasks.get(entry.tid);
-    const seeded = taskStateFromEntry(
+    const row = taskStateFromCatalogRow(
       entry,
       stash ? undefined : previous,
       stash?.carried.uuid ?? previous?.uuid,
+      draftImagesSeq,
     );
+    const seeded = details ? applyTaskDetails(row, details) : row;
     this.stashedHistory.delete(entry.tid);
     this.set(entry.tid, stash ? seedRetainedTask(seeded, stash) : seeded);
   }
@@ -165,12 +178,12 @@ export class TaskModel {
     switch (msg.type) {
       case "tasks_list":
         msg.tasks.forEach((entry) => {
-          this.snapshot(entry);
+          this.snapshot(entry, msg.draft_images_seq);
         });
         if (msg.complete) this.stashedHistory.clear();
         break;
       case "task_updated":
-        this.snapshot(msg.task);
+        this.snapshot(msg.task, msg.draft_images_seq, msg.details);
         break;
       case "task_created":
         this.set(msg.tid, taskStateFromCreated(msg));
@@ -196,6 +209,7 @@ export class TaskModel {
       case "task_mcp_status":
       case "task_state":
       case "task_status_file":
+      case "task_details":
       case "history_operations":
       case "undo_preview":
       case "undo_result":

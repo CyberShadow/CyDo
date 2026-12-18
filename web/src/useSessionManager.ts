@@ -94,7 +94,8 @@ import type {
   PermissionPromptDraft,
   Notice,
   TaskCreatedMessage,
-  TaskListEntry,
+  TaskCatalogRow,
+  TaskDetails,
   UiConfig,
   HistoryUiConfig,
   HeicConversionStatus,
@@ -127,7 +128,8 @@ import {
   enqueueHistoryRequest,
   settleHistoryRequestError,
   taskStateFromCreated,
-  taskStateFromEntry,
+  taskStateFromCatalogRow,
+  applyTaskDetails,
   type HistoryBoundaryEvent,
 } from "./taskFrames";
 import {
@@ -589,38 +591,21 @@ function makeDraftViewSnapshot(
 }
 
 /** Snapshot entry shape shared by tasks_list and task_updated messages. */
-export type TaskSnapshotEntry = TaskListEntry;
-
 export function taskObservationFromEntry(
-  entry: Pick<
-    TaskSnapshotEntry,
-    "tid" | "alive" | "agent_bound" | "isProcessing"
-  > &
-    Partial<
-      Pick<
-        TaskSnapshotEntry,
-        "draft" | "entry_point" | "agent_name" | "status" | "overrides"
-      >
-    >,
+  tid: number,
+  row: TaskCatalogRow | undefined,
   hasKnownMessages: boolean,
 ): TaskObservation {
-  const observation: TaskObservation = { tid: entry.tid };
-  if (
-    Object.prototype.hasOwnProperty.call(entry, "entry_point") &&
-    typeof entry.entry_point === "string"
-  )
-    observation.entryPoint = entry.entry_point;
-  if (
-    Object.prototype.hasOwnProperty.call(entry, "agent_name") &&
-    typeof entry.agent_name === "string"
-  )
-    observation.agent = entry.agent_name;
-  if (entry.status !== undefined) observation.status = entry.status;
-  if (entry.overrides !== undefined) observation.overrides = entry.overrides;
-  observation.alive = entry.alive ?? false;
-  observation.agentBound = entry.agent_bound;
-  observation.isProcessing = entry.isProcessing ?? false;
-  observation.hasMessages = hasKnownMessages;
+  const observation: TaskObservation = { tid, hasMessages: hasKnownMessages };
+  if (row) {
+    observation.status = row.status;
+    observation.alive = row.alive ?? false;
+    observation.isProcessing = row.isProcessing ?? false;
+    observation.entryPoint = row.entry_point ?? "";
+    observation.agent = row.agent_name ?? "";
+    observation.overrides = row.overrides ?? {};
+    observation.agentBound = row.agent_bound ?? false;
+  }
   return observation;
 }
 
@@ -2117,6 +2102,7 @@ export function useTaskManager(
       );
       const task: TaskState = {
         ...base,
+        detailsLoaded: false,
         agentName,
         capabilities,
         composerSendBlocked: true,
@@ -2174,6 +2160,7 @@ export function useTaskManager(
       }
       const prev = liveStates.get(uuid) ?? {
         ...makeTaskState(tid, true),
+        detailsLoaded: false,
         uuid,
       };
       const origin = frameOrigin(prev, seq);
@@ -2236,6 +2223,7 @@ export function useTaskManager(
       }
       const prev = liveStates.get(uuid) ?? {
         ...makeTaskState(tid, true),
+        detailsLoaded: false,
         uuid,
       };
       const origin = frameOrigin(prev, seq);
@@ -2357,15 +2345,20 @@ export function useTaskManager(
   );
 
   const applyTaskSnapshotEntry = useCallback(
-    (entry: TaskSnapshotEntry) => {
-      const existing = findByTid(entry.tid);
+    (
+      tid: number,
+      row: TaskCatalogRow | undefined,
+      details: TaskDetails | undefined,
+      draftImagesSeq: number,
+    ) => {
+      const existing = findByTid(tid);
       const observation = taskObservationFromEntry(
-        entry,
+        tid,
+        row,
         (existing?.messages.length ?? 0) > 0 &&
-          (entry.status !== "pending" ||
-            entry.first_submission_accepted === true),
+          (row?.status !== "pending" || row.first_submission_accepted === true),
       );
-      const tombstoneEditorId = tombstoneTidToEditorRef.current.get(entry.tid);
+      const tombstoneEditorId = tombstoneTidToEditorRef.current.get(tid);
       const effects: DraftEffect[] = [];
       if (tombstoneEditorId) {
         const released = releaseTombstonedActivity(
@@ -2375,16 +2368,21 @@ export function useTaskManager(
         if (!released) return null;
         effects.push(...released);
       }
+      if (!row && !existing) return null;
       const stash =
-        entry.status === "importable"
-          ? undefined
-          : stashedHistoryRef.current.get(entry.tid);
-      stashedHistoryRef.current.delete(entry.tid);
-      const updated = taskStateFromEntry(
-        entry,
-        stash ? undefined : existing,
-        stash?.carried.uuid ?? tidToUuid.get(entry.tid),
-      );
+        row && row.status !== "importable"
+          ? stashedHistoryRef.current.get(tid)
+          : undefined;
+      if (row) stashedHistoryRef.current.delete(tid);
+      let updated = row
+        ? taskStateFromCatalogRow(
+            row,
+            stash ? undefined : existing,
+            stash?.carried.uuid ?? tidToUuid.get(tid),
+            draftImagesSeq,
+          )
+        : existing!;
+      if (details) updated = applyTaskDetails(updated, details);
       const loadingIdentity =
         existing?.taskType !== updated.taskType
           ? "taskType"
@@ -2405,10 +2403,10 @@ export function useTaskManager(
         existing?.overrides?.system_prompt_template !==
           updated.overrides?.system_prompt_template
       ) {
-        invalidateTaskPrompts((tid) => tid === entry.tid);
+        invalidateTaskPrompts((candidateTid) => candidateTid === tid);
       }
-      const settings = taskSettingsRef.current.get(entry.tid);
-      if (settings) {
+      const settings = taskSettingsRef.current.get(tid);
+      if (settings && updated.detailsLoaded) {
         const edit = observeTaskType(
           observeAgent(
             observe(settings.edit, updated.overrides ?? {}),
@@ -2417,7 +2415,7 @@ export function useTaskManager(
           updated.taskType ?? "",
         );
         if (defaultsChanged || edit !== settings.edit)
-          updateTaskSettings(entry.tid, {
+          updateTaskSettings(tid, {
             ...settings,
             defaults: defaultsChanged ? undefined : settings.defaults,
             loadingIdentity: defaultsChanged
@@ -2426,17 +2424,19 @@ export function useTaskManager(
             edit,
           });
       }
-      bindTaskUuid(entry.tid, updated.uuid);
-      const entryModel = ensureComposer(entry.tid, updated);
+      bindTaskUuid(tid, updated.uuid);
+      const entryModel = ensureComposer(tid, updated);
       const base = serverComposer(updated);
-      const model = dispatchComposer(
-        entry.tid,
-        entryModel.model.connected
-          ? { type: "entry", entry: base }
-          : { type: "recover", snapshot: base },
-        false,
-      );
-      const owner = controlledOwnerByTidRef.current.get(entry.tid);
+      const model = row
+        ? dispatchComposer(
+            tid,
+            entryModel.model.connected
+              ? { type: "entry", entry: base }
+              : { type: "recover", snapshot: base },
+            false,
+          )
+        : entryModel.model;
+      const owner = controlledOwnerByTidRef.current.get(tid);
       if (owner) {
         effects.push(
           ...applyDraftEvent({
@@ -2449,9 +2449,9 @@ export function useTaskManager(
       const seeded = {
         ...(stash ? seedRetainedTask(updated, stash) : updated),
         pendingSeals: pendingSeals(model, updated.pendingSeals),
-        composerSendBlocked: composerSendBlocked(entry.tid, model),
+        composerSendBlocked: composerSendBlocked(tid, model),
         ordinaryDraftPresent:
-          !controlledOwnerByTidRef.current.has(entry.tid) &&
+          !controlledOwnerByTidRef.current.has(tid) &&
           hasDraftText(model.local),
       };
       return {
@@ -2841,7 +2841,7 @@ export function useTaskManager(
           for (const rawEntry of msg.tasks as unknown[]) {
             if (typeof rawEntry !== "object" || rawEntry === null)
               throw new Error("Invalid tasks list entry");
-            const entry = rawEntry as Partial<TaskListEntry>;
+            const entry = rawEntry as Partial<TaskCatalogRow>;
             const tid = entry.tid;
             const childCount = entry.child_count;
             if (
@@ -2856,7 +2856,6 @@ export function useTaskManager(
                 typeof entry.resumable !== "boolean") ||
               (entry.browse_only !== undefined &&
                 typeof entry.browse_only !== "boolean") ||
-              typeof entry.agent_bound !== "boolean" ||
               (entry.isProcessing !== undefined &&
                 typeof entry.isProcessing !== "boolean")
             )
@@ -2874,7 +2873,12 @@ export function useTaskManager(
           const updates = new Map<string, TaskState>();
           const effects: DraftEffect[] = [];
           for (const entry of msg.tasks) {
-            const result = applyTaskSnapshotEntry(entry);
+            const result = applyTaskSnapshotEntry(
+              entry.tid,
+              entry,
+              undefined,
+              msg.draft_images_seq,
+            );
             if (!result) continue;
             updates.set(result.updated.uuid, result.updated);
             effects.push(...result.effects);
@@ -2896,7 +2900,8 @@ export function useTaskManager(
         case "task_settings": {
           const task = findByTid(msg.tid);
           if (
-            task?.agentName !== msg.agent_name ||
+            !task?.detailsLoaded ||
+            task.agentName !== msg.agent_name ||
             task.taskType !== msg.task_type
           )
             break;
@@ -2920,8 +2925,25 @@ export function useTaskManager(
           });
           break;
         }
+        case "task_details": {
+          const result = applyTaskSnapshotEntry(
+            msg.tid,
+            undefined,
+            msg.details,
+            0,
+          );
+          if (!result) break;
+          commitTask(result.updated.uuid, result.updated);
+          executeDraftEffects(result.effects);
+          break;
+        }
         case "task_updated": {
-          const result = applyTaskSnapshotEntry(msg.task);
+          const result = applyTaskSnapshotEntry(
+            msg.task.tid,
+            msg.task,
+            msg.details,
+            msg.draft_images_seq,
+          );
           if (!result) break;
           const { updated, effects } = result;
           commitTask(updated.uuid, updated);
@@ -3844,7 +3866,8 @@ export function useTaskManager(
               task.projectPath,
               task.status === "importable",
               task.browseOnly,
-              task.importWorkspaces,
+              task.detailsLoaded,
+              task.detailsLoaded && task.importWorkspaces,
               task.historyLoaded,
             ]
           : [held],
@@ -3910,6 +3933,7 @@ export function useTaskManager(
       return;
     const t = findByTid(tid);
     if (!t) return;
+    if (t.detailsLoaded && controlledOwnerByTidRef.current.has(tid)) return;
     const requested = ensureHistory(t, activeHistoryWorkspace);
     if (!requested) return;
     if (requested !== t) commitTask(t.uuid, requested, "if-present");
@@ -4508,7 +4532,7 @@ export function useTaskManager(
 
   const promote = useCallback((tid: number) => {
     const t = findByTid(tid);
-    if (!t || t.status !== "importable") return;
+    if (!t?.detailsLoaded || t.status !== "importable") return;
     const { workspace } = readBrowserRoute();
     if (workspace === null || !t.importWorkspaces?.includes(workspace)) return;
     connRef.current?.promoteTask(tid, workspace);
@@ -4580,7 +4604,7 @@ export function useTaskManager(
 
   const requestTaskSettings = useCallback((tid: number) => {
     const task = findByTid(tid);
-    if (!task || task.status === "importable") return;
+    if (!task?.detailsLoaded || task.status === "importable") return;
     connRef.current?.requestTaskSettings(tid);
     connRef.current?.requestTaskPrompts(tid, "");
   }, []);
@@ -4886,7 +4910,7 @@ export function useTaskManager(
     activeTid === null ? undefined : getPublishedTask(activeTid);
   const offerProject = activeOffer?.projectPath;
   const importWorkspaces =
-    activeOffer?.status === "importable"
+    activeOffer?.detailsLoaded && activeOffer.status === "importable"
       ? activeOffer.importWorkspaces
       : undefined;
   const importWorkspaceLinks = useMemo(() => {
@@ -5003,9 +5027,7 @@ export function useTaskManager(
             : store.getByTid(draftRoute.remoteTid);
         const caps = task?.capabilities;
         const local = draftRoute.remoteTid === null;
-        const imageInputUnavailable = local
-          ? undefined
-          : task?.imageInputUnavailable;
+        const imageInputUnavailable = task?.imageInputUnavailable;
         const textAllowed = local || !!caps?.draft;
         const manageAllowed = local || !!caps?.manage;
         const configureAllowed = local || !!caps?.configure;

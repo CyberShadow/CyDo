@@ -22,7 +22,7 @@ harnessTest(
       agentType,
       'Please reply with "release-ready"',
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(assistantText(view, "release-ready")).toBeVisible();
     await client.waitForTurnIdle(tid, (task) => Boolean(task.sessionInfo));
 

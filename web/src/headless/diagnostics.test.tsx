@@ -1,7 +1,5 @@
-import {
-  taskListEntry,
-  taskCreatedMessage,
-} from "../testFixtures/controlMessages";
+import { taskCreatedMessage } from "../testFixtures/controlMessages";
+import { taskUpdateFixture } from "../test-support/taskSnapshots";
 import type { HistoryReferences } from "../frameDispatch";
 import { createRef } from "preact";
 // @vitest-environment jsdom
@@ -71,6 +69,13 @@ function renderMessages(task: TaskState, devMode: boolean): HTMLElement {
     ),
   );
   return container;
+}
+
+function diagnosticTaskModel() {
+  const model = new TaskModel();
+  model.applyControl(taskCreatedMessage({ tid: 2 }));
+  model.applyControl({ type: "task_details", tid: 2, details: {} });
+  return model;
 }
 
 function startText(model: TaskModel) {
@@ -170,7 +175,7 @@ describe("unknownAgentData", () => {
   });
 
   it("reports the same unrecognized block that the assistant renders", () => {
-    const model = new TaskModel();
+    const model = diagnosticTaskModel();
     startText(model);
     model.applyEvent(2, unrecognized, 2, undefined, { rowBase: 0 });
 
@@ -292,7 +297,7 @@ describe("unknownAgentData", () => {
   });
 
   it("reports message extras shown by the assistant", () => {
-    const model = new TaskModel();
+    const model = diagnosticTaskModel();
     startText(model);
     model.applyEvent(
       2,
@@ -344,7 +349,7 @@ describe("unknownAgentData", () => {
   }
 
   it("exempts an exact direct caller from diagnostics and rendering", () => {
-    const model = new TaskModel();
+    const model = diagnosticTaskModel();
     completeTextWithCaller(model, { type: "direct" });
 
     expect(model.unknownAgentData()).toEqual([]);
@@ -356,7 +361,7 @@ describe("unknownAgentData", () => {
     { type: "stage3-unknown-caller" },
     { type: "direct", vendorCaller: true },
   ])("reports and renders caller metadata %j", (caller) => {
-    const model = new TaskModel();
+    const model = diagnosticTaskModel();
     completeTextWithCaller(model, caller);
 
     expectExtraFields(model, { caller });
@@ -378,9 +383,8 @@ describe("unknownAgentData", () => {
 
   function completedBash() {
     const model = new TaskModel();
-    model.applyControl({
-      type: "task_updated",
-      task: taskListEntry({
+    model.applyControl(
+      taskUpdateFixture({
         tid: 2,
         child_count: 0,
         browse_only: false,
@@ -393,14 +397,14 @@ describe("unknownAgentData", () => {
         driver: "claude",
         runtime_driver: "claude",
       }),
-    });
+    );
     model.applyEvent(2, toolStart, 0, undefined, { rowBase: 0 });
     model.applyEvent(2, toolComplete, 1, undefined, { base: 0 });
     return model;
   }
 
   it("keeps extras sent only at item start after completion and result", () => {
-    const model = new TaskModel();
+    const model = diagnosticTaskModel();
     const extras = { vendorStart: "start metadata" };
     model.applyEvent(2, { ...toolStart, extras }, 0, undefined, {
       rowBase: 0,
@@ -412,7 +416,7 @@ describe("unknownAgentData", () => {
   });
 
   it("reports extras sent only at item result", () => {
-    const model = new TaskModel();
+    const model = diagnosticTaskModel();
     const extras = { vendorResult: "result metadata" };
     model.applyEvent(2, toolStart, 0, undefined, { rowBase: 0 });
     model.applyEvent(2, toolComplete, 1, undefined, { base: 0 });
@@ -424,7 +428,7 @@ describe("unknownAgentData", () => {
   });
 
   it("retains an unknown caller after the displayed caller changes", () => {
-    const model = new TaskModel();
+    const model = diagnosticTaskModel();
     model.applyEvent(
       2,
       {
@@ -510,7 +514,7 @@ describe("unknownAgentData", () => {
   );
 
   it("reports overwritten turn extras from both frames", () => {
-    const model = new TaskModel();
+    const model = diagnosticTaskModel();
     startText(model);
     model.applyEvent(
       2,
@@ -553,7 +557,7 @@ describe("unknownAgentData", () => {
   });
 
   it("reports nested extras from a tool result content block", () => {
-    const model = new TaskModel();
+    const model = diagnosticTaskModel();
     const extras = { vendorContent: { source: "tool" } };
     model.applyEvent(2, toolStart, 0, undefined, { rowBase: 0 });
     model.applyEvent(2, toolComplete, 1, undefined, { base: 0 });
@@ -673,7 +677,7 @@ describe("unknownAgentData", () => {
   });
 
   it("reports the unsupported item type shown by the assistant", () => {
-    const model = new TaskModel();
+    const model = diagnosticTaskModel();
     const event = {
       type: "item/started",
       item_id: "vendor-1",

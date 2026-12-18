@@ -682,11 +682,11 @@ unittest
 	finishEnrichmentHistoryRead(f.driver, []);
 	f.assertHistory([start, "enrichment"]);
 
-	assert(ws.sent.length == 5);
+	assert(ws.sent.length == 6);
 	foreach (i; 0 .. 2)
 	{
 		auto entry = f.driver.task.history[i];
-		assert(jsonParse!TaskEventSeqEnvelope(ws.sent[i + 1]).event.json == historyEvent(entry));
+		assert(jsonParse!TaskEventSeqEnvelope(ws.sent[i + 2]).event.json == historyEvent(entry));
 	}
 }
 

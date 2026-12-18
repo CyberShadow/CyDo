@@ -1,8 +1,12 @@
 module cydo.server.app_shutdown_lifecycle_test;
 
+version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
+
 version (unittest):
 
 import cydo.foundation.platform.process : ProcessSpec;
+import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
+
 import cydo.foundation.testing.websocket : TestWebSocket;
 
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
@@ -53,7 +57,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildServerStatus, buildTaskEntry, buildTaskTypesList,
+	buildServerStatus, buildCatalogRow, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -93,7 +97,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : CydoMeta, TaskStateMessage;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskListEntry, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskCatalogRow, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
@@ -1062,6 +1066,7 @@ unittest
 	Promise!DriverHistory read;
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: (int taskId) => taskId in app.tasks,
 		resolveTaskHistory: (int taskId) => task.history.isDriverServed
@@ -1082,17 +1087,17 @@ unittest
 
 	app.handleWsMessage(socket.client, `{"type":"request_history","tid":74,"max_events":2,"start_before":4}`);
 
-	assert(socket.sent.length == 7);
-	auto header = jsonParse!TaskHistoryStartMessage(socket.sent[0]);
+	assert(socket.sent.length == 8);
+	auto header = jsonParse!TaskHistoryStartMessage(socket.sent[1]);
 	assert(header.type == "task_history_start" && header.tid == tid);
 	assert(header.window_start == 2 && header.history_length == 6 && header.total == 4);
-	assert(socket.sent[1 .. $ - 2] == frames[2 .. $]);
+	assert(socket.sent[2 .. $ - 2] == frames[2 .. $]);
 	assert(socket.sent[$ - 1] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
 
 	socket.sent.length = 0;
 	app.handleWsMessage(socket.client, `{"type":"request_history","tid":74,"max_events":2,"start_before":7}`);
-	assert(socket.sent.length == 1);
-	auto error = jsonParse!ErrorMessage(socket.sent[0]);
+	assert(socket.sent.length == 2);
+	auto error = jsonParse!ErrorMessage(socket.sent[1]);
 	assert(error.type == "error" && error.tid == tid && error.operation == "request_history");
 	assert(error.message == "History start_before exceeds history length");
 	assert(app.clientHub.isSubscribed(socket.client, tid));
@@ -1102,8 +1107,8 @@ unittest
 	registerTestWebSocket(app, fresh);
 	enum outside = `{"type":"request_history","tid":74,"max_events":2,"start_before":7}`;
 	app.handleWsMessage(fresh.client, outside);
-	assert(fresh.sent.length == 1);
-	auto freshError = jsonParse!ErrorMessage(fresh.sent[0]);
+	assert(fresh.sent.length == 2);
+	auto freshError = jsonParse!ErrorMessage(fresh.sent[1]);
 	assert(freshError.tid == tid && freshError.operation == "request_history");
 	assert(freshError.message == "History start_before exceeds history length");
 
@@ -1116,9 +1121,9 @@ unittest
 	assert(fresh.sent.length == 0 && socket.sent.length == 0);
 	read.fulfill(DriverHistory([TranslatedEvent(user, "fresh")], 0));
 	drainNextTicks();
-	assert(socket.sent.length == 4 && fresh.sent.length == 1);
+	assert(socket.sent.length == 5 && fresh.sent.length == 2);
 	assert(jsonParse!TaskHistoryEndMessage(socket.sent[$ - 1]).type == "task_history_end");
-	assert(jsonParse!ErrorMessage(fresh.sent[0]) == freshError);
+	assert(jsonParse!ErrorMessage(fresh.sent[1]) == freshError);
 
 	// Malformed requests fail before joining an outstanding driver read.
 	import std.exception : assertThrown;
@@ -1141,10 +1146,10 @@ unittest
 
 		read.fulfill(DriverHistory([], 0));
 		drainNextTicks();
-		assert(socket.sent.length == 3, "Expected only the earlier history bundle: " ~ invalid);
-		header = jsonParse!TaskHistoryStartMessage(socket.sent[0]);
+		assert(socket.sent.length == 4, "Expected only the earlier history bundle: " ~ invalid);
+		header = jsonParse!TaskHistoryStartMessage(socket.sent[1]);
 		assert(header.type == "task_history_start" && header.tid == tid && header.total == 0);
-		assert(socket.sent[2] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
+		assert(socket.sent[3] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
 	}
 }
 
@@ -1277,7 +1282,7 @@ unittest
 			assert(!snapshotTids.canFind(entry.tid));
 			snapshotTids ~= entry.tid;
 			if (auto expected = entry.tid in expectedCwds)
-				assert(entry.effective_cwd == *expected, ws.sent[index]);
+				assert(decodedCatalogCwd(entry) == *expected, ws.sent[index]);
 		}
 	}
 	assert(snapshotTids == [1, 6, 4, 5, 7, 2, 3]);
@@ -1294,13 +1299,13 @@ unittest
 
 	auto update = jsonParse!TaskUpdatedMessage(ws.sent[9]);
 	assert(update.type == "task_updated" && update.task.tid == 1);
-	assert(update.task.effective_cwd == expectedCwds[1], ws.sent[9]);
+	assert(decodedCatalogCwd(update.task) == expectedCwds[1], ws.sent[9]);
 	foreach (index, tid; [4, 3])
 	{
 		auto frame = ws.sent[10 + index];
 		auto taskUpdate = jsonParse!TaskUpdatedMessage(frame);
 		assert(taskUpdate.type == "task_updated" && taskUpdate.task.tid == tid, frame);
-		assert(taskUpdate.task.effective_cwd == expectedCwds[tid], frame);
+		assert(decodedCatalogCwd(taskUpdate.task) == expectedCwds[tid], frame);
 	}
 	assert(update.task.childCount == 1,
 		"Raw-archived same-scope children count, while cross-scope rows do not");
@@ -1314,7 +1319,7 @@ unittest
 		write(configFile, configWithWorkspace(workspace, root));
 		reloadConfigAndWaitForCommit(app);
 		drainNextTicks();
-		TaskListEntry[] updates;
+		TaskCatalogRow[] updates;
 		foreach (frame; ws.sent[start .. $])
 			if (jsonParse!FrameHeader(frame).type == "task_updated")
 			{
@@ -1323,7 +1328,7 @@ unittest
 					updates ~= updated;
 			}
 		assert(updates.length == 1);
-		assert(updates[0].effective_cwd == cwd);
+		assert(decodedCatalogCwd(updates[0]) == cwd);
 		assert(updates[0].browse_only == browseOnly);
 	}
 	reloadAndCheckCwd("renamed", defsScratch.path, null, true);
@@ -1347,15 +1352,15 @@ unittest
 
 		string[int] directories;
 		foreach (entry; app.taskList.buildCurrentTaskListRows(app.tasks.keys, ws.client))
-			directories[entry.tid] = entry.effective_cwd;
+			directories[entry.tid] = decodedCatalogCwd(entry);
 		assert(directories.length == app.tasks.length);
 		assert(3 in directories && directories[3] is null);
 		assert(directories[4] == expectedCwds[4]);
 
 		app.taskList.broadcastTaskUpdate(3);
 		auto unavailableUpdate = jsonParse!TaskUpdatedMessage(ws.sent[$ - 1]);
-		assert(unavailableUpdate.task.tid == 3 && unavailableUpdate.task.effective_cwd is null);
-		assert(!ws.sent[$ - 1].canFind(`"effective_cwd"`));
+		assert(unavailableUpdate.task.tid == 3 && decodedCatalogCwd(unavailableUpdate.task) is null);
+		assert(ws.sent[$ - 1].canFind(`"effective_cwd":""`));
 		reloadAndCheckCwd("main", defsScratch.path, checkout, false);
 	}
 }
@@ -1587,7 +1592,7 @@ unittest
 		foreach (index, packet; packets)
 			assert(packet.complete == (index == packets.length - 1));
 
-		TaskListEntry[int] catalog;
+		TaskCatalogRow[int] catalog;
 		bool[int] listed;
 		foreach (frame; peer.sent)
 		{

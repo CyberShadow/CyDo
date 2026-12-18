@@ -4,7 +4,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
-import { messageListView, taskView } from "../../web/src/headless/render";
+import { messageListView, taskView, taskViewWithDetails } from "../../web/src/headless/render";
 import type { HistoryCheckpoint } from "../../web/src/types";
 import type { AgentType } from "../lib/agent";
 import { waitForSettledTurnHistory } from "../lib/settled-history";
@@ -57,7 +57,7 @@ async function resume(client: HarnessClient, tid: number) {
 }
 
 function markup(client: HarnessClient, tid: number) {
-  return taskView(client, tid)
+  return taskViewWithDetails(client, tid)
     .render()
     .replace(/\bid="msg-[^"]+"/g, 'id="msg"');
 }
@@ -190,7 +190,7 @@ for (const mode of ["reconnect", "reconnect-tail", "unsubscribe"] as const) {
           assert.equal(resumed.markup, replayed.markup);
           if (detach)
             await expect(
-              assistantText(taskView(client, tid), "second line"),
+              assistantText(await taskView(client, tid), "second line"),
             ).toBeVisible();
         } finally {
           fresh.close();
@@ -252,7 +252,7 @@ harnessTest(
         draft,
       });
       await expect(
-        taskView(client, tid).locator(".ask-custom-input"),
+        (await taskView(client, tid)).locator(".ask-custom-input"),
       ).toHaveText("Remote offices");
     } finally {
       peer.close();
@@ -263,7 +263,7 @@ harnessTest(
 async function seed(client: HarnessClient, agentType: AgentType) {
   const marker = "history-resume-fallback-seed";
   const tid = await client.createTask(agentType, `reply with "${marker}"`);
-  await expect(assistantText(taskView(client, tid), marker)).toBeVisible();
+  await expect(assistantText(await taskView(client, tid), marker)).toBeVisible();
   await waitForSettledTurnHistory(client, tid, agentType);
   assert.ok(client.tasks.get(tid)?.historyCheckpoint);
   return tid;
@@ -285,7 +285,10 @@ harnessTest(
       peer.closeStdin(tid);
       await peer.waitFor(
         "session stopped while disconnected",
-        () => peer.tasks.get(tid)?.inputState === "stopped",
+        () => {
+          const task = peer.tasks.get(tid);
+          return task?.detailsLoaded && task.inputState === "stopped";
+        },
       );
 
       await client.reconnect();
@@ -311,10 +314,10 @@ harnessTest(
 
       const completed = "resume-intervening-turn";
       peer.sendMessage(tid, `Please reply with "${completed}"`);
-      await expect(assistantText(taskView(peer, tid), completed)).toBeVisible();
+      await expect(assistantText(await taskView(peer, tid), completed)).toBeVisible();
       await peer.waitForTurnIdle(tid);
       peer.sendMessage(tid, "stall session");
-      await expect(activeStatusBand(taskView(peer, tid))).toHaveAttribute(
+      await expect(activeStatusBand(await taskView(peer, tid))).toHaveAttribute(
         "data-status",
         "working",
       );
@@ -323,7 +326,7 @@ harnessTest(
       assert.ok(frames.some((frame) => frame.event?.type === "turn/result"));
       assert.equal(client.tasks.get(tid)?.isProcessing, true);
       assert.equal(client.tasks.get(tid)?.turnWorking, true);
-      await expect(activeStatusBand(taskView(client, tid))).toHaveAttribute(
+      await expect(activeStatusBand(await taskView(client, tid))).toHaveAttribute(
         "data-status",
         "working",
       );
@@ -424,7 +427,7 @@ harnessTest(
     const marker = "history-resume-undo-target";
     client.sendMessage(tid, `reply with "${marker}"`);
     const anchor = await waitForUserHistoryAnchor(client, tid, marker);
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(assistantText(view, marker)).toBeVisible();
     await waitForReplyBoundary(client, tid, view, marker);
     await waitForSettledTurnHistory(client, tid, agentType);
@@ -458,7 +461,7 @@ harnessTest(
   async ({ client, agentType }) => {
     const tid = await seed(client, agentType);
     const removed = "headless-reconnect-undone";
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     client.sendMessage(tid, `reply with "${removed}"`);
     await expect(assistantText(view, removed)).toBeVisible();
     await waitForReplyBoundary(client, tid, view, removed);
@@ -555,7 +558,7 @@ harnessTest(
       };
       client.disconnect();
       peer.sendMessage(tid, `reply with "${marker}"`);
-      await expect(assistantText(taskView(peer, tid), marker)).toBeVisible();
+      await expect(assistantText(await taskView(peer, tid), marker)).toBeVisible();
       await waitForSettledTurnHistory(peer, tid, agentType);
 
       for (const secondReconnect of [false, true]) {
@@ -589,7 +592,7 @@ harnessTest(
         const received = client.rawFrames.length;
         held[0]!();
         await client.waitForHistory();
-        const view = taskView(client, tid);
+        const view = await taskView(client, tid);
         await expect(assistantText(view, marker)).toBeVisible();
         await expect(
           view.locator(".user-message", { hasText: marker }),
@@ -654,7 +657,7 @@ harnessTest(
       false,
     );
     await client.reloadHistory(tid);
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(
       assistantText(view, "history-resume-fallback-seed"),
     ).toBeVisible();
@@ -721,7 +724,7 @@ harnessTest(
       "DOUBLE_RELOAD_LAST",
     ];
     const tid = await client.createTask(agentType, `reply with "${kept}"`);
-    const view = messageListView(client, tid);
+    const view = await messageListView(client, tid);
     await expect(assistantText(view, kept)).toBeVisible();
     await client.waitForTurnIdle(tid);
     for (const marker of [middle, last]) {
@@ -774,7 +777,7 @@ harnessTest(
           await previewUndo(peer, tid, anchor),
         );
         await expect(
-          assistantText(messageListView(peer, tid), marker),
+          assistantText(await messageListView(peer, tid), marker),
         ).toHaveCount(0);
         await peer.waitForHistory();
       }
@@ -980,7 +983,7 @@ harnessTest(
         draft,
       });
       await expect(
-        taskView(client, tid).locator(".ask-custom-input"),
+        (await taskView(client, tid)).locator(".ask-custom-input"),
       ).toHaveText("Remote offices");
     } finally {
       peer.close();
@@ -1000,7 +1003,7 @@ for (const detached of [false, true]) {
       const marker = "known-undo-draft-from-first-tab";
       const prompt = `reply with "${marker}"`;
       client.sendMessage(tid, prompt);
-      const view = taskView(client, tid);
+      const view = await taskView(client, tid);
       await expect(assistantText(view, marker)).toBeVisible();
       await waitForReplyBoundary(client, tid, view, marker);
       const anchor = await waitForUserHistoryAnchor(client, tid, marker);
@@ -1024,7 +1027,7 @@ for (const detached of [false, true]) {
         if (detached) client.subscribeHistory(tid);
         await client.waitForHistory();
         await expect(
-          assistantText(messageListView(client, tid), marker),
+          assistantText(await messageListView(client, tid), marker),
         ).toHaveCount(0);
         assert.deepEqual(
           client.tasks.get(tid)?.recoveredDrafts.map(({ text }) => text),
@@ -1062,7 +1065,7 @@ for (const detach of [true, false]) {
         const offset = client.rawFrames.length;
         const marker = "verifier-missed-undo-anchor";
         peer.sendMessage(tid, `reply with "${marker}"`);
-        const view = taskView(peer, tid);
+        const view = await taskView(peer, tid);
         await expect(assistantText(view, marker)).toBeVisible();
         await waitForReplyBoundary(peer, tid, view, marker);
         await peer.waitForTurnIdle(tid);
@@ -1092,7 +1095,7 @@ for (const detach of [true, false]) {
           client.tasks.get(tid)!.historyCheckpoint!.generation,
           old.generation,
         );
-        const firstView = messageListView(client, tid);
+        const firstView = await messageListView(client, tid);
         await expect(
           assistantText(firstView, "history-resume-fallback-seed"),
         ).toBeVisible();
@@ -1130,7 +1133,7 @@ harnessTest(
     client.sendMessage(tid, `reply with "${marker}"`);
     client.subscribeHistory(tid);
     await client.waitForHistory();
-    await expect(assistantText(taskView(client, tid), marker)).toBeVisible();
+    await expect(assistantText(await taskView(client, tid), marker)).toBeVisible();
     await client.waitForTurnIdle(tid);
     assert.ok(client.tasks.get(tid)!.historyCheckpoint!.length > old.length);
     assert.equal(

@@ -35,7 +35,7 @@ harnessTest(
       agentType,
       `Reply exactly with ${selected}. ${prompt}`,
     );
-    const view = messageListView(client, tid);
+    let view = await messageListView(client, tid);
     // master undo.spec.ts:169
     await expect(assistantText(view, selected)).toBeVisible();
     // master undo.spec.ts:170
@@ -67,6 +67,7 @@ harnessTest(
     client.disconnect();
     await client.reconnect();
     await client.reloadHistory(tid);
+    view = await messageListView(client, tid);
     // master undo.spec.ts:188
     await expect(assistantText(view, selected)).toBeVisible();
 
@@ -99,7 +100,7 @@ harnessTest(
     const selected = "UNDO_SCOPE_SELECTED";
     const later = "UNDO_SCOPE_LATER";
     const tid = await client.createTask(agentType, `reply with "${first}"`);
-    const view = messageListView(client, tid);
+    const view = await messageListView(client, tid);
 
     await expect(assistantText(view, first)).toBeVisible();
     await client.waitForTurnIdle(tid);
@@ -146,7 +147,7 @@ harnessTest(
     const target = "EDIT_TARGET";
     const replacement = "EDIT_REPLACEMENT";
     const tid = await client.createTask(agentType, `reply with "${prefix}"`);
-    const view = messageListView(client, tid);
+    const view = await messageListView(client, tid);
     await expect(assistantText(view, prefix)).toBeVisible();
     await waitForReplyBoundary(client, tid, view, prefix);
 

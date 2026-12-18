@@ -19,7 +19,7 @@ async function resumeIdleTask(
   tid: number,
   checkProcessingBanner = false,
 ) {
-  const view = taskView(client, tid);
+  const view = await taskView(client, tid);
   await expect(view.locator(".btn-banner-resume")).toBeEnabled();
   client.resumeTask(tid);
   await expect(view.locator(".btn-banner-stop")).toBeVisible();
@@ -36,7 +36,7 @@ harnessTest(
       agentType,
       'Please reply with "band-ready"',
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     const band = activeStatusBand(view);
     await expect(assistantText(view, "band-ready")).toBeVisible();
     await expect(band).toHaveAttribute("data-status", "idle");
@@ -47,10 +47,11 @@ harnessTest(
     client.disconnect();
     await client.reconnect();
     await client.reloadHistory(tid);
-    await expect(band).toHaveAttribute("data-status", "working");
+    const restoredBand = activeStatusBand(await taskView(client, tid));
+    await expect(restoredBand).toHaveAttribute("data-status", "working");
 
     await killTask(client, tid);
-    await expect(band).toHaveAttribute("data-status", "idle");
+    await expect(restoredBand).toHaveAttribute("data-status", "idle");
   },
 );
 
@@ -67,7 +68,7 @@ harnessTest(
       agentType,
       'Please reply with "band-ready"',
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     const band = activeStatusBand(view);
     await expect(assistantText(view, "band-ready")).toBeVisible();
     await expect(band).toHaveAttribute("data-status", "idle");
@@ -112,7 +113,7 @@ harnessTest(
         "anthropic",
       );
     const tid = await client.createTask(agentType, `run command ${command}`);
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     const band = activeStatusBand(view);
     try {
       await expect(
@@ -161,10 +162,11 @@ harnessTest(
     client.disconnect();
     await client.reconnect();
     await client.reloadHistory(tid);
-    await expect(band).toHaveAttribute("data-status", "working");
+    const restoredBand = activeStatusBand(await taskView(client, tid));
+    await expect(restoredBand).toHaveAttribute("data-status", "working");
 
     await killTask(client, tid);
-    await expect(band).toHaveAttribute("data-status", "idle");
+    await expect(restoredBand).toHaveAttribute("data-status", "idle");
   },
 );
 
@@ -177,13 +179,13 @@ harnessTest(
       'Please reply with "nodups"',
     );
     await expect(
-      taskView(client, tid).locator('[data-testid="assistant-text"]', {
+      (await taskView(client, tid)).locator('[data-testid="assistant-text"]', {
         hasText: "nodups",
       }),
     ).toBeVisible();
     await killTask(client, tid);
 
-    const view = taskView(client, tid);
+    let view = await taskView(client, tid);
     const countUserRows = async () => {
       const rows = view.locator(".message.user-message");
       await expect(rows.filter({ hasText: "nodups" })).toBeVisible();
@@ -193,12 +195,13 @@ harnessTest(
 
     client.disconnect();
     await client.reconnect();
+    await client.reloadHistory(tid);
+    view = await taskView(client, tid);
     await follow(
       view.locator(".sidebar-item .sidebar-label", { hasText: "nodups" }),
       tid,
     );
 
-    await client.reloadHistory(tid);
     const after = await countUserRows();
     assert.ok(
       after <= before,
@@ -216,7 +219,7 @@ harnessTest(
       'Please reply with "resume-idle"',
     );
     await expect(
-      taskView(client, tid).locator('[data-testid="assistant-text"]', {
+      (await taskView(client, tid)).locator('[data-testid="assistant-text"]', {
         hasText: "resume-idle",
       }),
     ).toBeVisible();
@@ -235,7 +238,7 @@ harnessTest(
       'Please reply with "pre-resume"',
     );
     await expect(
-      taskView(client, tid).locator('[data-testid="assistant-text"]', {
+      (await taskView(client, tid)).locator('[data-testid="assistant-text"]', {
         hasText: "pre-resume",
       }),
     ).toBeVisible();
@@ -243,7 +246,7 @@ harnessTest(
     await resumeIdleTask(client, tid);
     await sendFromComposer(client, tid, 'Please reply with "post-resume"');
     await expect(
-      taskView(client, tid).locator('[data-testid="assistant-text"]', {
+      (await taskView(client, tid)).locator('[data-testid="assistant-text"]', {
         hasText: "post-resume",
       }),
     ).toBeVisible();
@@ -258,7 +261,7 @@ harnessTest(
       agentType,
       'Please reply with "before-auto"',
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     // master session-lifecycle.spec.ts:136
     await expect(assistantText(view, "before-auto")).toBeVisible();
     // master session-lifecycle.spec.ts:140

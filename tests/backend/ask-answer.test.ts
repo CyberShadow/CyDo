@@ -22,8 +22,8 @@ interface ResultItem {
   summary?: string;
 }
 
-function waitForReply(client: HarnessClient, tid: number, text: string) {
-  const reply = taskView(client, tid)
+async function waitForReply(client: HarnessClient, tid: number, text: string) {
+  const reply = (await taskView(client, tid))
     .locator('[data-testid="assistant-text"]')
     .getByText(text, { exact: true });
   return client.waitFor(
@@ -94,7 +94,7 @@ async function waitForError(
       ),
   );
   await expect(
-    toolResult(taskView(client, tid), tool).getByText(error).last(),
+    toolResult(await taskView(client, tid), tool).getByText(error).last(),
   ).toBeVisible();
 }
 
@@ -107,7 +107,7 @@ harnessTest(
       'reply with "peer-root-ready"',
     );
     await waitForReply(client, asker, "peer-root-ready");
-    const view = taskView(client, asker);
+    const view = await taskView(client, asker);
     await expect(
       currentMessageList(view)
         .getByText("peer-root-ready", { exact: true })
@@ -126,7 +126,7 @@ harnessTest(
     const waiting = view.locator(
       `.sidebar-item[data-tid="${asker}"] .task-type-icon.waiting`,
     );
-    const delivered = taskView(client, target)
+    const delivered = (await taskView(client, target))
       .locator(".system-user-message")
       .filter({ hasText: /Question from task.*qid=/ })
       .last();
@@ -247,7 +247,7 @@ harnessTest(
         item.tid === 2 && item.message === "what approach should I use?",
     );
     assert.ok(typeof qid === "number");
-    const parentView = taskView(client, parent);
+    const parentView = await taskView(client, parent);
     // master ask-answer.spec.ts:1106
     await expect(
       currentMessageList(parentView)
@@ -266,7 +266,7 @@ harnessTest(
     await waitForReply(client, wrongAnswerer, "wrong-answerer-ready");
     // master ask-answer.spec.ts:349
     await expect(
-      currentMessageList(taskView(client, wrongAnswerer))
+      currentMessageList(await taskView(client, wrongAnswerer))
         .getByText("wrong-answerer-ready", { exact: true })
         .last(),
     ).toBeVisible();
@@ -329,7 +329,7 @@ harnessTest(
         .getByText("recovered-answer", { exact: true })
         .last(),
     ).toBeVisible();
-    const childView = taskView(client, 2);
+    const childView = await taskView(client, 2);
     // strengthen: S1 master ask-answer.spec.ts:1143
     await expect(
       toolResult(childView, "Ask").getByText("recovered-answer", {
@@ -348,7 +348,7 @@ harnessTest(
       'reply with "self-ask-root-ready"',
     );
     await waitForReply(client, tid, "self-ask-root-ready");
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     // master ask-answer.spec.ts:1154
     await expect(
       currentMessageList(view)
@@ -390,7 +390,7 @@ harnessTest(
     await waitForError(client, tid, "Ask", /not found/i);
     // master ask-answer.spec.ts:1187
     await expect(
-      currentMessageList(taskView(client, tid))
+      currentMessageList(await taskView(client, tid))
         .getByText(/not found/i)
         .last(),
     ).toBeVisible();
@@ -491,7 +491,7 @@ harnessTest(
       "questioning child exists",
       () => client.tasks.get(3)?.parentTid === parent,
     );
-    const current = taskView(client, parent);
+    const current = await taskView(client, parent);
     // master ask-answer.spec.ts:1342
     await current
       .locator('.sidebar-item[data-tid="3"]')
@@ -544,7 +544,7 @@ harnessTest(
       "grandchild exists under the waiting child",
       () => client.tasks.get(4)?.parentTid === 2,
     );
-    const current = taskView(client, parent);
+    const current = await taskView(client, parent);
     // master ask-answer.spec.ts:1456
     await current
       .locator('.sidebar-item[data-tid="4"]')
@@ -606,7 +606,7 @@ harnessTest(
     await waitForError(client, tid, "Answer", /unknown question/i);
     // master ask-answer.spec.ts:1845
     await expect(
-      currentMessageList(taskView(client, tid))
+      currentMessageList(await taskView(client, tid))
         .getByText(/unknown question/i)
         .last(),
     ).toBeVisible();

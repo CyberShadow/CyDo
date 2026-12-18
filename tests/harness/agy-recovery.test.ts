@@ -753,7 +753,7 @@ harnessTest(
     await client.waitForHistory();
 
     await expect(
-      messageListView(client, tid).locator(".message.user-message", {
+      (await messageListView(client, tid)).locator(".message.user-message", {
         hasText: prompt,
       }),
     ).toHaveCount(1);

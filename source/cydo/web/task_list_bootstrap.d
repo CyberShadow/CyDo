@@ -9,7 +9,7 @@ import cydo.foundation.client : Client;
 import ae.sys.timing : TimerTask, setTimeout;
 import ae.sys.data : Data;
 
-import cydo.protocol : TaskListEntry;
+import cydo.protocol : TaskCatalogRow;
 import cydo.web.client_hub : ClientHub;
 import cydo.web.snapshots : TaskListPlacement, buildTasksList, planTaskListPackets;
 
@@ -22,18 +22,20 @@ final class TaskListBootstrap
 	private TimerTask pending;
 	private ClientHub hub;
 	private TaskListPlacement[] delegate() capturePlacements;
-	private TaskListEntry[] delegate(int[] tids, Client ws) buildRows;
+	private TaskCatalogRow[] delegate(int[] tids, Client ws) buildRows;
+	private long delegate() draftImagesSeq;
 	private void delegate() finish;
 
 	this(Client ws, int focusTid, ClientHub hub,
 		TaskListPlacement[] delegate() capturePlacements,
-		TaskListEntry[] delegate(int[], Client) buildRows, void delegate() finish)
+		TaskCatalogRow[] delegate(int[], Client) buildRows, long delegate() draftImagesSeq, void delegate() finish)
 	{
 		this.ws = ws;
 		this.focusTid = focusTid;
 		this.hub = hub;
 		this.capturePlacements = capturePlacements;
 		this.buildRows = buildRows;
+		this.draftImagesSeq = draftImagesSeq;
 		this.finish = finish;
 	}
 
@@ -58,7 +60,7 @@ final class TaskListBootstrap
 
 		auto rows = buildRows(tids, ws);
 		auto jsonStart = MonoTime.currTime;
-		auto payload = buildTasksList(rows, complete);
+		auto payload = buildTasksList(rows, complete, draftImagesSeq());
 		auto jsonUs = (MonoTime.currTime - jsonStart).total!"usecs";
 		hub.sendTo(ws, Data(payload.representation));
 		infof("task-list-bootstrap packet=%d rows=%d build_us=%d json_us=%d bytes=%d",

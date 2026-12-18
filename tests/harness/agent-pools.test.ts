@@ -193,7 +193,7 @@ async function runPooled(
   const since = client.frames.length;
   const tid = await client.createTask(pool, prompt);
   await successfulTurn(client, tid, since);
-  assert.equal(client.tasks.get(tid)?.agentName, member);
+  assert.equal((await client.waitForTaskDetails(tid)).agentName, member);
   return tid;
 }
 
@@ -219,19 +219,20 @@ harnessTest(
     );
     assert.ok("type" in snapshot && snapshot.type === "task_updated");
     assert.equal(snapshot.task.agent_name, "rr");
-    assert.equal(snapshot.task.agent_bound, false);
-    assert.equal(snapshot.task.driver, null);
+    assert.equal(snapshot.task.agent_bound ?? false, false);
+    assert.equal(snapshot.task.driver, undefined);
     const types = await client.requestTaskTypes("local", workspace);
     assert.ok("type" in types && types.type === "project_task_types_list");
     const entry = types.entry_points.find(({ name }) => name === "agentic");
     assert.ok(entry?.settings_defaults);
     assert.equal(Object.hasOwn(entry.settings_defaults, "rr"), false);
-    assert.equal(snapshot.task.usage_agent, null);
+    assert.equal(snapshot.task.usage_agent, undefined);
     await restart(client, backend);
-    assert.equal(client.tasks.get(tid)?.agentName, "rr");
-    assert.equal(client.tasks.get(tid)?.agentBound, false);
     await client.reloadHistory(tid);
-    const view = taskView(client, tid, { openInfo: true });
+    const unbound = await client.waitForTaskDetails(tid);
+    assert.equal(unbound.agentName, "rr");
+    assert.equal(unbound.agentBound, false);
+    const view = await taskView(client, tid, { openInfo: true });
     const infoAgent = view
       .locator(".task-panel-info .task-panel-row")
       .filter({ has: view.getByText("Agent", { exact: true }) })
@@ -259,6 +260,7 @@ harnessTest(
       firstLeaf >= 0 && firstAlive > firstLeaf,
       "the concrete agent is published before the task first becomes alive",
     );
+    assert.equal(updates[firstLeaf]!.driver, agentType);
     await expect(infoAgent).toHaveText("a (First member)");
     await expect(view.getByText("pool, assigned at first message")).toHaveCount(
       0,
@@ -312,7 +314,7 @@ task_types:
     );
     assert.ok("type" in snapshot && snapshot.type === "task_updated");
     assert.equal(snapshot.task.agent_name, "mixed");
-    assert.equal(snapshot.task.driver, null);
+    assert.equal(snapshot.task.driver, undefined);
 
     for (const [expectedDriver, hasRole] of [
       ["claude", false],
@@ -362,7 +364,10 @@ for (const strategy of ["rr", "lru"] as const) {
       await Promise.all(
         children.map((tid) => successfulTurn(client, tid, since)),
       );
-      const names = children.map((tid) => client.tasks.get(tid)?.agentName);
+      const details = await Promise.all(
+        children.map((tid) => client.waitForTaskDetails(tid)),
+      );
+      const names = details.map((task) => task.agentName);
       assert.deepEqual(strategy === "rr" ? names : [...names].sort(), [
         "a",
         "b",
@@ -408,7 +413,7 @@ harnessTest(
       "child switches modes",
       () => client.tasks.get(child)?.taskType === "pooled-next",
     );
-    assert.equal(client.tasks.get(child)?.agentName, "a");
+    assert.equal((await client.waitForTaskDetails(child)).agentName, "a");
     await runPooled(client, "rr", "b");
   },
 );
@@ -429,7 +434,7 @@ harnessTest(
     ] as const) {
       await client.reloadHistory(tid);
       await sendTurn(client, tid);
-      assert.equal(client.tasks.get(tid)?.agentName, name);
+      assert.equal((await client.waitForTaskDetails(tid)).agentName, name);
     }
     await runPooled(client, "rr", "a");
   },
@@ -458,10 +463,10 @@ harnessTest(
     await endTask(client, b);
     assert.equal(client.tasks.get(b)?.alive, false);
     await sendTurn(client, b);
-    assert.equal(client.tasks.get(b)?.agentName, "b");
+    assert.equal((await client.waitForTaskDetails(b)).agentName, "b");
     await runPooled(client, "rr", "a");
     await sendTurn(client, pending);
-    assert.equal(client.tasks.get(pending)?.agentName, "a");
+    assert.equal((await client.waitForTaskDetails(pending)).agentName, "a");
   },
 );
 
@@ -518,7 +523,10 @@ harnessTest(
       });
       await client.waitFor(
         "the failed draft changes agent",
-        () => client.tasks.get(tid)?.agentName === driver,
+        () => {
+          const task = client.tasks.get(tid);
+          return task?.detailsLoaded && task.agentName === driver;
+        },
       );
       await sendTurn(client, tid, "The draft still works");
     }
@@ -568,7 +576,7 @@ harnessTest(
       ),
     );
     for (const taskTid of [tid, liveTid]) {
-      const view = taskView(client, taskTid, { openInfo: true });
+      const view = await taskView(client, taskTid, { openInfo: true });
       const chip = view.locator(".task-bar-agent");
       const infoAgent = view
         .locator(".task-panel-info .task-panel-row")
@@ -582,29 +590,49 @@ harnessTest(
     const live = client.tasks.get(liveTid);
     assert(live?.workspace && live.projectPath);
     await client.requestTaskTypes(live.workspace, live.projectPath);
-    const livePicker = taskView(client, liveTid, {
+    const livePicker = (await taskView(client, liveTid, {
       openSettings: true,
-    }).locator('select[id$="-agent"]');
+    })).locator('select[id$="-agent"]');
     // The configured alias owns display and selection. The mapped Codex
     // driver remains available to event handling after the alias becomes a pool.
     await expect(livePicker).toHaveCount(0);
-    assert.equal(client.tasks.get(liveTid)?.configuredDriver, undefined);
-    assert.equal(client.tasks.get(liveTid)?.driver, "codex");
+    const running = client.tasks.get(liveTid);
+    assert.equal(running?.detailsLoaded, true);
+    assert.equal(running.configuredDriver, undefined);
+    assert.equal(running.driver, "codex");
 
     const fresh = new HarnessClient();
     try {
       await fresh.waitForTaskList();
-      const running = fresh.tasks.get(liveTid);
-      assert.equal(running?.alive, true);
-      assert.equal(running?.resumable, false);
-      assert.equal(running?.sessionInfo, null);
-      assert.equal(running?.agentBound, true);
-      assert.equal(running?.configuredDriver, undefined);
-      assert.equal(running?.driver, "codex");
+      const listed = fresh.tasks.get(liveTid);
+      assert.equal(listed?.alive, true);
+      assert.equal(listed?.resumable, false);
+      assert.equal(listed?.sessionInfo, null);
+      assert.equal(listed?.detailsLoaded, false);
+      const running = await fresh.reloadHistory(liveTid);
+      assert.equal(running.detailsLoaded, true);
+      assert.equal(running.agentBound, true);
+      assert.equal(running.configuredDriver, undefined);
+      assert.equal(running.driver, "codex");
+      // The replacement pool does not supply a driver for the bound task.
+      const details = fresh.rawFrames
+        .map(
+          (frame) =>
+            frame as {
+              type?: string;
+              tid?: number;
+              details?: { driver?: string };
+            },
+        )
+        .find(
+          (frame) => frame.type === "task_details" && frame.tid === liveTid,
+        );
+      assert.ok(details?.details);
+      assert.equal(Object.hasOwn(details.details, "driver"), false);
 
-      assert(running?.workspace && running.projectPath);
+      assert(running.workspace && running.projectPath);
       await fresh.requestTaskTypes(running.workspace, running.projectPath);
-      const view = taskView(fresh, liveTid, { openSettings: true });
+      const view = await taskView(fresh, liveTid, { openSettings: true });
       await expect(view.locator(".task-bar-agent")).toHaveText("replaced");
       await expect(view.locator(".task-bar-pool-marker")).toHaveCount(0);
       await expect(view.locator('select[id$="-agent"]')).toHaveCount(0);

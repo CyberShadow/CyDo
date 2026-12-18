@@ -930,6 +930,13 @@ export class HarnessClient {
     );
   }
 
+  waitForTaskDetails(tid: number) {
+    return this.waitFor(`task ${tid} details`, () => {
+      const task = this.tasks.get(tid);
+      return task?.detailsLoaded ? task : undefined;
+    });
+  }
+
   subscribeHistory(tid: number) {
     if (!this.tasks.has(tid))
       throw new Error(`Cannot request history for unknown task ${tid}`);

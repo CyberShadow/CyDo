@@ -1,12 +1,18 @@
 import {
   agentInfoEntry,
-  taskListEntry,
   taskCreatedMessage,
   draftUpdatedMessage,
 } from "./testFixtures/controlMessages";
 import { reduceTaskEvent } from "./taskFrames";
 import { deliverFixtureEvent } from "./testing/isolatedEventFixtures";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
+import {
+  deliverTaskList,
+  taskDetailsFixture,
+  taskUpdateFixture,
+  tasksListFixture,
+  type TaskSnapshotFixture,
+} from "./test-support/taskSnapshots";
 /** @vitest-environment jsdom */
 
 import {
@@ -53,7 +59,6 @@ import type {
   TaskHistoryStartMessage,
   AgnosticEvent,
   ControlMessage,
-  TaskListEntry,
 } from "./protocol";
 import { parseRoute } from "./routing";
 import { replayStream, type ReplayOperation } from "./testing/replayStreams";
@@ -64,7 +69,6 @@ import type {
   DraftView,
   DraftViewSnapshot,
   TaskManager,
-  TaskSnapshotEntry,
 } from "./useSessionManager";
 
 const fieldWriteId = (): unknown => expect.stringMatching(/^draft-write:.+$/);
@@ -677,10 +681,9 @@ async function prepareEditableDraft(): Promise<DraftViewSnapshot> {
         correlation_id: "submission-uuid",
       }) satisfies ControlMessage,
     );
-    testState.connection!.onControlMessage?.({
-      type: "task_updated",
-      task: persistedSnapshot(71, ""),
-    });
+    testState.connection!.onControlMessage?.(
+      taskUpdateFixture(persistedSnapshot(71, "")),
+    );
   });
   await acknowledgeComposerSave(testState.connection!);
   testState.route.tid = "71";
@@ -736,8 +739,8 @@ async function acknowledgeComposerSave(connection: MockSocket) {
   await flushAnimationFrames();
 }
 
-function activeSnapshot(tid: number): TaskSnapshotEntry {
-  return taskListEntry({
+function activeSnapshot(tid: number) {
+  return {
     capabilities: testTaskCapabilities,
     tid,
     child_count: 0,
@@ -750,14 +753,11 @@ function activeSnapshot(tid: number): TaskSnapshotEntry {
     status: "active",
     workspace: "source",
     project_path: "/source-project",
-  });
+  } satisfies TaskSnapshotFixture;
 }
 
-function persistedSnapshot(
-  tid: number,
-  draft = "persisted draft B",
-): TaskSnapshotEntry {
-  return taskListEntry({
+function persistedSnapshot(tid: number, draft = "persisted draft B") {
+  return {
     capabilities: testTaskCapabilities,
     tid,
     child_count: 0,
@@ -773,14 +773,14 @@ function persistedSnapshot(
     task_type: "blank",
     entry_point: "entry",
     agent_name: "agent",
-  });
+  } satisfies TaskSnapshotFixture;
 }
 
 function tasksList(
-  tasks: TaskSnapshotEntry[],
+  tasks: TaskSnapshotFixture[],
   complete = true,
 ): ControlMessage {
-  return { type: "tasks_list", complete, tasks };
+  return tasksListFixture(tasks, complete);
 }
 
 async function seedOrdinaryTask(
@@ -793,15 +793,13 @@ async function seedOrdinaryTask(
   await renderManager();
   const connection = testState.connection!;
   await act(() => {
-    connection.onControlMessage?.(
-      tasksList([
-        {
-          ...activeSnapshot(tid),
-          isProcessing: false,
-          draft,
-        },
-      ]),
-    );
+    deliverTaskList(connection.onControlMessage, [
+      {
+        ...activeSnapshot(tid),
+        isProcessing: false,
+        draft,
+      },
+    ]);
   });
   const task = manager!.getByTid(tid);
   if (!task) throw new Error("Expected seeded ordinary task");
@@ -809,7 +807,7 @@ async function seedOrdinaryTask(
 }
 
 async function seedPreCatalogPersistedDraft(
-  snapshot: TaskSnapshotEntry,
+  snapshot: TaskSnapshotFixture,
 ): Promise<DraftViewSnapshot> {
   testState.route.tid = String(snapshot.tid);
   await renderManager();
@@ -819,11 +817,7 @@ async function seedPreCatalogPersistedDraft(
     connection.onControlMessage?.(globalTaskTypes("entry", "global-type"));
     connection.onControlMessage?.(agents("agent"));
     testState.uuid = `pre-catalog-${snapshot.tid}-uuid`;
-    connection.onControlMessage?.({
-      type: "tasks_list",
-      complete: true,
-      tasks: [snapshot],
-    } satisfies ControlMessage);
+    deliverTaskList(connection.onControlMessage, [snapshot]);
     testState.uuid = "submission-uuid";
   });
   const view = (await renderManager()).draftView;
@@ -843,10 +837,7 @@ function acknowledgeSubmission(tid: number, correlationId = "submission-uuid") {
     }) satisfies ControlMessage,
   );
   const draft: unknown = testState.connection!.createTask.mock.lastCall?.[3];
-  testState.connection!.onControlMessage?.({
-    type: "task_updated",
-    task: persistedSnapshot(tid, typeof draft === "string" ? draft : ""),
-  });
+  testState.connection!.onControlMessage?.(taskUpdateFixture(persistedSnapshot(tid, typeof draft === "string" ? draft : "")));
 }
 
 function acceptSubmission(
@@ -1026,17 +1017,16 @@ describe("submission acknowledgement routing", () => {
     await bootstrapProject();
     const snapshot = activeSnapshot(42);
     await act(() => {
-      testState.connection!.onControlMessage?.(tasksList([snapshot]));
+      deliverTaskList(testState.connection!.onControlMessage, [snapshot]);
     });
     const store = (await renderManager()).store;
     const before = store.projectTid(42, sidebarRow);
     expect(before?.statusClass).toBe("processing");
 
     await act(() => {
-      testState.connection!.onControlMessage?.({
-        type: "task_updated",
-        task: { ...snapshot, end_requested: true },
-      });
+      testState.connection!.onControlMessage?.(
+        taskUpdateFixture({ ...snapshot, end_requested: true }),
+      );
     });
     const after = store.projectTid(42, sidebarRow);
     expect(after).not.toBe(before);
@@ -1168,13 +1158,12 @@ describe("submission acknowledgement routing", () => {
         projectTaskTypes("entry", "blank"),
       );
       testState.connection!.onControlMessage?.(agents("agent"));
-      testState.connection!.onControlMessage?.(
-        tasksList(
-          Array.from({ length: 160 }, (_, index) => ({
-            ...activeSnapshot(index + 1),
-            project_path: projects[index % projects.length]!.path,
-          })),
-        ),
+      deliverTaskList(
+        testState.connection!.onControlMessage,
+        Array.from({ length: 160 }, (_, index) => ({
+          ...activeSnapshot(index + 1),
+          project_path: projects[index % projects.length]!.path,
+        })),
       );
     });
     taskUuid.mockRestore();
@@ -1234,7 +1223,7 @@ describe("submission acknowledgement routing", () => {
     };
 
     await act(() => {
-      connection.onControlMessage?.(tasksList([root], false));
+      deliverTaskList(connection.onControlMessage, [root], false);
     });
     let partial = await renderManager();
     expect(partial.tasksLoaded).toBe(false);
@@ -1254,8 +1243,8 @@ describe("submission acknowledgement routing", () => {
     expect(connection.requestHistory).not.toHaveBeenCalled();
 
     await act(() => {
-      connection.onControlMessage?.(tasksList([], false));
-      connection.onControlMessage?.(tasksList([child], true));
+      deliverTaskList(connection.onControlMessage, [], false);
+      deliverTaskList(connection.onControlMessage, [child], true);
     });
     partial = await renderManager();
     expect(partial.tasksLoaded).toBe(true);
@@ -1270,9 +1259,10 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
     connection.requestHistory.mockReturnValue(true);
     await act(() => {
-      connection.onControlMessage?.(
-        tasksList([activeSnapshot(1), activeSnapshot(2)]),
-      );
+      deliverTaskList(connection.onControlMessage, [
+        activeSnapshot(1),
+        activeSnapshot(2),
+      ]);
     });
     expect(connection.requestHistory).toHaveBeenCalledWith(1, "", 500, 0);
     expect((await renderManager()).getByTid(1)?.historyLoaded).toBe(false);
@@ -1323,7 +1313,7 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
 
     await act(() => {
-      connection.onControlMessage?.(tasksList([activeSnapshot(1)], false));
+      deliverTaskList(connection.onControlMessage, [activeSnapshot(1)], false);
     });
     expect((await renderManager()).getByTid(1)).toBeDefined();
     expect(manager!.tasksLoaded).toBe(false);
@@ -1338,7 +1328,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.(tasksList([], true));
+      deliverTaskList(connection.onControlMessage, [], true);
     });
     fresh = await renderManager();
     expect(publishedTasks(fresh.store)).toEqual(new Map());
@@ -1351,69 +1341,68 @@ describe("submission acknowledgement routing", () => {
     const first = activeSnapshot(1);
 
     await act(() => {
-      connection.onControlMessage?.(tasksList([first], false));
+      deliverTaskList(connection.onControlMessage, [first], false);
     });
-    expect(() =>
-      connection.onControlMessage?.(tasksList([first], false)),
-    ).toThrow("duplicate tid");
+    expect(() => {
+      deliverTaskList(connection.onControlMessage, [first], false);
+    }).toThrow("duplicate tid");
     expect(manager!.getByTid(1)).toBeDefined();
 
     const malformed = {
-      type: "tasks_list",
-      complete: false,
+      ...tasksListFixture([], false),
       tasks: {},
     } as unknown as ControlMessage;
     expect(() => connection.onControlMessage?.(malformed)).toThrow(
       "Invalid tasks list packet",
     );
 
-    const invalid = {
-      type: "tasks_list",
-      complete: false,
-      tasks: [{ ...activeSnapshot(2), child_count: -1 }],
-    } as unknown as ControlMessage;
+    const invalid = tasksListFixture(
+      [{ ...activeSnapshot(2), child_count: -1 }],
+      false,
+    ) as unknown as ControlMessage;
     expect(() => connection.onControlMessage?.(invalid)).toThrow(
       "Invalid tasks list entry",
     );
     expect(manager!.getByTid(2)).toBeUndefined();
 
-    const invalidTid = {
-      type: "tasks_list",
-      complete: false,
-      tasks: [{ ...activeSnapshot(3), tid: 0 }],
-    } as unknown as ControlMessage;
+    const invalidTid = tasksListFixture(
+      [{ ...activeSnapshot(3), tid: 0 }],
+      false,
+    ) as unknown as ControlMessage;
     expect(() => connection.onControlMessage?.(invalidTid)).toThrow(
       "Invalid tasks list entry",
     );
     expect(manager!.getByTid(3)).toBeUndefined();
 
-    expect(() =>
-      connection.onControlMessage?.(
-        tasksList([activeSnapshot(4), activeSnapshot(4)], false),
-      ),
-    ).toThrow("duplicate tid");
+    expect(() => {
+      deliverTaskList(
+        connection.onControlMessage,
+        [activeSnapshot(4), activeSnapshot(4)],
+        false,
+      );
+    }).toThrow("duplicate tid");
     expect(manager!.getByTid(4)).toBeUndefined();
 
     await act(() => {
-      connection.onControlMessage?.(tasksList([activeSnapshot(5)], true));
+      deliverTaskList(connection.onControlMessage, [activeSnapshot(5)], true);
     });
-    expect(() =>
-      connection.onControlMessage?.(tasksList([activeSnapshot(6)], false)),
-    ).toThrow("after completion");
+    expect(() => {
+      deliverTaskList(connection.onControlMessage, [activeSnapshot(6)], false);
+    }).toThrow("after completion");
     expect(manager!.getByTid(6)).toBeUndefined();
   });
 
   it.each([
     [
       "a non-boolean alive flag",
-      (entry: TaskSnapshotEntry): Record<string, unknown> => ({
+      (entry: TaskSnapshotFixture): Record<string, unknown> => ({
         ...entry,
         alive: "false",
       }),
     ],
     [
       "a non-boolean resumable flag",
-      (entry: TaskSnapshotEntry): Record<string, unknown> => ({
+      (entry: TaskSnapshotFixture): Record<string, unknown> => ({
         ...entry,
         resumable: "false",
         agent_bound: false,
@@ -1421,14 +1410,14 @@ describe("submission acknowledgement routing", () => {
     ],
     [
       "a non-boolean browse_only flag",
-      (entry: TaskSnapshotEntry): Record<string, unknown> => ({
+      (entry: TaskSnapshotFixture): Record<string, unknown> => ({
         ...entry,
         browse_only: "false",
       }),
     ],
     [
       "a non-boolean isProcessing flag",
-      (entry: TaskSnapshotEntry): Record<string, unknown> => ({
+      (entry: TaskSnapshotFixture): Record<string, unknown> => ({
         ...entry,
         isProcessing: 1,
       }),
@@ -1441,8 +1430,7 @@ describe("submission acknowledgement routing", () => {
       const first = activeSnapshot(21);
       const second = activeSnapshot(22);
       const malformed = {
-        type: "tasks_list",
-        complete: false,
+        ...tasksListFixture([first], false),
         tasks: [first, invalidate(second)],
       } as unknown as ControlMessage;
 
@@ -1453,7 +1441,7 @@ describe("submission acknowledgement routing", () => {
       expect(manager!.getByTid(second.tid)).toBeUndefined();
 
       await act(() => {
-        connection.onControlMessage?.(tasksList([first, second]));
+        deliverTaskList(connection.onControlMessage, [first, second]);
       });
 
       const accepted = await renderManager();
@@ -1468,11 +1456,10 @@ describe("submission acknowledgement routing", () => {
   ])("rejects a task-list entry with %s", async (_description, overrides) => {
     await bootstrapProject();
     const connection = testState.connection!;
-    const invalid = {
-      type: "tasks_list",
-      complete: false,
-      tasks: [{ ...activeSnapshot(23), ...overrides }],
-    } as unknown as ControlMessage;
+    const invalid = tasksListFixture(
+      [{ ...activeSnapshot(23), ...overrides }],
+      false,
+    ) as unknown as ControlMessage;
 
     expect(() => connection.onControlMessage?.(invalid)).toThrow(
       "Invalid tasks list entry",
@@ -1488,7 +1475,7 @@ describe("submission acknowledgement routing", () => {
       connection.onStatusChange?.("disconnected");
     });
 
-    connection.onControlMessage?.(tasksList([activeSnapshot(24)]));
+    deliverTaskList(connection.onControlMessage, [activeSnapshot(24)]);
     await act(() => {});
 
     const closed = await renderManager();
@@ -1502,7 +1489,7 @@ describe("submission acknowledgement routing", () => {
     const task = activeSnapshot(25);
 
     await act(() => {
-      connection.onControlMessage?.(tasksList([task], false));
+      deliverTaskList(connection.onControlMessage, [task], false);
     });
     expect((await renderManager()).getByTid(task.tid)).toBeDefined();
 
@@ -1513,7 +1500,7 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       connection.onStatusChange?.("connected");
-      connection.onControlMessage?.(tasksList([task]));
+      deliverTaskList(connection.onControlMessage, [task]);
     });
 
     const reconnected = await renderManager();
@@ -1661,7 +1648,7 @@ describe("submission acknowledgement routing", () => {
           }),
         );
         receive({ type: "focus_hint", from_tid: 0, to_tid: 71 });
-        receive({ type: "task_updated", task: persistedSnapshot(71, "") });
+        receive(taskUpdateFixture(persistedSnapshot(71, "")));
       });
 
       expect(connection.deleteTask.mock.calls).toEqual([[71]]);
@@ -1677,15 +1664,14 @@ describe("submission acknowledgement routing", () => {
     await renderManager();
     const receive = testState.connection!.onControlMessage!;
     await act(() => {
-      receive(tasksList([activeSnapshot(1)], false));
-      receive({
-        type: "task_updated",
-        task: {
+      deliverTaskList(receive, [activeSnapshot(1)], false);
+      receive(
+        taskUpdateFixture({
           ...activeSnapshot(2),
           title: "Live title",
           draft: "Live draft",
-        },
-      });
+        }),
+      );
     });
     expect(manager!.getByTid(2)).toMatchObject({
       title: "Live title",
@@ -1693,11 +1679,9 @@ describe("submission acknowledgement routing", () => {
     });
 
     await act(() => {
-      receive(
-        tasksList([
-          { ...activeSnapshot(2), title: "List title", draft: "List draft" },
-        ]),
-      );
+      deliverTaskList(receive, [
+        { ...activeSnapshot(2), title: "List title", draft: "List draft" },
+      ]);
     });
     expect(manager!.getByTid(2)).toMatchObject({
       title: "List title",
@@ -1731,14 +1715,14 @@ describe("submission acknowledgement routing", () => {
       old_draft: { reasonOpen: false, reason: "" },
       new_draft: { reasonOpen: true, reason: "Early reason" },
     },
-  ])(
+  ] satisfies ControlMessage[])(
     "ignores $type for an unknown task while receiving the catalog",
     async (frame) => {
       await renderManager();
       const connection = testState.connection!;
       const receive = connection.onControlMessage!;
       await act(() => {
-        receive(tasksList([activeSnapshot(1)], false));
+        deliverTaskList(receive, [activeSnapshot(1)], false);
       });
       const task = manager!.getByTid(1);
       testState.navigate.mockClear();
@@ -1764,7 +1748,7 @@ describe("submission acknowledgement routing", () => {
     const receive = connection.onControlMessage!;
 
     await act(() => {
-      receive(tasksList([activeSnapshot(2)], false));
+      deliverTaskList(receive, [activeSnapshot(2)], false);
     });
     expect(manager!.getByTid(2)).toBeDefined();
     await act(() => {
@@ -1773,7 +1757,7 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.getByTid(2)).toBeUndefined();
     expect(manager!.tasksLoaded).toBe(false);
     await act(() => {
-      receive(tasksList([]));
+      deliverTaskList(receive, []);
     });
 
     expect(manager!.getByTid(2)).toBeUndefined();
@@ -1817,10 +1801,7 @@ describe("submission acknowledgement routing", () => {
     const { connection, receive, beforeUuid } = await seedStashedReconnect(2);
 
     await act(() => {
-      receive({
-        type: "task_updated",
-        task: { ...activeSnapshot(2), title: "Live title" },
-      });
+      receive(taskUpdateFixture({ ...activeSnapshot(2), title: "Live title" }));
     });
     await flushAnimationFrames();
     expect(manager!.getByTid(2)?.uuid).toBe(beforeUuid);
@@ -1848,10 +1829,7 @@ describe("submission acknowledgement routing", () => {
     "unlisted task reconnect stash across disconnect (flushBeforeClose = %s)",
     (flushBeforeClose) => {
       const partialRow = tasksList([activeSnapshot(2)], false);
-      const liveUpdate: ControlMessage = {
-        type: "task_updated",
-        task: activeSnapshot(2),
-      };
+      const liveUpdate: ControlMessage = taskUpdateFixture(activeSnapshot(2));
       const reload: ControlMessage = {
         type: "task_reload",
         tid: 2,
@@ -2080,9 +2058,7 @@ describe("submission acknowledgement routing", () => {
       draft: prompt,
     };
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: {
+      connection.onControlMessage?.(taskUpdateFixture({
           ...snapshot,
           paused: true,
           capabilities: {
@@ -2090,8 +2066,7 @@ describe("submission acknowledgement routing", () => {
             actions_paused: true,
             send: false,
           },
-        },
-      });
+        }));
     });
     await act(() => {
       manager!.send(task.uuid, prompt, []);
@@ -2099,7 +2074,7 @@ describe("submission acknowledgement routing", () => {
     expect(sealRequests(connection)).toEqual([]);
 
     await act(() => {
-      connection.onControlMessage?.({ type: "task_updated", task: snapshot });
+      connection.onControlMessage?.(taskUpdateFixture(snapshot));
     });
     await act(() => {
       manager!.send(task.uuid, prompt, []);
@@ -2221,14 +2196,8 @@ describe("submission acknowledgement routing", () => {
         const rootTid = scope === "subtree" ? tid - 1 : tid;
         if (scope === "subtree") {
           await act(() => {
-            connection.onControlMessage?.({
-              type: "task_updated",
-              task: activeSnapshot(rootTid),
-            });
-            connection.onControlMessage?.({
-              type: "task_updated",
-              task: { ...activeSnapshot(tid), parent_tid: rootTid },
-            });
+            connection.onControlMessage?.(taskUpdateFixture(activeSnapshot(rootTid)));
+            connection.onControlMessage?.(taskUpdateFixture({ ...activeSnapshot(tid), parent_tid: rootTid }));
           });
         }
         await act(() => {
@@ -2437,15 +2406,12 @@ describe("submission acknowledgement routing", () => {
         outbox: [queued],
         correlation_id: seal.correlation_id,
       });
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: {
+      connection.onControlMessage?.(taskUpdateFixture({
           ...persistedSnapshot(71, ""),
           input_state: "starting",
           draft_rev: seal.base_rev + 1,
           outbox: [queued],
-        },
-      });
+        }));
     });
     expect(manager!.draftView).toBeNull();
     expect(manager!.getByTid(71)).toMatchObject({
@@ -2453,14 +2419,11 @@ describe("submission acknowledgement routing", () => {
       outbox: [queued],
     });
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: {
+      connection.onControlMessage?.(taskUpdateFixture({
           ...persistedSnapshot(71, ""),
           draft_rev: seal.base_rev + 1,
           outbox: [queued],
-        },
-      });
+        }));
       connection.onControlMessage?.({
         type: "draft_updated",
         tid: 71,
@@ -2799,10 +2762,7 @@ describe("submission acknowledgement routing", () => {
 
     expect(testState.connection!.writeComposer).not.toHaveBeenCalled();
     await act(() => {
-      testState.connection!.onControlMessage?.({
-        type: "task_updated",
-        task: { ...activeSnapshot(73), draft: "", draft_rev: 5 },
-      });
+      testState.connection!.onControlMessage?.(taskUpdateFixture({ ...activeSnapshot(73), draft: "", draft_rev: 5 }));
     });
     const task = (await renderManager()).getByTid(73);
     expect(testState.connection!.writeComposer).toHaveBeenCalledWith(
@@ -2821,7 +2781,7 @@ describe("submission acknowledgement routing", () => {
   it("consumes a tombstoned expected focus hint before later generic routing", async () => {
     await bootstrapProject();
     await act(() => {
-      testState.connection!.onControlMessage?.(tasksList([], false));
+      deliverTaskList(testState.connection!.onControlMessage, [], false);
     });
     const initial = (await renderManager()).draftView;
     if (!initial || initial.kind !== "resolved") {
@@ -2904,10 +2864,9 @@ describe("submission acknowledgement routing", () => {
     expect(testState.navigate).not.toHaveBeenCalled();
 
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: activeSnapshot(tidA),
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskUpdateFixture(activeSnapshot(tidA)) satisfies ControlMessage,
+      );
     });
 
     const afterHandoff = (await renderManager()).draftView;
@@ -3328,9 +3287,9 @@ describe("submission acknowledgement routing", () => {
     await renderManager();
     await act(() => {
       publishRouteProjects([]);
-      testState.connection!.onControlMessage?.(
-        tasksList([persistedSnapshot(95, "snapshot")]),
-      );
+      deliverTaskList(testState.connection!.onControlMessage, [
+        persistedSnapshot(95, "snapshot"),
+      ]);
     });
     expect((await renderManager()).draftView).toBeNull();
     expect(testState.navigate).not.toHaveBeenCalled();
@@ -3502,10 +3461,9 @@ describe("submission acknowledgement routing", () => {
     "verifier: uses the last UI navigation before draining promotion and focus controls (%s)",
     async (destination) => {
       const correlation = await prepareCreatingDraft();
-      testState.connection!.onControlMessage?.({
-        type: "task_updated",
-        task: activeSnapshot(71),
-      });
+      testState.connection!.onControlMessage?.(
+        taskUpdateFixture(activeSnapshot(71)),
+      );
       testState.hidden = false;
       acknowledgeRouteProbe(correlation);
       publishRouteProjects([{ name: "project", path: "/source-project" }]);
@@ -3543,10 +3501,7 @@ describe("submission acknowledgement routing", () => {
       const correlation = await prepareCreatingDraft();
       const connection = testState.connection!;
       await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: activeSnapshot(71),
-        });
+        connection.onControlMessage?.(taskUpdateFixture(activeSnapshot(71)));
       });
       testState.route.tid = direction === "back" ? "71" : null;
       await renderManager();
@@ -3575,10 +3530,7 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
     await act(() => {
       for (const tid of [71, 72]) {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: activeSnapshot(tid),
-        });
+        connection.onControlMessage?.(taskUpdateFixture(activeSnapshot(tid)));
       }
     });
     testState.hidden = false;
@@ -3615,10 +3567,7 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
     await act(() => {
       for (const tid of [71, 72]) {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: activeSnapshot(tid),
-        });
+        connection.onControlMessage?.(taskUpdateFixture(activeSnapshot(tid)));
       }
     });
     testState.route.tid = "71";
@@ -3676,10 +3625,7 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
     await act(() => {
       for (const tid of [71, 72]) {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: activeSnapshot(tid),
-        });
+        connection.onControlMessage?.(taskUpdateFixture(activeSnapshot(tid)));
       }
     });
     testState.route.tid = "71";
@@ -3709,10 +3655,7 @@ describe("submission acknowledgement routing", () => {
     await bootstrapProject();
     const connection = testState.connection!;
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: activeSnapshot(71),
-      });
+      connection.onControlMessage?.(taskUpdateFixture(activeSnapshot(71)));
     });
     testState.route.tid = "71";
     await renderManager();
@@ -3731,10 +3674,7 @@ describe("submission acknowledgement routing", () => {
         relation_type: "fork",
       }),
     );
-    connection.onControlMessage?.({
-      type: "task_updated",
-      task: activeSnapshot(72),
-    });
+    connection.onControlMessage?.(taskUpdateFixture(activeSnapshot(72)));
     await flushAnimationFrames();
     expect(testState.navigate).not.toHaveBeenCalled();
 
@@ -3823,16 +3763,15 @@ describe("submission acknowledgement routing", () => {
         relation_type: "fork",
       }),
     );
-    receive({
-      type: "task_updated",
-      task: {
+    receive(
+      taskUpdateFixture({
         ...oldFork,
         tid: 73,
         status: "completed",
         alive: false,
         isProcessing: false,
-      },
-    });
+      }),
+    );
     receive({ type: "focus_hint", from_tid: 71, to_tid: 73 });
     await flushAnimationFrames();
 
@@ -3886,7 +3825,7 @@ describe("submission acknowledgement routing", () => {
     const receive = connection.onControlMessage!;
     await act(() => {
       for (const tid of [71, 72]) {
-        receive({ type: "task_updated", task: activeSnapshot(tid) });
+        receive(taskUpdateFixture(activeSnapshot(tid)));
       }
     });
     testState.route.tid = "71";
@@ -3909,7 +3848,7 @@ describe("submission acknowledgement routing", () => {
         relation_type: "fork",
       }),
     );
-    receive({ type: "task_updated", task: activeSnapshot(73) });
+    receive(taskUpdateFixture(activeSnapshot(73)));
     receive({ type: "focus_hint", from_tid: 71, to_tid: 73 });
     await flushAnimationFrames();
     expect(testState.navigate.mock.calls).toEqual([
@@ -4012,10 +3951,9 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
 
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: activeSnapshot(72),
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskUpdateFixture(activeSnapshot(72)) satisfies ControlMessage,
+      );
       connection.onControlMessage?.({
         type: "workspaces_list",
         workspaces: [
@@ -4045,10 +3983,7 @@ describe("submission acknowledgement routing", () => {
     });
 
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: persistedSnapshot(72, "unowned pending B"),
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(taskUpdateFixture(persistedSnapshot(72, "unowned pending B")) satisfies ControlMessage);
       connection.onControlMessage?.(
         draftUpdatedMessage(72, 1, "unowned pending B"),
       );
@@ -4097,12 +4032,10 @@ describe("submission acknowledgement routing", () => {
     await bootstrapProject();
     const connection = testState.connection!;
     await act(() => {
-      connection.onControlMessage?.(
-        tasksList([
-          persistedSnapshot(91, "persisted A"),
-          persistedSnapshot(92, "persisted B"),
-        ]),
-      );
+      deliverTaskList(connection.onControlMessage, [
+        persistedSnapshot(91, "persisted A"),
+        persistedSnapshot(92, "persisted B"),
+      ]);
     });
     testState.route.tid = "91";
     const a = (await renderManager()).draftView;
@@ -4168,22 +4101,21 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
     testState.route.tid = "91";
 
+    const snapshot = persistedSnapshot(91, "reloaded persisted draft");
     await act(() => {
       connection.onStatusChange?.("disconnected");
       connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(serverStatus());
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.(globalTaskTypes("entry", "type"));
       connection.onControlMessage?.(projectTaskTypes("entry", "type"));
       connection.onControlMessage?.(agents("agent"));
       testState.uuid = "persisted-reload-uuid";
-      connection.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [persistedSnapshot(91, "reloaded persisted draft")],
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(tasksList([snapshot]));
       testState.uuid = "submission-uuid";
     });
 
+    expect(connection.requestHistory).not.toHaveBeenCalled();
     const opened = (await renderManager()).draftView;
     if (!opened || opened.kind !== "resolved") {
       throw new Error("Fresh snapshot did not open the numeric draft");
@@ -4510,15 +4442,14 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       testState.uuid = "pre-catalog-switch-b-uuid";
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: {
+      connection.onControlMessage?.(
+        taskUpdateFixture({
           ...persistedSnapshot(95, "persisted B"),
           task_type: "type-b",
           entry_point: "entry-b",
           agent_name: "agent-b",
-        },
-      } satisfies ControlMessage);
+        }) satisfies ControlMessage,
+      );
       testState.uuid = "submission-uuid";
     });
     testState.route.tid = "95";
@@ -4539,17 +4470,16 @@ describe("submission acknowledgement routing", () => {
     ["missing entry point", { entry_point: "" }],
     ["wrong project", { project_path: "/other-project" }],
     ["wrong workspace", { workspace: "other" }],
-  ] satisfies [string, Partial<TaskSnapshotEntry>][])(
+  ] satisfies [string, Partial<TaskSnapshotFixture>][])(
     "does not open a direct editor for a snapshot that is %s",
     async (_condition, change) => {
       await bootstrapProject();
       testState.route.tid = "95";
       expect((await renderManager()).draftView).toBeNull();
       await act(() => {
-        testState.connection!.onControlMessage?.({
-          type: "task_updated",
-          task: { ...persistedSnapshot(95), ...change },
-        });
+        testState.connection!.onControlMessage?.(
+          taskUpdateFixture({ ...persistedSnapshot(95), ...change }),
+        );
       });
       expect((await renderManager()).draftView).toBeNull();
       expect(testState.connection!.createTask).not.toHaveBeenCalled();
@@ -4563,10 +4493,9 @@ describe("submission acknowledgement routing", () => {
       testState.route.tid = "95";
       await renderManager();
       await act(() => {
-        testState.connection!.onControlMessage?.({
-          type: "task_updated",
-          task: { ...persistedSnapshot(95), draft },
-        });
+        testState.connection!.onControlMessage?.(
+          taskUpdateFixture({ ...persistedSnapshot(95), draft }),
+        );
       });
       expect((await renderManager()).draftView).toMatchObject({
         editorId: "task:95",
@@ -4580,10 +4509,7 @@ describe("submission acknowledgement routing", () => {
     await bootstrapProject();
     const connection = testState.connection!;
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: persistedSnapshot(95),
-      });
+      connection.onControlMessage?.(taskUpdateFixture(persistedSnapshot(95)));
       deliverFixtureEvent(
         connection.onTaskMessage,
         95,
@@ -4692,10 +4618,9 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.getByTid(95)?.serverDraft).toBe("old text");
 
     await act(() =>
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: persistedSnapshot(95, "new text"),
-      }),
+      connection.onControlMessage?.(
+        taskUpdateFixture(persistedSnapshot(95, "new text")),
+      ),
     );
     expect(manager!.store.projectTid(95, sidebarRow)?.title).toBe("new text");
     expect(manager!.store.getByTid(95)?.serverDraft).toBe("new text");
@@ -4708,9 +4633,9 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.(catalogWithoutEntry);
-      connection.onControlMessage?.(
-        tasksList([persistedSnapshot(95, "server draft")]),
-      );
+      deliverTaskList(connection.onControlMessage, [
+        persistedSnapshot(95, "server draft"),
+      ]);
     });
     const view = await renderManager();
     expect(view.draftView).toMatchObject({
@@ -4789,10 +4714,7 @@ describe("submission acknowledgement routing", () => {
       testState.route.tid = "96";
       const connection = testState.connection!;
       await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: persistedSnapshot(96),
-        });
+        connection.onControlMessage?.(taskUpdateFixture(persistedSnapshot(96)));
       });
       const view = (await renderManager()).draftView as DraftViewSnapshot;
       expect(view.editorId).toBe("task:96");
@@ -4805,11 +4727,12 @@ describe("submission acknowledgement routing", () => {
       const snapshot = { ...persistedSnapshot(96), entry_point: "unavailable" };
       await act(() => {
         // Open via task_updated so this can be the epoch's first list entry.
-        connection.onControlMessage?.(
-          frame === "tasks_list"
-            ? tasksList([snapshot])
-            : { type: frame, task: snapshot },
-        );
+        if (frame === "tasks_list") {
+          deliverTaskList(connection.onControlMessage, [snapshot]);
+          connection.onControlMessage?.(taskDetailsFixture(snapshot));
+        } else {
+          connection.onControlMessage?.(taskUpdateFixture(snapshot));
+        }
       });
       const manager = await renderManager();
       expect(manager.draftView).toMatchObject({
@@ -4844,10 +4767,9 @@ describe("submission acknowledgement routing", () => {
     testState.route.tid = "96";
     const connection = testState.connection!;
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: persistedSnapshot(96, "baseline"),
-      });
+      connection.onControlMessage?.(
+        taskUpdateFixture(persistedSnapshot(96, "baseline")),
+      );
     });
     const view = (await renderManager()).draftView as DraftViewSnapshot;
     expect(view.metadataReady).toBe(true);
@@ -4865,13 +4787,11 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(
         draftUpdatedMessage(96, 1, "merged server text"),
       );
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: {
+      connection.onControlMessage?.(taskUpdateFixture({
           ...persistedSnapshot(96, "merged server text"),
           entry_point: "unavailable",
-        },
-      });
+        }),
+      );
     });
     expect(vi.getTimerCount()).toBe(idleTimers + 1);
     const controlled = await renderManager();
@@ -5417,13 +5337,12 @@ describe("submission acknowledgement routing", () => {
     );
     testState.hidden = false;
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: {
+      connection.onControlMessage?.(
+        taskUpdateFixture({
           ...persistedSnapshot(71, selected.text),
           agent_name: "alternate",
-        },
-      });
+        }),
+      );
       connection.onControlMessage?.({
         type: "task_write_result",
         tid: 71,
@@ -5842,7 +5761,9 @@ describe("submission acknowledgement routing", () => {
       const { connection } = await startImageOnlyUpload();
       const saved = { ...storedDraftImage, id: "another-image" };
       await act(() => {
-        connection.onControlMessage?.(tasksList([persistedSnapshot(71, "")]));
+        deliverTaskList(connection.onControlMessage, [
+          persistedSnapshot(71, ""),
+        ]);
       });
       await publishDraftImages(71, [saved]);
       await showComposer();
@@ -5883,14 +5804,12 @@ describe("submission acknowledgement routing", () => {
       testState.route.tid = "71";
       showDraftComposer = true;
       await act(() => {
-        testState.connection!.onControlMessage?.(
-          tasksList([
-            {
-              ...persistedSnapshot(71, text),
-              draft_images: { images: [storedDraftImage], seq: 1 },
-            },
-          ]),
-        );
+        deliverTaskList(testState.connection!.onControlMessage, [
+          {
+            ...persistedSnapshot(71, text),
+            draft_images: { images: [storedDraftImage], seq: 1 },
+          },
+        ]);
       });
       await renderManager();
       await act(() => {
@@ -5923,14 +5842,12 @@ describe("submission acknowledgement routing", () => {
       showDraftComposer = true;
       const connection = testState.connection!;
       await act(() => {
-        connection.onControlMessage?.(
-          tasksList([
-            {
-              ...persistedSnapshot(71, text),
-              draft_images: { images, seq: 1 },
-            },
-          ]),
-        );
+        deliverTaskList(connection.onControlMessage, [
+          {
+            ...persistedSnapshot(71, text),
+            draft_images: { images, seq: 1 },
+          },
+        ]);
       });
       await renderManager();
       return connection;
@@ -6000,17 +5917,15 @@ describe("submission acknowledgement routing", () => {
       const tid = 71;
       const connection = testState.connection!;
       await act(() => {
-        connection.onControlMessage?.(
-          tasksList([
-            {
-              ...persistedSnapshot(tid, "erase this"),
-              draft_images: {
-                images: hasImage ? [] : [storedDraftImage],
-                seq: 1,
-              },
+        deliverTaskList(connection.onControlMessage, [
+          {
+            ...persistedSnapshot(tid, "erase this"),
+            draft_images: {
+              images: hasImage ? [] : [storedDraftImage],
+              seq: 1,
             },
-          ]),
-        );
+          },
+        ]);
       });
       await act(() => {
         connection.onControlMessage?.({
@@ -6045,14 +5960,12 @@ describe("submission acknowledgement routing", () => {
     testState.route.tid = "71";
     showDraftComposer = true;
     await act(() => {
-      testState.connection!.onControlMessage?.(
-        tasksList([
-          {
-            ...persistedSnapshot(71, ""),
-            draft_images: { images: [storedDraftImage], seq: 1 },
-          },
-        ]),
-      );
+      deliverTaskList(testState.connection!.onControlMessage, [
+        {
+          ...persistedSnapshot(71, ""),
+          draft_images: { images: [storedDraftImage], seq: 1 },
+        },
+      ]);
     });
     await renderManager();
     expect(manager!.draftView).toMatchObject({ remoteTid: 71, text: "" });
@@ -6180,11 +6093,11 @@ describe("submission acknowledgement routing", () => {
           project_path: "/source-project",
         }) satisfies ControlMessage,
       );
-      testState.connection!.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [persistedSnapshot(82)],
-      } satisfies ControlMessage);
+      deliverTaskList(
+        testState.connection!.onControlMessage,
+        [persistedSnapshot(82)],
+        true,
+      );
     });
 
     testState.route.tid = "82";
@@ -6243,7 +6156,7 @@ describe("submission acknowledgement routing", () => {
       await bootstrapProject();
       const connection = testState.connection!;
       await act(() => {
-        connection.onControlMessage?.(tasksList([task]));
+        deliverTaskList(connection.onControlMessage, [task]);
         draftImageUploads.start(tid, [pending]);
       });
       const [, , signal] = upload.mock.calls[0]!;
@@ -6258,10 +6171,7 @@ describe("submission acknowledgement routing", () => {
       const unrelatedTid = tid + 1;
       const unrelated = activeSnapshot(unrelatedTid);
       await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: unrelated,
-        });
+        connection.onControlMessage?.(taskUpdateFixture(unrelated));
       });
       expect(store.getByTid(unrelatedTid)).toBeDefined();
       await act(() => {
@@ -6271,10 +6181,12 @@ describe("submission acknowledgement routing", () => {
       const reconcile = vi.spyOn(draftImageUploads, "reconcile");
 
       await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: { ...unrelated, title: "Renamed task" },
-        });
+        connection.onControlMessage?.(
+          taskUpdateFixture({
+            ...activeSnapshot(unrelatedTid),
+            title: "Renamed task",
+          }),
+        );
       });
       expect(store.getByTid(unrelatedTid)?.title).toBe("Renamed task");
       expect(reconcile).not.toHaveBeenCalled();
@@ -6305,7 +6217,7 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         connection.onStatusChange?.("connected");
         connection.onControlMessage?.(workspaceCatalog());
-        connection.onControlMessage?.(tasksList([task]));
+        deliverTaskList(connection.onControlMessage, [task]);
       });
       expect(signal.aborted).toBe(false);
       expect(publishedView().pending).toEqual([pending]);
@@ -6325,10 +6237,12 @@ describe("submission acknowledgement routing", () => {
           await act(() => {
             connection.onStatusChange?.("connected");
             connection.onControlMessage?.(workspaceCatalog());
-            connection.onControlMessage?.(tasksList([], false));
+            deliverTaskList(connection.onControlMessage, [], false);
           });
           expect(signal.aborted).toBe(false);
-          await act(() => connection.onControlMessage?.(tasksList([])));
+          await act(() => {
+            deliverTaskList(connection.onControlMessage, []);
+          });
         }
         expect(manager!.getByTid(tid)).toBeUndefined();
         expect(signal.aborted).toBe(true);
@@ -6361,9 +6275,9 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         connection.onStatusChange?.("connected");
         connection.onControlMessage?.(workspaceCatalog());
-        connection.onControlMessage?.(
-          tasksList([{ ...task, draft_images: stored }]),
-        );
+        deliverTaskList(connection.onControlMessage, [
+          { ...task, draft_images: stored },
+        ]);
       });
       expect(connection.removeDraftImages.mock.calls).toEqual([
         [tid, [image.id]],
@@ -6383,9 +6297,9 @@ describe("submission acknowledgement routing", () => {
         connection.onStatusChange?.("disconnected");
         connection.onStatusChange?.("connected");
         connection.onControlMessage?.(workspaceCatalog());
-        connection.onControlMessage?.(
-          tasksList([{ ...task, draft_images: stored }]),
-        );
+        deliverTaskList(connection.onControlMessage, [
+          { ...task, draft_images: stored },
+        ]);
         expect(connection.removeDraftImages).not.toHaveBeenCalled();
 
         // Resolve the POST before act flushes the replacement subscription.
@@ -6460,9 +6374,7 @@ describe("submission acknowledgement routing", () => {
       expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(false);
 
       await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: {
+        connection.onControlMessage?.(taskUpdateFixture({
             ...task,
             paused: true,
             capabilities: {
@@ -6470,20 +6382,16 @@ describe("submission acknowledgement routing", () => {
               actions_paused: true,
               send: false,
             },
-          },
-        });
+          }));
       });
       expect(composer(manager!.getByTid(tid)!).composerSendBlocked).toBe(true);
       await act(() => {
-        connection.onControlMessage?.({ type: "task_updated", task });
+        connection.onControlMessage?.(taskUpdateFixture(task));
       });
       expect(composer(manager!.getByTid(tid)!).composerSendBlocked).toBe(false);
 
       await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: { ...task, ending: true },
-        });
+        connection.onControlMessage?.(taskUpdateFixture({ ...task, ending: true }));
         connection.onControlMessage?.({
           type: "draft_images_updated",
           tid,
@@ -6514,20 +6422,22 @@ describe("submission acknowledgement routing", () => {
     const tid = 901;
     const task = { ...activeSnapshot(tid), alive: false, isProcessing: false };
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...task, status: "importable", import_workspaces: ["source"] },
-      });
+      connection.onControlMessage?.(
+        taskUpdateFixture({
+          ...task,
+          status: "importable",
+          import_workspaces: ["source"],
+        }),
+      );
       manager.requestTaskSettings(tid);
     });
     expect(connection.requestTaskSettings).not.toHaveBeenCalled();
     expect(connection.requestTaskPrompts).not.toHaveBeenCalled();
 
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...task, status: "completed" },
-      });
+      connection.onControlMessage?.(
+        taskUpdateFixture({ ...task, status: "completed" }),
+      );
       manager.requestTaskSettings(tid);
     });
     expect(connection.requestTaskSettings).toHaveBeenCalledExactlyOnceWith(tid);
@@ -6571,7 +6481,7 @@ describe("submission acknowledgement routing", () => {
         system_prompt_template: "Old source",
       } as const;
       await act(() => {
-        connection.onControlMessage?.({ type: "task_updated", task: snapshot });
+        connection.onControlMessage?.(taskUpdateFixture(snapshot));
         draft.requestPrompts();
         connection.onControlMessage?.(prompts);
       });
@@ -6589,7 +6499,7 @@ describe("submission acknowledgement routing", () => {
       } as const;
       await act(() => {
         draft.onSubmit([]);
-        connection.onControlMessage?.({ type: "task_updated", task: launched });
+        connection.onControlMessage?.(taskUpdateFixture(launched));
       });
       const before = await renderManager();
       expect(before.getByTid(tid)?.status).toBe("active");
@@ -6599,10 +6509,7 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         connection.onControlMessage?.(
           input === "task type"
-            ? {
-                type: "task_updated",
-                task: { ...launched, task_type: "other" },
-              }
+            ? taskUpdateFixture({ ...launched, task_type: "other" })
             : {
                 type: "project_task_types_list",
                 workspace: "source",
@@ -6622,8 +6529,7 @@ describe("submission acknowledgement routing", () => {
           type: "task_settings",
           tid,
           agent_name: snapshot.agent_name,
-          task_type:
-            input === "task type" ? "other" : (snapshot.task_type ?? ""),
+          task_type: input === "task type" ? "other" : snapshot.task_type,
           task_types: { options: [] },
           defaults: freshDefaults,
           overrides: {},
@@ -6688,7 +6594,7 @@ describe("submission acknowledgement routing", () => {
         system_prompt_template: null,
       } as const;
       await act(() => {
-        connection.onControlMessage?.({ type: "task_updated", task: snapshot });
+        connection.onControlMessage?.(taskUpdateFixture(snapshot));
         connection.onControlMessage?.({
           type: "task_settings",
           tid,
@@ -6712,11 +6618,11 @@ describe("submission acknowledgement routing", () => {
             ? {
                 type: "project_task_types_list",
                 workspace: "source",
-                project_path: snapshot.project_path ?? "",
+                project_path: snapshot.project_path,
                 entry_points: [],
                 type_info: [],
               }
-            : { type: "task_updated", task: { ...snapshot, ...change } },
+            : taskUpdateFixture({ ...snapshot, ...change }),
         );
       });
       const invalidated = await renderManager();
@@ -6802,7 +6708,7 @@ describe("submission acknowledgement routing", () => {
     const tid = 901;
     const task = { ...persistedSnapshot(tid), status: "completed" } as const;
     await act(() => {
-      connection.onControlMessage?.({ type: "task_updated", task });
+      connection.onControlMessage?.(taskUpdateFixture(task));
       connection.onControlMessage?.({
         type: "task_settings",
         tid,
@@ -7040,7 +6946,7 @@ describe("submission acknowledgement routing", () => {
       await bootstrapProject();
       const connection = testState.connection!;
       await act(() => {
-        connection.onControlMessage?.(tasksList([draft]));
+        deliverTaskList(connection.onControlMessage, [draft]);
       });
       expect((await renderManager()).draftView?.text).toBe(draft.draft);
       expect(connection.requestHistory).not.toHaveBeenCalled();
@@ -7053,17 +6959,16 @@ describe("submission acknowledgement routing", () => {
         });
         await bootstrapProject();
         await act(() => {
-          connection.onControlMessage?.(tasksList([draft]));
+          deliverTaskList(connection.onControlMessage, [draft]);
         });
         expect((await renderManager()).draftView?.text).toBe(draft.draft);
         expect(connection.requestHistory).not.toHaveBeenCalled();
       }
 
       await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: { ...activeSnapshot(71), draft: "" },
-        });
+        connection.onControlMessage?.(
+          taskUpdateFixture({ ...activeSnapshot(71), draft: "" }),
+        );
       });
       expect((await renderManager()).draftView).toBeNull();
       expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
@@ -7422,8 +7327,7 @@ describe("submission acknowledgement routing", () => {
       tid,
       status: "pending",
       title: "latest detached text",
-      entryPoint: "entry",
-      agentName: "agent",
+      detailsLoaded: false,
       taskType: undefined,
     });
     expect(acknowledged.getByTid(tid)?.serverDraft).toBeUndefined();
@@ -7443,10 +7347,9 @@ describe("submission acknowledgement routing", () => {
     expect(testState.navigate).not.toHaveBeenCalled();
 
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: activeSnapshot(tid),
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskUpdateFixture(activeSnapshot(tid)) satisfies ControlMessage,
+      );
     });
     expect(connection.writeComposer).toHaveBeenCalledTimes(1);
     expect(connection.writeComposer).toHaveBeenCalledWith(
@@ -7497,11 +7400,9 @@ describe("submission acknowledgement routing", () => {
       connection.onStatusChange?.("disconnected");
       connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
-      connection.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [activeSnapshot(tid)],
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        tasksListFixture([activeSnapshot(tid)], true) satisfies ControlMessage,
+      );
     });
 
     const fresh = await renderManager();
@@ -7905,10 +7806,12 @@ describe("submission acknowledgement routing", () => {
       } satisfies ControlMessage);
       expect(manager!.ordinaryDraftStore.read(replaced.uuid)).toBeUndefined();
 
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...activeSnapshot(43), isProcessing: false },
-      } satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskUpdateFixture({
+          ...activeSnapshot(43),
+          isProcessing: false,
+        }) satisfies ControlMessage,
+      );
       const fresh = manager!.getByTid(43);
       if (!fresh) throw new Error("Expected fresh ordinary task");
       manager!.ordinaryDraftStore.edit(fresh.uuid, "local C");
@@ -7942,10 +7845,7 @@ describe("submission acknowledgement routing", () => {
     const task = manager!.getByTid(71)!;
     await act(() => {
       view.onTextChange("unsaved local edit");
-      testState.connection!.onControlMessage?.({
-        type: "task_updated",
-        task: persistedSnapshot(71, view.text),
-      });
+      testState.connection!.onControlMessage?.(taskUpdateFixture(persistedSnapshot(71, view.text)));
     });
 
     expect(manager!.draftView?.text).toBe("unsaved local edit");
@@ -8017,10 +7917,9 @@ describe("submission acknowledgement routing", () => {
             connection.onControlMessage?.({ type: "task_deleted", tid: 71 });
             break;
           case "activity":
-            connection.onControlMessage?.({
-              type: "task_updated",
-              task: activeSnapshot(71),
-            });
+            connection.onControlMessage?.(
+              taskUpdateFixture(activeSnapshot(71)),
+            );
             break;
           case "disconnect":
             connection.onStatusChange?.("disconnected");
@@ -8264,6 +8163,11 @@ describe("submission acknowledgement routing", () => {
         0,
         { epoch: "test-epoch", generation: 1, length: 0, window_start: 0 },
       );
+      await act(() => {
+        connection.onControlMessage?.(
+          taskDetailsFixture(persistedSnapshot(tid, "Draft from the catalog")),
+        );
+      });
       expect((await renderManager()).draftView?.lifecycle).toBe("present");
 
       const reduceDraft = vi.spyOn(draftReconciler, "reduceDraft");
@@ -8337,14 +8241,12 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(globalTaskTypes("entry", "blank"));
       connection.onControlMessage?.(agents("agent"));
       connection.onControlMessage?.(projectTaskTypes("entry", "blank"));
-      connection.onControlMessage?.(
-        tasksList([
-          {
-            ...persistedSnapshot(71, "server text in new epoch"),
-            draft_rev: 2,
-          },
-        ]),
-      );
+      deliverTaskList(connection.onControlMessage, [
+        {
+          ...persistedSnapshot(71, "server text in new epoch"),
+          draft_rev: 2,
+        },
+      ]);
     });
     await act(() => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
@@ -8370,7 +8272,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.(globalTaskTypes("entry", "global-type"));
       connection.onControlMessage?.(agents("agent"));
-      connection.onControlMessage?.(tasksList([activeSnapshot(72)]));
+      deliverTaskList(connection.onControlMessage, [activeSnapshot(72)]);
     });
     const view = (await renderManager()).draftView as DraftViewSnapshot;
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -8434,12 +8336,11 @@ describe("submission acknowledgement routing", () => {
       testState.route.tid = "95";
       await renderManager();
       const connection = testState.connection!;
-      const snapshot = tasksList([
-        { ...persistedSnapshot(95, "start"), agent_name: "" },
-      ]);
+      const snapshot = { ...persistedSnapshot(95, "start"), agent_name: "" };
       await act(() => {
         connection.onControlMessage?.(workspaceCatalog());
-        if (order === "snapshot-first") connection.onControlMessage?.(snapshot);
+        if (order === "snapshot-first")
+          deliverTaskList(connection.onControlMessage, [snapshot]);
       });
       if (order === "snapshot-first") {
         const preCatalog = (await renderManager())
@@ -8453,7 +8354,8 @@ describe("submission acknowledgement routing", () => {
         connection.onControlMessage?.(globalTaskTypes("entry", "global-type"));
         connection.onControlMessage?.(projectTaskTypes("entry", "global-type"));
         connection.onControlMessage?.(agents("agent"));
-        if (order === "catalog-first") connection.onControlMessage?.(snapshot);
+        if (order === "catalog-first")
+          deliverTaskList(connection.onControlMessage, [snapshot]);
       });
       const view = (await renderManager()).draftView as DraftViewSnapshot;
       expect(view).toMatchObject({
@@ -8468,10 +8370,7 @@ describe("submission acknowledgement routing", () => {
     const view = await prepareEditableDraft();
     const connection = testState.connection!;
     await act(() =>
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: activeSnapshot(72),
-      }),
+      connection.onControlMessage?.(taskUpdateFixture(activeSnapshot(72))),
     );
     connection.writeComposer.mockClear();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -8502,14 +8401,12 @@ describe("submission acknowledgement routing", () => {
   it("immediate submit uses the still-debounced text and clear cancels its sibling write", async () => {
     await bootstrapProject();
     const connection = testState.connection!;
-    await act(() =>
-      connection.onControlMessage?.(
-        tasksList([
-          persistedSnapshot(95, "clear this"),
-          persistedSnapshot(96, "submit this"),
-        ]),
-      ),
-    );
+    await act(() => {
+      deliverTaskList(connection.onControlMessage, [
+        persistedSnapshot(95, "clear this"),
+        persistedSnapshot(96, "submit this"),
+      ]);
+    });
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     testState.route.tid = "95";
     const first = (await renderManager()).draftView as DraftViewSnapshot;
@@ -8552,7 +8449,7 @@ describe("submission acknowledgement routing", () => {
     });
     testState.hidden = false;
     connection.onControlMessage?.(catalogWithoutEntry);
-    connection.onControlMessage?.({ type: "task_updated", task: snapshot });
+    connection.onControlMessage?.(taskUpdateFixture(snapshot));
     await flushAnimationFrames();
     expect((await renderManager()).draftView).toMatchObject({
       editorId: view.editorId,
@@ -8584,7 +8481,7 @@ describe("submission acknowledgement routing", () => {
     });
     testState.hidden = false;
     connection.onControlMessage?.(catalogWithoutEntry);
-    connection.onControlMessage?.({ type: "task_updated", task: snapshot });
+    connection.onControlMessage?.(taskUpdateFixture(snapshot));
     await flushAnimationFrames();
     expect(connection.writeComposer).not.toHaveBeenCalled();
     expect((await renderManager()).draftView).toMatchObject({
@@ -8623,14 +8520,14 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(workspaceCatalog());
       connection.onControlMessage?.(globalTaskTypes("entry", "blank"));
       connection.onControlMessage?.(agents("agent"));
-      connection.onControlMessage?.({ type: "task_updated", task: snapshot });
+      connection.onControlMessage?.(taskUpdateFixture(snapshot));
     });
     const first = (await renderManager()).draftView as DraftViewSnapshot;
     const task = manager!.getByTid(95)!;
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const frames = [
       catalogWithoutEntry,
-      { type: "task_updated", task: snapshot },
+      taskUpdateFixture(snapshot),
       projectTaskTypes("entry", "blank"),
       tasksList([snapshot]),
       catalogWithoutEntry,
@@ -8691,10 +8588,7 @@ describe("submission acknowledgement routing", () => {
         testState.hidden = !batched;
         await act(() => {
           connection.onControlMessage?.(projectTaskTypes("entry", "blank"));
-          connection.onControlMessage?.({
-            type: "task_updated",
-            task: snapshot,
-          });
+          connection.onControlMessage?.(taskUpdateFixture(snapshot));
         });
         if (batched) await flushAnimationFrames();
         expect((await renderManager()).draftView).toMatchObject({
@@ -8791,10 +8685,9 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(catalogWithoutEntry);
       connection.onControlMessage?.(globalTaskTypes("entry", "blank"));
       connection.onControlMessage?.(agents("agent"));
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: persistedSnapshot(95, "server text"),
-      });
+      connection.onControlMessage?.(
+        taskUpdateFixture(persistedSnapshot(95, "server text")),
+      );
     });
     expect((await renderManager()).draftView).toBeNull();
     await act(() => {
@@ -8832,19 +8725,11 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.getByTid(95)?.title).toBe("unsaved sidebar projection");
     expect(manager!.getByTid(95)?.serverDraft).toBe("server baseline");
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        // Legacy snapshots can omit their draft.
-        task: active satisfies Partial<TaskListEntry> as TaskListEntry,
-      });
+      connection.onControlMessage?.(taskUpdateFixture(active));
     });
     expect((await renderManager()).draftView).toBeNull();
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        // Legacy snapshots can omit their draft.
-        task: pending satisfies Partial<TaskListEntry> as TaskListEntry,
-      });
+      connection.onControlMessage?.(taskUpdateFixture(pending));
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
     expect((await renderManager()).draftView).toMatchObject({
@@ -8894,7 +8779,7 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         emit(workspaceCatalog());
         emit(globalTaskTypes("entry", "blank"));
-        emit({ type: "task_updated", task: snapshot });
+        emit(taskUpdateFixture(snapshot));
       });
       const view = (await renderManager()).draftView as DraftViewSnapshot;
       expect(view.editorId).toBe("task:95");
@@ -8909,7 +8794,7 @@ describe("submission acknowledgement routing", () => {
       const frames = [
         projectTaskTypes(rejecting ? "replacement" : "entry", "blank"),
         agents("agent"),
-        { type: "task_updated", task: snapshot } as const,
+        taskUpdateFixture(snapshot),
         tasksList([snapshot]),
       ];
       testState.hidden = false;
@@ -8980,10 +8865,9 @@ describe("submission acknowledgement routing", () => {
       generation: 1,
     });
     const emitPeerTraffic = () => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: persistedSnapshot(71, "stale snapshot"),
-      });
+      connection.onControlMessage?.(
+        taskUpdateFixture(persistedSnapshot(71, "stale snapshot")),
+      );
       const event = {
         type: "item/started",
         item_id: "stale",
@@ -9043,7 +8927,7 @@ describe("submission acknowledgement routing", () => {
       const active = { ...activeSnapshot(tid), draft: "" };
       await act(() => {
         emitGlobalDefaultProjectBootstrap("entry", "blank", "agent");
-        conn.onControlMessage?.({ type: "task_updated", task: pending });
+        conn.onControlMessage?.(taskUpdateFixture(pending));
       });
       const view = (await renderManager()).draftView as DraftViewSnapshot;
       expect(view.editorId).toBe(`task:${tid}`);
@@ -9056,14 +8940,14 @@ describe("submission acknowledgement routing", () => {
         await renderManager();
       }
       testState.hidden = false;
-      conn.onControlMessage?.({ type: "task_updated", task: pending });
+      conn.onControlMessage?.(taskUpdateFixture(pending));
       if (!batched) await flushAnimationFrames();
       switch (retirement) {
         case "task_updated":
-          conn.onControlMessage?.({ type: retirement, task: active });
+          conn.onControlMessage?.(taskUpdateFixture(active));
           break;
         case "tasks_list":
-          conn.onControlMessage?.(tasksList([active]));
+          deliverTaskList(conn.onControlMessage, [active]);
           break;
         case "task_deleted":
           conn.onControlMessage?.({ type: retirement, tid });
@@ -9159,7 +9043,7 @@ describe("submission acknowledgement routing", () => {
         persistedSnapshot(91, "A"),
         persistedSnapshot(92, "B"),
       ])
-        connection.onControlMessage?.({ type: "task_updated", task });
+        connection.onControlMessage?.(taskUpdateFixture(task));
     });
     for (const [tid, text] of [
       [91, "A"],
@@ -9199,9 +9083,7 @@ describe("submission acknowledgement routing", () => {
     await bootstrapProject();
     const connection = testState.connection!;
     const task = persistedSnapshot(91, "original draft");
-    await act(() =>
-      connection.onControlMessage?.({ type: "task_updated", task }),
-    );
+    await act(() => connection.onControlMessage?.(taskUpdateFixture(task)));
     testState.route.tid = "91";
     const open = (await renderManager()).draftView;
     if (open?.kind !== "resolved") throw new Error("Draft did not open");
@@ -9210,9 +9092,8 @@ describe("submission acknowledgement routing", () => {
     expect(open.submitReady).toBe(true);
 
     await act(() =>
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: {
+      connection.onControlMessage?.(
+        taskUpdateFixture({
           ...task,
           capabilities: {
             ...task.capabilities,
@@ -9220,8 +9101,8 @@ describe("submission acknowledgement routing", () => {
             configure: false,
             send: false,
           },
-        },
-      }),
+        }),
+      ),
     );
     const revoked = (await renderManager()).draftView;
     expect(revoked).toMatchObject({
@@ -9237,9 +9118,7 @@ describe("submission acknowledgement routing", () => {
     await bootstrapProject();
     const connection = testState.connection!;
     const task = persistedSnapshot(91, "original draft");
-    await act(() =>
-      connection.onControlMessage?.({ type: "task_updated", task }),
-    );
+    await act(() => connection.onControlMessage?.(taskUpdateFixture(task)));
     testState.route.tid = "91";
     const open = (await renderManager()).draftView;
     if (open?.kind !== "resolved") throw new Error("Draft did not open");
@@ -9265,10 +9144,12 @@ describe("submission acknowledgement routing", () => {
     });
     expect(connection.writeComposer).toHaveBeenCalledTimes(1);
     await act(() =>
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...task, capabilities: { ...task.capabilities, draft: false } },
-      }),
+      connection.onControlMessage?.(
+        taskUpdateFixture({
+          ...task,
+          capabilities: { ...task.capabilities, draft: false },
+        }),
+      ),
     );
 
     await act(() => {
@@ -9305,10 +9186,9 @@ describe("submission acknowledgement routing", () => {
     await bootstrapProject();
     const connection = testState.connection!;
     await act(() =>
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: persistedSnapshot(91, "same"),
-      }),
+      connection.onControlMessage?.(
+        taskUpdateFixture(persistedSnapshot(91, "same")),
+      ),
     );
     testState.route.tid = "91";
     const old = (await renderManager()).draftView;
@@ -9322,10 +9202,9 @@ describe("submission acknowledgement routing", () => {
       text: "peer during release",
     } satisfies ControlMessage;
     await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...activeSnapshot(91), draft: "same" },
-      });
+      connection.onControlMessage?.(
+        taskUpdateFixture({ ...activeSnapshot(91), draft: "same" }),
+      );
       connection.onControlMessage?.(receipt);
     });
     await flushAnimationFrames();
@@ -9334,10 +9213,12 @@ describe("submission acknowledgement routing", () => {
       draftRev: 1,
     });
     await act(() =>
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: { ...persistedSnapshot(91, "peer during release"), draft_rev: 1 },
-      }),
+      connection.onControlMessage?.(
+        taskUpdateFixture({
+          ...persistedSnapshot(91, "peer during release"),
+          draft_rev: 1,
+        }),
+      ),
     );
     await flushAnimationFrames();
     expect((await renderManager()).draftView).toMatchObject({
@@ -9371,9 +9252,7 @@ describe("submission acknowledgement routing", () => {
       persistedSnapshot(91, "deleting"),
       persistedSnapshot(92, "discarded in epoch"),
     ]) {
-      await act(() =>
-        connection.onControlMessage?.({ type: "task_updated", task }),
-      );
+      await act(() => connection.onControlMessage?.(taskUpdateFixture(task)));
     }
     testState.route.tid = "91";
     const old = (await renderManager()).draftView;
@@ -9411,10 +9290,9 @@ describe("submission acknowledgement routing", () => {
       remoteTid: null,
     });
     await act(() =>
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: persistedSnapshot(91, "new epoch"),
-      }),
+      connection.onControlMessage?.(
+        taskUpdateFixture(persistedSnapshot(91, "new epoch")),
+      ),
     );
     testState.route.tid = "91";
     expect((await renderManager()).draftView).toMatchObject({
@@ -9439,7 +9317,7 @@ describe("submission acknowledgement routing", () => {
           persistedSnapshot(91, "A"),
           persistedSnapshot(92, "B"),
         ]) {
-          connection.onControlMessage?.({ type: "task_updated", task });
+          connection.onControlMessage?.(taskUpdateFixture(task));
         }
       });
       for (const tid of [91, 92]) {

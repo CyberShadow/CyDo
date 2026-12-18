@@ -1,5 +1,7 @@
 module cydo.server.app_sandbox_git_content_test;
 
+version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
+
 version (unittest):
 
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
@@ -50,7 +52,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildServerStatus, buildTaskEntry, buildTaskTypesList,
+	buildServerStatus, buildCatalogRow, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -318,6 +320,7 @@ unittest // An archived task refuses live-file reads before building a launch or
 	task.history.reset(Watermark.driverServed());
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: (int id) => id in app.tasks,
 		resolveTaskHistory: delegate TaskHistoryResolution(int id) {

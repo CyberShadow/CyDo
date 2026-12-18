@@ -1,4 +1,4 @@
-import type { TaskCreatedMessage, TaskListEntry } from "../../web/src/protocol";
+import type { TaskCreatedMessage, TaskCatalogRow } from "../../web/src/protocol";
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 
 // Codex excluded: the original Codex lane lacked worktree support
@@ -10,7 +10,7 @@ test(
   async ({ page }) => {
     // Track WebSocket events to reliably detect task creation/completion.
     const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
-    const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "alive">> = [];
+    const taskUpdatedEvents: Array<Pick<TaskCatalogRow, "tid" | "alive">> = [];
 
     page.on("websocket", (ws) => {
       ws.on("framereceived", (event) => {

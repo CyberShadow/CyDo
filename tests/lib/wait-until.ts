@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { HarnessClient } from "../../web/src/headless/client";
-import type { TaskListEntry } from "../../web/src/protocol";
+import type { TaskCatalogRow, TaskDetails } from "../../web/src/protocol";
 import type { AgentType } from "./agent";
 
 export const waitUntilOptions = {
@@ -29,12 +29,12 @@ export function markerCommand(marker: string) {
 }
 
 export function taskSnapshots(client: HarnessClient, tid: number, after = 0) {
-  return client.frames.slice(after).flatMap((frame): TaskListEntry[] => {
+  return client.frames.slice(after).flatMap((frame): (TaskCatalogRow & Pick<TaskDetails, "condition_wait">)[] => {
     if (!("type" in frame)) return [];
     if (frame.type === "tasks_list")
       return frame.tasks.filter((task) => task.tid === tid);
     if (frame.type === "task_updated" && frame.task.tid === tid)
-      return [frame.task];
+      return [{ ...frame.task, condition_wait: frame.details.condition_wait }];
     return [];
   });
 }

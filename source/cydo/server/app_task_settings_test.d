@@ -2,6 +2,8 @@ module cydo.server.app_task_settings_test;
 
 version (unittest):
 
+import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
+
 import cydo.foundation.testing.websocket : TestWebSocket;
 
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
@@ -52,7 +54,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildServerStatus, buildTaskEntry, buildTaskTypesList,
+	buildServerStatus, buildCatalogRow, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -904,7 +906,7 @@ unittest
 
 			auto observed = fixture.socket.sent
 				.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated")
-				.map!(frame => jsonParse!TaskUpdatedMessage(frame).task.input_state).uniq.array;
+				.map!(frame => jsonParse!TaskUpdatedMessage(frame).details.input_state).uniq.array;
 			assert(observed == [TaskInputState.starting, TaskInputState.busy, TaskInputState.stopped], toJson(observed));
 		}
 

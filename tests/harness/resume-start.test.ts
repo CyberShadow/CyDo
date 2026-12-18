@@ -59,7 +59,7 @@ harnessTest(
           frame.task.tid === tid,
       );
     assert.ok(latestSnapshot && "task" in latestSnapshot);
-    assert.equal(latestSnapshot.task.input_state, "ready");
+    assert.equal(latestSnapshot.details.input_state, "ready");
   },
 );
 

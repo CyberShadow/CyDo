@@ -55,7 +55,7 @@ agents:
       agentType,
       'Please reply with "before-crash"',
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     const label = `Session failed: ${failure}`;
     await expect(assistantText(view, "before-crash")).toBeVisible();
     await client.waitForTurnIdle(tid);

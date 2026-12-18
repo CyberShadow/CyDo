@@ -1,6 +1,6 @@
 {
   "memory-placeholder": "tests/backend/project-memory.test.ts:40:7",
   "memory-next-task": "tests/backend/project-memory.test.ts:100:9",
-  "restart-background-before": "tests/harness/resume.test.ts:709:9",
-  "restart-background-after": "tests/harness/resume.test.ts:732:9"
+  "restart-background-before": "tests/harness/resume.test.ts:719:9",
+  "restart-background-after": "tests/harness/resume.test.ts:742:9"
 }

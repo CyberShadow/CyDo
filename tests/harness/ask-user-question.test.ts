@@ -12,7 +12,8 @@ import { harnessTest } from "../lib/harness";
 function assertAskWireFrames(
   frames: readonly unknown[],
   tid: number,
-  expected: Required<Pick<AskData, "questions" | "answers">> & Pick<AskData, "comment">,
+  expected: Required<Pick<AskData, "questions" | "answers">> &
+    Pick<AskData, "comment">,
   inputCommitCount?: number,
 ) {
   const events = frames.filter(
@@ -72,7 +73,8 @@ harnessTest(
     );
 
     const selectedOptions = ["East, Central", 'Quote "this". Done'];
-    const customText = 'Exclude the old "West". Then: TAILMARKER\n\n- first\n- second';
+    const customText =
+      'Exclude the old "West". Then: TAILMARKER\n\n- first\n- second';
     const comment = 'Remember the "East" office. COMMENTMARKER';
     client.answerAskUserQuestion(
       tid,
@@ -108,7 +110,7 @@ harnessTest(
       agentType === "copilot" ? 2 : undefined,
     );
 
-    const view = taskView(client, tid);
+    let view = await taskView(client, tid);
     const expectAnswers = async () => {
       await expect(view.locator(".ask-option-selected")).toHaveCount(2);
       for (const [selector, texts] of [
@@ -156,6 +158,7 @@ harnessTest(
     const replayStart = client.rawFrames.length;
     await client.reloadHistory(tid);
     assertAskWireFrames(client.rawFrames.slice(replayStart), tid, expected);
+    view = await taskView(client, tid);
     await expectAnswers();
 
     const emptyStart = client.rawFrames.length;
@@ -204,7 +207,7 @@ const draft = {
 };
 
 async function expectDraftView(client: HarnessClient, tid: number) {
-  const view = taskView(client, tid);
+  const view = await taskView(client, tid);
   await expect(
     view.locator(".ask-option-btn.selected .ask-option-label"),
   ).toHaveText(draft.answers[0]!.selectedOptions[0]!);

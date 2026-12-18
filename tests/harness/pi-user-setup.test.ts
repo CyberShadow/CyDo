@@ -281,7 +281,7 @@ harnessTest(
           JSON.stringify(block.result ?? "").includes("direct-ping-result")
       )
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     const mcpRow = view.locator(".tool-call", { hasText: "ping" });
     await expect(mcpRow).toBeVisible();
     await expect(mcpRow).toContainText("direct");

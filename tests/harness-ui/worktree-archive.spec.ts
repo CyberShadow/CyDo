@@ -1,4 +1,4 @@
-import type { TaskCreatedMessage, TaskListEntry } from "../../web/src/protocol";
+import type { TaskCreatedMessage, TaskCatalogRow } from "../../web/src/protocol";
 import { existsSync } from "fs";
 import { execFileSync, execSync, spawnSync } from "child_process";
 import {
@@ -20,7 +20,7 @@ test("archive and unarchive a spike task's worktree", { tag: "@no-codex" }, asyn
 }) => {
 
   const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid" | "relation_type">> = [];
-  const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "alive">> = [];
+  const taskUpdatedEvents: Array<Pick<TaskCatalogRow, "tid" | "alive">> = [];
   const returnFocusSources = new Set<number>();
 
   page.on("websocket", (ws) => {

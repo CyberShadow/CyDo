@@ -23,7 +23,7 @@ harnessTest(
   },
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, "Reply exactly with Ready");
-    const view = messageListView(client, tid);
+    const view = await messageListView(client, tid);
     await expect(assistantText(view, "Ready")).toBeVisible();
     await client.waitForTurnIdle(tid);
 
@@ -62,7 +62,7 @@ harnessTest(
     });
     client.sendMessage(tid, "Reply exactly with Ready");
     await expect(
-      assistantText(messageListView(client, tid), "Ready"),
+      assistantText(await messageListView(client, tid), "Ready"),
     ).toBeVisible();
     await client.waitForTurnIdle(tid);
 
@@ -122,7 +122,7 @@ agents:
 async function startCopilot(client: HarnessClient) {
   const tid = await client.createTask("copilot", "Reply exactly with Ready");
   await expect(
-    assistantText(messageListView(client, tid), "Ready"),
+    assistantText(await messageListView(client, tid), "Ready"),
   ).toBeVisible();
   await client.waitForTurnIdle(tid);
   return tid;
@@ -186,7 +186,7 @@ for (const mode of ["image-only", "sealed"] as const) {
       const offset = readCopilotProxyLog().length;
 
       client.sendMessage(tid, prompt, [{ type: "draft_image", id: image.id }]);
-      const view = messageListView(client, tid);
+      const view = await messageListView(client, tid);
       await expect(assistantText(view, imageReply)).toBeVisible();
       await client.waitForTurnIdle(tid);
       assert.deepEqual(client.tasks.get(tid)?.serverDraftImages.images, []);
@@ -288,7 +288,7 @@ harnessTest(
   async ({ client }) => {
     const tid = await startCopilot(client);
     assert.equal(client.tasks.get(tid)!.imageInputUnavailable, undefined);
-    const view = messageListView(client, tid);
+    const view = await messageListView(client, tid);
     const imageReplies = view.locator('[data-testid="assistant-text"]', {
       hasText: imageReply,
     });

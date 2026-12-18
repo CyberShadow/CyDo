@@ -114,6 +114,7 @@ struct HistoryEventPipelineHost
 	void delegate(int tid, size_t seq, string event, string raw, int sourceLine,
 		LocalUserProvenance localUserProvenance)
 		noteLiveBoundaryCandidate;
+	void delegate(Client ws, int tid) sendTaskDetails;
 	TaskStateMessage delegate(int tid) taskState;
 	HistoryBroadcastPlan delegate(int tid, TranslatedEvent ev) planBroadcast;
 	Promise!DriverHistory delegate(int tid, HistoryAccess access) loadDriverHistory;
@@ -1567,6 +1568,8 @@ class HistoryEventPipeline
 
 	private void sendHistoryRequestError(Client ws, int tid, string message)
 	{
+		if (host_.getTask(tid) !is null)
+			host_.sendTaskDetails(ws, tid);
 		host_.sendTo(ws, Data(toJson(ErrorMessage("error", message, tid, ErrorOperation.request_history)).representation));
 	}
 
@@ -1750,6 +1753,7 @@ class HistoryEventPipeline
 			reply.assertCoveredByResume(len);
 
 		auto ws = reply.requester;
+		host_.sendTaskDetails(ws, tid);
 		host_.sendTo(ws, header);
 		foreach (ref frame; frames)
 			frame.enqueue(ws, td.history, host_.sendTo);
@@ -2993,6 +2997,7 @@ unittest
 	host.subscribe = (Client ws, int t, Nullable!HistoryOperations, ulong generation) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
+	host.sendTaskDetails = (Client ws, int tid) => (cast(TestClient) ws).sendForTest(taskDetailsFrameForTest(tid));
 	host.taskState = (int tid) => TaskStateMessage(tid: tid);
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
@@ -3195,6 +3200,7 @@ unittest
 	host.subscribe = (Client ws, int t, Nullable!HistoryOperations, ulong generation) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
+	host.sendTaskDetails = (Client ws, int tid) => (cast(TestClient) ws).sendForTest(taskDetailsFrameForTest(tid));
 	host.taskState = (int tid) => TaskStateMessage(tid: tid);
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
@@ -3512,6 +3518,7 @@ unittest
 	host.subscribe = (Client ws, int t, Nullable!HistoryOperations, ulong generation) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
+	host.sendTaskDetails = (Client ws, int tid) => (cast(TestClient) ws).sendForTest(taskDetailsFrameForTest(tid));
 	host.taskState = (int tid) => TaskStateMessage(tid: tid);
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
@@ -3817,6 +3824,7 @@ version (unittest) private final class DeferredFileHistoryJobs
 version (unittest) private final class FileHistoryPipelineFixture
 {
 	import cydo.agent.contract : TaskResource;
+	import cydo.protocol : TaskDetails, TaskDetailsMessage;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import std.file : mkdir, mkdirRecurse, remove, write;
 
@@ -3832,6 +3840,7 @@ version (unittest) private final class FileHistoryPipelineFixture
 	HistoryEventPipeline pipeline;
 	TestClient client;
 	bool deleted;
+	string pauseUnavailable;
 	string[] calls;
 	ResourceDiscovery[] discoveries;
 	string[] publications;
@@ -3852,6 +3861,8 @@ version (unittest) private final class FileHistoryPipelineFixture
 			runFileHistoryJob: runner is null ? &jobs.dispatch : runner,
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			historyOperations: (int, Agent) => HistoryOperations.init,
+			sendTaskDetails: (Client ws, int id) => (cast(TestClient) ws).sendForTest(
+				Data(toJson(TaskDetailsMessage(tid: id, details: TaskDetails(pause_unavailable: pauseUnavailable))).representation)),
 			taskState: (int id) => TaskStateMessage(tid: id),
 			subscribe: (Client, int, Nullable!HistoryOperations, ulong) {},
 			subscribers: (int) => cast(Client[]) null,
@@ -3938,13 +3949,16 @@ version (unittest) private final class FileHistoryPipelineFixture
 		auto task = getTask(id);
 		assert(task.history.isLoaded);
 		auto frames = client.sent[offset .. $];
-		assert(frames.length == task.history.length + 3);
-		auto start = jsonParse!TaskHistoryStartMessage(frames[0]);
+		assert(frames.length == task.history.length + 4);
+		auto details = jsonParse!TaskDetailsMessage(frames[0]);
+		assert(details.type == "task_details" && details.tid == id);
+		assert(details.details.pause_unavailable == pauseUnavailable);
+		auto start = jsonParse!TaskHistoryStartMessage(frames[1]);
 		assert(start.type == "task_history_start" && start.tid == id);
 		auto end = jsonParse!TaskHistoryEndMessage(frames[$ - 1]);
 		assert(end.type == "task_history_end" && end.tid == id);
 		string[] events;
-		foreach (seq, frame; frames[1 .. $ - 2])
+		foreach (seq, frame; frames[2 .. $ - 2])
 		{
 			auto row = jsonParse!TaskEventSeqEnvelope(frame);
 			assert(row.tid == id && row.seq == seq);
@@ -3955,8 +3969,11 @@ version (unittest) private final class FileHistoryPipelineFixture
 
 	string assertError(int id = owner)
 	{
-		assert(client.sent.length == 1);
-		auto error = jsonParse!ErrorMessage(client.sent[0]);
+		size_t errorOffset = getTask(id) is null ? 0 : 1;
+		assert(client.sent.length == errorOffset + 1);
+		if (errorOffset)
+			assertTaskDetails(client.sent[0], id);
+		auto error = jsonParse!ErrorMessage(client.sent[errorOffset]);
 		assert(error.type == "error" && error.tid == id && error.operation == "request_history");
 		return error.message;
 	}
@@ -3972,6 +3989,7 @@ unittest
 	assert(f.jobs.completions.length == 1 && f.client.sent.length == 0);
 	f.pipeline.appendAndBroadcastTaskEvent(f.owner, TranslatedEvent(f.live, null));
 	assert(f.client.sent.length == 0 && f.publications.length == 0);
+	f.pauseUnavailable = "Pause changed while history was loading";
 
 	f.jobs.release();
 	auto events = f.assertReply();
@@ -4086,7 +4104,7 @@ unittest
 	assert(f.assertError().canFind(directory));
 	assert(f.jobs.completions.length == 1);
 	f.jobs.release();
-	assert(f.assertReply(f.owner, 1).any!(event => event.canFind(f.original)));
+	assert(f.assertReply(f.owner, 2).any!(event => event.canFind(f.original)));
 }
 
 @("A failed synchronous file preemption fails the head and retries the remaining request")
@@ -4121,7 +4139,7 @@ unittest
 	assert(f.assertError() == failure.msg && f.calls.length == 0);
 	assert(!f.session.history.isLoaded && f.jobs.completions.length == 1);
 	f.jobs.release();
-	assert(f.assertReply(f.owner, 1).any!(event => event.canFind(f.original)));
+	assert(f.assertReply(f.owner, 2).any!(event => event.canFind(f.original)));
 }
 
 @("File-backed submission acceptance throws when inline preemption cannot read history")
@@ -4175,7 +4193,7 @@ version (unittest) private void assertFileRunnerFailureRetries(bool virtualHisto
 	f.request(id);
 	assert(f.jobs.completions.length == 1 && f.assertError(id) == message);
 	f.jobs.release();
-	assert(f.assertReply(id, 1).any!(event => event.canFind(f.original)));
+	assert(f.assertReply(id, 2).any!(event => event.canFind(f.original)));
 }
 
 @("A whole-file runner that throws before scheduling leaves history retryable")
@@ -4233,13 +4251,13 @@ version (unittest) private void assertFileInstallCallbackFailure(bool virtualHis
 
 	assert(callbacks == 1 && f.assertError(id) == message);
 	f.request(id);
-	auto events = f.assertReply(id, 1);
+	auto events = f.assertReply(id, 2);
 	const expected = preempt ? "updated transcript prompt" : f.original;
 	assert(events.any!(event => event.canFind(expected)));
 	if (preempt)
 	{
 		f.jobs.release();
-		assert(f.assertReply(id, 1) == events);
+		assert(f.assertReply(id, 2) == events);
 	}
 	assert(callbacks == 1 && f.jobs.completions.length == 0);
 }
@@ -4490,9 +4508,9 @@ unittest
 	assert(f.assertError(f.child).canFind(directory));
 	assert(f.jobs.completions.length == 1 && f.session.history.isLoading);
 	f.jobs.release();
-	assert(f.client.sent.length == 1 && f.jobs.completions.length == 1);
+	assert(f.client.sent.length == 2 && f.jobs.completions.length == 1);
 	f.jobs.release();
-	assert(f.assertReply(f.child, 1).any!(event => event.canFind(f.original)));
+	assert(f.assertReply(f.child, 2).any!(event => event.canFind(f.original)));
 }
 
 @("Claude file completion installs history before discovery, verdict and operations")
@@ -4581,12 +4599,15 @@ unittest
 
 	pipeline.handleRequestHistory(ws, tid);
 
-	assert(ws.sent.length == 5);
-	auto error = jsonParse!ErrorMessage(ws.sent[0]);
+	assert(ws.sent.length == 7);
+	assertTaskDetails(ws.sent[0], tid);
+	auto error = jsonParse!ErrorMessage(ws.sent[1]);
 	assert(error.tid == tid && error.operation == "request_history");
 	assert(error.message == "replay normalization failed");
-	assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).type == "task_history_start");
-	assert(jsonParse!TaskHistoryEndMessage(ws.sent[4]).type == "task_history_end");
+	assertTaskDetails(ws.sent[2], tid);
+	assert(jsonParse!TaskHistoryStartMessage(ws.sent[3]).type == "task_history_start");
+	assert(jsonParse!TaskStateMessage(ws.sent[5]).type == "task_state");
+	assert(jsonParse!TaskHistoryEndMessage(ws.sent[6]).type == "task_history_end");
 }
 
 @("Question event lookup rejects an empty correlation ID")
@@ -4715,6 +4736,19 @@ unittest
 	assertPiJournalPrompts(journal, ["run", "A"], ["run"]);
 }
 
+version (unittest) package(cydo) Data taskDetailsFrameForTest(int tid)
+{
+	import cydo.protocol : TaskDetailsMessage;
+	return Data(toJson(TaskDetailsMessage(tid: tid)).representation);
+}
+
+version (unittest) private void assertTaskDetails(string frame, int tid)
+{
+	import cydo.protocol : TaskDetailsMessage;
+	auto details = jsonParse!TaskDetailsMessage(frame);
+	assert(details.type == "task_details" && details.tid == tid);
+}
+
 version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 {
 	enum tid = 1;
@@ -4750,6 +4784,7 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 
 		HistoryEventPipelineHost host;
 		host.getTask = (int t) => t == tid ? &task : null;
+		host.sendTaskDetails = (Client ws, int t) => pipeline.host_.sendTo(ws, taskDetailsFrameForTest(t));
 		resolution = TaskHistoryResolution.access(access);
 		host.resolveTaskHistory = (int t) => resolution;
 		host.sendToSubscribed = (int t, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) { sent ~= cast(string) data.toGC(); };
@@ -4953,7 +4988,7 @@ unittest
 			drainNextTicks();
 		}
 		assert(fixture.task.history.isLoaded && fixture.task.history.length == 1);
-		assert(origin.sent.countUntil!(frame => frame.canFind("unconfirmedUserEvent")) == (queuedOrigin ? 1 : 0));
+		assert(origin.sent.countUntil!(frame => frame.canFind("unconfirmedUserEvent")) == (queuedOrigin ? 2 : 0));
 		size_t received;
 		foreach (frame; origin.sent)
 			if (frame.canFind("unconfirmedUserEvent"))
@@ -5007,17 +5042,19 @@ unittest
 		drainNextTicks();
 		if (invalidBound)
 		{
-			assert(origin.sent.length == (subscribed ? 2 : 1));
-			assert(jsonParse!ErrorMessage(origin.sent[0]).operation == "request_history");
+			assert(origin.sent.length == (subscribed ? 3 : 2));
+			assertTaskDetails(origin.sent[0], tid);
+			assert(jsonParse!ErrorMessage(origin.sent[1]).operation == "request_history");
 		}
 		else
 		{
-			assert(origin.sent.length >= 3);
-			assert(jsonParse!TaskHistoryStartMessage(origin.sent[0]).type == "task_history_start");
+			assert(origin.sent.length >= 4);
+			assertTaskDetails(origin.sent[0], tid);
+			assert(jsonParse!TaskHistoryStartMessage(origin.sent[1]).type == "task_history_start");
 			assert(jsonParse!TaskHistoryEndMessage(origin.sent[$ - 1]).type == "task_history_end");
 		}
 		size_t receipts;
-		foreach (frame; origin.sent[1 .. $])
+		foreach (frame; origin.sent[2 .. $])
 		{
 			if ("unconfirmedUserEvent" !in parseJSON(frame))
 				continue;
@@ -5075,16 +5112,18 @@ unittest
 	failResolution = true;
 	f.reads[0].fulfill(DriverHistory([TranslatedEvent(`{"type":"turn/stop","uuid":"obsolete"}`, "obsolete")], 0));
 	drainNextTicks();
-	assert(first.sent.length == 1);
-	auto error = jsonParse!ErrorMessage(first.sent[0]);
+	assert(first.sent.length == 2);
+	assertTaskDetails(first.sent[0], f.tid);
+	auto error = jsonParse!ErrorMessage(first.sent[1]);
 	assert(error.type == "error" && error.tid == f.tid && error.operation == "request_history");
-	assert(second.sent.length == 4);
-	assert(jsonParse!Frame(second.sent[0]).type == "task_history_start");
-	auto diagnostic = jsonParse!TaskDiagnosticEvent(jsonParse!Frame(second.sent[1]).event.json);
+	assert(second.sent.length == 5);
+	assertTaskDetails(second.sent[0], f.tid);
+	assert(jsonParse!Frame(second.sent[1]).type == "task_history_start");
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(jsonParse!Frame(second.sent[2]).event.json);
 	assert(diagnostic.subject == "Failed to load session history");
 	assert(diagnostic.body.canFind("Target adapter failed"));
-	assert(jsonParse!Frame(second.sent[2]).type == "task_state");
-	assert(jsonParse!Frame(second.sent[3]).type == "task_history_end");
+	assert(jsonParse!Frame(second.sent[3]).type == "task_state");
+	assert(jsonParse!Frame(second.sent[4]).type == "task_history_end");
 	assert(f.task.history.length == 1 && f.task.history.rawAt(0) is null);
 	assert(f.task.history.resourceResolution.kind == TaskHistoryResolutionKind.unavailable);
 }
@@ -5285,14 +5324,15 @@ unittest
 	fixture.reads[1].fulfill(DriverHistory(
 		[TranslatedEvent(`{"type":"turn/stop"}`, "fresh")], 1));
 	drainNextTicks();
-	assert(ws.sent.length == 4);
-	assert(jsonParse!TaskHistoryStartMessage(ws.sent[0]).total == 1);
+	assert(ws.sent.length == 5);
+	assertTaskDetails(ws.sent[0], fixture.tid);
+	assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).total == 1);
 	assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]).type == "task_history_end");
 
 	fixture.reads[0].fulfill(DriverHistory(
 		[TranslatedEvent(`{"type":"turn/stop"}`, "stale")], 1));
 	drainNextTicks();
-	assert(ws.sent.length == 4 && fixture.task.history.rawAt(0) == "fresh");
+	assert(ws.sent.length == 5 && fixture.task.history.rawAt(0) == "fresh");
 }
 
 // A continuation that resets the store leaves the next one waiting for the
@@ -5765,8 +5805,9 @@ version (unittest) private void assertHistoryTemplateReadRetry(bool windowed)
 	fixture.reads[0].fulfill(DriverHistory(events, 1));
 	drainNextTicks();
 	assert(templateReads == 1);
-	assert(ws.sent.length == 1, "failed framing must send only the request error");
-	auto error = jsonParse!ErrorMessage(ws.sent[0]);
+	assert(ws.sent.length == 2, "failed framing must send details and the request error");
+	assertTaskDetails(ws.sent[0], tid);
+	auto error = jsonParse!ErrorMessage(ws.sent[1]);
 	assert(error.type == "error" && error.tid == tid && error.operation == ErrorOperation.request_history);
 	assert(error.message.canFind(templatePath), error.message);
 	assert(log.messages.canFind(format("History request failed for task %d: %s", tid, error.message)),
@@ -5775,7 +5816,7 @@ version (unittest) private void assertHistoryTemplateReadRetry(bool windowed)
 	bool tickRan;
 	onNextTick(socketManager, () { tickRan = true; });
 	drainNextTicks();
-	assert(tickRan && ws.sent.length == 1);
+	assert(tickRan && ws.sent.length == 2);
 
 	rmdir(templatePath);
 	write(templatePath, "Context: {{ message }}");
@@ -5784,21 +5825,22 @@ version (unittest) private void assertHistoryTemplateReadRetry(bool windowed)
 	drainNextTicks();
 
 	assert(fixture.reads.length == 1 && templateReads == 2);
-	assert(ws.sent.length == (windowed ? 4 : 5));
-	auto start = jsonParse!TaskHistoryStartMessage(ws.sent[0]);
+	assert(ws.sent.length == (windowed ? 5 : 6));
+	assertTaskDetails(ws.sent[0], tid);
+	auto start = jsonParse!TaskHistoryStartMessage(ws.sent[1]);
 	assert(start.type == "task_history_start" && start.tid == tid);
 	if (windowed)
 	{
 		assert(start.window_start == 1 && start.total == 1);
 		assert(start.outline.length == 1 && start.outline[0].origin == 0);
 		assert(start.outline[0].text == body);
-		assert(parseJSON(ws.sent[1])["event"] == parseJSON(tail));
+		assert(parseJSON(ws.sent[2])["event"] == parseJSON(tail));
 	}
 	else
 	{
 		assert(start.window_start == 0 && start.total == 2 && start.outline.length == 0);
-		assert(parseJSON(ws.sent[1])["event"] == parseJSON(prefix));
-		auto replayed = parseJSON(ws.sent[2])["event"];
+		assert(parseJSON(ws.sent[2])["event"] == parseJSON(prefix));
+		auto replayed = parseJSON(ws.sent[3])["event"];
 		assert(replayed["item_id"].str == "follow-up");
 		assert(replayed["meta"][0]["vars"]["message"].str == body);
 	}
@@ -5821,11 +5863,78 @@ unittest
 	bool terminal;
 	fixture.pipeline.sendHistory(new HistoryEventPipeline.HistoryReply(ws, fixture.pipeline.host_.sendTo), fixture.tid, 0, 0, fixture.task.history.generation, false, terminal);
 
-	assert(ws.sent.length == 4);
-	auto indexed = parseJSON(ws.sent[1]);
+	assert(ws.sent.length == 5);
+	auto indexed = parseJSON(ws.sent[2]);
 	assert(indexed["seq"].integer == 0);
 	indexed.object.remove("seq");
 	assert(indexed == parseJSON(envelope));
+}
+
+@("A history checkpoint receives details before the resume or fallback header")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	auto fixture = loadedReplayFixture();
+	auto pipeline = fixture.pipeline;
+	enum tid = DriverHistoryPipelineFixture.tid;
+	auto first = new TestClient;
+	scope (exit) first.disconnect("test complete", DisconnectType.requested);
+	pipeline.handleRequestHistory(first, tid);
+	assert(first.sent.length == 4);
+	assertTaskDetails(first.sent[0], tid);
+	auto start = jsonParse!TaskHistoryStartMessage(first.sent[1]);
+	assert(start.type == "task_history_start" && start.tid == tid);
+
+	foreach (stale; [false, true])
+	{
+		auto requester = new TestClient;
+		scope (exit) requester.disconnect("test complete", DisconnectType.requested);
+		auto checkpoint = ResumePoint(start.epoch, start.generation,
+			start.history_length, Nullable!ulong.init, start.window_start);
+		if (stale)
+			checkpoint.epoch ~= "-stale";
+		pipeline.handleRequestHistory(requester, tid, 0, 0, null,
+			Nullable!ResumePoint(checkpoint));
+
+		assert(requester.sent.length == 4);
+		assertTaskDetails(requester.sent[0], tid);
+		if (stale)
+		{
+			auto fallback = jsonParse!TaskHistoryStartMessage(requester.sent[1]);
+			assert(fallback.type == "task_history_start" && fallback.tid == tid);
+		}
+		else
+		{
+			auto resume = jsonParse!TaskHistoryResumeMessage(requester.sent[1]);
+			assert(resume.type == "task_history_resume" && resume.tid == tid);
+		}
+		auto state = jsonParse!TaskStateMessage(requester.sent[2]);
+		assert(state.type == "task_state" && state.tid == tid);
+		auto end = jsonParse!TaskHistoryEndMessage(requester.sent[3]);
+		assert(end.type == "task_history_end" && end.tid == tid);
+	}
+}
+
+@("A deleted task sends only an error for its queued history request")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	auto pipeline = fixture.pipeline;
+	enum tid = DriverHistoryPipelineFixture.tid;
+	auto ws = new TestClient;
+	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+
+	pipeline.handleRequestHistory(ws, tid);
+	assert(fixture.reads.length == 1 && ws.sent.length == 0);
+	pipeline.host_.getTask = (int) => null;
+	pipeline.taskDeleted(tid);
+
+	assert(ws.sent.length == 1);
+	auto error = jsonParse!ErrorMessage(ws.sent[0]);
+	assert(error.type == "error" && error.tid == tid && error.operation == "request_history");
 }
 
 @("Resume rejects a buffered frame at the history cut")
@@ -7030,6 +7139,7 @@ version (unittest) package(cydo) final class ResourceFeedPipelineFixture
 			resourceHistoryInvalidated: (int, Client[], TaskReloadReason, string) { invalidations++; },
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			historyOperations: (int, Agent) => HistoryOperations.init,
+			sendTaskDetails: (Client ws, int id) => pipeline.host_.sendTo(ws, taskDetailsFrameForTest(id)),
 			taskState: (int tid) => TaskStateMessage(tid: tid),
 			subscribe: (Client, int, Nullable!HistoryOperations, ulong generation) {},
 			resourceFeedActivity: (int id) {

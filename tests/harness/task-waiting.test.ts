@@ -111,7 +111,7 @@ async function enterIdleWaitAfterKillingAsker(
       client.tasks.get(parent)?.needsAttention === true &&
       client.tasks.get(parent)?.isProcessing === false,
   );
-  await expect(messageListView(client, parent).locator(waitingRow)).toHaveCount(
+  await expect((await messageListView(client, parent)).locator(waitingRow)).toHaveCount(
     0,
   );
   const killCursor = client.frames.length;
@@ -123,7 +123,7 @@ async function enterIdleWaitAfterKillingAsker(
       client.tasks.get(parent)?.needsAttention === true,
   );
   await expect(
-    messageListView(client, parent).locator(waitingRow),
+    (await messageListView(client, parent)).locator(waitingRow),
   ).toContainText(expectedText);
   return { asker, qid, killCursor };
 }
@@ -139,7 +139,7 @@ harnessTest(
       `call held-question-test ${firstGate} ${secondGate}`,
     );
     try {
-      const view = taskView(client, parent);
+      const view = await taskView(client, parent);
       const messages = currentMessageList(view);
       const waiting = messages.locator(waitingRow);
       const { asker, killCursor } = await enterIdleWaitAfterKillingAsker(
@@ -260,7 +260,7 @@ harnessTest(
       agentType,
       `call held-question-test ${gate}`,
     );
-    const waiting = messageListView(client, parent).locator(waitingRow);
+    const waiting = (await messageListView(client, parent)).locator(waitingRow);
     try {
       await enterIdleWaitAfterKillingAsker(client, parent, "1 of 2 finished");
 
@@ -314,7 +314,7 @@ harnessTest(
       agentType,
       `call held-question-test ${gate}`,
     );
-    const messages = messageListView(client, parent);
+    const messages = await messageListView(client, parent);
     const waiting = messages.locator(waitingRow);
     try {
       const { asker } = await enterIdleWaitAfterKillingAsker(
@@ -376,7 +376,7 @@ harnessTest(
       agentType,
       `call held-question-test ${gate}`,
     );
-    const waiting = messageListView(client, parent).locator(waitingRow);
+    const waiting = (await messageListView(client, parent)).locator(waitingRow);
     try {
       await enterIdleWaitAfterKillingAsker(client, parent, "1 of 2 finished");
       client.closeStdin(parent);
@@ -485,7 +485,7 @@ harnessTest(
         }
       );
       if (agentType === "claude") assert.equal(block.nativeTask, undefined);
-      const buttons = taskView(client, parent).locator(
+      const buttons = (await taskView(client, parent)).locator(
         `.tool-call[id=${JSON.stringify(`tool-${block.itemId}`)}] button.btn-background`
       );
       await expect(buttons).toHaveCount(1);
@@ -525,7 +525,7 @@ harnessTest(
           events(client, parent).some((event) => event.type === "turn/result")
       );
       assert.equal(client.tasks.get(child)?.isProcessing, true);
-      const waiting = messageListView(client, parent).locator(waitingRow);
+      const waiting = (await messageListView(client, parent)).locator(waitingRow);
       await expect(waiting).toHaveCount(1);
 
       const cursor = client.frames.length;

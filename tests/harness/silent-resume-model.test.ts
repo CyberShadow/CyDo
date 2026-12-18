@@ -17,7 +17,7 @@ harnessTest(
       agentType,
       `Please reply with "${reply}"`,
     );
-    await expect(assistantText(taskView(client, tid), reply)).toBeVisible();
+    await expect(assistantText(await taskView(client, tid), reply)).toBeVisible();
     await client.waitForTurnIdle(tid);
     const initialModel = client.tasks.get(tid)?.model;
 
@@ -35,7 +35,7 @@ harnessTest(
     const resumed = await client.reloadHistory(tid);
     assert.equal(resumed.alive, true);
     assert.equal(resumed.sessionInfo, null);
-    await expect(assistantText(taskView(client, tid), reply)).toBeVisible();
+    await expect(assistantText(await taskView(client, tid), reply)).toBeVisible();
 
     const result = await client.setTaskOverrides(tid, { model_class: "small" });
     assert.equal(result.error, undefined);
@@ -54,7 +54,7 @@ harnessTest(
 
     const nextReply = "silent-resume-model-switched";
     client.sendMessage(tid, `Please reply with "${nextReply}"`);
-    await expect(assistantText(taskView(client, tid), nextReply)).toBeVisible();
+    await expect(assistantText(await taskView(client, tid), nextReply)).toBeVisible();
     await client.waitForTurnIdle(tid);
     const afterTurn = client.tasks.get(tid);
     assert.ok(afterTurn?.sessionInfo);

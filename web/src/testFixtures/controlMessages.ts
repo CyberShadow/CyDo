@@ -1,8 +1,8 @@
+import type { TaskSnapshotFixture } from "../test-support/taskSnapshots";
 import type {
   AgentInfoEntry,
   TaskCreatedMessage,
   DraftUpdatedMessage,
-  TaskListEntry,
 } from "../protocol";
 import { testTaskCapabilities } from "./taskCapabilities";
 
@@ -23,8 +23,8 @@ export function agentInfoEntry(
 }
 
 export function taskListEntry(
-  entry: Pick<TaskListEntry, "tid"> & Partial<TaskListEntry>,
-): TaskListEntry {
+  entry: Pick<TaskSnapshotFixture, "tid"> & Partial<TaskSnapshotFixture>,
+): TaskSnapshotFixture {
   return {
     alive: false,
     ...(entry.alive ? { input_state: "ready" } : {}),
@@ -38,7 +38,6 @@ export function taskListEntry(
     killScope: null,
     paused: false,
     pause_unavailable: null,
-    image_input_unavailable: null,
     needsAttention: false,
     hasPendingQuestion: false,
     notificationBody: "",

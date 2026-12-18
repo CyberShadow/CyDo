@@ -423,11 +423,25 @@ const navigation = new WeakMap<
   { client: HarnessClient; welcome: boolean }
 >();
 
-export function taskView(
+export async function taskView(
+  client: HarnessClient,
+  tid: number,
+  options?: { openInfo?: boolean; openSettings?: boolean },
+) {
+  await client.waitFor(
+    `task ${tid} details`,
+    () => client.tasks.get(tid)?.detailsLoaded,
+  );
+  return taskViewWithDetails(client, tid, options);
+}
+
+export function taskViewWithDetails(
   client: HarnessClient,
   tid: number,
   { openInfo = false, openSettings = false } = {},
 ) {
+  if (!client.tasks.get(tid)?.detailsLoaded)
+    throw new Error(`Cannot render task ${tid} before its details arrive`);
   const view = new ProbeView(
     client.waitFor.bind(client),
     () => {
@@ -489,7 +503,11 @@ export function conversationOverviewView(client: HarnessClient, tid: number) {
   );
 }
 
-export function messageListView(client: HarnessClient, tid: number) {
+export async function messageListView(client: HarnessClient, tid: number) {
+  await client.waitFor(
+    `task ${tid} details`,
+    () => client.tasks.get(tid)?.detailsLoaded,
+  );
   return new ProbeView(
     client.waitFor.bind(client),
     () => taskMarkup(client, tid),

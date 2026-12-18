@@ -41,7 +41,7 @@ harnessTest(
     const { sessionId } = lookupTaskSession(tid);
     assert.ok(sessionId);
     const projects = join(backend.env.CLAUDE_CONFIG_DIR!, "projects");
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
 
     for (const size of ["short", "long"]) {
       const prompt = `Reply text-only with tool_use stop (${size})`;

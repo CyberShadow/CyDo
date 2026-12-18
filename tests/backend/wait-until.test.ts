@@ -83,10 +83,11 @@ harnessTest(
     );
     assert.equal(restored.status, "sleeping");
     assert.equal(restored.alive ?? false, false);
-    assert.equal(restored.condition_wait?.started_at, before.started_at);
-    assert.ok(restored.condition_wait);
-    assert.ok(restored.condition_wait.check_count >= before.check_count);
-    await waitForCheck(client, tid, restored.condition_wait.check_count + 1);
+    const restoredWait = client.tasks.get(tid)?.conditionWait;
+    assert.ok(restoredWait);
+    assert.equal(restoredWait.started_at, before.started_at);
+    assert.ok(restoredWait.check_count >= before.check_count);
+    await waitForCheck(client, tid, restoredWait.check_count + 1);
     writeFileSync(marker, "");
     await assertWake(client, tid, met);
   },
@@ -109,11 +110,11 @@ harnessTest(
     client.subscribeHistory(tid);
     await client.waitForHistory();
 
-    const paused = await client.waitFor("restored wait is paused", () => {
-      const task = taskSnapshots(client, tid, after).at(-1);
-      if (task?.status === "sleeping" && task.paused)
-        return task.condition_wait ?? undefined;
-    });
+    const restored = client.tasks.get(tid);
+    assert.equal(restored?.status, "sleeping");
+    assert.equal(restored?.paused, true);
+    const paused = restored?.conditionWait;
+    assert.ok(paused);
     writeFileSync(marker, "");
     // Observe the paused wait across three full probe intervals.
     await delay(3 * paused.interval_seconds * 1_000);
@@ -121,9 +122,16 @@ harnessTest(
     for (const task of snapshots) {
       assert.equal(task.status, "sleeping");
       assert.equal(task.alive ?? false, false);
-      assert.equal(task.condition_wait?.check_count, paused.check_count);
-      assert.equal(task.condition_wait?.next_check_at ?? null, null);
     }
+    for (const frame of client.frames.slice(after)) {
+      if (!("type" in frame) || frame.type !== "task_updated" || frame.task.tid !== tid)
+        continue;
+      assert.equal(frame.details.condition_wait?.check_count, paused.check_count);
+      assert.equal(frame.details.condition_wait?.next_check_at ?? null, null);
+    }
+    const observed = client.tasks.get(tid)?.conditionWait;
+    assert.equal(observed?.check_count, paused.check_count);
+    assert.equal(observed?.next_check_at ?? null, null);
 
     client.send({ type: "unpause", tid });
     await assertWake(client, tid, met);
@@ -248,7 +256,7 @@ for (const [action, status] of [
         if (unavailableAlias) {
           await reloadAlias(client, agentType, false);
           const sleeping = taskSnapshots(client, tid).at(-1);
-          assert.equal(sleeping?.paused, false);
+          assert.equal(sleeping?.paused ?? false, false);
           assert.equal(sleeping?.status, "sleeping");
           assert.ok(sleeping?.condition_wait);
         } else {
@@ -262,7 +270,8 @@ for (const [action, status] of [
           );
           assert.equal(paused.status, "sleeping");
           assert.equal(paused.paused, true);
-          assert.ok(paused.condition_wait);
+          await client.reloadHistory(tid);
+          assert.ok(client.tasks.get(tid)?.conditionWait);
         }
 
         const after = client.frames.length;
@@ -287,7 +296,8 @@ for (const [action, status] of [
         );
         assert.equal(restored.status, status);
         assert.equal(restored.alive ?? false, false);
-        assert.equal(restored.condition_wait ?? null, null);
+        await client.reloadHistory(tid);
+        assert.equal(client.tasks.get(tid)?.conditionWait ?? null, null);
       },
     );
   }
@@ -460,7 +470,7 @@ harnessTest(
       error: undefined,
     });
     const refused = taskSnapshots(client, target).at(-1);
-    assert.equal(refused?.paused, false);
+    assert.equal(refused?.paused ?? false, false);
     assert.equal(refused?.status, "sleeping");
     assert.equal(refused?.alive ?? false, false);
     assert.equal(refused?.condition_wait?.started_at, before.started_at);
@@ -531,7 +541,7 @@ harnessTest(
           ?.outcome === "error",
     );
 
-    const panel = taskView(client, tid).locator(
+    const panel = (await taskView(client, tid)).locator(
       '[data-testid="condition-wait"]',
     );
     await expect(panel).toBeVisible();

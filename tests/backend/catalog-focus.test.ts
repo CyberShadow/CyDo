@@ -34,7 +34,7 @@ harnessTest(
     );
 
     await client.reloadHistory(focus);
-    await expect(assistantText(taskView(client, focus), marker)).toBeVisible();
+    await expect(assistantText(await taskView(client, focus), marker)).toBeVisible();
 
     const cursor = client.frames.length;
     client.disconnect();
@@ -56,7 +56,7 @@ harnessTest(
 
       await focused.reloadHistory(focus);
       await expect(
-        assistantText(taskView(focused, focus), marker),
+        assistantText(await taskView(focused, focus), marker),
       ).toBeVisible();
       const rootSuffix = taskPath(null, null, root);
       await expect(

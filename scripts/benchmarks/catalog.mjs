@@ -97,13 +97,10 @@ for (let tid = 1; tid <= 60000; tid++) {
   buckets[bucket].push({
     tid,
     ...(tid <= 8 ? { alive: true } : {}),
-    resumable: status !== "pending",
-    ...(tid <= 8 ? { input_state: "ready" } : {}),
-    agent_bound: status !== "pending",
-    ...(tid <= 8 ? { isProcessing: true } : {}),
-    canKill: tid <= 8,
-    killScope: tid <= 8 ? "session" : "",
-    notificationBody: "",
+    ...(status !== "pending" && status !== "importable"
+      ? { resumable: true }
+      : {}),
+    ...(tid <= 8 ? { isProcessing: true, canKill: true } : {}),
     capabilities:
       status === "importable" ? importCapabilities : sessionCapabilities,
     title: `${["Review", "Investigate", "Implement", "Verify"][tid % 4]} ${project.name} regression in asynchronous task lifecycle (#${tid})`,
@@ -115,13 +112,10 @@ for (let tid = 1; tid <= 60000; tid++) {
       ? { effective_cwd: `${project.path}/worktrees/${tid}` }
       : {}),
     ...(parent ? { relation_type: "spawned" } : {}),
-    creator_tid: parent,
     status,
     task_type: parent ? "quick_research" : "plan",
-    entry_point: parent ? "" : "default",
     agent_name: tid % 7 ? "codex" : "claude",
     driver: tid % 7 ? "codex" : "claude",
-    usage_profile: tid % 7 ? "pro" : "",
     ...(bucket === 3 ? { archived: true } : {}),
     ...(tid % 151 === 0
       ? {
@@ -129,12 +123,7 @@ for (let tid = 1; tid <= 60000; tid++) {
             "Follow up with the reproduction and confirm the failing case.",
         }
       : {}),
-    draft_images: { images: [], seq: 0 },
-    error: status === "failed" ? "Agent exited with status 1" : "",
-    created_at: 1700000000000 + tid * 131,
     last_active: 1700000000000 + tid * 195,
-    overrides: tid % 7 ? {} : { model: "sonnet" },
-    ...(status === "importable" ? { import_workspaces: [workspace] } : {}),
   });
 }
 for (const row of buckets.flat())
@@ -170,6 +159,7 @@ function* packets(focus) {
       payload: JSON.stringify({
         type: "tasks_list",
         complete: index === buckets.length - 1,
+        draft_images_seq: 0,
         tasks,
       }),
     };
@@ -220,6 +210,29 @@ wss.on("connection", (socket, request) => {
     socket.send(JSON.stringify({ type: "attention_snapshot", tids: [] }));
     return;
   }
+  socket.on("message", (payload) => {
+    const { type, tid } = JSON.parse(payload);
+    if (type !== "request_history" || !rowsByTid.has(tid)) return;
+    socket.send(
+      JSON.stringify({
+        type: "task_details",
+        tid,
+        details: {
+          ...(tid <= 8 ? { input_state: "ready", killScope: "session" } : {}),
+        },
+      }),
+    );
+    socket.send(
+      JSON.stringify({
+        type: "task_history_start",
+        tid,
+        total: 0,
+        window_start: 0,
+        history_length: 0,
+      }),
+    );
+    socket.send(JSON.stringify({ type: "task_history_end", tid }));
+  });
   socket.send(hello);
   socket.send(workspaces);
   connections.emit("app", socket, Number(query.get("focus")));

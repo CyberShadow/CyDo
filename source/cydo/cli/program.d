@@ -38,7 +38,7 @@ import cydo.foundation.process : raiseOpenFileLimit;
 import cydo.runtime.config.paths : resolveConfigDir;
 import cydo.runtime.config.yaml : yamlConfigDiagnostic;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildTaskEntry, buildTasksList, buildTaskTypesList,
+	buildTasksList, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost;

@@ -262,7 +262,7 @@ agents:
           ),
       ),
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(view.locator(".account-usage-label")).toHaveText("Week");
     const tooltip = await view
       .locator(".account-usage-row")
@@ -291,7 +291,7 @@ agents:
       () => client.tasks.get(tid)?.usageModel === scopedModel,
     );
     await expect(
-      taskView(client, tid).getByText(scopedLabel, { exact: true }),
+      (await taskView(client, tid)).getByText(scopedLabel, { exact: true }),
     ).toBeVisible();
   },
 );
@@ -434,7 +434,17 @@ harnessTest(
         .filter((frame) => "type" in frame && frame.type === "tasks_list")
         .flatMap((frame) => frame.tasks)
         .find((task) => task.tid === tid);
-      assert.equal(snapshot?.agent_name, agentName);
+      assert.ok(snapshot);
+      assert.equal(snapshot.alive, true);
+      assert.equal(snapshot.usage_model, usageModel);
+      assert.equal(snapshot.usage_agent, usageAgent);
+      await fresh.reloadHistory(tid);
+      const details = fresh.frames.find(
+        (frame) =>
+          "type" in frame && frame.type === "task_details" && frame.tid === tid,
+      );
+      assert.ok(details && "type" in details && details.type === "task_details");
+      assert.equal(snapshot.agent_name, agentName);
       assert.equal(snapshot.alive, true);
       assert.equal(snapshot.usage_model, usageModel);
       assert.equal(snapshot.usage_agent, usageAgent);
@@ -755,7 +765,7 @@ harnessTest(
     client.sendMessage(tid, "usage-model-overload-probe");
     await waitForSuccessfulTurn(client, tid, overloadTurn);
     await expect(
-      taskView(client, tid)
+      (await taskView(client, tid))
         .locator(".assistant-message")
         .getByText("fallback-answer", { exact: true }),
     ).toBeVisible();
@@ -922,7 +932,7 @@ ${agentType === "claude" ? "    sandbox: {env: {CLAUDE_CODE_OAUTH_TOKEN: shared-
     assert.equal(client.tasks.get(x)?.usageAgent, "x");
     assert.equal(client.tasks.get(y)?.usageAgent, "y");
     assert.equal(usage("y", 42), false, "x's report must not reach y");
-    const rows = taskView(client, y).locator(
+    const rows = (await taskView(client, y)).locator(
       ".sidebar-account .account-usage-row",
     );
     await expect(rows).toHaveCount(1);

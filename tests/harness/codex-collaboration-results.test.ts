@@ -60,7 +60,7 @@ agents:
     );
     assert.ok(child.tid !== null && child.resourceId);
 
-    const view = taskView(client, ownerTid);
+    const view = await taskView(client, ownerTid);
     const blocks = client.toolBlocks(ownerTid, ...collaborationTools);
     assert.deepEqual(
       blocks.map(({ name }) => name),
@@ -120,7 +120,7 @@ agents:
 
     // C9 plan: render the native usage-limit error in the owner's wait result.
     const wait = errorBlocks[1]!;
-    const erroredWait = taskView(client, errorOwnerTid)
+    const erroredWait = (await taskView(client, errorOwnerTid))
       .locator(`[id=${JSON.stringify(`tool-${wait.itemId}`)}]`)
       .locator(".tool-result-container");
     await expect(erroredWait).toBeVisible();

@@ -91,7 +91,7 @@ harnessTest(
           frame.error?.includes(failure),
       ),
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     const error = view.locator(".sidebar-account .account-usage-error");
     await expect(error).toContainText("usage unavailable");
 
@@ -183,7 +183,7 @@ agents:
           frame.agent === agent,
       ),
     );
-    await expect(taskView(client, tid).locator(".sidebar-account")).toHaveCount(
+    await expect((await taskView(client, tid)).locator(".sidebar-account")).toHaveCount(
       0,
     );
   },

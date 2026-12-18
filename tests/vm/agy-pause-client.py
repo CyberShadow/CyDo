@@ -17,10 +17,20 @@ def send(kind, **fields):
     ws.send(json.dumps(dict(type=kind, **fields)))
 
 
+task_rows = {}
+task_details = {}
+
+
 def until(description, predicate):
     deadline = monotonic() + HANG_TIMEOUT
     while (remaining := deadline - monotonic()) > 0:
         frame = json.loads(ws.recv(timeout=remaining))
+        if frame.get("type") == "task_updated":
+            row = frame["task"]
+            task_rows[row["tid"]] = row
+            task_details[row["tid"]] = frame["details"]
+        elif frame.get("type") == "task_details":
+            task_details[frame["tid"]] = frame["details"]
         if predicate(frame):
             return frame
         if (frame.get("type") == "error"
@@ -31,8 +41,10 @@ def until(description, predicate):
 
 
 def task_update(tid, predicate):
-    return until("task update", lambda f: f.get("type") == "task_updated"
-                 and f["task"]["tid"] == tid and predicate(f["task"]))["task"]
+    # A row can arrive before the turn result that the caller just consumed.
+    if not predicate(task_rows[tid]):
+        until(f"task {tid} update", lambda f: predicate(task_rows[tid]))
+    return task_rows[tid]
 
 
 def seal(tid, revision, prompt):
@@ -99,9 +111,9 @@ def ws_connect():
     )
 
 
-def ready(task):
-    return (task["alive"] and not task["isProcessing"] and not task["paused"]
-            and task.get("pause_unavailable") is None and task["status"] != "failed")
+def ready(task, details):
+    return (task.get("alive", False) and not task.get("isProcessing", False) and not task.get("paused", False)
+            and details.get("pause_unavailable") is None and task["status"] != "failed")
 
 
 with ws_connect() as ws:
@@ -112,8 +124,9 @@ with ws_connect() as ws:
     if not force_shutdown:
         asker, asker_revision = create_ready("pause-asker-ready")
     send("pause", tid=target)
-    paused = task_update(target, lambda task: task.get("paused", False))
-    assert paused.get("pause_unavailable") is None, paused
+    task_update(target, lambda task: task.get("paused", False))
+    details = task_details[target]
+    assert details.get("pause_unavailable") is None, details
     assert_frozen(scope)
     if force_shutdown:
         print(scope)
@@ -147,8 +160,8 @@ with ws_connect() as ws:
     )
     assert allocator.returncode == -9, allocator.returncode
 
-    task_update(target, lambda task: not task["alive"])
-    live = task_update(target, lambda task: task["status"] == "failed" or ready(task))
+    task_update(target, lambda task: not task.get("alive", False))
+    live = task_update(target, lambda task: task["status"] == "failed" or ready(task, task_details[target]))
     with ws_connect() as reader:
         snapshots = {}
         deadline = monotonic() + HANG_TIMEOUT
@@ -160,10 +173,19 @@ with ws_connect() as ws:
                     break
         else:
             raise TimeoutError("fresh task snapshot")
+        reader.send(json.dumps(dict(type="request_history", tid=target)))
+        deadline = monotonic() + HANG_TIMEOUT
+        while (remaining := deadline - monotonic()) > 0:
+            frame = json.loads(reader.recv(timeout=remaining))
+            if frame.get("type") == "task_details" and frame["tid"] == target:
+                fresh_details = frame["details"]
+                break
+        else:
+            raise TimeoutError("fresh task details")
     fresh = snapshots[target]
-    assert ready(live) and ready(fresh), (live, fresh)
+    assert ready(live, task_details[target]) and ready(fresh, fresh_details), (live, fresh)
     replacement = wait_for_task_scope(target, previous=scope)
     send("pause", tid=target)
-    task_update(target, lambda task: task["paused"])
+    task_update(target, lambda task: task.get("paused", False))
     assert_frozen(replacement)
     print(f"Antigravity resumed after kernel OOM and Pause froze {replacement}")

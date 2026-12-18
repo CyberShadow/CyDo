@@ -1,3 +1,4 @@
+import { applyTaskDetails, taskStateFromCatalogRow } from "../taskFrames";
 import { agentInfoEntry } from "../testFixtures/controlMessages";
 import { canTaskActivateSuggestion } from "../taskProjections";
 // @vitest-environment jsdom
@@ -1505,6 +1506,58 @@ it("keeps raw inspection when history mutations are unavailable", () => {
     }
     expect(readOnly).toContain("View source");
   }
+});
+
+it.each([false, true])(
+  "waits for details before offering Pause or Unpause (paused: %s)",
+  async (paused) => {
+    const root = roots.create();
+    const onSetPaused = vi.fn();
+    const catalogTask = taskStateFromCatalogRow(
+      { tid: 7, child_count: 0, status: "active", alive: true, paused },
+      undefined,
+      undefined,
+      0,
+    );
+    const display = (task: TaskState) => {
+      roots.render(
+        session(task, false, undefined, undefined, undefined, { onSetPaused }),
+        root,
+      );
+    };
+    const pause = () =>
+      root.querySelector<HTMLButtonElement>(".btn-banner-pause");
+
+    display(catalogTask);
+    expect(pause()).toBeNull();
+
+    display(applyTaskDetails(catalogTask, {}));
+    expect(pause()?.getAttribute("aria-pressed")).toBe(String(paused));
+    await act(() => {
+      pause()!.click();
+    });
+    expect(onSetPaused).toHaveBeenCalledExactlyOnceWith(7, !paused);
+  },
+);
+
+it("waits for details before offering Kill in an ordinary session", () => {
+  const root = roots.create();
+  const catalogTask = taskStateFromCatalogRow(
+    { tid: 7, child_count: 0, status: "active", alive: true, canKill: true },
+    undefined,
+    undefined,
+    0,
+  );
+  const kill = () => root.querySelector<HTMLButtonElement>(".btn-banner-stop");
+
+  roots.render(session(catalogTask), root);
+  expect(kill()).toBeNull();
+
+  roots.render(
+    session(applyTaskDetails(catalogTask, { killScope: "Kill task process" })),
+    root,
+  );
+  expect(kill()?.title).toBe("Kill task process");
 });
 
 it("hides the composer and stop actions when the server disables them", () => {

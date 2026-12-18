@@ -56,7 +56,7 @@ agents:
         "type" in frame &&
         frame.type === "task_updated" &&
         frame.task.tid === tid &&
-        frame.task.input_state === "ready",
+        frame.details.input_state === "ready",
     );
     assert.ok(
       result >= 0 && ready > result,

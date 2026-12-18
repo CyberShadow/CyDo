@@ -70,7 +70,7 @@ harnessTest(
     // master undo-claude-live-middle.spec.ts:197
     // master undo-claude-live-middle.spec.ts:199
     const tid = await client.createTask(agentType, userPrompt(bootstrap));
-    const view = taskView(client, tid);
+    let view = await taskView(client, tid);
     // master undo-claude-live-middle.spec.ts:200
     await expect(assistantText(view, bootstrap)).toBeVisible();
     // The bootstrap reply anchors the turn before sending again.
@@ -95,7 +95,7 @@ harnessTest(
           liveUser,
         );
         assert.equal(
-          await assistantUndoAnchor(replay, tid, taskView(replay, tid), turn),
+          await assistantUndoAnchor(replay, tid, await taskView(replay, tid), turn),
           liveReply,
         );
         replay.assertHealthy();
@@ -179,6 +179,7 @@ harnessTest(
     await client.waitForHistory();
     const replayStart = client.frames.length;
     await client.reloadHistory(tid);
+    view = await taskView(client, tid);
     // master undo-claude-live-middle.spec.ts:280
     await expect(assistantText(view, turn)).toBeVisible();
     // master undo-claude-live-middle.spec.ts:283
@@ -283,7 +284,7 @@ harnessTest(
     ];
     // master undo-claude-live-middle.spec.ts:379
     const tid = await client.createTask(agentType, userPrompt(turns[0]!));
-    const view = messageListView(client, tid);
+    const view = await messageListView(client, tid);
     for (const [index, turn] of turns.entries()) {
       // master undo-claude-live-middle.spec.ts:381
       if (index > 0) {
@@ -336,7 +337,7 @@ harnessTest(
       agentType,
       'Please reply with "assistant-undo-prefix"',
     );
-    const assistantView = messageListView(client, assistantTid);
+    const assistantView = await messageListView(client, assistantTid);
     // master undo-claude-live-middle.spec.ts:419
     await expect(
       assistantText(assistantView, "assistant-undo-prefix"),
@@ -461,7 +462,7 @@ harnessTest(
     const anchor = await assistantUndoAnchor(
       client,
       tid,
-      taskView(client, tid),
+      await taskView(client, tid),
       bootstrap,
     );
     const prompt = "Claude joined Undo fixture";

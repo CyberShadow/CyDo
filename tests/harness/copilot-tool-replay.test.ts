@@ -13,7 +13,7 @@ harnessTest(
   async ({ client, agentType }) => {
     const command = "sleep 30 && echo copilot-tool-replay";
     const tid = await client.createTask(agentType, `run command ${command}`);
-    const tool = taskView(client, tid).locator(".tool-call", {
+    const tool = (await taskView(client, tid)).locator(".tool-call", {
       hasText: command,
     });
     const running = tool.locator(".tool-icon-spinner title", {
@@ -60,7 +60,7 @@ harnessTest(
         `${phase} emits an error completion followed by an error result`
       );
     };
-    const errorTool = taskView(client, tid).locator(".tool-call.tool-error", {
+    const errorTool = (await taskView(client, tid)).locator(".tool-call.tool-error", {
       hasText: command,
     });
     const readToolState = async () => ({

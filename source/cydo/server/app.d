@@ -834,7 +834,7 @@ class App
 			},
 		));
 		taskWaitingPublisher = &workflowTools.publishTaskWaiting;
-		historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		historyPipeline = taskList.createHistoryPipeline(HistoryEventPipelineHost(
 			sendTo: &clientHub.sendTo,
 			clientConnected: &clientHub.isConnected,
 			liveToolStarted: &liveToolCalls.toolStarted,

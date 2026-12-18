@@ -2,9 +2,13 @@ module cydo.server.app_config_reload_notices_test;
 
 import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
 
+version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
+
 import cydo.domain.tasks.model : TaskTable;
 
 version (unittest):
+
+import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
@@ -55,7 +59,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildServerStatus, buildTaskEntry, buildTaskTypesList,
+	buildServerStatus, buildCatalogRow, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -94,7 +98,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : CydoMeta, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, HistoryOperations, NoticeLevel, TaskListEntry, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage, WsRequestType;
+import cydo.protocol : CydoMeta, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, HistoryOperations, NoticeLevel, TaskCatalogRow, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage, WsRequestType;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
@@ -206,16 +210,18 @@ unittest // Launch eligibility and task snapshots agree on the stored workspace.
 		auto browseOnly = app.taskLaunchRefusal(task) !is null;
 		assert(browseOnly == entry[3]);
 		auto availability = app.taskLaunchAvailability(task);
-		auto snapshot = buildTaskEntry(task, 0, false, false, task.projectPath, null, null,
-			availability.nonOfferBrowseOnly, 0, TaskCapabilities.init, null, null, availability.importDestinations, availability.importUnavailableReason);
+		import cydo.web.snapshots : buildTaskDetails;
+		auto snapshot = buildCatalogRow(task, 0, false, task.projectPath, availability.browseOnly);
+		auto details = buildTaskDetails(task, availability.importDestinations,
+			availability.importUnavailableReason);
 		assert(snapshot.browse_only == entry[3]);
 		if (task.status == TaskStatus.importable)
 		{
-			assert(toJson(snapshot).canFind(`"import_workspaces":[]`));
-			assert(snapshot.import_unavailable_reason == (entry[1] == outside ? "uncovered" : "other"));
+			assert(toJson(details).canFind(`"import_workspaces":[]`));
+			assert(details.import_unavailable_reason == (entry[1] == outside ? "uncovered" : "other"));
 		}
 		else
-			assert(!toJson(snapshot).canFind(`"import_workspaces"`));
+			assert(!toJson(details).canFind(`"import_workspaces"`));
 	}
 }
 
@@ -540,6 +546,8 @@ unittest
 	}
 	writeConfig("Before reload");
 	auto app = setupProjectConfigReloadTest(configDir, root.path, definitions);
+	app.persistence = Persistence(":memory:", Durability.fast);
+	app.initializeDraftImageService();
 	scope (exit) app.configWatcher.stop();
 	auto oldLogLevel = (cast()sharedLog).logLevel;
 	scope (exit) (cast()sharedLog).logLevel = oldLogLevel;
@@ -899,11 +907,11 @@ unittest
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
-	TaskListEntry[] reloadUpdates()
+	TaskCatalogRow[] reloadUpdates()
 	{
 		auto start = socket.sent.length;
 		app.onProjectConfigChanged(fixture.project);
-		TaskListEntry[] updates;
+		TaskCatalogRow[] updates;
 		foreach (frame; socket.sent[start .. $])
 			if (jsonParse!FrameHeader(frame).type == "task_updated")
 				updates ~= jsonParse!TaskUpdatedMessage(frame).task;
@@ -914,7 +922,7 @@ unittest
 	{
 		auto updates = reloadUpdates();
 		assert(updates.length == 1 && updates[0].tid == task.tid);
-		assert(updates[0].effective_cwd == cwd);
+		assert(decodedCatalogCwd(updates[0]) == cwd);
 		assert(reloadUpdates().length == 0);
 	}
 
@@ -1014,6 +1022,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.tasks[tid].history.reset(Watermark.none());
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: (int id) => id in app.tasks,
 		makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
@@ -1659,6 +1668,7 @@ unittest
 		// so the exit path exercises the real reporting logic.
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			sendTo: &app.clientHub.sendTo,
+			sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 			clientConnected: &app.clientHub.isConnected,
 			getTask: (int lookupTid) {
 				auto task = lookupTid in app.tasks;

@@ -52,7 +52,7 @@ harnessTest(
         ),
       );
       writeFileSync(gate, "");
-      const view = taskView(client, owner);
+      const view = await taskView(client, owner);
       const completion = view.locator(".tool-subtitle", {
         hasText: /^completed \/root\/spike_child$/,
       });
@@ -150,7 +150,7 @@ harnessTest(
         ),
       );
       writeFileSync(gate, "");
-      const view = taskView(client, child);
+      const view = await taskView(client, child);
       const lateOutput = view.getByText("LATE_CHILD_OUTPUT", { exact: true });
       await client.waitFor(
         "late command output",
@@ -205,7 +205,7 @@ harnessTest(
       );
       writeFileSync(gate, "");
 
-      const view = taskView(client, owner);
+      const view = await taskView(client, owner);
       const lateOutput = view.getByText("LATE_ROOT_OUTPUT", { exact: true });
       await client.waitFor(
         "late root command output",

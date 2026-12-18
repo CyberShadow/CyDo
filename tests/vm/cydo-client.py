@@ -47,9 +47,9 @@ def observe_held_death(ws, tid, task, ready):
     def assert_paused(frame):
         if frame.get("type") == "task_updated" and frame["task"]["tid"] == tid:
             current = frame["task"]
-            assert current["paused"] and current["status"] == task["status"], current
+            assert current.get("paused", False) and current["status"] == task["status"], current
 
-    assert task["paused"], task
+    assert task.get("paused", False), task
     ready.touch()
     deadline = time.monotonic() + HANG_TIMEOUT
     while True:
@@ -135,8 +135,8 @@ def run(args):
                 if frame.get("type") == "task_updated":
                     task = frame["task"]
                     if (task["tid"] == tid and task.get("alive", False) and not task.get("isProcessing", False)
-                            and task.get("pause_unavailable") is None):
-                        return task
+                            and frame["details"].get("pause_unavailable") is None):
+                        return task | frame["details"]
         if args.command in ("pause", "unpause", "kill") and not getattr(args, "wait_turn", False):
             request = {"type": args.command, "tid": tid}
             if args.command == "kill":
@@ -148,7 +148,7 @@ def run(args):
                 if frame.get("type") != "task_updated":
                     continue
                 task = frame["task"]
-                if (task["tid"] == tid and task["paused"] is (args.command == "pause")
+                if (task["tid"] == tid and task.get("paused", False) is (args.command == "pause")
                         and (args.command != "kill" or not task.get("alive", False))):
                     return task
 

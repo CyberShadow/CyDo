@@ -14,19 +14,13 @@ import {
 import type { Page } from "./fixtures";
 import type {
   DraftUpdatedMessage,
-  TaskListEntry,
-  TaskUpdatedMessage,
+  TaskCatalogRow,
   WsMessage,
 } from "../../web/src/protocol";
 
 type SocketMessage = string | Buffer;
 
-type TaskFrame = Partial<
-  Pick<
-    TaskListEntry,
-    "tid" | "draft" | "entry_point" | "agent_name" | "overrides"
-  >
->;
+type TaskFrame = Partial<Pick<TaskCatalogRow, "tid" | "draft" | "entry_point" | "agent_name" | "overrides">>;
 
 type ControlFrame = Partial<
   Pick<
@@ -35,7 +29,7 @@ type ControlFrame = Partial<
   > &
     Pick<WsMessage, "selection_overrides"> &
     Pick<DraftUpdatedMessage, "text"> & {
-      [K in keyof Pick<TaskUpdatedMessage, "task">]: TaskFrame;
+      task: TaskFrame;
     }
 >;
 
@@ -142,58 +136,62 @@ async function installOutboundHoldingObserver(
     throw new Error("WebSocket route was not installed");
   };
 
-  await page.routeWebSocket((url) => url.pathname === "/_/ws", (browserSocket) => {
-    const serverSocket = browserSocket.connectToServer();
+  await page.routeWebSocket(
+    (url) => url.pathname === "/_/ws",
+    (browserSocket) => {
+      const serverSocket = browserSocket.connectToServer();
 
-    const forwardBrowserFrame = (entry: {
-      message: SocketMessage;
-      observed?: ObservedControl;
-    }) => {
-      if (entry.observed) forwarded.push(entry.observed);
-      serverSocket.send(entry.message);
-    };
+      const forwardBrowserFrame = (entry: {
+        message: SocketMessage;
+        observed?: ObservedControl;
+      }) => {
+        if (entry.observed) forwarded.push(entry.observed);
+        serverSocket.send(entry.message);
+      };
 
-    browserSocket.onMessage((message) => {
-      const frame = parseControlFrame(message);
-      const observed = frame?.type
-        ? { sequence: ++sequence, frame }
-        : undefined;
-      if (observed) outbound.push(observed);
-      const entry = { message, observed };
+      browserSocket.onMessage((message) => {
+        const frame = parseControlFrame(message);
+        const observed = frame?.type
+          ? { sequence: ++sequence, frame }
+          : undefined;
+        if (observed) outbound.push(observed);
+        const entry = { message, observed };
 
-      if (replaying) {
-        deferredFrames.push(entry);
-        return;
-      }
-      if (holding || (armed && isDraftMutation(frame))) {
-        holding = true;
-        heldFrames.push(entry);
-        if (observed) held.push(observed);
-        return;
-      }
-      forwardBrowserFrame(entry);
-    });
+        if (replaying) {
+          deferredFrames.push(entry);
+          return;
+        }
+        if (holding || (armed && isDraftMutation(frame))) {
+          holding = true;
+          heldFrames.push(entry);
+          if (observed) held.push(observed);
+          return;
+        }
+        forwardBrowserFrame(entry);
+      });
 
-    serverSocket.onMessage((message) => {
-      const frame = parseControlFrame(message);
-      if (frame?.type) inbound.push({ sequence: ++sequence, frame });
-      browserSocket.send(message);
-    });
+      serverSocket.onMessage((message) => {
+        const frame = parseControlFrame(message);
+        if (frame?.type) inbound.push({ sequence: ++sequence, frame });
+        browserSocket.send(message);
+      });
 
-    release = () => {
-      if (!holding) throw new Error("No outgoing draft mutation is held");
-      armed = false;
-      holding = false;
-      replaying = true;
-      try {
-        while (heldFrames.length > 0) forwardBrowserFrame(heldFrames.shift()!);
-        while (deferredFrames.length > 0)
-          forwardBrowserFrame(deferredFrames.shift()!);
-      } finally {
-        replaying = false;
-      }
-    };
-  });
+      release = () => {
+        if (!holding) throw new Error("No outgoing draft mutation is held");
+        armed = false;
+        holding = false;
+        replaying = true;
+        try {
+          while (heldFrames.length > 0)
+            forwardBrowserFrame(heldFrames.shift()!);
+          while (deferredFrames.length > 0)
+            forwardBrowserFrame(deferredFrames.shift()!);
+        } finally {
+          replaying = false;
+        }
+      };
+    },
+  );
 
   return {
     mark: () => sequence,
@@ -470,7 +468,9 @@ test("a pristine persisted editor accepts peer text and configuration", async ({
   const baselineAgent = await page
     .locator(".agent-picker:visible")
     .inputValue();
-  const peerAgent = (await selectableAgentValues(page)).find((value) => value !== baselineAgent)!;
+  const peerAgent = (await selectableAgentValues(page)).find(
+    (value) => value !== baselineAgent,
+  )!;
   expect(await selectableAgentValues(page)).toContain(peerAgent);
   expect(peerAgent).not.toBe(baselineAgent);
   expect(baselineEntryPoint).not.toBe("blank");
@@ -502,7 +502,7 @@ test("a pristine persisted editor accepts peer text and configuration", async ({
         .some(
           (control) =>
             control.frame.task?.entry_point === "blank" &&
-            control.frame.task.agent_name === peerAgent,
+            control.frame.task?.agent_name === peerAgent,
         );
       return peerDraftArrived && peerConfigurationArrived;
     })
@@ -633,15 +633,19 @@ test("a diverged persisted editor retains local fields until its held write wins
           const task = control.frame.task;
           return (
             task?.draft === senderText &&
-            task.entry_point === "blank" &&
-            task.agent_name === baselineAgent
+            control.frame.task?.entry_point === "blank" &&
+            control.frame.task?.agent_name === baselineAgent
           );
         });
       return senderEntryPointSent && peerFullSnapshotArrived;
     })
     .toBe(true);
-  await expect(page2.locator(".input-textarea:visible")).toHaveValue(receiverText);
-  await expect(page2.locator(".task-type-row.selected .task-type-name")).toHaveText("isolated");
+  await expect(page2.locator(".input-textarea:visible")).toHaveValue(
+    receiverText,
+  );
+  await expect(
+    page2.locator(".task-type-row.selected .task-type-name"),
+  ).toHaveText("isolated");
   await expect(
     page2.locator(`.sidebar-item[data-tid="${tid}"] .sidebar-label`),
   ).toHaveText("receiver keeps this first line");
@@ -691,7 +695,7 @@ test("a diverged persisted editor retains local fields until its held write wins
         .some(
           (control) =>
             control.frame.task?.entry_point === "isolated" &&
-            control.frame.task.agent_name === baselineAgent,
+            control.frame.task?.agent_name === baselineAgent,
         );
       const receiverDraftArrived = observer1
         .inbound("draft_updated", { tid, since: releaseStart })
@@ -723,30 +727,33 @@ test("an agent change after a held entry receipt preserves a peer entry", async 
   let entryCorrelation: string | undefined;
   let releaseReceipt: (() => void) | undefined;
   const writes: ControlFrame[] = [];
-  await page.routeWebSocket((url) => url.pathname === "/_/ws", (browserSocket) => {
-    const serverSocket = browserSocket.connectToServer();
-    browserSocket.onMessage((message) => {
-      const frame = parseControlFrame(message);
-      if (frame?.type === "set_draft_selection") {
-        writes.push(frame);
-        if (frame.entry_point === "isolated")
-          entryCorrelation = frame.correlation_id;
-      }
-      serverSocket.send(message);
-    });
-    serverSocket.onMessage((message) => {
-      const frame = parseControlFrame(message);
-      if (
-        frame?.type === "task_write_result" &&
-        entryCorrelation !== undefined &&
-        frame.correlation_id === entryCorrelation
-      ) {
-        releaseReceipt = () => browserSocket.send(message);
-        return;
-      }
-      browserSocket.send(message);
-    });
-  });
+  await page.routeWebSocket(
+    (url) => url.pathname === "/_/ws",
+    (browserSocket) => {
+      const serverSocket = browserSocket.connectToServer();
+      browserSocket.onMessage((message) => {
+        const frame = parseControlFrame(message);
+        if (frame?.type === "set_draft_selection") {
+          writes.push(frame);
+          if (frame.entry_point === "isolated")
+            entryCorrelation = frame.correlation_id;
+        }
+        serverSocket.send(message);
+      });
+      serverSocket.onMessage((message) => {
+        const frame = parseControlFrame(message);
+        if (
+          frame?.type === "task_write_result" &&
+          entryCorrelation !== undefined &&
+          frame.correlation_id === entryCorrelation
+        ) {
+          releaseReceipt = () => browserSocket.send(message);
+          return;
+        }
+        browserSocket.send(message);
+      });
+    },
+  );
   const sender = installPassiveObserver(page);
   await enterSession(page);
   const baseline = await selectedEntryPoint(page);
@@ -780,7 +787,9 @@ test("an agent change after a held entry receipt preserves a peer entry", async 
     .toBe(true);
 
   await expect(picker).toBeDisabled();
-  await expect(page.locator(".task-type-row", { hasText: "blank" })).toBeDisabled();
+  await expect(
+    page.locator(".task-type-row", { hasText: "blank" }),
+  ).toBeDisabled();
   releaseReceipt!();
   await expectControlledForm(page, text, "blank", baselineAgent);
   await expect(picker).toBeEnabled();
@@ -856,7 +865,8 @@ test("a delayed effort edit preserves a peer's saved entry point", async ({
     const savedEffort = () =>
       receiver
         .inbound("task_updated", { tid, since: releaseStart })
-        .find(({ frame }) => frame.task?.overrides?.effort === "low")?.frame.task;
+        .find(({ frame }) => frame.task?.overrides?.effort === "low")?.frame
+        .task;
     await expect.poll(savedEffort).toBeDefined();
     expect(savedEffort()?.entry_point).toBe("blank");
     const [write] = sender.forwarded("set_draft_selection", {
@@ -977,7 +987,9 @@ test("persisted editors keep blur writes scoped to their tids across A/B/A routi
   const baselineAgent = await page
     .locator(".agent-picker:visible")
     .inputValue();
-  const agentB = (await selectableAgentValues(page)).find((value) => value !== baselineAgent)!;
+  const agentB = (await selectableAgentValues(page)).find(
+    (value) => value !== baselineAgent,
+  )!;
   const agentALatest = baselineAgent;
   expect(baselineAgent).toBe(agentType);
   expect(await selectableAgentValues(page)).toEqual(
@@ -1013,7 +1025,7 @@ test("persisted editors keep blur writes scoped to their tids across A/B/A routi
         .some(
           (control) =>
             control.frame.task?.entry_point === "blank" &&
-            control.frame.task.agent_name === agentB,
+            control.frame.task?.agent_name === agentB,
         ),
     )
     .toBe(true);

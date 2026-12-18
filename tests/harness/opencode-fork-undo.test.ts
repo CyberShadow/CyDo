@@ -560,7 +560,7 @@ harnessTest(
       const forkTid = await fork(client, owner, anchor);
       assert.deepEqual(client.childTids(forkTid, "native-subagent"), []);
       await expect(
-        taskView(client, forkTid).getByText("parent wake reply", {
+        (await taskView(client, forkTid)).getByText("parent wake reply", {
           exact: true,
         }),
       ).toBeVisible();

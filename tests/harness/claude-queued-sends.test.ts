@@ -65,7 +65,7 @@ harnessTest(
     const initialPrompt = `run command while [ ! -f ${release} ]; do sleep 0.1; done; echo queued-tool-done`;
     const capture = conversationCapture(initialPrompt);
     const tid = await client.createTask(agentType, initialPrompt);
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
 
     try {
       await expect(
@@ -116,7 +116,7 @@ harnessTest(
     const gatedPrompt = "Claude joined Undo fixture";
     const capture = conversationCapture(initialPrompt);
     const tid = await client.createTask(agentType, initialPrompt);
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
 
     await expect(assistantText(view, "queue-bootstrap")).toBeVisible();
     await client.waitForTurnIdle(tid);
@@ -188,7 +188,7 @@ async function assertQueueDelivery(
   capture: ReturnType<typeof conversationCapture>,
   requestOffset: number,
 ) {
-  const view = taskView(client, tid);
+  const view = await taskView(client, tid);
   for (const reply of replies)
     await expect(assistantText(view, reply)).toBeVisible();
   await client.waitForTurnIdle(tid);
@@ -251,7 +251,7 @@ harnessTest(
     const capture = conversationCapture(initialPrompt);
     // The held-response fixture matches prompts from the blank task type.
     const tid = await client.createTask(agentType, initialPrompt, "blank");
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
 
     try {
       await expect(assistantText(view, prefix)).toBeVisible();
@@ -294,7 +294,7 @@ agents:
     const initialPrompt = 'reply with "send-now-permission-warmup"';
     const capture = conversationCapture(initialPrompt);
     const tid = await client.createTask(agentType, initialPrompt);
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(
       assistantText(view, "send-now-permission-warmup"),
     ).toBeVisible();

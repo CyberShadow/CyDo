@@ -11,7 +11,7 @@ import {
 import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect, ProbeView } from "../../web/src/headless/locator";
-import { taskView } from "../../web/src/headless/render";
+import { taskView, taskViewWithDetails } from "../../web/src/headless/render";
 import type {
   McpServerState,
   TaskMcpStatusMessage,
@@ -176,7 +176,7 @@ async function start(
     'Please reply with "mcp-ready"',
     taskType,
   );
-  await expect(assistantText(taskView(client, tid), "mcp-ready")).toBeVisible();
+  await expect(assistantText(await taskView(client, tid), "mcp-ready")).toBeVisible();
   await client.waitForTurnIdle(tid);
   return tid;
 }
@@ -228,7 +228,7 @@ harnessTest(
       client.sentFrames.every((frame) => frame.type !== "request_mcp_status"),
     );
 
-    const panel = mcpPanel(taskView(client, tid, { openInfo: true }));
+    const panel = mcpPanel(await taskView(client, tid, { openInfo: true }));
     await expect(panel.locator("li", { hasText: healthy })).toContainText(
       "Connected",
     );
@@ -409,7 +409,7 @@ harnessTest(
         disabledAgain.observed_at,
       );
       await expect(
-        assistantText(taskView(client, tid), "mcp-resumed"),
+        assistantText(await taskView(client, tid), "mcp-resumed"),
       ).toBeVisible();
       await client.waitForTurnIdle(tid);
       return;
@@ -449,7 +449,7 @@ harnessTest(
       "disabled",
     );
     await expect(
-      assistantText(taskView(client, tid), "mcp-resumed"),
+      assistantText(await taskView(client, tid), "mcp-resumed"),
     ).toBeVisible();
     await client.waitForTurnIdle(tid);
     assert.equal(
@@ -562,7 +562,7 @@ harnessTest(
       .at(-1);
     assert.ok(lastLiveFrame);
     assert.deepEqual(after, { ...lastLiveFrame.snapshot, live: false });
-    const panel = mcpPanel(taskView(client, tid, { openInfo: true }));
+    const panel = mcpPanel(await taskView(client, tid, { openInfo: true }));
     await expect(panel.getByText(/^Not live · last checked/)).toHaveCount(1);
     await expect(panel.locator("button")).toHaveCount(0);
     assert.ok(await write(client, tid, { type: "request_mcp_status" }));
@@ -584,6 +584,8 @@ harnessTest(
   async ({ client, agentType }) => {
     installFixture();
     configure(agentType, { [healthy]: stdio(healthy, "ok").registration });
+    const tid = await client.createTask(agentType, undefined, "blank");
+    await client.waitForTaskDetails(tid);
     let initial: { tid: number; markup: string } | undefined;
     client.onTaskEvent = (tid, event) => {
       if (event.type !== "session/init") return;
@@ -591,10 +593,10 @@ harnessTest(
       assert.equal(client.tasks.get(tid)?.mcpStatus ?? null, null);
       initial = {
         tid,
-        markup: taskView(client, tid, { openInfo: true }).render(),
+        markup: taskViewWithDetails(client, tid, { openInfo: true }).render(),
       };
     };
-    const tid = await start(client, agentType);
+    client.sendMessage(tid, 'Please reply with "mcp-ready"');
     const rendered = await client.waitFor(
       "markup at Claude init",
       () => initial,
@@ -625,7 +627,7 @@ harnessTest(
     configure("opencode", { [healthy]: stdio(healthy, "ok").registration });
     const title = "OpenCode MCP title";
     const tid = await client.createTask("opencode", `reply with "${title}"`);
-    await expect(assistantText(taskView(client, tid), title)).toBeVisible();
+    await expect(assistantText(await taskView(client, tid), title)).toBeVisible();
     await client.waitForTurnIdle(tid);
     await snapshot(client, tid, healthy, "connected");
     await client.waitFor(

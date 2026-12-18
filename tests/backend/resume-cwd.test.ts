@@ -23,7 +23,7 @@ async function checkResumeCwd(
 
   await beforeEnd?.();
   await endTask(client, tid);
-  const view = taskView(client, tid);
+  const view = await taskView(client, tid);
   await expect(view.locator(".btn-banner-resume")).toBeEnabled();
   client.resumeTask(tid);
   await expect(view.locator(".btn-banner-stop")).toBeVisible();

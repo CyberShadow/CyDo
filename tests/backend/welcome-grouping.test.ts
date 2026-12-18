@@ -181,7 +181,7 @@ workspaces:
         },
       );
 
-      const pane = taskView(client, stoppedTid);
+      const pane = await taskView(client, stoppedTid);
       await expect(pane.locator(".resume-bar")).toContainText(
         BROWSE_ONLY_REASON,
       );

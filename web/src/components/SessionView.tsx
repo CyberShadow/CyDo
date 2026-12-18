@@ -588,6 +588,7 @@ function SessionViewInner({
     [sameDriverAgents],
   );
   const showAgentPicker =
+    task.detailsLoaded &&
     onExistingAgentChange !== undefined &&
     (!boundPoolName || Boolean(task.driver));
   const showSettings =
@@ -900,27 +901,30 @@ function SessionViewInner({
         endRequested={task.endRequested}
         alive={task.alive}
         sleeping={task.status === "sleeping"}
-        canKill={task.canKill}
+        canKill={task.detailsLoaded && task.canKill}
         killScope={task.killScope}
         canPause={
-          task.status === "active" ||
-          task.status === "alive" ||
-          task.status === "waiting" ||
-          task.status === "sleeping"
+          task.detailsLoaded &&
+          (task.status === "active" ||
+            task.status === "alive" ||
+            task.status === "waiting" ||
+            task.status === "sleeping")
         }
         paused={task.paused}
         pauseUnavailable={task.pauseUnavailable}
         onPause={
-          onSetPaused &&
-          (() => {
-            onSetPaused(tid, true);
-          })
+          task.detailsLoaded && onSetPaused
+            ? () => {
+                onSetPaused(tid, true);
+              }
+            : undefined
         }
         onUnpause={
-          onSetPaused &&
-          (() => {
-            onSetPaused(tid, false);
-          })
+          task.detailsLoaded && onSetPaused
+            ? () => {
+                onSetPaused(tid, false);
+              }
+            : undefined
         }
         theme={theme}
         onToggleTheme={onToggleTheme}
@@ -1672,7 +1676,7 @@ const ComposerArea = memo(function ComposerArea({
   const importAllowed =
     importWorkspace != null && task.importWorkspaces?.includes(importWorkspace);
   const content =
-    task.status === "importable" ? (
+    task.status === "importable" && task.detailsLoaded ? (
       <div class="resume-bar">
         <button
           ref={resumeRef}

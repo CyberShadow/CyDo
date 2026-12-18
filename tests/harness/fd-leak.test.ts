@@ -36,7 +36,7 @@ async function runSessionCycle(
     agentType,
     `Please reply with "${reply}"`,
   );
-  const view = taskView(client, tid);
+  const view = await taskView(client, tid);
   // master fd-leak.spec.ts:74
   // master fd-leak.spec.ts:118
   await expect(assistantText(view, reply)).toBeVisible();

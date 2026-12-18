@@ -139,7 +139,7 @@ harnessTest(
         await waitForReply(client, tid, reply);
 
         await expect(
-          messageListView(client, tid).locator(".message.user-message", {
+          (await messageListView(client, tid)).locator(".message.user-message", {
             hasText: steer,
           }),
         ).toHaveCount(1);
@@ -181,7 +181,7 @@ harnessTest(
           );
           assert.equal(steerRow.isSteering ?? false, phase === "live");
           await expect(
-            messageListView(client, tid).locator(".message.user-message", {
+            (await messageListView(client, tid)).locator(".message.user-message", {
               hasText: steer,
             }),
           ).toHaveCount(1);
@@ -231,7 +231,7 @@ harnessTest(
         await client.waitForTurnIdle(tid, (task) => task.alive);
         assertNoSessionFailure(client, tid);
         await expect(
-          messageListView(client, tid).locator(".message.user-message", {
+          (await messageListView(client, tid)).locator(".message.user-message", {
             hasText: steer,
           }),
         ).toHaveCount(1);
@@ -352,7 +352,7 @@ harnessTest(
       await waitForReply(client, tid, reply);
       assert.ok(client.tasks.get(tid)?.alive);
       assertNoSessionFailure(client, tid);
-      const row = messageListView(client, tid).locator(
+      const row = (await messageListView(client, tid)).locator(
         ".message.user-message",
         {
           hasText: prompt,

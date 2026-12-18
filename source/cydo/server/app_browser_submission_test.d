@@ -1,8 +1,13 @@
 module cydo.server.app_browser_submission_test;
 
+version (unittest) import cydo.foundation.client : Client;
+version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
+
 version (unittest):
 
 import cydo.foundation.platform.process : ProcessSpec;
+import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
+
 import cydo.foundation.testing.websocket : TestWebSocket;
 
 import cydo.server.drafts : DraftTestLogger;
@@ -54,7 +59,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildServerStatus, buildTaskEntry, buildTaskTypesList,
+	buildServerStatus, buildCatalogRow, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -1606,6 +1611,7 @@ unittest
 	app.tasks[target] = TaskData(target, "local", "/tmp/cydo-app-delete-ask");
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: (int tid) => tid in app.tasks,
 	));
@@ -1887,6 +1893,7 @@ unittest
 	size_t userEventBroadcasts;
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: (int lookupTid) {
 			auto task = lookupTid in app.tasks;

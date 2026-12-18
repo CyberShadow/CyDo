@@ -37,7 +37,7 @@ harnessTest(
       extractResultText(result.content) ?? "",
       /subtask-result-marker/,
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     // master subtask-result.spec.ts:15
     await expect(
       view

@@ -12,7 +12,7 @@ harnessTest(
       agentType,
       'Please reply with "before-exit"',
     );
-    const view = taskView(client, tid);
+    const view = await taskView(client, tid);
     await expect(assistantText(view, "before-exit")).toBeVisible();
     await client.waitForTurnIdle(tid);
     await client.waitForHistory();

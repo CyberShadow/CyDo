@@ -86,7 +86,7 @@ harnessTest(
         ? (payload as { structuredContent: unknown }).structuredContent
         : payload;
     assert.deepEqual(structured, { note: "MCP fixture output", count: 1 });
-    const row = taskView(client, tid).locator(".tool-call", {
+    const row = (await taskView(client, tid)).locator(".tool-call", {
       hasText: "structured_note",
     });
     await expect(row.locator(".tool-result-header")).toBeVisible();

@@ -1,7 +1,12 @@
 import { taskListEntry } from "./testFixtures/controlMessages";
-import { reduceTaskEvent } from "./taskFrames";
 // @vitest-environment jsdom
 
+import {
+  deliverTaskList,
+  taskUpdateFixture,
+  type TaskSnapshotFixture,
+} from "./test-support/taskSnapshots";
+import { reduceTaskEvent } from "./taskFrames";
 import { TaskStoreContext } from "./useTaskStore";
 import { loadingView } from "./historyReplayReset";
 import { deliverFixtureEvent } from "./testing/isolatedEventFixtures";
@@ -25,7 +30,7 @@ import { configureTreeSitterAssets } from "./lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "./test-support/treeSitterAssets";
 import { createDraftImageUploads } from "./draftImageUploads";
 import type { Connection } from "./connection";
-import type { HistoryBoundary, TaskListEntry } from "./protocol";
+import type { HistoryBoundary } from "./protocol";
 import { patchHistoryEvent } from "./sessionReducer";
 import { sidebarRow } from "./taskProjections";
 import { deepFreeze } from "./testing/deepFreeze";
@@ -163,10 +168,10 @@ async function flush(deliverMessages: () => void) {
 }
 
 function listedTask(
-  driver: TaskListEntry["driver"] = "claude",
+  driver: TaskSnapshotFixture["driver"] = "claude",
   draft?: string,
-): TaskListEntry {
-  return taskListEntry({
+): TaskSnapshotFixture {
+  return {
     capabilities: testTaskCapabilities,
     tid,
     driver,
@@ -180,17 +185,20 @@ function listedTask(
     agent_bound: false,
     isProcessing: true,
     status: "active",
-  });
+  };
 }
 
-function publishTaskList(driver?: TaskListEntry["driver"], draft?: string) {
+function publishTaskList(
+  driver?: TaskSnapshotFixture["driver"],
+  draft?: string,
+) {
   return flush(() => {
     connection.onControlMessage({ type: "workspaces_list", workspaces: [] });
-    connection.onControlMessage({
-      type: "tasks_list",
-      complete: true,
-      tasks: [listedTask(driver, draft)],
-    });
+    deliverTaskList(
+      connection.onControlMessage,
+      [listedTask(driver, draft)],
+      true,
+    );
   });
 }
 
@@ -288,19 +296,20 @@ describe("task event batches", () => {
 
   it("reports a correlated Resume error and waits for server task state", async () => {
     await flush(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: taskListEntry({
-          tid,
-          child_count: 0,
-          browse_only: false,
-          alive: false,
-          resumable: true,
-          agent_bound: true,
-          isProcessing: false,
-          status: "waiting",
-        }),
-      });
+      connection.onControlMessage(
+        taskUpdateFixture(
+          taskListEntry({
+            tid,
+            child_count: 0,
+            browse_only: false,
+            alive: false,
+            resumable: true,
+            agent_bound: true,
+            isProcessing: false,
+            status: "waiting",
+          }),
+        ),
+      );
     });
     const task = currentTask();
     await act(() => {
@@ -327,20 +336,21 @@ describe("task event batches", () => {
     expect(currentTask()).toBe(task);
 
     await flush(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: taskListEntry({
-          tid,
-          child_count: 0,
-          browse_only: false,
-          alive: true,
-          resumable: false,
-          input_state: "ready",
-          agent_bound: true,
-          isProcessing: false,
-          status: "alive",
-        }),
-      });
+      connection.onControlMessage(
+        taskUpdateFixture(
+          taskListEntry({
+            tid,
+            child_count: 0,
+            browse_only: false,
+            alive: true,
+            resumable: false,
+            input_state: "ready",
+            agent_bound: true,
+            isProcessing: false,
+            status: "alive",
+          }),
+        ),
+      );
     });
     expect(currentTask()).toMatchObject({
       alive: true,
@@ -410,9 +420,8 @@ describe("task event batches", () => {
 
     const updateActivity = (last_active: number) =>
       flush(() => {
-        connection.onControlMessage({
-          type: "task_updated",
-          task: taskListEntry({
+        connection.onControlMessage(
+          taskUpdateFixture({
             capabilities: testTaskCapabilities,
             tid,
             child_count: 0,
@@ -427,7 +436,7 @@ describe("task event batches", () => {
             project_path: path,
             last_active,
           }),
-        });
+        );
       });
 
     const setSort = (sort: "creation" | "activity") =>
@@ -898,9 +907,8 @@ describe("task event batches", () => {
       tid,
     ]);
     await flush(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: taskListEntry({
+      connection.onControlMessage(
+        taskUpdateFixture({
           capabilities: testTaskCapabilities,
           tid: survivorTid,
           child_count: 0,
@@ -912,7 +920,7 @@ describe("task event batches", () => {
           isProcessing: false,
           status: "active",
         }),
-      });
+      );
       startHistory(1);
     });
     await flush(() => {
@@ -1334,16 +1342,15 @@ describe("task event batches", () => {
     async (kind) => {
       const importing = kind === "importable";
       await flush(() => {
-        connection.onControlMessage({
-          type: "task_updated",
-          task: {
+        connection.onControlMessage(
+          taskUpdateFixture({
             ...listedTask(),
             alive: false,
             isProcessing: false,
             status: importing ? "importable" : "waiting",
             paused: !importing,
-          },
-        });
+          }),
+        );
       });
       await loadRetainedHistory();
       const checkpoint = currentTask().historyCheckpoint;
@@ -2020,9 +2027,8 @@ describe("task event batches", () => {
       manager.store.projectTid(tid, sidebarRow)?.hasOrdinaryDraft;
     expect(present()).toBe(false);
     await flush(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: taskListEntry({
+      connection.onControlMessage(
+        taskUpdateFixture({
           capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
@@ -2035,7 +2041,7 @@ describe("task event batches", () => {
           status: "active",
           draft: "server fallback",
         }),
-      });
+      );
       connection.onControlMessage({
         type: "draft_updated",
         tid,
@@ -2048,9 +2054,8 @@ describe("task event batches", () => {
     expect(manager.ordinaryDraftStore.read(uuid)).toBe("server fallback");
     expect(present()).toBe(true);
     await flush(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: taskListEntry({
+      connection.onControlMessage(
+        taskUpdateFixture({
           capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
@@ -2062,7 +2067,7 @@ describe("task event batches", () => {
           status: "pending",
           draft: "server fallback",
         }),
-      });
+      );
     });
     expect(currentTask().messages).toBe(messages);
     expect(present()).toBe(false);
@@ -2343,9 +2348,8 @@ describe("task event batches", () => {
       });
     }
     await flush(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: taskListEntry({
+      connection.onControlMessage(
+        taskUpdateFixture({
           capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
@@ -2357,7 +2361,7 @@ describe("task event batches", () => {
           status: "importable",
           import_workspaces: ["local"],
         }),
-      });
+      );
     });
     await route("other");
     await publishServerStatus(3);
@@ -2443,9 +2447,8 @@ describe("task event batches", () => {
     }
 
     await flush(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: taskListEntry({
+      connection.onControlMessage(
+        taskUpdateFixture({
           capabilities: testTaskCapabilities,
           tid,
           child_count: 0,
@@ -2457,7 +2460,7 @@ describe("task event batches", () => {
           status: "importable",
           import_workspaces: ["local"],
         }),
-      });
+      );
     });
     await route("local");
     await publishServerStatus(3);

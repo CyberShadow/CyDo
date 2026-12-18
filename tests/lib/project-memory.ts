@@ -17,14 +17,14 @@ export function cleanupMemory() {
   }
 }
 
-export function expectSubtaskResult(
+export async function expectSubtaskResult(
   client: HarnessClient,
   tid: number,
   text: string,
 ) {
   // master project-memory.spec.ts:27
   return expect(
-    taskView(client, tid)
+    (await taskView(client, tid))
       .locator(".tool-result-container .text-content:visible", {
         hasText: text,
       })

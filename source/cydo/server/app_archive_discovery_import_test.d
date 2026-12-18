@@ -1,8 +1,13 @@
 module cydo.server.app_archive_discovery_import_test;
 
+version (unittest) import cydo.foundation.client : Client;
+version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTest;
+
 version (unittest):
 
 import cydo.server.task_creation : outsideWorkspaceReason;
+
+import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
@@ -55,7 +60,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
-	buildServerStatus, buildTaskEntry, buildTaskTypesList,
+	buildServerStatus, buildCatalogRow, buildTaskTypesList,
 	buildTaskTypesListForProject, buildWorkspacesList, TaskSettingsDefaultsScope;
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
@@ -535,6 +540,7 @@ unittest
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
+		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 		clientConnected: &app.clientHub.isConnected,
 		getTask: (int tid) => tid in app.tasks,
 	));
@@ -695,16 +701,17 @@ unittest
 		assert(app.tasks[fixture.tid].status == TaskStatus.importable);
 		auto stored = app.persistence.loadImportableIdentities();
 		assert(stored.length == 1 && stored[0].tid == fixture.tid);
-		auto entry = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task;
-		assert(entry.tid == fixture.tid && entry.import_workspaces.get.length == 0
-			&& entry.import_unavailable_reason == "owned");
+		auto entryUpdate = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]);
+		auto entry = entryUpdate.task;
+		assert(entry.tid == fixture.tid && entryUpdate.details.import_workspaces.get.length == 0
+			&& entryUpdate.details.import_unavailable_reason == "owned");
 
 		foreach (workspace; ["", "local"])
 		{
 			socket.sent = null;
 			fixture.requestHistory(workspace);
-			assert(socket.sent.length == 1 && fixture.driverReads == 0);
-			auto error = jsonParse!ErrorMessage(socket.sent[0]);
+			assert(socket.sent.length == 2 && fixture.driverReads == 0);
+			auto error = jsonParse!ErrorMessage(socket.sent[1]);
 			assert(error.message == refusal && error.operation == "request_history");
 		}
 
@@ -712,7 +719,7 @@ unittest
 		app.tasks[fixture.tid].history.reset(Watermark.none());
 		socket.sent = null;
 		fixture.requestHistory("");
-		assert(socket.sent.length == 1 && jsonParse!ErrorMessage(socket.sent[0]).message == refusal);
+		assert(socket.sent.length == 2 && jsonParse!ErrorMessage(socket.sent[1]).message == refusal);
 		bool rawRefused;
 		app.lookupRawSource(fixture.tid, 0, (RawSourceLookupResult result) {
 			assert(result.status == RawSourceLookupStatus.importOfferOwned);
@@ -767,8 +774,9 @@ unittest
 		session.emitNativeSessionStarted(fixture.sessionId);
 		assert(task.agentSessionId.length == 0);
 		fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_updated", fixture.tid)]);
-		auto bound = jsonParse!TaskUpdatedMessage(socket.sent[0]).task;
-		assert(bound.import_workspaces.get.length == 0 && bound.import_unavailable_reason == "owned");
+		auto boundUpdate = jsonParse!TaskUpdatedMessage(socket.sent[0]);
+		auto bound = boundUpdate.task;
+		assert(boundUpdate.details.import_workspaces.get.length == 0 && boundUpdate.details.import_unavailable_reason == "owned");
 
 		socket.sent = null;
 		if (persisted)
@@ -793,9 +801,10 @@ unittest
 			assert(availability.importUnavailableReason == "owned");
 		else
 		{
-			auto released = jsonParse!TaskUpdatedMessage(socket.sent[0]).task;
-			assert(released.tid == fixture.tid && released.import_workspaces.get == ["local"]);
-			assert(released.import_unavailable_reason == ImportUnavailableReason.none);
+			auto releasedUpdate = jsonParse!TaskUpdatedMessage(socket.sent[0]);
+			auto released = releasedUpdate.task;
+			assert(released.tid == fixture.tid && releasedUpdate.details.import_workspaces.get == ["local"]);
+			assert(releasedUpdate.details.import_unavailable_reason == "none");
 		}
 	}
 }
@@ -939,11 +948,11 @@ unittest
 	assert(fixture.driverReads == 1 && !app.tasks[tid].history.isLoaded && !app.tasks[tid].history.isLoading);
 	assert(disconnected.sent.length == 0);
 	auto frames = fixture.base.socket.sent;
-	assert(frames.length == 2, toJson(frames));
+	assert(frames.length == 3, toJson(frames));
 	auto update = jsonParse!TaskUpdatedMessage(frames[0]);
 	assert(update.type == "task_updated" && update.task.tid == tid
-		&& update.task.import_workspaces.get == ["remaining"]);
-	auto error = jsonParse!ErrorMessage(frames[1]);
+		&& update.details.import_workspaces.get == ["remaining"]);
+	auto error = jsonParse!ErrorMessage(frames[2]);
 	assert(error.type == "error" && error.tid == tid
 		&& error.message == "The selected workspace does not contain the import preview checkout");
 
@@ -1203,7 +1212,7 @@ unittest
 		return result;
 	}
 	assert(summarize(subscriber.sent) ==
-		["task_history_start", "0", "1", "2", "task_state", "task_history_end"], toJson(subscriber.sent));
+		["task_details", "task_history_start", "0", "1", "2", "task_state", "task_history_end"], toJson(subscriber.sent));
 	assert(outsider.sent.length == 0 && origin.sent.length == 0);
 	assert(summarize(observer.sent) == ["0", "1", "2"]);
 }
@@ -1541,7 +1550,7 @@ unittest
 	app.handleRequestHistory(socket.client, RequestHistory(tid: fixture.tid, workspace: "other"));
 	assert(socket.sent.length == before, "The rejection must wait for the older preview bundle");
 	drainNextTicks();
-	assert(jsonParse!TaskHistoryEndMessage(socket.sent[$ - 2]).type == "task_history_end");
+	assert(jsonParse!TaskHistoryEndMessage(socket.sent[$ - 3]).type == "task_history_end");
 	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 	assert(error.tid == fixture.tid && error.operation == "request_history");
 
@@ -1622,10 +1631,11 @@ unittest
 	{
 		if (jsonParse!TestPublicationProbe(payload).type != "task_updated")
 			continue;
-		auto entry = jsonParse!TaskUpdatedMessage(payload).task;
+		auto entryUpdate = jsonParse!TaskUpdatedMessage(payload);
+		auto entry = entryUpdate.task;
 		if (entry.tid != tid)
 			continue;
-		assert(!entry.browse_only && entry.import_workspaces.get == ["retained"], payload);
+		assert(!entry.browse_only && entryUpdate.details.import_workspaces.get == ["retained"], payload);
 		updated = true;
 	}
 	assert(updated, "A destination change must publish even when browse_only stays false");
@@ -1669,9 +1679,10 @@ unittest
 		}
 		assert(task.status == TaskStatus.importable);
 		assert(observer.sent.length == 1, toJson(observer.sent));
-		auto entry = jsonParse!TaskUpdatedMessage(observer.sent[0]).task;
-		assert(entry.tid == tid && entry.browse_only && entry.import_workspaces.get.length == 0
-			&& entry.import_unavailable_reason == "other", observer.sent[0]);
+		auto entryUpdate = jsonParse!TaskUpdatedMessage(observer.sent[0]);
+		auto entry = entryUpdate.task;
+		assert(entry.tid == tid && entry.browse_only && entryUpdate.details.import_workspaces.get.length == 0
+			&& entryUpdate.details.import_unavailable_reason == "other", observer.sent[0]);
 		assert(socket.sent[$ - 1] == observer.sent[0]);
 
 		observer.sent = null;
@@ -1768,5 +1779,5 @@ unittest
 	app.handleWsMessage(fixture.base.socket.client, toJson(RequestHistory(tid: tid,
 		resume: Nullable!ResumePoint(point))));
 	drainNextTicks();
-	assert(jsonParse!TaskHistoryStartMessage(fixture.base.socket.sent[0]).type == "task_history_start");
+	assert(jsonParse!TaskHistoryStartMessage(fixture.base.socket.sent[1]).type == "task_history_start");
 }

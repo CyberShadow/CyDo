@@ -1,4 +1,4 @@
-import type { TaskCreatedMessage, TaskListEntry } from "../../web/src/protocol";
+import type { TaskCreatedMessage, TaskCatalogRow } from "../../web/src/protocol";
 import { withBackendProcess } from "../lib/backend";
 import { test as base, expect } from "../playwright-fixtures";
 import type { Page } from "@playwright/test";
@@ -31,7 +31,7 @@ async function openNewTask(page: Page): Promise<void> {
 async function createSpikeAndWaitForComplete(
   page: Page,
   taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "relation_type">>>,
-  taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "alive">>,
+  taskUpdatedEvents: Array<Pick<TaskCatalogRow, "tid" | "alive">>,
 ): Promise<number> {
   const priorSubtaskCount = taskCreatedEvents.filter(
     (e) => e.relation_type === "subtask",
@@ -78,7 +78,7 @@ test(
     symlinkSync("/tmp/cydo-test-workspace/defs", `${workDir}/defs`);
 
     const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "relation_type">>> = [];
-    const taskUpdatedEvents: Array<Pick<TaskListEntry, "tid" | "alive">> = [];
+    const taskUpdatedEvents: Array<Pick<TaskCatalogRow, "tid" | "alive">> = [];
 
     try {
       await withBackendProcess(

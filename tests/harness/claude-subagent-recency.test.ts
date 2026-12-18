@@ -205,14 +205,16 @@ harnessTest(
     await client.reconnect();
 
     assert.equal(
-      client.tasks.get(childTid)?.createdAt,
-      childCreatedAt,
-      "subagent createdAt must survive a backend restart",
-    );
-    assert.equal(
       client.tasks.get(childTid)?.lastActive,
       childLastActive,
       "subagent lastActive must survive a backend restart",
+    );
+    client.subscribeHistory(childTid);
+    const restored = await client.waitForTaskDetails(childTid);
+    assert.equal(
+      restored.createdAt,
+      childCreatedAt,
+      "subagent createdAt must survive a backend restart",
     );
   },
 );

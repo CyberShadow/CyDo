@@ -1,5 +1,8 @@
-import { taskListEntry } from "../testFixtures/controlMessages";
 import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
+import {
+  tasksListFixture,
+  taskUpdateFixture,
+} from "../test-support/taskSnapshots";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PROTOCOL_FINGERPRINT } from "../generated/protocol";
 import type { AgnosticEvent, ServerStatusMessage } from "../protocol";
@@ -227,7 +230,7 @@ it("records original and patch events with their history sequences", () => {
 it("waits for a complete task list on the new socket", async () => {
   const client = new HarnessClient();
   const oldSocket = completeHandshake(sockets[0]!);
-  oldSocket.receive({ type: "tasks_list", tasks: [], complete: true });
+  oldSocket.receive(tasksListFixture([], true));
   await client.waitForTaskList();
 
   client.disconnect();
@@ -239,18 +242,18 @@ it("waits for a complete task list on the new socket", async () => {
   const newSocket = completeHandshake(sockets[1]!);
   expect(newSocket.url).toBe(oldSocket.url);
 
-  newSocket.receive({ type: "tasks_list", tasks: [], complete: false });
+  newSocket.receive(tasksListFixture([], false));
   await vi.advanceTimersByTimeAsync(50);
   expect(completed).not.toHaveBeenCalled();
 
-  oldSocket.receive({ type: "tasks_list", tasks: [], complete: true });
+  oldSocket.receive(tasksListFixture([], true));
   oldSocket.onclose?.();
   oldSocket.onerror?.();
   await vi.advanceTimersByTimeAsync(50);
   expect(completed).not.toHaveBeenCalled();
   expect(client.frames).toHaveLength(4);
 
-  newSocket.receive({ type: "tasks_list", tasks: [], complete: true });
+  newSocket.receive(tasksListFixture([], true));
   await vi.advanceTimersByTimeAsync(50);
   expect(completed).toHaveBeenCalledOnce();
   await reconnect;
@@ -259,7 +262,7 @@ it("waits for a complete task list on the new socket", async () => {
 it("discards old tasks and subscriptions while retaining frames and unknown diagnostics", async () => {
   const client = new HarnessClient();
   const oldSocket = completeHandshake(sockets[0]!);
-  oldSocket.receive({ type: "tasks_list", tasks: [], complete: true });
+  oldSocket.receive(tasksListFixture([], true));
   const taskCreated = {
     type: "task_created",
     tid: 2,
@@ -290,7 +293,7 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
   client.disconnect();
   const reconnect = client.reconnect();
   const newSocket = completeHandshake(sockets[1]!);
-  newSocket.receive({ type: "tasks_list", tasks: [], complete: true });
+  newSocket.receive(tasksListFixture([], true));
   await vi.advanceTimersByTimeAsync(50);
   await reconnect;
 
@@ -298,7 +301,7 @@ it("discards old tasks and subscriptions while retaining frames and unknown diag
   expect(client.frames).toEqual([
     ...oldFrames,
     matchingServerStatus,
-    { type: "tasks_list", tasks: [], complete: true },
+    tasksListFixture([], true),
   ]);
   expect(client.unknownAgentData()).toEqual([
     'Task 1: Unrecognized agent data: "Unsupported event: vendor/old-connection"',
@@ -494,9 +497,8 @@ it("returns the replay state even when a live message arrives before the next po
     content: [{ type: "text", text: "Live prompt" }],
     meta: [{ label: "Live-only label" }],
   } as const;
-  socket.receive({
-    type: "task_updated",
-    task: taskListEntry({
+  socket.receive(
+    taskUpdateFixture({
       tid: 1,
       alive: false,
       resumable: true,
@@ -505,7 +507,7 @@ it("returns the replay state even when a live message arrives before the next po
       child_count: 0,
       browse_only: false,
     }),
-  });
+  );
   const replayed = client.reloadHistory(1);
   socket.receive({
     type: "task_history_start",
@@ -834,26 +836,26 @@ it.each(["queued", "started", "crossing"] as const)(
 it("does not request history when an observed root task reloads", () => {
   const observer = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
-  socket.receive({
-    type: "tasks_list",
-    tasks: [
-      taskListEntry({
-        tid: 1,
-        parent_tid: 0,
-        alive: true,
-        resumable: true,
-        agent_bound: true,
-        isProcessing: false,
-        child_count: 0,
-        browse_only: false,
-      }),
-    ],
-    complete: true,
-  });
+  socket.receive(
+    tasksListFixture(
+      [
+        {
+          tid: 1,
+          parent_tid: 0,
+          alive: true,
+          resumable: true,
+          agent_bound: true,
+          isProcessing: false,
+          child_count: 0,
+          browse_only: false,
+        },
+      ],
+      true,
+    ),
+  );
   expect(observer.tasks.has(1)).toBe(true);
-  socket.receive({
-    type: "task_updated",
-    task: taskListEntry({
+  socket.receive(
+    taskUpdateFixture({
       tid: 1,
       parent_tid: 0,
       alive: false,
@@ -863,7 +865,7 @@ it("does not request history when an observed root task reloads", () => {
       child_count: 0,
       browse_only: false,
     }),
-  });
+  );
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
 
   observer.assertHealthy();
@@ -873,9 +875,8 @@ it("does not request history when an observed root task reloads", () => {
 it("resets known inactive tasks without requesting history", () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
-  socket.receive({
-    type: "task_updated",
-    task: taskListEntry({
+  socket.receive(
+    taskUpdateFixture({
       tid: 1,
       alive: true,
       resumable: false,
@@ -884,7 +885,7 @@ it("resets known inactive tasks without requesting history", () => {
       child_count: 0,
       browse_only: false,
     }),
-  });
+  );
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
   expect(socket.sentFrames()).toEqual([]);
   expect(client.tasks.get(1)).toMatchObject({

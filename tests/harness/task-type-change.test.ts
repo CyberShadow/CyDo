@@ -15,7 +15,7 @@ const codexRefusal =
 async function stoppedBlank(client: HarnessClient, agent: string) {
   const tid = await client.createTask(agent, firstPrompt, "blank");
   await expect(
-    assistantText(taskView(client, tid), "before-type-change"),
+    assistantText(await taskView(client, tid), "before-type-change"),
   ).toBeVisible();
   await client.waitForTurnIdle(tid);
   await killTask(client, tid);
@@ -63,8 +63,10 @@ harnessTest(
     );
     await client.waitFor(
       "model override before type change",
-      () =>
-        client.tasks.get(tid)?.overrides?.model_class === overrides.model_class,
+      () => {
+        const task = client.tasks.get(tid);
+        return task?.detailsLoaded && task.overrides?.model_class === overrides.model_class;
+      },
     );
     const history = client.tasks.get(tid)!.messages;
     const frameStart = client.frames.length;
@@ -76,8 +78,9 @@ harnessTest(
       "changed task type",
       () => client.tasks.get(tid)?.taskType === "test_system_prompt",
     );
-    assert.equal(client.tasks.get(tid)!.entryPoint, "blank");
-    assert.deepEqual(client.tasks.get(tid)!.overrides, overrides);
+    const updated = await client.waitForTaskDetails(tid);
+    assert.equal(updated.entryPoint, "blank");
+    assert.deepEqual(updated.overrides, overrides);
     assert.deepEqual(client.tasks.get(tid)!.messages, history);
     assert.equal(client.tasks.get(tid)!.alive, false);
     assert.deepEqual(
@@ -89,7 +92,7 @@ harnessTest(
 
     client.sendMessage(tid, secondPrompt);
     await expect(
-      assistantText(taskView(client, tid), "after-type-change"),
+      assistantText(await taskView(client, tid), "after-type-change"),
     ).toBeVisible();
     await client.waitForTurnIdle(tid);
     const startsSession = (block: string) =>

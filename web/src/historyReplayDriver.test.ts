@@ -1,5 +1,7 @@
-import { taskListEntry } from "./testFixtures/controlMessages";
-import { taskStateFromEntry } from "./taskFrames";
+import {
+  type TaskSnapshotFixture,
+  taskStateFromFixture,
+} from "./test-support/taskSnapshots";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 // Driver identity for tasks whose transcript comes from a history replay.
 //
@@ -23,13 +25,12 @@ import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 import { qualifiedToolKey } from "./toolIdentity";
 import { type TaskState } from "./types";
 import bashEditDiff from "./testFixtures/claude-bash-edit-diff.json";
-import { type TaskSnapshotEntry } from "./useSessionManager";
 
 function asEvent(event: object): Parameters<typeof reduceMessage>[1] {
   return event as Parameters<typeof reduceMessage>[1];
 }
 
-const BASE_ENTRY: TaskSnapshotEntry = taskListEntry({
+const BASE_ENTRY: TaskSnapshotFixture = {
   capabilities: testTaskCapabilities,
   tid: 42,
   child_count: 0,
@@ -54,20 +55,17 @@ const BASE_ENTRY: TaskSnapshotEntry = taskListEntry({
   archiving: false,
   created_at: 1000,
   last_active: 2000,
-});
+};
 
-/** Build the TaskState the way useSessionManager's `tasks_list` /
- *  `task_updated` handlers do when this client has not watched the task
- *  live: feed a snapshot entry (as the backend sends it) through the same
- *  seeding function those handlers call, so the driver comes from the task
- *  listing rather than being hand-set on the TaskState. */
+/** Seed replay with driver identities from a snapshot before any live events. */
 function makeReloadedTask(agentName: string, driver: string): TaskState {
-  const entry: TaskSnapshotEntry = {
+  const entry: TaskSnapshotFixture = {
     ...BASE_ENTRY,
     agent_name: agentName,
     driver,
+    runtime_driver: driver,
   };
-  return taskStateFromEntry(entry, undefined, undefined);
+  return taskStateFromFixture(entry, undefined, undefined);
 }
 
 const BASH_STARTED = asEvent({
@@ -215,20 +213,14 @@ describe.each([
 describe("task_updated merge path", () => {
   it("adopts the driver from a later snapshot entry (task_created, then task_updated)", () => {
     // task_created never sets a driver; it only arrives on a later task_updated.
-    const {
-      driver: _driver,
-      runtime_driver: _runtime,
-      ...legacyEntry
-    } = BASE_ENTRY;
-    const created = taskStateFromEntry(
-      // A legacy snapshot can omit both driver fields.
-      legacyEntry satisfies Partial<TaskSnapshotEntry> as TaskSnapshotEntry,
+    const created = taskStateFromFixture(
+      { ...BASE_ENTRY, driver: undefined, runtime_driver: undefined },
       undefined,
       undefined,
     );
     expect(created.driver).toBeUndefined();
 
-    const merged = taskStateFromEntry(
+    const merged = taskStateFromFixture(
       { ...BASE_ENTRY, driver: "claude", runtime_driver: "claude" },
       created,
       created.uuid,

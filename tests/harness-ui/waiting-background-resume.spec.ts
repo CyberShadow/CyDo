@@ -1,4 +1,4 @@
-import type { TaskUpdatedMessage, TaskListEntry, TaskEventEnvelope, AgnosticEvent, ItemStartedEvent, ItemDeltaEvent } from "../../web/src/protocol";
+import type { TaskUpdatedMessage, TaskCatalogRow, TaskEventEnvelope, AgnosticEvent, ItemStartedEvent, ItemDeltaEvent } from "../../web/src/protocol";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 
@@ -35,7 +35,7 @@ test(
         ws.on("framereceived", (frame) => {
           try {
             const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type"> & Pick<TaskEventEnvelope, "tid">> & {
-              task?: Partial<Pick<TaskListEntry, "tid" | "status" | "isProcessing">>;
+              task?: Partial<Pick<TaskCatalogRow, "tid" | "status" | "isProcessing">>;
               event?: Partial<Pick<AgnosticEvent, "type"> & Pick<ItemStartedEvent, "item_type"> & Pick<ItemDeltaEvent, "delta_type">>;
             };
             if (

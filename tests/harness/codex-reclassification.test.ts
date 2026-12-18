@@ -57,7 +57,7 @@ harnessTest(
             frame.type === "task_updated" &&
             frame.task.tid === tid &&
             frame.task.driver === "claude" &&
-            frame.task.capabilities.fork === false,
+            frame.task.capabilities?.fork === false,
         ),
     );
     const refused = client.expectServerError(

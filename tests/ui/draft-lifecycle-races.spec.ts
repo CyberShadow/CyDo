@@ -16,7 +16,7 @@ import type {
   ProjectTaskTypesListMessage,
   SealDraftRequest,
   SequencedUserReceipt,
-  TaskListEntry,
+  TaskCatalogRow,
   TasksListMessage,
   TaskUpdatedMessage,
   WsMessage,
@@ -42,7 +42,7 @@ type ControlFrame = Partial<
       >;
     } & {
       [K in keyof Pick<TaskUpdatedMessage, "task">]: Partial<
-        Pick<TaskListEntry, "tid" | "draft">
+        Pick<TaskCatalogRow, "tid" | "draft">
       >;
     }
 >;
@@ -1618,7 +1618,7 @@ test("reconnect preserves New Task text after the empty create commits without a
   const prompt = "New Task text typed before reconnect";
   let create: ControlFrame | undefined;
   let created: ControlFrame | undefined;
-  let snapshot: TaskListEntry | undefined;
+  let snapshot: TaskCatalogRow | undefined;
   let disconnect: (() => Promise<void>) | undefined;
 
   await page.routeWebSocket(

@@ -9,7 +9,7 @@ import type { SessionInfo, TaskState } from "../types";
 import { useDevMode } from "../devMode";
 import { ContextMeter } from "./ContextMeter";
 import { SourceView } from "./SourceView";
-import type { CompactOperation, TaskListEntry } from "../protocol";
+import type { CompactOperation, TaskCatalogRow } from "../protocol";
 import { McpServerList, type McpControls } from "./McpServerList";
 import type { McpStatusSnapshot } from "../generated/protocol";
 import { CompactAction } from "./CompactAction";
@@ -72,7 +72,7 @@ interface Props {
   model?: string | null;
   mcpStatus?: McpStatusSnapshot | null;
   mcpControls?: McpControls;
-  agent_session_id?: TaskListEntry["agent_session_id"];
+  agent_session_id?: TaskCatalogRow["agent_session_id"];
   livePermissionMode?: string;
   cost?: number;
   contextUsage?: TaskState["contextUsage"];
