@@ -49,7 +49,7 @@ struct OutboxHost
 	Promise!SubmissionOutcome delegate(int tid, AgentSession owner, TurnClaim claim,
 		const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent, string meta,
 		string nonce, bool isContextBootstrap, void delegate(TaskData*) accepted,
-		MessageSource source, bool browserOriginated, WebSocketAdapter submitter, bool outboxSubmission) send;
+		MessageSource source, bool browserOriginated, WebSocketAdapter submitter, bool outboxSubmission, void delegate() releaseSessionStart) send;
 	bool delegate(int tid, bool resumeWait) activateRunningTurn;
 	void delegate(int tid, string text) titleAcceptedSubmission;
 	void delegate(int tid) publishTask;
@@ -395,68 +395,71 @@ final class Outbox
 			auto stored = host.persistence.loadDraftImage(tid, image.id).get;
 			blocks ~= draftImageSubmissionBlock(stored.meta, stored.data);
 		}
-		auto message = blocks;
-		string meta;
-		if (!task.firstSubmissionAccepted)
-		{
-			auto preparation = prepareInitialUserPrompt(tid, task, blocks, item.text, message, meta);
-			if (preparation.rejection !is null)
-				return resolve(preparation);
-		}
+		auto prepared = prepareUserPrompt(task, blocks, item.text, materialize: false);
+		if (prepared.outcome.rejection !is null)
+			return resolve(prepared.outcome);
 		auto claim = host.runner().claimTurn(tid, TurnPurpose.mainWork);
 		claim.bindPurpose(host.reopensForUser(task) ? TurnPurpose.userWork : TurnPurpose.mainWork);
-		if (!task.firstSubmissionAccepted)
-			recordFirstSubmission(task, task.description.length ? task.description : item.text, owner);
-		return host.send(tid, owner, claim, message, blocks, meta, item.id,
-			meta.length > 0, accepted => commitAcceptedUserMessage(accepted, item.text),
-			MessageSource.user, true, null, true).then((SubmissionOutcome outcome) {
+		prepared.beginDispatch(task, blocks);
+		return host.send(tid, owner, claim, prepared.message, blocks, prepared.meta, item.id,
+			prepared.meta.length > 0, accepted => commitAcceptedUserMessage(accepted, item.text, owner),
+			MessageSource.user, true, null, true, () => prepared.releaseSessionStart()).then((SubmissionOutcome outcome) {
 			host.runner().settleClaim(tid, claim, outcome);
 			return outcome;
 		});
 	}
 
-	struct PreparedBrowserSubmission
+	struct PreparedSubmission
 	{
 		ContentBlock[] message;
 		string meta;
+		SubmissionOutcome outcome;
 		void delegate(TaskData*) commit;
-		SubmissionOutcome preparation;
+		private TaskData* sessionStartOwner;
+
+		bool ownsSessionStart() const { return sessionStartOwner !is null; }
+
+		void beginDispatch(TaskData* task, ContentBlock[] blocks)
+		{
+			// Validate prompts before launching, then claim framing in FIFO write order.
+			// A follow-up already dispatched when the agent rejects the bootstrap may start without framing.
+			if (task.claimSessionStart())
+				sessionStartOwner = task;
+			else
+			{
+				message = blocks;
+				meta = null;
+			}
+		}
+
+		void releaseSessionStart()
+		{
+			if (ownsSessionStart)
+				sessionStartOwner.releaseSessionStart();
+		}
 	}
 
-	PreparedBrowserSubmission prepareBrowserSubmission(TaskData* td, int tid,
-		ContentBlock[] blocks,
+	PreparedSubmission prepareBrowserSubmission(TaskData* td, ContentBlock[] blocks,
 		string draftAtSubmission, const string[] draftImagesAtSubmission)
 	{
 		auto textContent = extractContentText(blocks);
-
-		auto messageToSend = blocks;
-		string userMsgMeta;
-		auto firstSubmission = !td.firstSubmissionAccepted;
-		if (firstSubmission)
-		{
-			auto preparation = prepareInitialUserPrompt(tid, td, blocks, textContent, messageToSend, userMsgMeta,
-				preflight: true);
-			if (preparation.rejection !is null)
-				return PreparedBrowserSubmission(preparation: preparation);
-			try
-				host.materialize(tid);
-			catch (WorktreePreparationFailure e)
-				return PreparedBrowserSubmission(preparation: SubmissionOutcome(e));
-		}
-		void commitAcceptedBrowserSubmission(TaskData* accepted)
-		{
+		auto prepared = prepareUserPrompt(td, blocks, textContent, preflight: true);
+		prepared.commit = (TaskData* accepted) {
 			commitAcceptedUserMessage(accepted, textContent);
 			host.clearLegacyDraft(accepted, draftAtSubmission, draftImagesAtSubmission);
-		}
-		return PreparedBrowserSubmission(messageToSend, userMsgMeta, &commitAcceptedBrowserSubmission);
+		};
+		return prepared;
 	}
 
-	SubmissionOutcome prepareInitialUserPrompt(int tid, TaskData* td, ContentBlock[] blocks,
-		string textContent, ref ContentBlock[] messageToSend, ref string userMsgMeta, bool preflight = false)
+	PreparedSubmission prepareUserPrompt(TaskData* td, ContentBlock[] blocks, string textContent,
+		bool preflight = false, bool materialize = true)
 	{
-		SubmissionOutcome preparation;
+		auto prepared = PreparedSubmission(message: blocks);
+		if (td.firstSubmissionAccepted)
+			return prepared;
+		const tid = td.tid;
 		try
-			preparation = host.prepareLaunchPrompt(tid, {
+			prepared.outcome = host.prepareLaunchPrompt(tid, {
 				if (preflight)
 					host.runner().preflightRetryableTaskLaunch(tid);
 				string entryPointTemplate;
@@ -467,30 +470,37 @@ final class Outbox
 						entryPointTemplate = ep.prompt_template;
 				}
 				host.prompts().renderSessionStartMessage(td, blocks, textContent, entryPointTemplate,
-					messageToSend, userMsgMeta);
+					prepared.message, prepared.meta);
 			});
 		catch (Exception e)
 		{
 			errorf("Failed to prepare prompt for task %d: %s", tid, e.toString());
-			preparation = SubmissionOutcome(e);
+			prepared.outcome = SubmissionOutcome(e);
 		}
-		return preparation;
+		if (prepared.outcome.rejection is null && materialize)
+		{
+			try
+				host.materialize(tid);
+			catch (WorktreePreparationFailure e)
+				prepared.outcome = SubmissionOutcome(e);
+		}
+		return prepared;
 	}
 
-	private void commitAcceptedUserMessage(TaskData* accepted, string textContent)
+	private void commitAcceptedUserMessage(TaskData* accepted, string textContent, AgentSession outboxOwner = null)
 	{
 		const tid = accepted.tid;
-		recordAcceptedDescription(accepted, textContent);
+		recordAcceptedDescription(accepted, textContent, outboxOwner);
 		// A waiting task resumes when a tool result is delivered or
 		// assistant work is observed.
 		host.activateRunningTurn(tid, false);
 		host.titleAcceptedSubmission(tid, textContent);
 	}
 
-	void recordAcceptedDescription(TaskData* task, string text)
+	void recordAcceptedDescription(TaskData* task, string text, AgentSession outboxOwner = null)
 	{
 		if (!task.firstSubmissionAccepted)
-			recordFirstSubmission(task, task.description.length == 0 ? text : task.description);
+			recordFirstSubmission(task, task.description.length == 0 ? text : task.description, outboxOwner);
 		else if (task.description.length == 0 && text.length > 0)
 		{
 			host.persistence.setDescription(task.tid, text);

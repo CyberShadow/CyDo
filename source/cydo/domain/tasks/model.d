@@ -2841,6 +2841,21 @@ struct TaskData
 	Nullable!OutboxItem sending;
 	bool sendingReceiptAccepted;
 	OutboxLifecycle outboxLifecycle;
+	private bool sessionStartClaimed;
+
+	bool claimSessionStart()
+	{
+		if (firstSubmissionAccepted || sessionStartClaimed)
+			return false;
+		sessionStartClaimed = true;
+		return true;
+	}
+
+	void releaseSessionStart()
+	{
+		assert(sessionStartClaimed);
+		sessionStartClaimed = false;
+	}
 	bool[string] drainedOutboxIds;
 	AgentSession nativeIdOnStartOwner;
 

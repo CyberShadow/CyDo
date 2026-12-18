@@ -53,8 +53,7 @@ import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot, archiveTaskSnapshot;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
 import cydo.workflow.sessions.disk_usage : measureDiskUsageAsync;
-import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost,
-	WorktreePreparationFailure;
+import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost;
 import cydo.web.client_hub : ClientHub;
 import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
 import cydo.web.control : ControlServer;
@@ -1961,27 +1960,17 @@ class App
 
 		auto td = &tasks[tid];
 		auto textContent = extractContentText(blocks);
-		ContentBlock[] messageToSend;
-		string msgMeta;
-		auto preparation = outbox.prepareInitialUserPrompt(tid, td, blocks, textContent,
-			messageToSend, msgMeta, preflight: source == MessageSource.user);
-		if (preparation.rejection !is null)
+		auto prepared = outbox.prepareUserPrompt(td, blocks, textContent, preflight: source == MessageSource.user);
+		if (prepared.outcome.rejection !is null)
 		{
-			rejectInitialSubmission(preparation.rejection);
-			return resolve(preparation);
+			rejectInitialSubmission(prepared.outcome.rejection);
+			return resolve(prepared.outcome);
 		}
 		void commitAcceptedInitialSubmission(TaskData* accepted)
 		{
 			if (source == MessageSource.user || !accepted.firstSubmissionAccepted)
 				outbox.recordAcceptedDescription(accepted, textContent);
 			derivedTextJobs.titleAcceptedSubmission(tid, textContent);
-		}
-		try
-			materializePendingTask(tid);
-		catch (WorktreePreparationFailure e)
-		{
-			rejectInitialSubmission(e);
-			return resolve(SubmissionOutcome(e));
 		}
 		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.mainWork);
 		return submitThroughWake((int wakeTid, TaskWakeWrite write) =>
@@ -1991,8 +1980,10 @@ class App
 						rejectInitialSubmission(e);
 				}, userReopen: source == MessageSource.user),
 			tid, (AgentSession target) {
-			return sendTaskMessage(tid, target, claim, messageToSend, blocks, msgMeta,
-				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0, submitter);
+			prepared.beginDispatch(&tasks[tid], blocks);
+			return sendTaskMessage(tid, target, claim, prepared.message, blocks, prepared.meta,
+				browserNonce, prepared.ownsSessionStart, &commitAcceptedInitialSubmission, source, browserNonce.length > 0,
+				submitter, releaseSessionStart: () => prepared.releaseSessionStart());
 		}).then((SubmissionOutcome outcome) {
 			if (outcome.rejection !is null && !reported)
 				rejectInitialSubmission(outcome.rejection);
@@ -2457,7 +2448,7 @@ class App
 			return routeSubmissions.dispatch(ws, tid, msgNonce, submissionLineage, blocks,
 				draftAtSubmission, draftImagesAtSubmission);
 		scope (failure) td.releaseUiNonceLease(msgNonce, submissionLineage);
-		auto prepared = outbox.prepareBrowserSubmission(td, tid, blocks, draftAtSubmission, draftImagesAtSubmission);
+		auto prepared = outbox.prepareBrowserSubmission(td, blocks, draftAtSubmission, draftImagesAtSubmission);
 		auto processQueue = td.processQueue;
 		bool startedDispatch, reported;
 		void rejectSubmission(Exception e)
@@ -2475,9 +2466,9 @@ class App
 			rejected.releaseUiNonceLease(msgNonce, submissionLineage, kind, reason);
 			rejectBrowserSubmission(ws, tid, msgNonce, e);
 		}
-		if (prepared.preparation.rejection !is null)
+		if (prepared.outcome.rejection !is null)
 		{
-			rejectSubmission(prepared.preparation.rejection);
+			rejectSubmission(prepared.outcome.rejection);
 			return;
 		}
 		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.mainWork);
@@ -2515,9 +2506,11 @@ class App
 				return resolve(SubmissionOutcome(new SubmissionHistoryCancelled(
 					"Submission was cancelled because task history changed")));
 			claim.bindPurpose(reopensForUser(queued) ? TurnPurpose.userWork : TurnPurpose.mainWork);
+			prepared.beginDispatch(queued, blocks);
 			startedDispatch = true;
 			return sendTaskMessage(tid, target, claim, prepared.message, blocks, prepared.meta, msgNonce,
-				prepared.meta.length > 0, prepared.commit, MessageSource.user, true, ws);
+				prepared.meta.length > 0, prepared.commit, MessageSource.user, true, ws,
+				releaseSessionStart: () => prepared.releaseSessionStart());
 		}).then((SubmissionOutcome outcome) {
 			if (outcome.rejection !is null)
 			{
@@ -2798,11 +2791,11 @@ class App
 		string nonce = null, bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
-		WebSocketAdapter submitter = null, bool outboxSubmission = false)
+		WebSocketAdapter submitter = null, bool outboxSubmission = false, void delegate() releaseSessionStart = null)
 	{
 		return sendPreparedTaskMessage(tid, target, claim, content, broadcastContent, cydoMeta, nonce,
 			isContextBootstrap, acceptedSubmissionMutation, source, browserOriginated, submitter,
-			outboxSubmission: outboxSubmission);
+			outboxSubmission: outboxSubmission, releaseSessionStart: releaseSessionStart);
 	}
 
 
@@ -2817,12 +2810,15 @@ class App
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
 		WebSocketAdapter submitter = null, Agent compactAgent = null, bool manualCodexReminder = false,
-		bool manualClaudeCompact = false, bool outboxSubmission = false, bool cancelsPendingWait = true)
+		bool manualClaudeCompact = false, bool outboxSubmission = false, bool cancelsPendingWait = true,
+		void delegate() releaseSessionStart = null)
 	{
 		import std.uuid : randomUUID;
 		import std.algorithm : min, filter;
 		import std.array : array;
 
+		Promise!AgentSubmissionReceipt submission;
+		scope (exit) if (submission is null && releaseSessionStart !is null) releaseSessionStart();
 		if (!taskSessionRunner.canWrite(tid, target))
 			return resolve(SubmissionOutcome(new SessionSubmissionCancelled("agent input is closed")));
 
@@ -2945,7 +2941,6 @@ class App
 			return SubmissionOutcome();
 		}
 
-		Promise!AgentSubmissionReceipt submission;
 		Exception copilotCommitFailure;
 		if (copilotSession !is null && browserOriginated)
 			copilotSession.onUndeliveredTurn = () => taskSessionRunner.settleUndeliveredTurn(tid);
@@ -2995,9 +2990,13 @@ class App
 		if (nativeSubmissionUuid.length > 0)
 			td.recordNativeStdinEnqueueRequested(nativeSubmissionUuid, submissionGeneration);
 
+		// Attach directly so an already-rejected receipt releases before the next FIFO grant.
 		return submission.then((AgentSubmissionReceipt receipt) {
+			scope (exit) if (releaseSessionStart !is null) releaseSessionStart();
 			return copilot ? SubmissionOutcome() : commitReceipt(receipt);
 		}, (Exception e) {
+			if (releaseSessionStart !is null)
+				releaseSessionStart();
 			if (copilotCommitFailure is e)
 				throw e;
 			releaseReservation();

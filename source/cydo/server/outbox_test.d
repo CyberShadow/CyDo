@@ -321,7 +321,7 @@ private void checkDrainReceipts(bool ending, bool succeeds)
 	assert(task.sending.get.id == firstId && task.outbox.length == (succeeds ? 2 : 1));
 	assert(app.outbox.recall(*task, WsMessage(item_id: firstId)) == "already_sent");
 	auto row = app.persistence.loadTasks()[0];
-	assert(row.status == "active" && row.firstSubmissionAccepted && row.description == "first");
+	assert(row.status == "pending" && !row.firstSubmissionAccepted && row.description == "");
 	if (succeeds)
 	{
 		auto order = [firstId, secondId, recalledId];
@@ -337,6 +337,8 @@ private void checkDrainReceipts(bool ending, bool succeeds)
 			app.outbox.lifecycleChanged(tid);
 			drainNextTicks();
 		}
+		row = app.persistence.loadTasks()[0];
+		assert(row.status == "active" && row.firstSubmissionAccepted && row.description == "first");
 		assert(task.outbox.length == 0 && app.persistence.loadOutbox().length == 0);
 		assert(task.draft.length == 0 && task.draftRev == 3);
 		assert(fixture.submissionMessages.length == 3);
@@ -361,6 +363,8 @@ private void checkDrainReceipts(bool ending, bool succeeds)
 	session.reject(0, "write rejected");
 	drainNextTicks();
 	assert(task.sending.isNull && task.outbox.length == 0);
+	row = app.persistence.loadTasks()[0];
+	assert(row.status == "pending" && !row.firstSubmissionAccepted && row.description == "");
 	const prefix = ending ? "first\n\nafter End" : "first";
 	assert(task.draft == prefix ~ "\n\nsecond\n\nrecalled");
 	assert(app.persistence.loadOutbox().length == 0);
@@ -560,20 +564,332 @@ unittest
 	assert(app.persistence.loadOutbox().length == 0);
 }
 
+@("Overlapping first browser sends dispatch in order with a single session start")
+unittest { checkOverlappingBrowserSends(false); }
+
+@("A rejected browser bootstrap makes session-start framing available to a retry")
+unittest { checkOverlappingBrowserSends(true); }
+
+private void checkOverlappingBrowserSends(bool rejectBootstrap)
+{
+	import ae.net.asockets : DisconnectType;
+	import ae.utils.promise : Promise;
+	import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ContentBlock;
+	import cydo.server.app_test_support : GatedSubmissionSession;
+
+	class Session : GatedSubmissionSession
+	{
+		bool[] bootstraps;
+
+		override Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
+			string correlationId, bool isContextBootstrap, string nativeSubmissionUuid, MessageSource source)
+		{
+			bootstraps ~= isContextBootstrap;
+			return super.sendMessage(content, correlationId, isContextBootstrap, nativeSubmissionUuid, source);
+		}
+	}
+
+	auto scratch = TestDir("outbox-browser-session-start");
+	auto session = new Session;
+	auto fixture = firstSubmissionFixture(scratch.path, session);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+
+	void send(string id, string text)
+	{
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "message", tid: tid, correlation_id: id,
+			content: JSONFragment(toJson([ContentBlock("text", text)])))));
+	}
+
+	auto framed = wrapKnownSystemMessage(app.config.system_keyword, KnownSystemMessageKind.sessionStart,
+		"Initial instructions for first", "Session start: test");
+	send(firstId, "first");
+	send(secondId, "second");
+	drainNextTicks();
+	assert(session.correlations == [firstId, secondId]);
+	assert(!app.persistence.loadTasks()[0].firstSubmissionAccepted);
+	assert(session.contents[0] == [ContentBlock("text", framed)]);
+	assert(session.contents[1] == [ContentBlock("text", "second")],
+		"The follow-up was framed while the first browser send still awaited a receipt");
+	assert(session.bootstraps == [true, false]);
+
+	if (rejectBootstrap)
+	{
+		session.reject(0, "test receipt rejected");
+		drainNextTicks();
+		assert(!app.persistence.loadTasks()[0].firstSubmissionAccepted);
+		send(firstId, "first");
+		drainNextTicks();
+		assert(session.correlations == [firstId, secondId, firstId]);
+		assert(session.contents[2] == [ContentBlock("text", framed)]);
+		assert(session.bootstraps == [true, false, true]);
+		session.accept(2, AgentSubmissionReceipt.appServerAccepted);
+		session.accept(1, AgentSubmissionReceipt.appServerAccepted);
+	}
+	else
+	{
+		session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(app.persistence.loadTasks()[0].firstSubmissionAccepted);
+		enum thirdId = "88988661-37ab-4894-8a3c-e0b3591a4196";
+		send(thirdId, "third");
+		drainNextTicks();
+		assert(session.correlations == [firstId, secondId, thirdId]);
+		assert(session.contents[2] == [ContentBlock("text", "third")]);
+		assert(session.bootstraps == [true, false, false]);
+		session.accept(1, AgentSubmissionReceipt.appServerAccepted);
+		session.accept(2, AgentSubmissionReceipt.appServerAccepted);
+	}
+	drainNextTicks();
+}
+
+private import cydo.server.app_test_support : GatedSubmissionSession;
+
+private GatedSubmissionFixture firstSubmissionFixture(string root, GatedSubmissionSession session)
+{
+	import configy.attributes : SetInfo;
+	import cydo.protocol : TaskStatus;
+	import cydo.server.app_test_support : GatedSubmissionRunner;
+
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	fixture.configureInitialSubmission(root);
+	auto app = fixture.app;
+	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	task.firstSubmissionAccepted = false;
+	task.description = "";
+	task.status = TaskStatus.pending;
+	task.overrides.prompt_template = "Initial instructions for {{ task_description }}";
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
+
+	return fixture;
+}
+
+@("A queued outbox grant frames the first write ahead of a browser send")
+unittest
+{
+	import ae.net.asockets : DisconnectType, onNextTick, socketManager;
+	import cydo.agent.session : AgentSubmissionReceipt;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ContentBlock;
+
+	auto scratch = TestDir("outbox-browser-fifo");
+	auto session = new GatedSubmissionSession;
+	auto fixture = firstSubmissionFixture(scratch.path, session);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto task = fixture.tid in app.tasks;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(
+		type: "seal_draft", tid: task.tid, item_id: firstId, text: "first",
+		base_rev: nullable(task.draftRev))));
+	onNextTick(socketManager, {
+		assert(task.outboxLifecycle.wakePending && task.processQueue.alivePending && session.sendCalls == 0);
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "message", tid: task.tid, correlation_id: secondId,
+			content: JSONFragment(toJson([ContentBlock("text", "second")])))));
+	});
+	drainNextTicks();
+
+	auto framed = wrapKnownSystemMessage(app.config.system_keyword, KnownSystemMessageKind.sessionStart,
+		"Initial instructions for first", "Session start: test");
+	assert(session.correlations == [firstId, secondId]);
+	assert(session.contents == [[ContentBlock("text", framed)], [ContentBlock("text", "second")]]);
+	session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	session.accept(1, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+}
+
+@("A synchronous first dispatch exception lets an already queued browser send bootstrap")
+unittest { checkQueuedBrowserBootstrap(true); }
+
+@("An already-rejected first receipt lets an already queued browser send bootstrap")
+unittest { checkQueuedBrowserBootstrap(false); }
+
+private void checkQueuedBrowserBootstrap(bool throwsOnFirstDispatch)
+{
+	import ae.net.asockets : DisconnectType, onNextTick, socketManager;
+	import ae.utils.promise : Promise, rejectReceipt = reject;
+	import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ContentBlock;
+
+	class Session : GatedSubmissionSession
+	{
+		ContentBlock[][] attempts;
+		bool[] bootstraps;
+
+		override Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
+			string correlationId, bool isContextBootstrap, string nativeSubmissionUuid, MessageSource source)
+		{
+			attempts ~= content.dup;
+			bootstraps ~= isContextBootstrap;
+			if (attempts.length == 1)
+			{
+				auto failure = new Exception("first dispatch failed");
+				if (throwsOnFirstDispatch)
+					throw failure;
+				return rejectReceipt!AgentSubmissionReceipt(failure);
+			}
+			return super.sendMessage(content, correlationId, isContextBootstrap, nativeSubmissionUuid, source);
+		}
+	}
+
+	enum FirstPath { browser, initial, outbox }
+	foreach (path; [FirstPath.browser, FirstPath.initial, FirstPath.outbox])
+	{
+		auto scratch = TestDir("outbox-queued-bootstrap");
+		auto session = new Session;
+		auto fixture = firstSubmissionFixture(scratch.path, session);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto task = fixture.tid in app.tasks;
+
+		void browser(string id, string prompt)
+		{
+			app.handleWsMessage(fixture.socket, toJson(WsMessage(
+				type: "message", tid: task.tid, correlation_id: id,
+				content: JSONFragment(toJson([ContentBlock("text", prompt)])))));
+		}
+
+		void queueFollowUp()
+		{
+			assert(task.processQueue.alivePending && session.attempts.length == 0);
+			browser(secondId, "second");
+		}
+
+		string initialError;
+		final switch (path)
+		{
+			case FirstPath.browser:
+				browser(firstId, "first");
+				queueFollowUp();
+				break;
+			case FirstPath.initial:
+				app.submitInitialMessage(task.tid, [ContentBlock("text", "first")], MessageSource.user,
+					firstId, (Exception e) { initialError = e.msg; }, fixture.socket).ignoreResult();
+				queueFollowUp();
+				break;
+			case FirstPath.outbox:
+				app.handleWsMessage(fixture.socket, toJson(WsMessage(
+					type: "seal_draft", tid: task.tid, item_id: firstId, text: "first",
+					base_rev: nullable(task.draftRev))));
+				onNextTick(socketManager, &queueFollowUp);
+				break;
+		}
+		drainNextTicks();
+
+		ContentBlock[] framed(string prompt)
+		{
+			return [ContentBlock("text", wrapKnownSystemMessage(app.config.system_keyword,
+				KnownSystemMessageKind.sessionStart, "Initial instructions for " ~ prompt, "Session start: test"))];
+		}
+
+		import std.conv : to;
+		const scenario = path.to!string;
+		assert(session.attempts == [framed("first"), framed("second")] && session.bootstraps == [true, true],
+			scenario ~ ": both attempts must carry session-start framing and the bootstrap flag");
+		assert(session.correlations == [secondId], scenario);
+		if (path == FirstPath.initial)
+			assert(initialError == "first dispatch failed");
+		assert(!app.persistence.loadTasks()[0].firstSubmissionAccepted);
+
+		session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(app.persistence.loadTasks()[0].firstSubmissionAccepted);
+	}
+}
+
+@("Resealing the first prompt after receipt rejection frames it again")
+unittest { checkResealedFirstSubmission(false); }
+
+@("Resealing the first prompt after a synchronous dispatch exception frames it again")
+unittest { checkResealedFirstSubmission(true); }
+
+private void checkResealedFirstSubmission(bool throwsOnFirstDispatch)
+{
+	import ae.net.asockets : DisconnectType;
+	import ae.utils.promise : Promise;
+	import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ContentBlock;
+
+	class Session : GatedSubmissionSession
+	{
+		ContentBlock[][] attempts;
+
+		override Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
+			string correlationId, bool isContextBootstrap, string nativeSubmissionUuid, MessageSource source)
+		{
+			attempts ~= content.dup;
+			if (throwsOnFirstDispatch && attempts.length == 1)
+				throw new Exception("synchronous test dispatch failure");
+			return super.sendMessage(content, correlationId, isContextBootstrap, nativeSubmissionUuid, source);
+		}
+	}
+
+	auto scratch = TestDir("outbox-reseal-first");
+	auto session = new Session;
+	auto fixture = firstSubmissionFixture(scratch.path, session);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto task = fixture.tid in app.tasks;
+	void seal(string id, string text)
+	{
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "seal_draft", tid: task.tid, item_id: id, text: text,
+			base_rev: nullable(task.draftRev))));
+	}
+
+	auto framed = wrapKnownSystemMessage(app.config.system_keyword, KnownSystemMessageKind.sessionStart,
+		"Initial instructions for first", "Session start: test");
+	seal(firstId, "first");
+	drainNextTicks();
+	assert(session.attempts == [[ContentBlock("text", framed)]]);
+	if (!throwsOnFirstDispatch)
+	{
+		session.reject(0, "test receipt rejected");
+		drainNextTicks();
+	}
+
+	assert(task.sending.isNull && task.draft == "first");
+	assert(!app.persistence.loadTasks()[0].firstSubmissionAccepted);
+	seal(secondId, task.draft);
+	drainNextTicks();
+	assert(session.attempts == [[ContentBlock("text", framed)], [ContentBlock("text", framed)]]);
+	assert(session.correlations[$ - 1] == secondId);
+	session.accept(session.gates.length - 1, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+}
+
 @("A draft install stays pending and native ID persistence waits for first acceptance")
 unittest
 {
 	import ae.net.asockets : DisconnectType;
+	import cydo.agent.session : AgentSubmissionReceipt;
 	import cydo.foundation.json : toJson;
 	import cydo.foundation.testing : drainNextTicks;
 	import cydo.protocol : TaskStatus;
 	import cydo.runtime.config : AgentDriver;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
-	enum Scenario { idBeforeWrite, idAfterWrite, upgradedCompleted }
-	foreach (scenario; [Scenario.idBeforeWrite, Scenario.idAfterWrite, Scenario.upgradedCompleted])
+	enum Scenario { idBeforeAcceptance, idAfterAcceptance, upgradedCompleted }
+	foreach (scenario; [Scenario.idBeforeAcceptance, Scenario.idAfterAcceptance, Scenario.upgradedCompleted])
 	{
-		const idBeforeWrite = scenario == Scenario.idBeforeWrite;
+		const idBeforeAcceptance = scenario != Scenario.idAfterAcceptance;
 		const upgradedCompleted = scenario == Scenario.upgradedCompleted;
 		auto scratch = TestDir("outbox-first-id");
 		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
@@ -607,12 +923,6 @@ unittest
 		assert(app.persistence.loadTasks()[0].status == (upgradedCompleted ? "completed" : "pending"));
 
 		enum sessionId = "outbox-native-id";
-		if (idBeforeWrite)
-		{
-			fixture.session.emitNativeSessionStarted(sessionId);
-			fixture.session.emitNativeSessionPersisted(sessionId);
-			assert(task.agentSessionId.length == 0 && app.persistence.loadTasks()[0].agentSessionId.length == 0);
-		}
 		import ae.sys.database : selectValue;
 		app.persistence.db.db.exec("CREATE TEMP TABLE first_write (complete INTEGER);"
 			~ "CREATE TEMP TRIGGER audit_first_write AFTER UPDATE OF first_submission_accepted,"
@@ -622,26 +932,36 @@ unittest
 			~ " OR OLD.agent_session_id IS NOT NEW.agent_session_id"
 			~ " BEGIN INSERT INTO first_write VALUES (NEW.first_submission_accepted = 1"
 			~ " AND NEW.status = 'active' AND NEW.description = 'first'"
-			~ (idBeforeWrite ? " AND NEW.agent_session_id = 'outbox-native-id'" : " AND NEW.agent_session_id IS NULL")
+			~ (idBeforeAcceptance ? " AND NEW.agent_session_id = 'outbox-native-id'" : " AND NEW.agent_session_id IS NULL")
 			~ "); END;");
 		app.handleWsMessage(fixture.socket, toJson(WsMessage(
 			type: "seal_draft", tid: tid, item_id: firstId, text: "first",
 			base_rev: nullable(task.draftRev))));
 		drainNextTicks();
 		assert(fixture.session.correlations == [firstId]);
+		if (idBeforeAcceptance)
+		{
+			fixture.session.emitNativeSessionStarted(sessionId);
+			fixture.session.emitNativeSessionPersisted(sessionId);
+			assert(task.agentSessionId.length == 0 && app.persistence.loadTasks()[0].agentSessionId.length == 0);
+		}
+		auto row = app.persistence.loadTasks()[0];
+		assert(!row.firstSubmissionAccepted && row.description == "" && row.agentSessionId.length == 0);
+		assert(row.status == (upgradedCompleted ? "completed" : "pending"));
+		assert(app.persistence.db.stmt!"SELECT COUNT(*) FROM first_write".iterate().selectValue!int == 0);
+		fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
 		assert(app.persistence.db.stmt!"SELECT COUNT(*) FROM first_write".iterate().selectValue!int == 1);
 		assert(app.persistence.db.stmt!"SELECT complete FROM first_write".iterate().selectValue!int == 1,
-			"The first outbox write did not persist active status with the acceptance while its receipt was pending");
-		auto row = app.persistence.loadTasks()[0];
+			"The first outbox receipt did not persist acceptance, active status, description, and native ID together");
+		row = app.persistence.loadTasks()[0];
 		assert(row.firstSubmissionAccepted && row.status == "active" && row.description == "first");
-		assert(row.agentSessionId == (idBeforeWrite ? sessionId : null));
-		if (!idBeforeWrite)
+		assert(row.agentSessionId == (idBeforeAcceptance ? sessionId : null));
+		if (!idBeforeAcceptance)
 		{
 			fixture.session.emitNativeSessionStarted(sessionId);
 			assert(app.persistence.loadTasks()[0].agentSessionId == sessionId);
 		}
-		fixture.session.reject(0, "test receipt rejected");
-		drainNextTicks();
 	}
 }
 
