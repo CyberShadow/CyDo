@@ -3,6 +3,7 @@ import {
   assistantText,
   enterSession,
   expect,
+  flushRendering,
   responseTimeout,
   sendMessage,
   taskDetailsToggle,
@@ -12,7 +13,6 @@ import {
   killResumableTask,
   killTask,
 } from "./fixtures";
-
 type CaptureRecord = { model: string; userText: string | null };
 
 function captureRecords(path: string): CaptureRecord[] {
@@ -811,18 +811,33 @@ test(
   "a peer start preserves this tab's waiting Send",
   { tag: "@claude-only" },
   async ({ page, context }) => {
+    type WsMessage = import("../../web/src/protocol").WsMessage;
     const original = "This message was waiting to send";
+    const peerText = "Start this task in the peer tab";
+    const checkpointTitle = "Title after the peer start";
+    const laterTitle = "Title after history is visible";
     let titleWriteId: string | undefined;
     let release: (() => void) | undefined;
-    let sent = 0;
+    let sawLaterWrite = false;
+    let originalSockets = 0;
+    const outgoing: Pick<WsMessage, "correlation_id" | "content">[] = [];
+    let peerSubmission: (typeof outgoing)[number] | undefined;
     await page.routeWebSocket(
       (url) => url.pathname === "/_/ws",
       (socket) => {
+        originalSockets++;
         const server = socket.connectToServer();
         socket.onMessage((raw) => {
-          const msg = JSON.parse(raw.toString());
-          if (msg.type === "set_task_title") titleWriteId = msg.correlation_id;
-          if (msg.type === "message") sent++;
+          const msg: WsMessage = JSON.parse(raw.toString());
+          if (msg.type === "set_task_title") {
+            titleWriteId ??= msg.correlation_id;
+            if (msg.title === laterTitle) sawLaterWrite = true;
+          }
+          if (msg.type === "message")
+            outgoing.push({
+              correlation_id: msg.correlation_id,
+              content: msg.content,
+            });
           server.send(raw);
         });
         server.onMessage((raw) => {
@@ -851,15 +866,62 @@ test(
     await expect(composer).toBeDisabled();
 
     const peer = await context.newPage();
+    await peer.routeWebSocket(
+      (url) => url.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((raw) => {
+          const msg: WsMessage = JSON.parse(raw.toString());
+          if (msg.type === "message")
+            peerSubmission ??= {
+              correlation_id: msg.correlation_id,
+              content: msg.content,
+            };
+          server.send(raw);
+        });
+      },
+    );
     await peer.goto(page.url());
-    await sendMessage(peer, "Start this task in the peer tab");
+    await sendMessage(peer, peerText);
     const error = page.locator(".command-error-dialog");
     await expect(error).toContainText(
       "The task was started from another tab. This message was not sent.",
     );
     await expect(composer).toHaveValue(original);
     release!();
-    expect(sent).toBe(0);
+
+    // The title result on this socket follows the released draft title result.
+    await error.getByRole("button", { name: "Dismiss" }).click();
+    const titleButton = page.locator("button.task-bar-title:visible");
+    const titleInput = page.getByRole("textbox", { name: "Title", exact: true });
+    const saveTitle = page.getByRole("button", { name: "Save", exact: true });
+    await titleButton.click();
+    await titleInput.fill(checkpointTitle);
+    await saveTitle.click();
+    await expect(titleButton).toHaveText(checkpointTitle);
+    await expect(titleInput).toBeHidden();
+    await expect(composer).toHaveValue(original);
+
+    await expect(assistantText(page, peerText)).toBeVisible({
+      timeout: responseTimeout("claude"),
+    });
+    await flushRendering(page);
+    // Observe a later outgoing frame on the same socket before checking Sends.
+    await titleButton.click();
+    await titleInput.fill(laterTitle);
+    await saveTitle.click();
+    await expect.poll(() => sawLaterWrite).toBe(true);
+    expect(originalSockets).toBe(1);
+    expect(peerSubmission).toEqual({
+      correlation_id: expect.any(String),
+      content: [{ type: "text", text: peerText }],
+    });
+    for (const frame of outgoing) expect(frame).toEqual(peerSubmission);
+
+    await peer.reload();
+    const history = peer.locator(".message.user-message:visible");
+    await expect(history).toHaveCount(1);
+    await expect(history).toContainText(peerText);
   },
 );
 
