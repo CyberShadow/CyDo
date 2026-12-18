@@ -6,6 +6,7 @@
 // path to certs/proxy.crt in the process that runs the Copilot CLI.
 
 import { createServer } from "node:http";
+import { zstdDecompressSync } from "node:zlib";
 import { TLSSocket } from "node:tls";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -113,10 +114,10 @@ const MODEL_CAPABILITIES = {
 const MODEL_CATALOG = {
   object: "list",
   data: [
-    { id: "claude-sonnet-4.5", object: "model", name: "Claude Sonnet 4.5", model_picker_enabled: true, capabilities: MODEL_CAPABILITIES },
+    { id: "claude-sonnet-4.5", object: "model", name: "Claude Sonnet 4.5", model_picker_enabled: true, capabilities: { ...MODEL_CAPABILITIES, supports: { tool_calls: true, vision: true } } },
     { id: "claude-haiku-4.5", object: "model", name: "Claude Haiku 4.5", model_picker_enabled: true, capabilities: MODEL_CAPABILITIES },
     { id: "claude-sonnet-4.6", object: "model", name: "Claude Sonnet 4.6", model_picker_enabled: true, capabilities: MODEL_CAPABILITIES },
-    { id: "claude-opus-4.6", object: "model", name: "Claude Opus 4.6", model_picker_enabled: true, capabilities: MODEL_CAPABILITIES },
+    { id: "claude-opus-4.6", object: "model", name: "Claude Opus 4.6", model_picker_enabled: true, capabilities: { ...MODEL_CAPABILITIES, supports: { tool_calls: true } } },
   ],
 };
 
@@ -154,6 +155,7 @@ function handleChatCompletions(socket, body) {
 
   let userText = null;
   let lastUserIdx = -1;
+  let image;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg.role !== "user") continue;
@@ -163,8 +165,11 @@ function handleChatCompletions(socket, body) {
       : msg.content?.find(
           (part) => part.type === "text" && !part.text.startsWith("<system_reminder>"),
         )?.text;
-    if (prompt === undefined) continue;
-    userText = prompt;
+    image = Array.isArray(msg.content)
+      ? msg.content.find((part) => part.type === "image_url" && part.image_url.url.startsWith("data:"))
+      : undefined;
+    if (prompt === undefined && !image) continue;
+    userText = prompt ?? "";
     lastUserIdx = i;
     break;
   }
@@ -191,12 +196,17 @@ function handleChatCompletions(socket, body) {
   log(`chat completions requestMessages=${JSON.stringify(messages)}`);
 
   const gateName = userText?.match(/\bcopilot-response-gate=([a-z-]+)/)?.[1];
-  const intent = userText !== null
+  let intent = userText !== null
     ? matchPattern(
         userText.replace(/\bcopilot-(?:response|ack)-gate=[a-z-]+/g, ""),
         messageTextBlocks(messages[lastUserIdx].content),
       )
     : { type: "text", text: "Done." };
+  if (intent.type === "text" && image) {
+    const [, mime, data] = /^data:([^;]+);base64,(.*)$/.exec(image.image_url.url);
+    const signature = Buffer.from(data, "base64").subarray(0, 3).toString("hex");
+    intent = { type: "text", text: `image received: ${mime} ${signature}` };
+  }
   if (gateName) {
     const gate = responseGate(gateName);
     gate.held.resolve();
@@ -449,7 +459,7 @@ function parseHttpRequest(buf) {
   const bodyEnd = bodyStart + contentLength;
   if (buf.length < bodyEnd) return null;
 
-  return { method, path, headers, body: buf.slice(bodyStart, bodyEnd).toString(), end: bodyEnd };
+  return { method, path, headers, body: (headers["content-encoding"] === "zstd" ? zstdDecompressSync(buf.subarray(bodyStart, bodyEnd)) : buf.subarray(bodyStart, bodyEnd)).toString(), end: bodyEnd };
 }
 
 const server = createServer();

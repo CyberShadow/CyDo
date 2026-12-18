@@ -15,16 +15,26 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSyst
 	systemMessageSubject, tryKnownSystemMessageMatch;
 import cydo.protocol : AgentNoticeEvent, ContentBlock, CydoMeta, HistoryBoundary, HistoryBoundaryKind,
 	ItemCompletedEvent, ItemDeltaEvent, ItemResultEvent, ItemStartedEvent, ProcessStderrEvent,
-	SessionInitEvent, TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
+	SessionInitEvent, SessionMetadataEvent, TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
 	UsageInfo, makeUnrecognizedEvent, markdownLiteral, parseIso8601Timestamp, translatedEventAs,
 	translatedEventHead;
 
 package(cydo.agent):
 
+@JSONPartial struct CopilotAttachment
+{
+	string type;
+	@JSONOptional string data;
+	@JSONOptional string mimeType;
+}
+
+@JSONPartial struct CpModelChange { string newModel; }
+
 @JSONPartial struct CpUserMsgData
 {
 	string content;
 	@JSONOptional string messageId;
+	@JSONOptional CopilotAttachment[] attachments;
 }
 
 @JSONPartial struct CpDelta
@@ -46,7 +56,7 @@ bool hasCorrectionSubject(string text)
 		&& match.kind == KnownSystemMessageKind.abortedToolCallCorrection;
 }
 
-bool isImportedCorrection(CpUserMsgData message)
+bool isImportedCorrection(const CpUserMsgData message)
 {
 	return !message.messageId.length && hasCorrectionSubject(message.content);
 }
@@ -91,6 +101,9 @@ struct CopilotHistoryCore
 			const message = jsonParse!CpUserMsgData(event.data.toJson());
 			auto user = ItemStartedEvent(item_id: "cp-user-" ~ event.id, item_type: "user_message",
 				content: [ContentBlock("text", message.content)], uuid: event.id);
+			foreach (ref attachment; message.attachments)
+				if (attachment.type == "blob" && attachment.mimeType.startsWith("image/"))
+					user.content ~= ContentBlock(type: "image", data: attachment.data, media_type: attachment.mimeType);
 			if (isImportedCorrection(message))
 			{
 				user.is_meta = true;
@@ -177,6 +190,9 @@ struct CopilotHistoryCore
 					session_id: start.sessionId.length ? start.sessionId : event.id,
 					model: start.selectedModel, cwd: start.context.cwd,
 					permission_mode: "dangerously-skip-permissions", agent: "copilot"));
+				break;
+			case "session.model_change":
+				rows ~= withEvent(source, SessionMetadataEvent(model: event.data.deserializeTo!CpModelChange().newModel));
 				break;
 			case "session.warning":
 				rows ~= sessionWarning(event, source);
@@ -552,6 +568,7 @@ enum ReceiptEffect { none, accept, reject, recover }
 final class Submission
 {
 	string text;
+	CopilotAttachment[] attachments;
 	string correlationId;
 	bool isContextBootstrap;
 	Promise!AgentSubmissionReceipt promise;

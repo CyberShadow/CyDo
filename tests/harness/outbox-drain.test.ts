@@ -422,12 +422,12 @@ harnessTest(
   },
 );
 
-// These transport adapters do not advertise delivery of image attachments.
+// Codex does not advertise delivery of image attachments.
 harnessTest(
   "an unsupported sealed image returns to the composer with its text",
   {
-    only: ["copilot", "codex"],
-    because: "both transports currently decline image attachments",
+    only: ["codex"],
+    because: "Codex declines image attachments",
   },
   async ({ client, agentType }) => {
     const data =

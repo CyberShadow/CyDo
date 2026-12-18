@@ -605,7 +605,7 @@ const scenario = fs.readFileSync(executable + ".scenario", "utf8");
 const startupFault = ["pingError", "protocolMismatch", "malformedPing", "stdoutLoss"].includes(scenario);
 const methods = reader
   ? ["ping", "sessions.readPersistedEvents"]
-  : ["ping", "auth.getStatus", "session.create", "session.send"];
+  : ["ping", "auth.getStatus", "session.create", "models.list", "session.send"];
 let id, sequence = 0, buffer = Buffer.alloc(0);
 const first = {
   type: "user.message", id: "first", timestamp: "2026-07-24T00:00:00Z",
@@ -677,6 +677,10 @@ process.stdin.on("data", chunk => {
         assert.ok(id);
         fs.mkdirSync(join(dirname(executable), "session-state", id), { recursive: true });
         reply({ sessionId: id });
+        break;
+      case "models.list":
+        assert.deepEqual(request.params, {});
+        reply({ models: [] });
         break;
       case "session.send":
         assert.equal(request.params.sessionId, id);

@@ -37,7 +37,7 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverSe
 	RewindResult, SessionConfig, SessionMeta;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind;
-import cydo.agent.session : unsupportedImageInput, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -1206,6 +1206,30 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 			});
 	}
 
+	Promise!void loadModelCatalog(JsonRpcResponse response, bool resumed)
+	{
+		@JSONPartial static struct ModelState { string modelId; }
+		@JSONPartial static struct SessionResult { ModelState modelState; }
+		@JSONPartial static struct Supports { Nullable!bool vision; }
+		@JSONPartial static struct Capabilities { Supports supports; }
+		@JSONPartial static struct Model { string id; Capabilities capabilities; }
+		@JSONPartial static struct Catalog { Model[] models; }
+		if (session.inputClosed)
+			return resolve();
+		auto modelId = response.result.deserializeTo!SessionResult().modelState.modelId;
+		return server.sendRequest("models.list", "{}").then((JsonRpcResponse catalog) {
+			if (catalog.isError)
+				throw new Exception("models.list error: " ~ catalog.error.get.message);
+			bool[string] visionModels;
+			foreach (entry; catalog.result.deserializeTo!Catalog().models)
+				if (entry.capabilities.supports.vision.get(false))
+					visionModels[entry.id] = true;
+			session.currentModel_ = modelId;
+			session.visionModels_ = Nullable!(bool[string])(visionModels);
+			return finishSetup(resumed);
+		});
+	}
+
 	server.onReady(() {
 		if (session.inputClosed)
 			return;
@@ -1226,7 +1250,7 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 						session.emitEvent(toJson(resumeErrEv));
 						throw new Exception(resumeErrEv.text);
 					}
-					return finishSetup(true);
+					return loadModelCatalog(resp, true);
 				});
 			}
 			return server.sendRequest("session.create",
@@ -1234,7 +1258,7 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 			.then((JsonRpcResponse resp) {
 				if (resp.isError)
 					throw new Exception("session.create error: " ~ resp.error.get.message);
-				return finishSetup(false);
+				return loadModelCatalog(resp, false);
 			});
 		}).except(&failSetup).ignoreResult();
 	}, &failSetup);
@@ -1568,9 +1592,6 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 
 	private void submitMessage(Submission submission)
 	{
-		SessionSendParams params;
-		params.sessionId = sessionId;
-		params.prompt = submission.text;
 		void failed(Exception error)
 		{
 			apply(() {
@@ -1578,6 +1599,10 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 				drainSdkEvents();
 			});
 		}
+		if (submission.attachments.length)
+			if (auto reason = modelImageInputRefusal())
+				return failed(new ImageInputRefused(reason));
+		auto params = SessionSendParams(sessionId, submission.text, submission.attachments);
 		try
 		{
 			server.sendRequest("session.send", toJson(params))
@@ -1642,15 +1667,22 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 			return reject!AgentSubmissionReceipt(new Exception(
 				closing_ ? "Copilot session input is closed" : "Copilot session is no longer alive"));
 
-		// Extract text (only text blocks supported; throw on others).
-		string text;
+		string text = "";
+		CopilotAttachment[] attachments;
 		foreach (ref b; content)
 		{
-			if (b.type == "text") text ~= b.text;
+			if (b.type == "text")
+				text ~= b.text;
+			else if (b.type == "image")
+			{
+				enforce(b.data.length && b.media_type.length, "Copilot images require data and a media type");
+				attachments ~= CopilotAttachment("blob", b.data, b.media_type);
+			}
 			else throw new Exception("Unsupported content block type for Copilot: " ~ b.type);
 		}
 
 		auto submission = new Submission(text, correlationId, isContextBootstrap, origin);
+		submission.attachments = attachments;
 		submission.decideReceipt = decideReceipt;
 		apply(() { ledger.enqueue(submission); });
 		return submission.promise;
@@ -1730,7 +1762,23 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		});
 	}
 
-	@property string imageInputRefusal() { return unsupportedImageInput; }
+	private string currentModel_;
+	private Nullable!(bool[string]) visionModels_;
+
+	@property string imageInputRefusal()
+	{
+		return inputState == InputState.starting ? null : modelImageInputRefusal();
+	}
+
+	private string modelImageInputRefusal()
+	{
+		assert(!visionModels_.isNull, "Copilot image acceptance requires the model catalog");
+		if (!currentModel_.length)
+			return "Copilot has not selected a model for this session yet";
+		if (currentModel_ in visionModels_.get)
+			return null;
+		return "The current Copilot model (" ~ currentModel_ ~ ") does not support image input";
+	}
 
 	void interrupt()
 	{
@@ -2098,6 +2146,10 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 				case "assistant.turn_start":
 					if (!jsonParse!CpScope(event.data.toJson()).parentToolCallId.length)
 						output_.publish(withEvent(translatedSource(event), TurnWorkingEvent()));
+					break;
+				case "session.model_change":
+					currentModel_ = event.data.deserializeTo!CpModelChange().newModel;
+					publish(rows);
 					break;
 				case "session.start":
 					// The live session publishes its init from the startup response.
@@ -2611,7 +2663,12 @@ private:
 // ---- JSON-RPC param structs ----
 
 private struct SessionIdParams { string sessionId; }
-private struct SessionSendParams { string sessionId; string prompt; }
+private struct SessionSendParams
+{
+	string sessionId;
+	string prompt;
+	@JSONOptional CopilotAttachment[] attachments;
+}
 
 unittest
 {
@@ -2695,6 +2752,8 @@ unittest
 		assert(connection.sentMessages.length == 0);
 
 		connection.respond(createRequest, acceptedResponse());
+		drainNextTicksAndDueTimers();
+		connection.respond(connection.takeRequest("models.list"), acceptedResponse(`{"models":[]}`));
 		drainNextTicksAndDueTimers();
 		assertPending(submission);
 		assert(session.sessionReady_ && session.ledger.queuedCount == 0
@@ -3166,6 +3225,8 @@ unittest
 
 		connection.respond(setup, acceptedResponse());
 		drainNextTicksAndDueTimers();
+		connection.respond(connection.takeRequest("models.list"), acceptedResponse(`{"models":[]}`));
+		drainNextTicksAndDueTimers();
 		auto list = connection.takeRequest("session.mcp.list");
 		assert(jsonParse!SessionIdParams(list.params.toJson()).sessionId == sessionId);
 		assert(!session.sessionReady_ && connection.sentMessages.length == 0);
@@ -3452,6 +3513,8 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 			connection.acceptAuthentication();
 			connection.respond(connection.takeRequest("session.resume"), success());
 			drainNextTicks();
+			connection.respond(connection.takeRequest("models.list"), success());
+			drainNextTicks();
 			assert(session.sessionReady_);
 		}
 		else
@@ -3554,6 +3617,205 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 			"submission rejected");
 		connection.respond(request, response);
 	}
+}
+
+version (unittest) private struct TestCopilotImageSession
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	enum catalog = `{"models":[
+		{"id":"vision","capabilities":{"supports":{"vision":true}}},
+		{"id":"text","capabilities":{"supports":{"vision":false}}},
+		{"id":"unspecified","capabilities":{"supports":{}}}
+	]}`;
+	enum image = ContentBlock(type: "image", data: "aW1hZ2U=", media_type: "image/png");
+
+	TestCopilotConnection connection;
+	CopilotSession session;
+	JsonRpcRequest models;
+
+	this(string model, bool resume)
+	{
+		connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection, false, false);
+		session = attachSession(server, 1, "image-session", resume ? "image-session" : null,
+			"requested-model", "/work", null, SessionConfig.init);
+		connection.acceptAuthentication();
+		auto setup = connection.takeRequest(resume ? "session.resume" : "session.create");
+		connection.respond(setup, response(model.length
+			? `{"modelState":{"modelId":` ~ toJson(model) ~ "}}" : "{}"));
+		drainNextTicks();
+		models = connection.takeRequest("models.list");
+		assert(models.params.toJson() == "{}");
+		assert(session.inputState == InputState.starting && session.imageInputRefusal is null);
+		assert(connection.sentMessages.length == 0);
+	}
+
+	static JsonRpcResponse response(string result = "{}")
+	{
+		JsonRpcResponse reply;
+		reply.result = jsonParse!(typeof(reply.result))(result);
+		return reply;
+	}
+
+	void finish()
+	{
+		connection.respond(models, response(catalog));
+		drainNextTicks();
+	}
+
+	void event(string type, string id, string data, string parent, bool ephemeral = false)
+	{
+		auto event = historyTestEvent(type, id, data, ephemeral, parent);
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"image-session","event":`
+			~ toJson(event) ~ "}}");
+	}
+}
+
+@("Copilot takes image acceptance from the catalog and the bound model")
+unittest
+{
+	foreach (resume; [false, true])
+	foreach (model; ["vision", "text", "unspecified", "unmatched", ""])
+	{
+		auto test = TestCopilotImageSession(model, resume);
+		test.finish();
+		assert(test.session.inputState == InputState.ready);
+		auto expected = model == "vision" ? null : model.length
+			? "The current Copilot model (" ~ model ~ ") does not support image input"
+			: "Copilot has not selected a model for this session yet";
+		assert(test.session.imageInputRefusal == expected);
+	}
+}
+
+@("Copilot fails startup when the model catalog request fails")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = TestCopilotImageSession("vision", false);
+	auto queued = new TestCopilotSubmissionOutcome(test.session.sendBrowserMessage(
+		[TestCopilotImageSession.image], "startup-image"));
+	JsonRpcResponse reply;
+	reply.error = JsonRpcError.fromCode(JsonRpcErrorCode.internalError, "catalog unavailable");
+	test.connection.respond(test.models, reply);
+	drainNextTicksAndDueTimers();
+	assert(!test.session.alive);
+	assert(queued.acceptedCount == 0 && queued.rejectedCount == 1);
+	assert(queued.rejectionMessage == "models.list error: catalog unavailable");
+	assert(test.connection.sentMessages.length == 0);
+}
+
+@("Copilot sends an explicit empty prompt and blob for an image-only submission")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = TestCopilotImageSession("vision", false);
+	test.finish();
+	auto receipt = new TestCopilotSubmissionOutcome(test.session.sendBrowserMessage(
+		[TestCopilotImageSession.image], "image-only"));
+	auto request = test.connection.takeRequest("session.send");
+	auto params = jsonParse!(JSONFragment[string])(request.params.toJson());
+	assert(params["prompt"].json == `""`);
+	assert(jsonParse!(string[string][])(params["attachments"].json) == [
+		["type": "blob", "data": "aW1hZ2U=", "mimeType": "image/png"],
+	]);
+	test.connection.respond(request, test.response());
+	drainNextTicks();
+	assert(receipt.acceptedCount == 1 && receipt.rejectedCount == 0);
+}
+
+@("Copilot refuses unsupported images at startup reconciliation and when ready")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (queuedDuringStartup; [false, true])
+	{
+		auto test = TestCopilotImageSession("text", false);
+		if (!queuedDuringStartup)
+			test.finish();
+		Exception[] errors;
+		auto receipt = test.session.sendBrowserMessage([TestCopilotImageSession.image],
+			"unsupported-image", false, () {
+				assert(false, "An attachment refusal must never decide a receipt");
+				return cast(Exception) null;
+			});
+		receipt.then((AgentSubmissionReceipt) { assert(false, "Image was accepted"); },
+			(Exception error) { errors ~= error; }).ignoreResult();
+		drainNextTicks();
+		if (queuedDuringStartup)
+		{
+			assert(errors.length == 0 && test.connection.sentMessages.length == 0);
+			test.finish();
+		}
+		assert(errors.length == 1 && cast(ImageInputRefused) errors[0]);
+		assert(errors[0].msg == test.session.imageInputRefusal);
+		assert(test.connection.sentMessages.length == 0);
+	}
+}
+
+@("Copilot checks queued images against the model at dispatch")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = TestCopilotImageSession("vision", false);
+	test.finish();
+	test.session.sendBrowserMessage([ContentBlock("text", "first turn")], "first").ignoreResult();
+	test.connection.respond(test.connection.takeRequest("session.send"), test.response());
+	drainNextTicks();
+	test.event("user.message", "first-echo", `{"content":"first turn"}`, null);
+	assert(test.session.inputState == InputState.busy && test.session.imageInputRefusal is null);
+
+	Exception refusal;
+	test.session.sendBrowserMessage([TestCopilotImageSession.image], "queued-image", false, () {
+		assert(false, "An attachment refusal must never decide a receipt");
+		return cast(Exception) null;
+	}).except((Exception error) { refusal = error; }).ignoreResult();
+	auto next = new TestCopilotSubmissionOutcome(test.session.sendBrowserMessage(
+		[ContentBlock("text", "following prompt")], "following"));
+	test.event("session.model_change", "switch", `{"newModel":"text","previousModel":"vision","source":"user"}`,
+		"first-echo");
+	drainNextTicks();
+	assert(refusal is null && test.connection.sentMessages.length == 0);
+	test.event("session.idle", "idle", "{}", "switch", true);
+	drainNextTicks();
+	assert(cast(ImageInputRefused) refusal);
+	assert(refusal.msg == test.session.imageInputRefusal);
+	auto send = test.connection.takeRequest("session.send");
+	assert(jsonParse!SessionSendParams(send.params.toJson()).prompt == "following prompt");
+	assert(test.connection.sentMessages.length == 0);
+	test.connection.respond(send, test.response());
+	drainNextTicks();
+	assert(next.acceptedCount == 1 && next.rejectedCount == 0);
+}
+
+@("Copilot history preserves image blobs and model changes")
+unittest
+{
+	import cydo.protocol : SessionMetadataEvent;
+
+	auto replay = (new CopilotAgent).createHistoryReplay();
+	auto user = replay.translateHistoryLine(toJson(historyTestEvent("user.message", "image-echo", `{
+		"content":"look",
+		"attachments":[
+			{"type":"blob","data":"aW1hZ2U=","mimeType":"image/png"},
+			{"type":"blob","data":"dGV4dA==","mimeType":"text/plain"},
+			{"type":"file","path":"/tmp/test.png","mimeType":"image/png"}
+		]
+	}`)), 1);
+	assert(user.length == 1);
+	assert(translatedEventAs!ItemStartedEvent(user[0].translated).content ==
+		[ContentBlock("text", "look"), TestCopilotImageSession.image]);
+
+	auto change = replay.translateHistoryLine(toJson(historyTestEvent("session.model_change",
+		"switch", `{"newModel":"text","previousModel":"vision","source":"user"}`,
+		false, "image-echo")), 2);
+	assert(change.length == 1);
+	assert(translatedEventAs!SessionMetadataEvent(change[0].translated).model == "text");
 }
 
 @("Copilot imports a correction before a queued prompt")
@@ -5628,6 +5890,9 @@ unittest
 		read_frame
 		case "$request" in *'"method":"session.resume"'*) ;; *) exit 12 ;; esac
 		send_frame '{"jsonrpc":"2.0","id":3,"result":{}}'
+		read_frame
+		case "$request" in *'"method":"models.list"'*) ;; *) exit 13 ;; esac
+		send_frame '{"jsonrpc":"2.0","id":4,"result":{"models":[]}}'
 		while IFS= read -r line; do :; done
 SH", "copilot-peer"]), null, null, "copilot");
 	auto session = attachSession(server, 1, "persisted-session", "persisted-session",
@@ -6654,7 +6919,7 @@ const methods = mode === "fork"
   ? ["ping", "sessions.fork"]
   : mode === "read"
   ? ["ping", "sessions.readPersistedEvents"]
-  : ["ping", "auth.getStatus", "session.resume", "session.history.truncate"];
+  : ["ping", "auth.getStatus", "session.resume", "models.list", "session.history.truncate"];
 const results = {
   ping: { message: "ready", protocolVersion: 4 },
   "sessions.readPersistedEvents": {
@@ -6664,6 +6929,7 @@ const results = {
   "sessions.fork": { sessionId: "fork-child" },
   "auth.getStatus": { isAuthenticated: true, login: "test" },
   "session.resume": { sessionId: "source" },
+  "models.list": { models: [] },
   "session.history.truncate": { removedEvents: 1 },
 };
 function waitForRelease() {
