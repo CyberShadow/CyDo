@@ -3565,21 +3565,23 @@ export function ConditionWaitSection({
   );
 }
 
-function ClaudeSubagentLink({
+function NativeSubagentLink({
   taskTid,
   toolUseId,
+  testId,
 }: {
   taskTid: number;
   toolUseId: string;
+  testId: string;
 }) {
   const store = useTaskStore();
   const tid = useLayoutExternalStore(store.subscribeIndex("lineage"), () =>
     lineageLookup(store.index("lineage"))
-      .claudeSubagents.get(taskTid)
+      .toolUseChildren.get(taskTid)
       ?.get(toolUseId),
   );
   return tid === undefined ? null : (
-    <TaskLink layout="chip" tid={tid} testId="claude-subagent-open" />
+    <TaskLink layout="chip" tid={tid} testId={testId} />
   );
 }
 
@@ -3689,6 +3691,12 @@ export const ToolCall = memo(
       input,
       enrichment,
     );
+    const subagentLinkTestId =
+      qKey === "agy/invoke_subagent"
+        ? "agy-subagent-open"
+        : qKey === "claude/Task" || qKey === "claude/Agent"
+          ? "claude-subagent-open"
+          : undefined;
     const [requested, setRequested] = useState(false);
     const [inputOpenOverride, setInputOpenOverride] = useState<boolean | null>(
       null,
@@ -4211,8 +4219,12 @@ export const ToolCall = memo(
           {inputView.subtitle}
           {toolUseId !== undefined &&
             taskTid !== undefined &&
-            toolIs(name, driver, toolServer, "claude/Task", "claude/Agent") && (
-              <ClaudeSubagentLink taskTid={taskTid} toolUseId={toolUseId} />
+            subagentLinkTestId !== undefined && (
+              <NativeSubagentLink
+                taskTid={taskTid}
+                toolUseId={toolUseId}
+                testId={subagentLinkTestId}
+              />
             )}
           {taskTid !== undefined &&
             childThreadIds.map((threadId) => (

@@ -283,7 +283,7 @@ const lineageLookups = new WeakMap<
   {
     byTid: ReadonlyMap<number, LineageKey>;
     predecessors: ReadonlySet<number>;
-    claudeSubagents: ReadonlyMap<number, ReadonlyMap<string, number>>;
+    toolUseChildren: ReadonlyMap<number, ReadonlyMap<string, number>>;
   }
 >();
 
@@ -293,19 +293,20 @@ export function lineageLookup(snapshot: LineageSnapshot) {
 
   const byTid = new Map<number, LineageKey>();
   const predecessors = new Set<number>();
-  const claudeSubagents = new Map<number, Map<string, number>>();
+  const toolUseChildren = new Map<number, Map<string, number>>();
   for (const entry of snapshot.values()) {
     if (entry.tid !== null) byTid.set(entry.tid, entry);
     if (
       entry.tid !== null &&
       entry.parentTid &&
-      entry.resourceKind === "claude_subagent" &&
+      (entry.resourceKind === "claude_subagent" ||
+        entry.resourceKind === "agy_subagent") &&
       entry.resourceToolUseId
     ) {
-      let children = claudeSubagents.get(entry.parentTid);
+      let children = toolUseChildren.get(entry.parentTid);
       if (!children) {
         children = new Map();
-        claudeSubagents.set(entry.parentTid, children);
+        toolUseChildren.set(entry.parentTid, children);
       }
       children.set(entry.resourceToolUseId, entry.tid);
     }
@@ -313,7 +314,7 @@ export function lineageLookup(snapshot: LineageSnapshot) {
       predecessors.add(entry.parentTid);
     }
   }
-  const lookup = { byTid, predecessors, claudeSubagents };
+  const lookup = { byTid, predecessors, toolUseChildren };
   lineageLookups.set(snapshot, lookup);
   return lookup;
 }

@@ -959,3 +959,69 @@ it.each([
     expect(link?.textContent).toContain("Inspect the files");
   },
 );
+
+it.each([
+  { view: "owner", taskTid: 7, toolUseId: "owner-call", childTid: 8 },
+  { view: "nested", taskTid: 8, toolUseId: "nested-call", childTid: 9 },
+  { view: "nonmatching", taskTid: 7, toolUseId: "nested-call", childTid: null },
+])(
+  "renders the Antigravity subagent link for the $view case",
+  ({ taskTid, toolUseId, childTid }) => {
+    const child = {
+      ...makeTaskState(8, true, false, "Research the issue"),
+      parentTid: 7,
+      resourceKind: "agy_subagent" as const,
+      resourceId: "child-conversation",
+      resourceToolUseId: "owner-call",
+    };
+    const grandchild = {
+      ...makeTaskState(9, true, false, "Inspect the files"),
+      parentTid: 8,
+      resourceKind: "agy_subagent" as const,
+      resourceId: "grandchild-conversation",
+      resourceToolUseId: "nested-call",
+    };
+    const container = document.createElement("div");
+    container.innerHTML = renderToString(
+      withTaskLinks(
+        <DevModeContext.Provider value={false}>
+          <AssistantMessage
+            message={{
+              id: "subagent-invocation",
+              type: "assistant",
+              content: [],
+              blockIds: [toolUseId],
+              streaming: false,
+            }}
+            resolvedBlocks={[
+              {
+                itemId: toolUseId,
+                type: "tool_use",
+                name: "invoke_subagent",
+                driver: "agy",
+                text: "",
+                input: { TypeName: "research", Prompt: "Investigate" },
+                completed: true,
+                creationOrder: 0,
+              },
+            ]}
+            sessionId={taskTid}
+            semanticSelectors={false}
+          />
+        </DevModeContext.Provider>,
+        {
+          tasks: new Map([
+            ["8", child],
+            ["9", grandchild],
+          ]),
+        },
+      ),
+    );
+    const links = container.querySelectorAll(
+      '[data-testid="agy-subagent-open"]',
+    );
+    expect(Array.from(links, (link) => link.getAttribute("href"))).toEqual(
+      childTid === null ? [] : [`/task/${childTid}`],
+    );
+  },
+);
