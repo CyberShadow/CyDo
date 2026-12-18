@@ -2580,8 +2580,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				drainNextTicks();
 				assert(old.closes == 1 && old.sendCalls == 2);
 				assert(submissionRejectionCount(fixture.socket.sent) == 0);
-				accept(1); // A late driver receipt cannot revive the cancelled submission.
-				assertBrowserRejection(fixture.socket, nonce, createdTid, BrowserSubmissionRejectionKind.session_ended);
+				accept(1);
+				assert(submissionRejectionCount(fixture.socket.sent) == 0);
+				assert(nonce in task.recentNonces);
 				break;
 			case "held End with background already reminded",
 				"held End with background and question", "held End with new background work":
@@ -2959,7 +2960,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			assertIdleYield();
 			return;
 		}
-		if (scenario == "cancelled delivery during observed work")
+		if (scenario == "accepted delivery during End")
 		{
 			import std.algorithm : any;
 
@@ -2986,7 +2987,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			assert(task.processQueue.deadPending && old.inputClosed);
 			old.accept(1, AgentSubmissionReceipt.appServerAccepted);
 			drainNextTicks();
-			assert(backend.hasOutstandingWork(createdTid));
+			assert(!backend.hasOutstandingWork(createdTid));
 			assert(task.turns.turnOpen && task.status == TaskStatus.completed);
 			fixture.socket.sent = null;
 			old.deliverServerExit(0);
@@ -2995,12 +2996,10 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				jsonParse!TestPublicationProbe(frame).type == "task_updated"
 					&& jsonParse!TaskUpdatedMessage(frame).task.tid == createdTid
 					&& !jsonParse!TaskUpdatedMessage(frame).task.isProcessing));
-			assert(latestSession !is old,
-				"Cancelled delivery left its batch parked after Dead without waking the next session");
-			assert(latestSession.sendCalls == 1);
-			assert(latestSession.contents[0][0].text.canFind("batch payload"));
-			latestSession.accept(0, AgentSubmissionReceipt.appServerAccepted);
-			drainNextTicks();
+			assert(task.status == TaskStatus.completed);
+			assert(latestSession is old && app.taskSessionRunner.sessionForTask(createdTid) is null,
+				"An accepted delivery must not wake a successor session after End");
+			assert(!backend.hasOutstandingWork(createdTid));
 			assert(app.persistence.loadTaskDeps().length == 0);
 			return;
 		}
@@ -5184,7 +5183,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	}
 }
 
-version (unittest) package(cydo.server) void assertLateBrowserReceiptRejected(bool exits, AgentSubmissionReceipt receipt)
+version (unittest) package(cydo.server) void assertLateBrowserReceipt(bool exits, AgentSubmissionReceipt receipt)
 {
 	import std.algorithm : find;
 
@@ -5202,7 +5201,8 @@ version (unittest) package(cydo.server) void assertLateBrowserReceiptRejected(bo
 		fixture.session.onExit = (int status) {
 			app.taskSessionRunner = new GatedSubmissionRunner(app, null);
 		};
-	app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "late receipt", nonce));
+	enum prompt = "late receipt";
+	app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, prompt, nonce));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && task.nativeSubmissionCount == 1);
 
@@ -5218,7 +5218,32 @@ version (unittest) package(cydo.server) void assertLateBrowserReceiptRejected(bo
 		fixture.session.deliverServerExit(0);
 	drainNextTicks();
 
-	assert(fixture.submissionMessages.length == 0, "Late receipt published an unconfirmed user event");
+	if (!exits)
+	{
+		auto published = fixture.submissionMessages;
+		if (receipt == AgentSubmissionReceipt.appServerAccepted)
+		{
+			const reserved = task.hasAppServerAcceptedCorrelationForTest(nonce);
+			// Release the native echo after the receipt continuation, as the driver does.
+			app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho(prompt, nonce));
+			assert(reserved && !task.hasAppServerAcceptedCorrelationForTest(nonce));
+			assert(task.history.length == 2);
+			auto event = parseRawTaskEnvelope(cast(string) task.history[1].toGC());
+			assert(!event.isUnconfirmed);
+			auto echo = event.event.jsonParse!ItemStartedEvent;
+			assert(echo.item_type == "user_message" && echo.browser_nonce == nonce);
+			assert(extractContentText(echo.content) == prompt);
+		}
+		assert(published.length == 1);
+		auto envelope = jsonParse!UnconfirmedUserEventEnvelope(published[0]);
+		assert(envelope.tid == tid && envelope.browser_nonce == nonce);
+		assert(submissionRejectionCount(fixture.socket.sent) == 0);
+		assert(nonce in task.recentNonces);
+		assert(task.turns.busy);
+		return;
+	}
+
+	assert(fixture.submissionMessages.length == 0, "Detached receipt published an unconfirmed user event");
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
 	auto rejection = fixture.socket.sent.find!(frame =>
 		jsonParse!SubmissionRejectionProbe(frame).type == "cydo/submission_rejected")[0];

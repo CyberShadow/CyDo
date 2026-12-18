@@ -2888,8 +2888,8 @@ class App
 		auto copilot = browserOriginated && !outboxSubmission ? copilotSession : null;
 		SubmissionOutcome commitReceipt(AgentSubmissionReceipt receipt)
 		{
-			// A detached or ending session no longer owns acceptance, even after a late success.
-			if (sessionForTask(tid) !is target || taskSessionRunner.sessionEnding(tid))
+			// The mapped session owns acceptance and output until it exits.
+			if (sessionForTask(tid) !is target)
 			{
 				releaseReservation();
 				return SubmissionOutcome(new SessionSubmissionCancelled("session ended before acceptance"));

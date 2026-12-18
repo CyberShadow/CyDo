@@ -3949,10 +3949,10 @@ unittest
 @("A failed Copilot browser send followed by an RPC rejection leaves the task idle")
 unittest { testQueuedCopilotSubmissionFailure(false); }
 
-@("Copilot EOF before browser receipt acceptance does not recover or settle an unaccepted prompt")
+@("Copilot EOF while a browser receipt is pending still allows recovery of the accepted prompt")
 unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.eof); }
 
-@("Stopping Copilot before browser receipt acceptance does not recover or settle an unaccepted prompt")
+@("Stopping Copilot while a browser receipt is pending still allows recovery of the accepted prompt")
 unittest { testCopilotBrowserReceipt(CopilotBrowserReceiptCase.userStop); }
 
 @("Resetting history before the Copilot reply continuation cancels the unaccepted browser prompt")
@@ -4229,6 +4229,9 @@ version (unittest) private void testCopilotBrowserReceipt(CopilotBrowserReceiptC
 		assert(outcomePendingAtReset, "The App outcome has already run");
 		assert(recoveredBeforeReset,
 			"The reply must accept and recover the prompt before the lineage reset");
+	}
+	if (scenario != CopilotBrowserReceiptCase.resetBeforeReply)
+	{
 		assert(claim.accepted && outcomes[0].rejection is null);
 		assert(task.draft == recovered && app.persistence.loadTasks()[0].draft == recovered);
 		assert(fixture.publicationOrder.count("draft_updated") == 1);
@@ -4237,10 +4240,7 @@ version (unittest) private void testCopilotBrowserReceipt(CopilotBrowserReceiptC
 		return;
 	}
 	assert(!claim.accepted);
-	if (scenario == CopilotBrowserReceiptCase.resetBeforeReply)
-		assert(cast(SubmissionHistoryCancelled) outcomes[0].rejection);
-	else
-		assert(outcomes[0].cancelled);
+	assert(cast(SubmissionHistoryCancelled) outcomes[0].rejection);
 	assert(nonce !in task.recentNonces && !task.hasAppServerAcceptedCorrelationForTest(nonce));
 	assert(task.pendingSubmissions.length == 0 && fixture.submissionMessages.length == 0);
 	assert(task.draft == draft && app.persistence.loadTasks()[0].draft == draft);

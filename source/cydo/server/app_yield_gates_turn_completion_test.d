@@ -714,17 +714,17 @@ unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.endDuringLaunch); 
 @("Plain End holds through a yielded child's gate retry turn")
 unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.holdDuringLaunch); }
 
-@("a browser receipt cannot commit after its session starts ending")
-unittest { assertLateBrowserReceiptRejected(false, AgentSubmissionReceipt.localEnqueued); }
+@("a local browser receipt commits while its mapped session is ending")
+unittest { assertLateBrowserReceipt(false, AgentSubmissionReceipt.localEnqueued); }
 
-@("a browser receipt followed synchronously by exit cannot commit acceptance")
-unittest { assertLateBrowserReceiptRejected(true, AgentSubmissionReceipt.localEnqueued); }
+@("a local browser receipt is rejected after synchronous detachment")
+unittest { assertLateBrowserReceipt(true, AgentSubmissionReceipt.localEnqueued); }
 
-@("an app-server receipt cannot acknowledge after its session starts ending")
-unittest { assertLateBrowserReceiptRejected(false, AgentSubmissionReceipt.appServerAccepted); }
+@("an app-server receipt commits and correlates its echo while its mapped session is ending")
+unittest { assertLateBrowserReceipt(false, AgentSubmissionReceipt.appServerAccepted); }
 
-@("an app-server receipt cannot acknowledge after synchronous exit")
-unittest { assertLateBrowserReceiptRejected(true, AgentSubmissionReceipt.appServerAccepted); }
+@("an app-server receipt is rejected after synchronous detachment")
+unittest { assertLateBrowserReceipt(true, AgentSubmissionReceipt.appServerAccepted); }
 
 @("a browser replay deduplicated at wake grant releases its pending turn")
 unittest

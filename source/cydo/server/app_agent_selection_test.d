@@ -550,8 +550,8 @@ unittest
 	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.isProcessing);
 }
 
-@("Verifier: End replays a cancelled delivery even with an observed turn")
-unittest { testSubmissionThroughExit("cancelled delivery during observed work"); }
+@("Verifier: End preserves an accepted delivery during an observed turn")
+unittest { testSubmissionThroughExit("accepted delivery during End"); }
 
 @("a successful turn still completes when its pending successor is refused")
 unittest { testSubmissionThroughExit("completed turn with refused successor"); }
