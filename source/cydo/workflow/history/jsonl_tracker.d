@@ -3344,7 +3344,7 @@ unittest
 
 		auto rows = [member0, toolResult];
 		if (scenario == "closed short")
-			rows ~= `{"type":"summary","summary":"end"}`;
+			rows ~= `{"type":"system","subtype":"compact_boundary"}`;
 		if (scenario == "mirror first")
 			rows ~= member1;
 		if (scenario != "mirror first")

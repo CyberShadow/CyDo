@@ -222,3 +222,61 @@ unittest
 		CaptureResource("af7d5bd0d343db74f", import("claude-virtual/nested-child.jsonl"), 1),
 	]);
 }
+
+package(cydo) enum legacyThinking = `{"type":"assistant","uuid":"7d6a1686-0d60-4e06-8747-2e6a34974181","message":{"role":"assistant","id":"msg_fixture","content":[{"type":"thinking","thinking":"Consider the next step","signature":"fixture"}]}}`;
+package(cydo) enum legacySummary = `{"type":"summary","leafUuid":"06385007-1135-4c22-9f4f-3039cabb628c","summary":"Earlier conversation"}`;
+package(cydo) enum legacyToolUse = `{"type":"assistant","uuid":"0fa07f81-061f-44b9-9b2b-e2a7f0234494","parentUuid":"7d6a1686-0d60-4e06-8747-2e6a34974181","message":{"role":"assistant","id":"msg_fixture","content":[{"type":"tool_use","id":"toolu_fixture","name":"Bash","input":{"command":"true"}}]}}`;
+
+@("Claude history replays one API message across a legacy summary row")
+unittest
+{
+	import cydo.protocol : SessionSummaryEvent, translatedEventAs, translatedEventHead;
+
+	auto replay = new ClaudeCodeAgent().createHistoryReplay();
+	TranslatedEvent[] events;
+	foreach (i, row; [legacyThinking, legacySummary, legacyToolUse])
+		events ~= replay.translateHistoryLine(row, cast(int) i + 1);
+	events ~= replay.finishHistoryReplay();
+
+	string[] summaries;
+	string[] stoppedMessages;
+	foreach (event; events)
+	{
+		auto head = translatedEventHead(event.translated);
+		switch (head.type)
+		{
+			case "session/summary":
+				summaries ~= translatedEventAs!SessionSummaryEvent(event.translated).summary;
+				break;
+			case "turn/stop":
+				stoppedMessages ~= head.uuid;
+				assert(event.sourceLine == 3, "The turn must stop after the tool-use row");
+				break;
+			default:
+				break;
+		}
+	}
+	assert(summaries == ["Earlier conversation"]);
+	assert(stoppedMessages == ["msg_fixture"], "Both assistant records should replay as one API message");
+}
+
+@("Claude history rejects reuse of an API message ID after a summary and a prompt")
+unittest
+{
+	import std.array : replace;
+	import std.exception : collectException;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
+
+	enum promptUuid = "c30297e6-39b2-4e15-8a26-841a96431805";
+	enum prompt = `{"type":"user","uuid":"` ~ promptUuid
+		~ `","parentUuid":"7d6a1686-0d60-4e06-8747-2e6a34974181","message":{"role":"user","content":"Next prompt"}}`;
+	auto replay = new ClaudeCodeAgent().createHistoryReplay();
+	replay.translateHistoryLine(legacyThinking, 1);
+	replay.translateHistoryLine(legacySummary, 2);
+	replay.translateHistoryLine(prompt, 3);
+
+	auto repeated = legacyToolUse.replace("7d6a1686-0d60-4e06-8747-2e6a34974181", promptUuid);
+	auto error = collectException!ClaudeHistoryError(replay.translateHistoryLine(repeated, 4));
+	assert(error !is null, "Reusing the API message ID after a prompt must fail");
+	assert(error.msg == "Claude API message records must be contiguous among boundaries [line 4, field message.id]");
+}

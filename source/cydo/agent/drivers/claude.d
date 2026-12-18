@@ -1177,7 +1177,7 @@ class ClaudeCodeAgent : Agent
 						if (row.subtype == "compact_boundary" || row.subtype == "model_refusal_fallback")
 							row.kind = HistoryRowKind.end;
 						break;
-					case "summary", "result", "exit", "cost-state":
+					case "result", "exit", "cost-state":
 						row.kind = HistoryRowKind.end;
 						break;
 					default:
@@ -7940,6 +7940,7 @@ unittest
 	auto denial = `{"type":"system","subtype":"permission_denied","tool_use_id":"tool","decision_reason_type":"rule"}`;
 	assert(replay.translateHistoryLine(denial, 4)[0].translated.canFind(`"type":"item/denied"`));
 	foreach (inside; [
+		`{"type":"summary","summary":"summary"}`,
 		`{"type":"system","subtype":"informational","level":"info","content":"Fixture notice"}`,
 		`{"type":"system","subtype":"scheduled_task_fire"}`,
 		`{"type":"api-request-blob"}`,
@@ -7957,7 +7958,6 @@ unittest
 	enum companion = `{"type":"user","isMeta":true,"turnCompanion":true,"message":{"content":"[Image: original 2x2]"}}`;
 	foreach (ending; [prompt, apiError,
 		`{"type":"system","subtype":"compact_boundary"}`,
-		`{"type":"summary","summary":"summary"}`,
 		`{"type":"system","subtype":"model_refusal_fallback","content":"Refused; using fallback","retractedMessageUuids":["other"]}`])
 	{
 		replay = agent.createHistoryReplay();
