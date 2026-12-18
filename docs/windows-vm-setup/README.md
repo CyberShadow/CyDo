@@ -1,0 +1,196 @@
+# Windows builder VM
+
+Recreate this scratch VM from the Windows 11 Enterprise Evaluation box
+about every 90 days. Check the actual expiration with
+`vagrant winrm -c 'cscript.exe //Nologo C:/Windows/System32/slmgr.vbs /dlv'`.
+The Vagrant provisioners also install the fallback development environment,
+including LDC 1.41.0, MSYS2 and the winget dependencies.
+
+## Create and deploy
+
+Use a persistent directory for the Vagrant environment and its keys. Run
+the following from the CyDo repository root to create a new environment.
+For a side-by-side replacement, pick a directory, `CYDO_VM_PREFIX` and
+forwarded ports distinct from the running VM's. End the prefix with
+`_` so the domain ends in `_default`. Keep the same prefix and ports
+for subsequent Vagrant commands in that directory.
+
+```sh
+vm_dir="$HOME/cydo-windows-builder-b"
+install -d -m 0700 "$vm_dir"
+cp docs/windows-vm-setup/{Vagrantfile,*.ps1,cydo-windev.yaml} "$vm_dir/"
+install -m 0644 "$HOME/.ssh/id_ed25519.pub" "$vm_dir/id_ed25519.pub"
+cd "$vm_dir"
+export VAGRANT_LIBVIRT_OVMF_CODE=/run/libvirt/nix-ovmf/edk2-x86_64-code.fd
+export VAGRANT_LIBVIRT_OVMF_VARS=/run/libvirt/nix-ovmf/edk2-i386-vars.fd
+export CYDO_VM_PREFIX=cydo_windows_builder_b_
+export CYDO_VM_SSH_PORT=2224 CYDO_VM_RDP_PORT=3391
+domain="${CYDO_VM_PREFIX}default"
+vagrant up --provider=libvirt
+virsh -c qemu:///system domifaddr "$domain" --source lease
+vagrant winrm -c 'Get-Content C:/ProgramData/ssh/ssh_host_ed25519_key.pub'
+```
+
+Before recreating on a host with a cached box, run
+`vagrant box update --provider=libvirt` before `vagrant up`. On a host
+without the box, `vagrant up` downloads it. Expect a DHCP
+lease on the libvirt management network, typically `192.168.121.0/24`.
+The first replacement got `192.168.121.5`. Provisioning generates new SSH
+host keys once per VM. From the WinRM output, copy the bare
+`ssh-ed25519 AAAA…` public key line into `vm-host-key.pub` in the
+Vagrant directory. Register that key before the first SSH connection.
+If DHCP reuses an address, remove its old entry with `ssh-keygen -R "$ip"`
+after verifying that the lease and WinRM key belong to the replacement.
+
+```sh
+ip=192.168.121.5 # Replace with the VM's current lease.
+install -d -m 0700 "$HOME/.ssh"
+read -r key_type host_key _ < "$vm_dir/vm-host-key.pub"
+printf '%s %s %s\n' "$ip" "$key_type" "$host_key" >> "$HOME/.ssh/known_hosts"
+```
+
+From the CyDo repository root, deploy with the agent identity that
+Vagrant generated in the persistent VM directory. The deploy verifies the
+installed version through the trusted account's ForceCommand. Run the
+same command after a fork pin update.
+
+```sh
+key="$vm_dir/agent_id_ed25519"
+CYDO_WINDOWS_VM_KEY="$key" nix run .#windows-vm-deploy -- "$ip"
+
+remote="ssh-ng://nixremote@$ip?remote-program=nix-daemon-windows.exe&ssh-key=$key"
+nix store info --json --store "$remote"
+nix store info --json --store "ssh-ng://nixremote-untrusted@$ip?remote-program=nix-daemon-windows.exe&ssh-key=$key"
+nix build --eval-store auto --store "$remote" --no-link --print-out-paths \
+  .#checks.x86_64-windows.daemon-version
+```
+
+The two queries should report `trusted: true` and `trusted: false`.
+The probe checks the active deployed release's version record against the
+locked build. The deployer creates the record by executing the installed
+daemon and independently verifies its version through ForceCommand. The
+probe reads that record inside the sandbox because the MinGW daemon fails
+to initialize there. It belongs to `checks.x86_64-windows` for direct use
+and for normal distributed builds. Its output can be cached on the VM.
+To force the active VM to run the probe again after a deploy or snapshot
+restore, rebuild the existing output in check mode.
+
+```sh
+nix build --rebuild --eval-store auto --store "$remote" --no-link --print-out-paths \
+  .#checks.x86_64-windows.daemon-version
+```
+
+The cross build is available with `nix build ".#nix-windows^out"`. It lives
+under `legacyPackages.x86_64-linux` because `nix flake check` evaluates
+every ordinary package for the local system. The deploy app resolves the
+build at runtime. Linux checks can evaluate without fetching the fork.
+
+Like the reference VM, both ForceCommand endpoints run the daemon in
+stdio mode and share its store. The untrusted account's Modify access to
+the store, state and logs is a limitation of the fork's stdio proof of
+concept. Both accounts require the agent key. The Defender exclusion
+covers `C:\ProgramData\nix`, including the dedicated build directory.
+
+## Start, stop and recover
+
+From the Vagrant directory with the same environment variables, use
+`vagrant up --provider=libvirt` to start the VM and `vagrant halt` to stop it.
+Use `domain="${CYDO_VM_PREFIX}default"` with the prefix chosen at
+creation. The default prefix is `cydo_windows_builder_`. The first
+replacement at `192.168.121.5` uses `cydo_windows_builderdefault`
+because it was created with `CYDO_VM_PREFIX=cydo_windows_builder`.
+
+After verifying the builder, enable autostart and save a baseline snapshot.
+
+```sh
+virsh -c qemu:///system autostart "$domain"
+vagrant halt
+virsh -c qemu:///system snapshot-create-as "$domain" nix-builder-baseline
+vagrant up --provider=libvirt --no-provision
+```
+
+To recover that baseline, halt the VM, revert the snapshot and restart it.
+
+```sh
+vagrant halt
+virsh -c qemu:///system snapshot-revert "$domain" nix-builder-baseline
+vagrant up --provider=libvirt --no-provision
+```
+
+Autostart and the internal `nix-builder-baseline` snapshot were enabled
+on the first replacement. After a successful revert and restart, it
+retained its DHCP lease and SSH host key, and both trust queries and the
+daemon probe passed.
+
+If a deploy reports that the SSH restart and rollback both failed, use
+WinRM from the Vagrant directory. Restore the saved config if it is still
+present, then start sshd before retrying the deploy.
+
+```sh
+vagrant winrm -c 'if (Test-Path C:/ProgramData/ssh/sshd_config.cydo-previous) { Move-Item -Force C:/ProgramData/ssh/sshd_config.cydo-previous C:/ProgramData/ssh/sshd_config }; Start-Service sshd -ErrorAction Stop'
+```
+A snapshot retains the evaluation's expiry date. Use a fresh box when it
+expires. Destroy a retired VM with `vagrant destroy` from its own Vagrant
+directory after verifying the replacement.
+
+## Register with the Linux host's Nix daemon
+
+The host owner should add the following machine to its NixOS configuration
+and use a private key path readable by the host Nix daemon. After every
+recreation, use the new DHCP lease and host key. Set `publicHostKey` to
+the output of `printf '%s\n' 'ssh-ed25519 AAAA…' | base64 -w0`, using
+the full key type and public key data from WinRM.
+
+```nix
+{
+  nix.distributedBuilds = true;
+  nix.settings.builders-use-substitutes = false;
+  nix.buildMachines = [{
+    hostName = "192.168.121.5?remote-program=nix-daemon-windows.exe";
+    protocol = "ssh-ng";
+    sshUser = "nixremote";
+    sshKey = "/root/.ssh/cydo-windows-builder";
+    publicHostKey = "<base64 of the public host key line>";
+    systems = [ "x86_64-windows" ];
+    maxJobs = 1;
+  }];
+}
+```
+
+Once the owner applies this configuration, use
+`nix build .#checks.x86_64-windows.daemon-version`. The Linux daemon then
+dispatches the build and brings the result back to its own store.
+
+## Windows sandbox diagnostic
+
+On fork pin `8fe23d4a`, sandboxed PowerShell can read the deployment
+directory and write the build output. Launching the installed MinGW
+daemon from the same sandbox returned `-1073741502` (`0xC0000142`,
+`STATUS_DLL_INIT_FAILED`) with no version output. The same executable
+reports its version over the trusted ForceCommand. This is relevant to
+seeding native MinGW and MSYS2 tools for sandboxed builds.
+
+Save this as `daemon-exec-repro.nix` and run
+`nix build --eval-store auto --store "$remote" --no-link --print-out-paths --file daemon-exec-repro.nix`.
+Read the output with `nix store cat --store "$remote" <out>`. The
+derivation records the native exit status as its first output line.
+
+```nix
+derivation {
+  name = "windows-daemon-exec-repro";
+  system = "x86_64-windows";
+  allowSubstitutes = false;
+  SystemRoot = "C:\\Windows";
+  windir = "C:\\Windows";
+  ComSpec = "C:\\Windows\\System32\\cmd.exe";
+  PATH = "C:\\Windows\\System32;C:\\Windows";
+  PATHEXT = ".COM;.EXE;.BAT;.CMD";
+  builder = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+  args = [ "-NoProfile" "-NonInteractive" "-Command" ''
+    $root = 'C:/ProgramData/CyDo-Nix'
+    $release = Get-Content -LiteralPath "$root/current.txt"
+    $version = & "$root/$release/nix-daemon-windows.exe" --version
+    Set-Content -LiteralPath $env:out -Value @($LASTEXITCODE, $version) -Encoding ASCII
+  '' ];
+}
+```

@@ -3,13 +3,14 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    nix-windows.url = "github:CyberShadow/nix/cydo-windows";
     screenshot-fixtures = {
       url = "git+file:docs/tools/screenshots/fixtures";
       flake = false;
     };
   };
 
-  outputs = { self, nixpkgs, screenshot-fixtures }:
+  outputs = { self, nixpkgs, nix-windows, screenshot-fixtures }:
     let
       # Clean, full-history Git flakes count all ancestors. Dirty Git
       # trees, Git fetches with shallow=1, and path or GitHub tarball
@@ -2687,10 +2688,18 @@
             touch "$out"
           '';
         } // testChecks)
-      );
+      ) // {
+        x86_64-windows.daemon-version = import ./docs/windows-vm-setup/daemon-version.nix {
+          inherit (self.legacyPackages.x86_64-linux.nix-windows) version;
+        };
+      };
 
       legacyPackages = forAllSystems (system: {
         inherit e2eSpecInputs;
+      } // lib.optionalAttrs (system == "x86_64-linux") {
+        # flake check validates packages recursively, but leaves legacyPackages lazy.
+        nix-windows = nix-windows.packages.x86_64-linux.nix-everything-x86_64-w64-mingw32;
+      } // {
         backendLayerSeeds = {
           backend = self.packages.${system}.backend.layerSeeds;
           backendDebug = self.packages.${system}.backendDebug.layerSeeds;
@@ -2707,6 +2716,20 @@
           type = "app";
           program = "${self.packages.${system}.default}/bin/cydo";
           meta.description = "CyDo multi-agent orchestration system";
+        };
+      } // lib.optionalAttrs (system == "x86_64-linux") {
+        windows-vm-deploy = {
+          type = "app";
+          program = lib.getExe ((pkgsFor system).writeShellApplication {
+            name = "windows-vm-deploy";
+            runtimeInputs = with pkgsFor system; [ openssh gnutar coreutils ];
+            text = ''
+              export CYDO_WINDOWS_NIX_FLAKE=${self}
+              export CYDO_WINDOWS_PROVISIONING=${./docs/windows-vm-setup}
+              ${builtins.readFile ./docs/windows-vm-setup/deploy.sh}
+            '';
+          });
+          meta.description = "Deploy the pinned Nix daemon to a CyDo Windows VM";
         };
       });
 
