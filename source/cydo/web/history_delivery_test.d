@@ -832,7 +832,6 @@ unittest
 		auto pipeline = f.pipeline;
 		auto tabs = new ResourceHistoryTabs(pipeline);
 		scope (exit) tabs.close();
-		pipeline.host_.publishTaskSnapshot = (int) {};
 		pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string detail) => diagnostic;
 		pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
 		tabs.assertReply(f.tid, tabs.survivor.sent, []);

@@ -620,7 +620,7 @@ struct TaskSessionRunnerHost
 	void delegate(int owner) resourceOwnerBindingChanged;
 	void delegate(int tid) mcpStatusChanged;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
-	void delegate(int tid) publishTaskSnapshot;
+	void delegate(int tid) catalogChanged;
 	void delegate(int tid, string reason) taskLaunchFailed;
 	void delegate(int tid) taskStopRequested;
 	void delegate(int tid) sessionRemoving;
@@ -1300,7 +1300,7 @@ class TaskSessionRunner
 			return;
 
 		if (!deliveredPendingSubTask && statusWasAlreadyTarget)
-			host_.publishTaskSnapshot(tid);
+			host_.catalogChanged(tid);
 	}
 
 	bool canWrite(int tid, AgentSession target)
@@ -1414,10 +1414,10 @@ class TaskSessionRunner
 			const copilot = cast(CopilotSession) session !is null;
 			if (copilot || (cast(NativeHistoryMutationSession) session !is null
 				&& !admitTask(*requireTask(tid, "History operations require a mapped task")).decide(TaskAction.fork).admitted))
-				host_.publishTaskSnapshot(tid);
-			host_.broadcastHistoryOperations(tid);
+				host_.catalogChanged(tid);
 			if (copilot)
-				publishCopilotChildInput(tid);
+				markCopilotChildInputChanged(tid);
+			host_.broadcastHistoryOperations(tid);
 		}
 	}
 
@@ -1471,7 +1471,7 @@ class TaskSessionRunner
 		{
 			// A pending Dead barrier masks readiness before the exit grant.
 			if (session !is null && !task.sessionKilled)
-				host_.publishTaskSnapshot(task.tid);
+				host_.catalogChanged(task.tid);
 			publishMappedSessionHistoryOperations(task.tid, session);
 		}
 		return pending;
@@ -1850,7 +1850,7 @@ class TaskSessionRunner
 			auto task = host_.getTask(tid);
 			if (task is null)
 				return;
-			host_.publishTaskSnapshot(tid);
+			host_.catalogChanged(tid);
 			if (!task.sessionEndPending && binding.startup !is null && session.publishedInputState != InputState.starting
 				&& !session.inputClosed)
 			{
@@ -1913,7 +1913,7 @@ class TaskSessionRunner
 		if (host_.resourceOwnerBindingChanged !is null)
 			host_.resourceOwnerBindingChanged(tid);
 		bool changed = previous != admitTask(*task).capabilities;
-		host_.publishTaskSnapshot(tid);
+		host_.catalogChanged(tid);
 		if (changed || cast(NativeHistoryMutationSession) binding.session !is null
 			|| cast(ClaudeCodeSession) binding.session !is null)
 			host_.broadcastHistoryOperations(tid);
@@ -2048,7 +2048,7 @@ class TaskSessionRunner
 				foreach (tid; remaining)
 				{
 					host_.failPendingPermissionPromptOnExit(tid);
-					host_.publishTaskSnapshot(tid);
+					host_.catalogChanged(tid);
 				}
 		}
 	}
@@ -2066,13 +2066,13 @@ class TaskSessionRunner
 			|| (copilot !is null && copilot.manualCompactionInProgress);
 	}
 
-	private void publishCopilotChildInput(int owner)
+	private void markCopilotChildInputChanged(int owner)
 	{
 		foreach (tid; host_.resourceTids(owner))
 		{
 			auto task = requireTask(tid, "Indexed resource requires a task");
 			if (task.resource.kind == TaskResourceKind.copilot_subagent)
-				host_.publishTaskSnapshot(tid);
+				host_.catalogChanged(tid);
 		}
 	}
 
@@ -2112,7 +2112,7 @@ class TaskSessionRunner
 		if (agent.driver == resourceDriver(task.resource.kind)
 			&& taskCapabilities(*task, agent, true, true, true)
 				!= taskCapabilities(*task, agent, true, true, false))
-			host_.publishTaskSnapshot(tid);
+			host_.catalogChanged(tid);
 	}
 
 	bool attachResourceRoute(int owner, int tid)
@@ -2153,7 +2153,7 @@ class TaskSessionRunner
 
 		route.onPublishedStateChanged = () {
 			if (acceptsEvents())
-				host_.publishTaskSnapshot(tid);
+				host_.catalogChanged(tid);
 		};
 		if (host_.broadcastHistoryOperations !is null)
 			if (auto native = cast(NativeHistoryMutationSession) route)
@@ -2219,11 +2219,11 @@ class TaskSessionRunner
 				if (!host_.shuttingDown())
 				{
 					host_.failPendingPermissionPromptOnExit(tid);
-					host_.publishTaskSnapshot(tid);
+					host_.catalogChanged(tid);
 				}
 			}
 		};
-		host_.publishTaskSnapshot(tid);
+		host_.catalogChanged(tid);
 	}
 
 	bool nativeHistorySourceOperationInProgress(int tid)
@@ -2826,7 +2826,7 @@ public:
 		if (auto routes = tid in resourceSessions_)
 			foreach (child; (*routes).keys)
 				publishInputDependentRoute(tid, child);
-		host_.publishTaskSnapshot(tid);
+		host_.catalogChanged(tid);
 		if (task.turns.quiescent)
 			settleIdle(tid);
 	}
@@ -2932,11 +2932,11 @@ public:
 			"Paused task must not start a history mutation");
 		void onChanged(int changedTid)
 		{
-			host_.publishTaskSnapshot(changedTid);
+			host_.catalogChanged(changedTid);
 			if (changedTid != owner)
 				pauseAvailabilityChanged(owner);
 			else if (cast(CopilotSession) sessionForTask(owner) !is null)
-				publishCopilotChildInput(owner);
+				markCopilotChildInputChanged(owner);
 		}
 		task.acquireHistoryOperation(&onChanged);
 
@@ -2961,7 +2961,7 @@ public:
 		if (host_.publishPauseChange !is null)
 			host_.publishPauseChange(tid);
 		else
-			host_.publishTaskSnapshot(tid);
+			host_.catalogChanged(tid);
 	}
 
 	string pauseTask(int tid)
@@ -3149,7 +3149,7 @@ public:
 			if (plan.clearsPause)
 				publishPauseChange(tid);
 			else
-				host_.publishTaskSnapshot(tid);
+				host_.catalogChanged(tid);
 		}
 		return null;
 	}
@@ -3942,7 +3942,7 @@ public:
 			if (!host_.shuttingDown())
 			{
 				if (!wasBound)
-					host_.publishTaskSnapshot(tid);
+					host_.catalogChanged(tid);
 				if (taskAgent.driver == AgentDriver.claude)
 				{
 					assert(!claudeBaseline.isNull);
@@ -4028,7 +4028,7 @@ public:
 				if (model.length && model != binding.model)
 				{
 					binding.model = model;
-					host_.publishTaskSnapshot(tid);
+					host_.catalogChanged(tid);
 				}
 			}
 
@@ -4098,13 +4098,13 @@ public:
 			current.recordTurnResult(TurnResult(failureReason, failedYield, batchWaiting),
 				interrupted);
 			if (wasBusy && current.turns.quiescent)
-				host_.publishTaskSnapshot(tid);
+				host_.catalogChanged(tid);
 			if (current.status == TaskStatus.failed)
 			{
 				if (current.turns.quiescent)
 					settleIdle(tid);
 				else if (!sessionEnding(tid))
-					host_.publishTaskSnapshot(tid);
+					host_.catalogChanged(tid);
 				return;
 			}
 			final switch (purpose)
@@ -4135,7 +4135,7 @@ public:
 			// A pending claim settles with this result.
 			if (current.turns.busy)
 			{
-				host_.publishTaskSnapshot(tid);
+				host_.catalogChanged(tid);
 				return;
 			}
 			settleIdle(tid);
@@ -4185,7 +4185,7 @@ public:
 			if (cause != EndingCause.requested && !current.wasKilledByUser)
 				endSessionToolCalls(tid, session);
 			publishMappedSessionHistoryOperations(tid, session);
-			host_.publishTaskSnapshot(tid);
+			host_.catalogChanged(tid);
 		};
 
 		if (auto deferredTools = cast(DeferredToolCallsSession) session)
@@ -4316,7 +4316,7 @@ public:
 				{
 					host_.touchAndPersistLastActive(tid);
 					if (current.turns.quiescent)
-						host_.publishTaskSnapshot(tid);
+						host_.catalogChanged(tid);
 				}
 				current.turnWorkingTs = 0;
 				current.compactionReminder.turnEnded();
@@ -4444,7 +4444,7 @@ public:
 			const wasBound = current.agentBound;
 			releaseTaskLaunch(current);
 			if (wasBound && !current.agentBound)
-				host_.publishTaskSnapshot(tid);
+				host_.catalogChanged(tid);
 
 
 			bool plannedContinuation = explicitExit && cleanExit && successor;
@@ -4511,7 +4511,7 @@ public:
 					current.applyCodexUndoStopStatus = () {
 						applyStoppedTaskStatus(tid, requireTask(tid, "Stopped undo task must exist"),
 							exitCode, stderr, host_.applyTaskTransition);
-						host_.publishTaskSnapshot(tid);
+						host_.catalogChanged(tid);
 					};
 				return;
 			}
@@ -4540,7 +4540,7 @@ public:
 				if (!current.firstSubmissionAccepted && current.status == TaskStatus.pending)
 				{
 					host_.persistFailureText(tid, current.failureText);
-					host_.publishTaskSnapshot(tid);
+					host_.catalogChanged(tid);
 					return;
 				}
 				host_.transitionTaskFrom(tid,
@@ -4617,7 +4617,7 @@ public:
 			host_.transitionTask(tid, TaskStatus.pending, TaskStatus.active,
 				TaskNotificationChange.preserve);
 		else
-			host_.publishTaskSnapshot(tid);
+			host_.catalogChanged(tid);
 	}
 
 	// A follow-up reactivates the task before its turn. Exit preserves settled status.
@@ -5043,7 +5043,7 @@ public:
 		bool wasIdle = task.turns.quiescent;
 		auto claim = task.claimTurn(purpose, endGate, () => pauseAvailabilityChanged(tid));
 		if (wasIdle)
-			host_.publishTaskSnapshot(tid);
+			host_.catalogChanged(tid);
 		return claim;
 	}
 
@@ -5057,7 +5057,7 @@ public:
 		auto task = host_.getTask(tid);
 		if (task is null || !task.releaseTurn(claim))
 			return;
-		host_.publishTaskSnapshot(tid);
+		host_.catalogChanged(tid);
 		settleIdle(tid);
 	}
 
@@ -5104,7 +5104,7 @@ public:
 		if (current.status == TaskStatus.failed || (owed.isNull && exitKeepsStatus(current.status)))
 		{
 			closeSettledSession();
-			host_.publishTaskSnapshot(tid);
+			host_.catalogChanged(tid);
 			return;
 		}
 
@@ -5121,13 +5121,13 @@ public:
 		{
 			if (!stoppedWithoutEnd && host_.breakWaitCycles(tid, session))
 			{
-				host_.publishTaskSnapshot(tid);
+				host_.catalogChanged(tid);
 				return;
 			}
 			if (running.length > 0 && current.remindTurnBackgroundWork(running))
 			{
 				host_.sendBackgroundWorkReminder(tid, session, running);
-				host_.publishTaskSnapshot(tid);
+				host_.catalogChanged(tid);
 				return;
 			}
 			if (!current.turns.endRequested && host_.awaitsUserAnswer(tid))
@@ -5136,12 +5136,12 @@ public:
 				if (!owed.isNull || current.status != TaskStatus.alive)
 					settleAlive();
 				else
-					host_.publishTaskSnapshot(tid);
+					host_.catalogChanged(tid);
 				return;
 			}
 			current.setIdleWaitingOnCydo(waitingOnCydo);
 			if (current.status == TaskStatus.waiting || (!waitingOnCydo && owed.isNull))
-				host_.publishTaskSnapshot(tid);
+				host_.catalogChanged(tid);
 			else
 				host_.transitionTaskFrom(tid,
 					[TaskStatus.active, TaskStatus.alive], TaskStatus.waiting,
@@ -5163,7 +5163,7 @@ public:
 			&& (completesOnIdle || consumerWaiting || current.turns.endRequested);
 		if (canRemind && host_.sendPendingChildAnswerReminder(tid, session))
 		{
-			host_.publishTaskSnapshot(tid);
+			host_.catalogChanged(tid);
 			return;
 		}
 		if (consumerWaiting)
@@ -5191,7 +5191,7 @@ public:
 			return;
 		}
 
-		host_.publishTaskSnapshot(tid);
+		host_.catalogChanged(tid);
 	}
 
 	void linkWorktreeFiles(const TaskData* td)
@@ -5240,7 +5240,7 @@ private:
 				[TaskStatus.waiting, TaskStatus.alive], TaskStatus.active,
 				TaskNotificationChange.preserve);
 		else if (processingChanged)
-			host_.publishTaskSnapshot(tid);
+			host_.catalogChanged(tid);
 	}
 
 	void failFast(Exception e)
@@ -5508,7 +5508,7 @@ private:
 		if (td.status == TaskStatus.failed || (!td.firstSubmissionAccepted && td.status == TaskStatus.pending))
 		{
 			host_.persistFailureText(tid, td.failureText);
-			host_.publishTaskSnapshot(tid);
+			host_.catalogChanged(tid);
 		}
 		else
 			host_.transitionTaskFrom(tid,
@@ -5649,7 +5649,7 @@ unittest
 			persistence.setLifecycleStatus(tid, before, null, null);
 			waits = new ConditionWaits(ConditionWaitsHost(
 				getTask: id => &task, snapshotTaskIds: () => [tid], persistence: &persistence,
-				publishTaskSnapshot: (int) {}, shuttingDown: () => false,
+				catalogChanged: (int) {}, shuttingDown: () => false,
 			), (long) => 0);
 			waits.restore();
 		}
@@ -5666,7 +5666,7 @@ unittest
 				persistence.setTaskPaused(id, value);
 				++pauseWrites;
 			},
-			publishTaskSnapshot: (int tid) {},
+			catalogChanged: (int tid) {},
 			isSingletonTask: (const TaskData* td) => singleton,
 			hasOutstandingWork: (int id) => restoredWork,
 			transitionTask: (int id, TaskStatus from, TaskStatus to,
@@ -5764,7 +5764,7 @@ unittest
 			tasks[tid].status = to;
 			log ~= text("status:", to);
 		},
-		publishTaskSnapshot: (int tid) { log ~= "snapshot"; },
+		catalogChanged: (int tid) { log ~= "snapshot"; },
 		touchAndPersistLastActive: (int tid) {
 			assert(tid == parentTid);
 			log ~= "last-active";
@@ -6902,7 +6902,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 						tasks[tid].agentSessionId = sessionId;
 					},
 				broadcastTask: (int tid, TranslatedEvent event) {},
-				publishTaskSnapshot: (int tid) {},
+				catalogChanged: (int tid) {},
 				pump: (int tid) => false,
 				hasLiveBatchOwner: (int tid) => false,
 				hasPendingChildQuestion: (int tid) => false,
@@ -7030,7 +7030,7 @@ unittest
 			};
 			runner.host_.resetHistoryWatermarkOnly = runner.host_.resetHistoryWatermarkAfterExit;
 			bool publishedEnding;
-			runner.host_.publishTaskSnapshot = (int tid) { publishedEnding |= task.ending; };
+			runner.host_.catalogChanged = (int tid) { publishedEnding |= task.ending; };
 			auto ending = __traits(getMember, session, "ending_").handler;
 			Exception rejected;
 			void queueEarlyWake()
@@ -7210,7 +7210,7 @@ unittest
 					stages ~= permission.stage;
 				}
 			};
-			runner.host_.publishTaskSnapshot = (int tid) {
+			runner.host_.catalogChanged = (int tid) {
 				if (!guard.fired() && task.ending && runner.sessionForTask(1) is session)
 				{
 					validSnapshots &= task.processQueue.deadPending && session.inputClosed;
@@ -8772,7 +8772,7 @@ unittest
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, codex),
 		closeToolCalls: (int) {},
 		shuttingDown: () => false,
-		publishTaskSnapshot: (int) { snapshots++; },
+		catalogChanged: (int) { snapshots++; },
 		broadcastHistoryOperations: (int) { historyUpdates++; },
 	));
 	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid)));
@@ -9098,7 +9098,7 @@ unittest
 				startJsonlWatch = (int tid) {};
 				broadcastHistoryOperations = (int tid) {};
 				failPendingPermissionPromptOnExit = (int tid) {};
-				publishTaskSnapshot = (int tid) {};
+				catalogChanged = (int tid) {};
 				hasLiveBatchOwner = (int tid) => true;
 				pump = (int tid) {
 					++mailboxPumps;
@@ -9352,7 +9352,7 @@ version (unittest) package(cydo) void configureControllableSessionHost(
 	host.agentForTask = (int tid) => agent;
 	host.taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 	host.broadcastTask = (int tid, TranslatedEvent event) {};
-	host.publishTaskSnapshot = (int tid) {};
+	host.catalogChanged = (int tid) {};
 	host.failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
 	host.failPendingPermissionPromptOnExit = (int tid) {};
 	host.abandonToolCalls = (int tid) {};
@@ -9609,7 +9609,7 @@ unittest
 		agentForTask = (int tid) => agent;
 		taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		shuttingDown = () => false;
-		publishTaskSnapshot = (int tid) {};
+		catalogChanged = (int tid) {};
 		broadcastTask = (int tid, TranslatedEvent event) {};
 		hasLiveBatchOwner = (int tid) => true;
 		finalizeCompletedSubTask = (int tid) {
@@ -9694,7 +9694,7 @@ unittest
 		agentForTask = (int tid) => agent;
 		taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		shuttingDown = () => false;
-		publishTaskSnapshot = (int id) { publishedKillCapabilities ~= runner.taskCanKill(id); };
+		catalogChanged = (int id) { publishedKillCapabilities ~= runner.taskCanKill(id); };
 		broadcastTask = (int, TranslatedEvent) {};
 		hasPendingChildQuestion = (int) => false;
 		hasLiveBatchOwner = (int) => false;
@@ -9897,7 +9897,7 @@ unittest
 					agentForTask = (int tid) => agent;
 					taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 					shuttingDown = () => false;
-					publishTaskSnapshot = (int tid) {};
+					catalogChanged = (int tid) {};
 					broadcastTask = (int tid, TranslatedEvent event) {};
 					hasPendingChildQuestion = (int tid) => false;
 					sendPendingChildAnswerReminder = (int tid, AgentSession target) => false;
@@ -9985,7 +9985,7 @@ unittest
 	auto lifecycle = TaskLifecycle(
 		getTask: runner.host_.getTask,
 		persistStatus: (int tid, string status, string result, string failureText) {},
-		publishSnapshot: (int) {},
+
 	);
 	runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
 	runner.host_.hasPendingChildQuestion = (int) => false;
@@ -10010,7 +10010,7 @@ unittest
 				break;
 			}
 		};
-		runner.host_.publishTaskSnapshot = (int id) {
+		runner.host_.catalogChanged = (int id) {
 			assert(id == tid);
 			if (killRequested && runner.sessionForTask(tid) is session && !runner.taskCanKill(tid))
 				killDisabledWhileMapped = true;
@@ -10058,7 +10058,6 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 				if (status == cast(string) TaskStatus.failed)
 					++failedStatusWrites;
 			},
-			publishSnapshot: (int tid) {},
 		);
 		int startupResets;
 		int exitResets;
@@ -10074,7 +10073,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			persistResultText = (int tid, string result) {};
 			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 			shuttingDown = () => false;
-			publishTaskSnapshot = (int tid) {};
+			catalogChanged = (int tid) {};
 			broadcastTask = (int tid, TranslatedEvent event) {
 				import std.json : parseJSON;
 				auto fields = parseJSON(event.translated);
@@ -10284,7 +10283,7 @@ unittest
 			assert(tid == 1);
 			return &task;
 		},
-		publishTaskSnapshot: (int tid) {},
+		catalogChanged: (int tid) {},
 		transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
 			TaskNotificationChange change) {
 			assert(tid == 1 && to == TaskStatus.waiting);
@@ -10343,7 +10342,7 @@ unittest
 						activateCalls++;
 						throw failure;
 					};
-					publishTaskSnapshot = (int tid) {
+					catalogChanged = (int tid) {
 						publishCalls++;
 						if (site == Site.publish || site == Site.publishAfterDead)
 							throw failure;
@@ -10916,7 +10915,7 @@ unittest // An empty live launch model stays unset until the driver reports one.
 	tasks[tid].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 	runner.host_.usageAgentForSession = (int) => "claude";
 	string[] publishedModels;
-	runner.host_.publishTaskSnapshot = (int id) {
+	runner.host_.catalogChanged = (int id) {
 		assert(id == tid);
 		publishedModels ~= runner.usageModelForTask(id);
 	};
@@ -10949,7 +10948,7 @@ unittest
 		TaskSessionRunner runner;
 		runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: tid => &task,
-			publishTaskSnapshot: (int tid) {
+			catalogChanged: (int tid) {
 				if (session.inputState == InputState.ready)
 				{
 					publications ~= session.publishedInputState;
@@ -10980,7 +10979,7 @@ unittest
 	auto session = makeUnattachedCodexSessionForTest(1, SessionConfig.init, confirmedExit);
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: tid => &task,
-		publishTaskSnapshot: (int tid) { publications ~= session.publishedInputState; },
+		catalogChanged: (int tid) { publications ~= session.publishedInputState; },
 	));
 	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1), ProcessState.Alive));
 	runner.mapSession(1, TaskSessionRunner.SessionBinding(session));
@@ -11033,7 +11032,7 @@ unittest
 	tasks[tid].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
 
 	int[] published;
-	runner.host_.publishTaskSnapshot = (int id) { published ~= id; };
+	runner.host_.catalogChanged = (int id) { published ~= id; };
 	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
 	auto first = new PublishedStateTestSession;
 	runner.installControllableSession(tid, first, agent, profile, "");
@@ -11180,7 +11179,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 			pauseUnavailableReason = () => cast(string) null;
 			shuttingDown = () => this.shuttingDown;
-			publishTaskSnapshot = (int tid) {};
+			catalogChanged = (int tid) {};
 			broadcastTask = (int tid, TranslatedEvent event) {
 				import std.json : parseJSON;
 				auto json = parseJSON(event.translated);
@@ -11785,7 +11784,7 @@ unittest // Launch failures preserve the stored agent and existing native histor
 			hasOutstandingWork: id => false,
 			hasLiveBatchOwner: id => false,
 			pump: id => false,
-			publishTaskSnapshot: (int id) {},
+			catalogChanged: (int id) {},
 			taskAgent: delegate TaskAgent(const TaskData* current) {
 				if (current.agentName == "removed")
 					return TaskAgent(resolveTaskAgentName(config, current.tid, current.agentName, current.agentBound), null);
@@ -11990,7 +11989,7 @@ version (unittest) private void readChildHistoryUsing(ChildHistoryServer source)
 		applyNativeRun: (int, NativeRunView view) { child.resourceNativeRun = view; },
 		shuttingDown: () => false,
 		appendResourceEvent: (int, TranslatedEvent) {},
-		publishTaskSnapshot: (int) {},
+		catalogChanged: (int) {},
 	));
 	runner.bindResourceTestOwner(ownerTid, owner, agent, profile);
 
@@ -12124,13 +12123,12 @@ unittest
 		},
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		resourceFeedActivity: (int) {},
-		publishTaskSnapshot: (int) {},
 		sendToSubscribed: (int, Data, Nullable!ulong generation, scope void delegate() onEnqueued) {},
 	));
 	runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &lookup,
 		shuttingDown: () => false,
-		publishTaskSnapshot: (int) {},
+		catalogChanged: (int) {},
 		appendResourceEvent: &pipeline.appendLive,
 		discoverResource: (int owner, ref ResourceDiscovery report) {
 			assert(owner == ownerTask.tid && report.resource == task.resource);
@@ -12186,7 +12184,7 @@ unittest
 		getTask: (int tid) => tid == child.tid ? &child : &owner,
 		shuttingDown: () => false,
 		failPendingPermissionPromptOnExit: (int) {},
-		publishTaskSnapshot: (int tid) {
+		catalogChanged: (int tid) {
 			assert(tid == child.tid);
 			writable ~= !runner.writableResourceRoute(child).isNull;
 		},
@@ -12224,7 +12222,7 @@ unittest
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		closeToolCalls: (int) {},
 		broadcastHistoryOperations: (int) {},
-		publishTaskSnapshot: (int tid) { snapshots ~= tid; },
+		catalogChanged: (int tid) { snapshots ~= tid; },
 		shuttingDown: () => false,
 	));
 	runner.bindResourceTestOwner(owner.tid, f.owner, f.agent,
@@ -12255,7 +12253,7 @@ unittest
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int tid) => &task,
 			persistTaskPaused: (int tid, bool paused) { persisted ~= paused; },
-			publishTaskSnapshot: (int tid) {},
+			catalogChanged: (int tid) {},
 			hasOutstandingWork: (int tid) => false,
 			snapshotTaskIds: () => [1],
 			isSingletonTask: (const TaskData*) => singleton,
@@ -12373,7 +12371,7 @@ unittest
 		},
 		failPendingPermissionPromptOnExit: (int tid) {},
 		closeToolCalls: (int tid) {},
-		publishTaskSnapshot: &observePublication,
+		catalogChanged: &observePublication,
 	));
 	task.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive));
 	auto session = new PausedKillSession;
@@ -12430,7 +12428,7 @@ unittest
 		}
 		runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int id) => &task,
-			publishTaskSnapshot: &publish,
+			catalogChanged: &publish,
 			pauseAvailabilityChanged: &publish,
 			broadcastHistoryOperations: (int) {},
 		));
@@ -12491,7 +12489,7 @@ unittest
 		auto resource = TaskData(2, "local", "");
 		resource.parentTid = owner.tid;
 		resource.resource = TaskResource(kind, "child-session");
-		int[] pauseUpdates;
+		int[] catalogMarks;
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int tid) => tid == owner.tid ? &owner : &resource,
 			resourceTids: (int tid) => tid == owner.tid ? [resource.tid] : null,
@@ -12499,16 +12497,16 @@ unittest
 			persistTaskPaused: (int tid, bool paused) {
 				assert(tid == owner.tid && paused);
 			},
-			publishTaskSnapshot: (int) {},
-			pauseAvailabilityChanged: (int tid) { pauseUpdates ~= tid; },
+			catalogChanged: (int tid) { catalogMarks ~= tid; },
+			pauseAvailabilityChanged: (int tid) { catalogMarks ~= tid; },
 		));
 
 		auto release = runner.beginHistoryOperation(resource.tid);
 		assert(resource.historyOperations == 1 && owner.historyOperations == 0);
 		assert(runner.pauseTask(owner.tid) == "Fork or undo is in progress");
-		assert(!owner.paused && pauseUpdates == [owner.tid]);
+		assert(!owner.paused && catalogMarks == [resource.tid, owner.tid]);
 		release();
-		assert(resource.historyOperations == 0 && pauseUpdates == [owner.tid, owner.tid]);
+		assert(resource.historyOperations == 0 && catalogMarks == [resource.tid, owner.tid, resource.tid, owner.tid]);
 		assert(runner.pauseTask(owner.tid) is null && owner.paused);
 	}
 }
@@ -12552,8 +12550,8 @@ unittest
 		auto session = fixture.agent.sessions[0];
 		session.killable = row.killable;
 		bool[] snapshots;
-		runner.host_.publishTaskSnapshot = (int tid) { snapshots ~= runner.taskCanKill(tid); };
-		runner.host_.pauseAvailabilityChanged = runner.host_.publishTaskSnapshot;
+		runner.host_.catalogChanged = (int tid) { snapshots ~= runner.taskCanKill(tid); };
+		runner.host_.pauseAvailabilityChanged = runner.host_.catalogChanged;
 
 		final switch (row.ending)
 		{
@@ -12609,11 +12607,11 @@ version (unittest) private void observeKillPublications(MemoryExitFixture fixtur
 	auto task = fixture.task;
 	// Capture the caller's array through a pointer so both host callbacks append to it.
 	auto observed = &publications;
-	runner.host_.publishTaskSnapshot = (int tid) {
+	runner.host_.catalogChanged = (int tid) {
 		*observed ~= KillPublication(runner.sessionForTask(tid), task.agentBound,
 			task.processQueue.alivePending, task.processQueue.deadPending, runner.taskCanKill(tid));
 	};
-	runner.host_.pauseAvailabilityChanged = runner.host_.publishTaskSnapshot;
+	runner.host_.pauseAvailabilityChanged = runner.host_.catalogChanged;
 }
 
 version (unittest) private final class LaunchProbeFixture
@@ -13324,7 +13322,7 @@ unittest
 		auto fixture = new LaunchProbeFixture(git);
 		fixture.holdWake();
 		auto failure = new Exception("unexpected session installation failure");
-		fixture.runner.host_.publishTaskSnapshot = (int) { throw failure; };
+		fixture.runner.host_.catalogChanged = (int) { throw failure; };
 
 		assert(collectException(fixture.release()) is failure);
 		assert(fixture.lifecycle.agent.sessions.length == 1);
@@ -13725,7 +13723,7 @@ unittest
 			getTask: (int id) => &task,
 			snapshotTaskIds: () => [tid],
 			broadcastHistoryOperations: (int id) {},
-			publishTaskSnapshot: (int id) {},
+			catalogChanged: (int id) {},
 			transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus status, TaskNotificationChange change) {
 				assert(from.canFind(task.status));
 				task.status = status;
@@ -13883,12 +13881,11 @@ version (unittest) package(cydo) final class SleepingExitFixture
 		previousCheck = toJson(ConditionCheck(outcome: ConditionCheckOutcome.unmet,
 			finished_at: started, exit_code: 1, output: "previous output"));
 		database.recordConditionCheck(1, started, 2, 0, previousCheck);
-		lifecycle = TaskLifecycle(getTask: id => task, persistStatus: &database.setLifecycleStatus,
-			publishSnapshot: (int) {});
+		lifecycle = TaskLifecycle(getTask: id => task, persistStatus: &database.setLifecycleStatus);
 		waits = new ConditionWaits(ConditionWaitsHost(
 			getTask: id => task, snapshotTaskIds: () => [1], currentConfig: () => &config,
 			persistence: &database, applyTransition: &lifecycle.applyTransition,
-			publishTaskSnapshot: (int) {}, acquireOperationLaunch: id => resolve(OperationLaunch.init),
+			catalogChanged: (int) {}, acquireOperationLaunch: id => resolve(OperationLaunch.init),
 			wakeFromConditionWait: &runner.wakeFromConditionWait,
 			renderWakeMessage: (id, vars) {
 				if (renderFails)
@@ -13958,7 +13955,7 @@ unittest
 	auto lifecycle = TaskLifecycle(getTask: id => task, persistStatus: &database.setLifecycleStatus);
 	auto waits = new ConditionWaits(ConditionWaitsHost(
 		getTask: id => task, persistence: &database, applyTransition: &lifecycle.applyTransition,
-		publishTaskSnapshot: (int) {}, pump: id => false, shuttingDown: () => false,
+		catalogChanged: (int) {}, pump: id => false, shuttingDown: () => false,
 	));
 	f.runner.host_.conditionWaits = () => waits;
 	f.runner.host_.spawnContinuation = (int) { assert(false, "WaitUntil spawned a continuation"); };

@@ -40,7 +40,7 @@ struct ConditionWaitsHost
 	const(CydoConfig)* delegate() currentConfig;
 	Persistence* persistence;
 	void delegate(int, TaskStatus[], TaskStatus, TaskNotificationChange) applyTransition;
-	void delegate(int) publishTaskSnapshot;
+	void delegate(int) catalogChanged;
 	void delegate(int, bool) persistNeedsAttention;
 	Promise!OperationLaunch delegate(int) acquireOperationLaunch;
 	void delegate(int, string) wakeFromConditionWait;
@@ -259,7 +259,7 @@ final class ConditionWaits
 			timers.remove(tid);
 			runCheck(tid);
 		}, max(0, next - current).msecs);
-		host.publishTaskSnapshot(tid);
+		host.catalogChanged(tid);
 	}
 
 	private void cancelTimer(int tid)
@@ -349,7 +349,7 @@ final class ConditionWaits
 		startProbe(tid, state.spec.command, timeout,
 			(ProbeResult result) => recordCheck(tid, result.check), deadline(state),
 			onExpired: () => finishWait(tid, "timeout"));
-		host.publishTaskSnapshot(tid);
+		host.catalogChanged(tid);
 	}
 
 	private void recordCheck(int tid, ConditionCheck check)
@@ -407,14 +407,14 @@ final class ConditionWaits
 		assert(host.getTask(tid).status == TaskStatus.sleeping && !waking(tid));
 		suspend(tid);
 		wakes_[tid] = WakeAttempt(origin, text);
-		host.publishTaskSnapshot(tid);
+		host.catalogChanged(tid);
 	}
 
 	void commitWake(int tid, AgentSession target)
 	{
 		auto attempt = wakes_[tid];
 		host.applyTransition(tid, [TaskStatus.sleeping], TaskStatus.active, TaskNotificationChange.preserve);
-		host.publishTaskSnapshot(tid);
+		host.catalogChanged(tid);
 		if (attempt.origin == WakeOrigin.message)
 		{
 			host.appendTaskDiagnostic(tid, "Wait cancelled", "A message woke the task before its condition was met.");
@@ -434,14 +434,14 @@ final class ConditionWaits
 		{
 			host.parkMailbox(tid);
 			schedule(tid);
-			host.publishTaskSnapshot(tid);
+			host.catalogChanged(tid);
 		}
 	}
 
 	private void failConditionWake(int tid, string body)
 	{
 		host.applyTransition(tid, [TaskStatus.sleeping], TaskStatus.active, TaskNotificationChange.preserve);
-		host.publishTaskSnapshot(tid);
+		host.catalogChanged(tid);
 		host.conditionWakeFailed(tid, body);
 	}
 
@@ -513,7 +513,7 @@ version (unittest) private final class ConditionWaitFixture
 			currentConfig: () => &config,
 			persistence: &persistence,
 			applyTransition: &lifecycle.applyTransition,
-			publishTaskSnapshot: (int id) { if (publish !is null) publish(); },
+			catalogChanged: (int id) { if (publish !is null) publish(); },
 			persistNeedsAttention: (int id, bool value) {
 				assert(id == tid && value);
 				++attentionWrites;

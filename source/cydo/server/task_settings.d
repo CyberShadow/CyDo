@@ -65,7 +65,6 @@ struct TaskSettingsHost
 {
 	void delegate(Client, Data) reply;
 	RuntimeState runtimeState;
-	TaskList taskList;
 	TaskAgent delegate(const TaskData* task) taskAgent;
 	const(TaskTypeDef)[] delegate(string projectPath) taskTypesForProject;
 	const(UserEntryPointDef)[] delegate(string projectPath) entryPointsForProject;
@@ -265,7 +264,6 @@ final class TaskSettings
 		{
 			host.getTask(tid).overrides = json.overrides;
 			host.persistTaskOverrides(tid, json.overrides);
-			host.taskList.broadcastTaskUpdate(tid);
 			auto finish = asynchronous ? host.finishAsyncTaskWrite : host.finishTaskWrite;
 			finish(ws, json, null, null, null);
 		}
@@ -444,8 +442,7 @@ final class TaskSettings
 		catch (Exception e)
 			return reject(e.msg);
 
-		change.commit(td, tid, host.persistTaskType, host.persistTaskOverrides,
-			&host.taskList.broadcastTaskUpdate);
+		change.commit(td, tid, host.persistTaskType, host.persistTaskOverrides);
 		auto reasons = taskTypeChangeResetReasons(change);
 		infof("Type change: tid=%d %s → %s (user)%s", tid, source, destination,
 			reasons.length ? " reset overrides: " ~ reasons : "");
@@ -1282,25 +1279,27 @@ unittest // Draft model overrides persist in order without a live session.
 		taskCanKill: (int, out string, bool) => false,
 		pauseUnavailable: (const TaskData*) => string.init,
 		imageInputUnavailable: (ref TaskData, AgentSession) => string.init,
-		onTaskUpdatePublished: (int) {},
 		tryEffectiveCwd: (const TaskData* td) => td.projectPath,
 		capabilities: (ref TaskData, Agent*, Agent*) => TaskCapabilities.init,
 		usageAgent: (int) => string.init,
 		usageModel: (int) => string.init,
 		draftImageSequence: () => 0L,
-		launchAvailability: (ref const TaskData, scope const(NativeSessionOwners)*) =>
+		launchAvailability: (ref const TaskData, bool, scope const(NativeSessionOwners)*) =>
 			TaskLaunchAvailability.init,
-		broadcastExcept: (excluded, payload) {
-			auto frame = parseJSON(cast(string) payload.toGC());
-			assert(excluded is null && frame["type"].str == "task_updated");
-			assert(frame["task"]["tid"].integer == tid && task.overrides == replacement);
-			assert(!settings.modelChangeInProgress(tid));
-			calls ~= "broadcast";
-		},
 	));
+	import cydo.web.client_hub : ClientHub;
+	auto hub = new ClientHub;
+	hub.add(socket);
+	taskList.seed(hub);
+	tasks.bindObserver(taskList.publisher);
+	taskList.publisher.detailsFor(tid);
+	hub.beforeFakeSend = {
+		assert(!taskList.publisher.hasPending);
+		assert(task.overrides == replacement && !settings.modelChangeInProgress(tid));
+		calls ~= "broadcast";
+	};
 	settings = new TaskSettings(TaskSettingsHost(
 		runtimeState: state,
-		taskList: taskList,
 		getTask: (id) {
 			++taskLookups;
 			return id in tasks;
@@ -1329,6 +1328,7 @@ unittest // Draft model overrides persist in order without a live session.
 			assert(json.type == request.type && json.correlation_id == request.correlation_id);
 			assert(error.length == 0 && field.length == 0 && notice.length == 0, error);
 			assert(!settings.modelChangeInProgress(tid));
+			taskList.publisher.flush();
 			calls ~= "finish";
 		},
 	));
@@ -1343,6 +1343,7 @@ unittest // Draft model overrides persist in order without a live session.
 	request.overrides = replacement;
 	settings.setTaskOverrides(socket, request);
 	assert(calls == ["persist", "broadcast", "finish"]);
+	assert(parseJSON(socket.sent[0])["task"]["tid"].integer == tid);
 	assert(task.overrides == replacement);
 	assert(validationCalls == 1 && !settings.modelChangeInProgress(tid));
 }

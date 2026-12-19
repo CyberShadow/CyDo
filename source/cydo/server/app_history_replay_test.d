@@ -1412,6 +1412,8 @@ unittest
 	{
 		Promise!SendNowOutcome pending;
 		string[] requestedUuids;
+		bool frozenForTest;
+		override @property bool frozen() const { return frozenForTest; }
 		this() { super("true"); }
 
 		override Promise!SendNowOutcome sendQueuedNow(string uuid)
@@ -1461,6 +1463,7 @@ unittest
 	}
 
 	assert(app.currentTaskCapabilities(*task).send_now);
+	app.taskList.publisher.flush();
 	foreach (outcome; [SendNowOutcome.delivering, SendNowOutcome.stopped, SendNowOutcome.nothing_waiting])
 	{
 		auto before = fixture.socket.sent.length;
@@ -1489,17 +1492,21 @@ unittest
 	assert(session.requestedUuids.length == calls);
 	assert(task.unconsumedBrowserNativeSubmission(itemId) == uuid);
 
+	session.frozenForTest = true;
 	task.paused = true;
 	const paused = app.currentTaskCapabilities(*task);
 	assert(paused.actions_paused && !paused.send_now);
+	app.taskList.publisher.flush();
 	before = fixture.socket.sent.length;
 	submit(itemId);
 	assertReply(before, "Task is paused");
 	assert(session.requestedUuids.length == calls);
 	assert(task.unconsumedBrowserNativeSubmission(itemId) == uuid);
 	task.paused = false;
+	session.frozenForTest = false;
 
 	task.observeNativeStdout(uuid, generation);
+	app.taskList.publisher.flush();
 	before = fixture.socket.sent.length;
 	submit(itemId);
 	assertReply(before, null, deliveredNotice);
@@ -1520,6 +1527,7 @@ unittest
 	auto task = tid in app.tasks;
 	task.agentName = "test";
 	assert(app.taskAlive(tid) && !app.currentTaskCapabilities(*task).send_now);
+	app.taskList.publisher.flush();
 
 	auto before = fixture.socket.sent.length;
 	app.handleWsMessage(fixture.socket.client, toJson(SendNowRequest(tid: tid,
@@ -1595,6 +1603,8 @@ version (unittest)
 	import cydo.foundation.testing : TestDir, drainNextTicks;
 	import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionRunner;
 
+	import cydo.workflow.history.pipeline : FileHistoryRunner;
+
 	private final class IdleHistoryTest
 	{
 		GatedSubmissionFixture fixture;
@@ -1609,7 +1619,7 @@ version (unittest)
 		TaskHistoryResolution resolution;
 		Promise!DriverHistory read;
 
-		this(string root)
+		this(string root, FileHistoryRunner runFileHistoryJob = null)
 		{
 			import std.file : write;
 			import std.path : buildPath;
@@ -1637,6 +1647,7 @@ version (unittest)
 
 			app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 				sendTo: &app.clientHub.sendTo,
+				runFileHistoryJob: runFileHistoryJob,
 				sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 				clientConnected: &app.clientHub.isConnected,
 				getTask: &app.lookupTask,
@@ -1685,6 +1696,8 @@ version (unittest)
 
 		void loadFile()
 		{
+			app.taskList.publisher.flush();
+			socket.sent = null;
 			request(socket);
 			drainNextTicks();
 			assert(task.history.isLoaded && task.history.length > 0);
@@ -1696,6 +1709,39 @@ version (unittest)
 private void unsubscribeHistory(App app, TestWebSocket socket, int tid)
 {
 	app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.unsubscribe_history, tid: tid)));
+}
+
+@("Deferred file history flushes catalog changes before the first reply frame")
+unittest
+{
+	import cydo.protocol : TaskDetailsMessage, TaskUpdatedMessage;
+	import cydo.workflow.history.file_load : FileHistoryRead;
+	import cydo.workflow.history.pipeline : FileHistoryDone;
+
+	auto scratch = TestDir("catalog-history");
+	void delegate() completeRead;
+	auto test = new IdleHistoryTest(scratch.path,
+		(FileHistoryRead delegate() job, FileHistoryDone done) {
+			auto result = job();
+			completeRead = () => done(result, null);
+		});
+	scope (exit) test.disconnect(test.socket);
+	auto publisher = test.app.taskList.publisher;
+	publisher.flush();
+	test.socket.sent = null;
+
+	test.request(test.socket);
+	assert(completeRead !is null && test.socket.sent.length == 0);
+	test.task.title = "Renamed during file history load";
+	assert(publisher.hasPending && test.socket.sent.length == 0);
+
+	completeRead();
+	assert(!publisher.hasPending);
+	auto update = jsonParse!TaskUpdatedMessage(test.socket.sent[0]);
+	assert(update.type == "task_updated" && update.task.tid == test.tid
+		&& update.task.title == test.task.title);
+	assert(jsonParse!TaskDetailsMessage(test.socket.sent[1]).type == "task_details");
+	assert(jsonParse!TaskHistoryStartMessage(test.socket.sent[2]).type == "task_history_start");
 }
 
 @("Explicit unsubscribe schedules idle release and same-socket replay cancels it")
@@ -1972,6 +2018,10 @@ unittest
 		auto test = new IdleHistoryTest(scratch.path);
 		if (virtualTask)
 		{
+			auto owner = test.app.persistence.createTask(test.task.workspace, test.task.projectPath, "claude");
+			test.app.tasks[owner] = TaskData(owner, test.task.workspace, test.task.projectPath);
+			test.app.tasks[owner].agentName = "claude";
+			test.task.parentTid = owner;
 			test.task.resource = TaskResource(TaskResourceKind.claude_subagent, "child");
 			test.task.installHistory(typeof(test.task.history).init);
 			test.resolution = TaskHistoryResolution.unavailableResourceLookup("test resource");
@@ -2246,7 +2296,6 @@ unittest
 		persistNeedsAttention: (int, bool) {},
 		touchTask: (int) {},
 		persistLastActive: (int, long) {},
-		broadcastTaskUpdate: (int) {},
 	));
 	f.pipeline.host_.taskState = &f.app.taskState;
 	auto pi = new FakePi;
@@ -2266,6 +2315,46 @@ unittest
 	assert(state.tid == f.tid && state.agent_dialog.get ==
 		AgentDialogPayload(dialog_id: "head", title: "Pick", options: ["a", "b"]));
 	assert(jsonParse!TaskHistoryEndMessage(f.ws.sent[3]).type == "task_history_end");
+}
+
+@("Catalog refresh does not restore dismissed extension dialog attention")
+unittest
+{
+	import cydo.agent.drivers.pi.session : FakePi;
+	import cydo.foundation.client : TestClient;
+	import cydo.protocol : AgentDialogMessage, TaskAttentionMessage;
+
+	auto scratch = TestDir("dismiss-dialog");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: &app.lookupTask,
+		sendAgentDialog: (AgentDialogMessage) {},
+		persistNeedsAttention: &app.persistence.setNeedsAttention,
+		touchTask: (int) {},
+		persistLastActive: (int, long) {},
+	));
+	auto attention = new TestClient;
+	app.clientHub.addAttention(attention);
+	auto pi = new FakePi;
+	pi.finishStartup();
+	app.workflowTools.attachExtensionDialogs(tid, pi.session);
+	pi.event(`{"type":"extension_ui_request","method":"confirm","id":"prompt","title":"Confirm"}`);
+	drainNextTicks();
+	assert(attention.sent.length == 1 && jsonParse!TaskAttentionMessage(attention.sent[0]).needsAttention);
+
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.dismiss_attention, tid: tid)));
+	drainNextTicks();
+	assert(attention.sent.length == 2 && !jsonParse!TaskAttentionMessage(attention.sent[1]).needsAttention);
+	assert(app.tasks[tid].hasPendingQuestion && !app.tasks[tid].needsAttention);
+
+	app.tasks[tid].title = "Renamed";
+	app.taskList.publisher.taskChangedAll();
+	drainNextTicks();
+	assert(attention.sent.length == 2 && !app.tasks[tid].needsAttention);
+	assert(app.tasks[tid].hasPendingQuestion && !app.taskState(tid).agent_dialog.isNull);
 }
 
 @("resume refreshes the unloaded outline after a late delta")

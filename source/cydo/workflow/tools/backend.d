@@ -209,7 +209,6 @@ struct WorkflowToolsHost
 	void delegate(int qid) persistRemindQuestion;
 	void delegate(int qid) persistDeleteQuestion;
 
-	void delegate(int tid) broadcastTaskUpdate;
 	void delegate(int fromTid, int toTid) broadcastFocusHint;
 	void delegate(int tid, AskQuestion[] questions, string toolUseId, AskUserQuestionDraft draft)
 		sendAskUserQuestionPrompt;
@@ -341,7 +340,7 @@ unittest
 		persistCancelQuestion: (int) {},
 		persistRemindQuestion: (int) {},
 		persistDeleteQuestion: (int) {},
-		broadcastTaskUpdate: (int tid) {}, broadcastFocusHint: (int fromTid, int toTid) {},
+		broadcastFocusHint: (int fromTid, int toTid) {},
 		sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions, string toolUseId, AskUserQuestionDraft draft) {},
 		clearAskUserQuestionPrompt: (int tid) {},
 		sendPermissionPrompt: (int tid, const PendingPermission pending) {},
@@ -379,6 +378,7 @@ private:
 		AskQuestion[] questions;
 		string toolUseId;
 		AskUserQuestionDraft draft;
+		bool dismissed;
 	}
 	PendingAskUserQuestion[int] pendingAskUserQuestions_;
 	AgentDialogs agentDialogs_ = null;
@@ -389,6 +389,7 @@ private:
 		SysTime deadline;
 		Promise!PermissionDecision promise;
 		PermissionPromptDraft draft;
+		bool dismissed;
 	}
 	Vec!QueuedPermissionPrompt[int] permissionPromptQueues_;
 	/// Only the visible prompt of each task can have a timer.
@@ -610,8 +611,9 @@ public:
 
 					host_.broadcastTaskCreated(TaskCreatedMessage("task_created",
 						childTid, workspace, projectPath, parentTid, "subtask"));
-					host_.broadcastTaskUpdate(childTid);
 					host_.broadcastFocusHint(parentTid, childTid);
+					if (childTd.catalogPending)
+						childTd.catalogPending = false;
 					call.enrich(CydoItemEnrichedEvent(spawned_child: ItemEnrichmentSpawnedChild(specIndex, childTid)));
 
 					auto failure = prepared.failure !is null ? prepared.failure.msg : preparationError;
@@ -1112,7 +1114,6 @@ public:
 		updatePromptAttention(tid, td);
 		host_.touchTask(tid);
 		host_.persistLastActive(tid, td.lastActive);
-		host_.broadcastTaskUpdate(tid);
 
 		return promise;
 	}
@@ -2044,7 +2045,6 @@ public:
 
 		promise.fulfill(result);
 		host_.clearAskUserQuestionPrompt(tid);
-		host_.broadcastTaskUpdate(tid);
 		return null;
 	}
 
@@ -2146,19 +2146,34 @@ public:
 			updatePromptAttention(tid, task);
 		}
 		host_.clearPermissionPrompt(tid);
-		if (task !is null)
-			host_.broadcastTaskUpdate(tid);
+
+	}
+
+	void dismissClientPromptAttention(int tid, TaskData* task)
+	{
+		if (auto ask = tid in pendingAskUserQuestions_)
+			ask.dismissed = true;
+		if (auto queue = tid in permissionPromptQueues_)
+			foreach (ref prompt; *queue)
+				prompt.dismissed = true;
+		task.needsAttention = false;
+		task.notificationBody = "";
+		host_.persistNeedsAttention(tid, false);
 	}
 
 	private void updatePromptAttention(int tid, TaskData* task)
 	{
-		auto permission = (tid in permissionPromptQueues_) !is null;
-		auto question = (tid in pendingAskUserQuestions_) !is null;
+		auto permissions = tid in permissionPromptQueues_;
+		auto question = tid in pendingAskUserQuestions_;
 		auto dialog = agentDialogs_ !is null && agentDialogs_.pending(tid);
-		task.hasPendingQuestion = permission || question || dialog;
-		task.needsAttention = task.hasPendingQuestion;
-		task.notificationBody = permission ? "Permission requested"
-			: task.hasPendingQuestion ? "Waiting for your answer" : "";
+		task.hasPendingQuestion = permissions !is null || question !is null || dialog;
+		bool permissionNotifying;
+		if (permissions !is null)
+			foreach (ref prompt; *permissions)
+				permissionNotifying |= !prompt.dismissed;
+		task.needsAttention = permissionNotifying || (question !is null && !question.dismissed) || dialog;
+		task.notificationBody = permissionNotifying ? "Permission requested"
+			: task.needsAttention ? "Waiting for your answer" : "";
 		host_.persistNeedsAttention(tid, task.needsAttention);
 	}
 
@@ -2172,11 +2187,10 @@ public:
 			agentDialogs_.add(tid, session, dialog);
 			if (first)
 			{
-				host_.sendAgentDialog(agentDialogs_.head(tid));
 				updatePromptAttention(tid, task);
 				host_.touchTask(tid);
 				host_.persistLastActive(tid, task.lastActive);
-				host_.broadcastTaskUpdate(tid);
+				host_.sendAgentDialog(agentDialogs_.head(tid));
 			}
 		};
 		session.onDialogSettled = (string id) {
@@ -2185,9 +2199,8 @@ public:
 			auto task = host_.getTask(tid);
 			if (task is null)
 				return;
-			host_.sendAgentDialog(agentDialogs_.head(tid));
 			updatePromptAttention(tid, task);
-			host_.broadcastTaskUpdate(tid);
+			host_.sendAgentDialog(agentDialogs_.head(tid));
 		};
 	}
 
@@ -2319,12 +2332,11 @@ public:
 				host_.taskSessionRunner().noteAgentActivity(parsedTid);
 			// A pending submission already owns processing and supplies the
 			// turn purpose on acceptance.
-			bool observed = task.turns.quiescent && task.observeTurn();
+			if (task.turns.quiescent)
+				task.observeTurn();
 			host_.touchTask(parsedTid);
 			host_.persistLastActive(parsedTid, task.lastActive);
-			bool activated = host_.activateRunningTurn(parsedTid);
-			if (activated || observed)
-				host_.broadcastTaskUpdate(parsedTid);
+			host_.activateRunningTurn(parsedTid);
 		}
 		return async({
 			scope (exit)
@@ -2358,8 +2370,6 @@ public:
 			host_.transitionTaskFrom(tid, [TaskStatus.active, TaskStatus.waiting, TaskStatus.completed,
 				TaskStatus.failed], TaskStatus.alive,
 				TaskNotificationChange.preserve);
-		else
-			host_.broadcastTaskUpdate(tid);
 	}
 
 	/// Ask an agent that ended its turn with background work running whether
@@ -2461,7 +2471,6 @@ public:
 				|| owner !is null);
 			runner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
 			host_.appendTaskDiagnostic(tid, failureDiagnostic, failed.failureText);
-			host_.broadcastTaskUpdate(tid);
 		}).except(&failFast).ignoreResult();
 	}
 
@@ -3325,8 +3334,8 @@ public:
 		if (mailbox(tid).freeCount == 0 || mailbox(tid).parked)
 			return true;
 		assert(host_.wakeSession !is null
-			&& host_.broadcastTaskUpdate !is null && host_.sendPreparedKnownSystemMessage !is null,
-			"Mailbox delivery requires wakeSession, send and snapshot hosts");
+			&& host_.sendPreparedKnownSystemMessage !is null,
+			"Mailbox delivery requires wakeSession and send hosts");
 		ulong attempted = mailbox(tid).pushes;
 		bool wasTerminal = td.status == TaskStatus.completed
 			|| td.status == TaskStatus.failed;
@@ -3782,7 +3791,6 @@ private:
 		updatePromptAttention(tid, td);
 		host_.touchTask(tid);
 		host_.persistLastActive(tid, td.lastActive);
-		host_.broadcastTaskUpdate(tid);
 	}
 
 	bool findPendingChildQuestion(int tid, out int childTid,
@@ -3950,8 +3958,7 @@ private:
 						if (host_.sessionForTask(id) is null)
 							failPresentedChildQuestions(id, sessionEnded);
 					});
-				if (wasActive)
-					host_.broadcastTaskUpdate(id);
+
 			});
 		}
 		else
@@ -4079,8 +4086,9 @@ private:
 					failLaunch(childTid, childTd, launchError, false);
 				host_.broadcastTaskCreated(TaskCreatedMessage("task_created",
 					childTid, workspace, projectPath, tid, "continuation"));
-				host_.broadcastTaskUpdate(childTid);
 				host_.broadcastFocusHint(tid, childTid);
+				if (childTd.catalogPending)
+					childTd.catalogPending = false;
 
 				if (launchError !is null)
 				{
@@ -4317,7 +4325,7 @@ import std.typecons : Nullable, nullable;
 		persistCancelQuestion: (int) {},
 		persistRemindQuestion: (int) {},
 		persistDeleteQuestion: (int) {},
-		broadcastTaskUpdate: (int tid) {},
+
 		broadcastFocusHint: (int fromTid, int toTid) {},
 		sendAskUserQuestionPrompt: (int tid, AskQuestion[] questions,
 			string toolUseId, AskUserQuestionDraft draft) {},
@@ -4512,7 +4520,6 @@ version (unittest)
 		size_t sendCalls;
 		int[] sentTids;
 		int[] acceptedPreparedTids;
-		int[] releasedTids;
 		bool failEnsure;
 		bool shuttingDown;
 		int integratorTid;
@@ -4739,10 +4746,6 @@ version (unittest)
 				persistCancelQuestion: &persistence.cancelQuestion,
 				persistRemindQuestion: &persistence.remindQuestion,
 				persistDeleteQuestion: &persistence.deleteQuestion,
-				broadcastTaskUpdate: (int tid) {
-					if (!tasks[tid].turns.busy)
-						releasedTids ~= tid;
-				},
 				broadcastTaskCreated: (TaskCreatedMessage message) {},
 				sendKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind,
 					string body) {
@@ -4824,8 +4827,6 @@ version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToo
 			if (task is null || claim.accepted || !task.releaseTurn(claim))
 				return;
 			backend.pump(tid);
-			if (host.broadcastTaskUpdate !is null)
-				host.broadcastTaskUpdate(tid);
 		};
 	return backend;
 }
@@ -5165,7 +5166,7 @@ unittest
 			return true;
 		},
 		persistArchived: (int tid, bool archived) {},
-		broadcastTaskUpdate: (int tid) {},
+
 		sendAsyncError: (Client _, int tid, string message) { errors ~= message; },
 		markArchiveQueued: (int tid, bool goal) { f.tasks[tid].archiving = true; },
 		pendingBatchParent: &b.pendingBatchParent,
@@ -6248,7 +6249,7 @@ unittest
 		hasLiveBatchOwner: &backend.hasLiveBatchOwner,
 		pump: &backend.pump,
 		shuttingDown: () => false,
-		publishTaskSnapshot: (int tid) {},
+		catalogChanged: (int tid) {},
 	));
 	backend.host_.settleClaim = &runner.settleClaim;
 	backend.host_.wakeSession = (int tid, TaskWakeWrite write) {
@@ -6289,7 +6290,7 @@ unittest
 		auto runner = new RestartRoutingTestRunner(TaskSessionRunnerHost(
 			getTask: (int tid) => tid in f.tasks,
 			snapshotTaskIds: () => taskIds,
-			publishTaskSnapshot: (int tid) {},
+			catalogChanged: (int tid) {},
 			isSingletonTask: (const TaskData* td) => false,
 			hasOutstandingWork: &b.hasOutstandingWork,
 			unparkMailbox: (int) {},
@@ -6794,7 +6795,7 @@ unittest
 		auto runner = new RestartRoutingTestRunner(TaskSessionRunnerHost(
 			getTask: (int tid) => &f.tasks[tid],
 			snapshotTaskIds: () => waitingTasks,
-			publishTaskSnapshot: (int tid) {},
+			catalogChanged: (int tid) {},
 			isSingletonTask: (const TaskData* td) => false,
 			hasOutstandingWork: &b.hasOutstandingWork,
 			unparkMailbox: (int) {},
@@ -8159,7 +8160,7 @@ unittest
 		assert(first.length == 1 && first[0].isError
 			&& first[0].text.canFind("Session ended"));
 		assert(f.tasks[2].turns.quiescent);
-		assert(f.wakeCalls == 1 && f.releasedTids == [2],
+		assert(f.wakeCalls == 1 && !f.tasks[2].turns.busy,
 			"A failed wake releases once and leaves the batch queued for a later trigger");
 		assert(b.mailbox(2).events.length == 1);
 		assert(b.mailbox(2).events[0].kind == MailboxEvent.Kind.batch);
@@ -8172,7 +8173,7 @@ unittest
 		drainNextTicks();
 		assert(second.length == 1 && second[0].isError
 			&& second[0].text.canFind("wake failed"));
-		assert(f.wakeCalls == 2 && f.releasedTids == [2, 2]);
+		assert(f.wakeCalls == 2 && !f.tasks[2].turns.busy);
 		assert(f.sendCalls == 0);
 		b.onToolCallDelivered("1", first[0]);
 		b.onToolCallDelivered("3", second[0]);
@@ -8810,7 +8811,7 @@ unittest
 	host.persistNeedsAttention = (int tid, bool needsAttention) {};
 	host.touchTask = (int tid) {};
 	host.persistLastActive = (int tid, long lastActive) {};
-	host.broadcastTaskUpdate = (int tid) {};
+
 	host.readPromptFile = (string relativePath, string projectPath, string[string] vars) {
 		assert(relativePath == "prompts/dangerous_call_denied.md");
 		promptVars = vars;
@@ -9723,7 +9724,6 @@ unittest
 				assert(archived);
 				persistedTasks ~= tid;
 			},
-			broadcastTaskUpdate: (int tid) {},
 			sendAsyncError: (Client ws, int tid, string message) {
 				assert(tid == requestedTid);
 				errors ~= message;
@@ -9891,7 +9891,7 @@ private final class AskUserResponseTest
 		host.persistNeedsAttention = (int id, bool needsAttention) {};
 		host.touchTask = (int id) {};
 		host.persistLastActive = (int id, long lastActive) {};
-		host.broadcastTaskUpdate = (int id) {};
+
 		backend = makeTestWorkflowToolsBackend(host);
 		open(firstOption);
 	}
@@ -10210,7 +10210,7 @@ package(cydo) final class PermissionQueueTest
 		host.persistNeedsAttention = (int id, bool needsAttention) {};
 		host.touchTask = (int id) {};
 		host.persistLastActive = (int id, long lastActive) {};
-		host.broadcastTaskUpdate = (int id) {};
+
 		backend = makeTestWorkflowToolsBackend(host);
 
 		if (enqueueExamples)
@@ -12243,7 +12243,7 @@ unittest
 					f.tasks[tid].archiving = archiving;
 					return true;
 				},
-				broadcastTaskUpdate: (int tid) {},
+
 				sendAsyncError: (Client ws, int tid, string message) { archiveErrors ~= message; },
 				markArchiveQueued: (int tid, bool goal) { f.tasks[tid].archiving = true; },
 				pendingBatchParent: &b.pendingBatchParent,
@@ -12257,7 +12257,7 @@ unittest
 				getTask: b.host_.getTask,
 				persistStatus: &f.persistence.setLifecycleStatus,
 				persistNeedsAttention: &f.persistence.setNeedsAttention,
-				publishSnapshot: b.host_.broadcastTaskUpdate,
+
 				onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
 			);
 			b.host_.transitionTaskFrom = &lifecycle.transitionTask;
@@ -12757,13 +12757,6 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		}
 		b.host_.promptSearchPath = (string projectPath) => [root];
 		b.host_.entryPointsForProject = (string projectPath) => [UserEntryPointDef("start", "parent", "Start", "prompt.md")];
-		TaskOverrides[] broadcasted;
-		auto broadcast = b.host_.broadcastTaskUpdate;
-		b.host_.broadcastTaskUpdate = (int updatedTid) {
-			broadcast(updatedTid);
-			if (updatedTid == tid)
-				broadcasted ~= f.tasks[tid].overrides;
-		};
 		int[] persisted;
 		b.host_.persistTaskOverrides = (int updatedTid, TaskOverrides overrides) {
 			persisted ~= updatedTid;
@@ -12808,7 +12801,6 @@ unittest // A keep-context switch persists carried overrides and explains any re
 			assert(!row.yielded && row.resultText.length == 0);
 		}
 		assert(f.tasks[tid].turns.turnOpen);
-		assert(broadcasted.canFind(kept));
 		assert(messages.length == 1);
 		assert(messages[0].startsWith("[SYSTEM: " ~ subject ~ "]"));
 		assert(messages[0].canFind("Continue from where you left off."));
@@ -13524,7 +13516,6 @@ unittest
 			return true;
 		},
 		persistArchived: (int tid, bool archived) { assert(tid == 1 && !archived); },
-		broadcastTaskUpdate: (int tid) {},
 		sendAsyncError: (Client ws, int tid, string message) { assert(false, message); },
 		markArchiveQueued: (int tid, bool goal) { snapshots[tid].archiving = true; },
 		pendingBatchParent: (int tid) => 0,
@@ -13822,7 +13813,6 @@ private final class ArchiveFirstWorktreeFixture
 				return true;
 			},
 			persistArchived: &f.batch.persistence.setArchived,
-			broadcastTaskUpdate: (int tid) {},
 			sendAsyncError: (Client ws, int tid, string message) { assert(false, message); },
 			markArchiveQueued: (int tid, bool goal) {
 				f.batch.tasks[tid].archiving = true;
@@ -16339,7 +16329,6 @@ unittest
 		auto lifecycle = TaskLifecycle(
 			getTask: b.host_.getTask,
 			persistStatus: &f.batch.persistence.setLifecycleStatus,
-			publishSnapshot: (int) {},
 			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
 		);
 		runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
@@ -16420,7 +16409,7 @@ unittest
 		auto lifecycle = TaskLifecycle(
 			getTask: b.host_.getTask,
 			persistStatus: (int tid, string status, string resultText, string failureText) {},
-			publishSnapshot: (int) {},
+
 			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
 		);
 		runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
@@ -16497,7 +16486,7 @@ unittest
 		auto lifecycle = TaskLifecycle(
 			getTask: b.host_.getTask,
 			persistStatus: (int tid, string status, string resultText, string failureText) {},
-			publishSnapshot: (int tid) {},
+
 			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
 		);
 		runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
@@ -16660,7 +16649,7 @@ unittest
 		auto lifecycle = TaskLifecycle(
 			getTask: b.host_.getTask,
 			persistStatus: (int tid, string status, string resultText, string failureText) {},
-			publishSnapshot: (int tid) {},
+
 			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
 		);
 		runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
@@ -16763,7 +16752,6 @@ unittest
 	auto lifecycle = TaskLifecycle(
 		getTask: b.host_.getTask,
 		persistStatus: &database.setLifecycleStatus,
-		publishSnapshot: (int tid) {},
 		onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
 	);
 	b.host_.transitionTaskFrom = &lifecycle.transitionTask;
@@ -16889,7 +16877,6 @@ unittest
 	auto lifecycle = TaskLifecycle(
 		getTask: b.host_.getTask,
 		persistStatus: &f.persistence.setLifecycleStatus,
-		publishSnapshot: (int tid) {},
 		onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
 	);
 	b.host_.transitionTaskFrom = &lifecycle.transitionTask;
@@ -17731,7 +17718,6 @@ unittest
 				f.tasks[id].status = to;
 			},
 			broadcastFocusHint: (int, int) {},
-			broadcastTaskUpdate: (int) {},
 			systemKeyword: () => "SYSTEM",
 			buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar, sourceTid) => CydoMeta.init,
 			readPromptFile: (path, project, vars) => vars["message"],
@@ -17817,7 +17803,6 @@ unittest
 		shuttingDown: () => false,
 		touchTask: (int) {},
 		persistLastActive: (int, long) {},
-		broadcastTaskUpdate: (int) {},
 		canReceiveAsk: id => true,
 		afterWorkspacesSettled: lookup => lookup(),
 		placementsShareWorkspace: (aw, ap, bw, bp) => true,
@@ -17855,7 +17840,6 @@ unittest
 		activateRunningTurn: (int) { assert(false, "Late MCP call reopened task"); return false; },
 		touchTask: (int) {},
 		persistLastActive: (int, long) {},
-		broadcastTaskUpdate: (int) {},
 	));
 	f.runner.host_.openToolCalls = &backend.host_.liveToolCalls.openTask;
 	f.runner.host_.closeToolCalls = &backend.host_.liveToolCalls.closeTask;

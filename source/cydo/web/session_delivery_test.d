@@ -157,7 +157,6 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		auto lifecycle = TaskLifecycle(
 			getTask: (int tid) => tid in tasks,
 			persistStatus: &persistence.setLifecycleStatus,
-			publishSnapshot: (int tid) {},
 			onTaskTerminal: (int tid) => backend.onTaskTerminal(tid),
 		);
 		void transition(int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange change)
@@ -176,7 +175,6 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				persistRemindQuestion: &persistence.remindQuestion,
 				persistDeleteQuestion: &persistence.deleteQuestion,
 				persistAnswerQuestion: &persistence.answerQuestion,
-				broadcastTaskUpdate: (int tid) {},
 				settleClaim: probe.refusedCleanupDelivery
 					? (int tid, TurnClaim claim, SubmissionOutcome outcome) { runner.settleClaim(tid, claim, outcome); }
 					: null,
@@ -1254,7 +1252,6 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import cydo.foundation.client : Client;
 	import cydo.web.client_hub : ClientHub, addTestClient;
 	import cydo.protocol : HistoryOperations;
-	import cydo.web.snapshots : buildCatalogRow;
 	import cydo.protocol : ImportUnavailableReason;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.tasks.model : Watermark, parseRawTaskEnvelope, watermarkFromPath;
@@ -1301,14 +1298,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		persistStatus: (int tid, string status, string resultText, string failureText) {
 			publications ~= status == "failed" ? "status:failed:" ~ failureText ~ ":" ~ resultText : "status:" ~ status;
 		},
-		publishSnapshot: (int tid) {
-			auto entry = buildCatalogRow(*task, 0, false, task.projectPath, false);
-			publications ~= "snapshot:" ~ cast(string) task.status
-				~ ":" ~ task.failureText ~ ":" ~ task.resultText
-				~ (entry.agent_bound ? ":bound" : ":unbound")
-				~ (runner.sessionForTask(tid) is null ? ":stopped" : ":mapped");
-		},
 	);
+
 	TaskStatus[] terminalOutcomes;
 	auto hub = new ClientHub;
 	auto ws = new TestWebSocket;
@@ -1352,7 +1343,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		agentForTask = (int tid) => agent;
 		taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		shuttingDown = () => false;
-		publishTaskSnapshot = lifecycle.publishSnapshot;
+		catalogChanged = (int tid) {};
 		broadcastTask = (int tid, TranslatedEvent event) {
 			if (translatedEventAs!TranslatedEventHead(event.translated).type == "turn/result")
 				historyPipeline.appendAndBroadcastTaskEvent(tid, event);
@@ -1498,20 +1489,9 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	assert(task.status == statusAfterExit);
 	assert(task.failureText == failure && task.resultText == "");
 	string[] expectedPublications;
-	if (!failDuringCreate && !missingCredential)
-	{
-		auto startedStatus = initialStatus == TaskStatus.pending && !draft ? TaskStatus.active : initialStatus;
-		expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::bound:mapped";
-		expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::bound:stopped";
-		if (resumeId.length == 0)
-			expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::unbound:stopped";
-	}
 	if (!draft || !stoppedByUser || !genericExit || failDuringCreate || missingCredential)
 		expectedPublications ~= initialStatus == TaskStatus.failed || draft
 			? "failure:" ~ failure : "status:failed:" ~ failure ~ ":";
-	if (!draft || failure.length || !genericExit || failDuringCreate || missingCredential)
-		expectedPublications ~= "snapshot:" ~ cast(string) statusAfterExit ~ ":" ~ failure ~ ":"
-			~ (resumeId.length > 0 ? ":bound" : ":unbound") ~ ":stopped";
 	assert(publications == expectedPublications,
 		format!"Expected publications %s, got %s"(expectedPublications, publications));
 	assert(terminalOutcomes == (draft && genericExit && !failDuringCreate && !missingCredential && !stoppedByUser
@@ -1776,7 +1756,7 @@ unittest
 			persistResultText = (int tid, string result) { persistedResult = result; };
 			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 			shuttingDown = () => false;
-			publishTaskSnapshot = (int tid) {};
+			catalogChanged = (int tid) {};
 			broadcastTask = (int tid, TranslatedEvent event) {
 				import std.json : parseJSON;
 				auto fields = parseJSON(event.translated);
@@ -1924,7 +1904,6 @@ version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown 
 	auto agent = new CodexRouteCapabilityProbe;
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int tid) => tasks[tid],
-		publishTaskSnapshot: (int tid) { snapshots ~= tid; },
 	));
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => tasks[tid],
@@ -1947,7 +1926,7 @@ version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown 
 		applyNativeRun: (int tid, NativeRunView view) { tasks[tid].resourceNativeRun = view; },
 		shuttingDown: () => false,
 		appendResourceEvent: (int, TranslatedEvent) {},
-		publishTaskSnapshot: (int tid) { snapshots ~= tid; },
+		catalogChanged: (int tid) { snapshots ~= tid; },
 	));
 	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
 	if (path == CodexChildTeardown.displaced)

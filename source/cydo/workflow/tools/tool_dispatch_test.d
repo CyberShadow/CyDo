@@ -7,7 +7,7 @@ import cydo.foundation.json : JSONFragment;
 import ae.utils.promise : Promise;
 
 import cydo.agent.session : AgentSession;
-import cydo.domain.tasks.model : PendingContinuation, TaskData;
+import cydo.domain.tasks.model : CatalogObserver, PendingContinuation, TaskData, TaskTable;
 import cydo.foundation.testing : drainNextTicks;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner, TaskSessionRunnerHost,
@@ -41,7 +41,7 @@ private final class InterruptTestRunner : TaskSessionRunner
 	}
 }
 
-private final class DispatchFixture
+private final class DispatchFixture : CatalogObserver
 {
 	TaskTable tasks;
 	LiveToolCalls calls;
@@ -50,11 +50,12 @@ private final class DispatchFixture
 	int activations;
 	int touches;
 	long[] persistedLastActive;
-	int publications;
+	bool observedRunning;
 
 	this()
 	{
 		tasks[callerTid] = TaskData(callerTid, "local", "/tmp");
+		tasks.bindObserver(this);
 		calls = new LiveToolCalls(LiveToolCallsHost.init);
 		calls.openTask(callerTid);
 		backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
@@ -76,12 +77,14 @@ private final class DispatchFixture
 				assert(tid == callerTid);
 				persistedLastActive ~= lastActive;
 			},
-			broadcastTaskUpdate: (int tid) {
-				assert(tid == callerTid);
-				++publications;
-			},
 			afterWorkspacesSettled: (Promise!McpResult delegate() lookup) => lookup(),
 		));
+	}
+
+	override void taskChanged(int tid)
+	{
+		assert(tid == callerTid);
+		observedRunning |= !tasks[tid].turns.quiescent;
 	}
 
 	McpResult dispatch(string tool = "Ask", string callItemId = itemId)
@@ -136,7 +139,7 @@ unittest
 	assert(f.touches == 1);
 	assert(f.persistedLastActive == [123L]);
 	assert(f.activations == 1);
-	assert(f.publications == 1);
+	assert(f.observedRunning);
 	assert(f.calls.admittedCall(callerTid, itemId) is null);
 }
 

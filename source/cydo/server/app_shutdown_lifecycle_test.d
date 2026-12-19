@@ -481,6 +481,7 @@ private void checkCopilotHistoryOnShutdown(CopilotShutdownCase scenario)
 	withShutdownTestApp((App app) {
 		auto scratch = TestDir("copilot-shutdown-history");
 		app.persistence = Persistence(":memory:", Durability.fast);
+		app.initializeDraftImageService();
 		auto tid = app.persistence.createTask();
 		app.tasks[tid] = TaskData(tid, "local", scratch.path);
 		app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
@@ -564,6 +565,8 @@ SCRIPT"]), null, null, "copilot-shutdown", {
 			sdkExited = true;
 		});
 		auto session = new CopilotSession(sdk, nativeId, "model", scratch.path);
+		__traits(getMember, session, "currentModel_") = "model";
+		__traits(getMember, session, "visionModels_") = ["model": true];
 		sdk.registerSession(nativeId, session);
 		runner.installControllableSession(tid, session, agent, profile, "");
 		auto controlListener = __traits(getMember, app.controlServer, "server");
@@ -574,6 +577,7 @@ SCRIPT"]), null, null, "copilot-shutdown", {
 		scope (exit) guard.cancel();
 		mcp.onClose = {
 			assert(liveAgentProcesses().length == 0);
+			assert(!app.taskList.publisher.hasPending);
 			drainedBeforeMcpClose = runner.sessionForTask(tid) is null
 				&& task.agentSessionId == nativeId;
 			guard.cancel();
@@ -1254,6 +1258,8 @@ unittest
 		app.onWebSocketDisconnected(ws.client, reason, type);
 		app.clientHub.unregister(ws.client);
 	};
+	app.seedCatalog();
+	runner.sessionForTaskLookups.clear();
 	app.onWebSocketAccepted(ws.client, "", WebSocketFeed.app, 999);
 	assert(ws.sent.length == 6);
 	assert(jsonParse!FrameHeader(ws.sent[5]).type == "notices_list");
@@ -1261,9 +1267,9 @@ unittest
 	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
 		assert(runner.sessionForTaskLookups[tid] == 7,
 			"Each task samples liveness for four partition plans and builds its row once");
-	app.taskList.broadcastTaskUpdate(1);
-	app.taskList.broadcastTaskUpdate(4);
-	app.taskList.broadcastTaskUpdate(3);
+	foreach (tid; [1, 4, 3])
+		app.tasks[tid].title = "Catalog update";
+	app.taskList.publisher.flush();
 
 	assert(ws.sent.length == 12);
 	assert(jsonParse!FrameHeader(ws.sent[0]).type == "server_status");
@@ -1300,7 +1306,7 @@ unittest
 	auto update = jsonParse!TaskUpdatedMessage(ws.sent[9]);
 	assert(update.type == "task_updated" && update.task.tid == 1);
 	assert(decodedCatalogCwd(update.task) == expectedCwds[1], ws.sent[9]);
-	foreach (index, tid; [4, 3])
+	foreach (index, tid; [3, 4])
 	{
 		auto frame = ws.sent[10 + index];
 		auto taskUpdate = jsonParse!TaskUpdatedMessage(frame);
@@ -1357,10 +1363,7 @@ unittest
 		assert(3 in directories && directories[3] is null);
 		assert(directories[4] == expectedCwds[4]);
 
-		app.taskList.broadcastTaskUpdate(3);
-		auto unavailableUpdate = jsonParse!TaskUpdatedMessage(ws.sent[$ - 1]);
-		assert(unavailableUpdate.task.tid == 3 && decodedCatalogCwd(unavailableUpdate.task) is null);
-		assert(ws.sent[$ - 1].canFind(`"effective_cwd":""`));
+		assert(toJson(app.taskList.buildCurrentTaskListRows([3], ws.client)[0]).canFind(`"effective_cwd":""`));
 		reloadAndCheckCwd("main", defsScratch.path, checkout, false);
 	}
 }
@@ -1559,17 +1562,17 @@ unittest
 				if (drainedPackets != mutationTurn)
 					return;
 				app.tasks[12].draft = "Listed task changed";
-				app.taskList.broadcastTaskUpdate(12);
+				app.taskList.catalogChanged(12);
 				app.tasks[21].draft = "Unlisted task changed";
-				app.taskList.broadcastTaskUpdate(21);
+				app.taskList.catalogChanged(21);
 				app.tasks[12].title = "Title changed after the upsert";
 				app.clientHub.broadcastTitleUpdate(12, app.tasks[12].title);
 				deleteTask(40);
 				deleteTask(31);
 				addTask(22, 20);
-				app.taskList.broadcastTaskUpdate(22);
+				app.taskList.catalogChanged(22);
 				app.tasks[20].archived = false;
-				app.taskList.broadcastTaskUpdate(20);
+				app.taskList.catalogChanged(20);
 			});
 		});
 		peer.client = app.clientHub.register(peer);

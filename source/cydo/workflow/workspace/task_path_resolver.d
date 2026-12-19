@@ -28,6 +28,7 @@ struct TaskPathResolverHost
 class TaskPathResolver
 {
 	private TaskPathResolverHost host_;
+	private alias EntryPoints = typeof(TaskPathResolverHost.entryPointsForProject);
 
 	this(TaskPathResolverHost host)
 	{
@@ -123,25 +124,35 @@ class TaskPathResolver
 		if (td.worktreeTid <= 0)
 			return null;
 
-		auto ownerTd = host_.getTask(td.worktreeTid);
-		enforce(ownerTd !is null, format!"Task %d references missing worktree owner task %d"(
+		auto owner = enforce(host_.getTask(td.worktreeTid), format!"Task %d references missing worktree owner task %d"(
 			td.tid, td.worktreeTid));
-		return worktreePathForTaskDir(taskDir(ownerTd));
+		return worktreePathForTaskDir(taskDir(owner));
 	}
 
-	string tryEffectiveCwd(const TaskData* td)
+	string tryEffectiveCwd(const TaskData* td, scope EntryPoints entries = null)
 	{
 		try
-			return effectiveCwd(td);
+			return resolveEffectiveCwd(td, entries is null ? host_.entryPointsForProject : entries);
 		catch (PromptConfigException)
 			return null;
 	}
 
 	string effectiveCwd(const TaskData* td)
 	{
+		return resolveEffectiveCwd(td, host_.entryPointsForProject);
+	}
+
+	private string resolveEffectiveCwd(const TaskData* td, scope EntryPoints entries)
+	{
+		auto placement = effectiveCwdPlacement(td);
+		return launchesInCheckout(placement, entries)
+			? workDirectory(placement) : placement.projectPath;
+	}
+
+	private const(TaskData)* effectiveCwdPlacement(const TaskData* td)
+	{
 		enforce(td !is null, "TaskData pointer must not be null");
-		auto placement = td.resource.isVirtual ? host_.getTask(ownerTid(*td, host_.getTask)) : td;
-		return launchesInCheckout(placement) ? workDirectory(placement) : placement.projectPath;
+		return td.resource.isVirtual ? host_.getTask(ownerTid(*td, host_.getTask)) : td;
 	}
 
 	string workDirectory(const TaskData* td)
@@ -152,12 +163,23 @@ class TaskPathResolver
 			: td.projectPath;
 	}
 
-	private bool launchesInCheckout(const TaskData* td)
+	private bool launchesInCheckout(const TaskData* td, scope EntryPoints entries)
 	{
 		if (!td.hasWorktree)
 			return false;
+		auto origin = checkoutOrigin(td);
+		if (origin.parentTid > 0)
+			return true;
+		if (origin.entryPoint.length == 0)
+			return false;
 
-		const(TaskData)* origin = td;
+		assert(entries !is null);
+		auto ep = entries(origin.projectPath).byName(origin.entryPoint);
+		return ep !is null && (ep.worktree == WorktreeMode.require || ep.worktree == WorktreeMode.fork);
+	}
+
+	private const(TaskData)* checkoutOrigin(const(TaskData)* origin)
+	{
 		while (origin.resource.isVirtual || isHistoryCopyRelation(origin.relationType))
 		{
 			auto parent = host_.getTask(origin.parentTid);
@@ -165,14 +187,7 @@ class TaskPathResolver
 				origin.tid, origin.parentTid));
 			origin = parent;
 		}
-		if (origin.parentTid > 0)
-			return true;
-		if (origin.entryPoint.length == 0)
-			return false;
-
-		assert(host_.entryPointsForProject !is null);
-		auto ep = host_.entryPointsForProject(origin.projectPath).byName(origin.entryPoint);
-		return ep !is null && (ep.worktree == WorktreeMode.require || ep.worktree == WorktreeMode.fork);
+		return origin;
 	}
 
 	static bool pathIsUnderRoot(string path, string root)

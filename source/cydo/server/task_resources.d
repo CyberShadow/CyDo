@@ -31,7 +31,7 @@ struct TaskResourcesHost
 	void delegate(ref TaskData td) configureHistoryDriver;
 	TaskHistoryResolution delegate(int tid) resolveTaskHistory;
 	void delegate(scope void delegate() work) withMutationTransaction;
-	void delegate(scope const(int)[] tids) broadcastTaskUpdates;
+	void delegate(scope const(int)[] tids) markResourceCatalogChanges;
 	string delegate(string subject, string body) makeTaskDiagnosticEventJson;
 }
 
@@ -492,7 +492,7 @@ final class TaskResources
 			auto tid = row.tid;
 			if (row.created)
 			{
-				auto task = TaskData(tid, ownerTask.workspace, ownerTask.projectPath);
+				auto task = TaskData(tid, ownerTask.workspace, ownerTask.projectPath, true);
 				task.agentName = ownerTask.agentName;
 				task.parentTid = row.parent;
 				task.resource = resource;
@@ -528,7 +528,12 @@ final class TaskResources
 			if (host.taskSessionRunner().attachResourceRoute(owner, tid))
 				host.historyPipeline().resourceRouteAttached(tid);
 		foreach (tid; updates)
+		{
 			host.historyPipeline().resolveResource(tid);
+			auto task = &this.task(tid);
+			if (task.catalogPending)
+				task.catalogPending = false;
+		}
 		foreach (refill; timestampRefills)
 		{
 			auto task = &this.task(refill.tid);
@@ -536,7 +541,7 @@ final class TaskResources
 			task.lastActive = refill.lastActive;
 			updates ~= refill.tid;
 		}
-		host.broadcastTaskUpdates(updates);
+		host.markResourceCatalogChanges(updates);
 		return tids;
 	}
 
@@ -558,7 +563,7 @@ final class TaskResources
 			if (!view.hostGone && host.taskSessionRunner().resourceSessionForTask(*task) is null)
 				host.historyPipeline().resourceHistoryStale(tid);
 		}
-		host.taskList.broadcastTaskUpdate(tid);
+		host.taskList.catalogChanged(tid);
 	}
 
 	void routeMirrorRows(int owner, TaskResource resource, string[] rows)
@@ -601,7 +606,7 @@ final class TaskResources
 			auto tids = (*resources).values;
 			foreach (tid; tids)
 				host.historyPipeline().resolveResource(tid);
-			host.broadcastTaskUpdates(tids);
+			host.markResourceCatalogChanges(tids);
 		}
 	}
 

@@ -186,8 +186,8 @@ private final class VirtualRouteHistoryFixture
 	GatedSubmissionFixture base;
 	RouteTestOwner ownerSession;
 	FakeRouteSession route;
-	TaskCapabilities[] childSnapshots;
 	int[] historyOperationUpdates;
+	size_t firstCatalogFrame;
 	HistoryEventPipeline pipeline;
 	TaskData* task;
 	Promise!DriverHistory[] reads;
@@ -204,6 +204,7 @@ private final class VirtualRouteHistoryFixture
 				return read;
 			});
 		auto app = base.app;
+		firstCatalogFrame = base.socket.sent.length;
 		const owner = base.tid;
 		const codex = ownerKind == OwnerKind.codex;
 		Agent agent = codex ? cast(Agent) new CodexAgent : new RouteTestAgent;
@@ -225,10 +226,10 @@ private final class VirtualRouteHistoryFixture
 		child.resourceNativeRun = NativeRunView(outcome: NativeRunOutcome.completed);
 		child.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state)));
 		app.tasks[tid] = move(child);
+		app.taskResources.indexLoaded();
 		task = app.lookupTask(tid);
 
 		pipeline = app.historyPipeline;
-		pipeline.host_.publishTaskSnapshot = (int) {};
 		pipeline.host_.resourceFeedActivity = (int) {};
 		// Keep the socket subscribed so it observes the installed generation.
 		pipeline.host_.resourceHistoryInvalidated = (int id, scope Client[], TaskReloadReason, string) {
@@ -251,7 +252,6 @@ private final class VirtualRouteHistoryFixture
 			persistNeedsAttention: (int, bool) {},
 			touchTask: (int) {},
 			persistLastActive: (int, long) {},
-			broadcastTaskUpdate: (int) {},
 		));
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: &app.lookupTask,
@@ -261,10 +261,9 @@ private final class VirtualRouteHistoryFixture
 			appendResourceEvent: &pipeline.appendLive,
 			broadcastHistoryOperations: (int id) { historyOperationUpdates ~= id; },
 			shuttingDown: () => false,
-			publishTaskSnapshot: (int id) {
-				if (id == tid)
-					childSnapshots ~= app.currentTaskCapabilities(*task);
-			},
+			catalogChanged: &app.taskList.catalogChanged,
+			resourceTids: &app.taskResources.tids,
+			pauseAvailabilityChanged: &app.schedulePauseAvailability,
 			openToolCalls: (int) {},
 			closeToolCalls: (int) {},
 			decideToolPermission: &app.workflowTools.decideToolPermission,
@@ -291,6 +290,21 @@ private final class VirtualRouteHistoryFixture
 			assert(pipeline.resolveResource(tid).requireAccess().isDriverServed);
 		syncSubscriptionGeneration();
 		before = base.socket.sent.length;
+	}
+
+	@property TaskCapabilities[] childSnapshots()
+	{
+		import cydo.protocol : TaskUpdatedMessage;
+		base.app.taskList.publisher.flush();
+		TaskCapabilities[] capabilities;
+		foreach (frame; base.socket.sent[firstCatalogFrame .. $])
+			if (jsonParse!TestPublicationProbe(frame).type == "task_updated")
+			{
+				auto row = jsonParse!TaskUpdatedMessage(frame).task;
+				if (row.tid == task.tid)
+					capabilities ~= row.capabilities;
+			}
+		return capabilities;
 	}
 
 	void syncSubscriptionGeneration()
@@ -736,9 +750,10 @@ unittest
 	drainNextTicks();
 
 	f.assertInstalled(2);
-	assert(f.frames.length == 2);
-	assert(f.itemAt(f.frames[0], 0).text == "loaded prefix");
-	f.assertReceipt(f.frames[1], 1);
+	auto events = f.historyFrames;
+	assert(events.length == 2);
+	assert(f.itemAt(events[0], 0).text == "loaded prefix");
+	f.assertReceipt(events[1], 1);
 }
 
 @("A resource read diagnostic preserves the deferred receipt")
@@ -750,17 +765,17 @@ unittest
 	f.appendReceipt();
 	f.route.emitEcho(f.prompt, f.nonce);
 	drainNextTicks();
-	assert(f.frames.length == 0);
+	assert(f.historyFrames.length == 0);
 	f.reads[0].reject(new Exception("driver read failed"));
 	drainNextTicks();
 
 	f.assertInstalled(2);
-	assert(f.frames.length == 2);
-	auto envelope = jsonParse!TaskEventSeqEnvelope(f.frames[0]);
+	assert(f.historyFrames.length == 2);
+	auto envelope = jsonParse!TaskEventSeqEnvelope(f.historyFrames[0]);
 	assert(envelope.tid == f.task.tid && envelope.seq == 0);
 	auto diagnostic = jsonParse!TaskDiagnosticEvent(envelope.event.json);
 	assert(diagnostic.body.canFind("driver read failed"));
-	f.assertReceipt(f.frames[1], 1);
+	f.assertReceipt(f.historyFrames[1], 1);
 }
 
 @("A missing resource still publishes the deferred receipt")
@@ -777,11 +792,11 @@ unittest
 
 	f.assertInstalled(1);
 	assert(f.task.resourceMissing && f.reads.length == 1);
-	assert(f.frames.length == 1);
-	f.assertReceipt(f.frames[0], 0);
+	assert(f.historyFrames.length == 1);
+	f.assertReceipt(f.historyFrames[0], 0);
 	f.reads[0].fulfill(f.prefix("stale prefix"));
 	drainNextTicks();
-	assert(f.frames.length == 1);
+	assert(f.historyFrames.length == 1);
 }
 
 @("A second resource reset carries the receipt into the replacement read")
@@ -797,14 +812,14 @@ unittest
 	assert(f.reads.length == 2);
 	f.reads[0].fulfill(f.prefix("stale prefix"));
 	drainNextTicks();
-	assert(!f.task.history.isLoaded && f.frames.length == 0);
+	assert(!f.task.history.isLoaded && f.historyFrames.length == 0);
 	f.reads[1].fulfill(f.prefix("replacement prefix"));
 	drainNextTicks();
 
 	f.assertInstalled(2);
-	assert(f.frames.length == 2);
-	assert(f.itemAt(f.frames[0], 0).text == "replacement prefix");
-	f.assertReceipt(f.frames[1], 1);
+	assert(f.historyFrames.length == 2);
+	assert(f.itemAt(f.historyFrames[0], 0).text == "replacement prefix");
+	f.assertReceipt(f.historyFrames[1], 1);
 }
 
 @("A buffered route echo follows the deferred receipt")
@@ -816,15 +831,16 @@ unittest
 	f.appendReceipt();
 	f.route.emitEcho(f.prompt, f.nonce);
 	drainNextTicks();
-	assert(f.frames.length == 0);
+	assert(f.historyFrames.length == 0);
 	f.reads[0].fulfill(f.prefix("loaded prefix"));
 	drainNextTicks();
 
 	f.assertInstalled(3);
-	assert(f.frames.length == 3);
-	assert(f.itemAt(f.frames[0], 0).text == "loaded prefix");
-	f.assertReceipt(f.frames[1], 1);
-	auto echo = f.itemAt(f.frames[2], 2);
+	auto historyFrames = f.historyFrames;
+	assert(historyFrames.length == 3);
+	assert(f.itemAt(historyFrames[0], 0).text == "loaded prefix");
+	f.assertReceipt(historyFrames[1], 1);
+	auto echo = f.itemAt(historyFrames[2], 2);
 	assert(echo.item_type == "user_message" && !echo.pending);
 	assert(echo.correlation_id == f.nonce && echo.content == [ContentBlock("text", f.prompt)]);
 }
@@ -839,21 +855,23 @@ unittest
 	f.pipeline.handleRequestHistory(f.base.socket.client, f.task.tid, 1);
 	f.route.emitEcho(f.prompt, f.nonce);
 	drainNextTicks();
-	assert(f.frames.length == 0);
+	assert(f.frames.length == f.publications("task_updated").length);
 	f.reads[0].fulfill(DriverHistory.init);
 	drainNextTicks();
 
 	f.assertInstalled(2);
-	assert(f.frames.length == 6);
-	auto start = jsonParse!TaskHistoryStartMessage(f.frames[1]);
+	auto frames = f.frames.filter!(frame => jsonParse!TestPublicationProbe(frame).type != "task_updated").array;
+	assert(frames.length == 6, toJson(f.frames));
+	assert(jsonParse!TestPublicationProbe(frames[0]).type == "task_details");
+	auto start = jsonParse!TaskHistoryStartMessage(frames[1]);
 	assert(start.type == "task_history_start" && start.tid == f.task.tid);
 	assert(start.total == 1 && start.window_start == 1 && start.history_length == 2);
-	assert(f.itemAt(f.frames[2], 1).correlation_id == f.nonce);
-	auto state = jsonParse!TaskStateMessage(f.frames[3]);
+	assert(f.itemAt(frames[2], 1).correlation_id == f.nonce);
+	auto state = jsonParse!TaskStateMessage(frames[3]);
 	assert(state.type == "task_state" && state.tid == f.task.tid);
-	auto end = jsonParse!TaskHistoryEndMessage(f.frames[4]);
+	auto end = jsonParse!TaskHistoryEndMessage(frames[4]);
 	assert(end.type == "task_history_end" && end.tid == f.task.tid);
-	f.assertReceipt(f.frames[5], 0);
+	f.assertReceipt(frames[5], 0);
 }
 
 @("A virtual history undo reload sends its anchor to a subscribed client")
@@ -903,6 +921,43 @@ unittest
 	auto admission = f.base.app.taskSessionRunner.admitTask(*f.task);
 	foreach (action; [TaskAction.send, TaskAction.draft, TaskAction.respond])
 		assert(admission.decide(action).admitted);
+}
+
+@("A Codex virtual history lease publishes the owner's Pause availability")
+unittest
+{
+	import cydo.protocol : TaskUpdatedMessage;
+
+	auto scratch = TestDir("vr");
+	auto f = new VirtualRouteHistoryFixture(scratch.path, OwnerKind.codex);
+	scope (exit) f.close();
+	auto app = f.base.app;
+	const owner = f.base.tid;
+	app.taskList.publisher.detailsFor(owner);
+
+	void assertOwnerPublication(size_t from, bool leased)
+	{
+		foreach_reverse (frame; f.base.socket.sent[from .. $])
+			if (jsonParse!TestPublicationProbe(frame).type == "task_updated")
+			{
+				auto update = jsonParse!TaskUpdatedMessage(frame);
+				if (update.task.tid == owner)
+				{
+					assert((update.details.pause_unavailable == "Fork or undo is in progress") == leased);
+					return;
+				}
+			}
+		assert(false, "The virtual history lease must mark the owner's catalog details");
+	}
+
+	auto start = f.base.socket.sent.length;
+	auto release = app.taskSessionRunner.beginHistoryOperation(f.task.tid);
+	drainNextTicks();
+	assertOwnerPublication(start, true);
+	start = f.base.socket.sent.length;
+	release();
+	drainNextTicks();
+	assertOwnerPublication(start, false);
 }
 
 @("Losing route input refuses virtual writes and publishes the child capabilities")
@@ -1103,8 +1158,9 @@ unittest
 	string decision;
 	f.route.raisePermission("t1").then((string value) { decision = value; }).ignoreResult();
 	drainNextTicks();
-	assert(decision is null && f.frames.length == 1);
-	auto prompt = jsonParse!PermissionPromptMessage(f.frames[0]);
+	auto prompts = f.publications("permission_prompt");
+	assert(decision is null && prompts.length == 1, toJson(f.frames));
+	auto prompt = jsonParse!PermissionPromptMessage(prompts[0]);
 	assert(prompt.type == "permission_prompt" && prompt.tid == f.task.tid && prompt.tool_use_id == "t1");
 	assert(f.task.hasPendingQuestion && !app.tasks[f.base.tid].hasPendingQuestion);
 
@@ -1155,8 +1211,9 @@ unittest
 	auto denied = jsonParse!PermissionDeny(decision);
 	assert(denied.behavior == "deny" && denied.message == "Task exited");
 	assert(!f.task.hasPendingQuestion && !f.task.needsAttention);
-	assert(f.frames.length == 2);
-	auto cleared = jsonParse!PermissionPromptClearedMessage(f.frames[1]);
+	auto prompts = f.publications("permission_prompt");
+	assert(prompts.length == 2, toJson(f.frames));
+	auto cleared = jsonParse!PermissionPromptClearedMessage(prompts[1]);
 	assert(cleared.type == "permission_prompt" && cleared.tid == f.task.tid && cleared.tool_use_id.json == "null");
 
 	auto replacement = new FakeRouteSession(f.ownerSession);
@@ -1166,6 +1223,7 @@ unittest
 	replacement.raisePermission("t1").then((string value) {
 		replacementDecision = value;
 	}).ignoreResult();
+	app.taskList.publisher.flush();
 	const beforeWithdrawal = f.frames.length;
 	f.route.withdraw("t1");
 	drainNextTicks();
@@ -1877,7 +1935,6 @@ unittest
 			persistNeedsAttention: (int, bool) {},
 			touchTask: (int) {},
 			persistLastActive: (int, long) {},
-			broadcastTaskUpdate: (int) {},
 		));
 		auto runner = app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: &app.lookupTask,
@@ -1890,7 +1947,7 @@ unittest
 			releaseResourceRuns: &app.taskResources.releaseRuns,
 			appendResourceEvent: (int tid, TranslatedEvent event) { childEvents[tid] ~= event; },
 			broadcastTask: (int tid, TranslatedEvent event) { assert(tid == owner); ownerEvents ~= event; },
-			publishTaskSnapshot: (int) {},
+			catalogChanged: (int) {},
 			broadcastHistoryOperations: (int) {},
 			startJsonlWatch: (int) {},
 			stopJsonlWatch: (int) {},
@@ -2175,4 +2232,71 @@ unittest
 	fixture.historyOperationUpdates = null;
 	replacement.idleChanged();
 	assert(!fixture.historyOperationUpdates.length);
+}
+
+@("Antigravity route attachment and detachment publish the child's Respond capability")
+unittest
+{
+	import std.format : format;
+
+	import cydo.agent.drivers.agy : AgyLifecycleFixture, assertAgyAttach;
+	import cydo.agent.drivers.agy_subagents : edgeDiscovery, readAgySubagentEdges;
+	import cydo.agent.drivers.agy_subagents_test : depthRoot, restoreAgyDepthFixture;
+	import cydo.foundation.client : TestClient;
+	import cydo.runtime.config : AgentConfig;
+	import cydo.server.app_test_support : CatalogPublicationModel, makeResourceTestApp;
+
+	auto scratch = TestDir("agy-route-catalog");
+	auto f = new AgyLifecycleFixture(scratch.path);
+	scope (exit) f.assertWritesComplete();
+	f.launch.nativeHistoryProfile.driver = AgentDriver.agy;
+	auto profile = f.launch.nativeHistoryProfile;
+	restoreAgyDepthFixture(profile.root);
+	auto app = makeResourceTestApp(scratch.path);
+	app.runtimeState.testConfig.agents["agy"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.agy, true));
+	app.runtimeState.testAgentsByName["agy"] = f.agent;
+	auto owner = app.createTask("local", null, "agy");
+	app.tasks[owner].agentSessionId = depthRoot;
+	app.persistence.setAgentSessionId(owner, depthRoot);
+	auto edge = readAgySubagentEdges(profile.root, depthRoot)[0];
+	auto tid = app.taskResources.allocate(owner, [edgeDiscovery(edge, depthRoot)])[0];
+	auto child = app.lookupTask(tid);
+	auto runner = app.taskSessionRunner;
+	f.start();
+	runner.bindResourceTestOwner(owner, f.session, f.agent, profile);
+	drainNextTicks();
+	f.reply(format(`{"sessionId":"%s"}`, depthRoot));
+
+	app.seedCatalog();
+	auto socket = new TestClient;
+	app.clientHub.add(socket);
+	scope (exit) app.clientHub.remove(socket);
+	CatalogPublicationModel model;
+	foreach (row; app.taskList.buildCurrentTaskListRows(app.tasks.keys, socket))
+		model.rows[row.tid] = row;
+	assert(!model.rows[tid].capabilities.respond);
+
+	void reconcile(string mutation, bool canRespond)
+	{
+		drainNextTicks();
+		foreach (frame; socket.sent)
+			model.replay(frame);
+		socket.sent = null;
+		model.assertMatches(app.taskList.buildCurrentTaskListRows(app.tasks.keys, socket), mutation);
+		assert(model.rows[tid].capabilities.respond == canRespond, mutation);
+	}
+
+	assert(runner.attachResourceRoute(owner, tid));
+	assertAgyAttach(f, child.resource.id);
+	reconcile("Agy route attached", true);
+	f.reply();
+
+	runner.resourceSessionForTask(*child).end(EndMode.finishTurn);
+	reconcile("Agy route detached", false);
+	assert(runner.resourceSessionForTask(*child) is null && f.session.alive);
+
+	f.session.end(EndMode.finishTurn);
+	f.reply();
+	assert(f.server.dead);
+	f.assertLeaseFree();
 }

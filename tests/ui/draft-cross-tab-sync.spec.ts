@@ -1156,6 +1156,15 @@ test("an active task sender adopts a later peer update", async ({
     peerSenderStart,
     peerReceiverStart,
   );
+  const row = observerA
+    .inbound("task_updated", { tid, since: peerReceiverStart })
+    .find((control) => control.frame.task?.draft === textB);
+  const peerDraft = observerA
+    .inbound("draft_updated", { tid, since: peerReceiverStart })
+    .find((control) => control.frame.text === textB);
+  expect(row).toBeDefined();
+  expect(peerDraft).toBeDefined();
+  expect(row!.sequence).toBeLessThan(peerDraft!.sequence);
   await expect(inputA).toHaveValue(textB);
 
   const finalSenderStart = observerA.mark();

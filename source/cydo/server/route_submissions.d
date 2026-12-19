@@ -15,7 +15,7 @@ struct RouteSubmissionsHost
 	TaskSessionRunner delegate() taskSessionRunner;
 	HistoryEventPipeline delegate() historyPipeline;
 	void delegate(int tid) touchAndPersistLastActive;
-	void delegate(int tid) broadcastTaskUpdate;
+	void delegate(int tid) catalogChanged;
 	void delegate(Exception error) failFast;
 }
 
@@ -33,7 +33,7 @@ final class RouteSubmissions
 		auto result = new Promise!SubmissionOutcome;
 		dispatch(tid, nonce, blocks, (SubmissionOutcome outcome) {
 			if (outcome.rejection is null)
-				host_.broadcastTaskUpdate(tid);
+				host_.catalogChanged(tid);
 			result.fulfill(outcome);
 		});
 		return result;

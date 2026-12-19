@@ -4096,7 +4096,7 @@ version (unittest) package(cydo) string copilotFirstPromptReplyForTest(CopilotSe
 }
 
 version (unittest) package(cydo) CopilotSession makeCopilotSubmissionSessionForTest(
-	out void delegate() echo, out void delegate() reply)
+	out void delegate() echo, out void delegate() reply, bool ready = true)
 {
 	auto connection = new TestCopilotConnection;
 	auto server = makeTestSdkProcess(connection, false, false);
@@ -4104,7 +4104,8 @@ version (unittest) package(cydo) CopilotSession makeCopilotSubmissionSessionForT
 	server.registerSession("shrink", session);
 	session.currentModel_ = "model";
 	session.visionModels_ = ["model": true];
-	session.onSessionStarted("model", "/work");
+	if (ready)
+		session.onSessionStarted("model", "/work");
 	echo = {
 		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"shrink","event":{"id":"native","timestamp":"2026-07-24T00:00:01Z","type":"user.message","data":{"content":"prompt"}}}}`);
 	};

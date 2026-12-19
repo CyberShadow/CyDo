@@ -480,7 +480,7 @@ private auto outboxTestRunner(GatedSubmissionFixture fixture, Agent agent,
 			return select(task);
 		};
 	}
-	host.publishTaskSnapshot = &app.outbox.lifecycleChanged;
+	host.catalogChanged = &app.outbox.lifecycleChanged;
 	host.taskLaunchFailed = &app.outbox.launchFailed;
 	host.taskStopRequested = &app.outbox.stopRequested;
 	host.sessionRemoving = &app.outbox.sessionRemoving;
@@ -878,6 +878,7 @@ unittest
 		final switch (blocker)
 		{
 		case Blocker.pause:
+			fixture.session.frozenForTest = true;
 			task.paused = true;
 			reason = "Task is paused";
 			break;
@@ -1209,6 +1210,7 @@ private void checkLifecycleBoundary(LifecycleBoundary boundary)
 		app.outbox.lifecycleChanged(tid);
 		onNextTick(socketManager, {
 			grantQueued = task.outboxLifecycle.wakePending && task.processQueue.alivePending;
+			fixture.session.frozenForTest = true;
 			task.paused = true;
 		});
 		drainNextTicks();

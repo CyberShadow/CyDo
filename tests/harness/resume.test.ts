@@ -1402,13 +1402,15 @@ harnessTest(
         const task = client.tasks.get(tid);
         return task?.serverDraft === followUp && matchesRefusal(task.error ?? "");
       });
-      const returned = client.frames.slice(reopenCursor).filter(
-        (frame) =>
-          "type" in frame &&
-          frame.type === "draft_updated" &&
-          frame.tid === tid &&
-          frame.op === "return",
-      );
+      const returned = client.frames
+        .slice(reopenCursor)
+        .filter(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "draft_updated" &&
+            frame.tid === tid &&
+            frame.op === "return",
+        );
       assert.equal(returned.length, 1);
       const reloadCursor = client.frames.length;
       await client.reloadHistory(tid);
@@ -1441,5 +1443,51 @@ harnessTest(
     client.closeStdin(tid);
     const exit = await client.waitFor("reopened process exit", reopenedExit);
     assert.equal(exit.code, 0);
+  },
+);
+
+harnessTest(
+  "correlated Resume follows the started catalog row",
+  {},
+  async ({ client, agentType }) => {
+    const tid = await client.createTask(agentType, 'Please reply with "Done."');
+    await client.waitFor("assistant reply", () =>
+      client.tasks
+        .get(tid)
+        ?.messages.some((message) => message.type === "result"),
+    );
+    await client.waitForTurnIdle(tid);
+    client.closeStdin(tid);
+    await client.waitFor("stopped resumable session", () => {
+      const task = client.tasks.get(tid);
+      return task?.resumable && !task.alive;
+    });
+
+    const start = client.frames.length;
+    const correlation_id = crypto.randomUUID();
+    client.send({ type: "resume", tid, correlation_id });
+    const result = await client.waitFor("Resume result", () =>
+      client.frames
+        .slice(start)
+        .find(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "task_write_result" &&
+            frame.tid === tid &&
+            frame.correlation_id === correlation_id,
+        ),
+    );
+    assert.ok("type" in result && result.type === "task_write_result");
+    assert.equal(result.error, undefined);
+    const frames = client.frames.slice(start);
+    const row = frames.findIndex(
+      (frame) =>
+        "type" in frame &&
+        frame.type === "task_updated" &&
+        frame.task.tid === tid &&
+        frame.task.alive &&
+        frame.task.status === "alive",
+    );
+    assert.ok(row >= 0 && row < frames.indexOf(result));
   },
 );

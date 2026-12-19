@@ -215,11 +215,16 @@ unittest
 	app.taskSessionRunner.host_.agentForTask = &app.agentForTask;
 
 	app.runtimeState.testAgentsByName["target"] = app.runtimeState.registeredAgent("claude");
-	auto before = app.capturePublishedTaskConfig();
-	assert(before[fixture.tid].usageAgent == "claude");
+	app.taskList.publisher.taskChangedAll();
+	app.taskList.publisher.flush();
+	fixture.base.socket.sent = null;
+	auto rows = app.taskList.buildCurrentTaskListRows([fixture.tid], fixture.base.socket.client);
+	assert(rows[0].usage_agent == "claude");
+	auto beforeModel = rows[0].usage_model;
 	fixture.task.agentName = "target";
-	assert(app.taskSessionRunner.usageModelForTask(fixture.tid) == before[fixture.tid].usageModel);
-	app.publishTaskConfigChanges(before);
+	assert(app.taskSessionRunner.usageModelForTask(fixture.tid) == beforeModel);
+	app.taskList.publisher.taskChangedAll();
+	app.taskList.publisher.flush();
 
 	assert(fixture.base.socket.sent.length == 1);
 	auto update = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]);
@@ -394,7 +399,6 @@ unittest
 		},
 		makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
 		broadcastTaskCreated: (TaskCreatedMessage) {},
-		broadcastTaskUpdate: (int) {},
 		broadcastFocusHint: (int, int) {},
 	));
 	app.runtimeState.testConfig.workspaces = [];
@@ -419,6 +423,54 @@ unittest
 
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: WsRequestType.fork_task, tid: tid, anchor: "M"));
 	assert(readText(destination.path) == complete.replace(`"sessionId":"source"`, `"sessionId":"child"`));
+}
+
+@("Correlated Resume publishes the started row before acknowledging the client")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(scratch.path);
+
+	auto app = fixture.app;
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: &app.lookupTask,
+		shuttingDown: () => false,
+	));
+	const tid = fixture.tid;
+	auto runner = new GatedSubmissionRunner(app, fixture.session, true,
+		TaskSessionRunnerHost(catalogChanged: &app.taskList.catalogChanged));
+	app.taskSessionRunner = runner;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	task.agentSessionId = "resumable-session";
+	task.status = TaskStatus.completed;
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
+	app.taskList.publisher.flush();
+	fixture.socket.sent = null;
+
+	auto request = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "resume");
+	app.handleWsMessage(fixture.socket.client, toJson(request));
+	drainNextTicks();
+
+	bool started;
+	foreach (frame; fixture.socket.sent)
+	{
+		auto kind = jsonParse!TestPublicationProbe(frame).type;
+		if (kind == "task_updated")
+		{
+			auto row = jsonParse!TaskUpdatedMessage(frame).task;
+			started |= row.tid == tid && row.alive && row.status == TaskStatus.alive;
+		}
+		else if (kind == "task_write_result")
+		{
+			assert(started, "Resume acknowledgement preceded the started catalog row");
+			assertTaskWriteResult(frame, request);
+			return;
+		}
+	}
+	assert(false, "Missing correlated Resume acknowledgement");
 }
 
 @("Resume refuses a stopped task outside configured workspace roots")
@@ -475,7 +527,7 @@ unittest
 	auto host = TaskSessionRunnerHost(getTask: (int id) => id in app.tasks,
 		taskTypeCatalog: app.taskTypeCatalog);
 	configureControllableSessionHost(host, agent);
-	host.publishTaskSnapshot = &app.taskList.broadcastTaskUpdate;
+	host.catalogChanged = &app.taskList.catalogChanged;
 
 	auto runner = makeTestTaskSessionRunner(host);
 	app.taskSessionRunner = runner;
@@ -483,14 +535,19 @@ unittest
 	auto peer = new FakePi(SessionConfig.init, buildPath(scratch.path, "fresh.jsonl"));
 	runner.installControllableSession(tid, peer.session, agent,
 		NativeHistoryProfile(AgentDriver.pi, scratch.path), null);
+	assert(app.taskList.publisher.detailsFor(tid).input_state == "starting");
+	fixture.socket.sent = null;
 	peer.finishStartup();
+	app.taskList.publisher.flush();
 	peer.session.interrupt();
+	app.taskList.publisher.flush();
 	peer.reply("abort");
+	app.taskList.publisher.flush();
 
 	string[] observed;
 	foreach (frame; fixture.socket.sent)
 		observed ~= jsonParse!TaskUpdatedMessage(frame).details.input_state;
-	assert(observed == ["starting", "ready", "busy", "ready"], toJson(observed));
+	assert(observed == ["ready", "busy", "ready"], toJson(observed));
 }
 
 @("a connected client sees busy as soon as the runner queues Dead")
@@ -505,19 +562,19 @@ unittest
 		auto tid = fixture.tid;
 		auto task = &app.tasks[tid];
 		auto runner = new GatedSubmissionRunner(app, fixture.session, false,
-			TaskSessionRunnerHost(publishTaskSnapshot: &app.taskList.broadcastTaskUpdate));
+			TaskSessionRunnerHost(catalogChanged: &app.taskList.catalogChanged));
 		app.taskSessionRunner = runner;
 		auto stopped = new Promise!ProcessState;
 		task.installProcessQueue(new TaskProcessQueue((ProcessState) => stopped, ProcessState.Alive));
 
-		app.taskList.broadcastTaskUpdate(tid);
-		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).details.input_state == "ready");
+		assert(app.taskList.publisher.detailsFor(tid).input_state == "ready");
 		bool granted;
 		void onGrant() { granted = true; }
 		auto request = waitOnly ? runner.waitForTaskExit(tid, &onGrant) : runner.requestDead(tid, &onGrant);
 		request.ignoreResult();
 		assert(task.processQueue.deadPending && !task.ending && !granted);
 		assert(fixture.session.inputState == InputState.ready);
+		app.taskList.publisher.flush();
 		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).details.input_state == "busy");
 
 		app.taskSessionRunner = new GatedSubmissionRunner(app, null);
@@ -539,9 +596,10 @@ unittest
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, false,
-		TaskSessionRunnerHost(publishTaskSnapshot: &app.taskList.broadcastTaskUpdate));
-	app.taskList.broadcastTaskUpdate(tid);
-	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.isProcessing);
+		TaskSessionRunnerHost(catalogChanged: &app.taskList.catalogChanged));
+	auto row = app.taskList.buildCurrentTaskListRows([tid], fixture.socket.client)[0];
+	assert(!row.isProcessing);
+	app.taskList.publisher.flush();
 	fixture.socket.sent = null;
 
 	app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, tid,
@@ -599,7 +657,7 @@ unittest
 	auto task = &app.tasks[tid];
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int id) => id == tid ? task : null,
-		publishTaskSnapshot: (int id) { assert(id == tid); },
+		catalogChanged: (int id) { assert(id == tid); },
 		shuttingDown: () => true,
 	));
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
@@ -991,6 +1049,7 @@ YAML");
 		bool publishes = true)
 	{
 		auto before = app.persistence.loadTasks()[0];
+		app.taskList.publisher.detailsFor(task.tid);
 		fixture.socket.sent = null;
 		app.handleWsMessage(fixture.socket.client, toJson(msg));
 		assert(fixture.socket.sent.length == (errorPart.length || !publishes ? 1 : 2),
@@ -1126,6 +1185,7 @@ YAML");
 	task.status = TaskStatus.completed;
 	auto stoppedAgentChange = WsMessage(type: WsRequestType.set_agent_name, tid: task.tid,
 		agent_name: "limited", correlation_id: "stopped-restricted-agent");
+	app.taskList.publisher.flush();
 	fixture.socket.sent = null;
 	app.handleWsMessage(fixture.socket.client, toJson(stoppedAgentChange));
 	assert(fixture.socket.sent.length == 1);
@@ -1150,8 +1210,8 @@ unittest
 
 	app.handlePromoteTaskMsg(socket.client, WsMessage(type: WsRequestType.promote_task, tid: tid, workspace: "missing"));
 	assert(socket.sent.length == 2, toJson(socket.sent));
-	auto error = jsonParse!ErrorMessage(socket.sent[0]);
-	auto update = jsonParse!TaskUpdatedMessage(socket.sent[1]);
+	auto error = jsonParse!ErrorMessage(socket.sent[1]);
+	auto update = jsonParse!TaskUpdatedMessage(socket.sent[0]);
 	assert(update.task.tid == tid && update.details.import_workspaces.get.length == 0);
 	assert(error.tid == tid && error.message == outsideWorkspaceReason);
 	assert(app.tasks[tid].status == TaskStatus.importable && app.persistence.loadTasks() == rows);
@@ -1179,6 +1239,7 @@ unittest // A native session cannot switch to a pool. A draft can, without selec
 	// A reload can reinterpret the stored name of a task with native history.
 	fixture.task.agentName = "pool";
 	fixture.app.persistence.setAgentName(fixture.tid, "pool");
+	fixture.app.taskList.publisher.flush();
 	fixture.base.socket.sent = null;
 	fixture.send(request);
 	assert(fixture.base.socket.sent.length == 1);
@@ -1229,6 +1290,7 @@ unittest
 	configureTestPool(fixture, PoolStrategy.round_robin);
 	auto app = fixture.app;
 	auto tid = app.createTask("local", scratch.path, "pool");
+	app.taskList.publisher.flush();
 	auto before = app.persistence.loadTasks();
 	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "pool-override",
 		overrides: TaskOverrides(effort: Nullable!string("high")));
@@ -1252,6 +1314,7 @@ unittest
 	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	configureTestPool(fixture, PoolStrategy.round_robin);
 	auto tid = fixture.app.createTask("local", scratch.path, "pool");
+	fixture.app.taskList.publisher.flush();
 	fixture.base.socket.sent = null;
 	fixture.send(WsMessage(type: WsRequestType.request_task_prompts, tid: tid, content: JSONFragment(toJson("hello"))));
 	assert(fixture.base.socket.sent.length == 1);
@@ -1427,9 +1490,11 @@ private void configurePoolSubmission(GatedSubmissionFixture fixture, string root
 	app.taskSessionRunner = runner;
 }
 
-@("Sealing a pool draft persists and publishes its leaf before launch preflight")
+@("Sealing a pool draft persists its leaf before preflight and publishes it before a refusal")
 unittest
 {
+	import std.algorithm : countUntil;
+
 	auto scratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
@@ -1441,15 +1506,8 @@ unittest
 	runner.onPreflight = (int tid) {
 		assert(tid == task.tid && task.agentName == "developer-prompt");
 		assert(app.persistence.loadTasks()[0].agentName == "developer-prompt");
-		size_t leafPublications;
-		foreach (payload; fixture.socket.sent)
-			if (jsonParse!TestPublicationProbe(payload).type == "task_updated")
-			{
-				auto update = jsonParse!TaskUpdatedMessage(payload).task;
-				if (update.tid == tid && update.agent_name == "developer-prompt" && !update.alive)
-					++leafPublications;
-			}
-		assert(leafPublications == (preflights == 0 ? 1 : 0));
+		if (preflights == 0)
+			assert(app.taskList.publisher.hasPending);
 		++preflights;
 		throw new Exception("Controlled preflight refusal");
 	};
@@ -1461,6 +1519,19 @@ unittest
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		drainNextTicks();
 		assert(task.status == TaskStatus.pending && task.outbox.length == 0);
+		if (preflights == 1)
+		{
+			auto leaf = fixture.socket.sent.countUntil!((payload) {
+				if (jsonParse!TestPublicationProbe(payload).type != "task_updated")
+					return false;
+				auto row = jsonParse!TaskUpdatedMessage(payload).task;
+				return row.tid == task.tid && row.agent_name == "developer-prompt" && !row.alive;
+			});
+			auto refusal = fixture.socket.sent.countUntil!(payload =>
+				jsonParse!TestPublicationProbe(payload).type != "task_updated"
+					&& payload.canFind("Controlled preflight refusal"));
+			assert(leaf >= 0 && refusal > leaf, toJson(fixture.socket.sent));
+		}
 	}
 	assert(preflights == 2 && fixture.session.sendCalls == 0);
 	assert(app.runtimeState.poolAllocator.allocate("pool", null, 0) == "test");
@@ -1684,6 +1755,7 @@ unittest
 	assert(fixture.app.taskAgent(fixture.task).name.state == TaskAgentState.unallocatedPool);
 
 	auto poolRequest = fixture.changeAgent("other-pool");
+	fixture.app.taskList.publisher.flush();
 	fixture.base.socket.sent = null;
 	fixture.send(poolRequest);
 	assert(fixture.base.socket.sent.length == 1);
@@ -2036,7 +2108,7 @@ unittest
 		releaseResourceRuns: &app.taskResources.releaseRuns,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		catalogChanged: &app.taskList.catalogChanged,
 		broadcastHistoryOperations: (int tid) {},
 		shuttingDown: () => false,
 	));
@@ -2052,7 +2124,6 @@ unittest
 		tryTaskDir: (int tid, string workspace, string projectPath) => "",
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: (int tid, bool archived) { writes ~= tuple(tid, archived); },
-		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		sendAsyncError: (Client, int tid, string message) { errors ~= tuple(tid, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
@@ -2120,7 +2191,7 @@ unittest
 		discoverResource: &app.taskResources.discoverLive,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		catalogChanged: &app.taskList.catalogChanged,
 		shuttingDown: () => false,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
@@ -2133,7 +2204,6 @@ unittest
 		tryTaskDir: (int tid, string workspace, string projectPath) => "",
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: &app.persistence.setArchived,
-		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		sendAsyncError: (Client, int tid, string message) { refusals ~= message; },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
@@ -2193,7 +2263,9 @@ unittest
 		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
+		catalogChanged: &app.taskList.catalogChanged,
 		shuttingDown: () => false,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
@@ -2237,10 +2309,12 @@ unittest
 		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 		discoverResource: &app.taskResources.discoverLive,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		catalogChanged: &app.taskList.catalogChanged,
 		shuttingDown: () => false,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
@@ -2323,7 +2397,7 @@ unittest
 		currentConfig: () => &app.runtimeState.testConfig(),
 		currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
 		taskTypeCatalog: app.taskTypeCatalog,
-		publishTaskSnapshot: (int) {},
+		catalogChanged: (int) {},
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent, profile);
 
@@ -2402,9 +2476,9 @@ unittest
 			assert(id == forkTid && reason == TaskReloadReason.history_lineage && anchor is null);
 		},
 		broadcastTaskCreated: (TaskCreatedMessage) {},
-		broadcastTaskUpdate: (int) {},
 		broadcastFocusHint: (int, int) {},
 	));
+	app.taskList.publisher.flush();
 	auto before = fixture.socket.sent.length;
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(tid: tid, anchor: "through:first"));
 	drainNextTicks();
@@ -2415,6 +2489,9 @@ unittest
 	probe.fulfill(LaunchGitProbes.init);
 	drainNextTicks();
 	assert(historyReady !is null);
+	app.taskList.publisher.taskChangedAll();
+	app.taskList.publisher.flush();
+	before = fixture.socket.sent.length;
 	historyReady();
 	assert(fixture.socket.sent.length == before + 1);
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
@@ -2425,6 +2502,8 @@ unittest
 	assert(historyResolutions == 1);
 
 	app.runtimeState.testConfig.agents["test"].sandbox.env["CODEX_HOME"] = root;
+	app.taskList.publisher.taskChangedAll();
+	app.taskList.publisher.flush();
 	historyReady = null;
 	probe = new Promise!LaunchGitProbes;
 	before = fixture.socket.sent.length;
@@ -2478,7 +2557,7 @@ unittest
 		discoverResource: &app.taskResources.discoverLive,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		catalogChanged: &app.taskList.catalogChanged,
 		shuttingDown: () => false,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
@@ -2489,7 +2568,6 @@ unittest
 		tryTaskDir: (int tid, string workspace, string projectPath) => "",
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: &app.persistence.setArchived,
-		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		sendAsyncError: &app.sendAsyncArchiveError,
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
@@ -2555,8 +2633,10 @@ unittest
 		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 		discoverResource: &app.taskResources.discoverLive,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		catalogChanged: &app.taskList.catalogChanged,
 		shuttingDown: () => false,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, session, agent,
@@ -2628,10 +2708,12 @@ unittest
 		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 		discoverResource: &app.taskResources.discoverLive,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
-		publishTaskSnapshot: (int) {},
+		catalogChanged: (int) {},
 		shuttingDown: () => false,
 	));
 	auto tid = app.taskResources.allocate(owner, [discovery])[0];
@@ -2696,7 +2778,7 @@ unittest
 		discoverResource: &app.taskResources.discoverLive,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,
-		publishTaskSnapshot: (int) {},
+		catalogChanged: (int) {},
 		shuttingDown: () => false,
 	));
 	auto tid = app.taskResources.allocate(owner, [discovery])[0];
@@ -2761,9 +2843,11 @@ unittest
 		resourceTids: &app.taskResources.tids,
 		applyNativeRun: &app.taskResources.applyNativeRun,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 		closeToolCalls: (int) {},
 		broadcastHistoryOperations: (int) {},
-		publishTaskSnapshot: (int) {},
+		catalogChanged: (int) {},
 		shuttingDown: () => false,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, session, agent, profile);
@@ -2815,6 +2899,8 @@ unittest
 			app.runtimeState.testConfig.agents.pools["claude"] = AgentPoolConfig(null, PoolSpec(["test"], PoolStrategy.round_robin));
 		auto reason = app.taskAgent(task).name.unavailable;
 		assert(reason.length > 0);
+		app.taskList.publisher.taskChangedAll();
+		app.taskList.publisher.flush();
 		foreach (command; ["permission_prompt_response", "permission_prompt_cancel_timeout"])
 		{
 			auto first = fixture.socket.sent.length;
@@ -2877,7 +2963,6 @@ unittest
 		prepareHistoryForkDestination: &app.prepareHistoryForkDestination,
 		makeProcessQueueSF: &app.makeProcessQueueSF,
 		broadcastTaskCreated: (TaskCreatedMessage) {},
-		broadcastTaskUpdate: (int) {},
 		broadcastFocusHint: (int, int) {},
 	));
 	string anchor;
@@ -2952,7 +3037,8 @@ unittest
 @("task admission: projection, gate and handler inputs agree for every action")
 unittest
 {
-	import std.algorithm : canFind, sort;
+	import std.algorithm : canFind, filter, sort;
+	import std.array : array;
 	import std.conv : text;
 	import std.file : readText;
 	import std.format : format;
@@ -3363,10 +3449,11 @@ unittest
 					auto expectedError = mapped
 						? (message ? "Stop the session before editing messages" : "Stop the session before editing events")
 						: (message ? "Message UUID not found in history" : "Seq out of range or no raw source");
-					assert(fixture.socket.sent.length == 1, context ~ ": " ~ text(fixture.socket.sent));
-					auto error = jsonParse!ErrorMessage(fixture.socket.sent[0]);
+					auto replies = fixture.socket.sent.filter!(frame => jsonParse!TestPublicationProbe(frame).type != "task_updated").array;
+					assert(replies.length == 1, context ~ ": " ~ text(fixture.socket.sent));
+					auto error = jsonParse!ErrorMessage(replies[0]);
 					assert(error.type == "error" && error.tid == tid && error.message == expectedError,
-						context ~ ": " ~ fixture.socket.sent[0]);
+						context ~ ": " ~ replies[0]);
 					assert(handlerDecisions.length == (mapped ? 0 : 1), context);
 				}
 				if (action == A.fork || action == A.undo || (isEdit && !mapped))
@@ -3422,7 +3509,6 @@ unittest
 		resolveTaskHistory: (int tid) => TaskHistoryResolution.access(
 			HistoryAccess(agent, profile, app.tasks[owner].agentSessionId, path)),
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
-		publishTaskSnapshot: (int) {},
 		broadcastHistoryOperations: (int) {},
 		subscribers: (int) => cast(Client[]) null,
 	));

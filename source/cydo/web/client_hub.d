@@ -165,6 +165,11 @@ class ClientHub
 	void sendAttention(Data payload)
 	{
 		if (beforeSend) beforeSend();
+		publishAttention(payload);
+	}
+
+	package void publishAttention(Data payload)
+	{
 		foreach (ws; attentionClients)
 			emit(ws, payload);
 	}
@@ -413,6 +418,11 @@ class ClientHub
 		foreach (ws; clients)
 			if (!excluded.canFind(ws))
 				emit(ws, data);
+	}
+
+	package void publishCatalog(string payload)
+	{
+		broadcastFrame(payload, null);
 	}
 
 	bool hasSubscribers(int tid)

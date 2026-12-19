@@ -100,6 +100,7 @@ struct DiscoveryServiceHost
 	ImportableReconciliationCommit delegate(ulong scanGeneration,
 		ImportableTaskSpec[] desired)
 		reconcileImportableTasks;
+	void delegate() workspaceMembershipChanged;
 	void delegate(WorkspaceInfo[] workspaces) broadcastWorkspaces;
 	void delegate(bool active) broadcastScanStatus;
 	void delegate() workspacesDiscovered;
@@ -705,6 +706,8 @@ private:
 			.filter!(wi => wi.name != "" || wi.projects.length > 0)
 			.array;
 		injectVirtualProjects(discoveryWorkspaces_, host_.snapshotTasks());
+		if (host_.workspaceMembershipChanged)
+			host_.workspaceMembershipChanged();
 	}
 
 	void injectVirtualProjects(const(WorkspaceConfig)[] workspaces, DiscoveryTaskSnapshot[int] tasks)

@@ -91,7 +91,8 @@ export class HarnessClient {
   private historyRequests = this.createHistoryRequests();
   private readonly heldHistoryReloads = new Map<number, boolean>();
   private readonly createdTasks = new Map<string, number>();
-  private readonly ownOutboxItems = new Set<string>();
+  // An owned item has no task ID until its seal appears in an outbox receipt.
+  private readonly ownOutboxItems = new Map<string, number | undefined>();
   private readonly pendingSeals = new Map<number, Promise<void>>();
   private failure?: Error;
   onTaskEvent?: (tid: number, event: TaskEventEnvelope["event"]) => void;
@@ -244,10 +245,14 @@ export class HarnessClient {
       if (this.historyRequests.isDeleted(msg.tid)) return;
     }
     if (msg.type === "draft_updated" && msg.outbox) {
-      for (const { id } of this.tasks.get(msg.tid)?.outbox ?? []) {
-        if (msg.outbox.some((item) => item.id === id)) continue;
-        if (this.ownOutboxItems.delete(id) && msg.op === "return")
-          this.failure ??= new Error(msg.reason);
+      const remaining = new Set(msg.outbox.map(({ id }) => id));
+      for (const [id, tid] of this.ownOutboxItems) {
+        if (remaining.has(id)) {
+          this.ownOutboxItems.set(id, msg.tid);
+        } else if (tid === msg.tid) {
+          this.ownOutboxItems.delete(id);
+          if (msg.op === "return") this.failure ??= new Error(msg.reason);
+        }
       }
     }
     this.model.applyControl(msg);
@@ -570,7 +575,7 @@ export class HarnessClient {
         throw new Error("Expected an uploaded draft image");
       return attachment.id;
     });
-    this.ownOutboxItems.add(itemId);
+    this.ownOutboxItems.set(itemId, undefined);
     void this.sealMessage(tid, itemId, text, images).catch((error: unknown) => {
       this.ownOutboxItems.delete(itemId);
       this.failure ??=

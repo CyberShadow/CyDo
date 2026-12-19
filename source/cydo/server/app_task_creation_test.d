@@ -278,6 +278,7 @@ EOS");
 	{
 		app.tasks[tid].firstSubmissionAccepted = true;
 		app.tasks[tid].status = TaskStatus.completed;
+		app.taskList.publisher.flush();
 		send(WsMessage(type: WsRequestType.request_task_settings, tid: tid));
 		assert(fixture.base.socket.sent.length == 1);
 		auto settings = jsonParse!TaskSettingsMessage(fixture.base.socket.sent[0]);
@@ -331,6 +332,7 @@ EOS";
 
 	write(defs, catalog ~ "    workspaces: [other]\n");
 	app.taskTypeCatalog.reloadGlobal();
+	app.taskList.publisher.flush();
 	fixture.base.socket.sent = null;
 	fixture.send(WsMessage(type: WsRequestType.request_task_settings, tid: task.tid));
 	auto settings = jsonParse!TaskSettingsMessage(fixture.base.socket.sent[0]);
@@ -474,6 +476,7 @@ unittest
 	foreach (agentName; ["test", "claude"])
 	{
 		task.agentName = agentName;
+		app.taskList.publisher.flush();
 		fixture.socket.sent = null;
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assert(fixture.socket.sent.length == 1);
@@ -588,7 +591,7 @@ private final class FirstSendWorktreeFixture
 			tryTaskDir: &app.taskPathResolver.tryResolveTaskDir,
 			updateTaskState: &app.updateArchiveTaskState,
 			persistArchived: &app.persistence.setArchived,
-			broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
+
 			sendError: &app.sendAsyncArchiveError,
 			sendAsyncError: &app.sendAsyncArchiveError,
 			markArchiveQueued: &app.markArchiveQueued,
@@ -1293,9 +1296,6 @@ unittest
 		persistNeedsAttention: (int lookupTid, bool needsAttention) {
 			fixture.app.persistence.setNeedsAttention(lookupTid, needsAttention);
 		},
-		publishSnapshot: (int lookupTid) {
-			fixture.app.taskList.broadcastTaskUpdate(lookupTid);
-		},
 	);
 	fixture.app.systemMessageNormalizer = new SystemMessageNormalizer(
 		SystemMessageNormalizerHost(
@@ -1503,7 +1503,7 @@ unittest
 			shuttingDown: () => false,
 			hasLiveBatchOwner: (int tid) => false,
 			pump: (int tid) => false,
-			publishTaskSnapshot: (int tid) {},
+			catalogChanged: (int tid) {},
 			taskTypeCatalog: fixture.app.taskTypeCatalog,
 			persistFailureText: &fixture.app.persistence.setFailureText,
 			persistResultText: &fixture.app.persistence.setResultText,
@@ -1550,6 +1550,7 @@ unittest
 	{
 		import std.conv : to;
 
+		fixture.app.taskList.publisher.flush();
 		fixture.socket.sent = null;
 		auto sendCount = fixture.session.sendCalls;
 		launchSawAssignedWorktree = false;
@@ -1582,7 +1583,7 @@ unittest
 		assert(!launchSawAssignedWorktree && !fixture.app.taskAlive(tid)
 			&& fixture.session.sendCalls == sendCount);
 
-		assert(fixture.socket.sent.length == 2);
+		assert(fixture.socket.sent.length == 2, toJson(fixture.socket.sent));
 		auto created = parseJSON(fixture.socket.sent[0]);
 		assert(created["type"].str == "task_created" && created["tid"].integer == tid);
 		auto updated = parseJSON(fixture.socket.sent[1]);
@@ -1680,6 +1681,7 @@ unittest
 
 		draft.overrides = replacement;
 		auto beforeCreate = latestTid();
+		fixture.app.taskList.publisher.flush();
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(draft));
 		drainNextTicks();
@@ -1697,6 +1699,7 @@ unittest
 		assert(tid > beforeCreate && jsonParse!TaskOverrides(rowFor(tid).overrides) == replacement);
 
 		*gate = SetInfo!bool(false);
+		fixture.app.taskList.publisher.flush();
 		foreach (request; [
 			WsMessage(type: WsRequestType.set_entry_point, tid: tid,
 				entry_point: draft.entry_point, correlation_id: "same-entry-point"),
@@ -1804,12 +1807,16 @@ unittest
 		assert(fixture.app.tasks[tid].draft == "seeded by the browser" && fixture.app.tasks[tid].draftRev == 1);
 		void expectResult(WsMessage request, string prior = null, string error = null)
 		{
+			fixture.app.taskList.publisher.flush();
 			fixture.socket.sent = null;
 			request.correlation_id = "write-result-test";
 			fixture.app.handleWsMessage(fixture.socket.client, toJson(request));
-			assert(fixture.socket.sent.length == (prior.length ? 2 : 1));
+			const rowFirst = prior == "draft_updated" || prior == "title_update";
+			assert(fixture.socket.sent.length == 1 + (prior.length != 0) + rowFirst, toJson(fixture.socket.sent));
+			if (rowFirst)
+				assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]).task.tid == tid);
 			if (prior.length)
-				assert(parseJSON(fixture.socket.sent[0])["type"].str == prior);
+				assert(parseJSON(fixture.socket.sent[$ - 2])["type"].str == prior);
 			assertTaskWriteResult(fixture.socket.sent[$ - 1], request, error);
 		}
 		fixture.socket.sent = null;
@@ -1878,6 +1885,7 @@ unittest
 	memoryType.memory = true;
 	fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, memoryType);
 	taskTypes = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath);
+	fixture.app.taskList.publisher.flush();
 
 	auto setOverrides = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: draftTid);
 	foreach (case_; [
@@ -1955,6 +1963,7 @@ unittest
 				updatedOverrides.system_prompt_template = "{% if %}";
 				td.overrides = updatedOverrides;
 			}
+		fixture.app.taskList.publisher.flush();
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_prompts,
 			tid: draftTid, content: JSONFragment(toJson(previewContent)))));
@@ -1977,6 +1986,7 @@ unittest
 		mkdirRecurse(buildPath(projectPath, ".cydo", "memory"));
 		write(memoryPath, [cast(ubyte) 0xFF]);
 		scope (exit) remove(memoryPath);
+		fixture.app.taskList.publisher.flush();
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_prompts,
 			tid: draftTid, content: JSONFragment(toJson(previewContent)))));
@@ -1992,6 +2002,7 @@ unittest
 	assert(preview.system_prompt == TaskPromptPreview.rendered(rolePrefix ~ outputPath ~ "\n"));
 	assert(!preview.first_message.text.canFind(rolePrefix));
 	fixture.app.tasks[draftTid].agentName = "test";
+	fixture.app.taskList.publisher.flush();
 	fixture.socket.sent = null;
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_prompts,
 		tid: draftTid, content: JSONFragment(toJson(previewContent)))));
@@ -2025,6 +2036,7 @@ unittest
 		else
 			*gate = SetInfo!bool(false);
 
+		fixture.app.taskList.publisher.flush();
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_prompts,
 			tid: draftTid, content: JSONFragment(toJson(previewContent)))));
@@ -2554,7 +2566,7 @@ unittest
 			shuttingDown: () => false,
 			hasLiveBatchOwner: (int tid) => false,
 			pump: (int tid) => false,
-			publishTaskSnapshot: (int tid) {},
+			catalogChanged: (int tid) {},
 			taskTypeCatalog: app.taskTypeCatalog,
 			persistFailureText: &app.persistence.setFailureText,
 			persistResultText: &app.persistence.setResultText,
@@ -2665,7 +2677,6 @@ unittest
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 			systemKeyword: () => "SYSTEM",
 			broadcastTaskCreated: (TaskCreatedMessage message) {},
-			broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 			broadcastFocusHint: (int fromTid, int toTid) {},
 			wakeSession: &app.wakeWorkflowTask,
 			sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,

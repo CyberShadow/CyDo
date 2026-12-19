@@ -369,3 +369,30 @@ harnessTest(
     );
   },
 );
+
+harnessTest(
+  "dismissed AskUserQuestion stays answerable",
+  {},
+  async ({ client, agentType }) => {
+    const tid = await client.createTask(
+      agentType,
+      "call askuserquestion-multi Which regions?",
+    );
+    await client.waitFor("notifying question", () => {
+      const task = client.tasks.get(tid);
+      return task?.needsAttention && task.pendingAskUser;
+    });
+
+    client.send({ type: "dismiss_attention", tid });
+    await client.waitFor("dismissed question remains open", () => {
+      const task = client.tasks.get(tid);
+      return task?.needsAttention === false && task.pendingAskUser;
+    });
+    client.answerAskUserQuestion(tid, [{ selectedOptions: ["East"] }]);
+    await client.waitFor("answer reaches the real agent", () =>
+      client
+        .toolBlocks(tid, "cydo:AskUserQuestion")
+        .find((block) => block.result),
+    );
+  },
+);

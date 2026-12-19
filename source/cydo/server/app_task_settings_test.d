@@ -183,6 +183,7 @@ import cydo.server.app_test_support;
 		td.titleGenHandle = pending;
 		auto request = WsMessage(type: WsRequestType.set_task_title, tid: fixture.tid,
 			title: " Provisional title ", correlation_id: "same-title");
+		fixture.app.taskList.publisher.flush();
 		fixture.socket.sent = null;
 		fixture.app.taskSettings.setTaskTitle(fixture.socket.client, request);
 		assert(fixture.socket.sent.length == 1);
@@ -242,6 +243,8 @@ unittest
 		auto type = task.taskType;
 		auto agentName = task.agentName;
 		TaskOverrides overrides = task.overrides;
+		app.taskList.publisher.flush();
+		observer.sent = null;
 		fixture.socket.sent = null;
 		app.handleWsMessage(fixture.socket.client, toJson(write));
 		assert(fixture.socket.sent.length == 1);
@@ -290,6 +293,7 @@ unittest
 
 	TaskSettingsMessage settings()
 	{
+		app.taskList.publisher.flush();
 		fixture.socket.sent = null;
 		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_settings, tid: tid)));
 		assert(fixture.socket.sent.length == 1);
@@ -435,7 +439,6 @@ unittest
 		taskProducesCommitOutput: (string projectPath, string taskTypeName) => false,
 		shuttingDown: () => false,
 		wakeSession: &app.wakeWorkflowTask,
-		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		broadcastFocusHint: (int, int) {},
 		systemKeyword: () => "SYSTEM",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar, int tid) => CydoMeta.init,
@@ -690,7 +693,6 @@ unittest
 	fixture.app.taskLifecycle = TaskLifecycle(
 		getTask: (int tid) => tid in fixture.app.tasks,
 		persistStatus: &fixture.app.persistence.setLifecycleStatus,
-		publishSnapshot: (int tid) {},
 	);
 	auto launch = new Promise!ProcessState;
 	task.installProcessQueue(new TaskProcessQueue(
@@ -723,7 +725,6 @@ unittest
 			getTask: (int tid) => tid in fixture.app.tasks,
 			persistStatus: &fixture.app.persistence.setLifecycleStatus,
 			persistNeedsAttention: &fixture.app.persistence.setNeedsAttention,
-			publishSnapshot: (int tid) {},
 		);
 		task.installProcessQueue(new TaskProcessQueue(
 			(ProcessState goal) => resolve(goal), ProcessState.Dead));
@@ -743,7 +744,15 @@ unittest
 		assert(task.status == status && fixture.session.sendCalls == 0);
 		assert(task.sending.isNull);
 		if (manualRecovery)
-			assertTaskWriteResult(fixture.socket.sent[$ - 1], request, "superseded by a later end of the session");
+		{
+			import std.algorithm : filter;
+			auto replies = fixture.socket.sent.filter!(frame =>
+				jsonParse!TestPublicationProbe(frame).type == "task_write_result");
+			assert(!replies.empty);
+			assertTaskWriteResult(replies.front, request, "superseded by a later end of the session");
+			replies.popFront();
+			assert(replies.empty);
+		}
 		else
 			assert(task.draft == "superseded message");
 	}
@@ -867,7 +876,7 @@ unittest
 				persistedIds ~= nativeId;
 			});
 		configureControllableSessionHost(host, agent);
-		host.publishTaskSnapshot = &app.taskList.broadcastTaskUpdate;
+		host.catalogChanged = &app.taskList.catalogChanged;
 		host.broadcastTask = (int id, TranslatedEvent event) {
 			if (translatedEventHead(event.translated).type == "session/init")
 				++initialized;
@@ -885,6 +894,9 @@ unittest
 
 		auto prospective = buildPath(scratch.path, "first.jsonl");
 		auto first = launch(prospective, rejectModel ? "missing" : null);
+		auto starting = app.taskList.publisher.detailsFor(tid);
+		assert(starting.input_state == TaskInputState.starting);
+		auto startupFrames = fixture.socket.sent.length;
 		if (rejectModel)
 		{
 			first.state();
@@ -904,10 +916,10 @@ unittest
 			import std.algorithm : filter, map, uniq;
 			import std.array : array;
 
-			auto observed = fixture.socket.sent
+			auto observed = fixture.socket.sent[startupFrames .. $]
 				.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated")
 				.map!(frame => jsonParse!TaskUpdatedMessage(frame).details.input_state).uniq.array;
-			assert(observed == [TaskInputState.starting, TaskInputState.busy, TaskInputState.stopped], toJson(observed));
+			assert(observed == [TaskInputState.busy, TaskInputState.stopped], toJson(observed));
 		}
 
 		auto journal = buildPath(scratch.path, "second.jsonl");
@@ -1049,7 +1061,7 @@ unittest
 			taskSystemPromptForMessage: (const TaskData* task, const(TaskTypeDef)* type, Nullable!string source) => "",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
 				string[string] vars, string bodyVar, int tid) => CydoMeta.init,
-			broadcastTaskUpdate: (int taskId) {},
+
 			systemKeyword: () => "SYSTEM",
 			wakeSession: (int lookupTid, TaskWakeWrite write) => app.taskSessionRunner.wakeSession(lookupTid, write),
 			readPromptFile: (string path, string projectPath, string[string] vars) => "correction",
@@ -1178,6 +1190,8 @@ unittest
 			correlation_id: "live-model", overrides: TaskOverrides(
 				model_class: Nullable!string("claude-opus-4-8")));
 		auto oldRow = app.persistence.loadTasks()[0].overrides;
+		app.taskList.publisher.flush();
+		fixture.socket.sent = null;
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assert(task.overrides == TaskOverrides.init);
 		assert(app.persistence.loadTasks()[0].overrides == oldRow);
@@ -1204,10 +1218,11 @@ unittest
 		}
 		app.handleWsMessage(fixture.socket.client, toJson(concurrent));
 		assert(session.requests.length == 1);
-		assert(fixture.socket.sent.length == 1);
-		auto rejected = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+		auto replies = resumeReplies(fixture.socket.sent);
+		assert(replies.length == 1 && replies[0] == fixture.socket.sent[$ - 1]);
+		auto rejected = jsonParse!TaskWriteResultMessage(replies[0]);
 		assert(rejected.error.canFind("already in progress"));
-		assertTaskWriteResult(fixture.socket.sent[0], concurrent, rejected.error);
+		assertTaskWriteResult(replies[0], concurrent, rejected.error);
 		fixture.socket.sent = null;
 
 		foreach (prompt; ["first", "second"])
@@ -1228,20 +1243,21 @@ unittest
 			assert(task.overrides == request.overrides);
 			assert(jsonParse!TaskOverrides(app.persistence.loadTasks()[0].overrides)
 				== request.overrides);
-			assert(fixture.socket.sent.length == 2);
-			auto update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
+			assert(fixture.socket.sent.length >= 2, toJson(fixture.socket.sent));
+			auto update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 2]);
 			assert(update.type == "task_updated" && update.task.tid == tid
 				&& update.task.overrides == request.overrides);
-			assertTaskWriteResult(fixture.socket.sent[1], request);
+			assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 		}
 		else
 		{
 			assert(task.overrides == TaskOverrides.init);
 			assert(app.persistence.loadTasks()[0].overrides == oldRow);
-			assert(fixture.socket.sent.length == 1);
-			auto result = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+			auto rejectionReplies = resumeReplies(fixture.socket.sent);
+			assert(rejectionReplies.length == 1);
+			auto result = jsonParse!TaskWriteResultMessage(rejectionReplies[0]);
 			assert(result.error_field == "model_class");
-			assertTaskWriteResult(fixture.socket.sent[0], request, "model denied by CLI");
+			assertTaskWriteResult(rejectionReplies[0], request, "model denied by CLI");
 		}
 		session.accept(0, AgentSubmissionReceipt.localEnqueued);
 		session.accept(1, AgentSubmissionReceipt.localEnqueued);
@@ -1645,6 +1661,8 @@ unittest
 	original.model_class = "original-model";
 	app.tasks[tid].overrides = original;
 	app.persistence.setOverrides(tid, toJson(original));
+	assert(app.taskList.buildCurrentTaskListRows([tid], fixture.socket.client)[0].overrides == original);
+	fixture.socket.sent = null;
 	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 1 && fixture.socket.sent.length == 0);
 	auto unchanged = request;
@@ -1660,8 +1678,22 @@ unittest
 	session.gate.fulfill();
 	drainNextTicks();
 	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
-	assert(fixture.socket.sent.length == 2);
-	assertTaskWriteResult(fixture.socket.sent[1], request);
+	assert(fixture.socket.sent.length >= 2, toJson(fixture.socket.sent));
+	auto replies = resumeReplies(fixture.socket.sent);
+	assert(replies.length == 1);
+	bool updated;
+	foreach (frame; fixture.socket.sent)
+	{
+		if (frame == replies[0])
+			break;
+		if (jsonParse!TestPublicationProbe(frame).type == "task_updated")
+		{
+			auto update = jsonParse!TaskUpdatedMessage(frame);
+			updated |= update.task.tid == tid && update.task.overrides == request.overrides;
+		}
+	}
+	assert(updated);
+	assertTaskWriteResult(replies[0], request);
 }
 
 @("A dead session releases its rejected model write before the next edit")
@@ -1721,6 +1753,7 @@ private GatedSubmissionFixture statusFileSettingsFixture(string root, string age
 
 private TaskSettingsMessage requestStatusFileSettings(GatedSubmissionFixture fixture)
 {
+	fixture.app.taskList.publisher.flush();
 	fixture.socket.sent = null;
 	fixture.app.handleWsMessage(fixture.socket.client,
 		toJson(WsMessage(type: WsRequestType.request_task_settings, tid: fixture.tid)));
@@ -1764,7 +1797,7 @@ unittest
 		GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path),
 		unrestrictedLaunchTestSandbox(), "", scratch.path,
 		taskDirPath: taskDir, lookupAgent: (int) => agent);
-	runner.host_.publishTaskSnapshot = (int) {};
+	runner.host_.catalogChanged = (int) {};
 	app.taskSessionRunner = runner;
 	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 	scope (exit) runner.cleanupTaskLaunch(task);

@@ -182,7 +182,7 @@ unittest
 			taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 			taskTypeCatalog: catalog,
 			shuttingDown: () => false,
-			publishTaskSnapshot: (int) {},
+			catalogChanged: (int) {},
 			touchAndPersistLastActive: (int) {},
 			broadcastTask: (int, TranslatedEvent) {},
 			openToolCalls: (int) {},
@@ -255,7 +255,6 @@ unittest
 
 			emitTaskReload: (int, TaskReloadReason, string) { ++reloads; },
 			broadcastTaskCreated: (TaskCreatedMessage) {},
-			broadcastTaskUpdate: (int) {},
 		));
 
 		AgentSession[] deliveries;
@@ -271,7 +270,6 @@ unittest
 				++mailboxWakes;
 				return runner.wakeSession(id, write);
 			},
-			broadcastTaskUpdate: (int) {},
 			systemKeyword: () => "CYDO",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars,
 				string bodyVar, int tid) => CydoMeta.init,

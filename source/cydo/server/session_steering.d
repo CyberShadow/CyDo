@@ -338,21 +338,16 @@ final class SessionSteering
 			return;
 		string reason;
 		auto runner = host.taskSessionRunner();
-		auto snapshots = host.taskList.collectTaskUpdates(() {
-			final switch (json.scope_.get)
-			{
-			case KillScope.task:
-				reason = runner.killTask(tid, host.taskCanStop(*host.getTask(tid)));
-				break;
-			case KillScope.subtree:
-				reason = runner.killTaskTree(tid,
-					(int member) => member != tid || host.taskCanStop(*host.getTask(tid))).join("\n");
-				break;
-			}
-		});
-		foreach (changedTid; snapshots.keys)
-			if (host.getTask(changedTid) !is null)
-				host.taskList.broadcastTaskUpdate(changedTid);
+		final switch (json.scope_.get)
+		{
+		case KillScope.task:
+			reason = runner.killTask(tid, host.taskCanStop(*host.getTask(tid)));
+			break;
+		case KillScope.subtree:
+			reason = runner.killTaskTree(tid,
+				(int member) => member != tid || host.taskCanStop(*host.getTask(tid))).join("\n");
+			break;
+		}
 		if (reason)
 			host.reply(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
 	}
@@ -547,7 +542,7 @@ final class SessionSteering
 			host.getTask(tid).acceptTurn(claim);
 			if (!host.taskSessionRunner().sessionEnding(tid))
 				host.activateRunningTurn(tid);
-			host.taskList.broadcastTaskUpdate(tid);
+			host.taskList.catalogChanged(tid);
 		}, (Exception error) {
 			host.taskSessionRunner().settleClaim(tid, claim, SubmissionOutcome(error));
 			refuse(error.msg);
@@ -627,7 +622,7 @@ final class SessionSteering
 			onNextTick(socketManager, {
 				host.historyPipeline().appendTaskDiagnostic(tid,
 					"Failed to deliver post-compaction reminder", reason);
-				host.taskList.broadcastTaskUpdate(tid);
+				host.taskList.catalogChanged(tid);
 			});
 			return false;
 		}
@@ -661,7 +656,7 @@ final class SessionSteering
 				if (!outcome.cancelled && !cast(NoActiveTurn) e)
 				{
 					host.reportUnavailableAgent(tid, "Failed to deliver post-compaction reminder", e.msg);
-					host.taskList.broadcastTaskUpdate(tid);
+					host.taskList.catalogChanged(tid);
 				}
 			}).except(host.failFast).ignoreResult();
 		return true;
@@ -796,7 +791,7 @@ unittest
 	}));
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: tid => tid in tasks,
-		publishTaskSnapshot: (int) { assert(false, "Approve-retry claimed a turn"); },
+		catalogChanged: (int) { assert(false, "Approve-retry claimed a turn"); },
 	));
 	auto steering = new SessionSteering(SessionSteeringHost(
 		reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),

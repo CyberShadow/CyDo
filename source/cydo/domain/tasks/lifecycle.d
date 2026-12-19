@@ -46,7 +46,7 @@ struct TaskTypeChange
 	}
 
 	void commit(TaskData* task, int tid, void delegate(int, string) persistType,
-		void delegate(int, TaskOverrides) persistOverrides, void delegate(int) publish)
+		void delegate(int, TaskOverrides) persistOverrides, void delegate(int) afterCommit = null)
 	{
 		task.taskType = destination;
 		persistType(tid, destination);
@@ -55,7 +55,8 @@ struct TaskTypeChange
 			task.overrides = carry.kept;
 			persistOverrides(tid, carry.kept);
 		}
-		publish(tid);
+		if (afterCommit)
+			afterCommit(tid);
 	}
 }
 
@@ -121,7 +122,6 @@ struct TaskLifecycle
 	TaskData* delegate(int tid) getTask;
 	void delegate(int tid, string status, string resultText, string failureText) persistStatus;
 	void delegate(int tid, bool needsAttention) persistNeedsAttention;
-	void delegate(int tid) publishSnapshot;
 	void delegate(int tid) onTaskTerminal;
 	void delegate(int tid) onSleepEnded;
 
@@ -135,10 +135,9 @@ struct TaskLifecycle
 		TaskNotificationChange notification = TaskNotificationChange.preserve)
 	{
 		applyTransition(tid, expectedFrom, to, notification);
-		publishSnapshot(tid);
 	}
 
-	/// Apply and persist the status when the caller owns the snapshot.
+	/// Apply and persist a validated status transition.
 	void applyTransition(int tid, TaskStatus[] expectedFrom, TaskStatus to,
 		TaskNotificationChange notification)
 	{
@@ -265,16 +264,13 @@ unittest
 			assert(!tasks[tid].needsAttention);
 			events ~= "attention";
 		},
-		publishSnapshot: (int tid) {
-			events ~= "snapshot";
-		},
 	);
 
 	lifecycle.transitionTask(1, TaskStatus.pending, TaskStatus.active,
 		TaskNotificationChange.clearBody);
 	assert(tasks[1].notificationBody.length == 0);
 	assert(tasks[1].needsAttention);
-	assert(events == ["status:active", "snapshot"]);
+	assert(events == ["status:active"]);
 
 	events.length = 0;
 	tasks[1].notificationBody = "notice";
@@ -284,7 +280,7 @@ unittest
 	assert(tasks[1].needsAttention);
 	assert(tasks[1].notificationBody == "notice");
 	assert(tasks[1].hasPendingQuestion);
-	assert(events == ["status:waiting", "snapshot"]);
+	assert(events == ["status:waiting"]);
 
 	events.length = 0;
 	tasks[1].hasPendingQuestion = false;
@@ -293,7 +289,7 @@ unittest
 	lifecycle.transitionTask(1, TaskStatus.waiting, TaskStatus.alive,
 		TaskNotificationChange.clearAttention);
 	assert(tasks[1].notificationBody.length == 0);
-	assert(events == ["status:alive", "snapshot"]);
+	assert(events == ["status:alive"]);
 
 	events.length = 0;
 	assertThrown!AssertError(lifecycle.transitionTask(1, TaskStatus.active, TaskStatus.alive));

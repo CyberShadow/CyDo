@@ -275,6 +275,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 
 	void assertReload(string config, bool[] expected, bool accepted = true)
 	{
+		app.taskList.publisher.flush();
 		socket.sent = null;
 		write(configFile, config);
 		if (accepted)
@@ -903,6 +904,7 @@ unittest
 	task.worktreeTid = tid;
 	auto checkout = buildPath(root, ".cydo", "tasks", "1", "worktree");
 	assert(app.taskPathResolver.effectiveCwd(task) == checkout);
+	app.seedCatalog();
 
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
@@ -911,6 +913,7 @@ unittest
 	{
 		auto start = socket.sent.length;
 		app.onProjectConfigChanged(fixture.project);
+		app.taskList.publisher.flush();
 		TaskCatalogRow[] updates;
 		foreach (frame; socket.sent[start .. $])
 			if (jsonParse!FrameHeader(frame).type == "task_updated")

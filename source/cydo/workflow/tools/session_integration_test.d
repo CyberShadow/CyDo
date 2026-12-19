@@ -85,7 +85,6 @@ version (unittest) private void assertPermissionPromptTeardown(scope ref const(S
 				},
 				touchTask: (int tid) {},
 				persistLastActive: (int tid, long lastActive) {},
-				broadcastTaskUpdate: (int tid) {},
 			));
 
 			auto task = 1 in *tasks;
@@ -417,7 +416,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						? "simulated disk retry failure"
 						: failDiskSetup ? diskSetupError : "simulated disk scan failure"));
 				},
-				publishTaskSnapshot: (int tid) {},
+				catalogChanged: (int tid) {},
 				hasLiveBatchOwner: (int tid) =>
 					backend is null ? consumerWaiting : backend.hasLiveBatchOwner(tid),
 				hasPendingChildQuestion: (int tid) =>
@@ -582,7 +581,6 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					persistRemoveTaskBatch: &persistence.removeTaskBatch,
 					outputPath: (const TaskData*) => "",
 					taskProducesCommitOutput: (string projectPath, string taskType) => false,
-					broadcastTaskUpdate: (int) {},
 					broadcastFocusHint: (int, int) {},
 					wakeSession: (int tid, TaskWakeWrite write) {
 						assert(tid == 2);
@@ -709,7 +707,6 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						tasks[tid].status = to;
 					},
 					broadcastFocusHint: (int asker, int answerer) {},
-					broadcastTaskUpdate: (int tid) {},
 					wakeSession: (int tid, TaskWakeWrite write) {
 						assert(tid == 1);
 						return runner.wakeSession(tid, write);
@@ -1253,7 +1250,6 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					loadQuestions: &persistence.loadQuestions,
 					persistRemoveTaskBatch: &persistence.removeTaskBatch,
 					persistDeleteQuestion: &persistence.deleteQuestion,
-					broadcastTaskUpdate: (int tid) {},
 					wakeSession: (int tid, TaskWakeWrite write) {
 						assert(tid == 1);
 						wakeRequests++;
@@ -2272,7 +2268,6 @@ private void assertHeldClosedInputBatch(HeldClosedInput path)
 			++wakes;
 			return runner.wakeSession(tid, write);
 		},
-		broadcastTaskUpdate: (int tid) {},
 		broadcastFocusHint: (int from, int to) {},
 		persistAddTaskDep: (int parent, int child, ulong id, size_t ordinal) {
 			assert(parent == 1 && child == 2 && ordinal == 0);
@@ -2467,7 +2462,7 @@ unittest
 		shuttingDown: () => false,
 		hasLiveBatchOwner: (int tid) => false,
 		pump: (int tid) => false,
-		publishTaskSnapshot: (int tid) {},
+		catalogChanged: (int tid) {},
 		unparkMailbox: (int) {},
 		broadcastHistoryOperations: (int) {},
 		sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retry) {
@@ -2582,7 +2577,6 @@ unittest
 			loadQuestions: () => cast(QuestionRecord[]) null,
 			shuttingDown: () => false,
 			wakeSession: (int tid, TaskWakeWrite write) => runner.wakeSession(tid, write),
-			broadcastTaskUpdate: (int tid) {},
 			appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string error) {
 				assert(tid == 1);
 				refusals ~= error;
@@ -2811,7 +2805,7 @@ unittest
 		auto lifecycle = TaskLifecycle(
 			getTask: (int tid) => &parent,
 			persistStatus: (int tid, string status, string result, string failureText) {},
-			publishSnapshot: (int tid) {},
+
 			onTaskTerminal: (int tid) { backend.onTaskTerminal(tid); },
 		);
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
@@ -2822,7 +2816,7 @@ unittest
 			recordChildTerminal: (int tid) => backend.recordChildTerminal(tid),
 			persistTaskPaused: (int tid, bool paused) { persisted ~= paused; },
 			pauseUnavailableReason: () => "systemd user service required",
-			publishTaskSnapshot: (int tid) {},
+			catalogChanged: (int tid) {},
 			hasOutstandingWork: (int tid) => backend.hasOutstandingWork(tid),
 			pump: (int tid) => backend.pump(tid),
 		));
@@ -2846,7 +2840,6 @@ unittest
 			wakeSession: (int tid, TaskWakeWrite write) {
 				return runner.wakeSession(tid, write);
 			},
-			broadcastTaskUpdate: (int tid) {},
 			appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string error) {
 				diagnostics++;
 			},
@@ -2987,7 +2980,7 @@ unittest
 	assert(runner.pauseTask(1) is null && session.frozen);
 
 	bool publishedBeforeUnmapping;
-	runner.host_.publishTaskSnapshot = (int tid) {
+	runner.host_.catalogChanged = (int tid) {
 		if (runner.sessionForTask(tid) is session && !session.frozen)
 		{
 			assert(fixture.task.ending && fixture.task.paused);
@@ -3120,7 +3113,7 @@ private void testIdleWaitLifecycle(IdleWaitScenario scenario)
 	runner.host_.hasOutstandingWork = &backend.hasOutstandingWork;
 	runner.host_.pump = &backend.pump;
 	runner.host_.unparkMailbox = &backend.unparkMailbox;
-	runner.host_.publishTaskSnapshot = (int tid) {
+	runner.host_.catalogChanged = (int tid) {
 		assert(tid == 1);
 		if (task.ending && !endingPublished)
 		{
@@ -3303,7 +3296,7 @@ unittest
 				assert(from.canFind(task.status));
 				task.status = to;
 			},
-			publishTaskSnapshot: (int tid) {},
+			catalogChanged: (int tid) {},
 			recordChildTerminal: (int tid) {
 				assert(tid == task.tid && task.status == TaskStatus.failed);
 				++terminalCalls;
@@ -3341,7 +3334,7 @@ unittest
 			task.status = to;
 		},
 		recordChildTerminal: (int tid) => false,
-		publishTaskSnapshot: (int tid) {},
+		catalogChanged: (int tid) {},
 	));
 	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid)));
 
@@ -3395,7 +3388,7 @@ unittest
 			assert(false, "A killed child must never finalize as completed");
 		};
 		bool[] publishedKillCapabilities;
-		runner.host_.publishTaskSnapshot = (int tid) { publishedKillCapabilities ~= runner.taskCanKill(tid); };
+		runner.host_.catalogChanged = (int tid) { publishedKillCapabilities ~= runner.taskCanKill(tid); };
 
 		assert(task.status == status);
 		assert(!session.canKill && !session.inputClosed && runner.taskCanKill(task.tid));

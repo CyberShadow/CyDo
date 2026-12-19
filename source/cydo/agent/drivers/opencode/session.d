@@ -2574,6 +2574,81 @@ unittest // D1
 	assert(interesting == ["turn/working", "turn/result", "synthetic", "turn/working"], toJson(interesting));
 }
 
+version (linux) version (unittest)
+{
+	private OpencodeSession readyOwnerWithChildRoutes(out AgentSession[2] children)
+	{
+		auto session = testSession();
+		session.onResourceDiscovered = (ref ResourceDiscovery discovered) => true;
+		foreach (i, id; ["a", "b", "unattached"])
+		{
+			auto identity = ResourceDiscovery(TaskResource(TaskResourceKind.opencode_session, id), null, id);
+			session.discoverChild(identity, "root", "");
+			if (i < children.length)
+				children[i] = session.attachResource(identity);
+		}
+		return session;
+	}
+
+	package(cydo) enum OpencodeFixtureClosure { leaseExit, failure, end }
+
+	package(cydo) void runOpencodeClosureFixture(OpencodeFixtureClosure closure,
+		void delegate(AgentSession owner, AgentSession[2] children, void delegate() close) ready)
+	{
+		import cydo.foundation.platform.process : resolveSpawnExecutable;
+		import cydo.foundation.testing : TestDir;
+		import std.conv : octal;
+		import std.file : setAttributes, write;
+
+		auto scratch = TestDir("opencode-catalog-closure");
+		auto executable = buildPath(scratch.path, "lease");
+		write(executable, "#!" ~ resolveSpawnExecutable("sh") ~ " -e\n" ~
+			q"SH
+		printf '%s\n' '{"url":"http://127.0.0.1:1"}'
+		while IFS= read -r line; do :; done
+SH");
+		setAttributes(executable, octal!700);
+
+		AgentSession[2] children;
+		auto session = readyOwnerWithChildRoutes(children);
+		auto server = session.server_;
+		auto guard = HangGuard("OpenCode catalog closure", { server.lease.kill(); });
+		scope (exit) guard.cancel();
+
+		EndingCause[] endings;
+		bool exited;
+		session.onEnding = (cause, reason) { endings ~= cause; };
+		session.onExit = (status) { exited = true; guard.cancel(); };
+		server.onFailure = &session.fail;
+		server.onExit = &session.processExited;
+		server.events.onConnected = (string) {
+			ready(session, children, {
+				final switch (closure)
+				{
+				case OpencodeFixtureClosure.leaseExit: server.lease.close(); break;
+				case OpencodeFixtureClosure.failure: session.fail("test transport failure"); break;
+				case OpencodeFixtureClosure.end: session.end(EndMode.terminate); break;
+				}
+			});
+		};
+		ProcessLaunch launch;
+		launch.executablePath = executable;
+		launch.core.cwd = scratch.path;
+		server.start(launch, OpenCodeConfig.init, null);
+		session.process.onStateChanged = &session.announceState;
+
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(exited);
+		final switch (closure)
+		{
+		case OpencodeFixtureClosure.leaseExit: assert(endings == [EndingCause.exited]); break;
+		case OpencodeFixtureClosure.failure: assert(endings == [EndingCause.lost]); break;
+		case OpencodeFixtureClosure.end: assert(endings == [EndingCause.requested]); break;
+		}
+	}
+}
+
 version (linux)
 @("OpenCode owner and child hooks never hold stale published state across closure and exit")
 unittest
@@ -2604,16 +2679,8 @@ unittest
 	foreach (row; ["end", "fail", "exit", "end-fail", "fail-end"])
 	{
 		auto scratch = TestDir("opencode-published-exit");
-		auto session = testSession();
-		session.onResourceDiscovered = (ref ResourceDiscovery discovered) => true;
 		AgentSession[2] children;
-		foreach (i, id; ["a", "b", "unattached"])
-		{
-			auto identity = ResourceDiscovery(TaskResource(TaskResourceKind.opencode_session, id), null, id);
-			session.discoverChild(identity, "root", "");
-			if (i < children.length)
-				children[i] = session.attachResource(identity);
-		}
+		auto session = readyOwnerWithChildRoutes(children);
 		auto lease = session.server_.lease;
 		auto guard = HangGuard("OpenCode published lease exit", { lease.kill(); });
 		scope (exit) guard.cancel();

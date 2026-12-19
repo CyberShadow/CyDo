@@ -109,10 +109,12 @@ class TaskTypeCatalog
 	private const(string)[] delegate(string) agentLeaves;
 	private void delegate(string, string, bool) onProjectLoad;
 	private void delegate(string) beforeProjectLoad;
+	private void delegate(string) onSnapshotInstalled;
 
 	this(string configDir, string taskTypesDir, string taskTypesPath, const(string)[] delegate(string) agentLeaves,
 		void delegate(string projectPath, string error, bool keptPrevious) onProjectLoad = null,
-		void delegate(string projectPath) beforeProjectLoad = null)
+		void delegate(string projectPath) beforeProjectLoad = null,
+		void delegate(string projectPath) onSnapshotInstalled = null)
 	{
 		this.configDir = configDir;
 		this.taskTypesDir = taskTypesDir;
@@ -124,14 +126,16 @@ class TaskTypeCatalog
 		this.beforeProjectLoad = beforeProjectLoad is null
 			? delegate void(string projectPath) {}
 			: beforeProjectLoad;
+		this.onSnapshotInstalled = onSnapshotInstalled;
 	}
 
 	this(string configDir, string taskTypesDir, string taskTypesPath, const(string)[] function(string) agentLeaves,
 		void delegate(string projectPath, string error, bool keptPrevious) onProjectLoad = null,
-		void delegate(string projectPath) beforeProjectLoad = null)
+		void delegate(string projectPath) beforeProjectLoad = null,
+		void delegate(string projectPath) onSnapshotInstalled = null)
 	{
 		this(configDir, taskTypesDir, taskTypesPath, (string name) => agentLeaves(name),
-			onProjectLoad, beforeProjectLoad);
+			onProjectLoad, beforeProjectLoad, onSnapshotInstalled);
 	}
 
 	private void validateSnapshot(TaskTypeSnapshot snapshot, string paths)
@@ -192,6 +196,8 @@ class TaskTypeCatalog
 			*installed = snapshot;
 			projects[projectPath].snapshot = installed;
 		}
+		if (onSnapshotInstalled)
+			onSnapshotInstalled(projectPath);
 	}
 
 	version (unittest) void installTaskTypeForTest(string projectPath, TaskTypeDef type)
@@ -332,6 +338,14 @@ class TaskTypeCatalog
 	{
 		auto snapshot = ensureProject(projectPath);
 		return snapshot is null ? null : snapshot.entryPoints;
+	}
+
+	const(UserEntryPointDef)[] loadedEntryPointsForProject(string projectPath) const
+	{
+		if (!projectPath.length)
+			return global.snapshot.entryPoints;
+		auto project = projectPath in projects;
+		return project is null || project.snapshot is null ? null : project.snapshot.entryPoints;
 	}
 
 	const(SingletonDef)[] singletonsForProject(string projectPath)

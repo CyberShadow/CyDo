@@ -92,7 +92,6 @@ struct HistoryEventPipelineHost
 	TaskData* delegate(int tid) getTask;
 	void delegate(int tid, scope Client[] awaitingReply, TaskReloadReason reason, string undoAnchor) resourceHistoryInvalidated;
 	void delegate(Client ws, int tid) reloadResourceSubscriber;
-	void delegate(int tid) publishTaskSnapshot;
 	TaskHistoryResolution delegate(int tid) resolveTaskHistory;
 	void delegate(int tid, const ref TaskHistoryResolution resolution)
 		reportUnavailableHistory;
@@ -407,7 +406,6 @@ class HistoryEventPipeline
 		if (!invalidate && task.history.hasResourceResolution)
 			resolution.retainMissingDriverResource(task.history.resourceResolution);
 		bool missing = resolution.kind == TaskHistoryResolutionKind.missingResource;
-		bool changed = missing != task.resourceMissing;
 		task.resourceMissing = missing;
 		bool reloaded;
 		if (invalidate || !task.history.hasResourceResolution ||
@@ -415,8 +413,6 @@ class HistoryEventPipeline
 			reloaded = resetResourceHistory(task, resolution);
 		if (reloaded)
 			host_.resourceHistoryInvalidated(tid, null, reason, undoAnchor);
-		else if (changed)
-			host_.publishTaskSnapshot(tid);
 		return resolution;
 	}
 
@@ -988,10 +984,7 @@ class HistoryEventPipeline
 			return false;
 		task.visibleTurnAnchors = move(outcome.anchors);
 		if (outcome.missing)
-		{
 			task.resourceMissing = true;
-			host_.publishTaskSnapshot(tid);
-		}
 		publishInstalledGeneration(tid, task, task.history.takeResourceReload());
 		return true;
 	}
@@ -3878,7 +3871,6 @@ version (unittest) private final class FileHistoryPipelineFixture
 				assert(id == owner);
 				calls ~= "broadcast";
 			},
-			publishTaskSnapshot: (int id) { assert(id == child); },
 			resourceHistoryInvalidated: (int id, Client[], TaskReloadReason, string) { assert(id == child); },
 		));
 	}
@@ -4749,11 +4741,28 @@ version (unittest) private void assertTaskDetails(string frame, int tid)
 	assert(details.type == "task_details" && details.tid == tid);
 }
 
-version (unittest) package(cydo) final class DriverHistoryPipelineFixture
+version (unittest) private import cydo.domain.tasks.model : CatalogObserver, TaskTable;
+
+version (unittest) package(cydo) final class DriverHistoryPipelineFixture : CatalogObserver
 {
 	enum tid = 1;
 	enum sessionId = "driver-session";
-	TaskData task;
+	private TaskTable tasks;
+	@property ref TaskData task() { return tasks[tid]; }
+	void delegate() resourceMissingChanged;
+	private bool resourceMissing;
+
+	void taskChanged(int changedTid)
+	{
+		assert(changedTid == tid);
+		if (task.resourceMissing != resourceMissing)
+		{
+			resourceMissing = task.resourceMissing;
+			if (resourceMissingChanged)
+				resourceMissingChanged();
+		}
+	}
+
 	HistoryEventPipeline pipeline;
 	TaskHistoryResolution resolution;
 	Promise!DriverHistory[] reads;
@@ -4768,7 +4777,7 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 		auto agent = new DriverHistoryTestAgent();
 		auto profile = NativeHistoryProfile(agent.driver, "/unused-profile");
 		auto access = HistoryAccess.driverServed(agent, profile, sessionId);
-		task = TaskData(tid, "local", "/tmp");
+		tasks[tid] = TaskData(tid, "local", "/tmp");
 		task.agentName = "driver";
 		task.agentSessionId = sessionId;
 		if (resource)
@@ -4783,7 +4792,7 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 			task.history.reset(Watermark.driverServed());
 
 		HistoryEventPipelineHost host;
-		host.getTask = (int t) => t == tid ? &task : null;
+		host.getTask = (int t) => t == tid ? &task() : null;
 		host.sendTaskDetails = (Client ws, int t) => pipeline.host_.sendTo(ws, taskDetailsFrameForTest(t));
 		resolution = TaskHistoryResolution.access(access);
 		host.resolveTaskHistory = (int t) => resolution;
@@ -4808,6 +4817,8 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 		};
 		host.subscribers = (int) => cast(Client[]) null;
 		pipeline = new HistoryEventPipeline(host);
+		if (resource)
+			tasks.bindObserver(this);
 	}
 }
 
@@ -4818,10 +4829,10 @@ unittest
 {
 	auto f = new DriverHistoryPipelineFixture(true);
 	int[] published;
-	f.pipeline.host_.publishTaskSnapshot = (int tid) {
+	f.resourceMissingChanged = {
 		assert(f.task.resourceMissing);
 		assert(f.task.history.isLoaded && f.task.history.length == 0);
-		published ~= tid;
+		published ~= f.tid;
 	};
 
 	bool loaded;
@@ -4841,7 +4852,7 @@ unittest
 	bool[] publications;
 	bool[] invalidations;
 	bool[] continuations;
-	f.pipeline.host_.publishTaskSnapshot = (int) {
+	f.resourceMissingChanged = {
 		publications ~= f.task.resourceMissing;
 	};
 	f.pipeline.host_.resourceHistoryInvalidated = (int, Client[], TaskReloadReason, string) {
@@ -4867,7 +4878,7 @@ unittest
 {
 	auto f = new DriverHistoryPipelineFixture(true);
 	bool[] publications;
-	f.pipeline.host_.publishTaskSnapshot = (int) { publications ~= f.task.resourceMissing; };
+	f.resourceMissingChanged = { publications ~= f.task.resourceMissing; };
 	f.pipeline.host_.resourceHistoryInvalidated = (int, Client[], TaskReloadReason, string) {};
 
 	int replies;
@@ -4894,6 +4905,7 @@ unittest
 	drainNextTicks();
 	assert(replies == 4 && !f.task.resourceMissing && f.task.history.length == 1);
 	assert(f.task.history.rawAt(0) == "restored prefix");
+	assert(publications == [true, false, true, false]);
 }
 
 @("A whole-session driver read cannot report a missing resource")
@@ -5952,7 +5964,7 @@ unittest
 	bool terminal;
 	auto header = TaskHistoryResumeMessage("task_history_resume", fixture.tid, serverEpoch(),
 		fixture.task.history.generation, 1, 2);
-	assertThrown!AssertError(fixture.pipeline.sendHistoryBundle(reply, &fixture.task, 2,
+	assertThrown!AssertError(fixture.pipeline.sendHistoryBundle(reply, &fixture.task(), 2,
 		Data(toJson(header).representation), null, terminal, null));
 
 	assert(!terminal && ws.sent.length == 0);
@@ -7946,7 +7958,7 @@ unittest
 	auto envelope = fixture.task.history.lastEventContents().idup;
 	auto candidate = PersistedHistoryBoundary("before:t1", PersistedHistoryBoundaryKind.user);
 
-	fixture.pipeline.replayHistoryBoundary(&fixture.task, 0, candidate, AgentDriver.codex);
+	fixture.pipeline.replayHistoryBoundary(&fixture.task(), 0, candidate, AgentDriver.codex);
 
 	assert(fixture.task.history.length == 1);
 	assert(fixture.task.history.lastEventContents() == envelope);
@@ -7959,7 +7971,7 @@ unittest
 	import cydo.protocol : SequencedUserReceipt;
 
 	auto fixture = loadedReplayFixture();
-	auto task = &fixture.task;
+	auto task = &fixture.task();
 	auto pipeline = fixture.pipeline;
 	enum raw = `{"type":"command_lifecycle","command_uuid":"u","state":"queued"}`;
 	pipeline.whenHistoryLoaded(fixture.tid, () {});
@@ -8010,7 +8022,7 @@ unittest
 	auto fixture = new DriverHistoryPipelineFixture;
 	assert(fixture.task.history.appendLive(Data(`{"tid":1,"ts":0}`), null) == size_t.max);
 	fixture.task.history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"turn/result","subtype":"success"}}`), null);
-	assertThrown!AssertError(fixture.pipeline.attachTurnBoundary(fixture.tid, &fixture.task,
+	assertThrown!AssertError(fixture.pipeline.attachTurnBoundary(fixture.tid, &fixture.task(),
 		HistoryBoundary("through:turn", HistoryBoundaryKind.agent_turn)));
 }
 
@@ -8075,7 +8087,7 @@ unittest
 	fixture.task.history.appendLive(Data(event), null);
 	auto candidate = PersistedHistoryBoundary("turn", PersistedHistoryBoundaryKind.agent_turn);
 	auto before = taskEnvelopeParses;
-	fixture.pipeline.replayHistoryBoundary(&fixture.task, 0, candidate, AgentDriver.claude);
+	fixture.pipeline.replayHistoryBoundary(&fixture.task(), 0, candidate, AgentDriver.claude);
 	assert(taskEnvelopeParses == before + 1);
 	assert(historyEvent(fixture.task.history[0]).canFind(`"history_boundary"`));
 }
@@ -8098,7 +8110,7 @@ unittest
 
 		auto boundary = HistoryBoundary("through:turn", HistoryBoundaryKind.agent_turn);
 		auto before = taskEnvelopeParses;
-		fixture.pipeline.attachTurnBoundary(fixture.tid, &fixture.task, boundary);
+		fixture.pipeline.attachTurnBoundary(fixture.tid, &fixture.task(), boundary);
 		assert(taskEnvelopeParses == before + 2);
 		if (!fixture.task.history.isLoaded)
 			fixture.task.history.amendPending((ref Data row) {

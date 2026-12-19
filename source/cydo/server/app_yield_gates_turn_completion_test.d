@@ -474,7 +474,6 @@ unittest
 						app.sendTaskMessage(tid, target, claim, blocks, broadcast, meta, nonce, acceptedSubmissionMutation: commit),
 					appendTaskDiagnostic: (tid, subject, body) =>
 						app.historyPipeline.appendTaskDiagnostic(tid, subject, body),
-					broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 					onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 					canReceiveAsk: (int tid) => true,
 					getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
@@ -544,6 +543,8 @@ unittest
 @("System message senders surface unexpected publication failures")
 unittest
 {
+	import std.algorithm : all, filter;
+	import std.array : array;
 	import std.exception : collectException;
 	import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 
@@ -622,7 +623,7 @@ unittest
 				fixture.submissionPublicationFailure = error;
 				fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 				assert(collectException(drainNextTicks()) is error);
-				assert(fixture.socket.sent.length == 0);
+				assert(fixture.socket.sent.all!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated"));
 				assert(!td.history.lastEventContents().canFind(compactionDiagnostic));
 				assert((td.compactionReminder.outstanding.length != 0) == (sender == Sender.compaction));
 			}
@@ -631,7 +632,7 @@ unittest
 				fixture.session.closed_ = true;
 				fixture.session.gates[0].reject(error);
 				drainNextTicks();
-				assert(fixture.socket.sent.length == 0);
+				assert(fixture.socket.sent.all!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated"));
 				assert(td.status == TaskStatus.active && td.history.length == 0);
 				assert(td.compactionReminder.sendable == (sender == Sender.compaction)
 					&& td.compactionReminder.outstanding is null);
@@ -650,13 +651,15 @@ unittest
 				final switch (sender)
 				{
 				case Sender.approveRetry:
-					assert(fixture.socket.sent.length == 1 && fixture.socket.sent[0].canFind(error.msg));
+					auto replies = fixture.socket.sent.filter!(frame =>
+						jsonParse!TestPublicationProbe(frame).type == "error").array;
+					assert(replies.length == 1 && replies[0].canFind(error.msg));
 					break;
 				case Sender.compaction:
 					assert(td.history.lastEventContents().canFind(compactionDiagnostic));
 					break;
 				case Sender.background:
-					assert(fixture.socket.sent.length == 0 && td.history.length == 0);
+					assert(fixture.socket.sent.all!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated") && td.history.length == 0);
 					assert(logger.warnings.length == 1);
 					assert(logger.warnings[0].canFind(format(
 						"Could not send background work reminder to tid=%d: %s", fixture.tid, error.msg)));
@@ -694,6 +697,7 @@ unittest
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session, false, TaskSessionRunnerHost(
 			persistTaskPaused: (int, bool) { ++pauseWrites; },
 		));
+		app.taskList.publisher.flush();
 		auto before = fixture.socket.sent.length;
 		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 		drainNextTicks();
@@ -1422,7 +1426,6 @@ unittest
 		tryTaskDir: (int tid, string workspace, string projectPath) => "",
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: (int tid, bool archived) { writes ~= tuple(tid, archived); },
-		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		sendAsyncError: (Client, int tid, string message) { errors ~= tuple(tid, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
@@ -1556,7 +1559,6 @@ unittest
 		tryTaskDir: (int id, string workspace, string projectPath) => "",
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: &app.persistence.setArchived,
-		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		sendAsyncError: (Client, int id, string message) { errors ~= tuple(id, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
@@ -1618,7 +1620,6 @@ unittest
 		tryTaskDir: (int id, string workspace, string projectPath) => root,
 		updateTaskState: &app.updateArchiveTaskState,
 		persistArchived: &app.persistence.setArchived,
-		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		sendAsyncError: (Client, int tid, string message) { errors ~= tuple(tid, message); },
 		markArchiveQueued: &app.markArchiveQueued,
 		pendingBatchParent: (int) => 0,
@@ -1724,6 +1725,8 @@ unittest
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 	));
 	auto session = new ClaudeCodeSession(SessionConfig.init, sessionId);
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
@@ -1735,7 +1738,6 @@ unittest
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 	));
 	bool discover(ref ResourceDiscovery discovery) { return app.taskResources.discoverLive(owner, discovery); }
@@ -1815,6 +1817,8 @@ unittest
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
 		NativeHistoryProfile(AgentDriver.claude, root));
@@ -1825,7 +1829,6 @@ unittest
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 	));
 
@@ -1917,6 +1920,8 @@ unittest
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
 		NativeHistoryProfile(AgentDriver.claude, root));
@@ -1927,7 +1932,6 @@ unittest
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 	));
 
@@ -2008,6 +2012,8 @@ unittest
 	auto agent = new ResourceSnapshotPathTestAgent;
 	app.runtimeState.testAgentsByName["claude"] = agent;
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
 	));
@@ -2019,7 +2025,7 @@ unittest
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 	));
 
@@ -2088,6 +2094,8 @@ unittest
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
 		NativeHistoryProfile(AgentDriver.claude, root));
@@ -2098,7 +2106,6 @@ unittest
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 	));
 
@@ -2172,6 +2179,8 @@ unittest
 	auto agent = new SidecarScanProbe;
 	app.runtimeState.testAgentsByName["claude"] = agent;
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
 	));
@@ -2252,6 +2261,8 @@ unittest
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: &app.lookupTask,
 			taskAgent: &app.taskAgent,
+			currentConfig: () => &app.runtimeState.testConfig(),
+			taskTypeCatalog: app.taskTypeCatalog,
 		));
 		app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
 			NativeHistoryProfile(AgentDriver.claude, root));
@@ -2262,7 +2273,6 @@ unittest
 			subscribers: (int) => cast(Client[]) null,
 			getTask: &app.lookupTask,
 			resolveTaskHistory: &app.resolveTaskHistory,
-			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 			sendToSubscribed: &app.clientHub.sendToSubscribed,
 		));
 		write(buildPath(root, start.session_id ~ "-.jsonl"), "");
@@ -2369,7 +2379,6 @@ unittest
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 	));
 
 	auto writer = new TestWebSocket;
@@ -2378,13 +2387,25 @@ unittest
 
 	// A missing Claude resource publishes the typed flag even before a switch.
 	assert(app.historyPipeline.resolveResource(tid).kind == TaskHistoryResolutionKind.missingResource);
-	auto update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]);
+	TaskUpdatedMessage resourceUpdate()
+	{
+		app.taskList.publisher.flush();
+		foreach_reverse (frame; fixture.socket.sent)
+			if (jsonParse!TestPublicationProbe(frame).type == "task_updated")
+			{
+				auto update = jsonParse!TaskUpdatedMessage(frame);
+				if (update.task.tid == tid)
+					return update;
+			}
+		assert(0, "Expected a resource catalog update");
+	}
+	auto update = resourceUpdate();
 	assert(update.task.tid == tid && update.task.resource_missing);
 
 	auto path = buildPath(root, "owner-session-before-undo.jsonl");
 	write(path, "");
 	assert(app.historyPipeline.resolveResource(tid).requireAccess().path == path);
-	update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]);
+	update = resourceUpdate();
 	assert(update.task.tid == tid && !update.task.resource_missing);
 	assert(update.task.capabilities == TaskCapabilities(manage: true));
 
@@ -2392,7 +2413,7 @@ unittest
 		correlation_id: "agent-change"));
 	assert(app.tasks[owner].agentName == "alternate", toJson(writer.sent));
 	assert(app.historyPipeline.resolveResource(tid).kind == TaskHistoryResolutionKind.missingResource);
-	update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]);
+	update = resourceUpdate();
 	assert(update.task.tid == tid && update.task.resource_missing);
 	assert(update.task.capabilities == TaskCapabilities(manage: true));
 
@@ -2400,7 +2421,7 @@ unittest
 		correlation_id: "agent-change"));
 	assert(app.tasks[owner].agentName == "claude", toJson(writer.sent));
 	assert(app.historyPipeline.resolveResource(tid).requireAccess().path == path);
-	update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]);
+	update = resourceUpdate();
 	assert(update.task.tid == tid && !update.task.resource_missing);
 	assert(update.task.capabilities == TaskCapabilities(manage: true));
 }
@@ -2536,7 +2557,7 @@ unittest
 			shuttingDown: () => false,
 			resourceOwnerBindingChanged: &app.taskResources.refreshOwnerHistory,
 			releaseResourceRuns: &app.taskResources.releaseRuns,
-			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+			catalogChanged: &app.taskList.catalogChanged,
 			broadcastHistoryOperations: (int) {},
 		));
 		if (liveOwner)
@@ -2557,7 +2578,6 @@ unittest
 				return resolution;
 			},
 			resourceHistoryInvalidated: &app.publishResourceHistoryReset,
-			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 			reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
 			makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
@@ -2589,6 +2609,7 @@ unittest
 			discovery.runId = "exit-run";
 		}
 		auto tid = app.taskResources.allocate(owner, [discovery])[0];
+		app.taskList.publisher.flush();
 		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.resource_missing
 			== app.tasks[tid].resourceMissing);
 		import std.algorithm : count;
@@ -2819,11 +2840,37 @@ unittest
 				resolve(jobs.map!(job => WorkspaceDiscoveryOutcome(job.workspace, true)).array));
 			reloadConfigAndWaitForCommit(app);
 			drainNextTicks();
-			assert(fixture.socket.sent[first .. $].count!(frame =>
-				jsonParse!TestPublicationProbe(frame).type == "task_updated"
-					&& jsonParse!TaskUpdatedMessage(frame).task.tid == tid) == 1);
-			assert(fixture.socket.sent[first .. $].any!(frame =>
-				jsonParse!TestPublicationProbe(frame).type == "task_reload"));
+			size_t[] childUpdates;
+			bool[] resourceMissing;
+			Nullable!size_t noticesIndex, reloadIndex;
+			foreach (index, frame; fixture.socket.sent[first .. $])
+			{
+				switch (jsonParse!TestPublicationProbe(frame).type)
+				{
+				case "task_updated":
+					auto row = jsonParse!TaskUpdatedMessage(frame).task;
+					if (row.tid == tid)
+					{
+						assert(row.driver == "codex");
+						childUpdates ~= index;
+						resourceMissing ~= row.resource_missing;
+					}
+					break;
+				case "notices_list":
+					if (noticesIndex.isNull)
+						noticesIndex = index;
+					break;
+				case "task_reload":
+					if (jsonParse!TaskReloadMessage(frame).tid == tid)
+						reloadIndex = index;
+					break;
+				default:
+					break;
+				}
+			}
+			assert(resourceMissing == [false, true]);
+			assert(!noticesIndex.isNull && childUpdates[0] < noticesIndex.get());
+			assert(!reloadIndex.isNull && childUpdates[1] < reloadIndex.get());
 			request(0);
 			assert(app.tasks[tid].resourceMissing);
 		}
@@ -2932,6 +2979,7 @@ unittest
 				discovery.runId = runId;
 				assert(app.taskResources.allocate(owner, [discovery])[0] == tid);
 				assert(app.tasks[tid].resourceRunState == expected);
+				app.taskList.publisher.flush();
 				auto entry = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
 				assert(entry.tid == tid && entry.isProcessing == (expected == ResourceRunState.running));
 				assert(entry.capabilities.interrupt == (supportsInterrupt && entry.isProcessing));
@@ -3133,6 +3181,7 @@ unittest
 		assert(persistedView.createdAt == markers[i].firstWorkAt && persistedView.lastActive == markers[i].lastWorkAt);
 		auto access = app.resolveTaskHistory(tid).requireAccess();
 		assert(access.path == ownerAccess.path && access.byteLimit.get == markers[i].offset);
+		app.taskList.publisher.flush();
 		fixture.socket.sent.length = 0;
 		app.handleWsMessage(fixture.socket.client, format!`{"type":"request_history","tid":%d,"max_events":1}`(tid));
 		auto header = jsonParse!TaskHistoryStartMessage(fixture.socket.sent[1]);
@@ -3419,9 +3468,9 @@ unittest
 		},
 		prepareHistoryForkDestination: &app.prepareHistoryForkDestination,
 		broadcastTaskCreated: (TaskCreatedMessage) {},
-		broadcastTaskUpdate: (int) {},
 		broadcastFocusHint: (int, int) {},
 	));
+	app.taskList.publisher.flush();
 	auto before = fixture.socket.sent.length;
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(tid: view, anchor: cut));
 	drainNextTicks();
@@ -3621,6 +3670,8 @@ unittest
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 	));
 	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent, profile);
@@ -3642,11 +3693,29 @@ unittest
 	auto historyLength = app.tasks[owner].history.length;
 	import std.algorithm : find;
 	import std.datetime : Clock;
+	app.taskList.publisher.flush();
+	const firstFrame = fixture.socket.sent.length;
 	const before = Clock.currStdTime;
 	assert(app.taskResources.discover(owner, discoveries, ResourceDiscoveryOrigin.live).length == 2);
 	const after = Clock.currStdTime;
 	auto childTid = app.taskResources.testIndex[owner][child];
 	auto grandchildTid = app.taskResources.testIndex[owner][grandchild];
+	app.taskList.publisher.flush();
+	@JSONPartial static struct FrameHeader
+	{
+		@JSONOptional string type;
+		@JSONOptional int tid;
+	}
+	bool[int] introduced;
+	foreach (frame; fixture.socket.sent[firstFrame .. $])
+	{
+		auto head = jsonParse!FrameHeader(frame);
+		if (head.type == "task_updated")
+			introduced[jsonParse!TaskUpdatedMessage(frame).task.tid] = true;
+		else if (head.tid == childTid || head.tid == grandchildTid)
+			assert(head.tid in introduced, "A virtual resource frame preceded its catalog row");
+	}
+	assert(childTid in introduced && grandchildTid in introduced);
 	assert(app.tasks[childTid].parentTid == owner);
 	assert(app.tasks[grandchildTid].parentTid == childTid);
 	auto persistedRows = app.persistence.loadTasks();
@@ -3740,7 +3809,6 @@ unittest
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		historyOperations: (int, Agent) => HistoryOperations.init,
 		broadcastHistoryOperations: (int) {},
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 	));
 	foreach (row; app.persistence.loadTasks())
@@ -3919,6 +3987,8 @@ unittest
 	auto agent = new ResourceSnapshotPathTestAgent;
 	app.runtimeState.testAgentsByName["claude"] = agent;
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
 		getTask: &app.lookupTask,
 		taskAgent: &app.taskAgent,
 	));
@@ -3946,7 +4016,7 @@ unittest
 		},
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+
 		broadcastHistoryOperations: (int) {},
 		runFileHistoryJob: (FileHistoryRead delegate() job, FileHistoryDone done) {
 			assert(releaseRead is null);
@@ -4159,7 +4229,7 @@ unittest
 			currentNativeHistoryEnv: () => &app.runtimeState.nativeHistoryEnv,
 			taskTypeCatalog: app.taskTypeCatalog,
 			taskAgent: &app.taskAgent,
-			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+			catalogChanged: &app.taskList.catalogChanged,
 			transitionTaskFrom: &app.taskLifecycle.transitionTask,
 			recordChildTerminal: (int) => false,
 		);
@@ -4396,7 +4466,7 @@ unittest
 		shuttingDown: () => false,
 		resourceOwnerBindingChanged: &app.taskResources.refreshOwnerHistory,
 		releaseResourceRuns: &app.taskResources.releaseRuns,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		catalogChanged: &app.taskList.catalogChanged,
 		broadcastHistoryOperations: (int) {},
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
@@ -4413,7 +4483,6 @@ unittest
 		resolveTaskHistory: &app.resolveTaskHistory,
 		resourceHistoryInvalidated: &app.publishResourceHistoryReset,
 		reloadResourceSubscriber: &app.clientHub.reloadResourceSubscriber,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
 		makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
@@ -4470,6 +4539,7 @@ unittest
 	{
 		app.tasks[child].lastActive = sentinel;
 		app.persistence.setLastActive(child, sentinel);
+		app.taskList.publisher.flush();
 	}
 	long persistedLastActive()
 	{
@@ -4481,13 +4551,14 @@ unittest
 	}
 	void assertBroadcast(size_t sentBefore, long expected)
 	{
+		app.taskList.publisher.flush();
 		const expectedMs = stdTimeToUnixMillis(expected);
 		assert(fixture.socket.sent[sentBefore .. $].any!((frame) {
 			if (jsonParse!TestPublicationProbe(frame).type != "task_updated")
 				return false;
 			auto updated = jsonParse!TaskUpdatedMessage(frame);
 			return updated.task.tid == child && updated.task.last_active == expectedMs;
-		}));
+		}), toJson(fixture.socket.sent[sentBefore .. $]));
 	}
 	const initActual = app.tasks[child].lastActive;
 	assert(initActual >= beforeFirstBatch);

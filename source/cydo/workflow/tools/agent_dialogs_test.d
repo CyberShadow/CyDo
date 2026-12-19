@@ -61,7 +61,6 @@ private final class DialogTest
 		};
 		host.touchTask = (int id) {};
 		host.persistLastActive = (int id, long value) {};
-		host.broadcastTaskUpdate = (int id) {};
 		host.permissionSettings = (const TaskData*) => PermissionSettings("ask", false, Duration.zero);
 		host.sendPermissionPrompt = (int id, const PendingPermission prompt) {};
 		host.clearPermissionPrompt = (int id) {};

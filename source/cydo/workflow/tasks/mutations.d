@@ -174,8 +174,8 @@ struct TaskMutationServiceHost
 
 	void delegate(int tid, TaskReloadReason reason, string undoAnchor) emitTaskReload;
 	void delegate(int tid, string undoAnchor) reloadResourceHistory;
+	void delegate(int tid) invalidateTaskReload;
 	void delegate(TaskCreatedMessage message) broadcastTaskCreated;
-	void delegate(int tid) broadcastTaskUpdate;
 	void delegate(int fromTid, int toTid) broadcastFocusHint;
 }
 
@@ -186,7 +186,7 @@ version (unittest) void rejectBusyCodexRevertForTest(TaskData* task)
 		getTask: (int tid) => task,
 		historyOperationsChanged: (int tid) {},
 		emitTaskReload: (int tid, TaskReloadReason reason, string undoAnchor) {},
-		broadcastTaskUpdate: (int tid) {},
+		invalidateTaskReload: (int tid) {},
 	));
 	auto socket = MutationReplySocket((Data data) { reply = cast(string) data.toGC(); });
 	auto revert = service.new CodexRevert(socket, task.tid, "anchor");
@@ -258,6 +258,8 @@ version (unittest) package(cydo) TaskMutationService makeTestTaskMutationService
 {
 	if (host.normalizeHistoryUserMessage is null)
 		host.normalizeHistoryUserMessage = (string translated, int) => translated;
+	if (host.invalidateTaskReload is null)
+		host.invalidateTaskReload = (int tid) {};
 	if (host.taskCreationRefusal is null)
 		host.taskCreationRefusal = (const TaskData*) => null;
 	if (host.probeLaunchGitMetadata is null)
@@ -309,7 +311,7 @@ version (unittest) package(cydo) TaskMutationService makeTestTaskMutationService
 	if (host.beginHistoryOperation is null)
 	{
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
-			getTask: host.getTask, publishTaskSnapshot: (int) {}));
+			getTask: host.getTask, catalogChanged: (int) {}));
 		host.beginHistoryOperation = &runner.beginHistoryOperation;
 	}
 	return new TaskMutationService(host);
@@ -409,7 +411,7 @@ public:
 
 		if (launchTask.worktreeTid > 0)
 			host_.persistence().setWorktreeTid(result.tid, launchTask.worktreeTid);
-		auto newTd = TaskData(result.tid, launchTask.workspace, launchTask.projectPath);
+		auto newTd = TaskData(result.tid, launchTask.workspace, launchTask.projectPath, true);
 		newTd.title = td.title.length > 0 ? td.title ~ " (fork)" : "(fork)";
 		newTd.agentSessionId = result.agentSessionId;
 		newTd.parentTid = tid;
@@ -434,8 +436,8 @@ public:
 
 		host_.broadcastTaskCreated(TaskCreatedMessage("task_created", result.tid,
 			launchTask.workspace, launchTask.projectPath, tid, "fork"));
-		host_.broadcastTaskUpdate(result.tid);
 		host_.broadcastFocusHint(tid, result.tid);
+		child.catalogPending = false;
 	}
 
 	private alias undoScopeChanged = opencodeUndoScopeChanged;
@@ -772,7 +774,6 @@ public:
 		host_.invalidateJsonlLineage(tid);
 		td.history.reset(watermarkFromPath(jsonlPath));
 		host_.emitTaskReload(tid, TaskReloadReason.edit, null);
-		host_.broadcastTaskUpdate(tid);
 	}
 
 	void handleEditRawEvent(MutationReply reply, WsMessage json)
@@ -850,7 +851,6 @@ public:
 		host_.invalidateJsonlLineage(tid);
 		td.history.reset(watermarkFromPath(jsonlPath));
 		host_.emitTaskReload(tid, TaskReloadReason.edit, null);
-		host_.broadcastTaskUpdate(tid);
 	}
 
 private:
@@ -1239,8 +1239,8 @@ private:
 				release();
 				host_.broadcastTaskCreated(TaskCreatedMessage("task_created", childTid,
 					workspace, projectPath, tid, "fork"));
-				host_.broadcastTaskUpdate(childTid);
 				host_.broadcastFocusHint(tid, childTid);
+				host_.getTask(childTid).catalogPending = false;
 			},
 			null,
 			closeSettled,
@@ -1367,7 +1367,7 @@ private:
 				sourceAgentName, launchTid, childSpec.draft);
 			if (sourceWorktreeTid > 0)
 				host_.persistence().setWorktreeTid(childTid, sourceWorktreeTid);
-			auto newTd = TaskData(childTid, sourceWorkspace, sourceProjectPath);
+			auto newTd = TaskData(childTid, sourceWorkspace, sourceProjectPath, true);
 			newTd.title = sourceTitle.length > 0
 				? sourceTitle ~ childSpec.titleSuffix : childSpec.emptyTitle;
 			newTd.parentTid = tid;
@@ -1411,7 +1411,8 @@ private:
 					currentChild.installProcessQueue(new TaskProcessQueue(
 						host_.makeProcessQueueSF(childTid), ProcessState.Dead));
 					// The child's history is driver-served, like its parent's.
-					host_.emitTaskReload(childTid, TaskReloadReason.history_lineage, null);
+					assert(currentChild.catalogPending);
+					host_.invalidateTaskReload(childTid);
 					currentChild.history.reset(Watermark.driverServed());
 
 					cleanupChildLaunch();
@@ -1471,7 +1472,7 @@ private:
 					{
 						host_.broadcastTaskCreated(TaskCreatedMessage("task_created", childTid,
 							workspace, projectPath, tid, "undo-backup"));
-						host_.broadcastTaskUpdate(childTid);
+						host_.getTask(childTid).catalogPending = false;
 					}
 					catch (Exception e)
 					{
@@ -2171,14 +2172,12 @@ private:
 					errorf("Secondary native undo settlement failure for task %d: %s", tid, error.msg);
 			}
 
-			bool publishedStopStatus;
 			void publishStopStatus()
 			{
 				if (failure !is null && applyStopStatus !is null)
 				{
 					auto publish = applyStopStatus;
 					applyStopStatus = null;
-					publishedStopStatus = true;
 					publish();
 				}
 			}
@@ -2225,8 +2224,6 @@ private:
 					&& (privateOwner_ is null || !privateOwner_.closedByUser)
 					&& (stopClaimed_ || wakesAfterStoppedUndo_) && !task.processQueue.deadPending)
 					resumeAfterUndo(tid);
-				if (phase_ == Phase.reverting && !publishedStopStatus)
-					host_.broadcastTaskUpdate(tid);
 			}
 
 			if (failure is null)
@@ -2600,7 +2597,6 @@ private:
 				host_.resetSubmissionLineage(tid, Watermark.atBytes(prefix.length),
 					TaskReloadReason.undo, boundary.anchor);
 				host_.attachClaudeRewindPrefix(tid, prefix);
-				host_.broadcastTaskUpdate(tid);
 			}).then(() {
 				auto task = host_.getTask(tid);
 				if (task is null)
@@ -2663,7 +2659,7 @@ private:
 		{
 			if (td.worktreeTid > 0)
 				host_.persistence().setWorktreeTid(backup.tid, td.worktreeTid);
-			auto bTd = TaskData(backup.tid, td.workspace, td.projectPath);
+			auto bTd = TaskData(backup.tid, td.workspace, td.projectPath, true);
 			bTd.title = td.title.length > 0 ? td.title ~ " (pre-undo)" : "(pre-undo)";
 			bTd.agentSessionId = backup.agentSessionId;
 			bTd.parentTid = tid;
@@ -2690,7 +2686,7 @@ private:
 			backupTd.history.reset(watermarkFromPath(backup.destinationPath));
 			host_.broadcastTaskCreated(TaskCreatedMessage("task_created",
 				backup.tid, td.workspace, td.projectPath, tid, "undo-backup"));
-			host_.broadcastTaskUpdate(backup.tid);
+			backupTd.catalogPending = false;
 		}
 		return null;
 	}
@@ -2769,7 +2765,6 @@ private:
 			if (json.revert_conversation && td.agentSessionId.length > 0 && !td.processQueue.deadPending)
 				resumeAfterUndo(tid);
 
-			host_.broadcastTaskUpdate(tid);
 			if (onSuccess is null)
 				ws.sendUndoResult(tid, rewindOutput, skipped);
 			if (backupFailure.length > 0)
@@ -3090,7 +3085,6 @@ unittest
 	};
 	host.invalidateJsonlLineage = (int) { sideEffects++; assert(false); };
 	host.emitTaskReload = (int, TaskReloadReason, string) { sideEffects++; assert(false); };
-	host.broadcastTaskUpdate = (int) { sideEffects++; assert(false); };
 	host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {
 		sideEffects++; assert(false);
 	};
@@ -3310,7 +3304,6 @@ unittest
 		host.setRelationType = (int id, string relation) { persistence.setRelationType(id, relation); };
 		host.makeProcessQueueSF = (int) => (ProcessState state) => resolve(state);
 		host.broadcastTaskCreated = (TaskCreatedMessage) {};
-		host.broadcastTaskUpdate = (int) {};
 
 		Agent agent = new ClaudeCodeAgent();
 		auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, root),
@@ -3633,14 +3626,6 @@ unittest
 	};
 	host.wakeSession = (int id, TaskWakeWrite write) =>
 		task.processQueue.requestAlive(() => write(session));
-	host.broadcastTaskUpdate = (int) {
-		if (expectResume)
-		{
-			assert(task.processQueue.alivePending);
-			effects ~= "resume";
-		}
-		effects ~= "update";
-	};
 	host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {};
 
 	auto privateSession = makeSession();
@@ -3806,6 +3791,8 @@ unittest
 	@JSONPartial struct ReplyType { string type; }
 	void replyInOrder(Data data)
 	{
+		if (expectResume)
+			assert(task.processQueue.alivePending);
 		reply(data);
 		effects ~= "reply:" ~ jsonParse!ReplyType(replies[$-1]).type;
 	}
@@ -3908,7 +3895,6 @@ unittest
 					task.applyCodexUndoStopStatus = () {
 					task.status = TaskStatus.failed;
 					effects ~= "status";
-					host.broadcastTaskUpdate(tid);
 				};
 				sourceAvailable = outcome != Outcome.openRefusal;
 				stopped.fulfill(ProcessState.Dead);
@@ -3957,14 +3943,10 @@ unittest
 		if (reset)
 			expected ~= "reload";
 		if (stopExited && !successfulReply && !publicationThrows)
-			expected ~= ["status", "update"];
+			expected ~= "status";
 		expected ~= "history operations";
 		if (publicationThrows)
-			expected ~= ["status", "update"];
-		if (expectResume)
-			expected ~= "resume";
-		if (!stopExited || successfulReply)
-			expected ~= "update";
+			expected ~= "status";
 		expected ~= successfulReply ? "reply:undo_result" : "reply:error";
 		assert(effects == expected, scenario ~ ": " ~ toJson(effects));
 		assert(replies.length == 1);
@@ -4084,10 +4066,6 @@ unittest
 		reloadHost.taskTypeForProject = (string projectPath, string taskType) => null;
 		reloadHost.makeProcessQueueSF = (int) => (ProcessState goal) => resolve(goal);
 		reloadHost.broadcastTaskCreated = (TaskCreatedMessage message) {};
-		reloadHost.broadcastTaskUpdate = (int value) {
-			if (value == tid)
-				host.broadcastTaskUpdate(value);
-		};
 		current.sessionConfig.model = "admitted-model";
 		current.history.sandbox.env["CAPTURED_MOUNT_POLICY"] = "admitted";
 		int childCaptures, sourceCaptures;
@@ -4284,7 +4262,7 @@ unittest
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, configuredAgent),
 		taskTypeCatalog: new TaskTypeCatalog(buildPath(root, "config"), root, yaml, (string name) => (name == "codex") ? [name] : null),
 		shuttingDown: () => false,
-		publishTaskSnapshot: (int) {},
+		catalogChanged: (int) {},
 		touchAndPersistLastActive: (int) {},
 		broadcastTask: (int id, TranslatedEvent event) {
 			assert(id == tid);
@@ -4339,7 +4317,6 @@ unittest
 		privateOperation.attachOwner(new CodexForkSourceOwner(reverting, source.sessionId));
 		return privateOperation;
 	};
-	host.broadcastTaskUpdate = (int) {};
 	service = makeTestTaskMutationService(host);
 
 	replies = null;
@@ -4430,11 +4407,24 @@ unittest
 	host.setTitle = (int, string) {};
 	host.setAgentSessionId = (int, string) {};
 	host.makeProcessQueueSF = &runner.makeProcessQueueSF;
-	host.broadcastTaskCreated = (TaskCreatedMessage) {};
-	host.broadcastFocusHint = (int, int) {};
-	// Reload must target that child while the initial generation is current.
+	// Invalidation targets the pending child while its initial generation is current.
 	ulong[int] childGenerations;
-	bool[int] reloadedChildren;
+	bool[int] reloadedChildren, createdChildren, focusedChildren;
+	host.broadcastTaskCreated = (TaskCreatedMessage created) {
+		assert(created.tid in reloadedChildren);
+		createdChildren[created.tid] = true;
+	};
+	host.broadcastFocusHint = (int from, int childTid) {
+		assert(from == tid && childTid in createdChildren);
+		focusedChildren[childTid] = true;
+	};
+	auto emitOwnerReload = host.emitTaskReload;
+	host.emitTaskReload = (int id, TaskReloadReason reason, string anchor) {
+		if (id == tid)
+			emitOwnerReload(id, reason, anchor);
+		else
+			assert(id in focusedChildren, "A fork child must be created and focused before any reload");
+	};
 	auto prepareChild = host.prepareHistoryOperationLaunch;
 	host.prepareHistoryOperationLaunch = (int id, HistoryOperationLaunchContext context) {
 		auto child = &forkChildren[id];
@@ -4442,8 +4432,8 @@ unittest
 		childGenerations[id] = child.history.generation;
 		return prepareChild(id, context);
 	};
-	host.emitTaskReload = (int id, TaskReloadReason reason, string anchor) {
-		assert(reason == TaskReloadReason.history_lineage && anchor is null);
+	host.invalidateTaskReload = (int id) {
+		assert(forkChildren[id].catalogPending);
 		assert(forkChildren[id].history.generation == childGenerations[id]);
 		assert(id !in reloadedChildren);
 		reloadedChildren[id] = true;
@@ -4531,7 +4521,7 @@ unittest
 	{
 		loadHistory();
 		auto dormant = makeTestTaskSessionRunner(TaskSessionRunnerHost(
-			getTask: host.getTask, publishTaskSnapshot: (int) {},
+			getTask: host.getTask, catalogChanged: (int) {},
 			pauseUnavailableReason: () => cast(string) null, persistTaskPaused: (int, bool) {}));
 		auto heldHost = host;
 		heldHost.beginHistoryOperation = &dormant.beginHistoryOperation;
@@ -4868,9 +4858,9 @@ unittest
 	// backup must finish the stopped parent even when child cleanup throws.
 	auto openPrivateOperation = host.openCodexForkSourceOperation;
 	auto reloadChild = host.emitTaskReload;
-	enum BackupFailure { open, fork, cleanup, refusal, handoff, publication }
+	enum BackupFailure { open, fork, cleanup, refusal, handoff }
 	foreach (failure; [BackupFailure.open, BackupFailure.fork, BackupFailure.cleanup,
-		BackupFailure.refusal, BackupFailure.handoff, BackupFailure.publication])
+		BackupFailure.refusal, BackupFailure.handoff])
 	{
 		runner.resumeTask(tid).ignoreResult();
 		drainNextTicks();
@@ -4890,7 +4880,7 @@ unittest
 
 		auto reloads = 0;
 		auto opens = 0;
-		size_t[] stoppedPublications;
+		size_t[] stoppedMarks;
 		auto appliedStops = 0;
 		auto forksBeforeUndo = revertAgent.forkCalls;
 		sourceAvailable = true;
@@ -4901,14 +4891,12 @@ unittest
 		};
 		auto cleanupCalls = 0;
 		const exitsBeforeUndo = exitEvents;
-		void publishSnapshot(int id)
+		void recordStoppedMark(int id)
 		{
 			if (id != tid || task.status != TaskStatus.completed)
 				return;
 			assert(!task.ending && exitEvents == exitsBeforeUndo + 1);
-			stoppedPublications ~= task.historyOperations;
-			if (failure == BackupFailure.publication && task.historyOperations > 0)
-				throw new Exception("stopped status publication failed");
+			stoppedMarks ~= task.historyOperations;
 		}
 		runner.host_.applyTaskTransition = (int id, TaskStatus[] from,
 			TaskStatus status, TaskNotificationChange notification) {
@@ -4916,8 +4904,7 @@ unittest
 			++appliedStops;
 			applyStopStatus(id, from, status, notification);
 		};
-		runner.host_.publishTaskSnapshot = &publishSnapshot;
-		host.broadcastTaskUpdate = &publishSnapshot;
+		runner.host_.catalogChanged = &recordStoppedMark;
 		host.historyOperationsChanged = (int id) {
 			if (failure == BackupFailure.handoff && task.nativeUndoState == NativeUndoState.inFlight)
 				throw new Exception("backup handoff failed");
@@ -4937,7 +4924,7 @@ unittest
 			forkChildren.remove(id);
 		};
 		const nativeFork = failure == BackupFailure.fork || failure == BackupFailure.cleanup
-			|| failure == BackupFailure.handoff || failure == BackupFailure.publication;
+			|| failure == BackupFailure.handoff;
 		host.openCodexForkSourceOperation = (int id, const ref HistoryAccess source, NativeHistorySource captured) {
 			assert(runner.sessionForTask(id) is null);
 			++opens;
@@ -4982,7 +4969,7 @@ unittest
 		final switch (failure)
 		{
 		case BackupFailure.open: reason = "pre-undo backup: backup operation unavailable"; break;
-		case BackupFailure.fork, BackupFailure.publication:
+		case BackupFailure.fork:
 			reason = "pre-undo backup: asynchronous fork failure";
 			break;
 		case BackupFailure.cleanup:
@@ -5006,10 +4993,11 @@ unittest
 			task.history.lastEventContents()).event).type == "process/exit");
 		assert(task.status == TaskStatus.completed);
 		assert(appliedStops == 1, "Undo backup failure must apply the stopped status exactly once");
-		assert(stoppedPublications == [1, 0],
-			"Publish the stopped status and then the released history-operation lease");
+		assert(stoppedMarks.length && stoppedMarks[0] == 1,
+			"The completed stop must mark the catalog while the history lease is held");
+		assert(task.historyOperations == 0, "The failed undo releases the history lease");
 		runner.host_.applyTaskTransition = &applyStopStatus;
-		runner.host_.publishTaskSnapshot = (int) {};
+		runner.host_.catalogChanged = (int) {};
 		assert(task.nativeUndoState == NativeUndoState.idle && !task.undoStopInProgress);
 		assert(task.applyCodexUndoStopStatus is null);
 	}
@@ -5159,7 +5147,6 @@ unittest
 		setTitle: &persistence.setTitle,
 		makeProcessQueueSF: (int) => delegate(ProcessState goal) => resolve(goal),
 		broadcastTaskCreated: (TaskCreatedMessage) {},
-		broadcastTaskUpdate: (int) {},
 		emitTaskReload: (int, TaskReloadReason, string) {},
 		wakeSession: (int, TaskWakeWrite) => resolve(),
 	));
@@ -5214,7 +5201,6 @@ unittest
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 		invalidateJsonlLineage: (int) {},
 		emitTaskReload: (int, TaskReloadReason, string) {},
-		broadcastTaskUpdate: (int) {},
 	));
 	auto socket = new TestClient;
 	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
@@ -5416,7 +5402,7 @@ unittest
 			launch.processLaunch.nativeHistoryProfile = profile;
 			return launch;
 		},
-		broadcastTaskUpdate: (int) {},
+
 		emitTaskReload: (int, TaskReloadReason, string) {},
 	));
 
@@ -5669,7 +5655,6 @@ unittest
 		setTitle: (int id, string title) { persistence.setTitle(id, title); },
 		makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
 		broadcastTaskCreated: (TaskCreatedMessage) {},
-		broadcastTaskUpdate: (int) {},
 	));
 	string[] replies;
 	auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
@@ -5739,7 +5724,6 @@ unittest
 			setTitle: (int id, string title) { persistence.setTitle(id, title); },
 			makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
 			broadcastTaskCreated: (TaskCreatedMessage) {},
-			broadcastTaskUpdate: (int) {},
 		));
 		string[] replies;
 		auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
@@ -5839,7 +5823,6 @@ unittest
 			setTitle: &persistence.setTitle,
 			makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
 			broadcastTaskCreated: (TaskCreatedMessage) {},
-			broadcastTaskUpdate: (int) {},
 		));
 		string[] replies;
 		void reply(Data data) { replies ~= cast(string) data.toGC(); }
@@ -5989,7 +5972,6 @@ unittest
 			setTitle: &persistence.setTitle,
 			makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
 			broadcastTaskCreated: (TaskCreatedMessage) {},
-			broadcastTaskUpdate: (int) {},
 		));
 		string[] replies;
 		auto socket = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
@@ -6062,7 +6044,6 @@ unittest
 	CydoConfig config;
 	string[] diagnostics, replies;
 	NativeUndoState[] publishedUndoStates;
-	bool updated;
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int) => &task,
 		historySourceAgent: (const TaskData* source) {
@@ -6090,7 +6071,6 @@ unittest
 		},
 		attachClaudeRewindPrefix: (int, string prefix) { assert(prefix == original ~ rewind); },
 		historyOperationsChanged: (int) { publishedUndoStates ~= task.nativeUndoState; },
-		broadcastTaskUpdate: (int) { updated = true; },
 	));
 	auto request = WsMessage(type: WsRequestType.undo_task, tid: 1, anchor: "second", revert_conversation: true);
 	void receive(Data data) { replies ~= cast(string) data.toGC(); }
@@ -6123,7 +6103,7 @@ unittest
 	drainNextTicks();
 	assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
 	assert(diagnostics.length == 0);
-	assert(task.nativeUndoState == NativeUndoState.idle && updated);
+	assert(task.nativeUndoState == NativeUndoState.idle);
 	assert(publishedUndoStates == [NativeUndoState.inFlight, NativeUndoState.idle]);
 	assert(task.pendingSubmissions[] == [PendingSubmission("keep", "first")]);
 	assert(task.history.lineage > originalLineage);
@@ -6180,7 +6160,6 @@ unittest
 			makeProcessQueueSF: (int) => delegate(ProcessState goal) { return resolve(goal); },
 			broadcastTaskCreated: (TaskCreatedMessage) {},
 			wakeSession: (int, TaskWakeWrite) => resolve(),
-			broadcastTaskUpdate: (int) {},
 		));
 		auto access = HistoryAccess(agent, NativeHistoryProfile(AgentDriver.claude, dir), sessionId, path);
 		HistorySnapshot snapshot;
@@ -6510,7 +6489,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		getTask: &getTask,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 		closeToolCalls: (int) {},
-		publishTaskSnapshot: (int) {},
+		catalogChanged: (int) {},
 		persistResultText: (int, string) {},
 		transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus to, TaskNotificationChange) {
 			assert(id == tid && to == TaskStatus.failed);
@@ -6611,7 +6590,6 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		setTitle: &persistence.setTitle,
 		makeProcessQueueSF: (int) => delegate(ProcessState goal) => resolve(goal),
 		broadcastTaskCreated: (TaskCreatedMessage) {},
-		broadcastTaskUpdate: (int) {},
 		emitTaskReload: (int, TaskReloadReason, string) {},
 		broadcastFocusHint: (int, int) {},
 		wakeSession: (int, TaskWakeWrite) {
@@ -7166,7 +7144,6 @@ unittest
 				assert(anchor == (undoError is null ? "anchor" : null));
 				effects ~= "reload";
 			};
-			host.broadcastTaskUpdate = (int) {};
 			host.wakeSession = (int tid, TaskWakeWrite write) {
 				assert(tid == 1 && write !is null);
 				effects ~= "resume";
@@ -7259,7 +7236,7 @@ private void checkPrivateCopilotUndoExit(PrivateCopilotUndo outcome)
 	const originalLineage = task.history.lineage;
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int) => &task,
-		publishTaskSnapshot: (int) {},
+		catalogChanged: (int) {},
 		pauseAvailabilityChanged: (int) {},
 		broadcastHistoryOperations: (int) {},
 	));
@@ -7294,7 +7271,6 @@ private void checkPrivateCopilotUndoExit(PrivateCopilotUndo outcome)
 		assert(task.history.watermark == Watermark.driverServed());
 		reloaded = true;
 	};
-	host.broadcastTaskUpdate = (int) {};
 	host.wakeSession = (int, TaskWakeWrite) {
 		assert(reloaded);
 		woke = true;
@@ -7998,7 +7974,7 @@ private void checkPrivateCopilotHistoryOwner(TaskStatus status, bool kill)
 	auto runner = new MutationTestRunner(dir.path, TaskSessionRunnerHost(
 		getTask: (int id) => id == tid ? &task : null,
 		shuttingDown: () => false,
-		publishTaskSnapshot: (int) {},
+		catalogChanged: (int) {},
 		pauseAvailabilityChanged: (int) {},
 	));
 	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
@@ -8194,7 +8170,6 @@ unittest
 	host.makeProcessQueueSF = (int) => null;
 	host.emitTaskReload = (int, TaskReloadReason, string) {};
 	host.broadcastTaskCreated = (TaskCreatedMessage) {};
-	host.broadcastTaskUpdate = (int) {};
 	host.historySourceAgent = (const TaskData*) => testTaskAgent("codex", backupFixture.agent);
 	host.prepareHistoryOperationLaunch = (int, HistoryOperationLaunchContext) {
 		TaskSessionLaunch launch;
@@ -8371,7 +8346,7 @@ version (unittest) private void checkAlwaysBackupNativeUndo(bool revertFailure, 
 			assert(message.parent_tid == tid);
 			backupTid = message.tid;
 		},
-		broadcastTaskUpdate: (int) {},
+
 	));
 
 	TaskMutationService.NativeHistoryMutation mutation = *(AgentDriver.copilot in TaskMutationService.nativeHistoryMutations);
@@ -8547,7 +8522,7 @@ unittest
 	auto access = HistoryAccess.driverServed(agent, profile, DriverHistoryPipelineFixture.sessionId);
 	access.target = HistoryTarget(f.task.resource.kind, f.task.resource.id);
 	f.resolution = TaskHistoryResolution.access(access);
-	f.pipeline.host_.publishTaskSnapshot = (int) {};
+
 	string reloadAnchor;
 	int reloads;
 	f.pipeline.host_.resourceHistoryInvalidated = (int tid, scope Client[], TaskReloadReason reason, string anchor) {
@@ -8566,12 +8541,12 @@ unittest
 
 	TaskData* getTask(int tid)
 	{
-		return tid == f.tid ? &f.task : tid == ownerTask.tid ? &ownerTask : null;
+		return tid == f.tid ? &f.task() : tid == ownerTask.tid ? &ownerTask : null;
 	}
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &getTask,
 		taskAgent: (const TaskData*) => testTaskAgent("copilot", agent),
-		publishTaskSnapshot: (int) {},
+		catalogChanged: (int) {},
 	));
 	runner.bindResourceTestOwner(ownerTask.tid, new YieldGateTestSession, agent, profile);
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
@@ -8587,7 +8562,7 @@ unittest
 		resourceSessionForTask: &runner.resourceSessionForTask,
 		admitTaskAction: (int tid, TaskAction action) => runner.admitTask(*getTask(tid)).decide(action),
 		reloadResourceHistory: &f.pipeline.resourceHistoryUndone,
-		broadcastTaskUpdate: (int) {},
+
 	));
 	string reply;
 	MutationReply send = (Data data) { reply = cast(string) data.toGC(); };

@@ -7,29 +7,31 @@ import std.algorithm.searching : canFind;
 import std.typecons : Tuple;
 
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
-import cydo.domain.tasks.model : TaskData, TurnResult;
+import cydo.domain.tasks.model : CatalogObserver, TaskData, TaskTable, TurnResult;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.protocol : TaskStatus;
 import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost, makeTestWorkflowToolsBackend;
 
-private final class TurnCompletionFixture
+private final class TurnCompletionFixture : CatalogObserver
 {
-	TaskData task;
+	TaskTable tasks;
+	@property ref TaskData task() { return tasks[5]; }
 	WorkflowToolsBackend backend;
 	bool singleton;
 	bool[] persistedAttention;
 	NaggedYieldGates[] persistedGates;
 	NaggedYieldGates[] gatesBeforePersistence;
-	Tuple!(bool, string)[] publishedNotifications;
+	Tuple!(bool, string)[] observedNotifications;
 
 	this()
 	{
-		task = TaskData(5, "local", "/tmp");
+		tasks[5] = TaskData(5, "local", "/tmp");
+		tasks.bindObserver(this);
 		task.status = TaskStatus.alive;
 		backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			getTask: &getTask,
 			isSingletonTask: (const TaskData* current) {
-				assert(current is &task);
+				assert(current is &tasks[5]);
 				return singleton;
 			},
 			persistNeedsAttention: (int tid, bool value) {
@@ -41,10 +43,6 @@ private final class TurnCompletionFixture
 				gatesBeforePersistence ~= task.naggedYieldGates;
 				persistedGates ~= value;
 			},
-			broadcastTaskUpdate: (int tid) {
-				assert(tid == task.tid);
-				publishedNotifications ~= Tuple!(bool, string)(task.needsAttention, task.notificationBody);
-			},
 			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange notification) {
 				assert(tid == task.tid && from.canFind(task.status));
 				assert(notification == TaskNotificationChange.preserve);
@@ -53,10 +51,16 @@ private final class TurnCompletionFixture
 		));
 	}
 
+	override void taskChanged(int tid)
+	{
+		assert(tid == task.tid);
+		observedNotifications ~= Tuple!(bool, string)(task.needsAttention, task.notificationBody);
+	}
+
 	private TaskData* getTask(int tid)
 	{
 		assert(tid == task.tid);
-		return &task;
+		return &tasks[5];
 	}
 
 	void complete()
@@ -90,7 +94,7 @@ unittest
 		assert(f.task.notificationBody == testCase.expected, f.task.notificationBody);
 		assert(f.task.needsAttention);
 		assert(f.persistedAttention == [true]);
-		assert(f.publishedNotifications == [Tuple!(bool, string)(true, testCase.expected)]);
+		assert(f.observedNotifications[$ - 1] == Tuple!(bool, string)(true, testCase.expected));
 	}
 }
 

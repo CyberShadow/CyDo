@@ -42,7 +42,7 @@ struct TaskCreationHost
 	TaskData* delegate(int tid) getTask;
 	void delegate(scope void delegate(ref TaskData td)) forEachTask;
 	int delegate(string workspace, string projectPath, string agentName, string entryPoint,
-		string draft, string draftSite) createTask;
+		string draft, string draftSite, bool catalogPending) createTask;
 	const(TaskTypeDef)[] delegate(string projectPath) taskTypesForProject;
 	const(UserEntryPointDef)[] delegate(string projectPath) entryPointsForProject;
 	const(SingletonDef)[] delegate(string projectPath) singletonsForProject;
@@ -181,8 +181,7 @@ final class TaskCreation
 		host.sendTo(ws, Data(host.taskList.encodeTaskCreated(TaskCreatedMessage("task_created", tid,
 			json.workspace, projectPath, 0, "", json.correlation_id, td.agentName)).representation));
 		host.unicastFocusHint(ws, 0, tid);
-		// Broadcast updated task state so all other clients see the new task.
-		host.taskList.broadcastTaskUpdate(tid);
+		td.catalogPending = false;
 	}
 
 	/// Create a top-level task at an entry point. It has no session until it
@@ -190,7 +189,7 @@ final class TaskCreation
 	int createEntryPointTask(string workspace, string projectPath, string agentName,
 		const UserEntryPointDef* ep, string draft = "", string draftSite = null)
 	{
-		auto tid = host.createTask(workspace, projectPath, agentName, ep.name, draft, draftSite);
+		auto tid = host.createTask(workspace, projectPath, agentName, ep.name, draft, draftSite, true);
 		// Call getTaskTypesForProject() after getEntryPointsForProject() so the cache is populated.
 		auto taskTypes = host.taskTypesForProject(projectPath);
 		host.persistence().setEntryPoint(tid, ep.name);
@@ -216,7 +215,7 @@ final class TaskCreation
 		host.persistence().setCreatorTid(tid, spec.creatorTid);
 		host.taskList.broadcastTaskCreated(TaskCreatedMessage("task_created", tid, spec.workspace,
 			spec.projectPath, 0, ""));
-		host.taskList.broadcastTaskUpdate(tid);
+		host.getTask(tid).catalogPending = false;
 		return tid;
 	}
 
@@ -270,7 +269,7 @@ final class TaskCreation
 		host.persistence().setTitle(tid, host.getTask(tid).title);
 		host.taskList.broadcastTaskCreated(TaskCreatedMessage("task_created", tid, workspace,
 			projectPath, 0, ""));
-		host.taskList.broadcastTaskUpdate(tid);
+		host.getTask(tid).catalogPending = false;
 		return startSingletonForRequest(tid, name, prompt);
 	}
 
@@ -380,7 +379,7 @@ unittest // Reuse an existing singleton and refuse creation outside configured w
 			foreach (ref task; tasks)
 				visit(task);
 		},
-		createTask: delegate int(string workspace, string project, string agent, string entryPoint, string draft, string draftSite) {
+		createTask: delegate int(string workspace, string project, string agent, string entryPoint, string draft, string draftSite, bool catalogPending) {
 			assert(false, "Unexpected singleton creation");
 		},
 	));
@@ -417,7 +416,7 @@ unittest // Browser creation refusals report the error without creating a task.
 		admitProjects: paths => resolve(),
 		failFast: e => assert(false, e.msg),
 		runtimeState: state,
-		createTask: delegate int(string workspace, string project, string agent, string entryPoint, string draft, string draftSite) {
+		createTask: delegate int(string workspace, string project, string agent, string entryPoint, string draft, string draftSite, bool catalogPending) {
 			assert(false, "Unexpected browser task creation");
 		},
 		entryPointsForProject: (string) => [UserEntryPointDef(name: "start")],
@@ -516,9 +515,8 @@ version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 	import cydo.runtime.config : AgentConfig, WorkspaceConfig;
 	import cydo.server.runtime_state : RuntimeStateHost;
 	import cydo.domain.storage.persistence : Durability;
-	import cydo.server.task_list : TaskLaunchAvailability, TaskListHost;
+	import cydo.server.task_list : TaskListHost;
 	import cydo.server.task_settings : TaskSettingsHost;
-	import cydo.workflow.discovery.service : NativeSessionOwners;
 	import cydo.workflow.workspace.project_repos : ProjectRepoRegistry;
 
 	auto scratch = TestDir("browser-project-admission");
@@ -538,27 +536,24 @@ version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 
 	auto persistence = Persistence(":memory:", Durability.fast);
 	TaskTable tasks;
-	auto list = new TaskList(TaskListHost(
-		getTask: tid => tid in tasks,
-		capabilities: (ref TaskData, Agent*, Agent*) => TaskCapabilities.init,
-		launchAvailability: (ref const TaskData, scope const(NativeSessionOwners)*) =>
-			TaskLaunchAvailability.init,
-	));
 	auto socket = new TestClient;
 	scope (exit) socket.disconnect();
 	auto creation = new TaskCreation(TaskCreationHost(
 		admitProjects: &registry.admit,
 		failFast: e => assert(false, e.msg),
 		runtimeState: state,
+		taskList: new TaskList(TaskListHost(
+			getTask: tid => tid in tasks,
+			capabilities: (ref TaskData, Agent*, Agent*) => TaskCapabilities.init,
+		)),
 		taskSettings: new TaskSettings(TaskSettingsHost(runtimeState: state)),
-		taskList: list,
 		persistence: () => &persistence,
 		getTask: tid => tid in tasks,
 		createTask: (string workspace, string path, string agent, string entryPoint,
-			string draft, string draftSite) {
+			string draft, string draftSite, bool catalogPending) {
 			assert(path == project && registry.lookup(path) == resolution);
 			auto tid = persistence.createTask(workspace, path, agent, entryPoint, draft);
-			tasks[tid] = TaskData(tid, workspace, path);
+			tasks[tid] = TaskData(tid, workspace, path, catalogPending);
 			tasks[tid].agentName = agent;
 			return tid;
 		},
@@ -583,14 +578,12 @@ version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 	else
 		probe.fulfill([project: resolution]);
 
-	// The task-list service collects updates during mutations. The reply is
-	// still delivered to the requesting client.
-	auto updates = list.collectTaskUpdates({ drainNextTicks(); });
+	drainNextTicks();
 	assert(socket.sent.length == 1);
 	auto rows = persistence.loadTasks();
 	if (failAdmission)
 	{
-		assert(rows.length == 0 && updates.length == 0);
+		assert(rows.length == 0 && tasks.length == 0);
 		auto result = jsonParse!TaskWriteResultMessage(socket.sent[0]);
 		assert(result.type == "task_write_result" && result.tid == -1);
 		assert(result.correlation_id == "admission" && result.error == "repository probe failed");
@@ -598,7 +591,7 @@ version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 	else
 	{
 		assert(rows.length == 1 && rows[0].projectPath == project);
-		assert(rows[0].tid in updates);
+		assert(!tasks[rows[0].tid].catalogPending);
 		assert(registry.lookup(project) == resolution);
 		auto result = jsonParse!TaskCreatedMessage(socket.sent[0]);
 		assert(result.type == "task_created" && result.tid == rows[0].tid);

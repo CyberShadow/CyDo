@@ -7,7 +7,7 @@ version (unittest):
 
 import cydo.server.task_creation : outsideWorkspaceReason;
 
-import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
+import cydo.protocol : TasksListMessage, TaskCreatedMessage, TaskUpdatedMessage, TaskCatalogRow;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
@@ -490,11 +490,11 @@ unittest
 		invalidateJsonlLineage: (int) {},
 
 		emitTaskReload: (int, TaskReloadReason, string) {},
-		broadcastTaskUpdate: (int) {},
 	));
 
 	auto caps = app.currentTaskCapabilities(*task);
 	assert(!caps.edit_message && !caps.edit_raw_event);
+	app.taskList.publisher.flush();
 	auto repliesBefore = fixture.socket.sent.length;
 	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.edit_message, tid: tid,
 		anchor: "user-id", content: JSONFragment(toJson("replacement")))));
@@ -604,6 +604,8 @@ unittest
 
 	agent.caps = supported;
 	agent.caps.send = false;
+	app.taskList.publisher.flush();
+	socket.sent = null;
 	enum nonce = "00000000-0000-4000-8000-000000000093";
 	auto send = testSealDraft(app, tid, "not admitted", nonce);
 	app.handleWsMessage(socket.client, toJson(send));
@@ -638,11 +640,13 @@ unittest
 	app.taskSessionRunner = runner;
 	assert(fixture.session.canKill && !task.paused);
 	agent.caps = supported;
-	app.taskList.broadcastTaskUpdate(tid);
+	app.taskList.catalogChanged(tid);
+	app.taskList.publisher.flush();
 	assert(jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task.canKill);
 
 	agent.caps.stop = false;
-	app.taskList.broadcastTaskUpdate(tid);
+	app.taskList.catalogChanged(tid);
+	app.taskList.publisher.flush();
 	const snapshot = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task;
 	assert(!snapshot.capabilities.stop && !snapshot.canKill);
 	assertRefused("kill");
@@ -677,7 +681,11 @@ unittest
 		{
 			auto agent = app.taskAgent(task).require();
 			auto profile = NativeHistoryProfile(AgentDriver.codex, fixture.profileRoot);
-			TaskSessionRunnerHost host = TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks);
+			TaskSessionRunnerHost host = TaskSessionRunnerHost(
+				getTask: (int tid) => tid in app.tasks,
+				currentConfig: () => &app.runtimeState.testConfig(),
+				taskTypeCatalog: app.taskTypeCatalog,
+			);
 			configureControllableSessionHost(host, agent);
 			host.shuttingDown = () => shuttingDown;
 			auto runner = makeTestTaskSessionRunner(host);
@@ -696,12 +704,12 @@ unittest
 		auto refusal = format!"This conversation is already open in task %d"(task.tid);
 		socket.sent = null;
 		app.handlePromoteTaskMsg(socket.client, WsMessage(type: WsRequestType.promote_task, tid: fixture.tid, workspace: "local"));
-		assert(jsonParse!ErrorMessage(socket.sent[0]).message
+		assert(jsonParse!ErrorMessage(socket.sent[$ - 1]).message
 			== refusal);
 		assert(app.tasks[fixture.tid].status == TaskStatus.importable);
 		auto stored = app.persistence.loadImportableIdentities();
 		assert(stored.length == 1 && stored[0].tid == fixture.tid);
-		auto entryUpdate = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]);
+		auto entryUpdate = jsonParse!TaskUpdatedMessage(socket.sent[$ - 2]);
 		auto entry = entryUpdate.task;
 		assert(entry.tid == fixture.tid && entryUpdate.details.import_workspaces.get.length == 0
 			&& entryUpdate.details.import_unavailable_reason == "owned");
@@ -770,8 +778,10 @@ unittest
 		runner.installControllableSession(task.tid, session, agent,
 			NativeHistoryProfile(AgentDriver.codex, fixture.profileRoot), "");
 
-		assert((*app.taskList.publishedAvailability(fixture.tid)).importDestinations.get == ["local"]);
+		assert(app.taskList.publisher.detailsFor(fixture.tid).import_workspaces.get == ["local"]);
+		socket.sent = null;
 		session.emitNativeSessionStarted(fixture.sessionId);
+		app.taskList.publisher.flush();
 		assert(task.agentSessionId.length == 0);
 		fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_updated", fixture.tid)]);
 		auto boundUpdate = jsonParse!TaskUpdatedMessage(socket.sent[0]);
@@ -796,12 +806,15 @@ unittest
 		drainNextTicks();
 		assert(exitSettled);
 		assert(runner.sessionForTask(task.tid) is null);
-		auto availability = (*app.taskList.publishedAvailability(fixture.tid));
+		auto details = app.taskList.publisher.detailsFor(fixture.tid);
 		if (persisted)
-			assert(availability.importUnavailableReason == "owned");
+			assert(details.import_unavailable_reason == "owned");
 		else
 		{
-			auto releasedUpdate = jsonParse!TaskUpdatedMessage(socket.sent[0]);
+			import std.algorithm : filter, map, find;
+			auto releasedUpdate = socket.sent.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated")
+				.map!(frame => jsonParse!TaskUpdatedMessage(frame))
+				.find!(frame => frame.task.tid == fixture.tid).front;
 			auto released = releasedUpdate.task;
 			assert(released.tid == fixture.tid && releasedUpdate.details.import_workspaces.get == ["local"]);
 			assert(releasedUpdate.details.import_unavailable_reason == "none");
@@ -939,6 +952,13 @@ unittest
 	app.discoveryService.workspacesInfo[0].name = "remaining";
 	fixture.reconcile(2, [spec]);
 	assert(!app.tasks[tid].history.isLoaded && !app.tasks[tid].history.isLoading);
+	auto frames = fixture.base.socket.sent;
+	assert(frames.length == 2, toJson(frames));
+	auto update = jsonParse!TaskUpdatedMessage(frames[0]);
+	assert(update.type == "task_updated" && update.task.tid == tid
+		&& update.details.import_workspaces.get == ["remaining"]);
+	auto reload = jsonParse!TaskReloadMessage(frames[1]);
+	assert(reload.type == "task_reload" && reload.tid == tid);
 	fixture.base.socket.sent = null;
 	assert(disconnected.state == ConnectionState.connected);
 	disconnected.disconnect("preview waiter disconnected", DisconnectType.requested);
@@ -947,12 +967,10 @@ unittest
 	drainNextTicks();
 	assert(fixture.driverReads == 1 && !app.tasks[tid].history.isLoaded && !app.tasks[tid].history.isLoading);
 	assert(disconnected.sent.length == 0);
-	auto frames = fixture.base.socket.sent;
-	assert(frames.length == 3, toJson(frames));
-	auto update = jsonParse!TaskUpdatedMessage(frames[0]);
-	assert(update.type == "task_updated" && update.task.tid == tid
-		&& update.details.import_workspaces.get == ["remaining"]);
-	auto error = jsonParse!ErrorMessage(frames[2]);
+	frames = fixture.base.socket.sent;
+	assert(frames.length == 2, toJson(frames));
+	assert(jsonParse!TestPublicationProbe(frames[0]).type == "task_details");
+	auto error = jsonParse!ErrorMessage(frames[1]);
 	assert(error.type == "error" && error.tid == tid
 		&& error.message == "The selected workspace does not contain the import preview checkout");
 
@@ -1030,14 +1048,35 @@ unittest
 	assert(!app.tasks[tid].history.isLoaded && !app.tasks[tid].history.isLoading);
 	assert(app.tasks[tid].history.watermark == Watermark.unreadable());
 
+	// Publish the restored offer to the attached client before rediscovery.
+	auto socket = fixture.base.socket;
+	app.taskList.publisher.flush();
+	socket.sent = null;
 	fixture.reconcile(1, [spec]);
+	app.taskList.publisher.flush();
 
 	auto offers = app.persistence.loadImportableIdentities();
 	assert(offers.length == 1 && offers[0].tid == tid);
 	assert(app.importableScanRecords_[tid].scanGeneration == 1);
 	assert(app.tasks[tid].history.watermark == historyWatermark(
 		app.resolveTaskHistory(tid).requireAccess()));
-	fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_reload", tid)]);
+	string[] publications;
+	foreach (frame; socket.sent)
+	{
+		auto type = jsonParse!TestPublicationProbe(frame).type;
+		if (type == "task_updated")
+		{
+			auto update = jsonParse!TaskUpdatedMessage(frame);
+			if (update.task.tid != tid)
+				continue;
+			assert(update.details.import_workspaces.get == ["local"], frame);
+			publications ~= type;
+		}
+		else if (type == "task_reload" && jsonParse!TaskReloadMessage(frame).tid == tid)
+			publications ~= type;
+	}
+	assert(publications == ["task_updated", "task_reload"],
+		"Expected the import destination update before the offer reload. Frames: " ~ toJson(socket.sent));
 }
 
 @("The same importable session under a changed profile gets a new task ID")
@@ -1088,6 +1127,7 @@ unittest
 	app.handleWsMessage(fixture.base.socket.client,
 		toJson(WsMessage(type: WsRequestType.promote_task, tid: tid, workspace: "local")));
 	assert(app.tasks[tid].status == TaskStatus.completed);
+	app.taskList.publisher.flush();
 	fixture.base.socket.sent = null;
 
 	fixture.reconcile(2, []);
@@ -1207,13 +1247,16 @@ unittest
 			if (auto seq = "seq" in frame)
 				result ~= seq.integer.to!string;
 			else if (auto type = "type" in frame)
-				result ~= type.str;
+			{
+				if (type.str != "task_updated")
+					result ~= type.str;
+			}
 		}
 		return result;
 	}
 	assert(summarize(subscriber.sent) ==
 		["task_details", "task_history_start", "0", "1", "2", "task_state", "task_history_end"], toJson(subscriber.sent));
-	assert(outsider.sent.length == 0 && origin.sent.length == 0);
+	assert(summarize(outsider.sent).length == 0 && summarize(origin.sent).length == 0);
 	assert(summarize(observer.sent) == ["0", "1", "2"]);
 }
 
@@ -1468,6 +1511,7 @@ unittest
 	assert(task.description.length == 0);
 	auto importedTitle = task.title;
 	assert(importedTitle.length > 0);
+	app.taskList.publisher.flush();
 	auto before = socket.sent.length;
 	app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.set_task_title, correlation_id: "settings-test",
 		tid: fixture.tid, title: "")));
@@ -1562,6 +1606,94 @@ unittest
 	assert(task.status == TaskStatus.completed && task.workspace == "local");
 }
 
+@("Workspace discovery publishes changed import destinations before its notice and workspace list")
+unittest
+{
+	import cydo.protocol : NoticesListMessage;
+	import cydo.workflow.discovery.scanner : discoverProjects;
+	import cydo.workflow.discovery.service : WorkspaceDiscoveryJob, WorkspaceDiscoveryOutcome;
+
+	auto scratch = TestDir("import-discovery-order");
+	auto fixture = new CodexOfferFixture(scratch.path);
+	auto app = fixture.app;
+	auto socket = fixture.base.socket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+
+	auto retained = app.runtimeState.testConfig.workspaces[0];
+	retained.name = "retained";
+	app.runtimeState.testConfig.workspaces ~= retained;
+	app.importableScanRecords_[fixture.tid].producingContexts ~=
+		ConfiguredNativeHistoryContext("test", "retained", "", false);
+	mkdirRecurse(buildPath(app.tasks[fixture.tid].projectPath, ".git"));
+	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
+		runtimeBase: app.runtimeBase,
+		admitProjects: (const(string)[] paths) { app.projectRepos.admitBeforeLoop(paths); return resolve(); },
+		snapshotTasks: &app.snapshotDiscoveryTasks,
+		workspaceMembershipChanged: &app.taskList.markDiscoveryImportOffers,
+		broadcastScanStatus: &app.broadcastDiscoveryScanStatus,
+		broadcastWorkspaces: &app.broadcastDiscoveryWorkspaces,
+		workspacesDiscovered: () {},
+		reportDiscoveryFailures: &app.notices.reportDiscoveryFailures,
+	), null, (WorkspaceDiscoveryJob[] jobs) {
+		auto workspaces = app.runtimeState.testConfig.workspaces;
+		assert(jobs.length == workspaces.length);
+		WorkspaceDiscoveryOutcome[] outcomes;
+		foreach (i, ref workspace; workspaces)
+		{
+			assert(jobs[i].workspace == workspace.name);
+			try
+			{
+				ProjectInfo[] projects;
+				foreach (project; discoverProjects(workspace.root, workspace.name,
+					workspace.exclude, workspace.project_discovery))
+					projects ~= ProjectInfo(project.name, project.path, false, true);
+				outcomes ~= WorkspaceDiscoveryOutcome(workspace.name, true, "", projects);
+			}
+			catch (Exception e)
+				outcomes ~= WorkspaceDiscoveryOutcome(workspace.name, false, e.msg);
+		}
+		return resolve(outcomes);
+	});
+
+	app.discoveryService.discoverWorkspaces(app.config);
+	drainNextTicks();
+	assert(app.taskList.publisher.detailsFor(fixture.tid).import_workspaces.get == ["local", "retained"]);
+	socket.sent = null;
+
+	// The successful workspace still covers the project, so discovery does not
+	// restore it as a virtual project in the failed workspace.
+	app.runtimeState.testConfig.workspaces[0].project_discovery.is_project =
+		"{{ unknown_discovery_function() }}";
+	app.discoveryService.discoverWorkspaces(app.config);
+	drainNextTicks();
+
+	string[] publications;
+	foreach (frame; socket.sent)
+	{
+		auto type = jsonParse!TestPublicationProbe(frame).type;
+		switch (type)
+		{
+			case "task_updated":
+				auto update = jsonParse!TaskUpdatedMessage(frame);
+				if (update.task.tid != fixture.tid)
+					break;
+				assert(update.details.import_workspaces.get == ["retained"], frame);
+				publications ~= type;
+				break;
+			case "notices_list":
+				assert("discovery:local" in jsonParse!NoticesListMessage(frame).notices, frame);
+				publications ~= type;
+				break;
+			case "workspaces_list":
+				publications ~= type;
+				break;
+			default:
+				break;
+		}
+	}
+	assert(publications == ["task_updated", "notices_list", "workspaces_list"], to!string(publications));
+}
+
 @("Config reload updates import destinations when a workspace is removed")
 unittest
 {
@@ -1582,6 +1714,7 @@ unittest
 	auto project = ProjectInfo("project", task.projectPath, false, true);
 	auto retained = app.runtimeState.testConfig.workspaces[0];
 	retained.name = "retained";
+	app.taskList.markDiscoveryImportOffers();
 	app.broadcastDiscoveryWorkspaces(app.discoveryService.workspacesInfo);
 	fixture.assertTaskFrames([]);
 	socket.sent = null;
@@ -1593,6 +1726,7 @@ unittest
 		snapshotTasks: &app.snapshotDiscoveryTasks,
 		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
 		broadcastScanStatus: (bool) {},
+		workspaceMembershipChanged: &app.taskList.markDiscoveryImportOffers,
 		broadcastWorkspaces: &app.broadcastDiscoveryWorkspaces,
 		workspacesDiscovered: () {},
 		reportDiscoveryFailures: (string[string]) {},
@@ -1609,9 +1743,11 @@ unittest
 		WorkspaceInfo("local", [project]), WorkspaceInfo("retained", [project]),
 	];
 	assert(app.taskLaunchAvailability(*task).importDestinations.get == ["local", "retained"]);
+	app.taskList.markDiscoveryImportOffers();
 	app.broadcastDiscoveryWorkspaces(app.discoveryService.workspacesInfo);
 	fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_updated", tid)]);
 	socket.sent = null;
+	app.taskList.markDiscoveryImportOffers();
 	app.broadcastDiscoveryWorkspaces(app.discoveryService.workspacesInfo);
 	fixture.assertTaskFrames([]);
 
@@ -1674,18 +1810,20 @@ unittest
 		else
 		{
 			app.handlePromoteTaskMsg(socket.client, WsMessage(type: WsRequestType.promote_task, tid: tid, workspace: "local"));
-			assert(jsonParse!ErrorMessage(socket.sent[0]).message
+			assert(jsonParse!ErrorMessage(socket.sent[$ - 1]).message
 				== "The imported session history is no longer available");
 		}
+		app.taskList.publisher.flush();
 		assert(task.status == TaskStatus.importable);
 		assert(observer.sent.length == 1, toJson(observer.sent));
 		auto entryUpdate = jsonParse!TaskUpdatedMessage(observer.sent[0]);
 		auto entry = entryUpdate.task;
 		assert(entry.tid == tid && entry.browse_only && entryUpdate.details.import_workspaces.get.length == 0
 			&& entryUpdate.details.import_unavailable_reason == "other", observer.sent[0]);
-		assert(socket.sent[$ - 1] == observer.sent[0]);
+		assert(socket.sent[0] == observer.sent[0]);
 
 		observer.sent = null;
+		app.taskList.markDiscoveryImportOffers();
 		app.broadcastDiscoveryWorkspaces(app.discoveryService.workspacesInfo);
 		assert(observer.sent.length == 1);
 		assert(jsonParse!TestPublicationProbe(observer.sent[0]).type == "workspaces_list");
@@ -1780,4 +1918,148 @@ unittest
 		resume: Nullable!ResumePoint(point))));
 	drainNextTicks();
 	assert(jsonParse!TaskHistoryStartMessage(fixture.base.socket.sent[1]).type == "task_history_start");
+}
+
+@("Catalog publications reconcile each mutation with the server rows")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.domain.tasks.model : TurnPurpose;
+	import cydo.runtime.image.converter : UnavailableHeicConverter;
+	import std.file : readText;
+
+	auto scratch = TestDir("a");
+	auto offer = new CodexOfferFixture(scratch.path);
+	auto fixture = offer.base;
+	auto app = fixture.app;
+	auto socket = fixture.socket;
+	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(scratch.path);
+	app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
+	app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+		getTask: (int tid) => tid in app.tasks,
+	));
+	app.tasks[fixture.tid].agentName = "test";
+
+	auto tid = fixture.tid;
+	auto child = app.persistence.createTask();
+	app.tasks[child] = TaskData(child, app.tasks[tid].workspace, app.tasks[tid].projectPath);
+	app.tasks[child].parentTid = tid;
+	app.taskList.publisher.flush();
+	socket.sent = null;
+
+	CatalogPublicationModel model;
+	foreach (row; app.taskList.buildCurrentTaskListRows(app.tasks.keys, socket.client))
+		model.rows[row.tid] = row;
+
+	void reconcile(string mutation)
+	{
+		drainNextTicksAndDueTimers();
+		foreach (frame; socket.sent)
+			model.replay(frame);
+		socket.sent = null;
+		model.assertMatches(app.taskList.buildCurrentTaskListRows(app.tasks.keys, socket.client), mutation);
+	}
+
+	auto claim = app.tasks[tid].claimTurn(TurnPurpose.mainWork);
+	reconcile("turn ledger claim");
+	assert(model.rows[tid].isProcessing);
+	assert(app.tasks[tid].releaseTurn(claim));
+	reconcile("turn ledger release");
+	assert(!model.rows[tid].isProcessing);
+
+	app.taskSettings.setTaskTitle(socket.client, WsMessage(type: WsRequestType.set_task_title, tid: tid, title: "Renamed"));
+	reconcile("title");
+	assert(model.rows[tid].title == "Renamed");
+
+	app.draftSync.setDraft(socket.client, WsMessage(type: WsRequestType.set_draft, tid: tid,
+		base_rev: Nullable!long(app.tasks[tid].draftRev),
+		content: JSONFragment(toJson("Revised draft"))));
+	reconcile("draft text");
+	assert(model.rows[tid].draft == "Revised draft");
+
+	auto image = fixture.uploadTestDraftPng(tid, "00000000-0000-4000-8000-000000000201");
+	reconcile("draft image");
+	assert(model.rows[tid].draft_images == [image]);
+
+	auto previousActivity = model.rows[offer.tid].last_active;
+	auto spec = offer.specFor(2);
+	spec.lastActive += 10_000_000; // One second in D stdTime, visible in wire milliseconds.
+	offer.reconcile(2, [spec]);
+	reconcile("last active");
+	assert(model.rows[offer.tid].last_active > previousActivity);
+
+	assert(!model.rows[offer.tid].browse_only);
+	auto rollout = readText(offer.rolloutPath);
+	remove(offer.rolloutPath);
+	app.taskList.markDiscoveryImportOffers();
+	app.broadcastDiscoveryWorkspaces(app.discoveryService.workspacesInfo);
+	reconcile("availability loss");
+	assert(model.rows[offer.tid].browse_only);
+
+	write(offer.rolloutPath, rollout);
+	app.taskList.markDiscoveryImportOffers();
+	app.broadcastDiscoveryWorkspaces(app.discoveryService.workspacesInfo);
+	reconcile("availability restored");
+	assert(!model.rows[offer.tid].browse_only);
+
+	assert(model.rows[offer.tid].workspace.length == 0);
+	app.handlePromoteTaskMsg(socket.client, WsMessage(type: WsRequestType.promote_task, tid: offer.tid, workspace: "local"));
+	reconcile("promotion");
+	assert(model.rows[offer.tid].workspace == "local" && model.rows[offer.tid].project_path == spec.projectPath);
+
+	auto stoppedRunner = app.taskSessionRunner;
+	auto gatedRunner = new GatedSubmissionRunner(app, fixture.session, true);
+	app.taskSessionRunner = gatedRunner;
+	gatedRunner.makeProcessQueueSF(tid)(ProcessState.Alive).ignoreResult();
+	app.openToolCalls(tid);
+	app.tasks[tid].observeTurn();
+	auto beforeTool = app.tasks[tid].lastActive;
+	app.workflowTools.dispatchTool("Task", format!"%d"(tid), "catalog-activity", JSONFragment(`{"tasks":[]}`),
+		new ToolCallCancellation).ignoreResult();
+	drainNextTicksAndDueTimers();
+	reconcile("MCP admission last active");
+	assert(app.tasks[tid].lastActive > beforeTool);
+	app.closeToolCalls(tid);
+	app.taskLifecycle.transitionTask(tid, TaskStatus.active, TaskStatus.alive);
+	reconcile("live lifecycle");
+	assert(model.rows[tid].alive && model.rows[tid].status == TaskStatus.alive);
+	fixture.session.deliverServerExit(0);
+	app.taskSessionRunner = stoppedRunner;
+
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		sharedTmpBase: scratch.path,
+		tryGetTask: &app.tryGetArchiveTask,
+		snapshotTasks: &app.snapshotArchiveTasks,
+		tryTaskDir: (int taskId, string workspace, string projectPath) => "",
+		updateTaskState: &app.updateArchiveTaskState,
+		persistArchived: (int taskId, bool archived) => app.persistence.setArchived(taskId, archived),
+		sendError: (Client, int, string message) { assert(false, message); },
+		markArchiveQueued: &app.markArchiveQueued,
+		pendingBatchParent: (int) => 0,
+	), new TreeTurns, plan => resolve(plan.goal));
+	foreach (archived; [true, false])
+	{
+		app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.set_archived, tid: tid,
+			content: JSONFragment(toJson(archived ? "true" : "false")))));
+		drainNextTicksAndDueTimers();
+		reconcile(archived ? "archive" : "unarchive");
+		assert(model.rows[tid].archived == archived && !model.rows[tid].archiving);
+	}
+
+	app.taskCreation.createTask(socket.client, WsMessage(type: WsRequestType.create_task, workspace: "local",
+		project_path: spec.projectPath, agent_name: "test", entry_point: "blank", title: "Created draft"));
+	drainNextTicksAndDueTimers();
+	assert(socket.sent.length == 3);
+	auto created = jsonParse!TaskCreatedMessage(socket.sent[0]);
+	assert(created.type == "task_created");
+	assert(jsonParse!(CatalogPublicationModel.FrameHeader)(socket.sent[1]).type == "focus_hint");
+	auto update = jsonParse!TaskUpdatedMessage(socket.sent[2]);
+	assert(update.type == "task_updated" && update.task.tid == created.tid);
+	reconcile("creation");
+	assert(model.rows[created.tid].status == TaskStatus.pending && model.rows[created.tid].title == "Created draft");
+
+	app.handleDeleteTaskMsg(WsMessage(type: WsRequestType.delete_task, tid: created.tid));
+	reconcile("deletion");
+	assert(created.tid !in model.rows);
 }

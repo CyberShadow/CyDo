@@ -53,7 +53,6 @@ struct ArchiveManagerHost
 	string delegate(int tid, string workspace, string projectPath) tryTaskDir;
 	bool delegate(int tid, bool archived, bool archiving) updateTaskState;
 	void delegate(int tid, bool archived) persistArchived;
-	void delegate(int tid) broadcastTaskUpdate;
 	void delegate(Client ws, int tid, string message) sendError;
 	void delegate(Client ws, int tid, string message) sendAsyncError;
 	void delegate(int tid, bool archived) markArchiveQueued;
@@ -159,7 +158,6 @@ class ArchiveManager
 		bool queued = turns_.held(rootTid);
 		auto turn = turns_.acquire(rootTid);
 		host_.markArchiveQueued(tid, archived);
-		host_.broadcastTaskUpdate(tid);
 		if (queued)
 			infof("archive request queued: requestedTid=%d rootTid=%d goal=%s",
 				tid, rootTid, request.goal);
@@ -189,8 +187,8 @@ class ArchiveManager
 
 		Promise!void refuse(string message)
 		{
-			if (task.archiving && host_.updateTaskState(tid, task.archived, false))
-				host_.broadcastTaskUpdate(tid);
+			if (task.archiving)
+				host_.updateTaskState(tid, task.archived, false);
 			host_.sendAsyncError(ws, tid, message);
 			return resolve();
 		}
@@ -223,7 +221,6 @@ class ArchiveManager
 		if (!host_.updateTaskState(tid, archived, true))
 			return resolve();
 		host_.persistArchived(tid, archived);
-		host_.broadcastTaskUpdate(tid);
 
 		return runPlan_(planning.plan).then((ArchiveState _) {
 			if (host_.updateTaskState(tid, archived, false))
@@ -231,7 +228,6 @@ class ArchiveManager
 				infof("archive transition completed: requestedTid=%d goal=%s archived=%s archiving=false",
 					tid, archived ? "archived" : "unarchived",
 					archived ? "true" : "false");
-				host_.broadcastTaskUpdate(tid);
 			}
 		}, (Exception e) {
 			errorf("Archive transition failed for tid=%d: %s", tid, e.msg);
@@ -240,7 +236,6 @@ class ArchiveManager
 				host_.persistArchived(tid, !archived);
 				errorf("archive transition rolled back: requestedTid=%d revertedArchived=%s archiving=false",
 					tid, !archived ? "true" : "false");
-				host_.broadcastTaskUpdate(tid);
 			}
 			host_.sendAsyncError(ws, tid, format!"Archive operation failed: %s"(e.msg));
 		});
@@ -454,7 +449,6 @@ unittest
 			return true;
 		},
 		persistArchived: (int tid, bool archived) {},
-		broadcastTaskUpdate: (int tid) {},
 		sendAsyncError: (Client ws, int tid, string message) {},
 		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
 		pendingBatchParent: (int childTid) => 0,
@@ -515,7 +509,7 @@ unittest
 	ArchiveTaskSnapshot[int] tasks;
 	bool runnerCalled;
 	bool[] persistedStates;
-	int[] broadcasts;
+	int[] stateChanges;
 	string[] errors;
 
 	auto sharedFixture = TestDir("st");
@@ -536,19 +530,20 @@ unittest
 				return false;
 			taskPtr.archived = archived;
 			taskPtr.archiving = archiving;
+			stateChanges ~= tid;
 			return true;
 		},
 		persistArchived: (int tid, bool archived) {
 			assert(tid == 1);
 			persistedStates ~= archived;
 		},
-		broadcastTaskUpdate: (int tid) {
-			broadcasts ~= tid;
-		},
 		sendAsyncError: (Client ws, int tid, string message) {
 			errors ~= message;
 		},
-		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
+		markArchiveQueued: (int tid, bool goal) {
+			tasks[tid].archiving = true;
+			stateChanges ~= tid;
+		},
 		pendingBatchParent: (int childTid) => 0,
 	);
 
@@ -565,7 +560,7 @@ unittest
 	assert(tasks[1].archived == false);
 	assert(tasks[1].archiving == false);
 	assert(persistedStates == [true, false]);
-	assert(broadcasts == [1, 1, 1]);
+	assert(stateChanges == [1, 1, 1]);
 	assert(errors.length == 1);
 	assert(errors[0] == "Archive operation failed: boom");
 }
@@ -575,7 +570,7 @@ unittest
 	ArchiveTaskSnapshot[int] tasks;
 	bool runnerCalled;
 	int persistCalls;
-	int broadcastCalls;
+	int stateChanges;
 	string[] errors;
 
 	auto sharedFixture = TestDir("st");
@@ -596,18 +591,19 @@ unittest
 				return false;
 			taskPtr.archived = archived;
 			taskPtr.archiving = archiving;
+			stateChanges++;
 			return true;
 		},
 		persistArchived: (int tid, bool archived) {
 			persistCalls++;
 		},
-		broadcastTaskUpdate: (int tid) {
-			broadcastCalls++;
-		},
 		sendAsyncError: (Client ws, int tid, string message) {
 			errors ~= message;
 		},
-		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
+		markArchiveQueued: (int tid, bool goal) {
+			tasks[tid].archiving = true;
+			stateChanges++;
+		},
 		pendingBatchParent: (int childTid) => 0,
 	);
 
@@ -626,7 +622,7 @@ unittest
 	assert(tasks[1].archived == false);
 	assert(tasks[1].archiving == false);
 	assert(persistCalls == 0);
-	assert(broadcastCalls == 2);
+	assert(stateChanges == 2);
 	assert(errors.length == 1);
 	assert(errors[0] == "Cannot archive: task 2 is still running");
 }
@@ -643,7 +639,7 @@ unittest
 	ArchiveTaskSnapshot[int] tasks;
 	string taskDir;
 	bool[] persistedStates;
-	int[] broadcasts;
+	int[] stateChanges;
 	string[] errors;
 
 	auto repoDirScratch = TestDir("am");
@@ -678,18 +674,19 @@ unittest
 				return false;
 			taskPtr.archived = archived;
 			taskPtr.archiving = archiving;
+			stateChanges ~= tid;
 			return true;
 		},
 		persistArchived: (int tid, bool archived) {
 			persistedStates ~= archived;
 		},
-		broadcastTaskUpdate: (int tid) {
-			broadcasts ~= tid;
-		},
 		sendAsyncError: (Client ws, int tid, string message) {
 			errors ~= message;
 		},
-		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
+		markArchiveQueued: (int tid, bool goal) {
+			tasks[tid].archiving = true;
+			stateChanges ~= tid;
+		},
 		pendingBatchParent: (int childTid) => 0,
 	);
 
@@ -712,7 +709,7 @@ unittest
 	assert(tasks[1].archived == false);
 	assert(tasks[1].archiving == false);
 	assert(persistedStates == [true, false]);
-	assert(broadcasts == [1, 1, 1]);
+	assert(stateChanges == [1, 1, 1]);
 	assert(errors.length == 1);
 	assert(errors[0].canFind("Archive operation failed: archiveWorktree: rev-parse HEAD failed"));
 }
@@ -762,7 +759,6 @@ unittest
 		},
 		updateTaskState: (int tid, bool archived, bool archiving) => (tid in tasks) !is null,
 		persistArchived: (int tid, bool archived) {},
-		broadcastTaskUpdate: (int tid) {},
 		sendAsyncError: (Client ws, int tid, string message) {
 			assert(false, message);
 		},
@@ -837,7 +833,6 @@ package(cydo) class ArchiveQueueFixture
 				assert(tid in tasks);
 				writes ~= tuple(tid, archived);
 			},
-			broadcastTaskUpdate: (int tid) { assert(tid in tasks); },
 			sendError: (Client ws, int tid, string message) {
 				assert(message == "Archive operation already in progress");
 				errors ~= tuple(tid, message);

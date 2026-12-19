@@ -219,6 +219,14 @@ version (unittest) package(cydo.server) void withShutdownTestApp(void delegate(A
 		import cydo.foundation.platform.signals : ShutdownController;
 		app.controlServer = new ControlServer(auth, null, 0, false, buildPath(root, "control"),
 			new ShutdownController(&app.shutdown, &app.forceKillAgents));
+		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+			projectRepo: path => app.projectRepos.lookup(path),
+			getTask: &app.lookupTask,
+			workspaces: () => app.config.workspaces,
+			taskDirTemplate: () => app.taskDirTemplate,
+			entryPointsForProject: path => app.taskTypeCatalog.getEntryPointsForProject(path),
+		));
+		app.seedCatalog();
 		test(app);
 	});
 }
@@ -401,7 +409,8 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	void delegate(string) stderrHandler;
 	@property void onStderr(void delegate(string line) dg) { stderrHandler = dg; }
 	private SessionEnding ending_;
-	@property bool frozen() const { return false; }
+	bool frozenForTest;
+	@property bool frozen() const { return frozenForTest; }
 	@property void onHeldReaped(void delegate() callback) {}
 	@property void onReaped(void delegate() callback) {}
 	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
@@ -457,8 +466,8 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 			host.pauseUnavailableReason = &app.runtimeState.pauseUnavailableReason;
 		if (host.pump is null)
 			host.pump = (int tid) => false;
-		if (host.publishTaskSnapshot is null)
-			host.publishTaskSnapshot = (int tid) {};
+		if (host.catalogChanged is null)
+			host.catalogChanged = (int tid) {};
 		if (host.taskAgent is null)
 			host.taskAgent = &app.taskAgent;
 		if (host.currentConfig is null)
@@ -671,7 +680,6 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			persistStatus: &app.persistence.setLifecycleStatus,
 			persistNeedsAttention: (int tid, bool needsAttention) =>
 				app.persistence.setNeedsAttention(tid, needsAttention),
-			publishSnapshot: &app.taskList.broadcastTaskUpdate,
 		);
 		tid = app.persistence.createTask();
 		auto projectPath = buildPath(root, "project");
@@ -767,7 +775,6 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
 			clientConnected: &app.clientHub.isConnected,
 			subscribers: &app.clientHub.subscribers,
-			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 			getTask: (int lookupTid) {
 				auto task = lookupTid in app.tasks;
 				return task is null ? null : task;
@@ -839,6 +846,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		app.workflowTools = makeSubmissionWorkflowTools(false);
 		session = new GatedSubmissionSession;
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
+		app.seedCatalog();
 	}
 
 	void configureInitialSubmission(string workspaceRoot)
@@ -877,7 +885,6 @@ version (unittest) package(cydo.server) WorkflowToolsBackend makeAppDispatchTest
 	host.activateRunningTurn = tid => app.activateRunningTurn(tid, false);
 	host.touchTask = (int tid) { app.tasks[tid].lastActive = Clock.currStdTime; };
 	host.persistLastActive = &app.persistence.setLastActive;
-	host.broadcastTaskUpdate = &app.taskList.broadcastTaskUpdate;
 	return makeTestWorkflowToolsBackend(host);
 }
 
@@ -1022,7 +1029,6 @@ version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 				return resolve(SubmissionOutcome());
 			},
 			wakeSession: (int tid, TaskWakeWrite write) => resolve().then(() => write(null)),
-			broadcastTaskUpdate: (int tid) {},
 			outputPath: (const TaskData* td) => "",
 			taskProducesCommitOutput: (string path, string typ) => false,
 		));
@@ -1242,9 +1248,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				fixture.app.workflowTools.pump(tid);
 			}
 		},
-		publishSnapshot: (int tid) {
-			fixture.app.taskList.broadcastTaskUpdate(tid);
-		},
 	);
 	fixture.app.systemMessageNormalizer = new SystemMessageNormalizer(
 		SystemMessageNormalizerHost(
@@ -1374,9 +1377,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			if (noticeOnly)
 				fixture.app.clientHub.sendTo(fixture.socket.client, Data(event.translated.representation));
 		},
-		publishTaskSnapshot: (int tid) {
+		catalogChanged: (int tid) {
 			fixture.app.outbox.lifecycleChanged(tid);
-			fixture.app.taskList.broadcastTaskUpdate(tid);
+			fixture.app.taskList.catalogChanged(tid);
 		},
 		taskLaunchFailed: &fixture.app.outbox.launchFailed,
 		taskStopRequested: &fixture.app.outbox.stopRequested,
@@ -1628,10 +1631,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		exiting.accept(0, AgentSubmissionReceipt.appServerAccepted);
 		drainNextTicks();
 		exiting.beginEnding(EndingCause.lost);
+		fixture.app.taskList.publisher.flush();
 		auto afterEnding = fixture.socket.sent.length;
 		assert(runner.taskCanKill(createdTid));
 		exiting.reapedForTest = true;
 		exiting.publishedStateChanged();
+		fixture.app.taskList.publisher.flush();
 		assert(!runner.taskCanKill(createdTid)
 			&& fixture.socket.sent.length == afterEnding + 1);
 		if (scenario == "kill during failed startup drain")
@@ -1712,6 +1717,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				app.handleWsMessage(fixture.socket.client, wire);
 				if (yieldProbes != before)
 					drainSubmissionTick();
+				app.taskList.publisher.flush();
 			}
 			void assertHeld()
 			{
@@ -3454,6 +3460,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		{
 			assert(task.processQueue.deadPending && !undoSettled);
 			assert(runner.sessionForTask(createdTid) is null && task.agentSessionId.length > 0);
+			fixture.app.taskList.publisher.flush();
 			assert(tab.sent[exitFramesStart .. $].any!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_updated"
 				&& jsonParse!TaskUpdatedMessage(frame).details.input_state == "stopped"),
@@ -3638,7 +3645,10 @@ version (unittest) package(cydo.server) void verifyClaudeAttachmentDiagnostics(b
 	string[] queueBodies;
 	foreach (envelope; fixture.socket.sent[firstBroadcast .. $])
 	{
-		auto event = parseJSON(extractEventFromEnvelope(envelope));
+		auto payload = extractEventFromEnvelope(envelope);
+		if (payload.length == 0)
+			continue;
+		auto event = parseJSON(payload);
 		if (event["type"].str == "cydo/task_diagnostic" && event["subject"].str == "Failed to load session history")
 			queueBodies ~= event["body"].str;
 	}
@@ -3758,7 +3768,6 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) => HistoryForkDestination("backup", backup),
 		makeProcessQueueSF: &app.taskSessionRunner.makeProcessQueueSF,
 		broadcastTaskCreated: (TaskCreatedMessage message) { app.clientHub.broadcast(toJson(message)); },
-		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		invalidateJsonlLineage: &app.jsonlTracker.invalidateLineage,
 		resetSubmissionLineage: (int id, Watermark watermark, TaskReloadReason reason, string anchor) {
 			++reloads;
@@ -3800,9 +3809,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		assert(false, "Expected a new task snapshot for Claude Undo");
 	}
 
-	const beforeSnapshot = fixture.socket.sent.length;
-	app.taskList.broadcastTaskUpdate(tid);
-	const initialPauseReason = latestPublishedPauseReason(beforeSnapshot);
+	const initialPauseReason = app.taskList.publisher.detailsFor(tid).pause_unavailable;
 	enum undoPauseReason = "Undo is in progress";
 	assert(initialPauseReason != undoPauseReason);
 
@@ -3884,13 +3891,8 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	drainNextTicks();
 	if (scenario == Scenario.exitBeforeMarker)
 	{
-		auto peer = new TestWebSocket;
-		scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
-		registerTestWebSocket(app, peer);
-		app.taskList.broadcastTaskUpdate(tid);
-		auto snapshotUpdate = jsonParse!TaskUpdatedMessage(peer.sent[$ - 1]);
-		auto snapshot = snapshotUpdate.task;
-		assert(snapshot.tid == tid && snapshotUpdate.details.pause_unavailable == "Task is ending", toJson(snapshot));
+		auto details = app.taskList.publisher.detailsFor(tid);
+		assert(details.pause_unavailable == "Task is ending", toJson(details));
 	}
 	else
 		assert(latestPublishedPauseReason(beforeSettlement) == initialPauseReason);
@@ -4088,6 +4090,7 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 		admitProjects: (const(string)[] paths) { app.projectRepos.admitBeforeLoop(paths); return resolve(); },
 		snapshotTasks: &app.snapshotDiscoveryTasks,
 		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
+		workspaceMembershipChanged: &app.taskList.markDiscoveryImportOffers,
 		broadcastWorkspaces: &app.broadcastDiscoveryWorkspaces,
 		broadcastScanStatus: &app.broadcastDiscoveryScanStatus,
 		workspacesDiscovered: &app.taskTypeSubscriptions.broadcastAll,
@@ -4383,7 +4386,6 @@ version (unittest) package(cydo.server) final class DriverHistoryTurnFixture
 			persistStatus: &app.persistence.setLifecycleStatus,
 			persistNeedsAttention: (int tid, bool needsAttention) =>
 				app.persistence.setNeedsAttention(tid, needsAttention),
-			publishSnapshot: (int tid) => app.taskList.broadcastTaskUpdate(tid),
 		);
 		td = &app.tasks[base.tid];
 		td.agentName = "claude";
@@ -4532,6 +4534,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 	{
 		import std.json : parseJSON;
 
+		app.taskList.publisher.flush();
 		TaskFrame[] actual;
 		foreach (payload; base.socket.sent)
 		{
@@ -4627,7 +4630,6 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		loadQuestions: &app.persistence.loadQuestions,
 		persistRemoveTaskBatch: &app.persistence.removeTaskBatch,
 		broadcastFocusHint: (int fromTid, int toTid) {},
-		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 		shuttingDown: () => false,
 		wakeSession: (int tid, TaskWakeWrite write) => resolve().then(() => write(app.sessionForTask(tid))),
@@ -4663,7 +4665,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		taskTypeCatalog: app.taskTypeCatalog,
 		shuttingDown: () => false,
 		pump: &app.workflowTools.pump,
-		publishTaskSnapshot: (int tid) {},
+		catalogChanged: (int tid) {},
 		hasLiveBatchOwner: &app.workflowTools.hasLiveBatchOwner,
 		hasPendingChildQuestion: &app.workflowTools.hasPendingChildQuestion,
 		sendPendingChildAnswerReminder: &app.workflowTools.sendPendingChildAnswerReminder,
@@ -5098,7 +5100,7 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+
 	));
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init, new TreeTurns);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
@@ -5112,7 +5114,7 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 		shuttingDown: () => false,
 		closeToolCalls: (int) {},
 		broadcastHistoryOperations: (int) {},
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		catalogChanged: &app.taskList.catalogChanged,
 		snapshotTaskIds: () => app.tasks.keys,
 		taskAgent: &app.taskAgent,
 	));
@@ -5206,7 +5208,6 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 		taskState: (int tid) => TaskStateMessage(tid: tid),
 		subscribe: &app.clientHub.subscribe,
 		broadcastHistoryOperations: (int) {},
-		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 	));
 	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent, profile);
 
@@ -5297,6 +5298,8 @@ version (unittest) package(cydo.server) final class AgentChangeFixture
 			taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog,
 		));
+		app.taskList.publisher.flush();
+		base.socket.sent = null;
 	}
 
 	void writeTranscript()
@@ -5573,7 +5576,11 @@ version (unittest) package(cydo.server) void registerTestWebSocket(App app, Test
 		app.clientHub.unregister(ws.client);
 	};
 	if (sendInitialSnapshots)
+	{
+		if (app.taskList.publisher is null)
+			app.seedCatalog();
 		app.onWebSocketAccepted(ws.client, frontendBuildId);
+	}
 	else
 	{
 		app.draftSync.connectionOpened(ws.client, frontendBuildId);
@@ -5662,7 +5669,7 @@ unittest
 	}
 }
 
-version (unittest) private string[] resumeReplies(string[] frames)
+version (unittest) package(cydo.server) string[] resumeReplies(string[] frames)
 {
 	import std.array : array;
 	import std.algorithm : filter;
@@ -6152,4 +6159,53 @@ package(cydo.server) string decodedCatalogCwd(TaskCatalogRow row)
 {
 	auto cwd = row.effective_cwd.isNull ? row.project_path : row.effective_cwd.get;
 	return cwd.length ? cwd : null;
+}
+
+version (unittest) package(cydo.server) struct CatalogPublicationModel
+{
+	import cydo.foundation.json : JSONPartial;
+	import cydo.protocol : TaskCatalogRow, TaskCreatedMessage, TaskDeletedMessage, TaskUpdatedMessage;
+
+	@JSONPartial static struct FrameHeader { string type; }
+
+	TaskCatalogRow[int] rows;
+	bool[int] provisional;
+
+	void replay(string frame)
+	{
+		switch (jsonParse!FrameHeader(frame).type)
+		{
+		case "task_created":
+			auto ack = jsonParse!TaskCreatedMessage(frame);
+			assert(ack.tid !in rows && ack.tid !in provisional);
+			provisional[ack.tid] = true;
+			break;
+		case "task_updated":
+			auto update = jsonParse!TaskUpdatedMessage(frame);
+			rows[update.task.tid] = update.task;
+			provisional.remove(update.task.tid);
+			break;
+		case "task_deleted":
+			auto deleted = jsonParse!TaskDeletedMessage(frame);
+			rows.remove(deleted.tid);
+			break;
+		default:
+			break;
+		}
+	}
+
+	void assertMatches(TaskCatalogRow[] current, string mutation)
+	{
+		assert(provisional.length == 0, mutation ~ ": task_created needs a catalog upsert");
+		assert(rows.length == current.length, mutation ~ ": catalog size differs");
+		foreach (entry; current)
+		{
+			auto row = entry.tid in rows;
+			assert(row !is null, format!"%s: missing tid %d"(mutation, entry.tid));
+			auto observed = *row;
+			// R8: child_count is an early loading hint and may lag child changes.
+			observed.childCount = entry.childCount;
+			assert(observed == entry, format!"%s: catalog differs for tid %d"(mutation, entry.tid));
+		}
+	}
 }
