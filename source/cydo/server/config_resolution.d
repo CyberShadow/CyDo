@@ -12,6 +12,7 @@ version (unittest)
 
 	import ae.sys.timing : TimerTask, setTimeout;
 
+	import cydo.agent.drivers.registry : agentRegistry;
 	import cydo.foundation.testing : ScopedEnv, TestDir;
 	import cydo.runtime.config.paths : userTaskTypesPath;
 	import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost, WatcherTestLifetime;
@@ -26,7 +27,7 @@ import std.format : format;
 import std.exception : enforce;
 
 import cydo.agent.resolver : agentMembers, effectiveDefaultAgentName, isSelectableAgentName;
-import cydo.agent.drivers.registry : agentRegistry, availableAgentDrivers;
+import cydo.agent.drivers.registry : availableAgentDrivers;
 import cydo.domain.usage.plan_usage : driverSupportsPlanUsage;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, SandboxConfig, configPath, effectiveDriver, loadConfig;
 import cydo.runtime.launch.sandbox_resolver : validateSandboxIsolation;
@@ -52,9 +53,11 @@ void resolveConfig(ref CydoConfig config, Platform platform = currentPlatform)
 
 	validatePools(config, platform);
 
-	// Pass 2: synthesize default entries for any driver not yet covered
+	// Pass 2: synthesize default entries for uncovered drivers with unused names
 	foreach (reg; availableAgentDrivers(platform))
 	{
+		if (reg.name in config.agents.pools)
+			continue;
 		auto driverEnum = to!AgentDriver(reg.name);
 		bool covered = false;
 		foreach (name, ref ac; config.agents)
@@ -181,8 +184,6 @@ private void validatePools(ref CydoConfig config, Platform platform)
 	{
 		auto path = format!"agents[%s].pool"(name);
 		auto spec = pool.pool;
-		foreach (ref driver; agentRegistry)
-			enforce(driver.name != name, path ~ ": pool name is reserved for a driver");
 		enforce(spec.members.length > 0, path ~ ".members: must not be empty");
 		enforce(spec.score_formula.set == (spec.strategy == PoolStrategy.score),
 			path ~ ".score_formula: required with score and forbidden with other strategies");
@@ -836,6 +837,59 @@ YAML", "config.yaml");
 	assert(config.agents["copilot"].driver.value == AgentDriver.copilot);
 }
 
+unittest // A pool named codex replaces the synthesized Codex agent.
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(q"YAML
+workspaces: {}
+agents:
+  claude: {}
+  codex: {pool: {members: [claude], strategy: round_robin}}
+YAML", "config.yaml");
+	resolveConfig(config);
+
+	assert(config.agents.pools["codex"].pool.members == ["claude"]);
+	assert("codex" !in config.agents.runnable);
+	foreach (ref agent; config.agents.runnable)
+		assert(agent.driver.value != AgentDriver.codex);
+}
+
+unittest // A pool named claude is the implicit default even with multiple Claude aliases.
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(q"YAML
+workspaces: {}
+agents:
+  work: {driver: claude}
+  home: {driver: claude}
+  claude: {pool: {members: [work, home], strategy: round_robin}}
+YAML", "config.yaml");
+	resolveConfig(config);
+
+	assert(config.default_agent == "claude");
+	assert(config.agents.pools["claude"].pool.members == ["work", "home"]);
+	assert("claude" !in config.agents.runnable);
+}
+
+unittest // A hidden pool named claude requires an explicit default.
+{
+	import std.exception : collectException;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(q"YAML
+workspaces: {}
+agents:
+  work: {driver: claude}
+  claude: {hidden: true, pool: {members: [work], strategy: round_robin}}
+YAML", "config.yaml");
+	auto error = collectException(resolveConfig(config));
+	assert(error !is null);
+	assert(error.msg.canFind("Implicit default agent 'claude' is hidden"), error.msg);
+	assert(error.msg.canFind("set default_agent"), error.msg);
+}
+
 unittest // Score pools can combine Claude profiles with different environment and polling settings.
 {
 	import cydo.runtime.config.yaml : parseYamlConfigString;
@@ -889,7 +943,6 @@ unittest // Invalid pool definitions identify the offending pool field or member
 			poolPath ~ ".members: member 'other' has different permissions"),
 		tuple("shared", "[claude, other]", roundRobin, "  other: {driver: claude, sandbox: {isolate_filesystem: true}}\n",
 			poolPath ~ ".members: member 'other' has a different sandbox outside env"),
-		tuple("codex", "[claude]", roundRobin, "", "agents[codex].pool: pool name is reserved for a driver"),
 		tuple("shared", "[claude]", ", strategy: score", "", poolPath ~ formulaError),
 		tuple("shared", "[claude]", roundRobin ~ `, score_formula: "{{ 1 }}"`, "", poolPath ~ formulaError),
 		tuple("shared", "[copilot]", score, "  copilot: {}\n",

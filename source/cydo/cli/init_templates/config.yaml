@@ -757,9 +757,8 @@ workspaces: {}
 ## Type: Mapping of names to agent settings.
 ## Default: Synthesizes built-in entries for uncovered drivers.
 ## Notes: A driver’s entry is synthesized only if its built-in name is
-##   unused and no configured entry selects that driver. References to
-##   a configured name use the driver selected by that entry. Keep an
-##   explicit claude or codex key if other settings refer to that name.
+##   unused by an agent or pool and no configured agent selects that driver.
+##   References to a configured agent name use the driver selected by that entry.
 # agents:
 #   claude:
 #     display_name: Claude Code
@@ -795,8 +794,14 @@ workspaces: {}
 ## ```
 ##
 ## Members need the same driver, permissions, and sandbox settings apart from
-## `env`. A pool can have its own `display_name`. A pool name must differ from
-## every built-in driver name, and its members must be runnable agent names.
+## `env`. A pool can have its own `display_name`, and its members must be
+## runnable agent names.
+##
+## A pool can use a built-in driver name such as `claude`, replacing the
+## synthesized agent. To include that account in the pool for new tasks,
+## configure it under a name such as `claude-main` and list it as a member.
+## Tasks with native history require the original name to remain or be restored
+## as a runnable agent before they can resume.
 ##
 ## - `round_robin` cycles through members in order. A restart resets the cycle.
 ##   Reload keeps the cursor when the strategy and ordered member list stay the same.

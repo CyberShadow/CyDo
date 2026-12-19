@@ -130,6 +130,11 @@ Before allocation, settings evaluate `model_class` with the pool name as
 the resolved model and effort when all members agree. Write validation evaluates
 the expression for each member. At launch, `agent` is the allocated member.
 
+A pool can use a built-in driver name such as `claude`, replacing the
+synthesized agent. To use that account in the pool for new tasks, configure it
+as `claude-main` and list it as a member. Tasks with native history can resume
+only while their original name identifies a runnable agent.
+
 List a pool by name in `allowed_agents` to allow selecting it. Direct member
 choices require their own entries. A stopped type change or keep-context
 continuation can retain an allocated member when the destination allows the

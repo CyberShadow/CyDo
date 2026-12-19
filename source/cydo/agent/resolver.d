@@ -346,7 +346,7 @@ string effectiveDefaultAgentName(const ref CydoConfig config, string workspaceNa
 		return config.default_agent;
 	}
 
-	if (isConfiguredAgentName(config, "claude"))
+	if (isSelectableAgentName(config, "claude"))
 		return "claude";
 
 	string[] claudeAgentNames;
@@ -704,7 +704,7 @@ unittest
 
 	CydoConfig config;
 	config.agents["member"] = AgentConfig.init;
-	config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["member"], PoolStrategy.round_robin));
+	config.agents.pools["claude"] = AgentPoolConfig(null, PoolSpec(["member"], PoolStrategy.round_robin));
 	foreach (bound; [false, true])
 	{
 		auto member = resolveTaskAgentName(config, 7, "member", bound);
@@ -715,9 +715,9 @@ unittest
 		assert(missingError.state == TaskAgentState.unconfigured);
 		assert(missingError.msg == "Unknown configured agent: missing");
 	}
-	auto draft = resolveTaskAgentName(config, 7, "pool", false);
+	auto draft = resolveTaskAgentName(config, 7, "claude", false);
 	assert(draft.state == TaskAgentState.unallocatedPool && draft.require() == "member");
-	auto bound = resolveTaskAgentName(config, 7, "pool", true);
+	auto bound = resolveTaskAgentName(config, 7, "claude", true);
 	assert(bound.state == TaskAgentState.boundPool && bound.configured is null);
 	auto conflict = collectException!TaskAgentUnavailable(bound.require());
 	assert(conflict.state == TaskAgentState.boundPool);
