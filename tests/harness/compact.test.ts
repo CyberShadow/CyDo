@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
+import type { SequencedUserReceipt } from "../../web/src/protocol";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { writeTestConfig } from "../lib/config";
 import { lookupTaskSession, queryLiveBackendDb } from "../lib/history";
@@ -314,22 +315,55 @@ agents:
 const configuredCompactAgent = "compact-reload-agent";
 const taskModeReminder = "Post-compaction task mode reminder";
 
+const reminderCarrier = "the carrier";
+
+async function finishReminderCarrier(
+  client: HarnessClient,
+  tid: number,
+  wsDir: string,
+  receiptCursor: number,
+  expectedReply = "rearmed-reminder-observed",
+) {
+  await client.waitFor("Codex acknowledges the task-mode reminder", () =>
+    client.rawFrames.slice(receiptCursor).some((frame) => {
+      const receipt = frame as Partial<SequencedUserReceipt>;
+      const event = receipt.unconfirmedUserEvent;
+      return (
+        receipt.tid === tid &&
+        receipt.agent_acked === true &&
+        event &&
+        "text" in event &&
+        event.text?.startsWith(`[SYSTEM: ${taskModeReminder}]`)
+      );
+    }),
+  );
+  const release = join(wsDir, "rearmed-reminder.release");
+  writeFileSync(release, "");
+  try {
+    await expect(
+      lastAssistantText(taskView(client, tid), expectedReply),
+    ).toBeVisible();
+    await client.waitForTurnIdle(tid);
+    await waitForCompactReady(client, tid, true);
+  } finally {
+    rmSync(release, { force: true });
+  }
+}
+
 for (const {
   driver,
   title,
   because,
   reloadedAgent,
   mechanism,
-  reminderCount,
 } of [
   {
     driver: "codex",
     title:
-      "restores the live Codex task role after its configured agent is removed",
-    because: "Codex embeds task-mode prompts in user messages",
+      "compacts a live Codex task after its configured agent is removed",
+    because: "Codex uses native compaction on its live thread",
     reloadedAgent: "compact-replacement-agent",
     mechanism: "codex_native",
-    reminderCount: 1,
   },
   {
     driver: "pi",
@@ -338,7 +372,6 @@ for (const {
     because: "Pi keeps task-mode prompts in its developer prompt",
     reloadedAgent: "compact-replacement-agent",
     mechanism: "pi_native",
-    reminderCount: 0,
   },
   {
     driver: "claude",
@@ -347,7 +380,6 @@ for (const {
     because: "Claude keeps task-mode prompts in its developer prompt",
     reloadedAgent: configuredCompactAgent,
     mechanism: "claude_command",
-    reminderCount: 0,
   },
 ] as const) {
   // The live driver's task-mode behavior must survive changes to the agent catalog.
@@ -425,22 +457,11 @@ agents:
         );
       client.compactTask(tid);
       await expect(view.locator(boundary)).toHaveCount(1);
-      if (reminderCount > 0) {
-        await client.waitFor(
-          "post-compaction role reminder or diagnostic",
-          () =>
-            client.systemMessages(tid, taskModeReminder).length > 0 ||
-            diagnostics().length > 0,
-        );
-      }
       await client.waitForTurnIdle(tid);
       await waitForCompactReady(client, tid, true);
+      assert.equal(client.systemMessages(tid, taskModeReminder).length, 0);
       assert.deepEqual(diagnostics(), []);
       assert.deepEqual(taskErrors(client, tid, cursor), []);
-      assert.equal(
-        client.systemMessages(tid, taskModeReminder).length,
-        reminderCount,
-      );
     },
   );
 }
@@ -776,18 +797,14 @@ harnessTest(
   },
 );
 
-for (const { title, entryPoint, target, messagesRemovedAfterCompaction } of [
+for (const { title, entryPoint } of [
   {
     title: "refuses an Undo scope opened before Codex manual compaction",
     entryPoint: "agentic",
-    target: "compact-undo-target",
-    messagesRemovedAfterCompaction: 2,
   },
   {
-    title: "refuses an Undo scope after the Codex compaction reminder fails",
+    title: "refuses a stale Codex Undo scope with a task-mode reminder pending",
     entryPoint: "sysprompt_mode_a",
-    target: "COMPACT_UNDO_REMINDER_FAILURE_FIXTURE",
-    messagesRemovedAfterCompaction: 1,
   },
 ]) {
   // Codex Undo scopes protect native rollback across manual compaction.
@@ -807,6 +824,7 @@ for (const { title, entryPoint, target, messagesRemovedAfterCompaction } of [
       await expect(lastAssistantText(view, initialReply)).toBeVisible();
       await client.waitForTurnIdle(tid);
 
+      const target = "compact-undo-target";
       client.sendMessage(tid, `Please reply with "${target}"`);
       const anchor = await waitForUserHistoryAnchor(client, tid, target);
       await expect(lastAssistantText(view, target)).toBeVisible();
@@ -817,20 +835,8 @@ for (const { title, entryPoint, target, messagesRemovedAfterCompaction } of [
       assert.equal(original.kind, "codex_turns");
       assert.equal(original.messagesRemoved, 1);
 
-      const cursor = client.frames.length;
       client.compactTask(tid);
       await expect(view.locator(boundary)).toHaveCount(1);
-      if (entryPoint === "sysprompt_mode_a") {
-        await client.waitFor("terminal task-mode reminder failure", () =>
-          taskFrames(client, tid, cursor).some(
-            (frame) =>
-              "event" in frame &&
-              frame.event.type === "turn/result" &&
-              frame.event.is_error &&
-              frame.event.result?.includes("COMPACT_UNDO_REMINDER_REFUSED"),
-          ),
-        );
-      }
       await client.waitForTurnIdle(tid);
       await waitForCompactReady(client, tid, true);
 
@@ -840,8 +846,7 @@ for (const { title, entryPoint, target, messagesRemovedAfterCompaction } of [
 
       const fresh = await previewUndo(client, tid, anchor);
       assert.equal(fresh.kind, original.kind);
-      // A delivered reminder occupies its own turn after manual compaction.
-      assert.equal(fresh.messagesRemoved, messagesRemovedAfterCompaction);
+      assert.equal(fresh.messagesRemoved, original.messagesRemoved);
       assert.notEqual(fresh.scope, original.scope);
       await confirmConversationUndo(client, tid, fresh);
 
@@ -898,131 +903,67 @@ harnessTest(
   },
 );
 
-// Codex restores the task role in a turn before draining queued user input.
-harnessTest(
-  "completes the Codex task-mode reminder before a queued user turn",
-  {
-    only: ["codex"],
-    because: "Codex restores task-mode prompts after compaction",
-  },
-  async ({ client, agentType }) => {
-    const tid = await client.createTask(
-      agentType,
-      `Please reply with "${initialReply}"`,
-      "sysprompt_mode_a",
-    );
-    const view = taskView(client, tid);
-    await expect(lastAssistantText(view, initialReply)).toBeVisible();
-    await client.waitForTurnIdle(tid);
-    await waitForCompactReady(client, tid, true);
+for (const queued of [true, false]) {
+  // Codex embeds the role prompt in the conversation.
+  harnessTest(
+    queued
+      ? "steers the Codex task-mode reminder into a user turn queued during Compact"
+      : "holds the Codex task-mode reminder until a user turn after Compact",
+    { only: ["codex"], because: "Codex has no developer prompt support" },
+    async ({ client, agentType, backend }) => {
+      const tid = await client.createTask(
+        agentType,
+        `Please reply with "${initialReply}"`,
+        "sysprompt_mode_a",
+      );
+      const view = taskView(client, tid);
+      await expect(lastAssistantText(view, initialReply)).toBeVisible();
+      await client.waitForTurnIdle(tid);
+      await waitForCompactReady(client, tid, true);
 
-    const cursor = client.frames.length;
-    client.compactTask(tid);
-    client.sendMessage(tid, followUpPrompt);
+      const cursor = client.frames.length;
+      const receiptCursor = client.rawFrames.length;
+      client.compactTask(tid);
+      if (queued) client.sendMessage(tid, reminderCarrier);
+      await expect(view.locator(boundary)).toHaveCount(1);
+      if (!queued) {
+        await client.waitForTurnIdle(tid);
+        await waitForCompactReady(client, tid, true);
+        assert.equal(client.systemMessages(tid, taskModeReminder).length, 0);
+        client.sendMessage(tid, reminderCarrier);
+      }
+      await finishReminderCarrier(client, tid, backend.wsDir, receiptCursor);
 
-    await expect(lastAssistantText(view, followUpReply)).toHaveText(
-      followUpReply,
-    );
-    await client.waitForTurnIdle(tid);
-    await waitForCompactReady(client, tid, true);
-
-    const task = client.tasks.get(tid)!;
-    const messages = task.messages;
-    const compactIndex = messages.findIndex(
-      (message) => message.type === "compact_boundary",
-    );
-    assert.ok(compactIndex >= 0, "expected a compaction boundary");
-    const compactResultIndex = messages.findIndex(
-      (message, index) => index > compactIndex && message.type === "result",
-    );
-    assert.ok(
-      compactResultIndex > compactIndex,
-      "expected compaction to finish",
-    );
-    assert.equal(messages[compactResultIndex]?.resultData?.isError, false);
-
-    const reminders = client.systemMessages(task, taskModeReminder);
-    assert.equal(reminders.length, 1);
-    const reminderIndex = messages.indexOf(reminders[0]!);
-    assert.ok(
-      reminderIndex > compactResultIndex,
-      "reminder follows compaction",
-    );
-    const reminderResultIndex = messages.findIndex(
-      (message, index) => index > reminderIndex && message.type === "result",
-    );
-    assert.ok(
-      reminderResultIndex > reminderIndex,
-      "expected a reminder result",
-    );
-    assert.equal(messages[reminderResultIndex]?.resultData?.isError, false);
-
-    const userIndex = messages.findIndex(
-      (message) =>
-        message.type === "user" &&
-        !message.pending &&
-        canonicalUserTextFromDisplayMessage(message) === followUpPrompt,
-    );
-    assert.ok(
-      userIndex > reminderResultIndex,
-      "confirmed user submission follows the reminder's completed turn",
-    );
-    const userResult = messages
-      .slice(userIndex + 1)
-      .find((message) => message.type === "result");
-    assert.equal(userResult?.resultData?.isError, false);
-    assert.equal(userResult?.resultData?.result, followUpReply);
-    assert.deepEqual(taskErrors(client, tid, cursor), []);
-  },
-);
-
-// Codex restores a task system prompt with a reminder after compaction.
-harnessTest(
-  "delivers the Codex task-mode reminder after compaction",
-  { only: ["codex"], because: "Codex has no developer prompt support" },
-  async ({ client, agentType }) => {
-    const tid = await client.createTask(
-      agentType,
-      `Please reply with "${initialReply}"`,
-      "sysprompt_mode_a",
-    );
-    const view = taskView(client, tid);
-    await expect(lastAssistantText(view, initialReply)).toBeVisible();
-    await client.waitForTurnIdle(tid);
-    await waitForCompactReady(client, tid, true);
-
-    client.compactTask(tid);
-    await expect(view.locator(boundary)).toBeVisible();
-    await expect(
-      view.locator(".result-divider.system-user-message", {
-        hasText: "Post-compaction task mode reminder",
-      }),
-    ).toBeVisible();
-    await client.waitFor(
-      "successful turn result after the task-mode reminder",
-      () => {
-        const task = client.tasks.get(tid)!;
-        const compactIndex = task.messages.findIndex(
-          (message) => message.type === "compact_boundary",
-        );
-        const [reminder] = client.systemMessages(
-          task,
-          "Post-compaction task mode reminder",
-        );
-        assert.ok(reminder && compactIndex >= 0);
-        const reminderIndex = task.messages.indexOf(reminder);
-        assert.ok(reminderIndex > compactIndex);
-        return task.messages
-          .slice(reminderIndex + 1)
-          .some(
-            (message) =>
-              message.type === "result" && !message.resultData?.isError,
-          );
-      },
-    );
-    await client.waitForTurnIdle(tid);
-  },
-);
+      const task = client.tasks.get(tid)!;
+      const { messages } = task;
+      const compactIndex = messages.findIndex(
+        (message) => message.type === "compact_boundary",
+      );
+      const carrierIndex = messages.findIndex(
+        (message) =>
+          message.type === "user" &&
+          !message.pending &&
+          canonicalUserTextFromDisplayMessage(message) === reminderCarrier,
+      );
+      const reminders = client.systemMessages(task, taskModeReminder);
+      assert.equal(reminders.length, 1);
+      const reminderIndex = messages.indexOf(reminders[0]!);
+      assert.ok(compactIndex >= 0 && compactIndex < carrierIndex);
+      assert.ok(carrierIndex < reminderIndex);
+      const results = messages
+        .slice(compactIndex + 1)
+        .filter((message) => message.type === "result");
+      assert.deepEqual(
+        results.map((message) => message.resultData?.isError),
+        [false, false],
+        "Compact and the carrier each finish once",
+      );
+      assert.ok(messages.indexOf(results[0]!) < carrierIndex);
+      assert.ok(messages.indexOf(results[1]!) > reminderIndex);
+      assert.deepEqual(taskErrors(client, tid, cursor), []);
+    },
+  );
+}
 
 // Codex embeds the task role and needs a reminder after compaction.
 harnessTest(
@@ -1045,12 +986,12 @@ harnessTest(
 
     client.compactTask(tid);
     await expect(view.locator(boundary)).toHaveCount(1);
-    await client.waitFor(
-      "first Compact delivers the task-mode reminder",
-      () => client.systemMessages(tid, reminder).length === 1,
-    );
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
+    assert.equal(client.systemMessages(tid, reminder).length, 0);
+    const firstReceiptCursor = client.rawFrames.length;
+    client.sendMessage(tid, reminderCarrier);
+    await finishReminderCarrier(client, tid, backend.wsDir, firstReceiptCursor);
 
     const cursor = client.frames.length;
     writeTestConfig(
@@ -1089,12 +1030,23 @@ agents:
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
 
+    assert.equal(client.systemMessages(tid, reminder).length, 1);
+    const secondReceiptCursor = client.rawFrames.length;
+    client.sendMessage(tid, "the second carrier");
+    await finishReminderCarrier(
+      client,
+      tid,
+      backend.wsDir,
+      secondReceiptCursor,
+      "second-reminder-observed",
+    );
+
     const compactedTask = client.tasks.get(tid)!;
     const reminders = client.systemMessages(compactedTask, reminder);
     assert.equal(
       reminders.length,
       2,
-      "second Compact adds one task-mode reminder",
+      "the carrier after the second Compact receives one task-mode reminder",
     );
     const messages = compactedTask.messages;
     const boundaries = messages.filter(

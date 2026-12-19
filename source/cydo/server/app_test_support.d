@@ -102,7 +102,7 @@ import cydo.protocol : BatchResultEnvelope,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.session : unsupportedImageInput, InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : unsupportedImageInput, InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, ActiveTurnInput, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
@@ -237,7 +237,7 @@ version (unittest) package(cydo.server) final class TestCodexPromptAgent : Codex
 	}
 }
 
-version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSession, AbortedToolCallCorrection
+version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSession, AbortedToolCallCorrection, ActiveTurnInput
 {
 	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
@@ -267,6 +267,13 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 		auto gate = new Promise!AgentSubmissionReceipt;
 		gates ~= gate;
 		return gate;
+	}
+
+	size_t activeTurnSteerCalls;
+	Promise!AgentSubmissionReceipt steerActiveTurn(const(ContentBlock)[] content, string correlationId)
+	{
+		activeTurnSteerCalls++;
+		return sendMessage(content, correlationId);
 	}
 
 	string[] corrections;
@@ -5706,7 +5713,7 @@ version (unittest) package(cydo.server) void assertUnavailableAgentReminder(Gate
 	auto compacted = TranslatedEvent(toJson(SessionCompactedEvent.init), null);
 	fixture.app.planHistoryBroadcast(fixture.tid, compacted);
 	drainNextTicks();
-	assert(task.status == TaskStatus.active && !task.compactionReminderInFlight);
+	assert(task.status == TaskStatus.active && !task.compactionReminder.owed);
 	assert(fixture.session.sendCalls == 0);
 	auto diagnostic = task.history.lastEventContents();
 	assert(diagnostic.canFind("Failed to deliver post-compaction reminder") && diagnostic.canFind(reason));

@@ -41,7 +41,6 @@ import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
-import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
 import cydo.workflow.sessions.disk_usage : DiskUsageHost, buildDiskScanInput, measureDiskUsageAsync;
 import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline;
 import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost,
@@ -67,8 +66,6 @@ import cydo.protocol.user_event : MessageTextFields, messageText;
 import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.workflow.history.operations : compactionMechanism, HistoryBoundaryEvent, selectHistoryOperations;
 import cydo.runtime.logging : installRobustLogger;
-import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
-	SystemMessageNormalizerHost;
 import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
 version (unittest) import cydo.workflow.tasks.derived_text : makeTestDerivedTextJobs;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
@@ -123,15 +120,12 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.foundation.system.framing : isSystemFramed, prependTaskFraming, validateTemplateSource;
-import cydo.foundation.system.known_messages : KnownSystemMessageKind,
-	sessionStartSubject, systemMessagePrefix, wrapKnownSystemMessage,
-	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.agent.queue_operation : isQueueOperationType;
 import cydo.agent.session : NativeRunOutcome, NativeRunView;
@@ -197,32 +191,6 @@ unittest
 	fixture.app.jsonlTracker.ingestMirrorRows(fixture.tid, [
 		`{"type":"user","uuid":"local-echo","message":{"role":"user","content":"next"}}`]);
 	assert(td.nativeSubmission("local-echo").tailState == SubmissionTailState.canonical);
-}
-
-@("Post-compaction reminder echo arms the in-flight guard")
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.app.runtimeState.testConfig.system_keyword = "SYSTEM";
-	auto td = &fixture.app.tasks[fixture.tid];
-	td.agentName = "claude";
-	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.runtimeState.registeredAgent("claude");
-	auto reminder = systemMessagePrefix(fixture.app.config.system_keyword,
-		KnownSystemMessageKind.postCompactionTaskModeReminder) ~ "\n\nTask mode reminder";
-	foreach (parentToolUseId; [null, "parent-tool"])
-	{
-		td.compactionReminderInFlight = false;
-		ItemStartedEvent event;
-		event.item_id = "reminder-echo";
-		event.item_type = "user_message";
-		event.content = [ContentBlock("text", reminder)];
-		event.parent_tool_use_id = parentToolUseId;
-		fixture.app.planHistoryBroadcast(fixture.tid, TranslatedEvent(toJson(event), null));
-		assert(td.compactionReminderInFlight);
-	}
 }
 
 unittest
@@ -315,72 +283,6 @@ unittest
 		assert(task.lastActive == task.createdAt);
 		assert(fixture.app.persistence.loadTasks()[0].lastActive == 0);
 	});
-}
-
-@("An armed guard suppresses a second post-compaction reminder")
-unittest
-{
-	import cydo.protocol : SessionCompactedEvent;
-
-	auto gitEnv = testGitEnvironment();
-	auto rootScratch = TestDir("a");
-	auto root = buildPath(rootScratch.path, "cydo-app-compaction-reminder");
-	if (exists(root)) rmdirRecurse(root);
-	scope(exit) rmdirRecurse(root);
-	mkdirRecurse(buildPath(root, "system_prompts"));
-	write(buildPath(root, "system_prompts", "master.md"), "{{ role_prompt }}");
-	write(buildPath(root, "system_prompts", "test.md"), "Test task instructions");
-	// The catalog synthesizes a blank entry point whose prompt must exist.
-	mkdirRecurse(buildPath(root, "prompts"));
-	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
-	auto definitions = buildPath(root, "task-types.yaml");
-	write(definitions,
-		"task_types:\n"
-		~ "  test:\n"
-		~ "    model_class: large\n"
-		~ "    system_prompt_template: system_prompts/test.md\n");
-
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto app = fixture.app;
-	auto td = &app.tasks[fixture.tid];
-	// Use the fixture's Codex agent, which receives task instructions as user messages.
-	td.agentName = "test";
-	td.projectPath = root;
-	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
-	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
-	app.runtimeState.testConfig.system_keyword = "SYSTEM";
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => [name]);
-	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
-		workspaces: () => [WorkspaceConfig(name: "local", root: root)],
-		taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}"),
-	));
-	app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
-
-	auto compacted = TranslatedEvent(toJson(SessionCompactedEvent.init), null);
-	app.planHistoryBroadcast(fixture.tid, compacted);
-	assert(fixture.session.sendCalls == 1, "The first compaction must submit a reminder");
-	assert(td.compactionReminderInFlight);
-
-	app.planHistoryBroadcast(fixture.tid, compacted);
-	assert(fixture.session.sendCalls == 1, "An in-flight reminder must suppress a second submission");
-
-	// A catalog reload removed the role while the task was still running.
-	td.compactionReminderInFlight = false;
-	td.taskType = "vanished-type";
-	td.overrides.system_prompt_template = "{{ default }}";
-	auto historyLength = td.history.length;
-	app.historyPipeline.broadcastTask(fixture.tid, compacted);
-	assert(td.history.length == historyLength + 1);
-	assert(fixture.submissionMessages[$ - 1].canFind(`"type":"session/compacted"`));
-	drainNextTicks();
-
-	assert(fixture.session.sendCalls == 1 && !td.compactionReminderInFlight);
-	assert(td.history.length == historyLength + 2);
-	assert(fixture.socket.sent.canFind!(payload => payload.canFind("Failed to deliver post-compaction reminder")
-		&& payload.canFind("nothing further down the prompt search path")));
-
 }
 
 @("A turn without result text notifies immediately without loading history")

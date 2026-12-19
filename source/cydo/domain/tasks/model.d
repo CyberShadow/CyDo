@@ -2734,6 +2734,76 @@ struct OutboxLifecycle
 	ulong stopEpoch;
 }
 
+/// Post-compaction task-mode reminder obligation, kept in memory only.
+struct CompactionReminder
+{
+	private bool owed_;
+	private string outstanding_;
+
+	@property bool sendable() const { return owed_ && outstanding_ is null; }
+	@property bool owed() const { return owed_; }
+	version (unittest) @property string outstanding() const { return outstanding_; }
+
+	void compacted() { owed_ = true; }
+
+	void submitted(string nonce)
+	{
+		assert(sendable && nonce.length);
+		outstanding_ = nonce;
+	}
+
+	void echoed(string correlationId)
+	{
+		if (outstanding_ is null || correlationId != outstanding_)
+			return;
+		owed_ = false;
+		outstanding_ = null;
+	}
+
+	bool failed(string nonce)
+	{
+		assert(nonce.length);
+		if (nonce != outstanding_)
+			return false;
+		outstanding_ = null;
+		return true;
+	}
+
+	void turnEnded()
+	{
+		// If a session dies after ingestion but before we see the echo,
+		// retrying the unconfirmed reminder can deliver it twice.
+		outstanding_ = null;
+	}
+}
+
+@("A compaction reminder is discharged only by its outstanding nonce")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	CompactionReminder reminder;
+	reminder.compacted();
+	assert(reminder.sendable);
+	reminder.submitted("a");
+	assert(reminder.owed && !reminder.sendable);
+	reminder.echoed("b");
+	reminder.echoed(null);
+	assert(!reminder.failed("b") && reminder.outstanding == "a");
+	reminder.turnEnded();
+	assert(reminder.sendable);
+	reminder.submitted("c");
+	reminder.echoed("c");
+	assert(!reminder.owed);
+
+	reminder.compacted();
+	reminder.submitted("d");
+	reminder.compacted();
+	assert(reminder.owed && reminder.outstanding == "d");
+	assertThrown!AssertError(reminder.submitted("e"));
+}
+
 struct TaskData
 {
 	this(int tid, string workspace, string projectPath)
@@ -2997,7 +3067,7 @@ struct TaskData
 	// invalidation. The next history subscription creates the trace.
 	bool postUndoSuggestionOwed;
 	VisibleTurnAnchors visibleTurnAnchors;
-	bool compactionReminderInFlight;
+	CompactionReminder compactionReminder;
 
 	void releaseUiNonceLease(string nonce, ulong lineage,
 		BrowserSubmissionRejectionKind kind = BrowserSubmissionRejectionKind.init, string reason = null)

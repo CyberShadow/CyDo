@@ -201,12 +201,14 @@ unittest
 	td.publishNativeSubmissionReceipt("native-user", td.history.generation);
 
 	auto body = `{"uuid":"native-user","pending":false,"text":` ~ toJson(reminder);
+	td.compactionReminder.compacted();
+	td.compactionReminder.submitted("reminder-nonce");
 	auto tool = TranslatedEvent(body
 		~ `,"item_type":"tool_use","input":{"type":"item/started","item_type":"user_message"},`
 		~ `"type":"item/started"}`, null);
 	auto toolPlan = app.planHistoryBroadcast(tid, tool);
 	assert(toolPlan.currentEvent.translated == tool.translated);
-	assert(!td.compactionReminderInFlight);
+	assert(td.compactionReminder.outstanding == "reminder-nonce");
 
 	import cydo.protocol : translatedEventParses;
 	auto before = translatedEventParses;
@@ -216,7 +218,12 @@ unittest
 	assert(userPlan.localUserProvenance == LocalUserProvenance.registeredLocal);
 	assert(translatedEventAs!(App.HistoryBroadcastProbe)(userPlan.currentEvent.translated)
 		.correlation_id == "browser-user");
-	assert(td.compactionReminderInFlight);
+	assert(td.compactionReminder.outstanding == "reminder-nonce");
+
+	td.reserveAppServerAcceptedCorrelation("reminder-nonce", td.history.generation, false);
+	app.planHistoryBroadcast(tid, TranslatedEvent(
+		`{"type":"item/started","item_type":"user_message","correlation_id":"reminder-nonce"}`, null));
+	assert(!td.compactionReminder.owed);
 }
 
 @("agent name injection uses the outer session init type")
@@ -250,40 +257,6 @@ unittest
 	init.agent_name = "configured-agent";
 	assert(translatedEventAs!SessionInitEvent(translated) == init);
 	assert(app.injectAgentNameIntoSessionInit(translated, "other-agent") is translated);
-}
-
-unittest
-{
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-
-	enum tid = 1;
-	auto configScratch = TestDir("a");
-	auto app = new App(configScratch.path);
-	app.tasks[tid] = TaskData(tid, "local", "/tmp");
-	app.tasks[tid].history.reset(Watermark.none());
-
-	void checkSteeringFailure(string event, bool failure)
-	{
-		app.tasks[tid].compactionReminderInFlight = true;
-		app.planHistoryBroadcast(tid, TranslatedEvent(event, null));
-		assert(app.tasks[tid].compactionReminderInFlight == !failure);
-	}
-
-	checkSteeringFailure(
-		`{"severity":"error","subject":"Agent error","body":"no active turn to steer","type":"cydo\/task_diagnostic"}`,
-		true);
-	checkSteeringFailure(
-		`{"type":"cydo/task_diagnostic","severity":"error","subject":"Agent error","body":"ordinary diagnostic"}`,
-		false);
-	checkSteeringFailure(
-		`{"type":"cydo/task_diagnostic","severity":"error","subject":"no active turn to steer","body":"ordinary diagnostic"}`,
-		false);
-	checkSteeringFailure(
-		`{"item_type":"tool_use","body":"no active turn to steer","input":{"type":"cydo/task_diagnostic","body":"no active turn to steer"},"type":"item/started"}`,
-		false);
-	assertThrown!AssertError(app.planHistoryBroadcast(tid, TranslatedEvent(
-		`{"type":"cydo/task_diagnostic","body":"no active turn to steer"`, null)));
 }
 
 unittest

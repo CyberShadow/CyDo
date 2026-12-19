@@ -17,7 +17,7 @@ import cydo.agent.contract : Agent, TaskHistoryResolution, TaskHistoryResolution
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.pi.session : PiSession;
-import cydo.agent.session : AgentSession, MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome;
+import cydo.agent.session : AgentSession, NoActiveTurn, MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome;
 import cydo.domain.task_types.definition : TaskTypeDef, byName;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
@@ -31,7 +31,6 @@ import cydo.runtime.config : CydoConfig;
 import cydo.server.runtime_state : RuntimeState;
 import cydo.server.task_list : TaskList;
 import cydo.server.task_prompts : TaskPrompts, preparePrompt;
-import cydo.protocol.user_event : messageText;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskActionDecision, TaskRefusal, TaskSessionRunner;
 
@@ -95,6 +94,8 @@ bool rejectPausedTaskRequest(WebSocketAdapter ws, WsMessage json, Nullable!TaskA
 	}
 }
 
+enum PreparedMessageDispatch { message, manualClaudeCompact, activeTurnOnly }
+
 struct SessionSteeringHost
 {
 	RuntimeState runtimeState;
@@ -111,9 +112,9 @@ struct SessionSteeringHost
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
 		KnownSystemMessageKind kind, string body, MessageSource source) sendKnownSystemMessage;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
-		const(ContentBlock)[] content, string cydoMeta, Agent compactAgent,
-		bool manualCodexReminder, void delegate(TaskData*) acceptedSubmissionMutation,
-		MessageSource source, bool manualClaudeCompact) sendPreparedTaskMessage;
+		const(ContentBlock)[] content, string cydoMeta, string nonce, Agent compactAgent,
+		PreparedMessageDispatch dispatch, void delegate(TaskData*) acceptedSubmissionMutation,
+		MessageSource source) sendPreparedTaskMessage;
 	TaskHistoryResolution delegate(int tid) resolveTaskHistory;
 	HistoryOperationsPublisher historyOperations;
 	void delegate(int tid) activateRunningTurn;
@@ -355,8 +356,8 @@ final class SessionSteering
 			binding.manualClaudeCompaction = true;
 			auto text = ClaudeCodeSession.compactCommand(json.instructions);
 			host.sendPreparedTaskMessage(tid, claude, claim, [ContentBlock("text", text)],
-				null, binding.agent, false, (TaskData*) { host.activateRunningTurn(tid); },
-				MessageSource.user, true)
+				null, null, binding.agent, PreparedMessageDispatch.manualClaudeCompact,
+				(TaskData*) { host.activateRunningTurn(tid); }, MessageSource.user)
 				.then((SubmissionOutcome outcome) {
 					host.taskSessionRunner().settleClaim(tid, claim, outcome);
 					if (outcome.rejection !is null)
@@ -415,15 +416,14 @@ final class SessionSteering
 			KnownSystemMessageKind.postCompactionTaskModeReminder, body);
 	}
 
-	bool isCompactionReminderEchoEvent(P)(const ref P probe)
+	void submissionAccepted(int tid)
 	{
-		import std.algorithm : startsWith;
-
-		if (probe.type != "item/started" || probe.item_type != "user_message")
-			return false;
-		auto text = messageText(probe);
-		return text.startsWith(systemMessagePrefix(config.system_keyword,
-			KnownSystemMessageKind.postCompactionTaskModeReminder));
+		if (host.getTask(tid).compactionReminder.sendable)
+			onNextTick(socketManager, {
+				auto td = host.getTask(tid);
+				if (td !is null && td.compactionReminder.sendable)
+					maybeSendCompactionReminderSteering(tid);
+			});
 	}
 
 	/// Send post-compaction reminder as an in-flight steering message when possible.
@@ -433,15 +433,14 @@ final class SessionSteering
 		auto td = host.getTask(tid);
 		if (td is null)
 			return false;
-		if (host.taskSessionRunner().sessionEnding(tid) || td.compactionReminderInFlight)
-			return false;
-		if (!host.taskSessionRunner().taskAlive(tid))
+		if (td.compactionReminder.owed && !td.compactionReminder.sendable)
 			return false;
 
-		auto target = host.taskSessionRunner().sessionForTask(tid);
+		auto runner = host.taskSessionRunner();
+		auto target = runner.sessionForTask(tid);
 		auto codex = cast(CodexSession) target;
 		auto pi = cast(PiSession) target;
-		auto binding = host.taskSessionRunner().liveHistoryBinding(tid, target);
+		auto binding = runner.liveHistoryBinding(tid, target);
 		const manual = (binding !is null && binding.manualClaudeCompaction)
 			|| (codex !is null && codex.manualCompactionInProgress)
 			|| (pi !is null && pi.manualCompactionInProgress);
@@ -483,24 +482,35 @@ final class SessionSteering
 		if (systemPrompt.length == 0)
 			return false;
 
-		auto claim = host.taskSessionRunner().claimTurn(tid, TurnPurpose.aside);
-		td.compactionReminderInFlight = true;
+		td.compactionReminder.compacted();
+		if (manual || !runner.taskAlive(tid) || !runner.canWrite(tid, target))
+			return false;
+
+		import std.uuid : randomUUID;
+
+		auto nonce = randomUUID().toString();
+		auto claim = runner.claimTurn(tid, TurnPurpose.aside);
+		td.compactionReminder.submitted(nonce);
 		auto reminder = buildPostCompactionReminder(td.taskType, systemPrompt);
 		auto reminderMeta = host.buildKnownSystemMessageMeta(
 			KnownSystemMessageKind.postCompactionTaskModeReminder);
 		auto submission = host.sendPreparedTaskMessage(tid, target, claim, [ContentBlock("text", reminder)],
-			reminderMeta, compactAgent, manual && codex !is null, null, MessageSource.harness, false);
+			reminderMeta, nonce, null, PreparedMessageDispatch.activeTurnOnly, null, MessageSource.harness);
 		submission.then((SubmissionOutcome outcome) {
 				scope(success) host.taskSessionRunner().settleClaim(tid, claim, outcome);
 				auto e = outcome.rejection;
-				if (e is null || outcome.cancelled)
+				if (e is null)
 					return;
 				auto rejected = host.getTask(tid);
 				assert(rejected !is null,
 					"Compaction reminder task disappeared during submission");
-				rejected.compactionReminderInFlight = false;
-				host.reportUnavailableAgent(tid, "Failed to deliver post-compaction reminder", e.msg);
-				host.taskList.broadcastTaskUpdate(tid);
+				if (!rejected.compactionReminder.failed(nonce))
+					return;
+				if (!outcome.cancelled && !cast(NoActiveTurn) e)
+				{
+					host.reportUnavailableAgent(tid, "Failed to deliver post-compaction reminder", e.msg);
+					host.taskList.broadcastTaskUpdate(tid);
+				}
 			}).except(host.failFast).ignoreResult();
 		return true;
 	}
@@ -529,14 +539,6 @@ bool isCompactionReminderTriggerRaw(string raw)
 	}
 	catch (Exception)
 		return false;
-}
-
-bool isCompactionReminderSteerFailureEvent(P)(const ref P probe)
-{
-	import std.algorithm : canFind;
-
-	return probe.type == "cydo/task_diagnostic"
-		&& probe.body.canFind("no active turn to steer");
 }
 
 @("compaction triggers use the translated event type and status")
@@ -669,43 +671,7 @@ unittest
 	assert(tasks[1].turns.quiescent && socket.sent.length == 0);
 }
 
-@("the compaction reminder echo matches a user message with the configured system keyword")
-unittest
-{
-	import cydo.protocol.user_event : MessageTextFields;
-
-	static struct Probe
-	{
-		string type = "item/started";
-		string item_type = "user_message";
-		mixin MessageTextFields;
-	}
-
-	auto state = new RuntimeState(null, RuntimeStateHost.init);
-	state.testConfig.system_keyword = "SYSTEM";
-	auto steering = new SessionSteering(SessionSteeringHost(runtimeState: state));
-	Probe probe;
-	auto reminder = steering.buildPostCompactionReminder("implement", "Implement the plan.");
-	probe.text = JSONFragment(toJson(reminder));
-	assert(steering.isCompactionReminderEchoEvent(probe));
-
-	probe.type = "item/completed";
-	assert(!steering.isCompactionReminderEchoEvent(probe));
-
-	probe.type = "item/started";
-	probe.item_type = "tool_use";
-	assert(!steering.isCompactionReminderEchoEvent(probe));
-
-	probe.item_type = "user_message";
-	probe.text = JSONFragment(toJson("Continue with the task."));
-	assert(!steering.isCompactionReminderEchoEvent(probe));
-
-	probe.text = JSONFragment(toJson(reminder));
-	state.testConfig.system_keyword = "CYDO";
-	assert(!steering.isCompactionReminderEchoEvent(probe));
-}
-
-@("compaction reminders leave unknown, in-flight and stopped tasks alone")
+@("compaction reminders leave unknown and in-flight tasks alone")
 unittest
 {
 	import std.traits : Parameters;
@@ -715,14 +681,13 @@ unittest
 
 	TaskData[int] tasks = [
 		1: TaskData(1, "main", "/workspace/project"),
-		2: TaskData(2, "main", "/workspace/project"),
 	];
-	tasks[1].compactionReminderInFlight = true;
+	tasks[1].compactionReminder.compacted();
+	tasks[1].compactionReminder.submitted("reminder");
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: tid => tid in tasks));
 	withTestProcessQueue(&tasks[1]);
 	runner.sessions_[1] = TaskSessionRunner.SessionBinding(new YieldGateTestSession, null);
 	assert(runner.taskAlive(1) && !runner.sessionEnding(1));
-	assert(!runner.taskAlive(2));
 	alias SendPrepared = typeof(SessionSteeringHost.init.sendPreparedTaskMessage);
 	bool taskFound;
 	auto steering = new SessionSteering(SessionSteeringHost(
@@ -746,11 +711,10 @@ unittest
 		},
 	));
 
-	foreach (tid; [3, 1, 2])
+	foreach (tid; [3, 1])
 	{
 		assert(!steering.maybeSendCompactionReminderSteering(tid));
-		assert(tasks[1].compactionReminderInFlight);
-		assert(!tasks[2].compactionReminderInFlight);
+		assert(tasks[1].compactionReminder.outstanding == "reminder");
 	}
 }
 

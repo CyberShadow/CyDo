@@ -580,7 +580,7 @@ unittest
 				break;
 			case Sender.compaction:
 				assert(app.sessionSteering.maybeSendCompactionReminderSteering(fixture.tid));
-				assert(td.compactionReminderInFlight);
+				assert(td.compactionReminder.outstanding.length != 0);
 				break;
 			case Sender.background:
 				app.workflowTools.sendBackgroundWorkReminder(fixture.tid, fixture.session, [BackgroundWork("test", "build")]);
@@ -596,7 +596,7 @@ unittest
 				assert(collectException(drainNextTicks()) is error);
 				assert(fixture.socket.sent.length == 0);
 				assert(!td.history.lastEventContents().canFind(compactionDiagnostic));
-				assert(td.compactionReminderInFlight == (sender == Sender.compaction));
+				assert((td.compactionReminder.outstanding.length != 0) == (sender == Sender.compaction));
 			}
 			else if (result == Result.cancelled)
 			{
@@ -605,6 +605,8 @@ unittest
 				drainNextTicks();
 				assert(fixture.socket.sent.length == 0);
 				assert(td.status == TaskStatus.active && td.history.length == 0);
+				assert(td.compactionReminder.sendable == (sender == Sender.compaction)
+					&& td.compactionReminder.outstanding is null);
 			}
 			else
 			{
@@ -614,7 +616,9 @@ unittest
 				stdThreadLocalLog = logger;
 				fixture.session.gates[0].reject(error);
 				drainNextTicks();
-				assert(td.status == TaskStatus.active && !td.compactionReminderInFlight);
+				assert(td.status == TaskStatus.active);
+				assert(td.compactionReminder.sendable == (sender == Sender.compaction)
+					&& td.compactionReminder.outstanding is null);
 				final switch (sender)
 				{
 				case Sender.approveRetry:
@@ -973,7 +977,7 @@ unittest
 		auto task = &app.tasks[tid];
 		auto diagnostic = task.history.lastEventContents();
 		assert(diagnostic.canFind(subject) && diagnostic.canFind(reason), diagnostic);
-		assert(!task.compactionReminderInFlight);
+		assert(!task.compactionReminder.owed);
 		auto row = app.persistence.loadTasks().find!(row => row.tid == tid)[0];
 		if (sender == Sender.create)
 		{

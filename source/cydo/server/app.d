@@ -108,7 +108,7 @@ import cydo.protocol : BatchResultEnvelope,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.session : refuseUnacceptedImages, NativeUndoSubmissionRefusal, submissionRejectionKind, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
+import cydo.agent.session : refuseUnacceptedImages, ActiveTurnInput, NativeUndoSubmissionRefusal, submissionRejectionKind, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
 	MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
@@ -400,11 +400,10 @@ class App
 				sendKnownSystemMessage(tid, target, claim, KnownSystemMessageKind.waitEnded, body, cancelsPendingWait: false),
 			sendKnownSystemMessage: (tid, target, claim, kind, body, source) =>
 				sendKnownSystemMessage(tid, target, claim, kind, body, source),
-			sendPreparedTaskMessage: (tid, target, claim, content, meta, compactAgent, manualCodexReminder,
-				accepted, source, manualClaudeCompact) =>
-				sendPreparedTaskMessage(tid, target, claim, content, null, meta,
+			sendPreparedTaskMessage: (tid, target, claim, content, meta, nonce, compactAgent, dispatch, accepted, source) =>
+				sendPreparedTaskMessage(tid, target, claim, content, null, meta, nonce,
 					acceptedSubmissionMutation: accepted, source: source, compactAgent: compactAgent,
-					manualClaudeCompact: manualClaudeCompact, manualCodexReminder: manualCodexReminder),
+					dispatch: dispatch),
 			resolveTaskHistory: &resolveTaskHistory,
 			historyOperations: historyOperationsPublisher,
 			activateRunningTurn: (tid) { activateRunningTurn(tid, false); },
@@ -2058,7 +2057,6 @@ class App
 		@JSONOptional string correlation_id;
 		@JSONOptional string uuid;
 		@JSONOptional string status;
-		@JSONOptional string body;
 	}
 
 	package(cydo.server) HistoryBroadcastPlan planHistoryBroadcast(int tid, TranslatedEvent ev)
@@ -2071,8 +2069,6 @@ class App
 			return plan;
 
 		auto probe = translatedEventAs!HistoryBroadcastProbe(ev.translated);
-		if (sessionSteering.isCompactionReminderEchoEvent(probe))
-			td.compactionReminderInFlight = true;
 		auto shouldSendCompactionReminder =
 			isCompactionReminderTriggerRaw(ev.raw)
 			|| isCompactionReminderTriggerEvent(probe);
@@ -2088,12 +2084,11 @@ class App
 			return plan;
 		}
 
-		if (isCompactionReminderSteerFailureEvent(probe))
-			td.compactionReminderInFlight = false;
-
 		if (probe.type == "item/started" && probe.item_type == "user_message"
 			&& !probe.is_meta && !probe.pending)
 		{
+			if (!probe.is_replay)
+				td.compactionReminder.echoed(probe.correlation_id);
 			NativeSubmissionObservation local;
 			try
 				local = td.observeNativeStdout(probe.uuid, td.history.generation);
@@ -2801,8 +2796,8 @@ class App
 		bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
-		WebSocketAdapter submitter = null, Agent compactAgent = null, bool manualCodexReminder = false,
-		bool manualClaudeCompact = false, bool outboxSubmission = false, bool cancelsPendingWait = true,
+		WebSocketAdapter submitter = null, Agent compactAgent = null,
+		PreparedMessageDispatch dispatch = PreparedMessageDispatch.message, bool outboxSubmission = false, bool cancelsPendingWait = true,
 		void delegate() releaseSessionStart = null)
 	{
 		import std.uuid : randomUUID;
@@ -2911,6 +2906,7 @@ class App
 			if (copilot && nonce.length)
 				accepted.reserveAppServerAcceptedCorrelation(nonce, accepted.history.generation, browserOriginated);
 			accepted.acceptSubmission(claim);
+			sessionSteering.submissionAccepted(tid);
 			if (cancelsPendingWait)
 				sessionSteering.cancelWaitOnAcceptance(tid, target, accepted);
 			if (!accepted.firstSubmissionAccepted)
@@ -2936,17 +2932,17 @@ class App
 			copilotSession.onUndeliveredTurn = () => taskSessionRunner.settleUndeliveredTurn(tid);
 		taskSessionRunner.recordPromptSubmission(tid, target);
 		try
-			if (manualClaudeCompact)
+			if (dispatch == PreparedMessageDispatch.manualClaudeCompact)
 			{
 				auto claudeSession = cast(ClaudeCodeSession) target;
 				assert(claudeSession !is null);
 				submission = claudeSession.sendCompactCommand(content, nativeSubmissionUuid);
 			}
-			else if (manualCodexReminder)
+			else if (dispatch == PreparedMessageDispatch.activeTurnOnly)
 			{
-				auto codex = cast(CodexSession) target;
-				assert(codex !is null && compactAgent !is null);
-				submission = codex.sendCompactionReminder(content);
+				auto activeTurn = cast(ActiveTurnInput) target;
+				assert(activeTurn !is null);
+				submission = activeTurn.steerActiveTurn(content, nonce);
 			}
 			else if (copilot)
 			{

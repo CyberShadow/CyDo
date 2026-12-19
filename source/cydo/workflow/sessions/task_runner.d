@@ -3485,7 +3485,7 @@ public:
 		td.ending = false;
 		td.clearLastSessionStatus();
 		td.turnWorkingTs = 0;
-		td.compactionReminderInFlight = false;
+		td.compactionReminder.turnEnded();
 		auto resumeSessionId = td.agentSessionId;
 		// The shared directory and TMPDIR exist, and the agent cannot write yet.
 		auto sharedBaseline = snapshotSharedTmp(launch.processLaunch.sandbox.sharedTmpPath);
@@ -3760,7 +3760,7 @@ public:
 
 			current.hadTurnResult = true;
 			host_.touchAndPersistLastActive(tid);
-			current.compactionReminderInFlight = false;
+			current.compactionReminder.turnEnded();
 
 			if (!host_.shuttingDown())
 				host_.startJsonlWatch(tid);
@@ -4023,7 +4023,7 @@ public:
 						host_.publishTaskSnapshot(tid);
 				}
 				current.turnWorkingTs = 0;
-				current.compactionReminderInFlight = false;
+				current.compactionReminder.turnEnded();
 				current.ending = false;
 			}
 			void reconcileExitHistory()
@@ -7324,7 +7324,9 @@ unittest
 			false, (runner, tasks, lifecycle) {
 				auto task = &(*tasks)[1];
 				task.turns.observeTurn();
-				task.compactionReminderInFlight = true;
+				task.compactionReminder.compacted();
+				if (!replacementWorks)
+					task.compactionReminder.submitted("reminder");
 				auto retiring = agent.session;
 				retiring.exitOnClose = false;
 				runner.endTask(1);
@@ -7336,12 +7338,12 @@ unittest
 				retiring.end(EndMode.finishTurn);
 				assert(*lifecycle == ["open", "fail", "close", "last-active", "fail", "close", "close"],
 					(*lifecycle).to!string);
-				assert(!task.turns.busy && !task.compactionReminderInFlight);
+				assert(!task.turns.busy && task.compactionReminder.sendable);
 				assert(task.killPromise is null);
 
 				drainNextTicks();
 				assert(agent.session !is retiring && runner.sessionForTask(1) is agent.session);
-				assert(!task.turns.busy);
+				assert(!task.turns.busy && task.compactionReminder.sendable);
 				if (replacementWorks)
 				{
 					runner.assistantTurnWorkObserved(1, task);
@@ -8706,13 +8708,20 @@ unittest
 
 			agent.session.runningBackgroundWork = [BackgroundWork.init];
 			task.turns.observeTurn();
+			task.compactionReminder.compacted();
+			task.compactionReminder.submitted("reminder");
+			task.compactionReminder.echoed("reminder");
 			agent.session.result(true, "main failure");
 			assert(completions == 1 && task.turns.failed && !task.processQueue.deadPending);
+			assert(!task.compactionReminder.owed);
 
 			task.turns.accept(runner.claimTurn(1, TurnPurpose.aside));
 			runner.requestTaskEnd(1);
 			assert(task.turns.endRequested && !task.processQueue.deadPending);
+			task.compactionReminder.compacted();
+			task.compactionReminder.submitted("reminder");
 			agent.session.result(true, "aside failure");
+			assert(task.compactionReminder.sendable);
 			assert(task.processQueue.deadPending && task.resultText == "main failure");
 			TaskStatus exitStatus;
 			runner.applyStoppedTaskStatus(1, task, 0,

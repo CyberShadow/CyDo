@@ -58,7 +58,7 @@ public import cydo.agent.drivers.codex.rpc;
 public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
 	ProcessStderrEvent, TaskCapabilities, TaskResourceKind, TranslatedEvent, UsageInfo;
-import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
+import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, ActiveTurnInput, NoActiveTurn, AgentSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection, NativeHistoryMutationSession, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -1870,7 +1870,7 @@ package Promise!string defaultModel(Promise!JsonRpcResponse delegate(string, str
 // ---------------------------------------------------------------------------
 
 
-class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, PlanUsageSource, LiveTurnSession
+class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, ActiveTurnInput, PlanUsageSource, LiveTurnSession
 {
 	private AppServerProcess server;
 	private ResourceDiscovery childIdentity_;
@@ -1970,7 +1970,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		string correlationId;
 		string wireId;
 		bool isContextBootstrap;
-		bool isCompactionReminder;
+		bool activeTurnOnly;
 		SubmissionOperation operation;
 		Promise!AgentSubmissionReceipt promise;
 		bool settled;
@@ -1981,7 +1981,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		bool cancelled;
 
 		this(const(ContentBlock)[] content, string text, string correlationId,
-			bool isContextBootstrap, bool isCompactionReminder = false)
+			bool isContextBootstrap, bool activeTurnOnly = false)
 		{
 			this.content = content.dup;
 			this.text = text;
@@ -1990,7 +1990,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			if (!isContextBootstrap)
 				wireId = correlationId.length ? correlationId : randomUUID().toString();
 			this.isContextBootstrap = isContextBootstrap;
-			this.isCompactionReminder = isCompactionReminder;
+			this.activeTurnOnly = activeTurnOnly;
 			this.operation = SubmissionOperation.queued;
 			this.promise = new Promise!AgentSubmissionReceipt;
 			this.echoBarrier = new SessionOutput.Barrier;
@@ -2004,8 +2004,6 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	private Vec!PendingMessage expectedEchoMessages_;
 	private bool[string] matchedUserEchoIds_;
 	private bool startInFlight_;
-	// Queued input waits for the reminder result even after turn/start is accepted.
-	private bool compactionReminderTurn_;
 
 	// Callbacks
 	private SessionOutput output_;
@@ -2334,7 +2332,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	{
 		// A message sent during a revert starts its turn on what remains.
 		return threadId.length != 0 && !startInFlight_ && threadRequest_ is null
-			&& compaction_.isNull && !compactionReminderTurn_
+			&& compaction_.isNull
 			&& (!turnInProgress || observedTurn_.id.length != 0);
 	}
 
@@ -2439,7 +2437,6 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			inFlightMessages_ = null;
 			expectedEchoMessages_ = null;
 			startInFlight_ = false;
-			compactionReminderTurn_ = false;
 			settleTurnStartWaiters();
 		});
 		foreach (submission; inFlight)
@@ -2453,7 +2450,6 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	{
 		updateThreadIdle(() {
 			startInFlight_ = false;
-			compactionReminderTurn_ = false;
 			turnInProgress = false;
 			observedTurn_ = ObservedTurn.init;
 			settleTurnStartWaiters();
@@ -2484,8 +2480,9 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 					{
 						removeInFlightMessage(submission);
 						removeExpectedEchoMessage(submission);
-						rejectSubmission(submission,
-							new Exception(response.error.get.message));
+						auto reason = response.error.get.message;
+						rejectSubmission(submission, submission.activeTurnOnly
+							? new NoActiveTurn(reason) : new Exception(reason));
 						return;
 					}
 					takeAcceptedReply(submission);
@@ -2745,10 +2742,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			inFlightMessages_ ~= submission;
 			expectedEchoMessages_ ~= submission;
 			if (submission.operation == SubmissionOperation.starting)
-			{
 				turnInProgress = true;
-				compactionReminderTurn_ = submission.isCompactionReminder;
-			}
 		});
 	}
 
@@ -2932,7 +2926,13 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			"Codex queued submission was already settled");
 		assert(threadId.length > 0,
 			"Codex submission requires a ready thread");
-		if (turnInProgress)
+		if (submission.activeTurnOnly
+			&& (!turnInProgress || submission.turnId != observedTurn_.id))
+		{
+			updateThreadIdle(() { pendingMessages_.popFront(); });
+			rejectSubmission(submission, new NoActiveTurn("No active turn to steer"));
+		}
+		else if (turnInProgress)
 		{
 			assert(observedTurn_.id.length > 0,
 				"Codex submission cannot steer without an active turn id");
@@ -3037,15 +3037,13 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		return queueMessage(content, correlationId, isContextBootstrap, false);
 	}
 
-	/// Schedule the role reminder as the first, unsteerable turn after manual compaction.
-	package(cydo) Promise!AgentSubmissionReceipt sendCompactionReminder(const(ContentBlock)[] content)
+	Promise!AgentSubmissionReceipt steerActiveTurn(const(ContentBlock)[] content, string correlationId)
 	{
-		assert(!compaction_.isNull);
-		return queueMessage(content, null, false, true);
+		return queueMessage(content, correlationId, false, true);
 	}
 
 	private Promise!AgentSubmissionReceipt queueMessage(const(ContentBlock)[] content,
-		string correlationId, bool isContextBootstrap, bool isCompactionReminder)
+		string correlationId, bool isContextBootstrap, bool activeTurnOnly)
 	{
 		if (inputClosed)
 			return reject!AgentSubmissionReceipt(new Exception(
@@ -3062,14 +3060,11 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		}
 
 		auto submission = new PendingMessage(content, text, correlationId,
-			isContextBootstrap, isCompactionReminder);
+			isContextBootstrap, activeTurnOnly);
+		if (activeTurnOnly)
+			submission.turnId = observedTurn_.id;
 
-		updateThreadIdle(() {
-			if (isCompactionReminder)
-				pendingMessages_ = Vec!PendingMessage(submission, pendingMessages_);
-			else
-				pendingMessages_ ~= submission;
-		});
+		updateThreadIdle(() { pendingMessages_ ~= submission; });
 		drainPendingMessages();
 		return submission.promise;
 	}
@@ -3709,7 +3704,6 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		updateThreadIdle(() {
 			observedTurn_ = ObservedTurn.init;
 			turnInProgress = false;
-			compactionReminderTurn_ = false;
 			if (ownerKind_ == RouteOwnerKind.child)
 			{
 				if (observed)
@@ -5643,6 +5637,101 @@ unittest
 	test.connection.respond(test.connection.takeRequest("thread/list"), result(emptyPage));
 	drainNextTicks();
 	assert(replayed);
+}
+
+@("Codex skips an active-turn-only submission after the turn completes")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder;
+	Exception rejection;
+	test.session.steerActiveTurn([ContentBlock("text", "reminder")], "n1")
+		.then((AgentSubmissionReceipt) { assert(false, "Reminder opened a turn"); },
+			(Exception error) { rejection = error; }).ignoreResult();
+	test.submit("carrier");
+	test.complete();
+	assert(test.connection.sentMessages.length == 0);
+
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	assert(cast(NoActiveTurn) rejection !is null);
+	test.connection.takeRequest!TurnStartParams("turn/start", "carrier");
+	assert(test.connection.sentMessages.length == 0);
+}
+
+@("A queued active-turn-only submission cannot steer a successor turn")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder;
+	test.session.handleTurnStarted(TurnRef("turn"), null);
+	// The early echo holds output while the original start reply is pending.
+	test.echo();
+	test.submit("successor");
+	Exception rejection;
+	test.session.steerActiveTurn([ContentBlock("text", "reminder")], "n1")
+		.then((AgentSubmissionReceipt) { assert(false, "Reminder steered a successor turn"); },
+			(Exception error) { rejection = error; }).ignoreResult();
+	test.complete();
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	auto successor = test.connection.takeRequest("turn/start");
+	test.connection.respond(successor, test.success("successor-turn"));
+	drainNextTicks();
+	assert(cast(NoActiveTurn) rejection !is null);
+	assert(test.connection.sentMessages.length == 0);
+}
+
+@("Codex types only active-turn-only steer refusals")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ItemStartedEvent;
+
+	foreach (refused; [false, true])
+	{
+		auto test = new TestCodexEchoOrder("turn/steer");
+		bool accepted;
+		Exception rejection;
+		test.session.steerActiveTurn([ContentBlock("text", "reminder")], "n1")
+			.then((AgentSubmissionReceipt receipt) {
+				assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+				accepted = true;
+			}, (Exception error) { rejection = error; }).ignoreResult();
+		auto steer = test.connection.takeRequest("turn/steer");
+		auto params = jsonParse!TurnSteerParams(steer.params.toJson());
+		assert(params.expectedTurnId == "turn" && params.clientUserMessageId == "n1");
+		string echoCorrelation;
+		test.session.onOutput = (TranslatedEvent event) {
+			auto head = translatedEventHead(event.translated);
+			if (head.type == "item/started" && head.item_type == "user_message")
+				echoCorrelation = translatedEventAs!ItemStartedEvent(event.translated).correlation_id;
+		};
+
+		JsonRpcResponse errorReply;
+		errorReply.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest,
+			"no active turn to steer");
+		Exception ordinaryRejection;
+		test.session.sendMessage([ContentBlock("text", "ordinary message")])
+			.then((AgentSubmissionReceipt) { assert(false, "Ordinary steer was accepted"); },
+				(Exception error) { ordinaryRejection = error; }).ignoreResult();
+		test.connection.respond(test.request, errorReply);
+		test.connection.respond(test.connection.takeRequest("turn/steer"), errorReply);
+		if (!refused)
+			test.echo("native-reminder", "n1", "reminder");
+		test.connection.respond(steer, refused ? errorReply : test.success());
+		drainNextTicks();
+		assert(ordinaryRejection.msg == "no active turn to steer");
+		assert(typeid(ordinaryRejection) == typeid(Exception));
+		assert(accepted == !refused);
+		if (refused)
+			assert(cast(NoActiveTurn) rejection !is null && rejection.msg == ordinaryRejection.msg);
+		else
+			assert(rejection is null && echoCorrelation == "n1");
+	}
 }
 
 @("Codex matches out of order steer echoes by wire ID")
@@ -9765,8 +9854,8 @@ unittest
 	enum thread = "01a24512-0568-7041-bcb5-dfae97e00f7d";
 	enum turn = "01a24512-06b2-7453-a457-14cf5b60f71d";
 
-	enum FollowUp { none, queued, reminder }
-	foreach (followUp; [FollowUp.none, FollowUp.queued, FollowUp.reminder])
+	enum FollowUp { none, queued }
+	foreach (followUp; [FollowUp.none, FollowUp.queued])
 	{
 		const queueDuring = followUp == FollowUp.queued;
 		auto connection = new TestCodexConnection;
@@ -9801,8 +9890,6 @@ unittest
 		assert(jsonParse!ThreadCompactStartParams(toJson(request.params)).threadId == thread);
 		if (queueDuring)
 			session.sendMessage([ContentBlock("text", "queued before acknowledgment")]).ignoreResult();
-		if (followUp == FollowUp.reminder)
-			session.sendCompactionReminder([ContentBlock("text", "role reminder")]).ignoreResult();
 		assert(connection.sentMessages.length == 0);
 
 		connection.respond(request, jsonParse!JsonRpcResponse(`{"result":{}}`));
@@ -9843,16 +9930,6 @@ unittest
 		{
 			connection.takeRequest!TurnStartParams("turn/start", "queued before acknowledgment");
 			assert(availability == [false]);
-		}
-		else if (followUp == FollowUp.reminder)
-		{
-			auto reminder = connection.takeRequest!TurnStartParams("turn/start", "role reminder");
-			connection.respond(reminder, TestCodexEchoOrder.success("reminder"));
-			drainNextTicks();
-			assert(session.inputState == InputState.busy);
-			enum reminderDone = `{"threadId":"` ~ thread ~ `","turn":{"id":"reminder","status":"completed"}}`;
-			session.handleTurnCompleted(jsonParse!TurnCompletedParams(reminderDone), reminderDone);
-			assert(session.inputState == InputState.ready);
 		}
 		else
 		{

@@ -510,6 +510,7 @@ function createTitleSwitchOverlapFixture() {
 
 const titleSwitchOverlapFixture = createTitleSwitchOverlapFixture();
 let rejectedSteerCarrier;
+let rejectedSteerReleaseRequested = false;
 let undoSuggestionResponse;
 let codexChildTitleResponse;
 
@@ -1359,31 +1360,6 @@ function handleResponses(req, res) {
       return;
     }
 
-    if (
-      isCydoTaskReminderText(userText) &&
-      intentText?.includes("COMPACT_UNDO_REMINDER_FAILURE_FIXTURE")
-    ) {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          error: {
-            type: "invalid_request_error",
-            message: "COMPACT_UNDO_REMINDER_REFUSED",
-          },
-        }),
-      );
-      return;
-    }
-
-    // A standalone manual-compaction reminder acknowledges the new context.
-    if (
-      isCydoTaskReminderText(userText) &&
-      intentText === 'Please reply with "compact-undo-target"'
-    ) {
-      oaiStreamTextResponse(res, "Done.");
-      return;
-    }
-
     // Terminal usage-limit failure: Codex maps a 429 with
     // {"error":{"type":"usage_limit_reached"}} to a fatal UsageLimitReached
     // turn error (no retries).
@@ -1580,12 +1556,36 @@ function handleResponses(req, res) {
     }
 
     if (intentText === "hold turn for rejected steer") {
+      if (rejectedSteerReleaseRequested) {
+        rejectedSteerReleaseRequested = false;
+        oaiStreamTextResponse(res, "original steer turn completed");
+        return;
+      }
       if (rejectedSteerCarrier)
         throw new Error("The mock already holds a steer carrier response");
       rejectedSteerCarrier = res;
       res.once("close", () => {
         if (rejectedSteerCarrier === res) rejectedSteerCarrier = undefined;
       });
+      return;
+    }
+
+    if (
+      !isToolOutput &&
+      (intentText === "the carrier" || intentText === "the second carrier")
+    ) {
+      if (isModeAReminderText(userText)) {
+        oaiStreamTextResponse(
+          res,
+          intentText === "the carrier"
+            ? "rearmed-reminder-observed"
+            : "second-reminder-observed",
+        );
+      } else {
+        holdResponseUntilFile(res, "rearmed-reminder.release", () => {
+          oaiStreamTextResponse(res, "carrier first sampling");
+        });
+      }
       return;
     }
 
@@ -3408,8 +3408,9 @@ function handleRequest(req, res) {
   ) {
     const carrier = rejectedSteerCarrier;
     rejectedSteerCarrier = undefined;
-    res.writeHead(carrier ? 204 : 409).end();
+    res.writeHead(204).end();
     if (carrier) oaiStreamTextResponse(carrier, "original steer turn completed");
+    else rejectedSteerReleaseRequested = true;
     return;
   }
 

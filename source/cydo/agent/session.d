@@ -156,6 +156,21 @@ interface AbortedToolCallCorrection
 	Promise!void correctAbortedToolCall(string correction);
 }
 
+/// A session that can add input to its running turn without ever starting one.
+interface ActiveTurnInput
+{
+	/// Rejects with NoActiveTurn if the current turn cannot receive the steer.
+	Promise!AgentSubmissionReceipt steerActiveTurn(const(ContentBlock)[] content, string correlationId);
+}
+
+final class NoActiveTurn : Exception
+{
+	this(string reason)
+	{
+		super(reason);
+	}
+}
+
 enum EndMode
 {
 	finishTurn,

@@ -1642,6 +1642,7 @@ enum WsRequestType : string
 	unsend_message = "unsend_message",
 	@WireSemantics("Uses tool_use_id to target a blocked correlated CyDo call or a native foreground tool call. A matching live CyDo call takes precedence.")
 	background_tool_call = "background_tool_call",
+	@WireSemantics("For Codex, Compact leaves any task-mode reminder pending for steering into the next turn started by another submission.")
 	compact_task = "compact_task",
 	@WireSemantics("End cancels queued user wakes from Resume and browser submissions. Plain End allows a claimed turn to reach its result before closing.")
 	close_stdin = "close_stdin",
@@ -2846,7 +2847,7 @@ struct BoundaryPatchEvent
 @WireSemantics("For Antigravity, pause holds the provisional user history row and the agent echo while the prompt write can proceed. The provisional row is published before the echo. A fresh request_history replay while paused omits the buffered prompt.")
 @WireSemantics(`Envelope for an unconfirmed user event broadcast.
 Browser message submissions carry their required correlation UUID here.
-Harness sends have no browser correlation ID.
+Harness sends can carry a correlation ID; a Codex post-compaction reminder's receipt and matching live native user echo share that ID.
 Stored receipts gain seq. base is absent when there is neither a browser nonce nor a native UUID. With either identity, base names the existing root user row by sequence number or is null for a new row.`)
 @JSONPartial struct UnconfirmedUserEventEnvelope
 {
