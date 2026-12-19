@@ -9923,7 +9923,7 @@ unittest
 @("Claude detects a failed CyDo MCP connection in system/init")
 unittest
 {
-	auto servers = jsonParse!(JSONFragment[])(`[
+	auto servers = jsonParse!(ClaudeMcpServer[])(`[
 		{"name":"cydo","status":"pending","source":"dynamic"},
 		{"name":"cydo","status":"connected","source":"dynamic"},
 		{"name":"other","status":"failed","source":"dynamic"},
@@ -10826,12 +10826,36 @@ private struct PluginDiagnostic
 	@JSONOptional string path;
 }
 
+@JSONPartial private struct ClaudeMcpServer
+{
+	string name;
+	string status;
+	@JSONOptional string source;
+	@JSONOptional string error;
+}
+
+private McpServerStatus normalizeClaudeMcpServer(ClaudeMcpServer server)
+{
+	McpServerState state;
+	switch (server.status)
+	{
+		case "connected": state = McpServerState.connected; break;
+		case "pending": state = McpServerState.pending; break;
+		case "failed": state = McpServerState.failed; break;
+		case "needs-auth": state = McpServerState.needs_auth; break;
+		case "disabled": state = McpServerState.disabled; break;
+		default: state = McpServerState.unknown; break;
+	}
+	return McpServerStatus(name: server.name, state: state, native_status: server.status,
+		error: server.error, reserved: server.name == "cydo", scope_: server.source);
+}
+
 @JSONPartial private struct InitProbe
 {
 	@JSONOptional string session_id;
 	@JSONOptional string cwd;
 	@JSONOptional string claude_code_version;
-	@JSONOptional JSONFragment[] mcp_servers;
+	@JSONOptional ClaudeMcpServer[] mcp_servers;
 	@JSONOptional McpServerError[] mcp_server_errors;
 	@JSONOptional PluginDiagnostic[] plugin_errors, plugin_warnings;
 }
@@ -10845,18 +10869,9 @@ private string claudeMcpStartupFailure(InitProbe init)
 		return "Claude skipped invalid CyDo MCP config entries: "
 			~ init.mcp_server_errors.map!(error => error.name ~ " (" ~ error.type ~ "): " ~ error.message).join("; ");
 
-	@JSONPartial static struct ServerStatus
-	{
-		string name;
-		string status;
-	}
-
 	foreach (server; init.mcp_servers)
-	{
-		auto status = jsonParse!ServerStatus(server.json);
-		if (status.name == "cydo" && status.status == "failed")
+		if (server.name == "cydo" && server.status == "failed")
 			return "Claude reported that the CyDo MCP server failed to connect.";
-	}
 	return null;
 }
 
@@ -10871,7 +10886,7 @@ package(cydo) struct ClaudeInit
 	@JSONOptional string apiKeySource;
 	@JSONOptional string fast_mode_state;
 	@JSONOptional string[] skills;
-	@JSONOptional JSONFragment[] mcp_servers;
+	@JSONOptional ClaudeMcpServer[] mcp_servers;
 	@JSONOptional JSONFragment[] agents;
 	@JSONOptional JSONFragment[] plugins;
 	@JSONOptional string agent;
@@ -11000,7 +11015,9 @@ private string translateSessionInit(string rawLine, string agentName)
 	ev.api_key_source  = raw.apiKeySource;
 	ev.fast_mode_state = raw.fast_mode_state;
 	ev.skills        = raw.skills;
-	ev.mcp_servers   = raw.mcp_servers;
+	import std.algorithm.iteration : map;
+	import std.array : array;
+	ev.mcp_servers   = raw.mcp_servers.map!normalizeClaudeMcpServer.array;
 	ev.agents        = raw.agents;
 	ev.plugins       = raw.plugins;
 	ev.extras = extrasToFragment(collectAllExtras(raw));

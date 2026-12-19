@@ -1126,7 +1126,9 @@ describe("task bar", () => {
       cwd: "/worktree",
       permission_mode: "acceptEdits",
       tools: ["Read"],
-      mcp_servers: [{ name: "project-mcp", status: "connected" }],
+      mcp_servers: [
+        { name: "project-mcp", state: "connected", native_status: "connected" },
+      ],
     } as const;
     const props = { tid: 42, taskType: "implement", cost: 0.25 };
     const beforeInit = reduceMessage(makeTaskState(42), {

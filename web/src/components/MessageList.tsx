@@ -42,7 +42,11 @@ import type {
   TurnEndReason,
   TaskInputState,
 } from "../protocol";
-import type { ConditionWaitView } from "../generated/protocol";
+import type {
+  ConditionWaitView,
+  SessionInitEvent,
+} from "../generated/protocol";
+import { McpServerList } from "./McpServerList";
 import { ConditionWaitSection, TaskWaitingView } from "./ToolCall";
 import {
   TaskStoreContext,
@@ -712,7 +716,7 @@ function InitDetailList({ label, items }: { label: string; items: unknown[] }) {
 
 function SystemInitView({ message }: { message: DisplayMessage }) {
   const [expanded, setExpanded] = useState(false);
-  const raw = message.rawSource as Record<string, unknown>;
+  const raw = message.rawSource as SessionInitEvent;
 
   if (!expanded) {
     return (
@@ -757,8 +761,11 @@ function SystemInitView({ message }: { message: DisplayMessage }) {
       {Array.isArray(raw.tools) && raw.tools.length > 0 && (
         <InitDetailList label="Tools" items={raw.tools} />
       )}
-      {Array.isArray(raw.mcp_servers) && raw.mcp_servers.length > 0 && (
-        <InitDetailList label="MCP servers" items={raw.mcp_servers} />
+      {raw.mcp_servers && raw.mcp_servers.length > 0 && (
+        <details class="init-details">
+          <summary>MCP servers ({raw.mcp_servers.length})</summary>
+          <McpServerList servers={raw.mcp_servers} />
+        </details>
       )}
       {Array.isArray(raw.agents) && raw.agents.length > 0 && (
         <InitDetailList label="Agents" items={raw.agents} />

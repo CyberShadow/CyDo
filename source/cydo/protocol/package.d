@@ -753,6 +753,22 @@ struct CompactMetadata
 
 // ── Event types ────────────────────────────────────────────────
 
+enum McpServerState : string { connected = "connected", pending = "pending", failed = "failed",
+	needs_auth = "needs_auth", disabled = "disabled", stopped = "stopped", unknown = "unknown" }
+
+struct McpServerStatus
+{
+	string name;
+	@WireSemantics("Normalized state. unknown when the agent reported no runtime state or a status CyDo does not recognize; native_status keeps the agent's word.")
+	McpServerState state;
+	string native_status;
+	@JSONOptional string error;
+	@WireSemantics("CyDo's own task-tool server. The backend refuses mcp_reconnect and mcp_toggle for it.")
+	@JSONOptional bool reserved;
+	@WireSemantics("Agent-reported origin of the registration, such as Claude's project, user or dynamic scope.")
+	@JSONName("scope") @JSONOptional string scope_;
+}
+
 /// session/init
 struct SessionInitEvent
 {
@@ -769,7 +785,7 @@ struct SessionInitEvent
 	@JSONOptional string api_key_source;   // was apiKeySource
 	@JSONOptional string fast_mode_state;
 	@JSONOptional string[] skills;
-	@JSONOptional JSONFragment[] mcp_servers;
+	@JSONOptional McpServerStatus[] mcp_servers;
 	@JSONOptional JSONFragment[] agents;
 	@JSONOptional JSONFragment[] plugins;
 	@JSONOptional JSONFragment extras;

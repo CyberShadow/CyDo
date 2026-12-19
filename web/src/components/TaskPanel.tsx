@@ -10,6 +10,7 @@ import { useDevMode } from "../devMode";
 import { ContextMeter } from "./ContextMeter";
 import { SourceView } from "./SourceView";
 import type { CompactOperation, TaskListEntry } from "../protocol";
+import { McpServerList } from "./McpServerList";
 import { CompactAction } from "./CompactAction";
 import { useCopyFeedback } from "./CopyButton";
 
@@ -402,9 +403,10 @@ export function TaskPanel({
                     <div class="task-panel-row">
                       <dt>MCP</dt>
                       <dd>
-                        <pre class="detail-json">
-                          {JSON.stringify(sessionInfo.mcp_servers, null, 2)}
-                        </pre>
+                        <McpServerList
+                          servers={sessionInfo.mcp_servers}
+                          showSessionStart
+                        />
                       </dd>
                     </div>
                   )}

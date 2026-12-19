@@ -6,6 +6,7 @@ import type {
   AgentDialogMessage,
   AskData,
   HistoryOutlineEntry,
+  McpServerStatus,
   TaskListEntry,
 } from "./generated/protocol";
 import type { StoredSubmissions } from "./storedSubmissions";
@@ -334,7 +335,7 @@ export interface SessionInfo {
   cwd: string;
   tools: string[];
   permission_mode: string;
-  mcp_servers?: unknown[];
+  mcp_servers?: McpServerStatus[];
   agents?: unknown[];
   api_key_source?: string;
   skills?: string[];
