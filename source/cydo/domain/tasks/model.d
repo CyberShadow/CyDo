@@ -188,6 +188,7 @@ TaskData loadedTask(const ref Persistence.TaskRow row, DraftImage[] draftImages)
 	td.draftRev = row.draftRev;
 	td.draftImages = draftImages;
 	td.resultText = row.resultText;
+	td.failureText_ = row.failureText.length ? row.failureText : null;
 	td.createdAt = row.createdAt;
 	td.lastActive = row.lastActive;
 	td.naggedYieldGates = row.naggedYieldGates;
@@ -3661,7 +3662,8 @@ struct TaskData
 	/// Accepted prompts for file-backed replay recovery.
 	Vec!PendingSubmission pendingSubmissions;
 	private string failureText_;
-	/// Why the last session attempt failed.
+	/// Why the task failed, while failed or while an unaccepted draft has a failed launch.
+	/// Persisted as tasks.failure_text.
 	@property string failureText() const { return failureText_; }
 	void recordFailure(string reason, string fallback)
 	{

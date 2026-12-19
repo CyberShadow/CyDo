@@ -647,3 +647,24 @@ unittest
 	assert(entry.condition_wait.get.description == "marker");
 	assert(entry.condition_wait.get.interval_seconds == 60);
 }
+
+@("Task snapshots publish a hydrated failure reason")
+unittest
+{
+	import cydo.domain.storage.persistence : Persistence;
+	import cydo.domain.tasks.model : loadedTask;
+	import std.json : JSONType, parseJSON;
+
+	foreach (status; ["failed", "completed", "pending"])
+	{
+		auto reason = status == "failed" ? "Agent exited" : null;
+		auto row = Persistence.TaskRow(tid: 1, workspace: "local", status: status,
+			overrides: "{}", firstSubmissionAccepted: true, failureText: reason is null ? "" : reason);
+		auto task = loadedTask(row, null);
+		auto entry = buildTaskEntry(task, 0, false, false, task.projectPath, null, null,
+			false, 0, TaskCapabilities.init, null);
+		assert(task.failureText == reason && entry.error == reason);
+		if (reason is null)
+			assert(parseJSON(toJson(entry))["error"].type == JSONType.null_);
+	}
+}

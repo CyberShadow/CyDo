@@ -119,7 +119,7 @@ bool isLegalTaskStatusTransition(TaskStatus from, TaskStatus to)
 struct TaskLifecycle
 {
 	TaskData* delegate(int tid) getTask;
-	void delegate(int tid, string status, string resultText) persistStatus;
+	void delegate(int tid, string status, string resultText, string failureText) persistStatus;
 	void delegate(int tid, bool needsAttention) persistNeedsAttention;
 	void delegate(int tid) publishSnapshot;
 	void delegate(int tid) onTaskTerminal;
@@ -155,6 +155,11 @@ struct TaskLifecycle
 		if (!isLegalTaskStatusTransition(td.status, to))
 			assert(false, "Illegal task status transition");
 
+		if (to == TaskStatus.failed)
+			assert(td.failureText.length, "A failed task requires a failure reason");
+		else
+			td.clearFailure();
+
 		bool attentionChanged = !td.hasPendingQuestion
 			&& notification == TaskNotificationChange.clearAttention && td.needsAttention;
 		const leftSleep = td.status == TaskStatus.sleeping && to != TaskStatus.sleeping;
@@ -169,7 +174,7 @@ struct TaskLifecycle
 				td.needsAttention = false;
 		}
 
-		persistStatus(tid, cast(string) to, td.resultText);
+		persistStatus(tid, cast(string) to, td.resultText, td.failureText);
 		if (leftSleep && onSleepEnded !is null)
 			onSleepEnded(tid);
 		if (to == TaskStatus.completed || to == TaskStatus.failed)
@@ -219,7 +224,7 @@ unittest
 	string[] events;
 	auto lifecycle = TaskLifecycle(
 		getTask: (int tid) => &task,
-		persistStatus: (int tid, string status, string result) { events ~= "persist:" ~ status; },
+		persistStatus: (int tid, string status, string result, string failureText) { events ~= "persist:" ~ status; },
 		onSleepEnded: (int tid) { events ~= "sleep_ended"; },
 	);
 
@@ -252,7 +257,7 @@ unittest
 	string[] events;
 	auto lifecycle = TaskLifecycle(
 		getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
-		persistStatus: (int tid, string status, string resultText) {
+		persistStatus: (int tid, string status, string resultText, string failureText) {
 			assert(cast(string) tasks[tid].status == status);
 			events ~= "status:" ~ status;
 		},
@@ -304,9 +309,13 @@ unittest
 {
 	TaskData task;
 	task.status = TaskStatus.active;
+	string persistedStatus, persistedFailure;
 	auto lifecycle = TaskLifecycle(
 		getTask: (int tid) => &task,
-		persistStatus: (int tid, string status, string result) {},
+		persistStatus: (int tid, string status, string result, string failureText) {
+			persistedStatus = status;
+			persistedFailure = failureText;
+		},
 	);
 	task.reopenTurnForUser();
 	lifecycle.applyTransition(1, [TaskStatus.active], TaskStatus.alive, TaskNotificationChange.preserve);
@@ -315,6 +324,15 @@ unittest
 	assert(!task.turns.userOwned);
 	lifecycle.applyTransition(1, [TaskStatus.completed], TaskStatus.active, TaskNotificationChange.preserve);
 	task.reopenTurnForUser();
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	assertThrown!AssertError(lifecycle.applyTransition(1, [TaskStatus.active], TaskStatus.failed, TaskNotificationChange.preserve));
+	task.recordFailure("exit reason", "Task failed");
 	lifecycle.applyTransition(1, [TaskStatus.active], TaskStatus.failed, TaskNotificationChange.preserve);
 	assert(!task.turns.userOwned);
+	assert(task.failureText == "exit reason");
+	assert(persistedStatus == "failed" && persistedFailure == "exit reason");
+	lifecycle.applyTransition(1, [TaskStatus.failed], TaskStatus.alive, TaskNotificationChange.preserve);
+	assert(!task.failureText.length);
+	assert(persistedStatus == "alive" && persistedFailure == "");
 }

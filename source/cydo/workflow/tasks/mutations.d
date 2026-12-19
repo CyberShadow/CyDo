@@ -3884,6 +3884,7 @@ unittest
 		failPendingPermissionPromptOnExit: (int) {},
 		cancelExitBackgroundWork: (int) {},
 		resetHistoryWatermarkAfterExit: (int) {},
+		persistFailureText: (int tid, string failureText) {},
 		persistResultText: (int, string) {},
 		transitionTaskFrom: &applyStopStatus,
 		applyTaskTransition: &applyStopStatus,

@@ -851,6 +851,7 @@ struct TurnResultEvent
 	string type = "turn/result";
 	string subtype;
 	bool is_error;
+	@WireSemantics("The turn's output. Codex and Claude API errors report their failure reason in errors.")
 	@JSONOptional string result;
 	int num_turns;
 	int duration_ms;
@@ -2178,6 +2179,7 @@ struct TaskListEntry
 	OutboxEntry[] outbox;
 	@WireSemantics("Composer images only. Sealed items carry their own images.")
 	DraftImageList draft_images;
+	@WireSemantics("Why the task failed. Set while status is failed, or on an unaccepted draft whose last launch failed. Otherwise null. Persisted, so it survives reconnects and server restarts. Cleared when the task leaves failed or a new session starts. Tasks that failed before this field was persisted, and virtual resource tasks, have none.")
 	string error;
 	long created_at;
 	@WireSemantics("For resource-backed tasks, advances and broadcasts task_updated on: an accepted live mirror batch (sent before that batch's events), a live run settling, or—for Codex child routes—each live event (sent after the event and before its boundary patch). Applies whether or not the task's history is open; cold history loads, replays and diagnostics never advance it.")

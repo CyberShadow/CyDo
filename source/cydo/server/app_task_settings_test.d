@@ -852,6 +852,7 @@ unittest
 			sendPendingChildAnswerReminder: (int, AgentSession) => false,
 			onTaskTurnCompletedAlive: (int) {},
 			recordChildTerminal: (int) => false,
+			persistFailureText: &app.persistence.setFailureText,
 			persistResultText: &app.persistence.setResultText,
 			transitionTaskFrom: &app.transitionTask,
 			resetHistoryWatermarkOnly: (int) {},
@@ -980,6 +981,7 @@ unittest
 				sendPendingChildAnswerReminder: (int, AgentSession) => false,
 				onTaskTurnCompletedAlive: (int) {},
 				recordChildTerminal: (int) => false,
+				persistFailureText: &app.persistence.setFailureText,
 				persistResultText: &app.persistence.setResultText,
 				transitionTaskFrom: &app.transitionTask,
 			);

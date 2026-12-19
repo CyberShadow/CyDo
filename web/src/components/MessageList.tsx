@@ -333,6 +333,7 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
         {d.errors && d.errors.length > 0 && (
           <details
             class="result-details"
+            open={d.isError && !interrupted}
             onClick={(e) => {
               e.stopPropagation();
             }}

@@ -195,6 +195,7 @@ unittest
 			failPendingPermissionPromptOnExit: (int) {},
 			cancelExitBackgroundWork: (int) {},
 			hasLiveBatchOwner: (int) => false,
+			persistFailureText: (int tid, string failureText) {},
 			persistResultText: (int, string) {},
 			transitionTaskFrom: (int, TaskStatus[], TaskStatus status, TaskNotificationChange) { task.status = status; },
 			resetHistoryWatermarkAfterExit: (int) {},

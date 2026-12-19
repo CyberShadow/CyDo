@@ -958,6 +958,7 @@ class App
 			transitionTaskFrom: &transitionTask,
 			applyTaskTransition: &taskLifecycle.applyTransition,
 			persistYieldedOutcome: &persistence.setYieldedOutcome,
+			persistFailureText: &persistence.setFailureText,
 			persistResultText: (int tid, string resultText) {
 				persistence.setResultText(tid, resultText);
 			},
@@ -1868,11 +1869,10 @@ class App
 				assert(failed.status == TaskStatus.pending || failed.status == TaskStatus.active,
 					"Initial message submission failed outside a pending or active task");
 				failed.recordFailure(e.msg, "Failed to submit initial message");
-				failed.resultText = e.msg;
 				transitionTask(tid, failed.status, TaskStatus.failed,
 					TaskNotificationChange.preserve);
 				historyPipeline.appendTaskDiagnostic(tid,
-					"Failed to submit initial message", e.msg);
+					"Failed to submit initial message", failed.failureText);
 				workflowTools.recordChildTerminal(tid);
 				taskList.broadcastTaskUpdate(tid);
 			}

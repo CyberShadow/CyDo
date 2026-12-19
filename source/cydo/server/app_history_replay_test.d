@@ -234,6 +234,12 @@ unittest { testSubmissionThroughExit("mailbox rejected before exit"); }
 @("refusing the initial sealed message returns it to the composer")
 unittest { testSubmissionThroughExit("initial rejection"); }
 
+@("A blank initial rejection records the diagnostic subject")
+unittest { testSubmissionThroughExit("blank initial rejection"); }
+
+@("An initial submission rejection stores its reason separately")
+unittest { testSubmissionThroughExit("direct initial rejection"); }
+
 @("a pending browser message holds an Ask until the message is refused")
 unittest { testSubmissionThroughExit("browser refusal pumps Ask"); }
 

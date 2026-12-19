@@ -81,7 +81,7 @@ version (unittest) private struct RecordedYieldProbe
 
 version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] notes,
 	string expected, bool restart = false, RecordedYieldEnd ending = RecordedYieldEnd.success,
-	RecordedYieldProbe probe = RecordedYieldProbe.init)
+	RecordedYieldProbe probe = RecordedYieldProbe.init, string expectedFailure = null)
 {
 	import ae.utils.statequeue : StateQueue;
 	import std.algorithm : canFind;
@@ -92,7 +92,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 	import cydo.foundation.testing : drainNextTicks;
 	import ae.net.asockets : DisconnectType;
 	import cydo.foundation.client : Client;
-	import cydo.domain.tasks.model : parseTaskStatus, Watermark;
+	import cydo.domain.tasks.model : loadedTask, Watermark;
 	import cydo.protocol : TaskHistoryStartMessage;
 	import cydo.web.client_hub : ClientHub, addTestClient;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
@@ -323,6 +323,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				return true;
 			},
 			transitionTaskFrom: &transition,
+			persistFailureText: &persistence.setFailureText,
 			persistResultText: (int tid, string text) { persistence.setResultText(tid, text); },
 			persistYieldedOutcome: (int tid, string text) { persistence.setYieldedOutcome(tid, text); },
 			checkOutputGate: (int tid) {
@@ -411,17 +412,10 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			persistence = Persistence(dbPath, Durability.fast);
 			auto row = persistence.loadTasks()[1];
 			assert(row.tid == 2);
-			tasks[2] = TaskData(2, row.workspace, row.projectPath);
+			tasks[2] = loadedTask(row, null);
 			child = 2 in tasks;
-			child.taskType = row.taskType;
 			child.parentTid = 1;
 			child.relationType = "subtask";
-			child.status = row.status.parseTaskStatus;
-			child.firstSubmissionAccepted = row.firstSubmissionAccepted;
-			child.resultText = row.resultText;
-			child.naggedYieldGates = row.naggedYieldGates;
-			if (row.yielded)
-				child.yieldTurn();
 			backend = makeBackend();
 			backend.rebuildWaits();
 			runner = new FollowUpExitRunner(fixture.root, host);
@@ -442,8 +436,10 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			}
 			auto db = Persistence(dbPath, Durability.fast);
 			assert(db.loadTasks()[1].status == "failed");
-			auto outcome = db.loadTaskDeps()[0].results[0].jsonParse!TaskResult;
-			assert(outcome.tid == 2 && outcome.status == "error" && outcome.summary == summary);
+			auto json = db.loadTaskDeps()[0].results[0];
+			auto outcome = json.jsonParse!TaskResult;
+			assert(outcome.tid == 2 && outcome.status == "error" && outcome.summary == summary
+				&& outcome.error == expectedFailure, json);
 		}
 
 		void assertNestedSubmission()
@@ -542,7 +538,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			assert(agent.session.endModes.length == 1 && child.turns.quiescent);
 		}
 		else if (probe.settledWithOnYield)
-			runner.settleFailedOutcome(2, expected, expected);
+			runner.settleFailedOutcome(2, expectedFailure, expectedFailure);
 		else
 			agent.session.result(probe.failedFirstTurn, mainReport);
 		if (probe.failedFirstTurn)
@@ -666,7 +662,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				// Guard both possible intermediate rows, including inside a transaction.
 				persistence.db.db.exec("CREATE TRIGGER require_atomic_failure AFTER UPDATE ON tasks "
 					~ "WHEN OLD.tid = 2 AND OLD.status = 'active' "
-					~ "AND (NEW.status = 'failed') IS NOT (NEW.result_text IS NOT OLD.result_text) "
+					~ "AND (NEW.status = 'failed') IS NOT (NEW.failure_text IS NOT OLD.failure_text) "
 					~ "BEGIN SELECT RAISE(ABORT, 'partial failure'); END;");
 				interruptBeforeSlot = true;
 				string caught;
@@ -677,7 +673,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 
 				auto db = Persistence(dbPath, Durability.fast);
 				auto row = db.loadTasks()[1];
-				assert(row.yielded && row.status == "failed" && row.resultText == expected);
+				assert(row.yielded && row.status == "failed" && row.resultText == expected && row.failureText == expectedFailure);
 				assert(db.loadTaskDeps()[0].results == [""]);
 				reload();
 				backend.pumpRestoredMailboxes();
@@ -745,8 +741,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				{
 					if (notes[i].strip.length)
 						expectedAtRefusal ~= recordedYieldNote ~ notes[i];
-					auto expectedBeforeExit = switching
-						? mainReport ~ recordedYieldNote ~ "first detail\nπ second detail" : expectedAtRefusal;
+					auto expectedBeforeExit = expectedAtRefusal;
 					assert(child.status == TaskStatus.active && child.resultText == expectedBeforeExit);
 					auto beforeExit = Persistence(dbPath, Durability.fast);
 					assert(beforeExit.loadTaskDeps()[0].results == [""]);
@@ -801,6 +796,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 					break;
 				case RecordedYieldEnd.userStop:
 					child.wasKilledByUser = true;
+					child.sessionKilled = true;
 					goto case;
 				case RecordedYieldEnd.crashAfterResult:
 					assert(child.processQueue.deadPending && agent.session.stdinClosed);
@@ -835,7 +831,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				{
 					persistence.db.db.exec("CREATE TRIGGER require_atomic_successor_failure AFTER UPDATE ON tasks "
 						~ "WHEN OLD.tid = 2 AND OLD.task_type = 'successor' AND OLD.status = 'active' "
-						~ "AND (NEW.status = 'failed') IS NOT (NEW.result_text IS NOT OLD.result_text) "
+						~ "AND (NEW.status = 'failed') IS NOT (NEW.failure_text IS NOT OLD.failure_text) "
 						~ "BEGIN SELECT RAISE(ABORT, 'partial successor failure'); END;");
 					successorSubmission.fulfill(SubmissionOutcome(new Exception(rejectedPrompt)));
 					socketManager.loop();
@@ -866,8 +862,11 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		auto stored = persistence.loadTaskDeps()[0].results[0];
 		auto outcome = stored.jsonParse!TaskResult;
 		assert(outcome.tid == 2 && outcome.status == (failed ? "error" : "success"));
-		assert(outcome.summary == expected, outcome.summary);
-		assert(persistence.loadTasks()[1].resultText == expected);
+		assert(outcome.summary == expected && outcome.error == expectedFailure, stored);
+		auto completedRow = persistence.loadTasks()[1];
+		auto finalFailure = child.status == TaskStatus.failed ? expectedFailure : null;
+		assert(completedRow.resultText == expected && completedRow.failureText == finalFailure);
+		assert(child.failureText == finalFailure);
 		if (probe.nestedBatch || restart || probe.interruptBeforeSlot || probe.restartAfterResult
 			|| probe.restartBeforeExit || probe.restartBeforeYield || probe.restartDuringDiskScan
 			|| probe.modeSwitch == RecordedSwitch.restartBeforeSuccessorResult)
@@ -962,25 +961,24 @@ unittest
 unittest
 {
 	assertRecordedYield([YieldGate.outputs], ["gate failed"],
-		"main report" ~ recordedYieldNote ~ "first detail\nπ second detail",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(interruptBeforeSlot: true));
+		"main report" ~ recordedYieldNote ~ "gate failed",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(interruptBeforeSlot: true), "first detail\nπ second detail");
 }
 
 @("missing keep-context SwitchMode template preserves the original yielded report")
 unittest
 {
 	assertRecordedYield([YieldGate.outputs], ["switching"],
-		"main report" ~ recordedYieldNote ~ "switching"
-		~ recordedYieldNote ~ "Continuation prompt template not found: prompts/switch.md",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(missingSwitchTemplate: true));
+		"main report" ~ recordedYieldNote ~ "switching", false, RecordedYieldEnd.failedTurn,
+		RecordedYieldProbe(missingSwitchTemplate: true), "Continuation prompt template not found: prompts/switch.md");
 }
 
-@("blank keep-context SwitchMode preparation failure appends the fallback")
+@("blank keep-context SwitchMode preparation failure records the fallback")
 unittest
 {
 	assertRecordedYield([YieldGate.outputs], ["switching"],
-		"main report" ~ recordedYieldNote ~ "switching" ~ recordedYieldNote ~ "Mode switch failed",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(blankSwitchFailure: true));
+		"main report" ~ recordedYieldNote ~ "switching", false, RecordedYieldEnd.failedTurn,
+		RecordedYieldProbe(blankSwitchFailure: true), "Mode switch failed");
 }
 
 @("outputs gate preserves the original report and appends the gate turn")
@@ -1036,36 +1034,37 @@ unittest
 unittest
 {
 	assertRecordedYield([YieldGate.outputs], ["writing output failed"],
-		"main report" ~ recordedYieldNote ~ "first detail\nπ second detail", false, RecordedYieldEnd.failedTurn);
+		"main report" ~ recordedYieldNote ~ "writing output failed",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe.init, "first detail\nπ second detail");
 }
 
 @("a crashed gate turn records an error outcome with the original report")
 unittest
 {
 	assertRecordedYield([YieldGate.outputs], [],
-		"main report" ~ recordedYieldNote ~ "Process exited unexpectedly", false, RecordedYieldEnd.crash);
+		"main report", false, RecordedYieldEnd.crash, RecordedYieldProbe.init, "Process exited unexpectedly");
 }
 
-@("a disk evaluation failure on the first yield appends an error to the report")
+@("a disk evaluation failure on the first yield preserves the report")
 unittest
 {
 	assertRecordedYield([], [],
-		"main report" ~ recordedYieldNote ~ "simulated disk scan failure", false, RecordedYieldEnd.diskError);
+		"main report", false, RecordedYieldEnd.diskError, RecordedYieldProbe.init, "simulated disk scan failure");
 }
 
-@("nonzero exit after a successful gate turn appends a process failure note")
+@("nonzero exit after a successful gate turn preserves the gate report")
 unittest
 {
 	assertRecordedYield([YieldGate.outputs], ["wrote output.md"],
-		"main report" ~ recordedYieldNote ~ "wrote output.md"
-		~ recordedYieldNote ~ "Process exited unexpectedly", false, RecordedYieldEnd.crashAfterResult);
+		"main report" ~ recordedYieldNote ~ "wrote output.md", false, RecordedYieldEnd.crashAfterResult,
+		RecordedYieldProbe.init, "Process exited unexpectedly");
 }
 
 @("explicit user stop keeps the saved gate outcome")
 unittest
 {
 	assertRecordedYield([YieldGate.outputs], ["wrote output.md"],
-		"main report" ~ recordedYieldNote ~ "wrote output.md", false, RecordedYieldEnd.userStop);
+		"main report" ~ recordedYieldNote ~ "wrote output.md", false, RecordedYieldEnd.userStop, RecordedYieldProbe.init, "Killed by the user");
 }
 
 
@@ -1073,45 +1072,43 @@ unittest
 unittest
 {
 	assertRecordedYield([YieldGate.outputs], ["writing output failed"],
-		"main report" ~ recordedYieldNote ~ "first detail\nπ second detail",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(restartAfterResult: true));
+		"main report" ~ recordedYieldNote ~ "writing output failed",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(restartAfterResult: true), "first detail\nπ second detail");
 }
 
 @("a failed gate turn ends a queued Ask and a second Ask revives the child")
 unittest
 {
 	assertRecordedYield([YieldGate.outputs], ["writing output failed"],
-		"main report" ~ recordedYieldNote ~ "first detail\nπ second detail",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(queuedAsk: true));
+		"main report" ~ recordedYieldNote ~ "writing output failed",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(queuedAsk: true), "first detail\nπ second detail");
 }
 
 @("terminal cleanup delivers a nested batch without closing the failed gate session")
 unittest
 {
 	assertRecordedYield([YieldGate.outputs], ["writing output failed"],
-		"main report" ~ recordedYieldNote ~ "first detail\nπ second detail",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(nestedBatch: true));
+		"writing output failed",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(nestedBatch: true), "first detail\nπ second detail");
 }
 
 @("a nested batch arriving after the first mailbox check keeps the failed first-yield session open")
 unittest
 {
-	assertRecordedYield([], [], "first detail\nπ second detail",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(failedFirstTurn: true, nestedBatch: true));
+	assertRecordedYield([], [], "main report", false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(failedFirstTurn: true, nestedBatch: true), "first detail\nπ second detail");
 }
 
 @("clean exit preserves an independently settled failure with on_yield")
 unittest
 {
-	assertRecordedYield([], [], "independently settled failure", false, RecordedYieldEnd.failedTurn,
-		RecordedYieldProbe(settledWithOnYield: true));
+	assertRecordedYield([], [], "", false, RecordedYieldEnd.failedTurn,
+		RecordedYieldProbe(settledWithOnYield: true), "independently settled failure");
 }
 
 @("a failed first turn settles before process exit")
 unittest
 {
-	assertRecordedYield([], [], "first detail\nπ second detail",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(failedFirstTurn: true));
+	assertRecordedYield([], [], "main report", false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(failedFirstTurn: true), "first detail\nπ second detail");
 }
 
 @("keep-context SwitchMode receives the saved report and yields the successor report")
@@ -1124,8 +1121,8 @@ unittest
 @("rejection of a committed SwitchMode prompt records failure and summary atomically")
 unittest
 {
-	assertRecordedYield([YieldGate.outputs], ["switching"], "Successor prompt rejected",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(modeSwitch: RecordedSwitch.rejectedPrompt));
+	assertRecordedYield([YieldGate.outputs], ["switching"], "", false, RecordedYieldEnd.failedTurn,
+		RecordedYieldProbe(modeSwitch: RecordedSwitch.rejectedPrompt), "Successor prompt rejected");
 }
 
 @("a restarted SwitchMode successor that exits before reporting records an empty summary")
@@ -1164,40 +1161,39 @@ unittest
 		false, RecordedYieldEnd.success, RecordedYieldProbe(restartBeforeExit: true));
 }
 
-@("a blank disk error adds the diagnostic subject to the yielded report")
+@("a blank disk error records the diagnostic subject")
 unittest
 {
-	assertRecordedYield([], [], "main report" ~ recordedYieldNote ~ "Disk usage evaluation failed",
-		false, RecordedYieldEnd.diskError, RecordedYieldProbe(diskError: "   "));
+	assertRecordedYield([], [], "main report", false, RecordedYieldEnd.diskError,
+		RecordedYieldProbe(diskError: "   "), "Disk usage evaluation failed");
 }
 
 @("a nonzero exit with blank stderr adds the unexpected exit diagnostic")
 unittest
 {
 	assertRecordedYield([YieldGate.outputs], [],
-		"main report" ~ recordedYieldNote ~ "Process exited unexpectedly",
-		false, RecordedYieldEnd.crash, RecordedYieldProbe(stderr: " \t"));
+		"main report", false, RecordedYieldEnd.crash,
+		RecordedYieldProbe(stderr: " \t"), "Process exited unexpectedly");
 }
 
 @("a blank failed turn reports the same fallback to the batch and a presented Ask")
 unittest
 {
-	assertRecordedYield([YieldGate.outputs], [" \t"], "main report" ~ recordedYieldNote ~ "Agent turn failed",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(presentedAsk: true));
+	assertRecordedYield([YieldGate.outputs], [" \t"], "main report", false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(presentedAsk: true), "Agent turn failed");
 }
 
 @("a deferred failed turn preserves its reason for the presented Ask and batch")
 unittest
 {
-	assertRecordedYield([], [], "boom", false, RecordedYieldEnd.failedTurn,
-		RecordedYieldProbe(failedFirstTurn: true, presentedAsk: true, deferredFirstFailure: true));
+	assertRecordedYield([], [], "", false, RecordedYieldEnd.failedTurn,
+		RecordedYieldProbe(failedFirstTurn: true, presentedAsk: true, deferredFirstFailure: true), "boom");
 }
 
 @("a deferred failed gate result settles its batch and presented Ask once")
 unittest
 {
-	assertRecordedYield([YieldGate.outputs], [" \t"], "main report" ~ recordedYieldNote ~ "Agent turn failed",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(presentedAsk: true, deferredGateFailure: true));
+	assertRecordedYield([YieldGate.outputs], [" \t"], "main report", false, RecordedYieldEnd.failedTurn,
+		RecordedYieldProbe(presentedAsk: true, deferredGateFailure: true), "Agent turn failed");
 }
 
 @("a refused delivery from terminal cleanup settles the owed gate result once")
@@ -1205,15 +1201,15 @@ unittest
 {
 	// Terminal cleanup fails unpresented Asks before it pumps.
 	// A completed nested batch can still be claimed during that cleanup.
-	assertRecordedYield([YieldGate.outputs], [""], "main report" ~ recordedYieldNote ~ "first detail\nπ second detail",
-		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(nestedBatch: true, refusedCleanupDelivery: true));
+	assertRecordedYield([YieldGate.outputs], [""], "",
+		false, RecordedYieldEnd.failedTurn, RecordedYieldProbe(nestedBatch: true, refusedCleanupDelivery: true), "first detail\nπ second detail");
 }
 
 @("a delivery claimed by the idle policy cannot settle the same failed turn twice")
 unittest
 {
-	assertRecordedYield([], [], "first detail\nπ second detail", false, RecordedYieldEnd.failedTurn,
-		RecordedYieldProbe(failedFirstTurn: true, nestedBatch: true, refusedCleanupDelivery: true));
+	assertRecordedYield([], [], "main report", false, RecordedYieldEnd.failedTurn,
+		RecordedYieldProbe(failedFirstTurn: true, nestedBatch: true, refusedCleanupDelivery: true), "first detail\nπ second detail");
 }
 
 version (unittest) private void testStartupFailureAtExit(string resumeId, TaskStatus initialStatus,
@@ -1281,8 +1277,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	string[] publications;
 	auto lifecycle = TaskLifecycle(
 		getTask: runner.host_.getTask,
-		persistStatus: (int tid, string status, string resultText) {
-			publications ~= status == "failed" ? "status:failed:" ~ resultText : "status:" ~ status;
+		persistStatus: (int tid, string status, string resultText, string failureText) {
+			publications ~= status == "failed" ? "status:failed:" ~ failureText ~ ":" ~ resultText : "status:" ~ status;
 		},
 		publishSnapshot: (int tid) {
 			auto entry = buildTaskEntry(*task, 0, runner.taskAlive(tid), false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null);
@@ -1364,6 +1360,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 			hub.broadcast(toJson(TaskReloadMessage(tid: tid, reason: TaskReloadReason.exit)));
 		};
 		persistResultText = (int tid, string result) { publications ~= "result:" ~ result; };
+		persistFailureText = (int tid, string reason) { publications ~= "failure:" ~ reason; };
 		transitionTask = &lifecycle.transitionTask;
 		transitionTaskFrom = &lifecycle.transitionTask;
 		appendTaskDiagnostic = &historyPipeline.appendTaskDiagnostic;
@@ -1465,7 +1462,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		assert(startupHistoryResets == (genericExit ? 0 : 1));
 		assert(historyUnsubscriptions == (genericExit ? 0 : 1));
 		if (genericExit)
-			failure = stoppedByUser ? null : "Process exited unexpectedly";
+			failure = stoppedByUser ? (draft ? null : "The shared Codex app-server was killed")
+				: "Process exited unexpectedly";
 		else if (!execFailureAtExit.isNull)
 			failure = expectedExecMessage;
 		if (exitBeforeGrant)
@@ -1476,7 +1474,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 
 	const statusAfterExit = draft ? TaskStatus.pending : TaskStatus.failed;
 	assert(task.status == statusAfterExit);
-	assert(task.failureText == failure && task.resultText == failure);
+	assert(task.failureText == failure && task.resultText == "");
 	string[] expectedPublications;
 	if (!failDuringCreate && !missingCredential)
 	{
@@ -1486,11 +1484,11 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		if (resumeId.length == 0)
 			expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::unbound:stopped";
 	}
-	if (!draft || !genericExit || failDuringCreate || missingCredential)
+	if (!draft || !stoppedByUser || !genericExit || failDuringCreate || missingCredential)
 		expectedPublications ~= initialStatus == TaskStatus.failed || draft
-			? "result:" ~ failure : "status:failed:" ~ failure;
+			? "failure:" ~ failure : "status:failed:" ~ failure ~ ":";
 	if (!draft || failure.length || !genericExit || failDuringCreate || missingCredential)
-		expectedPublications ~= "snapshot:" ~ cast(string) statusAfterExit ~ ":" ~ failure ~ ":" ~ failure
+		expectedPublications ~= "snapshot:" ~ cast(string) statusAfterExit ~ ":" ~ failure ~ ":"
 			~ (resumeId.length > 0 ? ":bound" : ":unbound") ~ ":stopped";
 	assert(publications == expectedPublications,
 		format!"Expected publications %s, got %s"(expectedPublications, publications));
@@ -1734,7 +1732,7 @@ unittest
 		string persistedStatus, persistedResult;
 		auto lifecycle = TaskLifecycle(
 			getTask: (int tid) => tid in tasks,
-			persistStatus: (int tid, string status, string result) {
+			persistStatus: (int tid, string status, string result, string failureText) {
 				persistedStatus = status;
 				persistedResult = result;
 			},
@@ -1799,7 +1797,8 @@ unittest
 		enum failure = "independently settled child failure";
 		if (settledFailure)
 		{
-			task.resultText = failure;
+			task.resultText = "last output";
+			task.recordFailure(failure, "Task failed");
 			lifecycle.applyTransition(1, [TaskStatus.alive], TaskStatus.failed,
 				TaskNotificationChange.preserve);
 			assert(!task.turns.failed);
@@ -1847,8 +1846,8 @@ unittest
 				rejectBusyCodexRevertForTest(task);
 				assert(task.history.generation > generation);
 				assert(task.history.liveNativeTurnIds.length == 0);
-				assert(task.status == TaskStatus.failed && task.resultText == failure);
-				assert(persistedStatus == "failed" && persistedResult == failure);
+				assert(task.status == TaskStatus.failed && task.resultText == "last output" && task.failureText == failure);
+				assert(persistedStatus == "failed" && persistedResult == "last output");
 			}
 		}
 	}

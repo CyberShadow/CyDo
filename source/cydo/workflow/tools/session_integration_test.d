@@ -340,7 +340,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			string[] publishedPauseReasons, diagnosticBodies;
 			const observeParentWrites = failedDiskRetry != FailedDiskRetryProbe.none
 				|| firstFailure != FirstFailureProbe.none;
-			string[] parentWrites;
+			string[] parentWrites, parentErrors;
 			TaskSessionRunner runner;
 			runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 				runtimeBase: RuntimeDirBase(fixture.root, "cydo"),
@@ -471,6 +471,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					else
 						tasks[tid].status = to;
 				},
+				persistFailureText: &persistence.setFailureText,
 				persistResultText: &persistence.setResultText,
 				persistYieldedOutcome: &persistence.setYieldedOutcome,
 				markYieldGateNagged: (int tid, YieldGate gate) {
@@ -589,6 +590,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						auto results = parseRecoveredBatchResults(blocks[0].text);
 						assert(results.length == 1 && results[0].tid == 1 && results[0].status == "error");
 						parentWrites ~= results[0].summary;
+						parentErrors ~= results[0].error;
 						commit(&tasks[2]);
 						tasks[2].acceptTurn(claim);
 						// Keep the recipient ready to receive any subsequent write.
@@ -614,13 +616,13 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			{
 				tasks[1].status = priorStatus;
 				tasks[1].resultText = originalReport;
-				persistence.setLifecycleStatus(1, priorStatus, originalReport);
+				persistence.setLifecycleStatus(1, priorStatus, originalReport, null);
 				auto claim = runner.claimTurn(1, TurnPurpose.userWork);
 				runner.wakeSession(1, (AgentSession target) {
 					// Model the user message committing when the driver accepts it.
 					tasks[1].status = TaskStatus.active;
 					tasks[1].firstSubmissionAccepted = true;
-					persistence.setLifecycleStatus(1, TaskStatus.active, originalReport);
+					persistence.setLifecycleStatus(1, TaskStatus.active, originalReport, null);
 					tasks[1].acceptTurn(claim);
 					return resolve();
 				}).then(() => runner.settleClaim(1, claim, SubmissionOutcome())).ignoreResult();
@@ -946,8 +948,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				{
 					enum failure = "settled failure";
 					task.status = TaskStatus.failed;
-					task.resultText = failure;
-					persistence.setLifecycleStatus(1, TaskStatus.failed, failure);
+					task.resultText = "last report";
+					task.recordFailure(failure, "Task failed");
+					persistence.setLifecycleStatus(1, TaskStatus.failed, task.resultText, task.failureText);
 					session.outputCallback(TranslatedEvent(`{"type":"turn/working"}`, null));
 					assert(task.turns.turnOpen && !task.processQueue.deadPending && !session.stdinClosed);
 					session.result(false, "late");
@@ -956,9 +959,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					session.exit(0);
 					drainNextTicks();
 					assert(runner.sessionForTask(1) is null);
-					assert(task.status == TaskStatus.failed && task.resultText == failure);
+					assert(task.status == TaskStatus.failed && task.resultText == "last report" && task.failureText == failure);
 					auto row = persistence.loadTasks()[0];
-					assert(row.status == "failed" && row.resultText == failure);
+					assert(row.status == "failed" && row.resultText == "last report" && row.failureText == failure);
 					return;
 				}
 
@@ -992,7 +995,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed();
 					break;
 				case HeldEndProbe.scanSetupThrows:
-					expect(1, 0, [], 0, diskSetupError);
+					expect(1, 0, [], 0);
 					assert(task.status == TaskStatus.failed && task.failureText == diskSetupError);
 					assert(diagnostics == ["Disk usage evaluation failed"]);
 					assert(1 !in runner.endScans_);
@@ -1182,8 +1185,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					held();
 					pendingScan.reject(new Exception("simulated disk scan failure"));
 					drainNextTicks();
-					expect(1, 1, [], 0, "simulated disk scan failure");
-					assert(task.status == TaskStatus.failed);
+					expect(1, 1, [], 0);
+					assert(task.status == TaskStatus.failed && task.failureText == "simulated disk scan failure");
 					assert(diagnostics == ["Disk usage evaluation failed"]);
 					closed();
 					break;
@@ -1355,7 +1358,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				writeln("FIRST_FAILURE ", firstFailure, " at-unpause=", boundary,
 					" after-success=", report, " delivered=", parentWrites,
 					" recovery-nudges=", recoveryNudges);
-				assert(parentWrites == ["first-turn sentinel"]);
+				assert(parentWrites == ["first report"] && parentErrors == ["first-turn sentinel"]);
+				assert(task.resultText == "first report" && task.failureText == "first-turn sentinel");
 				*observations ~= boundary ~ " " ~ report ~ " " ~ recoveryNudges.to!string;
 				return;
 			}
@@ -1550,7 +1554,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						assert(runner.taskCanKill(1));
 						assert(runner.killTask(1, true) is null);
 						assert(deliveries == 0 && retries == 0 && diskRetries == 0 && failedDeliveries == 1);
-						assert(tasks[1].status == TaskStatus.failed && tasks[1].resultText.canFind("Killed by the user"));
+						assert(tasks[1].status == TaskStatus.failed && tasks[1].resultText == "done"
+							&& tasks[1].failureText == "Killed by the user");
 					}
 					if (staleMode == "goal-alive")
 						assert(runner.taskCanKill(1));
@@ -1569,7 +1574,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					import ae.net.asockets : socketManager;
 					socketManager.loop();
 					assert(tasks[1].status == TaskStatus.failed);
-					assert(tasks[1].resultText == "done\n\nNote added after a pre-yield check: simulated disk scan failure");
+					assert(tasks[1].resultText == "done"
+						&& tasks[1].failureText == "simulated disk scan failure");
 					assert(failedDeliveries == 1 && deliveries == 0 && retries == 0);
 					return;
 				}
@@ -1662,9 +1668,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					assert(!tasks[1].turns.failed, "The later success must reach turn settlement");
 				assert(tasks[1].status == TaskStatus.failed && parentWrites.length == 1 && deliveries == 0,
 					"The awaiting parent must receive the failed retry");
-				assert(parentWrites == [
-					"done\n\nNote added after a pre-yield check: first detail\nπ second detail",
-				], "The awaiting parent must receive the original report with the retry failure");
+				assert(parentWrites == ["done\n\nNote added after a pre-yield check: done"]);
+				assert(parentErrors == ["first detail\nπ second detail"]);
 				if (memoryExitAfterFailure)
 				{
 					assert(runner.sessionForTask(1) is null && agent.session is session
@@ -2756,7 +2761,7 @@ unittest
 		bool[] persisted;
 		auto lifecycle = TaskLifecycle(
 			getTask: (int tid) => &parent,
-			persistStatus: (int tid, string status, string result) {},
+			persistStatus: (int tid, string status, string result, string failureText) {},
 			publishSnapshot: (int tid) {},
 			onTaskTerminal: (int tid) { backend.onTaskTerminal(tid); },
 		);
@@ -2834,7 +2839,7 @@ unittest
 		if (release == Release.kill)
 		{
 			assert(runner.killTask(1, true) is null);
-			assert(parent.status == TaskStatus.failed && parent.resultText == "Killed by the user");
+			assert(parent.status == TaskStatus.failed && parent.resultText == "" && parent.failureText == "Killed by the user");
 			assert(runner.sessionForTask(1) is null && starts == 0 && deliveries == 0 && removals == 0);
 		}
 		else
@@ -2855,7 +2860,7 @@ unittest
 	foreach (mode; [FirstFailureProbe.control, FirstFailureProbe.openSuccessor, FirstFailureProbe.memoryExit])
 		assertYieldGateRunnerCase(gitEnv, "first-failure-" ~ mode.to!string, true, true, false,
 			0, false, false, false, firstFailure: mode, observations: &observations);
-	assert(observations[0] == "failed:1 failed:1:first-turn sentinel 0", observations[0]);
+	assert(observations[0] == "failed:1 failed:1:first report 0", observations[0]);
 	assert(observations[1] == observations[0] && observations[2] == observations[0],
 		observations.to!string);
 }
@@ -2879,7 +2884,7 @@ unittest
 	drainNextTicks();
 	assert(runner.sessionForTask(1) is null && fixture.agent.sessions.length == 1);
 	assert(fixture.task.status == TaskStatus.failed
-		&& fixture.terminalResults == ["Process exited unexpectedly"]);
+		&& fixture.terminalResults == [""] && fixture.terminalFailures == ["Process exited unexpectedly"]);
 }
 
 @("Shutdown releases held output without settling or clearing Pause")
@@ -3295,7 +3300,7 @@ unittest
 	assert(runner.taskCanKill(task.tid));
 	assert(runner.killTask(task.tid, true) is null);
 	drainNextTicks();
-	assert(task.status == TaskStatus.failed && task.resultText == "Killed by the user");
+	assert(task.status == TaskStatus.failed && task.resultText == "" && task.failureText == "Killed by the user");
 	assert(!runner.taskCanKill(task.tid));
 }
 

@@ -12,7 +12,14 @@
  * translates into an `error` notification plus turn/completed status=failed.
  * The parent must receive a Task result carrying the usage-limit message.
  */
-import { test, expect, enterSession, sendMessage } from "./fixtures";
+import {
+  defaultBackendDbPath,
+  enterSession,
+  expect,
+  queryLiveBackendDb,
+  sendMessage,
+  test,
+} from "./fixtures";
 
 // Codex only: drives a terminal Codex Responses usage-limit error
 // (3dad7a36).
@@ -26,9 +33,22 @@ test(
 
     // The parent's Task tool result must surface the child's error message
     // instead of a blank response.
-    const messageList = page.locator('[style*="display: contents"] .message-list');
+    const messageList = page.locator(
+      '[style*="display: contents"] .message-list',
+    );
     await expect(
       messageList.getByText(/hit your usage limit/i).last(),
     ).toBeVisible();
+    const [child] = queryLiveBackendDb<{
+      status: string;
+      result_text: string | null;
+      failure_text: string;
+    }>(
+      defaultBackendDbPath,
+      "SELECT status, result_text, failure_text FROM tasks WHERE relation_type = 'subtask'",
+    );
+    expect(child.status).toBe("failed");
+    expect(child.failure_text).toMatch(/hit your usage limit/i);
+    expect(child.result_text ?? "").toBe("");
   },
 );

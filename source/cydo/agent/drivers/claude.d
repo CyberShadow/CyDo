@@ -10995,6 +10995,13 @@ private string normalizeTurnResult(string rawLine, out string credentialExpiry)
 	ev.permission_denials = raw.permission_denials;
 	ev.stop_reason        = raw.stop_reason;
 	ev.errors             = raw.errors;
+	if (raw.is_error && raw.terminal_reason == "api_error")
+	{
+		import std.algorithm.searching : canFind;
+		if (raw.result.length && !ev.errors.canFind(raw.result))
+			ev.errors ~= raw.result;
+		ev.result = null;
+	}
 	ev.api_error          = raw.api_error;
 	ev.api_error_type     = raw.api_error_type;
 	ev.api_error_code     = raw.api_error_code;
@@ -11134,6 +11141,9 @@ unittest
 		auto translated = normalizeTurnResult(line);
 		auto event = parseJSON(translated);
 		assert(event["type"].str == "turn/result", translated);
+		auto result = translatedEventAs!TurnResultEvent(translated);
+		assert(result.is_error && result.result == "");
+		assert(result.errors == [jsonParse!ClaudeResult(line).result], translated);
 		assert("extras" !in event.object, translated);
 		foreach (field, expected; ["api_error": kind, "api_error_type": errorType, "api_error_code": code])
 		{

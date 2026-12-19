@@ -1779,6 +1779,17 @@ describe("MessageList turn results", () => {
     expect(renderResult({})).toContain("Session Failed");
   });
 
+  it("shows failed turn errors when the turn produced no output", () => {
+    const root = document.createElement("div");
+    root.innerHTML = renderResult({ errors: ["Provider rejected the turn"] });
+    const details = root.querySelector<HTMLDetailsElement>(".result-details");
+    expect(details?.open).toBe(true);
+    expect(details?.querySelector("pre")?.textContent).toBe(
+      "Provider rejected the turn",
+    );
+    expect(root.querySelector(".result-text")).toBeNull();
+  });
+
   it("uses a known API error headline ahead of the turn end reason", () => {
     const html = renderResult({
       endReason: "context_limit",

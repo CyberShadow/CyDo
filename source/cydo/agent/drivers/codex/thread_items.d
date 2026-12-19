@@ -566,8 +566,6 @@ TurnResultEvent turnResultEvent(Turn turn, string lastAgentText)
 		tre.subtype = "error";
 		tre.is_error = true;
 		tre.errors = [message];
-		tre.result = lastAgentText.length > 0
-			? lastAgentText ~ "\n\n" ~ message : message;
 	}
 	else
 		tre.subtype = "success";
@@ -996,7 +994,7 @@ unittest
 	// The failed turn reports Codex's error; a successful turn its last agent message.
 	auto failed = jsonParse!TurnResult(events[41].translated);
 	assert(failed.is_error && failed.errors == ["You’ve hit your usage limit. Try again later."]
-		&& failed.result == failed.errors[0]);
+		&& failed.result == "");
 	assert(jsonParse!TurnResult(events[39].translated).result == "MCP done");
 
 	// Each event carries the item's time (the turn's, where the item has

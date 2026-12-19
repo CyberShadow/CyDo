@@ -4334,14 +4334,13 @@ unittest
 	assert(emitted[$ - 1].indexOf(`"total_cost_usd"`) == -1);
 	assert(ev.subtype == "error");
 	assert(ev.is_error);
-	assert(ev.result == "You've hit your usage limit.");
+	assert(ev.result == "");
 	assert(ev.errors == ["You've hit your usage limit."]);
 	auto agent = new CodexAgent;
 	assert(agent.isTurnResult(emitted[$ - 1]));
-	assert(agent.extractResultText(emitted[$ - 1]) == "You've hit your usage limit.");
+	assert(agent.extractResultText(emitted[$ - 1]) == "");
 
-	// A failed turn that produced partial agent text keeps that text and
-	// appends the error message.
+	// A failed turn keeps partial agent text separate from the error.
 	auto partialStarted = jsonParse!StartedNotification(
 		`{"params":{"threadId":"thread-failed","turnId":"turn-2",`
 		~ `"item":{"id":"msg","type":"agentMessage","text":"Partial answer."}}}`);
@@ -4351,7 +4350,7 @@ unittest
 	session.handleTurnCompleted(failed.params, "raw-failed");
 	ev = jsonParse!EmittedTurnResult(emitted[$ - 1]);
 	assert(ev.is_error);
-	assert(ev.result == "Partial answer.\n\nYou've hit your usage limit.");
+	assert(ev.result == "Partial answer.");
 	assert(ev.errors == ["You've hit your usage limit."]);
 
 	// A failed turn with no error payload still reports an error.
@@ -4360,7 +4359,7 @@ unittest
 	session.handleTurnCompleted(failedNoDetail.params, "raw-failed-no-detail");
 	ev = jsonParse!EmittedTurnResult(emitted[$ - 1]);
 	assert(ev.is_error);
-	assert(ev.result == "Unknown error");
+	assert(ev.result == "");
 	assert(ev.errors == ["Unknown error"]);
 
 	// A successful turn keeps the success subtype.

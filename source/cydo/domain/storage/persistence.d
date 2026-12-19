@@ -331,6 +331,8 @@ struct Persistence
 
 			// Migration 47: older binaries cannot load the OpenCode resource kind.
 			"",
+			// Migration 48: keep the reason for a task failure separately from its output.
+			"ALTER TABLE tasks ADD COLUMN failure_text TEXT NOT NULL DEFAULT '';",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -555,13 +557,13 @@ struct Persistence
 		db.stmt!"UPDATE tasks SET status = ? WHERE tid = ?".exec(status, tid);
 	}
 
-	void setLifecycleStatus(int tid, string status, string resultText)
+	void setLifecycleStatus(int tid, string status, string resultText, string failureText)
 	{
 		if (status == "failed")
-			db.stmt!"UPDATE tasks SET status = ?, result_text = ? WHERE tid = ?"
-				.exec(status, resultText, tid);
+			db.stmt!"UPDATE tasks SET status = ?, result_text = ?, failure_text = COALESCE(?, '') WHERE tid = ?"
+				.exec(status, resultText, failureText, tid);
 		else
-			setStatus(tid, status);
+			db.stmt!"UPDATE tasks SET status = ?, failure_text = COALESCE(?, '') WHERE tid = ?".exec(status, failureText, tid);
 	}
 
 	void promoteImportableTask(int tid, string workspace)
@@ -676,6 +678,7 @@ struct Persistence
 		string resourceToolUseId;
 		bool paused;
 		long draftRev;
+		string failureText;
 	}
 
 	TaskRow[] loadTasks()
@@ -684,11 +687,11 @@ struct Persistence
 		foreach (int tid, string agentSessionId, string description, string taskType,
 			int parentTid, string relationType, string workspace, string projectPath,
 			int worktreeTid, string taskStartHead, string title, string status, string agentName, int archived, string draft,
-			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded, string overrides, int firstSubmissionAccepted, string resourceKind, string resourceId, string resourceToolUseId, int paused, long draftRev;
-			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded, overrides, first_submission_accepted, resource_kind, resource_id, resource_tool_use_id, paused, draft_rev FROM tasks".iterate())
+			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded, string overrides, int firstSubmissionAccepted, string resourceKind, string resourceId, string resourceToolUseId, int paused, long draftRev, string failureText;
+			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded, overrides, first_submission_accepted, resource_kind, resource_id, resource_tool_use_id, paused, draft_rev, failure_text FROM tasks".iterate())
 		{
 			// tasks.agent_type stores the configured agent name from config.agents.
-			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0, overrides, firstSubmissionAccepted != 0, resourceKind, resourceId, resourceToolUseId, paused != 0, draftRev);
+			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0, overrides, firstSubmissionAccepted != 0, resourceKind, resourceId, resourceToolUseId, paused != 0, draftRev, failureText);
 		}
 		return result;
 	}
@@ -892,6 +895,11 @@ struct Persistence
 			assert(0, "Yielded outcome must belong to a persisted task");
 	}
 
+	void setFailureText(int tid, string failureText)
+	{
+		db.stmt!"UPDATE tasks SET failure_text = COALESCE(?, '') WHERE tid = ?".exec(failureText, tid);
+	}
+
 	void setResultText(int tid, string resultText)
 	{
 		db.stmt!"UPDATE tasks SET result_text = ? WHERE tid = ?".exec(resultText, tid);
@@ -1005,7 +1013,8 @@ private void removeOutboxSchema(ref Persistence persistence)
 {
 	persistence.db.db.exec("DROP TRIGGER outbox_items_task_delete;" ~
 		"DROP TABLE outbox_items;" ~
-		"ALTER TABLE tasks DROP COLUMN draft_rev;");
+		"ALTER TABLE tasks DROP COLUMN draft_rev;" ~
+		"ALTER TABLE tasks DROP COLUMN failure_text;");
 	foreach (int present; persistence.db.stmt!"SELECT 1 FROM sqlite_master WHERE name = 'draft_images'".iterate())
 		persistence.db.db.exec("ALTER TABLE draft_images DROP COLUMN item_seq;");
 }
@@ -1214,7 +1223,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 48);
+	assert(userVersion == 49);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -1252,7 +1261,7 @@ unittest
 		"result_text", "created_at", "last_active", "worktree_tid", "entry_point",
 		"needs_attention", "task_start_head", "yield_gates_nagged", "creator_tid", "yielded", "overrides",
 		"first_submission_accepted", "native_driver", "native_profile_root",
-		"resource_kind", "resource_id", "resource_tool_use_id", "paused", "draft_rev",
+		"resource_kind", "resource_id", "resource_tool_use_id", "paused", "draft_rev", "failure_text",
 	]);
 
 	persistence.upsertSessionMetaCache("claude", "/profiles/one", "same-id", 1,
@@ -1328,7 +1337,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 48);
+	assert(userVersion == 49);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1369,7 +1378,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 48);
+	assert(userVersion == 49);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
@@ -1400,7 +1409,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 48);
+	assert(userVersion == 49);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 4, "/workspace", "Other title", true)]);
 }
@@ -1432,7 +1441,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 48);
+	assert(userVersion == 49);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
@@ -1546,7 +1555,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 48);
+	assert(userVersion == 49);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1962,7 +1971,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 48);
+		assert(userVersion == 49);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -2076,7 +2085,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [48]);
+	assert(versions == [49]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -2235,7 +2244,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 48);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 49);
 	auto tasks = migrated.loadTasks();
 	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
 	assert(migrated.loadDraftImageMetadata().length == 0);
@@ -2277,7 +2286,7 @@ unittest
 	}
 	{
 		auto migrated = Persistence(path, Durability.fast);
-		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 48);
+		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 49);
 		auto taskType = migrated.db.stmt!"SELECT task_type FROM tasks WHERE tid = ?";
 		assert(taskType.iterate(importableTid).selectValue!string == "blank");
 		assert(taskType.iterate(conversationTid).selectValue!string == "conversation");
@@ -2404,7 +2413,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 48);
+	assert(userVersion == 49);
 
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
@@ -2485,7 +2494,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 48);
+	assert(userVersion == 49);
 
 	auto rows = persistence.loadTasks();
 	auto ownerRow = rows.find!(r => r.tid == owner)[0];
@@ -2565,7 +2574,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 48);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 49);
 	auto row = migrated.loadTasks()[0];
 	assert(row.tid == tid && row.draft == "Draft before upgrade" && row.draftRev == 0);
 	assert(migrated.loadDraftImageMetadata() == [tid: [image]]);
@@ -2587,4 +2596,38 @@ unittest
 	foreach (row; persistence.loadTasks())
 		if (row.tid == taskTid || row.tid == forkTid)
 			assert(row.draft == "seed" && row.draftRev == 1);
+}
+
+@("migration 48 preserves legacy output and stores the failure reason independently")
+unittest
+{
+	import ae.sys.database : selectValue;
+
+	import std.path : buildPath;
+
+	auto scratch = TestDir("failure-text-migration");
+	auto path = buildPath(scratch.path, "cydo.sqlite");
+	int tid;
+	{
+		auto previous = Persistence(path, Durability.fast);
+		tid = previous.createTask("local");
+		previous.setStatus(tid, "failed");
+		previous.setResultText(tid, "legacy report");
+		previous.db.db.exec("ALTER TABLE tasks DROP COLUMN failure_text; PRAGMA user_version = 48;");
+	}
+
+	auto migrated = Persistence(path, Durability.fast);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 49);
+	auto row = migrated.loadTasks()[0];
+	assert(row.status == "failed" && row.resultText == "legacy report" && row.failureText == "");
+	migrated.setLifecycleStatus(tid, "failed", "partial output", "agent error");
+	row = migrated.loadTasks()[0];
+	assert(row.status == "failed" && row.resultText == "partial output" && row.failureText == "agent error");
+	migrated.setLifecycleStatus(tid, "alive", null, null);
+	row = migrated.loadTasks()[0];
+	assert(row.status == "alive" && row.resultText == "partial output" && row.failureText == "");
+	migrated.setFailureText(tid, "launch error");
+	assert(migrated.loadTasks()[0].failureText == "launch error");
+	migrated.setFailureText(tid, null);
+	assert(migrated.loadTasks()[0].failureText == "");
 }

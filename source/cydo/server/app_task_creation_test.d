@@ -656,6 +656,7 @@ unittest
 			pump: (int tid) => false,
 			publishTaskSnapshot: (int tid) {},
 			taskTypeCatalog: fixture.app.taskTypeCatalog,
+			persistFailureText: &fixture.app.persistence.setFailureText,
 			persistResultText: &fixture.app.persistence.setResultText,
 			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
 				TaskNotificationChange notification) {
@@ -683,7 +684,7 @@ unittest
 
 		auto task = &fixture.app.tasks[tid];
 		assert(task.status == TaskStatus.pending && task.failureText == launchFailure);
-		assert(rowFor(tid).status == TaskStatus.pending && rowFor(tid).resultText == launchFailure);
+		assert(rowFor(tid).status == TaskStatus.pending && rowFor(tid).resultText == "" && rowFor(tid).failureText == launchFailure);
 		assert(iota(task.history.length).any!(i =>
 			(cast(const(char)[]) task.history[i].unsafeContents).canFind(`"subject":"Failed to resume session"`)));
 		assert(failingRunner.launchAttempts == 1 && fixture.session.sendCalls == sends);
@@ -1693,6 +1694,7 @@ unittest
 			pump: (int tid) => false,
 			publishTaskSnapshot: (int tid) {},
 			taskTypeCatalog: app.taskTypeCatalog,
+			persistFailureText: &app.persistence.setFailureText,
 			persistResultText: &app.persistence.setResultText,
 			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange notification) {
 				app.taskLifecycle.transitionTask(tid, from, to, notification);
@@ -1932,10 +1934,10 @@ unittest
 	assert(failedTid > previousTid);
 	auto failedRow = rowFor(failedTid);
 	assert(failedRow.status == TaskStatus.failed);
-	assert(failedRow.resultText.canFind("Failed to create required worktree"));
+	assert(failedRow.resultText == "" && failedRow.failureText.canFind("Failed to create required worktree"));
 	assert(toolResults.length == 1 && toolResults[0].isError
 		&& toolResults[0].text == format!"Task %d was created but could not start: %s"(
-			failedTid, failedRow.resultText));
+			failedTid, failedRow.failureText));
 	auto failedTask = &fixture.app.tasks[failedTid];
 	assert(failedTask.history.length == 1);
 	auto diagnostic = failedTask.history.lastEventContents();

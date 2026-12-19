@@ -954,7 +954,7 @@ unittest
 	task.agentName = "test";
 	task.relationType = "subtask";
 	task.status = TaskStatus.completed;
-	app.persistence.setLifecycleStatus(tid, task.status, "");
+	app.persistence.setLifecycleStatus(tid, task.status, "", null);
 	auto agent = cast(CodexAgent) app.runtimeState.registeredAgent("test");
 	agent.setSystemKeyword("SYSTEM");
 
@@ -1723,6 +1723,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 			taskTypeCatalog: app.taskTypeCatalog,
 			resetHistoryWatermarkOnly: (int id) {},
 
+			persistFailureText: &app.persistence.setFailureText,
 			persistResultText: &app.persistence.setResultText,
 			transitionTaskFrom: (int id, TaskStatus[] expected, TaskStatus to, TaskNotificationChange) {
 				assert(id == f.deleted && expected.canFind(child.status));
@@ -2613,7 +2614,7 @@ unittest
 		app.taskSessionRunner = runner;
 		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid),
 			row.mapped ? ProcessState.Alive : ProcessState.Dead));
-		app.persistence.setLifecycleStatus(tid, row.status, "");
+		app.persistence.setLifecycleStatus(tid, row.status, "", null);
 		if (row.ending)
 			runner.endTask(tid);
 
@@ -2917,7 +2918,7 @@ unittest
 	auto task = &app.tasks[tid];
 	task.agentName = "test";
 	task.status = TaskStatus.waiting;
-	app.persistence.setLifecycleStatus(tid, task.status, "");
+	app.persistence.setLifecycleStatus(tid, task.status, "", null);
 	auto runner = new GatedSubmissionRunner(app, null, host: TaskSessionRunnerHost(
 		pauseAvailabilityChanged: &app.taskList.broadcastTaskUpdate,
 		broadcastHistoryOperations: (int) {},
@@ -3001,7 +3002,8 @@ unittest
 		auto persisted = app.persistence.loadTasks()[0];
 		assert(!task.paused && !persisted.paused);
 		assert(task.status == TaskStatus.failed && persisted.status == "failed");
-		assert(task.resultText == "Killed by the user" && persisted.resultText == task.resultText);
+		assert(task.resultText == "" && persisted.resultText == ""
+			&& task.failureText == "Killed by the user" && persisted.failureText == task.failureText);
 		snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
 		assert(snapshot.status == "failed" && !snapshot.paused && !snapshot.canKill);
 
@@ -3139,7 +3141,7 @@ unittest
 			task.status = tid == root ? rootStatus : TaskStatus.active;
 			task.agentName = "test";
 			task.taskType = "test";
-			app.persistence.setLifecycleStatus(tid, task.status, "");
+			app.persistence.setLifecycleStatus(tid, task.status, "", null);
 		}
 		auto host = TaskSessionRunnerHost(
 			getTask: (int tid) => tid in app.tasks,

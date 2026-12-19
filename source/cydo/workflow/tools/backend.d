@@ -352,7 +352,7 @@ unittest
 	auto batch = parseMailboxIncomingEvent!BatchResultEnvelope(result);
 	auto taskResult = jsonParse!TaskResult(batch.tasks[0].json);
 	assert(taskResult.status == "error");
-	assert(taskResult.summary == "simulated child session startup failure");
+	assert(taskResult.summary == "");
 	assert(taskResult.error == "simulated child session startup failure");
 	assert(tasks[2].projectPath == project);
 	tasks[1].pendingContinuation = new PendingContinuation(PendingContinuation.Kind.handoff, "continue", "follow-up");
@@ -2412,7 +2412,6 @@ public:
 				|| failed.status == TaskStatus.waiting);
 			assert((failed.turns.yielded && hasLiveBatchOwner(tid))
 				|| owner !is null);
-			failed.recordFailure(e.msg, failureDiagnostic);
 			runner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
 			host_.appendTaskDiagnostic(tid, failureDiagnostic, failed.failureText);
 			host_.broadcastTaskUpdate(tid);
@@ -3554,7 +3553,6 @@ private:
 	void failLaunch(int childTid, TaskData* child, string message)
 	{
 		child.recordFailure(message, "Task launch failed");
-		child.resultText = message;
 		host_.transitionTaskFrom(childTid,
 			[TaskStatus.pending, TaskStatus.active], TaskStatus.failed,
 			TaskNotificationChange.preserve);
@@ -3598,9 +3596,7 @@ private:
 		failPresentedChildQuestions(tid, sessionEnded);
 		if (modeSwitch && td.turns.yielded && hasLiveBatchOwner(tid) && td.status != TaskStatus.failed)
 		{
-
 			enum fallback = "Mode switch failed";
-			td.recordFailure(message, fallback);
 			host_.settleFailedOutcome(tid, message, fallback);
 			host_.appendTaskDiagnostic(tid, subject, td.failureText);
 			return;
@@ -3608,12 +3604,11 @@ private:
 		if (td.status != TaskStatus.failed)
 		{
 			td.recordFailure(message, subject);
-			td.resultText = message;
 			host_.transitionTaskFrom(tid,
 				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
 					TaskStatus.waiting, TaskStatus.completed], TaskStatus.failed,
 				TaskNotificationChange.preserve);
-			host_.appendTaskDiagnostic(tid, subject, message);
+			host_.appendTaskDiagnostic(tid, subject, td.failureText);
 		}
 		recordChildTerminal(tid);
 	}
@@ -4013,7 +4008,7 @@ import std.typecons : Nullable;
 	assert(batch.tasks.length == 1);
 	auto taskResult = jsonParse!TaskResult(batch.tasks[0].json);
 	assert(taskResult.status == "error");
-	assert(taskResult.summary.canFind("Failed to capture task start HEAD"));
+	assert(taskResult.summary == "");
 	assert(taskResult.error.canFind("Failed to capture task start HEAD"));
 	assert(tasks[2].status == "failed");
 	assert(tasks[2].failureText.canFind("status"));
@@ -5111,43 +5106,50 @@ unittest
 	assert(f.createdUserTasks.length == 0 && f.startedUserTids.length == 0);
 }
 
-unittest // Failed destination rendering preserves type and overrides.
+@("Failed destination rendering preserves the report, type and overrides")
+unittest
 {
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 
-	auto batchScratch = TestDir("bi");
-	auto f = new BatchInvariantFixture(batchScratch.path);
-	assert(f.persistence.createTask() == 1);
-	f.persistence.setTaskType(1, "parent");
+	foreach (message; ["Destination role render failed", ""])
 	{
+		auto batchScratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(batchScratch.path);
+		assert(f.persistence.createTask() == 1);
+		f.persistence.setTaskType(1, "parent");
+		enum report = "source report";
+		f.tasks[1].resultText = report;
+		f.persistence.setResultText(1, report);
 		TaskOverrides updatedOverrides = f.tasks[1].overrides;
 		updatedOverrides.system_prompt_template = "{{ default }}";
-		f.tasks[1].overrides = updatedOverrides;
-	}
-	{
-		TaskOverrides updatedOverrides = f.tasks[1].overrides;
 		updatedOverrides.prompt_template = "Replacement to drop on a successful switch";
 		f.tasks[1].overrides = updatedOverrides;
-	}
-	auto original = f.tasks[1].overrides;
-	f.persistence.setOverrides(1, toJson(original));
-	auto b = f.makeBackend();
-	b.host_.persistTaskType = &f.persistence.setTaskType;
-	b.host_.persistTaskOverrides = (int tid, TaskOverrides overrides) {
-		f.persistence.setOverrides(tid, toJson(overrides));
-	};
-	b.host_.taskSystemPromptForMessage = (const TaskData* task, const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) {
-		assert(sourceOverride.isNull);
-		throw new Exception("Destination role render failed");
-	};
+		auto original = f.tasks[1].overrides;
+		f.persistence.setOverrides(1, toJson(original));
+		auto b = f.makeBackend();
+		auto lifecycle = TaskLifecycle(getTask: b.host_.getTask, persistStatus: &f.persistence.setLifecycleStatus);
+		b.host_.transitionTaskFrom = &lifecycle.applyTransition;
+		b.host_.persistTaskType = &f.persistence.setTaskType;
+		b.host_.persistTaskOverrides = (int tid, TaskOverrides overrides) {
+			f.persistence.setOverrides(tid, toJson(overrides));
+		};
+		b.host_.taskSystemPromptForMessage = (const TaskData* task, const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) {
+			assert(sourceOverride.isNull);
+			throw new Exception(message);
+		};
 
-	assert(!b.handleSwitchMode("1", "keep").isError);
-	b.spawnContinuation(1);
-	assert(f.tasks[1].status == TaskStatus.failed && f.sendCalls == 0);
-	auto stored = f.persistence.loadTasks()[0];
-	assert(f.tasks[1].taskType == "parent" && stored.taskType == "parent");
-	assert(f.tasks[1].overrides == original && stored.overrides.jsonParse!TaskOverrides == original);
-	assert(f.diagnosticSubjects == ["Continuation failed"]);
-	assert(f.diagnosticBodies == ["Destination role render failed"]);
+		assert(!b.handleSwitchMode("1", "keep").isError);
+		b.spawnContinuation(1);
+		assert(f.tasks[1].status == TaskStatus.failed && f.sendCalls == 0);
+		auto stored = f.persistence.loadTasks()[0];
+		auto expectedFailure = message.length ? message : "Continuation failed";
+		assert(f.tasks[1].resultText == report && f.tasks[1].failureText == expectedFailure);
+		assert(stored.status == "failed" && stored.resultText == report && stored.failureText == expectedFailure);
+		assert(f.tasks[1].taskType == "parent" && stored.taskType == "parent");
+		assert(f.tasks[1].overrides == original && stored.overrides.jsonParse!TaskOverrides == original);
+		assert(f.diagnosticSubjects == ["Continuation failed"]);
+		assert(f.diagnosticBodies == [expectedFailure]);
+	}
 }
 
 @("User-reopened sessions refuse SwitchMode and Handoff")
@@ -5173,6 +5175,7 @@ unittest // An exit-driven keep-context refusal settles the child and releases i
 {
 	import configy.attributes : SetInfo;
 	import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, WorkspaceConfig;
 	import cydo.workflow.sessions.task_runner : resolveCheckedTaskSandboxPolicy;
 
@@ -5186,6 +5189,9 @@ unittest // An exit-driven keep-context refusal settles the child and releases i
 		f.persistence.setTaskType(2, "child");
 		auto child = &f.tasks[2];
 		child.firstSubmissionAccepted = true;
+		enum report = "original child report";
+		child.resultText = report;
+		f.persistence.setResultText(2, report);
 		if (field == "system_prompt_template")
 			{
 				TaskOverrides updatedOverrides = child.overrides;
@@ -5205,6 +5211,8 @@ unittest // An exit-driven keep-context refusal settles the child and releases i
 		config.agents["fake"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
 		config.workspaces = [WorkspaceConfig(name: "local")];
 		auto backend = f.makeBackend();
+		auto lifecycle = TaskLifecycle(getTask: backend.host_.getTask, persistStatus: &f.persistence.setLifecycleStatus);
+		backend.host_.transitionTaskFrom = &lifecycle.applyTransition;
 		backend.host_.validateStoredTemplateOverrides = (const TaskData* task, const TaskOverrides overrides, bool usesPromptTemplate) {
 			auto error = privilegedTaskOverrideError(overrides, task.agentName, task.workspace,
 				false, usesPromptTemplate: usesPromptTemplate);
@@ -5223,10 +5231,17 @@ unittest // An exit-driven keep-context refusal settles the child and releases i
 		drainNextTicks();
 
 		assert(child.status == TaskStatus.failed && child.taskType == "child");
-		assert(child.overrides == original && f.persistence.loadTasks()[1].overrides.jsonParse!TaskOverrides == original);
-		assert(outcome.isError && outcome.text.canFind(taskOverrideLabel(field))
-			&& outcome.text.canFind("sandbox.allow_privileged_task_overrides"), outcome.text);
+		auto row = f.persistence.loadTasks()[1];
+		assert(child.overrides == original && row.overrides.jsonParse!TaskOverrides == original);
+		assert(outcome.isError);
+		auto result = parseMailboxIncomingEvent!BatchResultEnvelope(outcome).tasks[0].json.jsonParse!TaskResult;
+		assert(result.tid == 2 && result.status == "error" && result.summary == report);
+		assert(result.error.canFind(taskOverrideLabel(field))
+			&& result.error.canFind("sandbox.allow_privileged_task_overrides"), result.error);
+		assert(child.resultText == report && child.failureText == result.error);
+		assert(row.status == "failed" && row.resultText == report && row.failureText == result.error);
 		assert(f.diagnosticSubjects == ["Continuation failed"]);
+		assert(f.diagnosticBodies == [result.error]);
 		assert(f.sendCalls == 0 && f.wakeCalls == 0);
 	}
 }
@@ -5263,15 +5278,22 @@ unittest
 // An accepted SwitchMode waits for queue preparation and history correction.
 unittest
 {
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+
 	auto gitEnv = testGitEnvironment();
 
 	foreach (failure; ["", "rejected", "thrown"])
 	{
 		auto batchScratch = TestDir("bi");
 		auto f = new BatchInvariantFixture(batchScratch.path);
+		assert(f.persistence.createTask() == 1);
+		f.tasks[1].resultText = "source assignment report";
+		f.persistence.setResultText(1, f.tasks[1].resultText);
 		f.wakeGate = new Promise!void;
 		auto correctionGate = new Promise!void;
 		auto b = f.makeBackend();
+		auto lifecycle = TaskLifecycle(getTask: b.host_.getTask, persistStatus: &f.persistence.setLifecycleStatus);
+		b.host_.transitionTaskFrom = &lifecycle.applyTransition;
 		auto accepted = b.handleSwitchMode("1", "keep");
 		assert(!accepted.isError);
 
@@ -5303,6 +5325,7 @@ unittest
 		b.spawnContinuation(1);
 		drainNextTicks();
 		assert(f.wakeCalls == 1 && corrections.length == 0 && prompts.length == 0);
+		assert(f.tasks[1].resultText == "");
 
 		f.wakeGate.fulfill();
 		drainNextTicks();
@@ -5315,6 +5338,10 @@ unittest
 				correctionGate.reject(new Exception("history correction rejected"));
 			drainNextTicks();
 			assert(f.tasks[1].status == TaskStatus.failed);
+			auto expectedFailure = "history correction " ~ failure;
+			assert(f.tasks[1].resultText == "" && f.tasks[1].failureText == expectedFailure);
+			auto row = f.persistence.loadTasks()[0];
+			assert(row.status == "failed" && row.resultText == "" && row.failureText == expectedFailure);
 			assert(f.diagnosticSubjects == ["Continuation failed"]);
 			assert(f.diagnosticBodies == ["history correction " ~ failure]);
 			assert(prompts.length == 0);
@@ -5378,7 +5405,7 @@ unittest
 
 	auto child = launched.childTid in fixture.tasks;
 	assert(child !is null && child.status == TaskStatus.failed);
-	assert(child.resultText == fixture.sendFailure && fixture.sendCalls == 1);
+	assert(child.resultText == "" && child.failureText == fixture.sendFailure && fixture.sendCalls == 1);
 	assert(child.turns.quiescent && child.processQueue.deadPending);
 }
 
@@ -5554,9 +5581,12 @@ unittest
 		auto worktree = buildPath(batchScratch.path, "worktree");
 		auto output = buildPath(batchScratch.path, "output.md");
 		child.resultNote = "Read the output file for findings.";
-		child.resultText = materialized ? "Process exited unexpectedly" : "unresolvable launch path";
+		enum report = "partial report";
+		const reason = materialized ? "Process exited unexpectedly" : "unresolvable launch path";
 		if (materialized)
 		{
+			child.resultText = report;
+			child.recordFailure(reason, "Task failed");
 			mkdirRecurse(child.projectPath);
 			initTestRepo(gitEnv, child.projectPath);
 			checkedTestGit(["-C", child.projectPath, "commit", "--allow-empty", "-qm", "base"]);
@@ -5577,9 +5607,19 @@ unittest
 			}
 		}
 		else
-			child.status = TaskStatus.failed;
+		{
+			assert(f.persistence.createTask() == 1);
+			assert(f.persistence.createTask(child.workspace, child.projectPath, child.agentName) == 2);
+			f.persistence.setParentTid(2, 1);
+			f.persistence.setTaskType(2, "child");
+			f.persistence.setWorktreeTid(2, 2);
+			f.persistence.setLifecycleStatus(2, "failed", report, reason);
+			auto row = f.persistence.loadTasks()[1];
+			f.tasks[2] = loadedTask(row, null);
+		}
 
 		f.persistence.addTaskDep(1, 2, 2, 0);
+		assert(f.persistence.loadTaskDeps()[0].results == [""]);
 		auto b = f.makeBackend();
 		b.subtaskResultDelivery_ = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
 			getTask: b.host_.getTask,
@@ -5600,8 +5640,9 @@ unittest
 		assert(result.isError);
 		auto json = parseMailboxIncomingEvent!BatchResultEnvelope(result).tasks[0].json;
 		auto slot = json.jsonParse!TaskResult;
-		assert(slot.tid == 2 && slot.status == "error" && slot.error == child.resultText);
-		assert(slot.summary == child.resultText);
+		assert(slot.tid == 2 && slot.status == "error");
+		assert(slot.summary == report);
+		assert(slot.error == reason);
 		assert(slot.worktree == (materialized ? worktree : null));
 		assert(slot.output_file == (hasOutput ? output : null));
 		assert(slot.commits == (commit.length > 0 ? [commit] : null));
@@ -8158,7 +8199,8 @@ unittest
 				TaskNotificationChange change) {
 				if (to == TaskStatus.failed)
 				{
-					assert(tid == 4 && f.tasks[tid].resultText == "second child submission rejected");
+					assert(tid == 4 && f.tasks[tid].resultText == ""
+						&& f.tasks[tid].failureText == "second child submission rejected");
 					throw persistFailure;
 				}
 				transition(tid, from, to, change);
@@ -11106,6 +11148,7 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 				return YieldGateFinding(YieldGate.outputs, "missing report");
 			},
 			recordChildTerminal: &b.recordChildTerminal,
+			persistFailureText: &f.persistence.setFailureText,
 			persistResultText: &f.persistence.setResultText,
 			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange n) {
 				b.host_.transitionTaskFrom(tid, from, to, n);
@@ -11122,7 +11165,7 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 		b.onToolCallDelivered("4", answers[0]);
 		assert(gateChecks == 0 && f.tasks[2].naggedYieldGates.bits == 0);
 		assert(f.tasks[2].status == TaskStatus.completed);
-		auto expectedReport = failed ? "follow-up text" : "original success";
+		enum expectedReport = "original success";
 		assert(f.tasks[2].resultText == expectedReport);
 		assert(f.persistence.loadTasks()[1].resultText == expectedReport);
 	}
@@ -13405,6 +13448,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			pump: &b.pump,
 			spawnContinuation: &b.spawnContinuation,
 			persistYieldedOutcome: &f.persistence.setYieldedOutcome,
+			persistFailureText: &f.persistence.setFailureText,
 			persistResultText: &f.persistence.setResultText,
 			transitionTaskFrom: &transition,
 			checkOutputGate: (int tid) { outputChecks++; return YieldGateFinding.init; },
@@ -14717,7 +14761,7 @@ unittest
 		auto runner = sessions.runner;
 		auto lifecycle = TaskLifecycle(
 			getTask: b.host_.getTask,
-			persistStatus: (int tid, string status, string resultText) {},
+			persistStatus: (int tid, string status, string resultText, string failureText) {},
 			publishSnapshot: (int) {},
 			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
 		);
@@ -14794,7 +14838,7 @@ unittest
 		auto runner = sessions.runner;
 		auto lifecycle = TaskLifecycle(
 			getTask: b.host_.getTask,
-			persistStatus: (int tid, string status, string resultText) {},
+			persistStatus: (int tid, string status, string resultText, string failureText) {},
 			publishSnapshot: (int tid) {},
 			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
 		);
@@ -14956,7 +15000,7 @@ unittest
 		auto runner = sessions.runner;
 		auto lifecycle = TaskLifecycle(
 			getTask: b.host_.getTask,
-			persistStatus: (int tid, string status, string resultText) {},
+			persistStatus: (int tid, string status, string resultText, string failureText) {},
 			publishSnapshot: (int tid) {},
 			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
 		);
@@ -15047,7 +15091,7 @@ unittest
 		auto task = &sessions.tasks()[tid];
 		task.projectPath = f.batch.projectPath;
 		task.taskType = f.batch.tasks[tid].taskType;
-		database.setLifecycleStatus(tid, task.status, "");
+		database.setLifecycleStatus(tid, task.status, "", null);
 		database.setAgentSessionId(tid, task.agentSessionId);
 	}
 	f.batch.taskTable = &sessions.tasks();
@@ -15176,7 +15220,7 @@ unittest
 	{
 		auto task = &f.tasks[tid];
 		assert(f.persistence.createTask(task.workspace, task.projectPath, task.agentName) == tid);
-		f.persistence.setLifecycleStatus(tid, task.status, "");
+		f.persistence.setLifecycleStatus(tid, task.status, "", null);
 		f.persistence.setParentTid(tid, task.parentTid);
 		f.persistence.setRelationType(tid, task.relationType);
 	}
@@ -15377,6 +15421,7 @@ unittest
 				b.onTaskTurnCompletedAlive(tid);
 			},
 			pump: &b.pump,
+			persistFailureText: &f.persistence.setFailureText,
 			persistResultText: &f.persistence.setResultText,
 			transitionTaskFrom: &lifecycle.applyTransition,
 			evaluateDiskUsage: (int tid) => resolve(DiskEvaluation.init),
@@ -15520,6 +15565,7 @@ unittest
 				b.onTaskTurnCompletedAlive(tid);
 			},
 			pump: &b.pump,
+			persistFailureText: &f.persistence.setFailureText,
 			persistResultText: &f.persistence.setResultText,
 			transitionTaskFrom: &lifecycle.applyTransition,
 			evaluateDiskUsage: (int tid) { diskScans++; return resolve(DiskEvaluation.init); },
@@ -15645,6 +15691,7 @@ unittest
 					b.onTaskTurnCompletedAlive(tid);
 				},
 				pump: &b.pump,
+				persistFailureText: &f.persistence.setFailureText,
 				persistResultText: &f.persistence.setResultText,
 				transitionTaskFrom: &lifecycle.applyTransition,
 				evaluateDiskUsage: (int tid) { diskScans++; return resolve(DiskEvaluation.init); },
@@ -15697,6 +15744,7 @@ unittest
 			else
 			{
 				// Repro (b): asker's question is withdrawn while sibling is still running.
+				f.tasks[asker].recordFailure("Asking child exited", "Task failed");
 				lifecycle.applyTransition(asker, [TaskStatus.waiting], TaskStatus.failed, TaskNotificationChange.preserve);
 				b.recordChildTerminal(asker);
 				drainNextTicks();

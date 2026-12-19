@@ -71,6 +71,7 @@ private final class ReminderFixture
 			hasPendingChildQuestion: (int) => false,
 			pump: (int) => false,
 			transitionTaskFrom: &app.taskLifecycle.transitionTask,
+			persistFailureText: &app.persistence.setFailureText,
 			persistResultText: &app.persistence.setResultText,
 			recordChildTerminal: (int) => false,
 			onTaskTurnCompletedAlive: &app.workflowTools.onTaskTurnCompletedAlive,

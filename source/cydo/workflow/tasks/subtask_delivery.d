@@ -265,8 +265,8 @@ private:
 			}
 		}
 
-		auto result = TaskResult(tid: td.tid, summary: td.resultText,
-			error: td.resultText, status: "error");
+		auto result = TaskResult(tid: td.tid, summary: td.resultText is null ? "" : td.resultText,
+			error: td.failureText, status: "error");
 		auto output = artifactPath(host_.outputPath);
 		stat_t metadata;
 		if (output.length > 0 && stat(output.toStringz, &metadata) == 0 && S_ISREG(metadata.st_mode))
@@ -508,6 +508,16 @@ unittest
 	result = delivery.buildTaskResult(2);
 	assert(result.commits.length == 0);
 	assert(result.note == "Read the output file. The worktree is included.");
+
+	import cydo.foundation.json : toJson;
+	assert(result.summary == "legacy summary" && !result.error.length);
+	assert(!toJson(result).canFind(`"error":`));
+
+	tasks[2].resultText = null;
+	tasks[2].recordFailure("Agent failed before producing output", "Task failed");
+	result = delivery.buildTaskResult(2);
+	assert(result.summary == "" && result.error == tasks[2].failureText);
+	assert(toJson(result).canFind(`"summary":""`));
 }
 
 @("Failed results follow artifact symlinks and omit dangling links")
@@ -524,13 +534,14 @@ unittest
 	auto task = TaskData(2, "local", scratch.path);
 	task.status = TaskStatus.failed;
 	task.worktreeTid = 2;
-	task.resultText = "Failed";
+	task.resultText = "Partial report";
+	task.recordFailure("Failed", "Task failed");
 	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
 		getTask: (int tid) => &task,
 		outputPath: (const TaskData*) => output,
 		worktreePath: (const TaskData*) => scratch.path,
 	));
-	auto expected = TaskResult(tid: 2, summary: "Failed", error: "Failed", status: "error");
+	auto expected = TaskResult(tid: 2, summary: "Partial report", error: "Failed", status: "error");
 	assert(delivery.taskResult(2) == expected);
 
 	write(target, "partial output");
@@ -570,14 +581,15 @@ unittest
 	auto task = TaskData(2, "local", scratch.path);
 	task.status = TaskStatus.failed;
 	task.worktreeTid = 2;
-	task.resultText = "Failed";
+	task.resultText = "Partial report";
+	task.recordFailure("Failed", "Task failed");
 	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
 		getTask: (int tid) => &task,
 		outputPath: (const TaskData*) => output,
 		worktreePath: (const TaskData*) => scratch.path,
 		taskProducesCommitOutput: (string projectPath, string taskType) => true,
 	));
-	auto expected = TaskResult(tid: 2, summary: "Failed", error: "Failed", status: "error",
+	auto expected = TaskResult(tid: 2, summary: "Partial report", error: "Failed", status: "error",
 		output_file: output, worktree: scratch.path, note: "Read the output file. The worktree is included.");
 	assert(delivery.taskResult(2) == expected);
 

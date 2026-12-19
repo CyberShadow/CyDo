@@ -65,7 +65,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.policy.unsandboxed_command : effectiveUnsandboxedCommandExecution,
 	evaluateUnsandboxedCommandExecution, restrictivenessRank;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, appendYieldFailure, checkYieldGates,
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, checkYieldGates,
 	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate, evaluateWorktreeBranchGate;
 import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline, snapshotSharedTmp;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation, DiskUsageHost, buildDiskScanInput;
@@ -83,7 +83,7 @@ import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 version (unittest) import std.exception : assertThrown;
 version (unittest) import cydo.foundation.testing : drainNextTicks;
 version (unittest) import std.process : execute;
-import std.string : strip;
+version (unittest) import std.string : strip;
 version (unittest) import cydo.agent.drivers.claude : ClaudeCodeAgent;
 version (unittest) import cydo.agent.drivers.copilot : CopilotAgent;
 
@@ -659,6 +659,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, TaskStatus[] expectedFrom, TaskStatus to,
 		TaskNotificationChange notification) applyTaskTransition;
 	void delegate(int tid, string resultText) persistResultText;
+	void delegate(int tid, string failureText) persistFailureText;
 	void delegate(int tid, string resultText) persistYieldedOutcome;
 	void delegate(int tid, YieldGate gate) markYieldGateNagged;
 	void delegate(int tid, YieldGateFinding finding) requestYieldGateRetry;
@@ -856,6 +857,8 @@ version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults
 		host.permissionSettings = (const TaskData*) => PermissionSettings.init;
 	if (host.resourceTids is null)
 		host.resourceTids = delegate int[](int) { return null; };
+	if (host.persistFailureText is null)
+		host.persistFailureText = (int tid, string failureText) {};
 	if (host.appendTaskEvent is null)
 		host.appendTaskEvent = host.broadcastTask;
 	return host;
@@ -988,7 +991,7 @@ class TaskSessionRunner
 			return;
 		auto exitCode = pending.exitCode;
 		discardPendingExit(tid);
-		finishTaskExit(tid, exitCode);
+		finishTaskExit(tid, exitCode, null);
 	}
 
 	this(TaskSessionRunnerHost host)
@@ -1047,18 +1050,11 @@ class TaskSessionRunner
 		return task.turns.yielded && host_.hasLiveBatchOwner(task.tid);
 	}
 
-	private void applySessionFailure(TaskData* task, string reason, string fallback)
-	{
-		task.resultText = inYieldGateWindow(task)
-			? appendYieldFailure(task.resultText, reason, fallback)
-			: failureNote(reason, fallback);
-	}
-
 	void settleFailedOutcome(int tid, string reason, string fallback)
 	{
 		auto task = requireTask(tid, "Settled outcome task must exist");
 		assert(!task.paused, "A paused task cannot settle a failed turn or submission");
-		applySessionFailure(task, reason, fallback);
+		task.recordFailure(reason, fallback);
 		host_.transitionTaskFrom(tid,
 			[TaskStatus.pending, TaskStatus.active, TaskStatus.alive, TaskStatus.waiting,
 				TaskStatus.completed, TaskStatus.sleeping], TaskStatus.failed, TaskNotificationChange.preserve);
@@ -1066,8 +1062,9 @@ class TaskSessionRunner
 	}
 
 	private enum failedTurnSubject = "Agent turn failed";
+	private enum unexpectedExitSubject = "Process exited unexpectedly";
 
-	private static string turnFailureReason(string translated, string turnText)
+	private static string turnFailureReason(string translated, TurnEndReason endReason)
 	{
 		import std.array : join;
 
@@ -1078,15 +1075,19 @@ class TaskSessionRunner
 		}
 
 		auto details = translatedEventAs!ErrorDetails(translated);
+		string termination;
+		final switch (endReason)
+		{
+		case TurnEndReason.unspecified:
+		case TurnEndReason.completed: break;
+		case TurnEndReason.interrupted: termination = "Interrupted"; break;
+		case TurnEndReason.hook_stopped: termination = "Stopped by hook"; break;
+		case TurnEndReason.context_limit: termination = "Context limit reached"; break;
+		case TurnEndReason.max_turns: termination = "Turn limit reached"; break;
+		case TurnEndReason.auto_mode_stopped: termination = "Stopped by auto mode"; break;
+		}
 		return failureNote(details.errors.join("\n"),
-			failureNote(turnText, failureNote(details.subtype, failedTurnSubject)));
-	}
-
-	private void applyUnexpectedExit(TaskData* task)
-	{
-		enum subject = "Process exited unexpectedly";
-		task.recordFailure(task.failureText, subject);
-		applySessionFailure(task, task.failureText, subject);
+			failureNote(termination, failureNote(details.subtype, failedTurnSubject)));
 	}
 
 	private static string memoryKillLimitError(MemoryKillNotice notice)
@@ -1193,12 +1194,11 @@ class TaskSessionRunner
 		string subject = "Disk usage evaluation failed")
 	{
 		auto task = host_.getTask(tid);
-		task.recordFailure(e.msg, subject);
 		settleFailedOutcome(tid, e.msg, subject);
 		host_.appendTaskDiagnostic(tid, subject, task.failureText);
 	}
 
-	private void finishTaskExit(int tid, int exitCode)
+	private void finishTaskExit(int tid, int exitCode, string stderr)
 	{
 		auto current = host_.getTask(tid);
 		bool deliveredPendingSubTask = false;
@@ -1208,7 +1208,7 @@ class TaskSessionRunner
 			deliveredPendingSubTask = host_.finalizeCompletedSubTask(tid);
 		else
 		{
-			statusWasAlreadyTarget = applyStoppedTaskStatus(tid, current, exitCode,
+			statusWasAlreadyTarget = applyStoppedTaskStatus(tid, current, exitCode, stderr,
 				host_.transitionTaskFrom);
 			if (statusWasAlreadyTarget || current.status != TaskStatus.completed)
 				deliveredPendingSubTask = host_.recordChildTerminal(tid);
@@ -3880,7 +3880,7 @@ public:
 			bool batchWaiting = host_.hasLiveBatchOwner(tid);
 			bool awaited = batchWaiting && current.pendingContinuation is null && !hasOnYield;
 			auto failureReason = failed
-				? turnFailureReason(ev.translated, turnText) : null;
+				? turnFailureReason(ev.translated, outcome.end_reason) : null;
 			bool failedYield = inYieldGateWindow(current) && failed && awaited;
 			bool wasBusy = current.turns.busy;
 			endScans_.remove(tid);
@@ -3896,22 +3896,7 @@ public:
 					host_.publishTaskSnapshot(tid);
 				return;
 			}
-			if (failedYield)
-			{
-				// Terminal cleanup fails unpresented Asks with the child-ended notice.
-				// Presented questions get the turn failure reason first.
-				if (host_.hasPendingChildQuestion(tid))
-					host_.failPresentedChildQuestions(tid, failureReason);
-				settleFailedOutcome(tid, failureReason, failedTurnSubject);
-			}
-			else if (failed && inYieldGateWindow(current))
-			{
-				applySessionFailure(current, failureReason, failedTurnSubject);
-				host_.persistResultText(tid, current.resultText);
-			}
-			else if (failed)
-				current.resultText = turnText;
-			else final switch (purpose)
+			final switch (purpose)
 			{
 			case TurnPurpose.aside:
 				break;
@@ -3925,6 +3910,15 @@ public:
 				if (current.turns.yielded)
 					host_.persistResultText(tid, current.resultText);
 				break;
+			}
+
+			if (failedYield)
+			{
+				// Terminal cleanup fails unpresented Asks with the child-ended notice.
+				// Presented questions get the turn failure reason first.
+				if (host_.hasPendingChildQuestion(tid))
+					host_.failPresentedChildQuestions(tid, failureReason);
+				settleFailedOutcome(tid, failureReason, failedTurnSubject);
 			}
 
 			// A pending claim settles with this result.
@@ -4124,6 +4118,7 @@ public:
 
 			releaseSessionResources(tid);
 			bool shuttingDown = host_.shuttingDown();
+			auto stderr = exitCode != 0 ? lastStderr : null;
 			const userEnd = current !is null
 				&& current.processQueue.deadIntentFor(current.sessionIncarnation).userEnd;
 			const endedWait = userEnd && !current.sessionKilled && !current.treeKilled && current.hasPendingWait;
@@ -4141,7 +4136,7 @@ public:
 					if (endedWait)
 						completeEndedConditionWait(current);
 					else if (!provisional && (current.sessionKilled || (current.treeKilled && !current.paused)))
-						finishTaskExit(tid, exitCode);
+						finishTaskExit(tid, exitCode, stderr);
 					settleProcessExit(tid, current);
 				}
 				return;
@@ -4151,6 +4146,7 @@ public:
 			bool explicitExit = killed || current.exitRequested || current.undoStopInProgress;
 			auto execFailure = session.execFailure;
 			auto startupFailure = session.startupFailure;
+			enum startupSubject = "Agent startup failed";
 			endSessionToolCalls(tid, session);
 
 			bool failedStartup = (!execFailure.isNull || startupFailure.length > 0) && !explicitExit;
@@ -4162,7 +4158,7 @@ public:
 					if (!execFailure.isNull)
 						publishLaunchFailure(tid, "Failed to resume session", buildExecFailureBody(tid, execFailure.get, taskAgent));
 					else
-						publishLaunchFailure(tid, "Agent startup failed", markdownLiteral(startupFailure));
+						publishLaunchFailure(tid, startupSubject, markdownLiteral(failureNote(startupFailure, startupSubject)));
 				}
 				reconcileExitHistory();
 				host_.stopJsonlWatch(tid);
@@ -4202,14 +4198,6 @@ public:
 				return;
 			}
 
-			if (!endedWait && exitCode != 0 && current.status != TaskStatus.completed
-				&& current.status != TaskStatus.failed)
-			{
-				if (lastStderr.strip.length)
-					current.recordFailure(lastStderr, "Process exited unexpectedly");
-				else
-					current.clearFailure();
-			}
 			reconcileExitHistory();
 			host_.stopJsonlWatch(tid);
 			repairInterruptedContinuationOnExit(tid, current, cleanExit);
@@ -4269,8 +4257,11 @@ public:
 					finalizeLaunchFailure(tid, execFailureMessage(execFailure.get),
 						"Failed to resume session", buildExecFailureBody(tid, execFailure.get, taskAgent));
 				else
-					finalizeLaunchFailure(tid, startupFailure,
-						"Agent startup failed", markdownLiteral(startupFailure), session.startupFailureReport);
+				{
+					auto reason = failureNote(startupFailure, startupSubject);
+					finalizeLaunchFailure(tid, reason,
+						startupSubject, markdownLiteral(reason), session.startupFailureReport);
+				}
 				return;
 			}
 
@@ -4298,11 +4289,11 @@ public:
 			{
 				current.setUndoStopInProgress(false, &pauseAvailabilityChanged);
 				if (killed)
-					finishTaskExit(tid, exitCode);
+					finishTaskExit(tid, exitCode, stderr);
 				else if (cast(NativeHistoryMutationSession) session !is null)
 					current.applyCodexUndoStopStatus = () {
 						applyStoppedTaskStatus(tid, requireTask(tid, "Stopped undo task must exist"),
-							exitCode, host_.applyTaskTransition);
+							exitCode, stderr, host_.applyTaskTransition);
 						host_.publishTaskSnapshot(tid);
 					};
 				return;
@@ -4320,17 +4311,18 @@ public:
 			{
 				if (memoryRecovers)
 				{
-					current.clearFailure();
 					++current.memoryKillResumes;
 					auto interruption = Interruption(Nullable!MemoryKillNotice(notice));
 					resumeInterruptedTask(tid, interruption);
 					return;
 				}
-				if (memoryInterrupted)
-					current.recordFailure(current.treeKilled ? notice.reason() : memoryKillLimitError(notice), "Agent killed for memory");
-				applyUnexpectedExit(current);
+				auto reason = memoryInterrupted
+					? (current.treeKilled ? notice.reason() : memoryKillLimitError(notice))
+					: stderr;
+				current.recordFailure(reason, unexpectedExitSubject);
 				if (!current.firstSubmissionAccepted && current.status == TaskStatus.pending)
 				{
+					host_.persistFailureText(tid, current.failureText);
 					host_.publishTaskSnapshot(tid);
 					return;
 				}
@@ -4382,15 +4374,19 @@ public:
 						finish(exclusivity);
 					else
 						tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
-				}, () => finishTaskExit(tid, exitCode),
+				}, () => finishTaskExit(tid, exitCode, stderr),
 					(Exception e, string subject) => failDiskGateEvaluation(tid, e, subject));
 				return;
 			}
-			finishTaskExit(tid, exitCode);
+			finishTaskExit(tid, exitCode, stderr);
 		};
 
 		// Publish the task-owned launch profile even before the native ID arrives.
-		td.clearFailure();
+		if (td.failureText.length)
+		{
+			td.clearFailure();
+			host_.persistFailureText(tid, null);
+		}
 		if (td.status == TaskStatus.pending && td.firstSubmissionAccepted)
 			host_.transitionTask(tid, TaskStatus.pending, TaskStatus.active,
 				TaskNotificationChange.preserve);
@@ -4405,7 +4401,7 @@ public:
 	}
 
 	/// An ordinary stop and a failed Codex busy undo use the same exit status.
-	private bool applyStoppedTaskStatus(int tid, TaskData* task, int exitCode,
+	private bool applyStoppedTaskStatus(int tid, TaskData* task, int exitCode, string stderr,
 		void delegate(int, TaskStatus[], TaskStatus, TaskNotificationChange) transition)
 	{
 		if ((!task.firstSubmissionAccepted && task.status == TaskStatus.pending)
@@ -4413,10 +4409,15 @@ public:
 			return true;
 		auto targetStatus = exitCode == 0 && !task.sessionKilled && !task.turns.failed
 			? TaskStatus.completed : TaskStatus.failed;
-		if (exitCode != 0 && !task.wasKilledByUser && inYieldGateWindow(task))
-			applyUnexpectedExit(task);
 		if (targetStatus == TaskStatus.completed)
 			host_.persistResultText(tid, task.resultText);
+		else if (task.sessionKilled)
+			task.recordFailure(task.wasKilledByUser ? "Killed by the user"
+				: "The shared Codex app-server was killed", "Task killed");
+		else if (task.turns.failed)
+			task.recordFailure(task.turns.failureReason, failedTurnSubject);
+		else
+			task.recordFailure(stderr, unexpectedExitSubject);
 		transition(tid,
 			[TaskStatus.pending, TaskStatus.active, TaskStatus.alive, TaskStatus.waiting, TaskStatus.completed],
 			targetStatus, TaskNotificationChange.preserve);
@@ -5237,10 +5238,11 @@ private:
 
 	package(cydo) void reportLaunchFailure(int tid, Exception failure)
 	{
+		enum subject = "Failed to resume session";
+		auto reason = failureNote(failure.msg, subject);
 		if (cast(TaskAgentUnavailable) failure)
-			warningf("Task %d: Failed to resume session: %s", tid, failure.msg);
-		finalizeLaunchFailure(tid, failure.msg,
-			"Failed to resume session", buildLaunchFailureBody(failure));
+			warningf("Task %d: Failed to resume session: %s", tid, reason);
+		finalizeLaunchFailure(tid, reason, subject, buildLaunchFailureBody(failure, reason));
 	}
 
 	private void finalizeLaunchFailure(int tid, string message, string subject, string body,
@@ -5253,10 +5255,9 @@ private:
 			return;
 		}
 		td.recordFailure(message, subject);
-		applySessionFailure(td, message, subject);
 		if (td.status == TaskStatus.failed || (!td.firstSubmissionAccepted && td.status == TaskStatus.pending))
 		{
-			host_.persistResultText(tid, td.resultText);
+			host_.persistFailureText(tid, td.failureText);
 			host_.publishTaskSnapshot(tid);
 		}
 		else
@@ -5276,10 +5277,10 @@ private:
 		host_.appendTaskDiagnostic(tid, subject, body);
 	}
 
-	private static string buildLaunchFailureBody(Exception e)
+	private static string buildLaunchFailureBody(Exception e, string reason)
 	{
 		return "Failed to resume session.\n\n```\n"
-			~ e.classinfo.name ~ ": " ~ e.msg ~ "\n```";
+			~ e.classinfo.name ~ ": " ~ reason ~ "\n```";
 	}
 
 	package(cydo) static string execFailureMessage(ExecFailure failure)
@@ -5395,7 +5396,7 @@ unittest
 			import cydo.workflow.sessions.condition_waits : ConditionWaitsHost;
 			persistence.insertConditionWait(tid, "marker", "exit 1", 60, Nullable!long.init,
 				stdTimeToUnixMillis(Clock.currStdTime));
-			persistence.setLifecycleStatus(tid, before, null);
+			persistence.setLifecycleStatus(tid, before, null, null);
 			waits = new ConditionWaits(ConditionWaitsHost(
 				getTask: id => &task, snapshotTaskIds: () => [tid], persistence: &persistence,
 				publishTaskSnapshot: (int) {}, shuttingDown: () => false,
@@ -6632,6 +6633,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 				cancelExitBackgroundWork: (int tid) {},
 				resetHistoryWatermarkAfterExit: (int tid) {},
 				recordChildTerminal: (int tid) => false,
+				persistFailureText: (int tid, string failureText) {},
 				persistResultText: (int tid, string resultText) {},
 				persistYieldedOutcome: (int tid, string resultText) {},
 				transitionTask: (int tid, TaskStatus expectedFrom, TaskStatus to,
@@ -8747,7 +8749,7 @@ unittest
 			assert(mailboxPumps == 0 && agent.session.submissions == 0);
 			assert(task.hadTurnResult && task.turns.failed && task.resultText == "failed");
 			TaskStatus exitStatus;
-			runner.applyStoppedTaskStatus(1, task, 0,
+			runner.applyStoppedTaskStatus(1, task, 0, null,
 				(int, TaskStatus[], TaskStatus target, TaskNotificationChange) {
 					exitStatus = target;
 				});
@@ -8882,7 +8884,7 @@ unittest
 			assert(task.compactionReminder.sendable);
 			assert(task.processQueue.deadPending && task.resultText == "main failure");
 			TaskStatus exitStatus;
-			runner.applyStoppedTaskStatus(1, task, 0,
+			runner.applyStoppedTaskStatus(1, task, 0, null,
 				(int, TaskStatus[], TaskStatus target, TaskNotificationChange) {
 					exitStatus = target;
 				});
@@ -8936,7 +8938,7 @@ unittest
 				agent.session.result(!mainFailed, mainFailed ? "" : "COMPACT_PROBE_REFUSED");
 				assert(task.resultText == report && task.turns.failed == mainFailed);
 				TaskStatus exitStatus;
-				runner.applyStoppedTaskStatus(1, task, 0,
+				runner.applyStoppedTaskStatus(1, task, 0, null,
 					(int, TaskStatus[], TaskStatus target, TaskNotificationChange) {
 						exitStatus = target;
 					});
@@ -9505,7 +9507,7 @@ unittest
 	configureControllableSessionHost(runner.host_, agent);
 	auto lifecycle = TaskLifecycle(
 		getTask: runner.host_.getTask,
-		persistStatus: (int tid, string status, string result) {},
+		persistStatus: (int tid, string status, string result, string failureText) {},
 		publishSnapshot: (int) {},
 	);
 	runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
@@ -9575,7 +9577,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 		int failedStatusWrites;
 		auto lifecycle = TaskLifecycle(
 			getTask: runner.host_.getTask,
-			persistStatus: (int tid, string status, string result) {
+			persistStatus: (int tid, string status, string result, string failureText) {
 				if (status == cast(string) TaskStatus.failed)
 					++failedStatusWrites;
 			},
@@ -9679,14 +9681,14 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			assert(failedStatusWrites == 1);
 			assert(diagnosticSubjects == ["Agent startup failed"]);
 			assert(diagnosticBodies.length == 1 && diagnosticBodies[0].canFind("143"));
-			assert(markdownLiteral(task.resultText) == diagnosticBodies[0]);
+			assert(task.resultText == "" && markdownLiteral(task.failureText) == diagnosticBodies[0]);
 			assert(startupResets == 1 && exitResets == 0);
 		}
 		else
 		{
 			assert(diagnosticSubjects.length == 0);
 			assert(startupResets == 0);
-			assert(task.resultText == (killing ? "" : "Process exited unexpectedly"));
+			assert(task.resultText == "" && task.failureText == (killing ? "Killed by the user" : "Process exited unexpectedly"));
 		}
 	});
 }
@@ -9875,7 +9877,7 @@ unittest
 					transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus to,
 						TaskNotificationChange notification) {
 						assert(failsDuringFinalization && to == TaskStatus.failed);
-						assert(task.resultText == agent.createFailure);
+						assert(task.resultText == "" && task.failureText == agent.createFailure);
 						failedTransitions++;
 						throw failure;
 					};
@@ -10650,7 +10652,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 	bool shuttingDown;
 	bool pendingQuestion;
 	MemoryKillNotice[] nudges;
-	string[] terminalResults;
+	string[] terminalResults, terminalFailures;
 	string[] diagnostics;
 	string[] heldReapSubjects;
 	int[] exitCodes;
@@ -10722,6 +10724,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 			};
 			recordChildTerminal = (int tid) {
 				terminalResults ~= tasks[tid].resultText;
+				terminalFailures ~= tasks[tid].failureText;
 				return true;
 			};
 			appendTaskDiagnostic = (int tid, string subject, string body) {
@@ -10781,6 +10784,100 @@ version (unittest) package(cydo) final class MemoryExitFixture
 		}
 		session.exit(-9);
 		drainNextTicks();
+	}
+}
+
+@("Requested exit stores the turn failure or stderr separately from output")
+unittest
+{
+	import cydo.domain.storage.persistence : Durability, Persistence;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+
+	foreach (scenario; ["failed turn", "blank failed turn", "context limit", "stderr", "blank stderr"])
+	{
+		auto scratch = TestDir("requested-exit-failure");
+		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+		auto database = Persistence(":memory:", Durability.fast);
+		assert(database.createTask() == 1);
+		database.setStatus(1, "active");
+		auto lifecycle = TaskLifecycle(getTask: id => fixture.task,
+			persistStatus: &database.setLifecycleStatus);
+		fixture.runner.host_.transitionTaskFrom = &lifecycle.applyTransition;
+		fixture.runner.host_.onTaskTurnCompletedAlive = (int tid) =>
+			lifecycle.applyTransition(tid, [TaskStatus.active], TaskStatus.alive,
+				TaskNotificationChange.preserve);
+		fixture.runner.host_.hasLiveBatchOwner = (int tid) => false;
+		fixture.runner.host_.startJsonlWatch = (int tid) {};
+		fixture.runner.host_.broadcastHistoryOperations = (int tid) {};
+		auto session = fixture.agent.sessions[0];
+		string expectedReport = "partial";
+		string expectedFailure;
+		int code;
+		final switch (scenario)
+		{
+		case "failed turn":
+			expectedFailure = "first detail\nπ second detail";
+			session.emit(TranslatedEvent(`{"type":"turn/result","is_error":true,"errors":["first detail","π second detail"],"result":"partial"}`, null));
+			break;
+		case "blank failed turn":
+			expectedReport = "";
+			expectedFailure = "Agent turn failed";
+			session.emit(TranslatedEvent(`{"type":"turn/result","is_error":true,"errors":[],"result":""}`, null));
+			break;
+		case "context limit":
+			expectedFailure = "Context limit reached";
+			session.emit(TranslatedEvent(`{"type":"turn/result","is_error":true,"subtype":"error","end_reason":"context_limit","errors":[],"result":"partial"}`, null));
+			break;
+		case "stderr":
+		case "blank stderr":
+			fixture.task.resultText = expectedReport;
+			if (scenario == "stderr")
+				session.emitStderr("boom");
+			expectedFailure = scenario == "stderr" ? "boom" : "Process exited unexpectedly";
+			code = 3;
+			break;
+		}
+		assert(fixture.task.status == (code == 0 ? TaskStatus.alive : TaskStatus.active));
+		assert(fixture.task.failureText == "");
+		assert(fixture.task.resultText == expectedReport);
+		fixture.task.exitRequested = true;
+		session.exit(code);
+		drainNextTicks();
+		auto row = database.loadTasks()[0];
+		assert(fixture.task.status == TaskStatus.failed && row.status == "failed");
+		assert(fixture.task.resultText == expectedReport && row.resultText == expectedReport);
+		assert(fixture.task.failureText == expectedFailure && row.failureText == expectedFailure);
+	}
+}
+
+@("A failed draft launch survives exit and clears when the next session installs")
+unittest
+{
+	import cydo.domain.storage.persistence : Durability, Persistence;
+
+	foreach (startupFailure; [false, true])
+	{
+		auto scratch = TestDir("draft-failure");
+		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.pending, "");
+		auto database = Persistence(":memory:", Durability.fast);
+		assert(database.createTask() == 1);
+		fixture.runner.host_.persistFailureText = &database.setFailureText;
+		fixture.runner.host_.hasLiveBatchOwner = (int tid) => false;
+		fixture.runner.host_.startJsonlWatch = (int tid) {};
+		enum reason = "launch stopped";
+		if (startupFailure)
+			fixture.agent.sessions[0].failureAtExit = reason;
+		else
+			fixture.agent.sessions[0].emitStderr(reason);
+		fixture.exit(false);
+		auto row = database.loadTasks()[0];
+		assert(fixture.task.status == TaskStatus.pending && row.status == "pending");
+		assert(fixture.task.resultText == "" && row.resultText == "");
+		assert(fixture.task.failureText == reason && row.failureText == reason);
+		fixture.runner.resumeTask(1).ignoreResult();
+		drainNextTicks();
+		assert(fixture.runner.sessionForTask(1) is fixture.agent.sessions[$ - 1]);
+		assert(fixture.task.failureText == "" && database.loadTasks()[0].failureText == "");
 	}
 }
 
@@ -10888,13 +10985,10 @@ unittest
 			fixture.exit(exitKind == "memory kill");
 
 			enum prefix = "Conversation not saved\nThe agent stopped before it saved this conversation. ";
-			const hasError = exitKind != "kill";
-			assert((fixture.task.failureText.length > 0) == hasError);
-			string expected = relation.length == 0
-				? (hasError ? "The earlier prompt was not delivered."
-					: "Your next message starts a new conversation without the earlier prompt.")
-				: (hasError ? "The task prompt from task 42 was not delivered."
-					: "The task prompt from task 42 was not delivered; a message you send starts a new conversation without it.");
+			auto reason = fixture.task.wasKilledByUser ? "Killed by the user" : "Process exited unexpectedly";
+			assert(fixture.task.resultText == "" && fixture.task.failureText == reason);
+			auto expected = relation.length == 0 ? "The earlier prompt was not delivered."
+				: "The task prompt from task 42 was not delivered.";
 			assert(fixture.diagnostics == [prefix ~ expected]);
 		}
 }
@@ -10974,7 +11068,8 @@ unittest
 	assert(fixture.nudges.length == 3 && !fixture.pendingQuestion);
 	auto error = fixture.task.failureText;
 	assert(error.canFind("kernel OOM killer") && error.canFind("automatic resume limit of 3 reached"), error);
-	assert(fixture.terminalResults == [error] && fixture.task.resultText == error);
+	assert(fixture.terminalResults == [""] && fixture.terminalFailures == [error]
+		&& fixture.task.resultText == "");
 	assert(fixture.diagnostics == ["Agent killed for memory\n" ~ error]);
 }
 
@@ -11004,7 +11099,7 @@ unittest
 	assert(fixture.task.status == TaskStatus.failed && fixture.task.memoryKillResumes == 3);
 	assert(fixture.agent.sessions.length == 4 && fixture.nudges.length == 0);
 	assert(fixture.task.failureText.canFind("kernel OOM killer") && fixture.task.failureText.canFind("automatic resume limit of 3 reached"));
-	assert(fixture.terminalResults == [fixture.task.failureText] && fixture.diagnostics.length == 4);
+	assert(fixture.terminalResults == [""] && fixture.terminalFailures == [fixture.task.failureText] && fixture.diagnostics.length == 4);
 	assert(fixture.diagnostics[$ - 1] == "Agent killed for memory\n" ~ fixture.task.failureText);
 }
 
@@ -11017,7 +11112,7 @@ unittest
 	fixture.agent.createFailure = "replacement launch failed";
 	fixture.exit();
 	assert(fixture.task.status == TaskStatus.failed && fixture.agent.sessions.length == 1);
-	assert(fixture.terminalResults == ["replacement launch failed"]);
+	assert(fixture.terminalResults == [""] && fixture.terminalFailures == ["replacement launch failed"]);
 	assert(fixture.diagnostics.length == 1);
 	assert(fixture.diagnostics[0].canFind("Failed to resume session"));
 	assert(!fixture.diagnostics[0].canFind("resumed automatically"));
@@ -11050,6 +11145,7 @@ unittest
 		assert(attributed.task.failureText == ordinary.task.failureText, mode);
 		assert(attributed.task.resultText == ordinary.task.resultText, mode);
 		assert(attributed.terminalResults == ordinary.terminalResults, mode);
+		assert(attributed.terminalFailures == ordinary.terminalFailures, mode);
 		assert(attributed.diagnostics == ordinary.diagnostics, mode);
 	}
 }
@@ -11061,7 +11157,7 @@ unittest
 	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
 	fixture.exit(false);
 	assert(fixture.task.status == TaskStatus.failed);
-	assert(fixture.terminalResults == ["Process exited unexpectedly"]);
+	assert(fixture.terminalResults == [""] && fixture.terminalFailures == ["Process exited unexpectedly"]);
 	assert(fixture.task.failureText == "Process exited unexpectedly" && fixture.nudges.length == 0);
 }
 
@@ -11080,7 +11176,7 @@ unittest
 		assert(fixture.task.agentSessionId.length == 0);
 		assert(fixture.task.status == TaskStatus.failed && fixture.task.memoryKillResumes == 0);
 		assert(fixture.agent.sessions.length == 1 && fixture.nudges.length == 0);
-		assert(fixture.terminalResults == ["Process exited unexpectedly"]);
+		assert(fixture.terminalResults == [""] && fixture.terminalFailures == ["Process exited unexpectedly"]);
 		fixture.runner.resumeTask(1).ignoreResult();
 		drainNextTicks();
 		assert(fixture.agent.sessions.length == 2 && fixture.agent.resumeId.length == 0);
@@ -11169,6 +11265,7 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 				}
 				throw new Exception("Controlled launch failure");
 			},
+			persistFailureText: &persistence.setFailureText,
 			persistResultText: &persistence.setResultText,
 			resetHistoryWatermarkOnly: (int id) {},
 			transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus to, TaskNotificationChange notification) {
@@ -12702,7 +12799,7 @@ unittest
 		auto runner = fixture.runner;
 		auto database = Persistence(":memory:", Durability.fast);
 		assert(database.createTask() == 1);
-		database.setLifecycleStatus(1, TaskStatus.active, "");
+		database.setLifecycleStatus(1, TaskStatus.active, "", null);
 		database.setAgentSessionId(1, fixture.task.agentSessionId);
 		runner.host_.snapshotTaskIds = () => [1];
 		runner.host_.hasLiveBatchOwner = (int) => false;
@@ -12711,7 +12808,7 @@ unittest
 		runner.host_.transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus status, TaskNotificationChange change) {
 			assert(from.canFind(fixture.tasks[tid].status));
 			fixture.tasks[tid].status = status;
-			database.setLifecycleStatus(tid, status, fixture.tasks[tid].resultText);
+			database.setLifecycleStatus(tid, status, fixture.tasks[tid].resultText, fixture.tasks[tid].failureText);
 		};
 		auto session = fixture.agent.sessions[0];
 		if (paused)
@@ -12927,7 +13024,7 @@ unittest
 		auto database = Persistence(":memory:", Durability.fast);
 		enum tid = 1;
 		assert(database.createTask("local", "", "codex") == tid);
-		database.setLifecycleStatus(tid, TaskStatus.waiting, "");
+		database.setLifecycleStatus(tid, TaskStatus.waiting, "", null);
 		database.setAgentSessionId(tid, "source-thread");
 		auto task = TaskData(tid, "local", "");
 		task.agentName = "codex";
@@ -12941,7 +13038,7 @@ unittest
 			transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus status, TaskNotificationChange change) {
 				assert(from.canFind(task.status));
 				task.status = status;
-				database.setLifecycleStatus(id, status, task.resultText);
+				database.setLifecycleStatus(id, status, task.resultText, task.failureText);
 			},
 			recordChildTerminal: (int id) => false,
 		));
@@ -13091,7 +13188,7 @@ version (unittest) package(cydo) final class SleepingExitFixture
 		assert(database.createTask() == 1);
 		started = stdTimeToUnixMillis(Clock.currStdTime) - age;
 		database.insertConditionWait(1, "marker", command, 60, Nullable!long(timeout), started);
-		database.setLifecycleStatus(1, TaskStatus.sleeping, null);
+		database.setLifecycleStatus(1, TaskStatus.sleeping, null, null);
 		previousCheck = toJson(ConditionCheck(outcome: ConditionCheckOutcome.unmet,
 			finished_at: started, exit_code: 1, output: "previous output"));
 		database.recordConditionCheck(1, started, 2, 0, previousCheck);
@@ -13166,7 +13263,7 @@ unittest
 
 	auto database = Persistence(":memory:", Durability.fast);
 	assert(database.createTask() == 1);
-	database.setLifecycleStatus(1, TaskStatus.active, null);
+	database.setLifecycleStatus(1, TaskStatus.active, null, null);
 	auto lifecycle = TaskLifecycle(getTask: id => task, persistStatus: &database.setLifecycleStatus);
 	auto waits = new ConditionWaits(ConditionWaitsHost(
 		getTask: id => task, persistence: &database, applyTransition: &lifecycle.applyTransition,

@@ -60,6 +60,9 @@ Cases listed under "Must be handled" are real and in scope.
   resumes with the pinned harness.
 - **Other features on old data are best effort.** Fork, undo, exact rendering
   and similar support for old sessions are worth adding only when cheap.
+- **Failed-turn output depends on the harness.** OpenCode and Antigravity can
+  report a terminal failure without an output summary for text already shown
+  in the transcript. Claude API-error turns report no output.
 - **Data no harness version writes is out of scope.** For example, hand-built
   rows with field types or combinations no release emits. Only the crash rule
   under General applies to it.

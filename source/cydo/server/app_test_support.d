@@ -1100,6 +1100,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 {
 	import std.algorithm : any, canFind, endsWith, find, startsWith;
 	import std.conv : to;
+	import std.range : front;
 	import std.typecons : nullable;
 	import cydo.protocol : AnswerResult, DraftUpdatedMessage;
 	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
@@ -1448,6 +1449,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			fixture.app.taskLifecycle.transitionTask(tid, expectedFrom, to,
 				notification);
 		},
+		persistFailureText: &fixture.app.persistence.setFailureText,
 		persistResultText: (int tid, string resultText) {
 			fixture.app.persistence.setResultText(tid, resultText);
 		},
@@ -1553,6 +1555,31 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		assert(latestSession is null && createdTid !in fixture.app.persistence.loadOutbox());
 		return;
 	}
+	if (scenario == "blank initial rejection" || scenario == "direct initial rejection")
+	{
+		auto reason = scenario == "blank initial rejection" ? "" : "Codex turn/start rejected initial submission";
+		auto expectedFailure = reason.length ? reason : "Failed to submit initial message";
+		fixture.app.submitInitialMessage(createdTid, [ContentBlock("text", "first Codex message")]).ignoreResult();
+		drainNextTicks();
+		assert(latestSession.sendCalls == 1);
+		latestSession.reject(0, reason);
+		drainNextTicks();
+		assert(latestSession.alive && task.turns.quiescent
+			&& task.processQueue.deadPending && latestSession.closes == 1);
+		auto row = fixture.app.persistence.loadTasks().find!(row => row.tid == createdTid).front;
+		assert(task.status == TaskStatus.failed && task.resultText == "" && task.failureText == expectedFailure);
+		assert(row.status == "failed" && row.resultText == "" && row.failureText == expectedFailure);
+		auto diagnostic = parseRawTaskEnvelope(task.history.lastEventContents()).event.jsonParse!TaskDiagnosticEvent;
+		assert(diagnostic.body == expectedFailure);
+		latestSession.deliverServerExit(17);
+		drainNextTicks();
+		assert(runner.sessionForTask(createdTid) is null && historyReset);
+		assert(task.status == TaskStatus.failed && task.resultText == "" && task.failureText == expectedFailure);
+		row = fixture.app.persistence.loadTasks().find!(row => row.tid == createdTid).front;
+		assert(row.status == "failed" && row.resultText == "" && row.failureText == expectedFailure);
+		return;
+	}
+
 	seal("first Codex message", "00000000-0000-4000-8000-000000000102");
 	if (scenario == "first message then end")
 	{
@@ -2003,10 +2030,14 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				drainNextTicks();
 				assertHeld();
 				assert(old.sendCalls == 2 && yieldWakes == 1);
+				const reportBeforeRefusal = task.resultText;
 				old.reject(1, "gate send refused");
 				drainNextTicks();
-				assert(task.status == TaskStatus.failed);
-				assert(task.failureText.canFind("gate send refused"));
+				assert(task.status == TaskStatus.failed && task.resultText == reportBeforeRefusal);
+				assert(task.failureText == "gate send refused");
+				auto refusedGateRow = app.persistence.loadTasks().find!(row => row.tid == createdTid).front;
+				assert(refusedGateRow.status == "failed" && refusedGateRow.resultText == reportBeforeRefusal
+					&& refusedGateRow.failureText == "gate send refused");
 				assert(task.history.lastEventContents().canFind("Failed to request missing outputs"));
 				assertClose();
 				assert(yieldWakes == 1);
@@ -2065,6 +2096,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				seal("follow-up", itemId);
 				drainNextTicks();
 				assert(old.sendCalls == 2 && task.outbox.length == 1);
+				const reportBeforeQueuedRefusal = task.resultText;
 				old.reject(1, "gate send refused");
 				drainNextTicks();
 				assert(task.status == TaskStatus.failed && task.failureText.canFind("gate send refused"));
@@ -2073,10 +2105,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assertClose();
 				void assertGateFailure()
 				{
-					assert(task.status == TaskStatus.failed && task.resultText == "gate send refused");
+					assert(task.status == TaskStatus.failed && task.resultText == reportBeforeQueuedRefusal
+						&& task.failureText == "gate send refused");
 					assert(app.persistence.loadTasks().count!(row =>
 						row.tid == createdTid && row.status == TaskStatus.failed
-						&& row.resultText == "gate send refused") == 1);
+						&& row.resultText == reportBeforeQueuedRefusal && row.failureText == "gate send refused") == 1);
 				}
 				assertGateFailure();
 				result();
@@ -2971,7 +3004,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			if (batchDuringConsumerExit)
 			{
 				assert(task.processQueue.deadPending && latestSession is old);
-				fixture.app.tasks[batchChildTid].resultText = batchResult;
+				fixture.app.tasks[batchChildTid].recordFailure(batchResult, "Task failed");
 				fixture.app.taskLifecycle.transitionTask(batchChildTid, TaskStatus.active,
 					TaskStatus.failed, TaskNotificationChange.preserve);
 				assert(backend.recordChildTerminal(batchChildTid));
@@ -3243,7 +3276,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			old.deliverServerExit(0);
 			drainNextTicks();
 			assert(codexAgent.failedLaunchAttempts == 1 && latestSession is old);
-			assert(task.status == TaskStatus.failed && task.resultText == "replacement launch failed");
+			assert(task.status == TaskStatus.failed && task.failureText == "replacement launch failed");
 			assertReturned("first queued prompt\n\nsecond queued prompt");
 			return;
 		}
@@ -4595,6 +4628,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		hasLiveBatchOwner: &app.workflowTools.hasLiveBatchOwner,
 		hasPendingChildQuestion: &app.workflowTools.hasPendingChildQuestion,
 		sendPendingChildAnswerReminder: &app.workflowTools.sendPendingChildAnswerReminder,
+		persistFailureText: &app.persistence.setFailureText,
 		persistResultText: &app.persistence.setResultText,
 		persistYieldedOutcome: &app.persistence.setYieldedOutcome,
 		resetHistoryWatermarkOnly: &app.historyLineage.resetHistoryWatermarkOnly,
@@ -4787,12 +4821,13 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 			break;
 	}
 	auto report = resultBeforeRefusal ? "parallel result" : "main report";
-	auto expected = report ~ "\n\nNote added after a pre-yield check: " ~ reason;
+
 	void assertFailedOutcome()
 	{
-		assert(task.status == TaskStatus.failed && task.resultText == expected);
+		assert(task.status == TaskStatus.failed && task.resultText == report && task.failureText == reason);
 		auto rows = app.persistence.loadTasks().find!(row => row.tid == child);
-		assert(!rows.empty && rows.front.status == "failed" && rows.front.resultText == expected);
+		assert(!rows.empty && rows.front.status == "failed" && rows.front.resultText == report
+			&& rows.front.failureText == reason);
 		size_t diagnostics;
 		foreach (ref const(Data) entry; task.history)
 		{
@@ -4807,7 +4842,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		assert(results.length == 1 && app.persistence.loadTaskDeps().length == 0);
 		auto outcomes = parseRecoveredBatchResults(results[0]);
 		assert(outcomes.length == 1 && outcomes[0].tid == child && outcomes[0].status == "error"
-			&& outcomes[0].summary == expected);
+			&& outcomes[0].summary == report && outcomes[0].error == reason);
 	}
 	assert(fixture.session.sendCalls == 0);
 	assertFailedOutcome();
@@ -4866,7 +4901,7 @@ version (unittest) package(cydo.server) void assertLateBrowserReceipt(bool exits
 	{
 		task.relationType = "subtask";
 		task.status = TaskStatus.completed;
-		app.persistence.setLifecycleStatus(tid, task.status, "");
+		app.persistence.setLifecycleStatus(tid, task.status, "", null);
 	}
 	enum prompt = "late receipt";
 	app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, tid, prompt, nonce)));
@@ -5308,6 +5343,7 @@ version (unittest) package(cydo.server) void testRemovedAgentFirstMessage(bool b
 		app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, true,
 			TaskSessionRunnerHost(
 				transitionTaskFrom: &app.transitionTask,
+				persistFailureText: &app.persistence.setFailureText,
 				persistResultText: &app.persistence.setResultText,
 				recordChildTerminal: &app.workflowTools.recordChildTerminal,
 				appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
@@ -5600,6 +5636,7 @@ version (unittest) private TaskSessionRunner reconfigureForResumeStart(GatedSubm
 		transitionTaskFrom: &app.transitionTask,
 		resetHistoryWatermarkOnly: (int) {},
 		appendTaskDiagnostic: (int tid, string subject, string body) {},
+		persistFailureText: (int tid, string failureText) {},
 		persistResultText: (int, string) {},
 	);
 	configureControllableSessionHost(host, agent);

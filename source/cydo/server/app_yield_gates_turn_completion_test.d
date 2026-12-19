@@ -482,6 +482,7 @@ unittest
 					taskAgent: &fixture.app.taskAgent,
 					getTask: (int tid) => tid in app.tasks,
 					hasLiveBatchOwner: &app.workflowTools.hasLiveBatchOwner,
+					persistFailureText: &app.persistence.setFailureText,
 					persistResultText: &app.persistence.setResultText,
 					persistYieldedOutcome: &app.persistence.setYieldedOutcome,
 					transitionTaskFrom: &app.transitionTask,
@@ -517,10 +518,15 @@ unittest
 				}
 				else
 				{
-					auto summary = "main report\n\nNote added after a pre-yield check: " ~ error.msg;
-					assert(td.status == TaskStatus.failed && td.resultText == summary);
+					import cydo.mcp.payloads : TaskResult;
+
+					assert(td.status == TaskStatus.failed && td.resultText == "main report" && td.failureText == error.msg);
 					assert(td.history.lastEventContents().canFind(retryFailure));
-					assert(app.persistence.loadTaskDeps()[0].results[0].length > 0);
+					auto row = app.persistence.loadTasks()[0];
+					assert(row.tid == fixture.tid && row.status == "failed"
+						&& row.resultText == "main report" && row.failureText == error.msg);
+					auto result = app.persistence.loadTaskDeps()[0].results[0].jsonParse!TaskResult;
+					assert(result.summary == "main report" && result.error == error.msg);
 				}
 			}
 			if (!initial)
@@ -3865,7 +3871,7 @@ unittest
 		{
 			app.tasks[tid].status = TaskStatus.active;
 			app.tasks[tid].agentName = "test";
-			app.persistence.setLifecycleStatus(tid, TaskStatus.active, "");
+			app.persistence.setLifecycleStatus(tid, TaskStatus.active, "", null);
 		}
 		auto session = new FailedScopeKillSession;
 		auto agent = app.taskAgent(&app.tasks[root]).require();
@@ -3954,7 +3960,7 @@ unittest
 		member.agentName = "test";
 		member.taskType = "caller";
 		member.status = TaskStatus.alive;
-		app.persistence.setLifecycleStatus(tid, member.status, "");
+		app.persistence.setLifecycleStatus(tid, member.status, "", null);
 
 		auto agent = app.taskAgent(member).require();
 		auto host = TaskSessionRunnerHost(
@@ -4005,7 +4011,7 @@ unittest
 				assert(prompt == "Start a review");
 				started ~= id;
 				app.tasks[id].status = TaskStatus.active;
-				app.persistence.setLifecycleStatus(id, TaskStatus.active, "");
+				app.persistence.setLifecycleStatus(id, TaskStatus.active, "", null);
 				return resolve(SubmissionOutcome());
 			},
 			singletonForTask: (int id, string name) {
