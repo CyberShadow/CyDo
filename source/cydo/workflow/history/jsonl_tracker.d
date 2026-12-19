@@ -1344,7 +1344,11 @@ struct JsonlTracker
 		{
 			auto identity = jsonParse!Identity(event.translated);
 			if (identity.type != "agent/context" || !order.isPublished(identity.uuid))
+			{
+				// Published events outlive the transcript read buffer.
+				event.raw = event.raw.idup;
 				events[count++] = event;
+			}
 		}
 		events = events[0 .. count];
 		if (onClaudeTranscriptRow !is null && (delivered || events.length))
@@ -4597,6 +4601,25 @@ version (unittest)
 		bool[string] inactiveUuids;
 	}
 
+	private void assertOwnedPublishedRaw(string row, const(TranslatedEvent)[] events)
+	{
+		import core.memory : GC;
+		import cydo.foundation.testing.ownership : assertDetachedSlices;
+
+		foreach (ref event; events)
+		{
+			auto block = GC.query(event.raw.ptr);
+			assert(block.base !is null, "published Claude raw must be GC-owned");
+			// Large arrays can start after the GC allocation's array header.
+			auto allocation = (cast(const(ubyte)*) block.base)[0 .. block.size];
+			assertDetachedSlices(allocation, cast(const(void)[]) row);
+			assert(event.raw.ptr - cast(const(char)*) block.base <= 16,
+				"published Claude raw starts inside a larger allocation");
+			assert(block.size < 2 * event.raw.length + 4096,
+				"published Claude raw retains a larger allocation");
+		}
+	}
+
 	private ClaudeRewindRun runClaudeRewind(const(string)[] rows, size_t split,
 		ClaudeRewindCompletion completion, bool expectBoundaryState, bool reconcileAfterDelivery = true,
 		bool diskAhead = false, bool splitMarkers = true, bool everyPrefix = false,
@@ -4679,6 +4702,7 @@ version (unittest)
 				publishOwners(row);
 		const(void)[][const(void)*] transcriptBuffers;
 		tracker.onClaudeTranscriptRow = (int tid, string row, TranslatedEvent[] events) {
+			assertOwnedPublishedRaw(row, events);
 			// A delivered row exposes the backing allocation of an internal read.
 			auto block = GC.query(row.ptr);
 			if (block.base !is null && block.base !in transcriptBuffers)
@@ -4887,6 +4911,115 @@ version (unittest)
 			ClaudeContextKey("child", "message", "u3")]);
 		assert(run.published == run.replayed, "deferred attachment from the abandoned turn was published");
 	}
+}
+
+@("Claude feed publishes context raw that does not retain the transcript read")
+unittest
+{
+	import core.memory : GC;
+	import std.file : append, write;
+	import std.json : parseJSON;
+	import ae.sys.data : Data;
+	import cydo.domain.storage.persistence : LoadedHistory;
+	import cydo.foundation.testing.ownership : assertDetachedSlices;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+
+	enum tid = 1;
+	enum prompt = rewindSetupRows[1];
+	enum baseline = prompt ~ "\n";
+	enum bound = `{"type":"attachment","uuid":"bound","parentUuid":"u1",` ~ rewindAttachment ~ "}";
+	enum malformed = `{"type":"attachment","uuid":"bad","parentUuid":"u1","timestamp":"bogus","attachment":{"type":"hook_success"}}`;
+	enum deferred = rewindSetupRows[4];
+	enum setup = rewindSetupRows[5];
+	enum reconciled = `{"type":"attachment","uuid":"exit","parentUuid":"u2",` ~ rewindAttachment ~ "}";
+	enum rewind = `{"type":"last-prompt","leafUuid":"u1","rewound":true,"cutUuid":"u2"}`;
+	enum prefixAttachment = `{"type":"attachment","uuid":"prefix","parentUuid":"u1",` ~ rewindAttachment ~ "}";
+
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	write(path, baseline ~ bound ~ "\n" ~ malformed ~ "\n" ~ deferred ~ "\n" ~ setup ~ "\n");
+	auto task = TaskData(tid, "", "");
+	task.history.reset(Watermark.atBytes(baseline.length));
+	task.history.load((ulong) => LoadedHistory.init);
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	tracker.onHistoryError = (int, string body) { assert(false, body); };
+	auto agent = new ClaudeCodeAgent;
+	setTestLiveContext(tracker, tid, agent, true);
+	tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
+		HistoryAccess(agent, tracker.liveContexts[tid].profile, "session", path));
+	tracker.resolveLiveHistoryWatch = (int) => LiveHistoryWatchResolution.target(
+		LiveHistoryWatchTarget(tracker.liveContexts[tid], path));
+
+	HistoryEventPipelineHost host;
+	host.getTask = tracker.getTask;
+	host.sendToSubscribed = (int, Data, Nullable!ulong, scope void delegate()) {};
+	auto pipeline = new HistoryEventPipeline(host);
+	void publishPrompt(string row)
+	{
+		auto replay = agent.createHistoryReplay();
+		foreach (event; replay.translateHistoryLine(row, 1) ~ replay.finishHistoryReplay())
+			pipeline.appendAndBroadcastTaskEvent(tid, event);
+	}
+
+	string[] sourceRows, rawRows, eventTypes;
+	const(void)[][const(void)*] transcriptBuffers;
+	tracker.onClaudeTranscriptRow = (int taskId, string row, TranslatedEvent[] events) {
+		auto block = GC.query(row.ptr);
+		assert(block.base !is null, "expected a GC-backed transcript read");
+		transcriptBuffers[block.base] = (cast(const(ubyte)*) block.base)[0 .. block.size];
+		assertOwnedPublishedRaw(row, events);
+		foreach (event; events)
+		{
+			sourceRows ~= row;
+			rawRows ~= event.raw;
+			eventTypes ~= parseJSON(event.translated)["type"].str;
+			pipeline.appendAndBroadcastTaskEvent(taskId, event);
+		}
+	};
+
+	void checkStoredRaw(string[] expected)
+	{
+		string[] stored;
+		foreach (i; 0 .. task.history.length)
+		{
+			auto raw = task.history.rawAt(i);
+			assert(GC.addrOf(raw.ptr) !in transcriptBuffers, "stored raw retains a transcript read");
+			// Prompt events come from the separate replay used to establish owners.
+			if (raw != prompt && raw != setup)
+				stored ~= raw;
+		}
+		assert(stored == expected);
+	}
+
+	tracker.startJsonlWatch(tid);
+	assert(sourceRows == [bound, malformed, setup]);
+	assert(rawRows == [bound, malformed, deferred]);
+	assert(eventTypes == ["agent/context", "agent/unrecognized", "agent/context"]);
+	// The tracker knows the owners from the transcript. The pipeline holds
+	// their context until the corresponding prompt events have arrived.
+	checkStoredRaw([malformed]);
+	assertDetachedSlices(task.history.contextOrder, transcriptBuffers.values);
+	publishPrompt(prompt);
+	publishPrompt(setup);
+
+	append(path, reconciled ~ "\n");
+	tracker.finalReconcileJsonlIfPresent(tid);
+	assert(sourceRows[$ - 1] == reconciled);
+	assert(rawRows == [bound, malformed, deferred, reconciled]);
+	checkStoredRaw([malformed, bound, deferred, reconciled]);
+	assertDetachedSlices(task.history.contextOrder, transcriptBuffers.values);
+
+	task.history.reset(Watermark.atBytes(baseline.length));
+	task.history.load((ulong) => LoadedHistory.init);
+	publishPrompt(prompt);
+	auto prefix = (baseline ~ setup ~ "\n" ~ rewind ~ "\n" ~ prefixAttachment ~ "\n").idup;
+	tracker.attachClaudeRewindPrefix(tid, prefix);
+	assert(sourceRows[$ - 1] == prefixAttachment);
+	assert(rawRows == [bound, malformed, deferred, reconciled, prefixAttachment]);
+	checkStoredRaw([prefixAttachment]);
+	assertDetachedSlices(task.history.contextOrder, transcriptBuffers.values);
 }
 
 @("A-T1 Claude exit reconciliation drops abandoned deferred context")
