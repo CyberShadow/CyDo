@@ -8,6 +8,7 @@ import cydo.domain.task_types.definition : ContinuationDef, CreatableEntryPointD
 	OutputType, SingletonAudience, SingletonDef, TaskTypeDef, TaskTypesFile,
 	UserEntryPointDef, WorktreeMode,
 	byName, loadTaskTypes;
+import cydo.foundation.platform.features : Platform, currentPlatform;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, loadConfig,
 	CpuLimitsConfig, GitIdentityConfig, HistoryUiConfig, LimitsConfig, MemoryLimitsConfig, ModelSpecFields, PathMode,
 	PermissionsConfig, ProcessLimitsConfig, ProjectDiscoveryConfig, SandboxConfig, SidebarUiConfig, SwapLimitsConfig,
@@ -67,7 +68,8 @@ private string quoteYamlScalar(string value)
 }
 
 /// Render the authored configuration with the selected workspace roots.
-string renderInitConfig(DetectedWorkspace[] workspaces, string source = configTemplate)
+string renderInitConfig(DetectedWorkspace[] workspaces, string source = configTemplate,
+	Platform platform = currentPlatform)
 {
 	auto begin = source.indexOf(beginMarker);
 	auto end = source.indexOf(endMarker);
@@ -84,12 +86,20 @@ string renderInitConfig(DetectedWorkspace[] workspaces, string source = configTe
 		&& source[end + endMarker.length] == '\n',
 		"config template markers must each occupy one complete line");
 	auto contentStart = begin + beginMarker.length;
-	string settings;
+	string settings = "\n";
+	if (platform == Platform.windows)
+		settings ~= "## Sandbox isolation is Linux-only. Enabling it on Windows fails at startup.\n"
+			~ "sandbox:\n"
+			~ "  isolate_filesystem: false\n"
+			~ "  isolate_processes: false\n"
+			~ "  isolate_environment: false\n\n"
+			~ "## Codex is the supported agent driver on Windows.\n"
+			~ "default_agent: codex\n\n";
 	if (workspaces.length == 0)
-		settings = "\nworkspaces: {}\n";
+		settings ~= "workspaces: {}\n";
 	else
 	{
-		settings = "\nworkspaces:\n";
+		settings ~= "workspaces:\n";
 		foreach (workspace; workspaces)
 			settings ~= "  " ~ quoteYamlScalar(workspace.name) ~ ":\n"
 				~ "    root: " ~ quoteYamlScalar(workspace.root) ~ "\n";
@@ -852,8 +862,14 @@ private void resetInitializeTestDir(string path)
 
 unittest
 {
-	auto empty = renderInitConfig([]);
+	import std.array : replace;
+
+	auto empty = renderInitConfig([], configTemplate, Platform.linux);
 	assert(empty == configTemplate);
+	auto populated = renderInitConfig([DetectedWorkspace("example", "/projects/example")],
+		configTemplate, Platform.linux);
+	assert(populated == configTemplate.replace(beginMarker ~ "\nworkspaces: {}\n",
+		beginMarker ~ "\nworkspaces:\n  \"example\":\n    root: \"/projects/example\"\n"));
 	enum syntax = " # : \" \\ \\n";
 	enum lineBreaks = "\r\n\u0085\u2028\u2029";
 	enum controls = "\x00\t\x1F\x7F\u0080\u0084\u0086\u009F";
@@ -884,6 +900,37 @@ unittest
 	assertThrown!Exception(renderInitConfig([], "x " ~ beginMarker ~ "\n" ~ endMarker ~ "\n"));
 	assertThrown!Exception(renderInitConfig([], beginMarker ~ " suffix\n" ~ endMarker ~ "\n"));
 	assertThrown!Exception(renderInitConfig([], beginMarker ~ "\n" ~ endMarker ~ " suffix\n"));
+}
+
+unittest // Windows init inserts its platform settings before the workspace mapping.
+{
+	import std.array : replace;
+
+	enum windowsSettings =
+		"## Sandbox isolation is Linux-only. Enabling it on Windows fails at startup.\n"
+		~ "sandbox:\n"
+		~ "  isolate_filesystem: false\n"
+		~ "  isolate_processes: false\n"
+		~ "  isolate_environment: false\n\n"
+		~ "## Codex is the supported agent driver on Windows.\n"
+		~ "default_agent: codex\n\n";
+	auto rendered = renderInitConfig([], configTemplate, Platform.windows);
+	assert(rendered == configTemplate.replace(beginMarker ~ "\nworkspaces: {}\n",
+		beginMarker ~ "\n" ~ windowsSettings ~ "workspaces: {}\n"));
+}
+
+unittest // The generated config loads and resolves with Windows feature validation.
+{
+	import cydo.server.config_resolution : resolveConfig;
+
+	auto scratch = TestDir("cydo-init-windows");
+	auto configDir = scratch.sub("config");
+	auto homeEnv = ScopedEnv(["HOME": scratch.path]);
+	write(configPath(configDir), renderInitConfig([], configTemplate, Platform.windows));
+
+	auto config = loadConfig(configDir);
+	resolveConfig(config, Platform.windows);
+	assert(config.default_agent == "codex");
 }
 
 unittest

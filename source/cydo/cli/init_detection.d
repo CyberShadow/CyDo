@@ -4,6 +4,7 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir, initTest
 
 import std.algorithm : sort;
 import std.array : array;
+import std.conv : to;
 import std.exception : ErrnoException, enforce;
 import std.file : FileException, exists, getcwd, isDir, tempDir;
 import std.path : baseName, isAbsolute;
@@ -14,6 +15,7 @@ import core.stdc.errno : ENOENT, ENOTDIR;
 import cydo.agent.resolver : createAgentByDriver;
 import cydo.cli.open_matching : pathIsUnderRoot;
 import cydo.domain.tasks.model : ProjectRepoResolution, resolveProjectRepo;
+import cydo.foundation.platform.features : Platform, currentPlatform, registeredDriverFeature, supportsFeature;
 import cydo.foundation.platform.path : canonicalProjectPath;
 import cydo.runtime.config : AgentDriver;
 import cydo.runtime.config.paths : configPath;
@@ -28,7 +30,8 @@ struct DetectedWorkspace
 }
 
 /// Detect Git workspaces from the invocation directory and native histories.
-DetectedWorkspace[] detectInitWorkspaces(string configDir, string systemTempDir)
+DetectedWorkspace[] detectInitWorkspaces(string configDir, string systemTempDir,
+	Platform platform = currentPlatform)
 {
 	auto sandbox = ResolvedSandbox.init;
 	auto homeValue = effectiveChildEnvValue(sandbox, "HOME");
@@ -45,8 +48,11 @@ DetectedWorkspace[] detectInitWorkspaces(string configDir, string systemTempDir)
 	auto systemTemp = canonicalProjectPath(systemTempDir);
 
 	NativeHistoryProfile[] profiles;
+	// Filter the init discovery driver set through platform support.
 	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
 	{
+		if (!supportsFeature(registeredDriverFeature(to!string(driver)).get, platform))
+			continue;
 		auto agent = createAgentByDriver(driver);
 		auto rule = agent.nativeHistoryRule;
 		profiles ~= resolveNativeHistoryProfile(sandbox, rule);
@@ -540,6 +546,10 @@ version (unittest)
 			DetectedWorkspace("claude-default", claudeRepo),
 			DetectedWorkspace("codex-default", codexRepo),
 			DetectedWorkspace("copilot-default", copilotRepo),
+			DetectedWorkspace("invocation", invocationRepo),
+		]);
+		assert(detectInitWorkspaces(buildPath(root, "config"), systemTemp, Platform.windows) == [
+			DetectedWorkspace("codex-default", codexRepo),
 			DetectedWorkspace("invocation", invocationRepo),
 		]);
 		ResolvedSandbox sandbox;
