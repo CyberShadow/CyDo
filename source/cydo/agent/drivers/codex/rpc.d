@@ -496,11 +496,13 @@ struct TokenUsageUpdatedParams
 struct TokenUsagePayload
 {
 	@JSONOptional TokenUsageBreakdown last;
+	@JSONOptional Nullable!int modelContextWindow;
 }
 
 @JSONPartial
 struct TokenUsageBreakdown
 {
+	@JSONOptional int totalTokens;
 	@JSONOptional int inputTokens;
 	@JSONOptional int outputTokens;
 }

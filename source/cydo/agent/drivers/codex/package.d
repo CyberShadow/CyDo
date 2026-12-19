@@ -63,7 +63,7 @@ public import cydo.agent.drivers.codex.rollout;
 public import cydo.agent.drivers.codex.rpc;
 public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
-	ItemPermissionEvent, ItemPermissionStage, ProcessStderrEvent, TaskCapabilities,
+	ItemPermissionEvent, ItemPermissionStage, ProcessStderrEvent, SessionContextUsageEvent, TaskCapabilities,
 	TaskResourceKind, TranslatedEvent, UsageInfo;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, ActiveTurnInput, NoActiveTurn, AgentSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection, NativeHistoryMutationSession, InputState, InputStateObserver;
@@ -3963,6 +3963,15 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 	{
 		if (!admitsTurnEvent(params.turnId, TurnScope.usage))
 			return;
+		if (ownerKind_ == RouteOwnerKind.task)
+		{
+			SessionContextUsageEvent event;
+			if (params.tokenUsage.last.totalTokens > 0)
+				event.used_tokens = params.tokenUsage.last.totalTokens;
+			if (params.tokenUsage.modelContextWindow.get(0) > 0)
+				event.context_window = params.tokenUsage.modelContextWindow;
+			output_.publish(TranslatedEvent(toJson(event), rawNotification));
+		}
 		if (!openRowTurn_.length || openRowTurn_ != params.turnId)
 			return;
 
@@ -6689,7 +6698,7 @@ unittest
 
 	// What the two sides legitimately do not share is taken out of both:
 	// - session/init: a session reports its own when it starts the thread;
-	// - session/status and turn/working: transient live state;
+	// - session/status, session/context_usage and turn/working: transient live state;
 	// - how an item's text arrives: a session's item starts empty and
 	//   grows by deltas, a history item is complete. Each item is given the
 	//   text it ends up with (see `finalItemTexts`);
@@ -6697,7 +6706,7 @@ unittest
 	//   response, which the history does not record. Token usage likewise.
 	// A session reports the end of a turn with its turn/result, and the
 	// pipeline puts that boundary on the turn's last turn/stop; so is it here.
-	JSONValue[] comparable(TranslatedEvent[] events)
+	JSONValue[] comparable(TranslatedEvent[] events, bool isLive = false)
 	{
 		auto texts = finalItemTexts(events);
 		JSONValue[] result;
@@ -6706,6 +6715,11 @@ unittest
 		{
 			auto json = parseJSON(event.translated);
 			auto type = json["type"].str;
+			if (type == "session/context_usage")
+			{
+				assert(isLive, "Replayed history contained context usage");
+				continue;
+			}
 			if (type == "session/init" || type == "session/status" || type == "turn/working" || type == "item/delta")
 				continue;
 			if (type == "item/started" && json["item_type"].str != "user_message")
@@ -6815,7 +6829,7 @@ unittest
 
 	auto replay = translateThreadHistory(thread, turns, [bootstrap] ~ items, "SYSTEM");
 
-	auto liveEvents = comparable(live);
+	auto liveEvents = comparable(live, true);
 	auto replayEvents = comparable(replay);
 	// Ten user messages, a compaction, twelve content items (five with
 	// tool results), six turn stops, and nine turn results.
@@ -11690,6 +11704,40 @@ unittest
 	assert(f.staleHistory["child"] == 1);
 }
 
+@("Codex publishes routed context usage without an open assistant row")
+unittest
+{
+	auto f = new CodexChildRouteFixture("owner");
+	f.status("owner", "active");
+	replayCodexStart(f, "owner", "t", "t");
+	auto before = f.output.get("owner", null).length;
+
+	string push(string thread, string window)
+	{
+		auto raw = `{"method":"thread/tokenUsage/updated","params":{"threadId":"` ~ thread
+			~ `","turnId":"t","tokenUsage":{"total":{"totalTokens":7000},"last":{"totalTokens":4200},`
+			~ `"modelContextWindow":` ~ window ~ `}}}`;
+		f.connection.receiveNotification(raw);
+		return raw;
+	}
+
+	auto raw = push("owner", "258400");
+	auto events = f.output["owner"];
+	assert(events.length == before + 1 && events[$ - 1].raw == raw);
+	auto usage = translatedEventAs!SessionContextUsageEvent(events[$ - 1].translated);
+	assert(usage.used_tokens.get == 4200 && usage.context_window.get == 258400);
+	assert(usage.auto_compact_tokens.isNull);
+
+	raw = push("owner", "null");
+	events = f.output["owner"];
+	assert(events.length == before + 2 && events[$ - 1].raw == raw);
+	usage = translatedEventAs!SessionContextUsageEvent(events[$ - 1].translated);
+	assert(usage.used_tokens.get == 4200 && usage.context_window.isNull);
+
+	push("foreign", "258400");
+	assert(f.output["owner"].length == before + 2 && "foreign" !in f.output);
+}
+
 @("Child item and usage notifications require a turn ID")
 unittest
 {
@@ -12826,11 +12874,13 @@ version (unittest) private void checkLateCodexStartSplitsSuccessor(string thread
 		order ~= head.item_id.length ? head.type ~ " " ~ head.item_id : head.type;
 	}
 	auto working = thread == "owner" ? ["turn/working"] : null;
+	auto context = thread == "owner" ? ["session/context_usage"] : null;
 	assert(order == working ~ ["item/started a1", "turn/stop"] ~ working ~ [
 		"item/started b1", "turn/stop", "item/started a2", "item/delta a2",
-		"turn/stop", "item/started b2", "turn/stop", "turn/result",
-	], to!string(order));
-	assert(events[$ - 7].raw == lateLine && events[$ - 6].raw == lateLine);
+		"turn/stop", "item/started b2",
+	] ~ context ~ ["turn/stop", "turn/result"], to!string(order));
+	auto late = events.length - context.length - 7;
+	assert(events[late].raw == lateLine && events[late + 1].raw == lateLine);
 	assert(jsonParse!SO(events[$ - 2].raw)["method"].toJson() == `"thread/tokenUsage/updated"`);
 	// The history pipeline attaches the result's boundary to the preceding stop.
 	assert(events[$ - 1].turnBoundary.anchor == "through:B");
@@ -12888,7 +12938,7 @@ unittest
 			assert(event.turnBoundary.anchor.length == 0);
 		}
 		auto duringSuccessor = lateStop
-			? ["item/started b1", "turn/stop", "item/started a2", "turn/stop"] : null;
+			? ["item/started b1", "turn/stop", "item/started a2", "session/context_usage", "turn/stop"] : null;
 		assert(order == ["turn/working", "item/started a1", "turn/stop", "turn/working"]
 			~ duringSuccessor ~ ["turn/result"], to!string(order));
 		assert(assistantRows(events) == (lateStop ? [["a1"], ["b1"], ["a2"]] : [["a1"]]));

@@ -134,6 +134,8 @@ test.describe("desktop task details", () => {
       16,
     );
     await expectAlignedButtons(header, [compact]);
+    // strengthen: show the context-window meter before Compact
+    await expect(header.getByText(/\d+% · .+ \/ .+/)).toBeVisible();
 
     await compact.click();
     await expect(panel).toBeHidden();

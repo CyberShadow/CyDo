@@ -362,7 +362,6 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 		return DriverHistory(prefix, 0);
 	}
 
-	version (unittest) int contextUsedForTest() { return translator.contextUsed; }
 
 	void handleSessionUpdate(const ref AcpSessionUpdate update, string raw)
 	{

@@ -25,6 +25,15 @@ function turnResults(client: HarnessClient, tid: number, cursor = 0) {
   );
 }
 
+function latestUsageFrame(client: HarnessClient, tid: number, cursor: number) {
+  return taskFrames(client, tid, cursor)
+    .filter(
+      (frame) =>
+        "event" in frame && frame.event.type === "session/context_usage",
+    )
+    .at(-1);
+}
+
 function waitForUsage(client: HarnessClient, tid: number, after: number) {
   return client.waitFor(`context usage after sequence ${after}`, () => {
     const usage = client.tasks.get(tid)?.contextUsage;
@@ -48,33 +57,84 @@ async function assertNativeUsage(
   assert.equal(native?.response?.response?.totalTokens, usedTokens);
 }
 
-// Units 2–4 add the other agents.
+async function assertNativePush(
+  backend: TestBackend,
+  agentType: "codex" | "agy",
+  tid: number,
+  seq: number,
+  usedTokens: number,
+  contextWindow: number,
+) {
+  if (agentType === "codex") {
+    const native = (await rawSource(backend, tid, seq)) as {
+      method: string;
+      params: {
+        tokenUsage: {
+          last: { totalTokens: number };
+          modelContextWindow: number;
+        };
+      };
+    };
+    assert.equal(native.method, "thread/tokenUsage/updated");
+    assert.equal(native.params.tokenUsage.last.totalTokens, usedTokens);
+    assert.equal(native.params.tokenUsage.modelContextWindow, contextWindow);
+  } else {
+    const native = (await rawSource(backend, tid, seq)) as {
+      method: string;
+      params: { update: { sessionUpdate: string; used: number; size: number } };
+    };
+    assert.equal(native.method, "session/update");
+    assert.equal(native.params.update.sessionUpdate, "usage_update");
+    assert.equal(native.params.update.used, usedTokens);
+    assert.equal(native.params.update.size, contextWindow);
+  }
+}
+
+// These agents publish native context usage. Copilot, Pi, and OpenCode are covered by later units.
 harnessTest(
   "reports native context usage after the first turn",
-  claudeOnly,
+  {
+    only: ["claude", "codex", "agy"],
+    because: "These are the agents with context-usage producers in this unit",
+  },
   async ({ client, agentType, backend }) => {
     const tid = await startIdleTask(client, agentType);
     const result = await client.waitForOne("first turn result", () =>
       turnResults(client, tid),
     );
     const { usedTokens, contextWindow, autoCompactTokens, seq } =
-      await waitForUsage(client, tid, result.seq);
+      await waitForUsage(client, tid, agentType === "claude" ? result.seq : 0);
     assert.ok(usedTokens > 0);
     assert.ok(contextWindow > 0);
-    assert.ok(
-      autoCompactTokens !== undefined &&
-        autoCompactTokens > 0 &&
-        autoCompactTokens < contextWindow,
-    );
-
-    await assertNativeUsage(backend, tid, seq, usedTokens);
+    if (agentType === "claude") {
+      assert.ok(
+        autoCompactTokens !== undefined &&
+          autoCompactTokens > 0 &&
+          autoCompactTokens < contextWindow,
+      );
+      await assertNativeUsage(backend, tid, seq, usedTokens);
+    } else {
+      assert.equal(autoCompactTokens, undefined);
+      assert.ok(agentType === "codex" || agentType === "agy");
+      await assertNativePush(
+        backend,
+        agentType,
+        tid,
+        seq,
+        usedTokens,
+        contextWindow,
+      );
+    }
   },
 );
 
-// Units 2–4 add the other agents.
+// Claude queries after a result, while Codex and Antigravity push during the turn.
 harnessTest(
   "refreshes context usage after an immediate follow-up",
-  claudeOnly,
+  {
+    only: ["claude", "codex", "agy"],
+    because: "These are the agents with context-usage producers in this unit",
+  },
   async ({ client, agentType }) => {
     let cursor: number | undefined;
     client.onTaskEvent = (tid, event) => {
@@ -93,20 +153,37 @@ harnessTest(
     );
     assert.equal(result.event.is_error, false);
     await client.waitForTurnIdle(tid);
-    await waitForUsage(client, tid, result.seq);
+    if (agentType === "claude") {
+      await waitForUsage(client, tid, result.seq);
+    } else {
+      const latest = latestUsageFrame(client, tid, followUpCursor);
+      assert.ok(latest && "event" in latest && latest.seq !== undefined);
+      const usage = client.tasks.get(tid)?.contextUsage;
+      assert.ok(usage);
+      assert.equal(usage.seq, latest.seq);
+      assert.deepEqual(usage.event, latest.event);
+    }
   },
 );
 
-// Units 2–4 add the other agents.
+// Claude queries after Compact, and Codex pushes during its native compaction turn.
 harnessTest(
   "refreshes native context usage after manual compaction",
-  claudeOnly,
+  {
+    only: ["claude", "codex"],
+    because:
+      "Claude and Codex support manual compaction and report its context usage",
+  },
   async ({ client, agentType, backend }) => {
     const tid = await startIdleTask(client, agentType);
     const result = await client.waitForOne("turn before compaction", () =>
       turnResults(client, tid),
     );
-    await waitForUsage(client, tid, result.seq);
+    const before = await waitForUsage(
+      client,
+      tid,
+      agentType === "claude" ? result.seq : 0,
+    );
     await waitForCompactReady(client, tid, true);
 
     const cursor = client.frames.length;
@@ -121,19 +198,29 @@ harnessTest(
         .get(tid)
         ?.messages.some(({ type }) => type === "compact_boundary"),
     );
-    const { seq, usedTokens } = await waitForUsage(
-      client,
-      tid,
-      compactResult.seq,
-    );
-    await assertNativeUsage(backend, tid, seq, usedTokens);
+    if (agentType === "claude") {
+      const { seq, usedTokens } = await waitForUsage(
+        client,
+        tid,
+        compactResult.seq,
+      );
+      await assertNativeUsage(backend, tid, seq, usedTokens);
+    } else {
+      const usage = client.tasks.get(tid)?.contextUsage;
+      assert.ok(usage);
+      assert.notEqual(usage.usedTokens, before.usedTokens);
+    }
   },
 );
 
-// Units 2–4 add the other agents.
+// Codex and Antigravity have no native query, so the meter waits for the next push.
 harnessTest(
   "repopulates context usage on resume after a session file replay",
-  claudeOnly,
+  {
+    only: ["claude"],
+    because:
+      "Only Claude queries on resume in this unit. Codex and Antigravity wait for the next push",
+  },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
     const result = await client.waitForOne("turn before ending", () =>

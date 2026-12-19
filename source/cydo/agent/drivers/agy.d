@@ -118,9 +118,6 @@ package(cydo.agent) final class AgyUpdateTranslator
 	private RowTools rowTools_;
 	private string model_;
 	private string effort_;
-	private int contextUsed_;
-	private int contextSize_;
-	private JSONFragment[] usageSource_;
 	private bool replayMode_;
 	private bool replayHasAssistantOutput_;
 	private string turnResultText_;
@@ -136,8 +133,6 @@ package(cydo.agent) final class AgyUpdateTranslator
 	@property string effort() const { return effort_; }
 	@property void model(string value) { model_ = value; }
 	@property void effort(string value) { effort_ = value; }
-	@property int contextUsed() const { return contextUsed_; }
-	@property int contextSize() const { return contextSize_; }
 
 	private static bool isBareToolUpdate(const ref AcpSessionUpdate upd)
 	{
@@ -267,17 +262,6 @@ package(cydo.agent) final class AgyUpdateTranslator
 		return text;
 	}
 
-	string takeTurnRawSource(string response = null)
-	{
-		auto records = usageSource_;
-		usageSource_ = null;
-		if (records.length == 0)
-			return response;
-		if (response.length > 0)
-			records ~= JSONFragment(response);
-		return toJson(records);
-	}
-
 	/// Close any open streaming block and assistant row without emitting a
 	/// replay `turn/result` (used when a mid-prompt `user_message_chunk`
 	/// delimits rows on the live translator while the replay translator skips
@@ -298,7 +282,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 			replayHasAssistantOutput_ = false;
 			TurnResultEvent doneEv;
 			doneEv.subtype = "success";
-			out_ ~= TranslatedEvent(toJson(doneEv), takeTurnRawSource(), AbsTime.init, 0);
+			out_ ~= TranslatedEvent(toJson(doneEv), null);
 		}
 		return out_;
 	}
@@ -313,7 +297,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 			result.result = text;
 			result.num_turns = 1;
 		}
-		return events ~ TranslatedEvent(toJson(result), takeTurnRawSource());
+		return events ~ TranslatedEvent(toJson(result), null);
 	}
 
 	void endReplay()
@@ -359,14 +343,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 	{
 		if (isAgyMetadata(upd.sessionUpdate))
 		{
-			if (upd.sessionUpdate == "usage_update")
-			{
-				contextUsed_ = upd.used;
-				contextSize_ = upd.size;
-				usageSource_ ~= JSONFragment(rawJson);
-				if (rowTools_ == RowTools.called)
-					rowTools_ = RowTools.usageAfterCall;
-			}
+			if (upd.sessionUpdate == "usage_update" && rowTools_ == RowTools.called)
+				rowTools_ = RowTools.usageAfterCall;
 			return null;
 		}
 
@@ -1508,13 +1486,11 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			result.num_turns = 1;
 			result.result = translator_.takeTurnResultText();
 			result.usage = UsageInfo(pr.usage.inputTokens, pr.usage.outputTokens);
-			if (translator_.model.length > 0 && translator_.contextSize > 0)
+			if (translator_.model.length > 0)
 			{
 				ModelUsageInfo mu;
 				mu.input_tokens = pr.usage.inputTokens;
 				mu.output_tokens = pr.usage.outputTokens;
-				mu.extras["contextWindow"] = JSONFragment(toJson(translator_.contextSize));
-				mu.extras["contextUsed"] = JSONFragment(toJson(translator_.contextUsed));
 				result.model_usage[translator_.model] = mu;
 			}
 			result.stop_reason = pr.stopReason;
@@ -1523,7 +1499,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		}
 		if (subagents_ !is null && reply.kind != AcpReply.Kind.lost)
 			subagents_.settleAll(result);
-		output_.publish(TranslatedEvent(toJson(result), translator_.takeTurnRawSource(rawResponse), AbsTime.init, 0));
+		output_.publish(TranslatedEvent(toJson(result), rawResponse));
 
 		if (invalid !is null)
 			throw invalid;
@@ -2001,6 +1977,15 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 					: replayTranslator_.translate(upd, raw));
 			foreach (ev; translator_.translate(upd, raw))
 				output_.publish(ev);
+			if (upd.sessionUpdate == "usage_update")
+			{
+				SessionContextUsageEvent event;
+				if (upd.used > 0)
+					event.used_tokens = upd.used;
+				if (upd.size > 0)
+					event.context_window = upd.size;
+				output_.publish(TranslatedEvent(toJson(event), raw));
+			}
 			handleSubagentTool(server_.boundSessionId, upd, toolName, raw, true, resourceDiscovered);
 		}
 	}
@@ -2955,18 +2940,6 @@ unittest
 	assert(replayCmdComp.is_error && replayCmdRes.is_error);
 	assert(replayCmdRes.content.json == `"boom\n"`);
 	assert(replayCmdRes.tool_result.json == `{"exitCode":2}`);
-}
-
-@("AgyUpdateTranslator records context window usage from usage_update")
-unittest
-{
-	auto tr = new AgyUpdateTranslator();
-	enum usage = `{"sessionUpdate":"usage_update","used":4200,"size":1048576}`;
-	enum response = `{"jsonrpc":"2.0","id":9,"result":{"stopReason":"end_turn"}}`;
-	tr.translate(JSONFragment(usage));
-	assert(tr.contextUsed == 4200 && tr.contextSize == 1048576);
-	assert(tr.takeTurnRawSource(response) == "[" ~ usage ~ "," ~ response ~ "]");
-	assert(tr.takeTurnRawSource() is null);
 }
 
 @("AgyUpdateTranslator replays session/load user_message_chunk with is_replay")
@@ -5371,8 +5344,10 @@ unittest
 			{
 				auto results = f.published("turn/result");
 				assert(results.length == 1 && translatedEventAs!TurnResultEvent(results[0].translated).is_error);
-				assert(results[0].raw == "[" ~ usage ~ "]",
+				assert(results[0].raw is null,
 					format("Malformed prompt frame %s yielded raw source %s", corruption, results[0].raw));
+				auto context = f.published("session/context_usage");
+				assert(context.length == 1 && context[0].raw == usage);
 				auto diagnostics = f.published("cydo/task_diagnostic");
 				assert(diagnostics.length == 1 && diagnostics[0].raw == corruption);
 			}
@@ -5493,6 +5468,46 @@ unittest
 		f.finish();
 	}
 }
+@("Antigravity publishes main-session context usage with its own raw source")
+unittest
+{
+	auto dir = TestDir("agy-context-usage");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	f.start();
+	socketManager.loop();
+	f.reply(`{"sessionId":"X","configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}`);
+	f.session.sendMessage([ContentBlock("text", "run")]).ignoreResult();
+	socketManager.loop();
+
+	foreach (size; [0, 1048576])
+	{
+		auto raw = format(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"usage_update","used":4200,"size":%s}}}`, size);
+		auto before = f.published("session/context_usage").length;
+		f.conn.feed(raw);
+		auto events = f.published("session/context_usage");
+		assert(events.length == before + 1 && events[$ - 1].raw == raw);
+		auto usage = translatedEventAs!SessionContextUsageEvent(events[$ - 1].translated);
+		assert(usage.used_tokens.get == 4200);
+		assert(usage.context_window.isNull == (size == 0));
+		assert(usage.context_window.get(0) == size);
+		assert(usage.auto_compact_tokens.isNull);
+	}
+
+	enum reply = `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","usage":{"inputTokens":200,"outputTokens":30}}}`;
+	f.conn.feed(reply);
+	socketManager.loop();
+	auto results = f.published("turn/result");
+	assert(results.length == 1 && results[0].raw == reply);
+	auto result = translatedEventAs!TurnResultEvent(results[0].translated);
+	auto modelUsage = result.model_usage["gemini-4-neon"];
+	assert(modelUsage.input_tokens == 200 && modelUsage.output_tokens == 30);
+	assert("contextUsed" !in modelUsage.extras && "contextWindow" !in modelUsage.extras);
+
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
 @("Antigravity publishes per-pass stops live, in liveHistory, and on failed prompts with output")
 unittest
 {
@@ -7506,7 +7521,8 @@ unittest
 
 	replyAgyRoutePrompt(f);
 	feedAgyRouteUpdate(f, depthChild, `{"sessionUpdate":"usage_update","used":50,"size":1000}`);
-	assert((cast(AgySubagentRoute) child).contextUsedForTest() == 50);
+	assert(!childEvents.canFind!(e => translatedEventHead(e.translated).type == "session/context_usage"));
+	assert(f.published("session/context_usage").length == 0);
 	assert(f.session.alive && f.published("cydo/task_diagnostic").length == 0);
 	f.update(depthChild);
 	auto diagnostics = f.published("cydo/task_diagnostic");
