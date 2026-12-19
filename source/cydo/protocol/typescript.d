@@ -312,7 +312,7 @@ private template isDependencyEnum(T)
 
 alias DepStructs = Filter!(isDependencyStruct, allProtocolStructs);
 alias EmittedEnums = AliasSeq!(Filter!(isDependencyEnum, allProtocolEnums),
-	WsRequestType, DraftSaveTrigger, DraftOperation);
+	DraftSaveTrigger, DraftOperation);
 
 alias NonWireProtocolDecls = AliasSeq!(
 	TSType, WireSemantics, ProtocolRules, Description, TranslatedEventHead, TranslatedEvent, Base,

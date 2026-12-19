@@ -59,7 +59,7 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.binding : mcpToolDispatcher;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : CydoTools, CydoToolsImpl, LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
-import cydo.protocol : AgentDialogMessage, AgentDialogPayload, AgentDialogResponseRequest, AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
+import cydo.protocol : AgentDialogMessage, AgentDialogPayload, AgentDialogResponseRequest, AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage, WsRequestType;
 import cydo.protocol : AskUserQuestionPayload, PermissionPromptPayload;
 import cydo.protocol : AnswerResult, AskUserQuestionDraft, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
@@ -2095,31 +2095,27 @@ public:
 	string handlePermissionPromptResponse(WsMessage json)
 	{
 		enforce(json.tool_use_id.length > 0, "Permission response requires tool_use_id");
+		auto response = jsonParse!PermissionPromptResponse(jsonParse!string(json.content.json));
 		auto tid = json.tid;
 		auto queue = tid in permissionPromptQueues_;
 		if (queue is null || (*queue)[0].prompt.toolUseId != json.tool_use_id)
 			return "Permission prompt is no longer active";
 
 		PermissionDecision decision;
-		try
+		final switch (response.behavior)
 		{
-			auto response = jsonParse!PermissionPromptResponse(jsonParse!string(json.content.json));
-			final switch (response.behavior)
-			{
-			case PermissionPromptBehavior.allow:
-				decision = PermissionDecision(true);
-				break;
-			case PermissionPromptBehavior.deny:
-				decision = PermissionDecision(false, response.message.length ? response.message : "User denied permission");
-				break;
-			case PermissionPromptBehavior.allow_for_session:
-				enforce((*queue)[0].prompt.allowForSession, "Session approval is not offered");
-				decision = PermissionDecision(true, null, forSession: true);
-				break;
-			}
+		case PermissionPromptBehavior.allow:
+			decision = PermissionDecision(true);
+			break;
+		case PermissionPromptBehavior.deny:
+			decision = PermissionDecision(false, response.message.length ? response.message : "User denied permission");
+			break;
+		case PermissionPromptBehavior.allow_for_session:
+			decision = (*queue)[0].prompt.allowForSession
+				? PermissionDecision(true, null, forSession: true)
+				: PermissionDecision(false, "Invalid response");
+			break;
 		}
-		catch (Exception)
-			decision = PermissionDecision(false, "Invalid response");
 
 		settleHead(tid, decision);
 		return null;
@@ -9930,7 +9926,7 @@ private final class AskUserResponseTest
 	string respond(string content, string toolUseId)
 	{
 		WsMessage response;
-		response.type = "ask_user_response";
+		response.type = WsRequestType.ask_user_response;
 		response.tid = tid;
 		response.tool_use_id = toolUseId;
 		response.content = JSONFragment(toJson(content));
@@ -10234,7 +10230,7 @@ package(cydo) final class PermissionQueueTest
 	void respond(string id, string content = `{"behavior":"allow"}`, string expectedError = null)
 	{
 		WsMessage response;
-		response.type = "permission_prompt_response";
+		response.type = WsRequestType.permission_prompt_response;
 		response.tid = tid;
 		response.tool_use_id = id;
 		response.content = JSONFragment(toJson(content));
@@ -10244,7 +10240,7 @@ package(cydo) final class PermissionQueueTest
 	void cancelTimeout(string id)
 	{
 		WsMessage message;
-		message.type = "permission_prompt_cancel_timeout";
+		message.type = WsRequestType.permission_prompt_cancel_timeout;
 		message.tid = tid;
 		message.tool_use_id = id;
 		backend.handlePermissionPromptTimeoutCancel(message);
@@ -10296,26 +10292,42 @@ unittest // Session approval is forwarded for a prompt that offers it.
 	assert(t.clears == 1);
 }
 
-unittest // Invalid responses deny the head and advance the queue.
+unittest // Session approval is denied when the current prompt does not offer it.
 {
 	import ae.net.asockets : socketManager;
+
+	auto t = new PermissionQueueTest;
+	socketManager.loop();
+	t.respond("first", `{"behavior":"allow_for_session"}`);
+	socketManager.loop();
+	assert(t.decisions["first"] == makePermissionDenyJson("Invalid response"));
+	assert(t.shown == ["first", "second"]);
+}
+
+unittest // Invalid responses leave the head pending.
+{
+	import ae.net.asockets : socketManager;
+	import std.exception : assertThrown;
 
 	foreach (content; [
 		"{",
 		"{}",
 		`{"behavior":"allow","extra":true}`,
 		`{"behavior":"unknown","message":"declined"}`,
-		`{"behavior":"allow_for_session"}`,
 	])
 	{
 		auto t = new PermissionQueueTest;
 		socketManager.loop();
 		assert(t.shown == ["first"]);
 
-		t.respond("first", content);
+		assertThrown(t.respond("first", content));
 		socketManager.loop();
-		assert(t.decisions["first"] == makePermissionDenyJson("Invalid response"));
-		assert(("second" in t.decisions) is null);
+		assert(t.decisions.length == 0 && t.clears == 0);
+		assert(t.shown == ["first"] && t.replay() == ["first"]);
+
+		t.respond("first");
+		socketManager.loop();
+		assert(t.decisions["first"] == makePermissionAllowJson(`{"command":"echo first"}`));
 		assert(t.shown == ["first", "second"]);
 
 		t.respond("second");

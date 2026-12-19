@@ -336,11 +336,6 @@ final class SessionSteering
 		auto td = tid >= 0 ? host.getTask(tid) : null;
 		if (td is null)
 			return;
-		if (json.scope_.isNull)
-		{
-			host.reply(ws, Data(toJson(ErrorMessage("error", "Kill requires a scope", tid)).representation));
-			return;
-		}
 		string reason;
 		auto runner = host.taskSessionRunner();
 		auto snapshots = host.taskList.collectTaskUpdates(() {
@@ -768,10 +763,10 @@ unittest
 	auto socket = new TestClient;
 	scope (exit) socket.disconnect();
 
-	steering.unsendMessage(socket, WsMessage(type: "unsend_message", tid: 2));
+	steering.unsendMessage(socket, WsMessage(type: WsRequestType.unsend_message, tid: 2));
 	assert(socket.sent.length == 0);
 
-	steering.unsendMessage(socket, WsMessage(type: "unsend_message", tid: 1, correlation_id: "queued"));
+	steering.unsendMessage(socket, WsMessage(type: WsRequestType.unsend_message, tid: 1, correlation_id: "queued"));
 	assert(socket.sent.length == 1);
 	auto error = jsonParse!ErrorMessage(socket.sent[0]);
 	assert(error.type == "error" && error.tid == 1);
@@ -821,13 +816,13 @@ unittest
 
 	foreach (tid; [-1, 2])
 	{
-		steering.approveRetry(socket, WsMessage(type: "approve_retry", tid: tid,
+		steering.approveRetry(socket, WsMessage(type: WsRequestType.approve_retry, tid: tid,
 			content: JSONFragment("not JSON")));
 		assert(promptLookups == 0 && socket.sent.length == 0);
 	}
 
 	assert(tasks[1].turns.quiescent);
-	steering.approveRetry(socket, WsMessage(type: "approve_retry", tid: 1,
+	steering.approveRetry(socket, WsMessage(type: WsRequestType.approve_retry, tid: 1,
 		content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"}}`)));
 	assert(promptLookups == 1);
 	assert(tasks[1].turns.quiescent && socket.sent.length == 0);
@@ -894,7 +889,7 @@ unittest
 	auto socket = new TestClient;
 	scope (exit) socket.disconnect();
 
-	steering.compactTask(socket, WsMessage(type: "compact_task", tid: 1));
+	steering.compactTask(socket, WsMessage(type: WsRequestType.compact_task, tid: 1));
 	assert(socket.sent.length == 1);
 	auto error = jsonParse!ErrorMessage(socket.sent[0]);
 	assert(error.type == "error" && error.tid == 1);

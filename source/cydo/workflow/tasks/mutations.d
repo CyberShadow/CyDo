@@ -42,7 +42,7 @@ import cydo.domain.storage.persistence : Durability, Persistence, createForkTask
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.domain.tasks.model : HistoryStore, NativeUndoState, TaskEnvelope, parseTaskEnvelope, ProcessState, TaskData, TaskProcessQueue, TaskWakeWrite, Watermark, ownerTid, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
-import cydo.protocol : TaskReloadReason, ErrorMessage, FileRevertPreview, FileRevertSkips, HistoryOperationMechanism, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, ErrorOperation, UndoCountUnit, WsMessage;
+import cydo.protocol : TaskReloadReason, ErrorMessage, FileRevertPreview, FileRevertSkips, HistoryOperationMechanism, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, ErrorOperation, UndoCountUnit, WsMessage, WsRequestType;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText, TranslatedEvent, translatedEventAs;
 import cydo.foundation.text.jsonl : jsonlRows, readCompleteJsonl;
 version (unittest) import cydo.workflow.history.pipeline : assertHistoryScanCandidatesMatchParse;
@@ -677,6 +677,8 @@ public:
 	{
 		import std.algorithm : startsWith;
 
+		enforce(json.anchor.length, "Edit message requires an anchor");
+		auto newContent = json.content.json !is null ? jsonParse!string(json.content.json) : "";
 		auto tid = json.tid;
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
@@ -709,18 +711,12 @@ public:
 			return;
 		auto ta = access.agent;
 		auto jsonlPath = access.path;
-		auto newContent = json.content.json !is null ? jsonParse!string(json.content.json) : "";
 		auto targetUuid = json.anchor;
 		string fallbackUuid;
 		if (targetUuid.startsWith("enqueue-"))
 		{
 			host_.ensureHistoryLoaded(tid);
 			fallbackUuid = td.visibleTurnAnchors.checkpointUuidForAnchor(targetUuid);
-		}
-		if (targetUuid.length == 0)
-		{
-			reply(Data(toJson(ErrorMessage("error", "Message UUID not found in history", tid)).representation));
-			return;
 		}
 
 		bool edited;
@@ -781,6 +777,9 @@ public:
 
 	void handleEditRawEvent(MutationReply reply, WsMessage json)
 	{
+		auto seq = json.seq;
+		enforce(seq >= 0, "Invalid seq number");
+		auto newContent = json.content.json !is null ? jsonParse!string(json.content.json) : "";
 		auto tid = json.tid;
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
@@ -800,13 +799,6 @@ public:
 		if (host_.historyOwner(tid) != HistoryOwner.none)
 		{
 			reply(Data(toJson(ErrorMessage("error", "Stop the session before editing events", tid)).representation));
-			return;
-		}
-
-		auto seq = json.seq;
-		if (seq < 0)
-		{
-			reply(Data(toJson(ErrorMessage("error", "Invalid seq number", tid)).representation));
 			return;
 		}
 
@@ -835,7 +827,6 @@ public:
 
 		auto ta = access.agent;
 		auto jsonlPath = access.path;
-		auto newContent = json.content.json !is null ? jsonParse!string(json.content.json) : "";
 
 		string[] compactLines;
 		try
@@ -2918,7 +2909,7 @@ unittest
 		write(path, history);
 		string[] replies;
 		service.handleUndoTaskMsg((Data data) { replies ~= cast(string) data.toGC(); },
-			WsMessage(type: "undo_task", tid: tid, anchor: "prompt", dry_run: true,
+			WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "prompt", dry_run: true,
 				revert_conversation: true, correlation_id: "malformed-history"));
 		assert(replies.length == 1);
 		auto error = jsonParse!ErrorMessage(replies[0]);
@@ -3010,7 +3001,7 @@ unittest
 	enum malformedHistory = prompt ~ assistant ~ child ~ invalid;
 	write(path, malformedHistory);
 	string[] replies;
-	auto request = WsMessage(type: "undo_task", tid: 1, anchor: "u", revert_conversation: true, revert_files: true);
+	auto request = WsMessage(type: WsRequestType.undo_task, tid: 1, anchor: "u", revert_conversation: true, revert_files: true);
 	foreach (sourceState; [NativeSessionState.liveReady, NativeSessionState.dead])
 	{
 		state = sourceState;
@@ -3127,7 +3118,7 @@ unittest
 	auto service = makeTestTaskMutationService(host);
 	void delegate(Data) reply = (Data data) { replies ~= cast(string) data.toGC(); };
 
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid + 1,
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid + 1,
 		anchor: "prompt", dry_run: true, revert_conversation: true, correlation_id: "missing-task"));
 	assert(replies.length == 1);
 	auto missing = jsonParse!ErrorMessage(replies[0]);
@@ -3137,7 +3128,7 @@ unittest
 	replies = null;
 
 	resolution = Resolution.unavailable;
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 		anchor: "prompt", dry_run: true, revert_conversation: true,
 		correlation_id: "unavailable-history"));
 	assert(unavailableReports == 1 && replies.length == 1);
@@ -3146,7 +3137,7 @@ unittest
 	foreach (dryRun; [true, false])
 	{
 		resolution = Resolution.forged;
-		service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+		service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 			anchor: "line:999999", dry_run: dryRun,
 			revert_conversation: true));
 	}
@@ -3158,7 +3149,7 @@ unittest
 	foreach (dryRun; [true, false])
 	{
 		resolution = Resolution.stale;
-		service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+		service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 			anchor: "line:4", dry_run: dryRun, revert_conversation: true));
 	}
 	assert(replies.length == 4);
@@ -3166,7 +3157,7 @@ unittest
 
 	replies = null;
 	resolution = Resolution.checkpoint;
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 		anchor: "prompt", dry_run: true, revert_conversation: true, correlation_id: "preview-prompt"));
 	assert(replies == [
 		`{"type":"undo_preview","tid":71,"correlation_id":"preview-prompt","messages_removed":2,"count_unit":"history_entries","can_revert_files":true,"scope":"2 47c2ef2bf7e56af9467b3d3a868153eb8aded1a84bc91f9fd496de1d518acceb"}`
@@ -3175,7 +3166,7 @@ unittest
 
 	auto previewScope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
 	replies = null;
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 		anchor: "prompt", dry_run: true, revert_conversation: true));
 	assert(replies.length == 1 && jsonParse!UndoPreviewMessage(replies[0]).scope_ == previewScope);
 
@@ -3185,7 +3176,7 @@ unittest
 		auto current = appendedLater ? history ~ appended : history;
 		write(historyPath, current);
 		replies = null;
-		service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+		service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 			anchor: "prompt", revert_conversation: true, expected_scope: expected));
 		assert(replies.length == 1);
 		auto error = jsonParse!ErrorMessage(replies[0]);
@@ -3200,25 +3191,25 @@ unittest
 	write(historyPath, edited);
 	appendedLater = false;
 	replies = null;
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 		anchor: "prompt", revert_conversation: true, expected_scope: previewScope));
 	assert(replies.length == 1 && jsonParse!ErrorMessage(replies[0]).message.canFind("changed since Undo was opened"));
 	assert(sideEffects == 0 && readText(historyPath) == edited);
 	replies = null;
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 		anchor: "prompt", dry_run: true, revert_conversation: true));
 	auto editedPreview = jsonParse!UndoPreviewMessage(replies[0]);
 	assert(editedPreview.messages_removed == 2 && editedPreview.scope_ != previewScope);
 	write(historyPath, edited ~ `{"type":"summary","summary":"untallied"}` ~ "\n");
 	replies = null;
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 		anchor: "prompt", dry_run: true, revert_conversation: true));
 	assert(jsonParse!UndoPreviewMessage(replies[0]).scope_ == editedPreview.scope_);
 	write(historyPath, history);
 
 	replies = null;
 	resolution = Resolution.noCheckpoint;
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 		anchor: "assistant", dry_run: true, revert_conversation: true, correlation_id: "preview-assistant"));
 	assert(replies == [
 		`{"type":"undo_preview","tid":71,"correlation_id":"preview-assistant","messages_removed":1,"count_unit":"history_entries","can_revert_files":false,"scope":"1 53dd89350c0384452ff39b09fe905b2c08729013bd2239f142f5afbcace71a7c"}`
@@ -3235,7 +3226,7 @@ unittest
 		agent.fileRevert = !hasCheckpoint;
 		foreach (dryRun; [true, false])
 		{
-			service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+			service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 				anchor: hasCheckpoint ? "prompt" : "assistant", dry_run: dryRun,
 				revert_conversation: true, revert_files: true,
 				expected_scope: hasCheckpoint ? previewScope : assistantScope,
@@ -3253,7 +3244,7 @@ unittest
 		}
 	}
 	replies = null;
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid,
 		anchor: "prompt", dry_run: true, revert_conversation: true, correlation_id: "preview-no-capability"));
 	assert(replies.length == 1);
 	auto noCapability = jsonParse!UndoPreviewMessage(replies[0]);
@@ -3347,7 +3338,7 @@ unittest
 		string[] replies;
 		auto service = makeTestTaskMutationService(host);
 		auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
-		auto request = WsMessage(type: "undo_task", tid: tid, anchor: "prompt", revert_conversation: rewind);
+		auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "prompt", revert_conversation: rewind);
 		auto previewRequest = request;
 		previewRequest.dry_run = true;
 		service.handleUndoTaskMsg((Data data) => ws.send(data), previewRequest);
@@ -3677,7 +3668,7 @@ unittest
 	};
 	auto service = makeTestTaskMutationService(host);
 	void delegate(Data) reply = (Data data) { replies ~= cast(string) data.toGC(); };
-	WsMessage undo(string anchor, bool dryRun = false, string scope_ = null) => WsMessage(type: "undo_task",
+	WsMessage undo(string anchor, bool dryRun = false, string scope_ = null) => WsMessage(type: WsRequestType.undo_task,
 		tid: tid, anchor: anchor, dry_run: dryRun, revert_conversation: true, expected_scope: scope_,
 		correlation_id: dryRun ? "preview-codex" : "undo-codex");
 	import cydo.foundation.testing : drainNextTicks;
@@ -5175,7 +5166,7 @@ unittest
 
 	string[] replies;
 	void reply(Data data) { replies ~= cast(string) data.toGC(); }
-	auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo",
+	auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "undo",
 		dry_run: true, revert_conversation: true);
 	service.handleUndoTaskMsg(&reply, request);
 	assert(replies.length == 1);
@@ -5227,7 +5218,7 @@ unittest
 	));
 	auto socket = new TestClient;
 	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
-	service.handleEditMessage(&socket.sendForTest, WsMessage(type: "edit_message", tid: tid,
+	service.handleEditMessage(&socket.sendForTest, WsMessage(type: WsRequestType.edit_message, tid: tid,
 		anchor: "user-id", content: JSONFragment(toJson("replacement"))));
 	assert(readText(path) == original);
 	assert(socket.sent.length == 1);
@@ -5271,14 +5262,14 @@ unittest
 	auto socket = new TestClient;
 	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
 	MutationReply reply = (Data data) { socket.sent ~= cast(string) data.toGC(); };
-	service.handleForkTaskMsg(reply, WsMessage(type: "fork_task", tid: tid, anchor: "prompt"));
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt",
+	service.handleForkTaskMsg(reply, WsMessage(type: WsRequestType.fork_task, tid: tid, anchor: "prompt"));
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "prompt",
 		dry_run: true, revert_conversation: true));
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt",
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "prompt",
 		revert_conversation: true, revert_files: true));
 	drainNextTicks();
-	service.handleEditMessage(&socket.sendForTest, WsMessage(type: "edit_message", tid: tid, anchor: "prompt"));
-	service.handleEditRawEvent(&socket.sendForTest, WsMessage(type: "edit_raw_event", tid: tid, seq: 0));
+	service.handleEditMessage(&socket.sendForTest, WsMessage(type: WsRequestType.edit_message, tid: tid, anchor: "prompt"));
+	service.handleEditRawEvent(&socket.sendForTest, WsMessage(type: WsRequestType.edit_raw_event, tid: tid, seq: 0));
 	assert(socket.sent.length == 5);
 	foreach (raw; socket.sent)
 		assert(jsonParse!ErrorMessage(raw).type == "error");
@@ -5327,7 +5318,7 @@ unittest
 	auto service = makeTestTaskMutationService(host);
 	string[] replies;
 	service.handleUndoTaskMsg((Data data) { replies ~= cast(string) data.toGC(); },
-		WsMessage(type: "undo_task", tid: tid, anchor: "prompt", dry_run: true,
+		WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "prompt", dry_run: true,
 			revert_conversation: true, correlation_id: "preview"));
 	assert(replies.length == 1);
 	auto preview = jsonParse!UndoPreviewMessage(replies[0]);
@@ -5438,7 +5429,7 @@ unittest
 		return replies[0];
 	}
 
-	auto request = WsMessage(type: "undo_task", tid: tid, anchor: anchor,
+	auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: anchor,
 		dry_run: true, revert_files: true);
 	session.preview.files_changed = (string[]).init;
 	auto raw = run(request);
@@ -5533,7 +5524,7 @@ unittest
 	host.readHistorySnapshot = &pipeline.readHistorySnapshot;
 	string[] replies;
 	auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
-	auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo",
+	auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "undo",
 		revert_conversation: true, revert_files: true);
 	auto boundary = HistoryBoundary("undo", HistoryBoundaryKind.user, "undo");
 	ProcessLaunch launch;
@@ -5607,7 +5598,7 @@ unittest
 		host.readHistorySnapshot = &pipeline.readHistorySnapshot;
 		string[] replies;
 		auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
-		auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo",
+		auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "undo",
 			revert_conversation: true, revert_files: revertFiles);
 		auto boundary = HistoryBoundary("undo", HistoryBoundaryKind.user,
 			revertFiles ? "previous-checkpoint" : "undo");
@@ -5682,7 +5673,7 @@ unittest
 	));
 	string[] replies;
 	auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
-	auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo", revert_conversation: true);
+	auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "undo", revert_conversation: true);
 	service.fallbackUndoAfterStop(ws, tid, request, HistoryBoundary("undo", HistoryBoundaryKind.user),
 		access, ProcessLaunch.init);
 	drainNextTicks();
@@ -5752,7 +5743,7 @@ unittest
 		));
 		string[] replies;
 		auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
-		auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo", revert_conversation: true);
+		auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "undo", revert_conversation: true);
 		ProcessLaunch launch;
 		if (bound)
 			launch.nativeHistoryProfile = profile;
@@ -5852,7 +5843,7 @@ unittest
 		));
 		string[] replies;
 		void reply(Data data) { replies ~= cast(string) data.toGC(); }
-		auto request = WsMessage(type: "undo_task", tid: tid, anchor: "M", dry_run: true,
+		auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "M", dry_run: true,
 			revert_conversation: true);
 		service.handleUndoTaskMsg(&reply, request);
 		assert(replies.length == 1 && jsonParse!UndoPreviewMessage(replies[0]).messages_removed == 2);
@@ -6002,7 +5993,7 @@ unittest
 		));
 		string[] replies;
 		auto socket = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
-		auto request = WsMessage(type: "undo_task", tid: tid, anchor: "M", revert_conversation: true);
+		auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "M", revert_conversation: true);
 		service.fallbackUndoAfterStop(socket, tid, request, HistoryBoundary("M", HistoryBoundaryKind.agent_turn),
 			access, ProcessLaunch.init);
 		drainNextTicks();
@@ -6101,7 +6092,7 @@ unittest
 		historyOperationsChanged: (int) { publishedUndoStates ~= task.nativeUndoState; },
 		broadcastTaskUpdate: (int) { updated = true; },
 	));
-	auto request = WsMessage(type: "undo_task", tid: 1, anchor: "second", revert_conversation: true);
+	auto request = WsMessage(type: WsRequestType.undo_task, tid: 1, anchor: "second", revert_conversation: true);
 	void receive(Data data) { replies ~= cast(string) data.toGC(); }
 	config.agents[task.agentName] = AgentConfig.init;
 	auto previewRequest = request;
@@ -6641,7 +6632,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		replies ~= cast(string) data.toGC();
 		historyAtReply = readText(path);
 	}
-	auto request = WsMessage(type: "undo_task", tid: tid, anchor: anchor,
+	auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: anchor,
 		dry_run: true, revert_conversation: true, revert_files: revertFiles);
 	auto previewRequest = request;
 	service.handleUndoTaskMsg(&captureReply, request);
@@ -6808,7 +6799,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 			string[] forkReplies;
 			makingFork = true;
 			service.handleForkTaskMsg((Data data) { forkReplies ~= cast(string) data.toGC(); },
-				WsMessage(type: "fork_task", tid: tid, anchor: anchor));
+				WsMessage(type: WsRequestType.fork_task, tid: tid, anchor: anchor));
 			makingFork = false;
 			expected ~= "snapshot";
 			assert(forkReplies.length == 0, toJson(forkReplies));
@@ -7057,7 +7048,7 @@ unittest
 					if (action == TaskAction.fork)
 						failureService.forkCodexTask(ws, tid, "through:first", access);
 					else
-						failureService.undoNativeHistory(ws, tid, WsMessage(type: "undo_task",
+						failureService.undoNativeHistory(ws, tid, WsMessage(type: WsRequestType.undo_task,
 							tid: tid, anchor: "through:first", revert_conversation: true),
 							access, AgentDriver.codex in TaskMutationService.nativeHistoryMutations);
 					drainNextTicks();
@@ -8264,9 +8255,9 @@ unittest
 	auto socket = new TestClient;
 	MutationReply reply = (Data data) => socket.sendForTest(data);
 
-	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt"));
-	service.handleEditMessage(reply, WsMessage(type: "edit_message", tid: tid, anchor: "prompt"));
-	service.handleEditRawEvent(reply, WsMessage(type: "edit_raw_event", tid: tid, seq: 0));
+	service.handleUndoTaskMsg(reply, WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "prompt"));
+	service.handleEditMessage(reply, WsMessage(type: WsRequestType.edit_message, tid: tid, anchor: "prompt"));
+	service.handleEditRawEvent(reply, WsMessage(type: WsRequestType.edit_raw_event, tid: tid, seq: 0));
 
 	assert(socket.sent.length == 3);
 	assert(jsonParse!ErrorMessage(socket.sent[0]).message == "Wake or end the wait before undoing");
@@ -8600,7 +8591,7 @@ unittest
 	));
 	string reply;
 	MutationReply send = (Data data) { reply = cast(string) data.toGC(); };
-	auto request = WsMessage(type: "undo_task", tid: f.tid, anchor: "before:turn", revert_conversation: true);
+	auto request = WsMessage(type: WsRequestType.undo_task, tid: f.tid, anchor: "before:turn", revert_conversation: true);
 
 	service.handleUndoTaskMsg(send, request);
 	drainNextTicks();
@@ -8792,7 +8783,7 @@ version (unittest) private final class OpenCodeUndoHandoffFixture
 
 	WsMessage previewAndConfirm()
 	{
-		auto request = WsMessage(type: "undo_task", tid: tid, anchor: anchor,
+		auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: anchor,
 			dry_run: true, revert_conversation: true, correlation_id: "preview");
 		undo(request);
 		drainNextTicks();
@@ -8893,7 +8884,7 @@ unittest
 	string[] replies;
 	MutationReply reply = (Data data) { replies ~= cast(string) data.toGC(); };
 	auto mutation = AgentDriver.codex in TaskMutationService.nativeHistoryMutations;
-	auto request = WsMessage(type: "undo_task", tid: tid, anchor: "before:t1", dry_run: true,
+	auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "before:t1", dry_run: true,
 		revert_conversation: true, correlation_id: "preview");
 	service.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, request, access, mutation);
 	assert(replies.length == 1 && task.historyOperations == 0);

@@ -12,6 +12,7 @@ import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
+import std.conv : to;
 import std.algorithm : sort, uniq;
 import std.array : appender, join;
 import std.exception : collectException, enforce;
@@ -94,7 +95,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : ErrorOperation, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, PoolStrategy, WsMessage;
+import cydo.protocol : ErrorOperation, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, PoolStrategy, WsMessage, WsRequestType;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
@@ -323,7 +324,7 @@ unittest
 		auto overrides = TaskOverrides(isolate_environment: Nullable!bool(true));
 		if (combined)
 			overrides.isolate_filesystem = Nullable!bool(true);
-		auto request = WsMessage(type: "set_task_overrides", tid: fixture.tid,
+		auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: fixture.tid,
 			correlation_id: "isolation-change", overrides: overrides);
 		fixture.send(request);
 		auto names = combined ? "filesystem isolation and environment isolation" : "environment isolation";
@@ -394,25 +395,25 @@ unittest
 	));
 	app.runtimeState.testConfig.workspaces = [];
 	auto beforeFork = app.persistence.loadTasks().length;
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: "fork_task", tid: tid, anchor: "M"));
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: WsRequestType.fork_task, tid: tid, anchor: "M"));
 	auto refusal = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(refusal.tid == tid && refusal.message == "Fork failed: " ~ app.taskLaunchRefusal(*task));
 	assert(!exists(destination.path) && app.persistence.loadTasks().length == beforeFork);
 	task.agentSessionId = "";
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: "fork_task", tid: tid, anchor: "M"));
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: WsRequestType.fork_task, tid: tid, anchor: "M"));
 	refusal = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(refusal.tid == tid && refusal.message == "Task has no agent session ID");
 	assert(!exists(destination.path) && app.persistence.loadTasks().length == beforeFork);
 	task.agentSessionId = "source";
 	fixture.configureInitialSubmission(projectScratch.path);
 
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: "fork_task", tid: tid,
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: WsRequestType.fork_task, tid: tid,
 		anchor: "00000000-0000-4000-8000-000000000003"));
 	assert(!exists(destination.path) && readText(path) == complete ~ torn);
 	assert(jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]).message
 		== "Fork failed: message UUID not found in task history");
 
-	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: "fork_task", tid: tid, anchor: "M"));
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(type: WsRequestType.fork_task, tid: tid, anchor: "M"));
 	assert(readText(destination.path) == complete.replace(`"sessionId":"source"`, `"sessionId":"child"`));
 }
 
@@ -440,7 +441,7 @@ unittest
 		return resolve(state);
 	}, ProcessState.Dead));
 
-	auto request = WsMessage(type: "resume", tid: tid, correlation_id: "resume");
+	auto request = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "resume");
 	app.handleWsMessage(fixture.socket.client, toJson(request));
 	drainNextTicks();
 
@@ -878,7 +879,7 @@ YAML");
 	app.taskTypeCatalog.installTaskTypeForTest(project, blank);
 
 	fixture.socket.sent = null;
-	auto request = WsMessage(type: "set_entry_point", tid: task.tid,
+	auto request = WsMessage(type: WsRequestType.set_entry_point, tid: task.tid,
 		entry_point: "empty_default", correlation_id: "preserve-saved-agent");
 	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
@@ -892,13 +893,13 @@ YAML");
 	assert(task.agentName == "test" && task.entryPoint == "empty_intersection");
 
 	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["claude"], true);
-	request = WsMessage(type: "set_agent_name", tid: task.tid, agent_name: "test",
+	request = WsMessage(type: WsRequestType.set_agent_name, tid: task.tid, agent_name: "test",
 		correlation_id: "reject-disallowed-noop");
 	app.handleWsMessage(fixture.socket.client, toJson(request));
 	auto rejected = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
 	assert(rejected.error_field == "agent" && rejected.error.canFind("cannot use agent 'test'"));
 	fixture.socket.sent = null;
-	request = WsMessage(type: "set_draft_selection", tid: task.tid, entry_point: "disallowed_default",
+	request = WsMessage(type: WsRequestType.set_draft_selection, tid: task.tid, entry_point: "disallowed_default",
 		correlation_id: "reject-disallowed-draft-selection");
 	app.handleWsMessage(fixture.socket.client, toJson(request));
 	rejected = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
@@ -914,7 +915,7 @@ YAML");
 	}
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["copilot"], true);
-	request = WsMessage(type: "set_entry_point", tid: task.tid, entry_point: "no_effort",
+	request = WsMessage(type: WsRequestType.set_entry_point, tid: task.tid, entry_point: "no_effort",
 		correlation_id: "redefault-and-drop-effort");
 	app.runtimeState.testConfig.agents["test"].sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	{
@@ -953,7 +954,7 @@ YAML");
 	auto previousDefault = draftDestination.agent;
 	draftDestination.agent = "copilot";
 	app.taskTypeCatalog.installTaskTypeForTest(project, draftDestination);
-	request.type = "set_draft_selection";
+	request.type = WsRequestType.set_draft_selection;
 	request.entry_point = "empty_default";
 	request.correlation_id = "change-draft-type";
 	app.handleWsMessage(fixture.socket.client, toJson(request));
@@ -976,7 +977,7 @@ YAML");
 	WsMessage select(string entry, string agent = null,
 		Nullable!TaskOverrides overrides = Nullable!TaskOverrides.init)
 	{
-		return WsMessage(type: "set_draft_selection", tid: task.tid,
+		return WsMessage(type: WsRequestType.set_draft_selection, tid: task.tid,
 			entry_point: entry, agent_name: agent, correlation_id: "atomic-selection",
 			selection_overrides: overrides);
 	}
@@ -1057,8 +1058,8 @@ YAML");
 	auto missingId = select("no_effort");
 	missingId.correlation_id = null;
 	fixture.socket.sent = null;
-	app.handleWsMessage(fixture.socket.client, toJson(missingId));
-	assert(jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]).message.canFind("requires correlation_id"));
+	assertThrown(app.handleWsMessage(fixture.socket.client, toJson(missingId)));
+	assert(fixture.socket.sent.length == 0);
 
 	task.status = TaskStatus.pending;
 	app.commitTaskSelection(task, "no_effort", "no_effort", "", TaskOverrides.init);
@@ -1119,7 +1120,7 @@ YAML");
 	app.persistence.setOverrides(task.tid, toJson(task.overrides));
 	checkSelection(select(null, "limited"), null, null, "sandbox.allow_privileged_task_overrides", "system_prompt_template");
 	task.status = TaskStatus.completed;
-	auto stoppedAgentChange = WsMessage(type: "set_agent_name", tid: task.tid,
+	auto stoppedAgentChange = WsMessage(type: WsRequestType.set_agent_name, tid: task.tid,
 		agent_name: "limited", correlation_id: "stopped-restricted-agent");
 	fixture.socket.sent = null;
 	app.handleWsMessage(fixture.socket.client, toJson(stoppedAgentChange));
@@ -1143,7 +1144,7 @@ unittest
 	app.importableScanGeneration_++;
 	auto rows = app.persistence.loadTasks();
 
-	app.handlePromoteTaskMsg(socket.client, WsMessage(type: "promote_task", tid: tid, workspace: "missing"));
+	app.handlePromoteTaskMsg(socket.client, WsMessage(type: WsRequestType.promote_task, tid: tid, workspace: "missing"));
 	assert(socket.sent.length == 2, toJson(socket.sent));
 	auto error = jsonParse!ErrorMessage(socket.sent[0]);
 	auto update = jsonParse!TaskUpdatedMessage(socket.sent[1]);
@@ -1152,7 +1153,7 @@ unittest
 	assert(app.tasks[tid].status == TaskStatus.importable && app.persistence.loadTasks() == rows);
 
 	socket.sent = null;
-	app.handlePromoteTaskMsg(socket.client, WsMessage(type: "promote_task", tid: tid, workspace: "local"));
+	app.handlePromoteTaskMsg(socket.client, WsMessage(type: WsRequestType.promote_task, tid: tid, workspace: "local"));
 	assert(socket.sent.length == 1, toJson(socket.sent));
 	error = jsonParse!ErrorMessage(socket.sent[0]);
 	assert(error.tid == tid && error.message == "This importable session offer is no longer current");
@@ -1225,7 +1226,7 @@ unittest
 	auto app = fixture.app;
 	auto tid = app.createTask("local", scratch.path, "pool");
 	auto before = app.persistence.loadTasks();
-	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "pool-override",
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "pool-override",
 		overrides: TaskOverrides(effort: Nullable!string("high")));
 	fixture.base.socket.sent = null;
 	fixture.send(request);
@@ -1234,7 +1235,7 @@ unittest
 	assert(app.tasks[tid].overrides == TaskOverrides.init && app.persistence.loadTasks() == before);
 
 	fixture.base.socket.sent = null;
-	fixture.send(WsMessage(type: "request_task_settings", tid: tid));
+	fixture.send(WsMessage(type: WsRequestType.request_task_settings, tid: tid));
 	assert(fixture.base.socket.sent.length == 1);
 	assert(jsonParse!ErrorMessage(fixture.base.socket.sent[0]).message == poolDraftDiagnostic(tid));
 }
@@ -1248,7 +1249,7 @@ unittest
 	configureTestPool(fixture, PoolStrategy.round_robin);
 	auto tid = fixture.app.createTask("local", scratch.path, "pool");
 	fixture.base.socket.sent = null;
-	fixture.send(WsMessage(type: "request_task_prompts", tid: tid, content: JSONFragment(toJson("hello"))));
+	fixture.send(WsMessage(type: WsRequestType.request_task_prompts, tid: tid, content: JSONFragment(toJson("hello"))));
 	assert(fixture.base.socket.sent.length == 1);
 	auto reply = jsonParse!TaskPromptsMessage(fixture.base.socket.sent[0]);
 	assert(reply.tid == tid);
@@ -1290,7 +1291,7 @@ EOS");
 	assert("target" in entry.settings_defaults && entry.model_classes["target"] == "large");
 
 	auto before = app.persistence.loadTasks();
-	auto request = WsMessage(type: "create_task", workspace: "local", project_path: scratch.path,
+	auto request = WsMessage(type: WsRequestType.create_task, workspace: "local", project_path: scratch.path,
 		entry_point: "start", agent_name: "pool", correlation_id: "pool-draft");
 	app.projectRepos.admitBeforeLoop([canonicalProjectPath(scratch.path)]);
 	request.overrides.effort = "high";
@@ -2208,7 +2209,7 @@ unittest
 	foreach (command; ["undo_task", "resume"])
 	{
 		auto before = socket.sent.length;
-		app.handleWsMessage(socket.client, toJson(WsMessage(type: command, tid: tid)));
+		app.handleWsMessage(socket.client, toJson(WsMessage(type: to!WsRequestType(command), tid: tid)));
 		assert(socket.sent.length == before + 1, command);
 		auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 		assert(error.type == "error" && error.tid == tid);
@@ -2250,7 +2251,7 @@ unittest
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
-	auto interrupt = toJson(WsMessage(type: "interrupt", tid: tid));
+	auto interrupt = toJson(WsMessage(type: WsRequestType.interrupt, tid: tid));
 
 	auto before = socket.sent.length;
 	app.handleWsMessage(socket.client, interrupt);
@@ -2507,7 +2508,7 @@ unittest
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
-	app.handleWsMessage(socket.client, toJson(WsMessage(type: "fork_task", tid: tid)));
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.fork_task, tid: tid)));
 	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 	assert(error.tid == tid && error.message == "This task does not support fork_task");
 	app.archiveManager.handleSetArchived(socket.client, tid, true);
@@ -2811,7 +2812,7 @@ unittest
 		foreach (command; ["permission_prompt_response", "permission_prompt_cancel_timeout"])
 		{
 			auto first = fixture.socket.sent.length;
-			auto request = WsMessage(type: command, tid: task.tid, tool_use_id: "pending-permission",
+			auto request = WsMessage(type: to!WsRequestType(command), tid: task.tid, tool_use_id: "pending-permission",
 				content: JSONFragment(toJson(`{"behavior":"allow"}`)),
 				correlation_id: command == "permission_prompt_response" ? "permission-answer" : null);
 			app.handleWsMessage(fixture.socket.client, toJson(request));
@@ -2885,7 +2886,7 @@ unittest
 	assert(!cap.fork && !cap.undo);
 	foreach (command; ["fork_task", "undo_task"])
 	{
-		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: command, tid: tid,
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: to!WsRequestType(command), tid: tid,
 			anchor: anchor, dry_run: command == "undo_task")));
 		auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 		auto prefix = command == "fork_task" ? "Fork failed: " : "Undo failed: ";
@@ -2893,7 +2894,7 @@ unittest
 	}
 	assert(child == 0);
 	app.runtimeState.testConfig.workspaces = workspaces;
-	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "fork_task", tid: tid, anchor: anchor)));
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.fork_task, tid: tid, anchor: anchor)));
 	assert(child != 0 && app.tasks[child].parentTid == tid, toJson(fixture.socket.sent));
 }
 
@@ -2934,7 +2935,7 @@ unittest
 	));
 	auto socket = new TestClient;
 	// The missing source line takes precedence over parsing the proposed edit.
-	service.handleEditRawEvent(&socket.sendForTest, WsMessage(type: "edit_raw_event", tid: tid,
+	service.handleEditRawEvent(&socket.sendForTest, WsMessage(type: WsRequestType.edit_raw_event, tid: tid,
 		seq: cast(int) seq, content: JSONFragment(toJson("invalid JSON"))));
 	assert(socket.sent.length == 1);
 	auto reply = jsonParse!ErrorMessage(socket.sent[0]);
@@ -2992,7 +2993,7 @@ unittest
 	// Kill uses the same dedicated predicate as the published Kill capability.
 	string[] separatelyAdmitted = ["kill"];
 	import cydo.server.session_steering : commandAction;
-	string[] commandCases(string file, string signature, string switchHead)
+	string[] commandCases(string file, string signature, string switchHead, string switchEndMarker)
 	{
 		auto source = readText(repositoryTestPath("source/cydo/server/" ~ file));
 		auto start = source.indexOf(signature);
@@ -3001,7 +3002,7 @@ unittest
 		auto switchStart = body.indexOf(switchHead);
 		assert(switchStart >= 0);
 		body = body[switchStart .. $];
-		auto switchEnd = body.indexOf("default:");
+		auto switchEnd = body.indexOf(switchEndMarker);
 		assert(switchEnd >= 0);
 		auto labels = regex(`(?m)^\s*case\s+WsRequestType\.\w+(?:\s*,\s*WsRequestType\.\w+)*\s*:`);
 		auto members = regex(`WsRequestType\.(\w+)`);
@@ -3011,9 +3012,9 @@ unittest
 				result ~= value[1];
 		return result.sort().release;
 	}
-	assert(commandCases("session_steering.d", "Nullable!TaskAction commandAction", "switch (command)")
+	assert(commandCases("session_steering.d", "Nullable!TaskAction commandAction", "switch (command)", "default:")
 		== commands.keys.sort().release);
-	assert(commandCases("app.d", "void handleWsMessage(", "switch (json.type)")
+	assert(commandCases("app.d", "void handleWsMessage(", "switch (json.type)", "\n\t\t}")
 		== (commands.keys ~ globals ~ separatelyAdmitted).sort().release);
 	foreach (command, action; commands)
 		assert(commandAction(command).get == action, command);
@@ -3296,11 +3297,12 @@ unittest
 			auto decision = admission.decide(action);
 			auto context = cell ~ " / " ~ command;
 			auto isEdit = action == A.edit_message || action == A.edit_raw_event;
-			auto request = WsMessage(type: command, tid: tid,
+			auto request = WsMessage(type: to!WsRequestType(command), tid: tid,
 				correlation_id: action == A.send ? "00000000-0000-4000-8000-000000000001" : "matrix",
 				dry_run: true, anchor: action == A.fork ? "through:matrix" : "before:matrix",
 				item_id: "00000000-0000-4000-8000-000000000002",
-				content: JSONFragment(toJson("matrix message")), seq: 0);
+				content: JSONFragment(toJson(command == "set_archived" ? "true" : "matrix message")),
+				mcp_server: "fixture", enabled: Nullable!bool(true), seq: 0);
 			entries = null;
 			handlerDecisions = null;
 			gateDecision.nullify();

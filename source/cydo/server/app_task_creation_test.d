@@ -13,6 +13,7 @@ import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
+import std.conv : to;
 import std.algorithm : sort, uniq;
 import std.array : appender, join;
 import std.exception : collectException, enforce;
@@ -96,7 +97,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : CydoMeta, TaskStateMessage;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, ModelChoice, ProjectTaskTypesListMessage, TaskCreatedMessage, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, WsMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, ModelChoice, ProjectTaskTypesListMessage, TaskCreatedMessage, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, WsMessage, WsRequestType;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
@@ -246,7 +247,7 @@ unittest
 	task.status = TaskStatus.pending;
 	task.firstSubmissionAccepted = false;
 	enum description = "Original blank preview request";
-	auto request = WsMessage(type: "request_task_prompts", tid: task.tid,
+	auto request = WsMessage(type: WsRequestType.request_task_prompts, tid: task.tid,
 		content: JSONFragment(toJson(description)));
 
 	foreach (agentName; ["test", "claude"])
@@ -386,7 +387,7 @@ private final class FirstSendWorktreeFixture
 			}
 			++launches;
 		};
-		auto create = WsMessage(type: "create_task", workspace: "local", project_path: project,
+		auto create = WsMessage(type: WsRequestType.create_task, workspace: "local", project_path: project,
 			entry_point: "isolated", agent_name: "claude", correlation_id: "worktree-draft");
 		app.projectRepos.admitBeforeLoop([canonicalProjectPath(project)]);
 		app.handleWsMessage(fixture.socket.client, toJson(create));
@@ -567,7 +568,7 @@ unittest
 		"00000000-0000-4000-8000-000000000063");
 	f.send(first);
 	f.assertWaiting();
-	f.send(WsMessage(type: "set_archived", tid: f.tid, content: JSONFragment(toJson("true"))));
+	f.send(WsMessage(type: WsRequestType.set_archived, tid: f.tid, content: JSONFragment(toJson("true"))));
 	assert(task.archiving && !task.archived && f.archives.length == 0);
 	f.completePreparation();
 
@@ -591,7 +592,7 @@ unittest
 	auto first = testSealDraft(f.app, f.tid, "Archive before the worktree turn",
 		"00000000-0000-4000-8000-000000000067");
 	f.app.handleWsMessage(f.fixture.socket.client, toJson(first));
-	f.send(WsMessage(type: "set_archived", tid: f.tid, content: JSONFragment(toJson("true"))));
+	f.send(WsMessage(type: WsRequestType.set_archived, tid: f.tid, content: JSONFragment(toJson("true"))));
 	assert(f.app.worktreeAllocator.reserved(f.tid) && f.archives.length == 0);
 
 	f.turns.release(f.tid);
@@ -599,7 +600,7 @@ unittest
 	f.assertWaiting();
 	assert(!f.app.tasks[f.tid].archived && !f.app.tasks[f.tid].archiving && f.archives.length == 0);
 	assert(f.fixture.socket.sent.any!(frame => frame.canFind("is still running")));
-	f.app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: f.tid));
+	f.app.handleDeleteTaskMsg(WsMessage(type: WsRequestType.delete_task, tid: f.tid));
 	assert(f.tid in f.app.tasks);
 	f.completePreparation();
 	assert(f.fixture.session.correlations == [first.item_id]);
@@ -635,7 +636,7 @@ unittest
 			drainNextTicks();
 		}
 		f.assertWaiting();
-		f.send(WsMessage(type: "set_archived", tid: f.tid, content: JSONFragment(toJson("true"))));
+		f.send(WsMessage(type: WsRequestType.set_archived, tid: f.tid, content: JSONFragment(toJson("true"))));
 		assert(f.app.tasks[f.tid].archiving && f.archives.length == 0);
 
 		f.completePreparation();
@@ -666,13 +667,13 @@ unittest
 			"00000000-0000-4000-8000-000000000068");
 		f.send(first);
 		f.assertWaiting();
-		f.send(WsMessage(type: "recall_outbox_item", tid: f.tid, item_id: first.item_id));
+		f.send(WsMessage(type: WsRequestType.recall_outbox_item, tid: f.tid, item_id: first.item_id));
 		auto second = testSealDraft(f.app, f.tid, "Send once after rollback",
 			"00000000-0000-4000-8000-000000000069");
 		if (switchEntryPoint)
 		{
 			assert(f.app.worktreeAllocator.reserved(f.tid));
-			f.send(WsMessage(type: "set_draft_selection", tid: f.tid, entry_point: "blank",
+			f.send(WsMessage(type: WsRequestType.set_draft_selection, tid: f.tid, entry_point: "blank",
 				correlation_id: "replace-recalled-entry-point"));
 			assert(f.app.tasks[f.tid].entryPoint == "blank");
 			second = testSealDraft(f.app, f.tid, second.text, second.item_id);
@@ -790,11 +791,11 @@ unittest
 	auto childTid = app.createTask("local", app.tasks[f.tid].projectPath, "claude");
 	app.tasks[childTid].parentTid = f.tid;
 	app.persistence.setParentTid(childTid, f.tid);
-	f.send(WsMessage(type: "set_archived", tid: childTid, content: JSONFragment(toJson("true"))));
+	f.send(WsMessage(type: WsRequestType.set_archived, tid: childTid, content: JSONFragment(toJson("true"))));
 	assert(app.tasks[childTid].archived && !app.tasks[childTid].archiving);
 
 	f.archiveGate = new Promise!ArchiveState;
-	f.send(WsMessage(type: "set_archived", tid: childTid, content: JSONFragment(toJson("false"))));
+	f.send(WsMessage(type: WsRequestType.set_archived, tid: childTid, content: JSONFragment(toJson("false"))));
 	assert(app.tasks[childTid].archiving && f.archives.length == 2);
 	auto first = testSealDraft(app, f.tid, "Wait for the tree to become available",
 		"00000000-0000-4000-8000-000000000066");
@@ -835,9 +836,9 @@ unittest
 			task.agentSessionId = "saved-test-session";
 			task.status = TaskStatus.completed;
 		}
-		f.send(WsMessage(type: "set_archived", tid: f.tid, content: JSONFragment(toJson("true"))));
+		f.send(WsMessage(type: WsRequestType.set_archived, tid: f.tid, content: JSONFragment(toJson("true"))));
 		f.archiveGate = new Promise!ArchiveState;
-		f.send(WsMessage(type: "set_archived", tid: f.tid, content: JSONFragment(toJson("false"))));
+		f.send(WsMessage(type: WsRequestType.set_archived, tid: f.tid, content: JSONFragment(toJson("false"))));
 		assert(!task.archived && task.archiving && f.turns.held(f.tid));
 
 		// Drive the drain of an already sealed item independently of seal admission.
@@ -906,7 +907,7 @@ unittest
 		final switch (change)
 		{
 		case Change.stop:
-			f.send(WsMessage(type: "close_stdin", tid: f.tid));
+			f.send(WsMessage(type: WsRequestType.close_stdin, tid: f.tid));
 			reason = sealed ? "The agent stopped" : "The task was stopped before it started";
 			break;
 		case Change.invalid:
@@ -1158,7 +1159,7 @@ unittest
 	WsMessage createMessage(string draft, string correlationId = "")
 	{
 		WsMessage message;
-		message.type = "create_task";
+		message.type = WsRequestType.create_task;
 		message.workspace = "create";
 		message.project_path = projectPath;
 		message.agent_name = "claude";
@@ -1201,7 +1202,10 @@ unittest
 
 	invalid = createMessage("invalid submission", "create-validation-nonce");
 	invalid.entry_point = "";
-	assertCreateValidationRejected(invalid, "Top-level task creation requires an entry point");
+	const beforeMissingEntryPoint = latestTid();
+	fixture.socket.sent = null;
+	assertThrown(fixture.app.taskCreation.createTask(fixture.socket.client, invalid));
+	assert(fixture.socket.sent.length == 0 && latestTid() == beforeMissingEntryPoint);
 
 	invalid = createMessage("invalid submission", "create-unknown-entry-point-nonce");
 	invalid.entry_point = "unknown";
@@ -1366,7 +1370,7 @@ unittest
 		assert(snapshot["tid"].integer == tid && snapshot["draft"].str == spec.draft
 			&& snapshot["creator_tid"].integer == spec.creatorTid);
 
-		fixture.app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: tid));
+		fixture.app.handleDeleteTaskMsg(WsMessage(type: WsRequestType.delete_task, tid: tid));
 		assert(tid !in fixture.app.tasks);
 		assert(logger.writes.length == 3);
 		assert(logger.writes[$ - 1] ==
@@ -1473,9 +1477,9 @@ unittest
 
 		*gate = SetInfo!bool(false);
 		foreach (request; [
-			WsMessage(type: "set_entry_point", tid: tid,
+			WsMessage(type: WsRequestType.set_entry_point, tid: tid,
 				entry_point: draft.entry_point, correlation_id: "same-entry-point"),
-			WsMessage(type: "set_agent_name", tid: tid,
+			WsMessage(type: WsRequestType.set_agent_name, tid: tid,
 				agent_name: draft.agent_name, correlation_id: "same-agent"),
 		])
 		{
@@ -1487,7 +1491,7 @@ unittest
 				&& jsonParse!TaskOverrides(rowFor(tid).overrides) == replacement);
 		}
 		fixture.socket.sent = null;
-		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_prompts",
+		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_prompts,
 			tid: tid, content: JSONFragment(toJson("Preview the stored override")))));
 		assert(fixture.socket.sent.length == 1);
 		auto preview = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
@@ -1506,7 +1510,7 @@ unittest
 		}
 		assert(jsonParse!TaskOverrides(rowFor(tid).overrides) == replacement);
 
-		auto settings = WsMessage(type: "set_task_overrides", correlation_id: "settings-gate-test", tid: tid);
+		auto settings = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-gate-test", tid: tid);
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(settings));
 		assert(jsonParse!TaskOverrides(rowFor(tid).overrides) == TaskOverrides.init);
 
@@ -1587,58 +1591,59 @@ unittest
 				assert(parseJSON(fixture.socket.sent[0])["type"].str == prior);
 			assertTaskWriteResult(fixture.socket.sent[$ - 1], request, error);
 		}
-		expectResult(WsMessage(type: "set_draft", tid: tid,
-			content: JSONFragment(toJson("must not overwrite"))), null, "validation");
+		fixture.socket.sent = null;
+		assertThrown(fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.set_draft, tid: tid,
+			content: JSONFragment(toJson("must not overwrite"))))));
+		assert(fixture.socket.sent.length == 0);
 		assert(rowFor(tid).draft == "seeded by the browser" && rowFor(tid).draftRev == 1);
 		assert(fixture.app.tasks[tid].draft == "seeded by the browser" && fixture.app.tasks[tid].draftRev == 1);
-		expectResult(WsMessage(type: "set_draft", tid: tid, base_rev: Nullable!long(1),
+		expectResult(WsMessage(type: WsRequestType.set_draft, tid: tid, base_rev: Nullable!long(1),
 			content: JSONFragment(toJson("description"))), "draft_updated");
-		expectResult(WsMessage(type: "set_task_title", correlation_id: "settings-test", tid: tid, title: "Preset"), "title_update");
-		expectResult(WsMessage(type: "set_agent_name", correlation_id: "settings-test", tid: tid, agent_name: "claude"));
-		expectResult(WsMessage(type: "set_agent_name", tid: tid, agent_name: "test"), "task_updated");
+		expectResult(WsMessage(type: WsRequestType.set_task_title, correlation_id: "settings-test", tid: tid, title: "Preset"), "title_update");
+		expectResult(WsMessage(type: WsRequestType.set_agent_name, correlation_id: "settings-test", tid: tid, agent_name: "claude"));
+		expectResult(WsMessage(type: WsRequestType.set_agent_name, correlation_id: "settings-test", tid: tid, agent_name: "test"), "task_updated");
 		auto agentUpdate = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
 		assert(agentUpdate.task.tid == tid && agentUpdate.task.agent_name == "test");
-		expectResult(WsMessage(type: "set_entry_point", correlation_id: "settings-test", tid: tid, entry_point: "blank"), "task_updated");
-		auto overrides = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: tid);
+		expectResult(WsMessage(type: WsRequestType.set_entry_point, correlation_id: "settings-test", tid: tid, entry_point: "blank"), "task_updated");
+		auto overrides = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: tid);
 		overrides.overrides.model_class = "small";
 		expectResult(overrides, "task_updated");
 		expectResult(overrides);
-		expectResult(WsMessage(type: "set_draft", tid: -1, base_rev: Nullable!long(0), content: JSONFragment(`""`)),
+		expectResult(WsMessage(type: WsRequestType.set_draft, tid: -1, base_rev: Nullable!long(0), content: JSONFragment(`""`)),
 			null, "Task does not exist");
 		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides"])
-			expectResult(WsMessage(type: command, tid: -1), null, "Task does not exist");
-		expectResult(WsMessage(type: "set_task_title", correlation_id: "settings-test", tid: tid, title: "one\ntwo"),
+			expectResult(WsMessage(type: to!WsRequestType(command), correlation_id: "settings-test", tid: -1), null, "Task does not exist");
+		expectResult(WsMessage(type: WsRequestType.set_task_title, correlation_id: "settings-test", tid: tid, title: "one\ntwo"),
 			null, "Title must be a single line without control characters");
-		expectResult(WsMessage(type: "set_agent_name", correlation_id: "settings-test", tid: tid, agent_name: "unknown"),
+		expectResult(WsMessage(type: WsRequestType.set_agent_name, correlation_id: "settings-test", tid: tid, agent_name: "unknown"),
 			null, "Unknown agent: unknown");
 		foreach (entry; ["", "unknown"])
-			expectResult(WsMessage(type: "set_entry_point", correlation_id: "settings-test", tid: tid, entry_point: entry),
+			expectResult(WsMessage(type: WsRequestType.set_entry_point, correlation_id: "settings-test", tid: tid, entry_point: entry),
 				null, "Unknown entry point: " ~ entry);
 		const before = rowFor(tid);
 		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides", "set_task_type",
 			"ask_user_response", "permission_prompt_response"])
 		{
 			fixture.socket.sent = null;
-			fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: command, tid: tid)));
-			assert(fixture.socket.sent.length == 1);
-			auto error = jsonParse!ErrorMessage(fixture.socket.sent[0]);
-			assert(error.type == "error" && error.tid == tid
-				&& error.message == command ~ " requires correlation_id");
+			import std.exception : assertThrown;
+			auto request = WsMessage(type: to!WsRequestType(command), tid: tid);
+			assertThrown(fixture.app.handleWsMessage(fixture.socket.client, toJson(request)));
+			assert(fixture.socket.sent.length == 0);
 			assert(rowFor(tid) == before);
 		}
 		fixture.app.tasks[tid].entryPoint = "";
-		expectResult(WsMessage(type: "set_entry_point", tid: tid, entry_point: ""),
+		expectResult(WsMessage(type: WsRequestType.set_entry_point, correlation_id: "settings-test", tid: tid, entry_point: ""),
 			null, "Unknown entry point: ");
 		// An orphaned task still validates the requested agent name.
 		fixture.app.tasks[tid].agentName = "";
-		expectResult(WsMessage(type: "set_agent_name", tid: tid, agent_name: ""),
+		expectResult(WsMessage(type: WsRequestType.set_agent_name, correlation_id: "settings-test", tid: tid, agent_name: ""),
 			null, "Unknown agent: ");
 		fixture.app.tasks[tid].status = TaskStatus.importable;
-		expectResult(WsMessage(type: "set_draft", tid: tid, base_rev: Nullable!long(2), content: JSONFragment(`""`)),
+		expectResult(WsMessage(type: WsRequestType.set_draft, tid: tid, base_rev: Nullable!long(2), content: JSONFragment(`""`)),
 			null, "Import this session before using task commands");
 		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides", "set_task_type",
 			"ask_user_response", "permission_prompt_response"])
-			expectResult(WsMessage(type: command, tid: tid), null, "Import this session before using task commands");
+			expectResult(WsMessage(type: to!WsRequestType(command), correlation_id: "settings-test", tid: tid), null, "Import this session before using task commands");
 	}
 
 	// A pending task's preview and first submission share framing and the actual task path.
@@ -1653,7 +1658,7 @@ unittest
 	fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, memoryType);
 	taskTypes = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath);
 
-	auto setOverrides = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: draftTid);
+	auto setOverrides = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: draftTid);
 	foreach (case_; [
 		["{% if task_description %}{{ undeclared_variable }}{% endif %}", "undeclared_variable"],
 		["{% filter missing_block_filter %}text{% endfilter %}", "missing_block_filter"],
@@ -1704,7 +1709,7 @@ unittest
 	assert(!exists(memoryPath));
 	enum previewContent = "description for preview";
 	fixture.socket.sent = null;
-	fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_prompts",
+	fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_prompts,
 		tid: draftTid, content: JSONFragment(toJson(previewContent)))));
 	assert(fixture.socket.sent.length == 1);
 	auto preview = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
@@ -1730,7 +1735,7 @@ unittest
 				td.overrides = updatedOverrides;
 			}
 		fixture.socket.sent = null;
-		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_prompts",
+		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_prompts,
 			tid: draftTid, content: JSONFragment(toJson(previewContent)))));
 		assert(fixture.socket.sent.length == 1);
 		auto failed = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
@@ -1752,7 +1757,7 @@ unittest
 		write(memoryPath, [cast(ubyte) 0xFF]);
 		scope (exit) remove(memoryPath);
 		fixture.socket.sent = null;
-		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_prompts",
+		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_prompts,
 			tid: draftTid, content: JSONFragment(toJson(previewContent)))));
 		assert(fixture.socket.sent.length == 1);
 		auto failed = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
@@ -1767,7 +1772,7 @@ unittest
 	assert(!preview.first_message.text.canFind(rolePrefix));
 	fixture.app.tasks[draftTid].agentName = "test";
 	fixture.socket.sent = null;
-	fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_prompts",
+	fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_prompts,
 		tid: draftTid, content: JSONFragment(toJson(previewContent)))));
 	assert(fixture.socket.sent.length == 1);
 	auto codexPreview = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
@@ -1800,7 +1805,7 @@ unittest
 			*gate = SetInfo!bool(false);
 
 		fixture.socket.sent = null;
-		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_prompts",
+		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_prompts,
 			tid: draftTid, content: JSONFragment(toJson(previewContent)))));
 		assert(fixture.socket.sent.length == 1);
 		auto failed = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
@@ -1884,7 +1889,7 @@ unittest
 	settingsType.allowed_agents = typeof(settingsType.allowed_agents).init;
 	installSettingsType();
 	fixture.socket.sent = null;
-	fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_settings",
+	fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_settings,
 		tid: draftTid)));
 	assert(fixture.socket.sent.length == 1);
 	auto settings = jsonParse!TaskSettingsMessage(fixture.socket.sent[0]);
@@ -1897,7 +1902,7 @@ unittest
 		`{{ "invalid-verdict" if task_type == "direct_test" else "no" }}`, true);
 	config.workspaces[0].default_agent = "copilot";
 	fixture.socket.sent = null;
-	fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_types",
+	fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_types,
 		workspace: "create")));
 	assert(fixture.socket.sent.length == 1);
 	auto partial = jsonParse!TaskTypesListMessage(fixture.socket.sent[0]);
@@ -1961,7 +1966,7 @@ unittest
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(draft));
 	drainNextTicks();
 	auto switchTid = latestTid();
-	auto switchOverrides = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: switchTid);
+	auto switchOverrides = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: switchTid);
 	switchOverrides.overrides.model_class = "small";
 	switchOverrides.overrides.prompt_template = "Old first message {{ task_description }}";
 	switchOverrides.overrides.system_prompt_template = "Old role";
@@ -1970,7 +1975,7 @@ unittest
 	foreach (entry; ["isolated_alias", "blank"])
 	{
 		fixture.socket.sent = null;
-		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "set_entry_point", correlation_id: "settings-test",
+		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.set_entry_point, correlation_id: "settings-test",
 			tid: switchTid, entry_point: entry)));
 		if (entry == "blank")
 			switchOverrides.overrides.prompt_template.nullify();
@@ -1987,7 +1992,7 @@ unittest
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(draft));
 		drainNextTicks();
 		auto amendmentTid = latestTid();
-		auto amendment = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: amendmentTid);
+		auto amendment = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: amendmentTid);
 		amendment.overrides.prompt_template =
 			`{% macro show() %}{{ later }}{% endmacro %}{% set later = "later binding" %}{{ show() }} {{ default }}`;
 		settingsType.system_prompt_template = "prompts/settings-role.md";
@@ -2000,7 +2005,7 @@ unittest
 		amendment.overrides.system_prompt_template = "Amended role: {{ default }}";
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(amendment));
 		assert(jsonParse!TaskOverrides(rowFor(amendmentTid).overrides) == amendment.overrides);
-		auto previewRequest = WsMessage(type: "request_task_prompts", tid: amendmentTid,
+		auto previewRequest = WsMessage(type: WsRequestType.request_task_prompts, tid: amendmentTid,
 			content: JSONFragment(toJson("description after type switch")));
 		TaskPromptsMessage readPreview()
 		{
@@ -2015,7 +2020,7 @@ unittest
 		assert(beforeSwitch.system_prompt.text.canFind("Amended role: Fixture role"));
 
 		fixture.socket.sent = null;
-		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "set_entry_point", correlation_id: "settings-test",
+		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.set_entry_point, correlation_id: "settings-test",
 			tid: amendmentTid, entry_point: "blank")));
 		amendment.overrides.system_prompt_template.nullify();
 		assert(rowFor(amendmentTid).entryPoint == "blank");
@@ -2049,7 +2054,7 @@ unittest
 			fixture.app.runtimeState.testAgentsByName["claude"] = claude;
 		}
 		switchOverrides.overrides.model_class = "medium";
-		foreach (request; [WsMessage(type: "request_task_settings", tid: orphan.tid), switchOverrides])
+		foreach (request; [WsMessage(type: WsRequestType.request_task_settings, tid: orphan.tid), switchOverrides])
 		{
 			fixture.socket.sent = null;
 			fixture.app.handleWsMessage(fixture.socket.client, toJson(request));
@@ -2068,7 +2073,7 @@ unittest
 			}
 		}
 		fixture.socket.sent = null;
-		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_prompts",
+		fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_prompts,
 			tid: orphan.tid, content: JSONFragment(toJson("description")))));
 		assert(fixture.socket.sent.length == 1);
 		auto error = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
@@ -2085,13 +2090,13 @@ unittest
 		drainNextTicks();
 		auto tid = latestTid();
 		assert(rowFor(tid).entryPoint == "isolated" && rowFor(tid).taskType == "direct_test");
-		auto amendment = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: tid);
+		auto amendment = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: tid);
 		amendment.overrides.prompt_template = "Amendment: {{ default }}";
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(amendment));
 		assert(jsonParse!TaskOverrides(rowFor(tid).overrides) == amendment.overrides);
 
 		enum description = "description after entry-point removal";
-		auto request = WsMessage(type: "request_task_prompts", tid: tid,
+		auto request = WsMessage(type: WsRequestType.request_task_prompts, tid: tid,
 			content: JSONFragment(toJson(description)));
 		TaskPromptsMessage readPreview()
 		{
@@ -2163,7 +2168,7 @@ unittest
 		auto tid = fixture.app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
 		auto task = &fixture.app.tasks[tid];
 		auto path = worktreePathForTaskDir(fixture.app.taskPathResolver.taskDir(task));
-		auto overrideRequest = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: tid,
+		auto overrideRequest = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: tid,
 			overrides: TaskOverrides(prompt_template: Nullable!string("Override {{ task_description }}")));
 		*gate = SetInfo!bool(true);
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(overrideRequest));
@@ -2200,7 +2205,7 @@ unittest
 		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
 		auto tid = fixture.app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
 		auto task = &fixture.app.tasks[tid];
-		auto overrideRequest = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: tid,
+		auto overrideRequest = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: tid,
 			overrides: TaskOverrides(prompt_template: Nullable!string("Image prompt")));
 		*gate = SetInfo!bool(true);
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(overrideRequest));
@@ -2286,7 +2291,7 @@ unittest
 		app.persistence.setAgentSessionId(tid, task.agentSessionId);
 		app.persistence.setStatus(tid, "completed");
 
-		auto request = toJson(WsMessage(type: "resume", tid: tid));
+		auto request = toJson(WsMessage(type: WsRequestType.resume, tid: tid));
 		app.handleWsMessage(fixture.socket.client, request);
 		app.handleWsMessage(fixture.socket.client, request);
 		assert(task.status == TaskStatus.completed && !app.taskAlive(tid));
@@ -2310,7 +2315,7 @@ unittest
 		app.persistence.setAgentSessionId(stoppedTid, stopped.agentSessionId);
 		app.persistence.setStatus(stoppedTid, "completed");
 
-		auto shutdownResume = WsMessage(type: "resume", tid: stoppedTid, correlation_id: "resume-shutdown");
+		auto shutdownResume = WsMessage(type: WsRequestType.resume, tid: stoppedTid, correlation_id: "resume-shutdown");
 		app.handleWsMessage(fixture.socket.client, toJson(shutdownResume));
 		assert(stopped.status == TaskStatus.completed && !app.taskAlive(stoppedTid));
 		drainNextTicks();
@@ -2360,7 +2365,7 @@ unittest
 			tid = app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
 			auto task = &app.tasks[tid];
 			app.handleWsMessage(socket.client, toJson(WsMessage(
-				type: "set_task_overrides", correlation_id: "settings-test", tid: tid, overrides: overrides)));
+				type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: tid, overrides: overrides)));
 			assert(task.overrides == overrides);
 			if (launchPath == LaunchPath.resume)
 			{
@@ -2373,7 +2378,7 @@ unittest
 			*gate = SetInfo!bool(false);
 			if (launchPath == LaunchPath.resume)
 			{
-				resume = WsMessage(type: "resume", tid: tid, correlation_id: "resume-preflight");
+				resume = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "resume-preflight");
 				app.handleWsMessage(socket.client, toJson(resume));
 			}
 			else

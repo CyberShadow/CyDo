@@ -26,7 +26,7 @@ import cydo.protocol : ContentBlock, DraftUpdatedMessage, ErrorMessage, TaskWrit
 	HistoryOperations, ItemStartedEvent, PermissionAllow, PermissionDeny, PermissionPromptClearedMessage, PermissionPromptMessage, PoolStrategy, RequestHistory, SequencedUserReceipt,
 	TaskCapabilities, TaskDiagnosticEvent,
 	TaskEventSeqEnvelope, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskReloadMessage, TaskResourceKind,
-	TaskStateMessage, TaskStatus, TranslatedEvent, UserMessageConsumedEvent, WsMessage;
+	TaskStateMessage, TaskStatus, TranslatedEvent, UserMessageConsumedEvent, WsMessage, WsRequestType;
 import cydo.runtime.config : AgentDriver, AgentPoolConfig, PoolSpec;
 import cydo.runtime.launch.types : NativeHistoryProfile;
 import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionSession, TestPublicationProbe, assertTaskWriteResult;
@@ -319,7 +319,7 @@ private final class VirtualRouteHistoryFixture
 	void submit(string draftImageId = null, string correlation = nonce)
 	{
 		base.app.handleWsMessage(base.socket.client, toJson(WsMessage(
-			type: "seal_draft", tid: task.tid, base_rev: Nullable!long(task.draftRev),
+			type: WsRequestType.seal_draft, tid: task.tid, base_rev: Nullable!long(task.draftRev),
 			item_id: correlation, text: prompt, correlation_id: correlation,
 			image_ids: draftImageId.length ? [draftImageId] : null)));
 		drainNextTicks();
@@ -516,7 +516,7 @@ unittest
 		whenHistoryLoaded: &f.pipeline.whenHistoryLoaded,
 	));
 	app.handleWsMessage(f.base.socket.client, toJson(WsMessage(
-		type: "set_draft", tid: f.task.tid, base_rev: Nullable!long(f.task.draftRev),
+		type: WsRequestType.set_draft, tid: f.task.tid, base_rev: Nullable!long(f.task.draftRev),
 		content: JSONFragment(toJson(f.prompt)))));
 	assert(f.task.draft == f.prompt);
 	const revision = f.task.draftRev;
@@ -524,7 +524,7 @@ unittest
 	// Use a stale anchor so the real Fork handler exits after reading history.
 	app.tasks[owner].history.reset(Watermark.driverServed());
 	mutations.handleForkTaskMsg((Data reply) => app.clientHub.sendTo(f.base.socket.client, reply),
-		WsMessage(type: "fork_task", tid: owner, anchor: "stale-anchor"));
+		WsMessage(type: WsRequestType.fork_task, tid: owner, anchor: "stale-anchor"));
 	drainNextTicks();
 	assert(read !is null && f.publications("error").length == 0);
 
@@ -1108,14 +1108,13 @@ unittest
 	assert(prompt.type == "permission_prompt" && prompt.tid == f.task.tid && prompt.tool_use_id == "t1");
 	assert(f.task.hasPendingQuestion && !app.tasks[f.base.tid].hasPendingQuestion);
 
-	auto answer = WsMessage(type: "permission_prompt_response", tid: f.task.tid, tool_use_id: "t1",
+	import std.exception : assertThrown;
+
+	auto answer = WsMessage(type: WsRequestType.permission_prompt_response, tid: f.task.tid, tool_use_id: "t1",
 		content: JSONFragment(toJson(`{"behavior":"allow"}`)));
 	auto first = f.base.socket.sent.length;
-	app.handleWsMessage(f.base.socket.client, toJson(answer));
-	assert(f.base.socket.sent.length == first + 1);
-	auto error = jsonParse!ErrorMessage(f.base.socket.sent[first]);
-	assert(error.type == "error" && error.tid == f.task.tid
-		&& error.message == "permission_prompt_response requires correlation_id");
+	assertThrown(app.handleWsMessage(f.base.socket.client, toJson(answer)));
+	assert(f.base.socket.sent.length == first);
 	assert(decision is null && f.task.hasPendingQuestion);
 
 	answer.correlation_id = "virtual-permission-answer";
@@ -1217,7 +1216,7 @@ unittest
 	f.loadForSend();
 
 	f.base.app.handleWsMessage(f.base.socket.client, toJson(WsMessage(
-		type: "seal_draft", tid: f.task.tid, base_rev: Nullable!long(f.task.draftRev),
+		type: WsRequestType.seal_draft, tid: f.task.tid, base_rev: Nullable!long(f.task.draftRev),
 		item_id: f.nonce, text: f.prompt, correlation_id: "seal")));
 	drainNextTicks();
 
@@ -1264,7 +1263,7 @@ unittest
 	auto app = f.base.app;
 	const tid = f.task.tid;
 	enum imageId = "00000000-0000-4000-8000-000000000201";
-	app.handleWsMessage(f.base.socket.client, toJson(WsMessage(type: "set_draft", tid: tid,
+	app.handleWsMessage(f.base.socket.client, toJson(WsMessage(type: WsRequestType.set_draft, tid: tid,
 		base_rev: Nullable!long(f.task.draftRev), content: JSONFragment(toJson(f.prompt)))));
 	f.base.uploadTestDraftPng(tid, imageId);
 	auto image = app.persistence.loadDraftImage(tid, imageId).get;
@@ -1983,7 +1982,7 @@ unittest
 		if (finishTurn)
 		{
 			assert(permissionTids == [tid]);
-			tools.handlePermissionPromptResponse(WsMessage(type: "permission_prompt_response",
+			tools.handlePermissionPromptResponse(WsMessage(type: WsRequestType.permission_prompt_response,
 				tid: tid, tool_use_id: "pending", content: JSONFragment(toJson(`{"behavior":"allow"}`))));
 			drainNextTicks();
 			assert(agyPermissionReply(f.conn, 90).outcome.optionId == "allow");

@@ -8,7 +8,7 @@ import cydo.foundation.json : toJson;
 
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.foundation.platform.path : canonicalProjectPath;
-import cydo.protocol : ErrorMessage, WsMessage;
+import cydo.protocol : ErrorMessage, WsMessage, WsRequestType;
 import cydo.server.notices : NoticeBoard;
 import cydo.server.runtime_state : RuntimeState;
 import cydo.server.task_settings : TaskSettings;
@@ -170,7 +170,7 @@ YAML");
 
 	void subscribe(TestClient socket, string path)
 	{
-		subscriptions.request(socket, WsMessage(type: "request_task_types",
+		subscriptions.request(socket, WsMessage(type: WsRequestType.request_task_types,
 			workspace: workspace, project_path: path));
 	}
 

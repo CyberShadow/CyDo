@@ -89,7 +89,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskStatus, WsMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskStatus, WsMessage, WsRequestType;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
@@ -449,12 +449,12 @@ unittest // A draft title cleared during submission falls back to automatic gene
 	task.status = TaskStatus.pending;
 	task.description = "";
 	task.firstSubmissionAccepted = false;
-	app.handleWsMessage(socket.client, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.set_task_title, correlation_id: "settings-test",
 		tid: fixture.tid, title: "Preset title")));
 	app.handleWsMessage(socket.client, toJson(testSealDraft(app, fixture.tid, "First prompt", "10000000-0000-4000-8000-000000000014")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && task.description == "");
-	app.handleWsMessage(socket.client, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.set_task_title, correlation_id: "settings-test",
 		tid: fixture.tid, title: "")));
 	assert(task.title == "" && !task.titleGenDone);
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);

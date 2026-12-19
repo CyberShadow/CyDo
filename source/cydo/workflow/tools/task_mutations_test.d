@@ -23,7 +23,7 @@ import cydo.agent.session : unsupportedImageInput, InputState, AgentSession, Res
 import cydo.domain.storage.persistence : Durability, Persistence;
 import cydo.domain.tasks.model : TaskData, TaskProcessQueue, TaskWakeWrite, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
-import cydo.protocol : CydoMeta, TaskReloadReason, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, WsMessage;
+import cydo.protocol : CydoMeta, TaskReloadReason, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, WsMessage, WsRequestType;
 import cydo.protocol : ContentBlock, TranslatedEvent;
 import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.workflow.history.jsonl_store : HistoryForkDestination;
@@ -315,7 +315,7 @@ unittest
 			assert(original.closes == 0);
 		}
 		void reply(Data data) { replies ~= cast(string) data.toGC(); }
-		auto undo = WsMessage(type: "undo_task", tid: tid, anchor: "second",
+		auto undo = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "second",
 			dry_run: true, revert_conversation: true);
 		service.handleUndoTaskMsg(&reply, undo);
 		assert(replies.length == 1);

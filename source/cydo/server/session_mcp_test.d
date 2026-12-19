@@ -2,7 +2,6 @@ module cydo.server.session_mcp_test;
 
 version (unittest):
 
-import std.typecons : Nullable;
 
 import ae.sys.data : Data;
 import ae.utils.promise : Promise;
@@ -90,10 +89,10 @@ private final class Fixture
 		));
 	}
 
-	void send(WsRequestType type, string server = null, Nullable!bool enabled = Nullable!bool.init)
+	void send(WsRequestType type, string server = null, bool enabled = false)
 	{
 		service.handle(null, WsMessage(type: type, tid: tid, correlation_id: "test",
-			mcp_server: server, enabled: enabled));
+			mcp_server: server), enabled);
 	}
 
 	void invalidate() { service.statusChanged(tid); }
@@ -111,26 +110,22 @@ unittest
 {
 	auto f = new Fixture;
 	f.send(WsRequestType.mcp_reconnect, "cydo");
-	f.send(WsRequestType.mcp_toggle, "cydo", Nullable!bool(false));
+	f.send(WsRequestType.mcp_toggle, "cydo", false);
 	enum refusal = "CyDo's own MCP server cannot be reconnected or toggled";
 	assert(f.errors == [refusal, refusal]);
 	assert(f.session.action is null && f.session.queries.length == 0);
 }
 
-@("MCP toggle requires enabled but accepts false")
+@("MCP toggle accepts false")
 unittest
 {
 	auto f = new Fixture;
-	f.send(WsRequestType.mcp_toggle, "fixture");
-	assert(f.errors == ["An enabled value is required"]);
-	assert(f.session.action is null);
-
-	f.send(WsRequestType.mcp_toggle, "fixture", Nullable!bool(false));
+	f.send(WsRequestType.mcp_toggle, "fixture", false);
 	assert(f.session.actionServer == "fixture" && !f.session.enabled);
-	assert(f.errors.length == 1 && f.session.queries.length == 0);
+	assert(f.errors.length == 0 && f.session.queries.length == 0);
 	f.session.action.fulfill();
 	drainNextTicks();
-	assert(f.errors == ["An enabled value is required", null]);
+	assert(f.errors == [null]);
 	assert(f.session.queries.length == 1);
 }
 

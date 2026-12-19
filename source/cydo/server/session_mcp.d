@@ -10,7 +10,7 @@ import cydo.agent.session : AgentSession, McpStatusReply, McpStatusSession;
 import cydo.domain.tasks.model : TaskData, stdTimeToUnixMillis;
 import cydo.foundation.client : Client;
 import cydo.foundation.json : toJson;
-import cydo.protocol : ErrorMessage, McpStatusSnapshot, TaskMcpStatusMessage, WsMessage, WsRequestType;
+import cydo.protocol : McpStatusSnapshot, TaskMcpStatusMessage, WsMessage, WsRequestType;
 
 package(cydo.server):
 
@@ -22,7 +22,6 @@ struct SessionMcpHost
 	bool delegate(int tid) sessionEnding;
 	void delegate(int tid, Data frame) sendToSubscribed;
 	void delegate(Client ws, WsMessage request, string error) finishTaskWrite;
-	void delegate(Client, Data) reply;
 }
 
 final class SessionMcp
@@ -43,14 +42,8 @@ final class SessionMcp
 
 	this(SessionMcpHost host) { this.host = host; }
 
-	void handle(Client ws, WsMessage request)
+	void handle(Client ws, WsMessage request, bool enabled)
 	{
-		if (!request.correlation_id.length)
-		{
-			host.reply(ws, Data(toJson(ErrorMessage("error", request.type ~ " requires correlation_id", request.tid)).representation));
-			return;
-		}
-
 		void respond(string error) { host.finishTaskWrite(ws, request, error); }
 		const tid = request.tid;
 		auto session = cast(McpStatusSession) host.writableSession(tid);
@@ -61,17 +54,13 @@ final class SessionMcp
 			query(tid, flightFor(tid, session), &respond);
 			return;
 		}
-		if (!request.mcp_server.length)
-			return respond("An MCP server name is required");
 		if (request.mcp_server == session.reservedMcpServerName)
 			return respond("CyDo's own MCP server cannot be reconnected or toggled");
 
 		Promise!void action;
 		if (request.type == WsRequestType.mcp_toggle)
 		{
-			if (request.enabled.isNull)
-				return respond("An enabled value is required");
-			action = session.mcpToggle(request.mcp_server, request.enabled.get);
+			action = session.mcpToggle(request.mcp_server, enabled);
 		}
 		else
 		{

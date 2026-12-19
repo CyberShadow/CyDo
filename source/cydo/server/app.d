@@ -883,7 +883,7 @@ class App
 		initializeDerivedTextJobs();
 		sessionMcp = new SessionMcp(SessionMcpHost(&lookupTask, tid => taskSessionRunner.writableSession(tid),
 			&sessionForTask, tid => taskSessionRunner.sessionEnding(tid), (tid, data) => clientHub.sendToSubscribed(tid, data),
-			(ws, json, error) => clientHub.finishTaskWrite(ws, json, error, asynchronous: true), &clientHub.reply));
+			(ws, json, error) => clientHub.finishTaskWrite(ws, json, error, asynchronous: true)));
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 			projectRepo: path => projectRepos.lookup(path),
 			attachExtensionDialogs: &workflowTools.attachExtensionDialogs,
@@ -1471,59 +1471,39 @@ class App
 	}
 	package(cydo.server) void handleWsMessage(Client ws, string text)
 	{
-		WsMessage json;
+		auto json = jsonParse!WsMessage(text);
 		RequestHistory historyRequest;
-		try
+		if (json.type == WsRequestType.request_history)
 		{
-			json = jsonParse!WsMessage(text);
-			if (json.type == WsRequestType.request_history)
-			{
-				historyRequest = jsonParse!RequestHistory(text);
-				enforce(json.start_before.json != "null"
-					&& (historyRequest.resume.isNull || json.start_before.json.length == 0),
-					"Invalid history request");
-			}
+			historyRequest = jsonParse!RequestHistory(text);
+			enforce(json.start_before.json != "null"
+				&& (historyRequest.resume.isNull || json.start_before.json.length == 0),
+				"Invalid history request");
 		}
-		catch (Exception e)
-		{
-			import std.json : JSONType, JSONValue, parseJSON;
-			JSONValue wire;
-			try
-				wire = parseJSON(text);
-			catch (Exception)
-				throw e;
-			if (wire.type != JSONType.object)
-				throw e;
-			auto fields = wire.object;
-			auto type = "type" in fields;
-			auto tid = "tid" in fields;
-			const hasTid = tid !is null && tid.type == JSONType.integer
-				&& tid.integer >= int.min && tid.integer <= int.max;
-			if (type !is null && type.type == JSONType.string && type.str == WsRequestType.locate_question_event)
-				return historyPipeline.handleLocateQuestionEvent(ws, -1, text);
-			if (type !is null && type.type == JSONType.string && type.str == WsRequestType.request_history && hasTid)
-			{
-				historyPipeline.rejectHistoryRequest(ws, cast(int) tid.integer, "Invalid history request");
-				return;
-			}
-			auto dryRun = "dry_run" in fields;
-			auto id = "correlation_id" in fields;
-			if (type is null || type.type != JSONType.string || type.str != WsRequestType.undo_task
-				|| id is null || id.type != JSONType.string || id.str.length == 0)
-				throw e;
-			if (hasTid)
-				json.tid = cast(int) tid.integer;
-			json.dry_run = dryRun !is null && dryRun.type == JSONType.true_;
-			json.correlation_id = id.str;
-			TaskMutationService.rejectUndoTask((Data data) => clientHub.reply(ws, data), json,
-				json.dry_run ? "Invalid undo preview request" : "Invalid undo request");
-			return;
-		}
+
 		const correlatedWrite = requiresCorrelation(json.type);
-		if (correlatedWrite && json.correlation_id.length == 0)
+		if (correlatedWrite)
+			enforce(json.correlation_id.length, json.type ~ " requires correlation_id");
+		if (json.type == WsRequestType.kill)
+			enforce(!json.scope_.isNull, "Kill requires a scope");
+		if (json.type == WsRequestType.seal_draft)
+			enforce(!json.base_rev.isNull, "Seal requires base_rev");
+		if (json.type == WsRequestType.request_mcp_status || json.type == WsRequestType.mcp_reconnect || json.type == WsRequestType.mcp_toggle)
+			enforce(json.correlation_id.length, json.type ~ " requires correlation_id");
+		if (json.type == WsRequestType.mcp_reconnect || json.type == WsRequestType.mcp_toggle)
+			enforce(json.mcp_server.length, "An MCP server name is required");
+		bool mcpEnabled;
+		if (json.type == WsRequestType.mcp_toggle)
 		{
-			clientHub.reply(ws, Data(toJson(ErrorMessage("error", json.type ~ " requires correlation_id", json.tid)).representation));
-			return;
+			enforce(!json.enabled.isNull, "An enabled value is required");
+			mcpEnabled = json.enabled.get;
+		}
+		bool archived;
+		if (json.type == WsRequestType.set_archived)
+		{
+			auto value = jsonParse!string(json.content.json);
+			enforce(value == "true" || value == "false", "Archive content must be true or false");
+			archived = value == "true";
 		}
 		version (unittest) Nullable!TaskActionDecision gateDecision;
 		auto task = json.tid in tasks;
@@ -1586,10 +1566,11 @@ class App
 			if (interceptTaskCommand !is null
 				&& interceptTaskCommand(json.type, gateDecision))
 				return;
-		switch (json.type)
+
+		final switch (json.type)
 		{
 			case WsRequestType.request_mcp_status, WsRequestType.mcp_reconnect, WsRequestType.mcp_toggle:
-				sessionMcp.handle(ws, json);
+				sessionMcp.handle(ws, json, mcpEnabled);
 				break;
 			case WsRequestType.pause, WsRequestType.unpause:
 				auto reason = task is null ? "Task does not exist"
@@ -1606,7 +1587,7 @@ class App
 				break;
 			case WsRequestType.create_task:       taskCreation.createTask(ws, json); break;
 			case WsRequestType.request_history:   handleRequestHistory(ws, historyRequest); break;
-			case WsRequestType.locate_question_event: historyPipeline.handleLocateQuestionEvent(ws, json.tid, text); break;
+			case WsRequestType.locate_question_event: historyPipeline.handleLocateQuestionEvent(ws, text); break;
 			case WsRequestType.unsubscribe_history: historyPipeline.unsubscribe(ws, json.tid, &clientHub.unsubscribe); break;
 			case WsRequestType.resume:            sessionSteering.resumeTask(ws, json); break;
 			case WsRequestType.interrupt:         handleInterruptMsg(ws, json); break;
@@ -1621,7 +1602,7 @@ class App
 			case WsRequestType.undo_task:         handleUndoTaskMsg(ws, json); break;
 			case WsRequestType.edit_message:      handleEditMessage(ws, json); break;
 			case WsRequestType.edit_raw_event:    handleEditRawEvent(ws, json); break;
-			case WsRequestType.set_archived:      handleSetArchivedMsg(ws, json); break;
+			case WsRequestType.set_archived:      archiveManager.handleSetArchived(ws, json.tid, archived); break;
 			case WsRequestType.set_task_title:    taskSettings.setTaskTitle(ws, json); break;
 			case WsRequestType.set_task_overrides: taskSettings.setTaskOverrides(ws, json); break;
 			case WsRequestType.request_task_settings: taskSettings.requestTaskSettings(ws, json); break;
@@ -1661,7 +1642,6 @@ class App
 			case WsRequestType.set_agent_name:   taskSettings.setAgentName(ws, json); break;
 			case WsRequestType.set_draft_selection: taskSettings.setDraftSelection(ws, json); break;
 			case WsRequestType.request_task_types: taskTypeSubscriptions.request(ws, json); break;
-			default: break;
 		}
 	}
 
@@ -1881,19 +1861,10 @@ class App
 	package(cydo.server) void handleRequestHistory(Client ws, RequestHistory json)
 	{
 		const startBefore = json.start_before;
-		if (!json.resume.isNull && (json.resume.get.window_start < 0
-			|| json.resume.get.window_start > json.resume.get.length))
-		{
-			historyPipeline.rejectHistoryRequest(ws, json.tid, "Invalid history request");
-			return;
-		}
-		if (json.max_events < 0 || startBefore < 0)
-		{
-			historyPipeline.rejectHistoryRequest(ws, json.tid,
-				json.max_events < 0 ? "History max_events must be non-negative"
-					: "History start_before must be non-negative");
-			return;
-		}
+		enforce(json.resume.isNull || (json.resume.get.window_start >= 0
+			&& json.resume.get.window_start <= json.resume.get.length), "Invalid history request");
+		enforce(json.max_events >= 0, "History max_events must be non-negative");
+		enforce(startBefore >= 0, "History start_before must be non-negative");
 
 		historyPipeline.handleRequestHistory(ws, json.tid, cast(size_t) json.max_events, cast(size_t) startBefore,
 			(ref TaskData td) {
@@ -2125,12 +2096,6 @@ class App
 	{
 		return archiveManager.isTransitioning(tid);
 	}
-	private void handleSetArchivedMsg(Client ws, WsMessage json)
-	{
-		auto content = json.content.json;
-		bool archived = content.length && content[0] == '"' && jsonParse!string(content) == "true";
-		archiveManager.handleSetArchived(ws, json.tid, archived);
-	}
 
 	package(cydo.server) void initializeDerivedTextJobs()
 	{
@@ -2160,7 +2125,7 @@ class App
 
 	private long draftImageSequence()
 	{
-		enforce(draftImages !is null, "Draft image service is not initialized");
+		assert(draftImages !is null, "Draft image service is not initialized");
 		return draftImages.sequence;
 	}
 
@@ -3333,7 +3298,7 @@ class App
 			}
 		}
 		persistence.promoteImportableTask(tid, json.workspace);
-		enforce(persistence.db.db.changes == 1,
+		assert(persistence.db.db.changes == 1,
 			"Importable task promotion must update exactly one task row");
 		td.workspace = json.workspace;
 		td.firstSubmissionAccepted = true;

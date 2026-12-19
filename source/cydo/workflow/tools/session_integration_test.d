@@ -26,7 +26,7 @@ import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.session : AgentSubmissionReceipt, AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.mcp.tool_descriptions : ToolDescriptionViolation;
-import cydo.protocol : CydoMeta, ContentBlock, TranslatedEvent, TaskStatus, WsMessage;
+import cydo.protocol : CydoMeta, ContentBlock, TranslatedEvent, TaskStatus, WsMessage, WsRequestType;
 import cydo.runtime.config : AgentDriver, CydoConfig, UnsandboxedCommandExecution;
 import cydo.runtime.launch.sandbox_materialization : taskTmpHostPath;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, ProcessLaunch;
@@ -150,7 +150,7 @@ version (unittest) private void assertPermissionPromptTeardown(scope ref const(S
 
 			auto writesAfterTeardown = attentionWrites.length;
 			WsMessage response;
-			response.type = "permission_prompt_response";
+			response.type = WsRequestType.permission_prompt_response;
 			response.tid = 1;
 			response.tool_use_id = shown[0];
 			response.content = JSONFragment(toJson(`{"behavior":"allow"}`));

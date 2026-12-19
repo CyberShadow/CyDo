@@ -94,7 +94,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : CydoMeta, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, HistoryOperations, NoticeLevel, TaskListEntry, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
+import cydo.protocol : CydoMeta, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, HistoryOperations, NoticeLevel, TaskListEntry, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage, WsRequestType;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
@@ -903,7 +903,7 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init, new TreeTurns);
 
 	app.configWatcher.start();
-	auto message = WsMessage(type: "create_task", workspace: "local",
+	auto message = WsMessage(type: WsRequestType.create_task, workspace: "local",
 		project_path: fixture.project, agent_name: "claude", entry_point: "start",
 		correlation_id: "create-with-broken-task-types");
 	{

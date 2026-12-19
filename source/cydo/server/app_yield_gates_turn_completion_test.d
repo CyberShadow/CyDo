@@ -9,6 +9,7 @@ import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
+import std.conv : to;
 import std.algorithm : sort, uniq;
 import std.array : appender, join;
 import std.exception : collectException, enforce;
@@ -93,7 +94,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : KillScope;
 import cydo.protocol : TaskStateMessage;
-import cydo.protocol : TaskHistoryStartMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
+import cydo.protocol : TaskHistoryStartMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage, WsRequestType;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
@@ -596,9 +597,9 @@ unittest
 			case Sender.approveRetry:
 				import std.exception : assertThrown;
 				assertThrown(app.sessionSteering.approveRetry(fixture.socket.client, WsMessage(
-					type: "approve_retry", tid: fixture.tid,
+					type: WsRequestType.approve_retry, tid: fixture.tid,
 					content: JSONFragment(`{"tool_name":"Bash","input":{"command":[]}}`))));
-				app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "approve_retry", tid: fixture.tid,
+				app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.approve_retry, tid: fixture.tid,
 					content: JSONFragment(`{"tool_name":"Bash","input":{"command":"pwd"},"extra":true}`))));
 				break;
 			case Sender.compaction:
@@ -690,7 +691,7 @@ unittest
 			persistTaskPaused: (int, bool) { ++pauseWrites; },
 		));
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 		drainNextTicks();
 
 		assert(task.paused == paused && session.frozen == paused && pauseWrites == 0);
@@ -1050,7 +1051,7 @@ unittest
 	auto socket = new TestWebSocket;
 	scope(exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
-	auto remove = WsMessage(type: "remove_draft_images", tid: tid, ids: [existing],
+	auto remove = WsMessage(type: WsRequestType.remove_draft_images, tid: tid, ids: [existing],
 		correlation_id: "remove-image");
 	app.handleWsMessage(socket.client, toJson(remove));
 	assert(socket.sent.length == 1);
@@ -1058,7 +1059,7 @@ unittest
 
 	foreach (command; ["set_ask_user_draft", "set_permission_draft"])
 	{
-		app.handleWsMessage(socket.client, toJson(WsMessage(type: command, tid: tid)));
+		app.handleWsMessage(socket.client, toJson(WsMessage(type: to!WsRequestType(command), tid: tid)));
 		assert(jsonParse!ErrorMessage(socket.sent[$ - 1]).message == "This task does not support " ~ command);
 	}
 	assert(socket.sent.length == 3);
@@ -1301,7 +1302,7 @@ unittest
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
 	auto frames = socket.sent.length;
-	error = collectException(app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: owner)));
+	error = collectException(app.handleDeleteTaskMsg(WsMessage(type: WsRequestType.delete_task, tid: owner)));
 	assert(error !is null && error.msg == "Task has virtual children");
 	assert(socket.sent.length == frames && app.tasks.length == 3 && owner in app.tasks);
 	error = collectException(app.persistence.deleteTask(owner));
@@ -4161,7 +4162,7 @@ unittest
 				return resolve();
 			}).ignoreResult();
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: root,
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: root,
 			scope_: Nullable!KillScope(KillScope.subtree))));
 		drainNextTicks();
 

@@ -97,7 +97,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : CydoMeta, DraftUpdatedMessage, KillScope;
 import cydo.protocol : TaskStateMessage;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, NoticeLevel, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, NoticeLevel, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage, WsRequestType;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
@@ -879,7 +879,7 @@ version (unittest) package(cydo.server) WorkflowToolsBackend makeAppDispatchTest
 version (unittest) package(cydo.server) WsMessage testSealDraft(App app, int tid, string text,
 	string itemId, string[] imageIds = null)
 {
-	return WsMessage(type: "seal_draft", tid: tid, base_rev: Nullable!long(app.tasks[tid].draftRev),
+	return WsMessage(type: WsRequestType.seal_draft, tid: tid, base_rev: Nullable!long(app.tasks[tid].draftRev),
 		item_id: itemId, text: text, image_ids: imageIds, correlation_id: itemId);
 }
 
@@ -1032,7 +1032,7 @@ version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 
 	void deletePendingChild()
 	{
-		app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: deleted));
+		app.handleDeleteTaskMsg(WsMessage(type: WsRequestType.delete_task, tid: deleted));
 		assert(deleted !in app.tasks);
 		drainNextTicks();
 	}
@@ -1477,7 +1477,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	fixture.app.taskSessionRunner = runner;
 
 	WsMessage message;
-	message.type = "create_task";
+	message.type = WsRequestType.create_task;
 	message.workspace = "test";
 	message.project_path = projectPath;
 	message.agent_name = agentName;
@@ -1497,7 +1497,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		Nullable!HistoryOperations.init, task.history.deliveryGeneration);
 	void seal(string text, string itemId)
 	{
-		auto request = WsMessage(type: "seal_draft", tid: createdTid, item_id: itemId,
+		auto request = WsMessage(type: WsRequestType.seal_draft, tid: createdTid, item_id: itemId,
 			text: text, base_rev: nullable(task.draftRev), correlation_id: itemId);
 		fixture.app.handleWsMessage(fixture.socket.client, cast(string) toJson(request));
 		assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
@@ -1553,7 +1553,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		seal("pending message", "00000000-0000-4000-8000-000000000101");
 		auto deletingQueue = task.processQueue;
 		assert(task.status == TaskStatus.pending && task.outbox.length == 1);
-		fixture.app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: createdTid));
+		fixture.app.handleDeleteTaskMsg(WsMessage(type: WsRequestType.delete_task, tid: createdTid));
 		drainNextTicks();
 		assert(createdTid !in fixture.app.tasks && deletingQueue.taskDeleted);
 		assert(latestSession is null && createdTid !in fixture.app.persistence.loadOutbox());
@@ -1698,7 +1698,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			import std.array : array;
 
 			auto app = fixture.app;
-			auto request = WsMessage(type: "close_stdin", tid: createdTid);
+			auto request = WsMessage(type: WsRequestType.close_stdin, tid: createdTid);
 			auto wire = cast(string) toJson(request);
 			void end()
 			{
@@ -2922,7 +2922,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			if (end)
 				runner.endTask(createdTid);
 			else
-				fixture.app.handleWsMessage(fixture.socket.client, (cast(string) toJson(WsMessage(type: "kill",
+				fixture.app.handleWsMessage(fixture.socket.client, (cast(string) toJson(WsMessage(type: WsRequestType.kill,
 					tid: createdTid, scope_: Nullable!KillScope(KillScope.task)))));
 			drainNextTicks();
 			assert(old.closes == (end ? 1 : 0));
@@ -3119,7 +3119,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				app.sessionSteering.killTask(fixture.socket.client, WsMessage(tid: createdTid, scope_: Nullable!KillScope(KillScope.task)));
 				assert(old.stops == (old.reapedForTest ? 0 : 1));
 			}
-			auto resumeRequest = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-after-supersession");
+			auto resumeRequest = WsMessage(type: WsRequestType.resume, tid: createdTid, correlation_id: "resume-after-supersession");
 			auto before = fixture.socket.sent.length;
 			app.sessionSteering.resumeTask(fixture.socket.client, resumeRequest);
 			assert(runner.sessionForTask(createdTid) is old);
@@ -3142,7 +3142,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			drainNextTicks();
 			assert(runner.sessionForTask(createdTid) is old && task.processQueue.deadPending);
 			auto before = fixture.socket.sent.length;
-			auto first = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-first");
+			auto first = WsMessage(type: WsRequestType.resume, tid: createdTid, correlation_id: "resume-first");
 			if (scenario == "Resume joins behind retiring session")
 			{
 				assert(task.firstSubmissionAccepted && task.agentSessionId.length == 0);
@@ -3161,7 +3161,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			}
 
 			task.agentSessionId = "retired-owner-session";
-			auto second = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-second");
+			auto second = WsMessage(type: WsRequestType.resume, tid: createdTid, correlation_id: "resume-second");
 			app.sessionSteering.resumeTask(fixture.socket.client, first);
 			app.sessionSteering.resumeTask(fixture.socket.client, second);
 			assert(task.processQueue.alivePending);
@@ -3188,7 +3188,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			foreach (row; app.persistence.loadTasks())
 				if (row.tid == createdTid)
 					assert(row.status == "completed");
-			auto fresh = WsMessage(type: "resume", tid: createdTid, correlation_id: "resume-after-stop");
+			auto fresh = WsMessage(type: WsRequestType.resume, tid: createdTid, correlation_id: "resume-after-stop");
 			before = fixture.socket.sent.length;
 			app.sessionSteering.resumeTask(fixture.socket.client, fresh);
 			drainNextTicks();
@@ -3357,14 +3357,14 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				seal("second queued prompt", "00000000-0000-4000-8000-000000000108");
 		}
 		else if (kill)
-			fixture.app.handleWsMessage(fixture.socket.client, cast(string) toJson(WsMessage(type: "kill",
+			fixture.app.handleWsMessage(fixture.socket.client, cast(string) toJson(WsMessage(type: WsRequestType.kill,
 				tid: createdTid, scope_: Nullable!KillScope(KillScope.task))));
 		else if (!crash)
 			runner.endTask(createdTid);
 
 		if (scenario == "manual resume loses workspace")
 		{
-			request.type = "resume";
+			request.type = WsRequestType.resume;
 			request.correlation_id = "resume-loses-workspace";
 			resume();
 			assert(task.processQueue.deadPending && task.processQueue.alivePending);
@@ -5025,7 +5025,7 @@ version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure()
 		},
 	));
 
-	auto create = WsMessage(type: "create_task", agent_name: "test", workspace: "local",
+	auto create = WsMessage(type: WsRequestType.create_task, agent_name: "test", workspace: "local",
 		project_path: scratch.path, entry_point: "direct", correlation_id: "create");
 	app.projectRepos.admitBeforeLoop([canonicalProjectPath(scratch.path)]);
 	app.handleWsMessage(fixture.socket.client, toJson(create));
@@ -5297,7 +5297,7 @@ version (unittest) package(cydo.server) final class AgentChangeFixture
 
 	WsMessage changeAgent(string name)
 	{
-		return WsMessage(type: "set_agent_name", tid: tid,
+		return WsMessage(type: WsRequestType.set_agent_name, tid: tid,
 			correlation_id: "agent-change", agent_name: name);
 	}
 
@@ -5520,7 +5520,7 @@ version (unittest) package(cydo.server) void testPoolTypeChange()
 	task.firstSubmissionAccepted = true;
 	app.persistence.setStatus(tid, cast(string) task.status);
 
-	auto request = WsMessage(type: "set_task_type", tid: tid,
+	auto request = WsMessage(type: WsRequestType.set_task_type, tid: tid,
 		correlation_id: "pool-type-change", task_type: "conversation");
 	fixture.socket.sent = null;
 	app.handleWsMessage(fixture.socket.client, toJson(request));
@@ -5639,7 +5639,7 @@ unittest
 		default: assert(0);
 		}
 
-		auto request = WsMessage(type: "resume", tid: tid, correlation_id: "resume");
+		auto request = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "resume");
 		auto before = fixture.socket.sent.length;
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		drainNextTicks();
@@ -5722,9 +5722,9 @@ unittest
 			return resolve(state);
 		}, ProcessState.Dead));
 
-		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "first-resume");
-		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "queued-resume");
-		auto live = WsMessage(type: "resume", tid: tid, correlation_id: "mapped-resume");
+		auto first = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "first-resume");
+		auto second = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "queued-resume");
+		auto live = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "mapped-resume");
 		auto before = fixture.socket.sent.length;
 		app.sessionSteering.resumeTask(fixture.socket.client, first);
 		app.sessionSteering.resumeTask(fixture.socket.client, second);
@@ -5836,8 +5836,8 @@ SH", "resume-claude-initialize", release, mode, drain]);
 			return resolve(state);
 		}, ProcessState.Dead));
 
-		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "first-resume");
-		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "joined-resume");
+		auto first = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "first-resume");
+		auto second = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "joined-resume");
 		auto before = requester.sent.length;
 		app.handleWsMessage(requester.client, toJson(first));
 		drainNextTicks();
@@ -5886,7 +5886,7 @@ unittest
 	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
 	runner.binding.agent = app.runtimeState.registeredAgent("claude");
 
-	auto request = WsMessage(type: "resume", tid: tid, correlation_id: "live-resume");
+	auto request = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "live-resume");
 	auto before = fixture.socket.sent.length;
 	app.sessionSteering.resumeTask(fixture.socket.client, request);
 	drainNextTicks();
@@ -5927,7 +5927,7 @@ unittest
 		app.taskSessionRunner = runner;
 		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
 
-		auto request = WsMessage(type: "resume", tid: tid, correlation_id: stop == "legacy disconnect" ? null : "queued-resume");
+		auto request = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: stop == "legacy disconnect" ? null : "queued-resume");
 		auto before = fixture.socket.sent.length;
 		app.sessionSteering.resumeTask(fixture.socket.client, request);
 		assert(task.status == TaskStatus.completed && task.processQueue.alivePending);
@@ -5982,12 +5982,12 @@ unittest
 			assert(task.treeKilled && task.treeKillGeneration != 0);
 		}
 
-		auto request = WsMessage(type: "resume", tid: tid, correlation_id: "fresh-resume");
+		auto request = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "fresh-resume");
 		auto before = fixture.socket.sent.length;
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assert(task.processQueue.alivePending && task.processQueue.userWakePending);
 		assert(task.currentUserWakePending);
-		auto kill = WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task));
+		auto kill = WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task));
 		app.handleWsMessage(fixture.socket.client, toJson(kill));
 		drainNextTicks();
 		auto replies = resumeReplies(fixture.socket.sent[before .. $]);
@@ -6027,8 +6027,8 @@ unittest
 		if (treeFenced)
 			assert(runner.killTaskTree(tid, (int) => true).length == 0);
 
-		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "first-fresh-resume");
-		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "second-fresh-resume");
+		auto first = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "first-fresh-resume");
+		auto second = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "second-fresh-resume");
 		auto before = fixture.socket.sent.length;
 		app.handleWsMessage(fixture.socket.client, toJson(first));
 		app.handleWsMessage(fixture.socket.client, toJson(second));
@@ -6081,11 +6081,11 @@ unittest
 		{
 			app.handleWsMessage(fixture.socket.client, toJson(request));
 		}
-		auto subtreeKill = WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.subtree));
-		auto taskKill = WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task));
-		auto stale = WsMessage(type: "resume", tid: tid, correlation_id: "stale");
-		auto first = WsMessage(type: "resume", tid: tid, correlation_id: "fresh-first");
-		auto second = WsMessage(type: "resume", tid: tid, correlation_id: "fresh-second");
+		auto subtreeKill = WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.subtree));
+		auto taskKill = WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task));
+		auto stale = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "stale");
+		auto first = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "fresh-first");
+		auto second = WsMessage(type: WsRequestType.resume, tid: tid, correlation_id: "fresh-second");
 		auto before = fixture.socket.sent.length;
 		send(subtreeKill);
 		drainNextTicks();
@@ -6101,7 +6101,7 @@ unittest
 		if (stop == "task Kill")
 			send(taskKill);
 		if (stop == "End")
-			send(WsMessage(type: "close_stdin", tid: tid));
+			send(WsMessage(type: WsRequestType.close_stdin, tid: tid));
 
 		old.reapedForTest = true;
 		old.publishedStateChanged();

@@ -91,7 +91,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : CydoMeta, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskInputState, TaskStatus, TaskUpdatedMessage, WsMessage;
+import cydo.protocol : CydoMeta, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskInputState, TaskStatus, TaskUpdatedMessage, WsMessage, WsRequestType;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
@@ -179,7 +179,7 @@ import cydo.server.app_test_support;
 		fixture.app.persistence.setTitle(fixture.tid, td.title);
 		auto pending = new Promise!string;
 		td.titleGenHandle = pending;
-		auto request = WsMessage(type: "set_task_title", tid: fixture.tid,
+		auto request = WsMessage(type: WsRequestType.set_task_title, tid: fixture.tid,
 			title: " Provisional title ", correlation_id: "same-title");
 		fixture.socket.sent = null;
 		fixture.app.taskSettings.setTaskTitle(fixture.socket.client, request);
@@ -230,7 +230,7 @@ unittest
 	registerTestWebSocket(app, observer);
 	app.clientHub.subscribe(observer.client, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
-	auto request = WsMessage(type: "set_task_type", tid: tid,
+	auto request = WsMessage(type: WsRequestType.set_task_type, tid: tid,
 		correlation_id: "type-change", task_type: "conversation");
 	auto sendCalls = fixture.session.sendCalls;
 	auto historyTail = task.history.lastEventContents().idup;
@@ -265,9 +265,9 @@ unittest
 
 	invalid.correlation_id = null;
 	fixture.socket.sent = null;
-	app.handleWsMessage(fixture.socket.client, toJson(invalid));
-	assert(fixture.socket.sent.length == 1);
-	assert(jsonParse!ErrorMessage(fixture.socket.sent[0]).message == "set_task_type requires correlation_id");
+	import std.exception : assertThrown;
+	assertThrown(app.handleWsMessage(fixture.socket.client, toJson(invalid)));
+	assert(fixture.socket.sent.length == 0);
 	assert(observer.sent.length == 0);
 
 	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session);
@@ -289,7 +289,7 @@ unittest
 	TaskSettingsMessage settings()
 	{
 		fixture.socket.sent = null;
-		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "request_task_settings", tid: tid)));
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.request_task_settings, tid: tid)));
 		assert(fixture.socket.sent.length == 1);
 		auto result = jsonParse!TaskSettingsMessage(fixture.socket.sent[0]);
 		assert(result.type == "task_settings" && result.tid == tid && result.task_type == task.taskType);
@@ -346,7 +346,7 @@ unittest
 	task.overrides = saved;
 	app.persistence.setOverrides(tid, toJson(saved));
 
-	unchanged(WsMessage(type: "set_entry_point", tid: tid, correlation_id: "entry-change", entry_point: "agentic"),
+	unchanged(WsMessage(type: WsRequestType.set_entry_point, tid: tid, correlation_id: "entry-change", entry_point: "agentic"),
 		"The entry point is fixed once the task has started; change its type instead", null);
 
 	auto destinationType = copyTaskTypeDefinition(*app.taskTypeCatalog.getTaskTypesForProject(task.projectPath)
@@ -449,7 +449,7 @@ unittest
 	));
 	app.workflowTools.rebuildWaits();
 	assert(app.workflowTools.pendingBatchParent(child) == tid);
-	auto request = WsMessage(type: "set_task_type", tid: tid,
+	auto request = WsMessage(type: WsRequestType.set_task_type, tid: tid,
 		correlation_id: "change-with-child", task_type: "blank");
 	fixture.socket.sent = null;
 	app.handleWsMessage(fixture.socket.client, toJson(request));
@@ -725,7 +725,7 @@ unittest
 		);
 		task.installProcessQueue(new TaskProcessQueue(
 			(ProcessState goal) => resolve(goal), ProcessState.Dead));
-		auto request = WsMessage(type: "resume", tid: fixture.tid, correlation_id: "resume");
+		auto request = WsMessage(type: WsRequestType.resume, tid: fixture.tid, correlation_id: "resume");
 		auto status = task.status;
 		if (manualRecovery)
 		{
@@ -1172,7 +1172,7 @@ unittest
 				taskTypeCatalog: app.taskTypeCatalog));
 		runner.binding.agent = app.taskAgent(tid).agent;
 		app.taskSessionRunner = runner;
-		auto request = WsMessage(type: "set_task_overrides", tid: tid,
+		auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
 			correlation_id: "live-model", overrides: TaskOverrides(
 				model_class: Nullable!string("claude-opus-4-8")));
 		auto oldRow = app.persistence.loadTasks()[0].overrides;
@@ -1280,7 +1280,7 @@ unittest
 	task.taskType = "destination-mode";
 	app.persistence.setTaskType(tid, task.taskType);
 	assert(runner.resolveTaskModel(task).model == "model-b");
-	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
 		correlation_id: "effort-after-mode-switch",
 		overrides: TaskOverrides(effort: Nullable!string("low")));
 	app.handleWsMessage(fixture.socket.client, toJson(request));
@@ -1325,7 +1325,7 @@ unittest
 	app.taskTypeCatalog.reloadGlobal();
 	app.taskTypeCatalog.reloadProjects();
 	assert(runner.resolveTaskModel(task).model == "model-b");
-	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
 		correlation_id: "explicit-reloaded-default",
 		overrides: TaskOverrides(model_class: Nullable!string("model-b")));
 	app.handleWsMessage(fixture.socket.client, toJson(request));
@@ -1382,7 +1382,7 @@ unittest
 	task.taskType = "destination-mode";
 	assert(runner.resolveTaskModel(task).effort == "high");
 
-	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
 		correlation_id: "explicit-mode-effort",
 		overrides: TaskOverrides(effort: Nullable!string("high")));
 	app.handleWsMessage(fixture.socket.client, toJson(request));
@@ -1439,7 +1439,7 @@ unittest
 	void apply(string id, TaskOverrides overrides, ModelChange expected)
 	{
 		auto count = session.requests.length;
-		auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: id,
+		auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: id,
 			overrides: overrides);
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assert(session.requests.length == count + 1);
@@ -1462,7 +1462,7 @@ unittest
 	apply("reset-model", low, ModelChange(Nullable!string(cast(string) null), low.effort));
 	apply("effort-only-with-default", empty, ModelChange(effort: Nullable!string("")));
 	auto count = session.requests.length;
-	auto identical = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "identical-live");
+	auto identical = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "identical-live");
 	app.handleWsMessage(fixture.socket.client, toJson(identical));
 	assert(session.requests.length == count);
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], identical);
@@ -1502,7 +1502,7 @@ unittest
 				overrides.effort = "invalid-effort-probe";
 			else
 				overrides.model_class = "bad-alias";
-			auto request = WsMessage(type: "set_task_overrides", tid: tid,
+			auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
 				correlation_id: field, overrides: overrides);
 			app.handleWsMessage(fixture.socket.client, toJson(request));
 			assert(session.requests.length == 0 && task.overrides == TaskOverrides.init);
@@ -1536,7 +1536,7 @@ unittest
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
 		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
-	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "effort-spelling");
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "effort-spelling");
 	foreach (raw; ["LOW", " low ", "\ufeffMED\u2028", " UltraCode "])
 	{
 		auto before = session.requests.length;
@@ -1572,7 +1572,7 @@ unittest
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
 		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
-	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "custom-effort",
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "custom-effort",
 		overrides: TaskOverrides(effort: Nullable!string("model-defined-effort")));
 	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 1 && session.requests[0].model.isNull);
@@ -1596,7 +1596,7 @@ unittest
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
 		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
-	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
 		correlation_id: "live-model", overrides: TaskOverrides(
 			model_class: Nullable!string("live-model")));
 
@@ -1635,7 +1635,7 @@ unittest
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
 		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
-	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
 		correlation_id: "live-model", overrides: TaskOverrides(
 			model_class: Nullable!string("live-model")));
 
@@ -1675,7 +1675,7 @@ unittest
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
 		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
-	auto request = WsMessage(type: "set_task_overrides", tid: tid,
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
 		correlation_id: "live-model", overrides: TaskOverrides(
 			model_class: Nullable!string("live-model")));
 
@@ -1721,7 +1721,7 @@ private TaskSettingsMessage requestStatusFileSettings(GatedSubmissionFixture fix
 {
 	fixture.socket.sent = null;
 	fixture.app.handleWsMessage(fixture.socket.client,
-		toJson(WsMessage(type: "request_task_settings", tid: fixture.tid)));
+		toJson(WsMessage(type: WsRequestType.request_task_settings, tid: fixture.tid)));
 	assert(fixture.socket.sent.length == 1);
 	auto settings = jsonParse!TaskSettingsMessage(fixture.socket.sent[0]);
 	assert(settings.type == "task_settings" && settings.tid == fixture.tid);
@@ -1769,7 +1769,7 @@ unittest
 
 	void writeOverrides(string id, TaskOverrides overrides)
 	{
-		auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: id,
+		auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: id,
 			overrides: overrides);
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
@@ -1810,7 +1810,7 @@ unittest
 		assert(runner.taskAlive(tid) == live);
 
 		auto before = app.persistence.loadTasks()[0].overrides;
-		auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "status-file",
+		auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "status-file",
 			overrides: TaskOverrides(status_file: Nullable!bool(true)));
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		auto response = fixture.socket.sent[$ - 1];
@@ -1843,7 +1843,7 @@ unittest
 	app.taskSessionRunner = runner;
 	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
 
-	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "enable-status-file",
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "enable-status-file",
 		overrides: TaskOverrides(status_file: Nullable!bool(true)));
 	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
@@ -1887,7 +1887,7 @@ unittest
 	assert(!disabled.defaults.status_file);
 	assert(disabled.defaults.status_file_refusal.canFind("This task has no system prompt"));
 
-	auto request = WsMessage(type: "set_task_overrides", tid: fixture.tid,
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: fixture.tid,
 		correlation_id: "disabled-type-status-file", overrides: TaskOverrides(status_file: Nullable!bool(true)));
 	app.handleWsMessage(fixture.socket.client, toJson(request));
 	auto response = fixture.socket.sent[$ - 1];

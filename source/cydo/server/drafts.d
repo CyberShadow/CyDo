@@ -1,5 +1,6 @@
 module cydo.server.drafts;
 
+import std.conv : to;
 import std.exception : enforce;
 import std.format : format;
 import std.logger : infof;
@@ -12,7 +13,7 @@ import ae.sys.data : Data;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 
 import cydo.domain.tasks.model : TaskData;
-import cydo.protocol : DraftSaveTrigger, DraftUpdatedMessage, WsMessage;
+import cydo.protocol : DraftSaveTrigger, DraftUpdatedMessage, WsMessage, WsRequestType;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraft, AskUserQuestionDraftAnswer, PermissionDraftUpdatedMessage, PermissionPromptDraft;
 
 package(cydo):
@@ -66,30 +67,17 @@ final class DraftSync
 
 	void setDraft(Client senderWs, WsMessage json)
 	{
+		enforce(!json.base_rev.isNull, "Draft requires base_rev");
+		auto trigger = json.trigger.json is null ? "-" : to!string(jsonParse!DraftSaveTrigger(json.trigger.json));
+		string draft = json.content.json !is null ? jsonParse!string(json.content.json) : "";
 		auto tid = json.tid;
 		TaskData* td;
 		if (tid < 0 || (td = host.lookupTask(tid)) is null)
 			return host.finishTaskWrite(senderWs, json, "Task does not exist");
-		if (json.base_rev.isNull)
-			return host.finishTaskWrite(senderWs, json, "validation");
 		if (json.base_rev.get != td.draftRev)
 			return host.finishTaskWrite(senderWs, json, "draft_conflict");
-		string draft = json.content.json !is null ? jsonParse!string(json.content.json) : "";
 		host.persistDraft(tid, draft);
 		auto connection = connections.get(senderWs, Connection(0, "-"));
-		// Diagnostic metadata never prevents saving the draft.
-		auto rawTrigger = json.trigger.json;
-		string trigger = rawTrigger.length ? "unknown" : "-";
-		triggerToken: switch (rawTrigger)
-		{
-			static foreach (member; __traits(allMembers, DraftSaveTrigger))
-			{
-				case `"` ~ member ~ `"`:
-					trigger = member;
-					break triggerToken;
-			}
-			default: break;
-		}
 		auto browser = format!" conn=%d build=%s trigger=%s"(connection.id, connection.buildId, trigger);
 		td.updateComposer(draft, "browser", browser);
 		host.broadcast(toJson(DraftUpdatedMessage(tid: tid, rev: td.draftRev,
@@ -353,14 +341,14 @@ unittest
 	foreach (tid; [43, -1])
 	{
 		events = [];
-		sync.setDraft(sender, WsMessage(type: "set_draft", tid: tid,
+		sync.setDraft(sender, WsMessage(type: WsRequestType.set_draft, tid: tid,
 			correlation_id: "missing", base_rev: Nullable!long(0), content: JSONFragment(`"new"`)));
 		assert(events == [format!"receipt tid=%d correlation=missing error=Task does not exist"(tid)]);
 		assert(task.draft == "old");
 	}
 
 	events = [];
-	sync.setDraft(sender, WsMessage(type: "set_draft", tid: task.tid,
+	sync.setDraft(sender, WsMessage(type: WsRequestType.set_draft, tid: task.tid,
 		correlation_id: "saved", base_rev: Nullable!long(task.draftRev), content: JSONFragment(`"new"`)));
 	assert(task.draft == "new");
 	assert(events == ["persist", "broadcast", "receipt tid=42 correlation=saved error="]);
@@ -405,7 +393,7 @@ unittest
 	{
 		auto writeCount = logger.writes.length;
 		events = [];
-		sync.setDraft(ws, WsMessage(type: "set_draft", tid: task.tid,
+		sync.setDraft(ws, WsMessage(type: WsRequestType.set_draft, tid: task.tid,
 			base_rev: Nullable!long(task.draftRev), content: JSONFragment(toJson(draft)), trigger: JSONFragment(rawTrigger)));
 		assert(events == ["persist " ~ draft, "broadcast write", "receipt"]);
 		assert(logger.writes.length == writeCount + 1);
@@ -418,8 +406,12 @@ unittest
 
 	save(sender, "seed", `"blur"`);
 	assert(logger.writes[$ - 1].endsWith(" conn=1 build=b trigger=blur"));
-	save(sender, "seed", `{"source":"edit"}`);
-	assert(logger.writes[$ - 1].endsWith(" conn=1 build=b trigger=unknown"));
+	import std.exception : assertThrown;
+	const revision = task.draftRev;
+	events = [];
+	assertThrown(save(sender, "replacement", `{"source":"edit"}`));
+	assertThrown(save(sender, "replacement", `"unknown"`));
+	assert(events.length == 0 && task.draftRev == revision && task.draft == "seed");
 
 	sync.connectionClosed(sender, "test complete", DisconnectType.requested);
 	assert(logger.connections == [

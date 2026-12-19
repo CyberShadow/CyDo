@@ -1702,21 +1702,13 @@ class HistoryEventPipeline
 		sendHistoryBundle(reply, td, len, Data(toJson(header).representation), replay, terminal, &window);
 	}
 
-	void handleLocateQuestionEvent(Client ws, int tid, string text)
+	void handleLocateQuestionEvent(Client ws, string text)
 	{
 		import cydo.protocol : LocateQuestionEventRequest, QuestionEventLocationMessage;
 
-		LocateQuestionEventRequest request;
-		try
-		{
-			request = jsonParse!LocateQuestionEventRequest(text);
-		}
-		catch (Exception)
-		{
-			// The protocol parser reports decode errors as Exception.
-			request = LocateQuestionEventRequest.init;
-		}
-		if (tid <= 0 || request.tid != tid || request.event.qid <= 0 || !request.correlation_id.length)
+		auto request = jsonParse!LocateQuestionEventRequest(text);
+		const tid = request.tid;
+		if (tid <= 0 || request.event.qid <= 0 || !request.correlation_id.length)
 		{
 			host_.sendTo(ws, Data(toJson(ErrorMessage("error", "Invalid question event request",
 				tid, ErrorOperation.locate_question_event)).representation));
@@ -4597,7 +4589,7 @@ unittest
 	assert(jsonParse!TaskHistoryEndMessage(ws.sent[4]).type == "task_history_end");
 }
 
-@("Question event lookup rejects missing and empty correlation IDs")
+@("Question event lookup rejects an empty correlation ID")
 unittest
 {
 	import ae.net.asockets : DisconnectType;
@@ -4606,15 +4598,12 @@ unittest
 	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
 	auto f = new DriverHistoryPipelineFixture;
 	f.pipeline.host_.sendTo = (Client, Data data) { f.sent ~= cast(string) data.toGC(); };
-	foreach (correlation; ["", `,"correlation_id":""`])
-	{
-		f.pipeline.handleLocateQuestionEvent(ws, f.tid,
-			`{"type":"locate_question_event","tid":1,"event":{"qid":1,"event":"question_received"}` ~ correlation ~ "}");
-		auto error = jsonParse!ErrorMessage(f.sent[$ - 1]);
-		assert(error.tid == f.tid && error.operation == ErrorOperation.locate_question_event);
-		assert(error.message == "Invalid question event request");
-	}
-	assert(f.sent.length == 2);
+	f.pipeline.handleLocateQuestionEvent(ws,
+		`{"type":"locate_question_event","tid":1,"event":{"qid":1,"event":"question_received"},"correlation_id":""}`);
+	assert(f.sent.length == 1);
+	auto error = jsonParse!ErrorMessage(f.sent[0]);
+	assert(error.tid == f.tid && error.operation == ErrorOperation.locate_question_event);
+	assert(error.message == "Invalid question event request");
 }
 
 @("A Copilot SDK read error reports driverRead through the served history pipeline")

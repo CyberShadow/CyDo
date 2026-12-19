@@ -19,7 +19,7 @@ import cydo.domain.tasks.audience : singletonOf;
 import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.foundation.platform.path : canonicalProjectPath;
 import cydo.protocol : ContentBlock, ErrorMessage, TaskCreatedMessage, TaskWriteResultMessage,
-	TaskOverrides, TaskStatus, WsMessage;
+	TaskOverrides, TaskStatus, WsMessage, WsRequestType;
 import cydo.runtime.config : CydoConfig;
 import cydo.server.runtime_state : RuntimeState;
 import cydo.server.task_list : TaskList;
@@ -76,6 +76,8 @@ final class TaskCreation
 
 	void createTask(Client ws, WsMessage json)
 	{
+		enforce(json.entry_point.length, "Top-level task creation requires an entry point");
+		auto draft = json.draft.json is null ? "" : jsonParse!string(json.draft.json);
 		string projectPath;
 		if (json.project_path.length > 0)
 		{
@@ -95,19 +97,11 @@ final class TaskCreation
 				return;
 			}
 
-			// Top-level user task creation must always come through a concrete entry point.
-			// Internal tasks (subtasks, continuations, imports) are created through other paths.
-			if (json.entry_point.length == 0)
-			{
-				auto reason = "Top-level task creation requires an entry point";
-				rejectBrowserTaskCreation(ws, json.correlation_id, reason);
-				return;
-			}
 			auto ep = validateBrowserEntryPoint(ws, projectPath, json.entry_point, json.correlation_id);
 			if (ep is null)
 				return;
 
-			createBrowserTask(ws, json, projectPath, ep);
+			createBrowserTask(ws, json, projectPath, ep, draft);
 		}, (Exception e) => rejectBrowserTaskCreation(ws, json.correlation_id, e.msg))
 			.except(host.failFast).ignoreResult();
 	}
@@ -130,7 +124,7 @@ final class TaskCreation
 	}
 
 	private void createBrowserTask(Client ws, WsMessage json, string projectPath,
-		const UserEntryPointDef* ep)
+		const UserEntryPointDef* ep, string draft)
 	{
 		string agentName;
 		string title;
@@ -174,7 +168,6 @@ final class TaskCreation
 			return;
 		}
 
-		auto draft = json.draft.json is null ? "" : jsonParse!string(json.draft.json);
 		auto tid = createEntryPointTask(json.workspace, projectPath, agentName, ep, draft, "create-seed");
 		auto td = host.getTask(tid);
 		td.title = title;
@@ -435,18 +428,15 @@ unittest // Browser creation refusals report the error without creating a task.
 		},
 	));
 
-	creation.createTask(socket, WsMessage(type: "create_task", workspace: "main"));
-	drainNextTicks();
-	assert(socket.sent.length == 1);
-	auto error = jsonParse!ErrorMessage(socket.sent[0]);
-	assert(error.type == "error");
-	assert(error.message == "Top-level task creation requires an entry point");
+	import std.exception : assertThrown;
+	assertThrown(creation.createTask(socket, WsMessage(type: WsRequestType.create_task, workspace: "main")));
+	assert(socket.sent.length == 0);
 
-	creation.createTask(socket, WsMessage(type: "create_task", workspace: "main",
+	creation.createTask(socket, WsMessage(type: WsRequestType.create_task, workspace: "main",
 		entry_point: "x", correlation_id: "unknown"));
 	drainNextTicks();
-	assert(socket.sent.length == 2);
-	auto result = jsonParse!TaskWriteResultMessage(socket.sent[1]);
+	assert(socket.sent.length == 1);
+	auto result = jsonParse!TaskWriteResultMessage(socket.sent[0]);
 	assert(result.type == "task_write_result" && result.tid == -1);
 	assert(result.correlation_id == "unknown" && result.error == "Unknown entry point: x");
 }
@@ -582,7 +572,7 @@ version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 		unicastFocusHint: (Client, int, int) {},
 	));
 
-	creation.createTask(socket, WsMessage(type: "create_task", workspace: "main",
+	creation.createTask(socket, WsMessage(type: WsRequestType.create_task, workspace: "main",
 		project_path: project, entry_point: "start", correlation_id: "admission"));
 	drainNextTicks();
 	assert(admitted == [[project]]);

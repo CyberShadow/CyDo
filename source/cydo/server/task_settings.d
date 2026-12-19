@@ -28,7 +28,7 @@ import cydo.domain.tasks.lifecycle : TaskTypeChange;
 import cydo.domain.tasks.audience : TaskAudience, singletonOf, taskAudience;
 import cydo.domain.tasks.model : TaskData, TaskTable, statusFilePromptVar;
 import cydo.protocol : ErrorMessage, TaskOverrides, TaskSettingsDefaults, TaskSettingsMessage,
-	TaskStatus, TaskTypeChangeChoice, WsMessage;
+	TaskStatus, TaskTypeChangeChoice, WsMessage, WsRequestType;
 import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, SandboxConfig, driverSupportsEffort;
 import cydo.runtime.launch.sandbox_resolver : resolveIsolationFlags;
 import cydo.runtime.launch.types : ResolvedSandbox, TaskIsolationOverrides;
@@ -1212,7 +1212,7 @@ unittest // Title writes validate, skip unchanged titles, and publish changes in
 	void setTitle(int id, string title, string result, string[] expectedCalls,
 		string error = null, string field = null)
 	{
-		request = WsMessage(type: "set_task_title", tid: id, title: title, correlation_id: "title-write");
+		request = WsMessage(type: WsRequestType.set_task_title, tid: id, title: title, correlation_id: "title-write");
 		expectedTitle = result;
 		expectedError = error;
 		expectedField = field;
@@ -1269,7 +1269,7 @@ unittest // Draft model overrides persist in order without a live session.
 	string[] calls;
 	size_t taskLookups, sessionLookups, validationCalls;
 	TaskSettings settings;
-	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "override-write");
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "override-write");
 	auto taskList = new TaskList(TaskListHost(
 		getTask: id => id in tasks,
 		forEachTask: (scope void delegate(ref TaskData) visit) {
@@ -1376,14 +1376,14 @@ unittest // Draft selection rejects started tasks and explicitly empty agent nam
 		},
 	));
 
-	request = WsMessage(type: "set_draft_selection", tid: tid, entry_point: "replacement",
+	request = WsMessage(type: WsRequestType.set_draft_selection, tid: tid, entry_point: "replacement",
 		correlation_id: "draft-entry");
 	expectedError = "set_draft_selection requires an unstarted draft";
 	settings.setDraftSelection(socket, request);
 	assert(replies == 1 && task.entryPoint == "original");
 
 	task.firstSubmissionAccepted = false;
-	request = WsMessage(type: "set_draft_selection", tid: tid, agent_name: "",
+	request = WsMessage(type: WsRequestType.set_draft_selection, tid: tid, agent_name: "",
 		correlation_id: "draft-agent");
 	expectedError = "Unknown agent: ";
 	expectedField = "agent";
@@ -1404,7 +1404,7 @@ unittest // Running tasks and unsubmitted drafts refuse type changes without per
 
 	auto socket = new TestClient;
 	scope (exit) socket.disconnect();
-	auto request = WsMessage(type: "set_task_type", tid: tid, task_type: "replacement",
+	auto request = WsMessage(type: WsRequestType.set_task_type, tid: tid, task_type: "replacement",
 		correlation_id: "type-write");
 	bool running = true;
 	string expectedError = "End the task to change type";

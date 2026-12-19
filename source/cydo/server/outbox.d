@@ -85,7 +85,7 @@ final class Outbox
 	string seal(ref TaskData task, WsMessage request)
 	{
 		auto composerImages = task.draftImages;
-		if (request.base_rev.isNull || request.base_rev.get != task.draftRev
+		if (request.base_rev.get != task.draftRev
 			|| !validDraftId(request.item_id) || request.item_id in task.drainedOutboxIds
 			|| host.persistence.hasOutboxItem(request.item_id)
 			|| request.image_ids.any!(id => !composerImages.any!(image => image.id == id)))

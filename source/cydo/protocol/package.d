@@ -20,7 +20,7 @@ enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=
 @WireSemantics(protocolHandshakeRule)
 @WireSemantics("On the application feed, server_status is followed by workspaces_list, unscoped task_types_list, agents_list, and the first tasks_list packet. The server then sends notices_list, scan_status if a scan is running, and agent_usage snapshots, before the deferred tasks_list packets. Broadcasts can interleave with these initial snapshots, and task_updated can introduce a tid before its catalog row arrives.")
 @WireSemantics("A frame without type is a task envelope carrying event or unconfirmedUserEvent, with seq when sequenced.")
-@WireSemantics("Browser requests are WsMessage objects whose type is a WsRequestType. Unknown request types have no handler. A request targeting an importable task can receive an import-first error.")
+@WireSemantics("Browser requests are WsMessage objects whose type is a WsRequestType. If decoding the request frame or its nested payloads fails, the connection closes without a reply. Handlers validate user-entered content, such as JSON in the raw-event editor, and return the existing error reply on the same connection. A request targeting an importable task can receive an import-first error.")
 struct ProtocolRules {}
 
 version (unittest) size_t translatedEventParses;
@@ -1743,11 +1743,11 @@ struct WebSocketAttemptStatus
 
 enum WsRequestType : string
 {
-	@WireSemantics("Requires correlation_id. Returns one task_write_result including on refusal. A settled query publishes task_mcp_status only if its reply is current and its session has not begun ending. A query that settles during or after End still returns its correlated result to the requester.")
+	@WireSemantics("Missing required fields (correlation_id) close the connection. A well-formed request returns one task_write_result, including on refusal. A settled query publishes task_mcp_status only if its reply is current and its session has not begun ending. A query that settles during or after End still returns its correlated result to the requester.")
 	request_mcp_status = "request_mcp_status",
-	@WireSemantics("Requires correlation_id and mcp_server. Returns one task_write_result including on refusal. Refuses CyDo's reserved server. A settled driver action triggers a refresh if its session is still current and has not begun ending. The refresh can publish task_mcp_status under the same conditions as request_mcp_status. After End begins, the action settlement only acknowledges the requester.")
+	@WireSemantics("Missing required fields (correlation_id and mcp_server) close the connection. A well-formed request returns one task_write_result, including on refusal. Refuses CyDo's reserved server. A settled driver action triggers a refresh if its session is still current and has not begun ending. The refresh can publish task_mcp_status under the same conditions as request_mcp_status. After End begins, the action settlement only acknowledges the requester.")
 	mcp_reconnect = "mcp_reconnect",
-	@WireSemantics("Requires correlation_id, mcp_server and enabled. Returns one task_write_result including on refusal. Refuses CyDo's reserved server. A settled driver action triggers a refresh if its session is still current and has not begun ending. The refresh can publish task_mcp_status under the same conditions as request_mcp_status. After End begins, the action settlement only acknowledges the requester.")
+	@WireSemantics("Missing required fields (correlation_id, mcp_server and enabled) close the connection. A well-formed request returns one task_write_result, including on refusal. Refuses CyDo's reserved server. A settled driver action triggers a refresh if its session is still current and has not begun ending. The refresh can publish task_mcp_status under the same conditions as request_mcp_status. After End begins, the action settlement only acknowledges the requester.")
 	mcp_toggle = "mcp_toggle",
 	create_task = "create_task",
 	request_history = "request_history",
@@ -1770,7 +1770,7 @@ enum WsRequestType : string
 	interrupt = "interrupt",
 	@WireSemantics("A successful withdrawal sends user_message/consumed with consumed_as cancelled and the submission correlation_id. A refusal sends a directed error with operation unsend_message and the same correlation_id. Task reload or deletion cancels a withdrawal tied to the previous history.")
 	unsend_message = "unsend_message",
-	@WireSemantics("Requires item_id (a native-queued submission's outbox item ID) and correlation_id. Replies with one task_write_result: success when the agent accepted it, success with notice when nothing was waiting, error otherwise. Success is an acknowledgment only; delivery and turn end arrive through the task's events.")
+	@WireSemantics("A missing correlation_id closes the connection. Requires item_id (a native-queued submission's outbox item ID). Replies with one task_write_result: success when the agent accepted it, success with notice when nothing was waiting, error otherwise. Success is an acknowledgment only; delivery and turn end arrive through the task's events.")
 	send_now = "send_now",
 	@WireSemantics("Uses tool_use_id to target a blocked correlated CyDo call or a native foreground tool call. A matching live CyDo call takes precedence. For a Copilot task call, the running sync subagent moves to the background and the owner can continue.")
 	background_tool_call = "background_tool_call",
@@ -1794,10 +1794,11 @@ enum WsRequestType : string
 	undo_task = "undo_task",
 	edit_message = "edit_message",
 	edit_raw_event = "edit_raw_event",
+	@WireSemantics("Content must be the string true or false.")
 	set_archived = "set_archived",
-	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
+	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	set_task_title = "set_task_title",
-	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
+	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("An effectively paused task gets a task_write_result with error Task is paused when correlation_id is nonempty.")
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	set_task_overrides = "set_task_overrides",
@@ -1811,12 +1812,12 @@ enum WsRequestType : string
 	remove_draft_images = "remove_draft_images",
 	delete_task = "delete_task",
 	@WireSemantics("content is a JSON string containing an AskUserQuestionSubmission or an object containing only a non-empty error string.")
-	@WireSemantics("Requires correlation_id. The sender alone receives one task_write_result: success when the answer settles the open question, error Question is no longer active when it does not, or the task's admission refusal.")
+	@WireSemantics("A missing correlation_id closes the connection. The sender alone receives one task_write_result: success when the answer settles the open question, error Question is no longer active when it does not, or the task's admission refusal.")
 	ask_user_response = "ask_user_response",
 	agent_dialog_response = "agent_dialog_response",
 	set_ask_user_draft = "set_ask_user_draft",
 	set_permission_draft = "set_permission_draft",
-	@WireSemantics("Requires correlation_id. The sender alone receives one task_write_result: success when the answer settles the head permission prompt, error Permission prompt is no longer active when it does not, or the task's admission refusal.")
+	@WireSemantics("A missing correlation_id closes the connection. The sender alone receives one task_write_result: success when the answer settles the head permission prompt, error Permission prompt is no longer active when it does not, or the task's admission refusal.")
 	permission_prompt_response = "permission_prompt_response",
 	permission_prompt_cancel_timeout = "permission_prompt_cancel_timeout",
 	@WireSemantics("A delivery failure is reported only to the requesting socket.")
@@ -1824,16 +1825,16 @@ enum WsRequestType : string
 	@WireSemantics("Workspace discovery stays pending until the discovered project paths have been admitted. Discovered projects are published after admission.")
 	refresh_workspaces = "refresh_workspaces",
 	promote_task = "promote_task",
-	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
+	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	set_task_type = "set_task_type",
-	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
+	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	set_entry_point = "set_entry_point",
-	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
+	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	@WireSemantics("A pool may be selected only on an unstarted draft. An accepted task may only select a concrete agent. A history-free task whose agent is missing or is an unallocated pool may select a concrete agent of any driver.")
 	set_agent_name = "set_agent_name",
-	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
+	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
 	set_draft_selection = "set_draft_selection",
 	request_task_types = "request_task_types",
@@ -1859,12 +1860,12 @@ enum KillScope : string
 }
 
 @WireSemantics("For an effectively paused task, interrupt, close_stdin, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived, compact_task and check_condition_wait return error with message Task is paused. Seal, correlated Resume, Undo and override writes have their own refusal replies. Send now returns task_write_result with error Task is paused. Uncorrelated Resume returns error. End still settles a sleeping task or closes a session with an armed WaitUntil.")
-@WireSemantics(`A malformed request_history with a 32-bit integer tid receives a history error. A malformed undo_task with a nonempty string correlation_id receives an undo rejection. Other malformed requests fail.`)
+@WireSemantics("When parsing or decoding a request fails, including for an unknown type or an undecodable nested payload, the connection closes without a reply.")
 struct WsMessage
 {
-	@WireSemantics("Kill requires a scope. Task scope applies Kill admission to the requested task. Subtree scope applies the Stop capability gate to the root and kills eligible descendants, including through finished and virtual tasks.")
+	@WireSemantics("Kill without a scope closes the connection. Task scope applies Kill admission to the requested task. Subtree scope applies the Stop capability gate to the root and kills eligible descendants, including through finished and virtual tasks.")
 	@JSONName("scope") @JSONOptional Nullable!KillScope scope_;
-	string type;
+	@JSONRequired WsRequestType type;
 	@JSONOptional string title;
 	@JSONOptional TaskOverrides overrides;
 	@WireSemantics("Content is request-specific. Composer writes and requests with JSON-in-string payloads carry a string.")
@@ -1997,7 +1998,7 @@ unittest
 	assertThrown(jsonParse!PermissionPromptResponse(`{"behavior":"allow","extra":true}`));
 }
 
-@WireSemantics("The task is created with this composer draft before publication. A failed correlated create sends task_write_result with tid -1 because no task was created, the request correlation_id, error, and optional error_field. A failed uncorrelated create sends error; success sends task_created.")
+@WireSemantics("A missing entry point or an undecodable draft closes the connection without a reply. For a well-formed request, success seeds the composer draft before publication and sends task_created. A refused correlated create sends task_write_result with tid -1, the request correlation_id, error, and optional error_field. A refused uncorrelated create sends error.")
 @WireSemantics("Creation may wait for project repository admission while the socket continues serving other requests, so their replies can precede task publication and the correlated create reply. Once admission finishes, creation uses the current workspace configuration and sends task_write_result with tid -1 if the workspace was removed during the wait.")
 @JSONPartial struct CreateTaskRequest
 {
@@ -2013,7 +2014,7 @@ unittest
 	@JSONOptional string draft;
 }
 
-@WireSemantics("Replace the composer text at base_rev and increment the revision. A missing base_rev returns validation and a stale base_rev returns draft_conflict, both without changing state.")
+@WireSemantics("Replace the composer text at base_rev and increment the revision. A missing base_rev or invalid trigger closes the connection without changing state. A stale base_rev returns draft_conflict.")
 @JSONPartial struct SetDraftRequest
 {
 	@JSONRequired string type = "set_draft";
@@ -2032,7 +2033,7 @@ unittest
 {
 	@JSONRequired string type = "seal_draft";
 	@JSONRequired int tid;
-	@WireSemantics("A stale revision returns draft_conflict.")
+	@WireSemantics("A missing revision closes the connection before seal admission. A stale revision returns draft_conflict.")
 	@JSONRequired long base_rev;
 	@WireSemantics("A canonical client-generated non-nil UUID. A nil or invalid UUID or an id already present in any task's outbox returns draft_conflict.")
 	@JSONRequired string item_id;
@@ -2175,7 +2176,7 @@ struct HistoryOutlineEntry
 	@JSONOptional string native_origin;
 }
 
-@WireSemantics(`A full request_history reply opens with task_history_start, then sends any sequenced replay frames, one task_state snapshot, and task_history_end. Buffered frames omitted from the replay can follow before subscription. A failed request receives one error with operation "request_history". Replies follow request order on the same socket for the task.`)
+@WireSemantics(`A full request_history reply opens with task_history_start, then sends any sequenced replay frames, one task_state snapshot, and task_history_end. Buffered frames omitted from the replay can follow before subscription. A well-formed request whose replay fails receives one error with operation "request_history". Replies follow request order on the same socket for the task.`)
 struct TaskHistoryStartMessage
 {
 	string type = "task_history_start";

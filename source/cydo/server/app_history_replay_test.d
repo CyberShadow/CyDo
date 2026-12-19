@@ -88,7 +88,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, HistoryOperations, TaskStatus, WsMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, HistoryOperations, TaskStatus, WsMessage, WsRequestType;
 import ae.utils.time.types : AbsTime;
 import cydo.foundation.server_epoch : serverEpoch;
 import cydo.web.client_hub : addTestClient;
@@ -1389,7 +1389,7 @@ unittest
 	enum nonce = "00000000-0000-4000-8000-000000000098";
 	td.reserveNativeSubmission(uuid, true, td.history.generation, nonce);
 	app.sessionSteering.unsendMessage(fixture.socket.client,
-		WsMessage(type: "unsend_message", tid: fixture.tid, correlation_id: nonce));
+		WsMessage(type: WsRequestType.unsend_message, tid: fixture.tid, correlation_id: nonce));
 	assert(session.withdrawnUuid == uuid);
 	app.historyLineage.resetHistoryWatermarkOnly(fixture.tid);
 	td.reserveNativeSubmission(uuid, true, td.history.generation, nonce);
@@ -1692,7 +1692,7 @@ version (unittest)
 
 private void unsubscribeHistory(App app, TestWebSocket socket, int tid)
 {
-	app.handleWsMessage(socket.client, toJson(WsMessage(type: "unsubscribe_history", tid: tid)));
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.unsubscribe_history, tid: tid)));
 }
 
 @("Explicit unsubscribe schedules idle release and same-socket replay cancels it")
@@ -2310,6 +2310,8 @@ unittest
 @("resume rejects window starts outside the checkpoint")
 unittest
 {
+	import std.exception : assertThrown;
+
 	auto scratch = TestDir("resume");
 	auto f = new ResumeFixture(scratch.path);
 	scope(exit) f.close();
@@ -2317,10 +2319,8 @@ unittest
 	f.disconnectHistory();
 	foreach (windowStart; [-1, 1])
 	{
-		f.resume(ResumePoint(start.epoch, start.generation, 0, Nullable!ulong.init, windowStart));
-		assert(f.ws.sent.length == 1);
-		auto error = jsonParse!ErrorMessage(f.ws.sent[0]);
-		assert(error.type == "error" && error.tid == f.tid && error.operation == "request_history");
+		assertThrown(f.resume(ResumePoint(start.epoch, start.generation, 0, Nullable!ulong.init, windowStart)));
+		assert(f.ws.sent.length == 0);
 		assert(!f.hub.isSubscribed(f.ws.client, f.tid));
 		f.ws.sent = null;
 	}

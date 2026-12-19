@@ -24,7 +24,7 @@ import cydo.foundation.system.framing : prependTaskFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, sessionStartSubject, wrapKnownSystemMessage;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.protocol : CydoMeta, ContentBlock, TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage,
-	WsMessage, extractContentText;
+	WsMessage, WsRequestType, extractContentText;
 import cydo.runtime.config : CydoConfig;
 import cydo.runtime.config.yaml : ConfigFileException;
 import cydo.server.runtime_state : RuntimeState;
@@ -87,6 +87,7 @@ final class TaskPrompts
 
 	void requestTaskPrompts(Client ws, WsMessage json)
 	{
+		auto description = jsonParse!string(json.content.json);
 		TaskPromptsMessage result;
 		result.tid = json.tid;
 		try
@@ -96,7 +97,6 @@ final class TaskPrompts
 			host.taskSettings.validateSettingsWorkspace(td.workspace);
 			auto entryPoints = host.entryPointsForProject(td.projectPath);
 			auto ep = entryPoints.byName(td.entryPoint);
-			auto description = jsonParse!string(json.content.json);
 			auto agent = host.taskAgent(td).require();
 			auto typeDef = host.taskTypesForProject(td.projectPath).byName(td.taskType);
 			string role;
@@ -543,7 +543,7 @@ unittest
 
 unittest // An unknown task gets one reply with a diagnostic for each preview.
 {
-	import cydo.foundation.json : jsonParse;
+	import cydo.foundation.json : JSONFragment;
 	import cydo.foundation.client : TestClient;
 	import cydo.protocol : TaskPromptPreview, TaskPromptsMessage, WsMessage;
 	import cydo.domain.tasks.model : TaskData;
@@ -558,7 +558,8 @@ unittest // An unknown task gets one reply with a diagnostic for each preview.
 	auto socket = new TestClient;
 	scope (exit) socket.disconnect();
 
-	prompts.requestTaskPrompts(socket, WsMessage(type: "request_task_prompts", tid: tid));
+	prompts.requestTaskPrompts(socket, WsMessage(type: WsRequestType.request_task_prompts, tid: tid,
+		content: JSONFragment(toJson(""))));
 
 	assert(socket.sent.length == 1);
 	auto reply = jsonParse!TaskPromptsMessage(socket.sent[0]);

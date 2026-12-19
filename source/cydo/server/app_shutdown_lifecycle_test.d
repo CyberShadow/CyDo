@@ -1120,7 +1120,8 @@ unittest
 	assert(jsonParse!TaskHistoryEndMessage(socket.sent[$ - 1]).type == "task_history_end");
 	assert(jsonParse!ErrorMessage(fresh.sent[0]) == freshError);
 
-	// Field validation errors must wait behind an outstanding driver read.
+	// Malformed requests fail before joining an outstanding driver read.
+	import std.exception : assertThrown;
 	app.clientHub.unsubscribeAll(tid);
 	foreach (invalid; [
 		`{"type":"request_history","tid":74,"max_events":-1}`,
@@ -1135,17 +1136,15 @@ unittest
 		task.history.reset(Watermark.driverServed());
 		read = new Promise!DriverHistory;
 		app.handleWsMessage(socket.client, `{"type":"request_history","tid":74,"max_events":2}`);
-		app.handleWsMessage(socket.client, invalid);
-		assert(socket.sent.length == 0, "The error must wait for the earlier history request: " ~ invalid);
+		assertThrown(app.handleWsMessage(socket.client, invalid));
+		assert(socket.sent.length == 0);
 
 		read.fulfill(DriverHistory([], 0));
 		drainNextTicks();
-		assert(socket.sent.length == 4, "Expected one history bundle followed by one error: " ~ invalid);
+		assert(socket.sent.length == 3, "Expected only the earlier history bundle: " ~ invalid);
 		header = jsonParse!TaskHistoryStartMessage(socket.sent[0]);
 		assert(header.type == "task_history_start" && header.tid == tid && header.total == 0);
 		assert(socket.sent[2] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
-		error = jsonParse!ErrorMessage(socket.sent[3]);
-		assert(error.type == "error" && error.tid == tid && error.operation == "request_history");
 	}
 }
 

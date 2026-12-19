@@ -12,6 +12,7 @@ import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
+import std.conv : to;
 import std.algorithm : any, sort, uniq;
 import std.array : appender, join;
 import std.exception : collectException, enforce;
@@ -93,7 +94,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent, ResourceLiveState;
 import cydo.protocol : CydoMeta, KillScope;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, DraftUpdatedMessage, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, DraftUpdatedMessage, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage, WsRequestType;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope, FailedQuestionResult,
 	ContentBlock,
@@ -236,7 +237,7 @@ unittest
 			broadcastTaskUpdate: (int) {},
 		));
 
-		auto undo = WsMessage(type: "undo_task", tid: tid, anchor: "before:earlier",
+		auto undo = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "before:earlier",
 			dry_run: true, revert_conversation: true, correlation_id: "preview");
 		UndoPreviewMessage preview()
 		{
@@ -561,7 +562,7 @@ unittest
 	assert(operations.compact.mechanism == CompactionMechanism.claude_command);
 	assert(!operations.compact.ready);
 
-	app.sessionSteering.compactTask(fixture.socket.client, WsMessage(type: "compact_task", tid: tid));
+	app.sessionSteering.compactTask(fixture.socket.client, WsMessage(type: WsRequestType.compact_task, tid: tid));
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(error.type == "error" && error.tid == tid);
 	assert(error.message == "Context can only be compacted while the agent is running and idle");
@@ -645,7 +646,7 @@ unittest
 	assert(unavailable.type == "history_operations" && unavailable.tid == tid);
 	assert(unavailable.history_operations.compact == CompactOperation.init);
 
-	app.sessionSteering.compactTask(fixture.socket.client, WsMessage(type: "compact_task", tid: tid));
+	app.sessionSteering.compactTask(fixture.socket.client, WsMessage(type: WsRequestType.compact_task, tid: tid));
 	assert(fixture.socket.sent.length == sent + 1);
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[sent]);
 	assert(error.type == "error" && error.tid == tid);
@@ -692,7 +693,7 @@ unittest
 	driver.finishStartup();
 
 	assert(app.historyOperationsPublisher.forTask(tid).compact.ready);
-	app.handleWsMessage(socket.client, toJson(WsMessage(type: "compact_task", tid: tid)));
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.compact_task, tid: tid)));
 	assert(driver.command.type == "compact");
 	assert(!task.turns.quiescent);
 	socket.disconnect("requester left", DisconnectType.requested);
@@ -930,7 +931,7 @@ unittest
 		foreach (preview; [true, false])
 		{
 			auto before = fixture.socket.sent.length;
-			app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "undo_task", tid: tid,
+			app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.undo_task, tid: tid,
 				anchor: boundary.anchor, dry_run: preview, revert_conversation: true,
 				correlation_id: preview ? "middle-undo-preview" : null)));
 			assert(fixture.socket.sent.length > before);
@@ -1020,7 +1021,7 @@ unittest
 	auto start = connection.takeRequest!TurnStartParams("turn/start", prompt);
 	assert(task.turns.submissionPending && !task.turns.turnOpen && !task.turns.userOwned);
 
-	auto end = toJson(WsMessage(type: "close_stdin", tid: tid));
+	auto end = toJson(WsMessage(type: WsRequestType.close_stdin, tid: tid));
 	app.handleWsMessage(fixture.socket.client, end);
 	drainNextTicks();
 	assert(task.turns.endRequested && !runner.sessionEnding(tid));
@@ -1453,7 +1454,7 @@ unittest
 
 	void saveDraft(string draft)
 	{
-		fixture.app.draftSync.setDraft(fixture.socket.client, WsMessage(type: "set_draft",
+		fixture.app.draftSync.setDraft(fixture.socket.client, WsMessage(type: WsRequestType.set_draft,
 			tid: fixture.tid, base_rev: Nullable!long(task.draftRev), content: JSONFragment(toJson(draft))));
 		assert(task.draft == draft && fixture.app.persistence.loadTasks()[0].draft == draft);
 	}
@@ -2216,7 +2217,7 @@ unittest
 		assert(job !is null && queue.alivePending && !task.agentBound);
 		assert(agent.sessions.length == 0 && runner.sessionForTask(tid) is null);
 
-		app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: tid));
+		app.handleDeleteTaskMsg(WsMessage(type: WsRequestType.delete_task, tid: tid));
 		assert(queue.taskDeleted && tid !in app.tasks);
 		auto sentBeforeRelease = fixture.socket.sent.length;
 		gate.fulfill(job());
@@ -2277,7 +2278,7 @@ unittest
 	registerTestWebSocket(fixture.app, draftSender);
 	assert(td.draft == "");
 	WsMessage setDraft;
-	setDraft.type = "set_draft";
+	setDraft.type = WsRequestType.set_draft;
 	setDraft.tid = fixture.tid;
 	setDraft.base_rev = td.draftRev;
 	setDraft.content = JSONFragment(toJson("first draft"));
@@ -2486,9 +2487,11 @@ unittest
 		"background_tool_call", "compact_task", "undo_task", "fork_task", "edit_message", "edit_raw_event",
 		"set_archived", "set_task_overrides", "approve_retry"])
 	{
-		auto request = WsMessage(type: type, tid: tid, correlation_id: nonce, item_id: nonce);
+		auto request = WsMessage(type: to!WsRequestType(type), tid: tid, correlation_id: nonce, item_id: nonce);
 		if (type == "seal_draft")
 			request = testSealDraft(app, tid, "paused prompt", nonce);
+		if (type == "set_archived")
+			request.content = JSONFragment(`"true"`);
 		auto before = fixture.socket.sent.length;
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assert(fixture.socket.sent.length == before + 1, type);
@@ -2512,6 +2515,21 @@ unittest
 	assert(fixture.session.sendCalls == 0 && app.tasks[tid].sending.isNull);
 }
 
+@("MCP toggle without enabled throws before admission")
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto project = TestDir("malformed-mcp-toggle");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto request = WsMessage(type: WsRequestType.mcp_toggle, tid: fixture.tid,
+		correlation_id: "missing-enabled", mcp_server: "fixture");
+	const before = fixture.socket.sent.length;
+	assertThrown(fixture.app.handleWsMessage(fixture.socket.client, toJson(request)));
+	assert(fixture.socket.sent.length == before);
+}
+
 @("Published Send capability agrees with seal admission during pause and archive transitions")
 unittest
 {
@@ -2524,9 +2542,17 @@ unittest
 	task.status = TaskStatus.active;
 	assert(app.currentTaskCapabilities(*task).send);
 
-	auto request = WsMessage(type: "seal_draft", tid: tid,
+	auto request = WsMessage(type: WsRequestType.seal_draft, tid: tid,
 		base_rev: Nullable!long(task.draftRev), item_id: "00000000-0000-4000-8000-000000000022",
 		text: "blocked prompt", correlation_id: "seal-admission");
+	import std.exception : assertThrown;
+	auto missingRevision = request;
+	missingRevision.base_rev.nullify();
+	const beforeMissingRevision = fixture.socket.sent.length;
+	assertThrown(app.handleWsMessage(fixture.socket.client, toJson(missingRevision)));
+	assert(fixture.socket.sent.length == beforeMissingRevision);
+	assert(!task.outbox.length && task.draftRev == request.base_rev.get);
+
 	foreach (state; ["paused", "archived", "archiving"])
 	{
 		task.paused = state == "paused";
@@ -2557,12 +2583,12 @@ unittest
 	task.resource = TaskResource(TaskResourceKind.codex_thread, "child-thread");
 	task.status = TaskStatus.active;
 
-	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "pause", tid: tid)));
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.pause, tid: tid)));
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(error.tid == tid && error.message == "Pause the owning task" && !task.paused);
 
 	app.tasks[owner].paused = true;
-	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "fork_task", tid: tid)));
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.fork_task, tid: tid)));
 	error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(error.tid == tid && error.message == "Task is paused" && !task.paused);
 
@@ -2635,7 +2661,7 @@ unittest
 		assert(snapshot.canKill == (row.mapped && row.stopSupported));
 
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 		drainNextTicks();
 		if (snapshot.canKill)
 		{
@@ -2702,7 +2728,7 @@ unittest
 	assert(snapshot.tid == tid && snapshot.paused && snapshot.canKill);
 
 	auto before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	assert(queuedUpdates == 1 && session.stops == 1 && !session.frozen);
 	assert(framesBeforeRelease == before && fixture.socket.sent.length == before + 1);
 	snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
@@ -2756,7 +2782,7 @@ unittest
 	assert(runner.sessionForTask(tid) is session && session.canKill && !task.wasKilledByUser);
 	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
 	auto before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	assert(fixture.socket.sent.length == before + 1);
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
 	assert(error.type == "error" && error.tid == tid && error.message == "This task does not support kill");
@@ -2821,7 +2847,7 @@ unittest
 			reapedBeforeEnding = !task.ending && !exists(release) && session.inputClosed && !session.canKill;
 			lastUpdate = fixture.socket.sent[$ - 1];
 			auto before = fixture.socket.sent.length;
-			app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
+			app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 			replies = fixture.socket.sent[before .. $];
 			releaseStdout();
 		});
@@ -2949,7 +2975,7 @@ unittest
 	assert(snapshot.tid == tid && snapshot.status == "waiting" && !snapshot.alive && snapshot.canKill);
 
 	auto before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	drainNextTicks();
 	assert(!fixture.socket.sent[before .. $].any!(
 		frame => jsonParse!TestPublicationProbe(frame).type == "error"));
@@ -2957,7 +2983,7 @@ unittest
 	assert(routeRefusal == "Codex fork source owner closed before its route was ready");
 	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
 	before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	drainNextTicks();
 	assert(fixture.socket.sent.length == before + 1);
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
@@ -3006,7 +3032,7 @@ unittest
 			&& !snapshot.capabilities.stop);
 
 		auto before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 		// The lifecycle transition and the Kill handler both publish synchronously.
 		assert(fixture.socket.sent.length == before + 1);
 		auto persisted = app.persistence.loadTasks()[0];
@@ -3064,7 +3090,7 @@ unittest
 		NativeHistoryProfile(agent.driver, project.path), "");
 	assert(runner.sessionForTask(tid) is session && !session.canKill && !session.inputClosed);
 
-	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	drainNextTicks();
 	assert(session.endMode == EndMode.terminate && session.closes == 1);
 	assert(task.status == TaskStatus.active && terminalChildren.length == 0);
@@ -3116,7 +3142,7 @@ unittest
 	assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.canKill);
 
 	auto before = fixture.socket.sent.length;
-	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: tid, scope_: Nullable!KillScope(KillScope.task))));
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: tid, scope_: Nullable!KillScope(KillScope.task))));
 	drainNextTicks();
 	assert(cast(SessionSubmissionCancelled) rejection);
 	assert(!fixture.socket.sent[before .. $].any!(
@@ -3183,21 +3209,28 @@ unittest
 			assert(!app.currentTaskCapabilities(app.tasks[child]).stop);
 
 			auto beforeSingle = fixture.socket.sent.length;
-			app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: child,
+			app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: child,
 				scope_: Nullable!KillScope(KillScope.task))));
 			assert(fixture.socket.sent.length == beforeSingle + 1);
 			auto refused = jsonParse!ErrorMessage(fixture.socket.sent[beforeSingle]);
 			assert(refused.message == "This task does not support kill" && refused.tid == child);
 			assert(childSession.stops == 0 && !app.tasks[child].treeKilled);
 
-			app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: child,
+			app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.kill, tid: child,
 				scope_: Nullable!KillScope(KillScope.subtree))));
 			assert(childSession.stops == 0 && app.tasks[child].treeKilled);
 			assert(runner.sessionForTask(child) is childSession && childSession.alive);
 			assert(app.tasks[child].status == TaskStatus.active);
 		}
 		const before = fixture.socket.sent.length;
-		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: "kill", tid: root, scope_: requestedScope)));
+		auto request = toJson(WsMessage(type: WsRequestType.kill, tid: root, scope_: requestedScope));
+		if (requestedScope.isNull)
+		{
+			import std.exception : assertThrown;
+			assertThrown(app.handleWsMessage(fixture.socket.client, request));
+		}
+		else
+			app.handleWsMessage(fixture.socket.client, request);
 		if (terminalRoot)
 		{
 			assert(childSession.stops == 1 && app.tasks[child].treeKilled);
@@ -3206,9 +3239,7 @@ unittest
 		drainNextTicks();
 		if (requestedScope.isNull)
 		{
-			assert(fixture.socket.sent.length == before + 1);
-			auto error = jsonParse!ErrorMessage(fixture.socket.sent[before]);
-			assert(error.type == "error" && error.tid == root && error.message == "Kill requires a scope");
+			assert(fixture.socket.sent.length == before);
 			assert(app.tasks[root].status == TaskStatus.active && app.tasks[child].status == TaskStatus.active);
 		}
 		else
@@ -3335,7 +3366,7 @@ unittest
 
 		enum item = "521faa1a-fcb0-46c7-b817-cf90fffc0ccd";
 		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
-			type: "seal_draft", tid: tid, item_id: item, text: "prompt",
+			type: WsRequestType.seal_draft, tid: tid, item_id: item, text: "prompt",
 			base_rev: nullable(task.draftRev))));
 		drainNextTicksAndDueTimers();
 		assert(task.sending.get.id == item);
@@ -3401,7 +3432,7 @@ unittest
 
 		enum item = "521faa1a-fcb0-46c7-b817-cf90fffc0ccd";
 		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
-			type: "seal_draft", tid: task.tid, item_id: item, text: "blocked prompt",
+			type: WsRequestType.seal_draft, tid: task.tid, item_id: item, text: "blocked prompt",
 			base_rev: nullable(task.draftRev))));
 		drainNextTicksAndDueTimers();
 		auto reply = copilot.success();

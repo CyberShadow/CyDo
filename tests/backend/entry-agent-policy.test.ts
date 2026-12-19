@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { HarnessClient } from "../../web/src/headless/client";
+import { HarnessClient } from "../../web/src/headless/client";
 import {
   entryAgentPolicyAlternate,
   entryAgentPolicyConfig,
@@ -10,7 +10,7 @@ const options = { cydoConfig: entryAgentPolicyConfig };
 
 function requestDraft(
   client: HarnessClient,
-  entryPoint: string | undefined,
+  entryPoint: string,
   agentName?: string,
 ) {
   const correlation_id = crypto.randomUUID();
@@ -28,8 +28,7 @@ function requestDraft(
       .filter(
         (frame) =>
           "type" in frame &&
-          (frame.type === "task_created" ||
-            frame.type === "task_write_result"),
+          (frame.type === "task_created" || frame.type === "task_write_result"),
       )
       .filter((frame) => frame.correlation_id === correlation_id),
   );
@@ -83,13 +82,34 @@ harnessTest(
 );
 
 harnessTest(
-  "top-level task creation rejects missing entry point",
+  "top-level task creation without an entry point closes its connection",
   options,
   async ({ client }) => {
-    const rejection = await requestDraft(client, undefined);
-    assert.equal(rejection.type, "task_write_result");
-    assert.equal(rejection.tid, -1);
-    assert.equal(rejection.error, "Top-level task creation requires an entry point");
+    const malformedClient = new HarnessClient();
+    try {
+      await malformedClient.waitForTaskList();
+      const correlation_id = crypto.randomUUID();
+      malformedClient.send({
+        type: "create_task",
+        workspace: "local",
+        project_path: "/tmp/cydo-test-workspace",
+        correlation_id,
+      });
+      await client.waitFor(
+        "malformed client's connection closes",
+        () => !malformedClient.connected,
+      );
+      assert.ok(
+        !malformedClient.frames.some(
+          (frame) =>
+            "correlation_id" in frame &&
+            frame.correlation_id === correlation_id,
+        ),
+      );
+      await createDraft(client, "blank");
+    } finally {
+      malformedClient.close();
+    }
   },
 );
 
@@ -147,7 +167,9 @@ harnessTest(
     const receipt = await client.waitForOne("draft selection receipt", () =>
       client.frames
         .slice(start)
-        .filter((frame) => "type" in frame && frame.type === "task_write_result")
+        .filter(
+          (frame) => "type" in frame && frame.type === "task_write_result",
+        )
         .filter((frame) => frame.correlation_id === correlation_id),
     );
     assert.equal(receipt.tid, tid);
