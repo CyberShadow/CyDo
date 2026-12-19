@@ -6,14 +6,18 @@ binary (`nix build .#opencode-cli`) running `opencode serve --stdio --port 0`
 against `tests/mock-api/server.mjs` (started with `MOCK_OPENCODE_PORT=0` so the
 OpenCode plain-HTTP listener is enabled on an ephemeral port).
 
-Never hand-edit these files. Regenerate them with:
+Never hand-edit these files. Regenerate the captures by running the recorder once for root scenarios
+and once for child scenarios.
 
 ```bash
-nix develop -ic node tests/data/opencode/record.mjs
+nix develop -ic node tests/data/opencode/record.mjs &&
+  nix develop -ic env OPENCODE_RECORD_CHILDREN=1 node tests/data/opencode/record.mjs
 ```
 
 Optionally pass an explicit `opencode` binary path as the first argument to skip
 `nix build .#opencode-cli`.
+
+## Root captures
 
 | Fixture | Scenario |
 | --- | --- |

@@ -1039,6 +1039,7 @@ workspaces: {}
 #       large:
 #         model: gemini-4-neon
 #         effort: high
+## See docs/OPENCODE.md for OpenCode setup and configuration.
 ## OpenCode uses provider/model IDs and model-defined effort variants.
 ## XDG_DATA_HOME selects the profile used for OpenCode history and credentials.
 #   custom-opencode:

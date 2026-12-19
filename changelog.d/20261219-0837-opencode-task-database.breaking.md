@@ -1,0 +1,3 @@
+OpenCode subagents bump the task database to schema 48
+
+This CyDo version upgrades the task database to schema 48 the first time it opens the database, even if you never use OpenCode. Opening the database through the CLI to export HTML also upgrades it. Older CyDo versions cannot open the upgraded database. If you may need to downgrade, stop CyDo and back up `cydo.db` together with `cydo.db-wal` and `cydo.db-shm` if those files exist before upgrading. The default data directory is `~/.local/share/cydo/`. For a legacy installation, the database is `data/cydo.db` under the server's working directory, with its sidecar files in the same directory.

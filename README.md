@@ -114,7 +114,7 @@ Instead of interacting with one agent at a time in a terminal, you get:
 </p>
 
 - **Multi-agent support** — Not locked to a single AI provider.
-  Supports Claude Code, OpenAI Codex, GitHub Copilot CLI, Pi, and Google Antigravity CLI as agent backends, selectable per workspace or task.
+  Supports Claude Code, OpenAI Codex, GitHub Copilot CLI, Pi, Google Antigravity CLI, and OpenCode as agent backends, selectable per workspace or task.
 
 - **Export to HTML** — Export any task (and its subtask tree) as a single compact HTML file
   for sharing or archival.
@@ -182,7 +182,7 @@ Task type definitions are customizable and extensible with per-project or global
 | <img src="https://www.google.com/s2/favicons?domain=github.com&sz=32"         width="16" height="16" align="absmiddle"> &nbsp;&nbsp;[GitHub Copilot CLI](https://github.com/github/copilot-cli)   | 💥 Experimental                |
 | <img src="https://www.google.com/s2/favicons?domain=pi.dev&sz=32"             width="16" height="16" align="absmiddle"> &nbsp;&nbsp;[Pi](https://pi.dev)                                          | 💥 [Experimental](docs/PI.md)  |
 | <img src="https://www.google.com/s2/favicons?domain=antigravity.google&sz=32" width="16" height="16" align="absmiddle"> &nbsp;&nbsp;[Google Antigravity CLI](https://antigravity.google)        | 💥 [Experimental](docs/AGY.md) |
-| <img src="https://www.google.com/s2/favicons?domain=opencode.ai&sz=32"        width="16" height="16" align="absmiddle"> &nbsp;&nbsp;[OpenCode](https://github.com/sst/opencode)                   | ⏳ Planned                     |
+| <img src="https://www.google.com/s2/favicons?domain=opencode.ai&sz=32"       width="16" height="16" align="absmiddle"> &nbsp;&nbsp;[OpenCode](https://github.com/anomalyco/opencode) ([setup guide](docs/OPENCODE.md)) | 💥 Experimental    |
 
 ### OS support
 

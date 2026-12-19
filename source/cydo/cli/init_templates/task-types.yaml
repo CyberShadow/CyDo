@@ -241,11 +241,12 @@ task_types: {}
 #     output_type: [report]
 
 ## allow_native_subagents
-## Purpose: Allows Claude’s native Task and Agent tools.
+## Purpose: Allows native subagents in Claude and Codex and omits CyDo’s
+##   global deny rule for OpenCode’s subagent tool.
 ## Type: Boolean.
 ## Default: False.
 ## Accepted values: True requires an empty creatable_tasks map.
-## Notes: Other drivers ignore this option.
+## Notes: Applies to Claude, Codex and OpenCode. Other drivers ignore this option.
 # task_types:
 #   native_helper:
 #     allow_native_subagents: true
