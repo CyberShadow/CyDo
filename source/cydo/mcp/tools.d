@@ -9,15 +9,16 @@ import cydo.mcp.payloads : TaskResult;
 
 private enum string mailboxDescription =
 	"Any blocked Task, Ask, or Answer call returns the next event in arrival order. "
-	~ "It may belong to an earlier call. A Task call returns only its own batch's result. "
+	~ "A Task call returns only its own batch's result. "
 	~ "Other batches arrive through a blocked Ask or Answer call or as a system message. "
+	~ "A call also returns early when a task it waits on needs your reply. "
 	~ "In the incoming event, check `status` (`question` or `answered`) "
 	~ "and `qid` for questions and replies, or the child `tid`s in the `tasks` list for batch results. "
-	~ "A blocking call returns `incoming_event`, the event that woke it. If that is not the call's own result, "
-	~ "`result` says what the call created and where that request stands, and `note` explains how the rest will arrive. "
+	~ "A blocking call returns `incoming_event`, the event that woke it. If that is absent or not the call's own result, "
+	~ "`result` shows what the call created and its state, and `note` says how the rest arrives. "
 	~ "Question failures returned by a call are tool errors. "
 	~ "When you go idle, queued events arrive as system messages. "
-	~ "Ending your turn while sub-tasks or questions you started are outstanding does not end your task; it waits for them.";
+	~ "Ending your turn with your sub-tasks or questions outstanding does not end your task; it waits for them.";
 
 enum string taskToolDescription =
 	"Create sub-tasks that run autonomously and return their output.\n\n"

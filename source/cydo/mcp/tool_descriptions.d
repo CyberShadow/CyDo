@@ -410,7 +410,7 @@ unittest
 	assert(toolsList.tools[$ - 2].name == "Ask");
 	assert(toolsList.tools[$ - 1].name == "Answer");
 
-	enum waitingSentence = "Ending your turn while sub-tasks or questions you started are outstanding "
+	enum waitingSentence = "Ending your turn with your sub-tasks or questions outstanding "
 		~ "does not end your task; it waits for them.";
 	assert(toolsList.tools[$ - 2].description.canFind(waitingSentence));
 	assert(toolsList.tools[$ - 1].description.canFind(waitingSentence));
@@ -474,6 +474,8 @@ unittest
 		assert(description.canFind(
 			"A Task call returns only its own batch's result. Other batches arrive through a blocked Ask or Answer "
 			~ "call or as a system message."), description);
+		assert(description.canFind(
+			"A call also returns early when a task it waits on needs your reply."), description);
 		assert(description.canFind(
 			"the child `tid`s in the `tasks` list for batch results."), description);
 		assert(!description.canFind("returns early with a `qid`"), description);
