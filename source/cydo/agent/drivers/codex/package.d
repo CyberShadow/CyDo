@@ -3685,13 +3685,18 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 		auto release = threadId.length > 0
 			? server.unregisterSession(threadId, &onServerExit) : unroutedRelease_;
 		unroutedRelease_ = null;
-		if (ownerKind_ != RouteOwnerKind.child)
+		const closingTaskRoute = ownerKind_ == RouteOwnerKind.task && release !is null;
+		if (closingTaskRoute)
+			server.beginTaskRouteClose(tid, &onServerExit);
+		else if (ownerKind_ != RouteOwnerKind.child)
 			server.unregisterSessionByTid(tid, &onServerExit);
 		observedTurn_ = ObservedTurn.init;
 		if (release is null)
 			reportClose(status);
 		else
 			release.then((ThreadRelease released) {
+				if (closingTaskRoute)
+					server.finishTaskRouteClose(tid, &onServerExit);
 				if (released.cause == ThreadRelease.Cause.serverExit
 					|| (released.cause == ThreadRelease.Cause.shutdown
 						&& status == 0 && (released.status != 0 || !server.memoryKill.isNull)))
@@ -7932,7 +7937,7 @@ unittest
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
-	enum End { attachReply, startupFailure, serverExit }
+	enum End { attachReply, startupFailure, serverExit, releaseExit }
 	string[] prematureExits;
 	void exercise(string resumeId, End end, string label)
 	{
@@ -7951,6 +7956,8 @@ unittest
 		auto method = resumeId.length == 0 ? "thread/start" : "thread/resume";
 		auto request = connection.takeRequest(method);
 		int[] exits;
+		bool lostKillWhileAlive;
+		session.onPublishedStateChanged = { lostKillWhileAlive |= session.alive && !session.canKill; };
 		session.onExit = (int status) { exits ~= status; };
 		session.end(EndMode.finishTurn);
 		auto submitted = new TestSubmissionOutcome(session.sendMessage(
@@ -7963,7 +7970,7 @@ unittest
 
 		auto threadId = resumeId.length == 0 ? "fresh-thread" : resumeId;
 		JsonRpcResponse resp;
-		if (end == End.attachReply)
+		if (end == End.attachReply || end == End.releaseExit)
 		{
 			SessionThreadStartResult result;
 			result.thread.id = threadId;
@@ -7985,11 +7992,20 @@ unittest
 			prematureExits ~= label ~ ": orphan route";
 		if (prematureExits.canFind(label))
 			return;
-		if (end == End.attachReply)
+		if (end == End.attachReply || end == End.releaseExit)
 		{
 			auto release = connection.takeRequest("thread/unsubscribe");
 			assert(jsonParse!ThreadUnsubscribeParams(toJson(release.params)).threadId == threadId);
 			assert(session.alive && exits.length == 0);
+			if (end == End.releaseExit)
+			{
+				server.cancelOperationRouteReservation(reservation);
+				assert(server.dead && session.canKill);
+				server.confirmedExit(0);
+				drainNextTicksAndDueTimers();
+				assert(lostKillWhileAlive && !session.alive && exits == [0]);
+				return;
+			}
 			JsonRpcResponse notLoaded;
 			notLoaded.result = SO.from(["status": "notLoaded"]);
 			connection.respond(release, notLoaded);
@@ -8012,6 +8028,7 @@ unittest
 	}
 	exercise("thread-a", End.attachReply, "late resume success");
 	exercise(null, End.attachReply, "late start success");
+	exercise(null, End.releaseExit, "server exit while releasing late startup");
 	exercise("thread-a", End.serverExit, "server exit during close");
 	exercise(null, End.startupFailure, "startup rejection during close");
 	assert(prematureExits.length == 0, toJson(prematureExits));
@@ -13386,6 +13403,8 @@ unittest
 	{
 		auto f = new CodexChildRouteFixture("owner");
 		int[] exits;
+		bool lostKillWhileAlive;
+		f.owner.onPublishedStateChanged = { lostKillWhileAlive |= f.owner.alive && !f.owner.canKill; };
 		f.owner.onExit = (int status) { exits ~= status; };
 		if (stop == Stop.plainStartError)
 			f.owner.threadStartError_ = new Exception("synthetic start error");
@@ -13435,7 +13454,7 @@ unittest
 			assert(exits == [143]);
 			break;
 		}
-		assert(!f.owner.alive && !f.owner.canKill);
+		assert(lostKillWhileAlive && !f.owner.alive && !f.owner.canKill);
 	}
 }
 

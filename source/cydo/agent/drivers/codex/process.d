@@ -62,8 +62,102 @@ class AppServerProcess : NativeRunHost
 	// Thread routing: threadId → session (populated after thread/start response)
 	private CodexSessionRouteTarget[string] sessions;
 	private Promise!ThreadRelease[string] releases_;
-	// Task ID → session (populated at session creation, before thread/start)
-	private CodexSessionRouteTarget[int] sessionsByTid;
+	private struct TaskRoutes
+	{
+		private struct Key
+		{
+			int tid;
+			void delegate(int) ownerExit;
+		}
+
+		private struct Entry
+		{
+			CodexSessionRouteTarget target;
+			bool closing;
+		}
+
+		private Entry[Key] entries;
+
+		auto active()
+		{
+			import std.algorithm : filter;
+			return entries.byKeyValue.filter!(route => !route.value.closing);
+		}
+
+		CodexSessionRouteTarget[] activeTargets()
+		{
+			import std.algorithm : map;
+			import std.array : array;
+			return active().map!(route => route.value.target).array;
+		}
+
+		bool hasActive(int tid)
+		{
+			import std.algorithm : any;
+			return active().any!(route => route.key.tid == tid);
+		}
+
+		bool hasActive()
+		{
+			return !active().empty;
+		}
+
+		void add(int tid, CodexSessionRouteTarget target)
+		{
+			auto key = Key(tid, target.onServerExit);
+			assert(key !in entries, "Codex route is already registered");
+			entries[key] = Entry(target);
+		}
+
+		bool removeActive(int tid, void delegate(int) ownerExit)
+		{
+			auto key = Key(tid, ownerExit);
+			auto entry = key in entries;
+			if (entry is null)
+				return false;
+			assert(!entry.closing, "Closing Codex route must finish its release");
+			return entries.remove(key);
+		}
+
+		void beginClose(int tid, void delegate(int) ownerExit)
+		{
+			auto entry = Key(tid, ownerExit) in entries;
+			assert(entry !is null && !entry.closing, "Expected an active Codex task route");
+			entry.closing = true;
+		}
+
+		void finishClose(int tid, void delegate(int) ownerExit)
+		{
+			auto key = Key(tid, ownerExit);
+			auto entry = key in entries;
+			assert(entry !is null && entry.closing, "Expected a closing Codex task route");
+			entries.remove(key);
+		}
+
+		auto takeActive()
+		{
+			import std.algorithm : map;
+			import std.array : array;
+			auto targets = active().map!(route => route.key).array;
+			CodexSessionRouteTarget[int] result;
+			foreach (key; targets)
+			{
+				result[key.tid] = entries[key].target;
+				entries.remove(key);
+			}
+			return result;
+		}
+
+		void notifyPublishedStateChanged()
+		{
+			foreach (ref entry; entries)
+				if (entry.target.onPublishedStateChanged)
+					entry.target.onPublishedStateChanged();
+		}
+	}
+
+	// Closing task routes only receive published-state notifications.
+	private TaskRoutes taskRoutes_;
 	// A stopped-source fork owns a real private CodexSession while it resumes
 	// the source thread. Its route identity must never overlap a logical task.
 	// A reservation keeps the process alive without a route.
@@ -324,9 +418,7 @@ class AppServerProcess : NativeRunHost
 
 	private void notifyPublishedStateChanged()
 	{
-		foreach (ref route; sessionsByTid)
-			if (route.onPublishedStateChanged)
-				route.onPublishedStateChanged();
+		taskRoutes_.notifyPublishedStateChanged();
 	}
 
 	version (unittest) this(SandboxInitLaunch launch)
@@ -346,7 +438,7 @@ class AppServerProcess : NativeRunHost
 	package void notifyStartupWait(string notice)
 	{
 		startupWaitNotice = notice;
-		foreach (route; sessionsByTid.values)
+		foreach (route; taskRoutes_.activeTargets())
 			if (route.startupWait)
 				route.startupWait(notice);
 	}
@@ -391,7 +483,7 @@ class AppServerProcess : NativeRunHost
 		installDispatcher();
 
 		process.onStderrLine = (string line) {
-			foreach (session; sessionsByTid)
+			foreach (session; taskRoutes_.activeTargets())
 				if (session.emitStderr !is null)
 					session.emitStderr(line);
 		};
@@ -606,8 +698,8 @@ class AppServerProcess : NativeRunHost
 
 	private bool acceptsTaskTid(int tid)
 	{
-		foreach (registeredTid; sessionsByTid.byKey)
-			if (registeredTid >= firstNonOperationRouteTid && registeredTid != tid)
+		foreach (route; taskRoutes_.active())
+			if (route.key.tid >= firstNonOperationRouteTid && route.key.tid != tid)
 				return false;
 		return true;
 	}
@@ -619,9 +711,9 @@ class AppServerProcess : NativeRunHost
 			"Codex task route cannot use an operation route ID");
 		if (!acceptsTaskTid(tid))
 			assert(false, "A Codex app-server cannot hold task routes for different task IDs");
-		enforce(tid !in sessionsByTid,
+		enforce(!taskRoutes_.hasActive(tid),
 			"Codex task route is already registered");
-		sessionsByTid[tid] = session;
+		taskRoutes_.add(tid, session);
 	}
 
 	package int reserveOperationRouteTid()
@@ -631,7 +723,7 @@ class AppServerProcess : NativeRunHost
 			enforce(nextOperationRouteTid_ < firstNonOperationRouteTid,
 				"Codex operation route ID space is exhausted");
 			auto routeTid = nextOperationRouteTid_++;
-			if (routeTid in sessionsByTid || routeTid in operationRouteReservations_)
+			if (taskRoutes_.hasActive(routeTid) || routeTid in operationRouteReservations_)
 				continue;
 			operationRouteReservations_[routeTid] = true;
 			return routeTid;
@@ -644,16 +736,16 @@ class AppServerProcess : NativeRunHost
 		enforce(state_ != State.dead, "Cannot register a route on an exited Codex app-server");
 		enforce(routeTid in operationRouteReservations_,
 			"Codex operation route was not reserved");
-		enforce(routeTid !in sessionsByTid,
+		enforce(!taskRoutes_.hasActive(routeTid),
 			"Codex operation route is already registered");
-		sessionsByTid[routeTid] = session;
+		taskRoutes_.add(routeTid, session);
 	}
 
 	package void cancelOperationRouteReservation(int routeTid)
 	{
 		enforce(routeTid in operationRouteReservations_,
 			"Codex operation route was not reserved");
-		enforce(routeTid !in sessionsByTid,
+		enforce(!taskRoutes_.hasActive(routeTid),
 			"Codex operation route must unregister before cancellation");
 		operationRouteReservations_.remove(routeTid);
 		shutdownIfUnrouted();
@@ -661,12 +753,21 @@ class AppServerProcess : NativeRunHost
 
 	void unregisterSessionByTid(int tid, void delegate(int) ownerExit)
 	{
-		auto route = tid in sessionsByTid;
-		if (route is null || route.onServerExit != ownerExit)
+		if (!taskRoutes_.removeActive(tid, ownerExit))
 			return;
-		sessionsByTid.remove(tid);
 		operationRouteReservations_.remove(tid);
 		shutdownIfUnrouted();
+	}
+
+	void beginTaskRouteClose(int tid, void delegate(int) ownerExit)
+	{
+		taskRoutes_.beginClose(tid, ownerExit);
+		shutdownIfUnrouted();
+	}
+
+	void finishTaskRouteClose(int tid, void delegate(int) ownerExit)
+	{
+		taskRoutes_.finishClose(tid, ownerExit);
 	}
 
 	void onReady(void delegate() ready, void delegate(Exception) failed)
@@ -767,7 +868,7 @@ class AppServerProcess : NativeRunHost
 
 	private void notifySharedKill()
 	{
-		foreach (route; sessionsByTid.values)
+		foreach (route; taskRoutes_.activeTargets())
 			if (route.sharedKill)
 				route.sharedKill();
 	}
@@ -994,8 +1095,7 @@ class AppServerProcess : NativeRunHost
 		if (!killed)
 			closeReadiness();
 		auto targets = routeSnapshot();
-		auto taskRouteIds = sessionsByTid.keys;
-		sessionsByTid = null;
+		auto taskRouteIds = taskRoutes_.takeActive().keys;
 		sessions = null;
 		foreach (tid; taskRouteIds)
 			if (tid < firstNonOperationRouteTid)
@@ -1023,7 +1123,7 @@ class AppServerProcess : NativeRunHost
 
 	private CodexSessionRouteTarget[] allSessions()
 	{
-		return sessionsByTid.values;
+		return taskRoutes_.activeTargets();
 	}
 
 	/// Task and operation routes can also be registered by thread ID.
@@ -1032,7 +1132,7 @@ class AppServerProcess : NativeRunHost
 	{
 		import std.algorithm : canFind;
 
-		auto routes = sessionsByTid.values;
+		auto routes = taskRoutes_.activeTargets();
 		foreach (route; sessions.byValue)
 			if (!routes.canFind!(target => target.onServerExit == route.onServerExit))
 				routes ~= route;
@@ -1041,7 +1141,7 @@ class AppServerProcess : NativeRunHost
 
 	private void shutdownIfUnrouted()
 	{
-		if (sessionsByTid.length == 0
+		if (!taskRoutes_.hasActive()
 			&& operationRouteReservations_.length == 0)
 			shutdown();
 	}
@@ -1469,7 +1569,7 @@ unittest
 	socketManager.loop();
 
 	assert(taskExits == [1] && childExits == [1]);
-	assert(server.sessionsByTid.length == 0 && server.sessions.length == 0);
+	assert(!server.taskRoutes_.hasActive() && server.sessions.length == 0);
 }
 
 @("R8-2b and R8-3: Codex status and outcome agree for every short notification ordering")
