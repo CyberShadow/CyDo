@@ -1,3 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Page } from "@playwright/test";
 import {
   test,
   expect,
@@ -14,6 +18,33 @@ const isCompactingStatusFrame = (msg: any): boolean =>
 
 const findTaskHistoryEndIndex = (frames: any[]): number =>
   frames.findIndex((msg) => msg?.type === "task_history_end");
+
+function collectFrames(page: Page): any[] {
+  const frames: any[] = [];
+  page.on("websocket", (ws) => {
+    ws.on("framereceived", (event) => {
+      try {
+        frames.push(JSON.parse(event.payload.toString()));
+      } catch {
+        // ignore non-JSON frames
+      }
+    });
+  });
+  return frames;
+}
+
+async function waitForAcknowledgedReminder(frames: any[], timeout: number) {
+  await expect
+    .poll(
+      () => frames.some((frame) =>
+        frame.unconfirmedUserEvent?.text.startsWith(
+          "[SYSTEM: Post-compaction task mode reminder]",
+        ) && frame.agent_acked === true
+      ),
+      { timeout },
+    )
+    .toBe(true);
+}
 
 // Codex only: drives Codex native compaction and its status or continuation
 // events (29b12364).
@@ -54,18 +85,9 @@ test("codex context compaction shows compacting status", { tag: "@codex-only" },
 test("codex reconnect during active turn does not replay stale compacting status", { tag: "@codex-only" }, async ({
   page,
   agentType,
+  backend,
 }) => {
-
-  const frames: any[] = [];
-  page.on("websocket", (ws) => {
-    ws.on("framereceived", (event) => {
-      try {
-        frames.push(JSON.parse(event.payload.toString()));
-      } catch {
-        // ignore non-JSON frames
-      }
-    });
-  });
+  const frames = collectFrames(page);
 
   await enterSession(page);
   const timeout = responseTimeout(agentType);
@@ -76,51 +98,56 @@ test("codex reconnect during active turn does not replay stale compacting status
     timeout,
   });
 
-  // Turn 2 keeps processing long enough to reconnect mid-turn.
-  // shell intent (not background_shell) delays response.completed by 5s.
-  await sendMessage(page, "run command sleep 5");
-
-  // Wait until the live stream reports compacting before reloading.
-  await expect
-    .poll(
-      () => frames.some((msg) => isCompactingStatusFrame(msg)),
-      { timeout },
-    )
-    .toBe(true);
-
-  const beforeReloadIdx = frames.length;
-  await page.reload();
-  await page
-    .locator('.sidebar-item[data-tid="1"]')
-    .click();
-
-  await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
-
-  const activeReplayFrames = frames.slice(beforeReloadIdx);
-  const historyEndIdx = findTaskHistoryEndIndex(activeReplayFrames);
-  expect(historyEndIdx).toBeGreaterThanOrEqual(0);
-
-  await expect
-    .poll(
-      () => frames.slice(beforeReloadIdx + historyEndIdx + 1)
-        .some((msg) => msg?.event?.type === "turn/result"),
-      { timeout },
-    )
-    .toBe(true);
-
-  // session/status is transient and must not appear in durable history.
-  const historyStartIdx = activeReplayFrames.findIndex(
-    (frame) => frame?.type === "task_history_start",
-  );
-  expect(historyStartIdx).toBeGreaterThanOrEqual(0);
-  expect(historyEndIdx).toBeGreaterThan(historyStartIdx);
-  const storedStatus = activeReplayFrames
-    .slice(historyStartIdx + 1, historyEndIdx)
-    .some(
-      (frame) =>
-        typeof frame?.seq === "number" && frame?.event?.type === "session/status",
+  const releasePath = join(backend.wsDir, `compaction-reconnect-hold-${randomUUID()}`);
+  try {
+    // Keep the turn active until the reloaded page has replayed its history.
+    await sendMessage(
+      page,
+      `run command until test -f '${releasePath}'; do sleep 0.1; done && echo compaction-reconnect-hold-done`,
     );
-  expect(storedStatus).toBe(false);
+
+    await expect
+      .poll(() => frames.some(isCompactingStatusFrame), { timeout })
+      .toBe(true);
+
+    const beforeReloadIdx = frames.length;
+    await page.reload();
+    await page.locator('.sidebar-item[data-tid="1"]').click();
+
+    await expect
+      .poll(() => findTaskHistoryEndIndex(frames.slice(beforeReloadIdx)), { timeout })
+      .toBeGreaterThanOrEqual(0);
+
+    const activeReplayFrames = frames.slice(beforeReloadIdx);
+    const historyEndIdx = findTaskHistoryEndIndex(activeReplayFrames);
+
+    // session/status is transient and must not appear in durable history.
+    const historyStartIdx = activeReplayFrames.findIndex(
+      (frame) => frame?.type === "task_history_start",
+    );
+    expect(historyStartIdx).toBeGreaterThanOrEqual(0);
+    expect(historyEndIdx).toBeGreaterThan(historyStartIdx);
+    const storedStatus = activeReplayFrames
+      .slice(historyStartIdx + 1, historyEndIdx)
+      .some(
+        (frame) =>
+          typeof frame?.seq === "number" && frame?.event?.type === "session/status",
+      );
+    expect(storedStatus).toBe(false);
+
+    writeFileSync(releasePath, "");
+    await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
+
+    await expect
+      .poll(
+        () => frames.slice(beforeReloadIdx + historyEndIdx + 1)
+          .some((msg) => msg?.event?.type === "turn/result"),
+        { timeout },
+      )
+      .toBe(true);
+  } finally {
+    rmSync(releasePath, { force: true });
+  }
 
   await expect(page.locator(".system-status-message")).toHaveCount(0);
   await expect(page.locator(".compact-boundary-message")).toBeVisible({
@@ -157,8 +184,9 @@ test("codex reconnect during active turn does not replay stale compacting status
 test("codex compaction reminder steers active turn before keep_context continuation", { tag: "@codex-only" }, async ({
   page,
   agentType,
+  backend,
 }) => {
-
+  const frames = collectFrames(page);
   await enterSession(page);
   const timeout = responseTimeout(agentType);
 
@@ -167,15 +195,27 @@ test("codex compaction reminder steers active turn before keep_context continuat
     page.locator(".task-type-row.selected .task-type-name"),
   ).toHaveText("sysprompt_mode_a");
 
-  await sendMessage(page, "trigger compaction");
-  await expect(assistantText(page, "Ready for compaction.")).toBeVisible({
-    timeout,
-  });
+  const releaseFile = `compaction-summary-${randomUUID()}.release`;
+  const releasePath = join(backend.wsDir, releaseFile);
+  try {
+    await sendMessage(
+      page,
+      `trigger compaction; compaction summary hold ${releaseFile}`,
+    );
+    await expect(assistantText(page, "Ready for compaction.")).toBeVisible({
+      timeout,
+    });
 
-  await sendMessage(page, "call switchmode check_old_user_absent");
-  await expect(assistantText(page, "context-check-failed")).toBeVisible({
-    timeout,
-  });
+    await sendMessage(page, "call switchmode check_old_user_absent");
+    await waitForAcknowledgedReminder(frames, timeout);
+    writeFileSync(releasePath, "");
+
+    await expect(assistantText(page, "context-check-failed")).toBeVisible({
+      timeout,
+    });
+  } finally {
+    rmSync(releasePath, { force: true });
+  }
 
   const reminderDivider = page
     .locator(".result-divider.system-user-message", {
@@ -212,8 +252,9 @@ test("codex compaction reminder steers active turn before keep_context continuat
 test("codex compaction reminder steers autonomous continuation without extra user message", { tag: "@codex-only" }, async ({
   page,
   agentType,
+  backend,
 }) => {
-
+  const frames = collectFrames(page);
   await enterSession(page);
   const timeout = responseTimeout(agentType);
 
@@ -222,11 +263,22 @@ test("codex compaction reminder steers autonomous continuation without extra use
     page.locator(".task-type-row.selected .task-type-name"),
   ).toHaveText("sysprompt_mode_a");
 
-  await sendMessage(page, "autonomous compaction reminder fixture");
+  const releaseFile = `compaction-summary-${randomUUID()}.release`;
+  const releasePath = join(backend.wsDir, releaseFile);
+  try {
+    await sendMessage(
+      page,
+      `autonomous compaction reminder fixture; compaction summary hold ${releaseFile}`,
+    );
+    await waitForAcknowledgedReminder(frames, timeout);
+    writeFileSync(releasePath, "");
 
-  await expect(
-    assistantText(page, "autonomous-reminder-observed"),
-  ).toBeVisible({ timeout });
+    await expect(
+      assistantText(page, "autonomous-reminder-observed"),
+    ).toBeVisible({ timeout });
+  } finally {
+    rmSync(releasePath, { force: true });
+  }
 
   const reminderDivider = page
     .locator(".result-divider.system-user-message", {

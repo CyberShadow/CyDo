@@ -1123,9 +1123,9 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
   match = userText.match(/run command (.+)/i);
   if (match) {
     const command = match[1].trim();
-    // Keep polling Codex's exec session until the End hold test releases it.
+    // Keep polling Codex's exec session until the test releases it.
     if (
-      /^until test -f '[^']+\/end-hold-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'; do sleep 0\.1; done && echo end-hold-done$/.test(
+      /^until test -f '[^']+\/([a-z0-9]+(?:-[a-z0-9]+)*)-hold-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'; do sleep 0\.1; done && echo \1-hold-done$/.test(
         command,
       )
     )

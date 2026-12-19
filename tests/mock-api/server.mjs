@@ -1673,10 +1673,19 @@ function handleResponses(req, res) {
     // prompt containing "CONTEXT CHECKPOINT COMPACTION" when compacting.
     if (userText.includes("CONTEXT CHECKPOINT COMPACTION")) {
       log("[responses] detected compaction summarization request");
-      oaiStreamTextResponse(
-        res,
-        "Conversation summary: previous context compacted.",
-      );
+      const releaseFile = input
+        .map((item) => extractPromptTextSpan(item)?.match(/\bcompaction summary hold ([a-z0-9-]+\.release)\b/)?.[1])
+        .find(Boolean);
+      const respond = () => {
+        if (releaseFile) log(`[responses] released compaction summary: ${releaseFile}`);
+        oaiStreamTextResponse(res, "Conversation summary: previous context compacted.");
+      };
+      if (releaseFile) {
+        log(`[responses] holding compaction summary: ${releaseFile}`);
+        holdResponseUntilFile(res, releaseFile, respond);
+      } else {
+        respond();
+      }
       return;
     }
 
