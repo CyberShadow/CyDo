@@ -150,7 +150,8 @@ struct CopilotHistoryCore
 	private string lastRootEnd;
 	private bool lastRootStopAnchorable;
 	private SdkEvent lastDurable;
-	private bool open;
+	private enum RunOpening { closed, prompt, notification }
+	private RunOpening runOpening;
 	private bool aborted;
 	string systemKeyword;
 	string model;
@@ -181,7 +182,7 @@ struct CopilotHistoryCore
 		return [source];
 	}
 
-	bool runOpen() const { return open; }
+	bool runOpen() const { return runOpening != RunOpening.closed; }
 	string lastDurableId() const { return lastDurable.id; }
 
 	TranslatedEvent[] feed(SdkEvent event, bool replay = false)
@@ -222,6 +223,7 @@ struct CopilotHistoryCore
 				case "session.model_change":
 				case "session.error":
 				case "session.warning":
+				case "system.notification":
 					return null;
 				default:
 					break;
@@ -245,7 +247,7 @@ struct CopilotHistoryCore
 			else
 			{
 				rows = endOpenRun(source);
-				open = true;
+				runOpening = RunOpening.prompt;
 				if (!isSystemFramed(systemKeyword, message.content) || hasCorrectionSubject(message.content))
 					user.history_boundary = HistoryBoundary(event.id, HistoryBoundaryKind.user);
 			}
@@ -254,18 +256,27 @@ struct CopilotHistoryCore
 		}
 		switch (event.type)
 		{
+			case "system.notification":
+				enforce(event.id.length, "Copilot system notification has no event ID");
+				@JSONPartial static struct Notification { string content; }
+				const notification = jsonParse!Notification(event.data.toJson());
+				if (!runOpen)
+					runOpening = RunOpening.notification;
+				return [withEvent(source, ItemStartedEvent(item_id: "cp-user-" ~ event.id,
+					item_type: "user_message", content: [ContentBlock("text", notification.content)],
+					uuid: event.id, is_meta: true, is_synthetic: true))];
 			case "assistant.turn_start":
-				assert(open, "Copilot turn started without a root user message");
+				assert(runOpen, "Copilot turn started without a root user message");
 				aborted = false;
 				break;
 			case "abort":
-				aborted = open;
+				aborted = runOpen;
 				break;
 			case "assistant.message":
 			case "assistant.reasoning":
 				const message = jsonParse!Message(event.data.toJson());
 				const reasoning = event.type == "assistant.reasoning";
-				assert(open, "Copilot assistant item outside a run");
+				assert(runOpen, "Copilot assistant item outside a run");
 				if (reasoning)
 					return completeReasoning(event, message, parent);
 				if (!parent.length && !firstMessage.length)
@@ -286,7 +297,7 @@ struct CopilotHistoryCore
 				}
 				return rows;
 			case "tool.execution_start":
-				assert(open, "Copilot tool started outside a run");
+				assert(runOpen, "Copilot tool started outside a run");
 				return startTool(source, event, parent);
 			case "tool.execution_complete":
 				return completeTool(source, event);
@@ -391,7 +402,7 @@ struct CopilotHistoryCore
 	{
 		if (!message.content.length)
 			return null;
-		enforce(open, "Copilot reasoning item outside a run");
+		enforce(runOpen, "Copilot reasoning item outside a run");
 		enforce(message.reasoningId.length, "Copilot reasoning item has no reasoning ID");
 		return completeItem(translatedSource(event), "cp-think-" ~ message.reasoningId,
 			"thinking", parent, message.content);
@@ -437,17 +448,17 @@ struct CopilotHistoryCore
 
 	TranslatedEvent[] finish()
 	{
-		return open ? endOpenRun(translatedSource(lastDurable)) : null;
+		return runOpen ? endOpenRun(translatedSource(lastDurable)) : null;
 	}
 
 	TranslatedEvent[] interruptRun()
 	{
-		return open ? endOpenRun(translatedSource(lastDurable), false) : null;
+		return runOpen ? endOpenRun(translatedSource(lastDurable), false) : null;
 	}
 
 	private TranslatedEvent[] endOpenRun(TranslatedEvent source, bool completed = true)
 	{
-		if (!open)
+		if (!runOpen)
 			return null;
 		// A crash can leave a sub-turn without a native end event. Close its
 		// rows, but leave them unanchored because there is no native cut point.
@@ -466,14 +477,14 @@ struct CopilotHistoryCore
 			auto result = withEvent(source, TurnResultEvent(subtype: "success",
 				num_turns: 1, result: resultText, usage: UsageInfo(0, 0),
 				end_reason: aborted ? TurnEndReason.interrupted : TurnEndReason.unspecified));
-			if (lastRootStopAnchorable)
+			if (lastRootStopAnchorable && runOpening == RunOpening.prompt)
 				result.turnBoundary = HistoryBoundary("through:" ~ lastRootEnd, HistoryBoundaryKind.agent_turn);
 			rows ~= result;
 		}
 		lastRootEnd = null;
 		lastRootStopAnchorable = false;
 		resultText = null;
-		open = false;
+		runOpening = RunOpening.closed;
 		aborted = false;
 		return rows;
 	}
@@ -509,7 +520,7 @@ struct CopilotHistoryCore
 
 	private TranslatedEvent[] stream(SdkEvent event, string id, string type, const CpDelta delta, string parent)
 	{
-		assert(event.ephemeral && open);
+		assert(event.ephemeral && runOpen);
 		auto source = translatedSource(event);
 		auto item = findItem(id);
 		TranslatedEvent[] rows;

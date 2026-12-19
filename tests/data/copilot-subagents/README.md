@@ -23,3 +23,9 @@ come from the control spike (CyDo task 68985).
 (CyDo task 54858). These are the persisted owner journals, with the probe
 workspace path rewritten to `/workspace`. Child rows carry
 `data.parentToolCallId` and no top-level `agentId`.
+
+`control-promote/{live,owner}.jsonl` also comes from task 68985. In
+`control-idle-bg/live.jsonl`, the initial owner answer is followed by
+`assistant.idle` while the child is active. The first `session.idle` comes
+after the first notification and its answer. The second notification opens
+the next live run. The durable snapshot has neither `session.idle`.

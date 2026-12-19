@@ -6631,6 +6631,164 @@ version (unittest) private void testCopilotStandaloneOverlap(bool suppressedRoot
 	assert(bound == !suppressedRoot && scopeToken.length && count == (suppressedRoot ? 3 : 2));
 }
 
+@("A Copilot notification does not invalidate an open Undo preview")
+unittest
+{
+	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+	import cydo.agent.drivers.copilot_reasoning_test : copilotCapture, feedCopilotCapture;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+
+	enum tid = 1;
+	auto agent = new CopilotAgent;
+	auto access = HistoryAccess.driverServed(agent,
+		NativeHistoryProfile(AgentDriver.copilot, "/profile"), "echo-order");
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", false, "SPIKE OWNER run Alpha and Beta");
+	auto task = TaskData(tid, "local", "/tmp");
+	task.history.reset(Watermark.none());
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task,
+		sendToSubscribed: (int, Data, Nullable!ulong, scope void delegate()) {},
+		broadcastHistoryOperations: (int) {},
+	));
+	test.session.onOutput = (row) { pipeline.appendAndBroadcastTaskEvent(tid, row); };
+
+	auto live = copilotCapture!"control-idle-bg/live"();
+	string promptId;
+	size_t notification;
+	foreach (index, event; live)
+	{
+		if (event.type == "system.notification")
+		{
+			notification = index;
+			break;
+		}
+		if (event.type == "user.message" && !event.agentId.length)
+			promptId = event.id;
+		test.feedCopilotCapture(event);
+	}
+	assert(promptId.length && notification > 0 && !test.session.nativeHistoryIdle);
+
+	bool accepted;
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: (int) => &task,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		captureNativeHistorySource: (int, const ref HistoryAccess, HistoryOperationLaunchContext) => NativeHistorySource.init,
+		writableSession: (int) => test.session,
+		sessionForTask: (int) => test.session,
+		nativeSessionState: (int) => NativeSessionState.liveBusy,
+		servedHistoryMode: (int) => ubyte(0),
+		whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { ready(); },
+		requestTaskDead: (int, void delegate(), EndMode mode) {
+			assert(mode == EndMode.cancelTurn);
+			accepted = true;
+			return new Promise!void;
+		},
+	));
+	auto mutation = AgentDriver.copilot in TaskMutationService.nativeHistoryMutations;
+	string result;
+	auto socket = MutationReplySocket((Data data) { result = cast(string) data.toGC(); });
+	WsMessage request;
+	request.anchor = promptId;
+	request.revert_conversation = true;
+	request.dry_run = true;
+	service.undoNativeHistory(socket, tid, request, access, mutation);
+	auto preview = jsonParse!UndoPreviewMessage(result);
+	assert(preview.messages_removed == 1 && preview.scope_.length);
+
+	test.feedCopilotCapture(live[notification]);
+	request.dry_run = false;
+	request.expected_scope = preview.scope_;
+	result = null;
+	service.undoNativeHistory(socket, tid, request, access, mutation);
+	// A busy owner must stop before making the backup. Reaching that stop
+	// proves the preview survived confirmation and Undo was admitted.
+	assert(accepted && task.nativeUndoState == NativeUndoState.backingUp, result);
+	assert(!result.length);
+	test.confirmedExit(0);
+	drainNextTicksAndDueTimers();
+}
+
+@("A resumed Copilot notification run merges with served history once")
+unittest
+{
+	import std.algorithm : find;
+	import ae.utils.array : as;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
+	import cydo.agent.drivers.copilot_reasoning_test : copilotCapture;
+	import cydo.agent.sdk : SdkEvent;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+
+	enum tid = 1;
+	auto agent = new CopilotAgent;
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", true);
+	test.reject();
+	drainNextTicksAndDueTimers();
+
+	auto profile = NativeHistoryProfile(AgentDriver.copilot, "/profile");
+	auto access = HistoryAccess.driverServed(agent, profile, "echo-order");
+	auto task = TaskData(tid, "local", "/tmp");
+	task.history.reset(Watermark.driverServed());
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		loadDriverHistory: (int, HistoryAccess resolved) =>
+			agent.loadHistory(resolved.sessionId, resolved.profile,
+				() => cast(AgentSession) test.session, () => task.history.liveNativeTurnIds, null),
+		injectAgentNameIntoSessionInit: (string translated, string) => translated,
+		sendToSubscribed: (int, Data, Nullable!ulong, scope void delegate()) {},
+		broadcastHistoryOperations: (int) {},
+	));
+	test.session.onLiveHistoryEvent = &task.history.noteLiveNativeTurn;
+	test.session.onOutput = (TranslatedEvent event) { pipeline.appendAndBroadcastTaskEvent(tid, event); };
+
+	bool loaded;
+	pipeline.whenHistoryLoaded(tid, () { loaded = true; });
+	auto read = test.connection.takeRequest("sessions.readPersistedEvents");
+	auto live = copilotCapture!"interaction-durable/live"();
+	auto suffix = live.find!(event => event.type == "session.resume");
+	assert(suffix.length);
+	foreach (event; suffix)
+		test.session.handleEvent(event);
+
+	auto journal = copilotCapture!"interaction-durable/after-restart.disk.events"();
+	auto page = test.success();
+	page.result = jsonParse!(typeof(page.result))(
+		`{"cursorStatus":"ok","hasMore":false,"events":` ~ toJson(journal) ~ "}");
+	test.connection.respond(read, page);
+	drainNextTicksAndDueTimers();
+	assert(loaded && task.history.isLoaded);
+
+	size_t[string] starts, completions;
+	foreach (seq; 0 .. task.history.length)
+	{
+		auto raw = task.history.rawAt(seq);
+		if (!raw.length)
+			continue;
+		task.history[seq].enter((scope const(ubyte)[] bytes) {
+			auto entry = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+			if (entry.event.type == "item/started")
+				++starts[jsonParse!SdkEvent(raw).id];
+			else if (entry.event.type == "item/completed")
+				++completions[jsonParse!SdkEvent(raw).id];
+		});
+	}
+	auto prompt = journal.find!(event => !event.agentId.length && event.type == "user.message");
+	assert(prompt.length && starts.get(prompt[0].id, 0) == 1);
+	foreach (type; ["system.notification", "tool.execution_start"])
+	{
+		auto rows = suffix.find!(event => event.type == type);
+		assert(rows.length && starts.get(rows[0].id, 0) == 1, type);
+	}
+	auto answer = suffix.find!(event => event.type == "assistant.turn_start")
+		.find!(event => event.type == "assistant.message");
+	// The live answer starts on its first delta and completes on the durable message.
+	assert(answer.length && completions.get(answer[0].id, 0) == 1, "resumed answer");
+}
+
 version (linux)
 @("The private Copilot owner uses the admitted profile, blocks wake, and holds the shutdown drain until SDK exit")
 unittest

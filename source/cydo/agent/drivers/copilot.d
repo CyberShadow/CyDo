@@ -413,6 +413,13 @@ class CopilotAgent : DriverServedHistoryAgent
 				if (!liveTurn)
 					result.nativeTurnIds ~= event.id;
 			}
+			else if (event.type == "system.notification" && event.id in liveTurnIds
+				&& isCopilotRootEvent(event))
+			{
+				result.events ~= core.finish();
+				stampTurnBoundary(result.events);
+				liveTurn = true;
+			}
 			if (liveTurn)
 			{
 				if (event.type == "subagent.started")
@@ -2325,6 +2332,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 				}
 				return;
 			}
+			const notificationOpensRun = event.type == "system.notification" && !core.runOpen;
 			auto rows = core.feed(event);
 			if (historicalParentToolCallId(event).length)
 			{
@@ -2335,6 +2343,15 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 			{
 				case "user.message":
 					handleSdkUserMessage(event, rows);
+					break;
+				case "system.notification":
+					if (notificationOpensRun)
+					{
+						if (onLiveHistoryEvent)
+							onLiveHistoryEvent(event.id);
+						output_.publish(withEvent(translatedSource(event), TurnWorkingEvent()));
+					}
+					publish(rows);
 					break;
 				case "assistant.turn_start":
 					output_.publish(withEvent(translatedSource(event), TurnWorkingEvent()));
@@ -7086,6 +7103,51 @@ unittest
 	checkCut(55, CopilotCut.forkPrefix, journal[56].id);
 	checkCut(48, CopilotCut.undoResponse, null, true);
 	checkCut(48, CopilotCut.forkPrefix, null, true);
+}
+
+@("Copilot notification-opened answers carry no Undo boundary")
+unittest
+{
+	import cydo.agent.drivers.copilot_reasoning_test : copilotCapture, feedCopilotCapture;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", false, "SPIKE OWNER run Alpha and Beta");
+	HistoryBoundary[] liveBoundaries;
+	test.session.onOutput = (row) {
+		if (translatedEventHead(row.translated).type == "turn/result")
+			liveBoundaries ~= row.turnBoundary;
+	};
+	foreach (event; copilotCapture!"control-idle-bg/live"())
+		test.feedCopilotCapture(event);
+
+	auto journal = copilotCapture!"control-idle-bg/owner"();
+	// The first idle follows the first notification and its answer.
+	assert(liveBoundaries.length == 2);
+	assert(liveBoundaries[0].anchor == "through:" ~ journal[42].id);
+	assert(!liveBoundaries[1].anchor.length);
+
+	auto history = (new CopilotAgent).translatePersistedHistory(journal, null);
+	HistoryBoundary[] replayBoundaries;
+	foreach (row; history.events)
+		if (translatedEventHead(row.translated).type == "turn/stop")
+		{
+			auto stop = jsonParse!TurnStopEvent(row.translated);
+			if (stop.history_boundary.anchor.length)
+				replayBoundaries ~= stop.history_boundary;
+		}
+	assert(replayBoundaries.length == 1 && replayBoundaries[0].anchor == "through:" ~ journal[55].id);
+
+	auto connection = new TestCopilotConnection;
+	auto server = makeTestSdkProcess(connection, false, false);
+	foreach (boundary; [liveBoundaries[0], replayBoundaries[0]])
+	{
+		string cut, failure;
+		resolveHistoryCut(server, "source", boundary, CopilotCut.undoResponse)
+			.then((string id) { cut = id; }, (Exception error) { failure = error.msg; }).ignoreResult();
+		drainNextTicksAndDueTimers();
+		historyTestPage(connection, journal);
+		assert(cut == journal[3].id, failure.length ? failure : cut);
+	}
 }
 
 @("Live Copilot history waits for SDK negotiation and reports startup errors")
