@@ -30,7 +30,8 @@ exec '${executable.replaceAll("'", "'\\''")}' "$@"
 `,
       { mode: 0o755 },
     );
-    await use(`default_agent: ${agentType}
+    try {
+      await use(`default_agent: ${agentType}
 workspaces:
   local:
     root: ${workspace}
@@ -41,14 +42,11 @@ agents:
       env:
         CYDO_${agentType.toUpperCase()}_BIN: ${launcher}
 `);
-  },
-  releaseAgent: async ({}, use) => {
-    try {
-      await use(() => writeFileSync(ready, ""));
     } finally {
       rmSync(ready, { force: true });
     }
   },
+  releaseAgent: async ({}, use) => use(() => writeFileSync(ready, "")),
 });
 
 function userRow(page: Page, text: string) {
