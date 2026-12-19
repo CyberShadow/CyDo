@@ -837,7 +837,11 @@ function acknowledgeSubmission(tid: number, correlationId = "submission-uuid") {
     }) satisfies ControlMessage,
   );
   const draft: unknown = testState.connection!.createTask.mock.lastCall?.[3];
-  testState.connection!.onControlMessage?.(taskUpdateFixture(persistedSnapshot(tid, typeof draft === "string" ? draft : "")));
+  testState.connection!.onControlMessage?.(
+    taskUpdateFixture(
+      persistedSnapshot(tid, typeof draft === "string" ? draft : ""),
+    ),
+  );
 }
 
 function acceptSubmission(
@@ -2067,7 +2071,8 @@ describe("submission acknowledgement routing", () => {
       draft: prompt,
     };
     await act(() => {
-      connection.onControlMessage?.(taskUpdateFixture({
+      connection.onControlMessage?.(
+        taskUpdateFixture({
           ...snapshot,
           paused: true,
           capabilities: {
@@ -2075,7 +2080,8 @@ describe("submission acknowledgement routing", () => {
             actions_paused: true,
             send: false,
           },
-        }));
+        }),
+      );
     });
     await act(() => {
       manager!.send(task.uuid, prompt, []);
@@ -2157,6 +2163,7 @@ describe("submission acknowledgement routing", () => {
 
     it("publishes the queued item and rejects a second Send", async () => {
       const { connection, task } = await queueSend();
+      expect(manager!.getByTid(tid)?.isProcessing).toBe(false);
       expect(manager!.getByTid(tid)?.pendingSeals).toMatchObject([
         { text: prompt },
       ]);
@@ -2170,6 +2177,17 @@ describe("submission acknowledgement routing", () => {
       expect(sealRequests(connection)).toMatchObject([
         { text: prompt, composer: later },
       ]);
+      expect(manager!.getByTid(tid)?.isProcessing).toBe(false);
+
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_catalog_updated",
+          catalog_rev: 1,
+          draft_images_seq: 0,
+          task: taskUpdateFixture(activeSnapshot(tid)).task,
+        });
+      });
+      expect(manager!.getByTid(tid)?.isProcessing).toBe(true);
     });
 
     it("seals at the peer revision after a save conflict", async () => {
@@ -2205,8 +2223,15 @@ describe("submission acknowledgement routing", () => {
         const rootTid = scope === "subtree" ? tid - 1 : tid;
         if (scope === "subtree") {
           await act(() => {
-            connection.onControlMessage?.(taskUpdateFixture(activeSnapshot(rootTid)));
-            connection.onControlMessage?.(taskUpdateFixture({ ...activeSnapshot(tid), parent_tid: rootTid }));
+            connection.onControlMessage?.(
+              taskUpdateFixture(activeSnapshot(rootTid)),
+            );
+            connection.onControlMessage?.(
+              taskUpdateFixture({
+                ...activeSnapshot(tid),
+                parent_tid: rootTid,
+              }),
+            );
           });
         }
         await act(() => {
@@ -2415,12 +2440,14 @@ describe("submission acknowledgement routing", () => {
         outbox: [queued],
         correlation_id: seal.correlation_id,
       });
-      connection.onControlMessage?.(taskUpdateFixture({
+      connection.onControlMessage?.(
+        taskUpdateFixture({
           ...persistedSnapshot(71, ""),
           input_state: "starting",
           draft_rev: seal.base_rev + 1,
           outbox: [queued],
-        }));
+        }),
+      );
     });
     expect(manager!.draftView).toBeNull();
     expect(manager!.getByTid(71)).toMatchObject({
@@ -2428,11 +2455,13 @@ describe("submission acknowledgement routing", () => {
       outbox: [queued],
     });
     await act(() => {
-      connection.onControlMessage?.(taskUpdateFixture({
-          ...persistedSnapshot(71, ""),
-          draft_rev: seal.base_rev + 1,
-          outbox: [queued],
-        }));
+      connection.onControlMessage?.(
+        taskUpdateFixture({
+          ...persistedSnapshot(71, text),
+          draft_rev: seal.base_rev + 2,
+          outbox: [],
+        }),
+      );
       connection.onControlMessage?.({
         type: "draft_updated",
         tid: 71,
@@ -2775,7 +2804,9 @@ describe("submission acknowledgement routing", () => {
 
     expect(testState.connection!.writeComposer).not.toHaveBeenCalled();
     await act(() => {
-      testState.connection!.onControlMessage?.(taskUpdateFixture({ ...activeSnapshot(73), draft: "", draft_rev: 5 }));
+      testState.connection!.onControlMessage?.(
+        taskUpdateFixture({ ...activeSnapshot(73), draft: "", draft_rev: 5 }),
+      );
     });
     const task = (await renderManager()).getByTid(73);
     expect(testState.connection!.writeComposer).toHaveBeenCalledWith(
@@ -4008,7 +4039,11 @@ describe("submission acknowledgement routing", () => {
     });
 
     await act(() => {
-      connection.onControlMessage?.(taskUpdateFixture(persistedSnapshot(72, "unowned pending B")) satisfies ControlMessage);
+      connection.onControlMessage?.(
+        taskUpdateFixture(
+          persistedSnapshot(72, "unowned pending B"),
+        ) satisfies ControlMessage,
+      );
       connection.onControlMessage?.(
         draftUpdatedMessage(72, 1, "unowned pending B"),
       );
@@ -4812,7 +4847,8 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(
         draftUpdatedMessage(96, 1, "merged server text"),
       );
-      connection.onControlMessage?.(taskUpdateFixture({
+      connection.onControlMessage?.(
+        taskUpdateFixture({
           ...persistedSnapshot(96, "merged server text"),
           entry_point: "unavailable",
         }),
@@ -6404,7 +6440,8 @@ describe("submission acknowledgement routing", () => {
       expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(false);
 
       await act(() => {
-        connection.onControlMessage?.(taskUpdateFixture({
+        connection.onControlMessage?.(
+          taskUpdateFixture({
             ...task,
             paused: true,
             capabilities: {
@@ -6412,7 +6449,8 @@ describe("submission acknowledgement routing", () => {
               actions_paused: true,
               send: false,
             },
-          }));
+          }),
+        );
       });
       expect(composer(manager!.getByTid(tid)!).composerSendBlocked).toBe(true);
       await act(() => {
@@ -6421,7 +6459,9 @@ describe("submission acknowledgement routing", () => {
       expect(composer(manager!.getByTid(tid)!).composerSendBlocked).toBe(false);
 
       await act(() => {
-        connection.onControlMessage?.(taskUpdateFixture({ ...task, ending: true }));
+        connection.onControlMessage?.(
+          taskUpdateFixture({ ...task, ending: true }),
+        );
         connection.onControlMessage?.({
           type: "draft_images_updated",
           tid,
@@ -7876,7 +7916,9 @@ describe("submission acknowledgement routing", () => {
     const task = manager!.getByTid(71)!;
     await act(() => {
       view.onTextChange("unsaved local edit");
-      testState.connection!.onControlMessage?.(taskUpdateFixture(persistedSnapshot(71, view.text)));
+      testState.connection!.onControlMessage?.(
+        taskUpdateFixture(persistedSnapshot(71, view.text)),
+      );
     });
 
     expect(manager!.draftView?.text).toBe("unsaved local edit");

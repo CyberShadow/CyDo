@@ -602,6 +602,21 @@ describe("task event batches", () => {
           result === "error" ? { tid, message: error } : null,
         );
         expect(currentTask()).toBe(before);
+        if (result === "success") {
+          await flush(() => {
+            connection.onControlMessage({
+              type:
+                kind === "question" ? "ask_user_question" : "permission_prompt",
+              tid,
+              tool_use_id: null,
+            });
+          });
+          const task = currentTask();
+          expect(
+            kind === "question" ? task.pendingAskUser : task.pendingPermission,
+          ).toBeNull();
+          expect(task.isProcessing).toBe(before.isProcessing);
+        }
       },
     );
 
