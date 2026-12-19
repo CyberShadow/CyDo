@@ -2186,46 +2186,74 @@ describe("tracked file edits", () => {
     expect(() => deliver({ files: "bad", moreFiles: 0 })).toThrow();
   });
 
-  it("tracks codex fileChange markdown add events as full-content edits", () => {
-    const state = {
-      ...makeState(),
-      agentName: "work-codex",
-      configuredDriver: "codex",
-    };
-    const next = reduceMessage(
-      state,
-      asEvent({
-        type: "item/started",
-        item_type: "tool_use",
-        item_id: "fc-1",
-        name: "fileChange",
-        input: {
-          changes: [
-            {
-              path: "docs/new.md",
-              kind: { type: "add" },
-              diff: "# New markdown\n",
-            },
-          ],
-        },
-      }),
-      0,
-      undefined,
-      { rowBase: 0 },
-    );
+  it.each([
+    {
+      op: "add",
+      diff: "# New markdown\n",
+      payload: { mode: "full_content", content: "# New markdown\n" },
+    },
+    {
+      op: "update",
+      diff: "@@ -1 +1 @@\n-old\n+new",
+      payload: {
+        mode: "hunks",
+        hunks: [
+          {
+            oldStart: 1,
+            oldLines: 1,
+            newStart: 1,
+            newLines: 1,
+            lines: ["-old", "+new"],
+          },
+        ],
+      },
+    },
+    {
+      op: "delete",
+      diff: "# Removed markdown\n",
+      payload: { mode: "full_content", content: "# Removed markdown\n" },
+    },
+  ])(
+    "tracks Codex fileChange $op events with their parsed payload",
+    ({ op, diff, payload }) => {
+      const state = {
+        ...makeState(),
+        agentName: "work-codex",
+        configuredDriver: "codex",
+      };
+      const next = reduceMessage(
+        state,
+        asEvent({
+          type: "item/started",
+          item_type: "tool_use",
+          item_id: "fc-1",
+          name: "fileChange",
+          input: {
+            changes: [
+              {
+                path: "docs/new.md",
+                kind: { type: op },
+                diff,
+              },
+            ],
+          },
+        }),
+        0,
+        undefined,
+        { rowBase: 0 },
+      );
 
-    const tracked = next.trackedFiles.get("/tmp/project/docs/new.md");
-    const blockKey = next.itemIdMap.get("fc-1");
-    expect(tracked).toBeTruthy();
-    expect(tracked?.edits).toHaveLength(1);
-    expect(tracked?.edits[0]?.source).toBe("codex-fileChange");
-    expect(tracked?.edits[0]?.status).toBe("pending");
-    expect(next.blocks.get(blockKey!)?.driver).toBe("codex");
-    expect(tracked?.edits[0]?.payload).toEqual({
-      mode: "full_content",
-      content: "# New markdown\n",
-    });
-  });
+      const tracked = next.trackedFiles.get("/tmp/project/docs/new.md");
+      const blockKey = next.itemIdMap.get("fc-1");
+      expect(tracked).toBeTruthy();
+      expect(tracked?.edits).toHaveLength(1);
+      expect(tracked?.edits[0]?.source).toBe("codex-fileChange");
+      expect(tracked?.edits[0]?.status).toBe("pending");
+      expect(next.blocks.get(blockKey!)?.driver).toBe("codex");
+      expect(tracked?.edits[0]?.op).toBe(op);
+      expect(tracked?.edits[0]?.payload).toEqual(payload);
+    },
+  );
 
   it.each([false, true])(
     "cancels a pending Codex file edit on session exit (replay=%s)",
@@ -2273,45 +2301,70 @@ describe("tracked file edits", () => {
     },
   );
 
-  it("tracks codex apply_patch markdown update events as patch-text edits", () => {
-    const state = {
-      ...makeState(),
-      agentName: "work-codex",
-      configuredDriver: "codex",
-    };
-    const next = reduceMessage(
-      state,
-      asEvent({
-        type: "item/started",
-        item_type: "tool_use",
-        item_id: "ap-1",
-        name: "apply_patch",
-        input: {
-          input: [
-            "*** Begin Patch",
-            "*** Update File: docs/readme.md",
-            "@@ -1 +1 @@",
-            "-old",
-            "+new",
-            "*** End Patch",
-            "",
-          ].join("\n"),
-        },
-      }),
-      0,
-      undefined,
-      { rowBase: 0 },
-    );
+  it.each([
+    {
+      format: "native",
+      input:
+        "*** Begin Patch\n*** Update File: docs/readme.md\n@@ heading\n-old\n+new\n*** End Patch",
+      payload: {
+        mode: "chunks",
+        chunks: [
+          { context: "heading", lines: ["-old", "+new"], endOfFile: false },
+        ],
+      },
+    },
+    {
+      format: "unified",
+      input:
+        "--- a/docs/readme.md\n+++ b/docs/readme.md\n@@ -1 +1 @@\n-old\n+new",
+      payload: {
+        mode: "hunks",
+        hunks: [
+          {
+            oldStart: 1,
+            oldLines: 1,
+            newStart: 1,
+            newLines: 1,
+            lines: ["-old", "+new"],
+          },
+        ],
+      },
+    },
+    {
+      format: "unparseable",
+      input:
+        "*** Begin Patch\n*** Update File: docs/readme.md\n@@\ninvalid row\n*** End Patch",
+      payload: { mode: "none" },
+    },
+  ])(
+    "tracks $format apply_patch updates with their parsed payload",
+    ({ input, payload }) => {
+      const state = {
+        ...makeState(),
+        agentName: "work-codex",
+        configuredDriver: "codex",
+      };
+      const next = reduceMessage(
+        state,
+        asEvent({
+          type: "item/started",
+          item_type: "tool_use",
+          item_id: "ap-1",
+          name: "apply_patch",
+          input: { input },
+        }),
+        0,
+        undefined,
+        { rowBase: 0 },
+      );
 
-    const tracked = next.trackedFiles.get("/tmp/project/docs/readme.md");
-    expect(tracked).toBeTruthy();
-    expect(tracked?.edits).toHaveLength(1);
-    expect(tracked?.edits[0]?.source).toBe("codex-apply_patch-history");
-    expect(tracked?.edits[0]?.payload).toEqual({
-      mode: "patch_text",
-      patchText: "*** Update File: docs/readme.md\n@@ -1 +1 @@\n-old\n+new",
-    });
-  });
+      const tracked = next.trackedFiles.get("/tmp/project/docs/readme.md");
+      expect(tracked).toBeTruthy();
+      expect(tracked?.edits).toHaveLength(1);
+      expect(tracked?.edits[0]?.source).toBe("codex-apply_patch-history");
+      expect(tracked?.edits[0]?.payload).toEqual(payload);
+    },
+  );
 
   it("tracks the path offered by View File for competing apply_patch aliases", () => {
     const input = applyPatchCompetingAliases;

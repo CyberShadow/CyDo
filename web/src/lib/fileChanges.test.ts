@@ -74,10 +74,29 @@ describe("fileChanges", () => {
         path: "docs/update.md",
         op: "update",
         label: "Patch",
-        patchText: "@@ -1 +1 @@\n-old\n+new",
+        patchHunks: [
+          {
+            oldStart: 1,
+            oldLines: 1,
+            newStart: 1,
+            newLines: 1,
+            lines: ["-old", "+new"],
+          },
+        ],
         raw: {},
       }),
-    ).toEqual({ mode: "patch_text", patchText: "@@ -1 +1 @@\n-old\n+new" });
+    ).toEqual({
+      mode: "hunks",
+      hunks: [
+        {
+          oldStart: 1,
+          oldLines: 1,
+          newStart: 1,
+          newLines: 1,
+          lines: ["-old", "+new"],
+        },
+      ],
+    });
   });
 
   it.each([
@@ -130,7 +149,10 @@ describe("fileChanges", () => {
     expect(changes[2]).toMatchObject({
       path: "docs/removed.md",
       op: "delete",
-      content: "",
+    });
+    expect(changes[2]).not.toHaveProperty("content");
+    expect(fileEditPayloadFromNormalizedChange(changes[2]!)).toEqual({
+      mode: "none",
     });
   });
 });
@@ -175,6 +197,10 @@ describe("fileDiffSourceFromChange", () => {
       ],
     });
 
+    expect(fileEditPayloadFromNormalizedChange(change!)).toEqual({
+      mode: "full_content",
+      content: "# Old",
+    });
     expect(fileDiffSourceFromChange(change!, false)).toEqual({
       kind: "texts",
       oldText: "# Old",
@@ -204,6 +230,10 @@ describe("fileDiffSourceFromChange", () => {
       ],
     });
 
+    expect(fileEditPayloadFromNormalizedChange(change!)).toEqual({
+      mode: "hunks",
+      hunks,
+    });
     expect(fileDiffSourceFromChange(change!, false)).toEqual({
       kind: "hunks",
       hunks,
@@ -221,6 +251,10 @@ ${nativeText}
       { context: "heading", lines: ["-old", "+new"], endOfFile: false },
     ];
 
+    expect(fileEditPayloadFromNormalizedChange(change!)).toEqual({
+      mode: "chunks",
+      chunks,
+    });
     expect(change?.patchChunks).toEqual(chunks);
     expect(change?.patchHunks).toBeUndefined();
     expect(fileDiffSourceFromChange(change!, true)).toEqual({
@@ -249,6 +283,10 @@ ${nativeText}
 ${body}`;
       const [change] = getApplyPatchFileChanges({ input: text });
       expect(change).toMatchObject({ op, patchHunks: expected });
+      expect(fileEditPayloadFromNormalizedChange(change!)).toEqual({
+        mode: "hunks",
+        hunks: expected,
+      });
       expect(fileDiffSourceFromChange(change!, true)).toEqual({
         kind: "patch",
         patchText: text,
@@ -312,6 +350,9 @@ ${body}`;
     });
 
     expect(change).toMatchObject({ op: "add", path: "x" });
+    expect(fileEditPayloadFromNormalizedChange(change!)).toEqual({
+      mode: "none",
+    });
     expect(fileDiffSourceFromChange(change!, true)).toEqual({
       kind: "patch",
       patchText,
@@ -319,15 +360,18 @@ ${body}`;
     });
   });
 
-  it("uses empty content for a header-only unified addition", () => {
-    const [change] = getApplyPatchFileChanges({
-      input: "--- /dev/null\n+++ b/x\n",
-    });
+  it("keeps a header-only unified addition unparsed", () => {
+    const patchText = "--- /dev/null\n+++ b/x\n";
+    const [change] = getApplyPatchFileChanges({ input: patchText });
 
     expect(change).toMatchObject({ op: "add", path: "x" });
+    expect(fileEditPayloadFromNormalizedChange(change!)).toEqual({
+      mode: "none",
+    });
     expect(fileDiffSourceFromChange(change!, true)).toEqual({
-      kind: "content",
-      content: "",
+      kind: "patch",
+      patchText,
+      hunks: null,
     });
   });
 

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { parseNativeUpdateChunks } from "./codexApplyPatch";
+import { applyNativeChunks, parseNativeUpdateChunks } from "./codexApplyPatch";
 
 const header = "*** Update File: file.txt";
 
@@ -69,4 +69,64 @@ it.each([
   ["file content after EOF", "\n@@\n+tail\n*** End of File\n+new"],
 ])("rejects %s", (_label, body) => {
   expect(parseNativeUpdateChunks(header + body)).toBeNull();
+});
+
+// SourceFile semantics from the pinned Codex file_update.rs and text_file.rs.
+it.each([
+  [
+    "appends pure additions despite an earlier anchor",
+    "heading\nlast\n",
+    "@@ heading\n+tail",
+    "heading\nlast\ntail\n",
+  ],
+  [
+    "matches EOF only at the final position",
+    "old\nkeep\nold\n",
+    "@@\n-old\n+new\n*** End of File",
+    "old\nkeep\nnew\n",
+  ],
+  [
+    "rejects an EOF match away from the final position",
+    "old\nkeep\n",
+    "@@\n-old\n+new\n*** End of File",
+    null,
+  ],
+  [
+    "retries an exact seek without a trailing empty context row",
+    "old\n",
+    "@@\n-old\n+new\n",
+    "new\n",
+  ],
+  ["rejects a trimEnd-only match", "old \n", "@@\n-old\n+new", null],
+  [
+    "terminates an LF document with an unterminated final row",
+    "old\nlast",
+    "@@\n-old\n+new",
+    "new\nlast\n",
+  ],
+  [
+    "replays a double-CR patch row without carrying CR into the document",
+    "old\n",
+    "@@\n-old\n+new\r\r",
+    "new\n",
+  ],
+  ["preserves CRLF", "old\r\nlast\r\n", "@@\n-old\n+new", "new\r\nlast\r\n"],
+  ["preserves CR", "old\rlast\r", "@@\n-old\n+new", "new\rlast\r"],
+  [
+    "preserves mixed context endings and inserts with the first ending",
+    "first\r\ncontext\rchanged\nlast",
+    "@@\n context\n-changed\n+new\n+extra\n last",
+    "first\r\ncontext\rnew\r\nextra\r\nlast\r\n",
+  ],
+  ["uses LF when no ending exists", "old", "@@\n-old\n+new", "new\n"],
+  [
+    "returns the empty document when all lines are deleted",
+    "old\r\nlast",
+    "@@\n-old\n-last",
+    "",
+  ],
+])("%s", (_label, before, body, after) => {
+  const chunks = parseNativeUpdateChunks(header + "\n" + body);
+  expect(chunks).not.toBeNull();
+  expect(applyNativeChunks(before, chunks!)).toBe(after);
 });

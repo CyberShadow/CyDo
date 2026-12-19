@@ -1,15 +1,11 @@
-import { applyPatch, structuredPatch } from "diff";
-import { composeHunks } from "./composeHunks";
+import { structuredPatch } from "diff";
 import { describe, expect, it } from "vitest";
 import {
   applyHunksExact,
   headerStart,
   hunkFromHeaderCoordinates,
-  hunkHeaderStarts,
   parseApplyPatchSections,
-  parsePatchHunksFromText,
   parseUnifiedHunks,
-  toUnifiedPatch,
   type PatchHunk,
 } from "./patches";
 
@@ -72,29 +68,6 @@ describe("hunk coordinates", () => {
       },
     ]);
   });
-
-  it("retains the unified insertion header when serializing", () => {
-    const patchText = "*** Update File: example.txt\n@@ -1,0 +2 @@\n+middle\n";
-    expect(toUnifiedPatch(patchText)).toBe(
-      "--- a/example.txt\n+++ b/example.txt\n@@ -1,0 +2,1 @@\n+middle\n",
-    );
-  });
-  it("preserves the legacy placement of an unnumbered insertion", () => {
-    const patchText = "*** Update File: example.txt\n@@\n+added";
-    const [hunk] = parsePatchHunksFromText(patchText)!;
-    expect(hunk?.oldStart).toBe(1);
-    expect(hunkHeaderStarts(hunk!).oldStart).toBe(1);
-    const unified = toUnifiedPatch(patchText)!;
-    expect(unified).toContain("@@ -1,0 +1,1 @@");
-    expect(applyPatch("first\nlast\n", unified)).toBe("first\nadded\nlast\n");
-  });
-  it("composes an unnumbered insertion and replacement at their legacy positions", () => {
-    const insertion = parsePatchHunksFromText("@@\n+tail")!;
-    const replacement = parsePatchHunksFromText("@@\n-base\n+changed")!;
-    expect(
-      composeHunks(insertion, replacement).map((hunk) => hunk.lines),
-    ).toEqual([["+changed"]]);
-  });
 });
 
 describe("patches", () => {
@@ -152,8 +125,8 @@ describe("patches", () => {
     expect(sections[0]?.patchText).toContain("docs/one.md");
     expect(sections[0]?.patchText).not.toContain("docs/two.md");
     expect(sections[1]?.patchText).toContain("docs/two.md");
-    expect(parsePatchHunksFromText(sections[0]!.patchText)).not.toBeNull();
-    expect(parsePatchHunksFromText(sections[1]!.patchText)).not.toBeNull();
+    expect(parseUnifiedHunks(sections[0]!.patchText)).not.toBeNull();
+    expect(parseUnifiedHunks(sections[1]!.patchText)).not.toBeNull();
   });
 
   it("preserves literal a/ prefixes in Begin Patch file paths", () => {
@@ -170,20 +143,6 @@ describe("patches", () => {
     const sections = parseApplyPatchSections(patchText);
     expect(sections).toHaveLength(1);
     expect(sections[0]?.path).toBe("a/docs/readme.md");
-  });
-
-  it("converts single update apply_patch section to unified diff", () => {
-    const patchText = [
-      "*** Update File: src/app.ts",
-      "@@ -1,1 +1,1 @@",
-      "-const a = 1;",
-      "+const a = 2;",
-      "",
-    ].join("\n");
-    const unified = toUnifiedPatch(patchText);
-    expect(unified).toContain("--- a/src/app.ts");
-    expect(unified).toContain("+++ b/src/app.ts");
-    expect(unified).toContain("@@ -1,1 +1,1 @@");
   });
 
   it("strips timestamp suffixes from unified diff file headers", () => {
@@ -254,7 +213,7 @@ describe("patches", () => {
     const sections = parseApplyPatchSections(patchText);
     expect(sections).toHaveLength(1);
     expect(sections[0]?.path).toBe("docs/readme.md");
-    const hunks = parsePatchHunksFromText(sections[0]!.patchText);
+    const hunks = parseUnifiedHunks(sections[0]!.patchText);
     expect(hunks).not.toBeNull();
     expect(hunks?.[0]?.lines).toContain("---- heading");
     expect(hunks?.[0]?.lines).toContain("+### heading");
@@ -320,7 +279,7 @@ describe("patches", () => {
       "",
     ].join("\n");
 
-    const hunks = parsePatchHunksFromText(patchText);
+    const hunks = parseUnifiedHunks(patchText);
     expect(hunks).not.toBeNull();
     expect(hunks?.[0]?.lines).toContain("--- ");
     expect(hunks?.[0]?.lines).toContain("+content");
@@ -339,7 +298,7 @@ describe("patches", () => {
     const sections = parseApplyPatchSections(patchText);
     expect(sections).toHaveLength(1);
     expect(sections[0]?.path).toBe("docs/readme.md");
-    const hunks = parsePatchHunksFromText(sections[0]!.patchText);
+    const hunks = parseUnifiedHunks(sections[0]!.patchText);
     expect(hunks).not.toBeNull();
     expect(hunks?.[0]?.lines).toContain("--- a");
     expect(hunks?.[0]?.lines).toContain("+++ b");
@@ -356,7 +315,6 @@ describe("patches", () => {
       "",
     ].join("\n");
 
-    expect(parsePatchHunksFromText(patchText)).toBeNull();
     expect(parseUnifiedHunks(patchText)).toBeNull();
   });
 
@@ -371,7 +329,6 @@ describe("patches", () => {
       "",
     ].join("\n");
 
-    expect(parsePatchHunksFromText(patchText)).toBeNull();
     expect(parseUnifiedHunks(patchText)).toBeNull();
   });
 
@@ -387,7 +344,6 @@ describe("patches", () => {
       "",
     ].join("\n");
 
-    expect(parsePatchHunksFromText(patchText)).toBeNull();
     expect(parseUnifiedHunks(patchText)).toBeNull();
     const sections = parseApplyPatchSections(patchText);
     expect(sections).toHaveLength(1);
@@ -409,7 +365,6 @@ describe("patches", () => {
       "",
     ].join("\n");
 
-    expect(parsePatchHunksFromText(patchText)).toBeNull();
     expect(parseUnifiedHunks(patchText)).toBeNull();
     const sections = parseApplyPatchSections(patchText);
     expect(sections).toHaveLength(1);

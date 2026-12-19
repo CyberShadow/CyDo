@@ -8,7 +8,7 @@ import {
 } from "./fixtures";
 
 /**
- * Test the full-content chain: create (full_content) + update (patch_text)
+ * Test the full-content chain: create (full_content) + update (hunks)
  * produces a resolved edit chain. The cumulative view should show the net
  * change from the original empty file to the final content.
  */
@@ -28,7 +28,7 @@ test("cumulative diff shows net change after codex create and update", { tag: "@
     page.locator('[data-testid="assistant-text"]', { hasText: "Done." }).last(),
   ).toBeVisible({ timeout });
 
-  // Update the file (patch_text mode — chains off the create's contentAfter).
+  // Update the file (hunks mode, replayed against the created file).
   await sendMessage(page, "codex filechange update fixture");
   await expect(
     page.locator('[data-testid="assistant-text"]', { hasText: "Done." }),

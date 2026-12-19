@@ -179,16 +179,13 @@ function normalizeApplyPatchSections(
         : section.op === "delete"
           ? "Delete"
           : "Patch",
-    content:
-      section.op === "add"
-        ? (section.addedContent ?? "")
-        : section.op === "delete"
-          ? ""
-          : undefined,
+    ...(section.addedContent === undefined
+      ? {}
+      : { content: section.addedContent }),
     patchText: section.patchText,
     patchHasBody: section.hasBody,
     patchHunks:
-      section.format === "unified" && section.op !== "add"
+      section.format === "unified" && section.addedContent === undefined
         ? (parseUnifiedHunks(section.patchText) ?? undefined)
         : undefined,
     patchChunks:
@@ -216,38 +213,17 @@ export function getNormalizedFilePaths(
 export function fileEditPayloadFromNormalizedChange(
   change: NormalizedFileChange,
 ): FileChangePayload {
-  if (change.op === "update") {
-    if (typeof change.patchText === "string") {
-      return { mode: "patch_text", patchText: change.patchText };
-    }
-    if (typeof change.content === "string") {
-      return { mode: "full_content", content: change.content };
-    }
-    return { mode: "none" };
+  if (change.op === "add" && change.newText !== undefined) {
+    return { mode: "full_content", content: change.newText };
   }
-
-  if (change.op === "add") {
-    if (typeof change.newText === "string") {
-      return { mode: "full_content", content: change.newText };
-    }
-    if (typeof change.content === "string") {
-      return { mode: "full_content", content: change.content };
-    }
-    return { mode: "none" };
+  if (change.op === "delete" && change.oldText !== undefined) {
+    return { mode: "full_content", content: change.oldText };
   }
-
-  if (change.op === "delete") {
-    if (typeof change.oldText === "string") {
-      return { mode: "full_content", content: change.oldText };
-    }
-    if (typeof change.content === "string") {
-      return { mode: "full_content", content: change.content };
-    }
-    return { mode: "none" };
+  if (change.patchHunks) {
+    return { mode: "hunks", hunks: change.patchHunks };
   }
-
-  if (typeof change.patchText === "string") {
-    return { mode: "patch_text", patchText: change.patchText };
+  if (change.patchChunks) {
+    return { mode: "chunks", chunks: change.patchChunks };
   }
   if (typeof change.content === "string") {
     return { mode: "full_content", content: change.content };

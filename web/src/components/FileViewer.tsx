@@ -4,7 +4,7 @@ import { Fragment } from "preact";
 import type { CSSProperties, PointerEventHandler } from "preact";
 import { memo } from "preact/compat";
 import { useMemo, useRef, useState } from "preact/hooks";
-import { applyPatch, structuredPatch } from "diff";
+import { structuredPatch } from "diff";
 import closeIcon from "../icons/close.svg?raw";
 import type { Block, FileEdit, TrackedFile } from "../types";
 import {
@@ -14,10 +14,17 @@ import {
   renderHighlightedRow,
 } from "../highlight";
 import { LiveFilePreview } from "./file-preview/LiveFilePreview";
-import { HunkDiffView } from "./diff/DiffView";
 import { composeHunks } from "../lib/composeHunks";
 import type { PatchHunk } from "../lib/patches";
-import { parsePatchHunksFromText, toUnifiedPatch } from "../lib/patches";
+import {
+  applyHunksExact,
+  isPositionedHunk,
+  isPositionedList,
+  type HunkList,
+} from "../lib/patches";
+import { applyNativeChunks } from "../lib/codexApplyPatch";
+import type { FileDiffSource } from "../lib/fileDiff";
+import { FileDiffPreview } from "./file-preview/FileDiffPreview";
 import { isMarkdownPath } from "../lib/fileFormats";
 import { LocalFileDocument, useLiveFileAccess } from "./LocalFileContext";
 import { Markdown } from "./Markdown";
@@ -29,7 +36,7 @@ import { CopyButton } from "./CopyButton";
 
 /** A contiguous block of known file content at a known position. */
 interface SourceFragment {
-  startLine: number; // 1-indexed
+  startLine: number | null; // 1-indexed when known
   lines: string[]; // raw content lines (no diff prefix)
 }
 
@@ -42,6 +49,8 @@ interface SourceContent {
   complete: boolean;
 }
 
+const unknownSource: SourceContent = { fragments: [], complete: false };
+
 function contentToSource(content: string): SourceContent {
   return {
     fragments: [{ startLine: 1, lines: content.split("\n") }],
@@ -49,26 +58,34 @@ function contentToSource(content: string): SourceContent {
   };
 }
 
-function hunksToSource(hunks: PatchHunk[]): SourceContent {
+function hunksToSource(hunks: HunkList): SourceContent {
   const fragments: SourceFragment[] = [];
   for (const hunk of hunks) {
     const lines: string[] = [];
     for (const line of hunk.lines) {
       if (line[0] === " " || line[0] === "+") lines.push(line.slice(1));
     }
-    if (lines.length > 0) fragments.push({ startLine: hunk.newStart, lines });
+    if (lines.length > 0)
+      fragments.push({
+        startLine: isPositionedHunk(hunk) ? hunk.newStart : null,
+        lines,
+      });
   }
   return { fragments, complete: false };
 }
 
-function hunksToOldSource(hunks: PatchHunk[]): SourceContent {
+function hunksToOldSource(hunks: HunkList): SourceContent {
   const fragments: SourceFragment[] = [];
   for (const hunk of hunks) {
     const lines: string[] = [];
     for (const line of hunk.lines) {
       if (line[0] === " " || line[0] === "-") lines.push(line.slice(1));
     }
-    if (lines.length > 0) fragments.push({ startLine: hunk.oldStart, lines });
+    if (lines.length > 0)
+      fragments.push({
+        startLine: isPositionedHunk(hunk) ? hunk.oldStart : null,
+        lines,
+      });
   }
   return { fragments, complete: false };
 }
@@ -91,12 +108,19 @@ function computeHunksFromStrings(oldStr: string, newStr: string): PatchHunk[] {
 // On-demand content resolution
 // ---------------------------------------------------------------------------
 
-/** Resolved file content for a single edit, computed on-demand. */
+/** Whole document states are null when unknown. Empty strings are known. */
 interface ResolvedEdit {
-  sourceAfter: SourceContent;
-  sourceBefore: SourceContent;
-  patchHunks: PatchHunk[];
-  isDeleted?: boolean;
+  before: string | null;
+  after: string | null;
+  hunks: HunkList | null;
+  deleted: boolean;
+}
+
+interface EditFacts {
+  before: string | null;
+  after: string | null;
+  hunks: HunkList | null;
+  replay: ((before: string) => string | null) | null;
 }
 
 function getBlockForEdit(
@@ -108,292 +132,253 @@ function getBlockForEdit(
   return blocks.get(blockKey) ?? null;
 }
 
-function applyTrackedPatch(content: string, patchText: string): string | null {
-  const directPatch = applyPatch(content, patchText);
-  if (typeof directPatch === "string" && directPatch !== content) {
-    return directPatch;
+function editFacts(edit: FileEdit, block: Block | null): EditFacts {
+  const payload = edit.payload;
+  const content = payload?.mode === "full_content" ? payload.content : null;
+  if (edit.op === "delete") {
+    const hunks =
+      payload?.mode === "hunks" && payload.hunks.length ? payload.hunks : null;
+    return { before: content, after: "", hunks, replay: null };
   }
+  if (edit.source === "claude-tool") {
+    const tr = (block?.result?.toolResult ?? {}) as Record<string, unknown>;
+    const original =
+      typeof tr.originalFile === "string" ? tr.originalFile : null;
+    const hunks =
+      Array.isArray(tr.structuredPatch) && tr.structuredPatch.length > 0
+        ? (tr.structuredPatch as PatchHunk[])
+        : null;
 
-  const unifiedPatch = toUnifiedPatch(patchText);
-  if (!unifiedPatch) {
-    return typeof directPatch === "string" ? directPatch : null;
-  }
-
-  const fallbackPatch = applyPatch(content, unifiedPatch);
-  return typeof fallbackPatch === "string"
-    ? fallbackPatch
-    : typeof directPatch === "string"
-      ? directPatch
-      : null;
-}
-
-/** Resolve the content for a single FileEdit by looking up the tool_use block
- *  directly from the flat block store.  This avoids storing full file contents
- *  in the reducer — content is only computed when the viewer is actually rendering. */
-function applyStructuredHunks(
-  content: string,
-  hunks: PatchHunk[],
-): string | null {
-  const result = applyPatch(content, {
-    oldFileName: "",
-    newFileName: "",
-    oldHeader: undefined,
-    newHeader: undefined,
-    hunks,
-  });
-  return typeof result === "string" ? result : null;
-}
-
-function sparseHunkResolution(
-  hunks: PatchHunk[],
-  isDeleted = false,
-): ResolvedEdit {
-  return {
-    sourceBefore: hunksToOldSource(hunks),
-    sourceAfter: hunksToSource(hunks),
-    patchHunks: hunks,
-    isDeleted,
-  };
-}
-
-function resolveEditContent(
-  edit: FileEdit,
-  currentContent: string | null,
-  blocks: Map<string, Block>,
-  itemIdMap: Map<string, string>,
-): ResolvedEdit | null {
-  const block = getBlockForEdit(edit, blocks, itemIdMap);
-  const input = (block?.input ?? {}) as Record<string, unknown>;
-  const tr = (block?.result?.toolResult ?? {}) as Record<string, unknown>;
-  const originalFile =
-    typeof tr.originalFile === "string" ? tr.originalFile : null;
-  const trStructuredPatch =
-    Array.isArray(tr.structuredPatch) && tr.structuredPatch.length > 0
-      ? (tr.structuredPatch as PatchHunk[])
-      : undefined;
-
-  if (edit.payload?.mode === "file_diff") {
-    const { before, after } = edit.payload;
-    return {
-      sourceBefore: contentToSource(before),
-      sourceAfter: contentToSource(after),
-      patchHunks: computeHunksFromStrings(before, after),
-    };
-  }
-
-  if (edit.source === "agy-tool") return null;
-
-  if (edit.payload?.mode === "full_content") {
-    if (edit.op === "delete") {
-      const beforeStr = currentContent ?? originalFile ?? edit.payload.content;
-      const afterStr = "";
-      const hunks =
-        trStructuredPatch ?? computeHunksFromStrings(beforeStr, afterStr);
+    if (edit.type === "write") {
       return {
-        sourceBefore: contentToSource(beforeStr),
-        sourceAfter: contentToSource(afterStr),
-        patchHunks: hunks,
-        isDeleted: true,
+        before: tr.type === "create" ? "" : original,
+        after: content,
+        hunks,
+        replay: null,
       };
     }
-    const beforeStr = currentContent ?? originalFile ?? "";
-    const afterStr = edit.payload.content;
-    const hunks =
-      trStructuredPatch ?? computeHunksFromStrings(beforeStr, afterStr);
+
+    const {
+      old_string: oldString,
+      new_string: newString,
+      replace_all: replaceAll,
+    } = (block?.input ?? {}) as Record<string, unknown>;
     return {
-      sourceBefore: contentToSource(beforeStr),
-      sourceAfter: contentToSource(afterStr),
-      patchHunks: hunks,
+      before: original,
+      after: null,
+      hunks,
+      replay:
+        typeof oldString === "string" && typeof newString === "string"
+          ? (before) => {
+              const first = before.indexOf(oldString);
+              if (
+                !oldString ||
+                (!replaceAll &&
+                  first >= 0 &&
+                  before.indexOf(oldString, first + oldString.length) >= 0)
+              ) {
+                return null;
+              }
+              return applyClaudeEdit(
+                before,
+                oldString,
+                newString,
+                Boolean(replaceAll),
+              );
+            }
+          : null,
     };
   }
 
-  if (edit.payload?.mode === "patch_text") {
-    const contentBefore = currentContent ?? originalFile;
-    if (contentBefore == null) {
-      // No original content available (e.g. Codex fileChange without originalFile).
-      // Parse the patch text into structured hunks for partial rendering.
-      const hunks = parsePatchHunksFromText(edit.payload.patchText);
-      if (!hunks?.length) return null;
-      return sparseHunkResolution(hunks, edit.op === "delete");
-    }
-    const contentAfter = applyTrackedPatch(
-      contentBefore,
-      edit.payload.patchText,
-    );
-    if (contentAfter == null) return null;
-    const hunks =
-      trStructuredPatch ??
-      parsePatchHunksFromText(edit.payload.patchText) ??
-      computeHunksFromStrings(contentBefore, contentAfter);
+  const before = edit.op === "add" ? "" : null;
+  if (payload?.mode === "file_diff") {
     return {
-      sourceBefore: contentToSource(contentBefore),
-      sourceAfter: contentToSource(contentAfter),
-      patchHunks: hunks,
+      before: payload.before,
+      after: payload.after,
+      hunks: null,
+      replay: null,
     };
   }
-
-  if (edit.payload?.mode === "hunks") {
-    const contentBefore = currentContent ?? originalFile;
-    if (contentBefore == null) {
-      return sparseHunkResolution(edit.payload.hunks, edit.op === "delete");
-    }
-    const contentAfter = applyStructuredHunks(
-      contentBefore,
-      edit.payload.hunks,
-    );
-    if (contentAfter == null) return null;
+  if (payload?.mode === "chunks") {
+    const { chunks } = payload;
     return {
-      sourceBefore: contentToSource(contentBefore),
-      sourceAfter: contentToSource(contentAfter),
-      patchHunks: edit.payload.hunks,
-      isDeleted: edit.op === "delete",
+      before,
+      after: null,
+      hunks: chunks,
+      replay: (text) => applyNativeChunks(text, chunks),
     };
   }
-
-  if (!block) return null;
-
-  if (edit.type === "edit") {
-    const contentBefore = currentContent ?? originalFile;
-    if (contentBefore == null) return null;
-    const oldString =
-      typeof input.old_string === "string" ? input.old_string : "";
-    const newString =
-      typeof input.new_string === "string" ? input.new_string : "";
-    // Keep the viewer's no-op behavior until it tracks unknown content.
-    const contentAfter =
-      applyClaudeEdit(
-        contentBefore,
-        oldString,
-        newString,
-        Boolean(input.replace_all),
-      ) ?? contentBefore;
-    const hunks =
-      trStructuredPatch ?? computeHunksFromStrings(contentBefore, contentAfter);
+  if (payload?.mode === "hunks") {
+    const { hunks } = payload;
     return {
-      sourceBefore: contentToSource(contentBefore),
-      sourceAfter: contentToSource(contentAfter),
-      patchHunks: hunks,
+      before,
+      after: null,
+      hunks: hunks.length ? hunks : null,
+      replay: hunks.length ? (text) => applyHunksExact(text, hunks) : null,
     };
   }
+  return { before, after: content, hunks: null, replay: null };
+}
 
-  const contentAfter = typeof input.content === "string" ? input.content : null;
-  if (contentAfter == null) return null;
-  const beforeStr = currentContent ?? originalFile ?? "";
+function resolveEdit(
+  facts: EditFacts,
+  prev: string | null,
+  deleted: boolean,
+): ResolvedEdit {
+  let before = facts.before ?? prev;
+  let after =
+    facts.after ??
+    (before !== null && facts.replay ? facts.replay(before) : null);
+  if (facts.replay && after === null) before = facts.before;
+  if (
+    before !== null &&
+    after !== null &&
+    (facts.before === null || facts.after === null) &&
+    facts.hunks !== null &&
+    isPositionedList(facts.hunks) &&
+    applyHunksExact(before, facts.hunks) !== after
+  ) {
+    before = facts.before;
+    after = facts.after;
+  }
   const hunks =
-    trStructuredPatch ?? computeHunksFromStrings(beforeStr, contentAfter);
-  return {
-    sourceBefore: contentToSource(beforeStr),
-    sourceAfter: contentToSource(contentAfter),
-    patchHunks: hunks,
-  };
+    before !== null &&
+    after !== null &&
+    (facts.hunks === null || !isPositionedList(facts.hunks))
+      ? computeHunksFromStrings(before, after)
+      : facts.hunks;
+  return { before, after, hunks, deleted };
 }
 
 interface ResolvedFileContent {
-  originalSource: SourceContent;
-  currentSource: SourceContent | null;
   resolved: Map<number, ResolvedEdit>;
-  isDeleted: boolean;
-  deletedSource: SourceContent | null;
+  currentIndex: number;
 }
 
-/** Resolve all edits for a file and return the current (latest) content. */
 export function resolveFileContent(
   file: TrackedFile,
   blocks: Map<string, Block>,
   itemIdMap: Map<string, string>,
 ): ResolvedFileContent | null {
   const resolved = new Map<number, ResolvedEdit>();
-  let currentContent: string | null = null; // for chaining resolveEditContent
-  let currentSource: SourceContent | null = null; // for display
-  let originalSource: SourceContent | null = null;
-  let isDeleted = false;
-  let deletedSource: SourceContent | null = null;
-  let hasApplied = false;
+  let prev: string | null = null;
+  let currentApplied: number | undefined;
+  let latestResolved: number | undefined;
 
-  for (let i = 0; i < file.edits.length; i++) {
-    const edit = file.edits[i]!;
+  for (const [i, edit] of file.edits.entries()) {
     if (edit.status === "cancelled") continue;
-    const r = resolveEditContent(edit, currentContent, blocks, itemIdMap);
-    if (!r) {
-      if (edit.source === "agy-tool" && edit.status === "applied") {
-        currentContent = null;
-        currentSource = null;
-        isDeleted = false;
-        deletedSource = null;
-        hasApplied = true;
-      }
-      continue;
+    const block =
+      edit.source === "claude-tool"
+        ? getBlockForEdit(edit, blocks, itemIdMap)
+        : null;
+    const r = resolveEdit(editFacts(edit, block), prev, edit.op === "delete");
+    if (r.hunks !== null || r.after !== null) {
+      resolved.set(i, r);
+      latestResolved = i;
     }
-    resolved.set(i, r);
-    if (edit.status !== "applied") continue;
-    hasApplied = true;
-
-    currentSource = r.sourceAfter;
-    // Only chain full content forward; partial edits don't break prior chain
-    const newContent = sourceToContent(r.sourceAfter);
-    if (newContent != null) {
-      if (originalSource == null) originalSource = r.sourceBefore;
-      currentContent = newContent;
-    }
-    isDeleted = !!r.isDeleted;
-    deletedSource = r.isDeleted ? r.sourceBefore : null;
-  }
-
-  if (!hasApplied) {
-    for (let i = file.edits.length - 1; i >= 0; i--) {
-      const r = resolved.get(i);
-      if (!r) continue;
-      currentSource = r.sourceAfter;
-      const newContent = sourceToContent(r.sourceAfter);
-      if (newContent != null) {
-        if (originalSource == null) originalSource = r.sourceBefore;
-      }
-      isDeleted = !!r.isDeleted;
-      deletedSource = r.isDeleted ? r.sourceBefore : null;
-      break;
+    if (edit.status === "applied") {
+      prev = r.after;
+      currentApplied = i;
     }
   }
 
-  if (!hasApplied && currentSource == null && resolved.size === 0) return null;
-
-  return {
-    originalSource: originalSource ?? contentToSource(""),
-    currentSource,
-    resolved,
-    isDeleted,
-    deletedSource,
-  };
+  return latestResolved === undefined
+    ? null
+    : { resolved, currentIndex: currentApplied ?? latestResolved };
 }
 
-export function composeResolvedHunksThrough(
+function afterSource(edit: ResolvedEdit): SourceContent {
+  return edit.after !== null
+    ? contentToSource(edit.after)
+    : edit.hunks
+      ? hunksToSource(edit.hunks)
+      : unknownSource;
+}
+
+function beforeSource(edit: ResolvedEdit): SourceContent {
+  return edit.before !== null
+    ? contentToSource(edit.before)
+    : edit.hunks
+      ? hunksToOldSource(edit.hunks)
+      : unknownSource;
+}
+
+export function editDiffSource(edit: ResolvedEdit): FileDiffSource | null {
+  const { before, after, hunks, deleted } = edit;
+  if (hunks === null) {
+    return after !== null && !deleted
+      ? { kind: "content", content: after }
+      : null;
+  }
+  if (hunks.length === 0) return null;
+  return before !== null && after !== null && isPositionedList(hunks)
+    ? { kind: "texts", oldText: before, newText: after, hunks }
+    : { kind: "hunks", hunks };
+}
+
+type CumulativeDiff =
+  | {
+      kind: "diff";
+      source: Extract<FileDiffSource, { kind: "hunks" | "texts" }> & {
+        hunks: PatchHunk[];
+      };
+    }
+  | { kind: "empty" }
+  | {
+      kind: "unavailable";
+      editIndex: number;
+      reason: "no-line-diff" | "unpositioned";
+    };
+
+export function cumulativeDiffThrough(
   file: TrackedFile,
-  resolvedEdits: Map<number, ResolvedEdit>,
+  resolved: Map<number, ResolvedEdit>,
   endIdx: number,
-): PatchHunk[] | null | undefined {
-  let cumulative: PatchHunk[] = [];
+): CumulativeDiff {
+  const edits: (ResolvedEdit & { hunks: PatchHunk[] })[] = [];
+  let whole = true;
   for (let i = 0; i <= endIdx; i++) {
-    const r = resolvedEdits.get(i);
-    const edit = file.edits[i];
-    if (edit?.source === "agy-tool" && edit.status === "applied" && !r)
-      return undefined;
-    if (!r?.patchHunks.length || edit?.status === "cancelled") continue;
-    cumulative = composeHunks(cumulative, r.patchHunks);
+    if (file.edits[i]!.status === "cancelled") continue;
+    const edit = resolved.get(i);
+    if (!edit || edit.hunks === null)
+      return { kind: "unavailable", editIndex: i, reason: "no-line-diff" };
+    if (!isPositionedList(edit.hunks))
+      return { kind: "unavailable", editIndex: i, reason: "unpositioned" };
+    whole &&= edit.before !== null && edit.after !== null;
+    edits.push({ ...edit, hunks: edit.hunks });
   }
-  return cumulative.length === 0 ? null : cumulative;
+  if (edits.length === 0) return { kind: "empty" };
+  if (whole) {
+    const oldText = edits[0]!.before!;
+    const newText = edits.at(-1)!.after!;
+    const hunks = computeHunksFromStrings(oldText, newText);
+    return hunks.length
+      ? { kind: "diff", source: { kind: "texts", oldText, newText, hunks } }
+      : { kind: "empty" };
+  }
+
+  let hunks: PatchHunk[] = [];
+  let previousAfter: string | null = null;
+  for (const edit of edits) {
+    if (
+      previousAfter !== null &&
+      edit.before !== null &&
+      previousAfter !== edit.before
+    ) {
+      hunks = composeHunks(
+        hunks,
+        computeHunksFromStrings(previousAfter, edit.before),
+      );
+    }
+    hunks = composeHunks(hunks, edit.hunks);
+    previousAfter = edit.after;
+  }
+  return hunks.length
+    ? { kind: "diff", source: { kind: "hunks", hunks } }
+    : { kind: "empty" };
 }
 
-function collectedSourceThrough(
-  source: SourceContent,
-  file: TrackedFile,
-  resolvedEdits: Map<number, ResolvedEdit>,
-  endIdx: number,
-): SourceContent {
-  if (source.complete) return source;
-  const cumulative = composeResolvedHunksThrough(file, resolvedEdits, endIdx);
-  return cumulative ? hunksToSource(cumulative) : source;
-}
-
-function computeDiffstatFromHunks(hunks: PatchHunk[]): {
+function computeDiffstatFromHunks(hunks: HunkList): {
   added: number;
   removed: number;
 } {
@@ -431,7 +416,7 @@ interface FileViewerProps {
   blocks: Map<string, Block>;
   selectedFile: string | null;
   selectedEditIndex: number | null;
-  viewMode: ViewMode;
+  viewMode?: ViewMode;
   height: number;
   itemIdMap: Map<string, string>;
   onSelectFile: (path: string) => void;
@@ -613,7 +598,7 @@ function FragmentSourceView({
   if (source.fragments.length === 0) {
     return (
       <div class="file-viewer-empty">
-        Source content not available for this edit.
+        Source is unavailable for this selection.
       </div>
     );
   }
@@ -632,6 +617,7 @@ function FragmentSourceView({
   // Compute max line number for gutter width
   let maxLineNum = 0;
   for (const frag of fragments) {
+    if (frag.startLine === null) continue;
     maxLineNum = Math.max(maxLineNum, frag.startLine + frag.lines.length - 1);
   }
   const gutterWidth = `${String(maxLineNum).length}ch`;
@@ -644,7 +630,14 @@ function FragmentSourceView({
     const frag = fragments[fi]!;
 
     // Gap indicator before this fragment
-    if (fi === 0 && frag.startLine > 1) {
+    if (frag.startLine === null) {
+      elements.push(
+        <div key={`gap-${fi}`} class="source-gap">
+          <span class="source-gutter" style={{ minWidth: gutterWidth }} />
+          <span class="source-gap-label">⋮</span>
+        </div>,
+      );
+    } else if (fi === 0 && frag.startLine > 1) {
       elements.push(
         gapElement(`gap-start`, 1, frag.startLine - 1, gutterWidth),
       );
@@ -656,13 +649,10 @@ function FragmentSourceView({
 
     // Render fragment lines
     for (let li = 0; li < frag.lines.length; li++) {
-      const lineNum = frag.startLine + li;
+      const lineNum = frag.startLine === null ? null : frag.startLine + li;
       const idx = tokenIdx++;
       elements.push(
-        <div
-          key={`${fi}-${lineNum}`}
-          class={highlightClass(pending, "source-line")}
-        >
+        <div key={`${fi}-${li}`} class={highlightClass(pending, "source-line")}>
           <span class="source-gutter" style={{ minWidth: gutterWidth }}>
             {lineNum}
           </span>
@@ -671,7 +661,8 @@ function FragmentSourceView({
       );
     }
 
-    prevEnd = frag.startLine + frag.lines.length - 1;
+    if (frag.startLine !== null)
+      prevEnd = frag.startLine + frag.lines.length - 1;
   }
 
   // Trailing gap indicator when content is incomplete
@@ -704,7 +695,7 @@ function FragmentMarkdownView({
   if (fragments.length === 0) {
     return (
       <div class="file-viewer-empty">
-        Rendered content not available for this edit.
+        Source is unavailable for this selection.
       </div>
     );
   }
@@ -720,7 +711,13 @@ function FragmentMarkdownView({
   for (let fi = 0; fi < fragments.length; fi++) {
     const frag = fragments[fi]!;
 
-    if (fi === 0 && frag.startLine > 1) {
+    if (frag.startLine === null) {
+      elements.push(
+        <div key={`gap-${fi}`} class="source-gap">
+          ⋮
+        </div>,
+      );
+    } else if (fi === 0 && frag.startLine > 1) {
       elements.push(
         <div key="gap-start" class="source-gap">
           ⋮ Lines 1-{frag.startLine - 1} not available
@@ -742,7 +739,8 @@ function FragmentMarkdownView({
         class="text-content"
       />,
     );
-    prevEnd = frag.startLine + frag.lines.length - 1;
+    if (frag.startLine !== null)
+      prevEnd = frag.startLine + frag.lines.length - 1;
   }
 
   // Trailing gap indicator when content is incomplete
@@ -757,7 +755,7 @@ function FragmentMarkdownView({
   const layout = complete
     ? "complete"
     : fragments
-        .map(({ startLine, lines }) => `${startLine}:${lines.length}`)
+        .map(({ startLine, lines }) => `${startLine ?? "?"}:${lines.length}`)
         .join(",");
   return (
     <LocalFileDocument key={layout} filePath={filePath} agentReported>
@@ -769,22 +767,22 @@ function FragmentMarkdownView({
 const ContentViewer = memo(function ContentViewer({
   filePath,
   liveAvailable,
-  hasHistoricalSource,
+  hasEditHistory,
   displaySource,
-  diffHunks,
-  cumulativeHunks,
+  diffSource,
+  cumulative,
   isDeleted,
   viewMode,
   onChangeViewMode,
 }: {
   filePath: string;
   liveAvailable: boolean;
-  hasHistoricalSource: boolean;
+  hasEditHistory: boolean;
   displaySource: SourceContent;
-  diffHunks: PatchHunk[] | null;
-  cumulativeHunks: PatchHunk[] | null | undefined;
+  diffSource: FileDiffSource | null;
+  cumulative: CumulativeDiff;
   isDeleted: boolean;
-  viewMode: ViewMode | null;
+  viewMode: ViewMode;
   onChangeViewMode: (mode: ViewMode) => void;
 }) {
   const isMarkdown = isMarkdownPath(filePath);
@@ -792,7 +790,7 @@ const ContentViewer = memo(function ContentViewer({
   return (
     <div class="content-viewer">
       <div class="tabs content-viewer-tabs">
-        {hasHistoricalSource && (
+        {hasEditHistory && (
           <>
             <button
               class={viewMode === "source" ? "active" : ""}
@@ -810,16 +808,14 @@ const ContentViewer = memo(function ContentViewer({
             >
               Diff
             </button>
-            {cumulativeHunks !== undefined && (
-              <button
-                class={viewMode === "cumulative" ? "active" : ""}
-                onClick={() => {
-                  onChangeViewMode("cumulative");
-                }}
-              >
-                Cumulative
-              </button>
-            )}
+            <button
+              class={viewMode === "cumulative" ? "active" : ""}
+              onClick={() => {
+                onChangeViewMode("cumulative");
+              }}
+            >
+              Cumulative
+            </button>
             {isMarkdown && (
               <button
                 class={viewMode === "rendered" ? "active" : ""}
@@ -844,32 +840,30 @@ const ContentViewer = memo(function ContentViewer({
         )}
       </div>
       <div class="content-viewer-body">
-        {viewMode === null && (
-          <div class="file-viewer-empty">
-            Source is unavailable for this selection.
-          </div>
-        )}
-        {isDeleted && viewMode !== null && viewMode !== "live" && (
+        {isDeleted && viewMode !== "live" && (
           <div class="file-viewer-empty">File deleted in this change.</div>
         )}
         {viewMode === "source" && (
           <FragmentSourceView source={displaySource} filePath={filePath} />
         )}
-        {viewMode === "diff" && diffHunks && diffHunks.length > 0 && (
-          <HunkDiffView hunks={diffHunks} filePath={filePath} />
-        )}
-        {viewMode === "diff" && (!diffHunks || diffHunks.length === 0) && (
-          <div class="file-viewer-empty">No diff available for this edit.</div>
-        )}
+        {viewMode === "diff" &&
+          (diffSource ? (
+            <FileDiffPreview path={filePath} source={diffSource} />
+          ) : (
+            <div class="file-viewer-empty">
+              No diff available for this edit.
+            </div>
+          ))}
         {viewMode === "cumulative" &&
-          cumulativeHunks &&
-          cumulativeHunks.length > 0 && (
-            <HunkDiffView hunks={cumulativeHunks} filePath={filePath} />
-          )}
-        {viewMode === "cumulative" &&
-          (!cumulativeHunks || cumulativeHunks.length === 0) && (
-            <div class="file-viewer-empty">No cumulative changes.</div>
-          )}
+          (cumulative.kind === "diff" ? (
+            <FileDiffPreview path={filePath} source={cumulative.source} />
+          ) : (
+            <div class="file-viewer-empty">
+              {cumulative.kind === "unavailable"
+                ? `Cumulative diff unavailable: edit #${cumulative.editIndex + 1} has no ${cumulative.reason === "unpositioned" ? "positioned " : ""}line diff.`
+                : "No cumulative changes."}
+            </div>
+          ))}
         {viewMode === "rendered" && (
           <FragmentMarkdownView source={displaySource} filePath={filePath} />
         )}
@@ -903,8 +897,8 @@ function EditHistory({
       {file.edits.map((edit, i) => {
         const r = resolvedEdits.get(i);
         let diffstat: { added: number; removed: number } | null = null;
-        if (r && r.patchHunks.length > 0) {
-          diffstat = computeDiffstatFromHunks(r.patchHunks);
+        if (r && r.hunks?.length) {
+          diffstat = computeDiffstatFromHunks(r.hunks);
         }
         const label =
           edit.op === "delete"
@@ -981,71 +975,48 @@ export function FileViewer({
     () => (file ? resolveFileContent(file, blocks, itemIdMap) : null),
     [file, blocks, itemIdMap],
   );
-  const selectedResolvedEdit =
-    file && resolved && selectedEditIndex != null
-      ? (resolved.resolved.get(selectedEditIndex) ?? null)
-      : null;
-  let latestResolvedEdit: ResolvedEdit | null = null;
-  if (file && resolved?.currentSource) {
-    for (let i = file.edits.length - 1; i >= 0; i--) {
-      const edit = resolved.resolved.get(i);
-      if (edit) {
-        latestResolvedEdit = edit;
-        break;
-      }
-    }
-  }
-
-  const selectedDisplaySource: SourceContent | null = selectedResolvedEdit
-    ? selectedResolvedEdit.isDeleted
-      ? selectedResolvedEdit.sourceBefore
-      : selectedResolvedEdit.sourceAfter
-    : null;
-
-  const selectedEdit =
-    file && selectedEditIndex != null ? file.edits[selectedEditIndex] : null;
-  const hasHistoricalSource =
-    selectedResolvedEdit !== null ||
-    (resolved?.currentSource != null &&
-      !(
-        selectedEdit?.source === "agy-tool" && selectedEdit.status === "applied"
-      ));
-
-  // Compute displaySource for Source/Rendered tabs
-  const displaySource: SourceContent = selectedDisplaySource
-    ? selectedDisplaySource.complete
-      ? selectedDisplaySource
-      : file && resolved && selectedEditIndex != null
-        ? collectedSourceThrough(
-            selectedDisplaySource,
-            file,
-            resolved.resolved,
-            selectedEditIndex,
-          )
-        : { fragments: [], complete: true }
-    : resolved?.currentSource
-      ? resolved.isDeleted
-        ? (resolved.deletedSource ?? resolved.originalSource)
-        : file
-          ? collectedSourceThrough(
-              resolved.currentSource,
-              file,
-              resolved.resolved,
-              file.edits.length - 1,
-            )
-          : resolved.currentSource
-      : { fragments: [], complete: true };
-
-  // Compute diffHunks for Diff tab
-  const diffEdit = selectedResolvedEdit ?? latestResolvedEdit;
-  const diffHunks = diffEdit?.patchHunks ?? null;
-
-  // Compute cumulativeHunks for Cumulative tab — always via composeHunks
-  const cumulativeHunks = useMemo(() => {
-    if (!file || !resolved) return null;
-    const endIdx = selectedEditIndex ?? file.edits.length - 1;
-    return composeResolvedHunksThrough(file, resolved.resolved, endIdx);
+  const selectedHistoryIndex =
+    selectedEditIndex !== null &&
+    file?.edits[selectedEditIndex]?.status === "cancelled"
+      ? null
+      : selectedEditIndex;
+  const selectedIndex = selectedHistoryIndex ?? resolved?.currentIndex;
+  const edit =
+    selectedIndex === undefined
+      ? undefined
+      : resolved?.resolved.get(selectedIndex);
+  const cumulative = useMemo<CumulativeDiff>(() => {
+    if (!file) return { kind: "empty" };
+    return cumulativeDiffThrough(
+      file,
+      resolved?.resolved ?? new Map<number, ResolvedEdit>(),
+      selectedEditIndex ?? file.edits.length - 1,
+    );
   }, [file, resolved, selectedEditIndex]);
+
+  const displaySource = useMemo(() => {
+    if (!file || !resolved || !edit) return unknownSource;
+    const source = edit.deleted ? beforeSource(edit) : afterSource(edit);
+    if (edit.deleted || source.complete) return source;
+    const throughEdit =
+      selectedIndex === (selectedEditIndex ?? file.edits.length - 1)
+        ? cumulative
+        : cumulativeDiffThrough(file, resolved.resolved, selectedIndex!);
+    return throughEdit.kind === "diff"
+      ? hunksToSource(throughEdit.source.hunks)
+      : source;
+  }, [file, resolved, edit, selectedIndex, selectedEditIndex, cumulative]);
+
+  let diffEdit = edit;
+  if (selectedHistoryIndex === null && edit) {
+    for (const candidate of resolved?.resolved.values() ?? [])
+      diffEdit = candidate;
+  }
+  const diffSource = useMemo(
+    () => (diffEdit ? editDiffSource(diffEdit) : null),
+    [diffEdit],
+  );
+  const hasEditHistory = !!file?.edits.length;
 
   const handlePointerDown = (e: PointerEvent) => {
     e.preventDefault();
@@ -1099,38 +1070,36 @@ export function FileViewer({
           ))}
         </div>
         {selectedFile &&
-        (resolved || (liveAvailable && paths.includes(selectedFile))) ? (
+        (hasEditHistory || (liveAvailable && paths.includes(selectedFile))) ? (
           <>
             <ContentViewer
               liveAvailable={liveAvailable}
               filePath={selectedFile}
-              hasHistoricalSource={hasHistoricalSource}
+              hasEditHistory={hasEditHistory}
               displaySource={displaySource}
-              diffHunks={diffHunks}
-              cumulativeHunks={cumulativeHunks}
-              isDeleted={
-                selectedResolvedEdit
-                  ? !!selectedResolvedEdit.isDeleted
-                  : !!resolved?.isDeleted
-              }
+              diffSource={diffSource}
+              cumulative={cumulative}
+              isDeleted={edit?.deleted ?? false}
               viewMode={
-                !hasHistoricalSource && !liveAvailable
-                  ? null
+                viewMode &&
+                hasEditHistory &&
+                (viewMode !== "live" || liveAvailable)
+                  ? viewMode
                   : fileViewerModeForSelection(
-                      viewMode === "cumulative" && cumulativeHunks === undefined
-                        ? undefined
-                        : viewMode,
+                      viewMode,
                       selectedFile,
-                      hasHistoricalSource,
+                      resolved !== null,
                       liveAvailable,
                     )
               }
               onChangeViewMode={onChangeViewMode}
             />
-            {file && resolved && (
+            {file && hasEditHistory && (
               <EditHistory
                 file={file}
-                resolvedEdits={resolved.resolved}
+                resolvedEdits={
+                  resolved?.resolved ?? new Map<number, ResolvedEdit>()
+                }
                 selectedEditIndex={selectedEditIndex}
                 onSelectEdit={onSelectEdit}
                 onScrollToToolCall={onScrollToToolCall}

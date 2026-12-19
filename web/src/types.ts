@@ -39,7 +39,7 @@ import type {
   TaskHistoryStartMessage,
 } from "./protocol";
 import type { CarrierWait, ConditionWaitView } from "./generated/protocol";
-import type { PatchHunk } from "./lib/patches";
+import type { PatchChunk, PatchHunk } from "./lib/patches";
 import { sharedEmptyArray, sharedEmptyMap } from "./writeBatch";
 
 export type { HistoryBoundary } from "./protocol";
@@ -240,7 +240,7 @@ export type FileEditSource =
 export type FileChangePayload =
   | { mode: "full_content"; content: string }
   | { mode: "file_diff"; before: string; after: string }
-  | { mode: "patch_text"; patchText: string }
+  | { mode: "chunks"; chunks: PatchChunk[] }
   | { mode: "hunks"; hunks: PatchHunk[] }
   | { mode: "none" };
 

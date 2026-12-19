@@ -1647,7 +1647,48 @@ describe("SessionView linked files", () => {
     }
   });
 
-  it("keeps a linked selection open when replay clears its tracked entry", async () => {
+  it("shows the current view when undo removes the selected edit", async () => {
+    const root = roots.create();
+    const task = linkedSession();
+    const first = {
+      toolUseId: "first",
+      messageId: "reply",
+      filePath: report,
+      type: "write",
+      op: "add",
+      status: "applied",
+      payload: { mode: "full_content", content: "# First edit" },
+    } as const;
+    const second = {
+      ...first,
+      toolUseId: "second",
+      op: "update",
+      payload: { mode: "full_content", content: "# Second edit" },
+    } as const;
+    task.trackedFiles = new Map([
+      [report, { path: report, edits: [first, second] }],
+    ]);
+    roots.render(session(task), root);
+    await openLink(root, report);
+    // Opening the linked file selects its latest edit.
+    expect(
+      root.querySelector(".edit-history-item.selected")?.textContent,
+    ).toContain("#2");
+
+    const trackedFiles = new Map([[report, { path: report, edits: [first] }]]);
+    roots.render(session({ ...task, trackedFiles }), root);
+
+    expect(selectedPath(root)).toBe(report);
+    expect(root.querySelector(".edit-history-item.selected")).toBeNull();
+    expect(root.querySelector(".edit-history-item")?.textContent).toContain(
+      "#1",
+    );
+    expect(
+      root.querySelector(".content-viewer-tabs .active")?.textContent,
+    ).toBe("Live");
+  });
+
+  it("restores the selected edit after replay empties and rebuilds tracked history", async () => {
     const root = roots.create();
     const task = linkedSession();
     task.trackedFiles = new Map();
@@ -1670,11 +1711,43 @@ describe("SessionView linked files", () => {
     await openLink(root, report);
     expect(selectedPath(root)).toBe(report);
 
+    expect(
+      root.querySelector(".edit-history-item.selected")?.textContent,
+    ).toContain("#1");
     roots.render(session(resetTaskForHistoryReplay(task, 1)), root);
+    expect(root.querySelector(".edit-history-item.selected")).toBeNull();
     expect(selectedPath(root)).toBe(report);
     expect(
       root.querySelector(".content-viewer-tabs .active")?.textContent,
     ).toBe("Live");
+
+    const original = task.trackedFiles.get(report)!.edits[0]!;
+    roots.render(
+      session({
+        ...task,
+        trackedFiles: new Map([
+          [report, { path: report, edits: [{ ...original }] }],
+        ]),
+      }),
+      root,
+    );
+    expect(
+      root.querySelector(".edit-history-item.selected")?.textContent,
+    ).toContain("#1");
+
+    const earlier = { ...original, toolUseId: "earlier" };
+    roots.render(
+      session({
+        ...task,
+        trackedFiles: new Map([
+          [report, { path: report, edits: [earlier, { ...original }] }],
+        ]),
+      }),
+      root,
+    );
+    expect(
+      root.querySelector(".edit-history-item.selected")?.textContent,
+    ).toContain("#2");
   });
 });
 
@@ -1697,6 +1770,7 @@ describe("tracked files", () => {
               messageId: "write",
               filePath: path,
               type: "write",
+              op: "add",
               status: "applied",
               payload: { mode: "full_content", content: "tracked text" },
             },
@@ -1729,6 +1803,7 @@ describe("tracked files", () => {
         {
           ...file.edits[0]!,
           toolUseId: "later-write",
+          op: "update",
           payload: { mode: "full_content", content: "newly tracked text" },
         },
       ],

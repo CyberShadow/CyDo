@@ -107,30 +107,13 @@ function composeOps(ops1: Op[], ops2: Op[]): Op[] {
     // --- One side exhausted (implicit trailing retain) ---
 
     if (p === null) {
-      // ops1 exhausted → implicit retain. ops2 continues.
-      if (c!.type === "gap") emit({ type: "gap", count: c!.count });
-      else if (c!.type === "ctx") emit({ type: "ctx", content: c!.content });
-      else emit({ type: "del", content: c!.content }); // del
+      emit({ ...c! });
       continue;
     }
 
     if (c === null) {
-      // ops2 exhausted → implicit retain. ops1 continues.
-      if (p.type === "ins") {
-        emit({ type: "ins", content: p.content });
-        continue;
-      }
-      // gap or ctx from ops1 with implicit retain from ops2 = trailing retain.
-      // Put back this op and drain any remaining del/ins from ops1.
-      buf1 = p;
-      for (;;) {
-        const pp = takeProducer();
-        if (pp === null) break;
-        if (pp.type === "ins") emit({ type: "ins", content: pp.content });
-        // gap/ctx are trailing retains — discard (implicit in output)
-        // Note: takeProducer already emits del ops as side effects
-      }
-      break;
+      emit({ ...p });
+      continue;
     }
 
     // --- Both sides have ops: pair them ---

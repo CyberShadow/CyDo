@@ -1,13 +1,13 @@
 import { stripNativeRowTerminators } from "./codexApplyPatch";
 
-/** Hunk positions use jsdiff coordinates unless the hunk has a bare header. */
+/** A positioned hunk in jsdiff coordinates. The first old line's index is
+ * `oldStart - 1`, including when `oldLines` is zero. */
 export interface PatchHunk {
   oldStart: number;
   oldLines: number;
   newStart: number;
   newLines: number;
   lines: string[];
-  legacyBare?: true;
 }
 
 export function hunkFromHeaderCoordinates(hunk: PatchHunk): PatchHunk {
@@ -20,15 +20,6 @@ export function hunkFromHeaderCoordinates(hunk: PatchHunk): PatchHunk {
 
 export function headerStart(start: number, count: number): number {
   return count === 0 ? start - 1 : start;
-}
-
-export function hunkHeaderStarts(hunk: PatchHunk) {
-  return hunk.legacyBare
-    ? { oldStart: hunk.oldStart, newStart: hunk.newStart }
-    : {
-        oldStart: headerStart(hunk.oldStart, hunk.oldLines),
-        newStart: headerStart(hunk.newStart, hunk.newLines),
-      };
 }
 
 /** A Codex apply_patch chunk whose place in the file is unknown. */
@@ -151,148 +142,6 @@ export function looksLikePatchText(text: string): boolean {
     trimmed.startsWith("diff --git ") ||
     /\n@@/.test(text)
   );
-}
-
-export function parsePatchHunksFromText(text: string): PatchHunk[] | null {
-  const lines = text.split("\n");
-  const hunks: PatchHunk[] = [];
-  let sawMalformedLine = false;
-  let nextBareOldStart = 1;
-  let nextBareNewStart = 1;
-  const isUnifiedFileHeaderStart = (index: number): boolean => {
-    const oldHeader = lines[index];
-    return (
-      oldHeader != null &&
-      oldHeader.startsWith("--- ") &&
-      isLikelyUnifiedHeaderPair(lines, index)
-    );
-  };
-  const isBoundaryLine = (index: number): boolean => {
-    const line = lines[index];
-    if (line == null) return false;
-    return (
-      line.startsWith("@@") ||
-      line.startsWith("*** End Patch") ||
-      line.startsWith("*** Update File: ") ||
-      line.startsWith("*** Add File: ") ||
-      line.startsWith("*** Delete File: ") ||
-      line.startsWith("diff --git ") ||
-      line.startsWith("\\ No newline at end of file") ||
-      isUnifiedFileHeaderStart(index)
-    );
-  };
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (!line.startsWith("@@")) continue;
-    const match = line.match(unifiedHunkHeader);
-    let remainingOld = match ? (match[2] != null ? Number(match[2]) : 1) : null;
-    let remainingNew = match ? (match[4] != null ? Number(match[4]) : 1) : null;
-
-    const hunkLines: string[] = [];
-    i++;
-    while (i < lines.length) {
-      const current = lines[i]!;
-      if (current.startsWith("@@")) {
-        i--;
-        break;
-      }
-      if (
-        current.startsWith("*** End Patch") ||
-        current.startsWith("*** Update File: ") ||
-        current.startsWith("*** Add File: ") ||
-        current.startsWith("*** Delete File: ") ||
-        current.startsWith("diff --git ")
-      ) {
-        break;
-      }
-      if (
-        !match &&
-        (current.startsWith("--- ") || current.startsWith("+++ "))
-      ) {
-        break;
-      }
-      if (current.startsWith("\\ No newline at end of file")) {
-        i++;
-        continue;
-      }
-      if (current === "" && i === lines.length - 1) {
-        break;
-      }
-
-      const prefix = current[0];
-      if (prefix === " " || prefix === "+" || prefix === "-") {
-        hunkLines.push(current);
-        if (remainingOld != null && remainingNew != null) {
-          if (prefix === " " || prefix === "-") remainingOld--;
-          if (prefix === " " || prefix === "+") remainingNew--;
-        }
-        i++;
-        if (
-          remainingOld != null &&
-          remainingNew != null &&
-          remainingOld <= 0 &&
-          remainingNew <= 0
-        ) {
-          if (i < lines.length) {
-            const isTrailingNewline = lines[i] === "" && i === lines.length - 1;
-            if (!isTrailingNewline && !isBoundaryLine(i)) {
-              sawMalformedLine = true;
-            }
-          }
-          i--;
-          break;
-        }
-        continue;
-      }
-      sawMalformedLine = true;
-      break;
-    }
-
-    if (sawMalformedLine) {
-      return null;
-    }
-    if (!match && hunkLines.length === 0) {
-      return null;
-    }
-
-    let oldStart: number;
-    let oldLines = 0;
-    let newStart: number;
-    let newLines = 0;
-
-    if (match) {
-      oldStart = Number(match[1]);
-      oldLines = match[2] != null ? Number(match[2]) : 1;
-      newStart = Number(match[3]);
-      newLines = match[4] != null ? Number(match[4]) : 1;
-      nextBareOldStart = oldStart + Math.max(oldLines, 1);
-      nextBareNewStart = newStart + Math.max(newLines, 1);
-    } else {
-      for (const hunkLine of hunkLines) {
-        const prefix = hunkLine[0];
-        if (prefix === " " || prefix === "-") oldLines++;
-        if (prefix === " " || prefix === "+") newLines++;
-      }
-      oldStart = nextBareOldStart;
-      newStart = nextBareNewStart;
-      nextBareOldStart += Math.max(oldLines, 1);
-      nextBareNewStart += Math.max(newLines, 1);
-    }
-
-    const hunk = {
-      oldStart,
-      oldLines,
-      newStart,
-      newLines,
-      lines: hunkLines,
-    };
-    hunks.push(
-      match ? hunkFromHeaderCoordinates(hunk) : { ...hunk, legacyBare: true },
-    );
-  }
-
-  return hunks.length > 0 ? hunks : null;
 }
 
 const unifiedHunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
@@ -596,36 +445,4 @@ export function parseApplyPatchSections(
   const beginPatchSections = parseBeginPatchSections(patchText);
   if (beginPatchSections.length > 0) return beginPatchSections;
   return parseUnifiedDiffSections(patchText);
-}
-
-export function toUnifiedPatch(patchText: string): string | null {
-  const lines = patchText.split("\n");
-  if (lines.length === 0) return null;
-  const header = lines[0]!;
-  if (!header.startsWith("*** Update File: ")) return null;
-  const path = header.slice("*** Update File: ".length).trim();
-  if (!path) return null;
-
-  const hunks = parsePatchHunksFromText(patchText);
-  if (hunks && hunks.length > 0) {
-    const hunkParts = hunks.map((hunk) => {
-      const { oldStart, newStart } = hunkHeaderStarts(hunk);
-      return `@@ -${oldStart},${hunk.oldLines} +${newStart},${hunk.newLines} @@\n${hunk.lines.join("\n")}`;
-    });
-    return `--- a/${path}\n+++ b/${path}\n${hunkParts.join("\n")}\n`;
-  }
-
-  const bodyLines: string[] = [];
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (
-      line.startsWith("*** Begin Patch") ||
-      line.startsWith("*** End Patch")
-    ) {
-      continue;
-    }
-    bodyLines.push(line);
-  }
-  const body = bodyLines.join("\n");
-  return `--- a/${path}\n+++ b/${path}\n${body}\n`;
 }

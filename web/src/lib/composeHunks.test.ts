@@ -495,6 +495,34 @@ describe("composeHunks", () => {
     expect(allLines).not.toContain("+c");
   });
 
+  it.each([false, true])(
+    "preserves gaps and context after either stream ends (early first: %s)",
+    (earlyFirst) => {
+      const early: PatchHunk[] = [
+        {
+          oldStart: 1,
+          oldLines: 1,
+          newStart: 1,
+          newLines: 1,
+          lines: ["-early", "+changed early"],
+        },
+      ];
+      const late: PatchHunk[] = [
+        {
+          oldStart: 19,
+          oldLines: 2,
+          newStart: 19,
+          newLines: 2,
+          lines: [" context", "-late", "+changed late"],
+        },
+      ];
+      const composed = earlyFirst
+        ? composeHunks(early, late)
+        : composeHunks(late, early);
+      expect(composed).toEqual([...early, ...late]);
+    },
+  );
+
   it("one diff empty → returns other unchanged", () => {
     const h1: PatchHunk[] = [
       {

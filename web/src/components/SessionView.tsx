@@ -9,7 +9,7 @@ import type {
   PermissionPromptResponse,
 } from "../protocol";
 import { PaneContext } from "../mountedPanes";
-import type { TaskState } from "../types";
+import type { FileEdit, TaskState } from "../types";
 import type { DraftImageUploads } from "../draftImageUploads";
 import { agentPickerReady } from "../draftReconciler";
 import type { ComponentProps, RefObject } from "preact";
@@ -91,12 +91,7 @@ import type { AgentDialogResponseRequest } from "../generated/protocol";
 import { AskUserForm } from "./AskUserForm";
 import { PermissionPromptForm } from "./PermissionPromptForm";
 import { ResourceTaskNotice } from "./ResourceTaskNotice";
-import {
-  FileViewer,
-  firstTreePath,
-  fileViewerModeForSelection,
-  type ViewMode,
-} from "./FileViewer";
+import { FileViewer, firstTreePath, type ViewMode } from "./FileViewer";
 import { requestNotificationPermissionFromGesture } from "../useNotifications";
 import { LogoBanner } from "./LogoBanner";
 
@@ -388,8 +383,8 @@ function SessionViewInner({
   const [fileViewerState, setFileViewerState] = useState<{
     open: boolean;
     selectedFile: string | null;
-    selectedEditIndex: number | null;
-    viewMode: ViewMode;
+    selectedEdit: FileEdit | null;
+    viewMode?: ViewMode;
     height: number;
   } | null>(null);
 
@@ -416,16 +411,9 @@ function SessionViewInner({
       setFileViewerState((prev) => ({
         open: true,
         selectedFile: absolutePath,
-        selectedEditIndex:
-          mode !== "cumulative" && tracked && tracked.edits.length > 0
-            ? tracked.edits.length - 1
-            : null,
-        viewMode: fileViewerModeForSelection(
-          mode ?? prev?.viewMode,
-          absolutePath,
-          tracked !== undefined,
-          !exportMode && absolutePath.startsWith("/"),
-        ),
+        selectedEdit:
+          mode === "cumulative" ? null : (tracked?.edits.at(-1) ?? null),
+        viewMode: mode ?? prev?.viewMode,
         height: prev?.height ?? 300,
       }));
     },
@@ -446,16 +434,6 @@ function SessionViewInner({
     setFileViewerState(null);
   }, []);
 
-  useEffect(() => {
-    if (!fileViewerState?.selectedFile) return;
-    if (
-      task.trackedFiles.has(fileViewerState.selectedFile) ||
-      linkedFiles.includes(fileViewerState.selectedFile)
-    )
-      return;
-    setFileViewerState(null);
-  }, [fileViewerState?.selectedFile, task.trackedFiles, linkedFiles]);
-
   const scrollToToolCall = useCallback((toolUseId: string) => {
     const el = document.getElementById(`tool-${toolUseId}`);
     el?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -467,12 +445,12 @@ function SessionViewInner({
 
   const handleSelectFile = useCallback((path: string) => {
     setFileViewerState((s) =>
-      s ? { ...s, selectedFile: path, selectedEditIndex: null } : s,
+      s ? { ...s, selectedFile: path, selectedEdit: null } : s,
     );
   }, []);
 
-  const handleSelectEdit = useCallback((idx: number | null) => {
-    setFileViewerState((s) => (s ? { ...s, selectedEditIndex: idx } : s));
+  const handleSelectEdit = useCallback((selectedEdit: FileEdit | null) => {
+    setFileViewerState((s) => (s ? { ...s, selectedEdit } : s));
   }, []);
 
   const handleChangeViewMode = useCallback((mode: ViewMode) => {
@@ -927,7 +905,7 @@ function SessionViewInner({
           uuid={uuid}
           linkedFiles={linkedFiles}
           selectedFile={fileViewerState.selectedFile}
-          selectedEditIndex={fileViewerState.selectedEditIndex}
+          selectedEdit={fileViewerState.selectedEdit}
           viewMode={fileViewerState.viewMode}
           height={fileViewerState.height}
           onSelectFile={handleSelectFile}
@@ -1762,16 +1740,43 @@ const PermissionPromptFormHost = memo(function PermissionPromptFormHost({
 
 type FileViewerHostProps = Omit<
   ComponentProps<typeof FileViewer>,
-  "trackedFiles" | "blocks" | "itemIdMap"
+  "trackedFiles" | "blocks" | "itemIdMap" | "selectedEditIndex" | "onSelectEdit"
 > &
-  Pick<Props, "uuid">;
+  Pick<Props, "uuid"> & {
+    selectedEdit: FileEdit | null;
+    onSelectEdit: (edit: FileEdit | null) => void;
+  };
 
 const FileViewerHost = memo(function FileViewerHost({
   uuid,
+  selectedEdit,
+  onSelectEdit,
   ...props
 }: FileViewerHostProps) {
   const data = useTaskProjection(uuid, fileViewerData)!;
-  return <FileViewer {...props} {...data} />;
+  const edits = props.selectedFile
+    ? data.trackedFiles.get(props.selectedFile)?.edits
+    : undefined;
+  const index =
+    selectedEdit &&
+    edits?.findIndex(
+      (edit) =>
+        edit.toolUseId === selectedEdit.toolUseId &&
+        edit.changeIndex === selectedEdit.changeIndex,
+    );
+  const selectedEditIndex =
+    typeof index === "number" && index >= 0 ? index : null;
+
+  return (
+    <FileViewer
+      {...props}
+      {...data}
+      selectedEditIndex={selectedEditIndex}
+      onSelectEdit={(index) => {
+        onSelectEdit(index === null ? null : edits![index]!);
+      }}
+    />
+  );
 });
 
 interface DraftSessionViewProps {

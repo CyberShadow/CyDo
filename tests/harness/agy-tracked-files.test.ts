@@ -117,14 +117,8 @@ workspaces:
         latest,
         `Expected FileViewer to resolve the last edit for ${path}`,
       );
-      assert.deepEqual(
-        latest.sourceBefore.fragments.map((f) => f.lines.join("\n")),
-        [before],
-      );
-      assert.deepEqual(
-        resolved.currentSource?.fragments.map((f) => f.lines.join("\n")),
-        [after],
-      );
+      assert.equal(latest.before, before);
+      assert.equal(resolved.resolved.get(resolved.currentIndex)?.after, after);
     }
 
     await client.waitForTurnIdle(tid, (task) =>
@@ -219,7 +213,10 @@ harnessTest(
       ],
     );
 
-    function viewer(selectedEditIndex: number | null) {
+    function viewer(
+      selectedEditIndex: number | null,
+      viewMode: "diff" | "cumulative" = "diff",
+    ) {
       return new ProbeView(client.waitFor.bind(client), () => {
         const task = client.tasks.get(tid)!;
         return renderToString(
@@ -230,7 +227,7 @@ harnessTest(
             itemIdMap: task.itemIdMap,
             selectedFile: path,
             selectedEditIndex,
-            viewMode: "diff",
+            viewMode,
             height: 300,
             onSelectFile() {},
             onSelectEdit() {},
@@ -243,16 +240,42 @@ harnessTest(
       });
     }
 
-    for (const selection of [null, 1]) {
-      const view = viewer(selection);
+    const unavailable =
+      "Cumulative diff unavailable: edit #2 has no line diff.";
+
+    async function assertCumulativeUnavailable(selection: number | null) {
+      const view = viewer(selection, "cumulative");
       assert.equal(
-        await view.locator(".content-viewer-tabs button").count(),
-        0,
+        await view
+          .locator(".content-viewer-tabs")
+          .getByText("Cumulative", { exact: true })
+          .count(),
+        1,
       );
       assert.equal(
         (await view.locator(".content-viewer-body").textContent())?.trim(),
-        "Source is unavailable for this selection.",
+        unavailable,
       );
+    }
+
+    async function assertMissingDiff(selection: number | null) {
+      const view = viewer(selection);
+      assert.equal(
+        await view
+          .locator(".content-viewer-tabs")
+          .getByText("Diff", { exact: true })
+          .count(),
+        1,
+      );
+      assert.equal(
+        (await view.locator(".content-viewer-body").textContent())?.trim(),
+        "No diff available for this edit.",
+      );
+      await assertCumulativeUnavailable(selection);
+    }
+
+    for (const selection of [null, 1]) {
+      await assertMissingDiff(selection);
     }
 
     const historical = viewer(0);
@@ -284,14 +307,8 @@ harnessTest(
       await latestTabs.getByText("Diff", { exact: true }).count(),
       1,
     );
-    assert.equal(
-      await latestTabs.getByText("Cumulative", { exact: true }).count(),
-      0,
-    );
-    assert.equal(
-      await viewer(1).locator(".content-viewer-tabs button").count(),
-      0,
-    );
+    await assertCumulativeUnavailable(2);
+    await assertMissingDiff(1);
   },
 );
 

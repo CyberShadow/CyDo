@@ -11,7 +11,7 @@ import {
 } from "../../highlight";
 import { splitOutputRows } from "../../lib/outputPlan";
 import {
-  hunkHeaderStarts,
+  headerStart,
   isHunkContentRow,
   isPositionedHunk,
   type DiffHunk,
@@ -313,7 +313,8 @@ export function HunkDiffHeader({ hunk }: { hunk: DiffHunk }) {
       </div>
     );
   }
-  const { oldStart, newStart } = hunkHeaderStarts(hunk);
+  const oldStart = headerStart(hunk.oldStart, hunk.oldLines);
+  const newStart = headerStart(hunk.newStart, hunk.newLines);
   return (
     <div class="diff-header">
       @@ -{oldStart},{hunk.oldLines} +{newStart},{hunk.newLines} @@
