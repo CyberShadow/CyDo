@@ -1,6 +1,6 @@
 import type { BrowserContext, Page } from "@playwright/test";
-import { execFileSync, spawnSync } from "child_process";
-import { readFileSync, writeFileSync } from "fs";
+import { execFileSync } from "child_process";
+import { writeFileSync } from "fs";
 import { join } from "path";
 import { test, expect } from "./fixtures";
 
@@ -50,49 +50,23 @@ function changePassword(
   );
 }
 
-function launcherURL(
-  backend: {
-    executable: string;
-    cwd: string;
-    env: NodeJS.ProcessEnv;
-    controlSocket: string;
-    wsDir: string;
-  },
-  next: string,
-) {
-  const { executable, cwd, env, controlSocket, wsDir } = backend;
-  if (spawnSync("sh", ["-c", "command -v chromium"], { env }).status === 0) {
-    // The launcher prefers Chromium's app mode over BROWSER.
-    const reply = execFileSync(
-      "curl",
-      [
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--unix-socket",
-        controlSocket,
-        "--json",
-        JSON.stringify({ next }),
-        "http://localhost/control/login-link",
-      ],
-      { env, encoding: "utf8" },
-    );
-    return JSON.parse(reply).url as string;
-  }
-
-  const browser = join(cwd, "record-browser-url");
-  const output = join(cwd, "browser-url");
+function launcherURL(backend: {
+  executable: string;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  wsDir: string;
+}) {
+  const { executable, cwd, env, wsDir } = backend;
   writeFileSync(
-    browser,
-    '#!/bin/sh\nprintf "%s\\n" "$1" > "$CYDO_TEST_BROWSER_URL"\n',
+    join(cwd, "chromium"),
+    '#!/bin/sh\nprintf "%s\\n" "${1#--app=}"\n',
     { mode: 0o700 },
   );
-  // The stub inherits stdout, so the capture pipe closes after it writes the URL.
-  execFileSync(executable, ["open", wsDir], {
+  return execFileSync(executable, ["open", wsDir], {
     cwd,
-    env: { ...env, BROWSER: browser, CYDO_TEST_BROWSER_URL: output },
-  });
-  return readFileSync(output, "utf8").trim();
+    env: { ...env, PATH: cwd + ":" + env.PATH },
+    encoding: "utf8",
+  }).trim();
 }
 
 async function canOpenWebSocket(page: Page, url: string) {
@@ -255,7 +229,7 @@ lockedTest(
     expect(await response.text()).toContain("No password is set");
 
     const launcherPage = await context.newPage();
-    await launcherPage.goto(launcherURL(backend, projectPath));
+    await launcherPage.goto(launcherURL(backend));
     await expect(launcherPage).toHaveURL(baseURL + projectPath);
     await expect(newTask(launcherPage)).toBeVisible();
     await launcherPage.close();
@@ -404,7 +378,7 @@ passwordTest(
 passwordTest(
   "a launcher login link sets a Strict cookie on redirect and works only once",
   async ({ page, context, baseURL, backend }) => {
-    const url = launcherURL(backend, projectPath);
+    const url = launcherURL(backend);
     const response = await page.goto(url);
     await expect(page).toHaveURL(baseURL + projectPath);
     await expect(newTask(page)).toBeVisible();

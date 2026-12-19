@@ -453,6 +453,8 @@ unittest // Open reports a stopped server for both missing and stale control soc
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto gitEnv = testGitEnvironment();
+	import cydo.runtime.launch.control_directory : prepareControlDirectory;
+	import cydo.runtime.launch.types : RuntimeDirBase;
 	import std.file : write;
 	import std.string : strip;
 
@@ -461,11 +463,34 @@ unittest // Open reports a stopped server for both missing and stale control soc
 			mkdirRecurse(buildPath(root, ".config", "cydo"));
 			write(configPath(buildPath(root, ".config", "cydo")), "workspaces: {}\n");
 			auto path = stale ? makeStaleControlSocket(root)
-				: buildPath(root, "cydo", "control", "control.sock");
+				: buildPath(prepareControlDirectory(RuntimeDirBase(root, "cydo")), "control.sock");
 			auto result = runCydo(cli, ["open"]);
 			assert(result.status == 1 && result.output.strip()
 				== "CyDo server is not running (no control socket at " ~ path ~ ")", result.output);
 		});
+}
+
+unittest // Open reports a control socket symlink loop as a connection failure.
+{
+	if (!externalTestsEnabled("Open reports a control socket symlink loop as a connection failure"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto gitEnv = testGitEnvironment();
+	import cydo.runtime.launch.control_directory : prepareControlDirectory;
+	import cydo.runtime.launch.types : RuntimeDirBase;
+	import std.algorithm : startsWith;
+	import std.file : symlink, write;
+
+	withInitCliFixture((string root) {
+		mkdirRecurse(buildPath(root, ".config", "cydo"));
+		write(configPath(buildPath(root, ".config", "cydo")), "workspaces: {}\n");
+		auto directory = prepareControlDirectory(RuntimeDirBase(root, "cydo"));
+		auto path = buildPath(directory, "control.sock");
+		symlink("control.sock", path);
+		auto result = runCydo(cli, ["open"]);
+		assert(result.status == 1 && result.output.startsWith(
+			"Could not connect to the CyDo control socket at " ~ path ~ ": "), result.output);
+	});
 }
 
 unittest // Open creates a missing XDG runtime directory and its CyDo child with mode 0700.

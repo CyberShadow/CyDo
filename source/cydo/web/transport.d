@@ -18,7 +18,7 @@ import ae.net.asockets : ConnectionAdapter, DisconnectType, IConnection, onNextT
 import ae.net.endpoint : SocketEndpoint;
 import ae.net.http.common : HttpRequest, HttpStatusCode;
 import ae.net.http.responseex : HttpResponseEx;
-import ae.net.http.server : HttpServer, HttpServerConnection;
+import ae.net.http.server : Acceptor, HttpServer, HttpServerConnection;
 import ae.net.http.websocket : PerMessageDeflate, WebSocketAdapter, accept;
 import ae.sys.data : Data;
 import ae.sys.dataset : bytes, joinData;
@@ -26,6 +26,8 @@ import ae.utils.compression.zlib;
 import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
+import cydo.foundation.platform.local_endpoint : listenLocalEndpoint, localEndpointConnector;
+version (unittest) import cydo.foundation.platform.local_endpoint : LocalEndpoint;
 import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult;
@@ -50,7 +52,7 @@ version (unittest) import std.process : thisProcessID;
 version (unittest) import std.socket : AddressFamily, AddressInfo, ProtocolType,
 	SocketType, UnixAddress;
 version (unittest) import ae.net.asockets : SocketConnection, disconnectable;
-version (unittest) import ae.net.http.client : HttpClient, UnixConnector;
+version (unittest) import ae.net.http.client : Connector, HttpClient;
 version (unittest) import ae.net.http.common : HttpResponse;
 version (unittest) import ae.sys.timing : setTimeout;
 version (unittest) import ae.sys.dataset : DataVec;
@@ -172,6 +174,11 @@ private final class McpConnection : ConnectionAdapter
 
 private final class McpHttpServer : HttpServer
 {
+	this(Acceptor acceptor)
+	{
+		super(acceptor);
+	}
+
 	override IConnection adaptConnection(IConnection transport)
 	{
 		return new McpConnection(transport);
@@ -271,27 +278,22 @@ class TransportAdapter
 
 	void startMcpSocket(RuntimeDirBase runtimeBase)
 	{
-		mcpSocketPath_ = buildPath(runtimeDir(runtimeBase), "mcp.sock");
-
-		if (exists(mcpSocketPath_))
-			remove(mcpSocketPath_);
-
-		mcpServer_ = new McpHttpServer();
-		mcpServer_.handleRequest = (HttpRequest request, HttpServerConnection conn) {
-			if (request.resource == "/mcp/call" && request.method == "POST")
-				handleMcpCall(request, conn);
-			else
-			{
-				auto response = new HttpResponseEx();
-				response.setStatus(HttpStatusCode.NotFound);
-				conn.sendResponse(response);
-			}
-		};
-
-		import std.socket : AddressFamily, AddressInfo, ProtocolType, SocketType, UnixAddress;
-
-		auto addr = new UnixAddress(mcpSocketPath_);
-		mcpServer_.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM, cast(ProtocolType) 0, addr, mcpSocketPath_)]);
+		auto endpoint = listenLocalEndpoint(runtimeDir(runtimeBase), "mcp.sock", (Acceptor acceptor) {
+			auto server = new McpHttpServer(acceptor);
+			server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+				if (request.resource == "/mcp/call" && request.method == "POST")
+					handleMcpCall(request, conn);
+				else
+				{
+					auto response = new HttpResponseEx();
+					response.setStatus(HttpStatusCode.NotFound);
+					conn.sendResponse(response);
+				}
+			};
+			return server;
+		});
+		mcpServer_ = endpoint.server;
+		mcpSocketPath_ = endpoint.address;
 		infof("MCP socket listening on %s", mcpSocketPath_);
 	}
 
@@ -1017,21 +1019,22 @@ version (unittest) private HttpRequest mcpTransportTestRequest()
 	return request;
 }
 
-version (unittest) private HttpServer startMcpTransportTestServer(
-	TransportAdapter adapter, string socketPath,
+version (unittest) private LocalEndpoint startMcpTransportTestServer(
+	TransportAdapter adapter, string directory,
 	void delegate(HttpRequest, HttpServerConnection) afterRequest = null)
 {
-	auto server = new McpHttpServer();
-	server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
-		assert(request.resource == "/mcp/call");
-		adapter.handleMcpCall(request, conn);
-		if (afterRequest)
-			afterRequest(request, conn);
-	};
-	auto address = new UnixAddress(socketPath);
-	server.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM,
-		cast(ProtocolType) 0, address, socketPath)]);
-	return server;
+	auto endpoint = listenLocalEndpoint(directory, "s", (Acceptor acceptor) {
+		auto server = new McpHttpServer(acceptor);
+		server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+			assert(request.resource == "/mcp/call");
+			adapter.handleMcpCall(request, conn);
+			if (afterRequest)
+				afterRequest(request, conn);
+		};
+		return server;
+	});
+	assert(endpoint.address == buildPath(directory, "s"));
+	return endpoint;
 }
 
 version (unittest) private void assertMcpDispatchFailureIsTerminal(bool throwInFulfillment)
@@ -1040,12 +1043,6 @@ version (unittest) private void assertMcpDispatchFailureIsTerminal(bool throwInF
 
 	auto scenario = throwInFulfillment ? "callback" : "rejection";
 	auto scratch = TestDir("w");
-	auto socketPath = buildPath(scratch.path, "s");
-	if (exists(socketPath))
-		remove(socketPath);
-	scope (exit)
-		if (exists(socketPath))
-			remove(socketPath);
 
 	auto failure = new Exception("simulated MCP " ~ scenario ~ " failure");
 	auto adapter = new TransportAdapter(
@@ -1073,9 +1070,10 @@ version (unittest) private void assertMcpDispatchFailureIsTerminal(bool throwInF
 		new AuthGate(false, null, Nullable!PasswordCredential.init),
 	);
 
-	auto server = startMcpTransportTestServer(adapter, socketPath);
+	auto endpoint = startMcpTransportTestServer(adapter, scratch.path);
+	auto server = endpoint.server;
 	HttpResponse observedResponse;
-	auto client = new HttpClient(2.seconds, new UnixConnector(socketPath));
+	auto client = new HttpClient(2.seconds, localEndpointConnector(endpoint.address));
 	client.handleResponse = (HttpResponse response, string reason) {
 		if (response !is null)
 			observedResponse = response;
@@ -1100,12 +1098,6 @@ version (unittest) private void abortTestConnection(IConnection connection)
 version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool settleBeforeDisconnect)
 {
 	auto scratch = TestDir("w");
-	auto socketPath = buildPath(scratch.path, "s");
-	if (exists(socketPath))
-		remove(socketPath);
-	scope (exit)
-		if (exists(socketPath))
-			remove(socketPath);
 
 	int deliveryFailedCalls;
 	int deliveredCalls;
@@ -1115,17 +1107,8 @@ version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool se
 	auto dispatchPromise = new Promise!McpResult;
 	ToolCallCancellation dispatchCancellation;
 	HttpServer server;
-	auto connector = new UnixConnector(socketPath);
-	auto client = new HttpClient(Duration.zero, connector);
-	client.handleResponse = (HttpResponse response, string reason) {
-		if (response)
-			responseCalls++;
-	};
-	auto guard = HangGuard("MCP disconnect and failed delivery", {
-		abortTestConnection(connector.getConnection());
-		server.close();
-	});
-	scope (exit) guard.cancel();
+	HttpClient client;
+	HangGuard guard;
 	auto adapter = new TransportAdapter(
 		"",
 		WebSocketCallbacks.init,
@@ -1151,7 +1134,7 @@ version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool se
 		),
 		new AuthGate(false, null, Nullable!PasswordCredential.init),
 	);
-	server = startMcpTransportTestServer(adapter, socketPath,
+	auto endpoint = startMcpTransportTestServer(adapter, scratch.path,
 		(HttpRequest request, HttpServerConnection conn) {
 			if (settleBeforeDisconnect)
 			{
@@ -1179,6 +1162,18 @@ version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool se
 			client.disconnect("simulated client disconnect");
 			setTimeout(&fulfillAfterClientDisconnect, 1.msecs);
 		});
+	server = endpoint.server;
+	auto connector = localEndpointConnector(endpoint.address);
+	client = new HttpClient(Duration.zero, connector);
+	client.handleResponse = (HttpResponse response, string reason) {
+		if (response)
+			responseCalls++;
+	};
+	guard = HangGuard("MCP disconnect and failed delivery", {
+		abortTestConnection(connector.getConnection());
+		server.close();
+	});
+	scope (exit) guard.cancel();
 	client.request(mcpTransportTestRequest());
 
 	socketManager.loop();
@@ -1202,7 +1197,7 @@ version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool with
 	{
 		TimeoutAdapter idle;
 
-		this(UnixConnector connector)
+		this(Connector connector)
 		{
 			super(Duration.zero, connector);
 		}
@@ -1215,21 +1210,13 @@ version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool with
 	}
 
 	auto scratch = TestDir("w");
-	auto socketPath = buildPath(scratch.path, "s");
-	if (exists(socketPath))
-		remove(socketPath);
-	scope (exit)
-		if (exists(socketPath))
-			remove(socketPath);
 
 	int failedSettlements;
 	int deliveryFailedCalls;
 	int deliveredCalls;
 	string dispatchedItemId;
 	ToolCallCancellation dispatchCancellation;
-	auto connector = new UnixConnector(socketPath);
-	auto withheldClient = withholdResponse ? new WithheldResponseClient(connector) : null;
-	HttpClient client = withholdResponse ? withheldClient : new HttpClient(Duration.zero, connector);
+	WithheldResponseClient withheldClient;
 	auto adapter = new TransportAdapter(
 		"",
 		WebSocketCallbacks.init,
@@ -1262,7 +1249,11 @@ version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool with
 		new AuthGate(false, null, Nullable!PasswordCredential.init),
 	);
 
-	auto server = startMcpTransportTestServer(adapter, socketPath);
+	auto endpoint = startMcpTransportTestServer(adapter, scratch.path);
+	auto server = endpoint.server;
+	auto connector = localEndpointConnector(endpoint.address);
+	withheldClient = withholdResponse ? new WithheldResponseClient(connector) : null;
+	HttpClient client = withheldClient ? withheldClient : new HttpClient(Duration.zero, connector);
 	HttpResponse observedResponse;
 	string disconnectReason;
 	auto guard = HangGuard("settled MCP dispatch response or client idle expiry", {
@@ -1311,25 +1302,13 @@ version (unittest) private void assertMcpCleanupFailureEscapes(
 		delivered ? "delivered" : "failed",
 		assertionFailure ? "assert" : "exception");
 	auto scratch = TestDir("w");
-	auto socketPath = buildPath(scratch.path, "s");
-	if (exists(socketPath))
-		remove(socketPath);
-	scope (exit)
-		if (exists(socketPath))
-			remove(socketPath);
 
 	int deliveryFailedCalls;
 	int deliveredCalls;
 	int responseCalls;
 	bool drainObserverRan;
-	HttpServer server;
-	auto connector = new UnixConnector(socketPath);
-	auto client = new HttpClient(Duration.zero, connector);
-	auto guard = HangGuard("MCP delivery cleanup failure and client completion", {
-		abortTestConnection(connector.getConnection());
-		server.close();
-	});
-	scope (exit) guard.cancel();
+	HttpClient client;
+	HangGuard guard;
 	HttpResponse observedResponse;
 	auto dispatchPromise = new Promise!McpResult;
 
@@ -1362,7 +1341,7 @@ version (unittest) private void assertMcpCleanupFailureEscapes(
 		),
 		new AuthGate(false, null, Nullable!PasswordCredential.init),
 	);
-	server = startMcpTransportTestServer(adapter, socketPath,
+	auto endpoint = startMcpTransportTestServer(adapter, scratch.path,
 		(HttpRequest request, HttpServerConnection conn) {
 			if (delivered)
 				return;
@@ -1381,6 +1360,14 @@ version (unittest) private void assertMcpCleanupFailureEscapes(
 			client.disconnect("simulated client disconnect");
 			setTimeout(&fulfillAfterClientDisconnect, 1.msecs);
 		});
+	auto server = endpoint.server;
+	auto connector = localEndpointConnector(endpoint.address);
+	client = new HttpClient(Duration.zero, connector);
+	guard = HangGuard("MCP delivery cleanup failure and client completion", {
+		abortTestConnection(connector.getConnection());
+		server.close();
+	});
+	scope (exit) guard.cancel();
 	client.handleResponse = (HttpResponse response, string reason) {
 		if (guard.fired)
 			return;
@@ -1677,7 +1664,7 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 
 	HttpResponse observedResponse;
 	string disconnectReason;
-	auto connector = new UnixConnector(socketPath);
+	auto connector = localEndpointConnector(socketPath);
 	auto connection = connector.getConnection();
 	IConnection logoutConnection;
 	auto guard = HangGuard(method ~ " " ~ resource ~ (logoutAllCookie is null
@@ -1735,7 +1722,7 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 			logout.headers["Origin"] = origin;
 			logout.headers["Cookie"] = logoutAllCookie;
 			finishLogout = () { finish(response, null); };
-			auto logoutConnector = new UnixConnector(socketPath);
+			auto logoutConnector = localEndpointConnector(socketPath);
 			logoutConnection = logoutConnector.getConnection();
 			auto logoutClient = new HttpClient(Duration.zero, logoutConnector);
 			logoutClient.handleResponse = (HttpResponse result, string reason) {
@@ -1872,7 +1859,7 @@ unittest
 	{
 		auto scratch = TestDir("http");
 		auto socketPath = buildPath(scratch.path, "s");
-		auto connector = new UnixConnector(socketPath);
+		auto connector = localEndpointConnector(socketPath);
 		IConnection connection = connector.getConnection();
 		int accepted;
 		int disconnected;
@@ -2924,7 +2911,7 @@ unittest // The content host routes only scoped files and never enters the app r
 				req.headers[name] = value;
 			if (loggedIn && cookie !is null)
 				req.headers["Cookie"] = cookie;
-			auto connector = new UnixConnector(socketPath);
+			auto connector = localEndpointConnector(socketPath);
 			auto client = new HttpClient(Duration.zero, connector);
 			auto guard = HangGuard("content host HTTP response", {
 				abortTestConnection(connector.getConnection());

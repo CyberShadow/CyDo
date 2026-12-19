@@ -10,10 +10,11 @@ import std.path : buildPath;
 import std.typecons : Nullable;
 
 import ae.net.asockets : DisconnectType, disconnectable, socketManager;
-import ae.net.http.client : HttpClient, UnixConnector;
+import ae.net.http.client : HttpClient;
 import ae.net.http.common : HttpRequest, HttpResponse, HttpStatusCode;
 
 import cydo.auth.credential : PasswordCredential;
+import cydo.foundation.platform.local_endpoint : localEndpointConnector;
 import cydo.foundation.testing : HangGuard, TestDir;
 import cydo.web.auth_http : AuthGate;
 import cydo.web.transport : McpCallbacks, TransportAdapter, WebSocketCallbacks;
@@ -42,7 +43,7 @@ unittest // Unix listening replaces a regular file and serves HTTP at that path.
 	request.resource = "/manifest.json";
 	request.headers["Host"] = "localhost";
 
-	auto connector = new UnixConnector(socketPath);
+	auto connector = localEndpointConnector(socketPath);
 	auto connection = connector.getConnection();
 	auto client = new HttpClient(Duration.zero, connector);
 	auto guard = HangGuard("Unix listener HTTP response", {

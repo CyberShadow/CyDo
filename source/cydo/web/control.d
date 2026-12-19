@@ -1,28 +1,28 @@
-/// Local launcher and credential control over a private Unix socket.
+/// Local launcher and credential control over a private local endpoint.
 module cydo.web.control;
 
 version (unittest) import core.time : Duration;
 version (unittest) import cydo.foundation.testing : HangGuard, ScopedEnv, TestDir;
 
 import cydo.runtime.launch.types : RuntimeDirBase;
-import core.stdc.errno : ECONNREFUSED, ENOENT;
 import core.time : seconds;
 import std.conv : to;
-import std.file : exists, remove;
+version (unittest) import std.file : exists;
 import std.path : buildPath, dirName;
-import std.socket : AddressFamily, AddressInfo, ProtocolType, Socket, SocketOSException, SocketType, UnixAddress;
 import std.string : indexOf;
 
 version (unittest) import ae.net.asockets : DisconnectType;
-import ae.net.asockets : IConnection, SocketConnection, disconnectable, socketManager;
-import ae.net.http.client : Connector, HttpClient, UnixConnector;
+import ae.net.asockets : disconnectable, socketManager;
+import ae.net.http.client : HttpClient;
 import ae.net.http.common : HttpRequest, HttpResponse, HttpStatusCode;
 import ae.net.http.responseex : HttpResponseEx;
-import ae.net.http.server : HttpServer, HttpServerConnection;
+import ae.net.http.server : Acceptor, HttpServer, HttpServerConnection;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec, joinData;
 import ae.utils.array : asBytes;
 import cydo.foundation.json : jsonParse, toJson;
+import cydo.foundation.platform.local_endpoint : connectLocalEndpoint, listenLocalEndpoint,
+	localEndpointConnector, LocalConnectStatus, removeLocalEndpoint;
 
 import cydo.auth.credential : loadCredential;
 import cydo.protocol : serverPathPrefix;
@@ -52,20 +52,15 @@ private struct ErrorReply { string error; }
 final class ControlServer
 {
 	private HttpServer server;
-	private string socketPath;
+	private string address;
 
 	/// A null listen address describes a Unix-socket web listener.
 	this(AuthGate auth, string listenAddress, ushort port, bool tls,
 		string directory)
 	{
 		checkDirectories(directory, true);
-		socketPath = buildPath(directory, "control.sock");
-		if (exists(socketPath))
-			remove(socketPath);
-
 		auto base = listenAddress is null ? null : linkBase(listenAddress, port, tls);
-		server = new HttpServer;
-		server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+		auto handleRequest = (HttpRequest request, HttpServerConnection conn) {
 			auto response = new HttpResponseEx;
 			response.headers["Cache-Control"] = "no-store";
 			switch (request.method ~ " " ~ request.resource)
@@ -106,8 +101,13 @@ final class ControlServer
 			}
 			conn.sendResponse(response);
 		};
-		server.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM, cast(ProtocolType) 0,
-			new UnixAddress(socketPath), socketPath)]);
+		auto endpoint = listenLocalEndpoint(directory, "control.sock", (Acceptor acceptor) {
+			auto listener = new HttpServer(acceptor);
+			listener.handleRequest = handleRequest;
+			return listener;
+		});
+		server = endpoint.server;
+		address = endpoint.address;
 	}
 
 	void close()
@@ -118,7 +118,7 @@ final class ControlServer
 		foreach (c; server.connections.iterator.array)
 			if (c.conn.state.disconnectable)
 				c.conn.disconnect("shutting down");
-		remove(socketPath);
+		removeLocalEndpoint(address);
 	}
 }
 
@@ -139,48 +139,27 @@ private HttpRequest controlRequest(string endpoint, string body)
 	return request;
 }
 
-private final class ControlConnection : SocketConnection
-{
-	this(Socket socket)
-	{
-		super(socket);
-	}
-}
-
-private final class ConnectedControlSocket : Connector
-{
-	private ControlConnection connection;
-
-	this(Socket socket)
-	{
-		connection = new ControlConnection(socket);
-	}
-
-	override IConnection getConnection() { return connection; }
-	override void connect(string host, ushort port) { assert(false); }
-}
-
 /// Return null only when there is no listener.
 private HttpResponse postControl(string socketPath, HttpRequest request)
 {
 	if (!checkDirectories(dirName(socketPath), false))
 		return null;
 
-	auto socket = new Socket(AddressFamily.UNIX, SocketType.STREAM);
-	socket.blocking = false;
-	try
-		socket.connect(new UnixAddress(socketPath));
-	catch (SocketOSException e)
+	auto connection = connectLocalEndpoint(socketPath);
+	final switch (connection.status)
 	{
-		socket.close();
-		if (e.errorCode == ENOENT || e.errorCode == ECONNREFUSED)
+		case LocalConnectStatus.absent:
 			return null;
-		throw new ControlError("Could not connect to the CyDo control socket at " ~ socketPath ~ ": " ~ e.msg);
+		case LocalConnectStatus.failed:
+		case LocalConnectStatus.busy:
+			throw new ControlError("Could not connect to the CyDo control socket at " ~ socketPath ~ ": " ~ connection.error);
+		case LocalConnectStatus.connected:
+			break;
 	}
 
 	HttpResponse result;
 	string reason;
-	auto client = new HttpClient(5.seconds, new ConnectedControlSocket(socket));
+	auto client = new HttpClient(5.seconds, connection.connector);
 	// The client sends immediately on an already connected socket in keep-alive mode.
 	client.keepAlive = true;
 	request.headers["Connection"] = "close";
@@ -242,7 +221,8 @@ unittest // Control requests use the bound address and the web listener's TLS st
 	])
 	{
 		auto server = new ControlServer(gate, scenario[0], 3940, scenario[1], directory);
-		auto response = requestDuringControlTest(server, path,
+		assert(server.address == path);
+		auto response = requestDuringControlTest(server,
 			controlRequest("login-link", LoginLinkRequest("/local/project").toJson()));
 		assert(!exists(path));
 		if (scenario[2] is null)
@@ -259,11 +239,11 @@ unittest // Control requests use the bound address and the web listener's TLS st
 }
 
 version (unittest) private HttpResponse requestDuringControlTest(ControlServer server,
-	string path, HttpRequest request)
+	HttpRequest request)
 {
 	HttpResponse result;
 	string reason;
-	auto connector = new UnixConnector(path);
+	auto connector = localEndpointConnector(server.address);
 	auto client = new HttpClient(Duration.zero, connector);
 	auto guard = HangGuard("control HTTP response", {
 		auto connection = connector.getConnection();
@@ -313,7 +293,8 @@ import cydo.protocol : AuthMethod;
 	{
 		auto directory = buildPath(root, "control");
 		auto server = new ControlServer(gate, null, 0, false, directory);
-		auto result = requestDuringControlTest(server, buildPath(directory, "control.sock"),
+		assert(server.address == buildPath(directory, "control.sock"));
+		auto result = requestDuringControlTest(server,
 			controlRequest("reload-credentials", "{}"));
 		assert(result.status == HttpStatusCode.OK, bodyText(result));
 		return bodyText(result).jsonParse!ReloadReply.epoch_changed;

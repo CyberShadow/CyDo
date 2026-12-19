@@ -32,6 +32,7 @@ cydo.foundation.json
 cydo.foundation.owned_string_set
 cydo.foundation.platform.directory
 cydo.foundation.platform.fs
+cydo.foundation.platform.local_endpoint
 cydo.foundation.platform.path
 cydo.foundation.platform.process
 cydo.foundation.platform.reverse_lines
@@ -78,6 +79,7 @@ cydo.runtime.launch.types
 cydo.runtime.logging
 cydo.server.environment
 cydo.web.auth_http
+cydo.web.control
 cydo.web.endpoints
 cydo.web.request_policy
 cydo.web.tls

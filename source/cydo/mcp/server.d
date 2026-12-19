@@ -1,7 +1,7 @@
 /// MCP proxy server.
 ///
 /// Runs as `cydo --mcp-server`. Handles the MCP JSON-RPC protocol
-/// over stdio and proxies tool calls to the CyDo backend via a UNIX socket.
+/// over stdio and proxies tool calls to the CyDo backend via a private local endpoint.
 module cydo.mcp.server;
 
 version (unittest) import cydo.foundation.testing : HangGuard, TestDir, hangTimeout;
@@ -16,7 +16,7 @@ import std.logger : infof, tracef, warningf;
 import core.time : Duration, seconds;
 
 import ae.net.asockets : ConnectionAdapter, DisconnectType, IConnection, socketManager;
-import ae.net.http.client : HttpClient, UnixConnector;
+import ae.net.http.client : Connector, HttpClient;
 import ae.net.jsonrpc.binding : jsonRpcDispatcher, RPCFlatten, RPCName, RPCNotification;
 import ae.net.jsonrpc.codec : JsonRpcCodec;
 import ae.net.jsonrpc.stdio : stdioLDJsonRpcConnection;
@@ -31,6 +31,8 @@ import cydo.foundation.json : SerializedObject;
 
 private alias SO = SerializedObject!(immutable char);
 
+import cydo.foundation.platform.local_endpoint : localEndpointConnector;
+version (unittest) import cydo.foundation.platform.local_endpoint : listenLocalEndpoint;
 import cydo.foundation.version_info : cydoVersion;
 import cydo.mcp.tools : CydoTools;
 
@@ -145,7 +147,7 @@ interface McpProtocol
 
 final class InFlightCall
 {
-	UnixConnector connector;
+	Connector connector;
 	HttpClient client;
 	ProgressKeepalive keepalive;
 }
@@ -267,7 +269,7 @@ class McpServerImpl : McpProtocol
 
 		auto id = requestId.toJson();
 		auto call = new InFlightCall;
-		call.connector = new UnixConnector(socketPath);
+		call.connector = localEndpointConnector(socketPath);
 		call.client = new HttpClient(Duration.zero, call.connector);
 		inFlight[id] = call;
 		scope (failure) finishCall(id, call);
@@ -575,17 +577,16 @@ unittest
 unittest
 {
 	import std.path : buildPath;
-	import std.socket : AddressFamily, AddressInfo, ProtocolType, SocketType, UnixAddress;
 	import ae.net.http.common : HttpRequest;
 	import ae.net.http.responseex : HttpResponseEx;
-	import ae.net.http.server : HttpServer, HttpServerConnection;
+	import ae.net.http.server : Acceptor, HttpServer, HttpServerConnection;
 	import ae.sys.dataset : joinData;
 
 	auto scratch = TestDir("m");
-	auto socketPath = buildPath(scratch.path, "s");
-	auto backend = new HttpServer(hangTimeout);
-	backend.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM,
-		cast(ProtocolType) 0, new UnixAddress(socketPath), socketPath)]);
+	auto endpoint = listenLocalEndpoint(scratch.path, "s",
+		(Acceptor acceptor) => new HttpServer(acceptor, hangTimeout));
+	assert(endpoint.address == buildPath(scratch.path, "s"));
+	auto backend = endpoint.server;
 	auto guard = HangGuard("Copilot tools/call response", { backend.close(); });
 	scope (exit) guard.cancel();
 	enum result = `{"content":[{"type":"text","text":"tool output"}]}`;
@@ -597,7 +598,7 @@ unittest
 		conn.sendResponse((new HttpResponseEx).serveData(result));
 	};
 
-	auto proxy = new McpServerImpl(socketPath, "17", "0.0.42", (JsonRpcRequest) {
+	auto proxy = new McpServerImpl(endpoint.address, "17", "0.0.42", (JsonRpcRequest) {
 		assert(false, "unexpected progress notification");
 	});
 	auto request = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"Ask","arguments":{},"_meta":{"com.github.copilot/toolCallId":"copilot_call"}}}`
@@ -645,25 +646,19 @@ unittest
 unittest
 {
 	import core.time : msecs;
-	import std.file : exists, remove, tempDir;
 	import std.path : buildPath;
-	import std.process : thisProcessID;
-	import std.socket : AddressFamily, AddressInfo, ProtocolType, SocketType, UnixAddress;
 	import ae.net.http.common : HttpRequest;
 	import ae.net.http.responseex : HttpResponseEx;
-	import ae.net.http.server : HttpServer, HttpServerConnection;
+	import ae.net.http.server : Acceptor, HttpServer, HttpServerConnection;
 	import ae.sys.timing : setTimeout;
 
 	auto scratch = TestDir("m");
-	auto socketPath = buildPath(scratch.path, "s");
-	scope (exit)
-		if (exists(socketPath))
-			remove(socketPath);
-	auto backend = new HttpServer(hangTimeout);
-	backend.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM,
-		cast(ProtocolType) 0, new UnixAddress(socketPath), socketPath)]);
+	auto endpoint = listenLocalEndpoint(scratch.path, "s",
+		(Acceptor acceptor) => new HttpServer(acceptor, hangTimeout));
+	assert(endpoint.address == buildPath(scratch.path, "s"));
+	auto backend = endpoint.server;
 	JsonRpcRequest[] progressNotifications;
-	auto proxy = new McpServerImpl(socketPath, "17", "0.0.42", (JsonRpcRequest notification) {
+	auto proxy = new McpServerImpl(endpoint.address, "17", "0.0.42", (JsonRpcRequest notification) {
 		progressNotifications ~= notification;
 	});
 

@@ -15,7 +15,6 @@ export interface TestBackend {
   cwd: string;
   env: NodeJS.ProcessEnv;
   executable: string;
-  controlSocket: string;
   start(): Promise<void>;
   stop(): Promise<void>;
   crash(): Promise<void>;
@@ -187,7 +186,6 @@ export async function withBackend<T>(
     XDG_RUNTIME_DIR: runtimeDir,
   };
   const cydo = process.env.CYDO_BIN!;
-  const controlSocket = join(runtimeDir, "cydo", "control", "control.sock");
   if (auth.mode === "disabled") env.CYDO_AUTH = "disabled";
   if (auth.mode === "password")
     execFileSync(cydo, ["passwd"], { cwd: workDir, env, input: `${auth.password}\n` });
@@ -217,7 +215,6 @@ export async function withBackend<T>(
       cwd: workDir,
       env,
       executable: cydo,
-      controlSocket,
     }),
     {
       baseURL,

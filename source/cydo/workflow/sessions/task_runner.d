@@ -3171,11 +3171,14 @@ public:
 				SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, workDir,
 					"worktree-reachable checkout Git metadata"));
 
-		auto mcpSocketPath = host_.mcpSocketPath();
-		if (mcpSocketPath.length > 0)
-			sandbox.paths.require(mcpSocketPath, PathAccess.ro,
-				SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, mcpSocketPath,
-					"MCP socket"));
+		version (Posix)
+		{
+			auto mcpSocketPath = host_.mcpSocketPath();
+			if (mcpSocketPath.length > 0)
+				sandbox.paths.require(mcpSocketPath, PathAccess.ro,
+					SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, mcpSocketPath,
+						"MCP socket"));
+		}
 
 		string memoryDir;
 		if (workDir.length > 0)
