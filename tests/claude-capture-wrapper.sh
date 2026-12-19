@@ -21,8 +21,12 @@ exec bash -c '
   fi
   : "${CYDO_CAPTURE_DIR:?CYDO_CAPTURE_DIR is required}"
   capture="$CYDO_CAPTURE_DIR/$$"
+  terminated=
+  trap "terminated=1" TERM
   mkdir -p "$capture"
   exec < <(tee -p "$capture/stdin.ndjson" && touch "$capture/stdin.done") \
        > >(tee -p "$capture/stdout.ndjson" && touch "$capture/stdout.done")
+  trap - TERM
+  [[ -z "$terminated" ]] || kill -TERM $$
   exec "$CYDO_REAL_CLAUDE_BIN" "$@"
 ' claude-capture-wrapper "$@"
