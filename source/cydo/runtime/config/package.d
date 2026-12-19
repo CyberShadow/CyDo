@@ -169,9 +169,11 @@ struct ModelSpec
 	}
 }
 
-/// Claude and Antigravity consult policy. Only Claude uses auto_mode. CyDo also uses prompt_timeout
-/// for its own prompts on every driver. Layered like `sandbox`: global,
-/// then agent, then workspace.
+enum CodexApprovalPolicy { never, untrusted, on_request }
+
+/// Claude, Antigravity, OpenCode, and Codex consult policy. Only Claude uses
+/// auto_mode. CyDo uses prompt_timeout for its own prompts on every driver.
+/// Layered like `sandbox`: global, then agent, then workspace.
 struct PermissionsConfig
 {
 	/// "allow", "deny", "ask", "auto", or a Djinja expression rendering one
@@ -182,6 +184,8 @@ struct PermissionsConfig
 	/// Run Claude Code in auto mode: its classifier judges the tool calls
 	/// the policy answers "auto" for.
 	@Optional SetInfo!bool auto_mode;
+	/// Which Codex tool calls require an approval decision.
+	@Optional SetInfo!CodexApprovalPolicy approval_policy;
 	/// Seconds a permission prompt waits for an answer before it denies the
 	/// call; 0 = indefinitely. Unset = 120, matching Claude Code's own
 	/// prompts.
@@ -516,17 +520,20 @@ struct CydoConfig
 				if (period.timespan.set && period.timespan.value <= Duration.zero)
 					throw new Exception(source ~ ": timespan must be positive");
 			}
-			if ((driver.get == AgentDriver.agy || driver.get == AgentDriver.opencode)
-				&& ac.permissions.auto_mode.set)
+			if ((driver.get == AgentDriver.agy || driver.get == AgentDriver.opencode
+				|| driver.get == AgentDriver.codex) && ac.permissions.auto_mode.set)
 				throw new Exception(format(
 					"agents['%s'].permissions.auto_mode: only Claude supports the permission classifier",
 					name));
 			if (driver.get != AgentDriver.claude && driver.get != AgentDriver.agy
-				&& driver.get != AgentDriver.opencode
+				&& driver.get != AgentDriver.opencode && driver.get != AgentDriver.codex
 				&& (ac.permissions.policy.set || ac.permissions.auto_mode.set))
 				throw new Exception(format(
 					"agents['%s'].permissions: the %s driver does not consult a permission policy",
 					name, driver.get));
+			if (driver.get != AgentDriver.codex && ac.permissions.approval_policy.set)
+				throw new Exception(format(
+					"agents['%s'].permissions.approval_policy: only Codex supports approval_policy", name));
 			if (driverSupportsEffort(driver.get))
 				continue;
 			foreach (modelClass, ref spec; ac.model_aliases)
@@ -1458,8 +1465,37 @@ version (unittest)
 		assert(!workspace.auto_mode.set);
 	}
 
-	// 15. permissions on an agent entry whose driver does not consult them
-	// throws.
+	@("Codex approval policies parse at every permissions layer")
+	unittest
+	{
+		auto yaml = "permissions: {approval_policy: untrusted}\n"
+			~ "agents:\n  codex:\n    permissions: {approval_policy: on_request, policy: ask}\n"
+			~ "workspaces:\n  local:\n    root: /tmp\n    permissions: {approval_policy: never}\n";
+		auto config = parseYamlConfigString!CydoConfig(yaml, "/dev/null");
+		assert(config.permissions.approval_policy.set
+			&& config.permissions.approval_policy.value == CodexApprovalPolicy.untrusted);
+		auto agent = config.agents["codex"].permissions;
+		assert(agent.approval_policy.set && agent.approval_policy.value == CodexApprovalPolicy.on_request);
+		assert(agent.policy.set && agent.policy == "ask");
+		auto workspace = config.workspaces[0].permissions;
+		assert(workspace.approval_policy.set && workspace.approval_policy.value == CodexApprovalPolicy.never);
+	}
+
+	@("A Claude agent entry rejects approval_policy")
+	unittest
+	{
+		auto yaml = workspacesYAML ~ "agents:\n  claude:\n"
+			~ "    permissions: {approval_policy: untrusted}\n";
+		try
+		{
+			parseYamlConfigString!CydoConfig(yaml, "/dev/null");
+			assert(false, "expected approval_policy validation to fail");
+		}
+		catch (Exception e)
+			assert(e.toString().canFind("agents['claude'].permissions.approval_policy"), e.toString());
+	}
+
+	// 15. Codex does not support the Claude classifier.
 	unittest
 	{
 		auto yaml = workspacesYAML ~ "agents:\n  codex:\n"
@@ -1472,7 +1508,7 @@ version (unittest)
 		catch (Exception e)
 		{
 			assert(e.toString().canFind("agents['codex'].permissions"));
-			assert(e.toString().canFind("does not consult a permission policy"));
+			assert(e.toString().canFind("only Claude supports the permission classifier"));
 		}
 	}
 
@@ -1561,11 +1597,10 @@ unittest
 	}
 
 	auto settings = parseYamlConfigString!CydoConfig(
-		"workspaces: {}\nagents: {codex: {permissions: {prompt_timeout: 30}}}\n",
+		"workspaces: {}\nagents: {codex: {permissions: {prompt_timeout: 30, policy: ask}}}\n",
 		"config.yaml");
 	assert(settings.agents["codex"].permissions.prompt_timeout.value == 30);
-	assert(collectException(parseYamlConfigString!CydoConfig(
-		"workspaces: {}\nagents: {codex: {permissions: {policy: ask}}}\n", "config.yaml")));
+	assert(settings.agents["codex"].permissions.policy.value == "ask");
 }
 
 unittest // Claude usage polling accepts both a turn count and a duration.

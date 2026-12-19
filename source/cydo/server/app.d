@@ -939,6 +939,7 @@ class App
 			openToolCalls: &openToolCalls,
 			decideToolPermission: &workflowTools.decideToolPermission,
 			decidePreToolUse: &workflowTools.decidePreToolUse,
+			permissionPromptQueued: &workflowTools.permissionPromptQueued,
 			withdrawToolPermissionPrompt: &workflowTools.withdrawToolPermissionPrompt,
 			cancelExitBackgroundWork: &derivedTextJobs.discardInFlightSuggestions,
 			resetHistoryWatermarkOnly: &historyLineage.resetHistoryWatermarkOnly,
@@ -1098,7 +1099,6 @@ class App
 		jsonlTracker.admitClaudeQueueRow = &jsonlTracker.admitClaudeQueueRowForTask;
 		jsonlTracker.onClaudeTranscriptRow = &onClaudeTranscriptRow;
 		jsonlTracker.onUndoHistoryAppended = &historyOperationsPublisher.scheduleUndoHistoryAppended;
-
 		// Watch config file for hot-reload
 		configWatcher.start(config.ui.custom_css.path);
 

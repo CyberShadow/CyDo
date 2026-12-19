@@ -4,7 +4,7 @@ import std.exception : enforce;
 import std.logger : warningf;
 
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher, RPCName, RPCNamedParams;
-import cydo.foundation.json : JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 
@@ -42,6 +42,12 @@ package struct CodexSessionRouteTarget
 	bool delegate() turnInFlight;
 	void delegate() onServerRetiring;
 
+	Promise!ApprovalDecision delegate(CodexApprovalRequest) requestApproval;
+	ApprovalDecision delegate(CodexApprovalRequest, JSONFragment) ruleUnattachedApproval;
+	void delegate(string, string) approvalResolved;
+	JSONFragment delegate(string) startedPatchInput;
+	bool delegate(string, string) rejectDuplicateApproval;
+
 	@property bool valid() const
 	{
 		return emitTranslatedEvent !is null;
@@ -53,12 +59,12 @@ package struct CodexServerOwner
 	CodexSessionRouteTarget delegate(string) sessionForThread;
 	CodexSessionRouteTarget[] delegate() allSessions;
 	void delegate() onLoginCompleted;
-	bool delegate() inputClosed;
 	void delegate(ThreadStatusChangedParams) noteThreadStatus;
 	void delegate(TurnStartedParams) noteTurnStarted;
 	bool delegate(TurnCompletedParams) noteTurnCompleted;
 	void delegate() settleStoppedTrees;
 	void delegate(ThreadIdParams) noteThreadClosed;
+	Promise!ApprovalDecision delegate(CodexApprovalRequest) approve;
 }
 
 // ---------------------------------------------------------------------------
@@ -129,10 +135,13 @@ package interface ICodexServer
 	Promise!void accountLoginCompleted();
 
 	@RPCName("item/commandExecution/requestApproval")
-	Promise!ApprovalDecision commandExecutionApproval(ApprovalRequestParams params);
+	Promise!ApprovalDecision commandExecutionApproval(CommandApprovalParams params);
 
 	@RPCName("item/fileChange/requestApproval")
-	Promise!ApprovalDecision fileChangeApproval(ApprovalRequestParams params);
+	Promise!ApprovalDecision fileChangeApproval(FileChangeApprovalParams params);
+
+	@RPCName("serverRequest/resolved")
+	Promise!void approvalResolved(ServerRequestResolvedParams params);
 
 	@RPCName("item/fileChange/outputDelta")
 	Promise!void itemFileChangeOutputDelta(DeltaParams params);
@@ -282,6 +291,7 @@ package class CodexServerRouter : ICodexServer
 	private CodexServerOwner owner;
 	private JsonRpcDispatcher!ICodexServer dispatcher;
 	private string dispatchSource;
+	private string dispatchRequestKey;
 
 	this(CodexServerOwner owner)
 	{
@@ -293,7 +303,12 @@ package class CodexServerRouter : ICodexServer
 	{
 		assert(dispatchSource is null && request.source !is null);
 		dispatchSource = request.source;
-		scope (exit) dispatchSource = null;
+		dispatchRequestKey = codexApprovalRequestKey(request.id);
+		scope (exit)
+		{
+			dispatchSource = null;
+			dispatchRequestKey = null;
+		}
 		return dispatcher.dispatch(request);
 	}
 
@@ -511,19 +526,39 @@ package class CodexServerRouter : ICodexServer
 		return resolve();
 	}
 
-	Promise!ApprovalDecision commandExecutionApproval(ApprovalRequestParams params)
+	Promise!ApprovalDecision commandExecutionApproval(CommandApprovalParams params)
 	{
-		if (owner.inputClosed())
-			return resolve(ApprovalDecision("decline"));
-		auto route = owner.sessionForThread(params.threadId);
-		return resolve(ApprovalDecision(route.valid && route.ending && !route.ending()
-			? "acceptForSession" : "decline"));
+		return owner.approve(CodexApprovalRequest(dispatchRequestKey, params.threadId,
+			params.turnId, params.itemId, CodexApprovalRequest.Kind.commandExecution, source(),
+			params.approvalId, params.reason, params.kind, params.command, params.cwd, params.commandActions));
 	}
 
-	Promise!ApprovalDecision fileChangeApproval(ApprovalRequestParams params)
+	Promise!ApprovalDecision fileChangeApproval(FileChangeApprovalParams params)
 	{
-		return commandExecutionApproval(params);
+		return owner.approve(CodexApprovalRequest(dispatchRequestKey, params.threadId,
+			params.turnId, params.itemId, CodexApprovalRequest.Kind.fileChange, source(),
+			reason: params.reason));
 	}
+
+	Promise!void approvalResolved(ServerRequestResolvedParams params)
+	{
+		auto route = owner.sessionForThread(params.threadId);
+		auto key = codexApprovalRequestKey(params.requestId);
+		if (route.valid && !key.length)
+			route.emitTranslatedEvent(codexApprovalDiagnostic("Invalid resolved approval request ID", source()));
+		else if (route.valid && route.approvalResolved)
+			route.approvalResolved(key, source());
+		return resolve();
+	}
+}
+
+package TranslatedEvent codexApprovalDiagnostic(string message, string raw)
+{
+	TaskDiagnosticEvent event;
+	event.severity = TaskDiagnosticSeverity.warning;
+	event.subject = "Codex approval declined";
+	event.body = message;
+	return TranslatedEvent(toJson(event), raw);
 }
 
 package bool isSilentlyIgnoredCodexNotificationMethod(string method)
@@ -538,37 +573,6 @@ unittest
 {
 	assert(isSilentlyIgnoredCodexNotificationMethod("codex/event/item.started"));
 	assert(!isSilentlyIgnoredCodexNotificationMethod("mcpServer/other"));
-}
-
-unittest
-{
-	import cydo.foundation.testing : drainNextTicks;
-	bool closed, ending;
-	CodexServerOwner owner;
-	owner.sessionForThread = (string threadId) {
-		CodexSessionRouteTarget route;
-		route.ending = () => ending;
-		route.emitTranslatedEvent = (TranslatedEvent event) {};
-		return route;
-	};
-	owner.inputClosed = () => closed;
-	auto router = new CodexServerRouter(owner);
-	string[] decisions;
-	void check(Promise!ApprovalDecision approval)
-	{
-		approval.then((ApprovalDecision value) { decisions ~= value.decision; },
-			(Exception e) { assert(false, e.msg); }).ignoreResult();
-	}
-	foreach (state; 0 .. 3)
-	{
-		closed = state == 1;
-		ending = state == 2;
-		check(router.commandExecutionApproval(ApprovalRequestParams.init));
-		check(router.fileChangeApproval(ApprovalRequestParams.init));
-		drainNextTicks();
-	}
-	assert(decisions == ["acceptForSession", "acceptForSession",
-		"decline", "decline", "decline", "decline"]);
 }
 
 unittest // A typed usage push reaches every route, including rejection on invalid data.

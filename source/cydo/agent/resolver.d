@@ -221,6 +221,8 @@ PermissionSettings resolvePermissionSettings(const ref CydoConfig config,
 			result.policy = layer.policy.value;
 		if (agent.driver == AgentDriver.claude && layer.auto_mode.set)
 			result.autoMode = layer.auto_mode.value;
+		if (agent.driver == AgentDriver.codex && layer.approval_policy.set)
+			result.codexApprovalPolicy = layer.approval_policy.value;
 		if (layer.prompt_timeout.set)
 			promptTimeout = layer.prompt_timeout.value;
 	}
@@ -743,4 +745,31 @@ unittest // A pool and its members are distinct choices in a task type's allowli
 	policy = resolveTaskAgentPolicy(config, &type, "local");
 	assert(policy.typeAgent("member") == "member");
 	assertThrown(policy.typeAgent("pool"));
+}
+
+@("Codex approval policy follows global, agent, and workspace precedence")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : CodexApprovalPolicy, WorkspaceConfig;
+
+	CydoConfig config;
+	config.permissions.approval_policy = SetInfo!CodexApprovalPolicy(CodexApprovalPolicy.untrusted);
+	AgentConfig codex;
+	codex.driver = SetInfo!AgentDriver(AgentDriver.codex);
+	config.agents["codex"] = codex;
+	config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+
+	assert(resolvePermissionSettings(config, "codex", "").codexApprovalPolicy == CodexApprovalPolicy.untrusted);
+	assert(resolvePermissionSettings(config, "claude", "").codexApprovalPolicy == CodexApprovalPolicy.never);
+
+	config.agents["codex"].permissions.approval_policy = SetInfo!CodexApprovalPolicy(CodexApprovalPolicy.on_request);
+	assert(resolvePermissionSettings(config, "codex", "").codexApprovalPolicy == CodexApprovalPolicy.on_request);
+
+	auto workspace = WorkspaceConfig("work", "/tmp");
+	workspace.permissions.approval_policy = SetInfo!CodexApprovalPolicy(CodexApprovalPolicy.never);
+	config.workspaces = [workspace];
+	assert(resolvePermissionSettings(config, "codex", "work").codexApprovalPolicy == CodexApprovalPolicy.never);
+	config.workspaces[0].permissions.approval_policy = SetInfo!CodexApprovalPolicy(CodexApprovalPolicy.on_request);
+	assert(resolvePermissionSettings(config, "claude", "work").codexApprovalPolicy == CodexApprovalPolicy.never);
 }

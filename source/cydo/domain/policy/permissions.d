@@ -6,6 +6,7 @@ import std.logger : warningf;
 import cydo.foundation.json : JSONFragment, toJson;
 
 import cydo.protocol : PermissionAllow, PermissionDeny;
+import cydo.runtime.config : CodexApprovalPolicy;
 
 import uninode.node : UniNode;
 
@@ -66,6 +67,7 @@ struct PermissionSettings
 	/// How long a permission prompt waits for a person before it denies;
 	/// zero = indefinitely.
 	Duration promptTimeout;
+	CodexApprovalPolicy codexApprovalPolicy;
 }
 
 /// Why an agent asks the host about a tool call the policy has already

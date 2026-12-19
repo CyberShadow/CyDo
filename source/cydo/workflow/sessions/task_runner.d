@@ -639,7 +639,8 @@ struct TaskSessionRunnerHost
 		PermissionEscalation escalation) decideToolPermission;
 	/// The workspace policy's ruling on a tool call of a Claude session,
 	/// consulted before the CLI's own checks and its classifier.
-	ToolCallRuling delegate(int tid, string toolName, JSONFragment input) decidePreToolUse;
+	ToolCallRuling delegate(int tid, string toolName, JSONFragment input, bool dangerous) decidePreToolUse;
+	bool delegate(int tid, string toolUseId) permissionPromptQueued;
 	/// The CLI cancelled a `can_use_tool` request it is no longer waiting on.
 	void delegate(int tid, string toolUseId) withdrawToolPermissionPrompt;
 	void delegate(int tid) cancelExitBackgroundWork;
@@ -1973,7 +1974,7 @@ class TaskSessionRunner
 			};
 			perm.onPreToolUse = (ToolPermissionRequest req) {
 				assert(isCurrentRoute() && sessionForTask(owner) is owningSession);
-				return host_.decidePreToolUse(tid, req.toolName, req.input);
+				return host_.decidePreToolUse(tid, req.toolName, req.input, req.dangerous);
 			};
 			perm.onToolPermissionRequestWithdrawn = (string id) {
 				if (isCurrentRoute())
@@ -3731,7 +3732,11 @@ public:
 			current.history.noteLiveNativeTurn(id);
 		}
 		if (auto codex = cast(CodexSession) session)
+		{
 			codex.onLiveTurn = &noteLiveTurn;
+			codex.permissionPromptQueued = (string toolUseId) =>
+				host_.permissionPromptQueued(tid, toolUseId);
+		}
 		if (auto copilot = cast(CopilotSession) session)
 			copilot.onLiveHistoryEvent = &noteLiveTurn;
 
@@ -4011,7 +4016,7 @@ public:
 				PermissionEscalation escalation) =>
 				host_.decideToolPermission(tid, prompt, escalation);
 			perm.onPreToolUse = (ToolPermissionRequest req) =>
-				host_.decidePreToolUse(tid, req.toolName, req.input);
+				host_.decidePreToolUse(tid, req.toolName, req.input, req.dangerous);
 			perm.onToolPermissionRequestWithdrawn = (string toolUseId) =>
 				host_.withdrawToolPermissionPrompt(tid, toolUseId);
 		}
@@ -6564,7 +6569,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 				decideToolPermission: delegate Promise!string(int tid, PermissionPrompt prompt,
 					PermissionEscalation escalation) { assert(0, "unexpected call"); },
 				decidePreToolUse: delegate ToolCallRuling(int tid, string toolName,
-					JSONFragment input) { assert(0, "unexpected call"); },
+					JSONFragment input, bool dangerous) { assert(0, "unexpected call"); },
 				withdrawToolPermissionPrompt: (int tid, string toolUseId) {},
 				cancelExitBackgroundWork: (int tid) {},
 				resetHistoryWatermarkAfterExit: (int tid) {},

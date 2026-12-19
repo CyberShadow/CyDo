@@ -61,6 +61,7 @@ private final class CodexOneShotOperation
 			params.cwd = cwd;
 			params.model = model;
 			params.approvalPolicy = "never";
+			params.approvalsReviewer = "user";
 			params.sandbox = "danger-full-access";
 			params.config = JSONFragment(`{"thread_unload_delay_secs":0}`);
 			params.ephemeral = true;
@@ -72,6 +73,8 @@ private final class CodexOneShotOperation
 
 				TurnStartParams turn;
 				turn.threadId = id;
+				turn.approvalPolicy = "never";
+				turn.approvalsReviewer = "user";
 				turn.model = model;
 				turn.effort = effort;
 				turn.input = [TurnStartInput("text", prompt)];
@@ -243,7 +246,7 @@ unittest
 	test.start();
 	auto thread = test.connection.takeRequest("thread/start");
 	assert(toJson(thread.params) ==
-		`{"cwd":"/work","model":"small-model","approvalPolicy":"never","sandbox":"danger-full-access",`
+		`{"cwd":"/work","model":"small-model","approvalPolicy":"never","approvalsReviewer":"user","sandbox":"danger-full-access",`
 		~ `"config":{"thread_unload_delay_secs":0},"ephemeral":true}`);
 	test.connection.respond(thread, oneShotResult(`{"thread":{"id":"thread"}}`));
 	drainNextTicks();
@@ -252,6 +255,8 @@ unittest
 	auto params = jsonParse!TurnStartParams(toJson(turn.params));
 	assert(params.threadId == "thread" && params.model == "small-model" && params.effort == "low");
 	assert(params.input == [TurnStartInput("text", "prompt")]);
+	assert(params.approvalPolicy == "never");
+	assert(params.approvalsReviewer == "user");
 	assert(params.sandboxPolicy == SandboxPolicy("externalSandbox", "enabled"));
 
 	test.connection.receiveNotification(`{"method":"item/completed","params":{"threadId":"thread",`
@@ -420,7 +425,7 @@ unittest
 	test.start();
 	test.startTurn();
 	test.connection.receive(`{"jsonrpc":"2.0","id":37,"method":"item/commandExecution/requestApproval",`
-		~ `"params":{"threadId":"thread","turnId":"turn","itemId":"command","startedAtMs":0}}`);
+		~ `"params":{"threadId":"thread","turnId":"turn","itemId":"command","kind":"command","command":"printf x","startedAtMs":0}}`);
 	drainNextTicksAndDueTimers();
 	assert(test.connection.sentMessages.length == 1);
 	auto response = jsonParse!JsonRpcResponse(test.connection.sentMessages[0]);

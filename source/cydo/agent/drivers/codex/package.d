@@ -36,11 +36,14 @@ import cydo.agent.session_output : SessionOutput;
 version (unittest) import ae.net.asockets : ConnectionState, DisconnectType,
 	IConnection;
 version (unittest) import ae.utils.jsonrpc : JsonRpcRequest;
+version (unittest) import cydo.protocol : TaskDiagnosticEvent;
 
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.protocol : RawHistorySource;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
-import cydo.agent.session : unsupportedImageInput, LiveTurnSession, NativeRunHost, NativeRunView;
+import cydo.agent.session : unsupportedImageInput, LiveTurnSession, NativeRunHost, NativeRunView,
+	PermissionPromptSession, ToolPermissionRequest;
+import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallDecision, ToolCallRuling;
 import cydo.agent.contract : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
@@ -48,7 +51,7 @@ import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSess
 	SessionMeta, oneShotFailure, ResourceLiveState, wholeSessionCapabilities;
 import cydo.agent.process : ExecFailure, InteractiveLaunch, SandboxInitLaunch, interactiveLaunch, invocationIdentity;
 import cydo.agent.drivers.codex.base_instructions : CodexModelCatalog, runCodexModelCatalog;
-import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
+import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget, codexApprovalDiagnostic;
 import cydo.agent.drivers.codex.history : readThreadHistory;
 public import cydo.agent.drivers.codex.process : AppServerProcess;
 import cydo.agent.drivers.codex.process : ThreadRelease;
@@ -57,10 +60,11 @@ public import cydo.agent.drivers.codex.rollout;
 public import cydo.agent.drivers.codex.rpc;
 public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
-	ProcessStderrEvent, TaskCapabilities, TaskResourceKind, TranslatedEvent, UsageInfo;
+	ItemPermissionEvent, ItemPermissionStage, ProcessStderrEvent, TaskCapabilities,
+	TaskResourceKind, TranslatedEvent, UsageInfo;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, ActiveTurnInput, NoActiveTurn, AgentSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection, NativeHistoryMutationSession, InputState, InputStateObserver;
-import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
+import cydo.runtime.config : AgentDriver, CodexApprovalPolicy, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule,
@@ -399,7 +403,8 @@ class CodexAgent : DriverServedHistoryAgent
 				ThreadStartParams tsp;
 				tsp.cwd = workDir;
 				tsp.model = config.model;
-				tsp.approvalPolicy = "never";
+				tsp.approvalPolicy = codexApprovalPolicyWire(config.permissions.codexApprovalPolicy);
+				tsp.approvalsReviewer = "user";
 				tsp.sandbox = "danger-full-access";
 				if (devInstructions.length > 0)
 					tsp.developerInstructions = devInstructions;
@@ -417,7 +422,8 @@ class CodexAgent : DriverServedHistoryAgent
 				trp.excludeTurns = true;
 				trp.model = config.model;
 				trp.cwd = workDir;
-				trp.approvalPolicy = "never";
+				trp.approvalPolicy = codexApprovalPolicyWire(config.permissions.codexApprovalPolicy);
+				trp.approvalsReviewer = "user";
 				trp.sandbox = "danger-full-access";
 				if (devInstructions.length > 0)
 					trp.developerInstructions = devInstructions;
@@ -576,7 +582,9 @@ class CodexAgent : DriverServedHistoryAgent
 			tfp.cwd = childLaunch.workDir.length > 0
 				? childLaunch.workDir
 				: (childConfig.workDir.length > 0 ? childConfig.workDir : ".");
+			// The destination thread applies its own policy on its first turn/start.
 			tfp.approvalPolicy = "never";
+			tfp.approvalsReviewer = "user";
 			tfp.sandbox = "danger-full-access";
 			tfp.developerInstructions = buildDeveloperInstructions(childConfig.allowNativeSubagents);
 		}
@@ -1870,7 +1878,7 @@ package Promise!string defaultModel(Promise!JsonRpcResponse delegate(string, str
 // ---------------------------------------------------------------------------
 
 
-class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, ActiveTurnInput, PlanUsageSource, LiveTurnSession
+class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, ActiveTurnInput, PlanUsageSource, LiveTurnSession, PermissionPromptSession
 {
 	private AppServerProcess server;
 	private ResourceDiscovery childIdentity_;
@@ -1952,8 +1960,26 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 	{
 		string turnId;
 		string type;
+		string name;
+		JSONFragment input;
 	}
 	private ActiveItem[string] activeItems_;
+
+	private CodexApprovalPolicy approvalPolicy_;
+	private ToolCallRuling delegate(ToolPermissionRequest) preTool_;
+	private Promise!string delegate(PermissionPrompt, PermissionEscalation) requestPermission_;
+	private void delegate(string) withdraw_;
+	private bool delegate(string) permissionPromptQueued_;
+
+	private struct PendingApproval
+	{
+		string itemId;
+		string toolUseId;
+		string raw;
+		// Null once a reply has been determined. Keep the item until Codex acknowledges it.
+		Promise!ApprovalDecision reply;
+	}
+	private PendingApproval[string] pending_;
 
 	private string sessionId;
 	private string agentName_;
@@ -2084,6 +2110,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 		this.agentName_ = config.agentName;
 		this.launchedWithoutModel = config.model is null;
 		this.currentEffort = config.effort;
+		this.approvalPolicy_ = config.permissions.codexApprovalPolicy;
 		this.systemKeyword_ = systemKeyword;
 	}
 
@@ -2096,6 +2123,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 		if (!acceptsWork)
 			throw new AssertError("Cannot attach a Codex child route to a retiring owner");
 		auto route = new CodexSession(server, 0, SessionConfig.init, systemKeyword_, RouteOwnerKind.child);
+		route.approvalPolicy_ = approvalPolicy_;
 		route.childIdentity_ = identity;
 		route.attachChild(identity.resource.id);
 		return route;
@@ -2142,6 +2170,156 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 
 	private void delegate() onServerRetiringForFork_;
 
+	@property void onPreToolUse(ToolCallRuling delegate(ToolPermissionRequest) callback)
+	{
+		preTool_ = callback;
+	}
+
+	@property void onToolPermissionRequest(Promise!string delegate(PermissionPrompt, PermissionEscalation) callback)
+	{
+		requestPermission_ = callback;
+	}
+
+	@property void onToolPermissionRequestWithdrawn(void delegate(string) callback)
+	{
+		withdraw_ = callback;
+	}
+
+	@property void permissionPromptQueued(bool delegate(string) callback)
+	{
+		permissionPromptQueued_ = callback;
+	}
+
+	private JSONFragment startedPatchInput(string itemId)
+	{
+		auto item = itemId in activeItems_;
+		return item && item.name == "fileChange" ? item.input : JSONFragment.init;
+	}
+
+	private ToolCallRuling ruleApproval(const CodexApprovalRequest request, JSONFragment patchInput,
+		out ToolPermissionRequest tool)
+	{
+		string error;
+		tool.toolUseId = request.approvalId.length
+			? request.itemId ~ ":" ~ request.approvalId : request.itemId;
+		if (permissionPromptQueued_(tool.toolUseId))
+			error = "Duplicate approval prompt ID: " ~ tool.toolUseId;
+		else final switch (request.kind)
+		{
+		case CodexApprovalRequest.Kind.commandExecution:
+			tool.toolName = "commandExecution";
+			if (request.commandKind != "command")
+				error = "Unsupported command approval kind: " ~ request.commandKind;
+			else if (!request.command.length && !request.commandActions.json.length)
+				error = "Command approval has no command";
+			else
+				tool.input = JSONFragment(extractCommandExecutionInput(request.commandActions,
+					JSONFragment.init, request.command));
+			break;
+		case CodexApprovalRequest.Kind.fileChange:
+			tool.toolName = "fileChange";
+			tool.input = patchInput;
+			if (!patchInput.json.length)
+				error = "File approval refers to an unknown item: " ~ request.itemId;
+			break;
+		}
+		if (error.length)
+		{
+			output_.publish(codexApprovalDiagnostic(error, request.raw));
+			return ToolCallRuling(ToolCallDecision.deny);
+		}
+		tool.dangerous = approvalPolicy_ == CodexApprovalPolicy.on_request;
+		return preTool_(tool);
+	}
+
+	private ApprovalDecision ruleUnattachedApproval(CodexApprovalRequest request, JSONFragment patchInput)
+	{
+		ToolPermissionRequest tool;
+		return ApprovalDecision(ruleApproval(request, patchInput, tool).decision == ToolCallDecision.allow
+			? "accept" : "decline");
+	}
+
+	private Promise!ApprovalDecision requestApproval(CodexApprovalRequest request)
+	{
+		ToolPermissionRequest tool;
+		final switch (ruleApproval(request, startedPatchInput(request.itemId), tool).decision)
+		{
+		case ToolCallDecision.allow:
+			return resolve(ApprovalDecision("accept"));
+		case ToolCallDecision.deny:
+			return resolve(ApprovalDecision("decline"));
+		case ToolCallDecision.ask:
+		case ToolCallDecision.classifier:
+			break;
+		}
+
+		auto reply = new Promise!ApprovalDecision;
+		pending_[request.key] = PendingApproval(request.itemId, tool.toolUseId, request.raw, reply);
+		emitApprovalStage(request.itemId, ItemPermissionStage.asked, request.raw);
+		auto prompt = PermissionPrompt(tool.toolUseId, tool.toolName, tool.input, request.reason);
+		requestPermission_(prompt, PermissionEscalation.policyAsk).then((string decision) {
+			auto pending = request.key in pending_;
+			if (!pending || pending.reply !is reply)
+				return;
+			@JSONPartial static struct Response { string behavior; }
+			auto allow = jsonParse!Response(decision).behavior == "allow";
+			pending.reply = null;
+			emitApprovalStage(request.itemId, ItemPermissionStage.answered, request.raw);
+			reply.fulfill(ApprovalDecision(allow ? "accept" : "decline"));
+		}).ignoreResult();
+		return reply;
+	}
+
+	private void emitApprovalStage(string itemId, ItemPermissionStage stage, string raw)
+	{
+		output_.publish(TranslatedEvent(toJson(ItemPermissionEvent("item/permission", itemId, stage)), raw));
+	}
+
+	private bool rejectDuplicateApproval(string key, string raw)
+	{
+		if (key !in pending_)
+			return false;
+		output_.publish(codexApprovalDiagnostic("Duplicate approval request ID", raw));
+		return true;
+	}
+
+	private void approvalResolved(string key, string raw)
+	{
+		if (auto entry = key in pending_)
+		{
+			auto pending = *entry;
+			pending_.remove(key);
+			if (pending.reply)
+			{
+				emitApprovalStage(pending.itemId, ItemPermissionStage.withdrawn, raw);
+				withdraw_(pending.toolUseId);
+			}
+			else
+				emitApprovalStage(pending.itemId, ItemPermissionStage.accepted, raw);
+		}
+	}
+
+	private void settleApprovals(bool canReply)
+	{
+		auto pending = pending_;
+		pending_ = null;
+		foreach (entry; pending.byValue)
+		{
+			if (!entry.reply)
+				continue;
+			if (canReply)
+				entry.reply.fulfill(ApprovalDecision("decline"));
+			emitApprovalStage(entry.itemId, ItemPermissionStage.withdrawn, entry.raw);
+			withdraw_(entry.toolUseId);
+		}
+	}
+
+	private void onServerInputClosed()
+	{
+		settleApprovals(false);
+		notifyInputState();
+	}
+
 	package CodexSessionRouteTarget asRouteTarget()
 	{
 		void delegate(TurnRef, string) started;
@@ -2182,7 +2360,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 			&emitStartupWait,
 			() { if (onSharedKill) onSharedKill(); },
 			() { if (reapedHandler_) reapedHandler_(); },
-			&notifyInputState,
+			&onServerInputClosed,
 			(PlanUsageReport report) {
 				if (planUsageHandler_)
 					planUsageHandler_(report);
@@ -2194,6 +2372,11 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 			(string turnId) => admitsTurnEvent(turnId, TurnScope.diagnostic),
 			&routeTurnInFlight,
 			() { if (onServerRetiringForFork_) onServerRetiringForFork_(); },
+			ownerKind_ == RouteOwnerKind.task ? &requestApproval : null,
+			ownerKind_ == RouteOwnerKind.task ? &ruleUnattachedApproval : null,
+			&approvalResolved,
+			&startedPatchInput,
+			&rejectDuplicateApproval,
 		);
 	}
 
@@ -2852,6 +3035,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 		{
 			TurnStartParams startParams;
 			startParams.threadId = threadId;
+			startParams.approvalPolicy = codexApprovalPolicyWire(approvalPolicy_);
+			startParams.approvalsReviewer = "user";
 			startParams.model = codexRequestModel(requestedModel);
 			startParams.effort = currentEffort;
 			startParams.clientUserMessageId = submission.wireId;
@@ -3271,7 +3456,10 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 	{
 		updateThreadIdle(() {
 			if (ending_.begin(cause))
+			{
+				settleApprovals(!server.inputClosed);
 				ending_.notify(reason);
+			}
 		});
 	}
 	private void finishClose(int status)
@@ -3601,7 +3789,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 		auto ev = itemStartedEvent(item);
 		auto translated = TranslatedEvent(toJson(ev), rawNotification);
 		translated.turnActivity = itemStartActivity(item, turnOutput !is null);
-		activeItems_[item.id] = ActiveItem(params.turnId, ev.item_type);
+		activeItems_[item.id] = ActiveItem(params.turnId, ev.item_type, ev.name, ev.input);
 		// Result text can arrive here or in subsequent deltas.
 		if (turnOutput && translated.turnActivity != TranslatedEvent.TurnActivity.notification
 			&& item.type == "agentMessage")
@@ -4035,6 +4223,8 @@ string buildConfigOverride(int tid, SessionConfig config)
 			env,
 			toolTimeout.length > 0 ? to!uint(toolTimeout) : 100000000,
 			true,
+			// The Codex 0.171.0 spike observed MCP elicitation without this override.
+			"approve",
 		);
 
 		overrides["mcp_servers.cydo"] = JSONFragment(toJson(serverConfig));
@@ -4052,7 +4242,7 @@ unittest
 	];
 	auto overrides = jsonParse!(JSONFragment[string])(buildConfigOverride(31, config));
 	auto server = jsonParse!McpServerConfig(overrides["mcp_servers.cydo"].json);
-	assert(server.required);
+	assert(server.required && server.default_tools_approval_mode == "approve");
 	assert(jsonParse!(string[string])(server.env["CYDO_TOOL_PLACEHOLDERS"])
 		== config.toolPlaceholders);
 	foreach (key; ["CYDO_CREATABLE_TYPES", "CYDO_SWITCHMODES", "CYDO_HANDOFFS", "CYDO_SINGLETONS"])
@@ -4491,24 +4681,27 @@ unittest
 	tfp.model = "gpt-5.3-codex";
 	tfp.cwd = "/tmp/worktree";
 	tfp.approvalPolicy = "never";
+	tfp.approvalsReviewer = "user";
 	tfp.sandbox = "danger-full-access";
 	tfp.developerInstructions = "dev-instructions";
 	tfp.config = JSONFragment(`{"mcp_servers.cydo":{"command":"cydo"}}`);
 	auto forkJson = toJson(tfp);
 	assert(
-		forkJson == `{"threadId":"thread-parent","lastTurnId":"turn-boundary","excludeTurns":true,"model":"gpt-5.3-codex","cwd":"/tmp/worktree","approvalPolicy":"never","sandbox":"danger-full-access","developerInstructions":"dev-instructions","config":{"mcp_servers.cydo":{"command":"cydo"}}}`,
+		forkJson == `{"threadId":"thread-parent","lastTurnId":"turn-boundary","excludeTurns":true,"model":"gpt-5.3-codex","cwd":"/tmp/worktree","approvalPolicy":"never","approvalsReviewer":"user","sandbox":"danger-full-access","developerInstructions":"dev-instructions","config":{"mcp_servers.cydo":{"command":"cydo"}}}`,
 		"thread/fork payload must include the source thread and turn boundary; actual=" ~ forkJson,
 	);
 
 	// A direct turn/start carries the browser correlation UUID to Codex.
 	TurnStartParams startParams;
 	startParams.threadId = "thread-start";
+	startParams.approvalPolicy = "untrusted";
+	startParams.approvalsReviewer = "user";
 	startParams.clientUserMessageId = "caller-uuid-start";
 	startParams.input = [TurnStartInput("text", "stage and nix flake check")];
 	startParams.sandboxPolicy = SandboxPolicy("externalSandbox", "enabled");
 	auto startJson = toJson(startParams);
 	assert(
-		startJson == `{"threadId":"thread-start","clientUserMessageId":"caller-uuid-start","input":[{"type":"text","text":"stage and nix flake check"}],"sandboxPolicy":{"type":"externalSandbox","networkAccess":"enabled"}}`,
+		startJson == `{"threadId":"thread-start","approvalPolicy":"untrusted","approvalsReviewer":"user","clientUserMessageId":"caller-uuid-start","input":[{"type":"text","text":"stage and nix flake check"}],"sandboxPolicy":{"type":"externalSandbox","networkAccess":"enabled"}}`,
 		"turn/start payload must preserve the caller UUID; actual=" ~ startJson,
 	);
 
@@ -4546,10 +4739,12 @@ unittest
 	// turn/start or turn/steer.
 	TurnStartParams bootstrapStart;
 	bootstrapStart.threadId = "thread-bootstrap";
+	bootstrapStart.approvalPolicy = "on-request";
+	bootstrapStart.approvalsReviewer = "user";
 	bootstrapStart.input = [TurnStartInput("text", "bootstrap context")];
 	bootstrapStart.sandboxPolicy = SandboxPolicy("externalSandbox", "enabled");
 	assert(toJson(bootstrapStart)
-		== `{"threadId":"thread-bootstrap","input":[{"type":"text","text":"bootstrap context"}],"sandboxPolicy":{"type":"externalSandbox","networkAccess":"enabled"}}`);
+		== `{"threadId":"thread-bootstrap","approvalPolicy":"on-request","approvalsReviewer":"user","input":[{"type":"text","text":"bootstrap context"}],"sandboxPolicy":{"type":"externalSandbox","networkAccess":"enabled"}}`);
 	TurnSteerParams bootstrapSteer;
 	bootstrapSteer.threadId = "thread-bootstrap";
 	bootstrapSteer.input = [TurnStartInput("text", "bootstrap context")];
@@ -4564,7 +4759,7 @@ unittest
 	direct.sendMessage([ContentBlock("text", "direct message")], "uuid-direct").ignoreResult();
 	assert(direct.methods == ["turn/start"]);
 	assert(direct.sentParams[0]
-		== "{\"threadId\":\"thread-direct\",\"clientUserMessageId\":\"uuid-direct\",\"input\":[{\"type\":\"text\",\"text\":\"direct message\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
+		== "{\"threadId\":\"thread-direct\",\"approvalPolicy\":\"never\",\"approvalsReviewer\":\"user\",\"clientUserMessageId\":\"uuid-direct\",\"input\":[{\"type\":\"text\",\"text\":\"direct message\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
 
 	auto active = new RecordingCodexSession;
 	active.threadId = "thread-active";
@@ -4586,7 +4781,7 @@ unittest
 	queuedStartDrain.onThreadStarted(Sourced!SessionThreadStartResult(queuedStartResult, ""), null, "/workspace");
 	assert(queuedStartDrain.methods == ["turn/start"]);
 	assert(queuedStartDrain.sentParams[0]
-		== "{\"threadId\":\"thread-queued-start\",\"model\":\"model\",\"clientUserMessageId\":\"uuid-queued-start-drain\",\"input\":[{\"type\":\"text\",\"text\":\"queued start\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
+		== "{\"threadId\":\"thread-queued-start\",\"approvalPolicy\":\"never\",\"approvalsReviewer\":\"user\",\"model\":\"model\",\"clientUserMessageId\":\"uuid-queued-start-drain\",\"input\":[{\"type\":\"text\",\"text\":\"queued start\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
 
 	// A message queued before Codex knows the active turn drains to turn/steer
 	// with the same stored UUID.
@@ -4609,7 +4804,7 @@ unittest
 		"bootstrap-ui-start", true).ignoreResult();
 	assert(bootstrapStartDrain.methods == ["turn/start"]);
 	assert(bootstrapStartDrain.sentParams[0]
-		== "{\"threadId\":\"thread-bootstrap-start\",\"input\":[{\"type\":\"text\",\"text\":\"bootstrap context\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
+		== "{\"threadId\":\"thread-bootstrap-start\",\"approvalPolicy\":\"never\",\"approvalsReviewer\":\"user\",\"input\":[{\"type\":\"text\",\"text\":\"bootstrap context\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
 	assert(bootstrapStartDrain.expectedEchoMessages_.length == 1
 		&& bootstrapStartDrain.expectedEchoMessages_[0].correlationId == "bootstrap-ui-start");
 
@@ -7714,7 +7909,7 @@ unittest
 // Retirement stops new requests in the EOF tick and reports the observed status.
 unittest
 {
-	import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
+	import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget, codexApprovalDiagnostic;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	import std.exception : assertThrown;
@@ -8071,7 +8266,7 @@ unittest
 	import std.logger.core : LogLevel, stdThreadLocalLog;
 	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcException;
 	import cydo.agent.process : DiagnosticTestLogger;
-	import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
+	import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget, codexApprovalDiagnostic;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 	import std.process : environment;
@@ -8889,57 +9084,500 @@ SCRIPT", "codex-test", termMarker, release, reapFirst ? "reap" : "writer", relea
 	}
 }
 
-@("Codex approval RPCs decline a detached thread on a still-ready owner")
-unittest
+version (unittest) private final class CodexApprovalFixture
 {
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
-	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	static import cydo.foundation.testing;
+	alias drain = cydo.foundation.testing.drainNextTicksAndDueTimers;
 
-	auto connection = new TestCodexConnection;
-	auto owner = makeTestAppServerProcess(connection);
-	auto agent = new CodexAgent;
+	TestCodexConnection connection;
+	AppServerProcess server;
+	CodexAgent agent;
+	Promise!string[string] queuedPrompts;
 
-	CodexSession attach(int tid, RouteOwnerKind kind, string id)
+	this(AppServerProcess owner = null)
 	{
-		auto session = agent.makeSession(owner, tid, SessionConfig.init, kind);
+		connection = new TestCodexConnection;
+		server = makeTestAppServerProcess(connection, false, owner);
+		agent = new CodexAgent;
+		agent.setSystemKeyword("SYSTEM");
+	}
+
+	CodexSession task(int tid, string thread, CodexApprovalPolicy policy = CodexApprovalPolicy.untrusted)
+	{
+		SessionConfig config;
+		config.permissions.codexApprovalPolicy = policy;
+		auto session = agent.makeSession(server, tid, config, RouteOwnerKind.task);
+		session.onLiveTurn = (string) {};
+		session.permissionPromptQueued = (string id) => (id in queuedPrompts) !is null;
+		session.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {
+			assert(prompt.toolUseId !in queuedPrompts, prompt.toolUseId);
+			auto answer = new Promise!string;
+			queuedPrompts[prompt.toolUseId] = answer;
+			return answer;
+		};
+		session.onToolPermissionRequestWithdrawn = (string id) {
+			assert(queuedPrompts.remove(id), id);
+		};
 		SessionThreadStartResult started;
-		started.thread.id = id;
+		started.thread.id = thread;
 		started.model = "model";
 		session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
 		return session;
 	}
 
-	auto detached = attach(1, RouteOwnerKind.task, "detached");
-	auto live = attach(owner.reserveOperationRouteTid(), RouteOwnerKind.forkOperation, "live");
+	void request(int id, string thread, string item = "command", string kind = "command")
+	{
+		JsonRpcRequest request;
+		request.id = SO.from(id);
+		request.method = "item/commandExecution/requestApproval";
+		request.params = SO.from(["threadId": thread, "turnId": "turn", "itemId": item,
+			"kind": kind, "command": "printf x"]);
+		connection.receive(toJson(request));
+		drain();
+	}
+
+	void patch(int id, string thread)
+	{
+		JsonRpcRequest request;
+		request.id = SO.from(id);
+		request.method = "item/fileChange/requestApproval";
+		request.params = SO.from(["threadId": thread, "turnId": "turn", "itemId": "patch"]);
+		connection.receive(toJson(request));
+		drain();
+	}
+
+	enum changes = `[{"path":"/work/fixture","kind":{"type":"add"},"diff":"fixture\n"}]`;
+	void startPatch(string thread)
+	{
+		connection.receiveNotification(`{"method":"item/started","params":{"threadId":`
+			~ toJson(thread) ~ `,"turnId":"turn","item":{"id":"patch","type":"fileChange","changes":`
+			~ changes ~ `}}}`);
+		drain();
+	}
+
+	void resolved(int id, string thread)
+	{
+		connection.receiveNotification(`{"method":"serverRequest/resolved","params":{"threadId":`
+			~ toJson(thread) ~ `,"requestId":` ~ toJson(id) ~ "}}");
+		drain();
+	}
+
+	void expectReply(int id, string decision)
+	{
+		expectReply(SO.from(id), decision);
+	}
+
+	void expectReply(SO id, string decision)
+	{
+		drain();
+		assert(connection.sentMessages.length == 1, to!string(connection.sentMessages));
+		auto response = jsonParse!JsonRpcResponse(connection.sentMessages[0]);
+		connection.sentMessages = null;
+		assert(response.id == id && !response.isError);
+		assert(toJson(response.result) == toJson(ApprovalDecision(decision)));
+	}
+}
+
+@("Codex sends its approval policy and user reviewer when opening a thread and starting a turn")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (policy, expected; [CodexApprovalPolicy.never: "never",
+		CodexApprovalPolicy.untrusted: "untrusted", CodexApprovalPolicy.on_request: "on-request"])
+	foreach (resume; [false, true])
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		auto agent = new CodexAgent;
+		agent.setSystemKeyword("SYSTEM");
+		SessionConfig config;
+		config.permissions.codexApprovalPolicy = policy;
+		auto task = agent.makeSession(server, 1, config, RouteOwnerKind.task);
+		task.onLiveTurn = (string) {};
+		agent.beginSession(server, task, 1, resume ? "thread" : null, ProcessLaunch.init, config);
+		drainNextTicksAndDueTimers();
+		auto open = connection.takeRequest(resume ? "thread/resume" : "thread/start");
+		assert(open.params["approvalPolicy"] == SO.from(expected));
+		assert(open.params["approvalsReviewer"] == SO.from("user"));
+
+		JsonRpcResponse opened;
+		opened.result = jsonParse!SO(`{"thread":{"id":"thread"},"model":"model"}`);
+		connection.respond(open, opened);
+		drainNextTicksAndDueTimers();
+		task.sendMessage([ContentBlock("text", "context")], resume ? "nonce" : null,
+			isContextBootstrap: !resume).ignoreResult();
+		drainNextTicksAndDueTimers();
+		auto turn = connection.takeRequest!TurnStartParams("turn/start", "context");
+		assert(turn.params["approvalPolicy"] == SO.from(expected));
+		assert(turn.params["approvalsReviewer"] == SO.from("user"));
+	}
+}
+
+@("A closed Codex app-server input declines before asking the task policy")
+unittest
+{
+	final class ClosedInputServer : AppServerProcess
+	{
+		this() { super(SandboxInitLaunch.init); }
+		override @property bool inputClosed() { return true; }
+	}
+	auto f = new CodexApprovalFixture(new ClosedInputServer);
+	auto task = f.task(1, "task");
+	assert(f.server.inputClosed && task.alive && !task.asRouteTarget().ending());
+	int policyCalls;
+	task.onPreToolUse = (ToolPermissionRequest tool) {
+		++policyCalls;
+		return ToolCallRuling(ToolCallDecision.allow);
+	};
+	f.request(37, "task");
+	f.expectReply(37, "decline");
+	assert(policyCalls == 0);
+}
+
+@("Malformed and duplicate Codex approval requests preserve the original queued prompt")
+unittest
+{
+	import std.typecons : tuple;
+
+	foreach (testCase; [
+		tuple("", "task", "other", SO.init, "Invalid approval request ID"),
+		tuple(`"id":"",`, "task", "other", SO.from(""), "Invalid approval request ID"),
+		tuple(`"id":37,`, "task", "other", SO.init, "Duplicate approval request ID"),
+		tuple(`"id":37,`, "wrong-thread", "other", SO.init, "Duplicate approval request ID"),
+		tuple(`"id":38,`, "task", "command", SO.from(38), "Duplicate approval prompt ID: command:approval"),
+	])
+	{
+		auto f = new CodexApprovalFixture;
+		auto task = f.task(1, "task");
+		string[] diagnostics;
+		task.onOutput((TranslatedEvent event) {
+			if (translatedEventHead(event.translated).type == "cydo/task_diagnostic")
+				diagnostics ~= jsonParse!TaskDiagnosticEvent(event.translated).body;
+		});
+		int policyCalls;
+		task.onPreToolUse = (ToolPermissionRequest tool) {
+			++policyCalls;
+			return ToolCallRuling(ToolCallDecision.ask);
+		};
+
+		f.request(37, "task", "command:approval");
+		assert(f.connection.sentMessages.length == 0 && f.queuedPrompts.length == 1);
+		auto first = f.queuedPrompts["command:approval"];
+
+		f.connection.receive("{" ~ testCase[0] ~ `"method":"item/commandExecution/requestApproval",`
+			~ `"params":{"threadId":` ~ toJson(testCase[1])
+			~ `,"turnId":"turn","itemId":` ~ toJson(testCase[2])
+			~ `,"approvalId":"approval","command":"printf y"}}`);
+		f.drain();
+		if (testCase[3])
+			f.expectReply(testCase[3], "decline");
+		else
+			assert(f.connection.sentMessages.length == 0, to!string(f.connection.sentMessages));
+		assert(diagnostics == [testCase[4]], to!string(diagnostics));
+		assert(policyCalls == 1 && f.queuedPrompts.length == 1);
+		assert(f.queuedPrompts["command:approval"] is first);
+
+		assert(f.queuedPrompts.remove("command:approval"));
+		first.fulfill(`{"behavior":"allow"}`);
+		f.expectReply(37, "accept");
+		f.resolved(37, "task");
+		assert(f.connection.sentMessages.length == 0);
+	}
+}
+
+@("Malformed Codex approval resolutions leave the queued prompt answerable")
+unittest
+{
+	foreach (requestId; ["", `,"requestId":""`, `,"requestId":true`])
+	{
+		auto f = new CodexApprovalFixture;
+		auto task = f.task(1, "task");
+		string[] diagnostics;
+		task.onOutput((TranslatedEvent event) {
+			if (translatedEventHead(event.translated).type == "cydo/task_diagnostic")
+				diagnostics ~= jsonParse!TaskDiagnosticEvent(event.translated).body;
+		});
+		task.onPreToolUse = (ToolPermissionRequest tool) => ToolCallRuling(ToolCallDecision.ask);
+		f.request(37, "task");
+		assert(f.connection.sentMessages.length == 0 && f.queuedPrompts.length == 1);
+		auto first = f.queuedPrompts["command"];
+
+		f.connection.receiveNotification(`{"method":"serverRequest/resolved","params":{"threadId":"task"`
+			~ requestId ~ "}}");
+		f.drain();
+		assert(diagnostics == ["Invalid resolved approval request ID"], to!string(diagnostics));
+		assert(f.connection.sentMessages.length == 0 && f.queuedPrompts.length == 1);
+		assert(f.queuedPrompts["command"] is first);
+
+		assert(f.queuedPrompts.remove("command"));
+		first.fulfill(`{"behavior":"allow"}`);
+		f.expectReply(37, "accept");
+		f.resolved(37, "task");
+	}
+}
+
+@("Codex command approvals obey a task policy's immediate ruling")
+unittest
+{
+	auto f = new CodexApprovalFixture;
+	auto task = f.task(1, "task");
+	foreach (ruling, expected; [ToolCallDecision.allow: "accept", ToolCallDecision.deny: "decline"])
+	{
+		task.onPreToolUse = (ToolPermissionRequest tool) => ToolCallRuling(ruling);
+		f.request(37, "task");
+		f.expectReply(37, expected);
+	}
+}
+
+@("Codex prompts carry command input and respect the workflow decision")
+unittest
+{
+	import cydo.protocol : ItemPermissionEvent, ItemPermissionStage;
+
+	foreach (dangerous; [false, true])
+	{
+		auto f = new CodexApprovalFixture;
+		auto task = f.task(1, "task", dangerous ? CodexApprovalPolicy.on_request : CodexApprovalPolicy.untrusted);
+		auto answer = new Promise!string;
+		PermissionPrompt[] prompts;
+		ItemPermissionStage[] stages;
+		task.onOutput((TranslatedEvent event) {
+			if (translatedEventHead(event.translated).type == "item/permission")
+			{
+				auto stage = jsonParse!ItemPermissionEvent(event.translated);
+				assert(stage.item_id == "command");
+				stages ~= stage.stage;
+			}
+		});
+		task.onPreToolUse = (ToolPermissionRequest tool) {
+			assert(tool.dangerous == dangerous);
+			return ToolCallRuling(ToolCallDecision.ask);
+		};
+		task.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {
+			assert(escalation == PermissionEscalation.policyAsk);
+			prompts ~= prompt;
+			return answer;
+		};
+		f.request(37, "task");
+		assert(f.connection.sentMessages.length == 0 && prompts.length == 1);
+		assert(prompts[0].toolUseId == "command" && prompts[0].toolName == "commandExecution");
+		assert(jsonParse!SO(prompts[0].input.json)["command"] == SO.from("printf x"));
+		assert(stages == [ItemPermissionStage.asked]);
+		answer.fulfill(dangerous ? `{"behavior":"deny"}` : `{"behavior":"allow"}`);
+		f.expectReply(37, dangerous ? "decline" : "accept");
+		f.resolved(37, "task");
+		assert(stages == [ItemPermissionStage.asked, ItemPermissionStage.answered, ItemPermissionStage.accepted]);
+	}
+}
+
+@("Codex patch prompts use the started item's changes and reject missing items")
+unittest
+{
+	auto f = new CodexApprovalFixture;
+	auto task = f.task(1, "task");
+	TaskDiagnosticEvent[] diagnostics;
+	task.onOutput((TranslatedEvent event) {
+		if (translatedEventHead(event.translated).type == "cydo/task_diagnostic")
+			diagnostics ~= jsonParse!TaskDiagnosticEvent(event.translated);
+	});
+	f.patch(36, "task");
+	f.expectReply(36, "decline");
+	assert(diagnostics.length == 1 && diagnostics[0].body == "File approval refers to an unknown item: patch");
+
+	f.request(37, "task", "command", "writeStdin");
+	f.expectReply(37, "decline");
+	assert(diagnostics.length == 2 && diagnostics[1].body == "Unsupported command approval kind: writeStdin");
+
+	auto answer = new Promise!string;
+	task.onPreToolUse = (ToolPermissionRequest tool) => ToolCallRuling(ToolCallDecision.ask);
+	task.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {
+		assert(prompt.toolUseId == "patch" && prompt.toolName == "fileChange");
+		assert(jsonParse!SO(prompt.input.json)["changes"] == jsonParse!SO(f.changes));
+		answer.fulfill(`{"behavior":"allow"}`);
+		return answer;
+	};
+	f.startPatch("task");
+	f.patch(38, "task");
+	f.expectReply(38, "accept");
+}
+
+@("Codex withdraws a pending approval when Codex settles it or the route ends")
+unittest
+{
+	import cydo.protocol : ItemPermissionEvent, ItemPermissionStage;
+
+	foreach (cause; ["resolved", "ending", "input closed"])
+	{
+		auto f = new CodexApprovalFixture;
+		auto task = f.task(1, "task");
+		string[] withdrawals;
+		ItemPermissionStage[] stages;
+		task.onPreToolUse = (ToolPermissionRequest tool) => ToolCallRuling(ToolCallDecision.ask);
+		task.onToolPermissionRequestWithdrawn = (string id) {
+			assert(f.queuedPrompts.remove(id), id);
+			withdrawals ~= id;
+		};
+		task.onOutput((TranslatedEvent event) {
+			if (translatedEventHead(event.translated).type == "item/permission")
+				stages ~= jsonParse!ItemPermissionEvent(event.translated).stage;
+		});
+		f.request(37, "task");
+		assert(f.connection.sentMessages.length == 0);
+		auto answer = f.queuedPrompts["command"];
+		switch (cause)
+		{
+		case "resolved":
+			f.resolved(37, "task");
+			break;
+		case "ending":
+			task.beginEnding(EndingCause.requested, "fixture ending");
+			f.expectReply(37, "decline");
+			break;
+		case "input closed":
+			task.asRouteTarget().onInputClosed();
+			break;
+		default:
+			assert(false);
+		}
+		assert(withdrawals == ["command"]);
+		assert(stages == [ItemPermissionStage.asked, ItemPermissionStage.withdrawn]);
+		answer.fulfill(`{"behavior":"allow"}`);
+		f.drain();
+		assert(f.connection.sentMessages.length == 0);
+	}
+}
+
+@("A Codex approval decision settles only its own request")
+unittest
+{
+	// One task route per app-server makes cross-task isolation structural.
+	foreach (withdrawFirst; [false, true])
+	{
+		auto f = new CodexApprovalFixture;
+		auto task = f.task(1, "task");
+		auto answerA = new Promise!string;
+		auto answerB = new Promise!string;
+		string[] withdrawals;
+		task.onPreToolUse = (ToolPermissionRequest tool) => ToolCallRuling(ToolCallDecision.ask);
+		task.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {
+			assert(prompt.toolUseId == "a" || prompt.toolUseId == "b");
+			return prompt.toolUseId == "a" ? answerA : answerB;
+		};
+		task.onToolPermissionRequestWithdrawn = (string id) { withdrawals ~= id; };
+		f.request(37, "task", "a");
+		f.request(38, "task", "b");
+		assert(f.connection.sentMessages.length == 0);
+
+		if (withdrawFirst)
+		{
+			f.resolved(37, "task");
+			assert(withdrawals == ["a"]);
+			answerA.fulfill(`{"behavior":"allow"}`);
+			f.drain();
+			assert(f.connection.sentMessages.length == 0);
+		}
+		else
+		{
+			answerA.fulfill(`{"behavior":"allow"}`);
+			f.expectReply(37, "accept");
+			f.resolved(37, "task");
+			assert(withdrawals.length == 0);
+		}
+		answerB.fulfill(`{"behavior":"deny"}`);
+		f.expectReply(38, "decline");
+	}
+}
+
+@("Codex declines approvals from unknown and detached ordinary threads")
+unittest
+{
+	auto f = new CodexApprovalFixture;
+	auto detached = f.task(1, "detached");
+	auto reservation = f.server.reserveOperationRouteTid();
+	scope (exit) f.server.cancelOperationRouteReservation(reservation);
 	detached.end(EndMode.finishTurn);
 	JsonRpcResponse unsubscribed;
 	unsubscribed.result = SO.from(["status": "unsubscribed"]);
-	connection.respond(connection.takeRequest("thread/unsubscribe"), unsubscribed);
-	drainNextTicksAndDueTimers();
-	connection.receiveThreadClosed(detached.currentThreadId);
-	drainNextTicksAndDueTimers();
-	assert(!detached.alive && live.alive && !owner.dead);
+	f.connection.respond(f.connection.takeRequest("thread/unsubscribe"), unsubscribed);
+	f.drain();
+	f.connection.receiveThreadClosed("detached");
+	f.drain();
+	assert(!detached.alive && !f.server.dead);
+	auto live = f.task(1, "live");
+	live.onPreToolUse = (ToolPermissionRequest tool) => ToolCallRuling(ToolCallDecision.allow);
 
-	struct RequestParams
+	foreach (thread; ["detached", "unknown"])
 	{
-		string threadId, turnId, itemId;
-		long startedAtMs;
+		f.request(37, thread);
+		f.expectReply(37, "decline");
 	}
-	foreach (method; ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"])
-	foreach (thread, decision; ["detached": "decline", "live": "acceptForSession"])
+	f.request(38, "live");
+	f.expectReply(38, "accept");
+}
+
+@("The live Codex owner decides approvals for a native child without a route")
+unittest
+{
+	auto f = new CodexApprovalFixture;
+	auto root = f.task(1, "root");
+	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"root","turn":{"id":"root-turn","rootTurnId":"root-turn"}}}`);
+	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"turn","rootTurnId":"root-turn"}}}`);
+	int calls;
+	foreach (ruling, expected; [ToolCallDecision.allow: "accept", ToolCallDecision.deny: "decline",
+		ToolCallDecision.ask: "decline"])
 	{
-		JsonRpcRequest request;
-		request.id = SO.from(37);
-		request.method = method;
-		request.params = jsonParse!SO(toJson(RequestParams(thread, "turn", "item", 0)));
-		connection.receive(toJson(request));
-		drainNextTicksAndDueTimers();
-		assert(connection.sentMessages.length == 1);
-		auto response = jsonParse!JsonRpcResponse(connection.sentMessages[0]);
-		connection.sentMessages = null;
-		assert(!response.isError);
-		assert(jsonParse!ApprovalDecision(toJson(response.result)).decision == decision);
+		root.onPreToolUse = (ToolPermissionRequest tool) {
+			++calls;
+			return ToolCallRuling(ruling);
+		};
+		f.request(37, "child");
+		f.expectReply(37, expected);
 	}
+	assert(calls == 3);
+
+	root.beginEnding(EndingCause.requested, "fixture ending");
+	f.request(38, "child");
+	f.expectReply(38, "decline");
+	assert(calls == 3);
+}
+
+@("Codex owner policy receives an attached child's patch and declines a route-less patch")
+unittest
+{
+	auto f = new CodexApprovalFixture;
+	auto root = f.task(1, "root");
+	auto child = cast(CodexSession) root.attachResource(
+		ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "attached"), title: "Child"));
+	assert(child !is null);
+	child.onLiveTurn = (string) {};
+	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"root","turn":{"id":"root-turn","rootTurnId":"root-turn"}}}`);
+	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"attached","turn":{"id":"turn","rootTurnId":"root-turn"}}}`);
+	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"unattached","turn":{"id":"other-turn","rootTurnId":"root-turn"}}}`);
+	f.startPatch("attached");
+
+	int calls;
+	TaskDiagnosticEvent[] diagnostics;
+	root.onOutput((TranslatedEvent event) {
+		if (translatedEventHead(event.translated).type == "cydo/task_diagnostic")
+			diagnostics ~= jsonParse!TaskDiagnosticEvent(event.translated);
+	});
+	root.onPreToolUse = (ToolPermissionRequest tool) {
+		assert(tool.toolName == "fileChange" && tool.toolUseId == "patch");
+		assert(jsonParse!SO(tool.input.json)["changes"] == jsonParse!SO(f.changes));
+		++calls;
+		return ToolCallRuling(ToolCallDecision.allow);
+	};
+	f.patch(37, "attached");
+	f.expectReply(37, "accept");
+	assert(calls == 1 && diagnostics.length == 0);
+
+	f.patch(38, "unattached");
+	f.expectReply(38, "decline");
+	assert(calls == 1 && diagnostics.length == 1);
+	assert(diagnostics[0].body == "File approval refers to an unknown item: patch");
 }
 
 @("A retired Codex owner outside the pool still delays shutdown until its child exits")
@@ -12945,6 +13583,10 @@ unittest
 			HistoryBoundaryKind.agent_turn, f.launch, f.config).ignoreResult();
 		drainNextTicks();
 		auto params = f.takeParams("thread/fork");
+		if (turnId)
+			assert(params["approvalsReviewer"].str == "user");
+		else
+			assert("approvalsReviewer" !in params.object);
 		if (expectsInstructions)
 			assert(params["baseInstructions"].str == f.patched);
 		else

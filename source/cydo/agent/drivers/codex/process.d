@@ -420,14 +420,51 @@ class AppServerProcess : NativeRunHost
 	package CodexServerRouter makeRouter()
 	{
 		return new CodexServerRouter(CodexServerOwner(&sessionForThread, &allSessions,
-			&onLoginCompleted, () => inputClosed, &noteThreadStatus, &noteTurnStarted,
-			&noteTurnCompleted, &settleStoppedTrees, &noteThreadClosed));
+			&onLoginCompleted, &noteThreadStatus, &noteTurnStarted,
+			&noteTurnCompleted, &settleStoppedTrees, &noteThreadClosed, &approve));
+	}
+
+	private Promise!ApprovalDecision approve(CodexApprovalRequest request)
+	{
+		if (inputClosed)
+			return resolve(ApprovalDecision("decline"));
+		auto route = sessionForThread(request.threadId);
+		if (!request.key.length || !request.itemId.length)
+		{
+			auto message = !request.key.length ? "Invalid approval request ID" : "Missing approval item ID";
+			auto event = codexApprovalDiagnostic(message, request.raw);
+			if (route.valid)
+				route.emitTranslatedEvent(event);
+			else
+				foreach (taskRoute; allSessions())
+					if (taskRoute.valid)
+						taskRoute.emitTranslatedEvent(event);
+			return resolve(ApprovalDecision("decline"));
+		}
+		if (route.valid && route.requestApproval && !route.ending())
+			return route.requestApproval(request);
+		if (auto run = request.threadId in threads_)
+		{
+			auto root = sessionForThread(run.root);
+			if (root.valid && root.ruleUnattachedApproval && !root.ending())
+			{
+				auto patch = request.kind == CodexApprovalRequest.Kind.fileChange && route.startedPatchInput
+					? route.startedPatchInput(request.itemId) : JSONFragment.init;
+				return resolve(root.ruleUnattachedApproval(request, patch));
+			}
+		}
+		return resolve(ApprovalDecision("decline"));
 	}
 
 	private Promise!JsonRpcResponse handleServerRequest(JsonRpcRequest request)
 	{
 		if (isSilentlyIgnoredCodexNotificationMethod(request.method))
 			return resolve(JsonRpcResponse.init);
+		if (auto key = codexApprovalRequestKey(request.id))
+			foreach (route; sessionsByTid.byValue)
+				if (route.rejectDuplicateApproval && route.rejectDuplicateApproval(key, request.source))
+					// Resolving this promise would send a response on the original request's ID.
+					return new Promise!JsonRpcResponse;
 		return router.dispatch(request).then((JsonRpcResponse resp) {
 			if (resp.isError)
 			{
@@ -1314,8 +1351,8 @@ unittest
 	assert(diagnostic(mineEvents).body.canFind("boom"));
 	assert(otherEvents.length == 0);
 
-	// Approval params only require threadId. Use an item method so the request
-	// can carry a usable route and still fail parameter deserialization.
+	// Use an item method so the request can carry a usable route and still
+	// fail parameter deserialization.
 	enum requestLine = `{"id":42,"method":"item/completed","params":{"threadId":"mine","item":"x"},"emittedAtMs":1}`;
 	auto request = codexWireRequest(requestLine);
 	response = dispatch(request);

@@ -1,6 +1,7 @@
 module cydo.agent.drivers.codex.rpc;
 
 import cydo.domain.usage.codex_usage : CodexRateLimitSnapshot;
+import cydo.runtime.config : CodexApprovalPolicy;
 
 import std.exception : enforce;
 import std.typecons : Nullable;
@@ -110,6 +111,7 @@ struct ThreadStartParams
 	string cwd;
 	@JSONOptional string model;
 	string approvalPolicy;
+	@JSONOptional string approvalsReviewer;
 	string sandbox;
 	@JSONOptional string developerInstructions;
 	@JSONOptional string baseInstructions;
@@ -125,6 +127,7 @@ struct ThreadResumeParams
 	@JSONOptional string model;
 	@JSONOptional string cwd;
 	@JSONOptional string approvalPolicy;
+	@JSONOptional string approvalsReviewer;
 	@JSONOptional string sandbox;
 	@JSONOptional string developerInstructions;
 	@JSONOptional string baseInstructions;
@@ -141,6 +144,7 @@ struct ThreadForkParams
 	@JSONOptional string model;
 	@JSONOptional string cwd;
 	@JSONOptional string approvalPolicy;
+	@JSONOptional string approvalsReviewer;
 	@JSONOptional string sandbox;
 	@JSONOptional string developerInstructions;
 	@JSONOptional string baseInstructions;
@@ -245,6 +249,8 @@ struct SandboxPolicy
 struct TurnStartParams
 {
 	string threadId;
+	@JSONOptional string approvalPolicy;
+	@JSONOptional string approvalsReviewer;
 	@JSONOptional string model;
 	@JSONOptional string effort;
 	@JSONOptional string clientUserMessageId;
@@ -533,10 +539,70 @@ struct TurnStartResult
 	TurnRef turn;
 }
 
+package string codexApprovalPolicyWire(CodexApprovalPolicy policy)
+{
+	final switch (policy)
+	{
+	case CodexApprovalPolicy.never: return "never";
+	case CodexApprovalPolicy.untrusted: return "untrusted";
+	case CodexApprovalPolicy.on_request: return "on-request";
+	}
+}
+
 @RPCFlatten @JSONPartial
-struct ApprovalRequestParams
+struct CommandApprovalParams
 {
 	string threadId;
+	string turnId;
+	string itemId;
+	@JSONOptional string kind = "command";
+	@JSONOptional string approvalId;
+	@JSONOptional string reason;
+	@JSONOptional string command;
+	@JSONOptional string cwd;
+	@JSONOptional JSONFragment commandActions;
+}
+
+@RPCFlatten @JSONPartial
+struct FileChangeApprovalParams
+{
+	string threadId;
+	string turnId;
+	string itemId;
+	@JSONOptional string reason;
+}
+
+@RPCFlatten @JSONPartial
+struct ServerRequestResolvedParams
+{
+	string threadId;
+	@JSONOptional SO requestId;
+}
+
+package string codexApprovalRequestKey(SO id)
+{
+	if (id.type == SO.Type.numeric
+		|| (id.type == SO.Type.string_ && id.deserializeTo!string.length))
+		return toJson(id);
+	return null;
+}
+
+package struct CodexApprovalRequest
+{
+	enum Kind { commandExecution, fileChange }
+
+	string key;
+	string threadId;
+	string turnId;
+	string itemId;
+	Kind kind;
+	string raw;
+	string approvalId;
+	string reason;
+	string commandKind;
+	string command;
+	string cwd;
+	JSONFragment commandActions;
 }
 
 @JSONPartial
@@ -672,6 +738,7 @@ struct McpServerConfig
 	string[string] env;
 	uint tool_timeout_sec;
 	bool required;
+	string default_tools_approval_mode;
 }
 
 unittest

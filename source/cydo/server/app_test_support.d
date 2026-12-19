@@ -1409,7 +1409,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		decideToolPermission: delegate Promise!string(int tid, PermissionPrompt prompt,
 			PermissionEscalation escalation) { assert(0, "unexpected call"); },
 		decidePreToolUse: delegate ToolCallRuling(int tid, string toolName,
-			JSONFragment input) { assert(0, "unexpected call"); },
+			JSONFragment input, bool dangerous) { assert(0, "unexpected call"); },
 		withdrawToolPermissionPrompt: (int tid, string toolUseId) {},
 		cancelExitBackgroundWork: (int tid) {},
 		spawnContinuation: (int tid) {},

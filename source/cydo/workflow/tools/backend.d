@@ -1747,10 +1747,10 @@ public:
 	/// The workspace policy's ruling on a tool call of `tid`, which stands
 	/// before the agent's own permission checks (and its auto mode
 	/// classifier) run.
-	ToolCallRuling decidePreToolUse(int tid, string toolName, JSONFragment input)
+	ToolCallRuling decidePreToolUse(int tid, string toolName, JSONFragment input, bool dangerous = false)
 	{
 		auto td = requireTask(tid, "Tool call decision for a missing task");
-		return rulePolicy(td, toolName, input, false);
+		return rulePolicy(td, toolName, input, dangerous);
 	}
 
 	private void reportUnavailablePermission(int tid, string reason)
@@ -1799,6 +1799,12 @@ public:
 		auto policy = policyTask(td);
 		return host_.taskTypesForProject(policy.projectPath).isInteractive(
 			host_.entryPointsForProject(policy.projectPath), policy.taskType);
+	}
+
+	bool permissionPromptQueued(int tid, string toolUseId)
+	{
+		auto queue = tid in permissionPromptQueues_;
+		return queue && (*queue)[].any!(entry => entry.prompt.toolUseId == toolUseId);
 	}
 
 	/// The agent no longer awaits the decision for `toolUseId` (e.g. its turn
@@ -10069,6 +10075,24 @@ version (linux) unittest // Execution timeout returns partial output and kills t
 version (linux) unittest // Cancellation during execution returns partial output and kills the process group.
 {
 	checkUnsandboxedProcessGroup((ToolCallCancellation token) { token.cancel(); });
+}
+
+@("Default pre-tool policy asks for dangerous calls only in interactive tasks")
+unittest
+{
+	auto task = TaskData(1, "local", "/tmp");
+	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int tid) => &task,
+		permissionSettings: (const TaskData*) => PermissionSettings.init,
+		taskTypesForProject: (string path) => [TaskTypeDef(name: "interactive"), TaskTypeDef(name: "background")],
+		entryPointsForProject: (string path) => [UserEntryPointDef(name: "interactive")],
+	));
+	auto input = JSONFragment(`{"command":"rm -f absent"}`);
+	task.taskType = "interactive";
+	assert(backend.decidePreToolUse(task.tid, "commandExecution", input, true).decision == ToolCallDecision.ask);
+	assert(backend.decidePreToolUse(task.tid, "commandExecution", input).decision == ToolCallDecision.allow);
+	task.taskType = "background";
+	assert(backend.decidePreToolUse(task.tid, "commandExecution", input, true).decision == ToolCallDecision.deny);
 }
 
 unittest // A Claude policy denial happens before any permission prompt.

@@ -642,13 +642,12 @@ workspaces: {}
 ## ===========================================================================
 
 ## permissions
-## Purpose: Sets Claude permission policy and CyDo prompt timeouts.
+## Purpose: Sets tool permission policy, Codex approvals, and prompt timeouts.
 ## Type: Mapping of permission fields.
 ## Default: Uses the built-in values below.
-## Notes: Claude and Antigravity use CyDo’s permission policy. Codex uses
-##   approval policy never. CyDo automatically approves Copilot permission
-##   requests. Agent entries for any driver may set prompt_timeout.
-##   Claude and Antigravity may set policy. Only Claude supports auto_mode.
+## Notes: Claude, Antigravity, OpenCode, and Codex consult CyDo’s permission
+##   policy. CyDo automatically approves Copilot permission requests. Agent
+##   entries for any driver may set prompt_timeout. Only Claude supports auto_mode.
 # permissions:
 #   policy: ask
 
@@ -663,14 +662,35 @@ workspaces: {}
 ##   and otherwise use auto if enabled or allow.
 ## Accepted values: allow, deny, ask, auto.
 ## Notes: Templates receive tool_name, input, auto_mode, dangerous, and
-##   interactive. dangerous means Claude Code’s safety checks flagged the
-##   call. interactive includes entry-point types, even system entries,
+##   interactive. For Claude, dangerous means its safety checks flagged the
+##   call. For Codex, dangerous is true for on_request approval requests and
+##   false for untrusted requests. Codex tool_name is commandExecution with
+##   input.command and input.description, or fileChange with input.changes
+##   (each change contains path, kind, and diff).
+##   interactive includes entry-point types, even system entries,
 ##   and types reachable from them through named keep-context transitions.
 ##   An empty policy selects the built-in policy. Invalid decisions and
 ##   evaluation errors deny the call, as does auto with auto_mode off.
 ##   With auto_mode on, auto prompts a user on Claude safety escalation.
 # permissions:
 #   policy: "{{ 'ask' if tool_name == 'Bash' else 'allow' }}"
+
+## approval_policy
+## Purpose: Chooses which Codex commands and patches require an approval decision.
+## Type: never, untrusted, or on_request.
+## Default: never, or the earlier layer’s value.
+## Notes: This setting applies only to Codex. With never, Codex sends no
+##   approval requests. With untrusted, Codex sends approval requests for
+##   commands and patches that it has not already approved. Untrusted alone
+##   does not prompt because the default policy allows these calls. Set
+##   policy: ask or use a policy template to get prompts. With on_request,
+##   Codex requests approval for commands its safety checks flag. The default
+##   policy asks in interactive tasks and denies elsewhere. Codex approves
+##   CyDo’s own MCP tools without consulting the policy. UnsandboxedCommand
+##   still uses its own host prompt when configured to ask.
+##   CyDo overrides Codex’s native approvals reviewer to route requests to CyDo.
+# permissions:
+#   approval_policy: untrusted
 
 ## auto_mode
 ## Purpose: Lets Claude Code’s classifier judge calls sent to auto.
@@ -717,6 +737,7 @@ workspaces: {}
 # permissions:
 #   policy: "{{ 'ask' if tool_name == 'Bash' else 'allow' }}"
 #   auto_mode: false
+#   approval_policy: never
 #   prompt_timeout: 120
 ## cydo-init: complete-example end
 

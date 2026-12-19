@@ -523,6 +523,8 @@ struct ToolPermissionRequest
 	string toolUseId;
 	string toolName;
 	JSONFragment input;
+	/// The agent flagged the call as dangerous.
+	bool dangerous;
 }
 
 /// A session whose worker spawns after the runner installs the session.
