@@ -65,24 +65,28 @@ const historyOperationMechanisms = {
     jsonl: true,
     codex_native: true,
     copilot_native: true,
+    opencode_native: true,
     claude_native: true,
   },
   first_user: {
     jsonl: true,
     codex_native: true,
     copilot_native: true,
+    opencode_native: true,
     claude_native: true,
   },
   provisional_user: {
     jsonl: true,
     codex_native: true,
     copilot_native: true,
+    opencode_native: true,
     claude_native: true,
   },
   agent_turn: {
     jsonl: true,
     codex_native: true,
     copilot_native: true,
+    opencode_native: true,
     claude_native: true,
   },
 } satisfies {

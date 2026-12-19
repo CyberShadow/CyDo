@@ -2589,7 +2589,7 @@ unittest
 			assert(reads == 2 && resource.id in session.children);
 			return resolve(DriverHistory.init);
 		},
-		resourceHistoryInvalidated: (int tid, Client[]) {
+		resourceHistoryInvalidated: (int tid, Client[], TaskReloadReason, string) {
 			++invalidations;
 			app.historyPipeline.whenHistoryLoaded(tid, () {});
 		},
@@ -2654,7 +2654,7 @@ unittest
 			++reads;
 			return resolve(DriverHistory.init);
 		},
-		resourceHistoryInvalidated: (int tid, Client[]) {
+		resourceHistoryInvalidated: (int tid, Client[], TaskReloadReason, string) {
 			++invalidations;
 			app.historyPipeline.whenHistoryLoaded(tid, () {});
 		},
@@ -2727,7 +2727,7 @@ unittest
 			++reads;
 			return resolve(DriverHistory.init);
 		},
-		resourceHistoryInvalidated: (int, Client[]) { assert(0, "Discovery must not invalidate the loaded prefix"); },
+		resourceHistoryInvalidated: (int, Client[], TaskReloadReason, string) { assert(0, "Discovery must not invalidate the loaded prefix"); },
 	));
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,

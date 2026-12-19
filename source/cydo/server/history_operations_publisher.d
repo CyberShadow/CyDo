@@ -46,7 +46,12 @@ final class HistoryOperationsPublisher
 			return host.taskSessionRunner().taskAlive(ownerTid(*row, host.getTask))
 				&& !row.isRunning(false) && host.taskSessionRunner().resourceSessionForTask(*row) !is null
 				? NativeSessionState.liveReady : NativeSessionState.liveBusy;
-		auto session = host.taskSessionRunner().writableSession(tid);
+		auto runner = host.taskSessionRunner();
+		if (row.resource.isVirtual && !runner.taskAlive(ownerTid(*row, host.getTask)))
+			return NativeSessionState.dead;
+		auto session = row.resource.isVirtual ? runner.resourceSessionForTask(*row) : runner.writableSession(tid);
+		if (row.resource.isVirtual && session is null)
+			return NativeSessionState.liveBusy;
 		auto claude = cast(ClaudeCodeSession) session;
 		if (claude !is null)
 			return claude.canRewindConversation
@@ -56,9 +61,13 @@ final class HistoryOperationsPublisher
 			|| host.taskSessionRunner().nativeHistorySourceOperationInProgress(tid))
 			return NativeSessionState.liveBusy;
 		if (auto native = cast(NativeHistoryMutationSession) session)
-			return native.nativeHistoryIdle
+		{
+			if (!native.nativeHistoryIdle)
+				return NativeSessionState.liveBusy;
+			return native.nativeHistoryTreeIdle
 				? NativeSessionState.liveReady
-				: NativeSessionState.liveBusy;
+				: NativeSessionState.liveSubtreeBusy;
+		}
 		return NativeSessionState.dead;
 	}
 

@@ -351,8 +351,8 @@ export type { TaskStatus } from "./protocol";
 
 export interface UndoFileChanges {
   files?: string[];
-  insertions: number;
-  deletions: number;
+  insertions?: number;
+  deletions?: number;
   failedBackup: number;
 }
 
@@ -366,6 +366,7 @@ type UndoPreview = UndoPendingBase & {
   scope: string;
   messagesRemoved: number;
   canRevertFiles: boolean;
+  filesRequireConversation?: boolean;
   fileChanges?: UndoFileChanges;
 };
 

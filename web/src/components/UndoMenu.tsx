@@ -150,17 +150,19 @@ export function UndoMenu({
                 >
                   Undo conversation + files
                 </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  class="btn undo-menu-item"
-                  disabled={disabled}
-                  onClick={() => {
-                    onSelect(false, true);
-                  }}
-                >
-                  Undo files only
-                </button>
+                {!shown.filesRequireConversation && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="btn undo-menu-item"
+                    disabled={disabled}
+                    onClick={() => {
+                      onSelect(false, true);
+                    }}
+                  >
+                    Undo files only
+                  </button>
+                )}
               </>
             )}
             {shown.canRevertFiles && shown.fileChanges && (
@@ -172,12 +174,17 @@ export function UndoMenu({
                       {shown.fileChanges.files.length === 1 ? "" : "s"}{" "}
                     </>
                   )}
-                  <span class="diffstat-added">
-                    +{shown.fileChanges.insertions}
-                  </span>{" "}
-                  <span class="diffstat-removed">
-                    −{shown.fileChanges.deletions}
-                  </span>
+                  {shown.fileChanges.insertions !== undefined &&
+                    shown.fileChanges.deletions !== undefined && (
+                      <>
+                        <span class="diffstat-added">
+                          +{shown.fileChanges.insertions}
+                        </span>{" "}
+                        <span class="diffstat-removed">
+                          −{shown.fileChanges.deletions}
+                        </span>
+                      </>
+                    )}
                 </div>
                 {shown.fileChanges.files && (
                   <ul class="undo-menu-paths">

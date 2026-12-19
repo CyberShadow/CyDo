@@ -82,6 +82,7 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 	NativeSessionState session, ubyte historyMode)
 {
 	HistoryOperations result;
+	const busy = session == NativeSessionState.liveBusy || session == NativeSessionState.liveSubtreeBusy;
 	final switch (driver)
 	{
 	case AgentDriver.claude:
@@ -95,7 +96,7 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 		// prompt stays on the JSONL mechanism.
 		if (session == NativeSessionState.liveReady)
 			result.undo.user = HistoryOperationMechanism.claude_native;
-		result.undo.first_user = session == NativeSessionState.liveBusy
+		result.undo.first_user = busy
 			? HistoryOperationMechanism.none : result.undo.user;
 		result.fork.first_user = result.fork.user;
 		return result;
@@ -103,7 +104,7 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 	case AgentDriver.copilot:
 		// The standalone import cell (session-import.spec.ts:551) sends on both
 		// sides of a first-prompt cut and verifies each model reply.
-		if (session != NativeSessionState.liveBusy)
+		if (!busy)
 			result.fork = HistoryOperationKinds(HistoryOperationMechanism.copilot_native,
 				HistoryOperationMechanism.copilot_native, HistoryOperationMechanism.none,
 				HistoryOperationMechanism.copilot_native);
@@ -126,7 +127,7 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 	case AgentDriver.codex:
 		// Codex forks before a user turn or through an agent turn. A running
 		// turn blocks forks, while undo stops it before reverting.
-		if (session != NativeSessionState.liveBusy)
+		if (!busy)
 		{
 			result.fork.user = HistoryOperationMechanism.codex_native;
 			result.fork.agent_turn = HistoryOperationMechanism.codex_native;
@@ -214,7 +215,7 @@ unittest
 	enum codex = Mechanism.codex_native;
 	enum claude = Mechanism.claude_native;
 
-	// Expected results in dead, liveReady, liveBusy order.
+	// Expected results in dead, liveReady, and busy order.
 	enum jsonlFork = Kinds(jsonl, jsonl, none, jsonl);
 	enum codexFork = Kinds(codex, none, none, codex);
 	enum codexUndo = Kinds(codex, codex, none, none);
@@ -230,8 +231,10 @@ unittest
 	enum codexLegacyExpected = [Ops(codexFork, Kinds.init),
 		Ops(codexFork, Kinds.init), Ops.init];
 
-	foreach (index, session; [EnumMembers!NativeSessionState])
+	foreach (session; [EnumMembers!NativeSessionState])
 	{
+		auto index = session == NativeSessionState.liveSubtreeBusy
+			? NativeSessionState.liveBusy : session;
 		foreach (mode; [ubyte(0), cast(ubyte) CodexHistoryMode.legacy,
 			cast(ubyte) CodexHistoryMode.paginated])
 		{

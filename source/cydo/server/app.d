@@ -1099,7 +1099,7 @@ class App
 			stopJsonlWatch: (int tid) {
 				jsonlTracker.stopJsonlWatch(tid);
 			},
-			emitTaskReload: &emitTaskReload,
+			emitTaskReload: &emitTaskReload, reloadResourceHistory: &historyPipeline.resourceHistoryUndone,
 			broadcastTaskCreated: &taskList.broadcastTaskCreated,
 			broadcastTaskUpdate: &taskList.broadcastTaskUpdate,
 			broadcastFocusHint: &broadcastFocusHint,
@@ -2910,9 +2910,9 @@ class App
 		}
 	}
 
-	package(cydo.server) void publishResourceHistoryReset(int tid, scope Client[] awaitingReply)
+	package(cydo.server) void publishResourceHistoryReset(int tid, scope Client[] awaitingReply, TaskReloadReason reason, string undoAnchor)
 	{
-		emitTaskReload(tid, TaskReloadReason.history_lineage, null, awaitingReply);
+		emitTaskReload(tid, reason, undoAnchor, awaitingReply);
 		taskList.broadcastTaskUpdate(tid);
 	}
 

@@ -3513,6 +3513,9 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 		output_.onHoldChanged = callback;
 	}
 
+	@property bool nativeHistoryTreeIdle() { return nativeHistoryIdle; }
+	@property bool preservesPreUndoHistory() { return false; }
+
 	@property bool nativeHistoryIdle()
 	{
 		return threadIdle;

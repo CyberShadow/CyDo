@@ -1,5 +1,7 @@
 module cydo.server.app_virtual_route_test;
 
+import cydo.protocol : TaskReloadReason;
+
 version (unittest):
 
 import ae.net.asockets : DisconnectType;
@@ -11,10 +13,11 @@ import core.lifetime : move;
 import cydo.agent.contract : Agent, DriverHistory, HistoryAccess, ResourceLiveState, SessionConfig, TaskResource;
 import cydo.agent.drivers.codex : CodexAgent;
 import cydo.agent.resolver : TaskAgentState;
-import cydo.agent.session : AgentSubmissionReceipt, EndMode, EndingCause, MessageSource,
+import cydo.agent.session : AgentSubmissionReceipt, NativeHistoryMutationSession, EndMode, EndingCause, MessageSource,
 	LiveTurnSession, PermissionPromptSession, SessionSubmissionCancelled, SubmissionHistoryCancelled, ToolPermissionRequest;
 import cydo.agent.drivers.copilot : CopilotAgent;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallDecision, ToolCallRuling;
+import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.domain.tasks.model : HistoryReplayDelivery, PendingPermission, ProcessState, TaskData, TaskProcessQueue,
 	permissionPromptMessage;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
@@ -77,7 +80,7 @@ private class RouteOutputSession : GatedSubmissionSession
 	}
 }
 
-private final class FakeRouteSession : RouteOutputSession, PermissionPromptSession, LiveTurnSession
+private class FakeRouteSession : RouteOutputSession, PermissionPromptSession, LiveTurnSession
 {
 	Promise!string delegate(PermissionPrompt, PermissionEscalation) requestPermission;
 	ToolCallRuling delegate(ToolPermissionRequest) preToolUse;
@@ -160,6 +163,18 @@ private final class FakeRouteSession : RouteOutputSession, PermissionPromptSessi
 	}
 }
 
+private final class NativeHistoryTestRoute : FakeRouteSession, NativeHistoryMutationSession
+{
+	bool treeIdle = true;
+
+	this(RouteTestOwner owner) { super(owner); }
+	@property bool nativeHistoryIdle() { return true; }
+	@property bool nativeHistoryTreeIdle() { return treeIdle; }
+	@property bool preservesPreUndoHistory() { return true; }
+	@property void onNativeHistoryIdleChanged(void delegate()) {}
+	@property void onNativeUndoScopeChanged(void delegate()) {}
+}
+
 private enum OwnerKind { interactive, codex, unallocatedPool }
 
 private final class VirtualRouteHistoryFixture
@@ -176,7 +191,7 @@ private final class VirtualRouteHistoryFixture
 	Promise!DriverHistory[] reads;
 	size_t before;
 
-	this(string root, OwnerKind ownerKind = OwnerKind.interactive, string ownerPermissionPolicy = null)
+	this(string root, OwnerKind ownerKind = OwnerKind.interactive, string ownerPermissionPolicy = null, bool nativeHistory = false)
 	{
 		base = new GatedSubmissionFixture(":memory:", root,
 			(int id, HistoryAccess access) {
@@ -212,7 +227,7 @@ private final class VirtualRouteHistoryFixture
 		pipeline.host_.publishTaskSnapshot = (int) {};
 		pipeline.host_.resourceFeedActivity = (int) {};
 		// Keep the socket subscribed so it observes the installed generation.
-		pipeline.host_.resourceHistoryInvalidated = (int id, scope Client[]) {
+		pipeline.host_.resourceHistoryInvalidated = (int id, scope Client[], TaskReloadReason, string) {
 			if (id == tid)
 				syncSubscriptionGeneration();
 		};
@@ -265,7 +280,7 @@ private final class VirtualRouteHistoryFixture
 		sessionConfig.permissions.policy = ownerPermissionPolicy;
 		app.taskSessionRunner.installResourceTestOwner(owner, ownerSession, agent,
 			NativeHistoryProfile(agent.driver, codex ? null : root), sessionConfig);
-		route = new FakeRouteSession(ownerSession);
+		route = nativeHistory ? new NativeHistoryTestRoute(ownerSession) : new FakeRouteSession(ownerSession);
 		app.taskSessionRunner.registerResourceSession(owner, tid, route);
 		if (!codex)
 			assert(pipeline.resolveResource(tid).requireAccess().isDriverServed);
@@ -761,6 +776,44 @@ unittest
 	auto end = jsonParse!TaskHistoryEndMessage(f.frames[3]);
 	assert(end.type == "task_history_end" && end.tid == f.task.tid);
 	f.assertReceipt(f.frames[4], 0);
+}
+
+@("A virtual history undo reload sends its anchor to a subscribed client")
+unittest
+{
+
+	auto scratch = TestDir("vr");
+	auto f = new VirtualRouteHistoryFixture(scratch.path);
+	scope (exit) f.close();
+	f.pipeline.whenHistoryLoaded(f.task.tid, () {});
+	f.reads[0].fulfill(DriverHistory.init);
+	drainNextTicks();
+
+	f.pipeline.host_.resourceHistoryInvalidated = &f.base.app.publishResourceHistoryReset;
+	f.before = f.base.socket.sent.length;
+	f.pipeline.resourceHistoryUndone(f.task.tid, "before:prompt");
+	drainNextTicks();
+	auto reloads = f.publications("task_reload");
+	assert(reloads.length == 1);
+	auto message = jsonParse!TaskReloadMessage(reloads[0]);
+	assert(message.tid == f.task.tid && message.reason == TaskReloadReason.undo);
+	assert(message.undo_anchor == "before:prompt");
+}
+
+@("History operations distinguish ready, subtree-busy and detached virtual routes")
+unittest
+{
+	auto scratch = TestDir("vr");
+	auto f = new VirtualRouteHistoryFixture(scratch.path, nativeHistory: true);
+	scope (exit) f.close();
+	auto publisher = f.base.app.historyOperationsPublisher;
+	assert(publisher.nativeSessionState(f.task.tid) == NativeSessionState.liveReady);
+
+	(cast(NativeHistoryTestRoute) f.route).treeIdle = false;
+	assert(publisher.nativeSessionState(f.task.tid) == NativeSessionState.liveSubtreeBusy);
+
+	f.route.detach();
+	assert(publisher.nativeSessionState(f.task.tid) == NativeSessionState.liveBusy);
 }
 
 @("An attached interactive route admits send, draft and respond")

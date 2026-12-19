@@ -327,6 +327,8 @@ interface McpStatusSession : AgentSession
 interface NativeHistoryMutationSession : AgentSession
 {
 	@property bool nativeHistoryIdle();
+	@property bool nativeHistoryTreeIdle();
+	@property bool preservesPreUndoHistory();
 	@property void onNativeHistoryIdleChanged(void delegate() callback);
 	@property void onNativeUndoScopeChanged(void delegate() callback);
 }

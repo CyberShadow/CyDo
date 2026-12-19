@@ -1,5 +1,7 @@
 module cydo.web.history_delivery_test;
 
+import cydo.protocol : TaskReloadReason;
+
 version (unittest):
 
 import std.algorithm : canFind;
@@ -421,7 +423,7 @@ unittest
 unittest
 {
 	import ae.net.asockets : DisconnectType;
-	import cydo.protocol : TaskReloadMessage, TaskReloadReason;
+	import cydo.protocol : TaskReloadMessage;
 	import cydo.web.client_hub : ClientHub, addTestClient;
 
 	auto fixture = new DriverHistoryPipelineFixture;
@@ -623,7 +625,7 @@ unittest
 		tabs.assertReply(f.tid, tabs.survivor.sent, []);
 		tabs.survivor.sent = null;
 		auto reload = resourceHistoryReloadFrame(f.tid);
-		pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply) {
+		pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply, TaskReloadReason, string) {
 			tabs.hub.unsubscribeAll(tid);
 			tabs.hub.broadcast(reload, awaitingReply);
 		};
@@ -717,7 +719,7 @@ unittest
 		getTask: (int) => &task,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(
 			HistoryAccess(agent, profile, "session", path, target)),
-		resourceHistoryInvalidated: (int tid, Client[]) => hub.unsubscribeAll(tid),
+		resourceHistoryInvalidated: (int tid, Client[], TaskReloadReason, string) => hub.unsubscribeAll(tid),
 		injectAgentNameIntoSessionInit: (string event, string) => event,
 		broadcastHistoryOperations: (int) {},
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
@@ -783,7 +785,7 @@ unittest
 	}
 	assert(f.activity == 0);
 	auto reload = resourceHistoryReloadFrame(f.tid);
-	pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply) {
+	pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply, TaskReloadReason, string) {
 		tabs.hub.unsubscribeAll(tid);
 		tabs.hub.broadcast(reload, awaitingReply);
 	};
@@ -857,7 +859,7 @@ unittest
 		}
 		pipeline.host_.resolveTaskHistory = (int) => resolution;
 		auto reload = resourceHistoryReloadFrame(f.tid);
-		pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply) {
+		pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply, TaskReloadReason, string) {
 			tabs.hub.unsubscribeAll(tid);
 			tabs.hub.broadcast(reload, awaitingReply);
 		};
@@ -893,7 +895,7 @@ unittest
 	tabs.assertReply(f.tid, tabs.survivor.sent, []);
 	tabs.survivor.sent = null;
 	auto reload = resourceHistoryReloadFrame(f.tid);
-	pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply) {
+	pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply, TaskReloadReason, string) {
 		tabs.hub.unsubscribeAll(tid);
 		tabs.hub.broadcast(reload, awaitingReply);
 	};
@@ -917,7 +919,7 @@ unittest
 
 version (unittest) private string resourceHistoryReloadFrame(int tid)
 {
-	import cydo.protocol : TaskReloadMessage, TaskReloadReason;
+	import cydo.protocol : TaskReloadMessage;
 
 	return toJson(TaskReloadMessage("task_reload", tid, TaskReloadReason.history_lineage));
 }
@@ -925,7 +927,7 @@ version (unittest) private string resourceHistoryReloadFrame(int tid)
 version (unittest) private void wireProvisionalResourceReload(DriverHistoryPipelineFixture f,
 	ResourceHistoryTabs tabs)
 {
-	f.pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply) {
+	f.pipeline.host_.resourceHistoryInvalidated = (int tid, Client[] awaitingReply, TaskReloadReason, string) {
 		assert(tid == f.tid);
 		assert(f.task.history.isLoaded && !f.task.history.needsResourceRecheck);
 		tabs.hub.unsubscribeAll(tid);

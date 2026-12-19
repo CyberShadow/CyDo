@@ -1390,6 +1390,9 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 
 	private bool busy() const { return core.runOpen || manualCompactionInProgress; }
 
+	@property bool nativeHistoryTreeIdle() { return nativeHistoryIdle; }
+	@property bool preservesPreUndoHistory() { return false; }
+
 	@property bool nativeHistoryIdle()
 	{
 		return sessionReady_ && !inputClosed && nativeUndoScopeBound && !busy;

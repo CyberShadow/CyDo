@@ -33,7 +33,7 @@ import cydo.agent.drivers.claude_branches : ClaudeRewindMarker, claudeRewindMark
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
 import cydo.protocol.references : EventKind;
-import cydo.protocol : CydoMeta, HistoryOutlineEntry, ResumePoint, TaskHistoryResumeMessage, TaskStateMessage;
+import cydo.protocol : CydoMeta, HistoryOutlineEntry, TaskReloadReason, ResumePoint, TaskHistoryResumeMessage, TaskStateMessage;
 import cydo.foundation.server_epoch : serverEpoch;
 import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskEventEnvelope, TaskResourceKind,
 	EventPatchEvent, TaskEventSeqEnvelope, TranslatedEvent,
@@ -83,7 +83,7 @@ struct HistoryEventPipelineHost
 	void delegate(Client, Data) sendTo;
 	bool delegate(Client) clientConnected;
 	TaskData* delegate(int tid) getTask;
-	void delegate(int tid, scope Client[] awaitingReply) resourceHistoryInvalidated;
+	void delegate(int tid, scope Client[] awaitingReply, TaskReloadReason reason, string undoAnchor) resourceHistoryInvalidated;
 	void delegate(Client ws, int tid) reloadResourceSubscriber;
 	void delegate(int tid) publishTaskSnapshot;
 	TaskHistoryResolution delegate(int tid) resolveTaskHistory;
@@ -339,7 +339,8 @@ class HistoryEventPipeline
 			settled();
 	}
 
-	TaskHistoryResolution resolveResource(int tid, bool invalidate = false)
+	TaskHistoryResolution resolveResource(int tid, bool invalidate = false,
+		TaskReloadReason reason = TaskReloadReason.history_lineage, string undoAnchor = null)
 	{
 		auto task = host_.getTask(tid);
 		assert(task.resource.isVirtual);
@@ -360,7 +361,7 @@ class HistoryEventPipeline
 			!resolution.matchesResourceHistory(task.history.resourceResolution))
 			reloaded = resetResourceHistory(task, resolution);
 		if (reloaded)
-			host_.resourceHistoryInvalidated(tid, null);
+			host_.resourceHistoryInvalidated(tid, null, reason, undoAnchor);
 		else if (changed)
 			host_.publishTaskSnapshot(tid);
 		return resolution;
@@ -808,7 +809,7 @@ class HistoryEventPipeline
 			// The queued replies settle before their sockets receive any reload.
 			foreach (ws; requesters.byKey)
 				queue.deferredResourceReloads[ws] = true;
-			host_.resourceHistoryInvalidated(tid, requesters.keys);
+			host_.resourceHistoryInvalidated(tid, requesters.keys, TaskReloadReason.history_lineage, null);
 			return;
 		}
 
@@ -2056,6 +2057,11 @@ class HistoryEventPipeline
 		auto task = host_.getTask(tid);
 		if (task.history.isLoaded || tid in resourceLoads_)
 			resolveResource(tid, invalidate: true);
+	}
+
+	void resourceHistoryUndone(int tid, string undoAnchor)
+	{
+		resolveResource(tid, true, TaskReloadReason.undo, undoAnchor);
 	}
 
 	version (unittest)
@@ -4155,7 +4161,7 @@ unittest
 	f.pipeline.host_.publishTaskSnapshot = (int) {
 		publications ~= f.task.resourceMissing;
 	};
-	f.pipeline.host_.resourceHistoryInvalidated = (int, Client[]) {
+	f.pipeline.host_.resourceHistoryInvalidated = (int, Client[], TaskReloadReason, string) {
 		invalidations ~= f.task.resourceMissing;
 	};
 
@@ -4179,7 +4185,7 @@ unittest
 	auto f = new DriverHistoryPipelineFixture(true);
 	bool[] publications;
 	f.pipeline.host_.publishTaskSnapshot = (int) { publications ~= f.task.resourceMissing; };
-	f.pipeline.host_.resourceHistoryInvalidated = (int, Client[]) {};
+	f.pipeline.host_.resourceHistoryInvalidated = (int, Client[], TaskReloadReason, string) {};
 
 	int replies;
 	f.pipeline.whenHistoryLoaded(f.tid, () { replies++; });
@@ -4401,7 +4407,7 @@ unittest
 		}
 		return event;
 	};
-	pipeline.host_.resourceHistoryInvalidated = (int, Client[]) {};
+	pipeline.host_.resourceHistoryInvalidated = (int, Client[], TaskReloadReason, string) {};
 	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (Client, int, Nullable!HistoryOperations, ulong generation) {};
 	pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string body) {
@@ -4447,7 +4453,7 @@ unittest
 
 	auto f = new DriverHistoryPipelineFixture(true);
 	auto pipeline = f.pipeline;
-	pipeline.host_.resourceHistoryInvalidated = (int, Client[]) {};
+	pipeline.host_.resourceHistoryInvalidated = (int, Client[], TaskReloadReason, string) {};
 	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
@@ -6376,7 +6382,7 @@ version (unittest) package(cydo) final class ResourceFeedPipelineFixture
 			subscribers: (int) => cast(Client[]) null,
 			getTask: (int id) => id == tid ? &task : null,
 			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
-			resourceHistoryInvalidated: (int, Client[]) { invalidations++; },
+			resourceHistoryInvalidated: (int, Client[], TaskReloadReason, string) { invalidations++; },
 			injectAgentNameIntoSessionInit: (string event, string) => event,
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			historyOperations: (int, Agent) => HistoryOperations.init,
@@ -7574,7 +7580,7 @@ unittest
 	auto f = new DriverHistoryPipelineFixture(true);
 	auto pipeline = f.pipeline;
 	pipeline.host_.resourceFeedActivity = (int) {};
-	pipeline.host_.resourceHistoryInvalidated = (int, Client[]) {
+	pipeline.host_.resourceHistoryInvalidated = (int, Client[], TaskReloadReason, string) {
 		assert(0, "A loaded prefix must survive attachment and an observed run");
 	};
 	pipeline.whenHistoryLoaded(f.tid, () {});
@@ -7609,7 +7615,7 @@ unittest
 	auto f = new DriverHistoryPipelineFixture(true);
 	auto pipeline = f.pipeline;
 	int reloads;
-	pipeline.host_.resourceHistoryInvalidated = (int tid, Client[]) {
+	pipeline.host_.resourceHistoryInvalidated = (int tid, Client[], TaskReloadReason, string) {
 		assert(tid == f.tid);
 		reloads++;
 		pipeline.whenHistoryLoaded(tid, () {});
@@ -7633,7 +7639,7 @@ unittest
 	auto f = new DriverHistoryPipelineFixture(true);
 	auto pipeline = f.pipeline;
 	int resets;
-	pipeline.host_.resourceHistoryInvalidated = (int tid, Client[]) {
+	pipeline.host_.resourceHistoryInvalidated = (int tid, Client[], TaskReloadReason, string) {
 		assert(tid == f.tid);
 		resets++;
 		pipeline.whenHistoryLoaded(tid, () {});

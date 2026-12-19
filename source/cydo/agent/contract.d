@@ -56,9 +56,9 @@ struct FileRewind
 
 unittest
 {
-	assert(FileRevertPreview(Nullable!(string[])(["/work/empty.txt"]), 0, 0).changesFiles());
-	assert(!FileRevertPreview(Nullable!(string[])([]), 1, 1).changesFiles());
-	assert(FileRevertPreview(Nullable!(string[]).init, 0, 1).changesFiles());
+	assert(FileRevertPreview(Nullable!(string[])(["/work/empty.txt"]), Nullable!uint(0), Nullable!uint(0)).changesFiles());
+	assert(!FileRevertPreview(Nullable!(string[])([]), Nullable!uint(1), Nullable!uint(1)).changesFiles());
+	assert(FileRevertPreview(Nullable!(string[]).init, Nullable!uint(0), Nullable!uint(1)).changesFiles());
 	assert(!FileRevertPreview.init.changesFiles());
 }
 

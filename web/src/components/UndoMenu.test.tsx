@@ -350,6 +350,32 @@ describe("UndoMenu", () => {
     expect(menu.querySelector(".undo-menu-files")).toBeNull();
   });
 
+  it("requires conversation undo when the agent couples file and conversation revert", () => {
+    const { items, onSelect } = renderMenu({
+      ...filePreview,
+      filesRequireConversation: true,
+    });
+
+    expect(
+      items.map(
+        (item) => item.getAttribute("aria-label") ?? item.textContent.trim(),
+      ),
+    ).toEqual(["Undo conversation", "Undo conversation + files"]);
+    items[1]!.click();
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(true, true);
+  });
+
+  it("lists changed paths without a diffstat when line counts are absent", () => {
+    const { menu } = renderMenu({
+      ...filePreview,
+      fileChanges: { files: [longPath], failedBackup: 0 },
+    });
+
+    expect(menu.querySelector("li")?.textContent.trim()).toBe(longPath);
+    expect(menu.querySelector(".diffstat-added")).toBeNull();
+    expect(menu.querySelector(".diffstat-removed")).toBeNull();
+  });
+
   it("previews the changed paths and line counts", () => {
     const { menu } = renderMenu(filePreview);
 

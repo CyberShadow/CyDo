@@ -387,7 +387,8 @@ struct TaskSessionLaunch
 bool undoRequiresHistoryChild(const ref TaskData task, AgentSession session)
 {
 	auto native = cast(NativeHistoryMutationSession) session;
-	return native is null || !native.nativeHistoryIdle || task.nativeUndoBlocksDelivery;
+	return native is null || !native.nativeHistoryIdle || native.preservesPreUndoHistory
+		|| task.nativeUndoBlocksDelivery;
 }
 
 enum TaskAction
@@ -1622,8 +1623,11 @@ class TaskSessionRunner
 		}
 
 		bool inPlace = selected.name.state == TaskAgentState.configured
-			&& base.undo && binding !is null && cast(NativeHistoryMutationSession) binding.session !is null
-			&& !undoRequiresHistoryChild(task, writableSession(task.tid));
+			&& base.undo && binding !is null
+			&& (task.resource.isVirtual
+				? !undoRequiresHistoryChild(task, route)
+				: cast(NativeHistoryMutationSession) binding.session !is null
+					&& !undoRequiresHistoryChild(task, writableSession(task.tid)));
 		HistoryOperationLaunchContext child;
 		string destinationFailure = sourceFailure;
 		if (selected.name.state == TaskAgentState.configured && destinationFailure.length == 0

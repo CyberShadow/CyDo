@@ -3751,7 +3751,7 @@ unittest
 	auto undoPreview = UndoPreviewMessage("undo_preview", 7, "preview-7", 3, UndoCountUnit.history_entries, true, "3 anchor");
 	assert(toJson(undoPreview)
 		== `{"type":"undo_preview","tid":7,"correlation_id":"preview-7","messages_removed":3,"count_unit":"history_entries","can_revert_files":true,"scope":"3 anchor"}`);
-	undoPreview.file_changes = FileRevertPreview(Nullable!(string[])(["/work/file.txt"]), 1, 2);
+	undoPreview.file_changes = FileRevertPreview(Nullable!(string[])(["/work/file.txt"]), Nullable!uint(1), Nullable!uint(2));
 	assert(toJson(undoPreview)
 		== `{"type":"undo_preview","tid":7,"correlation_id":"preview-7","messages_removed":3,"count_unit":"history_entries","can_revert_files":true,"scope":"3 anchor",`
 		~ `"file_changes":{"files_changed":["/work/file.txt"],"insertions":1,"deletions":2}}`);

@@ -3803,7 +3803,8 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 				auto response = jsonParse!Response(fragment.json);
 				return response.canRewind
 					? Nullable!FileRevertPreview(FileRevertPreview(
-						response.filesChanged, response.insertions, response.deletions, response.skippedForFailedBackup))
+						response.filesChanged, Nullable!uint(response.insertions), Nullable!uint(response.deletions),
+						response.skippedForFailedBackup))
 					: Nullable!FileRevertPreview.init;
 			});
 	}

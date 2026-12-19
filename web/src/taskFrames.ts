@@ -525,12 +525,13 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         scope: msg.scope,
         messagesRemoved: msg.messages_removed,
         canRevertFiles: msg.can_revert_files,
+        filesRequireConversation: msg.files_require_conversation,
         retainsPrompt: task.undoPending.retainsPrompt,
         fileChanges: msg.file_changes
           ? {
               files: msg.file_changes.files_changed ?? undefined,
-              insertions: msg.file_changes.insertions,
-              deletions: msg.file_changes.deletions,
+              insertions: msg.file_changes.insertions ?? undefined,
+              deletions: msg.file_changes.deletions ?? undefined,
               failedBackup: msg.file_changes.failed_backup_files ?? 0,
             }
           : undefined,

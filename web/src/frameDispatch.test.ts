@@ -154,6 +154,20 @@ describe("task state snapshots", () => {
       },
     );
   });
+
+  it.each([
+    null,
+    { fork: { user: "jsonl" }, undo: {} },
+    {
+      fork: { user: "opencode_native" },
+      undo: { agent_turn: "opencode_native" },
+    },
+  ])("dispatches valid history operations %j", (historyOperations) => {
+    const callbacks = handlers();
+    const frame = { ...snapshot, history_operations: historyOperations };
+    dispatchServerFrame(frame, callbacks);
+    expect(callbacks.onControlMessage).toHaveBeenCalledWith(frame);
+  });
 });
 
 describe.each([

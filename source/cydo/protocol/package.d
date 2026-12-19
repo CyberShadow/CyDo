@@ -2450,6 +2450,8 @@ struct UndoPreviewMessage
 	@WireSemantics(`Echo a nonempty scope as expected_scope for a scope-checked confirmation. An empty scope cannot authorize the operation.`)
 	@JSONName("scope") string scope_;
 	@JSONOptional Nullable!FileRevertPreview file_changes;
+	@WireSemantics("When true, files can only be reverted together with the conversation.")
+	@JSONOptional bool files_require_conversation;
 }
 
 struct UndoResultMessage
@@ -2685,6 +2687,8 @@ enum HistoryOperationMechanism
 	none, jsonl, codex_native, claude_native,
 	@WireSemantics("Uses Copilot's persisted SDK history for fork and conversation undo. Undo previews count history entries.")
 	copilot_native,
+	@WireSemantics("Forks and undoes through OpenCode's native fork and revert. Undo previews count history entries.")
+	opencode_native,
 }
 
 struct HistoryOperationKinds
@@ -2741,8 +2745,10 @@ struct FileRevertPreview
 {
 	@WireSemantics(`Absent when the agent reports counts only.`)
 	@JSONOptional Nullable!(string[]) files_changed;
-	uint insertions;
-	uint deletions;
+	@WireSemantics("Absent when the agent reports paths only.")
+	@JSONOptional Nullable!uint insertions;
+	@WireSemantics("Absent when the agent reports paths only.")
+	@JSONOptional Nullable!uint deletions;
 
 	@WireSemantics(`Files the rewind would leave as they are because a backup failed. They are not in files_changed. Absent when there are none.`)
 	@JSONOptional uint failed_backup_files;
@@ -2750,7 +2756,7 @@ struct FileRevertPreview
 	/// Whether the rewind would change anything.
 	bool changesFiles() const
 	{
-		return files_changed.isNull ? insertions + deletions > 0 : files_changed.get.length > 0;
+		return files_changed.isNull ? insertions.get(0) > 0 || deletions.get(0) > 0 : files_changed.get.length > 0;
 	}
 }
 
