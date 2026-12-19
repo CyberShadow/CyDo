@@ -20,6 +20,14 @@ export function taskAgentChoices(
   );
 }
 
+/** Picker options: hidden entries are never offered; `selected` stays listed so the current value renders. */
+export function pickerAgents(
+  agents: readonly AgentInfoEntry[],
+  selected?: string,
+) {
+  return agents.filter((agent) => !agent.hidden || agent.name === selected);
+}
+
 export interface SavedAgentSelection {
   name: string;
   agent?: AgentInfoEntry;
@@ -85,12 +93,13 @@ export function AgentPicker({
     !selectedIsListed && (!savedSelection || !selected)
       ? unlistedSelection
       : undefined;
-  if (agents.length === 0 && !placeholder && unlistedLabel === undefined)
-    return null;
   const value =
     selectedIsListed || unlistedLabel !== undefined
       ? selected
       : (savedSelection?.name ?? selected);
+  const options = pickerAgents(agents, value);
+  if (options.length === 0 && !placeholder && unlistedLabel === undefined)
+    return null;
   const selectedAgent = agents.find((agent) => agent.name === value);
   const selectedPool = selectedAgent?.pool_members.length
     ? selectedAgent
@@ -121,13 +130,13 @@ export function AgentPicker({
             {placeholder.label}
           </option>
         )}
-        {agents.map((agent) => {
+        {options.map((agent) => {
           const label = agentOptionLabel(agent, showConfiguredName);
           return (
             <option
               key={agent.name}
               value={agent.name}
-              disabled={agent.availability !== "available"}
+              disabled={agent.availability !== "available" || agent.hidden}
               title={
                 agent.unavailable_reason ??
                 (agent.pool_members.length ? label : undefined)

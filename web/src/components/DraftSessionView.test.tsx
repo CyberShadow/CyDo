@@ -826,6 +826,133 @@ describe("DraftSessionView draft availability", () => {
     );
   });
 
+  it.each([
+    "visible",
+    "hidden pool",
+    "hidden unavailable",
+    "sole hidden",
+  ] as const)(
+    "keeps hidden entries out of draft choices (entry-point default: %s)",
+    (kind) => {
+      const defaultHidden = kind !== "visible";
+      const pool = kind === "hidden pool";
+      const unavailable = kind === "hidden unavailable";
+      const soleHidden = kind === "sole hidden";
+      const reason = "codex was not found";
+      const label =
+        "Default Codex" +
+        (pool ? " — pool of 2" : unavailable ? " (not installed)" : "");
+      mount(
+        {
+          ...settingsDraft(),
+          remoteTid: soleHidden ? settingsDraft().remoteTid : null,
+        },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        soleHidden ? ["codex"] : undefined,
+        undefined,
+        false,
+        soleHidden ? "codex" : undefined,
+        agents.map((entry) =>
+          entry.name === "codex"
+            ? {
+                ...entry,
+                hidden: defaultHidden,
+                display_name: "Default Codex",
+                pool_members: pool ? ["codex-alternate", "codex"] : [],
+                availability: unavailable ? "not_installed" : "available",
+                unavailable_reason: unavailable ? reason : undefined,
+              }
+            : { ...entry, hidden: !defaultHidden && entry.name === "claude" },
+        ),
+      );
+
+      const picker = controls().agentPicker!;
+      expect([...picker.options].map(({ value }) => value)).toEqual(
+        defaultHidden && !soleHidden ? ["codex", "claude"] : ["codex"],
+      );
+      expect(picker.selectedOptions[0]).toMatchObject({
+        value: "codex",
+        textContent: label,
+        disabled: defaultHidden,
+      });
+      expect(picker.disabled).toBe(!defaultHidden || soleHidden);
+      if (pool) {
+        expect(picker.title).toBe(label);
+        expect(picker.selectedOptions[0]?.title).toBe(label);
+        expect(
+          container.querySelector(".agent-picker-pool-status")?.textContent,
+        ).toBe("Pool of 2 · assigned at first message");
+      }
+      if (unavailable) {
+        expect(picker.selectedOptions[0]?.title).toBe(reason);
+        expect(
+          container.querySelector(".agent-picker-unavailable-reason")
+            ?.textContent,
+        ).toBe(reason);
+      }
+    },
+  );
+
+  it.each([
+    {
+      entry: agentInfoEntry({
+        name: "review",
+        driver: "codex",
+        availability: "available",
+        pool_members: ["codex", "codex-alternate"],
+      }),
+      label: "review — pool of 2 (not allowed)",
+    },
+    {
+      entry: agentInfoEntry({
+        name: "codex-broken",
+        driver: "codex",
+        availability: "not_installed",
+        unavailable_reason: "codex was not found",
+      }),
+      label: "codex-broken (not installed) (not allowed)",
+    },
+  ])(
+    "omits picker metadata for a disallowed saved agent ($entry.name)",
+    ({ entry, label }) => {
+      const draft = settingsDraft();
+      mount(
+        {
+          ...draft,
+          agent: entry.name,
+          serverSettings: { ...draft.serverSettings, agent: entry.name },
+          usesStoppedSelection: true,
+        },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "codex",
+        ["codex"],
+        undefined,
+        false,
+        entry.name,
+        [...agents, entry],
+      );
+
+      const picker = controls().agentPicker!;
+      expect(picker.selectedOptions[0]).toMatchObject({
+        value: entry.name,
+        textContent: label,
+        title: "",
+      });
+      expect(picker.title).toBe("");
+      expect(container.querySelector(".agent-picker-pool-status")).toBeNull();
+      expect(
+        container.querySelector(".agent-picker-unavailable-reason"),
+      ).toBeNull();
+    },
+  );
+
   it("uses the saved task type policy after a recovered stopped draft is retargeted", () => {
     const draft: DraftViewSnapshot = {
       ...settingsDraft(),
@@ -869,6 +996,7 @@ describe("DraftSessionView draft availability", () => {
         disabled,
       })),
     ).toEqual([{ value: "codex", textContent: "codex", disabled: true }]);
+    expect(agentPicker!.disabled).toBe(false);
     expect(container.textContent).not.toContain("not allowed");
   });
 

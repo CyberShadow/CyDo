@@ -111,6 +111,7 @@ workspaces: {}
 ## Purpose: Selects the default agent for this workspace.
 ## Type: Configured agent name string.
 ## Default: Inherits the global selection.
+## Notes: The default must be visible in agent pickers.
 # workspaces:
 #   example-project:
 #     root: ~/work/example-project
@@ -769,6 +770,8 @@ workspaces: {}
 ## in `default_agent`, in a task type's `agent:`, or when selecting an agent
 ## for a new task. CyDo chooses a member at the task's first session start.
 ## The task keeps that member for subsequent sessions.
+## Set hidden: true alongside pool: to hide the pool from agent pickers.
+## A hidden pool can still be selected by a task type's agent field.
 ##
 ## Use the pool name in workspace and task type `allowed_agents` lists to
 ## permit choosing the pool. To allow choosing a member directly, list that
@@ -862,6 +865,15 @@ workspaces: {}
 # agents:
 #   claude-auto:
 #     driver: claude
+
+## hidden
+## Purpose: Excludes the agent from agent pickers.
+## Type: Boolean.
+## Default: false.
+## Notes: Hidden agents remain valid in pools, task types, and allowed_agents.
+# agents:
+#   codex:
+#     hidden: true
 
 ## display_name
 ## Purpose: Supplies the label shown in the UI.
@@ -1019,6 +1031,7 @@ workspaces: {}
 #       turns: 1
 #       timespan: {minutes: 20}
 #     native_titles: true
+#     hidden: true
 #   codex:
 #     display_name: Codex
 #   custom-codex:
@@ -1028,6 +1041,7 @@ workspaces: {}
 #     # Override it in ~/.config/cydo/defs/ or a project's .cydo/defs/.
 #     # An empty file keeps Codex's stock prompt.
 #     display_name: Custom Codex
+#     hidden: false
 #     sandbox:
 #       limits:
 #         memory: {max: 8G, high: infinity}
@@ -1112,7 +1126,8 @@ workspaces: {}
 ## Type: Configured agent name string.
 ## Default: Uses the entry named claude, or the sole Claude-driver entry.
 ##   With no claude key and zero or multiple Claude entries, set this field.
-## Notes: Explicit names must resolve to a configured agent.
+## Notes: The default must resolve to a configured agent or pool that is visible
+##   in agent pickers. If the implicit default is hidden, set a visible default.
 # default_agent: claude
 
 ## default_task_type

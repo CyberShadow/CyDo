@@ -2260,6 +2260,8 @@ struct AgentInfoEntry
 	ModelChoice[] models;
 	string[] pool_members;
 	@JSONOptional Nullable!PoolStrategy pool_strategy;
+	@WireSemantics("Excluded from agent pickers. A hidden agent or pool remains valid as a task's current agent, a pool member, a task type's agent and in allowed_agents.")
+	bool hidden;
 }
 
 struct AgentsListMessage

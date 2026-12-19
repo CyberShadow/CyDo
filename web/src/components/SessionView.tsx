@@ -81,6 +81,7 @@ import { SessionConfig } from "./SessionConfig";
 import {
   AgentPicker,
   canReplaceUnavailableAgent,
+  pickerAgents,
   taskAgentChoices,
 } from "./AgentPicker";
 import { AgentDialogForm } from "./AgentDialogForm";
@@ -540,6 +541,10 @@ function SessionViewInner({
       settingsAllowedAgents,
     ],
   );
+  const sameDriverChoices = useMemo(
+    () => pickerAgents(sameDriverAgents),
+    [sameDriverAgents],
+  );
   const showAgentPicker =
     onExistingAgentChange !== undefined &&
     (!boundPoolName || Boolean(task.driver));
@@ -598,7 +603,7 @@ function SessionViewInner({
                 disabled={
                   !agentPolicyReady ||
                   task.alive ||
-                  sameDriverAgents.length === 0 ||
+                  sameDriverChoices.length === 0 ||
                   Boolean(settings?.edit.agent.pending.length)
                 }
                 className="text-input"
@@ -627,6 +632,7 @@ function SessionViewInner({
       task.driver,
       savedSelection,
       sameDriverAgents,
+      sameDriverChoices,
       settings,
       task.alive,
       onExistingAgentChange,
@@ -741,9 +747,9 @@ function SessionViewInner({
                         selected: settings.edit.desiredAgent,
                         disabled:
                           !agentPolicyReady ||
-                          sameDriverAgents.length === 0 ||
-                          (sameDriverAgents.length === 1 &&
-                            sameDriverAgents[0]?.name ===
+                          sameDriverChoices.length === 0 ||
+                          (sameDriverChoices.length === 1 &&
+                            sameDriverChoices[0]?.name ===
                               settings.edit.desiredAgent),
                         savedSelection,
                         onChange: (agentName) => {
@@ -778,6 +784,7 @@ function SessionViewInner({
       fallbackAgentPicker,
       agentPolicyReady,
       sameDriverAgents,
+      sameDriverChoices,
       savedSelection,
       task.alive,
       task.isProcessing,
@@ -1971,6 +1978,7 @@ export function DraftSessionView({
         : agents
       ).filter(({ name }) => allowedAgents?.includes(name))
     : [];
+  const agentChoices = pickerAgents(availableAgents);
   const savedAgentRetained =
     firstSubmissionAccepted &&
     savedAgentName !== undefined &&
@@ -2181,8 +2189,10 @@ export function DraftSessionView({
             disabled={
               configurationDisabled ||
               !policyReady ||
-              (availableAgents.length === 1 &&
-                availableAgents[0]?.name === agentName)
+              (agentChoices.length === 1 &&
+                agentChoices[0]?.name === agentName) ||
+              // Every allowed agent is hidden.
+              (agentChoices.length === 0 && availableAgents.length > 0)
             }
             unlistedSelection={agentPickerLabel}
             savedSelection={savedSelection}

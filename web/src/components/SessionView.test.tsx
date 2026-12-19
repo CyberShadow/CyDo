@@ -2408,6 +2408,135 @@ describe("existing task details", () => {
     expect(infoAgent()).toBeUndefined();
   });
 
+  it.each(["visible", "hidden pool", "hidden unavailable"] as const)(
+    "keeps hidden entries out of task settings choices (current agent: %s)",
+    (kind) => {
+      const currentHidden = kind !== "visible";
+      const pool = kind === "hidden pool";
+      const unavailable = kind === "hidden unavailable";
+      const reason = "claude was not found";
+      const label =
+        "Current Claude (claude)" +
+        (pool ? " — pool of 2" : unavailable ? " (not installed)" : "");
+      const root = roots.create();
+      const current: typeof settingsAgent = {
+        ...settingsAgent,
+        hidden: currentHidden,
+        pool_members: pool ? ["visible", "private"] : [],
+        availability: unavailable ? "not_installed" : "available",
+        unavailable_reason: unavailable ? reason : undefined,
+        display_name: "Current Claude",
+      };
+      const visible = { ...settingsAgent, name: "visible" };
+      const hidden = { ...settingsAgent, name: "private", hidden: true };
+      roots.render(
+        session(
+          {
+            status: "completed",
+            agentName: current.name,
+            configuredDriver: "claude",
+            agentBound: !pool,
+            firstSubmissionAccepted: true,
+          },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          {
+            initiallyOpenSettings: true,
+            settingsAgent: current,
+            settingsAgents: [current, visible, hidden],
+            settingsAllowedAgents: [current.name, visible.name, hidden.name],
+            settings,
+            requestTaskSettings: vi.fn(),
+            onExistingAgentChange: vi.fn(),
+            onExistingOverridesChange: vi.fn(),
+          },
+        ),
+        root,
+      );
+
+      const picker = root.querySelector<HTMLSelectElement>(
+        ".task-settings-field select[id$='-agent']",
+      )!;
+      expect([...picker.options].map(({ value }) => value)).toEqual([
+        current.name,
+        visible.name,
+      ]);
+      expect(picker.disabled).toBe(false);
+      expect(picker.selectedOptions[0]).toMatchObject({
+        value: current.name,
+        textContent: label,
+        disabled: currentHidden,
+      });
+      expect(picker.options[1]?.disabled).toBe(false);
+      if (pool) {
+        expect(picker.title).toBe(label);
+        expect(picker.selectedOptions[0]?.title).toBe(label);
+        expect(
+          root.querySelector(".agent-picker-pool-status")?.textContent,
+        ).toBe("Pool of 2 · assigned at first message");
+      }
+      if (unavailable) {
+        expect(picker.selectedOptions[0]?.title).toBe(reason);
+        expect(
+          root.querySelector(".agent-picker-unavailable-reason")?.textContent,
+        ).toBe(reason);
+      }
+    },
+  );
+
+  it.each([
+    { hidden: true, alternative: false, disabled: true },
+    { hidden: true, alternative: true, disabled: false },
+    { hidden: false, alternative: false, disabled: false },
+  ])(
+    "renders the fallback agent picker (hidden current: $hidden, alternative: $alternative)",
+    ({ hidden, alternative, disabled }) => {
+      const root = roots.create();
+      const current = { ...settingsAgent, hidden };
+      const catalog = alternative
+        ? [current, { ...settingsAgent, name: "visible" }]
+        : [current];
+      const names = catalog.map(({ name }) => name);
+      roots.render(
+        session(
+          {
+            status: "completed",
+            agentName: current.name,
+            configuredDriver: "claude",
+            agentBound: true,
+            firstSubmissionAccepted: true,
+          },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          {
+            initiallyOpenSettings: true,
+            settingsAgent: current,
+            settingsAgents: catalog,
+            settingsAllowedAgents: names,
+            requestTaskSettings: vi.fn(),
+            onExistingAgentChange: vi.fn(),
+            onExistingOverridesChange: vi.fn(),
+          },
+        ),
+        root,
+      );
+
+      const picker = root.querySelector<HTMLSelectElement>(
+        ".task-settings-field select",
+      )!;
+      expect([...picker.options].map(({ value }) => value)).toEqual(names);
+      expect(picker.selectedOptions[0]).toMatchObject({
+        value: current.name,
+        disabled: hidden,
+      });
+      expect(picker.disabled).toBe(disabled);
+    },
+  );
+
   it.each([
     { cached: false, allowed: true, retained: false, suffix: "" },
     { cached: true, allowed: true, retained: false, suffix: "" },
@@ -2471,6 +2600,9 @@ describe("existing task details", () => {
         ".task-settings-field select",
       );
       expect(picker).toMatchObject({ value: pool.name, disabled: false });
+      expect(root.querySelector(".agent-picker-pool-status")).toBeNull();
+      expect(picker!.title).toBe("");
+      expect(picker!.selectedOptions[0]?.title).toBe("");
       const label = cached ? "Review team (review)" : "Review team";
       expect(
         [...picker!.options].map(({ value, textContent, disabled }) => ({

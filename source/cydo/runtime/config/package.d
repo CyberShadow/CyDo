@@ -223,6 +223,7 @@ struct AgentConfig
 	@Optional string display_name;
 	@Optional SetInfo!UsagePollingPeriod usage_polling_period;
 	@Optional SetInfo!bool native_titles;
+	@Optional bool hidden;
 
 	UsagePollingPeriod effectiveUsagePollingPeriod(AgentDriver driver) const
 	{
@@ -246,6 +247,7 @@ struct AgentPoolConfig
 {
 	@Optional string display_name;
 	PoolSpec pool;
+	@Optional bool hidden;
 }
 
 private struct AgentEntry

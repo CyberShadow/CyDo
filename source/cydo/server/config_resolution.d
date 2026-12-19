@@ -78,9 +78,16 @@ void resolveConfig(ref CydoConfig config, Platform platform = currentPlatform)
 			throw new Exception("default_agent references unknown configured agent: "
 				~ config.default_agent);
 		}
+		enforce(!isHiddenAgent(config, config.default_agent),
+			"default_agent references hidden configured agent: " ~ config.default_agent);
 	}
 	else
-		config.default_agent = effectiveDefaultAgentName(config, "", platform);
+	{
+		auto implicitDefault = effectiveDefaultAgentName(config, "", platform);
+		enforce(!isHiddenAgent(config, implicitDefault),
+			"Implicit default agent '" ~ implicitDefault ~ "' is hidden; set default_agent to a visible agent");
+		config.default_agent = implicitDefault;
+	}
 
 	foreach (ref ws; config.workspaces)
 	{
@@ -91,6 +98,9 @@ void resolveConfig(ref CydoConfig config, Platform platform = currentPlatform)
 			throw new Exception("Workspace '" ~ ws.name
 				~ "' default_agent references unknown configured agent: " ~ ws.default_agent);
 		}
+		if (ws.default_agent.length && isHiddenAgent(config, ws.default_agent))
+			throw new Exception("Workspace '" ~ ws.name
+				~ "' default_agent references hidden configured agent: " ~ ws.default_agent);
 		if (!ws.allowed_agents.set)
 			continue;
 		foreach (name; ws.allowed_agents.value)
@@ -109,6 +119,13 @@ void resolveConfig(ref CydoConfig config, Platform platform = currentPlatform)
 
 	if (platform == Platform.windows)
 		validatePlatformSandbox(config, platform);
+}
+
+private bool isHiddenAgent(const ref CydoConfig config, string name)
+{
+	if (auto pool = name in config.agents.pools)
+		return pool.hidden;
+	return config.agents[name].hidden;
 }
 
 private void validatePlatformSandbox(const ref CydoConfig config, Platform platform)
@@ -743,6 +760,60 @@ YAML", "config.yaml");
 
 	assert(config.default_agent == "shared");
 	assert(config.workspaces[0].default_agent == "local-pool");
+}
+
+unittest // Hidden entries remain valid in pool membership and task agent policy.
+{
+	import cydo.agent.resolver : resolveTaskAgentPolicy;
+	import cydo.domain.task_types.definition : TaskTypesFile;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(q"YAML
+workspaces:
+  local: {root: /tmp, allowed_agents: [codex, private-worker]}
+agents:
+  private-worker: {driver: claude, hidden: true}
+  private-pool: {hidden: true, pool: {members: [private-worker], strategy: round_robin}}
+default_agent: codex
+YAML", "config.yaml");
+	resolveConfig(config);
+
+	assert(config.agents["private-worker"].hidden);
+	assert(config.agents.pools["private-pool"].hidden);
+	assert(config.agents.pools["private-pool"].pool.members == ["private-worker"]);
+
+	auto types = parseYamlConfigString!TaskTypesFile(q"YAML
+task_types:
+  review: {agent: private-worker, allowed_agents: [private-worker]}
+YAML", "task-types.yaml");
+	auto policy = resolveTaskAgentPolicy(config, &types.task_types[0], "local");
+	assert(policy.allowed == ["private-worker"]);
+	assert(policy.entryDefault(config, "review") == "private-worker");
+}
+
+unittest // Global, workspace, and implicit defaults must be visible.
+{
+	import std.exception : collectException;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	enum agents = q"YAML
+agents:
+  claude: {hidden: true}
+  private-pool: {hidden: true, pool: {members: [claude], strategy: round_robin}}
+YAML";
+	foreach (example; [
+		["workspaces: {}\ndefault_agent: claude\n", "claude"],
+		["workspaces: {local: {root: /tmp, default_agent: private-pool}}\ndefault_agent: codex\n",
+			"private-pool", "local"],
+		["workspaces: {}\n", "claude", "set default_agent"],
+	])
+	{
+		auto config = parseYamlConfigString!CydoConfig(agents ~ example[0], "config.yaml");
+		auto error = collectException(resolveConfig(config));
+		assert(error !is null, example[0]);
+		foreach (part; ["default_agent", "hidden"] ~ example[1 .. $])
+			assert(error.msg.canFind(part), error.msg);
+	}
 }
 
 unittest // Driver synthesis and the implicit default consider runnable agents only.

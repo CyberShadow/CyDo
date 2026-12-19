@@ -17,6 +17,7 @@ export function agentInfoEntry(
     supports_steering: false,
     models: [],
     pool_members: [],
+    hidden: false,
     ...entry,
   };
 }

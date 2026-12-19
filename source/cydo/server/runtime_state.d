@@ -497,6 +497,7 @@ final class RuntimeState
 				a.supportsLiveModelChange,
 				a.supportsSteering,
 				models,
+				hidden: ac.hidden,
 			);
 		}
 		foreach (name, ref pool; config.agents.pools)
@@ -535,6 +536,7 @@ final class RuntimeState
 				models,
 				members,
 				Nullable!PoolStrategy(pool.pool.strategy),
+				pool.hidden,
 			);
 		}
 
@@ -620,6 +622,34 @@ unittest
 	auto pool = entries.find!(entry => entry.name == "rotation").front;
 	assert(pool.availability == AgentAvailability.unavailable);
 	assert(pool.unavailable_reason == "blocked: " ~ reason);
+}
+
+@("Agent snapshots preserve hidden flags on agents and pools")
+unittest
+{
+	import std.algorithm : canFind, filter, map, sort;
+	import std.array : array;
+	import cydo.foundation.testing : TestDir;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+	import cydo.server.config_resolution : resolveConfig;
+
+	auto scratch = TestDir("hidden-agents");
+	auto state = new RuntimeState(scratch.path, RuntimeStateHost());
+	state.config = parseYamlConfigString!CydoConfig(q"YAML
+workspaces: {}
+agents:
+  claude: {}
+  private-worker: {driver: claude, hidden: true}
+  shared: {pool: {members: [claude], strategy: round_robin}}
+  private-pool: {hidden: true, pool: {members: [private-worker], strategy: round_robin}}
+YAML", "config.yaml");
+	resolveConfig(state.config);
+
+	auto entries = state.snapshotAgentEntries();
+	assert(entries.filter!(entry => entry.hidden).map!(entry => entry.name).array.sort.release
+		== ["private-pool", "private-worker"]);
+	assert(entries.canFind!(entry => entry.name == "claude" && !entry.hidden));
+	assert(entries.canFind!(entry => entry.name == "shared" && !entry.hidden));
 }
 
 unittest // Configured agent lookups cache successful results and honor adoption.
