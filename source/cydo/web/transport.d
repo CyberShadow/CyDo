@@ -599,12 +599,25 @@ class TransportAdapter
 			ws.handleReadData = (Data data) {
 				ws.disconnect("Unexpected data on attention feed", DisconnectType.requested);
 			};
-		else ws.handleReadData = (Data data) {
-			if (!session.isNull)
-				auth_.touch(ws);
-			auto text = cast(string) data.toGC();
-			websocketCallbacks_.onMessage(client, text);
-		};
+		else
+		{
+			auto peer = conn.remoteAddressStr(null);
+			ws.handleReadData = (Data data) {
+				if (!session.isNull)
+					auth_.touch(ws);
+				auto text = cast(string) data.toGC();
+				try
+					websocketCallbacks_.onMessage(client, text);
+				catch (Exception e)
+				{
+					import std.algorithm : min;
+
+					warningf("Invalid WebSocket request from %s (first 512 bytes): %s\n%s",
+						peer, text[0 .. min(text.length, 512)], e.toString());
+					ws.disconnect("Invalid WebSocket request", DisconnectType.error);
+				}
+			};
+		}
 		ws.handleDisconnect = (string reason, DisconnectType type) {
 			if (!session.isNull)
 				auth_.unregister(ws);
@@ -1622,6 +1635,7 @@ version (unittest) package(cydo) struct WebSocketTestObserver
 	ClientHub hub;
 	void delegate(Client ws, string frontendBuildId) onAccepted;
 	void delegate(Client ws, string reason, DisconnectType type) onDisconnected;
+	void delegate(Client ws, string text) onMessage;
 }
 
 version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
@@ -1632,13 +1646,14 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	bool webSocketUpgrade = false, string webSocketPayload = null,
 	PerMessageDeflate deflateMode = PerMessageDeflate.negotiate,
 	WebSocketTestObserver observer = WebSocketTestObserver.init, int* acceptedFocusTid = null,
-	RawSourceLookupStatus rawSourceStatus = RawSourceLookupStatus.ok)
+	RawSourceLookupStatus rawSourceStatus = RawSourceLookupStatus.ok, string clientMessage = null)
 {
 	import std.file : mkdir, mkdirRecurse, rmdirRecurse, write;
 	import cydo.foundation.testing : TestDir;
 
 	const upgrade = webSocketUpgrade || resource == webSocketResource || acceptedBuildId !is null || acceptedFocusTid !is null;
-	assert(upgrade || (observer.onAccepted is null && observer.onDisconnected is null),
+	assert(upgrade || (observer.onAccepted is null && observer.onDisconnected is null
+		&& observer.onMessage is null && clientMessage is null),
 		"A WebSocket observer requires an upgrade request");
 	assert(webSocketPayload is null || logoutAllCookie is null,
 		"WebSocket payload and logout use different disconnect paths");
@@ -1680,7 +1695,8 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 			*acceptedFocusTid = focusTid;
 	};
 	callbacks.onMessage = (Client ws, string text) {
-		assert(false, "Unexpected client message in the WebSocket request fixture");
+		assert(observer.onMessage !is null, "Unexpected client message in the WebSocket request fixture");
+		observer.onMessage(ws, text);
 	};
 	callbacks.onDisconnected = (Client ws, string reason, DisconnectType type) {
 		websocketDisconnectReason = reason;
@@ -1777,6 +1793,13 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 				};
 				return;
 			}
+			if (clientMessage !is null)
+			{
+				ws.handleReadData = (Data) {};
+				ws.handleDisconnect = (string, DisconnectType) { finish(response, null); };
+				ws.send(Data(clientMessage.representation));
+				return;
+			}
 			if (logoutAllCookie is null)
 				return disconnectClient();
 			// Read the socket like a real client, so the server's close frame is received.
@@ -1860,6 +1883,20 @@ unittest
 unittest
 {
 	assertTaskListOverWebSocket(PerMessageDeflate.disable, null);
+}
+
+@("A WebSocket message callback exception closes the client connection")
+unittest
+{
+	enum message = `{"type":"request_history","tid":1}`;
+	bool dispatched;
+	auto response = requestOverUnixSocket(false, webSocketResource, "localhost:3940",
+		observer: WebSocketTestObserver(onMessage: (Client, string text) {
+			assert(text == message);
+			dispatched = true;
+			throw new Exception("synthetic WebSocket callback failure");
+		}), clientMessage: message);
+	assert(dispatched && response.status == HttpStatusCode.SwitchingProtocols);
 }
 
 @("Accept WebSocket upgrades with malformed or Vite-format build IDs")
