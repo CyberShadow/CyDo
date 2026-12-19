@@ -2839,6 +2839,7 @@ struct BoundaryPatchEvent
 	bool native_uuid_ambiguous;
 }
 
+@WireSemantics("For Codex, an accepted steer's receipt is published before the live turn/result for the turn it targeted.")
 @WireSemantics("Pi's started reply accepts the opening submission; if the opener's echo is rewritten, CyDo retains that acceptance and records the rewrite as a cydo/task_diagnostic. Pi's handled reply accepts the submission, publishes its correlated user_message row live, and emits turn/result only when idle.")
 @WireSemantics("Copilot browser submissions are accepted on the SDK reply and confirmed on the native user echo. An accepted submission that fails before its echo sends a cancelled consumption event and restores the prompt to the draft.")
 @WireSemantics("For virtual routes, an accepted submission's matching canonical user echo can settle the browser receipt before the send promise continuation runs. The receipt is appended before that echo in the receiving history generation. A superseding replay can publish a durable echo before a retained receipt.")

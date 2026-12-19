@@ -2411,6 +2411,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			return;
 		submission.settled = true;
 		submission.promise.reject(error);
+		output_.commit(submission.echoBarrier);
 	}
 
 	private void fulfillSubmission(PendingMessage submission)
@@ -3697,6 +3698,12 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		auto turn = params.turn;
 		if (turn.id.length)
 			finishTurnEchoes(turn.id, EchoLifetime.completed);
+		// Interrupt can discard steered input without a native echo. Keep the
+		// result behind its receipt even when no echo has held the stream.
+		foreach (submission; inFlightMessages_)
+			if (submission.operation == SubmissionOperation.steering
+				&& submission.turnId == turn.id && !submission.settled)
+				output_.hold(submission.echoBarrier);
 		bool observed = observedTurn_.id.length && observedTurn_.id == turn.id;
 		auto finished = observed ? observedTurn_ : ObservedTurn.init;
 		updateThreadIdle(() {
@@ -4949,7 +4956,13 @@ version (unittest) private final class TestCodexEchoOrder
 
 	void complete()
 	{
-		enum raw = `{"threadId":"echo-order","turn":{"id":"turn","status":"completed"}}`;
+		completeWithStatus("completed");
+	}
+
+	void completeWithStatus(string status)
+	{
+		auto raw = `{"threadId":"echo-order","turn":{"id":"turn","status":`
+			~ toJson(status) ~ `}}`;
 		session.handleTurnCompleted(jsonParse!TurnCompletedParams(raw), raw);
 	}
 
@@ -4999,6 +5012,33 @@ version (unittest) private final class TestCodexEchoOrder
 		response.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest,
 			"submission rejected");
 		connection.respond(request, response);
+	}
+}
+
+@("Codex holds an interrupted turn result until its unechoed steer settles")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (accepted; [true, false])
+	{
+		auto test = new TestCodexEchoOrder("turn/steer");
+		test.observeTurn(() {
+			if (!accepted)
+				assert(test.rejections == ["submission rejected"]);
+		});
+		test.completeWithStatus("interrupted");
+		drainNextTicks();
+		assert(test.order.length == 0 && test.rejections.length == 0);
+
+		if (accepted)
+			test.connection.respond(test.request, test.success());
+		else
+			test.reject();
+		assert(test.order.length == 0);
+		drainNextTicks();
+		assert(test.order == (accepted ? ["accepted", "result"] : ["result"]),
+			toJson(test.order));
 	}
 }
 
