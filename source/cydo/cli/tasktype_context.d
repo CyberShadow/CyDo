@@ -73,7 +73,7 @@ private string renderDumpContextToolsSection(
 	resolveIsolationFlags(sandbox, runtimeConfig.sandbox, agent.config.sandbox,
 		workspaceSandbox, policy.isolation);
 	auto verdict = effectiveUnsandboxedCommandExecution(policy.verdict,
-		sandbox.isolate_filesystem, sandbox.isolate_processes);
+		sandbox.isolate_filesystem, sandbox.isolate_processes, policy.verdictSource);
 	auto options = RenderedCydoToolsOptions(
 		includeUnsandboxedCommand: verdict != UnsandboxedCommandExecution.no,
 		includeCreateWorktree: computeReachesRequiredWorktree(config.types).get(typeName, false),

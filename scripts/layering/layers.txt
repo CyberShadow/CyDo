@@ -46,7 +46,7 @@ layer history
   history: cydo.workflow.history* cydo.workflow.system_message_normalizer
 
 layer agent-resolution
-  resolver: cydo.agent.resolver cydo.agent.drivers.registry
+  resolver: cydo.agent.resolver cydo.agent.resolver_windows_test cydo.agent.drivers.registry
 
 layer core
   tasks: cydo.domain.tasks*
@@ -65,7 +65,7 @@ layer pool-selection
 
 layer domain-services
   auth_sessions: cydo.auth.sessions
-  tool_descriptions: cydo.mcp.tool_descriptions
+  tool_descriptions: cydo.mcp.tool_descriptions cydo.mcp.tool_descriptions_windows_test
   usage: cydo.domain.usage*
 
 layer domain-model

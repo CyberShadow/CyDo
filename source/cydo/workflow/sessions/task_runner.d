@@ -17,6 +17,7 @@ import std.logger : infof, tracef, warningf;
 import std.typecons : Nullable, Rebindable, rebindable;
 
 import ae.net.asockets : onNextTick, socketManager;
+import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.concurrency : threadAsync;
@@ -107,6 +108,7 @@ struct TaskSandboxPolicy
 	TaskMountPolicy mount;
 	alias mount this;
 	UnsandboxedCommandExecution verdict;
+	string verdictSource;
 	bool loosens;
 }
 
@@ -146,23 +148,49 @@ private TaskMountPolicy taskMountPolicy(const TaskTypeDef inherited, const TaskO
 
 TaskSandboxPolicy resolveTaskSandboxPolicy(const ref CydoConfig config, string agentName,
 	string workspaceName, const TaskTypeDef inherited, const TaskOverrides overrides,
-	bool interactive, string* errorField = null)
+	bool interactive, string* errorField = null, Platform platform = currentPlatform)
 {
 	TaskSandboxPolicy result;
 	result.mount = taskMountPolicy(inherited, overrides);
+	enum isolationFeatures = [Feature.isolateFilesystem, Feature.isolateProcesses, Feature.isolateEnvironment];
+	static foreach (index, field; ["isolate_filesystem", "isolate_processes", "isolate_environment"])
+	{
+		if (!__traits(getMember, result.isolation, field).isNull
+			&& __traits(getMember, result.isolation, field).get)
+		{
+			try
+				requireFeature(isolationFeatures[index], "Task override." ~ field, platform);
+			catch (Exception e)
+			{
+				if (errorField !is null)
+					*errorField = field;
+				throw e;
+			}
+		}
+	}
+
+	auto taskTypeSource = "task type '" ~ inherited.name ~ "'";
+	result.verdictSource = taskTypeSource ~ ".unsandboxed_command_execution";
 	result.verdict = evaluateUnsandboxedCommandExecution(inherited.unsandboxed_command_execution,
-		"task type '" ~ inherited.name ~ "'", inherited.name, interactive);
+		taskTypeSource, inherited.name, interactive);
 	string source;
 	auto setting = resolveUnsandboxedCommandExecution(config, agentName, workspaceName, source);
 	if (setting.set)
+	{
 		result.verdict = evaluateUnsandboxedCommandExecution(setting.value, source,
 			inherited.name, interactive, to!string(result.verdict));
+		result.verdictSource = source ~ ".unsandboxed_command_execution";
+	}
 	if (!overrides.unsandboxed_command_execution.isNull)
 	{
 		UnsandboxedCommandExecution requested;
 		try
+		{
 			requested = parseUnsandboxedCommandExecution(
 				overrides.unsandboxed_command_execution.get, "Task override");
+			if (requested != UnsandboxedCommandExecution.no)
+				requireFeature(Feature.unsandboxedCommand, "Task override.unsandboxed_command_execution", platform);
+		}
 		catch (Exception e)
 		{
 			if (errorField !is null)
@@ -173,7 +201,10 @@ TaskSandboxPolicy resolveTaskSandboxPolicy(const ref CydoConfig config, string a
 		if (loosensVerdict)
 			result.loosenedFields ~= "unsandboxed_command_execution";
 		if (!loosensVerdict || resolveAllowPrivilegedTaskOverrides(config, agentName, workspaceName))
+		{
 			result.verdict = requested;
+			result.verdictSource = "Task override.unsandboxed_command_execution";
+		}
 	}
 	result.loosens = result.loosenedFields.length > 0;
 	return result;
@@ -181,7 +212,7 @@ TaskSandboxPolicy resolveTaskSandboxPolicy(const ref CydoConfig config, string a
 
 TaskSandboxPolicy resolveCheckedTaskSandboxPolicy(const ref CydoConfig config, const TaskData* task,
 	TaskAgentName taskAgent, const TaskTypeDef inherited, const TaskOverrides overrides, bool interactive,
-	bool rendersDeveloperPrompt, string* errorField = null)
+	bool rendersDeveloperPrompt, string* errorField = null, Platform platform = currentPlatform)
 {
 	try
 		validateTaskReadOnly(inherited.read_only, overrides.read_only, task.hasWorktree, task.ownsWorktree);
@@ -193,7 +224,7 @@ TaskSandboxPolicy resolveCheckedTaskSandboxPolicy(const ref CydoConfig config, c
 	}
 	auto agentName = taskAgent.require();
 	auto policy = resolveTaskSandboxPolicy(config, agentName, task.workspace,
-		inherited, overrides, interactive, errorField);
+		inherited, overrides, interactive, errorField, platform);
 	TaskOverrides renderedOverrides;
 	if (rendersDeveloperPrompt)
 		renderedOverrides.system_prompt_template = overrides.system_prompt_template;
@@ -3042,12 +3073,14 @@ public:
 		inherited.name = td.taskType;
 		TaskMountPolicy mount;
 		verdict = UnsandboxedCommandExecution.no;
+		string verdictSource;
 		const rendersDeveloperPrompt = ownership == LaunchOwnership.task && taskAgent.supportsDeveloperPrompt;
 		if (ownership == LaunchOwnership.task)
 		{
 			auto policy = resolveCheckedTaskSandboxPolicy(*host_.currentConfig(), td, selected.name,
 				inherited, td.overrides, interactive, rendersDeveloperPrompt);
 			verdict = policy.verdict;
+			verdictSource = policy.verdictSource;
 			mount = policy.mount;
 		}
 		else
@@ -3101,7 +3134,7 @@ public:
 		auto sandbox = nativeHistoryContext.sandbox;
 		auto executable = checkedAgentExecutable(taskAgent, sandbox);
 		verdict = effectiveUnsandboxedCommandExecution(verdict,
-			sandbox.isolate_filesystem, sandbox.isolate_processes);
+			sandbox.isolate_filesystem, sandbox.isolate_processes, verdictSource);
 		sandbox.bwrapCandidates = host_.bwrapCandidates;
 		if (destination !is null)
 			sandbox.env = sandbox.env.dup;

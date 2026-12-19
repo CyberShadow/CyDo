@@ -1,5 +1,7 @@
 module cydo.workflow.sessions.disk_usage;
 
+import cydo.foundation.platform.features : Feature, supportsFeature;
+
 version (unittest) import cydo.foundation.testing : initTestRepo, requireUnprivilegedTestRunner, testGitEnvironment, TestDir;
 
 import ae.utils.promise : Promise;
@@ -44,7 +46,8 @@ DiskScanInput buildDiskScanInput(int tid, DiskUsageHost host)
 Promise!DiskEvaluation measureDiskUsageAsync(DiskScanInput input)
 {
 	return measureDiskUsageAsync(input, (string dir) => listDirectory(dir),
-		(links) => reportNixClosures(links, "/nix/store"));
+		(links) => supportsFeature(Feature.nixClosures)
+			? reportNixClosures(links, "/nix/store") : NixClosureReport.init);
 }
 
 Promise!DiskEvaluation measureDiskUsageAsync(DiskScanInput input,

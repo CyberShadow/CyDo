@@ -1,5 +1,7 @@
 module cydo.agent.terminal;
 
+import cydo.foundation.platform.features : Feature, requireFeature;
+
 import core.stdc.config : c_long;
 import core.stdc.errno : EINTR, EINVAL, errno, ESRCH;
 import core.sys.posix.signal : SIGKILL, SIGTERM, siginfo_t, signalProcess = kill;
@@ -85,6 +87,7 @@ class TerminalProcess
 	this(ProcessSpec launch, size_t outputByteLimit, bool ownProcessGroup = false,
 		bool killGroupOnLeaderExit = false)
 	{
+		requireFeature(Feature.terminal, "terminal");
 		assert(!killGroupOnLeaderExit || ownProcessGroup);
 		this.ownProcessGroup = ownProcessGroup;
 		this.killGroupOnLeaderExit = killGroupOnLeaderExit;

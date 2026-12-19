@@ -1,11 +1,18 @@
 module cydo.domain.policy.unsandboxed_command;
 
+import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature;
+
 import cydo.runtime.config : UnsandboxedCommandExecution, parseUnsandboxedCommandExecution;
 
 UnsandboxedCommandExecution effectiveUnsandboxedCommandExecution(
-	UnsandboxedCommandExecution verdict, bool isolateFilesystem, bool isolateProcesses) pure
+	UnsandboxedCommandExecution verdict, bool isolateFilesystem, bool isolateProcesses,
+	string source = "UnsandboxedCommand", Platform platform = currentPlatform) pure
 {
-	return isolateFilesystem || isolateProcesses ? verdict : UnsandboxedCommandExecution.no;
+	if (!isolateFilesystem && !isolateProcesses)
+		return UnsandboxedCommandExecution.no;
+	if (verdict != UnsandboxedCommandExecution.no)
+		requireFeature(Feature.unsandboxedCommand, source, platform);
+	return verdict;
 }
 
 int restrictivenessRank(UnsandboxedCommandExecution verdict) pure

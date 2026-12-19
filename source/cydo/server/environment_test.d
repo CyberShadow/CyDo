@@ -98,3 +98,19 @@ unittest // Reporting disabled authentication stores and broadcasts the warning.
 	]);
 	assert(broadcasts == [board.listMessage()]);
 }
+
+@("Windows startup refuses a configured Unix web listener")
+unittest
+{
+	import cydo.foundation.platform.features : Platform;
+
+	assert(ServerEnvironment.init.startupRefusal(Platform.windows) is null);
+
+	foreach (socket; ["/tmp/http.sock", ""])
+	{
+		auto env = ServerEnvironment(listenSocket: socket);
+		auto refusal = env.startupRefusal(Platform.windows);
+		assert(refusal == "CYDO_LISTEN_SOCKET: public Unix web listener is unsupported on Windows", refusal);
+	}
+	assert(ServerEnvironment(listenSocket: "/tmp/http.sock").startupRefusal(Platform.linux) is null);
+}

@@ -466,11 +466,6 @@ struct CydoConfig
 		if (disk_cleanup_threshold_bytes <= 0)
 			throw new Exception("disk_cleanup_threshold_bytes must be positive");
 		wait_until.validate();
-		version (linux) {}
-		else
-			if (agentLimitsConfigured(this))
-				throw new Exception("agent limits (sandbox.limits, total_agent_limits) "
-					~ "are only supported on Linux with systemd");
 		total_agent_limits.validate("total_agent_limits");
 		if (auth.session_lifetime.set)
 		{

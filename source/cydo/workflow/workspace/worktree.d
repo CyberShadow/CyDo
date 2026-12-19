@@ -11,7 +11,7 @@ import std.path : baseName, buildPath, dirName;
 import std.process : Redirect, wait;
 import cydo.foundation.process : executeDetached, pipeDetached;
 import std.string : strip;
-import cydo.workflow.workspace.worktree_dedup : dedupWorktree;
+import cydo.workflow.workspace.worktree_dedup : automaticallyDedupWorktree;
 
 /// Link files of a repository's main checkout into one of its worktrees:
 /// the untracked ones (personal instruction files, local settings) that a
@@ -591,7 +591,7 @@ void unarchiveWorktree(string projectPath, int tid, string worktreePath)
     if (deleteRefResult.status != 0)
         throwGitFailure("unarchiveWorktree: update-ref -d", tid, deleteRefCmd, deleteRefResult.output);
 
-    dedupWorktree(projectPath, worktreePath);
+    automaticallyDedupWorktree(projectPath, worktreePath, false);
     infof("unarchiveWorktree: restored tid=%d at %s", tid, worktreePath);
 }
 

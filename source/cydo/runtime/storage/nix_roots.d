@@ -1,5 +1,7 @@
 module cydo.runtime.storage.nix_roots;
 
+import cydo.foundation.platform.features : Feature, requireFeature;
+
 import core.sys.posix.stdlib : realpath;
 import core.stdc.errno : errno, EACCES, ELOOP, ENOENT, ENOTDIR;
 import core.stdc.stdlib : free;
@@ -53,6 +55,7 @@ private Nullable!long parseClosureSize(string output, string target)
 NixClosureReport reportNixClosures(DiskSymlink[] links, string storePrefix, string executable = null,
 	int timeoutMs = 30_000)
 {
+	requireFeature(Feature.nixClosures, "nix_roots");
 	auto storePathPrefix = storePrefix ~ "/";
 	NixClosureReport report;
 	string[][string] targets;

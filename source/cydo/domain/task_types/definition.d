@@ -6,6 +6,7 @@
 module cydo.domain.task_types.definition;
 
 import std.typecons : Nullable;
+import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireDriverSupport, requireFeature;
 import cydo.protocol : TaskOverrides;
 import djinja.ast.node : TemplateNode;
 import uninode.serialization : serialize = serializeToUniNode;
@@ -678,10 +679,10 @@ TaskTypeLayerSource[] readTaskTypeLayers(string[] paths)
 	return sources;
 }
 
-TaskTypeConfig composeTaskTypeLayers(TaskTypeLayerSource[] sources)
+TaskTypeConfig composeTaskTypeLayers(TaskTypeLayerSource[] sources, Platform platform = currentPlatform)
 {
 	assert(sources.length > 0);
-	return parseTaskTypeRoot(mergeTaskTypeLayers(sources), sources.map!(source => source.path).join(", "));
+	return parseTaskTypeRoot(mergeTaskTypeLayers(sources), sources.map!(source => source.path).join(", "), platform);
 }
 
 package(cydo) Node mergeTaskTypeLayers(TaskTypeLayerSource[] sources, Node root = Node.init)
@@ -697,12 +698,21 @@ package(cydo) Node mergeTaskTypeLayers(TaskTypeLayerSource[] sources, Node root 
 	return root;
 }
 
-package(cydo) TaskTypeConfig parseTaskTypeRoot(Node root, string paths)
+package(cydo) TaskTypeConfig parseTaskTypeRoot(Node root, string paths, Platform platform = currentPlatform)
 {
 	auto result = parseConfigNode!TaskTypesFile(root, paths);
 	try
 	{
 		removeDisabled(result, root);
+		foreach (ref def; result.task_types)
+		{
+			if (["yes", "ask"].canFind(def.unsandboxed_command_execution))
+				requireFeature(Feature.unsandboxedCommand,
+					format!"task_types['%s'].unsandboxed_command_execution"(def.name), platform);
+			if (def.allow_wait_until.set && def.allow_wait_until.value)
+				requireFeature(Feature.terminal,
+					format!"task_types['%s'].allow_wait_until (WaitUntil)"(def.name), platform);
+		}
 
 		// Ensure "blank" type always exists even if not in any config file.
 		if (result.task_types.byName("blank") is null)
@@ -1653,7 +1663,7 @@ string resolveModelClass(DjinjaTemplate expr, string workspace, string agent)
 
 string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 	SingletonDef[] singletons, const(string)[] delegate(string) agentMembers,
-	string[] typesDirs = null)
+	string[] typesDirs = null, Platform platform = currentPlatform)
 {
 	import cydo.foundation.system.framing : validateTemplateSource;
 
@@ -1938,6 +1948,15 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 
 	// Agent checks -------------------------------------------------------
 
+	string unknownAgent(string name, lazy string source, lazy string fallback)
+	{
+		try
+			requireDriverSupport(name, source, platform);
+		catch (Exception e)
+			return e.msg;
+		return fallback;
+	}
+
 	// 1. Literal-agent check: hardcoded values (no '{{') must name a configured agent.
 	foreach (ref def; types)
 	{
@@ -1948,14 +1967,16 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 				errors ~= def.name ~ ": allowed_agents must list at least one agent; omit it to allow all";
 			foreach (name; allowed)
 				if (agentMembers(name) is null)
-					errors ~= format("%s.allowed_agents: '%s' is not a configured agent", def.name, name);
+					errors ~= unknownAgent(name, format!"task_types['%s'].allowed_agents (%s)"(def.name, name),
+						format("%s.allowed_agents: '%s' is not a configured agent", def.name, name));
 			if (allowed.length && !def.agent.dynamic && !allowed.canFind(def.agent.source))
 				errors ~= format("%s: agent '%s' is not in allowed_agents [%s]", def.name,
 					def.agent.source, allowed.join(", "));
 		}
 		if (!def.agent.dynamic && agentMembers(def.agent.source) is null)
-			errors ~= format("%s: agent '%s' is not a configured agent", def.name,
-				def.agent.source);
+			errors ~= unknownAgent(def.agent.source,
+				format!"task_types['%s'].agent (%s)"(def.name, def.agent.source),
+				format("%s: agent '%s' is not a configured agent", def.name, def.agent.source));
 	}
 
 	return errors ~ validateKeepContextAgentClusters(types, agentMembers).values

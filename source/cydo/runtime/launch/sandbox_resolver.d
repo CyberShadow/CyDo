@@ -1,5 +1,7 @@
 module cydo.runtime.launch.sandbox_resolver;
 
+import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature;
+
 version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 
 import std.algorithm : canFind, sort, startsWith;
@@ -54,6 +56,9 @@ ResolvedSandbox resolveSandbox(const SandboxConfig global, const SandboxConfig a
 	bool readOnly = false, TaskIsolationOverrides isolation = TaskIsolationOverrides.init,
 	const string[string] preparedEnv = null)
 {
+	static if (currentPlatform == Platform.windows)
+		validateSandboxIsolation(global, agentTypeConfig, workspace, isolation,
+			"agents['" ~ agent.agentName ~ "'].sandbox", "workspaces['" ~ agent.workspaceName ~ "'].sandbox");
 	ResolvedSandbox result;
 
 	// Built-in declarations are deliberately first so every selected config
@@ -107,6 +112,9 @@ ResolvedSandbox resolveSandbox(const SandboxConfig global, const SandboxConfig a
 ResolvedSandbox resolveSandboxForDiscovery(const SandboxConfig global, const SandboxConfig workspace,
 	string wsRoot, string workspaceName)
 {
+	static if (currentPlatform == Platform.windows)
+		validateSandboxIsolation(global, SandboxConfig.init, workspace, TaskIsolationOverrides.init,
+			null, "workspaces['" ~ workspaceName ~ "'].sandbox");
 	ResolvedSandbox result;
 
 	if (wsRoot.length > 0)
@@ -669,6 +677,29 @@ void resolveIsolationFlags(ref ResolvedSandbox result, const SandboxConfig globa
 	overrideBool(result.isolate_processes, workspace.isolate_processes);
 	overrideBool(result.isolate_environment, global.isolate_environment);
 	overrideBool(result.isolate_environment, workspace.isolate_environment);
+}
+
+package(cydo) void validateSandboxIsolation(const SandboxConfig global, const SandboxConfig agentTypeConfig,
+	const SandboxConfig workspace, TaskIsolationOverrides isolation, string agentKey, string workspaceKey,
+	Platform platform = currentPlatform, bool usesEnvironment = true)
+{
+	ResolvedSandbox result;
+	resolveIsolationFlags(result, global, agentTypeConfig, workspace, isolation);
+	enum isolationFeatures = [Feature.isolateFilesystem, Feature.isolateProcesses, Feature.isolateEnvironment];
+	static foreach (index, field; ["isolate_filesystem", "isolate_processes", "isolate_environment"])
+	{
+		if (__traits(getMember, result, field) && (field != "isolate_environment" || usesEnvironment))
+		{
+			auto source = "sandbox";
+			if (__traits(getMember, agentTypeConfig, field).set)
+				source = agentKey;
+			if (__traits(getMember, workspace, field).set)
+				source = workspaceKey;
+			if (!__traits(getMember, isolation, field).isNull)
+				source = "Task override";
+			requireFeature(isolationFeatures[index], source ~ "." ~ field, platform);
+		}
+	}
 }
 
 /// Override dest with source value if source was explicitly set in config.

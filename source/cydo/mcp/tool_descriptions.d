@@ -1,5 +1,7 @@
 module cydo.mcp.tool_descriptions;
 
+import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature, supportsFeature;
+
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 
 import cydo.domain.task_types.definition : waitUntilAllowed;
@@ -47,7 +49,22 @@ CydoSessionTools buildCydoSessionTools(
 	string typeName,
 	string singletons,
 	RenderedCydoToolsOptions options = RenderedCydoToolsOptions.init,
+	Platform platform = currentPlatform,
 )
+{
+	auto terminal = supportsFeature(Feature.terminal, platform);
+	options.includeBash = options.includeBash && supportsFeature(Feature.bash, platform) && terminal;
+	options.includeWaitUntil = options.includeWaitUntil && terminal;
+	if (options.includeUnsandboxedCommand)
+	{
+		requireFeature(Feature.unsandboxedCommand, "UnsandboxedCommand", platform);
+		requireFeature(Feature.terminal, "UnsandboxedCommand", platform);
+	}
+	return selectCydoTools(types, entryPoints, typeName, singletons, options);
+}
+
+private CydoSessionTools selectCydoTools(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
+	string typeName, string singletons, RenderedCydoToolsOptions options)
 {
 	auto creatableTaskTypes = formatCompactCreatableTaskTypeToolSummary(types, typeName);
 	auto switchModes = formatCompactSwitchModeToolSummary(types, typeName);
@@ -143,10 +160,11 @@ ToolDescriptionViolation[] checkConfiguredToolDescriptions(
 	{
 		auto singletons = singletonsOfferedTo(config.types, config.entryPoints,
 			config.singletons, typeDef.name);
-		violations ~= checkRenderedCydoToolDescriptionViolations(config.types,
-			config.entryPoints, typeDef.name, formatCompactSingletonToolSummary(singletons),
-			maxChars, RenderedCydoToolsOptions(includeUnsandboxedCommand: true, includeCreateWorktree: true,
+		auto tools = selectCydoTools(config.types, config.entryPoints, typeDef.name,
+			formatCompactSingletonToolSummary(singletons),
+			RenderedCydoToolsOptions(includeUnsandboxedCommand: true, includeCreateWorktree: true,
 				includeWaitUntil: waitUntilAllowed(config.types, config.entryPoints, config.singletons, typeDef.name)));
+		violations ~= checkToolDescriptionViolations(typeDef.name, buildRenderedCydoToolsList(tools), maxChars);
 	}
 	return violations;
 }

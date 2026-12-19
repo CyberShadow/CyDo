@@ -1,5 +1,7 @@
 module cydo.agent.resolver;
 
+import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireDriverSupport, requireFeature;
+
 import std.conv : to;
 import std.array : join;
 import std.algorithm : canFind, sort;
@@ -140,7 +142,10 @@ Agent createAgentByDriver(AgentDriver driver)
 	auto driverName = to!string(driver);
 	foreach (ref entry; agentRegistry)
 		if (entry.name == driverName)
+		{
+			requireFeature(entry.feature, driverName);
 			return entry.create();
+		}
 	throw new Exception("Unknown driver: " ~ driverName);
 }
 
@@ -315,7 +320,8 @@ SetInfo!string resolveUnsandboxedCommandExecution(const ref CydoConfig config,
 		~ workspaceName);
 }
 
-string effectiveDefaultAgentName(const ref CydoConfig config, string workspaceName = "")
+string effectiveDefaultAgentName(const ref CydoConfig config, string workspaceName = "",
+	Platform platform = currentPlatform)
 {
 	if (workspaceName.length > 0)
 	{
@@ -355,6 +361,7 @@ string effectiveDefaultAgentName(const ref CydoConfig config, string workspaceNa
 	if (claudeAgentNames.length > 1)
 		throw new Exception("Multiple Claude-configured agents exist; set default_agent explicitly");
 
+	requireFeature(Feature.claude, "Set default_agent explicitly", platform);
 	throw new Exception("No default agent could be resolved");
 }
 
@@ -367,6 +374,7 @@ struct TaskAgentPolicy
 	private string workspace;
 	private const(string)[] workspaceAgents;
 	private const(CydoConfig)* config;
+	private Platform platform;
 
 	bool allows(string agent, TaskAgentCheck check = TaskAgentCheck.choice)
 	{
@@ -381,6 +389,8 @@ struct TaskAgentPolicy
 
 	void requireAllowed(string agent, TaskAgentCheck check = TaskAgentCheck.choice)
 	{
+		if (!isSelectableAgentName(*config, agent))
+			requireDriverSupport(agent, format!"task type '%s'.agent (%s)"(type.name, agent), platform);
 		enforce(allows(agent, check), format(
 			"task type '%s' cannot use agent '%s' in workspace '%s'; allowed agents: [%s]",
 			type.name, agent, workspace, allowed.join(", ")));
@@ -409,6 +419,8 @@ struct TaskAgentPolicy
 			entryPoint, workspace, type.allowed_agents.value.join(", "), workspaceAgents.join(", ")));
 		auto agent = renderChoice("entry point '" ~ entryPoint ~ "'",
 			renderEntryDefaultAgent(config, type, workspace));
+		if (!isSelectableAgentName(config, agent))
+			requireDriverSupport(agent, format!"entry point '%s', task type '%s'.agent (%s)"(entryPoint, type.name, agent), platform);
 		enforce(allows(agent), format(
 			"entry point '%s' in workspace '%s': agent expression '%s' resolved to '%s'; allowed agents: [%s]",
 			entryPoint, workspace, type.agent.source, agent, allowed.join(", ")));
@@ -421,7 +433,8 @@ string renderEntryDefaultAgent(const ref CydoConfig config, const TaskTypeDef* t
 	return resolveAgent(type.agent, effectiveDefaultAgentName(config, workspace), workspace);
 }
 
-TaskAgentPolicy resolveTaskAgentPolicy(const ref CydoConfig config, const TaskTypeDef* type, string workspace)
+TaskAgentPolicy resolveTaskAgentPolicy(const ref CydoConfig config, const TaskTypeDef* type, string workspace,
+	Platform platform = currentPlatform)
 {
 	assert(type !is null);
 	const(string)[] workspaceAgents;
@@ -437,7 +450,7 @@ TaskAgentPolicy resolveTaskAgentPolicy(const ref CydoConfig config, const TaskTy
 			&& (!type.allowed_agents.set || type.allowed_agents.value.canFind(name)))
 			allowed ~= name;
 	allowed.sort();
-	return TaskAgentPolicy(allowed, type, workspace, workspaceAgents, &config);
+	return TaskAgentPolicy(allowed, type, workspace, workspaceAgents, &config, platform);
 }
 
 string displayNameForDriver(AgentDriver driver)

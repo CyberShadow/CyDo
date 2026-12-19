@@ -1,5 +1,7 @@
 module cydo.runtime.launch.helper_jail;
 
+import cydo.foundation.platform.features : Feature, requireFeature;
+
 version (unittest) import cydo.foundation.testing : TestDir;
 
 version (linux):
@@ -24,6 +26,7 @@ struct HelperJail
 
 string[] buildHelperJailCommand(const ref HelperJail jail, const string[] command, string bwrap, RuntimeDirBase runtimeBase)
 {
+	requireFeature(Feature.heicJail, "HEIC conversion");
 	auto args = [bwrap, "--unshare-user", "--unshare-ipc", "--unshare-pid",
 		"--unshare-net", "--unshare-uts", "--unshare-cgroup", "--disable-userns",
 		"--die-with-parent", "--clearenv"];

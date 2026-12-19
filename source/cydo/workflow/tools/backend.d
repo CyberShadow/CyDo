@@ -1,5 +1,7 @@
 module cydo.workflow.tools.backend;
 
+import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature;
+
 version (unittest) import cydo.workflow.sessions.task_runner : withTestAdmissionDefaults;
 
 import core.lifetime : move;
@@ -943,10 +945,20 @@ public:
 	Promise!McpResult handleWaitUntil(string callerTid, string description, string command,
 		int interval, int timeout, ToolCallCancellation cancellation)
 	{
+		return handleWaitUntil(callerTid, description, command, interval, timeout, cancellation, currentPlatform);
+	}
+
+	package(cydo) Promise!McpResult handleWaitUntil(string callerTid, string description, string command,
+		int interval, int timeout, ToolCallCancellation cancellation, Platform platform)
+	{
 		import std.algorithm : canFind;
 		import std.conv : to;
 
 		int tid;
+		try
+			requireFeature(Feature.terminal, "WaitUntil", platform);
+		catch (Exception e)
+			return resolve(McpResult(e.msg, true));
 		try
 			tid = to!int(callerTid);
 		catch (Exception)
@@ -1091,6 +1103,8 @@ public:
 		TerminalProcess terminal;
 		try
 		{
+			requireFeature(Feature.bash, "Bash");
+			requireFeature(Feature.terminal, "Bash");
 			auto commandSpec = resolvedProcessSpec(td.launch, ["/bin/sh", "-c", command]);
 			terminal = new TerminalProcess(renderCommand(td.launch, commandSpec), 1024 * 1024);
 		}
@@ -1161,6 +1175,8 @@ public:
 			tid = to!int(callerTid);
 			td = host_.getTask(tid);
 			enforce(td !is null, "Task not found");
+			requireFeature(Feature.unsandboxedCommand, "UnsandboxedCommand");
+			requireFeature(Feature.terminal, "UnsandboxedCommand");
 			enforce(td.unsandboxedCommandExecution != UnsandboxedCommandExecution.no,
 				"UnsandboxedCommand is not available to this task");
 			enforce(command.strip.length > 0 && !command.canFind('\0'),

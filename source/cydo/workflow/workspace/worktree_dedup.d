@@ -1,5 +1,7 @@
 module cydo.workflow.workspace.worktree_dedup;
 
+import cydo.foundation.platform.features : Feature, requireFeature, supportsFeature;
+
 version (unittest) import cydo.foundation.testing : TestDir, hangTimeout;
 
 import core.stdc.errno : ELOOP, ENOENT, ENOTDIR, ENOTTY, EOPNOTSUPP, EXDEV, errno;
@@ -59,7 +61,7 @@ alias DedupeFile = void delegate(int sourceDir, int destDir, const(char)* name, 
 /// The delegate borrows both directory descriptors and the entry name, and
 /// adds bytes as they are shared so that partial progress survives exceptions.
 /// Per-file errors are classified here. Walk errors propagate to the caller.
-WorktreeDedupSummary dedupTree(string source, string dest, DedupeFile dedupeFile)
+private WorktreeDedupSummary dedupTree(string source, string dest, DedupeFile dedupeFile)
 {
 	WorktreeDedupSummary summary;
 	dedupTree(source, dest, dedupeFile, summary);
@@ -173,7 +175,7 @@ private File openRegularFile(int dir, const(char)* name, ulong size)
 }
 
 /// Open both files read-only and share matching extents in 16 MiB chunks.
-void dedupeFileExtents(int sourceDir, int destDir, const(char)* name, ulong size,
+private void dedupeFileExtents(int sourceDir, int destDir, const(char)* name, ulong size,
 	ref ulong bytesDeduped)
 {
 	enum chunkSize = 16 << 20;
@@ -192,6 +194,12 @@ void dedupeFileExtents(int sourceDir, int destDir, const(char)* name, ulong size
 /// Run a synchronous best-effort pass, logging its outcome.
 void dedupWorktree(string source, string dest)
 {
+	requireFeature(Feature.worktreeDedup, "worktree dedup");
+	runDedupWorktree(source, dest);
+}
+
+private void runDedupWorktree(string source, string dest)
+{
 	auto start = MonoTime.currTime;
 	WorktreeDedupSummary summary;
 	try
@@ -209,10 +217,14 @@ void dedupWorktree(string source, string dest)
 			MonoTime.currTime - start);
 }
 
-/// Dispatch the pass from the event-loop thread.
-void dedupWorktreeInBackground(string source, string dest)
+package(cydo) void automaticallyDedupWorktree(string source, string dest, bool background)
 {
-	threadAsync({ dedupWorktree(source, dest); }).ignoreResult();
+	if (!supportsFeature(Feature.worktreeDedup))
+		return;
+	if (background)
+		threadAsync({ runDedupWorktree(source, dest); }).ignoreResult();
+	else
+		runDedupWorktree(source, dest);
 }
 
 version (unittest)

@@ -4,6 +4,7 @@ import std.conv : to;
 import std.format : format;
 import std.process : environment;
 
+import cydo.foundation.platform.features : Feature, Platform, currentPlatform, unsupportedFeatureReason;
 import cydo.web.content : parseContentHost;
 import cydo.web.request_policy : isLoopbackListenAddress;
 
@@ -40,7 +41,7 @@ struct ServerEnvironment
 	@property ushort listenPortOrDefault() const => to!ushort(listenPort is null ? "3940" : listenPort);
 
 	/// Why the server must not start with these settings, or null.
-	string startupRefusal() const
+	string startupRefusal(Platform platform = currentPlatform) const
 	{
 		if (legacyAuthVariablesSet)
 			return "CYDO_AUTH_USER/CYDO_AUTH_PASS are no longer supported: CyDo now uses a "
@@ -55,6 +56,10 @@ struct ServerEnvironment
 			if (!authEnabled)
 				return "CYDO_CONTENT_HOST cannot be set with CYDO_AUTH=disabled.";
 		}
+
+		if (listenSocket !is null)
+			if (auto reason = unsupportedFeatureReason(Feature.publicUnixListener, "CYDO_LISTEN_SOCKET", platform))
+				return reason;
 
 		if (!authEnabled && listenSocket is null && !isLoopbackListenAddress(listenAddressOrDefault))
 			return format("Authentication is disabled (CYDO_AUTH=disabled) but CYDO_LISTEN_ADDRESS is '%s'. "

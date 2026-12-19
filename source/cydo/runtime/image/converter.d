@@ -1,5 +1,7 @@
 module cydo.runtime.image.converter;
 
+import cydo.foundation.platform.features : Feature, requireFeature;
+
 import ae.utils.vec : Vec;
 import cydo.runtime.launch.types : RuntimeDirBase;
 import ae.utils.promise : Promise, Result, reject, resolve, toResult;
@@ -39,6 +41,8 @@ enum maxHeicInputBytes = 32 * 1024 * 1024;
 
 HeicConverter createHeicConverter(bool jailed, RuntimeDirBase runtimeBase, void delegate() statusChanged = null)
 {
+	if (jailed)
+		requireFeature(Feature.heicJail, "HEIC conversion");
 	version (linux)
 	{
 		try

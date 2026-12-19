@@ -1,5 +1,7 @@
 module cydo.server.config_resolution;
 
+import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireDriverSupport, requireFeature;
+
 import cydo.protocol : PoolStrategy;
 
 version (unittest)
@@ -23,13 +25,15 @@ import std.array : join;
 import std.format : format;
 import std.exception : enforce;
 
-import cydo.agent.resolver : effectiveDefaultAgentName, isSelectableAgentName;
-import cydo.agent.drivers.registry : agentRegistry;
+import cydo.agent.resolver : agentMembers, effectiveDefaultAgentName, isSelectableAgentName;
+import cydo.agent.drivers.registry : agentRegistry, availableAgentDrivers;
 import cydo.domain.usage.plan_usage : driverSupportsPlanUsage;
-import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, configPath, effectiveDriver, loadConfig;
+import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, SandboxConfig, configPath, effectiveDriver, loadConfig;
+import cydo.runtime.launch.sandbox_resolver : validateSandboxIsolation;
+import cydo.runtime.launch.types : TaskIsolationOverrides;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 
-void resolveConfig(ref CydoConfig config)
+void resolveConfig(ref CydoConfig config, Platform platform = currentPlatform)
 {
 	// Pass 1: infer driver from the AA key when it matches a known driver name
 	foreach (name, ref ac; config.agents)
@@ -42,12 +46,14 @@ void resolveConfig(ref CydoConfig config)
 					"agents['" ~ name ~ "']: driver field is required (not a known driver name)");
 			ac.driver = SetInfo!AgentDriver(driver.get, true);
 		}
+		auto driverName = to!string(ac.driver.value);
+		requireDriverSupport(driverName, format!"agents['%s'].driver (%s)"(name, driverName), platform);
 	}
 
-	validatePools(config);
+	validatePools(config, platform);
 
 	// Pass 2: synthesize default entries for any driver not yet covered
-	foreach (reg; agentRegistry)
+	foreach (reg; availableAgentDrivers(platform))
 	{
 		auto driverEnum = to!AgentDriver(reg.name);
 		bool covered = false;
@@ -67,32 +73,92 @@ void resolveConfig(ref CydoConfig config)
 	if (config.default_agent.length > 0)
 	{
 		if (!isSelectableAgentName(config, config.default_agent))
+		{
+			requireDriverSupport(config.default_agent, "default_agent (" ~ config.default_agent ~ ")", platform);
 			throw new Exception("default_agent references unknown configured agent: "
 				~ config.default_agent);
+		}
 	}
 	else
-		config.default_agent = effectiveDefaultAgentName(config);
+		config.default_agent = effectiveDefaultAgentName(config, "", platform);
 
 	foreach (ref ws; config.workspaces)
 	{
 		if (ws.default_agent.length && !isSelectableAgentName(config, ws.default_agent))
+		{
+			requireDriverSupport(ws.default_agent,
+				format!"workspaces['%s'].default_agent (%s)"(ws.name, ws.default_agent), platform);
 			throw new Exception("Workspace '" ~ ws.name
 				~ "' default_agent references unknown configured agent: " ~ ws.default_agent);
+		}
 		if (!ws.allowed_agents.set)
 			continue;
 		foreach (name; ws.allowed_agents.value)
 			if (!isSelectableAgentName(config, name))
+			{
+				requireDriverSupport(name, format!"workspaces['%s'].allowed_agents (%s)"(ws.name, name), platform);
 				throw new Exception(format("workspaces['%s'].allowed_agents: '%s' is not a configured agent",
 					ws.name, name));
+			}
 		auto defaultAgent = ws.default_agent.length ? ws.default_agent : config.default_agent;
 		if (!ws.allowed_agents.value.canFind(defaultAgent))
 			throw new Exception(format(
 				"workspace '%s' allows [%s] but its default agent is '%s'; set workspaces['%s'].default_agent",
 				ws.name, ws.allowed_agents.value.join(", "), defaultAgent, ws.name));
 	}
+
+	if (platform == Platform.windows)
+		validatePlatformSandbox(config, platform);
 }
 
-private void validatePools(ref CydoConfig config)
+private void validatePlatformSandbox(const ref CydoConfig config, Platform platform)
+{
+	if (config.total_agent_limits.anySet())
+		requireFeature(Feature.limits, "total_agent_limits", platform);
+
+	validatePlatformSandboxLayer(config.sandbox, "sandbox", platform);
+	// The HEIC helper jail uses the global filesystem and process settings.
+	validateSandboxIsolation(config.sandbox, SandboxConfig.init, SandboxConfig.init, TaskIsolationOverrides.init,
+		null, null, platform, false);
+	foreach (name, ref agent; config.agents)
+	{
+		auto source = format!"agents['%s'].sandbox"(name);
+		validatePlatformSandboxLayer(agent.sandbox, source, platform);
+		validateSandboxIsolation(config.sandbox, agent.sandbox, SandboxConfig.init, TaskIsolationOverrides.init,
+			source, null, platform);
+	}
+	foreach (ref ws; config.workspaces)
+	{
+		auto source = format!"workspaces['%s'].sandbox"(ws.name);
+		validatePlatformSandboxLayer(ws.sandbox, source, platform);
+		validateSandboxIsolation(config.sandbox, SandboxConfig.init, ws.sandbox, TaskIsolationOverrides.init,
+			null, source, platform);
+		foreach (name, ref agent; config.agents)
+		{
+			if (ws.allowed_agents.set && !ws.allowed_agents.value.canFind!(allowed =>
+				agentMembers(config, allowed).canFind(name)))
+				continue;
+			validateSandboxIsolation(config.sandbox, agent.sandbox, ws.sandbox, TaskIsolationOverrides.init,
+				format!"agents['%s'].sandbox"(name), source, platform);
+		}
+	}
+}
+
+private void validatePlatformSandboxLayer(const ref SandboxConfig sandbox, string source, Platform platform)
+{
+	if (sandbox.paths.length)
+		requireFeature(Feature.sandboxPaths, source ~ ".paths", platform);
+	if (sandbox.git.name.length || sandbox.git.email.length
+		|| (sandbox.git.agent_identity.set && sandbox.git.agent_identity.value))
+		requireFeature(Feature.sandboxGitIdentity, source ~ ".git", platform);
+	if (sandbox.limits.anySet())
+		requireFeature(Feature.limits, source ~ ".limits", platform);
+	if (sandbox.unsandboxed_command_execution.set
+		&& ["yes", "ask"].canFind(sandbox.unsandboxed_command_execution.value))
+		requireFeature(Feature.unsandboxedCommand, source ~ ".unsandboxed_command_execution", platform);
+}
+
+private void validatePools(ref CydoConfig config, Platform platform)
 {
 	foreach (name, ref pool; config.agents.pools)
 	{
@@ -112,7 +178,11 @@ private void validatePools(ref CydoConfig config)
 			seen[member] = true;
 			enforce(member !in config.agents.pools, memberPath ~ " is a nested pool");
 			auto agent = member in config.agents;
-			enforce(agent !is null, memberPath ~ " is an unknown agent");
+			if (agent is null)
+			{
+				requireDriverSupport(member, memberPath, platform);
+				throw new Exception(memberPath ~ " is an unknown agent");
+			}
 			auto first = config.agents[spec.members[0]];
 			enforce(agent.driver.value == first.driver.value, memberPath ~ " uses a different driver");
 			enforce(agent.permissions == first.permissions, memberPath ~ " has different permissions");
@@ -132,11 +202,12 @@ private void validatePools(ref CydoConfig config)
 	}
 }
 
-CydoConfig loadRuntimeConfig(string configDir, scope void delegate(string) onCustomCssPath = null)
+CydoConfig loadRuntimeConfig(string configDir, scope void delegate(string) onCustomCssPath = null,
+	Platform platform = currentPlatform)
 {
 	auto config = loadConfig(configDir, onCustomCssPath);
 	try
-		resolveConfig(config);
+		resolveConfig(config, platform);
 	catch (Exception e)
 		throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
 	return config;

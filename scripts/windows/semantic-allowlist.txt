@@ -31,6 +31,7 @@ cydo.domain.usage.tracker
 cydo.foundation.json
 cydo.foundation.owned_string_set
 cydo.foundation.platform.directory
+cydo.foundation.platform.features
 cydo.foundation.platform.fs
 cydo.foundation.platform.local_endpoint
 cydo.foundation.platform.path

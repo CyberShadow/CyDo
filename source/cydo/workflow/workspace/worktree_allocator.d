@@ -18,7 +18,7 @@ import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.domain.task_types.definition : TaskTypeDef, WorktreeMode, computeReachesRequiredWorktree;
 import cydo.domain.tasks.model : TaskData, worktreePathForTaskDir;
 import cydo.workflow.workspace.worktree : addWorktree;
-import cydo.workflow.workspace.worktree_dedup : dedupWorktreeInBackground;
+import cydo.workflow.workspace.worktree_dedup : automaticallyDedupWorktree;
 
 package(cydo):
 
@@ -234,7 +234,7 @@ private:
 			infof("Created shared worktree at root task %d: %s", plan.ownerTid, plan.path);
 		else
 			infof("Created fork worktree for task %d: %s", plan.ownerTid, plan.path);
-		dedupWorktreeInBackground(plan.repoDir, plan.path);
+		automaticallyDedupWorktree(plan.repoDir, plan.path, true);
 	}
 }
 
