@@ -425,16 +425,34 @@ function ExecInput({ script }: { script: string }) {
   );
 }
 
+function useToolShellSemantic(
+  command: string | null,
+  workdirField: string | undefined,
+  input: Record<string, unknown>,
+) {
+  const agentCwd = useLocalFileAccess()?.agentCwd;
+  return useShellSemantic(
+    command,
+    workdirField === undefined
+      ? undefined
+      : { agentCwd, workdir: string(input[workdirField]) },
+  );
+}
+
 function ShellCommandInput({
   displayCommand,
   semanticCommand,
+  workdirField,
+  input,
   streaming,
 }: {
   displayCommand: string;
   semanticCommand: string | null;
+  workdirField?: string;
+  input: Record<string, unknown>;
   streaming: boolean;
 }) {
-  const semantic = useShellSemantic(semanticCommand);
+  const semantic = useToolShellSemantic(semanticCommand, workdirField, input);
   const { text, analysis: parsedSourceTree } = useSourceTree(
     "bash",
     displayCommand,
@@ -1345,6 +1363,7 @@ function isCodexCollaboration(
 }
 
 type ToolInputContext = {
+  shellWorkdirField?: string;
   streaming: boolean;
   ask?: AskData;
   result?: ToolResult;
@@ -1381,7 +1400,11 @@ type ShellView = {
   stdout(result: ToolResult, mode?: "plain" | "fallback"): string | null;
   /** The result reports that the command moved to the background, not its output. */
   backgrounded?(result: ToolResult): boolean;
-  /** Input field holding the command's working directory. */
+  /**
+   * Each call starts in this input directory, resolved against the agent's
+   * session cwd, or in the session cwd when the field is absent. Tools with a
+   * persistent shell cwd must leave this undeclared.
+   */
   workdirField?: string;
 };
 
@@ -1888,7 +1911,7 @@ function timeoutTag(timeout: number | undefined) {
 
 const shellView =
   (variant?: "bash" | "opencode" | "unsandboxed" | "wait"): ToolInputView =>
-  (fields, { result, streaming }) => {
+  (fields, { result, streaming, shellWorkdirField }, input) => {
     const action = extractShellActionCommand(result);
     let semanticBase: string | null = null;
     const commandDecoder = (raw: unknown) => {
@@ -1915,13 +1938,15 @@ const shellView =
         boolean,
       );
     const workdir =
-      variant === "opencode" ? fields.take("workdir", text) : undefined;
+      shellWorkdirField === undefined
+        ? undefined
+        : fields.take(shellWorkdirField, text);
     return {
       defaultCollapsed: variant === "wait" ? true : undefined,
       subtitle: (
         <Fragment>
           {description && subtitleText(description)}
-          {workdir && <PathDisplay path={workdir} />}
+          {workdir !== undefined && <PathDisplay path={workdir} />}
           {background && subtitleTag("background")}
           {variant === "wait"
             ? subtitleTags(
@@ -1944,6 +1969,8 @@ const shellView =
           displayCommand={displayCommand}
           streaming={streaming}
           semanticCommand={extractSemanticShellCommand(semanticBase, action)}
+          workdirField={shellWorkdirField}
+          input={input}
         />
       ),
     };
@@ -2318,7 +2345,7 @@ const createTaskView: ToolInputView = (fields, { result }) => {
   };
 };
 
-const agyRunCommandView: ToolInputView = (fields, { streaming }) => {
+const agyRunCommandView: ToolInputView = (fields, { streaming }, input) => {
   const command = fields.take("CommandLine", text);
   if (command === undefined) return null;
   const summary = fields.take("toolSummary", text);
@@ -2341,6 +2368,7 @@ const agyRunCommandView: ToolInputView = (fields, { streaming }) => {
       <ShellCommandInput
         displayCommand={command}
         semanticCommand={command}
+        input={input}
         streaming={streaming}
       />
     ),
@@ -2959,6 +2987,8 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     input: shellView("opencode"),
     result: "command",
     shell: {
+      // OpenCode recommends this over cd in tool/plugin/shell.ts:68-71.
+      workdirField: "workdir",
       stdout(result, mode) {
         const text = shellResultText(result, mode);
         if (mode !== undefined) return text;
@@ -3069,7 +3099,12 @@ export function toolInputView(
 } {
   const key = qualifiedToolKey(name, toolServer, driver);
   const fields = new InputFields(input);
-  const decoded = toolViews[key]?.input?.(fields, ctx, input);
+  const view = toolViews[key];
+  const decoded = view?.input?.(
+    fields,
+    { ...ctx, shellWorkdirField: view.shell?.workdirField },
+    input,
+  );
   const rest = decoded ? fields.rest() : input;
   const body =
     decoded?.body === undefined && Object.keys(rest).length === 0
@@ -4001,6 +4036,7 @@ export function ConditionWaitSection({
         <ShellCommandInput
           displayCommand={command}
           semanticCommand={command}
+          input={{ command }}
           streaming={false}
         />
       </div>
@@ -5045,7 +5081,11 @@ export const ToolCall = memo(
             shellActionCommand,
           )
         : null;
-    const shellSemantic = useShellSemantic(semanticCommand);
+    const shellSemantic = useToolShellSemantic(
+      semanticCommand,
+      shell?.workdirField,
+      input,
+    );
     const semantic = shellSemantic?.ok === true ? shellSemantic.value : null;
     const resultView = toolResultView(
       { name, toolServer, driver, input, result },

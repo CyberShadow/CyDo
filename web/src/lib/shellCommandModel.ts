@@ -227,7 +227,7 @@ export function descriptorSinks(
 ): readonly StreamSink[] {
   const sinks: StreamSink[] = [];
   for (;;) {
-    const { table, output, stdoutWithoutPipe, routablePipe } = descriptors;
+    const { cwd, table, output, stdoutWithoutPipe, routablePipe } = descriptors;
     const pipeConsumer = (binding: ShellFdBinding) => {
       if (binding !== routablePipe || binding.consumerId === undefined) {
         return undefined;
@@ -276,7 +276,7 @@ export function descriptorSinks(
       const stage = parseCatOrTeeStage(
         basename(owner.name.value),
         args.map((word) => (word.kind === "literal" ? word.value : null)),
-        "",
+        cwd,
       );
       if (
         !stage?.ok ||

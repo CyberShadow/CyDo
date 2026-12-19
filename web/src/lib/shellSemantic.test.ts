@@ -1,5 +1,5 @@
 import { assert, describe, it, expect, beforeAll, vi } from "vitest";
-import { parseShellSemantic } from "./shellSemantic";
+import { parseShellSemantic, shellStartDirectory } from "./shellSemantic";
 import * as shellParser from "./shellParser";
 import {
   loadParsedShellDocument,
@@ -2096,6 +2096,8 @@ describe("heredoc writes", () => {
     ["cd sub && cd nested && cat >f.md", "f.md", "sub/nested/f.md"],
     ["cd /output && cat >/output/f.md", "f.md", "/output/f.md"],
     ["cd /output && cat >f.md", "/output/f.md", "/output/f.md"],
+    ["cd /output/ && cat >f.md", "/output/f.md", "/output/f.md"],
+    ["cd /x/nested/.. && cat >f.md", "/x/f.md", "/x/f.md"],
   ])(
     "plans readback of %s using %s at %s",
     async (writer, readPath, filePath) => {
@@ -2113,6 +2115,46 @@ describe("heredoc writes", () => {
       });
     },
   );
+
+  it.each([
+    ["/output", "f.md", "/output/f.md", "/output/f.md"],
+    ["/output/", "f.md", "/output/f.md", "/output/f.md"],
+    ["/x/.", "f.md", "/x/f.md", "/x/f.md"],
+    ["/x/nested/..", "f.md", "/x/f.md", "/x/f.md"],
+    ["/a/b", "/a//b/f.md", "/a/./b/f.md", "/a/b/f.md"],
+  ])(
+    "matches a heredoc sink in %s written as %s and read as %s and %s",
+    async (directory, sink, listing, readback) => {
+      const command = `cat >${sink} <<EOF\n# Title\nEOF\nls -l ${listing} && sed -n '1,2p' ${readback}`;
+      await expect(
+        parseShellSemantic(command, {
+          agentCwd: undefined,
+          workdir: directory,
+        }),
+      ).resolves.toEqual({
+        ok: true,
+        value: {
+          kind: "write",
+          command,
+          output: [
+            summaryLine(),
+            fileRows(readback, { type: "lines", start: 1, end: 2 }),
+          ],
+        },
+      });
+    },
+  );
+
+  it("keeps a heredoc readback plain when matching would remove a parent segment", async () => {
+    const command =
+      "cat >link/../f.md <<EOF\n# Title\nEOF\nls -l f.md && sed -n '1,2p' f.md";
+    await expect(
+      parseShellSemantic(command, { agentCwd: undefined, workdir: "/r" }),
+    ).resolves.toEqual({
+      ok: true,
+      value: { kind: "write", command, output: undefined },
+    });
+  });
 
   it("rejects unsupported cd options before a heredoc write", async () => {
     await expect(
@@ -5204,6 +5246,179 @@ it.each([
     });
   },
 );
+
+const nullHeredoc = "cat >null <<'EOF'\ntext\nEOF";
+const teeHeredoc = "tee null >/dev/null <<'EOF'\ntext\nEOF";
+const lineRange = { type: "lines", start: 1, end: 2 } as const;
+const deviceWriteRejection = { ok: false, code: "unsupported_command" };
+const deviceReadRejection = { ok: false, code: "redirection_on_read" };
+const fileWrite = { ok: true, value: { kind: "write" } };
+const fileOutput = { ok: true, value: { kind: "output" } };
+
+it.each([
+  [nullHeredoc, "dev", "/repo/dev", fileWrite],
+  [nullHeredoc, "proc", "/repo/proc", fileWrite],
+  [teeHeredoc, "dev", "/repo/dev", fileWrite],
+  [teeHeredoc, "proc", "/repo/proc", fileWrite],
+  ["cat f.md 2>stdout", "dev", "/repo/dev", fileOutput],
+  ["bash -c 'cat f.md' 2>stdout", "dev", "/repo/dev", fileOutput],
+  ["cat relative.md | tee relative-copy.md", "dev", "/repo/dev", fileOutput],
+  ["cat f.md | tee stdout", "dev", "/repo/dev", fileOutput],
+  [
+    "ls -l f && sed -n '1,2p' /repo/sub/f",
+    "sub",
+    "/repo/sub",
+    {
+      ok: true,
+      value: {
+        kind: "output",
+        output: [summaryLine(), fileRows("/repo/sub/f", lineRange)],
+      },
+    },
+  ],
+  [
+    "cat >f.md <<EOF\n# Title\nEOF\nls -l f.md && sed -n '1,2p' /repo/sub/f.md",
+    "sub",
+    "/repo/sub",
+    {
+      ok: true,
+      value: {
+        kind: "write",
+        output: [summaryLine(), fileRows("/repo/sub/f.md", lineRange)],
+      },
+    },
+  ],
+  ["cd ../dev && " + nullHeredoc, "sub", "/repo/sub", fileWrite],
+  [nullHeredoc, "../../dev", "/dev", deviceWriteRejection],
+  ["cat f.md 2>stdout", "../../dev", "/dev", deviceReadRejection],
+] as const)(
+  "resolves %j with workdir %s as with %s",
+  async (command, relative, absolute, expectation) => {
+    const expected = await parseShellSemantic(command, {
+      agentCwd: "/repo",
+      workdir: absolute,
+    });
+    expect(expected).toMatchObject(expectation);
+    await expect(
+      parseShellSemantic(command, { agentCwd: "/repo", workdir: relative }),
+    ).resolves.toEqual(expected);
+    if (relative === "dev")
+      await expect(
+        parseShellSemantic(command, { agentCwd: absolute, workdir: undefined }),
+      ).resolves.toEqual(expected);
+  },
+);
+
+it("uses conservative workdir resolution when the session cwd is unknown", async () => {
+  const withCd = await parseShellSemantic("cd dev && " + nullHeredoc);
+  expect(withCd).toMatchObject(deviceWriteRejection);
+  await expect(
+    parseShellSemantic(nullHeredoc, { agentCwd: undefined, workdir: "dev" }),
+  ).resolves.toEqual(withCd);
+});
+
+it("rejects a home-relative cd", async () => {
+  await expect(
+    parseShellSemantic("cd ~/project && cat f.md"),
+  ).resolves.toMatchObject({ ok: false });
+});
+
+describe("shellStartDirectory", () => {
+  it.each([
+    [undefined, ""],
+    [{ agentCwd: "/repo", workdir: undefined }, "/repo"],
+    [{ agentCwd: "/repo", workdir: "" }, "/repo"],
+    [{ agentCwd: "/repo", workdir: "." }, "/repo"],
+    [{ agentCwd: "/repo", workdir: "dev" }, "/repo/dev"],
+    [{ agentCwd: "/repo", workdir: "dev/" }, "/repo/dev"],
+    [{ agentCwd: "/repo", workdir: "../x" }, "/x"],
+    [{ agentCwd: "/repo", workdir: "/abs" }, "/abs"],
+    [{ agentCwd: "/repo", workdir: " " }, "/repo/ "],
+    [{ agentCwd: "/repo", workdir: "~literal" }, "/repo/~literal"],
+    [{ agentCwd: undefined, workdir: "dev" }, "dev"],
+    [{ agentCwd: undefined, workdir: "/abs" }, "/abs"],
+  ] as const)("resolves %j to %j", (start, value) => {
+    expect(shellStartDirectory(start)).toEqual({ ok: true, value });
+  });
+
+  it.each(["~", "~/p", "local:/r", "wrk_x:/r", "gpu:~/r", "win:C:\\r"])(
+    "rejects the workdir %s",
+    (workdir) => {
+      expect(shellStartDirectory({ agentCwd: "/repo", workdir })).toMatchObject(
+        {
+          ok: false,
+          code: "unsafe_shell_syntax",
+        },
+      );
+    },
+  );
+
+  it("throws on a non-absolute agent cwd", () => {
+    expect(() =>
+      shellStartDirectory({ agentCwd: "repo", workdir: "/abs" }),
+    ).toThrow("Shell agent cwd must be absolute");
+  });
+});
+
+it("rejects a standalone readback when matching would remove a parent segment", async () => {
+  const command = "ls -l /r/f && sed -n '1,2p' /r/link/../f";
+  await expect(parseShellSemantic(command)).resolves.toMatchObject({
+    ok: false,
+  });
+});
+
+it("matches standalone readback paths with different absolute spellings", async () => {
+  const command = "ls -l /a//b/f.md && sed -n '1,2p' /a/./b/f.md";
+  await expect(parseShellSemantic(command)).resolves.toEqual({
+    ok: true,
+    value: {
+      kind: "output",
+      command,
+      output: [
+        summaryLine(),
+        fileRows("/a/b/f.md", { type: "lines", start: 1, end: 2 }),
+      ],
+    },
+  });
+});
+
+it.each([
+  ["cat >null", "cat >/dev/null"],
+  ["cat >stdout", "cat >/dev/stdout"],
+  ["tee null >/dev/null", "tee /dev/null >/dev/null"],
+])(
+  "resolves %s under the initial directory as %s",
+  async (relative, absolute) => {
+    const heredoc = " <<'EOF'\ntext\nEOF";
+    const expected = await parseShellSemantic(absolute + heredoc);
+    expect(expected.ok).toBe(false);
+    await expect(
+      parseShellSemantic(relative + heredoc, {
+        agentCwd: undefined,
+        workdir: "/dev",
+      }),
+    ).resolves.toEqual(expected);
+  },
+);
+
+it("resolves a heredoc redirect after cd from the initial directory", async () => {
+  const command = "cd /repo && cat >null <<'EOF'\ntext\nEOF";
+  await expect(
+    parseShellSemantic(command, { agentCwd: undefined, workdir: "/dev" }),
+  ).resolves.toMatchObject({
+    ok: true,
+    value: { kind: "write" },
+  });
+});
+
+it("rejects a wrapper redirect into stdout under the initial directory", async () => {
+  await expect(
+    parseShellSemantic("bash -c 'cat /tmp/f.md' 2>stdout", {
+      agentCwd: undefined,
+      workdir: "/dev",
+    }),
+  ).resolves.toMatchObject({ ok: false, code: "redirection_on_read" });
+});
 
 it.each(["cd /dev && echo ok 2>null && cat f.md", "cat f.md 2>err.log | cat"])(
   "preserves rows with a separate stderr target in %s",

@@ -498,8 +498,28 @@ function classifyPipeline(
     : stream;
 }
 
-function resolveAgainstCd(cdPath: string, path: string): string {
-  return path.startsWith("/") || !cdPath ? path : cdPath + "/" + path;
+function resolveAgainstCd(
+  cdPath: string,
+  path: string,
+  kind: "file" | "directory" = "file",
+): string {
+  const joined = path.startsWith("/") || !cdPath ? path : `${cdPath}/${path}`;
+  const absolute = joined.startsWith("/");
+  const parts: string[] = [];
+  for (const part of joined.split("/")) {
+    if (part === "" || part === ".") continue;
+    // Logical cd collapses .., but file operands may cross symlinks.
+    if (kind === "directory" && part === "..") {
+      const previous = parts.at(-1);
+      if (previous !== undefined && previous !== "..") {
+        parts.pop();
+        continue;
+      }
+      if (absolute) continue;
+    }
+    parts.push(part);
+  }
+  return (absolute ? "/" : "") + parts.join("/");
 }
 
 function isGitObjectRead(segment: OutputSegment): boolean {
@@ -515,6 +535,7 @@ function classifyGenericList(
   document: ParsedShellDocument,
   ast: ShellAST,
   originalCommand: string,
+  cwd: string,
 ): ShellSemanticResult {
   const members: SimpleCommand[][] = [];
   const pending = [ast];
@@ -534,7 +555,7 @@ function classifyGenericList(
   const isCd = (member: SimpleCommand[]) =>
     member.length === 1 && member[0]!.name === "cd";
   const singleMember = members.filter((member) => !isCd(member)).length === 1;
-  let cdPath = "";
+  let cdPath = cwd;
   let singleResult: ShellSemanticResult | undefined;
   const output: OutputSegment[] = [];
 
@@ -543,7 +564,7 @@ function classifyGenericList(
     if (isCd(member)) {
       const parsed = parseCdArgs(cmd);
       if (!parsed.ok) return parsed;
-      cdPath = resolveAgainstCd(cdPath, parsed.value);
+      cdPath = resolveAgainstCd(cdPath, parsed.value, "directory");
       continue;
     }
 
@@ -1043,7 +1064,7 @@ function isMkdirSetup(command: SimpleCommand): boolean {
 
 function parseLsReadbackCommands(
   commands: readonly SimpleCommand[],
-  cdPath = "",
+  cdPath: string,
 ): ParseResult<{ filePath: string; sedStart: number; sedEnd: number }> | null {
   if (commands.length !== 2) return null;
   const ls = commands[0]!;
@@ -1096,6 +1117,7 @@ function structuredReadbackOutput(readback: {
 function classifyLsReadbackAST(
   ast: ShellAST,
   originalCommand: string,
+  cwd: string,
 ): ShellSemanticResult | null {
   if (
     ast.type !== "list" ||
@@ -1104,10 +1126,10 @@ function classifyLsReadbackAST(
     ast.right.type !== "simple"
   )
     return null;
-  const readback = parseLsReadbackCommands([
-    ast.left.command,
-    ast.right.command,
-  ]);
+  const readback = parseLsReadbackCommands(
+    [ast.left.command, ast.right.command],
+    cwd,
+  );
   if (readback === null || !readback.ok) return readback;
   return {
     ok: true,
@@ -1123,10 +1145,60 @@ function classifyHeredocWrite(
   document: ParsedShellDocument,
   heredocs: readonly ParsedShellHeredocRedirect[],
   originalCommand: string,
+  cwd: string,
 ): ShellSemanticResult {
-  const descriptors = shellDescriptors(document, toolOutput);
+  let cdPath = cwd;
+  const writerDirectories = new Map(
+    heredocs.map(({ ownerId }) => [ownerId, cwd]),
+  );
+  const directoryFor = (commandId: number) =>
+    writerDirectories.get(commandId) ?? cdPath;
+  const descriptors = shellDescriptors(document, toolOutput, directoryFor);
   if (heredocs.some(({ ownerId }) => descriptors.hasOutgoingPipe(ownerId)))
     return reject("unsupported_command", "unsupported heredoc command");
+  const context = heredocWriteContext(document, heredocs);
+  function validateSetup(stepsByUnit: HeredocWriteContext["stepsByUnit"]) {
+    const rejectSetup = () =>
+      reject(
+        "invalid_heredoc",
+        "only leading setup commands are supported before a heredoc write",
+      );
+    for (const steps of stepsByUnit) {
+      if (steps === null) return rejectSetup();
+      for (const step of steps) {
+        if (step.kind === "assignments") {
+          if (
+            step.assignments.some(
+              ({ name, nameKind, operator, value }) =>
+                operator !== "=" ||
+                nameKind !== "identifier" ||
+                bashSpecialVariables.has(name) ||
+                name.startsWith("LC_") ||
+                (value !== null && value.kind !== "literal"),
+            )
+          )
+            return rejectSetup();
+          continue;
+        }
+        const commandId = directCommandId(step);
+        if (commandId !== null && writerDirectories.has(commandId)) {
+          writerDirectories.set(commandId, cdPath);
+          continue;
+        }
+        const command = directCommand(document, step);
+        if (command?.literalName === "cd") {
+          const parsed = parseCdArgs(command);
+          if (!parsed.ok) return parsed;
+          cdPath = resolveAgainstCd(cdPath, parsed.value, "directory");
+        } else if (command === null || !isMkdirSetup(command)) {
+          return rejectSetup();
+        }
+      }
+    }
+    return null;
+  }
+
+  const setupRejection = context && validateSetup(context.stepsByUnit);
   const sources = analyzeShellDocument(
     document,
     toolOutput,
@@ -1135,55 +1207,17 @@ function classifyHeredocWrite(
   if (sources.some(({ sinks }) => !isFileWriteFlow(sinks)))
     return reject("unsupported_command", "unsupported heredoc command");
 
-  const writers = new Map(
-    heredocs.map(({ ownerId }, index) => [ownerId, sources[index]!.sinks]),
-  );
-  const context = heredocWriteContext(document, heredocs);
   if (context === null)
     return reject("unsafe_shell_syntax", "unsupported heredoc structure");
-  const rejectSetup = () =>
-    reject(
-      "invalid_heredoc",
-      "only leading setup commands are supported before a heredoc write",
-    );
-  let cdPath = "";
+  if (setupRejection) return setupRejection;
+
   let echoes = false;
   const filePaths = new Set<string>();
-  for (const steps of context.stepsByUnit) {
-    if (steps === null) return rejectSetup();
-    for (const step of steps) {
-      if (step.kind === "assignments") {
-        if (
-          step.assignments.some(
-            ({ name, nameKind, operator, value }) =>
-              operator !== "=" ||
-              nameKind !== "identifier" ||
-              bashSpecialVariables.has(name) ||
-              name.startsWith("LC_") ||
-              (value !== null && value.kind !== "literal"),
-          )
-        )
-          return rejectSetup();
-        continue;
-      }
-      const commandId = directCommandId(step);
-      const sinks = commandId === null ? undefined : writers.get(commandId);
-      if (sinks !== undefined) {
-        for (const sink of sinks) {
-          if (sink.kind === "tool-output") echoes = true;
-          if (sink.kind === "file")
-            filePaths.add(resolveAgainstCd(cdPath, sink.path));
-        }
-        continue;
-      }
-      const command = directCommand(document, step);
-      if (command?.literalName === "cd") {
-        const parsed = parseCdArgs(command);
-        if (!parsed.ok) return parsed;
-        cdPath = resolveAgainstCd(cdPath, parsed.value);
-      } else if (command === null || !isMkdirSetup(command)) {
-        return rejectSetup();
-      }
+  for (const [index, { ownerId }] of heredocs.entries()) {
+    for (const sink of sources[index]!.sinks) {
+      if (sink.kind === "tool-output") echoes = true;
+      if (sink.kind === "file")
+        filePaths.add(resolveAgainstCd(directoryFor(ownerId), sink.path));
     }
   }
 
@@ -1242,6 +1276,7 @@ async function classifyInlineInvocation(
   document: ParsedShellDocument,
   invocation: ShellInvocation,
   originalCommand: string,
+  cwd: string,
 ): Promise<ShellSemanticResult> {
   const command = commandForId(document, invocation.commandId);
   const wrapperRejection = rejectRedirectEffect(
@@ -1252,7 +1287,7 @@ async function classifyInlineInvocation(
           : invocation.interpreter.basename,
       redirects: command.redirectIds.map((id) => redirectForId(document, id)),
     },
-    "",
+    cwd,
   );
   const child = await loadParsedShellDocument(invocation.payload.text);
   if (!child.ok)
@@ -1263,6 +1298,7 @@ async function classifyInlineInvocation(
   return classifyNormalizedDocument(
     child.document,
     originalCommand,
+    cwd,
     false,
     wrapperRejection,
   );
@@ -1272,6 +1308,7 @@ function classifyNormalizedAST(
   document: ParsedShellDocument,
   ast: ShellAST,
   originalCommand: string,
+  cwd: string,
   wrapperRejection: ReturnType<typeof rejectRedirectEffect>,
 ): ShellSemanticResult {
   if (ast.type === "unsupported")
@@ -1281,25 +1318,27 @@ function classifyNormalizedAST(
     if (!name) return reject("empty", "empty command");
     if (isStreamCommand(name)) {
       return (
-        wrapperRejection ?? classifyPipeline([ast.command], originalCommand, "")
+        wrapperRejection ??
+        classifyPipeline([ast.command], originalCommand, cwd)
       );
     }
     return unsupportedStreamCommand();
   }
   if (ast.type === "pipeline")
     return (
-      wrapperRejection ?? classifyPipeline(ast.stages, originalCommand, "")
+      wrapperRejection ?? classifyPipeline(ast.stages, originalCommand, cwd)
     );
   return (
-    classifyLsReadbackAST(ast, originalCommand) ??
+    classifyLsReadbackAST(ast, originalCommand, cwd) ??
     wrapperRejection ??
-    classifyGenericList(document, ast, originalCommand)
+    classifyGenericList(document, ast, originalCommand, cwd)
   );
 }
 
 async function classifyNormalizedDocument(
   document: ParsedShellDocument,
   originalCommand: string,
+  cwd: string,
   allowWholeCommand: boolean,
   wrapperRejection: ReturnType<typeof rejectRedirectEffect> = null,
 ): Promise<ShellSemanticResult> {
@@ -1308,7 +1347,7 @@ async function classifyNormalizedDocument(
     (redirect) => redirect.kind === "heredoc",
   );
   if (heredocs.length > 0)
-    return classifyHeredocWrite(document, heredocs, originalCommand);
+    return classifyHeredocWrite(document, heredocs, originalCommand, cwd);
   assertValidParsedShellDocument(document);
   const invocation = allowWholeCommand ? oneEligibleInvocation(document) : null;
   if (invocation !== null) {
@@ -1317,20 +1356,76 @@ async function classifyNormalizedDocument(
         "unsupported_command",
         "unsupported shell wrapper structure",
       );
-    return classifyInlineInvocation(document, invocation, originalCommand);
+    return classifyInlineInvocation(document, invocation, originalCommand, cwd);
   }
   return classifyNormalizedAST(
     document,
     adaptUnit(document, document.program),
     originalCommand,
+    cwd,
     wrapperRejection,
   );
 }
 
+// OpenCode environment/path.ts interprets rooted local, workspace and machine
+// qualifiers when the machines flag is enabled. The frontend lacks that context.
+function isOpenCodeEnvironmentPath(path: string): boolean {
+  const colon = path.indexOf(":");
+  if (colon <= 1) return false;
+  const prefix = path.slice(0, colon);
+  const target = path.slice(colon + 1);
+  if (target.startsWith("//")) return false;
+  const machine = prefix !== "local" && /^[a-z][a-z0-9-]{1,62}$/.test(prefix);
+  if (machine && /^(?:[A-Za-z]:[\\/]|\\)/.test(target)) return true;
+  return (
+    (prefix === "local" || /^wrk_[A-Za-z0-9_-]+$/.test(prefix) || machine) &&
+    (target.startsWith("/") || target.startsWith("~"))
+  );
+}
+
+/**
+ * A tool that starts each call in its workdir or in the agent's session cwd.
+ * An absent start means the shell's starting directory is unknown.
+ */
+export type ShellStart = {
+  readonly agentCwd: string | undefined;
+  readonly workdir: string | undefined;
+};
+
+export function shellStartDirectory(
+  start: ShellStart | undefined,
+): ParseResult<string> {
+  if (start === undefined) return { ok: true, value: "" };
+  const { agentCwd, workdir = "" } = start;
+  if (agentCwd !== undefined && !agentCwd.startsWith("/"))
+    throw new Error("Shell agent cwd must be absolute");
+
+  // OpenCode expands only these home-relative forms before launching the shell.
+  if (workdir === "~" || workdir.startsWith("~/"))
+    return reject(
+      "unsafe_shell_syntax",
+      "working directory needs the agent home",
+    );
+
+  if (isOpenCodeEnvironmentPath(workdir))
+    return reject(
+      "unsafe_shell_syntax",
+      "working directory names an environment",
+    );
+
+  return {
+    ok: true,
+    value: resolveAgainstCd(agentCwd ?? "", workdir, "directory"),
+  };
+}
+
 export async function parseShellSemantic(
   command: string,
+  start?: ShellStart,
 ): Promise<ShellSemanticResult> {
   if (!command.trim()) return reject("empty", "empty command");
+  const cwd = shellStartDirectory(start);
+  if (!cwd.ok) return cwd;
   const parsed = await loadParsedShellDocument(command);
   if (!parsed.ok) {
     if (parsed.reason === "invalid_heredoc")
@@ -1348,6 +1443,7 @@ export async function parseShellSemantic(
   const result = await classifyNormalizedDocument(
     parsed.document,
     command,
+    cwd.value,
     true,
   );
   if (result.ok && result.value.output) {
@@ -1359,32 +1455,51 @@ export async function parseShellSemantic(
 
 export function useShellSemantic(
   command: string | null,
+  start?: ShellStart,
 ): ShellSemanticResult | null {
+  const hasStart = start !== undefined;
+  const agentCwd = start?.agentCwd;
+  const workdir = start?.workdir;
   const [state, setState] = useState<{
     command: string | null;
+    hasStart: boolean;
+    agentCwd: string | undefined;
+    workdir: string | undefined;
     result: ShellSemanticResult | null;
-  }>({ command: null, result: null });
+  }>({
+    command: null,
+    hasStart: false,
+    agentCwd: undefined,
+    workdir: undefined,
+    result: null,
+  });
 
   useEffect(() => {
-    if (command === null) {
-      setState({ command: null, result: null });
-      return;
-    }
-    const requestedCommand = command;
+    const key = { command, hasStart, agentCwd, workdir };
+    setState({ ...key, result: null });
+    if (command === null) return;
+
     let active = true;
-    setState({ command: requestedCommand, result: null });
-    void parseShellSemantic(requestedCommand).then(
+    void parseShellSemantic(
+      command,
+      hasStart ? { agentCwd, workdir } : undefined,
+    ).then(
       (result) => {
-        if (active) setState({ command: requestedCommand, result });
+        if (active) setState({ ...key, result });
       },
       () => {
-        if (active) setState({ command: requestedCommand, result: null });
+        if (active) setState({ ...key, result: null });
       },
     );
     return () => {
       active = false;
     };
-  }, [command]);
+  }, [command, hasStart, agentCwd, workdir]);
 
-  return state.command === command ? state.result : null;
+  return state.command === command &&
+    state.hasStart === hasStart &&
+    state.agentCwd === agentCwd &&
+    state.workdir === workdir
+    ? state.result
+    : null;
 }

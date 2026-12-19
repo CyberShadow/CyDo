@@ -94,6 +94,8 @@ export function resolveOutputPath(
   if (/(?:\/|(?:^|\/)\.{1,2})$/.test(path)) {
     return { kind: "unsupported-directory" };
   }
+  // For a relative-to-unknown cwd, checking from / conservatively identifies
+  // a path that could name a device.
   const normalized = resolvePosixPath("/" + cwd, path);
   const absolute = path.startsWith("/") || cwd.startsWith("/");
   let device: OutputBinding | { kind: "descriptor"; fd: 1 | 2 };
@@ -157,6 +159,8 @@ export function outputBinding(fd: ShellFdBinding): OutputBinding {
 export function shellDescriptors(
   document: ParsedShellDocument,
   inherited: ProcessOutput,
+  // Non-semantic flow analysis uses an unknown directory.
+  directoryFor: (commandId: ParsedShellCommandId) => string = () => "",
 ) {
   assertValidParsedShellDocument(document);
   const pipeInputs = new Map<ParsedShellCommandId, PipeBinding>();
@@ -210,6 +214,7 @@ export function shellDescriptors(
         inheritedOutput,
         pipeInputs.get(commandId),
         pipeOutputs.get(commandId),
+        directoryFor(commandId),
       );
     },
   };
@@ -221,6 +226,7 @@ function replayRedirects(
   inherited: ProcessOutput,
   pipeIn: PipeBinding | undefined,
   pipeOut: OutgoingPipe | undefined,
+  cwd: string,
 ) {
   const redirects = owner.redirectIds
     .map((id) => document.redirects[id]!)
@@ -255,7 +261,7 @@ function replayRedirects(
         ? resolveOutputPath(
             path,
             redirect.operator.endsWith(">>") ? "append" : "overwrite",
-            "", // Flow does not track cwd.
+            cwd,
           )
         : null;
     const binding =
@@ -282,6 +288,7 @@ function replayRedirects(
     stderr: outputBinding(table.get(2)!),
   };
   return {
+    cwd,
     table,
     output,
     stdoutWithoutPipe,

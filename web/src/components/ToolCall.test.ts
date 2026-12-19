@@ -36,6 +36,7 @@ import { toolProgram, analyzeEmbedded } from "../lib/embeddedFlow";
 import {
   parseShellSemantic,
   type ShellSemanticResult,
+  type ShellStart,
 } from "../lib/shellSemantic";
 import * as shellParser from "../lib/shellParser";
 import type { ParseResult } from "../lib/shellParser";
@@ -130,9 +131,10 @@ vi.mock("../lib/shellSemantic", async () => {
   );
   return {
     ...actual,
-    useShellSemantic(command: string | null | undefined) {
+    useShellSemantic(command: string | null | undefined, start?: ShellStart) {
       const real = actual.useShellSemantic(
         useRealShellSemantic ? (command ?? null) : null,
+        start,
       );
       if (useRealShellSemantic) return real;
       if (!command) return null;
@@ -4990,12 +4992,12 @@ describe("ToolCall semantic shell output", () => {
   const svg = '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n';
   const numberedSvg = `     1\t${svg}`;
 
-  async function joinSemanticRender(command: string) {
+  async function joinSemanticRender(command: string, start?: ShellStart) {
     // Output planning and source-tree analysis can finish independently.
     await act(async () => {
       await Promise.all([
         analyzeEmbedded(toolProgram("bash"), command),
-        parseShellSemantic(command),
+        parseShellSemantic(command, start),
       ]);
     });
     await actStep();
@@ -5242,6 +5244,132 @@ describe("ToolCall semantic shell output", () => {
     ).toContain(message);
   });
 
+  async function mountShellInRepo({
+    command,
+    workdir,
+    driver = "opencode",
+    result,
+  }: {
+    command: string;
+    workdir?: string;
+    driver?: "opencode" | "claude";
+    result?: ToolResult;
+  }) {
+    const root = roots.create();
+    roots.render(
+      h(
+        LocalFileContext.Provider,
+        {
+          value: {
+            tid: 7,
+            baseDir: "/repo",
+            agentCwd: "/repo",
+            ancestorPaths: [],
+          },
+        },
+        h(ToolCall, {
+          driver,
+          name: driver === "opencode" ? "shell" : "Bash",
+          toolUseId: result?.toolUseId ?? "shell-in-repo",
+          input: workdir === undefined ? { command } : { command, workdir },
+          result,
+        }),
+      ),
+      root,
+    );
+    await joinSemanticRender(
+      command,
+      driver === "opencode" ? { agentCwd: "/repo", workdir } : undefined,
+    );
+    return root;
+  }
+
+  it.each(["dev", "/repo/dev"])(
+    "classifies an OpenCode input write from %s",
+    async (workdir) => {
+      const root = await mountShellInRepo({
+        command: "cat >null <<'EOF'\ntext\nEOF",
+        workdir,
+      });
+      expect(
+        root.querySelector('[data-testid="semantic-shell-write"]'),
+      ).not.toBeNull();
+    },
+  );
+
+  it.each(["dev", "/repo/dev"])(
+    "renders an OpenCode result plan from %s",
+    async (workdir) => {
+      const root = await mountShellInRepo({
+        command: "cat f.md 2>stdout",
+        workdir,
+        result: makeResult(
+          { toolResult: opencodeShellSemantic.toolResult },
+          opencodeShellSemantic.plan.content,
+        ),
+      });
+      expect(
+        root.querySelector('[data-testid="semantic-shell-output"]'),
+      ).not.toBeNull();
+    },
+  );
+
+  it.each([
+    {
+      driver: "opencode",
+      workdir: "sub",
+      target: "/repo/sub/f",
+      hasPlan: true,
+    },
+    {
+      driver: "opencode",
+      workdir: undefined,
+      target: "/repo/f",
+      hasPlan: true,
+    },
+    { driver: "claude", workdir: undefined, target: "/repo/f", hasPlan: false },
+  ] as const)(
+    "applies the $driver cwd contract to readback with workdir $workdir",
+    async ({ driver, workdir, target, hasPlan }) => {
+      const stdout = "-rw-r--r-- 1 user user 5 Jan 1 00:00 f\ntext\n";
+      const result =
+        driver === "opencode"
+          ? makeResult({ toolResult: opencodeShellSemantic.toolResult }, stdout)
+          : makeResult({ toolResult: { stdout } });
+      const root = await mountShellInRepo({
+        command: `ls -l f && sed -n '1,2p' ${target}`,
+        workdir,
+        driver,
+        result,
+      });
+      expect(
+        root.querySelector('[data-testid="semantic-shell-output"]') !== null,
+      ).toBe(hasPlan);
+    },
+  );
+
+  it.each([undefined, "nested"])(
+    "keeps the visible OpenCode shell labels for workdir %s",
+    async (workdir) => {
+      const root = await mountShellInRepo({
+        command: "cat README.md",
+        workdir,
+        result: makeResult(
+          { toolResult: opencodeShellSemantic.toolResult },
+          "# Shell output\n\n[README.md](./README.md)\n",
+        ),
+      });
+      expect(root.querySelector(".tool-header")?.textContent.trim()).toBe(
+        workdir === undefined ? "shell" : "shellnested",
+      );
+      expect(
+        root
+          .querySelector('[data-testid="semantic-shell-output"]')
+          ?.textContent.trim(),
+      ).toBe("Shell outputREADME.md");
+    },
+  );
+
   it("renders historical Git object Markdown with inert local references", async () => {
     const command = "git show HEAD:docs/example.md";
     const result = makeResult({
@@ -5282,6 +5410,186 @@ describe("ToolCall semantic shell output", () => {
     expect(markdown?.textContent).toContain("Notes Diagram");
     expect(markdown?.querySelector("a, img, .local-file-expansion")).toBeNull();
   });
+
+  it.each([
+    {
+      driver: "opencode",
+      name: "shell",
+      input: { command: "cat README.md", workdir: "/repo/sub" },
+      expectedPath: "/repo/sub/README.md",
+    },
+    {
+      driver: "opencode",
+      name: "shell",
+      input: { command: "cat README.md", workdir: "nested" },
+      expectedPath: "/repo/nested/README.md",
+    },
+    {
+      driver: "opencode",
+      name: "shell",
+      input: { command: "cat README.md", workdir: " " },
+      expectedPath: "/repo/ /README.md",
+    },
+    {
+      driver: "opencode",
+      name: "shell",
+      input: { command: "cat README.md", workdir: "~literal" },
+      expectedPath: "/repo/~literal/README.md",
+    },
+    {
+      driver: "claude",
+      name: "Bash",
+      input: { command: "cd /repo/sub && cat README.md" },
+      expectedPath: "/repo/sub/README.md",
+    },
+  ] as const)(
+    "$driver shell output opens the resolved $expectedPath link",
+    async ({ driver, name, input, expectedPath }) => {
+      const stdout = "[README.md](./README.md)\n";
+      const result =
+        driver === "claude"
+          ? makeResult({ toolResult: { stdout } })
+          : makeResult(
+              { toolResult: opencodeShellSemantic.toolResult },
+              stdout,
+            );
+      const openInFileViewer = vi.fn();
+      const root = roots.create();
+      roots.render(
+        h(
+          LocalFileContext.Provider,
+          {
+            value: {
+              tid: 7,
+              baseDir: "/repo",
+              agentCwd: "/repo",
+              ancestorPaths: [],
+              openInFileViewer,
+            },
+          },
+          h(ToolCall, {
+            name,
+            driver,
+            input,
+            toolUseId: result.toolUseId,
+            result,
+          }),
+        ),
+        root,
+      );
+      await joinSemanticRender(
+        input.command,
+        driver === "opencode"
+          ? { agentCwd: "/repo", workdir: input.workdir }
+          : undefined,
+      );
+
+      const open = root.querySelector<HTMLButtonElement>(
+        '[data-testid="semantic-shell-output"] button[title="Open in file viewer"]',
+      );
+      expect(open).not.toBeNull();
+      await act(() => {
+        open!.click();
+      });
+      expect(openInFileViewer.mock.calls).toEqual([[expectedPath]]);
+    },
+  );
+
+  it("updates the result file link when only the workdir changes", async () => {
+    const command = "cat README.md";
+    const result = makeResult(
+      { toolResult: opencodeShellSemantic.toolResult },
+      "[README.md](./README.md)\n",
+    );
+    const openInFileViewer = vi.fn();
+    const value = {
+      tid: 7,
+      baseDir: "/repo",
+      agentCwd: "/repo",
+      ancestorPaths: [],
+      openInFileViewer,
+    };
+    const root = roots.create();
+
+    for (const workdir of ["/first", "/second", "/first"]) {
+      roots.render(
+        h(
+          LocalFileContext.Provider,
+          { value },
+          h(ToolCall, {
+            driver: "opencode",
+            name: "shell",
+            toolUseId: result.toolUseId,
+            input: { command, workdir },
+            result,
+          }),
+        ),
+        root,
+      );
+      await joinSemanticRender(command, { agentCwd: value.agentCwd, workdir });
+      const open = root.querySelector<HTMLButtonElement>(
+        '[data-testid="semantic-shell-output"] button[title="Open in file viewer"]',
+      );
+      expect(open).not.toBeNull();
+      await act(() => {
+        open!.click();
+      });
+    }
+
+    expect(openInFileViewer.mock.calls).toEqual([
+      ["/first/README.md"],
+      ["/second/README.md"],
+      ["/first/README.md"],
+    ]);
+  });
+
+  it("updates the input write classification when only the workdir changes", async () => {
+    const command = "cat > README.md <<EOF\n# Title\nEOF";
+    const root = roots.create();
+
+    for (const [workdir, isWrite] of [
+      ["/first", true],
+      ["/second", true],
+      ["~/unknown", false],
+      ["/first", true],
+    ] as const) {
+      roots.render(
+        h(ToolCall, {
+          driver: "opencode",
+          name: "shell",
+          toolUseId: "workdir-write",
+          input: { command, workdir },
+        }),
+        root,
+      );
+      await joinSemanticRender(command, { agentCwd: undefined, workdir });
+      expect(
+        root.querySelector('[data-testid="semantic-shell-write"]') !== null,
+        workdir,
+      ).toBe(isWrite);
+    }
+  });
+
+  it.each(["", " "])(
+    "shows the explicit blank workdir %j as a quoted input field",
+    async (workdir) => {
+      const command = "cat a.d";
+      const root = roots.create();
+      roots.render(
+        h(ToolCall, {
+          name: "shell",
+          driver: "opencode",
+          toolUseId: "blank-workdir",
+          input: { command, workdir },
+        }),
+        root,
+      );
+      await joinSemanticRender(command, { agentCwd: undefined, workdir });
+      expect(root.querySelector(".tool-input-field")?.textContent).toBe(
+        `workdir: ${JSON.stringify(workdir)}`,
+      );
+    },
+  );
 
   it("keeps a Git diff collapsed until the result is opened", async () => {
     const stdout = [
