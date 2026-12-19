@@ -4,13 +4,13 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.algorithm : canFind, splitter, startsWith;
 import std.exception : enforce;
-import std.file : exists, isDir, isSymlink, mkdirRecurse, readLink, tempDir;
+import std.file : exists, isDir, isSymlink, mkdirRecurse, tempDir;
 import std.logger : tracef;
 import std.path : buildPath, dirName, isAbsolute;
 import std.process : environment;
 import std.typecons : Nullable;
 
-import ae.sys.file : realPath;
+import cydo.foundation.platform.fs : readLink, realPath;
 
 import cydo.foundation.platform.path : existingPathAttributes;
 public import cydo.foundation.platform.process : isExecutableFile, resolveExecutablePath;
@@ -1110,7 +1110,6 @@ unittest
 	import std.file : mkdirRecurse, remove, rmdirRecurse, symlink, write;
 	import std.path : buildPath;
 
-	import ae.sys.file : realPath;
 
 	// Paths are added to the sandbox after resolveSandbox (task dir,
 	// worktree, git dirs); they must still be mounted at their physical paths

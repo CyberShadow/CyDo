@@ -21,7 +21,8 @@ import std.array : array, join;
 import std.conv : to;
 import std.exception : assertThrown, enforce;
 import std.file : FileException, SpanMode, dirEntries, exists, isDir, isSymlink,
-	mkdirRecurse, read, readLink, remove, rmdirRecurse, symlink, write;
+	mkdirRecurse, read, remove, rmdirRecurse, write;
+version (unittest) import cydo.foundation.platform.fs : readLink, symlink;
 import std.path : baseName, buildPath;
 import std.process : environment;
 import std.stdio : File, writeln;

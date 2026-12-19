@@ -1,16 +1,12 @@
 module cydo.runtime.launch.control_directory;
 
-version (unittest) import cydo.foundation.testing : TestDir;
-
 import core.stdc.errno : ENOENT, errno;
-import core.sys.posix.sys.stat : S_ISDIR, lstat, stat_t;
-import core.sys.posix.unistd : getuid;
+import cydo.foundation.platform.fs : currentUserId, inspectPathNoFollow, FileKind, PathMetadata;
 import cydo.runtime.launch.sandbox_materialization : makePrivateDirectory, runtimeDir;
 import cydo.runtime.launch.types : RuntimeDirBase;
 import std.conv : octal;
 import std.exception : enforce, errnoEnforce;
 import std.path : buildPath, dirName;
-import std.string : toStringz;
 
 package(cydo):
 
@@ -29,22 +25,21 @@ string prepareControlDirectory(RuntimeDirBase runtimeBase)
 bool checkDirectories(string directory, bool create)
 {
 	auto runtime = dirName(directory);
-	stat_t metadata;
-	errnoEnforce(lstat(runtime.toStringz, &metadata) == 0, "Cannot inspect " ~ runtime);
-	enforce!ControlError(S_ISDIR(metadata.st_mode) && metadata.st_uid == getuid()
-		&& !(metadata.st_mode & octal!22),
+	PathMetadata metadata;
+	errnoEnforce(inspectPathNoFollow(runtime, metadata) == 0, "Cannot inspect " ~ runtime);
+	enforce!ControlError(metadata.kind == FileKind.directory && metadata.owner == currentUserId()
+		&& !(metadata.mode & octal!22),
 		"CyDo runtime directory must be owned by the current user and not writable by group or others: " ~ runtime);
 
-	auto path = directory.toStringz;
 	if (create)
 		makePrivateDirectory(directory);
-	if (lstat(path, &metadata) != 0)
+	if (inspectPathNoFollow(directory, metadata) != 0)
 	{
 		errnoEnforce(!create && errno == ENOENT, "Cannot inspect " ~ directory);
 		return false;
 	}
-	enforce!ControlError(S_ISDIR(metadata.st_mode) && metadata.st_uid == getuid()
-		&& (metadata.st_mode & octal!7777) == octal!700,
+	enforce!ControlError(metadata.kind == FileKind.directory && metadata.owner == currentUserId()
+		&& (metadata.mode & octal!7777) == octal!700,
 		"CyDo control directory must be owned by the current user and have mode 0700: " ~ directory);
 	return true;
 }
@@ -57,11 +52,13 @@ final class ControlError : Exception
 	}
 }
 
-unittest // Both peers reject unsafe directories.
+version (Posix) unittest // Both peers reject unsafe directories.
 {
 	import core.sys.posix.sys.stat : chmod, umask;
+	import cydo.foundation.testing : TestDir;
 	import std.exception : assertThrown;
 	import std.file : rmdirRecurse, tempDir;
+	import std.string : toStringz;
 	import std.uuid : randomUUID;
 
 	auto scratch = TestDir("w");

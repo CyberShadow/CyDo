@@ -24,10 +24,10 @@ struct PasswordCredential
 
 string credentialPath()
 {
-	import ae.sys.paths : getDataDir;
+	import cydo.foundation.platform.fs : userStateDir;
 	import std.path : buildPath;
 
-	return buildPath(getDataDir("cydo"), "password.json");
+	return buildPath(userStateDir(), "password.json");
 }
 
 PasswordCredential hashPassword(const(char)[] password)
@@ -94,44 +94,9 @@ Nullable!PasswordCredential loadCredential(string path = credentialPath())
 void saveCredential(const ref PasswordCredential credential, string path = credentialPath())
 {
 	import cydo.foundation.json : toJson;
-	import core.sys.posix.stdlib : mkstemp;
-	import core.sys.posix.sys.stat : fchmod;
-	import core.sys.posix.unistd : fsync;
-	import core.stdc.stdio : fclose, fflush, fwrite;
-	import core.sys.posix.stdio : fdopen;
-	import std.conv : octal;
-	import std.exception : errnoEnforce;
-	import std.file : mkdirRecurse, remove, rename;
-	import std.path : dirName;
+	import cydo.foundation.platform.fs : writePrivateFileAtomically;
 
-	auto contents = toJson(credential);
-	mkdirRecurse(dirName(path));
-	auto temporary = (path ~ ".XXXXXX\0").dup;
-	auto fd = mkstemp(temporary.ptr);
-	errnoEnforce(fd >= 0, "Create temporary password file");
-	auto temporaryPath = temporary[0 .. $ - 1].idup;
-	scope (failure) remove(temporaryPath);
-
-	auto stream = fdopen(fd, "wb");
-	if (stream is null)
-	{
-		import core.stdc.errno : errno;
-		import core.sys.posix.unistd : close;
-		auto error = errno;
-		close(fd);
-		errno = error;
-		errnoEnforce(false, "Open temporary password file");
-	}
-	scope (exit) if (stream !is null) fclose(stream);
-	errnoEnforce(fchmod(fd, octal!600) == 0, "Set password file permissions");
-	errnoEnforce(fwrite(contents.ptr, 1, contents.length, stream) == contents.length,
-		"Write password file");
-	errnoEnforce(fflush(stream) == 0, "Flush password file");
-	errnoEnforce(fsync(fd) == 0, "Sync password file");
-	auto closeResult = fclose(stream);
-	stream = null;
-	errnoEnforce(closeResult == 0, "Close password file");
-	rename(temporaryPath, path);
+	writePrivateFileAtomically(path, toJson(credential), "password");
 }
 
 unittest // A password verifier accepts only the original password.
@@ -150,7 +115,7 @@ unittest // Hashing the same password creates a fresh salt and epoch.
 	assert(first.epoch != second.epoch);
 }
 
-unittest // A saved credential is private and round-trips unchanged.
+version (Posix) unittest // A saved credential is private and round-trips unchanged.
 {
 	import std.conv : octal;
 	import std.file : getAttributes, mkdir, rmdirRecurse, tempDir;

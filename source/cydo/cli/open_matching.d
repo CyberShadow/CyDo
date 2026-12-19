@@ -1,7 +1,5 @@
 module cydo.cli.open_matching;
 
-version (unittest) import cydo.foundation.testing : TestDir;
-
 import std.algorithm : startsWith;
 
 import cydo.foundation.platform.path : canonicalProjectPath;
@@ -29,8 +27,9 @@ string findOpenProjectName(string targetDir, ref DiscoveredProject[] projects)
 	return bestName;
 }
 
-version (unittest)
+version (Posix) version (unittest)
 {
+	import cydo.foundation.testing : TestDir;
 	import ae.sys.file : realPath;
 	import std.file : exists, mkdirRecurse, rmdirRecurse, symlink;
 	import std.path : buildPath;

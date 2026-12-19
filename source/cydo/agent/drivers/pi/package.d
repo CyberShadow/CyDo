@@ -1,6 +1,6 @@
 module cydo.agent.drivers.pi;
 
-import ae.sys.file : realPath;
+import cydo.foundation.platform.fs : realPath, writeNewPrivateFile;
 import cydo.foundation.json : JSONFragment, JSONPartial, toJson;
 import ae.utils.promise : Promise, resolve;
 import ae.utils.time.types : AbsTime;
@@ -182,10 +182,10 @@ final class PiAgent : Agent
 			"CYDO_TOOL_PLACEHOLDERS": toJson(config.toolPlaceholders),
 			"CYDO_INCLUDE_TOOLS": config.includeTools.length ? config.includeTools.join(",") : "",
 		], config.includeTools, correction);
-		writeSessionArtifact(extension, "const config = " ~ toJson(extensionConfig) ~ ";\n"
-			~ import("cydo-extension.mjs"));
+		writeNewPrivateFile(extension, "const config = " ~ toJson(extensionConfig) ~ ";\n"
+			~ import("cydo-extension.mjs"), "Pi session artifact");
 		scope (failure) remove(extension);
-		writeSessionArtifact(prompt, config.appendSystemPrompt);
+		writeNewPrivateFile(prompt, config.appendSystemPrompt, "Pi session artifact");
 		scope (failure) remove(prompt);
 
 		args ~= rpcSessionFlags ~ ["-e", extension, "--append-system-prompt", prompt];
@@ -218,22 +218,6 @@ final class PiAgent : Agent
 			}, () => launchDefaultsProbe(launch));
 		extensionPath = rpc.extension;
 		return session;
-	}
-
-	private static void writeSessionArtifact(string path, string content)
-	{
-		import core.sys.posix.fcntl : O_CLOEXEC, O_CREAT, O_EXCL, O_WRONLY, open;
-		import core.sys.posix.sys.stat : S_IRUSR, S_IWUSR;
-		import std.exception : errnoEnforce;
-		import std.string : toStringz;
-
-		auto fd = open(path.toStringz, O_CLOEXEC | O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR);
-		errnoEnforce(fd >= 0, "Create Pi session artifact " ~ path);
-		scope (failure) remove(path);
-		File file;
-		file.fdopen(fd, "wb");
-		file.rawWrite(content);
-		file.close();
 	}
 
 	private static AgentProcess launchDefaultsProbe(ProcessLaunch launch)

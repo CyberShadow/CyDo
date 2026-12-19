@@ -1,16 +1,8 @@
 module cydo.runtime.config.paths;
 
-import std.exception : enforce;
-import std.path : buildPath, isAbsolute;
-import std.process : environment;
+import std.path : buildPath;
 
-string resolveConfigDir()
-{
-	auto home = environment.get("HOME");
-	enforce(home.length > 0, "CyDo configuration requires a nonempty HOME");
-	enforce(isAbsolute(home), "CyDo configuration requires an absolute HOME: " ~ home);
-	return buildPath(home, ".config", "cydo");
-}
+public import cydo.foundation.platform.fs : resolveConfigDir = userConfigDir;
 
 string configPath(string configDir)
 {

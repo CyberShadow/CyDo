@@ -2,7 +2,7 @@ module cydo.domain.task_types.catalog;
 
 version (unittest) import cydo.foundation.testing : requireUnprivilegedTestRunner, TestDir;
 
-import core.sys.posix.sys.stat : S_ISDIR;
+import cydo.foundation.platform.fs : attributesAreDirectory;
 import std.algorithm : all, map, reverse, sort;
 import std.array : array, join;
 import dyaml.node : Node;
@@ -20,7 +20,7 @@ private string[] orderedPackDirectories(string[] paths)
 {
 	string[] dirs;
 	foreach (path; paths)
-		if (S_ISDIR(existingPathAttributes(path)))
+		if (attributesAreDirectory(existingPathAttributes(path)))
 			dirs ~= path;
 	sort(dirs);
 	return dirs;
@@ -638,7 +638,7 @@ version (unittest) private struct PackCatalogFixture
 	}
 }
 
-unittest
+version (Posix) unittest
 {
 	import std.algorithm : startsWith;
 	import std.file : remove, rmdir, symlink;
@@ -740,7 +740,7 @@ unittest
 	assert(fixture.description() == "recovered pack");
 }
 
-unittest
+version (Posix) unittest
 {
 
 	import std.conv : octal;
@@ -764,7 +764,7 @@ unittest
 	assert(error !is null && error.kind == ConfigErrorKind.unreadable && error.path == packs);
 }
 
-unittest
+version (Posix) unittest
 {
 
 	import std.conv : octal;
@@ -800,7 +800,7 @@ unittest
 	assert(fixture.description() == "updated pack");
 }
 
-unittest
+version (Posix) unittest
 {
 	import std.exception : collectException;
 	import std.file : remove, rename, symlink;

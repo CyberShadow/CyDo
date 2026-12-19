@@ -9,7 +9,7 @@ import std.logger : warningf;
 import std.path : buildPath, dirName, isAbsolute;
 import std.process : environment;
 
-import core.sys.posix.unistd : getgid, getuid;
+import cydo.foundation.platform.fs : currentGroupId, currentUserId;
 
 import cydo.runtime.launch.environment : effectiveChildEnvValue;
 import cydo.runtime.launch.types : ResolvedSandbox, RuntimeDirBase;
@@ -36,7 +36,7 @@ package(cydo) final class RuntimeDirectoryError : Exception
 }
 
 /// Select the runtime parent and name without accessing the filesystem.
-RuntimeDirBase selectRuntimeDirBase(string xdg, uint uid = getuid()) pure
+RuntimeDirBase selectRuntimeDirBase(string xdg, uint uid = currentUserId()) pure
 {
 	return xdg.length > 0 ? RuntimeDirBase(xdg, "cydo")
 		: RuntimeDirBase("/tmp", tmpRuntimeDirName(uid));
@@ -67,37 +67,9 @@ string runtimeDir(RuntimeDirBase runtimeBase)
 	return path;
 }
 
-/// Create a private directory without changing the permissions of an existing entry.
-package(cydo) void makePrivateDirectory(string path)
-{
-	import core.stdc.errno : EEXIST, errno;
-	import core.sys.posix.fcntl : O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_PATH, open;
-	import core.sys.posix.sys.stat : chmod, fstat, mkdir, stat_t;
-	import core.sys.posix.unistd : close;
-	import std.conv : octal, to;
-	import std.exception : enforce, errnoEnforce;
-	import std.string : toStringz;
+public import cydo.foundation.platform.fs : makePrivateDirectory;
 
-	auto name = path.toStringz;
-	if (mkdir(name, octal!700) != 0)
-	{
-		errnoEnforce(errno == EEXIST, "Cannot create " ~ path);
-		return;
-	}
-
-	// Restore owner bits masked by umask on the pinned directory inode.
-	auto fd = open(name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	errnoEnforce(fd >= 0, "Cannot open " ~ path);
-	scope (exit) close(fd);
-	stat_t metadata;
-	errnoEnforce(fstat(fd, &metadata) == 0, "Cannot inspect " ~ path);
-	enforce(metadata.st_uid == getuid(), "Unexpected owner for " ~ path);
-	if ((metadata.st_mode & octal!7777) != octal!700)
-		errnoEnforce(chmod(buildPath("/proc/self/fd", fd.to!string).toStringz, octal!700) == 0,
-			"Cannot set permissions for " ~ path);
-}
-
-string sharedTmpBasePath(string directory, uint uid = getuid()) pure
+string sharedTmpBasePath(string directory, uint uid = currentUserId()) pure
 {
 	import std.conv : to;
 
@@ -134,7 +106,7 @@ string sharedTmpBaseDir(string directory)
 		"Cannot inspect opened shared task /tmp base" ~ operatorGuidance);
 	enforce(S_ISDIR(fdMetadata.st_mode),
 		"Shared task /tmp base is not a real directory" ~ operatorGuidance);
-	enforce(fdMetadata.st_uid == getuid(),
+	enforce(fdMetadata.st_uid == currentUserId(),
 		"Shared task /tmp base has unexpected owner" ~ operatorGuidance);
 
 	// O_PATH descriptors cannot use fchmod. This procfs descriptor reference
@@ -144,14 +116,14 @@ string sharedTmpBaseDir(string directory)
 		"Cannot set shared task /tmp base permissions" ~ operatorGuidance);
 	errnoEnforce(fstat(fd, &fdMetadata) == 0,
 		"Cannot inspect opened shared task /tmp base" ~ operatorGuidance);
-	enforce(fdMetadata.st_uid == getuid(),
+	enforce(fdMetadata.st_uid == currentUserId(),
 		"Shared task /tmp base has unexpected owner" ~ operatorGuidance);
 	enforce((fdMetadata.st_mode & octal!7777) == octal!700,
 		"Shared task /tmp base has insecure permissions" ~ operatorGuidance);
 	return base;
 }
 
-string tmpRuntimeDirName(uint uid = getuid()) pure
+string tmpRuntimeDirName(uint uid = currentUserId()) pure
 {
 	import std.conv : to;
 	return "cydo-" ~ uid.to!string;
@@ -250,7 +222,7 @@ string createGroupTempFile(string accountDir, lazy string tempPath = tempDir())
 	if (user.length == 0)
 		return "";
 
-	auto primaryGid = to!string(getgid());
+	auto primaryGid = to!string(currentGroupId());
 	auto content = readText(path);
 
 	string result;
@@ -341,7 +313,7 @@ pure string gitConfigOverlayContent(const string[] includes, string name, string
 string createGitConfigOverlay(RuntimeDirBase runtimeBase, const string[] includes,
 	string name, string email)
 {
-	import ae.sys.file : realPath;
+	import cydo.foundation.platform.fs : realPath;
 
 	auto physicalRuntime = realPath(runtimeDir(runtimeBase));
 	return writeTempFile(physicalRuntime, "cydo-gitconfig-",
@@ -391,7 +363,7 @@ unittest // Materialize both runtime directory names below the selected base.
 	auto fixture = TestDir("rt");
 	auto xdg = buildPath(fixture.path, "xdg");
 	auto fallback = fixture.sub("fallback");
-	auto fallbackName = "cydo-" ~ getuid().to!string;
+	auto fallbackName = "cydo-" ~ currentUserId().to!string;
 
 	assert(tmpRuntimeDirName() == fallbackName);
 	foreach (base, name; [xdg: "cydo", fallback: fallbackName])
@@ -414,7 +386,7 @@ unittest
 	import std.file : getAttributes;
 
 	auto fixture = TestDir("st");
-	auto base = buildPath(fixture.path, "cydo-shared-tmp-" ~ getuid().to!string);
+	auto base = buildPath(fixture.path, "cydo-shared-tmp-" ~ currentUserId().to!string);
 
 	auto originalUmask = umask(octal!777);
 	scope (exit) umask(originalUmask);
@@ -433,7 +405,7 @@ unittest
 	import std.file : getAttributes, setAttributes;
 
 	auto fixture = TestDir("st");
-	auto base = fixture.sub("cydo-shared-tmp-" ~ getuid().to!string);
+	auto base = fixture.sub("cydo-shared-tmp-" ~ currentUserId().to!string);
 	setAttributes(base, octal!777);
 	assert((getAttributes(base) & octal!7777) == octal!777);
 
@@ -449,7 +421,7 @@ unittest
 	import std.file : getAttributes, isSymlink, setAttributes, symlink;
 
 	auto fixture = TestDir("st");
-	auto base = buildPath(fixture.path, "cydo-shared-tmp-" ~ getuid().to!string);
+	auto base = buildPath(fixture.path, "cydo-shared-tmp-" ~ currentUserId().to!string);
 	auto target = fixture.sub("target");
 	setAttributes(target, octal!755);
 	symlink(target, base);

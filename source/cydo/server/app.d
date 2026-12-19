@@ -2659,8 +2659,8 @@ class App
 			emitTitleGenerationFailure: &emitTitleGenerationFailure,
 			devMode: () => config.dev_mode,
 			suggestionDebugRoot: () {
-				import ae.sys.paths : getDataDir;
-				return buildPath(getDataDir("cydo"), "suggestion-debug");
+				import cydo.foundation.platform.fs : userStateDir;
+				return buildPath(userStateDir(), "suggestion-debug");
 			},
 		));
 	}

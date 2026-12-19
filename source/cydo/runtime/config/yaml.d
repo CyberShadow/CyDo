@@ -57,56 +57,10 @@ class ConfigFileException : Exception
 
 bool readConfigText(string path, out string text)
 {
-	import core.stdc.errno : errno, EINTR, ENOENT, ENOTDIR;
-	import core.sys.posix.fcntl : O_CLOEXEC, O_NONBLOCK, O_RDONLY, open;
-	import core.sys.posix.sys.stat : S_ISREG, fstat, lstat, stat_t;
-	import core.sys.posix.unistd : close, read;
-	import std.array : appender;
-	import std.file : FileException;
-	import std.string : toStringz;
+	import cydo.foundation.platform.fs : readRegularFile;
 
-	auto filename = path.toStringz;
-	stat_t info;
-	if (lstat(filename, &info) != 0)
-	{
-		auto error = errno;
-		if (error == ENOENT || error == ENOTDIR)
-			return false;
-		throw new ConfigFileException(ConfigErrorKind.unreadable, path,
-			(new FileException(path, error)).msg);
-	}
-
-	auto fd = open(filename, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-	if (fd < 0)
-		throw new ConfigFileException(ConfigErrorKind.unreadable, path,
-			(new FileException(path, errno)).msg);
-	scope (exit) close(fd);
-
-	if (fstat(fd, &info) != 0)
-		throw new ConfigFileException(ConfigErrorKind.unreadable, path,
-			(new FileException(path, errno)).msg);
-	if (!S_ISREG(info.st_mode))
-		throw new ConfigFileException(ConfigErrorKind.unreadable, path, "expected a regular file");
-
-	auto contents = appender!string();
-	char[8192] buffer;
-	while (true)
-	{
-		auto count = read(fd, buffer.ptr, buffer.length);
-		if (count == 0)
-			break;
-		if (count < 0)
-		{
-			auto error = errno;
-			if (error == EINTR)
-				continue;
-			throw new ConfigFileException(ConfigErrorKind.unreadable, path,
-				(new FileException(path, error)).msg);
-		}
-		contents.put(buffer[0 .. count]);
-	}
-	text = contents.data;
-	return true;
+	return readRegularFile(path, text,
+		detail => new ConfigFileException(ConfigErrorKind.unreadable, path, detail));
 }
 
 Node loadConfigYaml(string text, string path)

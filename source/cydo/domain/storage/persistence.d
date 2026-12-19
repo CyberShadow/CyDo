@@ -34,10 +34,10 @@ Persistence openDatabase(Durability durability)
 	import std.path : buildPath;
 	import std.process : environment;
 
-	import ae.sys.paths : getDataDir;
+	import cydo.foundation.platform.fs : userStateDir;
 	import std.logger : warningf;
 
-	auto xdgDataDir = getDataDir("cydo");
+	auto xdgDataDir = userStateDir();
 	string dbPath;
 	if (exists("data/cydo.db"))
 	{

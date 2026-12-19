@@ -5,8 +5,8 @@ version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 import std.algorithm : canFind, sort, startsWith;
 import std.array : join;
 import std.exception : enforce;
-import core.sys.posix.sys.stat : S_ISBLK, S_ISCHR, S_ISDIR;
-import std.file : exists, getAttributes, isFile, isSymlink, mkdirRecurse, readLink;
+import cydo.foundation.platform.fs : attributesAreDirectory, attributesAreDevice, isReadableRegularFile, readLink;
+import std.file : exists, getAttributes, isFile, isSymlink, mkdirRecurse;
 import std.format : format;
 import std.logger : warningf;
 import std.path : buildNormalizedPath, buildPath, dirName, expandTilde, isAbsolute, pathSplitter, relativePath;
@@ -17,7 +17,7 @@ import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.foundation.process : executeDetached;
 import std.string : lastIndexOf, strip;
 
-import ae.sys.file : realPath;
+import cydo.foundation.platform.fs : realPath;
 
 import configy.attributes : SetInfo;
 import djinja.ast.node : RawNode, TemplateNode;
@@ -365,7 +365,7 @@ public SandboxMountPlan planMounts(
 		if (mount.mode == PathMode.dev)
 		{
 			auto attributes = getAttributes(mount.source);
-			enforce(S_ISCHR(attributes) || S_ISBLK(attributes) || S_ISDIR(attributes),
+			enforce(attributesAreDevice(attributes) || attributesAreDirectory(attributes),
 				format("sandbox dev mount %s must be a character device, block device, or directory (origins %s)",
 					mount.source, describeOrigins(mount.origins)));
 		}
@@ -460,28 +460,6 @@ public SandboxMountPlan planMounts(
 			plan.symlinks ~= PlannedSandboxSymlink(location, target);
 	plan.symlinks.sort!((left, right) => left.location < right.location);
 	return plan;
-}
-
-bool isReadableRegularFile(string path)
-{
-	import core.stdc.errno : EACCES, ENOENT, ENOTDIR, errno;
-	import core.sys.posix.sys.stat : S_ISREG, stat, stat_t;
-	import core.sys.posix.unistd : R_OK, access;
-	import std.exception : errnoEnforce;
-	import std.string : toStringz;
-
-	auto name = path.toStringz;
-	stat_t info;
-	if (stat(name, &info) == 0)
-	{
-		if (!S_ISREG(info.st_mode))
-			return false;
-		if (access(name, R_OK) == 0)
-			return true;
-	}
-	errnoEnforce(errno == ENOENT || errno == ENOTDIR || errno == EACCES,
-		"Cannot access default sandbox read path " ~ path);
-	return false;
 }
 
 const(PlannedSandboxMount)* deepestCoveringMount(const PlannedSandboxMount[] mounts, string path)
@@ -881,7 +859,6 @@ unittest // read_file requires an absolute path.
 
 unittest
 {
-	import ae.sys.file : realPath;
 	import std.file : exists, mkdirRecurse, rmdirRecurse, symlink;
 	import std.path : buildPath;
 

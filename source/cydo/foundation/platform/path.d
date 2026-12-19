@@ -1,12 +1,10 @@
 module cydo.foundation.platform.path;
 
-version (unittest) import cydo.foundation.testing : TestDir;
-
 import std.exception : enforce;
 import std.file : exists, isDir;
 import std.path : absolutePath, buildNormalizedPath, expandTilde;
 
-import ae.sys.file : realPath;
+import cydo.foundation.platform.fs : realPath;
 
 string absoluteExpandedPath(string path)
 {
@@ -60,8 +58,9 @@ uint existingPathAttributes(string path, bool followLinks = true)
 	}
 }
 
-version (unittest)
+version (Posix) version (unittest)
 {
+	import cydo.foundation.testing : TestDir;
 	import std.exception : assertThrown;
 	import std.file : mkdirRecurse, remove, rmdirRecurse, symlink, write;
 	import std.path : buildPath;

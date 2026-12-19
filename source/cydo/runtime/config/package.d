@@ -630,10 +630,10 @@ private void normalizeWorkspacePaths(ref CydoConfig config)
 version (unittest)
 {
 	import std.algorithm : canFind;
-	import ae.sys.file : realPath;
+	import cydo.foundation.platform.fs : realPath;
 	import cydo.runtime.config.yaml : parseYamlConfigString;
 	import std.exception : assertThrown;
-	import std.file : exists, mkdirRecurse, rmdirRecurse, symlink, write;
+	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
 	import std.path : buildPath, buildNormalizedPath;
 	import std.process : environment;
 
@@ -751,6 +751,14 @@ version (unittest)
 			assert(error.path == path && error.msg.canFind(path ~ ": cannot be read: ")
 				&& error.msg.canFind("expected a regular file"), error.msg);
 		});
+	}
+
+	version (Posix) unittest // A dangling config symlink is unreadable.
+	{
+		import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
+		import std.exception : collectException;
+		import std.file : symlink;
+
 		withConfigFileFixture((string configDir, string path)
 		{
 			symlink(path ~ ".missing", path);
@@ -762,7 +770,7 @@ version (unittest)
 		});
 	}
 
-	unittest // Reject a FIFO after opening it in nonblocking mode.
+	version (Posix) unittest // Reject a FIFO after opening it in nonblocking mode.
 	{
 		import core.sys.posix.sys.stat : S_IRUSR, S_IWUSR, mkfifo;
 		import std.exception : collectException;
@@ -1190,8 +1198,10 @@ version (unittest)
 		assert(userDefsDir(configDir) == buildPath(configDir, "defs"));
 	}
 
-	unittest
+	version (Posix) unittest
 	{
+		import std.file : symlink;
+
 		auto scratch = TestDir("cfg");
 		auto root = realPath(scratch.path);
 

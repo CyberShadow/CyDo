@@ -9,6 +9,7 @@ cydo.agent.drivers.pi.tree
 cydo.agent.queue_operation
 cydo.agent.session_output
 cydo.auth
+cydo.auth.credential
 cydo.auth.rate_limit
 cydo.auth.sessions
 cydo.cli.tasktype_tooling
@@ -16,6 +17,7 @@ cydo.domain.agents.pool_selection
 cydo.domain.policy.permissions
 cydo.domain.policy.unsandboxed_command
 cydo.domain.storage.persistence
+cydo.domain.task_types.catalog
 cydo.domain.task_types.definition
 cydo.domain.tasks.history_operations
 cydo.domain.tasks.outline_text
@@ -27,6 +29,8 @@ cydo.domain.usage.plan_usage
 cydo.domain.usage.tracker
 cydo.foundation.json
 cydo.foundation.owned_string_set
+cydo.foundation.platform.fs
+cydo.foundation.platform.path
 cydo.foundation.platform.process
 cydo.foundation.platform.reverse_lines
 cydo.foundation.process
@@ -53,9 +57,11 @@ cydo.protocol.typescript
 cydo.protocol.user_event
 cydo.runtime.config.limits
 cydo.runtime.config.paths
+cydo.runtime.config.yaml
 cydo.runtime.image.converter
 cydo.runtime.image.heif
 cydo.runtime.launch.agent_scope
+cydo.runtime.launch.control_directory
 cydo.runtime.launch.environment
 cydo.runtime.launch.helper_jail
 cydo.runtime.launch.sandbox_init
