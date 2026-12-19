@@ -847,6 +847,20 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 
 	import cydo.foundation.text.jsonl : JsonlRowDigest, jsonlRowDigest;
 
+	package(cydo) static Nullable!string persistedUserMessage(string row, const ref HistoryRow probe)
+	{
+		Nullable!string result;
+		foreach (event; translateClaudeHistoryEvent(row, probe, 0))
+		{
+			auto head = translatedEventHead(event.translated);
+			if (head.type != "item/started" || head.item_type != "user_message")
+				continue;
+			assert(result.isNull, "Claude transcript row translated to multiple user messages");
+			result = Nullable!string(event.translated);
+		}
+		return result;
+	}
+
 	package(cydo) struct ClassifiedRow
 	{
 		string row;

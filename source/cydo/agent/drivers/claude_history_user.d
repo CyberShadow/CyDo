@@ -357,6 +357,60 @@ class ClaudeHistoryError : Exception
 	}
 }
 
+package(cydo) string mergePersistedUserMessage(string stored, string persisted)
+{
+	import std.meta : AliasSeq, staticIndexOf;
+	import std.traits : FieldNameTuple;
+	import cydo.foundation.json : toJson;
+	import cydo.protocol : ItemStartedEvent;
+
+	alias identity = AliasSeq!("type", "item_id", "item_type", "name", "tool_server", "tool_source",
+		"input", "text", "content", "meta_kinds", "uuid", "parent_tool_use_id", "is_sidechain",
+		"native_origin", "local_command_recovery");
+	alias projected = AliasSeq!("is_meta");
+	alias enrichable = AliasSeq!("isCompactSummary");
+	alias streamOnly = AliasSeq!("is_replay", "is_synthetic", "is_steering", "pending");
+	alias annotation = AliasSeq!("history_boundary", "native_uuid_ambiguous", "native_submission_uuid",
+		"correlation_id", "browser_nonce", "extras", "meta");
+	alias fields = FieldNameTuple!ItemStartedEvent;
+	static assert(fields.length == AliasSeq!(identity, projected, enrichable, streamOnly, annotation).length);
+
+	auto live = jsonParse!ItemStartedEvent(stored);
+	auto transcript = jsonParse!ItemStartedEvent(persisted);
+	static foreach (field; fields)
+	{{
+		enum isIdentity = staticIndexOf!(field, identity) >= 0;
+		enum isProjected = staticIndexOf!(field, projected) >= 0;
+		enum isEnrichable = staticIndexOf!(field, enrichable) >= 0;
+		enum isStreamOnly = staticIndexOf!(field, streamOnly) >= 0;
+		enum isAnnotation = staticIndexOf!(field, annotation) >= 0;
+		static assert(cast(int) isIdentity + isProjected + isEnrichable + isStreamOnly + isAnnotation == 1, field);
+
+		auto lhs = __traits(getMember, live, field);
+		auto rhs = __traits(getMember, transcript, field);
+		static if (field == "content")
+			auto agrees = toJson(lhs) == toJson(rhs);
+		else static if (isIdentity)
+			auto agrees = lhs == rhs;
+		else static if (isProjected)
+			// Claude 2.1.348 projects retry and refusal meta rows as synthetic on stdout.
+			// Keep the live synthetic badge and outline entry; reload renders them as meta.
+			auto agrees = lhs == rhs || (!lhs && rhs && live.is_synthetic);
+		else static if (isEnrichable)
+			auto agrees = !lhs || rhs;
+		else static if (isStreamOnly)
+			auto agrees = !rhs || lhs;
+		else
+			auto agrees = rhs == typeof(rhs).init;
+		if (!agrees)
+			throw new ClaudeHistoryError("Claude stdout user message " ~ live.uuid
+				~ " disagrees with its transcript row: " ~ field, 0, field);
+	}}
+	if (live.isCompactSummary == transcript.isCompactSummary)
+		return null;
+	return stored[0 .. $ - 1] ~ `,"isCompactSummary":true}`;
+}
+
 package(cydo) ClaudeHistoryError claudeHistoryError(string path, string row, int line, string field, string kind)
 {
 	@JSONPartial static struct Identity { JSONFragment uuid; }

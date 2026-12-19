@@ -2476,3 +2476,100 @@ unittest
 		assert(jsonParse!TaskHistoryEndMessage(frames[4]).type == "task_history_end");
 	}
 }
+
+@("Claude manual compaction publishes a live summary patch with both raw sources in either delivery order")
+unittest
+{
+	import std.string : splitLines;
+	import std.algorithm : map;
+	import std.array : array;
+	import cydo.agent.drivers.claude : ClaudeCodeSession, killAndAwaitExit;
+	import cydo.agent.drivers.claude_transcript_fixtures : manualCompactionLive;
+	import cydo.protocol : EventPatchEvent, RawHistorySource, translatedEventHead;
+	import cydo.web.transport : RawSourceLookupResult, RawSourceLookupStatus;
+
+	@JSONPartial static struct Mirror { JSONFragment[] entries; }
+	auto lines = manualCompactionLive.splitLines;
+	auto rows = jsonParse!Mirror(lines[4]).entries.map!(entry => entry.json.idup).array;
+	TranslatedEvent[] liveEvents;
+	{
+		auto session = new ClaudeCodeSession("true");
+		scope(exit) killAndAwaitExit(session);
+		session.onOutput = (TranslatedEvent event) { liveEvents ~= event; };
+		foreach (line; lines[0 .. 4])
+			session.translateLiveLine(line);
+	}
+	foreach (mirrorFirst; [false, true])
+	{
+		auto project = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+		scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto tid = fixture.tid;
+		auto td = &fixture.app.tasks[tid];
+		td.agentName = "claude";
+		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
+			fixture.app.runtimeState.registeredAgent("claude");
+		auto mirror = fixture.attachClaudeMirror(tid);
+		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
+		fixture.app.clientHub.subscribe(fixture.socket.client, tid, Nullable!HistoryOperations.init,
+			td.history.deliveryGeneration);
+
+		if (mirrorFirst)
+			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows);
+		// broadcastTask uses the app's planHistoryBroadcast callback.
+		foreach (event; liveEvents)
+			fixture.app.historyPipeline.broadcastTask(tid, event);
+		if (!mirrorFirst)
+			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows);
+
+		enum summaryUuid = "2d379d0b-edb4-4901-9573-25d855dc43ef";
+		Nullable!size_t summarySeq;
+		int patches;
+		foreach (payload; fixture.submissionMessages)
+		{
+			auto probe = jsonParse!TestPublicationProbe(payload);
+			if (!probe.event.json.length || probe.type.length)
+				continue;
+			auto frame = jsonParse!TaskEventSeqEnvelope(payload);
+			auto head = translatedEventHead(frame.event.json);
+			if (head.type == "item/started" && head.item_type == "user_message")
+			{
+				auto user = jsonParse!ItemStartedEvent(frame.event.json);
+				if (user.uuid == summaryUuid)
+				{
+					assert(summarySeq.isNull && user.is_synthetic && !user.isCompactSummary);
+					summarySeq = frame.seq;
+				}
+			}
+			else if (head.type == "cydo/event_patch")
+			{
+				auto patch = jsonParse!EventPatchEvent(frame.event.json);
+				if (patch.isCompactSummary)
+				{
+					assert(!summarySeq.isNull && jsonParse!size_t(frame.base.json) == summarySeq.get);
+					assert(frame.seq > summarySeq.get);
+					++patches;
+				}
+			}
+		}
+		assert(patches == 1);
+		foreach (i; 0 .. td.history.length)
+		{
+			auto event = parseRawTaskEnvelope(cast(string) td.history[i].toGC()).event;
+			if (translatedEventHead(event).type == "cydo/task_diagnostic")
+				assert(jsonParse!TaskDiagnosticEvent(event).subject != "Failed to load session history");
+		}
+		auto seq = summarySeq.get;
+		auto stored = jsonParse!ItemStartedEvent(parseRawTaskEnvelope(cast(string) td.history[seq].toGC()).event);
+		assert(stored.uuid == summaryUuid && stored.isCompactSummary && stored.is_synthetic);
+		bool lookedUp;
+		fixture.app.lookupRawSource(tid, seq, (RawSourceLookupResult result) {
+			assert(result.status == RawSourceLookupStatus.ok);
+			auto raw = jsonParse!RawHistorySource(result.raw);
+			assert(raw.cydo_primary.json == lines[1] && raw.cydo_attached.length == 1
+				&& raw.cydo_attached[0].json == rows[1]);
+			lookedUp = true;
+		});
+		assert(lookedUp);
+	}
+}

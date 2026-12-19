@@ -91,11 +91,26 @@ struct JsonlTracker
 		int lastIndexedLine;
 		ClaudeBoundaryRow[] claudeRows;
 	}
+	private struct LiveUser
+	{
+		size_t seq;
+		ulong generation;
+	}
+
+	private struct PersistedUser
+	{
+		string row;
+		string event;
+		ulong generation;
+	}
+
 	struct BoundaryReconcileState {
 		size_t readPos;
 		size_t lineCount;
 		LiveBoundaryCandidate[][PersistedHistoryBoundaryKind] liveByKind;
 		PersistedBoundaryCandidate[][PersistedHistoryBoundaryKind] persistedByKind;
+		LiveUser[string] liveUsers;
+		PersistedUser[string] persistedUsers;
 		OwnedStringSet liveClaudeUserUuids;
 		OwnedStringSet queueCanonicalIdentities;
 		bool[JsonlRowDigest] queueCanonicalRows;
@@ -109,6 +124,7 @@ struct JsonlTracker
 	LiveHistoryWatchResolution delegate(int tid) resolveLiveHistoryWatch;
 	void delegate(int tid, string msg) sendToSubscribed;
 	void delegate(int tid, size_t seq, HistoryBoundary boundary, ulong generation) onBoundaryResolved;
+	void delegate(int tid, size_t seq, string persistedEvent, string row, ulong generation) onLivePersistedUserRow;
 	void delegate(int tid, const(string)[] newlyAmbiguous) onClaudePromptUuidsBecameAmbiguous;
 	void delegate(int tid, size_t seq) onClaudePromptBoundaryWithheld;
 	void delegate(int tid) onLineageInvalidated;
@@ -282,23 +298,27 @@ struct JsonlTracker
 		try
 		{
 			auto p = translatedEventAs!Probe(event);
+			auto context = tid in liveContexts;
+			if (context is null || !hasPersistedBoundaryOperations(context.agent.driver))
+				return;
+			const root = !p.is_sidechain && p.parent_tool_use_id.length == 0;
+			const user = p.type == "item/started" && p.item_type == "user_message" && root && !p.pending;
+			auto uuid = ClaudeCodeAgent.transcriptUuid(p.uuid);
+			// Deferred-store appends have no sequence and are never enriched.
+			if (user && uuid.length && seq != size_t.max && context.agent.driver == AgentDriver.claude)
+				registerLiveUser(tid, uuid, seq);
+
 			PersistedHistoryBoundaryKind kind;
-			if (p.type == "item/started" && p.item_type == "user_message"
-				&& !p.is_synthetic && !p.pending && !p.is_sidechain
-				&& p.parent_tool_use_id.length == 0)
+			if (user && !p.is_synthetic)
 				kind = PersistedHistoryBoundaryKind.user;
 			else if (p.type == "turn/stop" && !p.is_sidechain && p.parent_tool_use_id.length == 0)
 				kind = PersistedHistoryBoundaryKind.agent_turn;
 			else return;
-			auto context = tid in liveContexts;
-			if (context is null || !hasPersistedBoundaryOperations(context.agent.driver))
-				return;
 			if (tid !in boundaryState)
 				boundaryState[tid] = BoundaryReconcileState.init;
 			if (kind == PersistedHistoryBoundaryKind.user && p.is_meta
 				&& context.agent.driver == AgentDriver.claude)
 				return;
-			auto uuid = ClaudeCodeAgent.transcriptUuid(p.uuid);
 			auto identity = uuid.length > 0 ? uuid : p.item_id;
 			if (kind == PersistedHistoryBoundaryKind.user && uuid.length
 				&& context.agent.driver == AgentDriver.claude)
@@ -330,6 +350,69 @@ struct JsonlTracker
 		}
 		catch (ClaudeHistoryError error)
 			rejectClaudeHistory(tid, error.msg);
+	}
+
+	private void registerLiveUser(int tid, string uuid, size_t seq)
+	{
+		auto generation = historyGeneration(tid);
+		auto state = &boundaryState.require(tid);
+		if (currentUser(state.liveUsers, uuid, generation))
+			throw new ClaudeHistoryError("Duplicate Claude stdout user message " ~ uuid, 0, "uuid");
+		state.liveUsers[ownedString(uuid)] = LiveUser(seq, generation);
+		if (auto persisted = currentUser(state.persistedUsers, uuid, generation))
+		{
+			if (persisted.event.length && onLivePersistedUserRow !is null)
+				onLivePersistedUserRow(tid, seq, persisted.event, persisted.row, generation);
+			persisted.event = null;
+			persisted.row = null;
+		}
+	}
+
+	private void registerPersistedUser(int tid, const ref ClassifiedRow input)
+	{
+		auto probe = &input.probe;
+		if (probe.type != "user" || !probe.uuid.length || probe.parent_tool_use_id.length || probe.isSidechain)
+			return;
+		auto uuid = probe.uuid;
+		auto generation = historyGeneration(tid);
+		auto state = &boundaryState[tid];
+		const merged = probe.queue.mergeMembers.length != 0;
+		Nullable!string event;
+		if (!merged)
+		{
+			try
+				event = ClaudeCodeAgent.persistedUserMessage(input.row, input.probe);
+			catch (ClaudeHistoryError error)
+				throw error;
+			catch (Exception error)
+				throw new ClaudeHistoryError("Failed to translate Claude transcript user message " ~ uuid
+					~ ": " ~ error.msg, input.line, "message");
+			if (event.isNull)
+				return;
+		}
+		if (currentUser(state.persistedUsers, uuid, generation))
+			throw new ClaudeHistoryError("Duplicate Claude transcript user message " ~ uuid, input.line, "uuid");
+		auto live = currentUser(state.liveUsers, uuid, generation);
+		if (live || merged)
+		{
+			state.persistedUsers[ownedString(uuid)] = PersistedUser(null, null, generation);
+			if (!merged && onLivePersistedUserRow !is null)
+				onLivePersistedUserRow(tid, live.seq, event.get, input.row, generation);
+		}
+		else
+			state.persistedUsers[ownedString(uuid)] = PersistedUser(ownedString(input.row), event.get, generation);
+	}
+
+	private static T* currentUser(T)(ref T[string] users, string uuid, ulong generation)
+	{
+		auto entry = uuid in users;
+		if (entry is null)
+			return null;
+		assert(entry.generation <= generation);
+		if (entry.generation == generation)
+			return entry;
+		users.remove(uuid);
+		return null;
 	}
 
 	/// PR #28 hook for the single lineage-scoped stream of persisted Claude
@@ -573,6 +656,8 @@ struct JsonlTracker
 		{
 			state.liveByKind = null;
 			state.persistedByKind = null;
+			state.liveUsers = null;
+			state.persistedUsers = null;
 		}
 		return true;
 	}
@@ -1589,6 +1674,8 @@ struct JsonlTracker
 				});
 			if (!admitClaudeIdentityRow(tid, input, delivered))
 				return false;
+			if (delivered)
+				registerPersistedUser(tid, input);
 			publishClaudeContextRow(tid, feed, input, delivered);
 			if (delivered && input.probe.isForkable() && onUndoHistoryAppended !is null)
 				onUndoHistoryAppended(tid);
@@ -1719,6 +1806,225 @@ private void startTestClaudeFeed(ref JsonlTracker tracker, int tid, string path 
 	}
 	auto context = tracker.liveContexts[tid];
 	tracker.attachClaudeFeed(tid, LiveHistoryWatchTarget(context, path));
+}
+
+version (unittest)
+private void assertDetachedBoundaryState(const ref JsonlTracker.BoundaryReconcileState state,
+	const(void)[][] forbidden)
+{
+	import std.traits : FieldNameTuple;
+	import cydo.foundation.testing.ownership : assertDetachedSlices;
+
+	static foreach (field; FieldNameTuple!(JsonlTracker.BoundaryReconcileState))
+		static if (field != "persistedUsers")
+			assertDetachedSlices(__traits(getMember, state, field), forbidden);
+	foreach (uuid, ref user; state.persistedUsers)
+	{
+		assertDetachedSlices(uuid, forbidden);
+		// Large owned D arrays may start after the GC allocation's array metadata.
+		foreach (value; [user.row, user.event])
+		{
+			if (!value.length)
+				continue;
+			const begin = cast(size_t) value.ptr;
+			const end = begin + value.length;
+			foreach (buffer; forbidden)
+			{
+				const other = cast(size_t) buffer.ptr;
+				assert(!buffer.length || end <= other || begin >= other + buffer.length,
+					"buffered Claude user retains a transcript buffer");
+			}
+		}
+	}
+}
+
+version (unittest)
+private struct ClaudeUserEnrichmentTrackerTest
+{
+	enum uuid = "00000000-0000-4000-8000-000000000001";
+	enum live = `{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg","uuid":"` ~ ClaudeUserEnrichmentTrackerTest.uuid ~ `","is_synthetic":true,"content":[{"type":"text","text":"Earlier conversation"}]}`;
+	enum row = `{"type":"user","uuid":"` ~ ClaudeUserEnrichmentTrackerTest.uuid ~ `","isCompactSummary":true,"message":{"role":"user","content":"Earlier conversation"}}`;
+
+	JsonlTracker tracker;
+	TaskData* task;
+	TestDir scratch;
+	string path;
+	size_t[] matched;
+	string[] errors;
+
+	void start(bool fileFirst = false)
+	{
+		import std.file : write;
+		import cydo.foundation.json : jsonParse;
+		import cydo.protocol : ItemStartedEvent;
+
+		scratch = TestDir("jt");
+		path = buildPath(scratch.path, "history.jsonl");
+		write(path, fileFirst ? row ~ "\n" : "");
+		task = new TaskData(1, "", "");
+		task.history.reset(Watermark.none());
+		tracker.getTask = (int) => task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		tracker.onHistoryError = (int tid, string body) {
+			assert(tid == 1);
+			errors ~= body;
+		};
+		tracker.onLivePersistedUserRow = (int tid, size_t seq, string event, string raw, ulong stamp) {
+			assert(tid == 1 && stamp == task.history.generation);
+			assert(raw == row && jsonParse!ItemStartedEvent(event).isCompactSummary);
+			matched ~= seq;
+		};
+		setTestLiveContext(tracker, 1, new ClaudeCodeAgent);
+		startTestClaudeFeed(tracker, 1, path);
+	}
+
+	void echo(size_t seq = 5, string event = live)
+	{
+		tracker.noteLiveBoundaryCandidate(1, seq, event);
+	}
+
+	void ingest(string data = row)
+	{
+		tracker.ingestMirrorRows(1, [data]);
+	}
+}
+
+version (unittest)
+@("Claude user enrichment pairs the same UUID once in either delivery order and on attach catch-up")
+unittest
+{
+	foreach (first; ["stdout", "mirror", "file"])
+	{
+		ClaudeUserEnrichmentTrackerTest f;
+		f.start(first == "file");
+		if (first == "stdout")
+			f.echo();
+		if (first == "mirror")
+			f.ingest();
+		assert(f.matched.length == 0 && f.errors.length == 0, first);
+		if (first == "stdout")
+			f.ingest();
+		else
+			f.echo();
+		assert(f.matched == [cast(size_t) 5], first);
+		f.ingest();
+		assert(f.matched == [cast(size_t) 5] && f.errors.length == 0, first);
+	}
+}
+
+version (unittest)
+@("Claude merged user rows consume matching stdout without enrichment")
+unittest
+{
+	ClaudeUserEnrichmentTrackerTest f;
+	f.start();
+	f.echo();
+	f.ingest(f.row[0 .. $ - 1] ~ `,"mergedSendUuids":["00000000-0000-4000-8000-000000000002","00000000-0000-4000-8000-000000000003"]}`);
+	assert(f.matched.length == 0 && f.errors.length == 0);
+	assert(f.tracker.boundaryState[1].persistedUsers[f.uuid].event is null);
+}
+
+version (unittest)
+@("Claude nested, pending and unsequenced stdout and tool-result-only rows do not pair")
+unittest
+{
+	foreach (field; [`"parent_tool_use_id":"tool"`, `"is_sidechain":true`, `"pending":true`, ""])
+	{
+		ClaudeUserEnrichmentTrackerTest f;
+		f.start();
+		f.echo(field.length ? 5 : size_t.max, field.length ? f.live[0 .. $ - 1] ~ "," ~ field ~ "}" : f.live);
+		f.ingest();
+		assert(f.matched.length == 0 && f.errors.length == 0, field);
+		f.echo(6);
+		assert(f.matched == [cast(size_t) 6] && f.errors.length == 0, field);
+	}
+
+	ClaudeUserEnrichmentTrackerTest f;
+	f.start();
+	f.ingest(`{"type":"user","uuid":"` ~ ClaudeUserEnrichmentTrackerTest.uuid ~ `","message":{"content":[{"type":"tool_result","tool_use_id":"tool","content":"ok"}]}}`);
+	f.echo();
+	assert(f.matched.length == 0 && f.errors.length == 0);
+}
+
+version (unittest)
+@("Claude rejects a second stdout echo or distinct persisted row for a consumed user UUID")
+unittest
+{
+	import std.algorithm : canFind;
+
+	foreach (stdout; [false, true])
+	{
+		ClaudeUserEnrichmentTrackerTest f;
+		f.start();
+		f.echo();
+		f.ingest();
+		assert(f.matched.length == 1 && f.errors.length == 0);
+		if (stdout)
+			f.echo(6);
+		else
+			f.ingest(f.row[0 .. $ - 1] ~ `,"timestamp":"2026-12-19T16:08:53.047Z"}`);
+		assert(f.tracker.claudeHistoryRejected(1));
+		assert(f.errors.length == 1 && f.errors[0].canFind(f.uuid));
+		assert(f.tracker.boundaryState[1].liveUsers.length == 0
+			&& f.tracker.boundaryState[1].persistedUsers.length == 0);
+		f.echo(7);
+		f.ingest(`{"type":"user","uuid":"later","message":{"content":"Next"}}`);
+		assert(f.errors.length == 1 && f.matched.length == 1);
+	}
+}
+
+version (unittest)
+@("Claude user enrichment drops stale matches and clears both directions on lineage invalidation")
+unittest
+{
+	foreach (stdoutFirst; [false, true])
+	{
+		ClaudeUserEnrichmentTrackerTest f;
+		f.start();
+		if (stdoutFirst)
+			f.echo();
+		else
+			f.ingest();
+		f.task.history.reset(Watermark.none());
+		// Attach the empty file to the new generation without invalidating the candidates.
+		auto target = LiveHistoryWatchTarget(f.tracker.liveContexts[1], f.path);
+		f.tracker.attachClaudeFeed(1, target, null, null, null, 0);
+		if (stdoutFirst)
+			f.ingest();
+		else
+			f.echo();
+		assert(f.matched.length == 0 && f.errors.length == 0);
+		assert(f.tracker.boundaryState[1].liveUsers.length + f.tracker.boundaryState[1].persistedUsers.length == 1);
+		f.tracker.invalidateLineage(1);
+		assert(1 !in f.tracker.boundaryState);
+	}
+}
+
+version (unittest)
+@("Claude user enrichment rejects a merge mismatch without changing the stored event")
+unittest
+{
+	import std.algorithm : canFind;
+	import cydo.agent.drivers.claude_history_user : mergePersistedUserMessage;
+	import cydo.domain.tasks.model : HistoryStore;
+
+	ClaudeUserEnrichmentTrackerTest f;
+	f.start();
+	HistoryStore history;
+	history.reset(Watermark.none());
+	enum mismatched = `{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg","uuid":"` ~ ClaudeUserEnrichmentTrackerTest.uuid ~ `","is_synthetic":true,"content":[{"type":"text","text":"Different summary"}]}`;
+	enum envelope = `{"event":` ~ mismatched ~ "}";
+	auto seq = history.appendLive(Data(envelope), "raw");
+	f.tracker.onLivePersistedUserRow = (int, size_t target, string persisted, string raw, ulong) {
+		assert(target == seq);
+		auto merged = mergePersistedUserMessage(mismatched, persisted);
+		history.enrichUserAt(target, Data(`{"event":` ~ merged ~ "}"), raw);
+	};
+	f.echo(seq, mismatched);
+	f.ingest();
+	assert(f.tracker.claudeHistoryRejected(1));
+	assert(f.errors.length == 1 && f.errors[0].canFind(f.uuid) && f.errors[0].canFind("content"));
+	assert(cast(string) history[seq].toGC() == envelope && history.rawAt(seq) == "raw");
 }
 
 unittest
@@ -2662,9 +2968,9 @@ unittest
 		null, 0, true);
 	tracker.noteNonCanonicalLocalUser(6, "absorbed-live", 0);
 	assert(tracker.boundaryState[6].liveByKind[PersistedHistoryBoundaryKind.user].length == 0);
-	tracker.noteNonCanonicalLocalUser(6, "absorbed-live", 0);
+	tracker.noteNonCanonicalLocalUser(6, "absorbed-before-echo", 0);
 	tracker.noteLiveBoundaryCandidate(6, 13,
-		`{"type":"item/started","item_type":"user_message","uuid":"absorbed-live"}`,
+		`{"type":"item/started","item_type":"user_message","uuid":"absorbed-before-echo"}`,
 		null, 0, true);
 	assert(tracker.boundaryState[6].liveByKind[PersistedHistoryBoundaryKind.user].length == 0);
 	tracker.boundaryState[6].persistedByKind[PersistedHistoryBoundaryKind.user] ~=
@@ -4904,7 +5210,7 @@ version (unittest)
 		auto boundary = 1 in tracker.boundaryState;
 		assert((boundary !is null) == expectBoundaryState);
 		if (expectBoundaryState)
-			assertDetachedSlices(*boundary, forbidden);
+			assertDetachedBoundaryState(*boundary, forbidden);
 		return run;
 	}
 
@@ -5388,7 +5694,7 @@ unittest
 	}
 }
 
-@("Claude mirror delivers distinct rows sharing a prompt UUID without publishing a boundary")
+@("Claude mirror deduplicates identical rows and rejects distinct rows sharing a prompt UUID")
 unittest
 {
 	import std.file : write;
@@ -5433,11 +5739,12 @@ unittest
 		tracker.ingestMirrorRows(1, split ? [other] : [first, other]);
 		assert(published == (other == first || split ? [uuid] : []));
 		assert(withdrawn == (split && other != first));
-		assert(delivered == (other == first ? [first] : [first, other]));
+		assert(delivered == [first]);
+		assert(tracker.claudeHistoryRejected(1) == (other != first));
 	}
 }
 
-@("An ambiguous Claude prompt without a stdout UUID must not inherit the next unique prompt boundary")
+@("Claude ambiguous prompts without a stdout UUID never acquire a later prompt boundary")
 unittest
 {
 	import std.file : write;
@@ -5448,14 +5755,13 @@ unittest
 	enum third = `{"type":"user","uuid":"unique","message":{"role":"user","content":"third"}}`;
 	auto scratch = TestDir("jt");
 	auto path = buildPath(scratch.path, "history.jsonl");
-	enum Timing { sameBatch, lateCollision, diskFirst, diskFirstSplit, rebuild }
-	foreach (timing; [Timing.sameBatch, Timing.lateCollision, Timing.diskFirst, Timing.diskFirstSplit, Timing.rebuild])
+	enum Timing { sameBatch, lateCollision, diskFirst, diskFirstSplit }
+	foreach (timing; [Timing.sameBatch, Timing.lateCollision, Timing.diskFirst, Timing.diskFirstSplit])
 	foreach (secondIdentity; ["", `,"uuid":"other-id"`])
 	{
 		auto lateCollision = timing == Timing.lateCollision;
 		auto split = lateCollision || timing == Timing.diskFirstSplit;
-		auto diskFirst = timing == Timing.diskFirst || timing == Timing.diskFirstSplit
-			|| timing == Timing.rebuild;
+		auto diskFirst = timing == Timing.diskFirst || timing == Timing.diskFirstSplit;
 		write(path, "");
 		TaskData task = TaskData(1, "", "");
 		task.history.reset(Watermark.none());
@@ -5477,8 +5783,6 @@ unittest
 			tracker.noteLiveBoundaryCandidate(1, 8, noUuid[0 .. $ - 1] ~ secondIdentity ~ "}");
 		}
 		size_t withdrawals, notifications;
-		size_t[] withheld;
-		tracker.onClaudePromptBoundaryWithheld = (int, size_t seq) { withheld ~= seq; };
 		tracker.onClaudePromptUuidsBecameAmbiguous = (int, const(string)[] newlyAmbiguous) {
 			assert(newlyAmbiguous == ["shared"]);
 			notifications++;
@@ -5498,15 +5802,7 @@ unittest
 		auto content = first ~ "\n" ~ second ~ "\n" ~ third ~ "\n";
 		write(path, content);
 		tracker.ingestMirrorRows(1, split ? [second, third] : [first, second, third]);
-		if (timing == Timing.rebuild)
-		{
-			auto rows = tracker.classifyClaudeFileRows(content, path);
-			assert(tracker.rebuildClaudeBoundaries(1, tracker.claudeFeeds[1], rows, null));
-			auto candidates = tracker.boundaryState[1].persistedByKind[PersistedHistoryBoundaryKind.user];
-			assert(candidates.length == 3);
-			assert(!candidates[0].requiresExactIdentity);
-			assert(!candidates[1].requiresExactIdentity && !candidates[2].requiresExactIdentity);
-		}
+		assert(tracker.claudeHistoryRejected(1));
 		if (diskFirst)
 		{
 			firstEcho();
@@ -5515,11 +5811,9 @@ unittest
 		auto expected = lateCollision ? ["4:shared"] : [];
 		assert(published == expected, format!"Timing %s, second identity %s: unexpected boundaries %s"(timing, secondIdentity, published));
 		assert(notifications == 1 && withdrawals == (lateCollision ? 1 : 0));
-		assert(withheld == (lateCollision ? [8] : [4, 8]));
 		tracker.noteLiveBoundaryCandidate(1, 12,
 			`{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg","uuid":"unique"}`);
-		assert(published == expected ~ ["12:unique"],
-			format!"Expected the unique prompt's boundary on its own row: %s"(published));
+		assert(published == expected, "No later boundary is published after rejection");
 	}
 }
 
@@ -5663,12 +5957,14 @@ unittest
 		write(path, first ~ "\n" ~ unique ~ "\n" ~ second ~ "\n");
 		if (timing == Timing.paired)
 			tracker.ingestMirrorRows(1, [second]);
-		else
+		else if (timing == Timing.nextEcho)
 		{
-			tracker.ingestMirrorRows(1, [first, unique, second]);
-			if (timing == Timing.nextEcho)
-				tracker.noteLiveBoundaryCandidate(1, 4, sharedEcho);
+			// Stdout can see an ambiguous on-disk UUID before the mirror delivers either row.
+			tracker.refreshClaudePromptUuidVerdict(1, path, &tracker.claudeFeeds[1]);
+			tracker.noteLiveBoundaryCandidate(1, 4, sharedEcho);
 		}
+		else
+			tracker.ingestMirrorRows(1, [first, unique, second]);
 		tracker.noteLiveBoundaryCandidate(1, 12, sharedEcho);
 		assert(diagnostics == [diagnostic]);
 		assert(published == (timing == Timing.paired ? [4, 8] : []));
@@ -5733,14 +6029,14 @@ unittest
 	assert(tid in tracker.boundaryState);
 	assert(tracker.claudeFeeds[tid].chains.hasDeferredRecords());
 	assertDetachedSlices(tracker.claudeFeeds[tid], forbidden);
-	assertDetachedSlices(tracker.boundaryState[tid], forbidden);
+	assertDetachedBoundaryState(tracker.boundaryState[tid], forbidden);
 	tracker.finalReconcileClaudeFeed(tid, HistoryAccess(agent, context.profile, context.sessionId, path),
 		exit, exit.length);
 	assert(tracker.claudeFeeds[tid].attached);
 	assert(diagnostics == 1);
 	assert(tracker.claudeFeeds[tid].chains.hasDeferredRecords());
 	assertDetachedSlices(tracker.claudeFeeds[tid], forbidden);
-	assertDetachedSlices(tracker.boundaryState[tid], forbidden);
+	assertDetachedBoundaryState(tracker.boundaryState[tid], forbidden);
 }
 
 @("Claude prompt UUID verdict follows a shortened transcript")

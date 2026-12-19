@@ -1093,13 +1093,8 @@ class App
 		jsonlTracker.onHistoryError = (int tid, string body) {
 			historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
 		};
-		jsonlTracker.onBoundaryResolved = (int tid, size_t seq, HistoryBoundary boundary,
-			ulong generation) {
-			auto td = tid in tasks;
-			if (td is null || td.history.generation != generation)
-				return;
-			historyPipeline.backfillHistoryBoundary(tid, seq, boundary);
-		};
+		jsonlTracker.onBoundaryResolved = &historyPipeline.resolveHistoryBoundary;
+		jsonlTracker.onLivePersistedUserRow = &historyPipeline.enrichLiveUserEvent;
 		jsonlTracker.onClaudePromptUuidsBecameAmbiguous = &historyPipeline.withholdAmbiguousClaudePrompts;
 		jsonlTracker.onClaudePromptBoundaryWithheld = &historyPipeline.withholdClaudePromptBoundary;
 		// Only Copilot's file shrink detection fires this hook.

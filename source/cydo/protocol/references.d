@@ -71,6 +71,12 @@ struct EventFacts
         return (flags & UserFlag.compactSummary) != 0;
     }
 
+    package(cydo) bool isCompactSummaryEnrichmentOf(EventFacts previous) const
+    {
+        return kind == EventKind.userStart && previous.kind == EventKind.userStart
+            && !previous.isCompactSummary() && flags == (previous.flags | UserFlag.compactSummary);
+    }
+
     bool isReplayUser() const
     {
         assert(kind == EventKind.userStart);

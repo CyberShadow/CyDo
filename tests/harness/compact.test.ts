@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { messageBadges } from "../../web/src/components/MessageBadges";
 import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
@@ -10,6 +11,8 @@ import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { writeTestConfig } from "../lib/config";
 import { lookupTaskSession, queryLiveBackendDb } from "../lib/history";
 import { harnessTest } from "../lib/harness";
+import { liveEventPatches } from "../lib/history-wire";
+import { rawSource } from "../lib/raw-source";
 import { assistantText, lastAssistantText } from "../lib/rendered-fixtures";
 import { endTask } from "../lib/session-lifecycle";
 import {
@@ -33,6 +36,94 @@ const followUpReply = "after-manual-compact";
 const notReady =
   "Context can only be compacted while the agent is running and idle";
 const followUpPrompt = `Please reply with "${followUpReply}"`;
+
+// Claude's mirror marks the summary after stdout has already emitted it.
+harnessTest(
+  "shows the Claude compact summary badge live and after replay",
+  {
+    only: ["claude"],
+    because: "Claude uses a transcript mirror to mark its compaction summary",
+  },
+  async ({ client, agentType, backend }) => {
+    const tid = await startIdleTask(client, agentType);
+    await waitForCompactReady(client, tid, true);
+
+    const cursor = client.frames.length;
+    const wireCursor = client.rawFrames.length;
+    client.compactTask(tid);
+    const view = taskView(client, tid);
+    await expect(view.locator(boundary)).toBeVisible();
+    const summary = await client.waitFor("live compact summary", () =>
+      client.tasks
+        .get(tid)
+        ?.messages.find(
+          (message) => message.type === "user" && message.isCompactSummary,
+        ),
+    );
+    await client.waitForTurnIdle(tid);
+    await waitForCompactReady(client, tid, true);
+
+    const seq = summary.seq;
+    assert.ok(typeof seq === "number");
+    const frames = taskFrames(client, tid, cursor);
+    assert.ok(
+      !frames.some(
+        (frame) => "type" in frame && frame.type === "task_history_start",
+      ),
+    );
+    assert.deepEqual(
+      liveEventPatches(client.rawFrames.slice(wireCursor))
+        .filter(({ patch }) => patch.tid === tid && patch.event.isCompactSummary)
+        .map(({ patch }) => patch.base),
+      [seq],
+    );
+    assert.ok(
+      !frames.some(
+        (frame) =>
+          "event" in frame &&
+          frame.event.type === "cydo/task_diagnostic" &&
+          frame.event.subject === "Failed to load session history",
+      ),
+    );
+
+    const row = view.locator(".message-wrapper", {
+      has: view.locator(".user-message.compact-summary-message"),
+    });
+    const assertBadges = async () => {
+      await expect(row.locator(".meta-badge.compact-summary")).toBeVisible();
+      await expect(row.locator(".meta-badge.synthetic")).toHaveCount(0);
+    };
+    await assertBadges();
+
+    const raw = (await rawSource(backend, tid, seq)) as {
+      cydo_primary: {
+        uuid: string;
+        isSynthetic?: boolean;
+        isCompactSummary?: boolean;
+        is_compact_summary?: boolean;
+      };
+      cydo_attached: { uuid: string; isCompactSummary?: boolean }[];
+    };
+    assert.equal(raw.cydo_primary.isSynthetic, true);
+    assert.equal(raw.cydo_primary.isCompactSummary, undefined);
+    assert.equal(raw.cydo_primary.is_compact_summary, undefined);
+    assert.ok(raw.cydo_primary.uuid);
+    assert.equal(raw.cydo_attached.length, 1);
+    assert.equal(raw.cydo_attached[0]?.uuid, raw.cydo_primary.uuid);
+    assert.equal(raw.cydo_attached[0]?.isCompactSummary, true);
+
+    const summarize = (messages: DisplayMessage[]) =>
+      messages.map((message) => ({
+        type: message.type,
+        content: message.content,
+        badges: messageBadges(message),
+      }));
+    const live = summarize(client.tasks.get(tid)!.messages);
+    const replay = await client.reloadHistory(tid);
+    assert.deepEqual(summarize(replay.messages), live);
+    await assertBadges();
+  },
+);
 
 // Claude supports files-only undo through its live checkpoint rewind.
 harnessTest(

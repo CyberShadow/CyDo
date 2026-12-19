@@ -2323,6 +2323,34 @@ class HistoryEventPipeline
 			plan.localUserProvenance);
 	}
 
+	void resolveHistoryBoundary(int tid, size_t seq, HistoryBoundary boundary, ulong generation)
+	{
+		auto td = host_.getTask(tid);
+		if (td is null || td.history.generation != generation)
+			return;
+		backfillHistoryBoundary(tid, seq, boundary);
+	}
+
+	void enrichLiveUserEvent(int tid, size_t seq, string persistedEvent, string row, ulong generation)
+	{
+		import cydo.agent.drivers.claude_history_user : mergePersistedUserMessage;
+
+		auto td = host_.getTask(tid);
+		if (td is null || td.history.generation != generation)
+			return;
+		assert(td.history.isLoaded && seq < td.history.length);
+		auto view = readHistoryEnvelope(td.history[seq]);
+		assert(!view.isUnconfirmed);
+		auto enriched = mergePersistedUserMessage(view.event, persistedEvent);
+		if (!enriched.length)
+			return;
+		auto event = JSONFragment(enriched);
+		auto raw = toJson(RawHistorySource(cydo_primary: JSONFragment(td.history.rawAt(seq)),
+			cydo_attached: [JSONFragment(row)]));
+		td.history.enrichUserAt(seq, Data(toJson(TaskEventEnvelope(tid, view.ts, event)).representation), raw);
+		patchEvent(td, seq, event);
+	}
+
 	void backfillHistoryBoundary(int tid, size_t seq, HistoryBoundary boundary)
 	{
 		auto td = host_.getTask(tid);
@@ -7901,4 +7929,107 @@ unittest
 		assert(event.type == "cydo/task_diagnostic");
 		assert(event.body == "Claude API message records must be contiguous among boundaries [line 4, field message.id]");
 	});
+}
+
+version (unittest)
+@("Claude live enrichment folds the summary, hides its outline entry and patches its original sequence")
+unittest
+{
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.protocol : ItemStartedEvent, RawHistorySource;
+	import cydo.workflow.history.outline : historyOutline;
+
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	enum event = `{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg","uuid":"summary","content":[{"type":"text","text":"Earlier conversation"}]`;
+	// The agent's raw JSON is opaque even when it uses a CyDo wrapper key.
+	enum primary = `{"type":"user","uuid":"summary","isSynthetic":true,"message":{"role":"user","content":"Earlier conversation"},"cydo_primary":{"uuid":"agent-field"}}`;
+	enum row = `{"type":"user","uuid":"summary","isCompactSummary":true}`;
+	auto live = event ~ `,"is_synthetic":true}`;
+	auto seq = task.history.appendLive(Data(toJson(TaskEventEnvelope(1, 123, JSONFragment(live)))), primary);
+	assert(historyOutline(task.history, seq + 1, (ref const UserEventInput) => cast(string) null).length == 1);
+
+	string[] published;
+	int operations;
+	HistoryEventPipelineHost host;
+	host.getTask = (int) => &task;
+	host.sendToSubscribed = (int, Data data, Nullable!ulong, scope void delegate()) {
+		published ~= cast(string) data.toGC();
+	};
+	host.broadcastHistoryOperations = (int) { ++operations; };
+	auto pipeline = new HistoryEventPipeline(host);
+	pipeline.enrichLiveUserEvent(1, seq, event ~ `,"isCompactSummary":true}`, row, task.history.generation);
+
+	auto stored = jsonParse!ItemStartedEvent(HistoryEventPipeline.readHistoryEnvelope(task.history[seq]).event);
+	assert(stored.isCompactSummary && stored.is_synthetic);
+	auto raw = jsonParse!RawHistorySource(task.history.rawAt(seq));
+	assert(raw.cydo_primary.json == primary && raw.cydo_attached.length == 1
+		&& raw.cydo_attached[0].json == row);
+	assert(historyOutline(task.history, seq + 1, (ref const UserEventInput) => cast(string) null).length == 0);
+	assert(published.length == 1 && operations == 0);
+	auto frame = jsonParse!TaskEventSeqEnvelope(published[0]);
+	auto patch = jsonParse!EventPatchEvent(frame.event.json);
+	assert(frame.tid == 1 && frame.seq == seq + 1 && jsonParse!size_t(frame.base.json) == seq);
+	assert(patch.type == "cydo/event_patch" && patch.isCompactSummary && patch.boundary.isNull);
+
+}
+
+version (unittest)
+@("Claude live enrichment publishes only a valid change for the current generation")
+unittest
+{
+	import std.exception : assertThrown;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
+	import cydo.domain.tasks.model : Watermark;
+
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	enum live = `{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg","uuid":"prompt"}`;
+	enum raw = `{"type":"user","uuid":"prompt"}`;
+	auto original = toJson(TaskEventEnvelope(1, 123, JSONFragment(live)));
+	auto seq = task.history.appendLive(Data(original), raw);
+	HistoryEventPipelineHost host;
+	host.getTask = (int) => &task;
+	host.sendToSubscribed = (int, Data, Nullable!ulong, scope void delegate()) { assert(false); };
+	host.broadcastHistoryOperations = (int) { assert(false); };
+	auto pipeline = new HistoryEventPipeline(host);
+	auto generation = task.history.generation;
+	pipeline.enrichLiveUserEvent(1, seq, live, raw, generation);
+	pipeline.enrichLiveUserEvent(1, seq, live[0 .. $ - 1] ~ `,"isCompactSummary":true}`, raw, generation - 1);
+	assertThrown!ClaudeHistoryError(pipeline.enrichLiveUserEvent(1, seq,
+		live[0 .. $ - 1] ~ `,"text":"changed"}`, raw, generation));
+	assert(task.history.length == 1 && task.history.rawAt(seq) == raw);
+	assert(cast(string) task.history[seq].toGC() == original);
+}
+
+version (unittest)
+@("A user boundary patch reports the target's current compact summary flag")
+unittest
+{
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.protocol : HistoryBoundaryKind;
+
+	foreach (summary; [false, true])
+	{
+		TaskData task = TaskData(1, "", "");
+		task.history.reset(Watermark.none());
+		auto event = `{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg","uuid":"prompt","isCompactSummary":`
+			~ toJson(summary) ~ "}";
+		auto seq = task.history.appendLive(Data(toJson(TaskEventEnvelope(1, 123, JSONFragment(event))).representation), null);
+		string[] published;
+		HistoryEventPipelineHost host;
+		host.getTask = (int) => &task;
+		host.sendToSubscribed = (int, Data data, Nullable!ulong, scope void delegate()) {
+			published ~= cast(string) data.toGC();
+		};
+		host.broadcastHistoryOperations = (int) {};
+		auto pipeline = new HistoryEventPipeline(host);
+		auto boundary = HistoryBoundary("anchor", HistoryBoundaryKind.user);
+		pipeline.backfillHistoryBoundary(1, seq, boundary);
+		assert(published.length == 1);
+		auto frame = jsonParse!TaskEventSeqEnvelope(published[0]);
+		auto patch = jsonParse!EventPatchEvent(frame.event.json);
+		assert(jsonParse!size_t(frame.base.json) == seq && patch.isCompactSummary == summary
+			&& patch.boundary.get == boundary);
+	}
 }

@@ -831,6 +831,15 @@ harnessTest(
     assert.ok(init && "event" in init && init.event.type === "session/init");
     assert.equal(init.event.model, "claude-fable-5-2");
     assert.equal(client.tasks.get(tid)?.usageModel, "opus");
+    assert.ok(
+      !client.frames.some(
+        (frame) =>
+          "event" in frame &&
+          frame.tid === tid &&
+          frame.event.type === "cydo/task_diagnostic" &&
+          frame.event.subject === "Failed to load session history",
+      ),
+    );
   },
 );
 

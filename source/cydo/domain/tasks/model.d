@@ -28,7 +28,7 @@ import cydo.agent.contract : HistoryAccess, HistoryReplay, TaskResource, Resourc
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : PermissionPromptPayload;
-import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
+import cydo.protocol : AskUserQuestionDraftAnswer, Base, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : UserConsumption, EventFacts, EventKind, ReferenceIndex;
@@ -911,6 +911,27 @@ public:
     void foldBoundary(size_t i, Data event)
     {
         replaceAt(i, event);
+    }
+
+    package(cydo) void enrichUserAt(size_t i, Data event, string raw)
+    {
+        assert(isLoaded && facts_[i].kind == EventKind.userStart);
+        assert(sourceLineAt(i) == noSourceLine);
+        assert(rawSource_[i].length);
+        auto previous = readReplayUser(cast(const(char)[]) history_[i].unsafeContents);
+        assert(!previous.isCompactSummary);
+        previous.isCompactSummary = true;
+        EventFacts facts;
+        event.enter((scope const(ubyte)[] bytes) {
+            auto envelope = cast(const(char)[]) bytes;
+            facts = ReferenceIndex.classify(envelope);
+            assert(facts.isCompactSummaryEnrichmentOf(facts_[i]));
+            assert(readReplayUser(envelope) == previous);
+        });
+        history_[i] = event;
+        facts_[i] = facts;
+        rawSource_[i] = raw;
+        outlineUsers_[i] = null;
     }
 
     /// Replace a loaded row while preserving indexed event facts.
@@ -5245,6 +5266,49 @@ unittest
 		assert(!queue.userWakePending && !queue.deadPending);
 		assert(observer.marks == [3]);
 	}
+}
+
+version (unittest)
+@("History user enrichment changes the operation index, summary fact and raw source")
+unittest
+{
+    enum live = `{"event":{"type":"item/started","item_type":"user_message","is_synthetic":true}}`;
+    enum summary = `{"event":{"type":"item/started","item_type":"user_message","is_synthetic":true,"isCompactSummary":true}}`;
+    enum raw = `{"cydo_primary":{"uuid":"prompt"},"cydo_attached":[{"uuid":"prompt","isCompactSummary":true}]}`;
+    HistoryStore history;
+    history.reset(Watermark.none());
+    auto seq = history.appendLive(Data(live), `{"uuid":"prompt"}`);
+    assert(!history.factsAt(seq).isCompactSummary);
+    history.enrichUserAt(seq, Data(summary), raw);
+    assert(cast(string) history.opIndex(seq).toGC() == summary);
+    assert(history.factsAt(seq).isCompactSummary);
+    assert(history.rawAt(seq) == raw);
+}
+
+version (unittest)
+@("History user enrichment requires a loaded user target and preserves its other facts and outline input")
+unittest
+{
+    import core.exception : AssertError;
+    import std.exception : assertThrown;
+
+    enum prefix = `{"event":{"type":"item/started","item_type":"user_message","uuid":"prompt"`;
+    enum live = prefix ~ "}}";
+    enum summary = prefix ~ `,"isCompactSummary":true`;
+    enum raw = `{"uuid":"prompt"}`;
+    HistoryStore history;
+    history.reset(Watermark.atBytes(1));
+    assert(!history.isLoaded);
+    assertThrown!AssertError(history.enrichUserAt(0, Data(summary ~ "}}"), raw));
+
+    history.reset(Watermark.none());
+    auto nonUser = history.appendLive(Data(`{"event":{"type":"turn/stop"}}`), raw);
+    assertThrown!AssertError(history.enrichUserAt(nonUser, Data(summary ~ "}}"), raw));
+
+    auto seq = history.appendLive(Data(live), raw);
+    foreach (change; [`,"is_synthetic":true`, `,"content":[{"type":"text","text":"changed"}]`])
+        assertThrown!AssertError(history.enrichUserAt(seq, Data(summary ~ change ~ "}}"), raw));
+    assert(cast(string) history.opIndex(seq).toGC() == live);
 }
 
 string failureNote(string reason, string fallback)

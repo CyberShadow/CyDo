@@ -307,7 +307,7 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 		string nativeSubmissionUuid = null)
 	{
 		ItemStartedEvent event;
-		event.item_id = "gated-user";
+		event.item_id = "cc-user-msg";
 		event.uuid = nativeSubmissionUuid;
 		event.item_type = "user_message";
 		event.content = [ContentBlock("text", text)];
@@ -718,13 +718,6 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		app.jsonlTracker.onHistoryError = (int tid, string body) {
 			app.historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
 		};
-		app.jsonlTracker.onBoundaryResolved = (int resolvedTid, size_t seq,
-			HistoryBoundary boundary, ulong generation) {
-			auto task = resolvedTid in app.tasks;
-			if (task is null || task.history.generation != generation)
-				return;
-			app.historyPipeline.backfillHistoryBoundary(resolvedTid, seq, boundary);
-		};
 		app.archiveManager = new ArchiveManager(ArchiveManagerHost(
 			tryGetTask: (int lookupTid, out ArchiveTaskSnapshot snapshot) {
 				auto task = lookupTid in app.tasks;
@@ -807,6 +800,8 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			broadcastHistoryOperations: (int) {},
 			loadDriverHistory: loadDriverHistory,
 		));
+		app.jsonlTracker.onBoundaryResolved = &app.historyPipeline.resolveHistoryBoundary;
+		app.jsonlTracker.onLivePersistedUserRow = &app.historyPipeline.enrichLiveUserEvent;
 		app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 			getTask: (int lookupTid) {
 				auto task = lookupTid in app.tasks;
