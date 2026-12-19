@@ -96,6 +96,13 @@ in `session_handlers.go:902`. **Observed**, twelve permission-held steers
 failed with `-32603` and left the original permission usable. A retry in the
 same write after Allow succeeded in three runs and failed in nine (task 65925).
 
+**Observed** in task 69664, a root `tool_call` can precede
+`session/request_permission` while agy is already waiting for permission.
+A steer written in that gap can receive `-32603`. CyDo returns the text to
+the composer, as it does when agy refuses a steer while waiting for an
+internal question. After answering a root permission, CyDo waits for
+current-turn output before sending another steer.
+
 **Observed**, stopping immediately after writing a steer yielded two outcomes
 in ten runs. Eight steers settled with cancellation and a late user echo.
 Two were rejected while the original prompt cancelled. The blocked tool
@@ -113,6 +120,16 @@ update in task 66105). In task 69161, all 15 post-handoff
 cancel runs produced exactly one live text-only user chunk before the reply
 to the next prompt, including text plus PNG. None produced a tool update
 after the cancelled reply.
+
+The accepted steer's user row keeps the sent `session/prompt` request and
+the handoff reply as its raw source. If the outgoing prompt had a folded live
+echo, the same source includes that echo between the request and reply. A
+folded echo for the final owner is retained with the final turn result.
+
+A hard Kill after handoff can lose a steer before the model consumes it.
+In the continuation test in task 69188, agy acknowledged the handoff,
+then the worker was killed while the tool was still running. Neither native
+reload nor the next prompt recovered the steer.
 
 ## Storage and replay
 

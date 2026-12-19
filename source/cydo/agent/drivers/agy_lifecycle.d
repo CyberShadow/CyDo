@@ -5,7 +5,17 @@ import std.typecons : Nullable;
 
 enum AgyPhase { leasing, handshake, opening, ready, closing, draining, exited, reaped }
 enum AgyOp { create, resumeLoad, overlayLoad, startupConfig, prompt, liveConfig, close }
-enum AgyStep { wait, continueOpening, dispatchPrompt, abandonLease, sendCancel, sendClose, closeInput }
+enum AgyStep { wait, continueOpening, dispatchPrompt, steerPrompt, sendInterrupt, abandonLease, sendCancel, sendClose, closeInput }
+enum AgyPromptReply { result, error, failed }
+enum AgyPromptVerdict { handoff, completed, rejected, outOfOrder, failed }
+
+struct AgyPromptOutcome
+{
+	AgyPromptVerdict verdict;
+	bool steerSettled; // Reject the unaccepted steer receipt.
+	bool settled; // The logical prompt op has settled.
+}
+
 enum AgyAdmission { metadata, replay, turnOutput, lateToolCompletion, consult, cancel, unsolicited, ignore }
 
 struct AgyFrame
@@ -51,7 +61,8 @@ struct AgyWorkerLifecycle
 	private Nullable!EndRequest end_;
 	private bool failed_;
 	private bool interrupted_;
-	private bool ownerEchoed_;
+	private Nullable!long owner_, steer_;
+	private bool turnConfirmed_, ownerEchoed_, interruptOwed_, draining_;
 
 	@property AgyPhase phase() const { return phase_; }
 	@property Nullable!AgyOp outstanding() const { return op_; }
@@ -84,7 +95,9 @@ struct AgyWorkerLifecycle
 		case AgyOp.create, AgyOp.resumeLoad, AgyOp.overlayLoad, AgyOp.startupConfig:
 			assert(phase_ == AgyPhase.opening && !endRequested);
 			break;
-		case AgyOp.prompt, AgyOp.liveConfig:
+		case AgyOp.prompt:
+			assert(false, "Use beginPrompt for prompt operations");
+		case AgyOp.liveConfig:
 			assert(phase_ == AgyPhase.ready && !endRequested);
 			break;
 		case AgyOp.close:
@@ -100,17 +113,92 @@ struct AgyWorkerLifecycle
 		assert(phase_ < AgyPhase.exited && !op_.isNull && op_.get == op);
 		op_.nullify();
 		if (op == AgyOp.prompt)
-			interrupted_ = ownerEchoed_ = false;
+		{
+			assert(owner_.isNull && steer_.isNull);
+			interrupted_ = turnConfirmed_ = ownerEchoed_ = interruptOwed_ = draining_ = false;
+		}
 	}
 
-	void interruptPrompt()
+	void beginPrompt(long id)
+	{
+		assert(phase_ == AgyPhase.ready && op_.isNull && !endRequested);
+		op_ = AgyOp.prompt;
+		owner_ = id;
+		awaitTurnConfirmation();
+	}
+
+	void beginSteer(long id)
+	{
+		assert(next(true, true, true) == AgyStep.steerPrompt && !owner_.isNull && owner_ != id);
+		steer_ = id;
+	}
+
+	AgyPromptOutcome promptReplied(long id, AgyPromptReply kind)
+	{
+		assert(op_ == AgyOp.prompt && (owner_ == id || steer_ == id));
+		assert(!draining_ || kind == AgyPromptReply.failed);
+		if (kind == AgyPromptReply.failed)
+		{
+			auto rejectSteer = !draining_ && !steer_.isNull;
+			draining_ = true;
+			if (steer_ == id)
+				steer_.nullify();
+			else
+				owner_.nullify();
+			auto settled = owner_.isNull && steer_.isNull;
+			if (settled)
+				settle(AgyOp.prompt);
+			return AgyPromptOutcome(AgyPromptVerdict.failed, rejectSteer, settled);
+		}
+		if (steer_ == id)
+		{
+			steer_.nullify();
+			return AgyPromptOutcome(kind == AgyPromptReply.error
+				? AgyPromptVerdict.rejected : AgyPromptVerdict.outOfOrder, true);
+		}
+		if (!steer_.isNull)
+		{
+			owner_ = steer_;
+			steer_.nullify();
+			ownerEchoed_ = false;
+			return AgyPromptOutcome(AgyPromptVerdict.handoff);
+		}
+		owner_.nullify();
+		settle(AgyOp.prompt);
+		return AgyPromptOutcome(AgyPromptVerdict.completed, false, true);
+	}
+
+	bool interruptPrompt()
 	{
 		interrupted_ = op_ == AgyOp.prompt;
+		interruptOwed_ = interrupted_ && !steer_.isNull;
+		return interruptOwed_;
+	}
+
+	void interruptSent()
+	{
+		assert(interruptOwed_ && steer_.isNull);
+		interruptOwed_ = false;
+	}
+
+	void awaitTurnConfirmation()
+	{
+		assert(op_ == AgyOp.prompt);
+		turnConfirmed_ = false;
+	}
+
+	bool confirmTurn()
+	{
+		assert(op_ == AgyOp.prompt && !failed_);
+		if (turnConfirmed_)
+			return false;
+		turnConfirmed_ = true;
+		return true;
 	}
 
 	@property bool admitsOwnerEcho() const
 	{
-		return op_ == AgyOp.prompt && !ownerEchoed_ && !failed_;
+		return op_ == AgyOp.prompt && steer_.isNull && !ownerEchoed_ && !failed_;
 	}
 
 	void ownerEchoed()
@@ -141,6 +229,7 @@ struct AgyWorkerLifecycle
 	{
 		assert(endRequested && !end_.get.started);
 		end_.get.started = true;
+		interruptOwed_ = false;
 	}
 
 	bool fail()
@@ -175,8 +264,16 @@ struct AgyWorkerLifecycle
 	{
 		if ((phase_ == AgyPhase.opening || phase_ == AgyPhase.ready)
 			&& endRequested && !end_.get.started && bound && processWritable
+			&& (failed_ || steer_.isNull)
 			&& (end_.get.mode != EndMode.finishTurn || op_.isNull || op_.get != AgyOp.prompt))
 			return AgyStep.sendCancel;
+		if (op_ == AgyOp.prompt && phase_ == AgyPhase.ready && bound && processWritable && !draining_)
+		{
+			if (interruptOwed_ && steer_.isNull)
+				return AgyStep.sendInterrupt;
+			if (turnConfirmed_ && steer_.isNull && !interrupted_ && !endRequested && promptsQueued)
+				return AgyStep.steerPrompt;
+		}
 		if (!op_.isNull)
 			return AgyStep.wait;
 		final switch (phase_)
@@ -285,7 +382,7 @@ unittest
 			== AgyAdmission.lateToolCompletion);
 		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.unsolicited);
 		worker.settle(AgyOp.liveConfig);
-		worker.begin(AgyOp.prompt);
+		worker.beginPrompt(2);
 		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.turnOutput);
 		foreach (known; [false, true])
 			assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call_update", known))
@@ -296,7 +393,7 @@ unittest
 		assert(worker.next(true, true, true) == sendCancel);
 		worker.startShutdown();
 		assert(worker.next(true, true, true) == wait);
-		worker.settle(AgyOp.prompt);
+		worker.promptReplied(2, AgyPromptReply.result);
 		assertThrown!AssertError(worker.begin(AgyOp.liveConfig));
 		assert(worker.next(true, true, false) == sendClose);
 		assert(worker.next(true, false, false) == closeInput);
@@ -340,14 +437,14 @@ unittest
 	worker.begin(AgyOp.liveConfig);
 	assert(worker.admit(permission) == AgyAdmission.unsolicited);
 	worker.settle(AgyOp.liveConfig);
-	worker.begin(AgyOp.prompt);
+	worker.beginPrompt(2);
 	assert(worker.admit(permission) == AgyAdmission.consult);
 	worker.requestEnd(EndMode.finishTurn);
 	assert(worker.admit(permission) == AgyAdmission.consult);
 	worker.interruptPrompt();
 	assert(worker.admit(permission) == AgyAdmission.cancel);
 	assert(worker.admit(update) == AgyAdmission.turnOutput);
-	worker.settle(AgyOp.prompt);
+	worker.promptReplied(2, AgyPromptReply.result);
 	worker.begin(AgyOp.close);
 	assert(worker.admit(permission) == AgyAdmission.unsolicited);
 	assert(worker.fail() && worker.failed && !worker.fail());
@@ -371,10 +468,10 @@ unittest
 	worker.opened();
 	assertAdmission(true);
 	auto ready = worker;
-	worker.begin(AgyOp.prompt);
+	worker.beginPrompt(2);
 	worker.requestEnd(EndMode.finishTurn);
 	assertAdmission(true);
-	worker.settle(AgyOp.prompt);
+	worker.promptReplied(2, AgyPromptReply.result);
 	assertAdmission(false);
 	worker.startShutdown();
 	worker.begin(AgyOp.close);
@@ -390,7 +487,7 @@ unittest
 	foreach (mode; [EndMode.cancelTurn, EndMode.terminate])
 	{
 		worker = ready;
-		worker.begin(AgyOp.prompt);
+		worker.beginPrompt(2);
 		worker.requestEnd(mode);
 		assertAdmission(false);
 		worker.startShutdown();
@@ -398,7 +495,7 @@ unittest
 	}
 
 	worker = ready;
-	worker.begin(AgyOp.prompt);
+	worker.beginPrompt(2);
 	worker.fail();
 	assertAdmission(false);
 }
@@ -413,11 +510,159 @@ unittest
 	auto permission = AgyFrame(AgyFrame.Kind.permissionRequest);
 	foreach (_; 0 .. 2)
 	{
-		worker.begin(AgyOp.prompt);
+		worker.beginPrompt(2);
 		assert(worker.admit(permission) == AgyAdmission.consult);
 		worker.interruptPrompt();
 		assert(worker.admit(permission) == AgyAdmission.cancel);
-		worker.settle(AgyOp.prompt);
+		worker.promptReplied(2, AgyPromptReply.result);
 		assert(worker.admit(permission) == AgyAdmission.unsolicited);
 	}
+}
+
+@("Antigravity steers only a confirmed running prompt with room for one steer")
+unittest
+{
+	auto worker = AgyWorkerLifecycle.init;
+	assert(worker.next(true, true, true) != AgyStep.steerPrompt);
+	worker.leaseGranted();
+	worker.handshakeDone();
+	worker.opened();
+	assert(worker.next(true, true, true) == AgyStep.dispatchPrompt);
+	worker.begin(AgyOp.liveConfig);
+	assert(worker.next(true, true, true) == AgyStep.wait);
+	worker.settle(AgyOp.liveConfig);
+	worker.beginPrompt(2);
+	assert(worker.next(true, true, true) == AgyStep.wait);
+	assert(worker.confirmTurn());
+	assert(!worker.confirmTurn());
+	assert(worker.next(true, true, true) == AgyStep.steerPrompt);
+	assert(worker.next(false, true, true) == AgyStep.wait);
+	assert(worker.next(true, false, true) == AgyStep.wait);
+	assert(worker.next(true, true, false) == AgyStep.wait);
+	auto running = worker;
+	worker.interruptPrompt();
+	assert(worker.next(true, true, true) == AgyStep.wait);
+	worker = running;
+	worker.requestEnd(EndMode.finishTurn);
+	assert(worker.next(true, true, true) == AgyStep.wait);
+	worker = running;
+	worker.fail();
+	assert(worker.next(true, true, true) == AgyStep.sendCancel);
+	worker = running;
+	worker.beginSteer(3);
+	assert(worker.next(true, true, true) == AgyStep.wait);
+	worker.promptReplied(3, AgyPromptReply.failed);
+	assert(worker.next(true, true, true) == AgyStep.wait);
+}
+
+@("Antigravity classifies prompt replies and admits one echo per owner")
+unittest
+{
+	AgyWorkerLifecycle worker;
+	worker.leaseGranted();
+	worker.handshakeDone();
+	worker.opened();
+	assert(!worker.admitsOwnerEcho);
+	worker.beginPrompt(2);
+	assert(worker.admitsOwnerEcho);
+	worker.ownerEchoed();
+	assert(!worker.admitsOwnerEcho);
+	worker.confirmTurn();
+	worker.beginSteer(3);
+	assert(!worker.admitsOwnerEcho);
+	assert(worker.promptReplied(2, AgyPromptReply.result) == AgyPromptOutcome(AgyPromptVerdict.handoff));
+	assert(worker.admitsOwnerEcho);
+	worker.beginSteer(4);
+	assert(worker.promptReplied(4, AgyPromptReply.error) == AgyPromptOutcome(AgyPromptVerdict.rejected, true));
+	assert(worker.next(true, true, true) == AgyStep.steerPrompt);
+	worker.beginSteer(5);
+	assert(worker.promptReplied(5, AgyPromptReply.result) == AgyPromptOutcome(AgyPromptVerdict.outOfOrder, true));
+	worker.beginSteer(6);
+	assert(worker.promptReplied(3, AgyPromptReply.error) == AgyPromptOutcome(AgyPromptVerdict.handoff));
+	assert(worker.promptReplied(6, AgyPromptReply.result) == AgyPromptOutcome(AgyPromptVerdict.completed, false, true));
+	assert(worker.outstanding.isNull && !worker.admitsOwnerEcho);
+	worker.beginPrompt(7);
+	worker.fail();
+	assert(!worker.admitsOwnerEcho);
+}
+
+@("Antigravity drains failed prompt replies once in either order")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	AgyWorkerLifecycle worker;
+	worker.leaseGranted();
+	worker.handshakeDone();
+	worker.opened();
+	worker.beginPrompt(2);
+	worker.confirmTurn();
+	worker.beginSteer(3);
+	foreach (promoted; [false, true])
+	{
+		auto active = worker;
+		long owner = 2, steer = 3;
+		if (promoted)
+		{
+			active.promptReplied(owner, AgyPromptReply.result);
+			owner = steer;
+			steer++;
+			active.beginSteer(steer);
+		}
+		foreach (ownerFirst; [false, true])
+		{
+			auto draining = active;
+			auto first = ownerFirst ? owner : steer;
+			auto last = ownerFirst ? steer : owner;
+			assertThrown!AssertError(draining.promptReplied(999, AgyPromptReply.failed));
+			assert(draining.promptReplied(first, AgyPromptReply.failed) == AgyPromptOutcome(AgyPromptVerdict.failed, true));
+			assertThrown!AssertError(draining.promptReplied(last, AgyPromptReply.result));
+			assertThrown!AssertError(draining.promptReplied(last, AgyPromptReply.error));
+			assert(draining.promptReplied(last, AgyPromptReply.failed) == AgyPromptOutcome(AgyPromptVerdict.failed, false, true));
+			assert(draining.outstanding.isNull);
+		}
+	}
+	worker.promptReplied(2, AgyPromptReply.result);
+	assert(worker.promptReplied(3, AgyPromptReply.failed) == AgyPromptOutcome(AgyPromptVerdict.failed, false, true));
+}
+
+@("Antigravity defers Stop and End across an unaccepted steer")
+unittest
+{
+	AgyWorkerLifecycle worker;
+	worker.leaseGranted();
+	worker.handshakeDone();
+	worker.opened();
+	worker.beginPrompt(2);
+	assert(!worker.interruptPrompt());
+	worker.promptReplied(2, AgyPromptReply.result);
+	worker.beginPrompt(3);
+	worker.confirmTurn();
+	worker.beginSteer(4);
+	foreach (handoff; [false, true])
+	{
+		auto stopped = worker;
+		assert(stopped.interruptPrompt());
+		assert(stopped.next(true, true, true) == AgyStep.wait);
+		stopped.promptReplied(handoff ? 3 : 4, handoff ? AgyPromptReply.result : AgyPromptReply.error);
+		assert(stopped.next(true, true, true) == AgyStep.sendInterrupt);
+		stopped.interruptSent();
+		assert(stopped.next(true, true, true) == AgyStep.wait);
+		stopped.promptReplied(handoff ? 4 : 3, AgyPromptReply.result);
+		assert(stopped.next(true, true, true) == AgyStep.dispatchPrompt);
+	}
+	foreach (mode; [EndMode.cancelTurn, EndMode.terminate])
+	{
+		auto ending = worker;
+		ending.interruptPrompt();
+		ending.requestEnd(mode);
+		assert(ending.next(true, true, true) == AgyStep.wait);
+		ending.promptReplied(3, AgyPromptReply.result);
+		assert(ending.next(true, true, true) == AgyStep.sendCancel);
+		ending.startShutdown();
+		assert(ending.next(true, true, true) == AgyStep.wait);
+	}
+	worker.fail();
+	assert(worker.next(true, true, true) == AgyStep.sendCancel);
 }

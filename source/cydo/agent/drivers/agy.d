@@ -108,11 +108,13 @@ package(cydo.agent) final class AgyUpdateTranslator
 	{
 		string rawToolName;
 		OpenToolState state;
+		size_t turn;
 	}
 	// A bare failed update leaves a placeholder for one full failed follow-up.
 	// Both use the same record as the unfinished tool, regardless of cancellation
 	// scope or which root prompt is outstanding.
 	private OpenTool[string] openTools_;
+	private size_t turn_;
 	private bool rowOpen_;
 	private string rowStep_;
 	private RowTools rowTools_;
@@ -153,6 +155,16 @@ package(cydo.agent) final class AgyUpdateTranslator
 			return update.name;
 		auto open = update.toolCallId in openTools_;
 		return open is null ? null : open.rawToolName;
+	}
+
+	bool isCurrentTurnOutput(const ref AcpSessionUpdate update) const
+	{
+		if (startsAgyActivity(update.sessionUpdate))
+			return true;
+		if (update.sessionUpdate != "tool_call_update")
+			return false;
+		auto open = update.toolCallId in openTools_;
+		return open !is null && open.turn == turn_;
 	}
 
 	bool acceptsTerminalToolUpdate(const ref AcpSessionUpdate upd) const
@@ -246,6 +258,12 @@ package(cydo.agent) final class AgyUpdateTranslator
 		deltaEv.content = text;
 		out_ ~= TranslatedEvent(toJson(deltaEv), rawJson, AbsTime.init, 0);
 		return out_;
+	}
+
+	void beginTurn()
+	{
+		++turn_;
+		resetTurnText();
 	}
 
 	/// Reset accumulated assistant text for a new turn.
@@ -414,7 +432,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 				out_ ~= TranslatedEvent(toJson(resEv), rawJson, AbsTime.init, 0);
 			}
 			else
-				openTools_[callId] = OpenTool(upd.name, OpenToolState.running);
+				openTools_[callId] = OpenTool(upd.name, OpenToolState.running, turn_);
 			return out_;
 		}
 
@@ -973,6 +991,14 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		Promise!AgentSubmissionReceipt receipt;
 	}
 
+	private final class PromptRequest
+	{
+		QueuedPrompt prompt;
+		AcpSentRequest sent;
+	}
+
+	private PromptRequest owner_, steer_;
+	private Exception turnFailure_;
 	private AcpProcess server_;
 	private AgySubagentHub subagents_;
 	private AgySubagentRuns subagentRuns_;
@@ -1315,7 +1341,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		auto prompt = QueuedPrompt(content.dup, correlationId, receipt);
 		if (inputState == InputState.ready)
 		{
-			dispatchPrompt(prompt);
+			if (lifecycle_.next(true, true, true) == AgyStep.dispatchPrompt)
+				dispatchPrompt(prompt);
+			else
+				steer(prompt);
 			notifyInputState();
 		}
 		else
@@ -1331,7 +1360,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	{
 		scope (exit) notifyInputState();
 		auto step = lifecycle_.next(server_ !is null && server_.boundSessionId.length > 0,
-			server_ !is null && !server_.inputClosed, pendingPrompts_.length > 0);
+			server_ !is null && !server_.inputClosed, pendingPrompts_.length > 0 && !pendingPermissions_.length);
 		final switch (step)
 		{
 		case AgyStep.wait:
@@ -1370,6 +1399,19 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				dispatchPrompt(next);
 			});
 			break;
+		case AgyStep.steerPrompt:
+			auto next = pendingPrompts_.front;
+			pendingPrompts_.popFront();
+			steer(next);
+			advance();
+			break;
+		case AgyStep.sendInterrupt:
+			withdrawPendingPermissions();
+			if (onToolCallsAbandoned_)
+				onToolCallsAbandoned_();
+			server_.sendNotification("session/cancel", toJson(AcpSessionCancelParams(server_.boundSessionId)));
+			lifecycle_.interruptSent();
+			break;
 		case AgyStep.abandonLease:
 			handleServerExit(0, null);
 			notifyReaped();
@@ -1406,12 +1448,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		});
 	}
 
-	private void dispatchPrompt(QueuedPrompt prompt)
+	private AcpPromptContentBlock[] promptBlocks(const(ContentBlock)[] content)
 	{
-		translator_.resetTurnText();
-
 		AcpPromptContentBlock[] blocks;
-		foreach (ref block; prompt.content)
+		foreach (ref block; content)
 		{
 			if (block.type == "text")
 				blocks ~= AcpPromptContentBlock("text", block.text);
@@ -1421,63 +1461,161 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		if (blocks.length == 0)
 			blocks ~= AcpPromptContentBlock("text", "");
 
-		lifecycle_.begin(AgyOp.prompt);
-		auto sent = server_.request("session/prompt", toJson(AcpSessionPromptParams(server_.boundSessionId, blocks)),
-			&completePrompt);
+		return blocks;
+	}
 
-		// Hold the user echo and turn/working behind a barrier until the App's
-		// submission-acceptance continuation runs on the next tick.
-		auto barrier = new SessionOutput.Barrier;
-		// App acceptance also publishes a provisional history row. Queue it
-		// before the echo barrier so Pause holds that row while writes proceed.
+	private PromptRequest writePrompt(QueuedPrompt prompt)
+	{
+		auto request = new PromptRequest;
+		request.prompt = prompt;
+		request.sent = server_.request("session/prompt",
+			toJson(AcpSessionPromptParams(server_.boundSessionId, promptBlocks(prompt.content))),
+			(reply) { onPromptReply(request, reply); });
+		return request;
+	}
+
+	private void dispatchPrompt(QueuedPrompt prompt)
+	{
+		translator_.beginTurn();
+		owner_ = writePrompt(prompt);
+		lifecycle_.beginPrompt(owner_.sent.id);
+		publishPromptEcho(owner_);
+	}
+
+	private void steer(QueuedPrompt prompt)
+	{
+		steer_ = writePrompt(prompt);
+		lifecycle_.beginSteer(steer_.sent.id);
+	}
+
+	private void settleSubmission(SessionOutput.Barrier barrier,
+		Promise!AgentSubmissionReceipt receipt, Exception rejection = null)
+	{
+		// Queue the App's receipt continuation before releasing the echo
+		// and any turn result that arrived in the same transport read.
 		output_.afterHeld({
-			// A ready send writes inline, before the App attaches to its receipt.
 			onNextTick(socketManager, {
-				prompt.receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
+				if (rejection is null)
+					receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
+				else
+					receipt.reject(rejection);
 				output_.commit(barrier);
 			});
 		});
+		output_.hold(barrier);
+	}
+
+	private void publishPromptEcho(PromptRequest request, string handoff = null)
+	{
+		const steering = handoff.length > 0;
+		auto raw = request.sent.raw;
+		if (steering)
+		{
+			raw = pendingOwnerEcho_.length > 0
+				? toJson([JSONFragment(raw), JSONFragment(pendingOwnerEcho_), JSONFragment(handoff)])
+				: toJson([JSONFragment(raw), JSONFragment(handoff)]);
+			pendingOwnerEcho_ = null;
+			foreach (ev; translator_.closeOpenRow())
+				output_.publish(ev);
+			if (resumeSessionId_.length == 0)
+				appendReplayAfterHeld(replayTranslator_.closeOpenRow());
+		}
+
+		auto prompt = request.prompt;
+		auto barrier = new SessionOutput.Barrier;
+		settleSubmission(barrier, prompt.receipt);
 		ItemStartedEvent userEv;
 		userEv.item_id = format("user-%s", prompt.correlationId.length ? prompt.correlationId : "msg");
 		userEv.item_type = "user_message";
 		userEv.text = extractContentText(prompt.content);
 		userEv.content = cast(ContentBlock[]) prompt.content;
 		userEv.correlation_id = prompt.correlationId;
-		output_.hold(barrier);
-		auto echo = TranslatedEvent(toJson(userEv), sent.raw, AbsTime.init, 0);
+		userEv.is_steering = steering;
+		auto echo = TranslatedEvent(toJson(userEv), raw, AbsTime.init, 0);
 		if (resumeSessionId_.length == 0)
 		{
 			userEv.is_replay = true;
-			appendReplayAfterHeld([TranslatedEvent(toJson(userEv), sent.raw, AbsTime.init, 0)]);
+			appendReplayAfterHeld([TranslatedEvent(toJson(userEv), raw, AbsTime.init, 0)]);
 		}
 		output_.publish(echo);
-		output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), null, AbsTime.init, 0));
+		if (!steering)
+			output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), null, AbsTime.init, 0));
 	}
 
-	private void completePrompt(AcpReply reply)
+	private void onPromptReply(PromptRequest request, AcpReply reply)
 	{
-		lifecycle_.settle(AgyOp.prompt);
-		withdrawPendingPermissions();
-		if (subagents_ !is null)
-			subagents_.clearPermissionDecisions();
-		TurnResultEvent result;
-		// A broken frame is already retained verbatim on the diagnostic and
-		// may not be valid JSON to include in the turn source.
+		// Broken frames are retained verbatim on the diagnostic.
 		auto rawResponse = reply.kind == AcpReply.Kind.protocolError ? null : reply.raw;
 		auto failure = reply.failure();
 		Nullable!AcpPromptResult decoded;
 		Exception invalid;
-		if (failure is null)
+		auto kind = AgyPromptReply.failed;
+		final switch (reply.kind)
 		{
+		case AcpReply.Kind.result:
 			try
+			{
 				decoded = reply.decodeResult!AcpPromptResult();
+				kind = AgyPromptReply.result;
+			}
 			catch (Exception error)
 			{
 				invalid = failure = error;
 				rawResponse = null;
 			}
+			break;
+		case AcpReply.Kind.error:
+			kind = AgyPromptReply.error;
+			break;
+		case AcpReply.Kind.lost, AcpReply.Kind.protocolError:
+			break;
 		}
 
+		auto outcome = lifecycle_.promptReplied(request.sent.id, kind);
+		if (outcome.verdict == AgyPromptVerdict.outOfOrder)
+			failure = new Exception(format("Antigravity completed session/prompt %s before %s",
+				request.sent.id, owner_.sent.id));
+		if (outcome.steerSettled)
+		{
+			settleSubmission(new SessionOutput.Barrier, steer_.prompt.receipt, failure);
+			steer_ = null;
+		}
+
+		final switch (outcome.verdict)
+		{
+		case AgyPromptVerdict.handoff:
+			owner_ = steer_;
+			steer_ = null;
+			publishPromptEcho(owner_, reply.raw);
+			break;
+		case AgyPromptVerdict.outOfOrder:
+			protocolFailure(failure.msg, reply.raw);
+			break;
+		case AgyPromptVerdict.failed:
+			if (turnFailure_ is null)
+				turnFailure_ = failure;
+			failure = turnFailure_;
+			break;
+		case AgyPromptVerdict.completed, AgyPromptVerdict.rejected:
+			break;
+		}
+		if (outcome.settled)
+		{
+			owner_ = null;
+			turnFailure_ = null;
+			completePrompt(failure, decoded, rawResponse, reply.kind == AcpReply.Kind.lost);
+		}
+		if (invalid !is null)
+			throw invalid;
+		advance();
+	}
+
+	private void completePrompt(Exception failure, Nullable!AcpPromptResult decoded, string rawResponse, bool lost)
+	{
+		withdrawPendingPermissions();
+		if (subagents_ !is null)
+			subagents_.clearPermissionDecisions();
+		TurnResultEvent result;
 		auto stopUsage = failure is null
 			? UsageInfo(decoded.get.usage.inputTokens, decoded.get.usage.outputTokens)
 			: UsageInfo.init;
@@ -1511,7 +1649,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			result.end_reason = pr.stopReason == "cancelled"
 				? TurnEndReason.interrupted : TurnEndReason.completed;
 		}
-		if (subagents_ !is null && reply.kind != AcpReply.Kind.lost)
+		if (subagents_ !is null && !lost)
 			subagents_.settleAll(result);
 		if (pendingOwnerEcho_.length > 0)
 		{
@@ -1521,10 +1659,6 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			pendingOwnerEcho_ = null;
 		}
 		output_.publish(TranslatedEvent(toJson(result), rawResponse));
-
-		if (invalid !is null)
-			throw invalid;
-		advance();
 	}
 
 	private void rejectPendingPrompts(Exception e)
@@ -1544,11 +1678,12 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	void interrupt()
 	{
-		lifecycle_.interruptPrompt();
+		auto deferred = lifecycle_.interruptPrompt();
+		scope (exit) notifyInputState();
 		withdrawPendingPermissions();
 		if (onToolCallsAbandoned_)
 			onToolCallsAbandoned_();
-		if (server_ !is null && server_.boundSessionId.length > 0 && !server_.inputClosed)
+		if (!deferred && server_ !is null && server_.boundSessionId.length > 0 && !server_.inputClosed)
 		{
 			server_.sendNotification("session/cancel", toJson(AcpSessionCancelParams(server_.boundSessionId)));
 		}
@@ -1863,8 +1998,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	{
 		if (persistedSessionId_.length == 0)
 			return InputState.starting;
-		return !inputClosed && !pendingPrompts_.length
-			&& lifecycle_.next(true, true, true) == AgyStep.dispatchPrompt
+		if (inputClosed || pendingPrompts_.length)
+			return InputState.busy;
+		auto step = lifecycle_.next(true, true, !pendingPermissions_.length);
+		return step == AgyStep.dispatchPrompt || step == AgyStep.steerPrompt
 			? InputState.ready : InputState.busy;
 	}
 
@@ -1954,6 +2091,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				routeForCompoundSubagent(child, raw);
 			return;
 		}
+		const confirmsTurn = admission == AgyAdmission.turnOutput && translator_.isCurrentTurnOutput(upd);
 		auto toolName = translator_.toolName(upd);
 		final switch (admission)
 		{
@@ -2001,7 +2139,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				}
 				lifecycle_.ownerEchoed();
 				pendingOwnerEcho_ = raw;
-				return;
+				break;
 			}
 			if (resumeSessionId_.length == 0)
 				appendReplayAfterHeld(replayTranslator_.translate(upd, raw));
@@ -2018,6 +2156,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			}
 			handleSubagentTool(server_.boundSessionId, upd, toolName, raw, true, resourceDiscovered);
 		}
+		if (confirmsTurn && !lifecycle_.failed && lifecycle_.confirmTurn())
+			advance();
 	}
 
 	package bool admitAgyPermission(string rawRequest)
@@ -2057,6 +2197,14 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		if (!admitAgyPermission(rawRequest))
 			return AcpPermissionResponse(AcpPermissionResult.cancelled);
 		auto tool = agyPermissionPrompt(toolUseId, params);
+		AcpPermissionResult answer(bool allowed)
+		{
+			auto result = selectAgyPermissionOption(params.options, allowed);
+			lifecycle_.awaitTurnConfirmation();
+			notifyInputState();
+			return result;
+		}
+
 
 		if (preToolUseHandler_ !is null)
 		{
@@ -2065,10 +2213,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			auto ruling = preToolUseHandler_(ToolPermissionRequest(toolUseId, tool.policyName, tool.prompt.input));
 			final switch (ruling.decision)
 			{
-			case ToolCallDecision.allow:
-				return AcpPermissionResponse(selectAgyPermissionOption(params.options, true));
-			case ToolCallDecision.deny:
-				return AcpPermissionResponse(selectAgyPermissionOption(params.options, false));
+			case ToolCallDecision.allow, ToolCallDecision.deny:
+				return AcpPermissionResponse(answer(ruling.decision == ToolCallDecision.allow));
 			case ToolCallDecision.ask:
 			case ToolCallDecision.classifier:
 				break;
@@ -2080,6 +2226,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 		bool withdrawn;
 		pendingPermissions_[toolUseId] = { withdrawn = true; };
+		notifyInputState();
 		output_.publish(TranslatedEvent(
 			toJson(ItemPermissionEvent("item/permission", toolUseId, ItemPermissionStage.asked)),
 			rawRequest, AbsTime.init, 0));
@@ -2089,11 +2236,12 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			finalize: (string decisionJson) {
 				if (withdrawn)
 					return AcpPermissionResult.cancelled;
+				auto admission = lifecycle_.admit(AgyFrame(AgyFrame.Kind.permissionRequest));
 				pendingPermissions_.remove(toolUseId);
-				if (lifecycle_.admit(AgyFrame(AgyFrame.Kind.permissionRequest)) != AgyAdmission.consult)
+				if (admission != AgyAdmission.consult)
 					return AcpPermissionResult.cancelled;
 
-				auto result = selectAgyPermissionOption(params.options, agyPermissionAllowed(decisionJson));
+				auto result = answer(agyPermissionAllowed(decisionJson));
 				output_.publish(TranslatedEvent(
 					toJson(ItemPermissionEvent("item/permission", toolUseId, ItemPermissionStage.answered)),
 					rawRequest, AbsTime.init, 0));
@@ -2512,7 +2660,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	@property bool needsBash() { return false; }
 	@property bool supportsFileRevert() { return false; }
 	@property bool supportsLiveModelChange() { return true; }
-	@property bool supportsSteering() { return false; }
+	@property bool supportsSteering() { return true; }
 	@property const(string)[] effortLevels() { return null; }
 	@property bool supportsDeveloperPrompt() { return true; }
 
@@ -4035,6 +4183,39 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 		assert(false, "No request to reply to");
 	}
 
+	string replyTo(long id, string body, bool error = false)
+	{
+		auto raw = format(`{"jsonrpc":"2.0","id":%s,"%s":%s}`, id, error ? "error" : "result", body);
+		conn.feed(raw);
+		socketManager.loop();
+		return raw;
+	}
+
+	string sentLine(long id)
+	{
+		import cydo.foundation.json : SerializedObject;
+		foreach (line; conn.sent)
+		{
+			auto packet = jsonParse!(SerializedObject!(immutable char))(line);
+			if ("method" in packet && "id" in packet && packet["id"].deserializeTo!long() == id)
+				return line;
+		}
+		assert(false, format("No request sent for id %s", id));
+	}
+
+	long[] promptIds()
+	{
+		import cydo.foundation.json : SerializedObject;
+		long[] ids;
+		foreach (line; conn.sent)
+		{
+			auto packet = jsonParse!(SerializedObject!(immutable char))(line);
+			if ("method" in packet && packet["method"].deserializeTo!string() == "session/prompt")
+				ids ~= packet["id"].deserializeTo!long();
+		}
+		return ids;
+	}
+
 	void finish()
 	{
 		assert(methods()[$ - 1] == "session/close");
@@ -4142,14 +4323,45 @@ unittest
 	f.finish();
 }
 
-@("Antigravity reports readiness only when it can dispatch a new prompt")
+version (unittest) private enum agyEndTurn = `{"stopReason":"end_turn"}`;
+version (unittest) private enum agyCancelled = `{"stopReason":"cancelled"}`;
+version (unittest) private enum agySteerRefused = `{"code":-32603,"message":"waiting for a permission"}`;
+
+version (unittest) private void bindAgy(AgyLifecycleFixture f, string policy = "default")
+{
+	f.start(policy: policy);
+	socketManager.loop();
+	f.reply(`{"sessionId":"X"}`);
+}
+
+version (unittest) private Promise!AgentSubmissionReceipt sendAgy(AgyLifecycleFixture f, string text)
+{
+	return f.session.sendMessage([ContentBlock("text", text)], text);
+}
+
+version (unittest) private TranslatedEvent[] agyUserRows(TranslatedEvent[] events)
+{
+	import std.algorithm : filter;
+	import std.array : array;
+	return events.filter!(event => translatedEventHead(event.translated).type == "item/started"
+		&& translatedEventAs!ItemStartedEvent(event.translated).item_type == "user_message").array;
+}
+
+version (unittest) private void assertAgyEcho(TranslatedEvent event, string text, string raw, bool steering)
+{
+	auto row = translatedEventAs!ItemStartedEvent(event.translated);
+	assert(row.text == text && row.correlation_id == text && row.is_steering == steering);
+	assert(event.raw == raw);
+}
+
+@("Antigravity waits for the owner update before writing a queued steer")
 unittest
 {
 	auto dir = TestDir("agy-input-state");
 	auto f = new AgyLifecycleFixture(dir.path);
 	scope (exit) f.assertWritesComplete();
 	f.start(null, "overlay");
-	assert(!f.agent.supportsSteering);
+	assert(f.agent.supportsSteering);
 
 	InputState[] transitions;
 	auto lastInputState = f.session.inputState;
@@ -4180,16 +4392,435 @@ unittest
 	f.session.sendMessage([ContentBlock("text", "second")]).ignoreResult();
 	socketManager.loop();
 	assert(f.methods == ["session/new", "session/load", "session/prompt"]);
-	f.reply(`{"stopReason":"end_turn"}`);
+	f.update("X");
 	assert(f.methods == ["session/new", "session/load", "session/prompt", "session/prompt"]);
 	assert(f.session.inputState == InputState.busy);
 	assert(transitions == [InputState.ready, InputState.busy]);
 
 	f.reply(`{"code":-32000,"message":"prompt refused"}`, error: true);
 	assert(f.session.inputState == InputState.ready);
+	f.replyTo(3, agyEndTurn);
 	assert(transitions == [InputState.ready, InputState.busy, InputState.ready]);
 
 	f.session.end(EndMode.terminate);
+	f.finish();
+}
+
+@("Antigravity accepts one steer at handoff and preserves the open tool and replay source")
+unittest
+{
+	auto dir = TestDir("agy-handoff");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	bindAgy(f);
+	sendAgy(f, "owner").ignoreResult();
+	socketManager.loop();
+	assert(f.session.inputState == InputState.busy);
+	enum ownerEcho = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"owner"}}}}`;
+	f.conn.feed(ownerEcho);
+	f.conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"tool_call","toolCallId":"command","name":"run_command","status":"in_progress"}}}`);
+	socketManager.loop();
+	f.update("X");
+	assert(f.session.inputState == InputState.ready);
+	bool accepted;
+	sendAgy(f, "steer").then((AgentSubmissionReceipt receipt) {
+		assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+		accepted = true;
+	}).ignoreResult();
+	assert(f.promptIds == [2L, 3] && f.session.inputState == InputState.busy);
+	assert(!accepted && agyUserRows(f.events).length == 1);
+
+	auto before = f.events.length;
+	auto handoff = f.replyTo(2, `{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":10}}`);
+	assert(accepted && f.session.inputState == InputState.ready);
+	assert(agyEventKinds(f.events[before .. $]) == ["completed", "stop", "started:user_message"]);
+	auto steerSource = toJson([JSONFragment(f.sentLine(3)), JSONFragment(ownerEcho), JSONFragment(handoff)]);
+	assertAgyEcho(f.events[$ - 1], "steer", steerSource, true);
+	bool read;
+	async({
+		auto history = (cast(AgySession) f.session).liveHistory();
+		auto rows = agyUserRows(history.events);
+		assert(rows.length == 2);
+		assertAgyEcho(rows[1], "steer", steerSource, true);
+		assert(translatedEventAs!ItemStartedEvent(rows[1].translated).is_replay);
+		assert(agyEventKinds(history.events)[$ - 2 .. $] == ["stop", "started:user_message"]);
+		read = true;
+	}).ignoreResult();
+	socketManager.loop();
+	assert(read);
+
+	enum finalEcho = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"steer"}}}}`;
+	f.conn.feed(finalEcho);
+	f.conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"tool_call_update","toolCallId":"command","status":"completed","content":[{"type":"content","content":{"type":"text","text":"done"}}]}}}`);
+	socketManager.loop();
+	assert(agyUserRows(f.events).length == 2);
+	assert(f.published("item/result").length == 1);
+	auto finalReply = f.replyTo(3, `{"stopReason":"end_turn","usage":{"inputTokens":31,"outputTokens":11}}`);
+	auto results = f.published("turn/result");
+	assert(results.length == 1);
+	assert(results[0].raw == toJson([JSONFragment(finalEcho), JSONFragment(finalReply)]));
+	auto result = translatedEventAs!TurnResultEvent(results[0].translated);
+	assert(result.usage.input_tokens == 31 && result.usage.output_tokens == 11);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity queues before bind and writes only one steer per handoff")
+unittest
+{
+	auto dir = TestDir("agy-steer-queue");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	f.start();
+	foreach (prompt; ["owner", "first", "second"])
+		sendAgy(f, prompt).ignoreResult();
+	socketManager.loop();
+	f.reply(`{"sessionId":"X"}`);
+	assert(f.promptIds == [2L] && f.session.inputState == InputState.busy);
+	f.update("X");
+	assert(f.promptIds == [2L, 3] && f.session.inputState == InputState.busy);
+	assert(agyUserRows(f.events).length == 1);
+	auto handoff2 = f.replyTo(2, agyEndTurn);
+	assert(f.promptIds == [2L, 3, 4] && f.session.inputState == InputState.busy);
+	assertAgyEcho(agyUserRows(f.events)[$ - 1], "first", toJson([JSONFragment(f.sentLine(3)), JSONFragment(handoff2)]), true);
+	auto handoff3 = f.replyTo(3, agyEndTurn);
+	assertAgyEcho(agyUserRows(f.events)[$ - 1], "second", toJson([JSONFragment(f.sentLine(4)), JSONFragment(handoff3)]), true);
+	f.replyTo(4, agyEndTurn);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity settles the steer receipt before a later result in the same read")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcException;
+
+	foreach (reject; [false, true])
+	{
+		auto dir = TestDir("agy-steer-receipt-order");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		bindAgy(f);
+		sendAgy(f, "owner").ignoreResult();
+		socketManager.loop();
+		f.update("X");
+		string[] order;
+		f.session.onOutput = (event) {
+			f.events ~= event;
+			if (translatedEventHead(event.translated).type == "turn/result")
+				order ~= "result";
+		};
+		sendAgy(f, "steer").then(
+			(AgentSubmissionReceipt receipt) {
+				assert(!reject && receipt == AgentSubmissionReceipt.appServerAccepted);
+				order ~= "receipt";
+			},
+			(Exception error) {
+				assert(reject && cast(JsonRpcException) error && error.msg == "waiting for a permission");
+				order ~= "receipt";
+			}).ignoreResult();
+		auto first = reject ? format(`{"jsonrpc":"2.0","id":3,"error":%s}`, agySteerRefused)
+			: format(`{"jsonrpc":"2.0","id":2,"result":%s}`, agyEndTurn);
+		auto last = format(`{"jsonrpc":"2.0","id":%s,"result":%s}`, reject ? 2 : 3, agyEndTurn);
+		f.conn.feed(first ~ "\n" ~ last);
+		socketManager.loop();
+		assert(order == ["receipt", "result"]);
+		assert(agyUserRows(f.events).length == (reject ? 1 : 2));
+		assert(f.promptIds == [2L, 3]);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
+}
+
+@("Antigravity rejects a refused steer without publishing output or retrying")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcException;
+
+	auto dir = TestDir("agy-refused-steer");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	bindAgy(f);
+	sendAgy(f, "owner").ignoreResult();
+	socketManager.loop();
+	f.update("X");
+	Exception failure;
+	sendAgy(f, "steer").then((AgentSubmissionReceipt) { assert(false, "Steer should be rejected"); },
+		(Exception error) { failure = error; }).ignoreResult();
+	auto before = f.events.length;
+	f.replyTo(3, agySteerRefused, true);
+	assert(cast(JsonRpcException) failure && failure.msg == "waiting for a permission");
+	assert(f.events.length == before && f.promptIds == [2L, 3]);
+	assert(f.session.inputState == InputState.ready);
+	f.replyTo(2, agyEndTurn);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity holds queued steers until agy confirms a root permission answer")
+unittest
+{
+	foreach (queued; [false, true])
+	{
+		auto dir = TestDir("agy-steer-permission");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		bindAgy(f);
+		auto permissions = cast(PermissionPromptSession) f.session;
+		auto decision = new Promise!string;
+		permissions.onPreToolUse = (ToolPermissionRequest) => ToolCallRuling(ToolCallDecision.ask);
+		permissions.onToolPermissionRequest = (PermissionPrompt, PermissionEscalation) => decision;
+		sendAgy(f, "owner").ignoreResult();
+		socketManager.loop();
+		feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call","toolCallId":"wire-call","name":"run_command","status":"pending"}`);
+		assert(f.session.inputState == InputState.ready);
+		f.conn.feed(agyPermissionRequest(9));
+		socketManager.loop();
+		assert(f.session.inputState == InputState.busy);
+		if (queued)
+			sendAgy(f, "steer").ignoreResult();
+		socketManager.loop();
+		assert(f.promptIds == [2L]);
+
+		decision.fulfill(`{"behavior":"allow"}`);
+		socketManager.loop();
+		assert(agyPermissionReply(f.conn, 9).outcome.outcome == "selected");
+		assert(f.session.inputState == InputState.busy && f.promptIds == [2L]);
+		feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call_update","toolCallId":"wire-call","status":"in_progress"}`);
+		if (!queued)
+		{
+			assert(f.session.inputState == InputState.ready);
+			sendAgy(f, "steer").ignoreResult();
+		}
+		assert(f.promptIds == [2L, 3]);
+		assert(f.conn.sent[$ - 1] == f.sentLine(3));
+		auto handoff2 = f.replyTo(2, agyEndTurn);
+		assertAgyEcho(agyUserRows(f.events)[$ - 1], "steer", toJson([JSONFragment(f.sentLine(3)), JSONFragment(handoff2)]), true);
+		f.replyTo(3, agyEndTurn);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
+}
+
+@("Antigravity waits for confirmation after automatic root permission answers")
+unittest
+{
+	import std.array : replace;
+
+	foreach (allow; [false, true])
+	{
+		auto dir = TestDir("agy-automatic-steer-permission");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		bindAgy(f);
+		auto permissions = cast(PermissionPromptSession) f.session;
+		permissions.onPreToolUse = (ToolPermissionRequest) =>
+			ToolCallRuling(allow ? ToolCallDecision.allow : ToolCallDecision.deny);
+
+		sendAgy(f, "owner").ignoreResult();
+		socketManager.loop();
+		feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call","toolCallId":"wire-call","name":"read_file","status":"pending"}`);
+		assert(f.session.inputState == InputState.ready);
+		f.conn.feed(agyPermissionRequest(9).replace(`"kind":"allow_once"}`,
+			`"kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}`));
+		socketManager.loop();
+		assert(agyPermissionReply(f.conn, 9).outcome.optionId == (allow ? "allow" : "deny"));
+		assert(f.session.inputState == InputState.busy);
+
+		feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call_update","toolCallId":"wire-call","status":"in_progress"}`);
+		assert(f.session.inputState == InputState.ready);
+		f.replyTo(2, agyEndTurn);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
+}
+
+@("Antigravity rejects a malformed first update without releasing a queued steer")
+unittest
+{
+	auto dir = TestDir("agy-rejected-first-update");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	bindAgy(f);
+	sendAgy(f, "owner").ignoreResult();
+	auto steer = sendAgy(f, "queued steer");
+	bool rejected;
+	steer.then((AgentSubmissionReceipt) { assert(false, "Unexpected steer acceptance"); },
+		(Exception) { rejected = true; }).ignoreResult();
+	socketManager.loop();
+	assert(f.promptIds == [2L]);
+
+	feedAgyRouteUpdate(f, "X", `{"sessionUpdate":"tool_call","name":"read_file","status":"in_progress"}`);
+	auto diagnostics = f.published("cydo/task_diagnostic");
+	assert(diagnostics.length == 1);
+	assert(translatedEventAs!TaskDiagnosticEvent(diagnostics[0].translated).body == "ACP tool_call missing toolCallId");
+	assert(f.promptIds == [2L] && rejected);
+}
+
+@("Antigravity fails the session when a steer finishes before the owner")
+unittest
+{
+	auto dir = TestDir("agy-steer-out-of-order");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	bindAgy(f);
+	sendAgy(f, "owner").ignoreResult();
+	socketManager.loop();
+	f.update("X");
+	Exception failure;
+	sendAgy(f, "steer").then((AgentSubmissionReceipt) { assert(false, "Steer should be rejected"); },
+		(Exception error) { failure = error; }).ignoreResult();
+	auto raw = f.replyTo(3, agyEndTurn);
+	auto diagnostics = f.published("cydo/task_diagnostic");
+	assert(diagnostics.length == 1 && diagnostics[0].raw == raw);
+	assert(failure.msg == "Antigravity completed session/prompt 3 before 2");
+	assert(f.methods[$ - 1] == "session/cancel");
+	f.replyTo(2, agyEndTurn);
+	assert(f.published("turn/result").length == 1);
+	f.finish();
+}
+
+@("Antigravity defers Stop until the outstanding steer settles")
+unittest
+{
+	foreach (reject; [false, true])
+	{
+		auto dir = TestDir("agy-steer-stop");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		bindAgy(f);
+		auto permissions = cast(PermissionPromptSession) f.session;
+		auto decision = new Promise!string;
+		string[] withdrawn;
+		permissions.onPreToolUse = (ToolPermissionRequest) => ToolCallRuling(ToolCallDecision.ask);
+		permissions.onToolPermissionRequest = (PermissionPrompt, PermissionEscalation) => decision;
+		permissions.onToolPermissionRequestWithdrawn = (string id) { withdrawn ~= id; };
+		auto session = cast(AgySession) f.session;
+		int abandoned;
+		session.onToolCallsAbandoned = { abandoned++; };
+		sendAgy(f, "owner").ignoreResult();
+		socketManager.loop();
+		f.update("X");
+		sendAgy(f, "steer").ignoreResult();
+		f.conn.feed(agyPermissionRequest(9));
+		socketManager.loop();
+		f.session.interrupt();
+		assert(f.methods[$ - 1] == "session/prompt" && abandoned == 1);
+		assert(withdrawn == ["wire-call"] && f.session.inputState == InputState.busy);
+		sendAgy(f, "after Stop").ignoreResult();
+		if (reject)
+			f.replyTo(3, agySteerRefused, true);
+		else
+		{
+			auto handoff2 = f.replyTo(2, agyEndTurn);
+			assertAgyEcho(agyUserRows(f.events)[$ - 1], "steer", toJson([JSONFragment(f.sentLine(3)), JSONFragment(handoff2)]), true);
+		}
+		assert(f.methods[$ - 1] == "session/cancel" && abandoned == 2);
+		f.replyTo(reject ? 2 : 3, agyCancelled);
+		auto results = f.published("turn/result");
+		assert(results.length == 1 && translatedEventAs!TurnResultEvent(results[0].translated).subtype == "interrupted");
+		assert(f.promptIds == [2L, 3, 4] && f.published("turn/working").length == 2);
+		assertAgyEcho(agyUserRows(f.events)[$ - 1], "after Stop", f.sentLine(4), false);
+		f.replyTo(4, agyEndTurn);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
+}
+
+@("Antigravity settles a written steer during End and driver failure")
+unittest
+{
+	foreach (fail; [false, true])
+	{
+		auto dir = TestDir("agy-steer-ending");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		bindAgy(f);
+		sendAgy(f, "owner").ignoreResult();
+		socketManager.loop();
+		f.update("X");
+		bool accepted;
+		sendAgy(f, "steer").then((AgentSubmissionReceipt) { accepted = true; }).ignoreResult();
+		if (fail)
+		{
+			f.conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"unexpected"}}}}`);
+			socketManager.loop();
+			assert(f.published("cydo/task_diagnostic").length == 1);
+			assert(f.methods[$ - 1] == "session/cancel");
+		}
+		else
+		{
+			f.session.end(EndMode.cancelTurn);
+			assert(f.methods[$ - 1] == "session/prompt");
+		}
+		auto handoff2 = f.replyTo(2, agyEndTurn);
+		assert(accepted && f.methods[$ - 1] == "session/cancel");
+		assertAgyEcho(agyUserRows(f.events)[$ - 1], "steer", toJson([JSONFragment(f.sentLine(3)), JSONFragment(handoff2)]), true);
+		f.replyTo(3, agyCancelled);
+		assert(f.published("turn/result").length == 1);
+		f.finish();
+	}
+}
+
+@("Antigravity settles one failed turn and rejects its steer before exit")
+unittest
+{
+	enum Failure { disconnect, kill, decode }
+	foreach (failure; [Failure.disconnect, Failure.kill, Failure.decode])
+	{
+		auto dir = TestDir("agy-steer-failed");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		bindAgy(f);
+		sendAgy(f, "owner").ignoreResult();
+		socketManager.loop();
+		f.update("X");
+		bool rejected, exited;
+		sendAgy(f, "steer").then((AgentSubmissionReceipt) { assert(false, "Steer should be rejected"); },
+			(Exception) { rejected = true; }).ignoreResult();
+		f.session.onExit = (int) {
+			assert(rejected);
+			exited = true;
+		};
+		final switch (failure)
+		{
+		case Failure.disconnect:
+			f.conn.disconnect();
+			break;
+		case Failure.kill:
+			assert(f.session.kill());
+			f.confirmExit(-9);
+			break;
+		case Failure.decode:
+			f.replyTo(2, `{"stopReason":5}`);
+			assert(f.published("cydo/task_diagnostic").length == 1);
+			break;
+		}
+		socketManager.loop();
+		auto results = f.published("turn/result");
+		assert(exited && results.length == 1 && translatedEventAs!TurnResultEvent(results[0].translated).is_error);
+		f.assertLeaseFree();
+	}
+}
+
+@("Antigravity rejects a second live owner echo")
+unittest
+{
+	auto dir = TestDir("agy-duplicate-owner-echo");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	bindAgy(f);
+	sendAgy(f, "owner").ignoreResult();
+	socketManager.loop();
+	enum raw = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"owner"}}}}`;
+	f.conn.feed(raw);
+	assert(f.published("cydo/task_diagnostic").length == 0);
+	f.conn.feed(raw);
+	socketManager.loop();
+	auto diagnostics = f.published("cydo/task_diagnostic");
+	assert(agyUserRows(f.events).length == 1 && diagnostics.length == 1 && diagnostics[0].raw == raw);
+	assert(f.methods[$ - 1] == "session/cancel");
+	f.replyTo(2, agyCancelled);
 	f.finish();
 }
 
@@ -4832,11 +5463,13 @@ unittest
 		socketManager.loop();
 		f.reply(`{"sessionId":"X"}`);
 		f.session.sendMessage([ContentBlock("text", "first")]).ignoreResult();
+		socketManager.loop();
+		f.session.interrupt();
 		int accepted, rejected;
 		f.session.sendMessage([ContentBlock("text", "second")]).then(
 			(AgentSubmissionReceipt) { accepted++; }, (Exception) { rejected++; }).ignoreResult();
 		socketManager.loop();
-		assert(f.methods == ["session/new", "session/prompt"]);
+		assert(f.methods == ["session/new", "session/prompt", "session/cancel"]);
 		enum reply = `{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}`;
 		enum tool = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"tool_call","toolCallId":"wire-tool","name":"read_file","status":"in_progress"}}}`;
 		f.conn.feed(beforeReply ? tool ~ "\n" ~ reply : reply ~ "\n" ~ tool);
@@ -4852,7 +5485,7 @@ unittest
 		auto diagnostics = f.published("cydo/task_diagnostic");
 		if (beforeReply)
 		{
-			assert(diagnostics.length == 0 && f.methods.length == 2);
+			assert(diagnostics.length == 0 && f.methods.length == 3);
 			socketManager.loop();
 			assert(accepted == 1 && rejected == 0);
 			f.reply(`{"stopReason":"end_turn"}`);
@@ -4861,7 +5494,7 @@ unittest
 		else
 		{
 			assert(f.events[$ - 1].raw == tool && diagnostics.length == 1);
-			assert(f.methods == ["session/new", "session/prompt", "session/cancel", "session/close"]);
+			assert(f.methods == ["session/new", "session/prompt", "session/cancel", "session/cancel", "session/close"]);
 			socketManager.loop();
 			assert(accepted == 0 && rejected == 1);
 		}
@@ -6058,9 +6691,9 @@ unittest
 	{
 		auto lifecycle = readyAgyTestLifecycle();
 		assertThrown!AssertError(lifecycle.settle(AgyOp.prompt));
-		lifecycle.begin(AgyOp.prompt);
+		lifecycle.beginPrompt(2);
 		assertThrown!AssertError(lifecycle.begin(AgyOp.prompt));
-		lifecycle.settle(AgyOp.prompt);
+		lifecycle.promptReplied(2, AgyPromptReply.result);
 		assertThrown!AssertError(lifecycle.settle(AgyOp.prompt));
 	}
 
@@ -6238,14 +6871,18 @@ unittest
 		f.session.sendMessage([ContentBlock("text", "first")]).ignoreResult();
 		socketManager.loop();
 		f.conn.feed(toolStart("call-1"));
-		f.session.sendMessage([ContentBlock("text", "queued-second")]).ignoreResult();
 		f.session.interrupt();
-		f.conn.feed(bareFailed("call-1"));
-		f.reply(`{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		f.session.sendMessage([ContentBlock("text", "queued-second")]).ignoreResult();
 		socketManager.loop();
+		assert(f.promptIds == [2L]);
+		f.conn.feed(bareFailed("call-1"));
+		f.replyTo(2, `{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		assert(f.promptIds == [2L, 3]);
+		assert(f.published("turn/result").length == 1);
 		assert(f.methods[$ - 1] == "session/prompt");
 
 		f.conn.feed(fullFailed("call-1"));
+		assert(f.session.inputState == InputState.busy);
 		f.conn.feed(sessionUpdateFrame(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second-ok"}}`));
 		f.reply(`{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1}}`);
 		socketManager.loop();
@@ -6494,11 +7131,14 @@ unittest
 		f.session.sendMessage([ContentBlock("text", "first")]).ignoreResult();
 		socketManager.loop();
 		f.conn.feed(toolStart("call-1"));
-		f.session.sendMessage([ContentBlock("text", "queued-second")]).ignoreResult();
 		f.session.interrupt();
-		f.conn.feed(bareFailed("call-1"));
-		f.reply(`{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		f.session.sendMessage([ContentBlock("text", "queued-second")]).ignoreResult();
 		socketManager.loop();
+		assert(f.promptIds == [2L]);
+		f.conn.feed(bareFailed("call-1"));
+		f.replyTo(2, `{"stopReason":"cancelled","usage":{"inputTokens":1,"outputTokens":1}}`);
+		assert(f.promptIds == [2L, 3]);
+		assert(f.published("turn/result").length == 1);
 		assert(f.methods[$ - 1] == "session/prompt");
 
 		f.reply(`{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1}}`);
@@ -7654,6 +8294,7 @@ unittest
 	auto before = f.events.length;
 	feedAgyRouteUpdate(f, depthRoot, format(
 		`{"sessionUpdate":"tool_call","toolCallId":"%s:call","name":"read_file","status":"in_progress"}`, depthChild));
+	assert(f.session.inputState == InputState.busy);
 	assert(childDiscoveries == 2);
 	assertAgyAttach(f, depthChild);
 	f.reply();

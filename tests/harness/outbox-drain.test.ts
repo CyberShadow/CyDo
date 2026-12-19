@@ -132,11 +132,10 @@ harnessTest(
   },
 );
 
-const headlessBurst: { only: ["codex", "pi"]; because: string } = {
-  only: ["codex", "pi"],
-  because:
-    "Codex and Pi cover headless bursts across the two steering transports",
-};
+const headlessBurst = {
+  only: ["codex", "pi", "agy"],
+  because: "Covers headless bursts across the three steering transports",
+} satisfies Parameters<typeof harnessTest>[1];
 
 function burstPrompts(attempt: number) {
   return Array.from(
@@ -164,7 +163,11 @@ function hasBurstReceipts(task: TaskState, ids: string[]) {
 // Codex and Pi exercise headless bursts across the two steering transports.
 harnessTest(
   "a headless burst during startup reaches the provider once in invocation order",
-  { ...gatedStartup, ...headlessBurst },
+  {
+    ...gatedStartup,
+    only: ["codex", "pi"],
+    because: "Covers startup bursts on Codex and Pi",
+  },
   async ({ client, agentType }) => {
     // Repeat the burst because conflicting draft writes can win in either order.
     for (let attempt = 0; attempt < 8; ++attempt) {
@@ -192,7 +195,7 @@ harnessTest(
   },
 );
 
-// Codex and Pi both accept the burst while the original tool turn remains active.
+// Codex, Pi, and Antigravity accept the burst while the tool is blocked.
 harnessTest(
   "a headless burst on a running session reaches the provider once in invocation order",
   headlessBurst,
@@ -307,12 +310,12 @@ harnessTest(
   },
 );
 
-// Only non-steering agents hold items until the turn ends.
+// Copilot queues submissions until the turn ends.
 harnessTest(
   "an item sealed during a turn is written after the turn ends",
   {
-    only: ["copilot", "agy"],
-    because: "only non-steering agents hold items until the turn ends",
+    only: ["copilot"],
+    because: "Copilot holds items until the turn ends",
   },
   async ({ client, agentType, backend }) => {
     const gate = blockedCommand(backend.wsDir, "outbox-busy");
@@ -362,12 +365,12 @@ harnessTest(
   },
 );
 
-// These non-steering agents keep both follow-ups queued during the tool turn.
+// Copilot keeps both follow-ups queued during the tool turn.
 harnessTest(
   "one End during a busy turn returns both queued items without delivering them",
   {
-    only: ["copilot", "agy"],
-    because: "only these agents keep both items queued while the tool runs",
+    only: ["copilot"],
+    because: "Copilot keeps both items queued while the tool runs",
   },
   async ({ client, agentType, backend }) => {
     const gate = blockedCommand(backend.wsDir, "outbox-busy-end");

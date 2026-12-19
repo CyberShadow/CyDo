@@ -1295,7 +1295,7 @@ unittest
 		auto agent = configured[0];
 		assert(agent.supports_effort == (driver != "copilot"));
 		assert(agent.supports_live_model_change == (driver != "copilot"));
-		assert(agent.supports_steering == (driver != "copilot" && driver != "agy"));
+		assert(agent.supports_steering == (driver != "copilot"));
 		if (name == "claude")
 		{
 			assert(agent.models.length == 4);

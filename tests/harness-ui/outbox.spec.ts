@@ -10,33 +10,25 @@ import {
   responseTimeout,
 } from "./fixtures";
 
-// Only non-steering agents keep an item queued while a turn runs, which holds it for the reload.
+// Copilot holds the item in the queue until the active turn ends.
 test(
   "reload with an item queued behind a running turn shows the pending row, and the item reaches the agent once after the turn",
-  { tag: ["@copilot-only", "@agy-only"] },
+  { tag: "@copilot-only" },
   async ({ page, backend, agentType }) => {
     const gate = blockedCommand(backend.wsDir, "outbox-reload");
     const prompt = 'reply with "outbox-after-reload"';
-    const capture =
-      agentType === "copilot"
-        ? "/tmp/copilot-proxy.log"
-        : process.env.MOCK_GEMINI_CAPTURE;
-    if (!capture) throw new Error("Missing provider request capture");
     const delivered = () => {
       const readPrompts = requestPromptReader([prompt]);
-      return readFileSync(capture, "utf8")
+      return readFileSync("/tmp/copilot-proxy.log", "utf8")
         .split("\n")
         .slice(0, -1)
         .flatMap((line) => {
-          if (agentType === "copilot") {
-            const messages = /chat completions requestMessages=(.+)$/.exec(
-              line,
-            )?.[1];
-            return messages
-              ? readPrompts({ messages: JSON.parse(messages) })
-              : [];
-          }
-          return readPrompts(JSON.parse(line));
+          const messages = /chat completions requestMessages=(.+)$/.exec(
+            line,
+          )?.[1];
+          return messages
+            ? readPrompts({ messages: JSON.parse(messages) })
+            : [];
         });
     };
 
@@ -75,10 +67,10 @@ test(
   },
 );
 
-// A non-steering agent keeps the submitted item queued behind the blocked turn.
+// Copilot keeps the submitted item queued behind the blocked turn.
 test(
   "Send survives an ordinary draft save starting between mouse down and mouse up",
-  { tag: ["@copilot-only", "@agy-only"] },
+  { tag: "@copilot-only" },
   async ({ page, backend }) => {
     const gate = blockedCommand(backend.wsDir, "outbox-save-during-click");
     const prompt = 'reply with "send-during-draft-save"';

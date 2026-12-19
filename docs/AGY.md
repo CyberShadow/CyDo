@@ -85,7 +85,7 @@ Antigravity agents.
 | Feature | Supported |
 | --- | :---: |
 | Live sessions with text prompts and images | ✔ |
-| Prompts sent during a response | ✔ Queued and delivered after the current turn. No mid-turn steering. |
+| Prompts sent during a response | ✔ Delivered into the running turn, one at a time. If a root tool permission is awaiting your answer in CyDo, messages stay queued. CyDo waits for current-turn output after answering a root permission. A message that Antigravity refuses while opening a permission or waiting for an internal answer returns to the composer. |
 | Interrupt, end and resume, including after a CyDo restart | ✔ |
 | Importing existing Antigravity sessions | ✔ |
 | Conversation titles and inline reply chips | ✔ Uses Antigravity's native conversation title by default (set `native_titles: false` to use CyDo's generated titles instead). |
@@ -103,6 +103,9 @@ Antigravity agents.
 | Account-wide plan usage pools | ✘ |
 
 ## Known issues and limitations
+
+- After reloading from Antigravity’s own history, a steered message appears where Antigravity read it, after the tool result.
+- A hard Kill or worker crash can lose a steer that Antigravity accepted but had yet to consume. A message still queued in CyDo returns to the composer when the worker stops.
 
 ### Blocking CyDo tools time out after 3 minutes
 

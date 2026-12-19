@@ -10,16 +10,15 @@ import {
   sendMessage,
 } from "./fixtures";
 
-// Copilot excluded: the blocked-turn steering receipt scenario covers Claude and Codex.
-// Antigravity does not support steering during a blocked tool call.
+// Copilot excluded: Copilot does not steer an active turn.
 test(
   "steering preserves waiting during Task",
-  { tag: ["@no-copilot", "@no-agy"] },
-  async ({ page, backend }) => {
+  { tag: "@no-copilot" },
+  async ({ page, backend, agentType }) => {
     const releasePath = join(backend.wsDir, `waiting-steering-${randomUUID()}`);
     try {
       await expectWaitingAfterSteering(
-        page,
+        { page, agentType },
         `call task research run command until test -f '${releasePath}'; do sleep 0.1; done`,
         1,
         null,
@@ -31,14 +30,13 @@ test(
   },
 );
 
-// Copilot excluded: the blocked-turn steering receipt scenario covers Claude and Codex.
-// Antigravity does not support steering during a blocked tool call.
+// Copilot excluded: Copilot does not steer an active turn.
 test(
   "steering preserves waiting during Ask",
-  { tag: ["@no-copilot", "@no-agy"] },
-  async ({ page }) => {
+  { tag: "@no-copilot" },
+  async ({ page, agentType }) => {
     await expectWaitingAfterSteering(
-      page,
+      { page, agentType },
       "call task research call ask hold for an answer",
       2,
       1,
@@ -60,7 +58,10 @@ test(
 type Release = () => void | Promise<void>;
 
 async function expectWaitingAfterSteering(
-  page: Page,
+  {
+    page,
+    agentType,
+  }: { page: Page; agentType: import("../lib/agent").AgentType },
   prompt: string,
   tid: number,
   returnTo: number | null,
@@ -106,9 +107,43 @@ async function expectWaitingAfterSteering(
   const marker = `waiting-steering-consumed-${randomUUID()}`;
   const steer = `reply with "${marker}"`;
   await sendMessage(page, steer);
-  await expect(
-    page.locator(".user-message:visible:not(.ack-4)", { hasText: steer }),
-  ).toBeVisible();
+  const row = page.locator(".user-message:visible:not(.ack-4)", {
+    hasText: steer,
+  });
+  await expect(row).toBeVisible();
+
+  if (agentType === "agy") {
+    const message = page.locator(".message-wrapper", { has: row });
+    const id = await message.getAttribute("id");
+    const wrapper = page.locator(`[id=${JSON.stringify(id)}]`);
+    const sourceButton = wrapper.getByTitle("View source");
+    await sourceButton.press("Enter");
+    const source = wrapper.locator(".source-event").filter({
+      has: page.locator(".source-event-detail", { hasText: /^user_message$/ }),
+    });
+    await source.locator(".source-event-header").click();
+    await source.getByRole("button", { name: "Raw", exact: true }).click();
+    await expect(async () => {
+      const raw = JSON.parse(await source.locator("pre").innerText());
+      expect(raw).toMatchObject([
+        {
+          jsonrpc: "2.0",
+          method: "session/prompt",
+          params: {
+            prompt: expect.arrayContaining([
+              expect.objectContaining({ type: "text", text: steer }),
+            ]),
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          id: expect.any(Number),
+          result: { stopReason: "end_turn" },
+        },
+      ]);
+    }).toPass();
+    await sourceButton.press("Enter");
+  }
 
   expect.soft(await icon.getAttribute("class")).toMatch(/\bwaiting\b/);
   expect(statuses.slice(beforeSteer)).not.toContain("active");
@@ -118,9 +153,7 @@ async function expectWaitingAfterSteering(
   const hintsBeforeRelease = hints.length;
   expect(statuses.slice(beforeSteer, beforeRelease)).not.toContain("active");
   await release();
-  await expect
-    .poll(() => statuses.slice(beforeRelease))
-    .toContain("active");
+  await expect.poll(() => statuses.slice(beforeRelease)).toContain("active");
   if (returnTo !== null) {
     // Batch delivery sends a return hint that can undo a click on the child.
     await returnHint(hintsBeforeRelease);

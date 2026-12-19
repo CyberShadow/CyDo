@@ -51,7 +51,8 @@ export function requestPromptReader(prompts: readonly string[]) {
   return (request: ProviderRequest): string[] => {
     if (
       request.stream === false ||
-      request.isToolOutput ||
+      // Gemini can carry steers alongside function responses.
+      (request.isToolOutput && !request.contents) ||
       request.isToolResult ||
       request.userText?.includes("Initial request / task description:")
     )

@@ -266,7 +266,7 @@ harnessTest(
 
 // Claude drains queued prompts after the API message and tool batch finish.
 // Codex drains steering between model requests, after token usage closes the row.
-// Copilot and agy queue submissions until idle. Pi has its own live steering cell.
+// Copilot queues submissions until idle. Pi has its own live steering cell.
 harnessTest(
   "background and busy-turn submissions name their history bases",
   {
