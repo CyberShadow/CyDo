@@ -732,15 +732,15 @@ export const Sidebar = memo(function Sidebar({
               <svg
                 width="14"
                 height="14"
-                viewBox="0 0 24 24"
+                viewBox="0 0 14 14"
                 fill="none"
                 stroke="currentColor"
-                stroke-width="2.5"
+                stroke-width="1.5"
                 stroke-linecap="round"
                 stroke-linejoin="round"
               >
-                <circle cx="11" cy="11" r="8" />
-                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                <circle cx="6" cy="6" r="4.25" />
+                <path d="M9.25 9.25 12.5 12.5" />
               </svg>
             </button>
           )}

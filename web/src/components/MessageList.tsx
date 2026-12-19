@@ -1,3 +1,4 @@
+import { CydoLogo } from "./CydoLogo";
 import {
   markdownSegments,
   messageInset,
@@ -588,24 +589,7 @@ function SystemMessagePart({
       const divider = (
         <>
           <hr />
-          <svg
-            class="result-divider-icon system-user-icon cydo-tool-logo"
-            width="13"
-            height="13"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke-width="2"
-            stroke-linecap="round"
-          >
-            <path
-              style={{ stroke: "var(--success)" }}
-              d="M5.5 12L10.5 4L13 8l-2.5 4"
-            />
-            <path
-              style={{ stroke: "var(--processing)" }}
-              d="M5.5 4L3 8l2.5 4"
-            />
-          </svg>
+          <CydoLogo class="result-divider-icon system-user-icon cydo-tool-logo" />
           <span class="system-user-label">{header}</span>
           <hr />
         </>
@@ -653,21 +637,7 @@ function SystemMessagePart({
   const children = (
     <>
       <div class="system-user-header">
-        <svg
-          class="cydo-tool-logo"
-          width="13"
-          height="13"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke-width="2"
-          stroke-linecap="round"
-        >
-          <path
-            style={{ stroke: "var(--success)" }}
-            d="M5.5 12L10.5 4L13 8l-2.5 4"
-          />
-          <path style={{ stroke: "var(--processing)" }} d="M5.5 4L3 8l2.5 4" />
-        </svg>
+        <CydoLogo />
         {header}
       </div>
       {images}

@@ -132,6 +132,7 @@ it("counts each registered leaf in isolation at a fixed width", () => {
       "CodexAgentStatesResult": 57,
       "ContextDisclosure": 23,
       "CopyButton": 0,
+      "CydoLogo": 0,
       "DiffResult": 120,
       "DiffWithToggle": 120,
       "EditInput": 70,

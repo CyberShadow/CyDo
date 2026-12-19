@@ -18,10 +18,8 @@ export function ExpandToggle({
       onClick={toggle}
     >
       <span class="action-icon" aria-hidden="true">
-        <svg viewBox="0 0 12 12" fill="currentColor">
-          <path
-            d={expanded ? "M2 3.5L6 8.5L10 3.5Z" : "M3.5 2L8.5 6L3.5 10Z"}
-          />
+        <svg viewBox="0 0 14 14" fill="currentColor">
+          <path d={expanded ? "M2 4h10l-5 6z" : "M4 2l6 5-6 5z"} />
         </svg>
       </span>
     </button>

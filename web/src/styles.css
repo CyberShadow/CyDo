@@ -1860,6 +1860,10 @@ button.task-bar-title {
   flex-shrink: 0;
 }
 
+.cydo-tool-logo > svg {
+  display: block;
+}
+
 .tool-subtitle {
   font-size: 13px;
   color: var(--text-dim);

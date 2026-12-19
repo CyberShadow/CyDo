@@ -450,15 +450,15 @@ function AttachButton({
         }}
       >
         <svg
-          viewBox="5 0 14 24"
+          viewBox="0 0 21 36"
           fill="none"
           stroke="currentColor"
-          stroke-width="2"
+          stroke-width="3"
           stroke-linecap="round"
           stroke-linejoin="round"
           aria-hidden="true"
         >
-          <path d="M17 5.75v10.85a5 5 0 0 1-10 0V5.75a3.35 3.35 0 0 1 6.7 0v10.85a1.65 1.65 0 0 1-3.3 0V6.6" />
+          <path d="M18.5 9v16a7.5 7.5 0 0 1-15 0V9a5 5 0 0 1 10 0v16a2.5 2.5 0 0 1-5 0V10" />
         </svg>
       </button>
     </>

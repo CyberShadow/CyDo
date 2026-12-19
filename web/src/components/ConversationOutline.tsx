@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConversationOutlineEntry } from "../conversationOutline";
 import closeIcon from "../icons/close-14.svg?raw";
-import cydoIcon from "../icons/cydo.svg?raw";
+import cydoIcon from "../icons/cydo-14.svg?raw";
+import { iconHtml } from "../icons/iconHtml";
 import questionIcon from "../icons/question.svg?raw";
 import { Modal } from "../overlay";
 
@@ -157,7 +158,7 @@ export function ConversationOutline({
                         role={cydoLabelIsPreview ? undefined : "img"}
                         aria-hidden={cydoLabelIsPreview || undefined}
                         aria-label={cydoLabelIsPreview ? undefined : cydoLabel}
-                        dangerouslySetInnerHTML={{ __html: cydoIcon }}
+                        dangerouslySetInnerHTML={iconHtml(cydoIcon)}
                       />
                     )}
                     {badge && (

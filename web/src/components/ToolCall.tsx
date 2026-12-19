@@ -1,3 +1,4 @@
+import { CydoLogo } from "./CydoLogo";
 import { diffLines } from "diff";
 import { splitChangeLines } from "./diff/DiffView";
 import {
@@ -3742,23 +3743,7 @@ export function ToolCallLabel({
 }) {
   return (
     <>
-      {toolServer === "cydo" && (
-        <svg
-          class="cydo-tool-logo"
-          width="13"
-          height="13"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke-width="2"
-          stroke-linecap="round"
-        >
-          <path
-            style={{ stroke: "var(--success)" }}
-            d="M5.5 12L10.5 4L13 8l-2.5 4"
-          />
-          <path style={{ stroke: "var(--processing)" }} d="M5.5 4L3 8l2.5 4" />
-        </svg>
-      )}
+      {toolServer === "cydo" && <CydoLogo />}
       {toolServer !== undefined && toolServer !== "cydo" && (
         <span class="tool-server" title={`MCP server ${toolServer}`}>
           {toolServer}
@@ -4844,6 +4829,7 @@ function walkDiff(
 
 const toolHeightComponents = new Map([
   sized(ToolCallLabel, { expand: ToolCallLabel }),
+  sized(CydoLogo, { none: true }),
   sized(Fragment, { transparent: true }),
   sized(LocalFileContext.Provider, { transparent: true }),
   sized(AskUserQuestionInput, { expand: AskUserQuestionInput }),
