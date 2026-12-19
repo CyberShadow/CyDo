@@ -3445,9 +3445,6 @@ describe("task event batches", () => {
                 anchorBase: remap(refs.anchorBase),
                 launcherBase: remap(refs.launcherBase),
                 rowBase: remap(refs.rowBase),
-                confirmedBases: refs.confirmedBases?.map(
-                  (base) => sequenceByOriginal.get(base)!,
-                ),
               },
             });
           });

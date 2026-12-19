@@ -662,16 +662,19 @@ harnessTest(
     const cursor = client.frames.length;
     client.compactTask(tid, instructions);
     const view = taskView(client, tid);
-    // Claude's local command echo can stay pending until assistant output.
-    await client.waitFor("recovered compact command echo", () =>
-      client.tasks
-        .get(tid)
-        ?.messages.some(
-          (message) =>
-            message.type === "user" &&
-            message.localCommandRecovery?.command === command,
-        ),
+    const recoveredRows = () =>
+      client.tasks.get(tid)!.messages.filter(
+        (message) =>
+          message.type === "user" &&
+          message.localCommandRecovery?.command === command,
+      );
+    const row = await client.waitFor(
+      "recovered compact command echo",
+      () => recoveredRows()[0],
     );
+    assert.ok(!row.pending);
+    assert.ok(!row.ackState);
+    assert.ok(!row.isProvisional);
     await expect(
       view.locator(".user-message:not(.synthetic-message)", {
         hasText: instructions,
@@ -680,6 +683,17 @@ harnessTest(
     await expect(view.locator(boundary)).toBeVisible();
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
+    const rows = recoveredRows();
+    assert.equal(rows.length, 1);
+    assert.ok(!rows[0]!.pending);
+    assert.ok(!rows[0]!.ackState);
+    assert.ok(!rows[0]!.isProvisional);
+    // strengthen: the recovered compact command is visibly settled.
+    await expect(
+      view.locator(".user-message:not(.pending):not(.synthetic-message)", {
+        hasText: instructions,
+      }),
+    ).toBeVisible();
     assert.deepEqual(taskErrors(client, tid, cursor), []);
   },
 );

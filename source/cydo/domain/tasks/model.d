@@ -486,8 +486,6 @@ private:
     bool hasSessionInit_;
     int[size_t] anchorBases_;
     int[size_t] launcherBases_;
-    bool[size_t] echoPending_;
-    const(int)[][size_t] confirmedBases_;
     JSONFragment[size_t] ask_;
     UserConsumption[size_t] userConsumption_;
     ulong[size_t] deltaLength_;
@@ -522,7 +520,6 @@ public:
     {
         return Base(base_[seq], anchorBases_.get(seq, Base.absent),
             launcherBases_.get(seq, Base.absent), rowBases_[seq],
-            echoPending_.get(seq, false), confirmedBases_.get(seq, null),
             ask_.get(seq, JSONFragment.init));
     }
 
@@ -618,8 +615,6 @@ private:
         rowBases_ ~= base.row;
         if (base.anchor != Base.absent) anchorBases_[seq] = base.anchor;
         if (base.launcher != Base.absent) launcherBases_[seq] = base.launcher;
-        if (base.echoPending) echoPending_[seq] = true;
-        if (base.confirmed.length) confirmedBases_[seq] = base.confirmed;
         if (base.ask.json.length) ask_[seq] = base.ask;
         return base;
     }
@@ -1080,8 +1075,6 @@ public:
         hasSessionInit_ = false;
         anchorBases_ = null;
         launcherBases_ = null;
-        echoPending_ = null;
-        confirmedBases_ = null;
         ask_ = null;
         userConsumption_ = null;
         deltaLength_ = null;
@@ -4877,34 +4870,6 @@ unittest
     auto seq = history.appendLive(delta, null, base);
     assert(seq == 0);
     assert(base.row == Base.missing && history.baseAt(seq).row == Base.missing);
-}
-
-@("History synchronizes user lifecycle sidecars and rebuilds them on reload")
-unittest
-{
-    auto pending = Data(`{"event":{"type":"item/started","item_type":"user_message","uuid":"queued","pending":true}}`);
-    auto echo = Data(`{"event":{"type":"item/started","item_type":"user_message","uuid":"queued","native_submission_uuid":"queued","is_replay":true}}`);
-    auto reply = Data(`{"event":{"type":"item/started","item_type":"text","item_id":"reply"}}`);
-    HistoryStore history;
-    history.reset(Watermark.atBytes(1));
-    foreach (event; [echo, reply])
-        history.appendLive(event, null);
-    history.load((ulong) {
-        LoadedHistory prefix;
-        prefix.history ~= pending;
-        return prefix;
-    });
-    assert(history.baseAt(1).echoPending);
-    assert(history.baseAt(2).confirmed == [1]);
-
-    history.reload(Watermark.none());
-    Base base;
-    auto seq = history.appendLive(echo, null, base);
-    assert(seq == 0);
-    assert(!base.echoPending && !history.baseAt(0).echoPending);
-    seq = history.appendLive(reply, null, base);
-    assert(seq == 1 && !history.baseAt(seq).echoPending);
-    assert(history.baseAt(seq).confirmed.length == 0);
 }
 
 @("Only Codex threads get run state from the owner host")

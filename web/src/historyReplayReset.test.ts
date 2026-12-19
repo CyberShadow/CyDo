@@ -576,7 +576,6 @@ describe("history replay reset", () => {
     it.each([
       { pending: true },
       { isProvisional: true },
-      { echoPending: true },
       { ackState: 3 as const },
     ])("completes reload with an identity-less send (%o)", (status) => {
       const send = {
@@ -1124,7 +1123,7 @@ it("snapshots only nonblank unconfirmed input when history is unavailable", () =
     messages: [
       user("u1"),
       user("u2"),
-      user("p2", { echoPending: true }),
+      user("p2", { pending: true }),
       user("blank", {
         pending: true,
         content: [{ type: "text", text: " \t\r\n" }],

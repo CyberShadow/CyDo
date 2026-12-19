@@ -98,9 +98,6 @@ export interface DisplayMessage {
   nativeSubmissionUuid?: string;
   correlationId?: string;
   pending?: boolean;
-  /** Agent echoed this message on receipt (submitted to the harness), but no
-   *  assistant output has proven it reached the LLM's context yet. */
-  echoPending?: boolean;
   /** Local user placeholder awaiting its canonical raw-backed replay. */
   isProvisional?: boolean;
   /** Native UUID named by a confirmation received before the canonical replay. */

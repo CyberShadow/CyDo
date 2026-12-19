@@ -213,12 +213,8 @@ test("claude skips ack-2 (no agent-ack signal)", { tag: "@claude-only" }, async 
     })
     .first();
 
-  // Never assert a transient ack-3/ack-4 or confirmed class: a stalled message
-  // legitimately stays at ack-3 (echoPending until assistant output arrives;
-  // see sessionReducer.ts) and its post-kill replay class depends on JSONL
-  // timing. Positive controls are that the bubble renders and the
-  // nonce-matched receipt frame arrives without agent_acked: true, while the
-  // DOM observer verifies ack-2 is never rendered through killSession.
+  // Check that the bubble renders and its receipt arrives. The DOM observer
+  // checks that ack-2 never appears, including during the post-kill reload.
   await expect(bubble).toBeVisible();
   await expect
     .poll(

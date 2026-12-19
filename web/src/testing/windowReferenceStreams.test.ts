@@ -127,7 +127,7 @@ it.each(["claude", "codex", "pi"] as const)(
   },
 );
 
-it("keeps a replay echo pending at every cut before assistant output", () => {
+it("settles a replay echo at every cut before assistant output", () => {
   const user = {
     type: "item/started",
     item_type: "user_message",
@@ -152,7 +152,9 @@ it("keeps a replay echo pending at every cut before assistant output", () => {
   );
   const initial = { ...makeTaskState(1), driver: "claude" as const };
   const full = replay(initial, operations, 0);
-  expect(full.messages).toMatchObject([{ originSeq: 1, pending: true }]);
+  expect(full.messages).toMatchObject([{ originSeq: 1 }]);
+  expect(full.messages[0]?.pending).toBeUndefined();
+  expect(full.messages[0]?.ackState).toBeUndefined();
   for (const { seq: cut } of operations) {
     expect(
       transcript(replay(initial, operations, cut), cut),

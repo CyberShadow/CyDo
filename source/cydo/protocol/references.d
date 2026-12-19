@@ -4,7 +4,7 @@ import cydo.foundation.json : JSONFragment, JsonKind, JsonReader, JsonReaderValu
 version (unittest) import cydo.foundation.json : JSONPartial, jsonParse;
 import cydo.protocol : AskData, AskString, AskQuestionData, Base;
 import cydo.protocol.ask_user_question : AskTool, askTool, decodeAskAnswers, decodeAskQuestions;
-import std.algorithm : canFind, sort, startsWith;
+import std.algorithm : canFind, startsWith;
 import std.container.rbtree : RedBlackTree;
 import std.exception : enforce;
 import std.typecons : Nullable, nullable;
@@ -441,7 +441,7 @@ struct ReferenceIndex
         size_t id, seq;
         DisplayOrder order;
         string uuid, nativeSubmission, originSubmission, nonce, correlation, parent, expectedNative;
-        bool pending, provisional, sidechain, echoPending, hasParent;
+        bool pending, provisional, sidechain, hasParent;
         Positioned position() const
         {
             return Positioned(order, id);
@@ -461,7 +461,6 @@ struct ReferenceIndex
 
     private User[size_t] users;
     private OrderedBuckets!(UserKey, Positioned, byDisplayOrder) identities;
-    private bool[size_t] replayPending;
     private string configuredDriver;
     private string sessionDriver;
 
@@ -522,7 +521,6 @@ struct ReferenceIndex
         foreach (key; userKeys(user)) identities.put(key, user.position);
         users[user.id] = user;
         addMessageIdentity(user.uuid, user.order, user.seq);
-        if (user.echoPending) replayPending[user.id] = true;
     }
 
     private void removeUser(size_t id)
@@ -531,7 +529,6 @@ struct ReferenceIndex
         foreach (key; userKeys(*row)) identities.remove(key, row.position);
         removeMessageIdentity(row.uuid, row.order);
         users.remove(id);
-        replayPending.remove(id);
     }
 
     private void updateUser(ref User row, User next)
@@ -550,11 +547,6 @@ struct ReferenceIndex
             removeMessageIdentity(row.uuid, row.order);
             addMessageIdentity(next.uuid, next.order, next.seq);
         }
-        if (row.echoPending != next.echoPending)
-        {
-            if (next.echoPending) replayPending[row.id] = true;
-            else replayPending.remove(row.id);
-        }
         row = next;
     }
 
@@ -569,23 +561,6 @@ struct ReferenceIndex
         auto candidate = firstUser(kind, match, value, parent, sidechain);
         if (candidate != missing && (best == missing || users[candidate].order.before(users[best].order)))
             best = candidate;
-    }
-
-    private int[] promoteReplayUsers()
-    {
-        // Every visited row changes state and leaves this set.
-        auto pending = replayPending;
-        replayPending = null;
-        int[] confirmed;
-        foreach (id, _; pending)
-        {
-            auto row = users[id];
-            confirmed ~= cast(int) row.seq;
-            row.echoPending = row.pending = false;
-            updateUser(users[id], row);
-        }
-        sort(confirmed);
-        return confirmed;
     }
 
     private Base commitReceipt(size_t seq, ref const EnvelopeView receipt)
@@ -661,9 +636,6 @@ struct ReferenceIndex
         if (previous != missing)
         {
             auto row = users[previous];
-            echo.echoPending = e.is_replay && row.pending;
-            echo.pending = echo.echoPending;
-            base.echoPending = echo.echoPending;
             if (e.native_submission_uuid is null)
                 echo.originSubmission = row.originSubmission;
             echo.id = row.id;
@@ -808,9 +780,6 @@ struct ReferenceIndex
                 base.row = commitNotice(seq, null);
                 return absent;
             case "item/started":
-                if (!parent.length && !e.is_sidechain &&
-                    (e.item_type == "text" || e.item_type == "thinking" || e.item_type == "tool_use"))
-                    base.confirmed = promoteReplayUsers();
                 auto stream = parent in streams;
                 size_t row;
                 if (stream)
@@ -943,7 +912,7 @@ struct ReferenceIndex
                     return target;
                 }
 
-                row.pending = row.echoPending = false;
+                row.pending = false;
                 auto nativeUuid = ownString(e.native_uuid);
                 if (row.provisional)
                 {
@@ -1425,7 +1394,7 @@ unittest
     {
         size_t seq;
         JSONFragment base;
-        JSONFragment row_base, echo_pending, confirmed_bases;
+        JSONFragment row_base;
     }
 
     @JSONPartial static struct Stream
@@ -1443,8 +1412,6 @@ unittest
             auto actual = index.commit(frame.seq, envelope.json).base;
             assert(Base.wire(actual.primary).json == frame.base.json, stream.name);
             assert(Base.wire(actual.row).json == frame.row_base.json, stream.name);
-            assert(Base.wire(actual.echoPending).json == frame.echo_pending.json, stream.name);
-            assert(Base.wire(actual.confirmed).json == frame.confirmed_bases.json, stream.name);
         }
     }
 }
@@ -1568,33 +1535,17 @@ unittest
     assert(users[4].order == DisplayOrder(7));
 }
 
-@("Replay echoes publish pending state only for a pending predecessor")
+@("A replay echo settles its pending row")
 unittest
 {
     ReferenceIndex index;
-    index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"pending","pending":true}}`);
-    auto replay = index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"pending","native_submission_uuid":"pending","is_replay":true}}`).base;
-    assert(replay.primary == 0 && replay.echoPending);
-    assert(!index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"unmatched","native_submission_uuid":"unmatched","is_replay":true}}`).base.echoPending);
-    assert(!index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"unmatched","native_submission_uuid":"unmatched","is_replay":true}}`).base.echoPending);
-    assert(!index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"pending","native_submission_uuid":"pending"}}`).base.echoPending);
-}
-
-@("Root assistant starts publish ascending confirmations even for duplicate blocks")
-unittest
-{
-    ReferenceIndex index;
-    enum start = `{"event":{"type":"item/started","item_type":"text","item_id":"reply"}}`;
-    assert(index.commit(0, start).base.confirmed.length == 0);
-    index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"first","pending":true}}`);
-    index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"second","pending":true}}`);
-    index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"second","native_submission_uuid":"second","is_replay":true}}`);
-    index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"first","native_submission_uuid":"first","is_replay":true}}`);
-    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"text","item_id":"nested","parent_tool_use_id":"tool"}}`).base.confirmed.length == 0);
-    assert(index.commit(6, `{"event":{"type":"item/started","item_type":"text","item_id":"side","is_sidechain":true}}`).base.confirmed.length == 0);
-    auto repeat = index.commit(7, start).base;
-    assert(repeat.primary == 0 && repeat.confirmed == [3, 4]);
-    assert(index.commit(8, start).base.confirmed.length == 0);
+    index.commit(0, `{"unconfirmedUserEvent":{"type":"item/started","item_type":"user_message","pending":true},"browser_nonce":"n","native_uuid":"u"}`);
+    assert(index.hasPendingUserNonce("n"));
+    auto replay = index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"u","is_replay":true}}`).base;
+    assert(replay.primary == 0);
+    assert(!index.hasPendingUserNonce("n"));
+    auto reply = index.commit(2, `{"event":{"type":"item/started","item_type":"text","item_id":"reply"}}`).base;
+    assert(reply == Base(row: 2));
 }
 
 @("Malformed JSON envelopes throw Exception and hot-path commits allocate no GC memory")

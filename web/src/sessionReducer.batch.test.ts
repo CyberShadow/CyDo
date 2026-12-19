@@ -285,63 +285,6 @@ const readA = {
 } as const;
 const readB = { ...readA, item_id: "read-b" };
 
-it("promotes pending echoes named by assistant output", () => {
-  const initial: TaskState = {
-    ...makeTaskState(1),
-    messages: ["first", "second"].map((prompt, originSeq) => ({
-      id: prompt,
-      seq: originSeq,
-      originSeq,
-      storedUser: true,
-      type: "user",
-      content: [{ type: "text", text: prompt }],
-      nonce: prompt,
-      ackState: 3,
-      pending: true,
-      isProvisional: true,
-    })),
-  };
-  const echoes = initial.messages.reduce(
-    (state, message, index) =>
-      reduceMessage(
-        state,
-        {
-          type: "item/started",
-          item_type: "user_message",
-          item_id: "cc-user-msg",
-          uuid: `replayed-${message.id}`,
-          browser_nonce: message.nonce,
-          content: [{ type: "text", text: message.id }],
-          is_replay: true,
-        },
-        index + 2,
-        undefined,
-        { base: index, echoPending: true },
-      ),
-    initial,
-  );
-
-  expect(echoes.messages.map((message) => message.echoPending)).toEqual([
-    true,
-    true,
-  ]);
-
-  const promoted = reduceMessage(deepFreeze(echoes), readA, 4, undefined, {
-    rowBase: 4,
-    confirmedBases: [2, 3],
-  });
-  const users = promoted.messages.filter((message) => message.type === "user");
-  expect(users.map((message) => message.uuid)).toEqual([
-    "replayed-first",
-    "replayed-second",
-  ]);
-  for (const message of users) {
-    expect(message.echoPending).toBeUndefined();
-    expect(message.pending).toBeUndefined();
-    expect(message.ackState).toBeUndefined();
-  }
-});
-
 const resultA = {
   type: "item/result",
   item_id: "read-a",

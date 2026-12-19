@@ -13,7 +13,7 @@ import cydo.protocol.references : ReferenceIndex;
     string stream, driver;
     size_t seq;
     JSONFragment envelope, base, anchor_base, launcher_base, row_base;
-    JSONFragment echo_pending, confirmed_bases, ask;
+    JSONFragment ask;
 }
 
 @JSONPartial struct Event
@@ -65,8 +65,6 @@ int main(string[] args)
             compare("anchor_base", frame.anchor_base, Base.wire(actual.anchor));
             compare("launcher_base", frame.launcher_base, Base.wire(actual.launcher));
             compare("row_base", frame.row_base, Base.wire(actual.row));
-            compare("echo_pending", frame.echo_pending, Base.wire(actual.echoPending));
-            compare("confirmed_bases", frame.confirmed_bases, Base.wire(actual.confirmed));
             compare("ask", frame.ask, actual.ask);
         }
     }

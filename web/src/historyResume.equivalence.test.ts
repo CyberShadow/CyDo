@@ -41,8 +41,6 @@ interface FixtureRow {
   anchor_base?: number | null;
   launcher_base?: number | null;
   row_base?: number | null;
-  echo_pending?: boolean;
-  confirmed_bases?: readonly number[];
   unconfirmedUserEvent?: object;
   browser_nonce?: string;
   native_uuid?: string;
@@ -69,8 +67,6 @@ function recordedRows(frames: FixtureRow[]): Row[] {
       anchorBase: frame.anchor_base,
       launcherBase: frame.launcher_base,
       rowBase: frame.row_base,
-      echoPending: frame.echo_pending ? true : undefined,
-      confirmedBases: frame.confirmed_bases,
     });
   });
 }
@@ -363,7 +359,7 @@ const targeted: Stream = {
         item_id: "answer",
         text: "Bonjour",
       },
-      { rowBase: 3, confirmedBases: [2] },
+      { rowBase: 3 },
     ),
     eventRow(
       4,

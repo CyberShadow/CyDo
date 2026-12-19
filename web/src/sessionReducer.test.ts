@@ -1180,7 +1180,6 @@ describe("live user echo reconciliation", () => {
     expect(userMessages(state)).toHaveLength(1);
     expect(userMessages(state)[0]?.ackState).toBeUndefined();
     expect(userMessages(state)[0]?.pending).toBeUndefined();
-    expect(userMessages(state)[0]?.echoPending).toBeUndefined();
   }
 
   function expectCanonicalReplayUser(
@@ -1237,7 +1236,7 @@ describe("live user echo reconciliation", () => {
     },
   );
 
-  it("keeps the replay-backed user message pending until a later confirmation", () => {
+  it("settles the replay-backed user message at its echo", () => {
     let state: TaskState = makeUnconfirmedState();
     expectPendingUser(state);
 
@@ -1246,10 +1245,9 @@ describe("live user echo reconciliation", () => {
       { ...replayUserEvent, browser_nonce: correlationId },
       replaySeq,
       undefined,
-      { base: 40, echoPending: true },
+      { base: 40 },
     );
-    expectPendingUser(state);
-    expect(userMessages(state)[0]).toMatchObject({ echoPending: true });
+    expectConfirmedUser(state);
     expectCanonicalReplayUser(state, {
       ...replayUserEvent,
       browser_nonce: correlationId,
@@ -1572,7 +1570,6 @@ describe("live user echo reconciliation", () => {
 
     state = reduceMessage(state, secondReplay, secondSeq, undefined, {
       base: 42,
-      echoPending: true,
     });
     state = reduceMessage(
       state,

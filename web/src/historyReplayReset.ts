@@ -121,7 +121,6 @@ export function snapshotUserDrafts(
       removed.push(message);
     } else if (
       message.pending ||
-      message.echoPending ||
       message.isProvisional ||
       message.ackState !== undefined
     ) {

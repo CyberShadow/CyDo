@@ -476,44 +476,6 @@ describe.each([
   });
 });
 
-describe.each([
-  [
-    "confirmed_bases",
-    {
-      event: { type: "item/started", item_type: "text", item_id: "answer" },
-      row_base: 4,
-    },
-  ],
-] as const)("%s list shape", (field, frame) => {
-  it.each([
-    ["empty", []],
-    ["duplicate", [1, 1]],
-    ["descending", [2, 1]],
-  ] as const)("rejects an %s list", (_, origins) => {
-    expect(() => {
-      dispatchServerFrame(
-        { tid: 1, seq: 4, ...frame, [field]: origins },
-        handlers(),
-      );
-    }).toThrow(`Invalid history reference list (${field})`);
-  });
-});
-
-it.each([false, null, 1, "true"])("rejects echo_pending=%j", (flag) => {
-  expect(() => {
-    dispatchServerFrame(
-      {
-        tid: 1,
-        seq: 4,
-        event: { ...user, is_replay: true },
-        base: 0,
-        echo_pending: flag,
-      },
-      handlers(),
-    );
-  }).toThrow("Invalid history echo_pending flag");
-});
-
 const askStart = {
   type: "item/started",
   item_type: "tool_use",

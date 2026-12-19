@@ -342,7 +342,7 @@ it("Load all closes Copilot's historically outstanding nested tools", () => {
 
 type UserReferenceFrame = Omit<
   WireReferenceFrame,
-  "event" | "unconfirmedUserEvent" | "echo_pending"
+  "event" | "unconfirmedUserEvent"
 > &
   Partial<
     Record<
@@ -350,7 +350,7 @@ type UserReferenceFrame = Omit<
       object
     >
   > &
-  Pick<SequencedUserReceipt, "agent_acked"> & { echo_pending?: boolean };
+  Pick<SequencedUserReceipt, "agent_acked">;
 
 const receiptStreams: {
   name: string;

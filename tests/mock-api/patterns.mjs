@@ -238,10 +238,6 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
     return { type: "text", text: `usage-headers-${usageFixture}` };
   }
 
-  if (/\bstream held Claude echo fixture\b/.test(userText)) {
-    return { type: "history_resume_echo" };
-  }
-
   if (/\bstream held history resume fixture\b/.test(userText)) {
     return { type: "history_resume" };
   }

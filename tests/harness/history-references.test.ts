@@ -15,10 +15,7 @@ type StoredFrame =
       unconfirmedUserEvent?: never;
     } & Partial<Pick<SequencedUserReceipt, "browser_nonce" | "native_uuid">>)
   | (SequencedUserReceipt & { event?: never } & Partial<
-        Pick<
-          TaskEventSeqEnvelope,
-          "anchor_base" | "launcher_base" | "row_base" | "echo_pending" | "confirmed_bases"
-        >
+        Pick<TaskEventSeqEnvelope, "anchor_base" | "launcher_base" | "row_base">
       >);
 
 function storedFrames(frames: readonly Record<string, unknown>[]) {
@@ -452,18 +449,12 @@ harnessTest(
         assert.ok(!opener.event.is_steering);
         expectBase(opener, queue.receipt, "live queued turn opener");
         assert.equal(opener.event.is_replay, true, "queued replay opener");
-        assert.equal(opener.echo_pending, true, "queued replay echo");
-        const assistant = await client.waitFor("queued turn assistant start", () =>
-          queue.frames().find(
-            ({ event, seq }) =>
-              seq > opener.seq &&
-              event?.type === "item/started" &&
-              !event.parent_tool_use_id &&
-              !event.is_sidechain &&
-              ["text", "thinking", "tool_use"].includes(event.item_type),
-          ),
-        );
-        assert.deepEqual(assistant.confirmed_bases, [opener.seq]);
+        const row = client.tasks
+          .get(tid)!
+          .messages.find(({ originSeq }) => originSeq === opener.seq);
+        assert.ok(row?.type === "user");
+        assert.equal(row.pending, undefined);
+        assert.equal(row.ackState, undefined);
         await client.waitFor("queued turn result", () =>
           queue
             .frames()

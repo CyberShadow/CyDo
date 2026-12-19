@@ -1,4 +1,4 @@
-import { historyReferenceTargets, isUserEcho } from "./historyReferenceTargets";
+import { historyReferenceTargets } from "./historyReferenceTargets";
 import { PROTOCOL_FINGERPRINT, type AskData } from "./generated/protocol";
 import type {
   HistoryOperations,
@@ -182,8 +182,6 @@ export type HistoryReferences = {
   anchorBase?: TaskEventSeqEnvelope["anchor_base"];
   launcherBase?: TaskEventSeqEnvelope["launcher_base"];
   rowBase?: TaskEventSeqEnvelope["row_base"];
-  echoPending?: TaskEventSeqEnvelope["echo_pending"];
-  confirmedBases?: TaskEventSeqEnvelope["confirmed_bases"];
   ask?: TaskEventSeqEnvelope["ask"];
 };
 
@@ -234,38 +232,6 @@ export function validateHistoryReferences(
         !ordinary.is_error);
     if (!valid) throw new Error(`Unexpected ask on ${frameType}`);
   }
-  if (
-    refs?.echoPending !== undefined &&
-    (!isUserEcho(ordinary) ||
-      ordinary?.type !== "item/started" ||
-      !ordinary.is_replay ||
-      typeof refs.base !== "number")
-  )
-    throw new Error(`Unexpected echo_pending on ${frameType}`);
-
-  const values = refs?.confirmedBases;
-  if (values !== undefined) {
-    const field = "confirmed_bases";
-    if (
-      ordinary?.type !== "item/started" ||
-      ordinary.parent_tool_use_id ||
-      ordinary.is_sidechain ||
-      !["text", "thinking", "tool_use"].includes(ordinary.item_type)
-    )
-      throw new Error(`Unexpected ${field} on ${frameType}`);
-    if (!Array.isArray(values) || !values.length)
-      throw new Error(`Invalid history reference list (${field})`);
-    let previous = -1;
-    for (const value of values) {
-      if (typeof value !== "number")
-        throw new Error(`Invalid history reference list (${field})`);
-      validateReference(value, "non-null", seq, field, frameType);
-      if (value <= previous)
-        throw new Error(`Invalid history reference list (${field})`);
-      previous = value;
-    }
-  }
-
   if (
     typeof event !== "string" &&
     event?.type === "item/started" &&
@@ -392,24 +358,17 @@ export function dispatchServerFrame(
     (raw.ask === null || typeof raw.ask !== "object")
   )
     throw new Error("Invalid history ask data");
-  const echoPending = raw.echo_pending;
-  if (echoPending !== undefined && echoPending !== true)
-    throw new Error("Invalid history echo_pending flag");
   const refs: HistoryReferences | undefined =
     "base" in raw ||
     "anchor_base" in raw ||
     "launcher_base" in raw ||
     "row_base" in raw ||
-    "echo_pending" in raw ||
-    "confirmed_bases" in raw ||
     "ask" in raw
       ? {
           base: readBase(envelope.base, "base"),
           anchorBase: readBase(envelope.anchor_base, "anchor_base"),
           launcherBase: readBase(envelope.launcher_base, "launcher_base"),
           rowBase: readBase(raw.row_base, "row_base"),
-          echoPending,
-          confirmedBases: raw.confirmed_bases as readonly number[] | undefined,
           ask: raw.ask as AskData | undefined,
         }
       : undefined;

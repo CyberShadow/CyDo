@@ -26,7 +26,6 @@ interface UserRow {
   sidechain: boolean;
   pending: boolean;
   provisional: boolean;
-  echoPending: boolean;
 }
 
 interface Receipt {
@@ -109,7 +108,6 @@ export function replayReferenceRecorder(configuredDriver = "") {
         sidechain: false,
         pending: true,
         provisional: true,
-        echoPending: false,
       });
       return null;
     },
@@ -120,27 +118,7 @@ export function replayReferenceRecorder(configuredDriver = "") {
           return;
         case "item/started": {
           const parent = event.parent_tool_use_id || "";
-          if (event.item_type !== "user_message") {
-            const confirmedBases: number[] = [];
-            if (
-              !parent &&
-              !event.is_sidechain &&
-              ["text", "thinking", "tool_use"].includes(event.item_type)
-            ) {
-              for (const row of users.values()) {
-                if (!row.echoPending) continue;
-                confirmedBases.push(row.seq);
-                row.echoPending = row.pending = false;
-              }
-            }
-            const refs = items.emit(event, seq);
-            return confirmedBases.length
-              ? {
-                  ...refs,
-                  confirmedBases: confirmedBases.sort((a, b) => a - b),
-                }
-              : refs;
-          }
+          if (event.item_type !== "user_message") return items.emit(event, seq);
           const dependent = isUserEcho(event);
           const rowBase = event.is_meta ? undefined : items.activeRow(parent);
           if (
@@ -155,8 +133,6 @@ export function replayReferenceRecorder(configuredDriver = "") {
             : undefined;
           const id = previous?.id ?? seq;
           const base = previous?.seq ?? null;
-          const echoPending =
-            previous?.pending === true && event.is_replay === true;
           const row: UserRow = {
             id,
             seq,
@@ -169,16 +145,14 @@ export function replayReferenceRecorder(configuredDriver = "") {
               event.native_submission_uuid ?? previous?.originSubmission,
             parent: event.parent_tool_use_id,
             sidechain: event.is_sidechain === true,
-            pending: event.pending === true || echoPending,
+            pending: event.pending === true,
             provisional: false,
-            echoPending,
           };
           users.set(id, row);
           return dependent || rowBase !== undefined
             ? {
                 base: dependent ? base : undefined,
                 rowBase,
-                ...(echoPending && { echoPending: true as const }),
               }
             : undefined;
         }
@@ -201,7 +175,7 @@ export function replayReferenceRecorder(configuredDriver = "") {
           ) {
             users.delete(row.id);
           } else {
-            row.pending = row.echoPending = false;
+            row.pending = false;
             if (row.provisional) {
               row.expectedNative = event.native_uuid;
               row.provisional = !!event.native_uuid;
@@ -231,8 +205,6 @@ export function replayReferenceRecorder(configuredDriver = "") {
         anchor_base: references?.anchorBase,
         launcher_base: references?.launcherBase,
         row_base: references?.rowBase,
-        echo_pending: references?.echoPending,
-        confirmed_bases: references?.confirmedBases,
       });
       capture?.(seq, { event }, published);
       return published;

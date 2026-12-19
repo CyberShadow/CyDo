@@ -209,9 +209,6 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 
 		const origin = cast(int) seq;
 		const base = history.baseAt(seq);
-		foreach (confirmed; base.confirmed)
-			if (confirmed < windowStart)
-				users[confirmed].pending = false;
 
 		switch (facts.kind)
 		{
@@ -230,7 +227,7 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 			const pending = (facts.flags & EventFlag.pending) != 0;
 			User user = User(
 				order: base.row >= 0 ? DisplayOrder(base.row, seq) : DisplayOrder(seq),
-				pending: pending || base.echoPending,
+				pending: pending,
 				hidden: (facts.flags & (EventFlag.nested | EventFlag.meta | EventFlag.sidechain)) != 0 ||
 					facts.isCompactSummary,
 				steering: facts.isSteeringUser,

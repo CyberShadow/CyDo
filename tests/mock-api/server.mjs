@@ -129,9 +129,7 @@ function streamTextResponse(
       finish(index);
     }
   };
-  if (hold === "echo") {
-    holdResponseUntilFile(res, "history-resume-prefix.release", () => streamBlock(0));
-  } else if (
+  if (
     hold &&
     res.socket?.server !== piServer &&
     res.socket?.server !== opencodeServer
@@ -2507,9 +2505,7 @@ function handleMessages(req, res) {
       intent.text = `image received: ${details.join(", ")}`;
     }
 
-    if (intent.type === "history_resume_echo") {
-      streamTextResponse(res, historyResumeText, model, undefined, "echo");
-    } else if (intent.type === "history_resume") {
+    if (intent.type === "history_resume") {
       streamTextResponse(res, historyResumeText, model, undefined, true);
     } else if (intent.type === "check_context") {
       const found = matchesContext(parsed, intent.contextChecks);

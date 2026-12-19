@@ -52,7 +52,6 @@ interface WireUser {
   position: number;
   pending?: boolean;
   provisional?: boolean;
-  echoPending?: boolean;
   expectedNative?: string;
   uuid?: string;
   nonce?: string;
@@ -372,8 +371,6 @@ export function createWireReferenceChecker(configuredDriver = "") {
       }
       prior.set(seq, frame);
       const base = frame.base;
-      let expectedEchoPending: true | undefined;
-      const confirmed: number[] = [];
       if (frame.unconfirmedUserEvent && base === null)
         users.set(seq, {
           position: seq,
@@ -390,11 +387,6 @@ export function createWireReferenceChecker(configuredDriver = "") {
           break;
         case "item/started": {
           if (event.item_type === "user_message") {
-            const echoPending =
-              typeof base === "number" &&
-              !!event.is_replay &&
-              !!users.get(base)?.pending;
-            if (echoPending) expectedEchoPending = true;
             const inheritedSubmission =
               typeof base === "number"
                 ? users.get(base)!.originSubmission
@@ -404,8 +396,7 @@ export function createWireReferenceChecker(configuredDriver = "") {
               position: event.is_meta
                 ? seq
                 : (streams.get(event.parent_tool_use_id || "")?.origin ?? seq),
-              pending: !!event.pending || echoPending,
-              echoPending,
+              pending: !!event.pending,
               uuid: event.uuid,
               nonce: event.browser_nonce,
               nativeSubmission: event.native_submission_uuid,
@@ -418,17 +409,6 @@ export function createWireReferenceChecker(configuredDriver = "") {
             break;
           }
           const scope = event.parent_tool_use_id || "";
-          if (
-            !scope &&
-            !event.is_sidechain &&
-            ["text", "thinking", "tool_use"].includes(event.item_type)
-          ) {
-            for (const [origin, row] of users) {
-              if (!row.echoPending) continue;
-              confirmed.push(origin);
-              row.echoPending = row.pending = false;
-            }
-          }
           const row = streams.get(scope) ?? {
             origin: seq,
             scope,
@@ -470,7 +450,7 @@ export function createWireReferenceChecker(configuredDriver = "") {
             )
               users.delete(base);
             else {
-              row.pending = row.echoPending = false;
+              row.pending = false;
               if (row.provisional) {
                 row.expectedNative = event.native_uuid;
                 row.provisional = !!event.native_uuid;
@@ -510,16 +490,6 @@ export function createWireReferenceChecker(configuredDriver = "") {
           break;
         }
       }
-      assert.equal(
-        frame.echo_pending,
-        expectedEchoPending,
-        `${label}: echo_pending`,
-      );
-      assert.deepEqual(
-        frame.confirmed_bases,
-        confirmed.length ? confirmed.sort((a, b) => a - b) : undefined,
-        `${label}: confirmed_bases`,
-      );
     },
   };
 }
