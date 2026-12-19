@@ -372,18 +372,18 @@ describe("MessageList top-edge badges", () => {
       },
     ],
     ["nudge", { label: "Nudge", severity: "info" }],
-  ] as const)("omits badges for a CyDo %s message", (_, cydoMeta) => {
+  ] as const)("omits badges for a CyDo %s message", (_, meta) => {
     const root = renderMessages([
       {
         id: "framed",
         type: "user",
         content: steering.content,
         isMeta: true,
-        cydoMeta,
+        cydoMetas: [meta],
       },
     ]);
 
-    expect(root.textContent).toContain(cydoMeta.label);
+    expect(root.textContent).toContain(meta.label);
     expect(root.querySelector(".meta-badge")).toBeNull();
   });
 
@@ -394,7 +394,7 @@ describe("MessageList top-edge badges", () => {
         isMeta: true,
         metaKinds: ["agents_md.instructions"],
         isSynthetic: true,
-        cydoMeta: { label: "Nudge", severity: "info" },
+        cydoMetas: [{ label: "Nudge", severity: "info" }],
         nativeOrigin: "parent_agent",
       },
     ]);
@@ -1518,11 +1518,13 @@ describe("MessageList task diagnostics", () => {
         { type: "text", text: "SYSTEM rendered prompt body" },
         { type: "image", data: "aGVsbG8=", media_type: "image/png" },
       ],
-      cydoMeta: {
-        label: "Session start: blank",
-        vars: { task_description: "what is in this picture?" },
-        bodyVar: "task_description",
-      },
+      cydoMetas: [
+        {
+          label: "Session start: blank",
+          vars: { task_description: "what is in this picture?" },
+          bodyVar: "task_description",
+        },
+      ],
     };
 
     const html = renderToString(
@@ -1593,7 +1595,7 @@ describe("MessageList task diagnostics", () => {
       type: "user",
       isMeta: true,
       content: [{ type: "text", text: "Please continue." }],
-      cydoMeta: { label: "Nudge", severity: "info" },
+      cydoMetas: [{ label: "Nudge", severity: "info" }],
     };
 
     const html = renderToString(
@@ -1637,11 +1639,13 @@ describe("MessageList task diagnostics", () => {
       id: "s",
       type: "user",
       content: [{ type: "text", text: "[SYSTEM]...hello there...[/SYSTEM]" }],
-      cydoMeta: {
-        label: "Session start: direct",
-        vars: { task_description: "hello there" },
-        bodyVar: "task_description",
-      },
+      cydoMetas: [
+        {
+          label: "Session start: direct",
+          vars: { task_description: "hello there" },
+          bodyVar: "task_description",
+        },
+      ],
     };
     const html = renderToString(
       <MessageListWithTaskLinks
@@ -1911,7 +1915,7 @@ describe("MessageList approval reconciliation", () => {
             storedUser: true,
             type: "user",
             content,
-            cydoMeta: { label },
+            cydoMetas: [{ label }],
             nonce: replay ? undefined : "n1",
             nativeSubmissionUuid: replay ? "native-approval" : undefined,
             pending: true,
@@ -1954,7 +1958,7 @@ describe("MessageList approval reconciliation", () => {
           content,
           ...(replay ? { is_replay: true } : { browser_nonce: "n1" }),
           uuid: "native-approval",
-          meta: { label },
+          meta: [{ label }],
         };
         const echoed = reduceMessage(pending, echo, 20, undefined, {
           base: 19,

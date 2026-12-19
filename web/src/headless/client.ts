@@ -331,8 +331,8 @@ export class HarnessClient {
       task?.messages.filter(
         (message) =>
           message.type === "user" &&
-          message.cydoMeta &&
-          (message.cydoMeta.label.includes(text) ||
+          message.cydoMetas &&
+          (message.cydoMetas[0]!.label.includes(text) ||
             canonicalUserTextFromDisplayMessage(message).includes(text)),
       ) ?? []
     );

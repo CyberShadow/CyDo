@@ -426,7 +426,7 @@ function CompactBoundaryMessageView({ message }: { message: DisplayMessage }) {
 }
 
 function SystemUserMessage({ message }: { message: DisplayMessage }) {
-  const meta = message.cydoMeta!;
+  const meta = message.cydoMetas![0]!;
   // Messages without vars (nudges) start collapsed; messages with vars show them by default.
   const [showFull, setShowFull] = useState(false);
 
@@ -905,7 +905,7 @@ const MessageView = memo(
     let badgeRow = null;
     switch (msg.type) {
       case "user": {
-        inner = msg.cydoMeta ? (
+        inner = msg.cydoMetas ? (
           <SystemUserMessage message={msg} />
         ) : (
           <UserMessage message={msg} tid={tid} onRecall={onRecall} />
@@ -914,7 +914,7 @@ const MessageView = memo(
         badgeRow = (
           <MessageBadges
             badges={
-              msg.cydoMeta
+              msg.cydoMetas
                 ? badges.filter((badge) => badge.nativeOrigin)
                 : badges
             }
@@ -1007,7 +1007,7 @@ const MessageView = memo(
         class={`message-wrapper${showSource ? " show-source" : ""}${undoMenu ? " undo-menu-open" : ""}`}
       >
         <div class="message-actions">
-          {userCopyText && !msg.cydoMeta && <CopyButton text={userCopyText} />}
+          {userCopyText && !msg.cydoMetas && <CopyButton text={userCopyText} />}
           {uuid && onEdit && (
             <button
               class="msg-action-btn edit-btn"
@@ -1133,7 +1133,7 @@ const MessageView = memo(
             ) : null}
             {msg.type !== "assistant" &&
               msg.type !== "result" &&
-              (msg.type !== "user" || msg.cydoMeta) && (
+              (msg.type !== "user" || msg.cydoMetas) && (
                 <ExtraFields extras={msg.extraFields} />
               )}
           </MessageRowContext.Provider>

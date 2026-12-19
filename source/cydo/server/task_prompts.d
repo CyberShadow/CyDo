@@ -21,7 +21,7 @@ import cydo.domain.tasks.model : TaskData;
 import cydo.foundation.system.framing : prependTaskFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, sessionStartSubject, wrapKnownSystemMessage;
 import cydo.foundation.text.template_functions : PromptConfigException;
-import cydo.protocol : ContentBlock, TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage,
+import cydo.protocol : CydoMeta, ContentBlock, TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage,
 	WsMessage, extractContentText;
 import cydo.runtime.config : CydoConfig;
 import cydo.runtime.config.yaml : ConfigFileException;
@@ -67,7 +67,7 @@ struct TaskPromptsHost
 	const(SingletonDef)[] delegate(string projectPath) singletonsForProject;
 	string[] delegate(string projectPath) promptSearchPath;
 	string delegate(const TaskData* td) outputPath;
-	string delegate(KnownSystemMessageKind kind, string subject, string[string] vars,
+	CydoMeta delegate(KnownSystemMessageKind kind, string subject, string[string] vars,
 		string bodyVar) buildKnownSystemMessageMeta;
 }
 
@@ -122,7 +122,7 @@ final class TaskPrompts
 				else
 				{
 					ContentBlock[] firstMessage;
-					string metadata;
+					CydoMeta[] metadata;
 					frameSessionStartMessage(td, typeDef, [ContentBlock("text", description)],
 						description, rendered, embedsRole ? role : null, firstMessage, metadata, true);
 					auto first = extractContentText(firstMessage);
@@ -171,7 +171,7 @@ final class TaskPrompts
 
 	void renderSessionStartMessage(TaskData* td, ContentBlock[] blocks,
 		string textContent, string epTemplate, out ContentBlock[] messageToSend,
-		out string msgMeta)
+		out CydoMeta[] msgMeta)
 	{
 		auto typeDef = host.taskTypesForProject(td.projectPath).byName(td.taskType);
 		auto rendered = renderFirstMessageTemplate(td, typeDef, textContent, epTemplate);
@@ -181,7 +181,7 @@ final class TaskPrompts
 
 	private void frameSessionStartMessage(TaskData* td, const(TaskTypeDef)* typeDef,
 		ContentBlock[] blocks, string textContent, string rendered, string rolePrompt,
-		out ContentBlock[] messageToSend, out string msgMeta, bool preview = false)
+		out ContentBlock[] messageToSend, out CydoMeta[] msgMeta, bool preview = false)
 	{
 		import std.algorithm : filter;
 		import std.array : array;
@@ -200,9 +200,9 @@ final class TaskPrompts
 		messageToSend = ContentBlock("text", wrapKnownSystemMessage(config.system_keyword,
 			KnownSystemMessageKind.sessionStart, rendered, subject))
 			~ blocks.filter!(b => b.type == "image").array;
-		msgMeta = host.buildKnownSystemMessageMeta(
+		msgMeta = [host.buildKnownSystemMessageMeta(
 			KnownSystemMessageKind.sessionStart, subject,
-			["task_description": textContent], "task_description");
+			["task_description": textContent], "task_description")];
 	}
 
 	string taskSystemPromptForMessage(const TaskData* td, const(TaskTypeDef)* typeDef,

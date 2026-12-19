@@ -446,7 +446,7 @@ describe("task diagnostic reducer", () => {
       seq: 17,
       ts: 123456,
     });
-    expect(next.messages[1]).not.toHaveProperty("cydoMeta");
+    expect(next.messages[1]).not.toHaveProperty("cydoMetas");
     expect(next.messages[1]).not.toHaveProperty("nonce");
     expect(next.messages[1]).not.toHaveProperty("ackState");
     expect(next.messages[1]).not.toHaveProperty("pending");

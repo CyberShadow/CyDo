@@ -933,7 +933,7 @@ export function reduceUnconfirmedUserMessageIn(
     nonce: browserNonce,
     correlationId,
     nativeSubmissionUuid: nativeUuid,
-    cydoMeta: meta,
+    cydoMetas: meta,
     isProvisional: true,
   };
   next.messages = batch.array(next.messages);

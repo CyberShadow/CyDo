@@ -91,7 +91,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : DraftUpdatedMessage, KillScope;
+import cydo.protocol : CydoMeta, DraftUpdatedMessage, KillScope;
 import cydo.protocol : TaskStateMessage;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, NoticeLevel, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
@@ -1005,9 +1005,9 @@ version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 			shuttingDown: () => false,
 			systemKeyword: () => "SYSTEM",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-				string[string] vars, string bodyVar) => "{}",
+				string[string] vars, string bodyVar) => CydoMeta.init,
 			sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
-				string meta, string nonce, void delegate(TaskData*) commit) {
+				const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				assert(tid == parent && blocks.length == 1);
 				deliveries ~= blocks[0].text;
 				if (commit !is null) commit(&app.tasks[tid]);
@@ -1320,9 +1320,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				|| kind == KnownSystemMessageKind.diskCleanupRequest
 				|| kind == KnownSystemMessageKind.worktreeBranchRequest)
 				? fixture.app.systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar)
-				: "",
+				: CydoMeta.init,
 		sendTaskMessage: (int tid, AgentSession target, TurnClaim claim,
-			const(ContentBlock)[] blocks, const(ContentBlock)[] broadcastContent, string meta, string correlationId, void delegate(TaskData*) commit) =>
+			const(ContentBlock)[] blocks, const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string correlationId, void delegate(TaskData*) commit) =>
 			fixture.app.sendTaskMessage(tid, target, claim, blocks, broadcastContent, meta, correlationId, acceptedSubmissionMutation: commit),
 		settleClaim: (int tid, TurnClaim claim, SubmissionOutcome outcome) =>
 			fixture.app.taskSessionRunner.settleClaim(tid, claim, outcome),
@@ -1332,7 +1332,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				fixture.app.taskSessionRunner.resettleIdle(tid);
 		},
 		sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
-			const(ContentBlock)[] blocks, string meta, string correlationId, void delegate(TaskData*) commit) =>
+			const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string correlationId, void delegate(TaskData*) commit) =>
 			fixture.app.sendTaskMessage(tid, target, claim, blocks, null, meta, correlationId, acceptedSubmissionMutation: commit),
 	));
 
@@ -4593,7 +4593,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		shuttingDown: () => false,
 		wakeSession: (int tid, TaskWakeWrite write) => resolve().then(() => write(app.sessionForTask(tid))),
 		sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
-			string meta, string nonce, void delegate(TaskData*) commit) {
+			const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			assert(tid == parent && blocks.length == 1);
 			results ~= blocks[0].text;
 			if (commit !is null) commit(&app.tasks[tid]);

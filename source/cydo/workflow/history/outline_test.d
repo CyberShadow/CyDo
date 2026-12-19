@@ -258,7 +258,7 @@ unittest
 	import cydo.protocol : HistoryOutlineKind;
 
 	enum frames = [
-		`{"browser_nonce":"client","unconfirmedUserEvent":{"type":"item/started","item_type":"user_message","pending":true,"meta":{"label":"Receipt label","bodyVar":"body","vars":{"body":"Receipt body"}}}}`,
+		`{"browser_nonce":"client","unconfirmedUserEvent":{"type":"item/started","item_type":"user_message","pending":true,"meta":[{"label":"Receipt label","bodyVar":"body","vars":{"body":"Receipt body"}}]}}`,
 		`{"event":{"type":"item/started","item_type":"user_message","uuid":"client","text":"First echo"}}`,
 		`{"event":{"type":"item/started","item_type":"user_message","uuid":"visible","native_submission_uuid":"client","text":"Visible echo"}}`,
 		`{"event":{"type":"item/started","item_type":"user_message","uuid":"cancelled","pending":true,"text":"Cancelled prompt"}}`,

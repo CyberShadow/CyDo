@@ -1656,7 +1656,7 @@ function reduceItemStartedUserMessage(
       nonce: eventNonce,
       nativeSubmissionUuid: event.native_submission_uuid,
       correlationId: event.correlation_id,
-      cydoMeta: eventCydoMeta,
+      cydoMetas: eventCydoMeta,
       ts,
     });
     if (event.is_meta) {
@@ -1690,7 +1690,7 @@ function reduceItemStartedUserMessage(
     originSeq: seq,
     storedUser: true,
     nonce: eventNonce ?? (event.is_replay ? undefined : reconciled?.nonce),
-    cydoMeta: reconciled?.cydoMeta ?? eventCydoMeta,
+    cydoMetas: reconciled?.cydoMetas ?? eventCydoMeta,
     nativeSubmissionUuid:
       event.native_submission_uuid ?? reconciled?.nativeSubmissionUuid,
     correlationId: event.correlation_id ?? reconciled?.correlationId,

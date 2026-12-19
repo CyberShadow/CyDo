@@ -3,6 +3,7 @@ module cydo.workflow.history.user_message_origin;
 import std.typecons : Nullable;
 
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial;
+version (unittest) import cydo.foundation.json : toJson;
 
 import cydo.foundation.system.framing : ParsedSystemFraming, tryExtractSubject, tryParseSystemFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
@@ -77,7 +78,7 @@ UserMessageOrigin classifyUserMessageOrigin(Head)(const ref Head head, string sy
 
 	if (head.meta.json !is null && head.meta.json != "null")
 	{
-		auto meta = translatedEventAs!Meta(head.meta.json);
+		auto meta = translatedEventAs!(Meta[])(head.meta.json)[0];
 		auto kind = knownSystemMessageLabelKind(meta.label);
 		auto origin = UserMessageOrigin(Kind.cydoSystem, kind, label: meta.label, hasEvidence: true);
 		if ((kind == KnownSystemMessageKind.sessionStart || kind == KnownSystemMessageKind.questionFromTask
@@ -128,21 +129,21 @@ unittest
 	foreach (kind; EnumMembers!KnownSystemMessageKind)
 	{
 		auto meta = normalizer.buildKnownSystemMessageMeta(kind, sampleKnownSystemMessageSubject(kind));
-		auto head = UserMessageOriginHead(meta: JSONFragment(meta));
+		auto head = UserMessageOriginHead(meta: JSONFragment(toJson([meta])));
 		auto origin = classifyUserMessageOrigin(head, "CYDO");
-		assert(origin.kind == UserMessageOrigin.Kind.cydoSystem && origin.systemKind == kind, meta);
+		assert(origin.kind == UserMessageOrigin.Kind.cydoSystem && origin.systemKind == kind, meta.label);
 	}
 
 	auto meta = normalizer.buildKnownSystemMessageMeta(KnownSystemMessageKind.subTaskResults,
 		"Answer to your question 42");
-	auto head = UserMessageOriginHead(meta: JSONFragment(meta));
-	assert(classifyUserMessageOrigin(head, "CYDO").systemKind == KnownSystemMessageKind.subTaskResults, meta);
+	auto head = UserMessageOriginHead(meta: JSONFragment(toJson([meta])));
+	assert(classifyUserMessageOrigin(head, "CYDO").systemKind == KnownSystemMessageKind.subTaskResults, meta.label);
 }
 
 @("User message origin preserves unknown CyDo metadata")
 unittest
 {
-	auto head = UserMessageOriginHead(meta: JSONFragment(`{"label":"Custom system message"}`),
+	auto head = UserMessageOriginHead(meta: JSONFragment(`[{"label":"Custom system message"}]`),
 		is_synthetic: true, native_origin: Nullable!string("peer"),
 		text: JSONFragment(`"[CYDO: Session start: blank]"`));
 	auto origin = classifyUserMessageOrigin(head, "CYDO");
@@ -154,14 +155,14 @@ unittest
 unittest
 {
 	auto head = UserMessageOriginHead(
-		meta: JSONFragment(`{"label":"Session start: blank","bodyVar":"prompt","vars":{"prompt":"Typed request","body":"Other text"}}`),
+		meta: JSONFragment(`[{"label":"Session start: blank","bodyVar":"prompt","vars":{"prompt":"Typed request","body":"Other text"}}]`),
 		text: JSONFragment(`"[CYDO: Session start: blank]\n\nEntry-point instructions\n\nTyped request\n\n[/CYDO]"`));
 	auto origin = classifyUserMessageOrigin(head, "CYDO");
 	assert(origin.kind == UserMessageOrigin.Kind.cydoSystem);
 	assert(origin.systemKind == KnownSystemMessageKind.sessionStart);
 	assert(origin.body == "Typed request");
 
-	head.meta = JSONFragment(`{"label":"Session start: blank","bodyVar":"prompt","vars":{"body":"Other text"}}`);
+	head.meta = JSONFragment(`[{"label":"Session start: blank","bodyVar":"prompt","vars":{"body":"Other text"}}]`);
 	assert(classifyUserMessageOrigin(head, "CYDO").body is null);
 }
 
@@ -222,13 +223,13 @@ unittest
 	assert(classifyUserMessageOrigin(head, "CYDO").kind == Kind.human);
 
 	head = translatedEventAs!UserMessageOriginHead(
-		`{"meta":{"label":""},"native_origin":"peer"}`);
+		`{"meta":[{"label":""}],"native_origin":"peer"}`);
 	auto origin = classifyUserMessageOrigin(head, "CYDO");
 	assert(origin.kind == Kind.cydoSystem && origin.systemKind.isNull);
 
-	head.meta = JSONFragment(`{"label":"Session start: blank","bodyVar":"","vars":{"":"Typed text"}}`);
+	head.meta = JSONFragment(`[{"label":"Session start: blank","bodyVar":"","vars":{"":"Typed text"}}]`);
 	assert(classifyUserMessageOrigin(head, "CYDO").body == "Typed text");
-	head.meta = JSONFragment(`{"label":"Session start: blank","bodyVar":null,"vars":null}`);
+	head.meta = JSONFragment(`[{"label":"Session start: blank","bodyVar":null,"vars":null}]`);
 	assert(classifyUserMessageOrigin(head, "CYDO").body is null);
 }
 

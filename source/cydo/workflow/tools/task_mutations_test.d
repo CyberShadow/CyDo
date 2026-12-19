@@ -23,7 +23,7 @@ import cydo.agent.session : unsupportedImageInput, InputState, AgentSession, Res
 import cydo.domain.storage.persistence : Durability, Persistence;
 import cydo.domain.tasks.model : TaskData, TaskProcessQueue, TaskWakeWrite, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
-import cydo.protocol : TaskReloadReason, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, WsMessage;
+import cydo.protocol : CydoMeta, TaskReloadReason, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, WsMessage;
 import cydo.protocol : ContentBlock, TranslatedEvent;
 import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.workflow.history.jsonl_store : HistoryForkDestination;
@@ -273,9 +273,9 @@ unittest
 			broadcastTaskUpdate: (int) {},
 			systemKeyword: () => "CYDO",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars,
-				string bodyVar) => "{}",
+				string bodyVar) => CydoMeta.init,
 			sendPreparedKnownSystemMessage: (int, AgentSession target, TurnClaim claim,
-				const(ContentBlock)[] blocks, string, string nonce, void delegate(TaskData*) commit) {
+				const(ContentBlock)[] blocks, const(CydoMeta)[], string nonce, void delegate(TaskData*) commit) {
 				assert(nonce == "answer:1" && blocks.length == 1);
 				assert(blocks[0].text.canFind("mailbox reply"));
 				assert(readText(path) == retained);

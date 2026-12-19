@@ -13,9 +13,9 @@ function getBodyVarValue(cydoMeta?: CydoMeta): string | undefined {
 
 export function canonicalUserTextFromContentAndMeta(
   content: UserTextBlock[] | undefined,
-  cydoMeta?: CydoMeta,
+  cydoMetas?: CydoMeta[],
 ): string {
-  const bodyVarValue = getBodyVarValue(cydoMeta);
+  const bodyVarValue = getBodyVarValue(cydoMetas?.[0]);
   if (bodyVarValue !== undefined) return bodyVarValue;
   if (!content || content.length === 0) return "";
   return content
@@ -30,7 +30,10 @@ export function canonicalUserTextFromContentAndMeta(
 export function canonicalUserTextFromDisplayMessage(
   message: DisplayMessage,
 ): string {
-  return canonicalUserTextFromContentAndMeta(message.content, message.cydoMeta);
+  return canonicalUserTextFromContentAndMeta(
+    message.content,
+    message.cydoMetas,
+  );
 }
 
 export function submissionIdentities(message: DisplayMessage): string[] {

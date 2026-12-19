@@ -1641,7 +1641,7 @@ unittest
 		user(wrapSystemMessage("SYSTEM", "Mode switch: oversee -> back", "hidden mode body")),
 		user("<task-notification>hidden native body</task-notification>", `,"native_origin":"task-notification"`),
 		user(wrapSystemMessage("SYSTEM", "Question from task 42 (qid=7)", "Should I retry?")),
-		user("result wrapper", `,"meta":{"label":"Sub-task results","bodyVar":"results","vars":{"results":"Build passed."}}`),
+		user("result wrapper", `,"meta":[{"label":"Sub-task results","bodyVar":"results","vars":{"results":"Build passed."}}]`),
 	];
 	auto context = buildSuggestionContext(history, ContextLimits(maxTurns: 5)).conversation;
 	assert(context.canFind("USER: Review the build"), context);
@@ -1721,8 +1721,8 @@ unittest
 
 	foreach (label; ["Mode switch: back", "Question from task"])
 	{
-		auto pending = `{"event":{"type":"item/started","item_type":"user_message","uuid":"enqueue-1","pending":true,"content":[{"type":"text","text":"Provisional request"}],"meta":{"label":"`
-			~ label ~ `"}}}`;
+		auto pending = `{"event":{"type":"item/started","item_type":"user_message","uuid":"enqueue-1","pending":true,"content":[{"type":"text","text":"Provisional request"}],"meta":[{"label":"`
+			~ label ~ `"}]}}`;
 		auto history = [pending, consumed, confirmed];
 		auto labeled = buildSuggestionContext(history, productionContext);
 		assert(labeled.conversation == header ~ "SYSTEM (" ~ label ~ ")", labeled.conversation);

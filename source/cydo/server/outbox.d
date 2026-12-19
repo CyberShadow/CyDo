@@ -13,7 +13,7 @@ import cydo.agent.session : AgentSession, InputState, SubmissionOutcome;
 import cydo.domain.storage.persistence : OutboxItem, Persistence;
 import cydo.domain.task_types.definition : UserEntryPointDef;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
-import cydo.protocol : ContentBlock, DraftImageList, DraftOperation, DraftUpdatedMessage, TaskStatus,
+import cydo.protocol : CydoMeta, ContentBlock, DraftImageList, DraftOperation, DraftUpdatedMessage, TaskStatus,
 	WsMessage;
 import cydo.server.draft_images : draftImageSubmissionBlock, validDraftId;
 import cydo.server.task_prompts : TaskPrompts;
@@ -45,7 +45,7 @@ struct OutboxHost
 	const(UserEntryPointDef)* delegate(TaskData* task) entryPoint;
 	TaskPrompts delegate() prompts;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession owner, TurnClaim claim,
-		const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent, string meta,
+		const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta,
 		string nonce, bool isContextBootstrap, void delegate(TaskData*) accepted,
 		void delegate() releaseSessionStart) send;
 	bool delegate(int tid, bool resumeWait) activateRunningTurn;
@@ -444,7 +444,7 @@ final class Outbox
 	struct PreparedSubmission
 	{
 		ContentBlock[] message;
-		string meta;
+		CydoMeta[] meta;
 		SubmissionOutcome outcome;
 		private TaskData* sessionStartOwner;
 

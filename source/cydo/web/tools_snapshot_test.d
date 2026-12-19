@@ -14,7 +14,7 @@ import cydo.domain.tasks.model : ProcessState, TaskData, TaskProcessQueue, TaskW
 import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.mcp : McpResult;
-import cydo.protocol : ContentBlock, TaskCapabilities, TaskStatus;
+import cydo.protocol : CydoMeta, ContentBlock, TaskCapabilities, TaskStatus;
 import cydo.workflow.batch.registry : BatchHandle;
 import cydo.workflow.mailbox : MailboxEvent;
 import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost;
@@ -79,7 +79,7 @@ unittest
 		AgentSession[] sends;
 		backend.host_.wakeSession = (int tid, TaskWakeWrite write) => resolve().then(() => write(bound));
 		backend.host_.sendPreparedKnownSystemMessage =
-			(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+			(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				sends ~= target;
 				if (kind != "wake" && target is original)
 					return sendGate;

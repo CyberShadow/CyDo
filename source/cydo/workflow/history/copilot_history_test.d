@@ -114,7 +114,7 @@ unittest
 				if (expected == UserMessageOrigin.Kind.cydoSystem)
 				{
 					@JSONPartial static struct Meta { string label; }
-					assert(jsonParse!Meta(wireHead.meta.json).label == systemMessageSubject(kind));
+					assert(jsonParse!(Meta[])(wireHead.meta.json)[0].label == systemMessageSubject(kind));
 				}
 				else
 					assert(wireHead.meta.json is null);

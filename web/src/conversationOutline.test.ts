@@ -43,7 +43,11 @@ describe("conversation overview", () => {
   it("retains the steering badge on a CyDo-styled user entry without an origin", () => {
     const entries = conversationOutline({
       messages: [
-        { ...prompt, isSteering: true, cydoMeta: { label: "Restart nudge" } },
+        {
+          ...prompt,
+          isSteering: true,
+          cydoMetas: [{ label: "Restart nudge" }],
+        },
       ],
       blocks: new Map(),
     });
@@ -60,11 +64,13 @@ describe("conversation overview", () => {
       messages: [
         {
           ...prompt,
-          cydoMeta: {
-            label: "Task result",
-            bodyVar: "result",
-            vars: { result: "Checks passed" },
-          },
+          cydoMetas: [
+            {
+              label: "Task result",
+              bodyVar: "result",
+              vars: { result: "Checks passed" },
+            },
+          ],
         },
       ],
       blocks: new Map(),
@@ -82,7 +88,7 @@ describe("conversation overview", () => {
   it("marks the preview as a fallback to the original CyDo label", () => {
     const label = "Task   result";
     const entries = conversationOutline({
-      messages: [{ ...prompt, cydoMeta: { label } }],
+      messages: [{ ...prompt, cydoMetas: [{ label }] }],
       blocks: new Map(),
     });
     expect(entries).toMatchObject([

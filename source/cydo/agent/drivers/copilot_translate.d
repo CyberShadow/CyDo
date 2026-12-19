@@ -123,7 +123,7 @@ struct CopilotHistoryCore
 			if (isImportedCorrection(message))
 			{
 				user.is_meta = true;
-				user.meta = CydoMeta(systemMessageSubject(KnownSystemMessageKind.abortedToolCallCorrection));
+				user.meta = [CydoMeta(systemMessageSubject(KnownSystemMessageKind.abortedToolCallCorrection))];
 				return [withEvent(source, user)];
 			}
 			else

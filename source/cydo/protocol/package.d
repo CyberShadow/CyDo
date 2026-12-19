@@ -1203,7 +1203,8 @@ struct ItemStartedEvent
 	@WireSemantics(`The outbox item ID that produced this user row. Older history can carry a legacy browser submission ID.`)
 	@JSONOptional string browser_nonce;
 	@JSONOptional JSONFragment extras;
-	@JSONOptional CydoMeta meta;
+	@WireSemantics("CyDo system-message metadata: one entry per CyDo system message in the user message, in text order.")
+	@JSONOptional CydoMeta[] meta;
 }
 
 @WireSemantics(`Incremental content for the item identified by item_id.`)

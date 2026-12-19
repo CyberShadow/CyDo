@@ -92,7 +92,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, HistoryOperations, NoticeLevel, TaskListEntry, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
+import cydo.protocol : CydoMeta, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, HistoryOperations, NoticeLevel, TaskListEntry, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
@@ -1166,7 +1166,7 @@ unittest
 
 		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
 		ContentBlock[] firstMessage;
-		string metadata;
+		CydoMeta[] metadata;
 		app.taskPrompts.renderSessionStartMessage(td, [ContentBlock("text", "original first message")],
 			"original first message", null, firstMessage, metadata);
 		auto text = extractContentText(firstMessage);
@@ -1233,7 +1233,7 @@ unittest
 			promptSearchPath: &app.taskTypeCatalog.promptSearchPath,
 			taskSystemPromptForMessage: &app.taskPrompts.taskSystemPromptForMessage,
 			taskDir: &app.taskPathResolver.resolveTaskDirForTask,
-			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => CydoMeta.init,
 			emitTaskReload: (int id, TaskReloadReason reason) { assert(false, "Invalid continuation reached submission"); },
 		));
 		app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);

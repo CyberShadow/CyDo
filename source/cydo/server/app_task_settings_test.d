@@ -91,7 +91,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskInputState, TaskStatus, TaskUpdatedMessage, WsMessage;
+import cydo.protocol : CydoMeta, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskInputState, TaskStatus, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
@@ -436,9 +436,9 @@ unittest
 		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		broadcastFocusHint: (int, int) {},
 		systemKeyword: () => "SYSTEM",
-		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",
+		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => CydoMeta.init,
 		sendPreparedKnownSystemMessage: (int id, AgentSession target, TurnClaim claim,
-			const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+			const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			assert(id == tid && target is fixture.session);
 			return target.sendMessage(blocks, nonce).then((AgentSubmissionReceipt) {
 				commit(parent);
@@ -492,7 +492,7 @@ unittest // A deferred first submission uses the override after its type and ent
 
 	import std.exception : assertThrown;
 	ContentBlock[] rendered;
-	string metadata;
+	CydoMeta[] metadata;
 	auto blocks = [ContentBlock("text", "first request")];
 	{
 		TaskOverrides updatedOverrides = task.overrides;
@@ -1044,7 +1044,7 @@ unittest
 			taskDir: (int tid, string workspace, string projectPath) => "",
 			taskSystemPromptForMessage: (const TaskData* task, const(TaskTypeDef)* type, Nullable!string source) => "",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-				string[string] vars, string bodyVar) => "",
+				string[string] vars, string bodyVar) => CydoMeta.init,
 			broadcastTaskUpdate: (int taskId) {},
 			systemKeyword: () => "SYSTEM",
 			wakeSession: (int lookupTid, TaskWakeWrite write) => app.taskSessionRunner.wakeSession(lookupTid, write),
@@ -1060,7 +1060,7 @@ unittest
 				return app.correctAbortedToolCall(lookupTid, target, correction);
 			},
 			sendTaskMessage: (int lookupTid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
-				const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) {
+				const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				assert(target is source);
 				if (pi is null) assert(fixture.session.corrections == ["correction"]);
 				return app.sendTaskMessage(lookupTid, target, claim, blocks, broadcastContent, meta, nonce, acceptedSubmissionMutation: commit);

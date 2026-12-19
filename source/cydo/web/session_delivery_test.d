@@ -28,7 +28,7 @@ import cydo.agent.drivers.codex : CodexAgent;
 import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.process : ExecFailure;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
-import cydo.protocol : TaskStateMessage;
+import cydo.protocol : CydoMeta, TaskStateMessage;
 import cydo.protocol : TaskCapabilities, TaskReloadReason, TaskResourceKind, TaskStatus;
 import cydo.protocol : ContentBlock, ProcessExitEvent, TranslatedEvent, markdownLiteral, translatedEventAs;
 import cydo.runtime.config : AgentDriver, CydoConfig;
@@ -195,7 +195,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 					vars[file == "prompts/sub_task_waiting_for_answer.md" ? "question" : "message"],
 				onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 				sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, const(ContentBlock)[] broadcast,
-					string meta, string nonce, void delegate(TaskData*) commit) {
+					const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 					assert(tid == 2 && blocks.length == 1);
 					childSubmissions ~= blocks[0].text;
 					if (probe.modeSwitch == RecordedSwitch.rejectedPrompt)
@@ -226,9 +226,9 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 					return resolve().then(() => write(runner.sessionForTask(tid)));
 				},
 				buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
-					string subject, string[string] vars, string bodyVar) => "{}",
+					string subject, string[string] vars, string bodyVar) => CydoMeta.init,
 				sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
-					string meta, string nonce, void delegate(TaskData*) commit) {
+					const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 					assert(blocks.length == 1);
 					if (tid == 2)
 					{

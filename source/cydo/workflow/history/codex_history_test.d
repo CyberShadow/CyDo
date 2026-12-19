@@ -247,7 +247,7 @@ unittest
 	@JSONPartial static struct Normalized
 	{
 		static struct Meta { string label; }
-		Meta meta;
+		Meta[] meta;
 		@JSONOptional string[] meta_kinds;
 	}
 
@@ -267,7 +267,7 @@ unittest
 		assert(user.content.length == 1 && user.content[0].text == prompt);
 
 		auto normalized = jsonParse!Normalized(normalizer.normalizeKnownSystemMessageMeta(translated));
-		assert(normalized.meta.label == "Mode switch: execute");
+		assert(normalized.meta[0].label == "Mode switch: execute");
 		assert(normalized.meta_kinds == expected);
 	}
 }

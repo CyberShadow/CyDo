@@ -1778,7 +1778,7 @@ unittest
 		JsonlTracker.PersistedBoundaryCandidate(PersistedHistoryBoundary("line:4",
 			PersistedHistoryBoundaryKind.user, null, 4), false, 0);
 	tracker.noteLiveBoundaryCandidate(1, 4,
-		`{"type":"item/started","item_type":"user_message","uuid":"live-user","meta":{"label":"Session start: agentic"}}`);
+		`{"type":"item/started","item_type":"user_message","uuid":"live-user","meta":[{"label":"Session start: agentic"}]}`);
 	assert(resolved == ["line:4:4"]);
 }
 

@@ -31,7 +31,7 @@ import cydo.agent.contract : Agent, DriverHistory, HistoryTarget, PersistedHisto
 import cydo.agent.drivers.claude_branches : ClaudeRewindMarker, claudeRewindMarkers;
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
-import cydo.protocol : HistoryOutlineEntry, ResumePoint, TaskHistoryResumeMessage, TaskStateMessage;
+import cydo.protocol : CydoMeta, HistoryOutlineEntry, ResumePoint, TaskHistoryResumeMessage, TaskStateMessage;
 import cydo.foundation.server_epoch : serverEpoch;
 import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskEventEnvelope, TaskResourceKind,
 	BoundaryPatchEvent, TaskEventSeqEnvelope, TranslatedEvent,
@@ -1791,7 +1791,7 @@ class HistoryEventPipeline
 	}
 
 	void appendUnconfirmedUserMessage(int tid, const(ContentBlock)[] content,
-		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
+		const(ContentBlock)[] broadcastContent = null, const(CydoMeta)[] cydoMeta = null,
 		string nonce = null, string nativeUuid = null, string browserNonce = null, bool agentAcked = false,
 		bool copilot = false)
 	{
@@ -1808,9 +1808,14 @@ class HistoryEventPipeline
 		ev.text = extractContentText(uiContent);
 		ev.content = uiContent.dup;
 		ev.pending = true;
+		foreach (ref part; cydoMeta)
+		{
+			string[string] vars;
+			foreach (key, value; part.vars)
+				vars[key] = value;
+			ev.meta ~= CydoMeta(part.label, vars, part.bodyVar, part.bodyMarkdown, part.severity);
+		}
 		auto userEvent = toJson(ev);
-		if (cydoMeta.length > 0)
-			userEvent = userEvent[0 .. $ - 1] ~ `,"meta":` ~ cydoMeta ~ `}`;
 		auto envelope = UnconfirmedUserEventEnvelope(tid, JSONFragment(userEvent), nonce, browserNonce, nativeUuid, agentAcked);
 		auto data = Data(toJson(envelope).representation);
 		// File-backed history loads here. A driver read only starts: the
@@ -2738,7 +2743,7 @@ unittest
 	TaskData td = TaskData(1, "", "");
 	td.history.reset(Watermark.none());
 	auto original = toJson(TaskEventEnvelope(1, 123,
-		JSONFragment(`{"type":"item/started","item_id":"u","item_type":"user_message","meta":{"codex":true}}`)));
+		JSONFragment(`{"type":"item/started","item_id":"u","item_type":"user_message","meta":[{"codex":true}]}`)));
 	td.history.appendLive(Data(original.representation), null);
 	string[] published;
 	string[] publicationOrder;
@@ -2767,10 +2772,10 @@ unittest
 	{
 		HistoryBoundary history_boundary;
 		struct Meta { bool codex; }
-		Meta meta;
+		Meta[] meta;
 	}
 	auto stored = jsonParse!FoldedPrompt(HistoryEventPipeline.readHistoryEnvelope(td.history[0]).event);
-	assert(stored.meta.codex && stored.history_boundary == boundary);
+	assert(stored.meta[0].codex && stored.history_boundary == boundary);
 	pipeline.backfillHistoryBoundary(1, 0, boundary);
 	assert(published.length == 1);
 	import std.exception : assertThrown;
@@ -4990,7 +4995,7 @@ version (unittest) private void assertHistoryTemplateReadRetry(bool windowed)
 		assert(parseJSON(ws.sent[1])["event"] == parseJSON(prefix));
 		auto replayed = parseJSON(ws.sent[2])["event"];
 		assert(replayed["item_id"].str == "follow-up");
-		assert(replayed["meta"]["vars"]["message"].str == body);
+		assert(replayed["meta"][0]["vars"]["message"].str == body);
 	}
 	assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]).type == "task_history_end");
 }
@@ -5080,7 +5085,7 @@ unittest
 
 	auto block = ContentBlock("text", "provisional");
 	block.extras = JSONFragment(extras);
-	f.pipeline.appendUnconfirmedUserMessage(f.tid, [block], null, null, "nonce");
+	f.pipeline.appendUnconfirmedUserMessage(f.tid, [block], null, [CydoMeta("Receipt label")], "nonce");
 	auto unconfirmed = cast(string) f.task.history[0].toGC();
 	f.pipeline.appendAndBroadcastTaskEvent(f.tid, TranslatedEvent(delta, null));
 
@@ -5090,6 +5095,7 @@ unittest
 	auto user = jsonParse!UnconfirmedUserEventEnvelope(first);
 	assert(user.tid == f.tid && user.correlation_id == "nonce");
 	auto message = jsonParse!ItemStartedEvent(user.unconfirmedUserEvent.json);
+	assert(user.unconfirmedUserEvent.json.canFind(`"meta":[{"label":"Receipt label"}]`));
 	assert(message.item_type == "user_message" && message.pending);
 	assert(message.content.length == 1 && message.content[0].text == block.text);
 	assert(message.content[0].extras.json == extras);

@@ -217,18 +217,20 @@ const steering = {
 const reminderLabel = "Post-compaction task mode reminder";
 const reminderText = `[SYSTEM: ${reminderLabel}]\n\nPrivate fixture\n\n[/SYSTEM]`;
 const reminderBlocks = [{ type: "text", text: reminderText }];
-const reminderMeta = { label: reminderLabel };
+const reminderMeta = [{ label: reminderLabel }];
 
 // The D replay parity test uses the fixture template Context: {{ message }}.
 const followUpLabel = "Follow-up from parent";
 const followUpBody = "Follow-up details";
 const followUpText = `[SYSTEM: Follow-up question from parent task (qid=1)]\n\nContext: ${followUpBody}\n\n[/SYSTEM]`;
-const followUpMeta = {
-  label: followUpLabel,
-  vars: { message: followUpBody },
-  bodyVar: "message",
-  bodyMarkdown: true,
-};
+const followUpMeta = [
+  {
+    label: followUpLabel,
+    vars: { message: followUpBody },
+    bodyVar: "message",
+    bodyMarkdown: true,
+  },
+];
 
 const plainOutline = { text: "", label: "", label_is_preview: false };
 const reminderOutline = {
@@ -286,7 +288,7 @@ const normalizationCases = [
   },
   {
     name: "preserves legacy meta on a post-compaction reminder",
-    fields: { meta: { codex: true }, content: reminderBlocks },
+    fields: { meta: [{ codex: true }], content: reminderBlocks },
     expected: plainOutline,
   },
   {
@@ -345,11 +347,13 @@ const receiptCases = [
         ...receipt,
         unconfirmedUserEvent: {
           ...receiptEvent,
-          meta: {
-            label: "Submitted command",
-            bodyVar: "body",
-            vars: { body: "submitted details" },
-          },
+          meta: [
+            {
+              label: "Submitted command",
+              bodyVar: "body",
+              vars: { body: "submitted details" },
+            },
+          ],
         },
       },
       {
@@ -379,7 +383,7 @@ const receiptCases = [
         ...receipt,
         unconfirmedUserEvent: {
           ...receiptEvent,
-          meta: { label: "Steering command" },
+          meta: [{ label: "Steering command" }],
         },
       },
       steering,
@@ -488,11 +492,13 @@ const userTextEvents: AgnosticEvent[] = [
     item_type: "user_message",
     item_id: "body",
     content: [{ type: "text", text: "internal template" }],
-    meta: {
-      label: "With body",
-      bodyVar: "body",
-      vars: { body: "  input\ntext " },
-    },
+    meta: [
+      {
+        label: "With body",
+        bodyVar: "body",
+        vars: { body: "  input\ntext " },
+      },
+    ],
     is_synthetic: true,
   },
   {
@@ -500,11 +506,13 @@ const userTextEvents: AgnosticEvent[] = [
     item_type: "user_message",
     item_id: "label",
     content: [{ type: "text", text: "internal template" }],
-    meta: {
-      label: "  Label only\n",
-      bodyVar: "body",
-      vars: { body: "\uFEFF\t" },
-    },
+    meta: [
+      {
+        label: "  Label only\n",
+        bodyVar: "body",
+        vars: { body: "\uFEFF\t" },
+      },
+    ],
     is_steering: true,
     is_synthetic: true,
   },

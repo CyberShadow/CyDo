@@ -93,7 +93,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent, ResourceLiveState;
-import cydo.protocol : KillScope;
+import cydo.protocol : CydoMeta, KillScope;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, DraftUpdatedMessage, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope, FailedQuestionResult,
@@ -461,7 +461,7 @@ unittest
 			taskProducesCommitOutput: (string project, string taskType) => false,
 			outputPath: (const TaskData*) => "",
 			taskSystemPromptForMessage: (const TaskData*, const(TaskTypeDef)*, Nullable!string) => "",
-			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => CydoMeta.init,
 			systemKeyword: () => app.config.system_keyword,
 			broadcastTaskCreated: (TaskCreatedMessage) {},
 			broadcastFocusHint: (int, int) {},
@@ -472,12 +472,12 @@ unittest
 				return write(fixture.session);
 			},
 			sendTaskMessage: (int id, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-				const(ContentBlock)[] echo, string meta, string nonce, void delegate(TaskData*) commit) {
+				const(ContentBlock)[] echo, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				app.tasks[id].acceptTurn(claim);
 				return resolve(SubmissionOutcome());
 			},
 			sendPreparedKnownSystemMessage: (int id, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-				string meta, string nonce, void delegate(TaskData*) commit) {
+				const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				assert(false, "Unexpected mailbox wake message");
 				return resolve(SubmissionOutcome());
 			},

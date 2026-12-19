@@ -95,7 +95,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : TaskStateMessage;
+import cydo.protocol : CydoMeta, TaskStateMessage;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, ModelChoice, ProjectTaskTypesListMessage, TaskCreatedMessage, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -212,7 +212,6 @@ unittest
 unittest
 {
 	import cydo.foundation.system.framing : ParsedSystemFraming, tryParseSystemFraming;
-	import cydo.protocol : CydoMeta;
 	import cydo.protocol.user_event : UserEventInput;
 	import std.string : strip;
 
@@ -272,7 +271,7 @@ unittest
 				text: JSONFragment(toJson(preview.first_message.text)));
 			auto replayMeta = app.systemMessageNormalizer.replayMetaJson(event, task.tid);
 			assert(replayMeta !is null);
-			assert(jsonParse!CydoMeta(replayMeta).vars.get("task_description", "") == description);
+			assert(jsonParse!(CydoMeta[])(replayMeta)[0].vars.get("task_description", "") == description);
 		}
 		else
 			assert(framing.body.strip == description, framing.body);
@@ -1800,14 +1799,14 @@ unittest
 			taskProducesCommitOutput: (string project, string taskType) => false,
 			outputPath: (const TaskData* task) => app.taskPathResolver.outputPath(task),
 			taskSystemPromptForMessage: &app.taskPrompts.taskSystemPromptForMessage,
-			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => CydoMeta.init,
 			systemKeyword: () => "SYSTEM",
 			broadcastTaskCreated: (TaskCreatedMessage message) {},
 			broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 			broadcastFocusHint: (int fromTid, int toTid) {},
 			wakeSession: &app.wakeWorkflowTask,
 			sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-				const(ContentBlock)[] echo, string meta, string nonce, void delegate(TaskData*) commit) =>
+				const(ContentBlock)[] echo, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) =>
 				app.sendTaskMessage(tid, target, claim, content, echo, meta, nonce, acceptedSubmissionMutation: commit),
 			persistAddTaskDep: &app.persistence.addTaskDep,
 			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange notification) {

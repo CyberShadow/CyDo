@@ -190,7 +190,7 @@ export interface DisplayMessage {
   ts?: number;
   /** Metadata for system-generated user messages. Present only for messages
    *  sent by CyDo on behalf of the user (prompt templates, nudges). */
-  cydoMeta?: CydoMeta;
+  cydoMetas?: CydoMeta[];
   diagnostic?: {
     severity: TaskDiagnosticEvent["severity"];
     subject: string;

@@ -48,8 +48,8 @@ export function isOutlineWhitespaceOnly(text: string): boolean {
 }
 
 export function outlineUserBody(msg: DisplayMessage): string {
-  return msg.cydoMeta
-    ? canonicalUserTextFromContentAndMeta(undefined, msg.cydoMeta)
+  return msg.cydoMetas
+    ? canonicalUserTextFromContentAndMeta(undefined, msg.cydoMetas)
     : canonicalUserTextFromDisplayMessage(msg);
 }
 
@@ -107,7 +107,7 @@ export function conversationOutline({
       )
         continue;
 
-      const cydoLabel = msg.cydoMeta?.label;
+      const cydoLabel = msg.cydoMetas?.[0]?.label;
       const body = outlineUserBody(msg);
       const labelIsPreview = !!cydoLabel && isOutlineWhitespaceOnly(body);
       entries.push({

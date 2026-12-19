@@ -26,10 +26,10 @@ struct SystemMessageNormalizerHost
 	string delegate(string templateName, string projectPath) loadTemplateText;
 }
 
-string buildCydoMeta(string label, string[string] vars = null,
+CydoMeta buildCydoMeta(string label, string[string] vars = null,
 	string bodyVar = null, bool bodyMarkdown = false, CydoMetaSeverity severity = CydoMetaSeverity.none)
 {
-	return toJson(CydoMeta(label, vars, bodyVar, bodyMarkdown, severity));
+	return CydoMeta(label, vars, bodyVar, bodyMarkdown, severity);
 }
 
 class SystemMessageNormalizer
@@ -44,7 +44,7 @@ public:
 		host_ = host;
 	}
 
-	string buildKnownSystemMessageMeta(KnownSystemMessageKind kind,
+	CydoMeta buildKnownSystemMessageMeta(KnownSystemMessageKind kind,
 		string subject = null, string[string] vars = null, string bodyVar = null)
 	{
 		auto resolvedSubject = subject.length > 0 ? subject : systemMessageSubject(kind);
@@ -68,7 +68,7 @@ public:
 			event.item_type != "user_message")
 			return null;
 		auto meta = normalizedMeta(tid, messageText(event));
-		return meta.isNull ? null : toJson(meta.get);
+		return meta.isNull ? null : toJson([meta.get]);
 	}
 
 private:
@@ -256,10 +256,10 @@ unittest
 	{
 		auto user = body ~ `,"item_type":"user_message","input":{"meta":{"label":"decoy"}},"type":` ~ type ~ "}";
 		auto normalized = normalizer.normalizeKnownSystemMessageMeta(user);
-		assert(translatedEventHead(normalized).meta.json == normalizer.buildKnownSystemMessageMeta(kind));
+		assert(translatedEventHead(normalized).meta.json == toJson([normalizer.buildKnownSystemMessageMeta(kind)]));
 	}
 
-	auto withMeta = body ~ `,"item_type":"user_message","meta":{"label":"existing"},"type":"item/started"}`;
+	auto withMeta = body ~ `,"item_type":"user_message","meta":[{"label":"existing"}],"type":"item/started"}`;
 	assert(normalizer.normalizeKnownSystemMessageMeta(withMeta) == withMeta);
 	assertThrown!AssertError(normalizer.normalizeKnownSystemMessageMeta(withMeta[0 .. $ - 1]));
 }
@@ -286,10 +286,9 @@ unittest
 	auto quoted = toJson(reminder);
 	auto blocks = `[{"type":"text","text":` ~ quoted ~ "}]";
 	auto label = systemMessageSubject(reminderKind);
-	auto reminderMeta = toJson(CydoMeta(label));
+	auto reminderMeta = toJson([CydoMeta(label)]);
 	enum followUpLabel = "Follow-up from parent";
-	auto followUpMeta = toJson(CydoMeta(followUpLabel, ["message": "Follow-up details"], "message", true));
-	enum legacyMeta = `{"codex":true}`;
+	auto followUpMeta = toJson([CydoMeta(followUpLabel, ["message": "Follow-up details"], "message", true)]);
 	enum header = `{"type":"item/started","item_type":"user_message",`;
 
 	struct Case
@@ -300,7 +299,6 @@ unittest
 
 	foreach (test; [
 		Case(`"meta":null,"content":` ~ blocks, null, reminder),
-		Case(`"meta":` ~ legacyMeta ~ `,"content":` ~ blocks, null, null),
 		Case(`"meta":` ~ followUpMeta ~ `,"content":` ~ blocks, null, "Follow-up details", followUpLabel),
 		Case(`"text":` ~ quoted, reminderMeta, label, label, true),
 		Case(`"pending":true,"text":` ~ quoted),
@@ -311,7 +309,7 @@ unittest
 		Case(`"content":` ~ blocks, reminderMeta, label, label, true),
 		Case(`"message":{"content":` ~ blocks ~ "}", reminderMeta, label, label, true),
 		Case(`"text":"Plain text","content":` ~ blocks, null, reminder),
-		Case(`"text":` ~ toJson(followUp), toJson(CydoMeta(followUpLabel)), followUpLabel, followUpLabel, true, true),
+		Case(`"text":` ~ toJson(followUp), toJson([CydoMeta(followUpLabel)]), followUpLabel, followUpLabel, true, true),
 	])
 	{
 		hasTemplate = !test.missingTemplate;

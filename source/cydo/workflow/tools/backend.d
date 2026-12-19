@@ -35,7 +35,7 @@ import cydo.domain.policy.permissions : PermissionDecision, PermissionEscalation
 	PermissionSettings, ToolCallDecision, ToolCallRuling, evaluatePermissionPolicy,
 	makePermissionAllowJson, makePermissionDenyJson;
 import cydo.workflow.sessions.condition_waits : ConditionWaits, conditionCheckExit, conditionCodeBlock;
-import cydo.protocol : ConditionCheck, ConditionCheckOutcome;
+import cydo.protocol : CydoMeta, ConditionCheck, ConditionCheckOutcome;
 import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, DjinjaTemplate, OutputType, TaskTypeDef,
 	UserEntryPointDef, SingletonDef, WorktreeMode, waitUntilAllowed, byName, creatableEntryPointsOf, isInteractive, singletonsOfferedTo,
 	loadProjectMemory, renderContinuationPrompt, renderPrompt, resolveAgent,
@@ -145,7 +145,7 @@ struct WorkflowToolsHost
 	string delegate(const TaskData* task, const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) taskSystemPromptForMessage;
 	string delegate(string relativePath, string projectPath,
 		string[string] vars) readPromptFile;
-	string delegate(KnownSystemMessageKind kind, string subject,
+	CydoMeta delegate(KnownSystemMessageKind kind, string subject,
 		string[string] vars, string bodyVar) buildKnownSystemMessageMeta;
 	string delegate() systemKeyword;
 
@@ -163,7 +163,7 @@ struct WorkflowToolsHost
 	/// it recorded as aborted was accepted. Fulfilled at once for the others.
 	Promise!void delegate(int tid, AgentSession target, string correction) correctAbortedToolCall;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-		const(ContentBlock)[] broadcastContent, string cydoMeta,
+		const(ContentBlock)[] broadcastContent, const(CydoMeta)[] cydoMeta,
 		string nonce, void delegate(TaskData*) commit) sendTaskMessage;
 	void delegate(int tid, TaskReloadReason reason) emitTaskReload;
 	void delegate(int tid, string subject,
@@ -186,7 +186,7 @@ struct WorkflowToolsHost
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind, string body)
 		sendKnownSystemMessage;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
-		string cydoMeta, string nonce, void delegate(TaskData*) commit) sendPreparedKnownSystemMessage;
+		const(CydoMeta)[] cydoMeta, string nonce, void delegate(TaskData*) commit) sendPreparedKnownSystemMessage;
 
 	void delegate(int parentTid, int childTid, ulong batchId, size_t ordinal) persistAddTaskDep;
 	void delegate(ulong batchId, int oldTid, int newTid) persistReplaceTaskDepChild;
@@ -293,7 +293,7 @@ unittest
 		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
 		taskSystemPromptForMessage: (const TaskData* task, const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath, string[string] vars) => "",
-		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",
+		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => CydoMeta.init,
 		systemKeyword: () => "SYSTEM",
 		taskDir: (int tid, string workspace, string projectPath) => buildPath(root, "tasks", tid.to!string),
 		outputPath: (const TaskData* td) => buildPath(root, "tasks", td.tid.to!string, "output.md"),
@@ -307,7 +307,7 @@ unittest
 				tasks[tid].status = TaskStatus.active;
 			return tid == 2 ? reject!(void, Exception)(new TaskWakeFailed(new Exception("simulated child session startup failure"))) : resolve().then(() => write(null));
 		},
-		sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent, string cydoMeta, string nonce, void delegate(TaskData*) commit) {
+		sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent, const(CydoMeta)[] cydoMeta, string nonce, void delegate(TaskData*) commit) {
 			assert(tid == 3);
 			if (commit !is null) commit(&tasks[tid]);
 			tasks[tid].acceptTurn(claim);
@@ -619,7 +619,7 @@ public:
 						taskPromptMsgSubject,
 						["task_description": prompt], "task_description");
 					submitInitialTaskMessage(childTid, KnownSystemMessageKind.taskPrompt,
-						renderedPrompt, taskPromptMsgSubject, subtaskMeta, (Exception e) {
+						renderedPrompt, taskPromptMsgSubject, [subtaskMeta], (Exception e) {
 							auto failed = requireTask(childTid,
 								"Created child task must exist when launch fails");
 							if (failed.status != TaskStatus.failed)
@@ -2392,7 +2392,7 @@ public:
 			auto msg = wrapKnownSystemMessage(host_.systemKeyword(), kind, body);
 			auto outputsMeta = host_.buildKnownSystemMessageMeta(kind, null, null, null);
 			return host_.sendTaskMessage(tid, target, claim, [ContentBlock("text", msg)], null,
-				outputsMeta, null, null);
+				[outputsMeta], null, null);
 		}).then((SubmissionOutcome outcome) {
 			scope(success)
 				if (owner is null || host_.sessionForTask(tid) is owner)
@@ -2474,7 +2474,7 @@ public:
 			reminderSubject,
 			["question": question], "question");
 		observeSubmission(tid, claim, host_.sendTaskMessage(tid, target, claim, [ContentBlock("text", reminder)],
-			null, askReminderMeta, null, null), &failReminder, {});
+			null, [askReminderMeta], null, null), &failReminder, {});
 		return true;
 	}
 
@@ -2751,7 +2751,7 @@ private:
 	}
 
 	package(cydo) void submitInitialTaskMessage(int tid, KnownSystemMessageKind kind, string prompt,
-		string subject, string meta, void delegate(Exception) failed,
+		string subject, const(CydoMeta)[] meta, void delegate(Exception) failed,
 		void delegate(AgentSession) accepted = null,
 		Promise!void delegate(AgentSession) beforeSubmit = null,
 		void delegate() wakeCancelled = null)
@@ -3231,14 +3231,15 @@ public:
 			settleDelivery = deliveryAttempt(tid, drained, target, td.mailboxTerminalGeneration);
 			ContentBlock[] blocks;
 			string[] nonces;
-			string firstMeta;
+			CydoMeta[] firstMeta;
 			int[] questionAskers;
 			foreach (event; drained)
 			{
 				if (!deliverable(tid, event))
 					assert(false, "Drained mailbox event is no longer deliverable");
 				KnownSystemMessageKind kind;
-				string body, subject, meta, nonce;
+				string body, subject, nonce;
+				CydoMeta meta;
 				final switch (event.kind)
 				{
 				case MailboxEvent.Kind.batch:
@@ -3295,7 +3296,7 @@ public:
 						questions_[event.qid].askerTid, event.qid, body)
 					: wrapKnownSystemMessage(host_.systemKeyword(), kind, body, subject);
 				blocks ~= ContentBlock("text", wrapped);
-				if (firstMeta.length == 0) firstMeta = meta;
+				if (firstMeta.length == 0) firstMeta = [meta];
 				nonces ~= nonce;
 			}
 			foreach (askerTid; questionAskers)
@@ -3696,7 +3697,7 @@ private:
 				activate();
 				host_.emitTaskReload(id, TaskReloadReason.continuation);
 				submitInitialTaskMessage(id, KnownSystemMessageKind.modeSwitch,
-					renderedContinuationPrompt, modeSwitchMsgSubject, contMeta,
+					renderedContinuationPrompt, modeSwitchMsgSubject, [contMeta],
 					(Exception e) { failContinuation(id, "Continuation failed", e.msg, true); },
 					(AgentSession target) { sendPendingChildAnswerReminder(id, target); },
 					beforeSubmit, {
@@ -3771,7 +3772,7 @@ private:
 				["task_description": successorPrompt],
 				"task_description");
 			submitInitialTaskMessage(childTid, KnownSystemMessageKind.handoff,
-				renderedSuccessorPrompt, handoffMsgSubject, handoffMeta,
+				renderedSuccessorPrompt, handoffMsgSubject, [handoffMeta],
 				(Exception e) { failContinuation(childTid, "Handoff failed", e.msg); });
 
 			BatchHandle owner;
@@ -3901,7 +3902,7 @@ import std.typecons : Nullable;
 		readPromptFile: (string relativePath, string projectPath,
 			string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
-			string subject, string[string] vars, string bodyVar) => "{}",
+			string subject, string[string] vars, string bodyVar) => CydoMeta.init,
 		systemKeyword: () => "SYSTEM",
 		taskDir: (int tid, string workspace, string projectPath) => buildPath(taskRoot,
 			"tasks", tid.to!string),
@@ -3935,7 +3936,7 @@ import std.typecons : Nullable;
 		},
 
 		sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-			const(ContentBlock)[] broadcastContent, string cydoMeta, string nonce, void delegate(TaskData*) commit) {
+			const(ContentBlock)[] broadcastContent, const(CydoMeta)[] cydoMeta, string nonce, void delegate(TaskData*) commit) {
 			assert(tid == 3,
 				"startup failure should prevent sending the subtask prompt");
 			if (commit !is null) commit(&tasks[tid]);
@@ -3957,7 +3958,7 @@ import std.typecons : Nullable;
 			return resolve(SubmissionOutcome());
 		},
 		sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
-			string cydoMeta, string nonce, void delegate(TaskData*) commit) {
+			const(CydoMeta)[] cydoMeta, string nonce, void delegate(TaskData*) commit) {
 			assert(0, "results must reach the parent through its awaiting Task call, not a system message");
 			return resolve(SubmissionOutcome());
 		},
@@ -4306,7 +4307,7 @@ version (unittest)
 				},
 				buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
 					string subject, string[string] vars,
-					string bodyVar) => "{}",
+					string bodyVar) => CydoMeta.init,
 				taskDir: (int tid, string workspace, string projectPath) => "",
 				outputPath: (const TaskData* task) => "",
 				worktreePath: (const TaskData* task) => "",
@@ -4333,7 +4334,7 @@ version (unittest)
 
 				sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
 					const(ContentBlock)[] broadcastContent,
-					string cydoMeta, string nonce, void delegate(TaskData*) commit) {
+					const(CydoMeta)[] cydoMeta, string nonce, void delegate(TaskData*) commit) {
 					sendCalls++;
 					if (sendFailure.length > 0)
 						return resolve(SubmissionOutcome(new Exception(sendFailure)));
@@ -4405,7 +4406,7 @@ version (unittest)
 					return resolve(SubmissionOutcome());
 				},
 				sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
-					const(ContentBlock)[] blocks, string cydoMeta, string nonce, void delegate(TaskData*) commit) {
+					const(ContentBlock)[] blocks, const(CydoMeta)[] cydoMeta, string nonce, void delegate(TaskData*) commit) {
 					sendCalls++;
 					sentTids ~= tid;
 					foreach (block; blocks) sentBodies ~= block.text;
@@ -5314,7 +5315,7 @@ unittest
 		};
 		string[] prompts;
 		b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-			const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) {
+			const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			assert(tid == 1 && content.length == 1);
 			prompts ~= content[0].text;
 			if (commit !is null) commit(&f.tasks[tid]);
@@ -6299,7 +6300,7 @@ unittest
 		int[] offeredTids;
 		int activations;
 		b.host_.sendPreparedKnownSystemMessage =
-			(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+			(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				offeredTids ~= tid;
 				assert(blocks.length == 1, caseName);
 				offeredBody = blocks[0].text;
@@ -7151,7 +7152,7 @@ unittest
 		assert(f.focusHints == [[2, 1]]);
 		auto submission = new Promise!SubmissionOutcome;
 		b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-			const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) {
+			const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			f.sendCalls++;
 			return submission;
 		};
@@ -8107,7 +8108,7 @@ unittest
 	b.host_.assignWorktree = &allocator.assign;
 	int[] sent;
 	b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-		const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) {
+		const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			sent ~= tid;
 			if (commit !is null) commit(&f.tasks[tid]);
 			f.tasks[tid].acceptTurn(claim);
@@ -8208,7 +8209,7 @@ unittest
 		}
 		if (failure == Failure.submission || failure == Failure.commit || failure == Failure.persist)
 			b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-				const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) {
+				const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				if (tid == 3)
 				{
 					if (commit !is null) commit(&f.tasks[tid]);
@@ -10423,7 +10424,7 @@ unittest
 			};
 		if (failure == Failure.sendException)
 			b.host_.sendPreparedKnownSystemMessage =
-				delegate Promise!SubmissionOutcome(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+				delegate Promise!SubmissionOutcome(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 					throw error;
 				};
 		f.tasks[1].closeTurnForTest();
@@ -10485,7 +10486,7 @@ unittest
 		{
 		case Failure.publication:
 			b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-				const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) =>
+				const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) =>
 				reject!SubmissionOutcome(error);
 			break;
 		case Failure.persist:
@@ -10736,7 +10737,7 @@ unittest
 	auto b = f.makeBackend();
 	string[] reminders;
 	b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-		const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) {
+		const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 		assert(tid == 1 && content.length == 1);
 		reminders ~= content[0].text;
 		if (commit !is null) commit(&f.tasks[tid]);
@@ -10811,7 +10812,7 @@ unittest
 	string[] prompts;
 	auto receipt = new Promise!SubmissionOutcome;
 	b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-		const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) {
+		const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 		assert(tid == 1 && target is session && content.length == 1);
 		prompts ~= content[0].text;
 		if (commit !is null)
@@ -11321,7 +11322,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
 			systemKeyword: () => "SYSTEM"));
 		string subject;
-		string liveMeta;
+		CydoMeta liveMeta;
 		b.host_.buildKnownSystemMessageMeta = (KnownSystemMessageKind kind, string label,
 			string[string] vars, string bodyVar) {
 			assert(kind == KnownSystemMessageKind.modeSwitch);
@@ -11333,7 +11334,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		b.host_.correctAbortedToolCall = (int correctedTid, AgentSession target, string correction) => resolve();
 		string[] messages;
 		b.host_.sendTaskMessage = (int sentTid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-			const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) {
+			const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			assert(sentTid == tid && content.length == 1);
 			messages ~= content[0].text;
 			if (commit !is null) commit(&f.tasks[sentTid]);
@@ -11363,7 +11364,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		assert(messages[0].canFind("Continue from where you left off."));
 		auto replay = normalizer.normalizeKnownSystemMessageMeta(
 			toJson(ItemStartedEvent(item_type: "user_message", text: messages[0])), tid);
-		assert(replay.canFind(`"meta":` ~ liveMeta));
+		assert(replay.canFind(`"meta":` ~ toJson([liveMeta])));
 		KnownSystemMessageMatch match;
 		assert(tryKnownSystemMessageMatch(subject, match));
 		assert(match.kind == KnownSystemMessageKind.modeSwitch);
@@ -11487,7 +11488,7 @@ unittest
 		return resolve().then(() => write(bound));
 	};
 	backend.host_.sendPreparedKnownSystemMessage =
-		(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+		(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			assert(tid == 2 && blocks.length == 1);
 			recipients ~= target;
 			bodies ~= blocks[0].text;
@@ -11882,7 +11883,7 @@ private final class GatedTaskWorktreeFixture
 		backend.host_.broadcastTaskCreated = (TaskCreatedMessage message) { created ~= message.tid; };
 		backend.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim,
 			const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent,
-			string meta, string nonce, void delegate(TaskData*) commit) {
+			const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			submitted ~= tid;
 			prompts ~= content[0].text;
 			if (commit !is null) commit(&batch.tasks[tid]);
@@ -13484,7 +13485,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		b.host_.wakeSession = (int tid, TaskWakeWrite write) =>
 			tid == t ? runner.wakeSession(tid, write) : fixtureWake(tid, write);
 		b.host_.sendPreparedKnownSystemMessage = (int tid, AgentSession target, TurnClaim claim,
-			const(ContentBlock)[] content, string meta, string nonce, void delegate(TaskData*) commit) {
+			const(ContentBlock)[] content, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			assert(runner.sessionForTask(tid) is target);
 			f.sentTids ~= tid;
 			foreach (block; content)
@@ -13603,7 +13604,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 				{
 					b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim,
 						const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent,
-						string meta, string nonce, void delegate(TaskData*) commit) {
+						const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 						assert(tid == t && target is originalSession && content.length == 1 && commit is null);
 						reminders ~= content[0].text;
 						task.acceptTurn(claim);
@@ -13770,7 +13771,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			b.host_.settleClaim = &runner.settleClaim;
 			auto refused = new Promise!SubmissionOutcome;
 			b.host_.sendPreparedKnownSystemMessage = (int tid, AgentSession target, TurnClaim claim,
-				const(ContentBlock)[] content, string meta, string nonce, void delegate(TaskData*) commit) => refused;
+				const(ContentBlock)[] content, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) => refused;
 			b.handleAsk("5", new RecordingEnricher, "park this question", t, new ToolCallCancellation).ignoreResult();
 			drainNextTicks();
 			assert(task.turns.busy && !task.turns.turnOpen);
@@ -14086,7 +14087,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		{
 			b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim,
 				const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent,
-				string meta, string nonce, void delegate(TaskData*) commit) {
+				const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				assert(tid == t && target is originalSession && content.length == 1 && commit is null);
 				reminders ~= content[0].text;
 				task.acceptTurn(claim);
@@ -15442,7 +15443,7 @@ unittest
 		b.host_.wakeSession = (int tid, TaskWakeWrite write) =>
 			tid == root ? runner.wakeSession(tid, write) : fixtureWake(tid, write);
 		b.host_.sendPreparedKnownSystemMessage = (int tid, AgentSession target, TurnClaim claim,
-			const(ContentBlock)[] content, string meta, string nonce, void delegate(TaskData*) commit) {
+			const(ContentBlock)[] content, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			assert(runner.sessionForTask(tid) is target);
 			foreach (block; content)
 				deliveries ~= block.text;
@@ -16091,7 +16092,7 @@ unittest
 			broadcastFocusHint: (int, int) {},
 			broadcastTaskUpdate: (int) {},
 			systemKeyword: () => "SYSTEM",
-			buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar) => "{}",
+			buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar) => CydoMeta.init,
 			readPromptFile: (path, project, vars) => vars["message"],
 			wakeSession: (id, write) => f.runner.wakeSession(id, write),
 			sessionForTask: &f.runner.sessionForTask,
@@ -16102,7 +16103,7 @@ unittest
 				deliveryErrors ~= body;
 			},
 			sendPreparedKnownSystemMessage: (int id, AgentSession target, TurnClaim claim,
-				const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+				const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				if (failure == "native enqueue")
 				{
 					f.task.acceptSubmission(claim);

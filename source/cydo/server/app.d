@@ -96,7 +96,7 @@ import cydo.workflow.usage.service : PlanUsageService;
 import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, TaskAgentCheck, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : TaskStateMessage;
+import cydo.protocol : CydoMeta, TaskStateMessage;
 import cydo.protocol : KillScope;
 import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, GitCommitSubjectsRequest, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, ImportUnavailableReason;
 import cydo.server.attention_feed : publishTaskAttention;
@@ -755,7 +755,7 @@ class App
 					TranslatedEvent(toJson(event), null, AbsTime(Clock.currStdTime)));
 			},
 			sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-				const(ContentBlock)[] broadcastContent, string cydoMeta, string nonce, void delegate(TaskData*) commit) {
+				const(ContentBlock)[] broadcastContent, const(CydoMeta)[] cydoMeta, string nonce, void delegate(TaskData*) commit) {
 				return sendTaskMessage(tid, target, claim, content, broadcastContent, cydoMeta, nonce,
 					acceptedSubmissionMutation: commit);
 			},
@@ -783,7 +783,7 @@ class App
 			sendKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind, string body) =>
 				sendKnownSystemMessage(tid, target, claim, kind, body),
 			sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
-				string cydoMeta, string nonce, void delegate(TaskData*) commit) =>
+				const(CydoMeta)[] cydoMeta, string nonce, void delegate(TaskData*) commit) =>
 				sendPreparedKnownSystemMessage(tid, target, claim, blocks, cydoMeta, nonce, commit: commit),
 			persistAddTaskDep: &persistence.addTaskDep,
 			persistReplaceTaskDepChild: &persistence.replaceTaskDepChild,
@@ -2346,7 +2346,7 @@ class App
 	/// `content`.  Use this when the agent receives a rendered prompt template
 	/// but the UI should display the user's original text.
 	package(cydo.server) Promise!SubmissionOutcome sendTaskMessage(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
+		const(ContentBlock)[] broadcastContent = null, const(CydoMeta)[] cydoMeta = null,
 		string nonce = null, bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
@@ -2362,7 +2362,7 @@ class App
 	/// System messages are ordinary prepared messages with a stable wrapper format
 	/// and CyDo metadata for collapsed rendering.
 	package(cydo.server) Promise!SubmissionOutcome sendPreparedTaskMessage(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
-		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
+		const(ContentBlock)[] broadcastContent = null, const(CydoMeta)[] cydoMeta = null,
 		string nonce = null,
 		bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
@@ -3276,7 +3276,7 @@ class App
 		auto msg = wrapKnownSystemMessage(config.system_keyword, kind, body);
 		auto meta = systemMessageNormalizer.buildKnownSystemMessageMeta(kind);
 		return sendPreparedKnownSystemMessage(tid, target, claim, [ContentBlock("text", msg)],
-			meta, null, source, cancelsPendingWait: cancelsPendingWait);
+			[meta], null, source, cancelsPendingWait: cancelsPendingWait);
 	}
 
 	package(cydo.server) bool activateRunningTurn(int tid, bool resumeWait)
@@ -3291,7 +3291,7 @@ class App
 	}
 
 	package(cydo.server) Promise!SubmissionOutcome sendPreparedKnownSystemMessage(int tid, AgentSession target, TurnClaim claim,
-		const(ContentBlock)[] blocks, string cydoMeta, string nonce,
+		const(ContentBlock)[] blocks, const(CydoMeta)[] cydoMeta, string nonce,
 		MessageSource source = MessageSource.harness, void delegate(TaskData*) commit = null, bool cancelsPendingWait = true)
 	{
 		if (source == MessageSource.harness && !tasks[tid].firstSubmissionAccepted)

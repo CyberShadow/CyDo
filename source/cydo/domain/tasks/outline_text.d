@@ -69,13 +69,13 @@ OutlineUserBody selectOutlineUser(ref const UserEventInput event, JSONFragment m
 		string type, text;
 	}
 
-	auto fields = jsonParse!(Nullable!OutlineUserMeta)(meta.json is null ? "null" : meta.json);
+	auto fields = jsonParse!(Nullable!(OutlineUserMeta[]))(meta.json is null ? "null" : meta.json);
 	TextPrefix prefix;
 	string label;
 	bool hasBody;
 	if (!fields.isNull)
 	{
-		const data = fields.get;
+		const data = fields.get[0];
 		label = data.label;
 		if (data.bodyVar.length)
 		{

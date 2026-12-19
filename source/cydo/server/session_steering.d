@@ -26,7 +26,7 @@ import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, systemMessagePrefix, wrapKnownSystemMessage;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher;
 import cydo.server.task_resume : resumeBrowserTask;
-import cydo.protocol : CompactOperation, CompactionMechanism, ContentBlock, DeniedCall, ErrorMessage, ErrorOperation,
+import cydo.protocol : CydoMeta, CompactOperation, CompactionMechanism, ContentBlock, DeniedCall, ErrorMessage, ErrorOperation,
 	KillScope, RetryCommandInput, TaskStatus, TranslatedEvent,
 	UserMessageConsumedEvent, WsMessage, WsRequestType;
 import cydo.runtime.config : CydoConfig;
@@ -125,14 +125,14 @@ struct SessionSteeringHost
 	TaskSessionRunner delegate() taskSessionRunner;
 	HistoryEventPipeline delegate() historyPipeline;
 	const(TaskTypeDef)[] delegate(string projectPath) taskTypesForProject;
-	string delegate(KnownSystemMessageKind kind) buildKnownSystemMessageMeta;
+	CydoMeta delegate(KnownSystemMessageKind kind) buildKnownSystemMessageMeta;
 	void delegate(Client ws, Data payload) sendTo;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, string body) sendWaitCancellation;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
 		KnownSystemMessageKind kind, string body, MessageSource source) sendKnownSystemMessage;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim,
-		const(ContentBlock)[] content, string cydoMeta, string nonce, Agent compactAgent,
+		const(ContentBlock)[] content, const(CydoMeta)[] cydoMeta, string nonce, Agent compactAgent,
 		PreparedMessageDispatch dispatch, void delegate(TaskData*) acceptedSubmissionMutation,
 		MessageSource source) sendPreparedTaskMessage;
 	TaskHistoryResolution delegate(int tid) resolveTaskHistory;
@@ -530,7 +530,7 @@ final class SessionSteering
 		auto reminderMeta = host.buildKnownSystemMessageMeta(
 			KnownSystemMessageKind.postCompactionTaskModeReminder);
 		auto submission = host.sendPreparedTaskMessage(tid, target, claim, [ContentBlock("text", reminder)],
-			reminderMeta, nonce, null, PreparedMessageDispatch.activeTurnOnly, null, MessageSource.harness);
+			[reminderMeta], nonce, null, PreparedMessageDispatch.activeTurnOnly, null, MessageSource.harness);
 		submission.then((SubmissionOutcome outcome) {
 				scope(success) host.taskSessionRunner().settleClaim(tid, claim, outcome);
 				auto e = outcome.rejection;
@@ -743,7 +743,7 @@ unittest
 		taskTypesForProject: delegate const(TaskTypeDef)[](string) {
 			assert(false, "Skipped reminder started prompt preparation");
 		},
-		buildKnownSystemMessageMeta: delegate string(KnownSystemMessageKind) {
+		buildKnownSystemMessageMeta: delegate CydoMeta(KnownSystemMessageKind) {
 			assert(false, "Skipped reminder built system message metadata");
 		},
 		sendPreparedTaskMessage: delegate Promise!SubmissionOutcome(Parameters!SendPrepared) {

@@ -357,7 +357,7 @@ it("replaces live messages with the empty replay", async () => {
     item_type: "user_message",
     item_id: "live",
     content: [{ type: "text", text: "Live prompt" }],
-    meta: { label: "Live label" },
+    meta: [{ label: "Live label" }],
   } as const;
   socket.receive({
     tid: 1,
@@ -365,7 +365,7 @@ it("replaces live messages with the empty replay", async () => {
     event: { ...event, content: [...event.content] },
   });
   expect(client.tasks.get(1)?.messages).toMatchObject([
-    { cydoMeta: { label: "Live label" } },
+    { cydoMetas: [{ label: "Live label" }] },
   ]);
   const replay = client.reloadHistory(1);
   socket.receive({
@@ -394,7 +394,7 @@ it("matches both the label and body of system user messages", () => {
       id: "system",
       type: "user",
       content: [{ type: "text", text: "body match" }],
-      cydoMeta: { label: "label match" },
+      cydoMetas: [{ label: "label match" }],
     },
     {
       id: "plain",
@@ -485,7 +485,7 @@ it("returns the replay state even when a live message arrives before the next po
     item_type: "user_message",
     item_id: "live-only",
     content: [{ type: "text", text: "Live prompt" }],
-    meta: { label: "Live-only label" },
+    meta: [{ label: "Live-only label" }],
   } as const;
   socket.receive({
     type: "task_updated",
@@ -518,7 +518,7 @@ it("returns the replay state even when a live message arrives before the next po
   await vi.advanceTimersByTimeAsync(25);
   expect((await replayed).messages).toEqual([]);
   expect(client.tasks.get(1)?.messages).toMatchObject([
-    { cydoMeta: { label: "Live-only label" } },
+    { cydoMetas: [{ label: "Live-only label" }] },
   ]);
 });
 
