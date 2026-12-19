@@ -457,6 +457,12 @@ package(cydo.agent) interface AcpWorkerHandler : AcpSessionSink
 	void notifyInputState();
 }
 
+struct AcpSentRequest
+{
+	long id;
+	string raw;
+}
+
 struct AcpReply
 {
 	enum Kind { result, error, lost, protocolError }
@@ -1080,7 +1086,7 @@ class AcpProcess
 		return p;
 	}
 
-	void request(string method, string params, void delegate(AcpReply) onReply)
+	AcpSentRequest request(string method, string params, void delegate(AcpReply) onReply)
 	{
 		enforce(!inputClosed, "Antigravity ACP input is closed");
 		bool provisionalLoad;
@@ -1123,7 +1129,7 @@ class AcpProcess
 			rootOpening_ = true;
 		auto id = nextId_++;
 		pending_[id] = Pending(method, onReply, provisionalLoad, rootOpening, loadSessionId);
-		writeRequest(method, params, SO(id));
+		return AcpSentRequest(id, writeRequest(method, params, SO(id)));
 	}
 
 	void sendNotification(string method, string params)
@@ -1140,13 +1146,15 @@ class AcpProcess
 		sendNotification("session/cancel", toJson(AcpSessionCancelParams(boundId_)));
 	}
 
-	private void writeRequest(string method, string params, SO id = SO.init)
+	private string writeRequest(string method, string params, SO id = SO.init)
 	{
 		JsonRpcRequest req;
 		req.method = method;
 		req.params = jsonParse!SO(params);
 		req.id = id;
-		writeLine_(toJson(req));
+		auto line = toJson(req);
+		writeLine_(line);
+		return line;
 	}
 
 	package(cydo.agent) Promise!void whenExited()
