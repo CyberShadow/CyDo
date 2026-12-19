@@ -1,0 +1,159 @@
+# Antigravity ACP worker internals
+
+- **Version:** Go code references from agy 1.5.23 on Linux x86-64. Steering behavior re-verified on the pinned agy 1.5.31 in task 69161.
+- **Transport:** ACP protocol 1, JSON-RPC 2.0 over stdio NDJSON
+- **Invocation:** `agy acp --stdio --worker`
+
+**Observed** refers to the pinned binary with a local Cloud Code mock. **Code**
+refers to Go symbols, source line mappings and instructions recovered from that
+binary. Paths under `acp/` are relative to `third_party/jetski/cli/`.
+
+## ACP surface
+
+| Direction | Methods or updates | Evidence |
+|:--|:--|:--|
+| Client → worker, connection | `initialize`, `authenticate`, `logout`, `$/cancel_request` | **Code**, `acp/server/server.go:228` dispatcher and `auth_handlers.go:34,99,155`. |
+| Client → worker, session lifecycle | `session/new`, `session/load`, `session/resume`, `session/fork`, `session/list`, `session/close` | **Code**, same dispatcher and `session_handlers.go:92,165,616,974,1015`. Load and resume share the load handler. |
+| Client → worker, turn and settings | `session/prompt`, `session/cancel`, `session/set_model`, `session/set_mode`, `session/set_config_option` | **Code**, same dispatcher, `prompt.go:52`, `session_handlers.go:902`, `config_options.go:55,134`, `modes.go:83`. |
+| Worker → client | `session/update` with `sessionId` and typed `update`; `session/request_permission` is a request with an ID | **Observed**, eight text blocker runs in task 66140, plus the permission traces in task 65925. |
+| Updates | `user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `available_commands_update`, `usage_update`, `session_info_update`, `current_mode_update`, `config_option_update` | **Code**, step/tool projection and metadata senders in `updates.go`, `modes.go` and `config_options.go`. Disassembly (task 66140). |
+
+**Observed**, initialize in eight text blocker runs: prompt capabilities advertise
+images and embedded context, with audio false. Session capabilities advertise
+load, resume, close, list, fork and additional directories. MCP advertises HTTP
+and the blocker exercises stdio. Auth advertises logout and lists
+`oauth-personal`, `oauth-business`, `gemini-api-key` and `agent-platform`.
+Capability `_meta.antigravity` advertises tier and system-prompt append. The
+mock personal-OAuth authenticate reply supplies Free tier metadata. Sixteen
+guessed extension method names returned `-32601` in one prior run in task 65909.
+
+## Turns and delivery
+
+**Code**, `acp/server/prompt.go:132–156`, `acp/session/turn.go:132,199`.
+`promptTurn` acquires a session turn lease, marks user input, sends it to the
+backend at line 147, calls `FinishSteer` at line 154 on the steer path and waits
+for release. `acp/jsonrpc/jsonrpc.go` (`Conn.Run`, PC `0xa6386c0`) starts
+one goroutine per request at line 240. JSON-RPC IDs identify calls.
+
+**Code**, for a running executor, `oneharness/internal/agentexecutor/convertinputs.go`
+routes `handleInput` at line 66 into `scheduleUserCascadeMessageRequest`.
+The running path queues a step through `queueStep` and `Client.SendStep` at
+line 308. `cortex/messages/hub.go:205–217` assigns a message UUID and a hub
+timestamp before storage. `Hub.nextTimestamp` holds a mutex, reads `time.Now()`
+and advances the previous timestamp by at least 1 ns when necessary. It stores
+the timestamp as protobuf seconds and nanoseconds (`hub.go:188–196`, task
+66140's hub disassembly). `FileStore.LoadUndelivered` sorts ascending by
+timestamp (`cortex/messages/store.go:193–194`). The internal pre-invocation
+message delivery hook (`cortex/core/prehooks/message_delivery_hook.go:24`)
+calls `DeliverMessages` (`cortex/utils/message_delivery.go:24`) to receive the
+pending batch and supply steps to the invocation. This internal hook is
+distinct from the customizable command named `PreInvocation`.
+
+**Observed**, a second same-session prompt steers an outstanding turn. The
+predecessor can reply `end_turn` while the MCP operation is still blocked or a
+previous model request is in flight. One held-model and one held-tool run show
+that the steer joins the next request after the previous assistant output or
+tool result. A normal completion racing with a new prompt also yields
+`end_turn`, and usage alone does not distinguish it from handoff. Two fresh
+three-steer bursts consumed input in queue timestamp order and both reordered
+it relative to stdin. Eight prior native bursts reordered in five runs. Handler
+scheduling and backend queue insertion determine the observed order.
+Task 65909 recorded the handoff, task 65925 captured completion races, and
+tasks 66105 and 66140 recorded the reordered bursts.
+
+**Code**, the stream callback calls `MarkOwnInput` at `prompt.go:257`;
+`sendStepUpdatesForGen` tests `IsOwnInput` at `updates.go:286` before
+emitting user text. **Observed**, eight successful text blocker steers
+produced zero live user echoes. In seven message-ID trials, neither
+`params.messageId` nor `params._meta.messageId` propagated to received
+frames, provider contents or brain transcripts. The queue store's UUID is
+worker-generated (task 66131).
+
+A handoff reply follows backend queue insertion. With one steer in flight,
+waiting for each handoff preserves send order in the queue. In task 69161
+all five sequential B, C, D runs preserved that order at the provider and
+in native replay. agy 1.5.31 supplied worker-generated `step-N` assistant
+message IDs. Initialize advertised `turnUsage`, and sampled usage updates
+reported it at `update._meta.antigravity.turnUsage`. The updated mock routed
+MCP calls through `call_mcp_tool` with kind `execute`. The old flat tool name
+`mcp_probe_block` failed tool validation on 1.5.31.
+
+## Handoff timing
+
+| Version | Operation | Observed time | Evidence |
+|:--|:--|:--|:--|
+| 1.5.23 | Steer write to handoff | 1.3–2.4 ms | Held-tool timeline, task 66140 |
+| 1.5.31 | Single steer write to handoff | 3.8–10.7 ms | Five blocked MCP runs, task 69161 |
+| 1.5.31 | Sequential steer write to handoff | 3.1–18.2 ms | Five B, C, D runs, task 69161 |
+| 1.5.31 | Steer write to permission refusal | 0.3–0.9 ms | Five permission runs, task 69161 |
+| 1.5.31 | Cancel to cancelled reply | 5.5–17.4 ms | Post-handoff cancellation runs, task 69161 |
+
+## Permissions and cancellation
+
+**Code**, `AcquireTurn` in `acp/session/turn.go:132` checks session turn and
+interaction state. `session/cancel` goes through `handleSessionCancel`
+in `session_handlers.go:902`. **Observed**, twelve permission-held steers
+failed with `-32603` and left the original permission usable. A retry in the
+same write after Allow succeeded in three runs and failed in nine (task 65925).
+
+**Observed**, stopping immediately after writing a steer yielded two outcomes
+in ten runs. Eight steers settled with cancellation and a late user echo.
+Two were rejected while the original prompt cancelled. The blocked tool
+received MCP cancellation. Stopping after handoff produced clean cancellation
+replies in twelve follow-up runs. In one new held-tool run the cancelled
+steer's pending marker survived and a later prompt drained it into a new model
+request. Cancellation timing affects when persistence and projection occur.
+Task 65925 recorded Stop timing and task 66140 captured the retained queue.
+
+**Observed**, the first prompt after Stop can emit a live user echo. Both
+native text-plus-PNG ID trials echoed only the text. One CyDo stress capture
+showed a `tool_call_update` after the cancelled reply. Its frequency and
+dependence on steering are unknown (image controls in task 66131, late tool
+update in task 66105). In task 69161, all 15 post-handoff
+cancel runs produced exactly one live text-only user chunk before the reply
+to the next prompt, including text plus PNG. None produced a tool update
+after the cancelled reply.
+
+## Storage and replay
+
+**Observed**, each of the eight text blocker profiles stored a conversation
+database at `conversations/<session-id>.db`. Under
+`brain/<session-id>/.system_generated/`, `logs/transcript.jsonl` and
+`logs/transcript_full.jsonl` contain trajectory steps, with a `logs/chunks/`
+directory. The user step has `step_index`, `source`, `type`, `status`,
+`created_at`, and `content`, with media in the prior image run. Model-bound
+input includes `<USER_REQUEST>` and `<ADDITIONAL_METADATA>` wrappers.
+The queue stores `messages/<uuid>.json` with a base64 step payload, plus
+`messages/undelivered/` and `messages/read.json`. In six queue
+traces (text, resource, two bursts, two Stop controls including later
+delivery), pending files exposed queue state in the scratch profile (task 66140).
+
+**Code**, `cortex/trajectory/decorators/transcript_log.go:54,63` logs
+trajectory appends. **Observed**, all three dedicated fresh-worker
+`session/load` traces in 65925 replay turn content before the load reply,
+then command, usage and session-info metadata. Replay puts the steer after
+the preceding tool result or assistant text. It strips the user-text wrappers
+and represents the completed tool call and result together, without a separate
+live-style tool update.
+
+## Command hooks and probing
+
+**Observed**, the Cloud Code experiment `enable-customization-kind-hooks`
+gates command hooks in mock OAuth. The enabled blocker fixture in 65910
+exercised `SessionStart`, `PreInvocation`, `PostInvocation`, `PreToolUse`,
+`PostToolUse`, and `Stop`. A `PreInvocation` hook can return
+`injectSteps` and cause a model-visible user step with a live ACP echo.
+A private `--add-dir` workspace with `.agents/hooks.json` can carry the
+hook while retaining the profile. In two new runs the second command hook
+saw the original prompt in `lastUserInput` and only that user input in the
+transcript, then the model received the native steer. An otherwise matching
+gate-off run produced no hook log. Task 65910 recorded hook discovery and
+injection. Task 66140 recorded when the steer reached the model.
+
+Run the pinned binary from the Nix store with private HOME and app-data
+directories, fixture OAuth, a loopback Cloud Code mock and a blocking stdio MCP
+peer. Compare `acp.jsonl`, `mcp.jsonl`, `requests.jsonl`, the pending queue
+and both transcript variants. The Go function table decoder resolves
+text-relative entries and source line tables and annotates `objdump` calls.
+Task 66140 recorded the comparison, task 65909 mapped the dispatcher, and
+task 65965 recovered the Go symbol and line tables.
