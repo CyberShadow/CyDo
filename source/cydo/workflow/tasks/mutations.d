@@ -501,8 +501,8 @@ public:
 		if (plan.mechanism == HistoryOperationMechanism.jsonl)
 		{
 			if (agent.driver == AgentDriver.claude && !snapshot.hasPartialTail)
-				plan.appendUndo = classifyClaudeUndo(snapshot.content, boundary.anchor,
-					boundary.kind, &agent.forkIdMatchesLine);
+				plan.appendUndo = classifyClaudeUndo(snapshot.content, plan.entry.firstLine,
+					boundary.kind);
 			if (agent.driver == AgentDriver.claude && opens && !plan.appendUndo.append)
 			{
 				plan.refusal = "Undoing this first message requires a running, idle Claude session";
@@ -5246,6 +5246,82 @@ unittest
 		drainNextTicks();
 		assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
 		assert(readText(path) == kept && readText(destination.path) == content);
+	}
+}
+
+@("Claude append undo skips a legacy resume copy of a rewound reply")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import std.file : write;
+	import std.path : buildPath;
+	import std.string : replace;
+
+	enum activeUuid = "10000000-0000-4000-8000-000000000001";
+	enum root = `{"type":"user","uuid":"root","message":{"content":"first"}}` ~ "\n";
+	enum abandoned = `{"type":"user","uuid":"discard","parentUuid":"root","message":{"content":"abandoned"}}` ~ "\n";
+	enum original = `{"type":"assistant","uuid":"original","parentUuid":"discard","timestamp":"2026-11-26T13:12:11.299Z","requestId":"req_old","message":{"id":"msg_shared","content":[{"type":"text","text":"old"}]}}` ~ "\n";
+	enum marker = `{"type":"last-prompt","leafUuid":"root","rewound":true,"cutUuid":"discard"}` ~ "\n";
+	auto copy = original.replace(`"uuid":"original"`, `"uuid":"copy"`);
+	enum prompt = `{"type":"user","uuid":"next","parentUuid":"root","message":{"content":"next prompt"}}` ~ "\n";
+	enum reply = `{"type":"assistant","uuid":"` ~ activeUuid
+		~ `","parentUuid":"next","message":{"id":"msg_shared","content":[{"type":"text","text":"new"}]}}` ~ "\n";
+
+	auto scratch = TestDir("mu");
+	auto path = buildPath(scratch.path, "source.jsonl");
+	write(path, root ~ abandoned ~ original ~ marker ~ copy ~ prompt ~ reply);
+
+	auto task = TaskData(1, "local", scratch.path);
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), "source", path);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string translated, string name) => translated));
+	auto snapshot = pipeline.readHistorySnapshot(task.tid, access);
+	assert(3 in snapshot.ineligible && 5 in snapshot.ineligible);
+
+	auto plan = TaskMutationService.planJsonlUndo(snapshot, "msg_shared", agent, NativeSessionState.dead, false, false);
+	assert(!plan.refusal.length && plan.entry.firstLine == 7);
+	assert(plan.appendUndo.append, "The active reply supports append-only undo");
+	assert(plan.appendUndo.cutUuid == activeUuid && plan.appendUndo.leafUuid == "next");
+}
+
+@("Claude append undo can follow an active row through replay-hidden resume parents")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.jsonl_tracker : legacyResumeRows, legacyResumeContinuation;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import std.array : join, replace;
+	import std.file : write;
+	import std.path : buildPath;
+
+	enum first = "20000000-0000-4000-8000-000000000001";
+	enum later = "20000000-0000-4000-8000-000000000002";
+	enum finalReply = "20000000-0000-4000-8000-000000000003";
+	auto content = (legacyResumeRows ~ legacyResumeContinuation).join("\n") ~ "\n";
+	content = content.replace(`"inspect"`, `"` ~ first ~ `"`)
+		.replace(`"followup"`, `"` ~ later ~ `"`)
+		.replace(`"followup-reply"`, `"` ~ finalReply ~ `"`);
+
+	auto scratch = TestDir("mu");
+	auto path = buildPath(scratch.path, "legacy.jsonl");
+	write(path, content);
+	auto task = TaskData(1, "local", scratch.path);
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), "legacy", path);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string text, string name) => text));
+	auto snapshot = pipeline.readHistorySnapshot(task.tid, access);
+	assert(6 in snapshot.ineligible && 7 in snapshot.ineligible && 8 in snapshot.ineligible);
+
+	foreach (i, anchor; [first, later, "msg-followup"])
+	{
+		auto plan = TaskMutationService.planJsonlUndo(snapshot, anchor, agent, NativeSessionState.dead, false, false);
+		assert(plan.entry.firstLine == [1, 5, 9][i]);
+		auto expectedUuid = i == 2 ? finalReply : anchor;
+		assert(!plan.refusal.length && plan.appendUndo.append, "Expected append-only undo for " ~ anchor);
+		assert(plan.appendUndo.cutUuid == expectedUuid);
 	}
 }
 

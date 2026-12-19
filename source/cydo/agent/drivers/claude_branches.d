@@ -295,11 +295,8 @@ struct ClaudeAppendUndo
 	}
 }
 
-/// Select the verified append-only shapes, using the same boundary matcher
-/// that the truncation path uses. An assistant anchor names the API message,
-/// whereas the marker names the actual transcript row.
-ClaudeAppendUndo classifyClaudeUndo(string content, string anchor, HistoryBoundaryKind boundary,
-	scope bool delegate(string, int, string) matches)
+/// Classify a replay-selected cut using Claude's native parent links.
+ClaudeAppendUndo classifyClaudeUndo(string content, int cutLine, HistoryBoundaryKind boundary)
 {
 	import cydo.foundation.json : JSONOptional, JSONPartial, jsonParse;
 	import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser, isCanonicalClaudeQueueUuid;
@@ -337,11 +334,12 @@ ClaudeAppendUndo classifyClaudeUndo(string content, string anchor, HistoryBounda
 	Link[string] links;
 	Link cut;
 	string tip;
-	auto inactive = claudeRewoundLines(content);
+	// Resume copies hidden by replay can still be native parents.
+	auto rewound = claudeRewoundLines(content);
 	foreach (index, line; content.jsonlRows.enumerate(1))
 	{
 		auto lineNum = cast(int) index;
-		if (!line.length || lineNum in inactive)
+		if (!line.length || lineNum in rewound)
 			continue;
 		auto row = jsonParse!Row(line);
 		if (!row.uuid.length || row.isSidechain)
@@ -367,7 +365,7 @@ ClaudeAppendUndo classifyClaudeUndo(string content, string anchor, HistoryBounda
 		}
 		links[row.uuid] = link;
 		tip = row.uuid;
-		if (!cut.row.uuid.length && matches(line, lineNum, anchor))
+		if (lineNum == cutLine)
 			cut = link;
 	}
 	if (!isCanonicalClaudeQueueUuid(cut.row.uuid)
@@ -680,9 +678,6 @@ version (unittest) private enum undoReply =
 @("Claude append undo keeps the prior reply for a user cut")
 unittest
 {
-	import cydo.agent.drivers.claude : ClaudeCodeAgent;
-
-	auto agent = new ClaudeCodeAgent;
 	foreach (parent; [undoFirstReply, undoAttachment])
 	{
 		auto content = undoPrompt ~ undoReply
@@ -692,7 +687,7 @@ unittest
 			~ `","message":{"role":"user","content":"second"}}` ~ "\n"
 			~ `{"type":"user","uuid":"` ~ undoResultRow ~ `","parentUuid":"` ~ undoSecondUser
 			~ `","message":{"role":"user","content":"later"}}` ~ "\n";
-		auto undo = classifyClaudeUndo(content, undoSecondUser, HistoryBoundaryKind.user, &agent.forkIdMatchesLine);
+		auto undo = classifyClaudeUndo(content, parent == undoAttachment ? 4 : 3, HistoryBoundaryKind.user);
 		assert(undo.append);
 		auto marker = parseJSON(undo.marker(undoSessionId));
 		assert(marker["leafUuid"].str == undoFirstReply);
@@ -708,11 +703,8 @@ unittest
 @("Claude append undo serializes a null leaf for the first user")
 unittest
 {
-	import cydo.agent.drivers.claude : ClaudeCodeAgent;
-
-	auto agent = new ClaudeCodeAgent;
-	auto undo = classifyClaudeUndo(undoPrompt ~ undoReply, undoFirstUser,
-		HistoryBoundaryKind.user, &agent.forkIdMatchesLine);
+	auto undo = classifyClaudeUndo(undoPrompt ~ undoReply, 1,
+		HistoryBoundaryKind.user);
 	assert(undo.append);
 	auto marker = parseJSON(undo.marker(undoSessionId));
 	assert(marker["leafUuid"].type == JSONType.null_);
@@ -723,16 +715,14 @@ unittest
 @("Claude append undo uses the assistant row UUID and its actual attachment parent")
 unittest
 {
-	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.array : replace;
 
-	auto agent = new ClaudeCodeAgent;
 	enum attachment = `{"type":"attachment","uuid":"` ~ undoAttachment
 		~ `","parentUuid":"` ~ undoFirstUser ~ `"}` ~ "\n";
 	enum later = `{"type":"user","uuid":"` ~ undoSecondUser ~ `","parentUuid":"` ~ undoFirstReply
 		~ `","message":{"role":"user","content":"later"}}` ~ "\n";
 	auto undo = classifyClaudeUndo(undoPrompt ~ attachment ~ undoReply.replace(undoFirstUser, undoAttachment) ~ later,
-		"msg_first", HistoryBoundaryKind.agent_turn, &agent.forkIdMatchesLine);
+		3, HistoryBoundaryKind.agent_turn);
 	assert(undo.append);
 	auto marker = parseJSON(undo.marker(undoSessionId));
 	assert(marker["leafUuid"].str == undoAttachment);
@@ -743,10 +733,8 @@ unittest
 @("Claude append undo rejects tool results, mid-turn assistants, and provisional anchors")
 unittest
 {
-	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.array : replace;
 
-	auto agent = new ClaudeCodeAgent;
 	enum tool = `{"type":"assistant","uuid":"` ~ undoFirstReply ~ `","parentUuid":"` ~ undoFirstUser
 		~ `","message":{"id":"msg_tool","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}]}}` ~ "\n";
 	enum result = `{"type":"user","uuid":"` ~ undoResultRow ~ `","parentUuid":"` ~ undoFirstReply
@@ -754,50 +742,45 @@ unittest
 	enum enqueue = `{"type":"queue-operation","operation":"enqueue","content":"pending"}` ~ "\n";
 	auto content = undoPrompt ~ tool ~ result
 		~ undoReply.replace(undoFirstReply, undoSecondUser).replace(undoFirstUser, undoResultRow) ~ enqueue;
-	assert(!classifyClaudeUndo(content, undoResultRow, HistoryBoundaryKind.user, &agent.forkIdMatchesLine).append);
-	assert(!classifyClaudeUndo(content, "msg_first", HistoryBoundaryKind.agent_turn, &agent.forkIdMatchesLine).append);
-	assert(!classifyClaudeUndo(content, "enqueue-5", HistoryBoundaryKind.provisional_user,
-		&agent.forkIdMatchesLine).append);
+	assert(!classifyClaudeUndo(content, 3, HistoryBoundaryKind.user).append);
+	assert(!classifyClaudeUndo(content, 4, HistoryBoundaryKind.agent_turn).append);
+	assert(!classifyClaudeUndo(content, 5, HistoryBoundaryKind.provisional_user).append);
 }
 
 @("Claude append undo skips tool results for user leaves and rejects flagged results before assistants")
 unittest
 {
-	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.array : replace;
 
-	auto agent = new ClaudeCodeAgent;
 	enum result = `{"type":"user","isMeta":true,"isSynthetic":true,"uuid":"` ~ undoResultRow
 		~ `","parentUuid":"` ~ undoFirstUser
 		~ `","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"result"}]}}` ~ "\n";
 	enum nextPrompt = `{"type":"user","uuid":"` ~ undoSecondUser ~ `","parentUuid":"` ~ undoResultRow
 		~ `","message":{"content":"next"}}` ~ "\n";
-	auto user = classifyClaudeUndo(undoPrompt ~ result ~ nextPrompt, undoSecondUser,
-		HistoryBoundaryKind.user, &agent.forkIdMatchesLine);
+	auto user = classifyClaudeUndo(undoPrompt ~ result ~ nextPrompt, 3,
+		HistoryBoundaryKind.user);
 	assert(user.append && user.leafUuid == undoFirstUser);
 	auto assistant = classifyClaudeUndo(undoPrompt ~ result ~ undoReply.replace(undoFirstUser, undoResultRow),
-		"msg_first", HistoryBoundaryKind.agent_turn, &agent.forkIdMatchesLine);
+		3, HistoryBoundaryKind.agent_turn);
 	assert(!assistant.append);
 }
 
 @("Flagged assistant rows block an assistant cut and are skipped for a user leaf")
 unittest
 {
-	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.array : replace;
 
-	auto agent = new ClaudeCodeAgent;
 	foreach (flag; ["isMeta", "isSynthetic"])
 	{
 		auto flagged = undoReply.replace(`"type":"assistant"`,
 			`"type":"assistant","` ~ flag ~ `":true`).replace("msg_first", "msg_flagged");
 		auto assistant = undoReply.replace(undoFirstReply, undoSecondUser).replace(undoFirstUser, undoFirstReply);
-		assert(!classifyClaudeUndo(undoPrompt ~ flagged ~ assistant, "msg_first",
-			HistoryBoundaryKind.agent_turn, &agent.forkIdMatchesLine).append);
+		assert(!classifyClaudeUndo(undoPrompt ~ flagged ~ assistant, 3,
+			HistoryBoundaryKind.agent_turn).append);
 		auto user = `{"type":"user","uuid":"` ~ undoSecondUser ~ `","parentUuid":"` ~ undoFirstReply
 			~ `","message":{"content":"next"}}` ~ "\n";
-		auto undo = classifyClaudeUndo(undoPrompt ~ flagged ~ user, undoSecondUser,
-			HistoryBoundaryKind.user, &agent.forkIdMatchesLine);
+		auto undo = classifyClaudeUndo(undoPrompt ~ flagged ~ user, 3,
+			HistoryBoundaryKind.user);
 		assert(undo.append && undo.leafUuid == undoFirstUser);
 	}
 }
@@ -805,16 +788,13 @@ unittest
 @("Claude append undo rejects cuts before and after compaction on the active branch")
 unittest
 {
-	import cydo.agent.drivers.claude : ClaudeCodeAgent;
-
-	auto agent = new ClaudeCodeAgent;
 	enum compact = `{"type":"system","subtype":"compact_boundary","uuid":"` ~ undoAttachment
 		~ `","parentUuid":null,"logicalParentUuid":"` ~ undoFirstReply ~ `"}` ~ "\n";
 	enum promptAfterCompact = `{"type":"user","uuid":"` ~ undoSecondUser ~ `","parentUuid":"` ~ undoAttachment
 		~ `","message":{"role":"user","content":"after compaction"}}` ~ "\n";
-	foreach (cut; [undoFirstUser, undoSecondUser])
+	foreach (cut; [1, 4])
 		assert(!classifyClaudeUndo(undoPrompt ~ undoReply ~ compact ~ promptAfterCompact, cut,
-			HistoryBoundaryKind.user, &agent.forkIdMatchesLine).append);
+			HistoryBoundaryKind.user).append);
 }
 
 @("Claude rewind markers record prefix work timestamp spans")
