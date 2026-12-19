@@ -89,6 +89,10 @@ import {
 } from "../messageHeightCache";
 import closeIcon from "../icons/close.svg?raw";
 
+import {
+  RowActivationContext,
+  useRowActivation,
+} from "../messageRowActivation";
 import { HistoryWindowRow } from "./HistoryWindowRow";
 
 interface Props {
@@ -1394,6 +1398,7 @@ export function MessageList({
 }: Props) {
   const innerRef = useRef<HTMLDivElement>(null);
   const { list, width } = useListWidth(innerRef);
+  const activation = useRowActivation(containerRef);
   const heightContext = useMemo(
     () => (width === 0 ? null : { taskUuid, list, width }),
     [taskUuid, list, width],
@@ -1604,78 +1609,80 @@ export function MessageList({
             </span>
           )}
         <MessageListHeightContext.Provider value={heightContext}>
-          <div class="message-list-inner" ref={innerRef}>
-            {historyWindow && historyWindow.start > 0 && (
-              <HistoryWindowRow {...historyWindow} />
-            )}
-            {rows.map(
-              ({ msg, boundary, isForkable, isUndoable, isUnsendable }) => {
-                const actionUuid = boundary?.anchor;
-                const setup = msg.setupContext?.length ? (
-                  <ContextDisclosure
-                    records={msg.setupContext}
-                    variant="setup"
-                  />
-                ) : null;
-                const isCompaction = msg.type === "compact_boundary";
-                return (
-                  <Fragment key={msg.id}>
-                    {!isCompaction && setup}
-                    <MessageView
-                      msg={msg}
-                      tid={taskTid}
-                      taskUuid={taskUuid}
-                      browseOnlyReason={browseOnlyReason}
-                      onViewFile={onViewFile}
-                      onFork={isForkable ? handleFork : undefined}
-                      onUndo={isUndoable ? handleUndo : undefined}
-                      undoMenu={
-                        isUndoable &&
-                        undoPending &&
-                        undoPending.anchor === actionUuid
-                          ? undoPending
-                          : undefined
-                      }
-                      onUndoSelect={handleUndoSelect}
-                      onUndoDismiss={handleUndoDismiss}
-                      onUnsend={isUnsendable ? handleUnsend : undefined}
-                      onRecall={onRecall}
-                      taskEnding={taskEnding}
-                      onBackgroundToolCall={handleBackgroundToolCall}
-                      onApproveRetry={handleApproveRetry}
-                      onEdit={
-                        msg.type === "user" ? handleEditMessage : undefined
-                      }
-                      onEditRaw={handleEditRawEvent}
-                      actionUuid={actionUuid}
-                      nativeUuidAmbiguous={nativeUuidAmbiguousOf(
-                        msg,
-                        replacementEvents,
-                      )}
-                      actionBoundary={boundary}
-                      itemEnrichments={itemEnrichments}
+          <RowActivationContext.Provider value={activation}>
+            <div class="message-list-inner" ref={innerRef}>
+              {historyWindow && historyWindow.start > 0 && (
+                <HistoryWindowRow {...historyWindow} />
+              )}
+              {rows.map(
+                ({ msg, boundary, isForkable, isUndoable, isUnsendable }) => {
+                  const actionUuid = boundary?.anchor;
+                  const setup = msg.setupContext?.length ? (
+                    <ContextDisclosure
+                      records={msg.setupContext}
+                      variant="setup"
                     />
-                    {isCompaction && setup}
-                  </Fragment>
-                );
-              },
-            )}
-            {conditionWait && (
-              <ConditionWaitSection
-                wait={conditionWait}
-                paused={conditionPaused}
-                waking={conditionWaking === true}
-                disconnected={conditionDisconnected}
-                onCheck={
-                  onCheckConditionWait &&
-                  (() => {
-                    onCheckConditionWait(taskTid);
-                  })
-                }
-              />
-            )}
-            {subtaskEnd && <SubtaskEndFooter end={subtaskEnd} />}
-          </div>
+                  ) : null;
+                  const isCompaction = msg.type === "compact_boundary";
+                  return (
+                    <Fragment key={msg.id}>
+                      {!isCompaction && setup}
+                      <MessageView
+                        msg={msg}
+                        tid={taskTid}
+                        taskUuid={taskUuid}
+                        browseOnlyReason={browseOnlyReason}
+                        onViewFile={onViewFile}
+                        onFork={isForkable ? handleFork : undefined}
+                        onUndo={isUndoable ? handleUndo : undefined}
+                        undoMenu={
+                          isUndoable &&
+                          undoPending &&
+                          undoPending.anchor === actionUuid
+                            ? undoPending
+                            : undefined
+                        }
+                        onUndoSelect={handleUndoSelect}
+                        onUndoDismiss={handleUndoDismiss}
+                        onUnsend={isUnsendable ? handleUnsend : undefined}
+                        onRecall={onRecall}
+                        taskEnding={taskEnding}
+                        onBackgroundToolCall={handleBackgroundToolCall}
+                        onApproveRetry={handleApproveRetry}
+                        onEdit={
+                          msg.type === "user" ? handleEditMessage : undefined
+                        }
+                        onEditRaw={handleEditRawEvent}
+                        actionUuid={actionUuid}
+                        nativeUuidAmbiguous={nativeUuidAmbiguousOf(
+                          msg,
+                          replacementEvents,
+                        )}
+                        actionBoundary={boundary}
+                        itemEnrichments={itemEnrichments}
+                      />
+                      {isCompaction && setup}
+                    </Fragment>
+                  );
+                },
+              )}
+              {conditionWait && (
+                <ConditionWaitSection
+                  wait={conditionWait}
+                  paused={conditionPaused}
+                  waking={conditionWaking === true}
+                  disconnected={conditionDisconnected}
+                  onCheck={
+                    onCheckConditionWait &&
+                    (() => {
+                      onCheckConditionWait(taskTid);
+                    })
+                  }
+                />
+              )}
+              {subtaskEnd && <SubtaskEndFooter end={subtaskEnd} />}
+            </div>
+          </RowActivationContext.Provider>
         </MessageListHeightContext.Provider>
       </div>
     </ReplacementEventsContext.Provider>

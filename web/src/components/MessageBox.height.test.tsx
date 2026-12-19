@@ -10,6 +10,11 @@ import {
   MessageRowContext,
   useListWidth,
 } from "../messageHeightCache";
+import {
+  RowActivationContext,
+  useRowActivation,
+} from "../messageRowActivation";
+import { stubIntersectionObserver } from "../test-support/controlledIntersectionObserver";
 import { actStep, ownedRoots } from "../test-support/preactAct";
 import { AssistantMessage } from "./AssistantMessage";
 import { toolViews } from "./ToolCall";
@@ -62,7 +67,11 @@ class TestResizeObserver implements ResizeObserver {
   }
 }
 
-beforeAll(() => vi.stubGlobal("ResizeObserver", TestResizeObserver));
+let intersections: ReturnType<typeof stubIntersectionObserver>;
+beforeAll(() => {
+  vi.stubGlobal("ResizeObserver", TestResizeObserver);
+  intersections = stubIntersectionObserver();
+});
 afterAll(() => vi.unstubAllGlobals());
 
 function resize(target: Element, inlineSize: number, blockSize = 0) {
@@ -85,6 +94,7 @@ function List({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const { list, width } = useListWidth(ref);
+  const activation = useRowActivation(ref);
   const context = useMemo(
     () => (width === 0 ? null : { taskUuid, list, width }),
     [taskUuid, list, width],
@@ -92,9 +102,11 @@ function List({
   return (
     <div ref={ref}>
       <MessageListHeightContext.Provider value={context}>
-        <MessageRowContext.Provider value="row">
-          {children}
-        </MessageRowContext.Provider>
+        <RowActivationContext.Provider value={activation}>
+          <MessageRowContext.Provider value="row">
+            {children}
+          </MessageRowContext.Provider>
+        </RowActivationContext.Provider>
       </MessageListHeightContext.Provider>
     </div>
   );
@@ -125,11 +137,9 @@ function mountList(height: HeightModel | null = model, defaultOpen = false) {
   return { list: root.firstElementChild!, row, render };
 }
 
-function setSkipped(row: Element, skipped: boolean) {
+function setNear(row: Element, near: boolean) {
   return actStep(() => {
-    row.dispatchEvent(
-      Object.assign(new Event("contentvisibilityautostatechange"), { skipped }),
-    );
+    intersections.deliverByRootMargin("150% 0px", row, near);
   });
 }
 
@@ -147,6 +157,32 @@ it("leaves a modeled box with no contexts to the CSS fallback", () => {
   expect(root.querySelector(".row")!.getAttribute("style")).toBeNull();
 });
 
+it("keeps the estimate without an activation provider", async () => {
+  const root = roots.create();
+  const taskUuid = `task-${nextTask++}`;
+  function draw(key: number) {
+    roots.render(
+      <List taskUuid={taskUuid}>
+        <RowActivationContext.Provider value={null}>
+          <MessageBox class="row" height={model} key={key} />
+        </RowActivationContext.Provider>
+      </List>,
+      root,
+    );
+    return root.querySelector<HTMLDivElement>(".row")!;
+  }
+  const row = draw(0);
+  await TestResizeObserver.instance.deliver(
+    resize(root.firstElementChild!, wide),
+  );
+  expectHint(row, estimate(wide));
+  expect(intersections.has(row)).toBe(false);
+  expect(row.hasAttribute("data-forced")).toBe(false);
+  expect(TestResizeObserver.instance.observed.has(row)).toBe(false);
+  await TestResizeObserver.instance.deliver(resize(row, wide, measured));
+  expectHint(draw(1), estimate(wide));
+});
+
 it("leaves a box with no height model to the CSS fallback", async () => {
   const { list, row } = mountList(null);
   await TestResizeObserver.instance.deliver(resize(list, wide));
@@ -161,10 +197,11 @@ it("keeps a nested box out of its parent's height context", async () => {
   expect(row.querySelector(".nested")!.getAttribute("style")).toBeNull();
 });
 
-it("uses the estimate until remount after a measurement", async () => {
+it("records a near row and reuses its measured height on remount", async () => {
   const { list, row, render } = mountList();
   await TestResizeObserver.instance.deliver(resize(list, wide));
-  await setSkipped(row, false);
+  await setNear(row, true);
+  expect(row.hasAttribute("data-forced")).toBe(true);
   expect(TestResizeObserver.instance.observed.has(row)).toBe(true);
   expectHint(row, estimate(wide));
 
@@ -176,7 +213,7 @@ it("uses the estimate until remount after a measurement", async () => {
 it("records a row before its list entry at the new width and estimate", async () => {
   const { list, row, render } = mountList();
   await TestResizeObserver.instance.deliver(resize(list, wide));
-  await setSkipped(row, false);
+  await setNear(row, true);
   expect(estimate(wide)).not.toBe(estimate(narrow));
 
   await TestResizeObserver.instance.deliver(
@@ -195,7 +232,7 @@ it("keeps the previous width and measurement when the list is hidden", async () 
   expect(row.getAttribute("style")).toBeNull();
 
   await TestResizeObserver.instance.deliver(resize(list, wide));
-  await setSkipped(row, false);
+  await setNear(row, true);
   await TestResizeObserver.instance.deliver(resize(row, wide, measured));
   await TestResizeObserver.instance.deliver(
     resize(row, 0, 250),
@@ -204,13 +241,14 @@ it("keeps the previous width and measurement when the list is hidden", async () 
   expectHint(render(1), measured);
 });
 
-it("unobserves a skipped row and ignores a pending delivery", async () => {
+it("unobserves a row leaving the near margin and ignores a pending delivery", async () => {
   const { list, row, render } = mountList();
   await TestResizeObserver.instance.deliver(resize(list, wide));
-  await setSkipped(row, false);
+  await setNear(row, true);
   await TestResizeObserver.instance.deliver(resize(row, wide, measured));
 
-  await setSkipped(row, true);
+  await setNear(row, false);
+  expect(row.hasAttribute("data-forced")).toBe(false);
   expect(TestResizeObserver.instance.observed.has(row)).toBe(false);
   await TestResizeObserver.instance.deliver(resize(row, wide, 250));
   expectHint(render(1), measured);
@@ -231,7 +269,7 @@ it("rejects a taller measurement after restoring the viewport at the same width"
   };
   const { list, row, render } = mountList(capped);
   await TestResizeObserver.instance.deliver(resize(list, wide));
-  await setSkipped(row, false);
+  await setNear(row, true);
 
   try {
     window.innerHeight = viewport + 200;
@@ -263,7 +301,7 @@ it("keys viewport-capped rows even when their estimates collide", async () => {
   };
   const { list, row, render } = mountList(capped);
   await TestResizeObserver.instance.deliver(resize(list, wide));
-  await setSkipped(row, false);
+  await setNear(row, true);
   await TestResizeObserver.instance.deliver(resize(row, wide, 427));
   try {
     window.innerHeight = viewport + 400;
@@ -280,7 +318,7 @@ it("reuses width-only heights across viewport height changes", async () => {
   const viewport = window.innerHeight;
   const { list, row, render } = mountList();
   await TestResizeObserver.instance.deliver(resize(list, wide));
-  await setSkipped(row, false);
+  await setNear(row, true);
   await TestResizeObserver.instance.deliver(resize(row, wide, measured));
   try {
     window.innerHeight = viewport + 100;
@@ -293,7 +331,7 @@ it("reuses width-only heights across viewport height changes", async () => {
 it("keeps measuring an initially open disclosure", async () => {
   const { list, row, render } = mountList(model, true);
   await TestResizeObserver.instance.deliver(resize(list, wide));
-  await setSkipped(row, false);
+  await setNear(row, true);
   await actStep(() => {
     row.querySelector("details")!.dispatchEvent(new Event("toggle"));
   });
@@ -305,7 +343,7 @@ it("keeps measuring an initially open disclosure", async () => {
 it("preserves the default height when a disclosure opens without a click", async () => {
   const { list, row, render } = mountList();
   await TestResizeObserver.instance.deliver(resize(list, wide));
-  await setSkipped(row, false);
+  await setNear(row, true);
   await TestResizeObserver.instance.deliver(resize(row, wide, measured));
 
   const details = row.querySelector("details")!;
@@ -320,10 +358,10 @@ it("preserves the default height when a disclosure opens without a click", async
   expectHint(remount, measured);
 });
 
-it("stops recording after summary activation, even after another unskip", async () => {
+it("stops recording after summary activation, even after the row reenters the near margin", async () => {
   const { list, row, render } = mountList();
   await TestResizeObserver.instance.deliver(resize(list, wide));
-  await setSkipped(row, false);
+  await setNear(row, true);
   await TestResizeObserver.instance.deliver(resize(row, wide, measured));
 
   const summary = row.querySelector("summary")!;
@@ -332,8 +370,8 @@ it("stops recording after summary activation, even after another unskip", async 
   });
   expect(summary.parentElement!.hasAttribute("open")).toBe(true);
   expect(TestResizeObserver.instance.observed.has(row)).toBe(false);
-  await setSkipped(row, true);
-  await setSkipped(row, false);
+  await setNear(row, false);
+  await setNear(row, true);
   expect(TestResizeObserver.instance.observed.has(row)).toBe(false);
   await TestResizeObserver.instance.deliver(resize(row, wide, 250));
   expectHint(render(1), measured);
@@ -586,7 +624,7 @@ it("uses the CSS fallback and skips observation for an unregistered tool body in
     expect(TestResizeObserver.instance.observed.has(list)).toBe(true);
     await TestResizeObserver.instance.deliver(resize(list, wide));
     expect(row.style.containIntrinsicSize).toBe("");
-    await setSkipped(row, false);
+    await setNear(row, true);
     expect(TestResizeObserver.instance.observed.has(row)).toBe(false);
   } finally {
     vi.unstubAllEnvs();

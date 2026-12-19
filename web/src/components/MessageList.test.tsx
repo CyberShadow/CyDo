@@ -9,6 +9,7 @@ import type { HistoryReferences } from "../frameDispatch";
 import { createRef } from "preact";
 import { OverlayProvider } from "../overlay";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { stubIntersectionObserver } from "../test-support/controlledIntersectionObserver";
 import { heldResponse } from "../test-support/heldResponse";
 import { options, render, type ComponentProps, type VNode } from "preact";
 import { useLayoutEffect } from "preact/hooks";
@@ -193,6 +194,70 @@ function MessageListWithTaskLinks({
     },
   );
 }
+
+describe("MessageList row activation", () => {
+  function mountList() {
+    const intersections = stubIntersectionObserver();
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    const root = roots.create();
+    const containerRef = createRef<HTMLDivElement>();
+    function showTask(taskTid: number) {
+      const task = makeTaskState(taskTid);
+      const messages: DisplayMessage[] = [
+        { id: `task-${taskTid}-row`, type: "user", content: [], seq: 0 },
+      ];
+      roots.render(
+        withTaskLinks(
+          <MessageList
+            containerRef={containerRef}
+            taskTid={taskTid}
+            taskUuid={task.uuid}
+            messages={messages}
+            replacementEvents={new Map()}
+            isProcessing={false}
+            bandStatus=""
+          />,
+          { tasks: new Map([[task.uuid, { ...task, messages }]]) },
+        ),
+        root,
+      );
+      return root.querySelector(".message.user-message")!;
+    }
+    return { intersections, containerRef, showTask };
+  }
+
+  it("observes a row within the list and forces it on a near delivery", () => {
+    const { intersections, containerRef, showTask } = mountList();
+    const row = showTask(1);
+    expect(intersections.observers).toHaveLength(2);
+    for (const observer of intersections.observers) {
+      expect(observer.options.root).toBe(containerRef.current);
+      expect(observer.targets.has(row)).toBe(true);
+    }
+
+    expect(row.hasAttribute("data-forced")).toBe(false);
+    intersections.deliverByRootMargin("150% 0px", row, true);
+    expect(row.hasAttribute("data-forced")).toBe(true);
+  });
+
+  it("replaces the observed rows when switching tasks", () => {
+    const { intersections, showTask } = mountList();
+    const previous = showTask(1);
+    expect(intersections.has(previous)).toBe(true);
+    const current = showTask(2);
+
+    expect(previous.isConnected).toBe(false);
+    for (const observer of intersections.observers) {
+      expect(observer.targets.has(previous)).toBe(false);
+      expect(observer.targets.has(current)).toBe(true);
+    }
+    expect(current.hasAttribute("data-forced")).toBe(false);
+    intersections.deliverByRootMargin("150% 0px", current, true);
+    expect(current.hasAttribute("data-forced")).toBe(true);
+  });
+});
 
 describe("MessageList top-edge badges", () => {
   afterEach(() => vi.unstubAllGlobals());

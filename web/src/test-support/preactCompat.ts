@@ -10,3 +10,14 @@ if (typeof window !== "undefined" && typeof ResizeObserver === "undefined") {
     disconnect() {}
   };
 }
+
+if (
+  typeof window !== "undefined" &&
+  typeof IntersectionObserver === "undefined"
+) {
+  globalThis.IntersectionObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof IntersectionObserver;
+}

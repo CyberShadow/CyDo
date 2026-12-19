@@ -41,7 +41,7 @@ type RowModel = ListHeightContext & {
 type RowRegistration = {
   model?: RowModel;
   recording: boolean;
-  unskipped: boolean;
+  laidOut: boolean;
 };
 type ObservedList = ListWidth & { notify: (width: number) => void };
 
@@ -91,7 +91,7 @@ function sharedObserver(): ResizeObserver {
     const liveViewportHeight = window.innerHeight;
     for (const entry of entries) {
       const row = rows.get(entry.target);
-      if (!row?.recording || !row.unskipped || !row.model) continue;
+      if (!row?.recording || !row.laidOut || !row.model) continue;
       const { list, taskUuid, id, estimate, model, width, viewportHeight } =
         row.model;
       const height = entry.contentBoxSize[0]!.blockSize;
@@ -139,28 +139,30 @@ export function rowHeightHint(
 }
 
 export function registerRow(element: Element) {
-  rows.set(element, { recording: true, unskipped: false });
+  rows.set(element, { recording: true, laidOut: false });
 }
 
 export function updateRow(element: Element, model: RowModel | undefined) {
   const row = rows.get(element)!;
   const wasModeled = row.model !== undefined;
   row.model = model;
-  if (row.recording && row.unskipped) {
+  if (row.recording && row.laidOut) {
     if (!wasModeled && model) sharedObserver().observe(element);
     if (wasModeled && !model) observer!.unobserve(element);
   }
 }
 
+// Record heights while activation forces a row to lay out.
 export function observeRow(element: Element) {
   const row = rows.get(element)!;
-  row.unskipped = true;
+  row.laidOut = true;
   if (row.recording && row.model) sharedObserver().observe(element);
 }
 
+// Ignore pending deliveries once activation releases the row.
 export function unobserveRow(element: Element) {
   const row = rows.get(element)!;
-  row.unskipped = false;
+  row.laidOut = false;
   observer?.unobserve(element);
 }
 

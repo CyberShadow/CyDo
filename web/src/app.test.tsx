@@ -3754,20 +3754,12 @@ describe("sidebar keyboard navigation", () => {
   ] as const)(
     "navigates from the archive selection in %s order with %s and Shift=%s",
     async (order, key, shiftKey) => {
-      Object.defineProperty(globalThis, "IntersectionObserver", {
-        configurable: true,
-        value: class {
-          observe() {}
-          disconnect() {}
-        },
-      });
       Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
         configurable: true,
         value: vi.fn(),
       });
       onTestFinished(() => {
         Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
-        Reflect.deleteProperty(globalThis, "IntersectionObserver");
       });
       state.realSidebar = true;
       state.activeTaskId = "archive";

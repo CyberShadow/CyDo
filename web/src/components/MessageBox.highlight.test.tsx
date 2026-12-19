@@ -1,5 +1,12 @@
 // @vitest-environment jsdom
-import { beforeEach, expect, it, vi } from "vitest";
+import type { ComponentChildren } from "preact";
+import { useRef } from "preact/hooks";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  RowActivationContext,
+  useRowActivation,
+} from "../messageRowActivation";
+import { stubIntersectionObserver } from "../test-support/controlledIntersectionObserver";
 import { actPoll, actStep, ownedRoots } from "../test-support/preactAct";
 import { Markdown } from "./Markdown";
 import { MessageBox } from "./MessageBox";
@@ -22,20 +29,28 @@ const roots = ownedRoots();
 const source = "const value = 1;\n";
 const markdown = "```javascript\n" + source + "```";
 
+let intersections: ReturnType<typeof stubIntersectionObserver>;
 beforeEach(() => {
+  intersections = stubIntersectionObserver();
   codeToTokens.mockClear();
 });
+afterEach(() => vi.unstubAllGlobals());
 
-function setSkipped(box: Element, skipped: boolean) {
+function ActivationRoot({ children }: { children: ComponentChildren }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const activation = useRowActivation(ref);
+  return (
+    <div ref={ref}>
+      <RowActivationContext.Provider value={activation}>
+        {children}
+      </RowActivationContext.Provider>
+    </div>
+  );
+}
+
+function setInView(box: Element, inView: boolean) {
   return actStep(() => {
-    box.dispatchEvent(
-      Object.assign(
-        new Event("contentvisibilityautostatechange", { bubbles: true }),
-        {
-          skipped,
-        },
-      ),
-    );
+    intersections.deliverByRootMargin("50% 0px", box, inView);
   });
 }
 
@@ -51,71 +66,83 @@ async function expectHighlighted(code: Element) {
   });
 }
 
-it("defers code highlighting until the message unskips", async () => {
+it("defers code highlighting while a forced message is outside the highlight margin", async () => {
   const root = roots.create();
   roots.render(
-    <MessageBox class="assistant">
-      <Markdown text={markdown} />
-    </MessageBox>,
+    <ActivationRoot>
+      <MessageBox class="assistant">
+        <Markdown text={markdown} />
+      </MessageBox>
+    </ActivationRoot>,
     root,
   );
   const box = root.querySelector(".message.assistant")!;
   const code = box.querySelector("pre code")!;
-  await actStep();
+  await actStep(() => {
+    intersections.deliverByRootMargin("150% 0px", box, true);
+    intersections.deliverByRootMargin("50% 0px", box, false);
+  });
+  expect(box.hasAttribute("data-forced")).toBe(true);
   expect(code.textContent).toBe(source);
   expect(codeToTokens).toHaveBeenCalledTimes(0);
 
-  await setSkipped(box, false);
+  await setInView(box, true);
   await expectHighlighted(code);
 });
 
-it("keeps an unskipped nested message deferred until its parent unskips", async () => {
+it("defers nested highlighting until both messages are in view", async () => {
   const root = roots.create();
   roots.render(
-    <MessageBox class="assistant">
-      <MessageBox class="user">
-        <Markdown text={markdown} />
+    <ActivationRoot>
+      <MessageBox class="assistant">
+        <MessageBox class="user">
+          <Markdown text={markdown} />
+        </MessageBox>
       </MessageBox>
-    </MessageBox>,
+    </ActivationRoot>,
     root,
   );
   const parent = root.querySelector(".message.assistant")!;
   const child = parent.querySelector(".message.user")!;
   const code = child.querySelector("pre code")!;
 
-  await setSkipped(child, false);
+  await setInView(child, true);
   await actStep();
   expect(codeToTokens).toHaveBeenCalledTimes(0);
 
-  await setSkipped(parent, false);
+  await setInView(parent, true);
   await expectHighlighted(code);
 });
 
-it("reuses existing tokens across a skip and defers changed code until unskip", async () => {
+it("reuses tokens across visibility changes and defers changed code while out of view", async () => {
   const root = roots.create();
   roots.render(
-    <MessageBox class="assistant">
-      <Markdown text={markdown} />
-    </MessageBox>,
+    <ActivationRoot>
+      <MessageBox class="assistant">
+        <Markdown text={markdown} />
+      </MessageBox>
+    </ActivationRoot>,
     root,
   );
   const box = root.querySelector(".message.assistant")!;
   const code = box.querySelector("pre code")!;
-  await setSkipped(box, false);
+  await setInView(box, true);
   await expectHighlighted(code);
 
-  await setSkipped(box, true);
-  await setSkipped(box, false);
+  await setInView(box, false);
+  await setInView(box, true);
   await actStep();
   expect(code.querySelector("span")).not.toBeNull();
   expect(codeToTokens).toHaveBeenCalledTimes(1);
 
-  await setSkipped(box, true);
+  await setInView(box, false);
   const changedSource = "const value = 2;\n";
   roots.render(
-    <MessageBox class="assistant">
-      <Markdown text={"```javascript\n" + changedSource + "```"} />
-    </MessageBox>,
+    <ActivationRoot>
+      <MessageBox class="assistant">
+        <Markdown text={"```javascript\n" + changedSource + "```"} />
+      </MessageBox>
+    </ActivationRoot>,
     root,
   );
   const changedCode = box.querySelector("pre code")!;
@@ -124,7 +151,7 @@ it("reuses existing tokens across a skip and defers changed code until unskip", 
   expect(changedCode.querySelector("span")).toBeNull();
   expect(codeToTokens).toHaveBeenCalledTimes(1);
 
-  await setSkipped(box, false);
+  await setInView(box, true);
   await actPoll({
     description: "changed code to render with highlighting",
     ready: () => changedCode.querySelector("span") !== null,
@@ -135,4 +162,19 @@ it("reuses existing tokens across a skip and defers changed code until unskip", 
     lang: "javascript",
     theme: "github-dark",
   });
+});
+
+it("keeps code unhighlighted without an activation provider", async () => {
+  const root = roots.create();
+  roots.render(
+    <MessageBox class="assistant">
+      <Markdown text={markdown} />
+    </MessageBox>,
+    root,
+  );
+  await actStep();
+  const box = root.querySelector(".message.assistant")!;
+  expect(intersections.has(box)).toBe(false);
+  expect(box.querySelector("pre code")?.textContent).toBe(source);
+  expect(codeToTokens).not.toHaveBeenCalled();
 });

@@ -1468,8 +1468,16 @@ button.task-bar-title {
   padding: 12px 16px;
   max-width: 100%;
   contain: layout paint style;
+  overflow: clip;
   content-visibility: auto;
   contain-intrinsic-size: auto 100px;
+}
+
+/* Removing paint containment lets Firefox lay out the forced row.
+   Keeping style containment avoids reconstructing Firefox frames. */
+.message[data-forced] {
+  content-visibility: visible;
+  contain: layout style;
 }
 
 .user-message,

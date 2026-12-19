@@ -46,13 +46,6 @@ import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import { replayInitialState, replayStream } from "../testing/replayStreams";
 
 vi.hoisted(() => {
-  vi.stubGlobal(
-    "IntersectionObserver",
-    class {
-      observe() {}
-      disconnect() {}
-    },
-  );
   vi.stubGlobal("CSS", {
     supports: () => false,
     escape: (value: string) => value,
@@ -1389,6 +1382,7 @@ it.each([
         observe() {
           this.callback([{ isIntersecting: true }]);
         }
+        unobserve() {}
         disconnect() {}
       },
     );

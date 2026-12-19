@@ -8,6 +8,11 @@ import {
   useState,
 } from "preact/hooks";
 import { HighlightGateContext } from "../highlight";
+import {
+  ActivationUnitContext,
+  RowActivationContext,
+  type UnitHandle,
+} from "../messageRowActivation";
 import { estimateHeight, type HeightModel } from "../messageHeight";
 import {
   MessageListHeightContext,
@@ -32,7 +37,11 @@ export function MessageBox({
   height?: HeightModel;
 }) {
   const parentGate = useContext(HighlightGateContext);
-  const [skipped, setSkipped] = useState(true);
+  const [inView, setInView] = useState(false);
+  const activation = useContext(RowActivationContext);
+  const parentUnit = useContext(ActivationUnitContext);
+  const ownUnit = useRef<UnitHandle>({ top: null });
+  const unit = parentUnit ?? ownUnit.current;
   const list = useContext(MessageListHeightContext);
   const id = useContext(MessageRowContext);
   const model = id === null ? undefined : height;
@@ -57,48 +66,52 @@ export function MessageBox({
   const row = useRef<HTMLDivElement | null>(null);
   const detach = useRef<(() => void) | null>(null);
 
-  // An effect can miss the browser's initial unskip event.
-  const attach = useCallback((element: HTMLDivElement | null) => {
-    row.current = element;
-    if (element === null) {
-      detach.current?.();
-      detach.current = null;
-      return;
-    }
-    registerRow(element);
-    const stop = () => {
-      stopRecording(element);
-    };
-    const listener = (event: Event) => {
-      if (event.target === element) {
-        const isSkipped = (event as ContentVisibilityAutoStateChangeEvent)
-          .skipped;
-        setSkipped(isSkipped);
-        if (isSkipped) unobserveRow(element);
-        else observeRow(element);
+  const attach = useCallback(
+    (element: HTMLDivElement | null) => {
+      row.current = element;
+      if (element === null) {
+        detach.current?.();
+        detach.current = null;
+        return;
       }
-    };
-    element.addEventListener("contentvisibilityautostatechange", listener);
-    const disclosureChanged = (event: Event) => {
-      const details = event.target;
-      // Find can open details without a click. A default-open disclosure also
-      // emits a toggle on mount, but still matches its rendered default.
-      if (
-        details instanceof HTMLDetailsElement &&
-        details.open !== details.hasAttribute("data-message-default-open")
-      ) {
-        stop();
-      }
-    };
-    element.addEventListener("click", stop, true);
-    element.addEventListener("toggle", disclosureChanged, true);
-    detach.current = () => {
-      releaseRow(element);
-      element.removeEventListener("click", stop, true);
-      element.removeEventListener("toggle", disclosureChanged, true);
-      element.removeEventListener("contentvisibilityautostatechange", listener);
-    };
-  }, []);
+      registerRow(element);
+      const stop = () => {
+        stopRecording(element);
+      };
+      const registration = activation?.register(
+        element,
+        unit,
+        parentUnit === null,
+        {
+          inView: setInView,
+          forced(value) {
+            if (value) observeRow(element);
+            else unobserveRow(element);
+          },
+        },
+      );
+      const disclosureChanged = (event: Event) => {
+        const details = event.target;
+        // Find can open details without a click. A default-open disclosure also
+        // emits a toggle on mount, but still matches its rendered default.
+        if (
+          details instanceof HTMLDetailsElement &&
+          details.open !== details.hasAttribute("data-message-default-open")
+        ) {
+          stop();
+        }
+      };
+      element.addEventListener("click", stop, true);
+      element.addEventListener("toggle", disclosureChanged, true);
+      detach.current = () => {
+        registration?.unregister();
+        releaseRow(element);
+        element.removeEventListener("click", stop, true);
+        element.removeEventListener("toggle", disclosureChanged, true);
+      };
+    },
+    [activation, unit, parentUnit],
+  );
 
   useLayoutEffect(() => {
     updateRow(
@@ -120,11 +133,13 @@ export function MessageBox({
       }
       {...rest}
     >
-      <HighlightGateContext.Provider value={parentGate && !skipped}>
+      <HighlightGateContext.Provider value={parentGate && inView}>
         {/* Nested boxes keep their CSS fallback. In a sub-agent list shorter
             than its cap, a child's unskip can briefly resize the outer row. */}
         <MessageRowContext.Provider value={null}>
-          {children}
+          <ActivationUnitContext.Provider value={unit}>
+            {children}
+          </ActivationUnitContext.Provider>
         </MessageRowContext.Provider>
       </HighlightGateContext.Provider>
     </div>
