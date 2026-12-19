@@ -93,7 +93,7 @@ test("changing agent type after draft creation updates backend", async ({
 
   // Verify the backend task has the changed agent_name
   const tid = parseInt(draftTid);
-  const finalUpdate = taskUpdatedEvents.filter((e) => e.tid === tid).pop();
-  expect(finalUpdate).toBeTruthy();
-  expect(finalUpdate!.agent_name).toBe(targetAgent);
+  await expect
+    .poll(() => taskUpdatedEvents.findLast((e) => e.tid === tid)?.agent_name)
+    .toBe(targetAgent);
 });

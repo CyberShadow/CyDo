@@ -61,6 +61,18 @@ test(
     ).toBeVisible({
       timeout,
     });
+    await expect
+      .poll(
+        () =>
+          events.some(
+            ({ tid: eventTid, event }) =>
+              eventTid === tid &&
+              event.type === "turn/result" &&
+              event.result === "sandboxed idle follow-up succeeded",
+          ),
+        { timeout },
+      )
+      .toBe(true);
     const types = events
       .filter((frame) => frame.tid === tid)
       .map(({ event }) => event.type);

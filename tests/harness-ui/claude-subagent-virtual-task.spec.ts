@@ -199,10 +199,12 @@ test(
       await expect(
         child.locator(".tool-name", { hasText: "Bash" }),
       ).toBeVisible({ timeout });
-      const agentId = observed.find(
-        (frame) => frame.tid === owner && frame.event.type === "task/started",
-      )?.event.task_id;
-      expect(agentId).toBeDefined();
+      const startedAgentId = () =>
+        observed.find(
+          (frame) => frame.tid === owner && frame.event.type === "task/started",
+        )?.event.task_id;
+      await expect.poll(startedAgentId, { timeout }).toBeDefined();
+      const agentId = startedAgentId();
 
       const first = observed.length;
       const interrupt = child.getByRole("button", {

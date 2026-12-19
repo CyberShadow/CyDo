@@ -578,7 +578,9 @@ test(
         undoneMessage.locator(".context-disclosure-line"),
       ).toBeVisible();
       await openUndoMenu(undoneMessage);
-      expect(undoMethods.at(-1)).toBe("claude_native");
+      await expect
+        .poll(() => undoMethods.at(-1), { timeout })
+        .toBe("claude_native");
       await chooseUndo(page, "Undo conversation");
       await expect(lastAssistantText(page, undone)).toHaveCount(0, { timeout });
       await expect(promptMessage(page, undonePrompt)).toHaveCount(0);

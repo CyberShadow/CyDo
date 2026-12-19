@@ -84,5 +84,7 @@ test("approve a host command and see its output", async ({
     { timeout },
   );
   await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
-  expect(prompts).toEqual(["UnsandboxedCommand"]);
+  await expect
+    .poll(() => prompts, { timeout })
+    .toEqual(["UnsandboxedCommand"]);
 });

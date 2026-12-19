@@ -85,7 +85,7 @@ test("changing entry point after draft creation updates backend", async ({
 
   // Verify the backend task has task_type "blank" (not the default conversation type)
   const tid = parseInt(draftTid);
-  const finalUpdate = taskUpdatedEvents.filter((e) => e.tid === tid).pop();
-  expect(finalUpdate).toBeTruthy();
-  expect(finalUpdate!.task_type).toBe("blank");
+  await expect
+    .poll(() => taskUpdatedEvents.findLast((e) => e.tid === tid)?.task_type)
+    .toBe("blank");
 });

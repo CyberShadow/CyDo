@@ -236,7 +236,7 @@ async function confirmUndoTwice(page: Page, state: "busy" | "stopped") {
   const successfulView = tabs[completed.tab];
   await expect(assistantText(successfulView, "remove-by-undo")).toHaveCount(0);
   await expect(assistantText(successfulView, "keep-before-undo")).toBeVisible();
-  expect(backups).toHaveLength(1);
+  await expect.poll(() => backups.length).toBe(1);
 }
 
 // Checks the native Codex thread undo backup.

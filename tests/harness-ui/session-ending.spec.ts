@@ -327,7 +327,7 @@ test("Kill ends a session that is slow to exit", { tag: "@claude-only" }, async 
 
   await killTask(page);
   await expect(archive).toBeVisible();
-  expect(exitCodes).toEqual([-9]);
+  await expect.poll(() => exitCodes).toEqual([-9]);
   await expect(
     page.locator(".sidebar-item.active .task-type-icon.failed"),
   ).toBeVisible();

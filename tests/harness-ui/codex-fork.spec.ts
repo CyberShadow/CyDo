@@ -344,7 +344,7 @@ test(
     await forkFromMessage(page, ".user-message", offlineUser);
     const offlineForkTid = await waitForNewTid(page, offlineTids);
     await expect(page).toHaveURL(new RegExp(`/task/${offlineForkTid}$`));
-    expect(taskCreatedEvents).toContainEqual({
+    await expect.poll(() => taskCreatedEvents).toContainEqual({
       tid: Number(offlineForkTid),
       parent_tid: Number(offlineParentTid),
       relation_type: "fork",
@@ -448,7 +448,7 @@ test(
     await forkFromMessage(page, ".user-message", laterPrompt);
     const childTid = await waitForNewTid(page, tidsBeforeFork);
     await expect(page).toHaveURL(new RegExp(`/task/${childTid}$`));
-    expect(taskCreatedEvents).toContainEqual(
+    await expect.poll(() => taskCreatedEvents).toContainEqual(
       expect.objectContaining({
         tid: Number(childTid),
         parent_tid: Number(parentTid),

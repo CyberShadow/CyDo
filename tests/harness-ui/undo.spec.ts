@@ -379,7 +379,7 @@ test.describe("Copilot busy undo", () => {
     await chooseUndo(page, "Undo conversation");
     await expect(assistantText(page, "keep-busy-owner")).toBeVisible();
     await expect(assistantText(page, "cut-busy-owner")).toHaveCount(0);
-    expect(backups).toHaveLength(1);
+    await expect.poll(() => backups.length).toBe(1);
     await page.locator(`.sidebar-item[data-tid="${backups[0]}"]`).click();
     await expect(assistantText(page, "cut-busy-owner")).toBeVisible();
     await expect(user("stall session")).toHaveCount(1);

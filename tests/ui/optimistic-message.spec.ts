@@ -369,7 +369,7 @@ test("Send seals and delivers once after the initial history request fails", asy
     timeout: responseTimeout(agentType),
   });
   await expect(userRow(page, prompt)).toHaveCount(1);
-  expect(sends).toEqual(["seal_draft"]);
+  await expect.poll(() => sends).toEqual(["seal_draft"]);
 });
 
 startingTest(

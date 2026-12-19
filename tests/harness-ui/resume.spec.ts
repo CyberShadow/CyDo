@@ -113,7 +113,7 @@ rejectedSteerTest(
     ).toBeVisible();
     await expect(composer).toHaveValue(followUp);
     await expect(submitted).toHaveCount(0);
-    expect(outbound).toHaveLength(1);
+    await expect.poll(() => outbound.length).toBe(1);
 
     await expect(
       transcript.getByText("original steer turn completed", { exact: true }),
@@ -134,7 +134,7 @@ rejectedSteerTest(
     await expect(reply).toBeVisible();
     await expect(submitted).toHaveCount(1);
     expect(deliveries()).toBe(1);
-    expect(outbound).toHaveLength(2);
+    await expect.poll(() => outbound.length).toBe(2);
     expect(outbound[1]).not.toBe(outbound[0]);
 
     await page.reload();

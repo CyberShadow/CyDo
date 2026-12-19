@@ -55,6 +55,11 @@ async function expectNormalExit(
   ).toBeVisible({
     timeout,
   });
+  await expect
+    .poll(() => taskEvents().some((event) => event.type === "process/exit"), {
+      timeout,
+    })
+    .toBe(true);
   const events = taskEvents();
   const exitIndex = events.findIndex((event) => event.type === "process/exit");
   expect(events[exitIndex]).toMatchObject({ type: "process/exit", code: 0 });
@@ -189,7 +194,7 @@ workspaces:
         );
         const tid = currentTaskTid(page);
         expect(existsSync(started)).toBe(false);
-        expect(prompts(tid)).toHaveLength(1);
+        await expect.poll(() => prompts(tid).length, { timeout }).toBe(1);
         await form.locator(".permission-allow-btn").click();
         await expect
           .poll(() => existsSync(started) || prompts(tid).length > 1, {

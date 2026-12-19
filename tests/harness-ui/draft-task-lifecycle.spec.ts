@@ -75,6 +75,9 @@ test("fast typing must wait for task_created before Send", async ({ page, agentT
     timeout: responseTimeout(agentType),
   });
 
+  await expect
+    .poll(() => sends.map(({ type }) => type))
+    .toEqual(expect.arrayContaining(["create_task", "seal_draft"]));
   const create = sends.find(({ type }) => type === "create_task");
   expect(create?.correlation_id).toBeTruthy();
   const seals = sends.filter((frame) => frame.type === "seal_draft");

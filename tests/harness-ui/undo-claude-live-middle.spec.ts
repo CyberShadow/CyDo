@@ -141,10 +141,13 @@ test(
     await openUndoMenuForTurn(page, "alert-two");
 
     // The idle live session is offered the in-process rewind.
-    expect(
-      frames.findLast((frame) => frame?.type === "history_operations")
-        ?.history_operations?.undo?.user,
-    ).toBe("claude_native");
+    await expect
+      .poll(
+        () =>
+          frames.findLast((frame) => frame?.type === "history_operations")
+            ?.history_operations?.undo?.user,
+      )
+      .toBe("claude_native");
     const tid = currentTaskTid(page);
     const historyPath = historyPathForTask(tid);
     const sessionFiles = () =>
@@ -669,7 +672,7 @@ test(
       expect(backups).toHaveLength(0);
       return;
     }
-    expect(backups).toHaveLength(2);
+    await expect.poll(() => backups.length).toBe(2);
     await page.locator(`.sidebar-item[data-tid="${backups[1]}"]`).click();
     for (const turn of [
       "assistant-undo-prefix",

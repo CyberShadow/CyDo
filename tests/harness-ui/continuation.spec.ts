@@ -686,7 +686,11 @@ test("input box stays empty after mode switch", async ({ page, agentType }) => {
   await expect(input).toBeEnabled();
   await expect(input).toHaveValue("");
 
-  exactlyOne(continuationReloads, "Expected one continuation task_reload");
+  await expect
+    .poll(() => continuationReloads.length, {
+      message: "Expected one continuation task_reload",
+    })
+    .toBe(1);
 
   await page.reload();
   await expect(

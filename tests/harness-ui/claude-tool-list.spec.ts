@@ -63,7 +63,7 @@ test(
     await sendMessage(page, 'reply with "tool list probe"');
     await expect(assistantText(page, "tool list probe")).toBeVisible();
 
-    expect(toolLists.length).toBeGreaterThan(0);
+    await expect.poll(() => toolLists.length).toBeGreaterThan(0);
     expect([...toolLists[0]!].sort()).toEqual([...expectedTools].sort());
   },
 );

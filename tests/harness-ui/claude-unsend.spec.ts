@@ -76,7 +76,9 @@ test(
     await expect(page.locator(".input-textarea:visible").first()).toHaveValue(
       steer,
     );
-    expect(cancellationPositions).toEqual([expect.any(Number)]);
+    await expect
+      .poll(() => cancellationPositions)
+      .toEqual([expect.any(Number)]);
 
     await expect(page.locator(".btn-stop:visible")).toHaveCount(0, {
       timeout: responseTimeout(agentType),
