@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { makeWorkerCode } from "./useNotifications";
 
 type WorkerScope = {
@@ -12,7 +12,7 @@ type WorkerNotificationOptions = {
 };
 
 type ScheduledTimer = {
-  callback: () => void;
+  callback: () => Promise<void>;
   delay: number;
 };
 
@@ -36,6 +36,7 @@ function startWorker() {
   const notifications: MockNotification[] = [];
   const timers: ScheduledTimer[] = [];
   const scope: WorkerScope = {};
+  const fetchStatus = vi.fn().mockResolvedValue({ status: 204, ok: true });
 
   class MockWebSocket {
     binaryType = "";
@@ -107,7 +108,7 @@ function startWorker() {
     }
   }
 
-  const schedule = (callback: () => void, delay: number) => {
+  const schedule = (callback: () => Promise<void>, delay: number) => {
     timers.push({ callback, delay });
     return timers.length;
   };
@@ -118,18 +119,28 @@ function startWorker() {
     "Notification",
     "TextDecoder",
     "setTimeout",
+    "fetch",
     makeWorkerCode("http://notifications.test"),
   ) as (
     self: WorkerScope,
     WebSocket: typeof MockWebSocket,
     Notification: typeof MockNotification,
     TextDecoder: typeof globalThis.TextDecoder,
-    setTimeout: (callback: () => void, delay: number) => number,
+    setTimeout: (callback: () => Promise<void>, delay: number) => number,
+    fetch: typeof fetchStatus,
   ) => void;
 
-  evaluate(scope, MockWebSocket, MockNotification, TextDecoder, schedule);
+  evaluate(
+    scope,
+    MockWebSocket,
+    MockNotification,
+    TextDecoder,
+    schedule,
+    fetchStatus,
+  );
 
   return {
+    fetchStatus,
     notifications,
     sockets,
     timers,
@@ -147,7 +158,7 @@ function startWorker() {
     runNextTimer() {
       const timer = timers.shift();
       if (!timer) throw new Error("No reconnect timer is pending");
-      timer.callback();
+      return timer.callback();
     },
   };
 }
@@ -200,7 +211,7 @@ describe("notification SharedWorker attention feed", () => {
     expect(worker.notifications).toHaveLength(1);
   });
 
-  it("closes old notifications and establishes a fresh suppressed baseline after reconnect", () => {
+  it("closes old notifications and establishes a fresh suppressed baseline after reconnect", async () => {
     const worker = startWorker();
     const firstSocket = worker.socket(0);
     firstSocket.open();
@@ -212,8 +223,13 @@ describe("notification SharedWorker attention feed", () => {
 
     firstSocket.emitClose();
     expect(worker.timers).toHaveLength(1);
-    expect(worker.timers[0]!.delay).toBe(3000);
-    worker.runNextTimer();
+    expect(worker.timers[0]!.delay).toBe(1000);
+    expect(worker.fetchStatus).not.toHaveBeenCalled();
+    await worker.runNextTimer();
+    expect(worker.fetchStatus).toHaveBeenCalledExactlyOnceWith(
+      "http://notifications.test/_/auth/status",
+      { cache: "no-store" },
+    );
 
     expect(worker.sockets).toHaveLength(2);
     const secondSocket = worker.socket(1);
@@ -230,6 +246,49 @@ describe("notification SharedWorker attention feed", () => {
     secondSocket.emitJson(taskAttention(302, false));
     secondSocket.emitJson(taskAttention(302, true));
     expect(worker.notifications).toHaveLength(3);
+  });
+
+  it("backs off failed HTTP probes until a response allows reconnecting", async () => {
+    const worker = startWorker();
+    worker.fetchStatus
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValue({ status: 502, ok: false });
+    worker.socket(0).emitClose();
+
+    for (const delay of [1000, 2000, 4000, 8000, 10_000]) {
+      expect(worker.timers.map((timer) => timer.delay)).toEqual([delay]);
+      await worker.runNextTimer();
+      expect(worker.sockets).toHaveLength(1);
+    }
+
+    expect(worker.timers.map((timer) => timer.delay)).toEqual([10_000]);
+    worker.fetchStatus.mockResolvedValueOnce({ status: 204, ok: true });
+    await worker.runNextTimer();
+    expect(worker.sockets).toHaveLength(2);
+    expect(worker.timers).toHaveLength(0);
+
+    const socket = worker.socket(1);
+    socket.open();
+    socket.emitClose();
+    expect(worker.timers.map((timer) => timer.delay)).toEqual([10_000]);
+    worker.fetchStatus.mockResolvedValueOnce({ status: 204, ok: true });
+    await worker.runNextTimer();
+
+    const freshSocket = worker.socket(2);
+    freshSocket.open();
+    freshSocket.emitJson({ type: "attention_snapshot", tids: [] });
+    freshSocket.emitClose();
+    expect(worker.timers.map((timer) => timer.delay)).toEqual([1000]);
+  });
+
+  it("stops reconnecting once the session ends", async () => {
+    const worker = startWorker();
+    worker.fetchStatus.mockResolvedValueOnce({ status: 401, ok: false });
+    worker.socket(0).emitClose();
+
+    await worker.runNextTimer();
+    expect(worker.sockets).toHaveLength(1);
+    expect(worker.timers).toHaveLength(0);
   });
 
   it("suppresses live attention while a connected tab is focused", () => {

@@ -1,6 +1,10 @@
 import type { SuggestionOutcome } from "./ordinaryDraftStore";
 import { parseTaskId, readBrowserRoute } from "./routing";
 import { serverEndpoints } from "./serverEndpoints";
+import {
+  nextReconnectProbeDelay,
+  RECONNECT_PROBE_INITIAL_MS,
+} from "./reconnectPolicy";
 import type {
   AgentDialogResponseRequest,
   RemoveDraftImagesRequest,
@@ -43,6 +47,7 @@ export class Connection {
 
   private status: ConnectionStatus = "connecting";
   private ws: WebSocket | null = null;
+  private probeDelay = RECONNECT_PROBE_INITIAL_MS;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private delayCheckTimer: ReturnType<typeof setTimeout> | undefined;
   private delayed = false;
@@ -209,6 +214,7 @@ export class Connection {
         this.onProtocolMismatch?.(serverBuildId);
       },
       () => {
+        this.probeDelay = RECONNECT_PROBE_INITIAL_MS;
         this.status = "connected";
         this.onStatusChange?.(this.status);
       },
@@ -268,7 +274,7 @@ export class Connection {
       }
     };
 
-    ws.onclose = async () => {
+    ws.onclose = () => {
       teardownRawFrameGate();
       if (!isCurrent()) return;
       this.clearDelayCheck();
@@ -276,14 +282,7 @@ export class Connection {
         this.status = "disconnected";
         this.onStatusChange?.(this.status);
       }
-      const status = await fetch(serverEndpoints.authStatus, {
-        cache: "no-store",
-      })
-        .then((response) => response.status)
-        .catch(() => null);
-      if (!isCurrent()) return;
-      if (status === 401) this.onSessionEnded?.();
-      else this.scheduleReconnect();
+      this.scheduleServerProbe(isCurrent);
     };
 
     ws.onerror = () => {
@@ -637,12 +636,21 @@ export class Connection {
     this.send({ type: "refresh_workspaces" });
   }
 
-  private scheduleReconnect() {
-    if (this.reconnectTimer || this.disposed) return;
+  private scheduleServerProbe(isCurrent: () => boolean) {
+    if (this.reconnectTimer || !isCurrent()) return;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      this.connect();
-    }, 2000);
+      if (!isCurrent()) return;
+      void fetch(serverEndpoints.authStatus, { cache: "no-store" })
+        .catch(() => null)
+        .then((response) => {
+          if (!isCurrent()) return;
+          if (response?.status === 401) this.onSessionEnded?.();
+          else if (response?.ok) this.connect();
+          else this.scheduleServerProbe(isCurrent);
+        });
+    }, this.probeDelay);
+    this.probeDelay = nextReconnectProbeDelay(this.probeDelay);
   }
 
   private clearDelayCheck() {

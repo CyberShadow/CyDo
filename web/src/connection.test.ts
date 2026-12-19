@@ -156,7 +156,10 @@ describe("Connection client behavior", () => {
     animationFrames.reset();
     visibilityListeners.clear();
     pageHidden = false;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 204 }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: true, status: 204 }),
+    );
     vi.stubGlobal("location", {
       protocol: "http:",
       host: "localhost:3940",
@@ -244,7 +247,7 @@ describe("Connection client behavior", () => {
         );
         expect(onDelayed).toHaveBeenCalledExactlyOnceWith(true);
         if (action === "open") socket.emitOpen();
-        else if (action === "close") await socket.emitClose();
+        else if (action === "close") socket.emitClose();
         else conn.disconnect();
         expect(onDelayed.mock.calls).toEqual([[true], [false]]);
       },
@@ -431,43 +434,58 @@ describe("Connection client behavior", () => {
     expect(onStatusChange).toHaveBeenCalledExactlyOnceWith("connected");
   });
 
-  it("reports connection loss once while retrying and reports recovery on a matching handshake", async () => {
+  it("reports connection loss once and resets backoff after a matching handshake", async () => {
     vi.useFakeTimers();
     const conn = new Connection();
     const onStatusChange = vi.fn();
     conn.onStatusChange = onStatusChange;
 
     conn.connect();
-    const firstSocket = completeHandshake(MockWebSocket.instances[0]!);
-    await firstSocket.emitClose();
+    completeHandshake(MockWebSocket.instances[0]!).emitClose();
     expect(onStatusChange.mock.calls).toEqual([
       ["connected"],
       ["disconnected"],
     ]);
+    expect(fetch).not.toHaveBeenCalled();
 
-    await vi.runOnlyPendingTimersAsync();
-    await MockWebSocket.instances[1]!.emitClose();
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const secondSocket = MockWebSocket.instances[1]!;
+    secondSocket.emitOpen();
+    secondSocket.emitClose();
+
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(MockWebSocket.instances).toHaveLength(3);
     expect(onStatusChange).toHaveBeenCalledTimes(2);
 
-    completeHandshake(MockWebSocket.instances[2]!);
+    const thirdSocket = completeHandshake(MockWebSocket.instances[2]!);
     expect(onStatusChange.mock.calls).toEqual([
       ["connected"],
       ["disconnected"],
       ["connected"],
     ]);
+    thirdSocket.emitClose();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(MockWebSocket.instances).toHaveLength(4);
+    conn.disconnect();
   });
 
   it("reports an ended session once and stops reconnecting after a 401 probe", async () => {
     vi.useFakeTimers();
-    const probe = vi.fn().mockResolvedValue({ status: 401 });
+    const probe = vi.fn().mockResolvedValue({ ok: false, status: 401 });
     vi.stubGlobal("fetch", probe);
     const conn = new Connection();
     const onSessionEnded = vi.fn();
     conn.onSessionEnded = onSessionEnded;
 
     conn.connect();
-    await MockWebSocket.instances[0]!.emitClose();
+    MockWebSocket.instances[0]!.emitClose();
+    await vi.advanceTimersByTimeAsync(999);
+    expect(probe).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
 
     expect(probe).toHaveBeenCalledExactlyOnceWith("/_/auth/status", {
       cache: "no-store",
@@ -477,27 +495,57 @@ describe("Connection client behavior", () => {
     expect(MockWebSocket.instances).toHaveLength(1);
   });
 
-  it.each([
-    ["a 204 probe", () => Promise.resolve({ status: 204 })],
-    ["a failed probe", () => Promise.reject(new TypeError("offline"))],
-  ])("reconnects after %s", async (_description, probe) => {
+  it("backs off failed HTTP probes and reconnects as soon as one succeeds", async () => {
     vi.useFakeTimers();
-    const fetchProbe = vi.fn(probe);
+    const fetchProbe = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValue({ ok: false, status: 502 });
     vi.stubGlobal("fetch", fetchProbe);
     const conn = new Connection();
-    const onSessionEnded = vi.fn();
-    conn.onSessionEnded = onSessionEnded;
 
     conn.connect();
-    await MockWebSocket.instances[0]!.emitClose();
-    expect(fetchProbe).toHaveBeenCalledExactlyOnceWith("/_/auth/status", {
-      cache: "no-store",
-    });
-    expect(MockWebSocket.instances).toHaveLength(1);
-    await vi.runOnlyPendingTimersAsync();
+    MockWebSocket.instances[0]!.emitClose();
+    const delays = [1000, 2000, 4000, 8000, 10_000];
+    for (const [index, delay] of delays.entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(fetchProbe).toHaveBeenCalledTimes(index);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchProbe).toHaveBeenNthCalledWith(index + 1, "/_/auth/status", {
+        cache: "no-store",
+      });
+      expect(MockWebSocket.instances).toHaveLength(1);
+    }
 
-    expect(onSessionEnded).not.toHaveBeenCalled();
+    fetchProbe.mockResolvedValueOnce({ ok: true, status: 204 });
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(fetchProbe).toHaveBeenCalledTimes(5);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchProbe).toHaveBeenCalledTimes(6);
     expect(MockWebSocket.instances).toHaveLength(2);
+    conn.disconnect();
+  });
+
+  it("ignores an in-flight reconnect probe after disconnect", async () => {
+    vi.useFakeTimers();
+    let resolve!: (response: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(
+      new Promise<Response>((complete) => {
+        resolve = complete;
+      }),
+    );
+    const conn = new Connection();
+
+    conn.connect();
+    MockWebSocket.instances[0]!.emitClose();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetch).toHaveBeenCalledOnce();
+
+    conn.disconnect();
+    resolve(new Response(null, { status: 204 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("reports invalid JSON payloads through onClientError", () => {
@@ -995,7 +1043,7 @@ describe("Connection client behavior", () => {
 
       expect(animationFrames.cancelled).toContain(staleRelease);
 
-      vi.advanceTimersByTime(2_000);
+      await vi.advanceTimersByTimeAsync(1000);
       animationFrames.run(staleRelease, true);
       firstSocket.emitMessage(taskEvent(2));
 

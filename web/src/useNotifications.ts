@@ -3,6 +3,10 @@ import type {
   TaskAttentionMessage,
 } from "./protocol";
 import { serverEndpoints } from "./serverEndpoints";
+import {
+  RECONNECT_PROBE_INITIAL_MS,
+  RECONNECT_PROBE_MAX_MS,
+} from "./reconnectPolicy";
 // Browser notification support and sidebar attention tracking.
 //
 // Attention state is owned by the backend (needsAttention field on tasks).
@@ -29,6 +33,7 @@ export function makeWorkerCode(origin: string) {
   const wsUrl = new URL(serverEndpoints.ws, origin);
   wsUrl.searchParams.set("feed", "attention");
   wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+  const statusUrl = new URL(serverEndpoints.authStatus, origin).href;
   const iconUrl = new URL("/icon-192.png", origin).href;
   const snapshot =
     "attention_snapshot" satisfies AttentionSnapshotMessage["type"];
@@ -41,6 +46,10 @@ export function makeWorkerCode(origin: string) {
     "notificationBody" satisfies keyof TaskAttentionMessage;
   return `
 var WS_URL = ${JSON.stringify(wsUrl.href)};
+var STATUS_URL = ${JSON.stringify(statusUrl)};
+var PROBE_INITIAL_MS = ${JSON.stringify(RECONNECT_PROBE_INITIAL_MS)};
+var PROBE_MAX_MS = ${JSON.stringify(RECONNECT_PROBE_MAX_MS)};
+var probeDelay = PROBE_INITIAL_MS;
 var ICON_URL = ${JSON.stringify(iconUrl)};
 var attention = new Set();
 var notifications = new Map();
@@ -68,6 +77,17 @@ function anyTabFocused() {
   return false;
 }
 
+function scheduleProbe() {
+  setTimeout(function() {
+    return fetch(STATUS_URL, { cache: "no-store" }).then(function(response) {
+      if (response.status === 401) return;
+      if (response.ok) connect();
+      else scheduleProbe();
+    }, scheduleProbe);
+  }, probeDelay);
+  probeDelay = Math.min(probeDelay * 2, PROBE_MAX_MS);
+}
+
 function connect() {
   var ws = new WebSocket(WS_URL);
   ws.binaryType = "arraybuffer";
@@ -77,7 +97,7 @@ function connect() {
     notifications.forEach(function(n) { try { n.close(); } catch(e) {} });
     notifications.clear();
   };
-  ws.onclose = function() { setTimeout(connect, 3000); };
+  ws.onclose = scheduleProbe;
   ws.onerror = function() { ws.close(); };
   ws.onmessage = function(ev) {
     try {
@@ -86,6 +106,7 @@ function connect() {
       if (raw.type === "${snapshot}") {
         attention = new Set(raw.${tids});
         initialized = true;
+        probeDelay = PROBE_INITIAL_MS;
       } else if (raw.type === "${update}" && initialized) {
         handleTaskAttention(raw);
       }
