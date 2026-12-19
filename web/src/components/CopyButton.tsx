@@ -60,19 +60,25 @@ export function CodePre({
   class: className,
   copyText,
   "data-markdown": markdown,
+  "data-markdown-path": markdownPath,
   testId,
   children,
 }: {
   class?: string;
   copyText: string;
   "data-markdown"?: string;
+  "data-markdown-path"?: string;
   testId?: string;
   children: ComponentChildren;
 }) {
   return (
     <div class="code-pre-wrap" data-markdown={markdown}>
       <CopyButton text={copyText} />
-      <pre class={className} data-testid={testId}>
+      <pre
+        class={className}
+        data-testid={testId}
+        data-markdown-path={markdownPath}
+      >
         {children}
       </pre>
     </div>

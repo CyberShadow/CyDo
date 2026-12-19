@@ -379,6 +379,15 @@ it.each([
   },
 );
 
+it("marks the commit card with the abbreviated hash for diff citations", async () => {
+  const root = await loadCommit();
+  expect(
+    root
+      .querySelector(".git-commit-card")
+      ?.getAttribute("data-markdown-commit"),
+  ).toBe("9c1cb40");
+});
+
 it("shows and copies the full canonical hash in the caption", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal("navigator", { clipboard: { writeText } });

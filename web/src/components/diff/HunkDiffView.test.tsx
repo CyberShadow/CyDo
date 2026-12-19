@@ -13,6 +13,7 @@ it("shows native chunk headers and leaves both gutters empty on every row", asyn
     roots.render(
       <HighlightGateContext.Provider value={false}>
         <HunkDiffView
+          filePath="src/example.rs"
           hunks={[
             {
               context: "fn foo",
@@ -40,4 +41,9 @@ it("shows native chunk headers and leaves both gutters empty on every row", asyn
   expect(root.querySelectorAll('.diff-gutter[data-markdown=""]')).toHaveLength(
     8,
   );
+  const diff = root.querySelector(".diff-view")!;
+  expect(diff.getAttribute("data-markdown-path")).toBe("src/example.rs");
+  expect(
+    diff.querySelectorAll("[data-markdown-old-line], [data-markdown-new-line]"),
+  ).toHaveLength(0);
 });

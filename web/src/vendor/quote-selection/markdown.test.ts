@@ -979,6 +979,221 @@ it.each([
   },
 );
 
+// jsdom needs literal line breaks and explicit white-space on the common ancestor.
+const citedHunk = `<div style="white-space:pre-wrap" data-markdown-path="src/a.c"><div>  <span data-markdown-old-line="20" data-markdown-new-line="10">before</span></div>
+<div style="white-space:pre-wrap">- <span style="display:inline;white-space:pre-wrap" data-markdown-old-line="21">old *value*</span></div>
+<div>+ <span style="white-space:pre-wrap" data-markdown-new-line="11">new _value_</span></div>
+<div>  <span data-markdown-old-line="22" data-markdown-new-line="12">after</span></div></div>`;
+
+const citedHunkQuote =
+  ">   before\n> - old *value*\n> + new _value_\n>   after\n\n";
+
+it.each([
+  [
+    "with a commit ancestor",
+    ' data-markdown-commit="abc1234"',
+    " from commit abc1234",
+  ],
+  ["without a commit ancestor", "", ""],
+])("cites the new side of a full hunk %s", (_label, attribute, commit) => {
+  const root = mount(`<article${attribute}>${citedHunk}</article>`);
+  window
+    .getSelection()!
+    .addRange(contents(root.querySelector("[data-markdown-path]")!));
+
+  expect(new MarkdownQuote().quotedText).toBe(
+    `In src/a.c:10-12${commit}:\n${citedHunkQuote}`,
+  );
+});
+
+it.each(selectionDirections)(
+  "cites a partial nested diff before the following inner and outer siblings (%s)",
+  (direction) => {
+    const root = mount(
+      `<ul><li>Outer A<ul><li>Inner 1<figure data-markdown-commit="abc1234" data-markdown="">${citedHunk}</figure></li><li>Inner 2</li></ul></li>\n<li id="end">Outer B end</li></ul>`,
+    );
+    const selection = selectEndpoints(
+      root.querySelector('[data-markdown-old-line="21"]')!.firstChild!,
+      2,
+      root.querySelector("#end")!.firstChild!,
+      7,
+      direction,
+    );
+
+    expect
+      .soft(selectionToMarkdown(selection))
+      .toBe(
+        "In src/a.c:11-12 from commit abc1234:\nd *value*\n+ new _value_\n  after\n\n  * Inner 2\n* Outer B",
+      );
+    expect(new MarkdownQuote().quotedText).toBe(
+      "In src/a.c:11-12 from commit abc1234:\n> d *value*\n> + new _value_\n>   after\n> \n>   * Inner 2\n> * Outer B\n\n",
+    );
+  },
+);
+
+it("cites the old side for a removed-only selection", () => {
+  const root = mount(
+    `<article data-markdown-commit="abc1234">${citedHunk}</article>`,
+  );
+  window
+    .getSelection()!
+    .addRange(contents(root.querySelector('[data-markdown-old-line="21"]')!));
+
+  expect(new MarkdownQuote().quotedText).toBe(
+    "In src/a.c:21 (old) from commit abc1234:\n> old *value*\n\n",
+  );
+});
+
+it("excludes a row when the selection ends at the start of its code", () => {
+  const root = mount(citedHunk);
+  const range = contents(root.firstElementChild!);
+  range.setEnd(
+    root.querySelector('[data-markdown-new-line="11"]')!.firstChild!,
+    0,
+  );
+  window.getSelection()!.addRange(range);
+
+  expect(new MarkdownQuote().quotedText).toBe(
+    "In src/a.c:10:\n>   before\n> - old *value*\n> +\n\n",
+  );
+});
+
+it("cites separate line runs when a selection spans hunks", () => {
+  const root =
+    mount(`<div style="white-space:pre-wrap" data-markdown-path="src/a.c"><div>@@ -10,2 +10,2 @@</div>
+<div><span data-markdown-new-line="10">before</span></div>
+<div><span data-markdown-new-line="11">middle</span></div>
+<div>@@ -50,1 +50,1 @@</div>
+<div><span data-markdown-new-line="50">after</span></div></div>`);
+  window.getSelection()!.addRange(contents(root.firstElementChild!));
+
+  expect(new MarkdownQuote().quotedText).toBe(
+    "In src/a.c:10-11,50:\n> @@ -10,2 +10,2 @@\n> before\n> middle\n> @@ -50,1 +50,1 @@\n> after\n\n",
+  );
+});
+
+it("cites only the path when no line numbers are available", () => {
+  const root = mount(
+    '<div style="white-space:pre-wrap" data-markdown-path="src/a.c">+ added *value*</div>',
+  );
+  window.getSelection()!.addRange(contents(root.firstElementChild!));
+
+  expect(new MarkdownQuote().quotedText).toBe(
+    "In src/a.c:\n> + added *value*\n\n",
+  );
+});
+
+it("quotes diff lines without a citation when the path is unknown", () => {
+  const root = mount(citedHunk.replace(' data-markdown-path="src/a.c"', ""));
+  window.getSelection()!.addRange(contents(root.firstElementChild!));
+
+  expect(new MarkdownQuote().quotedText).toBe(citedHunkQuote);
+});
+
+const citedHunkWithHeader =
+  '<div style="white-space:pre-wrap" data-markdown-path="src/a.c">' +
+  '<div style="white-space:pre-wrap">@@ -20,1 +10,1 @@</div>\n' +
+  '<div>+ <span data-markdown-new-line="10">added</span></div></div>';
+
+it("quotes prose ending at the start of a cited hunk", () => {
+  const root = mount(`<p>Before</p>${citedHunkWithHeader}`);
+  const range = contents(root);
+  range.setEnd(
+    root.querySelector("[data-markdown-path] > div")!.firstChild!,
+    0,
+  );
+  const selection = window.getSelection()!;
+  selection.addRange(range);
+
+  expect(new MarkdownQuote().quotedText).toBe("> Before\n\n");
+  expect(selectionToMarkdown(selection)).toBe("Before");
+});
+
+it("quotes prose starting at the end of a cited hunk", () => {
+  const root = mount(`${citedHunk}<p>After</p>`);
+  const code = root.querySelector('[data-markdown-new-line="12"]')!
+    .firstChild as Text;
+  const range = contents(root);
+  range.setStart(code, code.length);
+  const selection = window.getSelection()!;
+  selection.addRange(range);
+
+  expect(new MarkdownQuote().quotedText).toBe("> After\n\n");
+  expect(selectionToMarkdown(selection)).toBe("After");
+});
+
+it("cites the path when selecting a hunk header by itself", () => {
+  const root = mount(citedHunkWithHeader);
+  window
+    .getSelection()!
+    .addRange(contents(root.querySelector("[data-markdown-path] > div")!));
+
+  expect(new MarkdownQuote().quotedText).toBe(
+    "In src/a.c:\n> @@ -20,1 +10,1 @@\n\n",
+  );
+});
+
+it("puts an unquoted blank line between prose and a cited diff", () => {
+  const root = mount(`<p>Before</p>${citedHunk}`);
+  const selection = window.getSelection()!;
+  selection.addRange(contents(root));
+
+  expect(new MarkdownQuote().quotedText).toBe(
+    `> Before\n\nIn src/a.c:10-12:\n${citedHunkQuote}`,
+  );
+  expect(selectionToMarkdown(selection)).toBe(
+    "Before\n\nIn src/a.c:10-12:\n  before\n- old *value*\n+ new _value_\n  after",
+  );
+});
+
+it("separates two cited diffs with an unquoted blank line", () => {
+  const root = mount(
+    '<div style="white-space:pre-wrap" data-markdown-path="a.c"><span data-markdown-new-line="10">first</span></div>' +
+      '<div style="white-space:pre-wrap" data-markdown-path="b.c"><span data-markdown-new-line="50">second</span></div>',
+  );
+  const selection = window.getSelection()!;
+  selection.addRange(contents(root));
+
+  expect(new MarkdownQuote().quotedText).toBe(
+    "In a.c:10:\n> first\n\nIn b.c:50:\n> second\n\n",
+  );
+  expect(selectionToMarkdown(selection)).toBe(
+    "In a.c:10:\nfirst\n\nIn b.c:50:\nsecond",
+  );
+});
+
+it("cites a partial diff nested in a pre-wrap wrapper", () => {
+  const root = mount(`<div style="white-space:pre-wrap">${citedHunk}</div>`);
+  const line = root.querySelector('[data-markdown-old-line="21"]')!.firstChild!;
+  const selection = selectEndpoints(line, 4, line, 9);
+
+  expect
+    .soft(selectionToMarkdown(selection))
+    .toBe("In src/a.c:21 (old):\n*valu");
+  expect(new MarkdownQuote().quotedText).toBe(
+    "In src/a.c:21 (old):\n> *valu\n\n",
+  );
+});
+
+it("keeps separate citations for two diffs nested in a pre-wrap wrapper", () => {
+  const root = mount(
+    `<div style="white-space:pre-wrap">${citedHunk}<div style="white-space:pre-wrap" data-markdown-path="src/b.c">+ second *value*</div></div>`,
+  );
+  const selection = selectEndpoints(
+    root.querySelector('[data-markdown-new-line="12"]')!.firstChild!,
+    1,
+    root.querySelector('[data-markdown-path="src/b.c"]')!.firstChild!,
+    8,
+  );
+
+  expect
+    .soft(selectionToMarkdown(selection))
+    .toBe("In src/a.c:12:\nfter\n\nIn src/b.c:\n+ second");
+  expect(new MarkdownQuote().quotedText).toBe(
+    "In src/a.c:12:\n> fter\n\nIn src/b.c:\n> + second\n\n",
+  );
+});
+
 it("omits collapsed Firefox ranges from selection markdown and quotes", () => {
   const text = mount("abcdef").firstChild!;
   const multi = mockMultiRangeSelection();

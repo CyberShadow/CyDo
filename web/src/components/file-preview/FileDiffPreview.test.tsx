@@ -6,6 +6,11 @@ import HtmlDiff from "htmldiff-js";
 import { HighlightGateContext } from "../../highlight";
 import { ownedRoots } from "../../test-support/preactAct";
 import { withTaskLinks } from "../../test-support/taskLinks";
+import {
+  MarkdownQuote,
+  rangeToMarkdown,
+  selectionToMarkdown,
+} from "../../vendor/quote-selection";
 import { FileDiffPreview } from "./FileDiffPreview";
 
 const roots = ownedRoots();
@@ -14,6 +19,9 @@ const markdownTexts = {
   oldText: "The light is red today.",
   newText: "The light is green today.",
 } as const;
+
+const sourceMetadata =
+  "[data-markdown-path], [data-markdown-old-line], [data-markdown-new-line], [data-markdown-verbatim]";
 
 async function renderPreview(props: ComponentProps<typeof FileDiffPreview>) {
   const root = roots.create();
@@ -37,9 +45,16 @@ it("starts Markdown text changes in the line diff and renders the changes on dem
   });
   const root = await renderPreview({
     path: "guide.md",
-    source: markdownTexts,
+    source: {
+      kind: "texts",
+      oldText: "The *light* is red today.",
+      newText: "The *light* is green today.",
+    },
   });
 
+  expect(
+    root.querySelector(".diff-view")?.getAttribute("data-markdown-path"),
+  ).toBe("guide.md");
   expect(root.querySelector(".diff-removed")?.textContent).toContain("red");
   expect(root.querySelector(".diff-added")?.textContent).toContain("green");
   expect(root.querySelector(".markdown-diff")).toBeNull();
@@ -61,6 +76,36 @@ it("starts Markdown text changes in the line diff and renders the changes on dem
   expect(root.querySelector(".markdown-diff p ins")?.textContent.trim()).toBe(
     "green",
   );
+  expect(root.querySelector(sourceMetadata)).toBeNull();
+  const range = document.createRange();
+  range.selectNode(root.querySelector(".markdown-diff em")!);
+  expect(rangeToMarkdown(range)).toBe("_light_");
+});
+
+it("quotes labels in a rendered SVG diff as prose without a citation", async () => {
+  const root = await renderPreview({
+    path: "guide.svg",
+    source: {
+      kind: "texts",
+      oldText: '<svg width="20"></svg>',
+      newText: '<svg width="40"></svg>',
+    },
+  });
+
+  expect(
+    root.querySelector(".diff-view")?.getAttribute("data-markdown-path"),
+  ).toBe("guide.svg");
+  await act(() => {
+    root
+      .querySelector<HTMLButtonElement>('button[title="Show rendered"]')!
+      .click();
+  });
+
+  expect(root.querySelectorAll(".svg-diff-preview img")).toHaveLength(2);
+  expect(root.querySelector(sourceMetadata)).toBeNull();
+  const range = document.createRange();
+  range.selectNodeContents(root.querySelector(".svg-diff-label")!);
+  expect(rangeToMarkdown(range)).toBe("Before");
 });
 
 it("starts new Markdown content as a rendered document", async () => {
@@ -122,6 +167,37 @@ it("opens the raw agent payload from the outer toggle", async () => {
   expect(root.querySelector("pre")?.textContent).toContain(text);
   expect(root.querySelector(".diff-view")).toBeNull();
   expect(root.querySelectorAll(".markdown-toggle-btn")).toHaveLength(1);
+});
+
+it.each([
+  {
+    label: "with a path-only citation",
+    path: "src/example.ts",
+    citation: "In src/example.ts:\n",
+  },
+  { label: "without a citation", path: undefined, citation: "" },
+])("quotes a patch preview $label", async ({ path, citation }) => {
+  const patchText = "@@ -1 +1 @@\n-const count = 1;\n+const count = 2;";
+  const root = await renderPreview({
+    path,
+    source: { kind: "patch", patchText, hunks: null },
+  });
+  const pre = root.querySelector("pre")!;
+  // jsdom needs explicit white-space for verbatim selection.
+  pre.style.whiteSpace = "pre";
+  const range = document.createRange();
+  range.selectNodeContents(pre);
+  const selection = window.getSelection()!;
+  onTestFinished(() => {
+    selection.removeAllRanges();
+  });
+  selection.addRange(range);
+
+  expect(pre.getAttribute("data-markdown-path")).toBe(path ?? null);
+  expect(selectionToMarkdown(selection)).toBe(citation + patchText);
+  expect(new MarkdownQuote().quotedText).toBe(
+    `${citation}> @@ -1 +1 @@\n> -const count = 1;\n> +const count = 2;\n\n`,
+  );
 });
 
 it("shows hunk line numbers for non-renderable text changes without a toggle", async () => {

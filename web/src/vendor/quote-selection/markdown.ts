@@ -451,6 +451,62 @@ function convertMarkdownSyntax(
 }
 
 const verbatimAttribute = "data-markdown-verbatim";
+const citationAttribute = "data-markdown-citation";
+const pathAttribute = "data-markdown-path";
+const oldLineAttribute = "data-markdown-old-line";
+const newLineAttribute = "data-markdown-new-line";
+
+function selectsCode(range: Range, code: Element): boolean {
+  if (!range.intersectsNode(code)) return false;
+
+  const intersection = document.createRange();
+  intersection.selectNodeContents(code);
+  if (range.compareBoundaryPoints(Range.START_TO_START, intersection) > 0) {
+    intersection.setStart(range.startContainer, range.startOffset);
+  }
+  if (range.compareBoundaryPoints(Range.END_TO_END, intersection) < 0) {
+    intersection.setEnd(range.endContainer, range.endOffset);
+  }
+  return intersection.toString() !== "";
+}
+
+function formatLineRuns(lines: Set<number>): string {
+  const sorted = [...lines].sort((a, b) => a - b);
+  const runs: string[] = [];
+  for (let index = 0; index < sorted.length; index++) {
+    const first = sorted[index]!;
+    let last = first;
+    while (sorted[index + 1] === last + 1) last = sorted[++index]!;
+    runs.push(first === last ? String(first) : `${first}-${last}`);
+  }
+  return runs.join(",");
+}
+
+function diffCitation(region: Element, range: Range): string | undefined {
+  const diff = region.closest(`[${pathAttribute}]`);
+  if (!diff) return undefined;
+
+  const oldLines = new Set<number>();
+  const newLines = new Set<number>();
+  for (const code of diff.querySelectorAll(
+    `[${oldLineAttribute}], [${newLineAttribute}]`,
+  )) {
+    if (!selectsCode(range, code)) continue;
+    const newLine = code.getAttribute(newLineAttribute);
+    if (newLine !== null) newLines.add(Number(newLine));
+    else oldLines.add(Number(code.getAttribute(oldLineAttribute)!));
+  }
+
+  let citation = `In ${diff.getAttribute(pathAttribute)!}`;
+  if (newLines.size) citation += `:${formatLineRuns(newLines)}`;
+  else if (oldLines.size) citation += `:${formatLineRuns(oldLines)} (old)`;
+
+  const commit = diff
+    .closest("[data-markdown-commit]")
+    ?.getAttribute("data-markdown-commit");
+  if (commit !== undefined) citation += ` from commit ${commit}`;
+  return citation + ":";
+}
 
 interface VerbatimRegionLayout {
   root: Element;
@@ -458,10 +514,16 @@ interface VerbatimRegionLayout {
   whiteSpace: string;
 }
 
-function markVerbatim(clone: HTMLElement, layout: VerbatimRegionLayout): void {
+function markVerbatim(
+  clone: HTMLElement,
+  layout: VerbatimRegionLayout,
+  range: Range,
+): void {
   clone.setAttribute(verbatimAttribute, "");
   clone.style.display = layout.display;
   clone.style.whiteSpace = layout.whiteSpace;
+  const citation = diffCitation(layout.root, range);
+  if (citation !== undefined) clone.setAttribute(citationAttribute, citation);
 }
 
 function preservesNewlines(whiteSpace: string): boolean {
@@ -484,7 +546,10 @@ function verbatimRegionFinder() {
     if (cached !== undefined) return cached;
     const valid =
       styleOf(element).whiteSpace !== "normal" &&
-      Array.from(element.children).every(isVerbatimSubtree);
+      Array.from(element.children).every(
+        (child) =>
+          !child.hasAttribute(pathAttribute) && isVerbatimSubtree(child),
+      );
     validSubtrees.set(element, valid);
     return valid;
   }
@@ -546,7 +611,7 @@ function annotateFragment(
     }
     const region = findVerbatimRegion(node);
     if (region?.root === node) {
-      markVerbatim(element, region);
+      markVerbatim(element, region, range);
       regionOrAnnotation = node;
     }
   }
@@ -621,7 +686,7 @@ export function extractFragment(
 
   if (verbatim) {
     const region = commonElement.cloneNode(false) as HTMLElement;
-    markVerbatim(region, verbatim);
+    markVerbatim(region, verbatim, range);
     region.appendChild(fragment);
     fragment.appendChild(region);
     return fragment;
@@ -644,7 +709,7 @@ function trimBlankLines(text: string): string {
   return text.replace(/^(?:[^\S\n]*\n)+/, "").trimEnd();
 }
 
-type QuotePiece = { text: string };
+type QuotePiece = { text: string; citation?: string };
 
 function hasSelectedContent(root: Node): boolean {
   const walker = document.createTreeWalker(
@@ -743,7 +808,13 @@ export function* quotePieces(
     }
     const text = trimBlankLines(render(region));
     if (text) {
-      regions.push({ boundary, piece: { text } });
+      regions.push({
+        boundary,
+        piece: {
+          text,
+          citation: boundary.getAttribute(citationAttribute) ?? undefined,
+        },
+      });
     } else {
       let shell = boundary.parentElement;
       boundary.remove();

@@ -17,8 +17,20 @@ import {
   type DiffHunk,
 } from "../../lib/patches";
 
-function renderDiffCode(pending: boolean, content: ComponentChildren) {
-  return <span class={highlightClass(pending, "diff-code")}>{content}</span>;
+function renderDiffCode(
+  pending: boolean,
+  content: ComponentChildren,
+  lines?: { old?: number; new?: number },
+) {
+  return (
+    <span
+      class={highlightClass(pending, "diff-code")}
+      data-markdown-old-line={lines?.old}
+      data-markdown-new-line={lines?.new}
+    >
+      {content}
+    </span>
+  );
 }
 
 interface AnnotatedSpan extends Pick<ThemedToken, "color" | "fontStyle"> {
@@ -296,7 +308,7 @@ export function DiffView({
   const newLineCount = newStr.split("\n").length;
 
   return (
-    <div class="diff-view">
+    <div class="diff-view" data-markdown-path={filePath}>
       <div class="diff-header">
         @@ -{oldLineCount} +{newLineCount} @@
       </div>
@@ -409,6 +421,7 @@ export function HunkDiffView({
             {renderDiffCode(
               oldPending,
               renderHighlightedRow(oldTokens, oldIndex, content),
+              positioned ? { old: oldNum, new: newNum } : undefined,
             )}
           </div>,
         );
@@ -463,6 +476,7 @@ export function HunkDiffView({
                 {renderDiffCode(
                   oldPending,
                   renderAnnotatedSpans(spans, "removed"),
+                  positioned ? { old: oldNum } : undefined,
                 )}
               </div>,
             );
@@ -489,6 +503,7 @@ export function HunkDiffView({
                     oldIndex,
                     removedContents[i]!,
                   ),
+                  positioned ? { old: oldNum } : undefined,
                 )}
               </div>,
             );
@@ -522,6 +537,7 @@ export function HunkDiffView({
                 {renderDiffCode(
                   newPending,
                   renderAnnotatedSpans(spans, "added"),
+                  positioned ? { new: newNum } : undefined,
                 )}
               </div>,
             );
@@ -544,6 +560,7 @@ export function HunkDiffView({
                 {renderDiffCode(
                   newPending,
                   renderHighlightedRow(newTokens, newIndex, addedContents[i]!),
+                  positioned ? { new: newNum } : undefined,
                 )}
               </div>,
             );
@@ -571,6 +588,7 @@ export function HunkDiffView({
             {renderDiffCode(
               newPending,
               renderHighlightedRow(newTokens, newIndex, content),
+              positioned ? { new: newNum } : undefined,
             )}
           </div>,
         );
@@ -581,5 +599,9 @@ export function HunkDiffView({
     }
   }
 
-  return <div class="diff-view">{elements}</div>;
+  return (
+    <div class="diff-view" data-markdown-path={filePath}>
+      {elements}
+    </div>
+  );
 }

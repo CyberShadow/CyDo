@@ -114,6 +114,6 @@ test("quote-reply preserves diff lines from a commit link in a list item", async
   await page.keyboard.press("r");
 
   await expect(page.locator(".input-textarea:visible").first()).toHaveValue(
-    ">   before\n> - old *value*\n> + new _value_\n\n",
+    `In ${path}:1-2 from commit ${hash.slice(0, 7)}:\n>   before\n> - old *value*\n> + new _value_\n\n`,
   );
 });

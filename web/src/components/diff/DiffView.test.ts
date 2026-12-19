@@ -143,6 +143,78 @@ it.each([
   });
 });
 
+const citationHunk = {
+  oldStart: 10,
+  oldLines: 3,
+  newStart: 20,
+  newLines: 3,
+  lines: [" before", "-old", "+new", " after"],
+};
+
+it("marks hunk rows with their file and side-specific line numbers", async () => {
+  const root = roots.create();
+  await actStep(() => {
+    roots.render(
+      h(
+        HighlightGateContext.Provider,
+        { value: false },
+        h(HunkDiffView, { filePath: "src/a.c", hunks: [citationHunk] }),
+      ),
+      root,
+    );
+  });
+
+  const diff = root.querySelector(".diff-view")!;
+  expect(diff.getAttribute("data-markdown-path")).toBe("src/a.c");
+  expect(
+    Array.from(diff.querySelectorAll(".diff-code"), (code) => [
+      code.getAttribute("data-markdown-old-line"),
+      code.getAttribute("data-markdown-new-line"),
+    ]),
+  ).toEqual([
+    ["10", "20"],
+    ["11", null],
+    [null, "21"],
+    ["12", "22"],
+  ]);
+  expect(diff.querySelectorAll(".diff-gutter")).toHaveLength(8);
+  expect(diff.querySelectorAll('.diff-gutter[data-markdown=""]')).toHaveLength(
+    8,
+  );
+});
+
+it("leaves the path absent on a hunk without a file path", async () => {
+  const root = roots.create();
+  await actStep(() => {
+    roots.render(h(HunkDiffView, { hunks: [citationHunk] }), root);
+  });
+
+  expect(
+    root.querySelector(".diff-view")!.hasAttribute("data-markdown-path"),
+  ).toBe(false);
+});
+
+it("marks a fragment diff with its path and omits line numbers", async () => {
+  const root = roots.create();
+  await actStep(() => {
+    roots.render(
+      h(
+        HighlightGateContext.Provider,
+        { value: false },
+        h(DiffView, { filePath: "src/a.c", oldStr: "old", newStr: "new" }),
+      ),
+      root,
+    );
+  });
+
+  const diff = root.querySelector(".diff-view")!;
+  expect(diff.getAttribute("data-markdown-path")).toBe("src/a.c");
+  expect(diff.querySelectorAll(".diff-code")).toHaveLength(2);
+  expect(
+    diff.querySelectorAll("[data-markdown-old-line], [data-markdown-new-line]"),
+  ).toHaveLength(0);
+});
+
 describe("pairRemovedAddedLines", () => {
   it("returns empty array for empty inputs", () => {
     expect(pairRemovedAddedLines([], [])).toEqual([]);

@@ -20,10 +20,20 @@ import {
 import { SourceRenderedToggle } from "./SourceRenderedToggle";
 import { SvgRenderedDiff } from "./SvgRenderedDiff";
 
-function PatchSource({ text }: { text: string }) {
+function PatchSource({
+  path,
+  text,
+}: {
+  path: string | undefined;
+  text: string;
+}) {
   const { tokens, pending } = useHighlight(text, "diff");
   return (
-    <CodePre class={highlightClass(pending, "write-content")} copyText={text}>
+    <CodePre
+      class={highlightClass(pending, "write-content")}
+      copyText={text}
+      data-markdown-path={path}
+    >
       {renderHighlightedSource(text, tokens)}
     </CodePre>
   );
@@ -53,7 +63,7 @@ export function FileDiffPreview({
     const sourcePreview = fileDiffSourcePreview(source);
     let sourceView: JSX.Element;
     if (sourcePreview.kind === "patch") {
-      sourceView = <PatchSource text={sourcePreview.patchText} />;
+      sourceView = <PatchSource path={path} text={sourcePreview.patchText} />;
     } else if (sourcePreview.kind === "fragments") {
       sourceView = (
         <DiffView

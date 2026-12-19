@@ -59,7 +59,10 @@ export function selectionToLines(
     const lines: QuoteLine[] = [];
     for (const range of input) {
       for (const piece of quotePieces(extractFragment(range, ""), render)) {
-        if (lines.length > 0) lines.push({ text: "", quoted: true });
+        if (lines.length > 0)
+          lines.push({ text: "", quoted: piece.citation === undefined });
+        if (piece.citation !== undefined)
+          lines.push({ text: piece.citation, quoted: false });
         for (const text of piece.text.split("\n"))
           lines.push({ text, quoted: true });
       }

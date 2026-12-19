@@ -178,7 +178,7 @@ function CommitContent({ view }: { view: GitCommitView }) {
   const { author, committer, parents } = view;
   const remaining = view.total_files - view.files.length;
   return (
-    <div class="git-commit-card">
+    <div class="git-commit-card" data-markdown-commit={view.hash.slice(0, 7)}>
       <strong class="git-commit-subject">{renderMessage(view.subject)}</strong>
       <div class="git-commit-metadata">
         <Person person={author} />
