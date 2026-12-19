@@ -43,7 +43,6 @@ package(cydo.agent):
 	string messageId;
 	string reasoningId;
 	string deltaContent;
-	string parentToolCallId;
 }
 
 @JSONPartial struct CpCompactionStart
@@ -62,8 +61,6 @@ package(cydo.agent):
 	string compactionAttemptId;
 }
 
-@JSONPartial struct CpScope { string parentToolCallId; }
-
 bool hasCorrectionSubject(string text)
 {
 	ParsedSystemFraming framing;
@@ -80,6 +77,59 @@ bool isImportedCorrection(const CpUserMsgData message)
 
 enum copilotTextItemPrefix = "cp-text-";
 
+// Copilot 1.0.9 stored child attribution in the payload instead of the envelope.
+string historicalParentToolCallId(SdkEvent event)
+{
+	if (event.agentId.length || event.data.type != event.data.Type.object || "parentToolCallId" !in event.data)
+		return null;
+	return event.data["parentToolCallId"].deserializeTo!string;
+}
+
+bool isCopilotRootEvent(SdkEvent event)
+{
+	return !event.agentId.length && !historicalParentToolCallId(event).length;
+}
+
+final class CopilotAgentScopes
+{
+	struct Invocation
+	{
+		string toolCallId;
+		string parentAgentId;
+	}
+
+	private Invocation[string] invocations;
+
+	static string scopeOf(SdkEvent event) { return event.agentId; }
+
+	void register(SdkEvent event)
+	{
+		const agent = scopeOf(event);
+		if (!agent.length)
+			return;
+		@JSONPartial static struct Start { string toolCallId; string parentId; }
+		const start = jsonParse!Start(event.data.toJson());
+		enforce(start.toolCallId.length, "Copilot subagent has no invoking tool call: " ~ agent);
+		enforce(agent !in invocations, "Copilot repeated subagent start: " ~ agent);
+		enforce(!start.parentId.length || start.parentId in invocations,
+			"Copilot subagent has an unknown parent: " ~ start.parentId);
+		invocations[agent] = Invocation(start.toolCallId, start.parentId);
+	}
+
+	const(Invocation)* invocation(string agent) const { return agent in invocations; }
+
+	bool isDescendant(string agent, string projectionAgent) const
+	{
+		while (auto entry = invocation(agent))
+		{
+			if (entry.parentAgentId == projectionAgent)
+				return true;
+			agent = entry.parentAgentId;
+		}
+		return false;
+	}
+}
+
 struct CopilotHistoryCore
 {
 	private struct Item
@@ -94,7 +144,8 @@ struct CopilotHistoryCore
 
 	private Item[] items;
 	private string firstMessage;
-	private string subagentParent;
+	private CopilotAgentScopes scopes;
+	private string projectionAgent;
 	private string resultText;
 	private string lastRootEnd;
 	private bool lastRootStopAnchorable;
@@ -104,15 +155,79 @@ struct CopilotHistoryCore
 	string systemKeyword;
 	string model;
 
+	this(CopilotAgentScopes scopes, string projectionAgent = null)
+	{
+		this.scopes = scopes;
+		this.projectionAgent = projectionAgent;
+	}
+
+	private string openWrapper(string agent)
+	{
+		if (!scopes.isDescendant(agent, projectionAgent))
+			return null;
+		const parent = scopes.invocation(agent).toolCallId;
+		for (; agent != projectionAgent; agent = scopes.invocation(agent).parentAgentId)
+		{
+			const wrapper = findItem(scopes.invocation(agent).toolCallId);
+			if (!wrapper || wrapper.complete)
+				return null;
+		}
+		return parent;
+	}
+
+	private static TranslatedEvent[] unknownAgent(SdkEvent event, TranslatedEvent source)
+	{
+		source.translated = makeUnrecognizedEvent("unknown copilot agent: " ~ event.agentId ~ " (" ~ event.type ~ ")");
+		return [source];
+	}
+
 	bool runOpen() const { return open; }
 	string lastDurableId() const { return lastDurable.id; }
 
 	TranslatedEvent[] feed(SdkEvent event, bool replay = false)
 	{
 		assert(!event.ephemeral, "Copilot durable history contains an ephemeral event");
-		auto source = translatedSource(event);
+		if (event.type == "subagent.started")
+			scopes.register(event);
 		lastDurable = event;
+		auto source = translatedSource(event);
 		TranslatedEvent[] rows;
+		switch (event.type)
+		{
+			case "subagent.started":
+			case "subagent.completed":
+			case "subagent.failed":
+				return null;
+			default:
+				break;
+		}
+		const agent = CopilotAgentScopes.scopeOf(event);
+		const own = agent == projectionAgent;
+		string parent = historicalParentToolCallId(event);
+		if (!own)
+		{
+			if (agent.length && !scopes.invocation(agent))
+				return unknownAgent(event, source);
+			parent = openWrapper(agent);
+			if (!parent.length)
+				return null;
+		}
+		if (parent.length)
+		{
+			switch (event.type)
+			{
+				case "user.message":
+				case "assistant.turn_start":
+				case "abort":
+				case "session.model_change":
+				case "session.error":
+				case "session.warning":
+					return null;
+				default:
+					break;
+			}
+		}
+
 		if (event.type == "user.message")
 		{
 			const message = jsonParse!CpUserMsgData(event.data.toJson());
@@ -150,7 +265,6 @@ struct CopilotHistoryCore
 			case "assistant.reasoning":
 				const message = jsonParse!Message(event.data.toJson());
 				const reasoning = event.type == "assistant.reasoning";
-				auto parent = message.parentToolCallId.length ? message.parentToolCallId : subagentParent;
 				assert(open, "Copilot assistant item outside a run");
 				if (reasoning)
 					return completeReasoning(event, message, parent);
@@ -173,21 +287,12 @@ struct CopilotHistoryCore
 				return rows;
 			case "tool.execution_start":
 				assert(open, "Copilot tool started outside a run");
-				return startTool(source, event);
+				return startTool(source, event, parent);
 			case "tool.execution_complete":
 				return completeTool(source, event);
-			case "subagent.started":
-				@JSONPartial static struct Subagent { string toolCallId; }
-				subagentParent = jsonParse!Subagent(event.data.toJson()).toolCallId;
-				break;
 			case "assistant.turn_end":
-				const parent = jsonParse!CpScope(event.data.toJson()).parentToolCallId;
 				if (parent.length)
-				{
-					if (subagentParent == parent)
-						subagentParent = null;
 					return closeRow(source, parent, event.id);
-				}
 				lastRootEnd = event.id;
 				return closeSubTurn(source, event.id);
 			case "session.start":
@@ -247,14 +352,39 @@ struct CopilotHistoryCore
 		string reasoningId;
 		string content;
 		string reasoningText;
-		string parentToolCallId;
 	}
 
 	TranslatedEvent[] completeReasoning(SdkEvent event)
 	{
 		const message = jsonParse!Message(event.data.toJson());
-		auto parent = message.parentToolCallId.length ? message.parentToolCallId : subagentParent;
-		return completeReasoning(event, message, parent);
+		return completeReasoning(event, message, historicalParentToolCallId(event));
+	}
+
+	TranslatedEvent[] feedDescendantEphemeral(SdkEvent event)
+	{
+		assert(event.ephemeral && event.agentId.length);
+		if (event.type == "subagent.completed" || event.type == "subagent.failed")
+			return null;
+		if (!scopes.invocation(event.agentId))
+			return unknownAgent(event, translatedSource(event));
+		const parent = openWrapper(event.agentId);
+		if (!parent.length)
+			return null;
+		switch (event.type)
+		{
+			case "assistant.message_delta":
+				return streamText(event, parent);
+			case "assistant.reasoning_delta":
+				return streamReasoning(event, parent);
+			case "assistant.reasoning":
+				const message = jsonParse!Message(event.data.toJson());
+				return completeReasoning(event, message, parent);
+			case "session.warning":
+			case "session.error":
+				return null;
+			default:
+				return ignored(event);
+		}
 	}
 
 	private TranslatedEvent[] completeReasoning(SdkEvent event, const ref Message message, string parent)
@@ -283,18 +413,20 @@ struct CopilotHistoryCore
 		return rows;
 	}
 
-	TranslatedEvent[] streamText(SdkEvent event)
+	TranslatedEvent[] streamText(SdkEvent event, string parent = null)
 	{
 		const delta = jsonParse!CpDelta(event.data.toJson());
 		assert(delta.messageId.length);
-		return stream(event, copilotTextItemPrefix ~ delta.messageId, "text", delta);
+		return stream(event, copilotTextItemPrefix ~ delta.messageId, "text", delta,
+			parent.length ? parent : historicalParentToolCallId(event));
 	}
 
-	TranslatedEvent[] streamReasoning(SdkEvent event)
+	TranslatedEvent[] streamReasoning(SdkEvent event, string parent = null)
 	{
 		const delta = jsonParse!CpDelta(event.data.toJson());
 		assert(delta.reasoningId.length);
-		return stream(event, "cp-think-" ~ delta.reasoningId, "thinking", delta);
+		return stream(event, "cp-think-" ~ delta.reasoningId, "thinking", delta,
+			parent.length ? parent : historicalParentToolCallId(event));
 	}
 
 	TranslatedEvent[] endRun(SdkEvent idle)
@@ -357,7 +489,6 @@ struct CopilotHistoryCore
 			rows ~= closeRow(source, scopeId);
 		rows ~= closeRow(source, null, endId);
 		firstMessage = null;
-		subagentParent = null;
 		return rows;
 	}
 
@@ -376,7 +507,7 @@ struct CopilotHistoryCore
 			parent_tool_use_id: parent));
 	}
 
-	private TranslatedEvent[] stream(SdkEvent event, string id, string type, const CpDelta delta)
+	private TranslatedEvent[] stream(SdkEvent event, string id, string type, const CpDelta delta, string parent)
 	{
 		assert(event.ephemeral && open);
 		auto source = translatedSource(event);
@@ -384,7 +515,6 @@ struct CopilotHistoryCore
 		TranslatedEvent[] rows;
 		if (!item)
 		{
-			auto parent = delta.parentToolCallId.length ? delta.parentToolCallId : subagentParent;
 			rows ~= startItem(source, id, type, parent);
 			item = &items[$ - 1];
 		}
@@ -396,7 +526,7 @@ struct CopilotHistoryCore
 		return rows;
 	}
 
-	private TranslatedEvent[] startTool(TranslatedEvent source, SdkEvent event)
+	private TranslatedEvent[] startTool(TranslatedEvent source, SdkEvent event, string parent)
 	{
 		@JSONPartial static struct Tool
 		{
@@ -404,7 +534,6 @@ struct CopilotHistoryCore
 			string toolName;
 			string mcpToolName;
 			@JSONOptional string mcpServerName;
-			string parentToolCallId;
 			JSONFragment arguments;
 		}
 		const tool = jsonParse!Tool(event.data.toJson());
@@ -412,9 +541,9 @@ struct CopilotHistoryCore
 		assert(id.length && !findItem(id));
 		auto name = tool.mcpToolName.length ? tool.mcpToolName : tool.toolName;
 		auto input = tool.arguments.json.length ? tool.arguments.json.idup : "{}";
-		items ~= Item(id: id, parent: tool.parentToolCallId, input: input);
+		items ~= Item(id: id, parent: parent, input: input);
 		auto start = ItemStartedEvent(item_id: id, item_type: "tool_use", name: name,
-			parent_tool_use_id: tool.parentToolCallId, input: JSONFragment(input));
+			parent_tool_use_id: parent, input: JSONFragment(input));
 		if (tool.mcpServerName.length)
 		{
 			start.tool_server = tool.mcpServerName;
@@ -441,11 +570,18 @@ struct CopilotHistoryCore
 
 	private TranslatedEvent[] completeTool(TranslatedEvent source, SdkEvent event)
 	{
+		@JSONPartial static struct ToolError
+		{
+			string message;
+			@JSONOptional string code;
+			@JSONOptional JSONFragment remediation;
+		}
 		@JSONPartial static struct Completion
 		{
 			string toolCallId;
 			@JSONOptional Nullable!bool success;
 			JSONFragment result;
+			@JSONOptional Nullable!ToolError error;
 		}
 		const completion = jsonParse!Completion(event.data.toJson());
 		auto item = findItem(completion.toolCallId);
@@ -453,10 +589,12 @@ struct CopilotHistoryCore
 			return null;
 		assert(item.input.length);
 		const failed = !completion.success.isNull && !completion.success.get;
+		const content = failed && !completion.error.isNull
+			? completion.error.get.message : extractResultText(completion.result);
 		return [
 			finishTool(source, *item, failed),
 			withEvent(source, ItemResultEvent(item_id: item.id,
-				content: JSONFragment(toJson(extractResultText(completion.result))),
+				content: JSONFragment(toJson(content)),
 				is_error: failed, tool_result: extractStructuredToolResult(completion.result))),
 		];
 	}
@@ -603,6 +741,8 @@ TranslatedEvent[] ignored(SdkEvent event)
 		case "prompt_cache_prefix_change":
 		case "session.info":
 		case "agent.interrupted":
+		case "subagent.configured":
+		case "subagent.selected":
 		case "session.background_tasks_changed":
 			return null;
 		default:

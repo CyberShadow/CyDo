@@ -58,6 +58,7 @@ version (unittest) import cydo.protocol : AgentNoticeEvent, ItemCompletedEvent,
 private struct CpPersistedEventBase
 {
 	string type;
+	@JSONOptional string agentId;
 	string id;
 	@JSONOptional Nullable!string timestamp;
 }
@@ -83,15 +84,6 @@ private struct CpSessionStartEvent
 	string id;
 	@JSONOptional string timestamp;
 	CpSessionStartData data;
-}
-
-@JSONPartial
-private struct CpUserMsgEvent
-{
-	string type;
-	string id;
-	@JSONOptional string timestamp;
-	CpUserMsgData data;
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +183,10 @@ private Promise!string resolveHistoryCut(SdkProcess server, string sessionId,
 		Nullable!size_t rootUser;
 		foreach (index, event; events)
 		{
+			if (event.type != "user.message" && event.type != "assistant.turn_end")
+				continue;
+			if (!isCopilotRootEvent(event))
+				continue;
 			if (event.type == "user.message"
 				&& !isImportedCorrection(jsonParse!CpUserMsgData(event.data.toJson())))
 				rootUser = index;
@@ -402,14 +398,15 @@ class CopilotAgent : DriverServedHistoryAgent
 	package(cydo) DriverHistory translatePersistedHistory(SdkEvent[] events,
 		const(bool[string]) liveTurnIds)
 	{
-		CopilotHistoryCore core;
+		auto scopes = new CopilotAgentScopes;
+		auto core = CopilotHistoryCore(scopes);
 		core.systemKeyword = systemKeyword_;
 		DriverHistory result;
 		bool liveTurn;
 		foreach (event; events)
 		{
 			assert(!event.ephemeral, "Copilot served an ephemeral history event");
-			if (event.type == "user.message"
+			if (event.type == "user.message" && isCopilotRootEvent(event)
 				&& !isImportedCorrection(jsonParse!CpUserMsgData(event.data.toJson())))
 			{
 				liveTurn = (event.id in liveTurnIds) !is null;
@@ -417,7 +414,11 @@ class CopilotAgent : DriverServedHistoryAgent
 					result.nativeTurnIds ~= event.id;
 			}
 			if (liveTurn)
+			{
+				if (event.type == "subagent.started")
+					scopes.register(event);
 				continue;
+			}
 			auto rows = core.feed(event, true);
 			// A correction or notice can be live even when its surrounding
 			// run came from the snapshot. Filter just that native event's rows.
@@ -537,6 +538,8 @@ class CopilotAgent : DriverServedHistoryAgent
 				try base = jsonParse!CpPersistedEventBase(lineStr);
 				catch (Exception)
 					continue;
+				if (base.agentId.length)
+					continue;
 				switch (base.type)
 				{
 					case "session.start":
@@ -550,12 +553,18 @@ class CopilotAgent : DriverServedHistoryAgent
 					}
 					case "user.message":
 					{
-						CpUserMsgEvent event;
-						try event = jsonParse!CpUserMsgEvent(lineStr);
-						catch (Exception) {}
-						if (meta.title.length == 0 && event.data.content.length > 0)
+						CpUserMsgData message;
+						try
 						{
-							meta.title = truncateTitle(event.data.content, 80);
+							auto event = jsonParse!SdkEvent(lineStr);
+							if (!isCopilotRootEvent(event))
+								break;
+							message = jsonParse!CpUserMsgData(event.data.toJson());
+						}
+						catch (Exception) {}
+						if (meta.title.length == 0 && message.content.length > 0)
+						{
+							meta.title = truncateTitle(message.content, 80);
 							meta.hasMessages = true;
 						}
 						break;
@@ -735,6 +744,22 @@ class CopilotAgent : DriverServedHistoryAgent
 		assert(user.content[0].text == "real user content");
 	}
 
+	@("Copilot discovery takes the title from the owner prompt")
+	unittest
+	{
+		import std.file : write;
+		auto scratch = TestDir("cp");
+		DiscoveredSession session;
+		session.exactHistoryPath = buildPath(scratch.path, "events.jsonl");
+		write(session.exactHistoryPath,
+			`{"type":"session.start","id":"child-start","agentId":"subagent","data":{"context":{"cwd":"/child"}}}` ~ "\n"
+			~ `{"type":"session.start","id":"owner-start","data":{"context":{"cwd":"/owner"}}}` ~ "\n"
+			~ `{"type":"user.message","id":"child","agentId":"subagent","data":{"content":"Child prompt"}}` ~ "\n"
+			~ `{"type":"user.message","id":"owner","data":{"content":"Owner prompt"}}` ~ "\n");
+		auto meta = (new CopilotAgent).readSessionMeta(session);
+		assert(meta.title == "Owner prompt" && meta.projectPath == "/owner" && meta.hasMessages);
+	}
+
 	@("Copilot discovery includes workspace.yaml in the session mtime")
 	unittest
 	{
@@ -788,24 +813,30 @@ class CopilotAgent : DriverServedHistoryAgent
 		auto replay = (new CopilotAgent).createHistoryReplay();
 		replay.translateHistoryLine(toJson(historyTestEvent("user.message", "u", `{"content":"prompt"}`)), 1);
 		replay.translateHistoryLine(toJson(historyTestEvent("assistant.turn_start", "begin")), 2);
-		foreach (call; ["root", "nested"])
-		{
-			auto data = `{"toolCallId":` ~ toJson(call)
-				~ (call == "nested" ? `,"parentToolCallId":"root"}` : "}");
-			auto start = replay.translateHistoryLine(toJson(historyTestEvent("tool.execution_start", call ~ "-start", data)), 3);
-			assert(jsonParse!ItemStartedEvent(start[0].translated).item_id == call);
-		}
-		auto end = replay.translateHistoryLine(toJson(historyTestEvent("assistant.turn_end", "end")), 4);
+		auto rootStart = historyTestEvent("tool.execution_start", "root-start", `{"toolCallId":"root"}`);
+		auto nestedStart = historyTestAgentEvent("agent", "tool.execution_start", "nested-start",
+			`{"toolCallId":"nested"}`);
+		auto agentStart = historyTestAgentEvent("agent", "subagent.started", "agent-start",
+			`{"toolCallId":"root"}`);
+		replay.translateHistoryLine(toJson(rootStart), 3);
+		replay.translateHistoryLine(toJson(agentStart), 4);
+		auto nested = replay.translateHistoryLine(toJson(nestedStart), 5);
+		assert(jsonParse!ItemStartedEvent(nested[0].translated).item_id == "nested");
+		auto end = replay.translateHistoryLine(toJson(historyTestEvent("assistant.turn_end", "end")), 6);
 		assert(end.length == 2);
 		assert(jsonParse!TurnStopEvent(end[0].translated).parent_tool_use_id == "root");
 		assert(jsonParse!TurnStopEvent(end[1].translated).uuid == "end");
 		auto start = replay.translateHistoryLine(toJson(historyTestEvent("tool.execution_start", "next-start",
-			`{"toolCallId":"next"}`)), 5);
+			`{"toolCallId":"next"}`)), 7);
 		assert(start.length == 1 && jsonParse!ItemStartedEvent(start[0].translated).item_id == "next");
+		// Both completions arrive after the turn boundary, with the nested
+		// invocation still open when its tool completes.
 		foreach (call; ["nested", "root"])
 		{
-			auto late = replay.translateHistoryLine(toJson(historyTestEvent("tool.execution_complete", call ~ "-late",
-				`{"toolCallId":` ~ toJson(call) ~ `,"result":"actual output"}`)), 6);
+			auto completion = historyTestAgentEvent(call == "nested" ? "agent" : null,
+				"tool.execution_complete", call ~ "-late",
+				`{"toolCallId":` ~ toJson(call) ~ `,"result":"actual output"}`);
+			auto late = replay.translateHistoryLine(toJson(completion), 8);
 			assert(late.length == 2);
 			assert(jsonParse!ItemCompletedEvent(late[0].translated).item_id == call);
 			auto result = jsonParse!ItemResultEvent(late[1].translated);
@@ -847,7 +878,7 @@ class CopilotAgent : DriverServedHistoryAgent
 
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
-		CopilotHistoryCore core;
+		auto core = CopilotHistoryCore(new CopilotAgentScopes);
 		core.systemKeyword = systemKeyword_;
 		CopilotPersistedRows rows;
 		return HistoryReplay((line, lineNum) {
@@ -1480,8 +1511,14 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	private bool closing_;
 	private ulong contextUsageEpoch_;
 
+	private CopilotAgentScopes scopes;
 	private CopilotHistoryCore core;
 	private CopilotSendLedger ledger;
+
+	version (unittest) package(cydo) size_t pendingSubmissionCountForTest()
+	{
+		return ledger.queuedCount + ledger.awaitingEchoCount;
+	}
 
 	private bool sessionReady_; // true after session.create/resume response
 	private bool pauseReady_;
@@ -1525,6 +1562,8 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		output_.onQueueSettled = &notifyInputState;
 		this.agentName_ = agentName;
 		this.systemKeyword_ = systemKeyword;
+		scopes = new CopilotAgentScopes;
+		core = CopilotHistoryCore(scopes);
 		core.systemKeyword = systemKeyword;
 		core.model = model;
 		output_.onHoldChanged = () {
@@ -2027,7 +2066,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		import std.algorithm : any;
 
 		if (firstPromptMessageId_.length
-			&& events.any!(event => !event.ephemeral && event.type == "user.message"
+			&& events.any!(event => !event.ephemeral && event.type == "user.message" && isCopilotRootEvent(event)
 				&& jsonParse!CpUserMsgData(event.data.toJson()).messageId == firstPromptMessageId_))
 			notifyNativeSessionPersisted();
 	}
@@ -2121,14 +2160,16 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		if (replayMode)
 			return;
 
-		if (event.type == "user.message")
+		if (event.type == "user.message" && isCopilotRootEvent(event))
 			assert(event.id !in matchedUserEchoIds, "Copilot repeated a native user echo");
 		pendingSdkEvents ~= event;
 		drainSdkEvents();
 	}
 
-	private static string submissionIdFor(SdkEvent event)
+	private string submissionIdFor(SdkEvent event)
 	{
+		if (!isCopilotRootEvent(event))
+			return null;
 		switch (event.type)
 		{
 			case "user.message":
@@ -2149,7 +2190,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		while (pendingSdkEvents.length)
 		{
 			auto event = pendingSdkEvents[0];
-			if (event.type == "user.message")
+			if (event.type == "user.message" && isCopilotRootEvent(event))
 				assert(event.id !in matchedUserEchoIds, "Copilot repeated a native user echo");
 			auto messageId = submissionIdFor(event);
 			if (messageId.length && ledger.awaitingReply(messageId))
@@ -2209,6 +2250,13 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 
 	private void handleReadyEvent(SdkEvent event, string messageId)
 	{
+		if (scopes.scopeOf(event).length)
+		{
+			apply(() {
+				publish(event.ephemeral ? core.feedDescendantEphemeral(event) : core.feed(event));
+			});
+			return;
+		}
 
 		if (event.type == "session.idle")
 		{
@@ -2278,14 +2326,18 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 				return;
 			}
 			auto rows = core.feed(event);
+			if (historicalParentToolCallId(event).length)
+			{
+				publish(rows);
+				return;
+			}
 			switch (event.type)
 			{
 				case "user.message":
 					handleSdkUserMessage(event, rows);
 					break;
 				case "assistant.turn_start":
-					if (!jsonParse!CpScope(event.data.toJson()).parentToolCallId.length)
-						output_.publish(withEvent(translatedSource(event), TurnWorkingEvent()));
+					output_.publish(withEvent(translatedSource(event), TurnWorkingEvent()));
 					break;
 				case "session.compaction_start":
 					if (auto operation = manualCompaction)
@@ -4376,7 +4428,7 @@ unittest
 		assert(tool.name == "note" && tool.tool_source == "mcp" && tool.tool_server == "fixture");
 	}
 
-	CopilotHistoryCore live;
+	auto live = CopilotHistoryCore(new CopilotAgentScopes);
 	live.systemKeyword = "SYSTEM";
 	live.feed(historyTestEvent("user.message", "u", `{"content":"prompt"}`));
 	assertIdentity(live.feed(jsonParse!SdkEvent(start)));
@@ -4920,7 +4972,7 @@ unittest
 @("Copilot reports an interrupted idle result only for the aborted turn")
 unittest
 {
-	CopilotHistoryCore core;
+	auto core = CopilotHistoryCore(new CopilotAgentScopes);
 	core.systemKeyword = "SYSTEM";
 	TurnEndReason[] reasons;
 	void append(TranslatedEvent[] rows)
@@ -4954,15 +5006,15 @@ unittest
 		historyTestEvent("user.message", "user", `{"content":"prompt"}`),
 		historyTestEvent("assistant.turn_start", "begin"),
 		historyTestEvent("tool.execution_start", "root-start", `{"toolCallId":"root"}`),
-		historyTestEvent("tool.execution_start", "nested-start",
-			`{"toolCallId":"nested","parentToolCallId":"root"}`),
+		historyTestAgentEvent("agent", "subagent.started", "agent-start", `{"toolCallId":"root"}`),
+		historyTestAgentEvent("agent", "tool.execution_start", "nested-start", `{"toolCallId":"nested"}`),
 		historyTestEvent("abort", "abort"),
 		historyTestEvent("assistant.turn_end", "end"),
 	];
 	auto idle = historyTestEvent("session.idle", "idle", "{}", true, "end");
 	CopilotHistoryCore openRun()
 	{
-		CopilotHistoryCore core;
+		auto core = CopilotHistoryCore(new CopilotAgentScopes);
 		core.systemKeyword = "SYSTEM";
 		foreach (event; events)
 			core.feed(event);
@@ -5772,7 +5824,7 @@ unittest
 {
 	foreach (arguments; [`{"path":"README.md"}`, `[]`, `"{broken"`, `null`])
 	{
-		CopilotHistoryCore core;
+		auto core = CopilotHistoryCore(new CopilotAgentScopes);
 		core.systemKeyword = "SYSTEM";
 		core.feed(historyTestEvent("user.message", "u", `{"content":"prompt"}`));
 
@@ -5798,7 +5850,7 @@ unittest
 {
 	import core.exception : AssertError;
 	import std.exception : assertThrown;
-	CopilotHistoryCore core;
+	auto core = CopilotHistoryCore(new CopilotAgentScopes);
 	assertThrown!AssertError(core.feed(historyTestEvent("tool.execution_start", "start",
 		`{"toolCallId":"call","toolName":"read","arguments":{}}`)));
 }
@@ -5855,7 +5907,7 @@ unittest
 {
 	foreach (arguments; ["{}", "{ }", "{\n}"])
 	{
-		CopilotHistoryCore core;
+		auto core = CopilotHistoryCore(new CopilotAgentScopes);
 		core.systemKeyword = "SYSTEM";
 		core.feed(historyTestEvent("user.message", "u", `{"content":"prompt"}`));
 		auto output = core.feed(historyTestEvent("tool.execution_start", "start",
@@ -6396,7 +6448,7 @@ SH", "test-copilot", release, phase]), null, null, "copilot");
 @("Copilot consumes abort at idle and across a new native sub-turn")
 unittest
 {
-	CopilotHistoryCore core;
+	auto core = CopilotHistoryCore(new CopilotAgentScopes);
 	core.systemKeyword = "SYSTEM";
 	TurnEndReason[] reasons;
 	void append(TranslatedEvent[] rows)
@@ -6434,6 +6486,13 @@ unittest
 	idle("following-idle", "following-turn");
 	assert(reasons == [TurnEndReason.unspecified, TurnEndReason.interrupted,
 		TurnEndReason.unspecified, TurnEndReason.unspecified]);
+}
+
+version (unittest) private SdkEvent historyTestAgentEvent(string agentId, string type, string id, string data = "{}")
+{
+	auto event = historyTestEvent(type, id, data);
+	event.agentId = agentId;
+	return event;
 }
 
 version (unittest) private SdkEvent historyTestEvent(string type, string id, string data = "{}",
@@ -6905,6 +6964,130 @@ version (unittest) private void historyTestPage(TestCopilotConnection connection
 	drainNextTicksAndDueTimers();
 }
 
+@("Repeated Copilot history rows across SDK pages preserve nested attribution")
+unittest
+{
+	import std.algorithm : map;
+	import std.array : array;
+	import cydo.agent.drivers.copilot_reasoning_test : copilotCapture;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	const profile = NativeHistoryProfile(AgentDriver.copilot, "/profile");
+	auto connection = new TestCopilotConnection;
+	auto server = makeTestSdkProcess(connection, false, false);
+	auto owner = new CopilotSession(server, "source", "", ".");
+	auto agent = new CopilotAgent;
+	auto journal = copilotCapture!"clean-history/owner"();
+	enum alpha = 11;
+	assert(journal[alpha].type == "subagent.started" && journal[alpha].data["toolCallId"].deserializeTo!string == "call_Alpha");
+
+	bool loaded;
+	DriverHistory history;
+	agent.loadHistory("source", profile, () => cast(AgentSession) owner, delegate const(bool[string])() => null, null)
+		.then((DriverHistory value) { history = value; loaded = true; }).ignoreResult();
+	drainNextTicksAndDueTimers();
+	historyTestPage(connection, journal[0 .. alpha + 1], null, "next");
+	historyTestPage(connection, journal[alpha .. $], "next");
+	assert(loaded);
+	auto expected = agent.translatePersistedHistory(journal, null);
+	assert(history.events.map!(row => row.translated).array == expected.events.map!(row => row.translated).array);
+}
+
+@("Reusing a Copilot history event ID with different content rejects the snapshot")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto connection = new TestCopilotConnection;
+	auto server = makeTestSdkProcess(connection, false, false);
+	string failure;
+	readPersistedEvents(server, "source").then((SdkEvent[]) { assert(false, "Conflicting row was accepted"); },
+		(Exception error) { failure = error.msg; }).ignoreResult();
+	drainNextTicksAndDueTimers();
+	auto first = historyTestEvent("system.message", "same", `{"content":"First"}`);
+	auto changed = historyTestEvent("system.message", "same", `{"content":"Changed"}`);
+	historyTestPage(connection, [first, changed]);
+	assert(failure == "Conflicting Copilot history rows for event: same");
+}
+
+@("A duplicate Copilot subagent start rejects served history")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	const profile = NativeHistoryProfile(AgentDriver.copilot, "/profile");
+	auto connection = new TestCopilotConnection;
+	auto server = makeTestSdkProcess(connection, false, false);
+	auto owner = new CopilotSession(server, "source", "", ".");
+	auto start = historyTestAgentEvent("agent", "subagent.started", "start", `{"toolCallId":"call"}`);
+	auto duplicate = start;
+	duplicate.id = "duplicate";
+
+	string failure;
+	(new CopilotAgent).loadHistory("source", profile, () => cast(AgentSession) owner,
+		delegate const(bool[string])() => null, null)
+		.then((DriverHistory) { assert(false, "Duplicate subagent start was accepted"); },
+			(Exception error) { failure = error.msg; }).ignoreResult();
+	drainNextTicksAndDueTimers();
+	historyTestPage(connection, [start, duplicate]);
+	assert(failure == "Copilot repeated subagent start: agent");
+}
+
+@("A duplicate live Copilot subagent start is rejected by SDK dispatch")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder(false);
+	test.reject();
+	drainNextTicksAndDueTimers();
+	auto start = historyTestAgentEvent("agent", "subagent.started", "start", `{"toolCallId":"call"}`);
+	test.session.handleEvent(start);
+	start.id = "duplicate";
+	// The dispatcher maps exceptions to an RPC error, which the codec drops for notifications.
+	test.connection.receive(`{"jsonrpc":"2.0","id":97,"method":"session.event","params":{"sessionId":"echo-order","event":`
+		~ toJson(start) ~ "}}");
+	drainNextTicksAndDueTimers();
+	assert(test.connection.sentMessages.length == 1);
+	auto response = jsonParse!JsonRpcResponse(test.connection.sentMessages[0]);
+	assert(response.isError && response.error.get.message == "Copilot repeated subagent start: agent");
+	assert(test.session.alive);
+}
+
+@("Copilot history cuts use owner prompts and turn ends from the journal")
+unittest
+{
+	import cydo.agent.drivers.copilot_reasoning_test : copilotCapture;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto journal = copilotCapture!"final-history/owner"();
+	auto connection = new TestCopilotConnection;
+	auto server = makeTestSdkProcess(connection, false, false);
+	void checkCut(size_t boundaryIndex, CopilotCut operation, string expected, bool rejectChild = false)
+	{
+		bool resolved;
+		string actual, failure;
+		resolveHistoryCut(server, "source",
+			HistoryBoundary("through:" ~ journal[boundaryIndex].id, HistoryBoundaryKind.agent_turn), operation)
+			.then((string cut) { resolved = true; actual = cut; },
+				(Exception error) { failure = error.msg; }).ignoreResult();
+		drainNextTicksAndDueTimers();
+		historyTestPage(connection, journal);
+		if (rejectChild)
+			assert(!resolved && failure == "Copilot history boundary not found: through:" ~ journal[boundaryIndex].id);
+		else
+			assert(resolved && actual == expected, failure.length ? failure : actual);
+	}
+
+	assert(journal[2].type == "user.message" && !journal[2].agentId.length);
+	assert(journal[55].type == "assistant.turn_end" && !journal[55].agentId.length);
+	assert(journal[48].type == "assistant.turn_end" && journal[48].agentId.length);
+	checkCut(55, CopilotCut.undoResponse, journal[3].id);
+	checkCut(55, CopilotCut.forkPrefix, journal[56].id);
+	checkCut(48, CopilotCut.undoResponse, null, true);
+	checkCut(48, CopilotCut.forkPrefix, null, true);
+}
+
 @("Live Copilot history waits for SDK negotiation and reports startup errors")
 unittest
 {
@@ -7373,14 +7556,14 @@ unittest
 		return historyTestEvent("assistant.message", "message-" ~ id,
 			`{"messageId":` ~ toJson(id) ~ `,"content":` ~ toJson(text) ~ extra ~ "}");
 	}
-	SdkEvent tool(string id = "tool", string parent = null)
+	SdkEvent tool(string id = "tool", string agent = null)
 	{
-		return historyTestEvent("tool.execution_start", "tool-start-" ~ id,
-			`{"toolCallId":` ~ toJson(id) ~ `,"toolName":"bash","parentToolCallId":` ~ toJson(parent) ~ "}");
+		return historyTestAgentEvent(agent, "tool.execution_start", "tool-start-" ~ id,
+			`{"toolCallId":` ~ toJson(id) ~ `,"toolName":"bash"}`);
 	}
-	SdkEvent completed(string id = "tool")
+	SdkEvent completed(string id = "tool", string agent = null)
 	{
-		return historyTestEvent("tool.execution_complete", "tool-end-" ~ id,
+		return historyTestAgentEvent(agent, "tool.execution_complete", "tool-end-" ~ id,
 			`{"toolCallId":` ~ toJson(id) ~ `,"success":true,"result":"output"}`);
 	}
 
@@ -7662,13 +7845,11 @@ unittest
 		[userRow(), firstErrorRow, secondErrorRow, replyRow, result()],
 		[userRow(), firstErrorRow, assistant("message-m", "end", [text(), secondErrorRow.blocks[0]]), result()]);
 
-	// These nested fields are from the SDK schema, unverified against the CLI.
-	check("subagent", [user(), start(), tool(),
-		historyTestEvent("subagent.started", "agent", `{"toolCallId":"tool"}`),
-		historyTestEvent("assistant.turn_start", "nested", `{"parentToolCallId":"tool"}`),
-		tool("child", "tool"),
-		historyTestEvent("assistant.turn_end", "nested-end", `{"parentToolCallId":"tool"}`),
-		completed("child"), completed(), end(), idle()],
+	auto agentStart = historyTestAgentEvent("agent", "subagent.started", "agent-start", `{"toolCallId":"tool"}`);
+	auto nestedEnd = historyTestAgentEvent("agent", "assistant.turn_end", "nested-end");
+	check("subagent", [user(), start(), tool(), agentStart,
+		historyTestAgentEvent("agent", "assistant.turn_start", "nested"),
+		tool("child", "agent"), nestedEnd, completed("child", "agent"), completed(), end(), idle()],
 		[userRow(), assistant("end", "end", [toolBlock()],
 			[assistant(null, null, [toolBlock("child")])]), result("")]);
 	check("served excludes live-owned root", first ~ second, firstRows, null, ["u2": true]);
@@ -7689,13 +7870,12 @@ unittest
 		[userRow(), assistant("message-m", null, [text()]), assistant(null, null, [toolBlock("tool", "")]), result()]
 			~ secondRows, null, null, false, false, true);
 	check("nested last stop leaves the stamp on the root",
-		[user(), start(), tool(), completed(), end(),
-			tool("child", "tool"),
-			historyTestEvent("assistant.turn_end", "nested-end", `{"parentToolCallId":"tool"}`), idle("nested-end")],
+		[user(), start(), tool(), agentStart, end(), tool("child", "agent"),
+			nestedEnd, completed(), idle("tool-end-tool")],
 		[userRow(), assistant("end", "end", [toolBlock()], [assistant(null, null, [toolBlock("child", "")])]), result("")]);
 	check("abort without turn start", [user(), abort(), idle("abort")], [userRow(), result("")]);
 
-	CopilotHistoryCore interrupted;
+	auto interrupted = CopilotHistoryCore(new CopilotAgentScopes);
 	interrupted.systemKeyword = "SYSTEM";
 	foreach (event; first[0 .. $ - 1])
 		interrupted.feed(event);
@@ -7707,7 +7887,7 @@ unittest
 {
 	import core.exception : AssertError;
 	import std.exception : assertThrown;
-	CopilotHistoryCore core;
+	auto core = CopilotHistoryCore(new CopilotAgentScopes);
 	auto delta = historyTestEvent("assistant.message_delta", "delta", `{"messageId":"m","deltaContent":"hello"}`, true);
 	assertThrown!AssertError(core.feed(delta));
 	assertThrown!AssertError((new CopilotAgent).translatePersistedHistory([delta], null));
@@ -9003,7 +9183,7 @@ unittest
 		" (seeds: ", seedPaths, ", one/two/three sends: ", tiers, ")");
 }
 
-version (unittest) private void checkCopilotFirstPromptPersistence(string persistedId, bool requestError, bool ephemeral = false)
+version (unittest) private void checkCopilotFirstPromptPersistence(string persistedId, bool requestError, bool ephemeral = false, string agentId = null)
 {
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
@@ -9053,15 +9233,15 @@ version (unittest) private void checkCopilotFirstPromptPersistence(string persis
 		response.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "history unavailable");
 	else
 	{
-		auto page = PersistedEventsPage!SdkEvent(
-			events: [historyTestEvent("user.message", "distinct-journal-event",
-				toJson(["content": "prompt", "messageId": persistedId]), ephemeral)],
-			cursorStatus: "ok");
+		auto event = historyTestEvent("user.message", "distinct-journal-event",
+			toJson(["content": "prompt", "messageId": persistedId]), ephemeral);
+		event.agentId = agentId;
+		auto page = PersistedEventsPage!SdkEvent(events: [event], cursorStatus: "ok");
 		response.result = jsonParse!(typeof(response.result))(toJson(page));
 	}
 	test.connection.respond(request, response);
 	drainNextTicksAndDueTimers();
-	const confirmed = !requestError && persistedId == "submitted" && !ephemeral;
+	const confirmed = !requestError && persistedId == "submitted" && !ephemeral && !agentId.length;
 	assert(confirmations == (confirmed ? ["echo-order"] : null));
 	assert(test.session.pauseReady_ == confirmed && pauseReady == confirmed && pauseEdges == confirmed);
 
@@ -9107,6 +9287,12 @@ unittest
 unittest
 {
 	checkCopilotFirstPromptPersistence("submitted", false, true);
+}
+
+@("A persisted child prompt cannot confirm the owner submission")
+unittest
+{
+	checkCopilotFirstPromptPersistence("submitted", false, false, "child");
 }
 
 version (unittest) private SdkEvent firstPromptPersistenceEvidence()
