@@ -1,7 +1,7 @@
 import { useState, useCallback } from "preact/hooks";
 import type { ComponentChildren } from "preact";
-import copyIcon from "../icons/copy.svg?raw";
-import checkIcon from "../icons/check.svg?raw";
+import copyIcon from "../icons/copy-14.svg?raw";
+import checkIcon from "../icons/check-14.svg?raw";
 
 export function useCopyFeedback(text: string) {
   const [copied, setCopied] = useState(false);

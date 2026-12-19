@@ -1,4 +1,4 @@
-import resetIcon from "../icons/undo.svg?raw";
+import resetIcon from "../icons/undo-14.svg?raw";
 import { AgentPicker, type SavedAgentSelection } from "./AgentPicker";
 import { TaskOrigin } from "./TaskOrigin";
 import { hasDraftTitle, type TaskSettingsError } from "../draftReconciler";

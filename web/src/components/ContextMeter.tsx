@@ -1,5 +1,5 @@
 import { useDevMode } from "../devMode";
-import viewSourceIcon from "../icons/view-source.svg?raw";
+import viewSourceIcon from "../icons/view-source-14.svg?raw";
 
 const compactCount = new Intl.NumberFormat(undefined, {
   notation: "compact",

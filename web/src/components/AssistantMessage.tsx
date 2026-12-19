@@ -30,7 +30,7 @@ import type { TimelineChildren } from "../lib/timeline";
 import { useTaskBlocks, useToolChildren } from "../useTaskStore";
 import { useDevMode } from "../devMode";
 import { MessageBox } from "./MessageBox";
-import viewSourceIcon from "../icons/view-source.svg?raw";
+import viewSourceIcon from "../icons/view-source-14.svg?raw";
 
 function shallowArrayEqual<T>(a: T[], b: T[]): boolean {
   if (a.length !== b.length) return false;

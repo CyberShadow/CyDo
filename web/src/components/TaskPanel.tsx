@@ -4,7 +4,7 @@ import { useOverlay } from "../overlay";
 import { TaskOrigin } from "./TaskOrigin";
 import type { ComponentChildren, Ref } from "preact";
 import { useId, useState } from "preact/hooks";
-import editIcon from "../icons/edit.svg?raw";
+import editIcon from "../icons/edit-14.svg?raw";
 import type { SessionInfo, TaskState } from "../types";
 import { useDevMode } from "../devMode";
 import { ContextMeter } from "./ContextMeter";

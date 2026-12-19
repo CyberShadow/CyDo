@@ -17,6 +17,8 @@ import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { act } from "preact/test-utils";
 import renderToString from "preact-render-to-string";
 import { MessageList } from "./MessageList";
+import undoIcon from "../icons/undo-14.svg?raw";
+import undoFileRevertIcon from "../icons/undo-file-revert-14.svg?raw";
 import { LocalFileContext } from "./LocalFileContext";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { DevModeContext } from "../devMode";
@@ -1063,7 +1065,8 @@ describe("MessageList parse-error rendering", () => {
     expect(regular).toContain(
       'aria-label="Undo this message and later history, restoring its prompt to the composer"',
     );
-    expect(regular).not.toContain('d="M11 3h3v3"');
+    expect(regular).toContain(undoIcon.trim());
+    expect(regular).not.toContain(undoFileRevertIcon.trim());
     const checkpoint = render("checkpoint");
     expect(checkpoint).toContain(
       'title="Undo this message and later history, restoring its prompt to the composer (file checkpoint available)"',
@@ -1071,7 +1074,7 @@ describe("MessageList parse-error rendering", () => {
     expect(checkpoint).toContain(
       'aria-label="Undo this message and later history, restoring its prompt to the composer (file checkpoint available)"',
     );
-    expect(checkpoint).toContain('d="M11 3h3v3"');
+    expect(checkpoint).toContain(undoFileRevertIcon.trim());
   });
 
   it("keeps fork and undo policy entries independent", () => {

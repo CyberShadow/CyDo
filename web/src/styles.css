@@ -4299,8 +4299,12 @@ dialog.modal::backdrop {
 :is(.task-panel-header-row, .task-panel-header-actions)
   > button:not(.close-btn) {
   height: var(--icon-btn-size);
-  padding: 0 6px;
   font: inherit;
+}
+
+:is(.task-panel-header-row, .task-panel-header-actions)
+  > button:not(.close-btn, .msg-action-btn) {
+  padding: 0 6px;
 }
 
 .task-panel-header-actions > button:disabled,

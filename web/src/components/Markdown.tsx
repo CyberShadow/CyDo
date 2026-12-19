@@ -16,8 +16,8 @@ import {
 } from "../highlight";
 import { MdastRenderer, StaticMarkdownContext } from "./MdastRenderer";
 import { CodePre } from "./CopyButton";
-import sourceOnIcon from "../icons/source-on.svg?raw";
-import sourceOffIcon from "../icons/source-off.svg?raw";
+import sourceOnIcon from "../icons/source-on-14.svg?raw";
+import sourceOffIcon from "../icons/source-off-14.svg?raw";
 export { sourceOnIcon, sourceOffIcon };
 
 interface Props {

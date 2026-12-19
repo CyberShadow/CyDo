@@ -18,7 +18,7 @@ import {
 } from "../highlight";
 import { CopyButton } from "./CopyButton";
 import { MessageBox } from "./MessageBox";
-import editIcon from "../icons/edit.svg?raw";
+import editIcon from "../icons/edit-14.svg?raw";
 
 export const ReplacementEventsContext = createContext<
   Map<number, AgnosticEvent>

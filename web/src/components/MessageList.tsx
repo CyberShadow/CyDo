@@ -73,11 +73,11 @@ import {
 } from "../systemUserMessageDisplay";
 import { StatusBand } from "./StatusBand";
 import { UndoMenu, type UndoSelection } from "./UndoMenu";
-import editIcon from "../icons/edit.svg?raw";
-import viewSourceIcon from "../icons/view-source.svg?raw";
-import forkIcon from "../icons/fork.svg?raw";
-import undoIcon from "../icons/undo.svg?raw";
-import undoFileRevertIcon from "../icons/undo-file-revert.svg?raw";
+import editIcon from "../icons/edit-14.svg?raw";
+import viewSourceIcon from "../icons/view-source-14.svg?raw";
+import forkIcon from "../icons/fork-14.svg?raw";
+import undoIcon from "../icons/undo-14.svg?raw";
+import undoFileRevertIcon from "../icons/undo-file-revert-14.svg?raw";
 import sunIcon from "../icons/sun.svg?raw";
 import checkIcon from "../icons/check.svg?raw";
 import errorIcon from "../icons/error.svg?raw";
