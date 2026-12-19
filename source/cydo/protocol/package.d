@@ -1240,7 +1240,7 @@ struct ItemDeltaEvent
 }
 
 @WireSemantics(`Marks a content item as completed.`)
-@WireSemantics("Copilot tool completion can follow its assistant row stop and still addresses the original tool. A tool left unfinished at run or session end emits an error completion without a result.")
+@WireSemantics("Copilot tool completion can follow its assistant row stop and still addresses the original tool. A tool left unfinished at run or session end emits an error completion followed by an error result with empty content.")
 @WireSemantics("Antigravity background tool completion can arrive after the originating turn ended, including while the session is idle, and still addresses the original tool.")
 struct ItemCompletedEvent
 {
@@ -1264,6 +1264,7 @@ struct ItemAbandonedEvent
 }
 
 @WireSemantics(`Result of a tool call.`)
+@WireSemantics("A tool_use item settles only with its item/result. Its item/completed marks the input final and can precede execution.")
 @WireSemantics("Antigravity background tool results can arrive after the originating turn ended, including while the session is idle.")
 struct ItemResultEvent
 {

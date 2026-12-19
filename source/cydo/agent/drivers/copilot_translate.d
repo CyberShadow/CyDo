@@ -257,7 +257,11 @@ struct CopilotHistoryCore
 		TranslatedEvent[] rows;
 		foreach (ref item; items)
 			if (item.input.length && !item.complete)
+			{
 				rows ~= finishTool(source, item, true);
+				rows ~= withEvent(source, ItemResultEvent(item_id: item.id,
+					content: JSONFragment(toJson("")), is_error: true));
+			}
 		rows ~= closeSubTurn(source);
 		items = null;
 		if (completed)

@@ -779,11 +779,13 @@ class CopilotAgent : DriverServedHistoryAgent
 			assert(result.item_id == call && result.content.json == `"actual output"` && !result.is_error);
 		}
 		auto finish = replay.finishHistoryReplay();
-		assert(finish.length == 3);
+		assert(finish.length == 4);
 		auto completion = jsonParse!ItemCompletedEvent(finish[0].translated);
 		assert(completion.type == "item/completed" && completion.item_id == "next" && completion.is_error);
-		assert(translatedEventHead(finish[1].translated).type == "turn/stop");
-		assert(translatedEventHead(finish[2].translated).type == "turn/result");
+		auto result = jsonParse!ItemResultEvent(finish[1].translated);
+		assert(result.type == "item/result" && result.item_id == "next" && result.is_error && result.content.json == `""`);
+		assert(translatedEventHead(finish[2].translated).type == "turn/stop");
+		assert(translatedEventHead(finish[3].translated).type == "turn/result");
 	}
 
 	// ---- History / fork ----
@@ -4607,6 +4609,51 @@ unittest
 	durable("assistant.turn_start", "following-turn");
 	idle("following-idle", "following-turn");
 	assert(reasons == [TurnEndReason.interrupted, TurnEndReason.unspecified]);
+}
+
+@("Copilot settles unfinished root and nested tools on run closure")
+unittest
+{
+	auto events = [
+		historyTestEvent("user.message", "user", `{"content":"prompt"}`),
+		historyTestEvent("assistant.turn_start", "begin"),
+		historyTestEvent("tool.execution_start", "root-start", `{"toolCallId":"root"}`),
+		historyTestEvent("tool.execution_start", "nested-start",
+			`{"toolCallId":"nested","parentToolCallId":"root"}`),
+		historyTestEvent("abort", "abort"),
+		historyTestEvent("assistant.turn_end", "end"),
+	];
+	auto idle = historyTestEvent("session.idle", "idle", "{}", true, "end");
+	CopilotHistoryCore openRun()
+	{
+		CopilotHistoryCore core;
+		core.systemKeyword = "SYSTEM";
+		foreach (event; events)
+			core.feed(event);
+		return core;
+	}
+	void checkTools(TranslatedEvent[] rows)
+	{
+		assert(rows.length == 4);
+		size_t index;
+		foreach (id; ["root", "nested"])
+		{
+			auto completion = jsonParse!ItemCompletedEvent(rows[index++].translated);
+			assert(completion.type == "item/completed" && completion.item_id == id && completion.is_error);
+			auto result = jsonParse!ItemResultEvent(rows[index++].translated);
+			assert(result.type == "item/result" && result.item_id == id && result.is_error && result.content.json == `""`);
+		}
+	}
+	auto live = openRun();
+	auto replay = openRun();
+	foreach (rows; [live.endRun(idle), replay.finish()])
+	{
+		assert(rows.length == 5);
+		assert(translatedEventHead(rows[$ - 1].translated).type == "turn/result");
+		checkTools(rows[0 .. $ - 1]);
+	}
+	auto interrupted = openRun();
+	checkTools(interrupted.interruptRun());
 }
 
 @("Copilot replay emits only user boundaries matching the configured framing")
