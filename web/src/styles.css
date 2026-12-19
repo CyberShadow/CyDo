@@ -42,7 +42,7 @@
 .app.has-sidebar {
   display: grid;
   grid-template-columns: minmax(240px, 0.2fr) minmax(0, 1fr);
-  grid-template-rows: auto auto auto 1fr auto;
+  grid-template-rows: auto auto auto 1fr auto auto;
 }
 
 .app.has-sidebar .sidebar {
@@ -2946,9 +2946,18 @@ button.task-bar-title {
   grid-row: 5;
 }
 
+.app.has-sidebar .resume-bar:has(.session-failed-label) + .input-box {
+  grid-row: 6;
+}
+
 .session-failed-label {
   color: var(--error);
   font-weight: 500;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  max-height: 8rem;
+  overflow-y: auto;
 }
 
 /* File viewer pane */

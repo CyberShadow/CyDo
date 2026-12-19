@@ -753,6 +753,7 @@ describe("history replay reset", () => {
     expect(reset.parentTid).toBe(before.parentTid);
     expect(reset.relationType).toBe(before.relationType);
     expect(reset.status).toBe(before.status);
+    expect(reset.error).toBe(before.error);
     expect(reset.taskType).toBe(before.taskType);
     expect(reset.entryPoint).toBe(before.entryPoint);
     expect(reset.agentName).toBe(before.agentName);
@@ -829,6 +830,7 @@ describe("history replay reset", () => {
       parentTid: before.parentTid,
       relationType: before.relationType,
       status: before.status,
+      error: before.error,
       resumable: before.resumable,
       taskType: before.taskType,
       entryPoint: before.entryPoint,

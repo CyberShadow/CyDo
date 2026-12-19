@@ -1272,6 +1272,9 @@ export function formatCydoTaskResultItem(item: Record<string, unknown>): {
   fields: Record<string, unknown>;
   text: string | null;
 } {
+  if (item.status === "error" && "summary" in item)
+    return { fields: item, text: null };
+
   const text =
     typeof item.error === "string"
       ? item.error
@@ -1287,7 +1290,7 @@ export function formatCydoTaskResultItem(item: Record<string, unknown>): {
   const {
     error: _error,
     message: _message,
-    summary,
+    summary: _summary,
     result: _result,
     note: _note,
     ...rest
@@ -4562,8 +4565,8 @@ export function toolResultView(
                 .filter(([key]) => !row || key !== "title")
                 .map(([k, v]) => (
                   <div key={k} class="tool-input-field">
-                    <span class="field-label">{k}:</span>
-                    <span class="field-value"> {String(v)}</span>
+                    <span class="field-label">{k}:</span>{" "}
+                    <span class="field-value">{String(v)}</span>
                   </div>
                 ))}
               {text &&

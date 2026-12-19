@@ -359,8 +359,13 @@ describe("CyDo task result helpers", () => {
       summary: "task failed",
     });
 
-    expect(item.text).toBe("task failed");
-    expect(item.fields).toMatchObject({ status: "error", tid: 2 });
+    expect(item.text).toBeNull();
+    expect(item.fields).toEqual({
+      status: "error",
+      tid: 2,
+      summary: "task failed",
+      error: "task failed",
+    });
   });
 });
 
@@ -4230,6 +4235,54 @@ describe("CyDo task result headers", () => {
     const result = container.querySelector('[data-testid="tool-result"]')!;
     expect(result.textContent).toContain(note);
     expect(result.textContent).toContain("Proceed?");
+  });
+
+  it("shows both the last output and failure reason in a failed child card", () => {
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoTaskResult("Task", [
+      {
+        tid: 99,
+        status: "error",
+        summary: "**Three records**\nFound in the report.",
+        error: "Agent exited after running `scan`.\nPlease retry.",
+        output_file: "/tmp/partial-report",
+      },
+    ]);
+
+    const card = container.querySelector(
+      "[data-testid='tool-result'] .cydo-task-spec",
+    )!;
+    const fields = new Map(
+      Array.from(card.querySelectorAll(".tool-input-field")).map((row) => [
+        row.querySelector(".field-label")?.textContent,
+        row.querySelector(".field-value")?.textContent,
+      ]),
+    );
+    expect(fields.get("summary:")).toBe(
+      "**Three records**\nFound in the report.",
+    );
+    expect(fields.get("error:")).toBe(
+      "Agent exited after running `scan`.\nPlease retry.",
+    );
+    expect(fields.get("output_file:")).toBe("/tmp/partial-report");
+  });
+
+  it("shows a legacy null summary as delivered", () => {
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoTaskResult("Task", [
+      { tid: 99, status: "error", summary: null, error: "Task killed" },
+    ]);
+
+    const fields = new Map(
+      Array.from(
+        container.querySelectorAll(".cydo-task-spec .tool-input-field"),
+      ).map((row) => [
+        row.querySelector(".field-label")?.textContent,
+        row.querySelector(".field-value")?.textContent,
+      ]),
+    );
+    expect(fields.get("summary:")).toBe("null");
+    expect(fields.get("error:")).toBe("Task killed");
   });
 
   it("keeps the original result header for items without a task id", () => {

@@ -523,7 +523,7 @@ export interface TaskState {
   configuredDriver?: string;
   archived?: boolean;
   archiving?: boolean;
-  /** Last stderr text from non-zero exit; cleared on restart. */
+  /** Why the task failed (catalog field, persisted; see TaskListEntry.error) */
   error?: string;
   /** Task creation timestamp (unix millis), undefined if not set. */
   createdAt?: number;
