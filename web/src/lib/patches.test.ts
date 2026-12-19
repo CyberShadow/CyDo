@@ -1,9 +1,98 @@
+import { applyPatch } from "diff";
+import { composeHunks } from "./composeHunks";
 import { describe, expect, it } from "vitest";
 import {
+  headerStart,
+  hunkFromHeaderCoordinates,
+  hunkHeaderStarts,
   parseApplyPatchSections,
   parsePatchHunksFromText,
   toUnifiedPatch,
 } from "./patches";
+
+describe("hunk coordinates", () => {
+  it.each([
+    {
+      oldStart: 0,
+      oldLines: 0,
+      newStart: 1,
+      newLines: 1,
+      lines: ["+x"],
+      internal: [1, 1],
+    },
+    {
+      oldStart: 1,
+      oldLines: 0,
+      newStart: 2,
+      newLines: 1,
+      lines: ["+x"],
+      internal: [2, 2],
+    },
+    {
+      oldStart: 2,
+      oldLines: 1,
+      newStart: 1,
+      newLines: 0,
+      lines: ["-x"],
+      internal: [2, 2],
+    },
+    {
+      oldStart: 2,
+      oldLines: 1,
+      newStart: 3,
+      newLines: 1,
+      lines: ["-x", "+y"],
+      internal: [2, 3],
+    },
+  ])(
+    "round-trips -$oldStart,$oldLines +$newStart,$newLines",
+    ({ internal, ...header }) => {
+      const hunk = hunkFromHeaderCoordinates(header);
+      expect(hunk).toEqual({
+        ...header,
+        oldStart: internal[0],
+        newStart: internal[1],
+      });
+      expect(headerStart(hunk.oldStart, hunk.oldLines)).toBe(header.oldStart);
+      expect(headerStart(hunk.newStart, hunk.newLines)).toBe(header.newStart);
+    },
+  );
+
+  it("uses jsdiff coordinates for a numbered insertion header", () => {
+    expect(parsePatchHunksFromText("@@ -1,0 +2 @@\n+middle\n")).toEqual([
+      {
+        oldStart: 2,
+        oldLines: 0,
+        newStart: 2,
+        newLines: 1,
+        lines: ["+middle"],
+      },
+    ]);
+  });
+
+  it("retains the unified insertion header when serializing", () => {
+    const patchText = "*** Update File: example.txt\n@@ -1,0 +2 @@\n+middle\n";
+    expect(toUnifiedPatch(patchText)).toBe(
+      "--- a/example.txt\n+++ b/example.txt\n@@ -1,0 +2,1 @@\n+middle\n",
+    );
+  });
+  it("preserves the legacy placement of an unnumbered insertion", () => {
+    const patchText = "*** Update File: example.txt\n@@\n+added";
+    const [hunk] = parsePatchHunksFromText(patchText)!;
+    expect(hunk?.oldStart).toBe(1);
+    expect(hunkHeaderStarts(hunk!).oldStart).toBe(1);
+    const unified = toUnifiedPatch(patchText)!;
+    expect(unified).toContain("@@ -1,0 +1,1 @@");
+    expect(applyPatch("first\nlast\n", unified)).toBe("first\nadded\nlast\n");
+  });
+  it("composes an unnumbered insertion and replacement at their legacy positions", () => {
+    const insertion = parsePatchHunksFromText("@@\n+tail")!;
+    const replacement = parsePatchHunksFromText("@@\n-base\n+changed")!;
+    expect(
+      composeHunks(insertion, replacement).map((hunk) => hunk.lines),
+    ).toEqual([["+changed"]]);
+  });
+});
 
 describe("patches", () => {
   it("parses multi-file apply_patch sections with add/update/delete ops", () => {

@@ -2,6 +2,7 @@ import type { FileDiffSource } from "./fileDiff";
 import { InputFields, object, oneOf, string, text } from "./inputFields";
 import type { BashEditDiff, FileChangePayload, FileEditOp } from "../types";
 import {
+  hunkFromHeaderCoordinates,
   looksLikePatchText,
   parseApplyPatchSections,
   type ApplyPatchSection,
@@ -68,7 +69,7 @@ export function getBashEditDiffFileChanges(
       path: file.filePath,
       op,
       label: op === "add" ? "Add" : op === "delete" ? "Delete" : "Patch",
-      patchHunks: file.hunks,
+      patchHunks: file.hunks.map(hunkFromHeaderCoordinates),
       raw: file,
     };
   });

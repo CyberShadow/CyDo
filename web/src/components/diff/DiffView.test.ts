@@ -3,9 +3,36 @@ import { h } from "preact";
 import { describe, expect, it } from "vitest";
 import { HighlightGateContext } from "../../highlight";
 import { actStep, ownedRoots } from "../../test-support/preactAct";
-import { DiffView, HunkDiffView, pairRemovedAddedLines } from "./DiffView";
+import {
+  DiffView,
+  HunkDiffHeader,
+  HunkDiffView,
+  pairRemovedAddedLines,
+} from "./DiffView";
 
 const roots = ownedRoots();
+
+it("renders a Claude insertion into an empty file with a zero old header start", async () => {
+  const root = roots.create();
+  await actStep(() => {
+    roots.render(
+      h(HunkDiffHeader, {
+        hunk: {
+          oldStart: 1,
+          oldLines: 0,
+          newStart: 1,
+          newLines: 1,
+          lines: ["+x"],
+        },
+      }),
+      root,
+    );
+  });
+  expect(root.querySelector(".diff-header")?.textContent).toBe(
+    "@@ -0,0 +1,1 @@",
+  );
+});
+
 // The first pair gets word-level annotations and the dissimilar pair uses
 // plain code rows.
 const removed = ["const count = 1;", "foo();"];

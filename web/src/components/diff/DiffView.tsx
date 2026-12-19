@@ -10,7 +10,7 @@ import {
   tokenStyle,
 } from "../../highlight";
 import { splitOutputRows } from "../../lib/outputPlan";
-import type { PatchHunk } from "../../lib/patches";
+import { hunkHeaderStarts, type PatchHunk } from "../../lib/patches";
 
 function renderDiffCode(pending: boolean, content: ComponentChildren) {
   return <span class={highlightClass(pending, "diff-code")}>{content}</span>;
@@ -301,9 +301,10 @@ export function DiffView({
 }
 
 export function HunkDiffHeader({ hunk }: { hunk: PatchHunk }) {
+  const { oldStart, newStart } = hunkHeaderStarts(hunk);
   return (
     <div class="diff-header">
-      @@ -{hunk.oldStart},{hunk.oldLines} +{hunk.newStart},{hunk.newLines} @@
+      @@ -{oldStart},{hunk.oldLines} +{newStart},{hunk.newLines} @@
     </div>
   );
 }

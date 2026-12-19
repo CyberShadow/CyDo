@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { applyPatch } from "diff";
-import type { Block, TrackedFile } from "../types";
+import { hunksToOps } from "../lib/composeHunks";
+import type { PatchHunk } from "../lib/patches";
+import { reduceMessage } from "../sessionReducer";
+import { fixtureEventStream } from "../testing/isolatedEventFixtures";
+import {
+  makeTaskState,
+  type Block,
+  type TaskState,
+  type TrackedFile,
+} from "../types";
 import bashEditDiff from "../testFixtures/claude-bash-edit-diff.json";
 import { composeResolvedHunksThrough, resolveFileContent } from "./FileViewer";
 
@@ -9,10 +18,10 @@ const insertion = {
   oldLines: 0,
   newStart: 2,
   newLines: 1,
-  lines: ["+inserted"],
+  lines: ["+middle"],
 };
 
-function resolve(hunks = [insertion], base: string | null = "first\nsecond\n") {
+function resolve(hunks: PatchHunk[], base: string | null) {
   const file: TrackedFile = {
     path: "/workspace/example.txt",
     edits: [
@@ -46,6 +55,72 @@ function resolve(hunks = [insertion], base: string | null = "first\nsecond\n") {
     ],
   ]);
   return resolveFileContent(file, blocks, new Map());
+}
+
+const bashPath = "/workspace/example.txt";
+
+function reduceBashEdits(edits: PatchHunk[][], base?: string) {
+  const stamp = fixtureEventStream("claude");
+  let state: TaskState = { ...makeTaskState(1), configuredDriver: "claude" };
+  if (base !== undefined) {
+    state = reduceMessage(
+      state,
+      ...stamp({
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: "write",
+        name: "Write",
+        input: { file_path: bashPath, content: base },
+      }),
+    );
+    state = reduceMessage(
+      state,
+      ...stamp({
+        type: "item/result",
+        item_id: "write",
+        content: [],
+        is_error: false,
+      }),
+    );
+  }
+  for (const [index, hunks] of edits.entries()) {
+    const item_id = `bash-${index}`;
+    state = reduceMessage(
+      state,
+      ...stamp({
+        type: "item/started",
+        item_type: "tool_use",
+        item_id,
+        name: "Bash",
+        input: {
+          command:
+            index === 0
+              ? "sed -i '1a middle' example.txt"
+              : "sed -i '4s/old/new/' example.txt",
+        },
+      }),
+    );
+    state = reduceMessage(
+      state,
+      ...stamp({
+        type: "item/result",
+        item_id,
+        content: [],
+        is_error: false,
+        tool_result: {
+          bashEditDiff: {
+            files: [{ filePath: bashPath, hunks }],
+            moreFiles: 0,
+          },
+        },
+      }),
+    );
+  }
+  const file = state.trackedFiles.get(bashPath)!;
+  return {
+    file,
+    resolved: resolveFileContent(file, state.blocks, state.itemIdMap)!,
+  };
 }
 
 it("includes a Claude Write creation with an empty structured patch in Cumulative", () => {
@@ -312,62 +387,62 @@ describe("Bash structured hunk resolution", () => {
 
     expect(resolved?.currentSource?.fragments[0]?.lines.join("\n")).toBe("new");
   });
-  it("adapts zero-count coordinates without mutating the tracked hunk", () => {
-    const hunks = [{ ...insertion, lines: [...insertion.lines] }];
-    const resolved = resolve(hunks);
-
-    expect(resolved?.currentSource?.fragments[0]?.lines).toEqual([
-      "first",
-      "inserted",
-      "second",
-      "",
-    ]);
-    expect(hunks).toEqual([insertion]);
+  it("replays a Bash insertion after line one through the reducer", () => {
+    const { resolved } = reduceBashEdits([[insertion]], "first\nlast\n");
+    expect(resolved.currentSource?.fragments[0]?.lines.join("\n")).toBe(
+      "first\nmiddle\nlast\n",
+    );
   });
 
-  it("applies creation, insertion, and deletion coordinates", () => {
+  it("keeps a Bash insertion after line one in Cumulative with a later edit", () => {
+    const laterEdit = {
+      oldStart: 4,
+      oldLines: 1,
+      newStart: 4,
+      newLines: 1,
+      lines: ["-old", "+new"],
+    };
+    const { file, resolved } = reduceBashEdits([[insertion], [laterEdit]]);
+    const cumulative = composeResolvedHunksThrough(file, resolved.resolved, 1)!;
+    expect(cumulative[0]?.oldStart).toBe(2);
+    expect(hunksToOps(cumulative)).toEqual([
+      { type: "gap", count: 1 },
+      { type: "ins", content: "middle" },
+      { type: "gap", count: 1 },
+      { type: "del", content: "old" },
+      { type: "ins", content: "new" },
+    ]);
+  });
+
+  it.each([
+    {
+      name: "creation",
+      hunk: {
+        oldStart: 1,
+        oldLines: 0,
+        newStart: 1,
+        newLines: 1,
+        lines: ["+new"],
+      },
+      before: "",
+      after: "new\n",
+    },
+    {
+      name: "deletion",
+      hunk: {
+        oldStart: 2,
+        oldLines: 1,
+        newStart: 2,
+        newLines: 0,
+        lines: ["-last"],
+      },
+      before: "first\nlast\n",
+      after: "first\n",
+    },
+  ])("replays jsdiff coordinates for $name", ({ hunk, before, after }) => {
     expect(
-      resolve(
-        [
-          {
-            oldStart: 0,
-            oldLines: 0,
-            newStart: 1,
-            newLines: 1,
-            lines: ["+new"],
-          },
-        ],
-        "",
-      )?.currentSource?.fragments[0]?.lines.join("\n"),
-    ).toBe("new\n");
-    expect(
-      resolve(
-        [
-          {
-            oldStart: 1,
-            oldLines: 0,
-            newStart: 2,
-            newLines: 1,
-            lines: ["+middle"],
-          },
-        ],
-        "first\nlast\n",
-      )?.currentSource?.fragments[0]?.lines.join("\n"),
-    ).toBe("first\nmiddle\nlast\n");
-    expect(
-      resolve(
-        [
-          {
-            oldStart: 2,
-            oldLines: 1,
-            newStart: 2,
-            newLines: 0,
-            lines: ["-last"],
-          },
-        ],
-        "first\nlast\n",
-      )?.currentSource?.fragments[0]?.lines.join("\n"),
-    ).toBe("first\n");
+      resolve([hunk], before)?.currentSource?.fragments[0]?.lines.join("\n"),
+    ).toBe(after);
   });
 
   it("retains an unresolved result when a complete base cannot apply", () => {

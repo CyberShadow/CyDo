@@ -134,18 +134,12 @@ function applyStructuredHunks(
   content: string,
   hunks: PatchHunk[],
 ): string | null {
-  const adaptedHunks = hunks.map((hunk) => ({
-    ...hunk,
-    oldStart: hunk.oldStart + (hunk.oldLines === 0 ? 1 : 0),
-    newStart: hunk.newStart + (hunk.newLines === 0 ? 1 : 0),
-    lines: [...hunk.lines],
-  }));
   const result = applyPatch(content, {
     oldFileName: "",
     newFileName: "",
     oldHeader: undefined,
     newHeader: undefined,
-    hunks: adaptedHunks,
+    hunks,
   });
   return typeof result === "string" ? result : null;
 }

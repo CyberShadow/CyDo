@@ -314,7 +314,30 @@ ${patchText}`,
     });
   });
 
-  it("keeps the hunks supplied by a Bash deletion", () => {
+  it("normalizes the Bash hunk for appending to an empty file", () => {
+    const [change] = getBashEditDiffFileChanges({
+      files: [
+        {
+          filePath: "example.txt",
+          hunks: [
+            {
+              oldStart: 0,
+              oldLines: 0,
+              newStart: 1,
+              newLines: 1,
+              lines: ["+x"],
+            },
+          ],
+        },
+      ],
+      moreFiles: 0,
+    });
+    expect(change?.patchHunks).toEqual([
+      { oldStart: 1, oldLines: 0, newStart: 1, newLines: 1, lines: ["+x"] },
+    ]);
+  });
+
+  it("normalizes the empty side of a Bash deletion", () => {
     const deletedHunks = [
       { oldStart: 1, oldLines: 1, newStart: 0, newLines: 0, lines: ["-# Old"] },
     ];
@@ -324,7 +347,15 @@ ${patchText}`,
     });
     expect(fileDiffSourceFromChange(change!, false)).toEqual({
       kind: "hunks",
-      hunks: deletedHunks,
+      hunks: [
+        {
+          oldStart: 1,
+          oldLines: 1,
+          newStart: 1,
+          newLines: 0,
+          lines: ["-# Old"],
+        },
+      ],
     });
   });
 

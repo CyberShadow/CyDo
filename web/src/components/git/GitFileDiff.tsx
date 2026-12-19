@@ -5,19 +5,19 @@ import type {
   GitFileDiff as GitFileDiffData,
 } from "../../generated/protocol";
 import type { FileDiffSource } from "../../lib/fileDiff";
-import type { PatchHunk } from "../../lib/patches";
+import { hunkFromHeaderCoordinates, type PatchHunk } from "../../lib/patches";
 import { useVisibleFetch } from "../../useVisibleFetch";
 import { useLocalFileAccess } from "../LocalFileContext";
 import { FileDiffPreview } from "../file-preview/FileDiffPreview";
 
 function toPatchHunk(hunk: GitDiffHunk): PatchHunk {
-  return {
+  return hunkFromHeaderCoordinates({
     oldStart: hunk.old_start,
     oldLines: hunk.old_lines,
     newStart: hunk.new_start,
     newLines: hunk.new_lines,
     lines: hunk.lines,
-  };
+  });
 }
 
 export function fileDiffSourceFromGit(

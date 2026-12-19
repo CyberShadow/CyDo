@@ -1,6 +1,9 @@
+import { h } from "preact";
+import renderToString from "preact-render-to-string";
 import { expect, it } from "vitest";
 import { selectFileDiffViews } from "../../lib/fileDiff";
 import type { GitDiffHunk } from "../../generated/protocol";
+import { FileDiffPreview } from "../file-preview/FileDiffPreview";
 import { fileDiffSourceFromGit } from "./GitFileDiff";
 
 const hunk: GitDiffHunk = {
@@ -12,7 +15,7 @@ const hunk: GitDiffHunk = {
 };
 
 const patchHunk = {
-  oldStart: 0,
+  oldStart: 1,
   oldLines: 0,
   newStart: 1,
   newLines: 1,
@@ -50,4 +53,23 @@ it("offers only a per-hunk Markdown render when blob texts are unavailable", () 
     hunks: [patchHunk],
   });
   expect(selectFileDiffViews("over-cap.svg", source)).toBeNull();
+});
+
+it("renders a Git insertion with its unified header coordinates", () => {
+  const source = fileDiffSourceFromGit({
+    kind: "text",
+    hunks: [
+      {
+        old_start: 1,
+        old_lines: 0,
+        new_start: 2,
+        new_lines: 1,
+        lines: ["+middle"],
+      },
+    ],
+  });
+  const html = renderToString(
+    h(FileDiffPreview, { path: "example.txt", source }),
+  );
+  expect(html).toContain('<div class="diff-header">@@ -1,0 +2,1 @@</div>');
 });

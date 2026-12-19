@@ -1,9 +1,32 @@
+/** Hunk positions use jsdiff coordinates unless the hunk has a bare header. */
 export interface PatchHunk {
   oldStart: number;
   oldLines: number;
   newStart: number;
   newLines: number;
   lines: string[];
+  legacyBare?: true;
+}
+
+export function hunkFromHeaderCoordinates(hunk: PatchHunk): PatchHunk {
+  return {
+    ...hunk,
+    oldStart: hunk.oldStart + (hunk.oldLines === 0 ? 1 : 0),
+    newStart: hunk.newStart + (hunk.newLines === 0 ? 1 : 0),
+  };
+}
+
+export function headerStart(start: number, count: number): number {
+  return count === 0 ? start - 1 : start;
+}
+
+export function hunkHeaderStarts(hunk: PatchHunk) {
+  return hunk.legacyBare
+    ? { oldStart: hunk.oldStart, newStart: hunk.newStart }
+    : {
+        oldStart: headerStart(hunk.oldStart, hunk.oldLines),
+        newStart: headerStart(hunk.newStart, hunk.newLines),
+      };
 }
 
 export type ApplyPatchOperation = "add" | "update" | "delete";
@@ -232,13 +255,16 @@ export function parsePatchHunksFromText(text: string): PatchHunk[] | null {
       nextBareNewStart += Math.max(newLines, 1);
     }
 
-    hunks.push({
+    const hunk = {
       oldStart,
       oldLines,
       newStart,
       newLines,
       lines: hunkLines,
-    });
+    };
+    hunks.push(
+      match ? hunkFromHeaderCoordinates(hunk) : { ...hunk, legacyBare: true },
+    );
   }
 
   return hunks.length > 0 ? hunks : null;
@@ -436,10 +462,10 @@ export function toUnifiedPatch(patchText: string): string | null {
 
   const hunks = parsePatchHunksFromText(patchText);
   if (hunks && hunks.length > 0) {
-    const hunkParts = hunks.map(
-      (h) =>
-        `@@ -${h.oldStart},${h.oldLines} +${h.newStart},${h.newLines} @@\n${h.lines.join("\n")}`,
-    );
+    const hunkParts = hunks.map((hunk) => {
+      const { oldStart, newStart } = hunkHeaderStarts(hunk);
+      return `@@ -${oldStart},${hunk.oldLines} +${newStart},${hunk.newLines} @@\n${hunk.lines.join("\n")}`;
+    });
     return `--- a/${path}\n+++ b/${path}\n${hunkParts.join("\n")}\n`;
   }
 
