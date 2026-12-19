@@ -115,7 +115,7 @@ Cases listed under "Must be handled" are real and in scope.
   `atis-latch`), plus any rows later withdrawn. The live feed is the file as
   read before launch followed by the mirror; replay and exit reconciliation
   classify the file itself. When Claude announces a withdrawal, it does so in a later
-  row carrying `retractedMessageUuids`. Byte offsets and row positions can
+  UUID-bearing row carrying `retractedMessageUuids`. Byte offsets and row positions can
   change during a live session. Claude changes its transcript in place only
   while its process runs, so CyDo trusts a byte offset into it only when no
   process has owned it since the offset was read. A violation rejects the

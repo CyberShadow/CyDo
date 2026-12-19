@@ -1,4 +1,6 @@
-/// Claude live rows come from --session-mirror, which follows disk append order.
+/// Claude live rows start with a pre-launch file snapshot and continue with
+/// --session-mirror in disk append order. The undo, retraction, and exit
+/// barriers rebuild the feed using the corresponding physical file prefix.
 ///
 /// Residual: a read between Claude's offset-zero write and subsequent truncate
 /// can see a spliced row. The prompt verdict treats malformed JSON there as a
@@ -12,8 +14,7 @@
 /// UUID-less rows at most once. Claude can withdraw mirrored rows in place.
 /// Live prompt verdicts verify their scanned prefix. Announced withdrawals
 /// rebuild the context fold from active delivered rows, preserving the ledger
-/// of published context events. A mid-turn lineage reattach still uses the
-/// rows it observed at attach.
+/// of published context events.
 module cydo.workflow.history.jsonl_tracker;
 
 version (unittest) import std.path : buildPath;
@@ -45,6 +46,7 @@ import cydo.agent.contract : LiveHistoryContext, HistoryAccess, LiveHistoryWatch
 import cydo.workflow.history.operations : hasPersistedBoundaryOperations;
 
 version (unittest) package(cydo) size_t claudePromptVerdictReads;
+version (unittest) package(cydo) size_t claudeRetractionReads;
 
 struct ClaudeLaunchBaseline
 {
@@ -70,8 +72,10 @@ struct ClaudeLaunchBaseline
 /// The Claude feed relies on the operating assumptions in docs/assumptions.md,
 /// especially "The mirror follows the file", "A rewind marker follows its
 /// rewind_conversation response", and "Exit is a barrier". It rejects inputs
-/// that violate these assumptions. While Claude owns the transcript, the prompt
-/// verdict verifies its scanned prefix and withdrawal markers rebase the feed.
+/// that violate these assumptions. The launch baseline seeds the feed and
+/// mirror rows advance it. The undo, retraction, and exit barriers rebuild from
+/// disk through their respective frontiers. The prompt verdict separately
+/// verifies its scanned prefix while Claude owns the transcript.
 struct JsonlTracker
 {
 	private static bool boundaryHasCheckpoint(AgentDriver driver,
@@ -169,20 +173,6 @@ struct JsonlTracker
 		private ClaudeContextChains chains;
 		private ClaudeContextDiagnosticLedger contextDiagnostics;
 		private ClaudeHistoryRowEligibility mirrorContextEligibility;
-		private bool[JsonlRowDigest] inactiveContextRows;
-
-		void rememberContextVerdict(const(ClassifiedRow)[] rows, const bool[int] inactive)
-		{
-			inactiveContextRows = null;
-			// The disk verdict is physical. A distinct mirror row can reuse
-			// an inactive record's UUID without belonging to its branch.
-			foreach (line, _; inactive)
-			{
-				auto input = &rows[line - 1];
-				if (input.probe.uuid.length)
-					inactiveContextRows[input.digest] = true;
-			}
-		}
 
 		private bool recordNew(JsonlRowDigest digest)
 		{
@@ -425,8 +415,8 @@ struct JsonlTracker
 	}
 
 	/// PR #28 hook for the single lineage-scoped stream of persisted Claude
-	/// main-transcript rows from the attach catch-up (a file read at attach),
-	/// live mirror frames, and the exit catch-up. Within a generation,
+	/// main-transcript rows from launch baseline seeding, live mirror frames,
+	/// and the exit catch-up. Within a generation,
 	/// UUID-bearing rows are delivered exactly once in file order. UUID-less
 	/// rows are delivered at most once and in file order. Consumers must not
 	/// depend on their delivery.
@@ -866,7 +856,6 @@ struct JsonlTracker
 		resetClaudePromptUuidVerdict(tid, *feed, rows, content, observedBytes);
 		if (claudeHistoryRejected(tid))
 			return;
-		feed.rememberContextVerdict(rows, inactive);
 		auto prefix = rows[0 .. feed.deliveredPrefixLength(rows)];
 		if (!rebuildClaudeBoundaries(tid, *feed, prefix, inactive))
 			return;
@@ -1028,7 +1017,6 @@ struct JsonlTracker
 		resetClaudePromptUuidVerdict(tid, *feed, rows, content, observedBytes, !sameHistory);
 		if (claudeHistoryRejected(tid))
 			return;
-		feed.rememberContextVerdict(rows, inactive);
 		if (!rebuildClaudeBoundaries(tid, *feed, rows[0 .. prefixLength], inactive))
 			return;
 		ClaudeHistoryRowEligibility eligibility;
@@ -1336,18 +1324,55 @@ struct JsonlTracker
 		return refreshClaudePromptUuidVerdict(tid, access.path, feed);
 	}
 
-	private bool rebaseClaudeFeed(int tid, ref ClaudeTranscriptFeed feed, string content,
-		size_t observedBytes, const(ClassifiedRow)[] fileRows, const bool[int] inactive)
+	private bool rebaseClaudeAtRetraction(int tid, ref ClaudeTranscriptFeed feed,
+		ref ClassifiedRow input, out bool[int] inactive)
 	{
-		resetClaudePromptUuidVerdict(tid, feed, fileRows, content, observedBytes);
+		import std.algorithm : splitter;
+
+		if (!input.probe.uuid.length)
+		{
+			rejectClaudeHistory(tid, "Claude retraction row has no UUID");
+			return false;
+		}
+
+		version (unittest) ++claudeRetractionReads;
+		auto content = readCompleteJsonl(feed.path);
+		size_t end;
+		string prefix;
+		foreach (line; content.splitter('\n'))
+		{
+			end += line.length + 1;
+			if (line == input.row)
+			{
+				prefix = content[0 .. end];
+				break;
+			}
+		}
+		if (prefix is null)
+		{
+			rejectClaudeHistory(tid, "Claude retraction row is missing from its transcript");
+			return false;
+		}
+
+		try inactive = requireLiveContext(tid).agent.inactiveHistoryLines(prefix, feed.path);
+		catch (ClaudeHistoryError error)
+		{
+			rejectClaudeHistory(tid, error.msg);
+			return false;
+		}
+		auto rows = classifyClaudeFileRows(prefix, feed.path);
+		resetClaudePromptUuidVerdict(tid, feed, rows, prefix, prefix.length);
 		if (claudeHistoryRejected(tid))
 			return false;
-		feed.rememberContextVerdict(fileRows, inactive);
-		auto prefix = fileRows[0 .. feed.deliveredPrefixLength(fileRows)];
-		if (!rebuildClaudeBoundaries(tid, feed, prefix, inactive))
+		auto beforeRetraction = rows[0 .. $ - 1];
+		if (!rebuildClaudeBoundaries(tid, feed, beforeRetraction, inactive))
 			return false;
 		feed.mirrorContextEligibility = ClaudeHistoryRowEligibility.init;
-		return rebuildClaudeContextPrefix(tid, feed, prefix, inactive, false, feed.mirrorContextEligibility);
+		if (!rebuildClaudeContextPrefix(tid, feed, beforeRetraction, inactive, false,
+			feed.mirrorContextEligibility))
+			return false;
+		input = rows[$ - 1];
+		return true;
 	}
 
 	void ingestMirrorRows(int tid, const(string)[] rows)
@@ -1361,9 +1386,12 @@ struct JsonlTracker
 		auto attached = feed !is null && feed.attached;
 		ClassifiedRow[] inputs;
 		foreach (row; rows)
-			inputs ~= ClassifiedRow(row, ClaudeCodeAgent.parseHistoryRow(row));
+		{
+			auto probe = ClaudeCodeAgent.parseHistoryRow(row);
+			enforce(!probe.invalidJson, probe.structuralError);
+			inputs ~= ClassifiedRow(row, probe);
+		}
 
-		bool[int] inactive;
 		auto rewound = attached && inputs.canFind!((ref input) {
 			auto rewound = input.probe.wire.rewound.json;
 			return !input.probe.structuralError.length && input.probe.type == "last-prompt"
@@ -1374,34 +1402,21 @@ struct JsonlTracker
 			rejectClaudeHistory(tid, "Claude rewound the conversation without a CyDo rewind request");
 			return;
 		}
-		if (attached && inputs.canFind!(input =>
-			!input.probe.structuralError.length && input.probe.retractedMessageUuids.length))
-		{
-			string tail;
-			auto content = readCompleteJsonl(feed.path, tail);
-			auto fileRows = classifyClaudeFileRows(content, feed.path);
-			try inactive = requireLiveContext(tid).agent.inactiveHistoryLines(content, feed.path);
-			catch (ClaudeHistoryError error)
-			{
-				rejectClaudeHistory(tid, error.msg);
-				return;
-			}
-			if (!rebaseClaudeFeed(tid, *feed, content, content.length + tail.length, fileRows, inactive))
-				return;
-		}
-		else if (attached && inputs.canFind!(input => input.probe.kind == ClaudeCodeAgent.HistoryRowKind.prompt))
+		if (attached && inputs.canFind!(input => input.probe.kind == ClaudeCodeAgent.HistoryRowKind.prompt))
 			refreshClaudePromptUuidVerdict(tid, feed.path, feed, inputs);
 
 		if (claudeHistoryRejected(tid))
 			return;
 		foreach (ref input; inputs)
 		{
-			enforce(!input.probe.invalidJson, input.probe.structuralError);
 			if (!attached)
 				continue;
+			bool[int] inactive;
+			if (!input.probe.structuralError.length && input.probe.retractedMessageUuids.length
+				&& !rebaseClaudeAtRetraction(tid, *feed, input, inactive))
+				return;
 			bool deliver = !input.probe.uuid.length || feed.recordNew(input.digest);
-			auto isInactive = input.line > 0 ? (input.line in inactive) !is null
-				: (input.digest in feed.inactiveContextRows) !is null;
+			auto isInactive = input.line > 0 && (input.line in inactive) !is null;
 			if (deliver)
 			{
 				if (includeClaudeContextRow(feed.mirrorContextEligibility, input, isInactive)
@@ -6370,6 +6385,151 @@ unittest
 	assert(verdict.containsUser("p1") && verdict.containsUser("p2"));
 	assert(claudePromptVerdictReads == reads + 2);
 	assert(ClaudeCodeAgent.historyRowClassifications == classifications + 1);
+}
+
+@("Claude retraction verdict stops at its row")
+unittest
+{
+	import std.file : append, write;
+	import std.array : join;
+
+	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"hello"}}`;
+	enum firstReply = `{"type":"assistant","uuid":"first","parentUuid":"prompt","message":{"id":"m1","content":[{"type":"text","text":"first reply"}]}}`;
+	enum firstRetraction = `{"type":"system","subtype":"model_refusal_fallback","uuid":"retract-first","retractedMessageUuids":["first"]}`;
+	enum secondReply = `{"type":"assistant","uuid":"second","parentUuid":"prompt","message":{"id":"m2","content":[{"type":"text","text":"second reply"}]}}`;
+	enum before = `{"type":"attachment","uuid":"before","parentUuid":"second","timestamp":"2026-01-03T00:00:00.000Z","attachment":{"type":"file"},"rendered":[{"content":"before retraction"}]}`;
+	enum cut = `{"type":"user","uuid":"cut","parentUuid":"prompt","message":{"content":"undo this prompt"}}`;
+	enum laterRewind = `{"type":"last-prompt","rewound":true,"leafUuid":"prompt","cutUuid":"cut"}`;
+	enum secondRetraction = `{"type":"system","subtype":"model_refusal_fallback","uuid":"retract-second","retractedMessageUuids":["second"]}`;
+	enum after = `{"type":"attachment","uuid":"after","parentUuid":"second","timestamp":"2026-01-03T00:00:00.000Z","attachment":{"type":"file"},"rendered":[{"content":"after retraction"}]}`;
+
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	tracker.onHistoryError = (int, string body) { assert(false, body); };
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+	startTestClaudeFeed(tracker, 1, path);
+	string[] delivered, contextRows;
+	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[] events) {
+		delivered ~= row;
+		if (events.length)
+			contextRows ~= row;
+	};
+
+	auto reads = claudeRetractionReads;
+	write(path, [prompt, firstReply].join("\n") ~ "\n");
+	tracker.ingestMirrorRows(1, [prompt, firstReply]);
+	// The disk is ahead of stdout. The later rewind marks the retraction
+	// rows inactive, but that verdict cannot apply until its own barrier.
+	auto disk = [prompt, firstRetraction, before, secondRetraction, cut, laterRewind].join("\n") ~ "\n";
+	assert(2 in tracker.liveContexts[1].agent.inactiveHistoryLines(disk));
+	write(path, disk);
+	tracker.ingestMirrorRows(1, [firstRetraction]);
+	tracker.ingestMirrorRows(1, [secondReply, before]);
+	assert(delivered == [prompt, firstReply, firstRetraction, secondReply, before]);
+	assert(contextRows == [before]);
+	assert(claudeRetractionReads == reads + 1);
+
+	tracker.ingestMirrorRows(1, [secondRetraction]);
+	append(path, after ~ "\n");
+	tracker.ingestMirrorRows(1, [after]);
+	assert(delivered[$ - 2 .. $] == [secondRetraction, after]);
+	assert(contextRows == [before]);
+	assert(claudeRetractionReads == reads + 2);
+}
+
+@("Claude retraction in the frame of its retracted row")
+unittest
+{
+	import std.file : write;
+	import std.array : join;
+
+	enum assistant = `{"type":"assistant","uuid":"reply","message":{"id":"m1","content":[{"type":"text","text":"withdrawn reply"}]}}`;
+	enum retraction = `{"type":"system","subtype":"model_refusal_fallback","uuid":"retraction","retractedMessageUuids":["reply"]}`;
+	enum user = `{"type":"user","uuid":"prompt","message":{"content":"next prompt"}}`;
+	enum replyContext = `{"type":"attachment","uuid":"reply-context","parentUuid":"reply","timestamp":"2026-01-03T00:00:00.000Z","attachment":{"type":"file"},"rendered":[{"content":"withdrawn reply context"}]}`;
+	enum userContext = `{"type":"attachment","uuid":"user-context","parentUuid":"prompt","timestamp":"2026-01-03T00:00:00.000Z","attachment":{"type":"file"},"rendered":[{"content":"next prompt context"}]}`;
+
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	tracker.onHistoryError = (int, string body) { assert(false, body); };
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+	startTestClaudeFeed(tracker, 1, path);
+	string[] delivered, contextRows;
+	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[] events) {
+		delivered ~= row;
+		if (events.length)
+			contextRows ~= row;
+	};
+
+	// The assistant was mirrored before Claude removed it from the file.
+	write(path, [retraction, user, replyContext, userContext].join("\n") ~ "\n");
+	tracker.ingestMirrorRows(1, [assistant, retraction, user]);
+	assert(delivered == [assistant, retraction, user]);
+
+	tracker.ingestMirrorRows(1, [replyContext, userContext]);
+	assert(contextRows == [userContext]);
+}
+
+@("Claude retraction row missing from its transcript rejects the history")
+unittest
+{
+	import std.file : write;
+
+	enum diskRow = `{"type":"system","subtype":"model_refusal_fallback","uuid":"retraction","retractedMessageUuids":["reply"]}`;
+	enum mirrorRow = `{ "type":"system","subtype":"model_refusal_fallback","uuid":"retraction","retractedMessageUuids":["reply"]}`;
+	enum later = `{"type":"cost-state"}`;
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+	startTestClaudeFeed(tracker, 1, path);
+	string[] errors, delivered;
+	tracker.onHistoryError = (int, string body) { errors ~= body; };
+	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { delivered ~= row; };
+
+	write(path, diskRow ~ "\n" ~ later ~ "\n");
+	tracker.ingestMirrorRows(1, [mirrorRow, later]);
+	assert(errors == ["Claude retraction row is missing from its transcript"]);
+	assert(delivered.length == 0);
+}
+
+@("Ordinary Claude frames read no file")
+unittest
+{
+	enum queue = `{"type":"queue-operation","operation":"enqueue","content":"queued"}`;
+	enum cost = `{"type":"cost-state"}`;
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+	startTestClaudeFeed(tracker, 1);
+	size_t delivered;
+	tracker.onClaudeTranscriptRow = (int, string, TranslatedEvent[]) { ++delivered; };
+	auto promptReads = claudePromptVerdictReads;
+	auto retractionReads = claudeRetractionReads;
+
+	foreach (_; 0 .. 10)
+		tracker.ingestMirrorRows(1, [queue, cost]);
+
+	assert(delivered == 20);
+	assert(claudePromptVerdictReads == promptReads);
+	assert(claudeRetractionReads == retractionReads);
 }
 
 @("Claude pairs a turn stop after retraction only if its assistant row remains on disk")
