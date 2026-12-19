@@ -1230,6 +1230,7 @@ button.task-bar-title {
   --message-opacity: 0.5;
 }
 
+/* User-message stages: 4 in outbox, 3 written, 2 acknowledged. */
 .message-wrapper:has(> .user-message.ack-3) {
   --message-opacity: 0.5;
 }

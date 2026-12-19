@@ -86,9 +86,11 @@ export interface DisplayMessage {
     | "parse_error";
   content: AssistantContentBlock[];
   model?: string;
-  /** Ack level: 4=outbox placeholder, 3=backend acked, 2=agent acked, 1=in LLM context. */
-  ackState?: 1 | 2 | 3 | 4;
-  /** Nonce correlating this message to a send; present on ackState≥3 messages. */
+  /** 4 = in CyDo's outbox. 3 = written to the harness, awaiting acknowledgement.
+   *  2 = acknowledged by the harness, awaiting entry into the LLM's context.
+   *  Absent when settled (in the LLM's context). */
+  ackState?: 2 | 3 | 4;
+  /** Nonce correlating the message to a send, including on receipts with ackState ≥ 2. */
   nonce?: string;
   outboxRow?: {
     label: "Starting…" | "Queued" | "Sending…";

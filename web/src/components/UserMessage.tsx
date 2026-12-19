@@ -107,10 +107,7 @@ export function UserMessage({ message, tid, onRecall }: Props) {
   const ackClass =
     message.ackState !== undefined ? ` ack-${message.ackState}` : "";
   const pendingClass =
-    (message.ackState !== undefined && message.ackState >= 2) ||
-    (!message.ackState && message.pending)
-      ? " pending"
-      : "";
+    message.ackState !== undefined || message.pending ? " pending" : "";
 
   return (
     <MessageBox
