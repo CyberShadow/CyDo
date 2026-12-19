@@ -35,7 +35,7 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult;
 import cydo.protocol : TaskStatus, GitCommitSubjectsRequest;
 import cydo.domain.storage.persistence : Persistence;
-import cydo.protocol : DraftImage, DraftImageUploadResponse;
+import cydo.protocol : DraftImage, DraftImageUploadResponse, WebSocketAttemptStatus;
 import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, validateGitReference, validateGitCommitFile,
 	buildSubjectsCommand, maxGitSubjectsBodyBytes;
 import cydo.web.auth_http : AuthGate;
@@ -43,6 +43,7 @@ import cydo.web.content;
 import cydo.web.endpoints : EndpointKind, classifyEndpoint, pwaPublicFiles, webSocketResource;
 import cydo.web.request_policy : Authority, OriginRule, checkRequestPolicy, parseHostHeader;
 import cydo.web.tls : createHttpsServer;
+import cydo.web.websocket_attempts : RecentWebSocketAttempts, isValidWebSocketAttempt;
 
 version (unittest) import cydo.auth.credential : PasswordCredential;
 version (unittest) import cydo.domain.storage.persistence : Durability;
@@ -197,6 +198,7 @@ class TransportAdapter
 	private AuthGate auth_;
 	private bool tls_;
 	private WebSocketCallbacks websocketCallbacks_;
+	private RecentWebSocketAttempts webSocketAttempts_;
 	private void delegate(int tid, size_t seq, RawSourceReady ready) rawSourceLookup_;
 	private void delegate(int tid, string path, SandboxReadReady ready) liveFileLookup_;
 	private McpCallbacks mcpCallbacks_;
@@ -444,6 +446,9 @@ class TransportAdapter
 				case webSocket:
 					handleWebSocket(request, conn, session);
 					return;
+				case webSocketAttempt:
+					handleWebSocketAttemptRequest(request, conn, response);
+					return;
 				case rawSource:
 					handleRawSourceRequest(request, conn, response);
 					return;
@@ -542,6 +547,13 @@ class TransportAdapter
 			auto buildId = parameters.get("build_id", "");
 			if (buildId.length <= 64 && buildId.representation.all!(c => isAlphaNum(c) || c == '_' || c == '-'))
 				frontendBuildId = buildId;
+			auto attempts = parameters.valuesOf("attempt");
+			if (attempts.length)
+			{
+				if (attempts.length != 1 || !isValidWebSocketAttempt(attempts[0]))
+					throw new Exception("Invalid WebSocket attempt");
+				webSocketAttempts_.record(attempts[0]);
+			}
 			ws = accept(request, conn, PerMessageDeflate.negotiate, webSocketCompressionLevel,
 				webSocketPingInterval, webSocketPongTimeout, webSocketMaxMessageSize);
 		}
@@ -576,6 +588,26 @@ class TransportAdapter
 			websocketCallbacks_.onDisconnected(client, reason, type);
 			websocketCallbacks_.hub.unregister(client);
 		};
+	}
+
+	private void handleWebSocketAttemptRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
+	{
+		response.headers["Cache-Control"] = "no-store";
+		string[] attempts;
+		try
+			attempts = request.urlParameters.valuesOf("attempt");
+		catch (Exception)
+		{
+			// Invalid percent encoding rejects the query just like an invalid attempt ID.
+		}
+		if (attempts.length != 1 || !isValidWebSocketAttempt(attempts[0]))
+		{
+			response.setStatus(HttpStatusCode.BadRequest);
+			conn.sendResponse(response.serveText("Invalid WebSocket attempt"));
+			return;
+		}
+		conn.sendResponse(response.serveData(
+			toJson(WebSocketAttemptStatus(webSocketAttempts_.seen(attempts[0]))), "application/json"));
 	}
 
 	private void handleRawSourceRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
@@ -1854,6 +1886,132 @@ unittest
 		"localhost:3940", "http://localhost:3940", acceptedFocusTid: &acceptedFocusTid);
 	assert(response.status == HttpStatusCode.SwitchingProtocols);
 	assert(acceptedFocusTid == 999);
+}
+
+version (unittest) private enum webSocketAttemptProbe = "/_/api/websocket-attempt";
+
+@("Record an authenticated WebSocket attempt for the attempt probe")
+unittest
+{
+	import ae.net.http.websocket : WebSocketClient;
+
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => password == "correct");
+	auto cookie = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+	auto scratch = TestDir("http");
+	auto socketPath = buildPath(scratch.path, "s");
+	auto wsConnector = localEndpointConnector(socketPath);
+	auto probeConnector = localEndpointConnector(socketPath);
+	IConnection connection = wsConnector.getConnection();
+	auto callbacks = WebSocketCallbacks(new ClientHub);
+	callbacks.onAccepted = (Client ws, string buildId, WebSocketFeed feed, int focusTid) {};
+	callbacks.onDisconnected = (Client ws, string reason, DisconnectType type) {};
+	auto adapter = new TransportAdapter("", callbacks, null, null, McpCallbacks.init, auth.gate);
+	adapter.startHttpServer(null, null);
+	auto server = adapter.server;
+	server.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM,
+		cast(ProtocolType) 0, new UnixAddress(socketPath), socketPath)]);
+
+	auto guard = HangGuard("WebSocket attempt upgrade and probes", {
+		abortTestConnection(connection);
+		abortTestConnection(probeConnector.getConnection());
+		adapter.stopAuthSweep();
+		server.close();
+	});
+	scope (exit) guard.cancel();
+
+	size_t replies;
+	auto probe = new HttpClient(Duration.zero, probeConnector);
+	auto client = new WebSocketClient(Duration.zero, wsConnector);
+	client.handleResponse = (HttpResponse response, string reason) {
+		assert(guard.fired, reason);
+	};
+	client.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response) {
+		assert(response.status == HttpStatusCode.SwitchingProtocols);
+		connection = ws;
+		ws.handleReadData = (Data data) { assert(0, "Unexpected WebSocket data"); };
+		probe.handleResponse = (HttpResponse result, string reason) {
+			if (guard.fired)
+				return;
+			assert(result !is null, reason);
+			assert(result.status == HttpStatusCode.OK, result.status.to!string);
+			assert(result.headers.get("Cache-Control", "") == "no-store");
+			assert(result.responseBody().jsonParse!WebSocketAttemptStatus().seen == (replies == 0));
+			if (++replies == 2)
+			{
+				guard.cancel();
+				ws.disconnect();
+				adapter.stopAuthSweep();
+				server.close();
+			}
+		};
+		foreach (attempt; ["A", "B"])
+		{
+			auto request = new HttpRequest();
+			request.method = "GET";
+			request.resource = webSocketAttemptProbe ~ "?attempt=" ~ attempt;
+			request.headers["Host"] = auth.host;
+			request.headers["Cookie"] = cookie;
+			probe.request(request);
+		}
+	};
+	auto upgrade = new HttpRequest();
+	upgrade.method = "GET";
+	upgrade.resource = webSocketResource ~ "?attempt=A&build_id=frontend-test";
+	upgrade.headers["Host"] = auth.host;
+	upgrade.headers["Origin"] = auth.origin;
+	upgrade.headers["Cookie"] = cookie;
+	client.upgradeRequest(upgrade);
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(replies == 2);
+}
+
+@("Reject malformed and duplicate WebSocket attempts on upgrades and probes")
+unittest
+{
+	import std.array : replicate;
+
+	foreach (query; ["attempt=", "attempt=a/b", "attempt=" ~ "a".replicate(65),
+		"attempt=a&%61ttempt=a", "attempt=%"])
+	{
+		int accepted;
+		auto observer = WebSocketTestObserver(onAccepted: (Client ws, string frontendBuildId) {
+			accepted++;
+		});
+		auto upgrade = requestOverUnixSocket(false, webSocketResource ~ "?" ~ query,
+			"localhost:3940", webSocketUpgrade: true, observer: observer);
+		assert(upgrade.status == HttpStatusCode.BadRequest, query);
+		assert(accepted == 0, query);
+		auto probe = requestOverUnixSocket(false, webSocketAttemptProbe ~ "?" ~ query, "localhost:3940");
+		assert(probe.status == HttpStatusCode.BadRequest, query);
+		assert(probe.headers.get("Cache-Control", "") == "no-store", query);
+	}
+
+	auto missing = requestOverUnixSocket(false, webSocketAttemptProbe, "localhost:3940");
+	assert(missing.status == HttpStatusCode.BadRequest);
+	assert(missing.headers.get("Cache-Control", "") == "no-store");
+}
+
+@("Require a session for the WebSocket attempt probe when authentication is enabled")
+unittest
+{
+	auto response = requestOverUnixSocket(true, webSocketAttemptProbe ~ "?attempt=A", "localhost:3940");
+	assert(response.status == HttpStatusCode.Unauthorized);
+	assert(response.headers.get("Cache-Control", "") == "no-store");
+}
+
+@("Reserve the WebSocket attempt probe for plain GET requests")
+unittest
+{
+	enum host = "localhost:3940";
+	enum resource = webSocketAttemptProbe ~ "?attempt=A";
+	foreach (method; ["POST", "HEAD"])
+	{
+		auto response = requestOverUnixSocket(false, resource, host, "http://" ~ host, method);
+		assert(response.status == HttpStatusCode.NotFound, method);
+	}
+	auto upgrade = requestOverUnixSocket(false, resource, host, webSocketUpgrade: true);
+	assert(upgrade.status == HttpStatusCode.NotFound);
 }
 
 @("Disconnect an attention WebSocket after receiving application data")

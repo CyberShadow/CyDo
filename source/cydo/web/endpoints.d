@@ -26,6 +26,7 @@ enum EndpointKind
 	asset,
 	reserved,
 	webSocket,
+	webSocketAttempt,
 	preview,
 	rawSource,
 	liveFile,
@@ -69,6 +70,7 @@ Endpoint classifyEndpoint(string path, string method)
 		switch (method ~ " " ~ path)
 		{
 			case "GET " ~ webSocketResource: return Endpoint(webSocket);
+			case "GET " ~ serverPathPrefix ~ "/api/websocket-attempt": return Endpoint(webSocketAttempt);
 			case "GET " ~ serverPathPrefix ~ "/preview": return Endpoint(preview, true);
 			case "GET " ~ serverPathPrefix ~ "/api/raw-source":
 			case "HEAD " ~ serverPathPrefix ~ "/api/raw-source": return Endpoint(rawSource);
@@ -112,6 +114,9 @@ unittest // Page navigation and data endpoints share the dispatch classification
 		assert(classifyEndpoint("/_", "GET") == Endpoint(reserved));
 		assert(classifyEndpoint("/_example/project", "GET") == Endpoint(site, true));
 		assert(classifyEndpoint("/_/ws", "GET") == Endpoint(webSocket));
+		assert(classifyEndpoint("/_/api/websocket-attempt", "GET") == Endpoint(webSocketAttempt));
+		assert(classifyEndpoint("/_/api/websocket-attempt", "HEAD") == Endpoint(reserved));
+		assert(classifyEndpoint("/_/api/websocket-attempt", "POST") == Endpoint(reserved));
 		assert(classifyEndpoint("/manifest.json", "GET") == Endpoint(publicFile));
 		assert(classifyEndpoint("/api/project", "GET") == Endpoint(site, true));
 	}

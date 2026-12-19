@@ -87,6 +87,7 @@ export type {
   DraftImage,
   DraftImageList,
   DraftImageUploadResponse,
+  WebSocketAttemptStatus,
   DraftImagesUpdatedMessage,
   RemoveDraftImagesRequest,
   PermissionDraftUpdatedMessage,

@@ -15,7 +15,7 @@ struct WireSemantics
 	string text;
 }
 
-enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=attention query parameter and an optional single positive integer focus query parameter; malformed, unknown, or duplicate values are rejected with HTTP 400. Application sockets receive server_status first. Application clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. Attention sockets start with attention_snapshot and disconnect on any inbound data. The browser app uses the server's build_id, when available, to decide whether to reload.";
+enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=attention query parameter an optional single positive integer focus query parameter, and an optional single attempt query parameter of 1–64 ASCII letters, digits, underscores, or hyphens; malformed or duplicate feed, focus, or attempt values are rejected with HTTP 400. After authentication, supplied attempt IDs are recorded for /_/api/websocket-attempt. Application sockets receive server_status first. Application clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. Attention sockets start with attention_snapshot and disconnect on any inbound data. The browser app uses the server's build_id, when available, to decide whether to reload.";
 
 @WireSemantics(protocolHandshakeRule)
 @WireSemantics("On the application feed, server_status is followed by workspaces_list, unscoped task_types_list, agents_list, and the first tasks_list packet. The server then sends notices_list, scan_status if a scan is running, and agent_usage snapshots, before the deferred tasks_list packets. Broadcasts can interleave with these initial snapshots, and task_updated can introduce a tid before its catalog row arrives.")
@@ -1625,6 +1625,12 @@ struct DraftImageUploadResponse
 {
 	DraftImage image;
 	long seq;
+}
+
+@WireSemantics("seen is true when an application WebSocket upgrade carrying this attempt passed authentication on this server process recently (the server keeps a short bounded record).")
+struct WebSocketAttemptStatus
+{
+	bool seen;
 }
 
 enum WsRequestType : string

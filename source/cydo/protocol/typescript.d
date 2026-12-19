@@ -291,7 +291,7 @@ alias BrowserRequests = AliasSeq!(AgentDialogResponseRequest, RequestHistory, Un
 	SetAskUserDraftRequest, SetPermissionDraftRequest, WsMessage, DeniedCall, RetryCommandInput,
 	AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptResponse);
 alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,
-	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse, SessionInfo, RawHistorySource);
+	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse, SessionInfo, RawHistorySource, WebSocketAttemptStatus);
 
 alias ItemInputPayloads = AliasSeq!(CommandInput, CollabAgentInput, SubAgentActivityInput);
 
