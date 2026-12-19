@@ -273,7 +273,8 @@ class CodexAgent : DriverServedHistoryAgent
 		if (kind == TaskResourceKind.codex_thread)
 			return TaskCapabilities(manage: true,
 				fork: state.ownerAlive && state.routeAttached && !state.resourceRunning,
-				interrupt: state.resourceRunning);
+				interrupt: state.resourceRunning,
+				respond: state.ownerAlive && state.routeAttached);
 		assert(kind == TaskResourceKind.whole_session);
 		return wholeSessionCapabilities;
 	}
@@ -2376,7 +2377,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 			&routeTurnInFlight,
 			() { if (onServerRetiringForFork_) onServerRetiringForFork_(); },
 			&notifyPublishedStateChanged,
-			ownerKind_ == RouteOwnerKind.task ? &requestApproval : null,
+			ownerKind_ != RouteOwnerKind.forkOperation ? &requestApproval : null,
 			ownerKind_ == RouteOwnerKind.task ? &ruleUnattachedApproval : null,
 			&approvalResolved,
 			&startedPatchInput,
@@ -9533,6 +9534,55 @@ unittest
 	}
 }
 
+version (unittest) private void checkChildApprovalOnServerEnding(bool inputClose)
+{
+	auto f = new CodexApprovalFixture;
+	auto root = f.task(1, "root");
+	auto child = cast(CodexSession) root.attachResource(
+		ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
+	auto answer = new Promise!string;
+	int prompts, withdrawals, exits;
+	child.permissionPromptQueued = (string) => prompts > withdrawals;
+	child.onPreToolUse = (ToolPermissionRequest tool) => ToolCallRuling(ToolCallDecision.ask);
+	child.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {
+		assert(prompt.toolUseId == "command");
+		++prompts;
+		return answer;
+	};
+	child.onToolPermissionRequestWithdrawn = (string id) {
+		assert(id == "command");
+		++withdrawals;
+	};
+	child.onExit = (int) { ++exits; };
+	f.request(37, "child");
+	assert(prompts == 1 && withdrawals == 0 && f.connection.sentMessages.length == 0);
+
+	if (inputClose)
+		f.server.notifyInputClosed();
+	else
+		f.server.shutdown();
+	f.drain();
+	assert(withdrawals == 1 && exits == 0 && child.alive);
+	assert(f.connection.sentMessages.length == 0);
+
+	answer.fulfill(`{"behavior":"allow"}`);
+	f.server.confirmedExit(0);
+	f.drain();
+	assert(withdrawals == 1 && exits == 1 && f.connection.sentMessages.length == 0);
+}
+
+@("Codex withdraws a native child approval on server input close before exit")
+unittest
+{
+	checkChildApprovalOnServerEnding(true);
+}
+
+@("Codex withdraws a native child approval on process-wide ending before exit")
+unittest
+{
+	checkChildApprovalOnServerEnding(false);
+}
+
 @("Codex declines approvals from unknown and detached ordinary threads")
 unittest
 {
@@ -9586,7 +9636,39 @@ unittest
 	assert(calls == 3);
 }
 
-@("Codex owner policy receives an attached child's patch and declines a route-less patch")
+@("A detached native Codex child still uses its live owner's approval policy")
+unittest
+{
+	auto f = new CodexApprovalFixture;
+	auto root = f.task(1, "root");
+	auto child = cast(CodexSession) root.attachResource(
+		ResourceDiscovery(TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
+	assert(child !is null && f.server.hasThreadRouteForTest("child"));
+	child.onLiveTurn = (string) {};
+	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"root","turn":{"id":"root-turn","rootTurnId":"root-turn"}}}`);
+	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"turn","rootTurnId":"root-turn"}}}`);
+
+	child.end(EndMode.finishTurn);
+	JsonRpcResponse unsubscribed;
+	unsubscribed.result = SO.from(["status": "unsubscribed"]);
+	f.connection.respond(f.connection.takeRequest("thread/unsubscribe"), unsubscribed);
+	f.drain();
+	f.connection.receiveThreadClosed("child");
+	f.drain();
+	assert(!child.alive && !f.server.hasThreadRouteForTest("child"));
+	assert(root.alive && !root.inputClosed);
+
+	int calls;
+	root.onPreToolUse = (ToolPermissionRequest tool) {
+		++calls;
+		return ToolCallRuling(ToolCallDecision.allow);
+	};
+	f.request(37, "child");
+	f.expectReply(37, "accept");
+	assert(calls == 1 && f.queuedPrompts.length == 0);
+}
+
+@("Codex uses an attached child's patch input and declines a route-less patch")
 unittest
 {
 	auto f = new CodexApprovalFixture;
@@ -9606,12 +9688,13 @@ unittest
 		if (translatedEventHead(event.translated).type == "cydo/task_diagnostic")
 			diagnostics ~= jsonParse!TaskDiagnosticEvent(event.translated);
 	});
-	root.onPreToolUse = (ToolPermissionRequest tool) {
+	child.onPreToolUse = (ToolPermissionRequest tool) {
 		assert(tool.toolName == "fileChange" && tool.toolUseId == "patch");
 		assert(jsonParse!SO(tool.input.json)["changes"] == jsonParse!SO(f.changes));
 		++calls;
 		return ToolCallRuling(ToolCallDecision.allow);
 	};
+	child.permissionPromptQueued = (string) => false;
 	f.patch(37, "attached");
 	f.expectReply(37, "accept");
 	assert(calls == 1 && diagnostics.length == 0);

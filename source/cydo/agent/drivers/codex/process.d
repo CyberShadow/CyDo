@@ -397,14 +397,10 @@ class AppServerProcess : NativeRunHost
 		};
 
 		process.onExit = &confirmedExit;
-		process.onInputClosed = {
-			foreach (route; allSessions())
-				if (route.onInputClosed)
-					route.onInputClosed();
-		};
+		process.onInputClosed = &notifyInputClosed;
 		process.onHeldReaped = { if (heldReapedHandler_) heldReapedHandler_(); };
 		process.onReaped = {
-			foreach (route; allSessions())
+			foreach (route; routeSnapshot())
 				if (route.onReaped)
 					route.onReaped();
 		};
@@ -420,6 +416,13 @@ class AppServerProcess : NativeRunHost
 			}
 		};
 		sendInitialize();
+	}
+
+	package void notifyInputClosed()
+	{
+		foreach (route; routeSnapshot())
+			if (route.onInputClosed)
+				route.onInputClosed();
 	}
 
 	private void installDispatcher()
@@ -473,7 +476,7 @@ class AppServerProcess : NativeRunHost
 		if (isSilentlyIgnoredCodexNotificationMethod(request.method))
 			return resolve(JsonRpcResponse.init);
 		if (auto key = codexApprovalRequestKey(request.id))
-			foreach (route; sessionsByTid.byValue)
+			foreach (route; routeSnapshot())
 				if (route.rejectDuplicateApproval && route.rejectDuplicateApproval(key, request.source))
 					// Resolving this promise would send a response on the original request's ID.
 					return new Promise!JsonRpcResponse;
@@ -776,7 +779,7 @@ class AppServerProcess : NativeRunHost
 		stateBeforeRetirement_ = state_;
 		state_ = State.retiring;
 		retirement_ = cause;
-		foreach (route; allSessions())
+		foreach (route; routeSnapshot())
 			if (route.onServerRetiring)
 				route.onServerRetiring();
 		if (cause == Retirement.kill)
@@ -798,7 +801,7 @@ class AppServerProcess : NativeRunHost
 
 	private void announceEnding(EndingCause routeCause, string reason)
 	{
-		foreach (session; allSessions())
+		foreach (session; routeSnapshot())
 			if (session.beginEnding !is null)
 				session.beginEnding(routeCause, reason);
 	}
@@ -990,20 +993,14 @@ class AppServerProcess : NativeRunHost
 		}
 		if (!killed)
 			closeReadiness();
-		import std.algorithm : canFind;
-
-		auto taskRoutes = sessionsByTid;
-		auto threadRoutes = sessions;
+		auto targets = routeSnapshot();
+		auto taskRouteIds = sessionsByTid.keys;
 		sessionsByTid = null;
 		sessions = null;
-		foreach (tid; taskRoutes.keys)
+		foreach (tid; taskRouteIds)
 			if (tid < firstNonOperationRouteTid)
 				enforce(operationRouteReservations_.remove(tid),
 					"Exiting Codex operation route lost its reservation");
-		auto targets = taskRoutes.values;
-		foreach (route; threadRoutes)
-			if (!targets.canFind!(target => target.onServerExit == route.onServerExit))
-				targets ~= route;
 		foreach (session; targets)
 			if (session.onServerExit !is null)
 				session.onServerExit(status);
@@ -1027,6 +1024,19 @@ class AppServerProcess : NativeRunHost
 	private CodexSessionRouteTarget[] allSessions()
 	{
 		return sessionsByTid.values;
+	}
+
+	/// Task and operation routes can also be registered by thread ID.
+	/// Child routes are registered only by thread ID.
+	private CodexSessionRouteTarget[] routeSnapshot()
+	{
+		import std.algorithm : canFind;
+
+		auto routes = sessionsByTid.values;
+		foreach (route; sessions.byValue)
+			if (!routes.canFind!(target => target.onServerExit == route.onServerExit))
+				routes ~= route;
+		return routes;
 	}
 
 	private void shutdownIfUnrouted()

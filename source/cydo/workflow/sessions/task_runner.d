@@ -2029,6 +2029,9 @@ class TaskSessionRunner
 			if (acceptsEvents())
 				publishInputDependentRoute(owner, tid);
 		};
+		if (auto codex = cast(CodexSession) route)
+			codex.permissionPromptQueued = (string toolUseId) =>
+				host_.permissionPromptQueued(tid, toolUseId);
 		if (auto perm = cast(PermissionPromptSession) route)
 		{
 			perm.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {

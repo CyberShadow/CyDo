@@ -49,7 +49,7 @@ unittest
 	assert(!taskCapabilities(task, new AgyAgent()).background_tool_call, "Antigravity whole session");
 }
 
-@("Codex child capabilities use the native running projection")
+@("Codex child capabilities follow the native running, owner and route state")
 unittest
 {
 	import std.conv : text;
@@ -72,7 +72,7 @@ unittest
 				{
 					const expected = TaskCapabilities(manage: true,
 						fork: ownerAlive && routeAttached && !running,
-						interrupt: running);
+						interrupt: running, respond: ownerAlive && routeAttached);
 					assert(taskCapabilities(task, codex, ownerAlive, routeAttached) == expected,
 						text("Codex child capabilities: ownerAlive=", ownerAlive,
 							", routeAttached=", routeAttached, ", running=", running,

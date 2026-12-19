@@ -689,6 +689,9 @@ workspaces: {}
 ##   CyDo’s own MCP tools without consulting the policy. UnsandboxedCommand
 ##   still uses its own host prompt when configured to ask.
 ##   CyDo overrides Codex’s native approvals reviewer to route requests to CyDo.
+##   Prompts appear in the task’s pane or in the attached native child’s pane.
+##   Native children without an attached pane use the owner’s policy and
+##   decline requests that would require a prompt.
 # permissions:
 #   approval_policy: untrusted
 

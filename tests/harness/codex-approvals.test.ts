@@ -8,7 +8,11 @@ const marker = "codex-approval-marker";
 const command = `printf ${marker}`;
 const runCommand = `run command ${command}`;
 
-function options(mode: "untrusted" | "on_request", policy?: "ask") {
+function options(
+  mode: "untrusted" | "on_request",
+  policy?: "ask",
+  model = "gpt-5.5"
+) {
   return {
     only: ["codex"] as ["codex"],
     because: "Exercises Codex app-server approval requests and decisions",
@@ -23,7 +27,7 @@ workspaces:
 agents:
   codex:
     model_aliases:
-      large: gpt-5.5
+      large: ${model}
 `,
   };
 }
@@ -120,6 +124,61 @@ harnessTest(
       commandResults(client, tid, command).includes(marker)
     );
     assertCleared(client, tid, block.itemId);
+  }
+);
+
+// Codex native children issue their own app-server approval requests.
+harnessTest(
+  "asks once for a Codex child's command permission in the child task",
+  options("untrusted", "ask", "codex-mini-latest"),
+  async ({ client, agentType }) => {
+    const ownerTid = await client.createTask(
+      agentType,
+      `spawn child then wait ${runCommand}`,
+      "blank"
+    );
+    const child = await client.waitForOne("owner's Codex child task", () =>
+      [...client.tasks.values()].filter(
+        (task) =>
+          task.parentTid === ownerTid && task.resourceKind === "codex_thread"
+      )
+    );
+    const childTid = child.tid;
+    assert.ok(childTid !== null);
+    const prompt = await client.waitForOne("child command permission", () =>
+      prompts(client)
+    );
+    assert.equal(prompt.tid, childTid);
+    const block = await client.waitForOne("child command", () =>
+      client.toolBlocks(childTid, "codex/commandExecution")
+    );
+    assert.equal(prompt.tool_use_id, block.itemId);
+    assert.equal(prompt.input.command, command);
+    await client.waitFor("child needs a permission decision", () => {
+      const task = client.tasks.get(childTid);
+      return (
+        task?.needsAttention &&
+        task.capabilities?.respond === true &&
+        task.pendingPermission?.toolUseId === block.itemId
+      );
+    });
+    assert.ok(!client.tasks.get(ownerTid)?.pendingPermission);
+    assert.deepEqual(commandResults(client, childTid, command), []);
+
+    answer(client, { ...prompt, tool_use_id: block.itemId }, "allow");
+    await client.waitFor("child command output", () =>
+      commandResults(client, childTid, command).includes(marker)
+    );
+    assert.equal((await waitForResult(client, ownerTid)).is_error, false);
+    await client.waitForTurnIdle(
+      ownerTid,
+      (task) =>
+        task.alive &&
+        client
+          .toolBlocks(ownerTid, "codex/wait")
+          .some(({ completed, result }) => completed && result && !result.isError)
+    );
+    assertCleared(client, childTid, block.itemId);
   }
 );
 
