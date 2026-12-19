@@ -8,7 +8,7 @@ import ae.utils.promise : Promise, resolve;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
 import cydo.agent.drivers.opencode.events : AgentAttachmentInfo, CydoPromptMetadata,
 	LocationRef, ModelRef, SessionErrorInfo, SkillAttachmentInfo, TokenUsageInfo,
-	cydoPromptMetadata, epochMillisToAbsTime, formatToolErrorContent,
+	cydoPromptMetadata, epochMillisToAbsTime, extractShellToolMetadata, formatToolErrorContent,
 	formatToolResultContent, readJsonDiscriminator, reasoningItemId, skillRecordRow, syntheticRecordRow, systemRecordRow, textItemId,
 	userContentBlocks, validateCompactionReason, validateFinishReason,
 	validateJsonObject, validateOptionalJsonObject, validateShellStatus;
@@ -477,7 +477,8 @@ final class OpencodeHistoryTranslator
 					events ~= TranslatedEvent(toJson(ItemResultEvent(
 						item_id: part.id,
 						content: formatToolResultContent(st.content, requireNonEmpty: true),
-						is_error: false,
+						is_error: started.tool_source.length == 0 && started.name == "shell" &&
+							extractShellToolMetadata(st.metadata).isFailure(),
 						tool_result: st.metadata,
 					)), raw, ts);
 					break;
@@ -886,9 +887,11 @@ version (unittest)
 	}
 }
 
-@("Live fold and history produce identical items, user rows, and tool_result metadata across all 9 fixtures")
+@("Live fold and history produce identical items, user rows, and tool_result metadata across all 10 fixtures")
 unittest
 {
+	import std.algorithm.searching : find;
+
 	struct FixtureCase
 	{
 		string name;
@@ -900,6 +903,7 @@ unittest
 		FixtureCase("text", import("opencode/text.sse.ndjson"), import("opencode/text.history.json")),
 		FixtureCase("reasoning", import("opencode/reasoning.sse.ndjson"), import("opencode/reasoning.history.json")),
 		FixtureCase("shell", import("opencode/shell.sse.ndjson"), import("opencode/shell.history.json")),
+		FixtureCase("shell-exit", import("opencode/shell-exit.sse.ndjson"), import("opencode/shell-exit.history.json")),
 		FixtureCase("mcp-ask", import("opencode/mcp-ask.sse.ndjson"), import("opencode/mcp-ask.history.json")),
 		FixtureCase("write-edit", import("opencode/write-edit.sse.ndjson"), import("opencode/write-edit.history.json")),
 		FixtureCase("failed-tool", import("opencode/failed-tool.sse.ndjson"), import("opencode/failed-tool.history.json")),
@@ -960,6 +964,16 @@ unittest
 		else
 		{
 			assert(liveItems == histItems, "live vs history mismatch on fixture " ~ tc.name);
+		}
+
+		if (tc.name == "shell-exit" || tc.name == "shell" || tc.name == "background-shell")
+		{
+			foreach (items; [liveItems, histItems])
+			{
+				auto shell = items.find!(item => item.itemType == "tool_use" && item.name == "shell");
+				assert(shell.length > 0 && shell[0].hasResult, tc.name);
+				assert(shell[0].resultIsError == (tc.name == "shell-exit"), tc.name);
+			}
 		}
 
 		// Verify is_replay is false live and true in history on every item/started.

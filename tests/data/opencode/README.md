@@ -24,6 +24,7 @@ Optionally pass an explicit `opencode` binary path as the first argument to skip
 | `text` | Plain text assistant reply |
 | `reasoning` | Multiple reasoning blocks followed by text |
 | `shell` | Foreground `shell` tool call with permission approval |
+| `shell-exit` | Foreground `shell` command that prints partial output and exits with code 3 |
 | `mcp-ask` | Direct CyDo MCP tool call (`mcp__cydo__Ask`, `codemode: false`) |
 | `write-edit` | Multi-turn `write` followed by `edit` |
 | `failed-tool` | Failed `read` tool call (`session.tool.failed`) |

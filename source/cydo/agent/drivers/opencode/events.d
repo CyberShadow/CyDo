@@ -1203,29 +1203,27 @@ TranslatedEvent skillRecordRow(string name, string raw, double created)
 		raw, epochMillisToAbsTime(created));
 }
 
-private struct ShellToolMetadata
+@JSONPartial package struct ShellToolMetadata
 {
-	string status;
-	string shellID;
+	@JSONOptional string status;
+	@JSONOptional string shellID;
+	@JSONOptional Nullable!double exit;
+	@JSONOptional Nullable!string signal;
+	@JSONOptional bool timeout;
+	@JSONOptional bool killed;
+
+	bool isFailure() const
+	{
+		return status == "completed" &&
+			((!exit.isNull && exit.get != 0) || !signal.isNull || timeout || killed);
+	}
 }
 
-private ShellToolMetadata extractShellToolMetadata(JSONFragment metadata)
+package ShellToolMetadata extractShellToolMetadata(JSONFragment metadata)
 {
-	auto obj = parseOpaqueObject(metadata);
-	ShellToolMetadata res;
-	if (auto p = "status" in obj)
-	{
-		try
-			res.status = jsonParse!string(p.json);
-		catch (Exception) {}
-	}
-	if (auto p = "shellID" in obj)
-	{
-		try
-			res.shellID = jsonParse!string(p.json);
-		catch (Exception) {}
-	}
-	return res;
+	if (metadata.json.length == 0 || metadata.json == "null")
+		return ShellToolMetadata.init;
+	return jsonParse!ShellToolMetadata(metadata.json);
 }
 
 /// Bundle multiple raw JSON strings into a single JSON array string.
@@ -1879,9 +1877,11 @@ final class OpencodeSessionFold
 		}
 		raws ~= raw;
 
+		bool isError;
 		if (isNativeShell)
 		{
 			auto shellMeta = extractShellToolMetadata(ev.data.metadata);
+			isError = shellMeta.isFailure();
 			auto shellId = shellMeta.shellID.length > 0 ? shellMeta.shellID : trackedShellId;
 			if (shellId.length > 0)
 			{
@@ -1902,7 +1902,7 @@ final class OpencodeSessionFold
 		auto res = ItemResultEvent(
 			item_id: ev.data.id,
 			content: content,
-			is_error: false,
+			is_error: isError,
 			tool_result: ev.data.metadata,
 		);
 		return [TranslatedEvent(toJson(res), bundleRawJson(raws), epochMillisToAbsTime(ev.created))];

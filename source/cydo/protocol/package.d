@@ -1272,6 +1272,7 @@ struct ItemResultEvent
 	@WireSemantics(`Tool-result JSON, which can include a string, a content-block array, or an object. Antigravity run_command strips its exit-code, duration, and legacy timestamp wrapper and normalizes CRLF to LF.`)
 	JSONFragment content;
 	@WireSemantics("Antigravity run_command sets is_error when exitCode is non-zero.")
+	@WireSemantics(`OpenCode native shell results with metadata status "completed" set is_error on non-zero exit, signal, timeout, or kill.`)
 	@JSONOptional bool is_error;
 	@WireSemantics(`Opaque tool result metadata. Antigravity run_command reports structured {"exitCode": N} only when the native result or recognized text wrapper yields an exit code. Claude WaitUntil history repair preserves structured armed acknowledgement metadata.`)
 	@JSONOptional JSONFragment tool_result;

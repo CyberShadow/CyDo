@@ -22,6 +22,7 @@ import {
   toolInputFixtures,
   type ToolInputFixture,
 } from "../test-support/toolInputFixtures";
+import { opencodeShellExit } from "../test-support/toolResultFixtures";
 import { LocalFileContext } from "./LocalFileContext";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { act } from "preact/test-utils";
@@ -5225,20 +5226,40 @@ describe("ToolCall semantic shell output", () => {
     expectNoPreview(root);
   });
 
-  it.each(["claude", "codex"] as const)(
+  it.each([
+    [
+      "claude",
+      "nl -ba x.svg",
+      numberedSvg,
+      makeResult({
+        toolResult: { stdout: numberedSvg, stderr: "boom" },
+        isError: true,
+      }),
+    ],
+    [
+      "codex",
+      "nl -ba x.svg",
+      numberedSvg,
+      makeResult({
+        toolResult: { aggregatedOutput: numberedSvg },
+        isError: true,
+      }),
+    ],
+    [
+      "opencode",
+      opencodeShellExit.command,
+      opencodeShellExit.content,
+      makeResult(
+        { toolResult: opencodeShellExit.toolResult, isError: true },
+        opencodeShellExit.content,
+      ),
+    ],
+  ] as const)(
     "preserves %s stdout on an error",
-    async (driver) => {
-      const toolResult =
-        driver === "claude"
-          ? { stdout: numberedSvg, stderr: "boom" }
-          : { aggregatedOutput: numberedSvg };
-      const root = await mountResult(
-        "nl -ba x.svg",
-        makeResult({ toolResult, isError: true }),
-        driver,
-      );
+    async (driver, command, stdout, result) => {
+      const root = await mountResult(command, result, driver);
       expect(root.querySelector("pre.tool-result.error")?.textContent).toBe(
-        numberedSvg,
+        stdout,
       );
       if (driver === "claude") expect(root.textContent).toContain("boom");
       expectNoPreview(root);

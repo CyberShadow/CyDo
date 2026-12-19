@@ -511,6 +511,12 @@ try {
     await waitEvent("session.execution.succeeded");
   });
 
+  await recordScenario("shell-exit", async ({ send, waitEvent, replyPermission }) => {
+    await send("run command echo partial; exit 3", "msg_fixture_shell_exit_1");
+    await replyPermission("once");
+    await waitEvent("session.execution.succeeded");
+  });
+
   await recordScenario("mcp-ask", async ({ send, waitEvent }) => {
     await send("call ask hello from opencode", "msg_fixture_mcp_1");
     await waitEvent("session.execution.succeeded");
