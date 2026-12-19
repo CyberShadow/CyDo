@@ -670,7 +670,8 @@ unittest
 			kill(childPid, SIGKILL);
 	}
 	f.enter(format("sleep 1000 </dev/null >/dev/null 2>&1 & "
-		~ "printf '%%s\\n' \"$!\" > '%s'; printf 'condition unmet'; exit 1", pidFile));
+		~ "printf '%%s\\n' \"$!\" > '%1$s.tmp' && mv '%1$s.tmp' '%1$s' && printf 'condition unmet'; exit 1",
+		pidFile));
 	assert(f.waits.checkNow(f.tid) is null);
 
 	TimerTask observe;

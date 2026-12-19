@@ -583,7 +583,8 @@ unittest
 	auto scratch = TestDir("probe-exited-before-timeout");
 	auto ready = buildPath(scratch.path, "pid");
 	Nullable!ConditionCheck check;
-	auto probe = new ConditionProbe(null, "printf '%s' \"$$\" > '" ~ ready ~ "'; exit 0",
+	auto probe = new ConditionProbe(null,
+		"printf '%s' \"$$\" > '" ~ ready ~ ".tmp' && mv '" ~ ready ~ ".tmp' '" ~ ready ~ "'",
 		hangTimeout, 1024, (ProbeResult result) { check = result.check; });
 	scope (failure) probe.cancel();
 	const until = MonoTime.currTime() + hangTimeout;

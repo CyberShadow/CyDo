@@ -216,7 +216,7 @@ test(
           ).toBeEnabled();
 
           await page.locator(".input-textarea:visible").first().fill(
-            "Please run command sh -lc 'printf sandbox-root-ok > ../repo-root-write.txt && cat ../repo-root-write.txt'",
+            "Please run command sh -lc 'printf sandbox-root-ok > ../repo-root-write.tmp && mv ../repo-root-write.tmp ../repo-root-write.txt && cat ../repo-root-write.txt'",
           );
           await page.locator(".btn-send:visible").first().click();
 

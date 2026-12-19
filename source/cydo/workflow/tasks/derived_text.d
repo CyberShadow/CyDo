@@ -10,7 +10,7 @@ import std.algorithm.searching : countUntil;
 import std.array : array;
 import std.datetime : Clock;
 import std.exception : enforce;
-import std.file : exists, mkdir, mkdirRecurse, readText, write;
+import std.file : exists, mkdir, mkdirRecurse, readText, rename, write;
 import std.format : format;
 import std.logger : errorf, tracef, warningf;
 import std.path : buildPath;
@@ -421,7 +421,9 @@ public:
 			auto path = buildPath(debugDir, filename);
 			try
 			{
-				write(path, content);
+				auto temporaryPath = path ~ ".tmp";
+				write(temporaryPath, content);
+				rename(temporaryPath, path);
 			}
 			catch (Exception e)
 			{
