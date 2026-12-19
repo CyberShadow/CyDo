@@ -284,6 +284,52 @@ test("semantic shell: inline interpreter preserves projected payload and raw out
   await expectExpandedRawResultText(toolCall, "inline-semantic", timeout);
 });
 
+test("semantic shell: command and heredoc body Copy buttons do not overlap", async ({
+  page,
+  agentType,
+}) => {
+  const body = "const value = 1;\n";
+  const command = "cat > /tmp/cydo-copy-heredoc.ts <<'TS'\n" + body + "TS";
+  await page.setViewportSize({ width: 760, height: 800 });
+  await enterSession(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"], {
+    origin: new URL(page.url()).origin,
+  });
+  await sendMessage(page, "semantic shell copy typescript heredoc");
+
+  const toolCall = toolCallForCommand(page, "/tmp/cydo-copy-heredoc.ts");
+  const sourceTree = toolCall.getByTestId("source-tree-input");
+  const commandCopy = sourceTree.locator(":scope > .btn-copy");
+  const bodyCopy = sourceTree.locator(".source-tree-rich-block .btn-copy");
+  await expect(bodyCopy).toBeVisible({ timeout: responseTimeout(agentType) });
+  await expect(commandCopy).toBeVisible();
+
+  for (const width of [760, 360]) {
+    await test.step(`Copy buttons at ${width}px`, async () => {
+      await page.setViewportSize({ width, height: 800 });
+      await sourceTree.hover();
+      const commandBox = (await commandCopy.boundingBox())!;
+      const bodyBox = (await bodyCopy.boundingBox())!;
+      const overlapWidth =
+        Math.min(commandBox.x + commandBox.width, bodyBox.x + bodyBox.width) -
+        Math.max(commandBox.x, bodyBox.x);
+      const overlapHeight =
+        Math.min(commandBox.y + commandBox.height, bodyBox.y + bodyBox.height) -
+        Math.max(commandBox.y, bodyBox.y);
+      expect.soft(overlapWidth > 0 && overlapHeight > 0).toBe(false);
+
+      await commandCopy.click();
+      await expect
+        .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+        .toBe(command);
+      await bodyCopy.click();
+      await expect
+        .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+        .toBe(body);
+    });
+  }
+});
+
 test("semantic shell: multi-level wrapper keeps nested source projections raw", async ({
   page,
   agentType,

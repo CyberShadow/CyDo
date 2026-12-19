@@ -6142,6 +6142,7 @@ a.task-link:hover,
   opacity: 1;
 }
 
+.source-tree-blocks > .source-tree-rich-block > .code-pre-wrap,
 .semantic-shell-output > .semantic-shell-structured-piece > .code-pre-wrap {
   --copy-button-right: calc(
     var(--toolbar-edge, 4px) + var(--toolbar-slot, 23px)

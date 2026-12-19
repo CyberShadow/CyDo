@@ -947,6 +947,12 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
       ].join("\n"),
     };
 
+  if (/semantic shell copy typescript heredoc/i.test(userText))
+    return {
+      type: "shell",
+      command: "cat > /tmp/cydo-copy-heredoc.ts <<'TS'\nconst value = 1;\nTS",
+    };
+
   if (/semantic shell reproduce svg heredoc payload/i.test(userText))
     return {
       type: "shell",
