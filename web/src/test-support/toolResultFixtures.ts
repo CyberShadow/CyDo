@@ -127,3 +127,22 @@ export const toolResultFixtures: Record<string, ResultFixture> = {
   "cydo:Answer": cydoTaskResult,
   "cydo:Request": cydoTaskResult,
 };
+
+// Commands and results from tests/data/opencode/shell-semantic.sse.ndjson.
+export const opencodeShellSemantic = {
+  toolResult: { status: "completed", truncated: false, exit: 0 },
+  // Lines 9 and 16.
+  emptyDiff: { command: "git diff", content: "(no output, exit code 0)" },
+  // Lines 30 and 37.
+  emptyRead: {
+    command: "git show HEAD:empty.md",
+    content: "(no output, exit code 0)",
+  },
+  // Lines 51 and 58.
+  read: {
+    command: "git show HEAD:example.md",
+    content: "# Shell output\n\n3. Keep the marker\n",
+  },
+  // Lines 72 and 79.
+  plan: { command: "cat a.d", content: "int value;\n" },
+};

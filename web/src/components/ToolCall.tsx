@@ -214,28 +214,6 @@ import { useSourceTree } from "../useSourceTree";
  *    question, defaultCollapsed keeps the input collapsed by default.
  */
 
-/** Check if tool is a shell command executor across agents. */
-const isShellTool = (
-  name: string,
-  driver?: string,
-  toolServer?: string,
-): boolean =>
-  toolIs(
-    name,
-    driver,
-    toolServer,
-    "claude/Bash",
-    "copilot/bash",
-    "pi/bash",
-    "opencode/shell",
-    "codex/commandExecution",
-    "codex/local_shell_call",
-    "codex/exec_command",
-    "agy/run_command",
-    "cydo:Bash",
-    "cydo:UnsandboxedCommand",
-  );
-
 /** Check if tool is a file write operation across agents. */
 const isFileWriteTool = (
   name: string,
@@ -1398,10 +1376,19 @@ type ResultKindOf = (call: {
   result: ToolResult;
 }) => ResultKind | undefined;
 
+type ShellView = {
+  /** Process output for semantic rendering; "" when the command printed nothing. */
+  stdout(result: ToolResult, mode?: "plain" | "fallback"): string | null;
+  /** The result reports that the command moved to the background, not its output. */
+  backgrounded?(result: ToolResult): boolean;
+  /** Input field holding the command's working directory. */
+  workdirField?: string;
+};
+
 type ToolView = {
   input?: ToolInputView;
   result: ResultKind | ResultKindOf;
-  shell?: { backgrounded?(result: ToolResult): boolean };
+  shell?: ShellView;
 };
 
 const resultKindVisible: Readonly<Record<ResultKind, boolean>> = {
@@ -2709,10 +2696,37 @@ export const codexAgentStatesKind: ResultKindOf = ({ result }) => {
     : "confirmation";
 };
 
+const shellResultText: ShellView["stdout"] = (result, mode) =>
+  mode === "plain"
+    ? displayedResultText(result.content)
+    : extractResultText(result.content);
+
+const codexShellStdout: ShellView["stdout"] = (result, mode) => {
+  if (mode !== undefined) return shellResultText(result, mode);
+  const tr = result.toolResult as Record<string, unknown> | undefined;
+  const fromToolResult =
+    (typeof tr?.stdout === "string" && tr.stdout) ||
+    (typeof tr?.aggregatedOutput === "string" && tr.aggregatedOutput) ||
+    (typeof tr?.aggregated_output === "string" && tr.aggregated_output) ||
+    (typeof tr?.formattedOutput === "string" && tr.formattedOutput) ||
+    (typeof tr?.formatted_output === "string" && tr.formatted_output) ||
+    null;
+  return fromToolResult ?? shellResultText(result);
+};
+
+const opencodeShellResult = object((fields) => ({
+  status: fields.take("status", oneOf("completed", "running")),
+  exit: fields.take("exit", number),
+}));
+
 // Unverified tools stay unregistered. For OpenCode, see the classification
 // in the tool-call default expansion plan's per-tool audit.
 export const toolViews: Readonly<Record<string, ToolView>> = {
-  "agy/run_command": { input: agyRunCommandView, result: "command" },
+  "agy/run_command": {
+    input: agyRunCommandView,
+    result: "command",
+    shell: { stdout: shellResultText },
+  },
   "agy/read_file": { input: agyReadFileView, result: "local-read" },
   "agy/write_file": { input: agyWriteFileView, result: "confirmation" },
   "agy/edit_file": { input: agyEditFileView, result: "confirmation" },
@@ -2779,9 +2793,28 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   },
   "codex/listAgents": { result: "query" },
   "codex/webSearch": { input: textSubtitle("query"), result: "remote" },
-  "codex/commandExecution": { input: shellView(), result: "command" },
-  "codex/local_shell_call": { input: shellView(), result: "command" },
-  "codex/exec_command": { input: shellView(), result: "command" },
+  "codex/commandExecution": {
+    input: shellView(),
+    result: "command",
+    shell: { stdout: codexShellStdout },
+  },
+  "codex/local_shell_call": {
+    input: shellView(),
+    result: "command",
+    shell: { stdout: codexShellStdout },
+  },
+  "codex/exec_command": {
+    input: shellView(),
+    result: "command",
+    shell: {
+      stdout(result, mode) {
+        const text = shellResultText(result, mode);
+        return mode === undefined && text != null
+          ? parseExecCommandOutput(text)
+          : text;
+      },
+    },
+  },
   "claude/Edit": {
     input: editView("file_path", "old_string", "new_string", "replace_all"),
     result: "confirmation",
@@ -2807,15 +2840,23 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     input: shellView("bash"),
     result: "command",
     shell: {
+      stdout(result, mode) {
+        if (mode === "fallback") return shellResultText(result, mode);
+        const tr = result.toolResult;
+        if (tr != null && typeof tr === "object")
+          return "stdout" in tr && typeof tr.stdout === "string"
+            ? tr.stdout
+            : null;
+        return mode === "plain" ? shellResultText(result, mode) : null;
+      },
       backgrounded(result) {
         const { toolResult } = result;
         return (
           toolResult != null &&
           typeof toolResult === "object" &&
-          "stdout" in toolResult &&
-          toolResult.stdout === "" &&
           "backgroundTaskId" in toolResult &&
-          typeof toolResult.backgroundTaskId === "string"
+          typeof toolResult.backgroundTaskId === "string" &&
+          this.stdout(result) === ""
         );
       },
     },
@@ -2869,7 +2910,11 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     input: taskPromptView(["subagent_type", "agent_type"]),
     result: "agent",
   },
-  "copilot/bash": { input: shellView(), result: "command" },
+  "copilot/bash": {
+    input: shellView(),
+    result: "command",
+    shell: { stdout: shellResultText },
+  },
   "copilot/view": { input: copilotView, result: "local-read" },
   "copilot/glob": { input: fileSearchView("copilot"), result: "local-read" },
   "copilot/grep": { input: fileSearchView("copilot"), result: "local-read" },
@@ -2914,6 +2959,17 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     input: shellView("opencode"),
     result: "command",
     shell: {
+      stdout(result, mode) {
+        const text = shellResultText(result, mode);
+        if (mode !== undefined) return text;
+        const info = opencodeShellResult(result.toolResult);
+        // OpenCode's placeholder comes from shell/result.ts:16 and tool/plugin/shell.ts:131.
+        return info?.status === "completed" &&
+          info.exit === 0 &&
+          text === "(no output, exit code 0)"
+          ? ""
+          : text;
+      },
       backgrounded(result) {
         const { toolResult } = result;
         return (
@@ -2956,7 +3012,11 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
     },
     result: "command",
   },
-  "pi/bash": { input: shellView(), result: "command" },
+  "pi/bash": {
+    input: shellView(),
+    result: "command",
+    shell: { stdout: shellResultText },
+  },
   "pi/read": { input: readView("path"), result: "local-read" },
   "pi/write": { input: writeView("path"), result: "confirmation" },
   "pi/edit": { input: piEditView, result: "confirmation" },
@@ -2964,10 +3024,15 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   "pi/find": { input: fileSearchView("pi"), result: "local-read" },
   "pi/ls": { input: fileSearchView("pi", true), result: "local-read" },
   "pi/powershell": { result: "command" },
-  "cydo:Bash": { input: shellView(), result: "command" },
+  "cydo:Bash": {
+    input: shellView(),
+    result: "command",
+    shell: { stdout: shellResultText },
+  },
   "cydo:UnsandboxedCommand": {
     input: shellView("unsandboxed"),
     result: "command",
+    shell: { stdout: shellResultText },
   },
   "cydo:WaitUntil": { input: shellView("wait"), result: waitUntilResultKind },
   [cydoAskQuestionKey]: { input: askQuestionView, result: "folded" },
@@ -3029,43 +3094,6 @@ function parseExecCommandOutput(text: string): string {
   const outputMarker = text.indexOf("Output:\n");
   if (outputMarker === -1) return text;
   return text.slice(outputMarker + "Output:\n".length);
-}
-
-function extractShellOutput(
-  name: string,
-  toolServer: string | undefined,
-  driver: string | undefined,
-  result: ToolResult | undefined,
-): string | null {
-  if (!result) return null;
-  if (toolIs(name, driver, toolServer, "claude/Bash")) {
-    const tr = result.toolResult as Record<string, unknown> | undefined;
-    return typeof tr?.stdout === "string" ? tr.stdout : null;
-  }
-  if (
-    toolIs(
-      name,
-      driver,
-      toolServer,
-      "codex/commandExecution",
-      "codex/local_shell_call",
-    )
-  ) {
-    const tr = result.toolResult as Record<string, unknown> | undefined;
-    const fromToolResult =
-      (typeof tr?.stdout === "string" && tr.stdout) ||
-      (typeof tr?.aggregatedOutput === "string" && tr.aggregatedOutput) ||
-      (typeof tr?.aggregated_output === "string" && tr.aggregated_output) ||
-      (typeof tr?.formattedOutput === "string" && tr.formattedOutput) ||
-      (typeof tr?.formatted_output === "string" && tr.formatted_output) ||
-      null;
-    if (fromToolResult != null) return fromToolResult;
-  }
-  if (toolIs(name, driver, toolServer, "codex/exec_command")) {
-    const text = extractResultText(result.content);
-    return text != null ? parseExecCommandOutput(text) : null;
-  }
-  return extractResultText(result.content);
 }
 
 /** Extract and render image blocks from tool result content. */
@@ -3174,10 +3202,22 @@ function renderResultContent(
   content: ToolResultContent | null | undefined,
   isError?: boolean,
 ): h.JSX.Element | null {
-  if (content == null) return null;
-  const text = displayedResultText(content);
-  if (!text.trim()) return null;
-  return Array.isArray(content) ? (
+  return content == null
+    ? null
+    : renderResultText(
+        displayedResultText(content),
+        Array.isArray(content),
+        isError,
+      );
+}
+
+function renderResultText(
+  text: string | null,
+  smart: boolean,
+  isError?: boolean,
+): h.JSX.Element | null {
+  if (!text?.trim()) return null;
+  return smart ? (
     <SmartResultPre content={text} isError={isError} />
   ) : (
     <ResultPre content={text} isError={isError} />
@@ -3411,10 +3451,9 @@ function harnessToolResult(
 function shellBackgroundNotice(
   key: string,
   result: ToolResult | undefined,
-  resultText: string | null,
 ): string | null {
   return result && toolViews[key]?.shell?.backgrounded?.(result)
-    ? resultText
+    ? extractResultText(result.content)
     : null;
 }
 
@@ -3438,11 +3477,7 @@ export function toolResultDefaultOpen({
   const kind = operationResultKind(
     resolveResultKind(toolViews[key], input, harnessResult),
     shell,
-    !!shellBackgroundNotice(
-      key,
-      harnessResult,
-      harnessResult ? extractResultText(harnessResult.content) : null,
-    ),
+    !!shellBackgroundNotice(key, harnessResult),
     harnessResult,
   );
   return (
@@ -4165,7 +4200,9 @@ export function toolResultView(
     driver,
     result?.toolResult,
   );
-  const resultText = result ? extractResultText(result.content) : null;
+  const shell = toolViews[qKey]?.shell;
+  const resultText =
+    result && !shell ? extractResultText(result.content) : null;
   const codexAgents = isCodexCollaboration(name, driver, toolServer, input)
     ? decodeAgentsStates(result?.toolResult)?.agents
     : undefined;
@@ -4194,10 +4231,7 @@ export function toolResultView(
       !result!.isError) ||
       readRows !== null) &&
     Boolean(filePath);
-  const useExecCommandResult =
-    toolIs(name, driver, toolServer, "codex/exec_command") &&
-    resultText != null &&
-    !result!.isError;
+  const isExecCommand = qKey === "codex/exec_command";
   const useWebSearchResult =
     toolIs(name, driver, toolServer, "claude/WebSearch", "codex/webSearch") &&
     result != null &&
@@ -4270,28 +4304,21 @@ export function toolResultView(
   const backgroundNotice = shellBackgroundNotice(
     qKey,
     harnessToolResult(toolServer, result),
-    resultText,
   );
   const output = semantic?.output;
   const viewResult = output ? shellOutputView(output) : undefined;
   if (viewResult && !viewResult.ok) throw new Error(viewResult.reason);
   const view = viewResult?.value;
   const semanticShellRead = view?.kind === "git-object" ? view : null;
-  const useSemanticShellRead =
-    semanticShellRead != null && result != null && !result.isError;
-  const useSemanticShellDiff =
-    view?.kind === "diff" && result != null && !result.isError;
-  const semanticShellStdout = useSemanticShellRead
-    ? extractShellOutput(name, toolServer, driver, result)
-    : null;
-  const semanticShellDiffStdout = useSemanticShellDiff
-    ? extractShellOutput(name, toolServer, driver, result)
-    : null;
   const semanticOutputPlan = view?.kind === "plan" ? view.plan : undefined;
-  const semanticOutputStdout =
-    semanticOutputPlan && result != null && !result.isError
-      ? extractShellOutput(name, toolServer, driver, result)
+  const shellStdout =
+    shell &&
+    result &&
+    ((!result.isError && (isExecCommand || view)) || semanticOutputPlan)
+      ? shell.stdout(result)
       : null;
+  const semanticOutputStdout =
+    semanticOutputPlan && !result?.isError ? shellStdout : null;
   const semanticOutputElement =
     semanticOutputPlan != null &&
     semanticOutputStdout != null &&
@@ -4307,7 +4334,7 @@ export function toolResultView(
   const shouldRenderSemanticOutput = semanticOutputElement != null;
   const semanticPlanFallbackOutput =
     semanticOutputPlan != null && result != null && !shouldRenderSemanticOutput
-      ? (extractShellOutput(name, toolServer, driver, result) ?? resultText)
+      ? (shellStdout ?? shell?.stdout(result, "fallback"))
       : null;
   const taskOutputElement = useTaskOutputResult
     ? formatTaskOutputResult(result.toolResult as Record<string, unknown>)
@@ -4335,13 +4362,8 @@ export function toolResultView(
       ? renderResultImages(result.content)
       : null;
 
-  const genericResultElement = result
-    ? renderResultContent(result.content, result.isError)
-    : null;
-
-  const execCommandOutput = useExecCommandResult
-    ? parseExecCommandOutput(resultText)
-    : null;
+  const execCommandOutput =
+    isExecCommand && !result?.isError ? shellStdout : null;
   const primaryResultElement = result ? (
     backgroundNotice?.trim() ? (
       <SmartResultPre content={backgroundNotice} isError={result.isError} />
@@ -4352,17 +4374,17 @@ export function toolResultView(
         content={semanticPlanFallbackOutput}
         isError={result.isError}
       />
-    ) : semanticShellStdout?.trim() && semanticShellRead != null ? (
+    ) : shellStdout?.trim() && semanticShellRead != null ? (
       <div data-testid="semantic-shell-read">
         <ReadResult
-          content={semanticShellStdout}
+          content={shellStdout}
           filePath={semanticShellRead.filePath}
           stripLineNumberGutter={driver !== "pi"}
         />
       </div>
-    ) : semanticShellDiffStdout?.trim() ? (
+    ) : shellStdout?.trim() && view?.kind === "diff" ? (
       <div data-testid="semantic-shell-diff">
-        <DiffResult content={semanticShellDiffStdout} />
+        <DiffResult content={shellStdout} />
       </div>
     ) : codexAgents?.length ? (
       <div class="tool-input-formatted">
@@ -4448,7 +4470,7 @@ export function toolResultView(
       </div>
     ) : execCommandOutput?.trim() ? (
       <ResultPre content={execCommandOutput} />
-    ) : useExecCommandResult ||
+    ) : execCommandOutput !== null ||
       (!opencodeRead && readRows?.length === 0) ? null : useReadHighlight ? (
       <LocalFileContext.Provider value={localFileAccess}>
         {opencodeRead && <div class="text-content">{opencodeRead.header}</div>}
@@ -4489,9 +4511,7 @@ export function toolResultView(
     ) : taskGetElement ? (
       taskGetElement
     ) : bashResult ? (
-      typeof bashResult.stdout === "string" && bashResult.stdout.trim() ? (
-        <SmartResultPre content={bashResult.stdout} isError={result.isError} />
-      ) : null
+      renderResultText(shell!.stdout(result, "plain"), true, result.isError)
     ) : useAgentResult ? (
       <AgentResult
         resultText={resultText}
@@ -4503,8 +4523,14 @@ export function toolResultView(
       />
     ) : toolServer && toolServer !== "cydo" ? (
       renderThirdPartyMcpResult(result, structuredMcpResult)
-    ) : resultImagesElement ? null : (
-      genericResultElement
+    ) : resultImagesElement ? null : shell ? (
+      renderResultText(
+        shell.stdout(result, "plain"),
+        Array.isArray(result.content),
+        result.isError,
+      )
+    ) : (
+      renderResultContent(result.content, result.isError)
     )
   ) : null;
   const toolUseResultElement =
@@ -5007,15 +5033,18 @@ export const ToolCall = memo(
         getToolCallFilePaths(name, driver, toolServer, input))
       : [];
 
-    const shellActionCommand = isShellTool(name, driver, toolServer)
-      ? extractShellActionCommand(harnessToolResult(toolServer, result))
-      : null;
-    const semanticCommand = isShellTool(name, driver, toolServer)
-      ? extractSemanticShellCommand(
-          extractShellInputCommand(input),
-          shellActionCommand,
-        )
-      : null;
+    const shell = toolViews[qKey]?.shell;
+    const shellActionCommand =
+      shell !== undefined
+        ? extractShellActionCommand(harnessToolResult(toolServer, result))
+        : null;
+    const semanticCommand =
+      shell !== undefined
+        ? extractSemanticShellCommand(
+            extractShellInputCommand(input),
+            shellActionCommand,
+          )
+        : null;
     const shellSemantic = useShellSemantic(semanticCommand);
     const semantic = shellSemantic?.ok === true ? shellSemantic.value : null;
     const resultView = toolResultView(

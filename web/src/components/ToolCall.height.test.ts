@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { h } from "preact";
+import renderToString from "preact-render-to-string";
+import { describe, expect, it, vi } from "vitest";
 import { decodeStreamingAskQuestions } from "../askUserQuestion";
 import {
   estimateHeight,
@@ -10,7 +12,7 @@ import { toolResultFixtures } from "../test-support/toolResultFixtures";
 import bashEditDiff from "../testFixtures/claude-bash-edit-diff.json";
 import { blockToolCall } from "../toolInput";
 import type { Block, ToolResult } from "../types";
-import { toolCallHeightSegments } from "./ToolCall";
+import { ToolCall, toolCallHeightSegments, toolViews } from "./ToolCall";
 
 function toolBlock(key: string): Block {
   const { name, driver, toolServer, sample } = toolInputFixtures[key]!;
@@ -78,6 +80,26 @@ describe("ToolCall height", () => {
       estimate(wrapped, wideWidth),
     );
   }
+
+  it("uses the registered Bash stdout for the card and its height estimate", () => {
+    const block: Block = {
+      ...toolBlock("claude/Bash"),
+      input: { command: "echo plain" },
+      result: { ...result("raw stdout"), toolResult: { stdout: "raw stdout" } },
+    };
+    const originalHeight = estimate(block);
+    const stdout = vi
+      .spyOn(toolViews["claude/Bash"]!.shell!, "stdout")
+      .mockReturnValue("registered stdout\n".repeat(12));
+    try {
+      const markup = renderToString(h(ToolCall, blockToolCall(block)));
+      expect(markup).toContain("registered stdout");
+      expect(markup).not.toContain("raw stdout");
+      expect(estimate({ ...block })).toBeGreaterThan(originalHeight);
+    } finally {
+      stdout.mockRestore();
+    }
+  });
 
   it("wraps Bash stdout and caps the result pane", () => {
     const bash = toolBlock("claude/Bash");

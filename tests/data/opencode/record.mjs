@@ -517,6 +517,31 @@ try {
     await waitEvent("session.execution.succeeded");
   });
 
+  await recordScenario("shell-semantic", async ({ send, waitEvent, replyPermission }) => {
+    writeFileSync(join(ws, "empty.md"), "");
+    writeFileSync(join(ws, "example.md"), "# Shell output\n\n3. Keep the marker\n");
+    writeFileSync(join(ws, "a.d"), "int value;\n");
+    execFileSync("git", ["init", "-q"], { cwd: ws });
+    execFileSync("git", ["add", "empty.md", "example.md", "a.d"], { cwd: ws });
+    execFileSync("git", [
+      "-c", "user.name=Fixture Recorder", "-c", "user.email=fixture@example.invalid",
+      "commit", "-qm", "Add shell fixtures",
+    ], { cwd: ws });
+
+    let afterIdx;
+    for (const [index, command] of [
+      "git diff",
+      "git show HEAD:empty.md",
+      "git show HEAD:example.md",
+      "cat a.d",
+    ].entries()) {
+      await send(`run command ${command}`, `msg_fixture_shell_semantic_${index}`);
+      const permission = await replyPermission("once", afterIdx);
+      const done = await waitEvent("session.execution.succeeded", permission + 1);
+      afterIdx = done.index + 1;
+    }
+  });
+
   await recordScenario("mcp-ask", async ({ send, waitEvent }) => {
     await send("call ask hello from opencode", "msg_fixture_mcp_1");
     await waitEvent("session.execution.succeeded");

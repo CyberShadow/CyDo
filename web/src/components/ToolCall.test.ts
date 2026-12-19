@@ -26,6 +26,7 @@ import {
 import {
   opencodeEditResult,
   opencodeShellExit,
+  opencodeShellSemantic,
 } from "../test-support/toolResultFixtures";
 import { LocalFileContext } from "./LocalFileContext";
 import { withTaskLinks } from "../test-support/taskLinks";
@@ -5038,23 +5039,72 @@ describe("ToolCall semantic shell output", () => {
     return root;
   }
 
-  it("renders Pi bash command output through the shell view", async () => {
-    const command = "git show HEAD:docs/example.md";
-    const root = await mountResult(
-      command,
-      makeResult({}, [
+  it.each([
+    {
+      driver: "pi",
+      command: "git show HEAD:docs/example.md",
+      result: makeResult({}, [
         { type: "text", text: "# Pi bash output\n\n3. Keep the marker\n" },
       ]),
-      "pi",
+      title: "Pi bash output",
+    },
+    {
+      driver: "opencode",
+      command: opencodeShellSemantic.read.command,
+      result: makeResult(
+        { toolResult: opencodeShellSemantic.toolResult },
+        opencodeShellSemantic.read.content,
+      ),
+      title: "Shell output",
+    },
+  ] as const)(
+    "renders $driver shell output as a Git object read",
+    async ({ driver, command, result, title }) => {
+      const root = await mountResult(command, result, driver);
+      expect(
+        root.querySelector('[data-testid="semantic-shell-read"] h1')
+          ?.textContent,
+      ).toBe(title);
+      // OpenCode's Markdown gutter handling is covered separately from F3.
+      if (driver === "pi") {
+        expect(
+          root.querySelector(
+            '[data-testid="semantic-shell-read"] ol[start="3"] > li',
+          )?.textContent,
+        ).toBe("Keep the marker");
+      }
+    },
+  );
+
+  it.each([
+    { ...opencodeShellSemantic.emptyDiff, view: "semantic-shell-diff" },
+    { ...opencodeShellSemantic.emptyRead, view: "semantic-shell-read" },
+  ])(
+    "keeps the empty OpenCode $command result as plain text",
+    async ({ command, content, view }) => {
+      const root = await mountResult(
+        command,
+        makeResult({ toolResult: opencodeShellSemantic.toolResult }, content),
+        "opencode",
+      );
+      expect(root.querySelector(`[data-testid="${view}"]`)).toBeNull();
+      expect(root.querySelector("pre.tool-result")?.textContent).toBe(content);
+    },
+  );
+
+  it("gets the fallback for null semantic stdout from the shell registry", async () => {
+    const result = makeResult({}, [
+      { type: "text", text: "first" },
+      { type: "text", text: "second" },
+    ]);
+    const shell = toolViews["claude/Bash"]!.shell!;
+    const stdout = vi.spyOn(shell, "stdout");
+    const root = await mountDefaultResult("cat a.d", result);
+    expect(stdout).toHaveBeenCalledWith(result);
+    expect(stdout).toHaveBeenCalledWith(result, "fallback");
+    expect(root.querySelector("pre.tool-result")?.textContent).toBe(
+      "firstsecond",
     );
-    expect(
-      root.querySelector('[data-testid="semantic-shell-read"] h1')?.textContent,
-    ).toBe("Pi bash output");
-    expect(
-      root.querySelector(
-        '[data-testid="semantic-shell-read"] ol[start="3"] > li',
-      )?.textContent,
-    ).toBe("Keep the marker");
   });
 
   it("renders a recorded OpenCode shell command and output", async () => {
@@ -5254,22 +5304,35 @@ describe("ToolCall semantic shell output", () => {
     ).not.toBeNull();
   });
 
-  it("opens a file output plan by default", async () => {
-    const root = await mountDefaultResult(
-      "cat a.d",
-      makeResult({
+  it.each([
+    {
+      driver: "codex",
+      command: "cat a.d",
+      result: makeResult({
         toolResult: {
           aggregatedOutput: "int value;\n",
           commandActions: [{ type: "read", path: "a.d" }],
         },
       }),
-      "codex",
-    );
-    expect(
-      root.querySelector('[data-testid="semantic-shell-block-0"] pre')
-        ?.textContent,
-    ).toBe("int value;\n");
-  });
+    },
+    {
+      driver: "opencode",
+      command: opencodeShellSemantic.plan.command,
+      result: makeResult(
+        { toolResult: opencodeShellSemantic.toolResult },
+        opencodeShellSemantic.plan.content,
+      ),
+    },
+  ] as const)(
+    "opens a $driver file output plan by default",
+    async ({ driver, command, result }) => {
+      const root = await mountDefaultResult(command, result, driver);
+      expect(
+        root.querySelector('[data-testid="semantic-shell-block-0"] pre')
+          ?.textContent,
+      ).toBe("int value;\n");
+    },
+  );
 
   it("leaves output visible by default for a heredoc write with an unquoted expansion", async () => {
     const command = "cat > b.txt <<B\n$X\nB";
