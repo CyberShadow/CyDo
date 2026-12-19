@@ -25,10 +25,6 @@ template tsTypeName(T)
 		enum tsTypeName = "number";
 	else static if (is(T == JSONFragment))
 		enum tsTypeName = "unknown";
-	else static if (is(T == HistoryBoundaryKind))
-		enum tsTypeName = inlineEnumType!(T, `"user" | "provisional_user" | "agent_turn"`);
-	else static if (is(T == LocalCommandRecoveryRole))
-		enum tsTypeName = inlineEnumType!(T, `"invocation" | "output"`);
 	else static if (is(T == AskExtraFields))
 		enum tsTypeName = "Record<string, unknown>";
 	else static if (is(T == JSONExtras))
@@ -141,12 +137,6 @@ private template checkWireSemanticsSites(Decl, bool emitsDeclaration, bool emits
 		}
 	}
 	enum checkWireSemanticsSites = true;
-}
-
-private template inlineEnumType(E, string tsType)
-{
-	static assert(checkWireSemanticsSites!(E, false, false));
-	enum inlineEnumType = tsType;
 }
 
 template fieldTypeName(T, alias field)
@@ -315,9 +305,7 @@ private template isDependencyStruct(T)
 
 private template isDependencyEnum(T)
 {
-	// These enums have inline wire types in tsTypeName.
-	enum isDependencyEnum = !is(T == HistoryBoundaryKind) && !is(T == LocalCommandRecoveryRole)
-		&& dependencyFilter!EmittedStructs.matches!T;
+	enum isDependencyEnum = dependencyFilter!EmittedStructs.matches!T;
 }
 
 alias DepStructs = Filter!(isDependencyStruct, allProtocolStructs);
@@ -334,7 +322,7 @@ private template protocolDeclsCovered(Decls...)
 	static foreach (Decl; Decls)
 	{
 		static assert(staticIndexOf!(Decl, EmittedStructs, EmittedEnums,
-			TaskPromptPreview, HistoryBoundaryKind, LocalCommandRecoveryRole,
+			TaskPromptPreview,
 			NonWireProtocolDecls) >= 0,
 			Decl.stringof ~ " must be generated or listed in NonWireProtocolDecls");
 		static if (staticIndexOf!(Decl, EmittedStructs, EmittedEnums) < 0)
@@ -688,25 +676,6 @@ unittest
 
 unittest
 {
-	enum Plain : string { pending = "pending" }
-
-	@WireSemantics("Applies to new requests.")
-	enum AnnotatedEnum : string { pending = "pending" }
-
-	enum AnnotatedMember : string
-	{
-		@WireSemantics("The request is queued.")
-		pending = "pending",
-	}
-
-	enum tsType = `"pending"`;
-	static assert(inlineEnumType!(Plain, tsType) == tsType);
-	static assert(!__traits(compiles, inlineEnumType!(AnnotatedEnum, tsType)));
-	static assert(!__traits(compiles, inlineEnumType!(AnnotatedMember, tsType)));
-}
-
-unittest
-{
 	@WireSemantics
 	struct BareAnnotation {}
 
@@ -815,7 +784,6 @@ unittest
 		~ "export type State = \"available\" | \"not_installed\";\n");
 	assert(original != changed);
 	assert(fnv1a64Hex(original) != fnv1a64Hex(changed));
-	static assert(!__traits(compiles, inlineEnumType!(Original.State, `"available" | "not_installed"`)));
 }
 
 unittest
@@ -833,4 +801,13 @@ unittest
 	assert(generated.indexOf("  field: number;\n") >= 0);
 	assert(generated.indexOf("  fragment: unknown;\n") >= 0);
 	assert(toJson(QualifiedAttributes(0, JSONFragment("null"))) == `{"field":0,"fragment":null}`);
+}
+
+unittest
+{
+	static foreach (E; AliasSeq!(HistoryBoundaryKind, LocalCommandRecoveryRole))
+		assert(protocolTypeScriptModule.indexOf(generateEnum!E()) >= 0, E.stringof);
+
+	assert(protocolTypeScriptModule.indexOf("  kind: HistoryBoundaryKind;\n") >= 0);
+	assert(protocolTypeScriptModule.indexOf("  role: LocalCommandRecoveryRole;\n") >= 0);
 }
