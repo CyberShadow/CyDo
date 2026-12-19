@@ -3016,7 +3016,7 @@ struct CallOutcome
 struct CarrierResult
 {
 	@JSONOptional Nullable!CallOutcome result;
-	@WireSemantics("The mailbox event that woke the carrier. Omitted when the user manually backgrounds the call, leaving outstanding results available for later delivery.")
+	@WireSemantics("The mailbox event that woke the carrier. Omitted when the user manually backgrounds the call, leaving outstanding results available for later delivery. A Task call only carries its own batch result.")
 	@JSONOptional JSONFragment incoming_event;
 	@JSONOptional string note;
 }

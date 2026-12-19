@@ -130,6 +130,9 @@ test("Claude forwards compact CyDo MCP descriptions to the Anthropic boundary", 
     expect(tool.description).toContain(
       "Any blocked Task, Ask, or Answer call returns the next event in arrival order.",
     );
+    expect(tool.description).toContain(
+      "A Task call returns only its own batch's result. Other batches arrive through a blocked Ask or Answer call or as a system message.",
+    );
     expect(tool.description).toContain("the child `tid`s in the `tasks` list for batch results.");
     expect(tool.description).not.toContain("returns early with a `qid`");
     expect(tool.description).not.toContain("pauses your task until the target responds");

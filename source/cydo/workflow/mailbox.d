@@ -156,7 +156,7 @@ struct Mailbox
 		}
 	}
 
-	private void reoffer()
+	void reoffer()
 	{
 		auto before = freeCount;
 		reofferQueued();
@@ -473,4 +473,29 @@ unittest
 	assert(mailbox.hasWaiter && mailbox.events.array == [event] && mailbox.freeCount == 0);
 	drainNextTicks();
 	assert(received == [event] && mailbox.empty && !mailbox.hasWaiter);
+}
+
+@("Reoffer delivers a newly accepted batch and preserves the queued question's sequence")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	Mailbox mailbox;
+	auto batch = MailboxEvent(MailboxEvent.Kind.batch, batchId: 1);
+	auto question = MailboxEvent(MailboxEvent.Kind.question, qid: 2);
+	mailbox.push(batch);
+	mailbox.push(question);
+	auto batchSeq = mailbox.events[0].seq;
+	auto questionSeq = mailbox.events[1].seq;
+	bool acceptsBatch;
+	MailboxEvent[] received;
+	record(mailbox, (in MailboxEvent event) => acceptsBatch && event == batch, (MailboxEvent event) { received ~= event; });
+	assert(mailbox.hasWaiter);
+
+	acceptsBatch = true;
+	mailbox.reoffer();
+	drainNextTicks();
+	assert(received == [batch] && received[0].seq == batchSeq);
+	assert(mailbox.events.array == [question] && mailbox.events[0].seq == questionSeq);
+	assert(!mailbox.hasWaiter);
 }

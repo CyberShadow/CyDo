@@ -472,6 +472,9 @@ unittest
 			"Any blocked Task, Ask, or Answer call returns the next event in arrival order."),
 			description);
 		assert(description.canFind(
+			"A Task call returns only its own batch's result. Other batches arrive through a blocked Ask or Answer "
+			~ "call or as a system message."), description);
+		assert(description.canFind(
 			"the child `tid`s in the `tasks` list for batch results."), description);
 		assert(!description.canFind("returns early with a `qid`"), description);
 		assert(!description.canFind("pauses your task until the target responds"), description);

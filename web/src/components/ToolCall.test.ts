@@ -4228,7 +4228,7 @@ describe("CyDo task result headers", () => {
 
   it("shows the delivery note with an unrelated incoming question", () => {
     const note =
-      "Results for these will be returned by a later blocking Task/Ask/Answer call.";
+      "Results for these will be returned by a later blocking Ask or Answer call.";
     const container = document.createElement("div");
     container.innerHTML = renderCydoResultPayload("Task", {
       result: { tasks: [42], status: "running" },
