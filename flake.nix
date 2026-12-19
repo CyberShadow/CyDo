@@ -2472,6 +2472,7 @@
                 ./tests/data/claude-repeated-user-uuid.ldjson
                 ./tests/data/claude-virtual
                 ./tests/data/codex-child
+                ./tests/data/copilot-subagents
                 ./tests/data/agy-subagents
                 ./tests/fixtures/suggestion-tags.json
                 ./web/public/manifest.json

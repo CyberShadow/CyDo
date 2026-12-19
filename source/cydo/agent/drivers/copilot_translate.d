@@ -3,6 +3,7 @@ module cydo.agent.drivers.copilot_translate;
 import core.lifetime : move;
 
 import std.algorithm : any, canFind, startsWith;
+import std.exception : enforce;
 import std.typecons : Nullable;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.vec : Vec;
@@ -106,7 +107,7 @@ struct CopilotHistoryCore
 	bool runOpen() const { return open; }
 	string lastDurableId() const { return lastDurable.id; }
 
-	TranslatedEvent[] feed(SdkEvent event)
+	TranslatedEvent[] feed(SdkEvent event, bool replay = false)
 	{
 		assert(!event.ephemeral, "Copilot durable history contains an ephemeral event");
 		auto source = translatedSource(event);
@@ -147,37 +148,28 @@ struct CopilotHistoryCore
 				break;
 			case "assistant.message":
 			case "assistant.reasoning":
-				@JSONPartial static struct Message
-				{
-					string messageId;
-					string reasoningId;
-					string content;
-					string parentToolCallId;
-				}
 				const message = jsonParse!Message(event.data.toJson());
 				const reasoning = event.type == "assistant.reasoning";
 				auto parent = message.parentToolCallId.length ? message.parentToolCallId : subagentParent;
 				assert(open, "Copilot assistant item outside a run");
-				if (!reasoning && !parent.length && !firstMessage.length)
+				if (reasoning)
+					return completeReasoning(event, message, parent);
+				if (!parent.length && !firstMessage.length)
 					firstMessage = event.id;
-				if (!message.content.length)
-					break;
-				assert(reasoning ? message.reasoningId.length : message.messageId.length,
-					"Copilot assistant item has no durable ID");
-				auto id = reasoning ? "cp-think-" ~ message.reasoningId : copilotTextItemPrefix ~ message.messageId;
-				auto type = reasoning ? "thinking" : "text";
-				auto item = findItem(id);
-				if (!item)
+				if (replay && message.reasoningText.length)
 				{
-					rows ~= startItem(source, id, type, parent);
-					item = &items[$ - 1];
+					enforce(message.messageId.length, "Copilot assistant reasoning text has no message ID");
+					rows ~= completeItem(source, "cp-think-msg-" ~ message.messageId,
+						"thinking", parent, message.reasoningText);
 				}
-				assert(!item.complete && item.parent == parent);
-				item.complete = true;
-				item.lastDelta = TranslatedEvent.init;
-				rows ~= withEvent(source, ItemCompletedEvent(item_id: id, text: message.content));
-				if (!reasoning && !parent.length)
-					resultText = message.content;
+				if (message.content.length)
+				{
+					assert(message.messageId.length, "Copilot assistant item has no durable ID");
+					rows ~= completeItem(source, copilotTextItemPrefix ~ message.messageId,
+						"text", parent, message.content);
+					if (!parent.length)
+						resultText = message.content;
+				}
 				return rows;
 			case "tool.execution_start":
 				assert(open, "Copilot tool started outside a run");
@@ -246,6 +238,48 @@ struct CopilotHistoryCore
 				rows = ignored(event);
 				break;
 		}
+		return rows;
+	}
+
+	@JSONPartial private static struct Message
+	{
+		string messageId;
+		string reasoningId;
+		string content;
+		string reasoningText;
+		string parentToolCallId;
+	}
+
+	TranslatedEvent[] completeReasoning(SdkEvent event)
+	{
+		const message = jsonParse!Message(event.data.toJson());
+		auto parent = message.parentToolCallId.length ? message.parentToolCallId : subagentParent;
+		return completeReasoning(event, message, parent);
+	}
+
+	private TranslatedEvent[] completeReasoning(SdkEvent event, const ref Message message, string parent)
+	{
+		if (!message.content.length)
+			return null;
+		enforce(open, "Copilot reasoning item outside a run");
+		enforce(message.reasoningId.length, "Copilot reasoning item has no reasoning ID");
+		return completeItem(translatedSource(event), "cp-think-" ~ message.reasoningId,
+			"thinking", parent, message.content);
+	}
+
+	private TranslatedEvent[] completeItem(TranslatedEvent source, string id, string type, string parent, string text)
+	{
+		auto item = findItem(id);
+		TranslatedEvent[] rows;
+		if (!item)
+		{
+			rows ~= startItem(source, id, type, parent);
+			item = &items[$ - 1];
+		}
+		enforce(!item.complete && item.parent == parent, "Invalid Copilot item completion: " ~ id);
+		item.complete = true;
+		item.lastDelta = TranslatedEvent.init;
+		rows ~= withEvent(source, ItemCompletedEvent(item_id: id, text: text));
 		return rows;
 	}
 

@@ -104,17 +104,38 @@ private struct PersistedEventsRequest
 	@JSONOptional Nullable!string cursor;
 }
 
-private struct PersistedEventsPage
+private struct PersistedEventsPage(Event)
 {
-	SdkEvent[] events;
+	Event[] events;
 	@JSONOptional Nullable!string cursor;
 	bool hasMore;
 	string cursorStatus;
 }
 
+private struct CopilotPersistedRows
+{
+	private const(char)[][string] seen;
+
+	bool accept(string id, const(char)[] raw)
+	{
+		if (!id.length)
+			return true;
+		if (auto previous = id in seen)
+		{
+			enforce(*previous == raw, "Conflicting Copilot history rows for event: " ~ id);
+			return false;
+		}
+		seen[id] = raw;
+		return true;
+	}
+}
+
 private Promise!(SdkEvent[]) readPersistedEvents(SdkProcess server, string sessionId)
 {
+	@JSONPartial static struct PageReply { PersistedEventsPage!JSONFragment result; }
+
 	auto result = new Promise!(SdkEvent[]);
+	CopilotPersistedRows rows;
 	SdkEvent[] events;
 	void readPage(Nullable!string cursor)
 	{
@@ -122,15 +143,22 @@ private Promise!(SdkEvent[]) readPersistedEvents(SdkProcess server, string sessi
 			.then((JsonRpcResponse response) {
 				if (!response.error.isNull)
 					throw new JsonRpcException(response.error.get);
-				auto page = jsonParse!PersistedEventsPage(response.result.toJson());
+				auto page = jsonParse!PageReply(response.source).result;
 				switch (page.cursorStatus)
 				{
 				case "expired":
+					// The expired cursor restarts the snapshot from its first row.
 					events = null;
+					rows = CopilotPersistedRows.init;
 					readPage(Nullable!string.init);
 					break;
 				case "ok":
-					events ~= page.events;
+					foreach (raw; page.events)
+					{
+						auto event = jsonParse!SdkEvent(raw.json);
+						if (rows.accept(event.id, raw.json))
+							events ~= event;
+					}
 					if (page.hasMore)
 					{
 						enforce(!page.cursor.isNull, "Copilot history page is missing its continuation cursor");
@@ -390,7 +418,7 @@ class CopilotAgent : DriverServedHistoryAgent
 			}
 			if (liveTurn)
 				continue;
-			auto rows = core.feed(event);
+			auto rows = core.feed(event, true);
 			// A correction or notice can be live even when its surrounding
 			// run came from the snapshot. Filter just that native event's rows.
 			if (event.id in liveTurnIds)
@@ -821,11 +849,12 @@ class CopilotAgent : DriverServedHistoryAgent
 	{
 		CopilotHistoryCore core;
 		core.systemKeyword = systemKeyword_;
+		CopilotPersistedRows rows;
 		return HistoryReplay((line, lineNum) {
 			SdkEvent event;
 			try event = jsonParse!SdkEvent(line);
 			catch (Exception) return null;
-			return event.type.length ? core.feed(event) : null;
+			return event.type.length && rows.accept(event.id, line) ? core.feed(event, true) : null;
 		}, () => core.finish());
 	}
 
@@ -2212,6 +2241,9 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 					case "assistant.reasoning_delta":
 						publish(core.streamReasoning(event));
 						break;
+					case "assistant.reasoning":
+						publish(core.completeReasoning(event));
+						break;
 					case "session.idle":
 						auto rows = core.endRun(event);
 						confirmFirstPromptPersisted();
@@ -2234,7 +2266,6 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 					case "assistant.turn_start":
 					case "assistant.turn_end":
 					case "assistant.message":
-					case "assistant.reasoning":
 					case "tool.execution_start":
 					case "tool.execution_complete":
 					case "abort":
@@ -6862,7 +6893,7 @@ version (unittest) private void historyTestPage(TestCopilotConnection connection
 	assert(params.cursor.isNull == (expectedCursor is null));
 	if (expectedCursor !is null)
 		assert(params.cursor.get == expectedCursor);
-	PersistedEventsPage page;
+	PersistedEventsPage!SdkEvent page;
 	page.events = events;
 	page.cursorStatus = status;
 	page.hasMore = nextCursor !is null;
@@ -8175,7 +8206,7 @@ unittest
 		auto request = test.connection.takeRequest("sessions.readPersistedEvents");
 		assert(jsonParse!PersistedEventsRequest(request.params.toJson()).sessionId == "echo-order");
 		JsonRpcResponse response;
-		response.result = jsonParse!(typeof(response.result))(toJson(PersistedEventsPage(
+		response.result = jsonParse!(typeof(response.result))(toJson(PersistedEventsPage!SdkEvent(
 			events: [persisted], cursorStatus: "ok")));
 		test.connection.respond(request, response);
 		drainNextTicksAndDueTimers();
@@ -9022,7 +9053,7 @@ version (unittest) private void checkCopilotFirstPromptPersistence(string persis
 		response.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "history unavailable");
 	else
 	{
-		auto page = PersistedEventsPage(
+		auto page = PersistedEventsPage!SdkEvent(
 			events: [historyTestEvent("user.message", "distinct-journal-event",
 				toJson(["content": "prompt", "messageId": persistedId]), ephemeral)],
 			cursorStatus: "ok");
@@ -9150,7 +9181,7 @@ unittest
 	{
 		assert(test.connection.sentMessages.length == 0, "Overlapping persistence reads");
 		JsonRpcResponse reply;
-		reply.result = jsonParse!(typeof(reply.result))(toJson(PersistedEventsPage(
+		reply.result = jsonParse!(typeof(reply.result))(toJson(PersistedEventsPage!SdkEvent(
 			events: [firstPromptPersistenceEvidence()], cursorStatus: "ok")));
 		test.connection.respond(retry, reply);
 		afterWrites({
