@@ -7,12 +7,23 @@ Cases listed under "Must be handled" are real and in scope.
 ## General
 
 - **External input never crashes the backend.** Agent output, session files,
-  configuration and client requests may be rejected, but only cleanly and in
-  isolation (e.g. a task's "Failed to load session history" diagnostic, or
-  refusing to start on invalid configuration). Only a broken internal
-  invariant, i.e. a CyDo bug, may crash the backend.
-- **Clients send only what CyDo's frontend sends.** Requests or frames an
-  authenticated frontend never produces are out of scope.
+  configuration and requests the frontend sends may be rejected, but only
+  cleanly and in isolation (e.g. a task's "Failed to load session history"
+  diagnostic, or refusing to start on invalid configuration). Only a broken
+  internal invariant, i.e. a CyDo bug, may crash the backend.
+- **The frontend is trusted, the security boundary is not.** The backend does
+  not check each request for frames or values that CyDo's frontend never
+  sends, and such requests are out of scope. Some limits still hold for every
+  client:
+  - **User actions never crash the backend.** Nothing a user does in the
+    frontend (typing, clicking, uploading, reloading, switching tabs) crashes
+    it. The crash rule above applies.
+  - **Unauthenticated clients get only static data.** Without a session they
+    reach the static frontend assets and the sign-in flow, nothing else.
+  - **No client exceeds the security model.** Not even an authenticated
+    client sending hand-crafted requests. For example, if every agent
+    definition is sandboxed and `unsandboxed_command_execution` is off, no
+    request runs a command outside a sandbox.
 - **The WebSocket protocol is internal.** Only the frontend served by the same
   backend speaks it, and it changes freely, without compatibility or changelog
   entries. The protocol fingerprint check rejects a mismatched frontend.
