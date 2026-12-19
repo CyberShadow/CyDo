@@ -636,7 +636,8 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		return image;
 	}
 
-	this(string dbPath, string root, Promise!DriverHistory delegate(int, HistoryAccess) loadDriverHistory = null)
+	this(string dbPath, string root, Promise!DriverHistory delegate(int, HistoryAccess) loadDriverHistory = null,
+		bool deliverHistoryToSocket = false)
 	{
 		app = new App(buildPath(root, "config"));
 		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
@@ -770,6 +771,11 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			latchClaudeHistoryRejection: &app.jsonlTracker.latchClaudeHistoryRejection,
 			seedClaudePromptVerdict: &app.jsonlTracker.seedClaudePromptVerdict,
 			sendToSubscribed: (int id, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
+				if (deliverHistoryToSocket)
+				{
+					app.clientHub.sendToSubscribed(id, data, generation, onEnqueued);
+					return;
+				}
 				captureSubmission(id, data);
 				if (onEnqueued !is null) onEnqueued();
 			},
@@ -4829,10 +4835,11 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 
 version (unittest) package(cydo.server) void assertLateBrowserReceipt(bool exits, AgentSubmissionReceipt receipt)
 {
-	import std.algorithm : find;
+	import std.algorithm : canFind, filter;
+	import std.array : array;
 
 	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path, deliverHistoryToSocket: true);
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -4845,6 +4852,12 @@ version (unittest) package(cydo.server) void assertLateBrowserReceipt(bool exits
 		fixture.session.onExit = (int status) {
 			app.taskSessionRunner = new GatedSubmissionRunner(app, null);
 		};
+	else
+	{
+		task.relationType = "subtask";
+		task.status = TaskStatus.completed;
+		app.persistence.setLifecycleStatus(tid, task.status, "");
+	}
 	enum prompt = "late receipt";
 	app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, tid, prompt, nonce)));
 	drainNextTicks();
@@ -4862,9 +4875,9 @@ version (unittest) package(cydo.server) void assertLateBrowserReceipt(bool exits
 		fixture.session.deliverServerExit(0);
 	drainNextTicks();
 
+	auto published = fixture.socket.sent.filter!(frame => frame.canFind(`"unconfirmedUserEvent":`)).array;
 	if (!exits)
 	{
-		auto published = fixture.submissionMessages;
 		if (receipt == AgentSubmissionReceipt.appServerAccepted)
 		{
 			const reserved = task.hasAppServerAcceptedCorrelationForTest(nonce);
@@ -4883,11 +4896,11 @@ version (unittest) package(cydo.server) void assertLateBrowserReceipt(bool exits
 		assert(envelope.tid == tid && envelope.browser_nonce == nonce);
 		assert(testOutboxReturns(fixture.socket.sent).length == 0);
 		assert(task.sending.isNull);
-		assert(task.turns.busy);
+		assert(task.turns.turnOpen && task.turns.turnPurpose == TurnPurpose.userWork && task.turns.userOwned);
 		return;
 	}
 
-	assert(fixture.submissionMessages.length == 0, "Detached receipt published an unconfirmed user event");
+	assert(published.length == 0, "Detached receipt delivered an unconfirmed user event");
 	auto returns = testOutboxReturns(fixture.socket.sent);
 	assert(returns.length == 1 && task.draft == prompt);
 	assert(task.sending.isNull && !task.hasAppServerAcceptedCorrelationForTest(nonce));

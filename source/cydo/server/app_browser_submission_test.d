@@ -886,6 +886,99 @@ unittest
 	assertUndoRefused("Undo failed: History children cannot convert between native history drivers");
 }
 
+@("A Codex browser submission retains user ownership when its receipt arrives after repeated End")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcResponse;
+	import cydo.agent.drivers.codex : RouteOwnerKind, SO, TestCodexConnection, readyCodexSessionForTest;
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.agent.drivers.codex.rpc : TurnStartParams;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+	import std.algorithm : filter;
+	import std.array : array;
+
+	auto scratch = TestDir("late-codex-browser-receipt");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path, deliverHistoryToSocket: true);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	task.relationType = "subtask";
+	task.status = TaskStatus.completed;
+	app.persistence.setLifecycleStatus(tid, task.status, "");
+	auto agent = cast(CodexAgent) app.runtimeState.registeredAgent("test");
+	agent.setSystemKeyword("SYSTEM");
+
+	auto host = TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
+		setAgentSessionId: &app.persistence.setAgentSessionId,
+		transitionTaskFrom: &app.taskLifecycle.transitionTask,
+		hasLiveBatchOwner: (int id) => false,
+	);
+	configureControllableSessionHost(host, agent);
+	host.broadcastTask = &app.historyPipeline.broadcastTask;
+	host.publishTaskSnapshot = &app.taskList.broadcastTaskUpdate;
+	host.shuttingDown = () => app.shuttingDown;
+	auto runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	auto session = agent.makeSession(server, tid, SessionConfig.init, RouteOwnerKind.task);
+	runner.installControllableSession(tid, session, agent, NativeHistoryProfile(AgentDriver.codex, scratch.path), "");
+	scope (exit)
+	{
+		app.shuttingDown = true;
+		server.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+	}
+	readyCodexSessionForTest(session);
+
+	enum prompt = "Follow up on the completed subtask";
+	enum nonce = "00000000-0000-4000-8000-000000000057";
+	auto before = fixture.socket.sent.length;
+	auto receipts()
+	{
+		return fixture.socket.sent[before .. $].filter!(frame => frame.canFind(`"unconfirmedUserEvent":`));
+	}
+	app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, tid, prompt, nonce)));
+	drainNextTicks();
+	auto start = connection.takeRequest!TurnStartParams("turn/start", prompt);
+	assert(task.turns.submissionPending && !task.turns.turnOpen && !task.turns.userOwned);
+
+	auto end = toJson(WsMessage(type: "close_stdin", tid: tid));
+	app.handleWsMessage(fixture.socket, end);
+	drainNextTicks();
+	assert(task.turns.endRequested && !runner.sessionEnding(tid));
+	app.handleWsMessage(fixture.socket, end);
+	drainNextTicks();
+	assert(runner.sessionEnding(tid) && runner.sessionForTask(tid) is session);
+	assert(task.turns.submissionPending && task.acceptedSubmissionCount == 0);
+	assert(receipts().empty);
+
+	connection.respond(start, JsonRpcResponse(result: jsonParse!SO(`{"turn":{"id":"late-turn"}}`)));
+	drainNextTicks();
+
+	auto published = receipts().array;
+	assert(published.length == 1, "The browser must receive acceptance of the late Codex receipt");
+	auto receipt = jsonParse!UnconfirmedUserEventEnvelope(published[0]);
+	assert(receipt.tid == tid && receipt.browser_nonce == nonce && receipt.agent_acked);
+	auto user = jsonParse!ItemStartedEvent(receipt.unconfirmedUserEvent.json);
+	assert(user.item_type == "user_message" && extractContentText(user.content) == prompt);
+	auto frames = fixture.socket.sent[before .. $];
+	assert(!frames.any!(frame => jsonParse!TestPublicationProbe(frame).type == "error"));
+	assert(testOutboxReturns(frames).length == 0);
+	assert(task.draft.length == 0 && app.persistence.loadTasks()[0].draft.length == 0);
+	assert(!frames.any!(frame => frame.canFind("Message returned to the composer")));
+	assert(task.sending.isNull && task.acceptedSubmissionCount == 1 && !task.turns.submissionPending);
+	assert(task.turns.turnOpen && task.turns.turnPurpose == TurnPurpose.userWork && task.turns.userOwned);
+}
+
 // A turn/start reply received just before EOF must commit and ACK while
 // the application can still use the session and its history generation.
 unittest
