@@ -124,7 +124,7 @@ test("Claude forwards compact CyDo MCP descriptions to the Anthropic boundary", 
     "The answer to your question may arrive through a later call.",
   );
   expect(answerTool?.description).toContain(
-    'After a successful Answer, the call returns `status: "delivered"` immediately unless you owe no other received question an answer and are still waiting for a Task batch result or for a reply or failure to your own question. In that case, it waits for the next event.',
+    'After a successful Answer, the call returns `status: "delivered"` immediately unless you are still waiting for a Task batch result or for a reply or failure to your own question. In that case, it waits for the next event. It returns `delivered` instead when another of your calls is already waiting, or when a task you are waiting on (such as one of your sub-tasks) needs your answer to another question you received.',
   );
   for (const tool of [taskTool!, askTool!, answerTool!]) {
     expect(tool.description).toContain(

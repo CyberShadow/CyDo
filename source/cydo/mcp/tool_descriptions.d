@@ -480,8 +480,11 @@ unittest
 		"The answer to your question may arrive through a later call."), askDescription);
 	assert(answerDescription.canFind(
 		"After a successful Answer, the call returns `status: \"delivered\"` immediately unless "
-		~ "you owe no other received question an answer and are still waiting for a Task batch result "
-		~ "or for a reply or failure to your own question. In that case, it waits for the next event."),
+		~ "you are still waiting for a Task batch result "
+		~ "or for a reply or failure to your own question. In that case, it waits for the next event. "
+		~ "It returns `delivered` instead when another of your calls is already waiting, or when a task "
+		~ "you are waiting on (such as one of your sub-tasks) needs your answer to another question "
+		~ "you received."),
 		answerDescription);
 
 	assert(handoffTool.description.canFind(

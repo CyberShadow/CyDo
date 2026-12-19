@@ -131,7 +131,7 @@ struct WebSocketCallbacks
 struct McpCallbacks
 {
 	Promise!McpResult delegate(string tool, string tid, string itemId, JSONFragment args, ToolCallCancellation cancellation) dispatchTool;
-	bool delegate(string tid) interruptForPendingContinuation;
+	bool delegate(string tid) withholdToolResult;
 	void delegate(string tid, McpResult result) onDeliveryFailed;
 	void delegate(string tid, McpResult result) onDelivered;
 }
@@ -1032,7 +1032,7 @@ class TransportAdapter
 				return;
 			}
 			observed.onPendingCallDisconnect = null;
-			if (mcpCallbacks_.interruptForPendingContinuation(call.tid))
+			if (mcpCallbacks_.withholdToolResult(call.tid))
 			{
 				discardResult(result);
 				return;
@@ -1096,7 +1096,7 @@ version (unittest) private void assertMcpDispatchFailureIsTerminal(bool throwInF
 					promise.reject(failure);
 				return promise;
 			},
-			interruptForPendingContinuation: (string) {
+			withholdToolResult: (string) {
 				if (throwInFulfillment)
 					throw failure;
 				return false;
@@ -1157,7 +1157,7 @@ version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool se
 				assert(!cancellation.cancelled);
 				return dispatchPromise;
 			},
-			interruptForPendingContinuation: (string) => false,
+			withholdToolResult: (string) => false,
 			onDeliveryFailed: (string, McpResult result) {
 				if (guard.fired)
 					return;
@@ -1270,7 +1270,7 @@ version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool with
 				}));
 				return promise;
 			},
-			interruptForPendingContinuation: (string) {
+			withholdToolResult: (string) {
 				if (withholdResponse)
 					withheldClient.idle.setIdleTimeout(2.seconds);
 				return withholdResponse;
@@ -1366,7 +1366,7 @@ version (unittest) private void assertMcpCleanupFailureEscapes(
 		null,
 		McpCallbacks(
 			dispatchTool: (string tool, string tid, string itemId, JSONFragment args, ToolCallCancellation cancellation) => dispatchPromise,
-			interruptForPendingContinuation: (string) => false,
+			withholdToolResult: (string) => false,
 			onDeliveryFailed: (string, McpResult result) {
 				deliveryFailedCalls++;
 				throwFromCleanup();

@@ -558,6 +558,17 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
       input: { message: match[1].trim() },
     };
 
+  // "call parallel answers <qid> <qid>" → Answer both questions in one Copilot response
+  match = userText.match(/\bcall parallel answers (\d+) (\d+)(?=\s|$)/);
+  if (match)
+    return {
+      type: "parallel_answers",
+      answers: match.slice(1).map((qid) => ({
+        qid: Number(qid),
+        message: `parallel-reply-${qid}`,
+      })),
+    };
+
   // "call answer <qid> <message>" → Answer a question
   match = userText.match(/call answer (\d+) (.+)/is);
   if (match)

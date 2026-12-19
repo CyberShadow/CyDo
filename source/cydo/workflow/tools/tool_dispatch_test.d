@@ -157,12 +157,19 @@ unittest
 	auto f = new DispatchFixture;
 	f.runner = new InterruptTestRunner;
 
-	assert(!f.backend.interruptForPendingContinuation("x"));
-	assert(!f.backend.interruptForPendingContinuation("6"));
-	assert(!f.backend.interruptForPendingContinuation("5"));
+	assert(!f.backend.withholdToolResult("x"));
+	assert(!f.backend.withholdToolResult("6"));
+	assert(!f.backend.withholdToolResult("5"));
 	assert(f.runner.session.interruptions == 0);
 
 	f.tasks[callerTid].pendingContinuation = new PendingContinuation(PendingContinuation.Kind.handoff, "next", "Continue");
-	assert(f.backend.interruptForPendingContinuation("5"));
+	assert(f.backend.withholdToolResult("5"));
+	assert(f.runner.session.interruptions == 1);
+
+	f.tasks[callerTid].sessionKilled = true;
+	assert(f.backend.withholdToolResult("5"));
+	f.tasks[callerTid].sessionKilled = false;
+	f.tasks[callerTid].fenceTree();
+	assert(f.backend.withholdToolResult("5"));
 	assert(f.runner.session.interruptions == 1);
 }

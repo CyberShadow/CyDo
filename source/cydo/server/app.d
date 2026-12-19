@@ -542,7 +542,7 @@ class App
 			McpCallbacks(
 				dispatchTool: (tool, tid, itemId, args, cancellation) =>
 					workflowTools.dispatchTool(tool, tid, itemId, args, cancellation),
-				interruptForPendingContinuation: tid => workflowTools.interruptForPendingContinuation(tid),
+				withholdToolResult: tid => workflowTools.withholdToolResult(tid),
 				onDeliveryFailed: (string callerTid, McpResult result) {
 					workflowTools.onMcpDeliveryFailed(callerTid, result);
 				},

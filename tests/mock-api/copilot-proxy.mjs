@@ -334,6 +334,21 @@ function respondToIntent(socket, intent, parsed, userText) {
       { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
       "[DONE]",
     ]);
+  } else if (intent.type === "parallel_answers") {
+    const tool_calls = intent.answers.map((answer, index) => ({
+      index,
+      id: `call_mock_${String(++callIdCounter).padStart(3, "0")}`,
+      type: "function",
+      function: {
+        name: "cydo-Answer",
+        arguments: JSON.stringify(answer),
+      },
+    }));
+    sendSse(socket, [
+      { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", tool_calls }, finish_reason: null }] },
+      { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+      "[DONE]",
+    ]);
   } else if (intent.type === "multi_tool_call") {
     // For copilot, only send the first tool call (Answer).
     // Copilot doesn't support MCP + shell calls in parallel, and the

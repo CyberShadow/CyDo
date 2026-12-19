@@ -1443,6 +1443,111 @@ harnessTest(
   },
 );
 
+// The Copilot proxy emits two native MCP calls in one model response.
+harnessTest(
+  "Ask/Answer: only one parallel Answer waits for the outstanding child",
+  {
+    only: ["copilot"],
+    because:
+      "Uses Copilot's native parallel MCP calls in a single SSE response.",
+  },
+  async ({ client, agentType, backend }) => {
+    const releasePath = join(backend.wsDir, `parallel-answers-${randomUUID()}`);
+    try {
+      const parent = await client.createTask(
+        agentType,
+        `call task research run held-question gate ${releasePath}`,
+      );
+      const { child, itemId } = await client.waitFor(
+        "parent's Task is waiting for its child",
+        () => {
+          const child = client.childTids(parent, "subtask")[0];
+          const block = client.toolBlocks(parent, "cydo:Task")[0];
+          const task = client.tasks.get(parent);
+          const key = block && task?.itemIdMap.get(block.itemId);
+          return child &&
+            block &&
+            key &&
+            task?.itemEnrichments.get(key)?.waiting
+            ? { child, itemId: block.itemId }
+            : undefined;
+        },
+      );
+      // Leave the child running so the parent can take both peer questions.
+      client.backgroundToolCall(parent, itemId);
+      await client.waitFor(
+        "backgrounded Task returns",
+        () =>
+          client
+            .toolBlocks(parent, "cydo:Task")
+            .find((block) => block.itemId === itemId)?.result,
+      );
+      await client.waitForTurnIdle(parent);
+
+      const questions = [];
+      for (const suffix of ["first", "second"]) {
+        const message = `parallel-question-${suffix}`;
+        const peer = await client.createTask(
+          agentType,
+          `call ask ${parent} ${message}`,
+        );
+        const header = new RegExp(
+          `Question from task ${peer} \\(qid=(\\d+)\\)`,
+        );
+        const qid = await client.waitFor(
+          `parent receives question from task ${peer}`,
+          () => {
+            for (const prompt of client.tasks.get(parent)?.messages ?? []) {
+              if (prompt.type !== "user") continue;
+              const content = prompt.content
+                .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                .join("\n");
+              if (!content.includes(message)) continue;
+              const match = content.match(header);
+              if (match) return Number(match[1]);
+            }
+          },
+        );
+        questions.push({ peer, qid });
+        await client.waitForTurnIdle(parent);
+      }
+
+      client.sendMessage(
+        parent,
+        `call parallel answers ${questions.map(({ qid }) => qid).join(" ")}`,
+      );
+      for (const { peer, qid } of questions) {
+        await waitForItem(client, peer, "cydo:Ask", {
+          status: "answered",
+          qid,
+          message: `parallel-reply-${qid}`,
+        });
+        await client.waitForTurnIdle(peer);
+      }
+      await waitForItem(client, parent, "cydo:Answer", { status: "delivered" });
+      const answers = client.toolBlocks(parent, "cydo:Answer");
+      assert.equal(answers.length, 2);
+      assert.equal(answers.filter((block) => block.result).length, 1);
+      assert.ok(client.tasks.get(parent)?.isProcessing);
+
+      writeFileSync(releasePath, "");
+      await waitForCompletion(client, child);
+      await waitForItem(client, parent, "cydo:Answer", {
+        status: "success",
+        tid: child,
+      });
+      await client.waitForTurnIdle(parent);
+      assert.equal(
+        client.toolBlocks(parent, "cydo:Answer").filter((block) => block.result)
+          .length,
+        2,
+      );
+    } finally {
+      writeFileSync(releasePath, "");
+    }
+  },
+);
+
 // Claude exits 1 on EOF after an interrupted turn.
 harnessTest(
   "Stop completes an awaited child while its shell tool is running",

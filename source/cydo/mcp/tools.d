@@ -45,8 +45,11 @@ enum string answerToolDescription =
 	~ "A cancelled question returns an error. If answering requires work, finish it "
 	~ "before calling Answer.\n\n"
 	~ "After a successful Answer, the call returns `status: \"delivered\"` immediately unless "
-	~ "you owe no other received question an answer and are still waiting for a Task batch result "
-	~ "or for a reply or failure to your own question. In that case, it waits for the next event.\n\n"
+	~ "you are still waiting for a Task batch result "
+	~ "or for a reply or failure to your own question. In that case, it waits for the next event. "
+	~ "It returns `delivered` instead when another of your calls is already waiting, or when a task "
+	~ "you are waiting on (such as one of your sub-tasks) needs your answer to another question "
+	~ "you received.\n\n"
 	~ mailboxDescription;
 
 /// Static Handoff description shared by MCP-backed agents and Copilot's SDK tools.
@@ -300,7 +303,8 @@ interface ToolsBackend
 		LaunchedTask[] launchedTasks, ToolCallCancellation cancellation);
 	Promise!McpResult handleAsk(string callerTid, ToolCallEnricher call, string message, int targetTid,
 		ToolCallCancellation cancellation);
-	Promise!McpResult handleAnswer(string callerTid, ToolCallEnricher call, int qid, string message);
+	Promise!McpResult handleAnswer(string callerTid, ToolCallEnricher call, int qid, string message,
+		ToolCallCancellation cancellation);
 	Promise!McpResult handleRequest(string callerTid, ToolCallEnricher call, string target, string message,
 		ToolCallCancellation cancellation);
 	Promise!McpResult handleCreateUserTask(string callerTid, string prompt, string title,
@@ -474,7 +478,7 @@ class CydoToolsImpl : CydoTools
 	McpResult answer(int qid, string message)
 	{
 		import ae.utils.promise.await : await;
-		return app.handleAnswer(callerTid, call, qid, message).await();
+		return app.handleAnswer(callerTid, call, qid, message, cancellation).await();
 	}
 
 	McpResult request(string to, string message)
@@ -571,7 +575,8 @@ unittest
 			assert(0, "unexpected call");
 		}
 
-		Promise!McpResult handleAnswer(string callerTid, ToolCallEnricher call, int qid, string message)
+		Promise!McpResult handleAnswer(string callerTid, ToolCallEnricher call, int qid, string message,
+			ToolCallCancellation cancellation)
 		{
 			assert(0, "unexpected call");
 		}

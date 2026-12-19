@@ -1,6 +1,7 @@
 module cydo.workflow.mailbox;
 
-import ae.utils.promise : Promise, resolve;
+import ae.utils.promise : Promise;
+import std.typecons : Nullable;
 
 package(cydo):
 
@@ -21,13 +22,55 @@ struct MailboxEvent
 	}
 }
 
+final class MailboxWaiter
+{
+	private bool delegate(in MailboxEvent) accepts;
+	private Promise!void signal;
+	private bool reserved;
+	private Exception rejection_;
+	@property Exception rejection() { return rejection_; }
+
+	private this(bool delegate(in MailboxEvent) accepts)
+	{
+		this.accepts = accepts;
+	}
+
+	private void notify()
+	{
+		if (signal is null)
+			return;
+		auto armed = signal;
+		signal = null;
+		armed.fulfill();
+	}
+
+	Promise!void wake()
+	{
+		assert(signal is null && rejection is null);
+		signal = new Promise!void;
+		auto armed = signal;
+		if (reserved)
+			notify();
+		return armed;
+	}
+}
+
 struct Mailbox
 {
+	// A wake carries no payload. The entry stays here through invalidation
+	// or withdrawal until its holder synchronously claims it.
+	private struct Entry
+	{
+		MailboxEvent event;
+		MailboxWaiter holder;
+	}
+
 	private ulong pushes_, parkedAt_ = ulong.max;
 	@property ulong pushes() const { return pushes_; }
 	@property bool parked() const { return parkedAt_ == pushes_; }
 
-	private MailboxEvent[] events_;
+	private Entry[] entries_;
+	private MailboxWaiter[] waiters_;
 	private void delegate() onQueueChanged_;
 
 	this(void delegate() onQueueChanged)
@@ -35,36 +78,52 @@ struct Mailbox
 		onQueueChanged_ = onQueueChanged;
 	}
 
-	@property inout(MailboxEvent)[] events() inout { return events_; }
-
-	private void setEvents(MailboxEvent[] events)
+	@property auto events() const
 	{
-		auto changed = events_.length != events.length;
-		events_ = events;
-		if (changed && onQueueChanged_ !is null)
+		import std.algorithm : map;
+		return entries_.map!((ref const Entry entry) {
+			MailboxEvent event = entry.event;
+			return event;
+		});
+	}
+
+	@property size_t freeCount() const
+	{
+		import std.algorithm : count;
+		return entries_.count!(entry => entry.holder is null);
+	}
+
+	@property bool hasReservations() const { return freeCount != entries_.length; }
+
+	private void queueChanged()
+	{
+		if (onQueueChanged_ !is null)
 			onQueueChanged_();
 	}
 
 	MailboxEvent[] drain()
 	{
-		auto drained = events_;
-		setEvents(null);
+		MailboxEvent[] drained;
+		Entry[] reserved;
+		foreach (entry; entries_)
+			if (entry.holder is null)
+				drained ~= entry.event;
+			else
+				reserved ~= entry;
+		if (drained.length)
+		{
+			entries_ = reserved;
+			queueChanged();
+		}
 		return drained;
 	}
-
-	private struct Waiter
-	{
-		Promise!MailboxEvent promise;
-		bool delegate(in MailboxEvent) accepts;
-	}
-
-	private Waiter[] waiters_;
 
 	void push(MailboxEvent event)
 	{
 		event.seq = ++pushes_;
-		if (!offer(event))
-			setEvents(events_ ~ event);
+		entries_ ~= Entry(event);
+		reofferQueued();
+		queueChanged();
 	}
 
 	// A refusal parks only until a genuine push after the attempted sequence.
@@ -79,107 +138,185 @@ struct Mailbox
 		parkedAt_ = ulong.max;
 	}
 
-	private bool offer(MailboxEvent event)
+	private void reofferQueued()
 	{
-		foreach (i, waiter; waiters_)
+		foreach (ref entry; entries_)
 		{
-			if (!waiter.accepts(event))
+			if (entry.holder !is null)
 				continue;
-			waiters_ = waiters_[0 .. i] ~ waiters_[i + 1 .. $];
-			waiter.promise.fulfill(event);
-			return true;
+			foreach (waiter; waiters_)
+			{
+				if (waiter.reserved || !waiter.accepts(entry.event))
+					continue;
+				entry.holder = waiter;
+				waiter.reserved = true;
+				waiter.notify();
+				break;
+			}
 		}
-		return false;
+	}
+
+	private void reoffer()
+	{
+		auto before = freeCount;
+		reofferQueued();
+		if (freeCount != before)
+			queueChanged();
 	}
 
 	void putBack(MailboxEvent[] taken)
 	{
 		import std.algorithm : SwapStrategy, sort;
+		import std.algorithm : map;
+		import std.array : array;
 
-		MailboxEvent[] remaining;
-		foreach (event; taken)
-			if (!offer(event))
-				remaining ~= event;
-		auto events = remaining ~ events_;
-		events.sort!((a, b) => a.seq < b.seq, SwapStrategy.stable);
-		setEvents(events);
+		entries_ = taken.map!(event => Entry(event)).array ~ entries_;
+		entries_.sort!((a, b) => a.event.seq < b.event.seq, SwapStrategy.stable);
+		reofferQueued();
+		queueChanged();
 	}
 
-	Promise!MailboxEvent take(bool delegate(in MailboxEvent) accepts)
+	Nullable!MailboxEvent takeNow(bool delegate(in MailboxEvent) accepts)
 	{
-		foreach (i, event; events_)
+		foreach (i, ref entry; entries_)
 		{
-			if (!accepts(event))
+			if (entry.holder !is null || !accepts(entry.event))
 				continue;
-			setEvents(events_[0 .. i] ~ events_[i + 1 .. $]);
-			return resolve(event);
+			auto event = entry.event;
+			erase(i);
+			queueChanged();
+			return Nullable!MailboxEvent(event);
 		}
-		auto promise = new Promise!MailboxEvent;
-		waiters_ ~= Waiter(promise, accepts);
-		return promise;
+		return Nullable!MailboxEvent.init;
 	}
 
-	bool withdraw(Promise!MailboxEvent promise, Exception cause)
+	MailboxWaiter register(bool delegate(in MailboxEvent) accepts)
 	{
-		foreach (i, waiter; waiters_)
+		auto waiter = new MailboxWaiter(accepts);
+		waiters_ ~= waiter;
+		reoffer();
+		return waiter;
+	}
+
+	Nullable!MailboxEvent claim(MailboxWaiter waiter)
+	{
+		assert(waiter.rejection is null);
+		if (!waiter.reserved)
+			return Nullable!MailboxEvent.init;
+		foreach (i, ref entry; entries_)
 		{
-			if (waiter.promise !is promise)
+			if (entry.holder !is waiter)
 				continue;
-			waiters_ = waiters_[0 .. i] ~ waiters_[i + 1 .. $];
-			promise.reject(cause);
-			return true;
+			if (!waiter.accepts(entry.event))
+			{
+				entry.holder = null;
+				waiter.reserved = false;
+				reofferQueued();
+				queueChanged();
+				return Nullable!MailboxEvent.init;
+			}
+			auto event = entry.event;
+			unregister(waiter);
+			waiter.reserved = false;
+			erase(i);
+			queueChanged();
+			return Nullable!MailboxEvent(event);
 		}
-		return false;
+		assert(false, "Mailbox waiter lost its reservation");
+	}
+
+	private void erase(size_t i)
+	{
+		entries_ = entries_[0 .. i] ~ entries_[i + 1 .. $];
+	}
+
+	private void unregister(MailboxWaiter waiter)
+	{
+		foreach (i, registered; waiters_)
+			if (registered is waiter)
+			{
+				waiters_ = waiters_[0 .. i] ~ waiters_[i + 1 .. $];
+				return;
+			}
+		assert(false, "Mailbox waiter is not registered");
+	}
+
+	void withdraw(MailboxWaiter waiter, Exception cause)
+	{
+		unregister(waiter);
+		waiter.rejection_ = cause;
+		waiter.notify();
+		if (waiter.reserved)
+		{
+			foreach (ref entry; entries_)
+				if (entry.holder is waiter)
+				{
+					entry.holder = null;
+					waiter.reserved = false;
+					reofferQueued();
+					queueChanged();
+					return;
+				}
+			assert(false, "Mailbox waiter lost its reservation");
+		}
 	}
 
 	bool remove(bool delegate(in MailboxEvent) pred)
 	{
-		MailboxEvent[] remaining;
-		bool removed;
-		foreach (event; events_)
-			if (pred(event)) removed = true;
-			else remaining ~= event;
-		setEvents(remaining);
-		return removed;
-	}
-
-	void release(Exception cause)
-	{
-		foreach (waiter; waiters_)
-			waiter.promise.reject(cause);
-		waiters_ = null;
+		Entry[] remaining;
+		foreach (entry; entries_)
+		{
+			if (!pred(entry.event))
+				remaining ~= entry;
+			else if (entry.holder !is null)
+				entry.holder.reserved = false;
+		}
+		if (remaining.length == entries_.length)
+			return false;
+		entries_ = remaining;
+		reofferQueued();
+		queueChanged();
+		return true;
 	}
 
 	bool hasWaiter() const { return waiters_.length != 0; }
-	bool empty() const { return events_.length == 0; }
+	bool empty() const { return entries_.length == 0; }
+}
+
+version (unittest) import std.array : array;
+
+version (unittest)
+private MailboxWaiter record(ref Mailbox mailbox, bool delegate(in MailboxEvent) accepts,
+	void delegate(MailboxEvent) receive)
+{
+	auto pending = &mailbox;
+	auto waiter = pending.register(accepts);
+	waiter.wake().then({
+		if (waiter.rejection is null)
+			receive(pending.claim(waiter).get);
+	}).ignoreResult();
+	return waiter;
 }
 
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
 	Mailbox mailbox;
+	bool delegate(in MailboxEvent) accepts = (in MailboxEvent e) => true;
 	MailboxEvent.Kind[] kinds;
 	mailbox.push(MailboxEvent(MailboxEvent.Kind.question));
 	mailbox.push(MailboxEvent(MailboxEvent.Kind.batch));
-	mailbox.take((in MailboxEvent e) => true).then((MailboxEvent e) { kinds ~= e.kind; }).ignoreResult();
-	mailbox.take((in MailboxEvent e) => true).then((MailboxEvent e) { kinds ~= e.kind; }).ignoreResult();
-	drainNextTicks();
-	assert(kinds == [MailboxEvent.Kind.question, MailboxEvent.Kind.batch]);
+	assert(mailbox.takeNow(accepts).get.kind == MailboxEvent.Kind.question);
+	assert(mailbox.takeNow(accepts).get.kind == MailboxEvent.Kind.batch);
 	assert(mailbox.empty);
-	auto first = mailbox.take((in MailboxEvent e) => true);
-	auto second = mailbox.take((in MailboxEvent e) => true);
-	first.then((MailboxEvent e) { kinds ~= e.kind; }).ignoreResult();
-	second.then((MailboxEvent e) { kinds ~= e.kind; }).ignoreResult();
+	record(mailbox, accepts, (MailboxEvent e) { kinds ~= e.kind; });
+	record(mailbox, accepts, (MailboxEvent e) { kinds ~= e.kind; });
 	mailbox.push(MailboxEvent(MailboxEvent.Kind.answer));
 	mailbox.push(MailboxEvent(MailboxEvent.Kind.failed));
+	assert(mailbox.hasWaiter && mailbox.freeCount == 0 && mailbox.events.length == 2);
 	drainNextTicks();
-	assert(kinds[$ - 2 .. $] == [MailboxEvent.Kind.answer, MailboxEvent.Kind.failed]);
-	bool rejectedFirst, rejectedSecond;
-	mailbox.take((in MailboxEvent e) => true).except((Exception e) { rejectedFirst = e.msg == "ended"; }).ignoreResult();
-	mailbox.take((in MailboxEvent e) => true).except((Exception e) { rejectedSecond = e.msg == "ended"; }).ignoreResult();
-	mailbox.release(new Exception("ended"));
-	drainNextTicks();
-	assert(rejectedFirst && rejectedSecond && !mailbox.hasWaiter);
+	assert(kinds == [MailboxEvent.Kind.answer, MailboxEvent.Kind.failed]);
+	assert(mailbox.empty && !mailbox.hasWaiter);
 }
 
 @("Mailbox parking tracks pushes independently of queue contents")
@@ -196,21 +333,21 @@ unittest
 	assert(mailbox.parked);
 	mailbox.putBack([event]);
 	assert(mailbox.parked);
-	mailbox.take((in MailboxEvent e) => true).ignoreResult();
+	assert(!mailbox.takeNow((in MailboxEvent e) => true).isNull);
 	mailbox.push(event);
 	assert(!mailbox.parked);
 	mailbox.park(attempted);
 	assert(!mailbox.parked);
-	mailbox.take((in MailboxEvent e) => true).ignoreResult();
+	assert(!mailbox.takeNow((in MailboxEvent e) => true).isNull);
 	bool received;
-	mailbox.take((in MailboxEvent e) => true).then((MailboxEvent taken) {
+	record(mailbox, (in MailboxEvent e) => true, (MailboxEvent taken) {
 		assert(taken == event);
 		received = true;
-	}).ignoreResult();
+	});
 	attempted = mailbox.pushes;
 	mailbox.push(event);
 	mailbox.park(attempted);
-	assert(mailbox.empty && !mailbox.parked);
+	assert(mailbox.hasWaiter && mailbox.events.array == [event] && !mailbox.parked);
 	drainNextTicks();
 	assert(received);
 	assertThrown!AssertError(mailbox.park(mailbox.pushes + 1));
@@ -219,7 +356,6 @@ unittest
 @("Selective take leaves skipped questions in their original order")
 unittest
 {
-	import cydo.foundation.testing : drainNextTicks;
 	Mailbox mailbox;
 	auto first = MailboxEvent(MailboxEvent.Kind.question, qid: 1);
 	auto second = MailboxEvent(MailboxEvent.Kind.question, qid: 2);
@@ -227,11 +363,8 @@ unittest
 	auto batch = MailboxEvent(MailboxEvent.Kind.batch, batchId: 1);
 	foreach (event; [first, second, answer, batch])
 		mailbox.push(event);
-	MailboxEvent[] received;
-	mailbox.take((in MailboxEvent e) => e.kind != MailboxEvent.Kind.question)
-		.then((MailboxEvent e) { received ~= e; }).ignoreResult();
-	drainNextTicks();
-	assert(received == [answer] && mailbox.events == [first, second, batch]);
+	auto taken = mailbox.takeNow((in MailboxEvent e) => e.kind != MailboxEvent.Kind.question);
+	assert(taken.get == answer && mailbox.events.array == [first, second, batch]);
 }
 
 @("Push offers a question to the next waiter that accepts it")
@@ -240,10 +373,8 @@ unittest
 	import cydo.foundation.testing : drainNextTicks;
 	Mailbox mailbox;
 	MailboxEvent[] first, second;
-	mailbox.take((in MailboxEvent e) => e.kind == MailboxEvent.Kind.answer)
-		.then((MailboxEvent e) { first ~= e; }).ignoreResult();
-	mailbox.take((in MailboxEvent e) => true)
-		.then((MailboxEvent e) { second ~= e; }).ignoreResult();
+	record(mailbox, (in MailboxEvent e) => e.kind == MailboxEvent.Kind.answer, (MailboxEvent e) { first ~= e; });
+	record(mailbox, (in MailboxEvent e) => true, (MailboxEvent e) { second ~= e; });
 	auto question = MailboxEvent(MailboxEvent.Kind.question, qid: 1);
 	mailbox.push(question);
 	drainNextTicks();
@@ -265,11 +396,10 @@ unittest
 	auto answer = MailboxEvent(MailboxEvent.Kind.answer, qid: 4);
 	MailboxEvent[] received;
 	mailbox.push(existing);
-	mailbox.take((in MailboxEvent e) => e.kind == MailboxEvent.Kind.answer)
-		.then((MailboxEvent e) { received ~= e; }).ignoreResult();
+	record(mailbox, (in MailboxEvent e) => e.kind == MailboxEvent.Kind.answer, (MailboxEvent e) { received ~= e; });
 	mailbox.putBack([first, answer, second]);
 	drainNextTicks();
-	assert(received == [answer] && mailbox.events == [first, second, existing]);
+	assert(received == [answer] && mailbox.events.array == [first, second, existing]);
 }
 
 @("An existing waiter stops taking questions when its input closes")
@@ -279,15 +409,14 @@ unittest
 	Mailbox mailbox;
 	bool writable = true;
 	MailboxEvent[] received;
-	mailbox.take((in MailboxEvent e) => writable || e.kind != MailboxEvent.Kind.question)
-		.then((MailboxEvent e) { received ~= e; }).ignoreResult();
+	record(mailbox, (in MailboxEvent e) => writable || e.kind != MailboxEvent.Kind.question, (MailboxEvent e) { received ~= e; });
 	writable = false;
 	auto question = MailboxEvent(MailboxEvent.Kind.question, qid: 1);
 	auto failure = MailboxEvent(MailboxEvent.Kind.failed, qid: 2, error: "session ended");
 	mailbox.push(question);
 	mailbox.push(failure);
 	drainNextTicks();
-	assert(received == [failure] && mailbox.events == [question]);
+	assert(received == [failure] && mailbox.events.array == [question]);
 }
 
 @("Put-back restores push order across two waiters")
@@ -296,10 +425,8 @@ unittest
 	import cydo.foundation.testing : drainNextTicks;
 	Mailbox mailbox;
 	MailboxEvent first, second;
-	mailbox.take((in MailboxEvent e) => true)
-		.then((MailboxEvent e) { first = e; }).ignoreResult();
-	mailbox.take((in MailboxEvent e) => true)
-		.then((MailboxEvent e) { second = e; }).ignoreResult();
+	record(mailbox, (in MailboxEvent e) => true, (MailboxEvent e) { first = e; });
+	record(mailbox, (in MailboxEvent e) => true, (MailboxEvent e) { second = e; });
 	mailbox.push(MailboxEvent(MailboxEvent.Kind.question, qid: 1));
 	mailbox.push(MailboxEvent(MailboxEvent.Kind.question, qid: 2));
 	drainNextTicks();
@@ -310,54 +437,40 @@ unittest
 		"Put-back reversed the original push order");
 }
 
-@("Withdraw rejects a pending take and leaves the next event queued")
+@("Withdraw wakes a pending waiter with its cause and leaves the next event queued")
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
 	Mailbox mailbox;
-	auto pending = mailbox.take((in MailboxEvent e) => true);
+	auto pending = mailbox.register((in MailboxEvent e) => true);
 	auto cause = new Exception("withdrawn");
 	Exception rejection;
-	pending.except((Exception e) { rejection = e; }).ignoreResult();
+	pending.wake().then({ rejection = pending.rejection; }).ignoreResult();
 
-	assert(mailbox.withdraw(pending, cause));
+	mailbox.withdraw(pending, cause);
 	assert(!mailbox.hasWaiter);
 	auto event = MailboxEvent(MailboxEvent.Kind.answer, qid: 1);
 	mailbox.push(event);
 	drainNextTicks();
-	assert(rejection is cause && mailbox.events == [event]);
+	assert(rejection is cause && mailbox.events.array == [event]);
 }
 
-@("Withdraw cannot reclaim an event already offered to a waiter")
+@("Withdraw re-offers the reserved event to the next waiter")
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
 	Mailbox mailbox;
-	auto pending = mailbox.take((in MailboxEvent e) => true);
 	MailboxEvent[] received;
-	pending.then((MailboxEvent e) { received ~= e; }).ignoreResult();
+	auto first = record(mailbox, (in MailboxEvent e) => true, (MailboxEvent e) {
+		assert(false, "Withdrawn waiter received its reservation");
+	});
+	record(mailbox, (in MailboxEvent e) => true, (MailboxEvent e) { received ~= e; });
+
 	auto event = MailboxEvent(MailboxEvent.Kind.answer, qid: 1);
 	mailbox.push(event);
-	assert(!mailbox.withdraw(pending, new Exception("withdrawn")));
-	drainNextTicks();
-	assert(received == [event] && mailbox.empty);
-}
-
-@("Withdraw leaves the other waiter eligible for the next event")
-unittest
-{
-	import cydo.foundation.testing : drainNextTicks;
-	Mailbox mailbox;
-	auto first = mailbox.take((in MailboxEvent e) => true);
-	first.except((Exception e) {}).ignoreResult();
-	MailboxEvent[] received;
-	mailbox.take((in MailboxEvent e) => true)
-		.then((MailboxEvent e) { received ~= e; }).ignoreResult();
-
-	assert(mailbox.withdraw(first, new Exception("withdrawn")));
-	assert(mailbox.hasWaiter);
-	auto event = MailboxEvent(MailboxEvent.Kind.answer, qid: 1);
-	mailbox.push(event);
+	assert(mailbox.events.array == [event] && mailbox.freeCount == 0);
+	mailbox.withdraw(first, new Exception("withdrawn"));
+	assert(mailbox.hasWaiter && mailbox.events.array == [event] && mailbox.freeCount == 0);
 	drainNextTicks();
 	assert(received == [event] && mailbox.empty && !mailbox.hasWaiter);
 }

@@ -5,6 +5,7 @@ import cydo.domain.tasks.model : TurnLedger;
 version (unittest):
 
 import core.time : Duration;
+import std.array : array;
 
 import ae.utils.promise : Promise, resolve;
 
@@ -145,7 +146,7 @@ unittest
 		else if (kind == "wake")
 			assert(sends.length == 1 && backend.mailbox(1).empty);
 		else
-			assert(backend.mailbox(1).events == [event]);
+			assert(backend.mailbox(1).events.array == [event]);
 	}
 }
 
