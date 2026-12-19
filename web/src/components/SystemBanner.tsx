@@ -8,6 +8,8 @@ import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConnectionStatus } from "../connection";
 import type { CompactOperation } from "../protocol";
 import type { KillScope } from "../generated/protocol";
+import type { McpStatusSnapshot } from "../generated/protocol";
+import type { McpControls } from "./McpServerList";
 import type { SessionInfo, TaskState } from "../types";
 import type { Theme } from "../useTheme";
 import fileViewerIcon from "../icons/file-viewer.svg?raw";
@@ -39,6 +41,8 @@ interface Props {
   isActive?: boolean;
   sessionInfo?: SessionInfo | null;
   model?: string | null;
+  mcpStatus?: McpStatusSnapshot | null;
+  mcpControls?: McpControls;
   agent_session_id?: TaskState["agent_session_id"];
   livePermissionMode?: string;
   tid?: number;
@@ -116,6 +120,8 @@ export const SystemBanner = memo(function SystemBanner({
   isActive = true,
   sessionInfo,
   model,
+  mcpStatus,
+  mcpControls,
   agent_session_id,
   livePermissionMode,
   tid,
@@ -516,6 +522,8 @@ export const SystemBanner = memo(function SystemBanner({
           poolAgentLabel={poolAgentLabel}
           sessionInfo={sessionInfo}
           model={model}
+          mcpStatus={mcpStatus}
+          mcpControls={mcpControls}
           agent_session_id={agent_session_id}
           livePermissionMode={livePermissionMode}
           taskType={taskType}

@@ -383,7 +383,8 @@ struct TaskCapabilities
 	bool file_revert;
 	@WireSemantics("The user may move an eligible running tool call to the background, including a correlated CyDo call waiting for mailbox results.")
 	bool background_tool_call;
-	@WireSemantics("Effective pause state. Virtual resources inherit it from their owner. Pause disables send, interrupt, stop, resume, fork, undo, message and raw-event editing, unsend, background tool calls, retry approval and file reverts.")
+	bool mcp_status, mcp_reconnect, mcp_toggle;
+	@WireSemantics("Effective pause state. Virtual resources inherit it from their owner. Pause disables send, interrupt, stop, resume, fork, undo, message and raw-event editing, unsend, background tool calls, retry approval, file reverts, MCP status, reconnect and toggle.")
 	@JSONOptional bool actions_paused;
 }
 
@@ -767,6 +768,29 @@ struct McpServerStatus
 	@JSONOptional bool reserved;
 	@WireSemantics("Agent-reported origin of the registration, such as Claude's project, user or dynamic scope.")
 	@JSONName("scope") @JSONOptional string scope_;
+}
+
+struct McpStatusSnapshot
+{
+	@WireSemantics("True for a live observation. When the producing session is released, the retained snapshot is pushed with live=false and all other fields preserved. The snapshot can remain live while End is in progress.")
+	bool live;
+	@WireSemantics("Milliseconds since the epoch of the last successful query, or zero when no query succeeded.")
+	long observed_at;
+	McpServerStatus[] servers;
+	@WireSemantics("The latest published refresh failed with this text. Servers keep the previous rows. A query that settles after its session begins ending does not update this field.")
+	@JSONOptional string error;
+	@WireSemantics("Where Enable/Disable persists, in words. Absent when it lasts only for the agent session.")
+	@JSONOptional string toggle_persistence;
+	@WireSemantics("The verbatim native reply (or pages) that produced servers.")
+	@TSType("unknown") JSONFragment source = JSONFragment("null");
+}
+
+@WireSemantics("Sent to task history subscribers when a current MCP query settles before its session begins ending, or when session release marks a retained live snapshot live=false without adding an error.")
+struct TaskMcpStatusMessage
+{
+	string type = "task_mcp_status";
+	int tid;
+	McpStatusSnapshot snapshot;
 }
 
 /// session/init
@@ -1655,6 +1679,12 @@ struct WebSocketAttemptStatus
 
 enum WsRequestType : string
 {
+	@WireSemantics("Requires correlation_id. Returns one task_write_result including on refusal. A settled query publishes task_mcp_status only if its reply is current and its session has not begun ending. A query that settles during or after End still returns its correlated result to the requester.")
+	request_mcp_status = "request_mcp_status",
+	@WireSemantics("Requires correlation_id and mcp_server. Returns one task_write_result including on refusal. Refuses CyDo's reserved server. A settled driver action triggers a refresh if its session is still current and has not begun ending. The refresh can publish task_mcp_status under the same conditions as request_mcp_status. After End begins, the action settlement only acknowledges the requester.")
+	mcp_reconnect = "mcp_reconnect",
+	@WireSemantics("Requires correlation_id, mcp_server and enabled. Returns one task_write_result including on refusal. Refuses CyDo's reserved server. A settled driver action triggers a refresh if its session is still current and has not begun ending. The refresh can publish task_mcp_status under the same conditions as request_mcp_status. After End begins, the action settlement only acknowledges the requester.")
+	mcp_toggle = "mcp_toggle",
 	create_task = "create_task",
 	request_history = "request_history",
 	@WireSemantics(`Ends this socket's live delivery for the task after its earlier
@@ -1764,6 +1794,8 @@ struct WsMessage
 	@JSONOptional string[] ids;
 	@JSONOptional JSONFragment draft;
 	@JSONOptional Nullable!long base_rev;
+	@JSONOptional string mcp_server;
+	@JSONOptional Nullable!bool enabled;
 	string item_id;
 	string text;
 	string[] image_ids;
@@ -2577,6 +2609,7 @@ struct TaskStateMessage
 	int tid;
 	@TSType("SessionStatusEvent | null") JSONFragment session_status = JSONFragment("null");
 	Nullable!long session_status_ts;
+	Nullable!McpStatusSnapshot mcp_status;
 	@WireSemantics(`The latest live permission mode for the session, independent
 of transient session status. Null uses the permission mode from session/init.`)
 	Nullable!string permission_mode;

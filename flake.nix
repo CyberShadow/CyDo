@@ -473,6 +473,9 @@
       # Keys and dependency paths are relative to tests/.
       e2eSpecInputs = {
         "harness/codex-compaction-reminder.test.ts" = [ "codex-steer-relay.mjs" ];
+        "harness/mcp-status.test.ts" = [ "mcp-status-fixture.mjs" "third-party-mcp-fixture.mjs" ];
+        "harness-ui/mcp-controls.spec.ts" = [ "mcp-status-fixture.mjs" "third-party-mcp-fixture.mjs" ];
+        "harness-ui/task-settings-layout.spec.ts" = [ "third-party-mcp-fixture.mjs" ];
         "harness/third-party-mcp.test.ts" = [ "third-party-mcp-fixture.mjs" ];
         "harness/opencode-children.test.ts" = [ "opencode-admission-relay.mjs" ];
         "harness/opencode-driver.test.ts" = [ "opencode-admission-relay.mjs" ];

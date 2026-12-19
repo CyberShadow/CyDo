@@ -304,6 +304,13 @@ export interface TaskManager {
   taskSettings: ReadonlyMap<number, TaskPanelSettings>;
   taskPrompts: Readonly<Record<number, TaskPromptsMessage>>;
   requestTaskSettings: (tid: number) => void;
+  requestMcpStatus: (tid: number) => Promise<string | undefined>;
+  mcpReconnect: (tid: number, server: string) => Promise<string | undefined>;
+  mcpToggle: (
+    tid: number,
+    server: string,
+    enabled: boolean,
+  ) => Promise<string | undefined>;
   onExistingTaskTypeChange: (tid: number, taskType: string) => void;
   onExistingAgentChange: (tid: number, agentName: string) => void;
   onExistingOverridesChange: (tid: number, overrides: TaskOverrides) => void;
@@ -1581,6 +1588,7 @@ export function useTaskManager(
       string,
       | { kind: "prompt-draft"; tid: number }
       | { kind: "resume"; tid: number }
+      | { kind: "mcp"; tid: number; onResult: (error?: string) => void }
       | { kind: "composer" | "recall"; tid: number }
       | {
           kind: "draft";
@@ -2487,6 +2495,9 @@ export function useTaskManager(
                 );
               publishComposerReadiness(owner.tid);
               break;
+            case "mcp":
+              owner.onResult(msg.error);
+              break;
             case "resume":
               if (msg.error !== undefined) showServerError(msg.error, msg.tid);
               break;
@@ -2953,6 +2964,7 @@ export function useTaskManager(
             executeDraftEffects(observeTaskMessage(tid));
           break;
         }
+        case "task_mcp_status":
         case "history_operations": {
           const { tid } = msg;
           const t = findByTid(tid);
@@ -3428,6 +3440,9 @@ export function useTaskManager(
         deletedHistoryRequestsRef.current.clear();
         for (const tid of unsendRequestsRef.current.keys())
           endUnsendDelivery(tid);
+        for (const owner of writeOwnersRef.current.values()) {
+          if (owner.kind === "mcp") owner.onResult("Connection closed");
+        }
         writeOwnersRef.current.clear();
         setPendingTitleSaves(new Set());
         taskSettingsRef.current = new Map();
@@ -4330,6 +4345,70 @@ export function useTaskManager(
     connRef.current?.promoteTask(tid, workspace);
   }, []);
 
+  const writeMcp = useCallback(
+    (
+      tid: number,
+      send: (connection: Connection, id: string) => boolean,
+      server?: string,
+    ) =>
+      new Promise<string | undefined>((resolve) => {
+        if (server !== undefined) {
+          const task = findByTid(tid);
+          const write = task?.mcpRowWrites.get(server);
+          if (!task || (write && write.error === undefined)) {
+            resolve("MCP action unavailable");
+            return;
+          }
+          const mcpRowWrites = new Map(task.mcpRowWrites).set(server, {});
+          commitTask(task.uuid, { ...task, mcpRowWrites }, "if-present");
+        }
+        const onResult = (error?: string) => {
+          if (server !== undefined) {
+            const task = findByTid(tid);
+            if (task) {
+              const mcpRowWrites = new Map(task.mcpRowWrites);
+              if (error === undefined) mcpRowWrites.delete(server);
+              else mcpRowWrites.set(server, { error });
+              commitTask(task.uuid, { ...task, mcpRowWrites }, "if-present");
+            }
+          }
+          resolve(error);
+        };
+        const id = crypto.randomUUID();
+        writeOwnersRef.current.set(id, { kind: "mcp", tid, onResult });
+        const connection = connRef.current;
+        if (!connection || !send(connection, id)) {
+          writeOwnersRef.current.delete(id);
+          onResult("Connection closed");
+        }
+      }),
+    [commitTask],
+  );
+
+  const requestMcpStatus = useCallback(
+    (tid: number) =>
+      writeMcp(tid, (connection, id) => connection.requestMcpStatus(tid, id)),
+    [writeMcp],
+  );
+  const mcpReconnect = useCallback(
+    (tid: number, server: string) =>
+      writeMcp(
+        tid,
+        (connection, id) => connection.mcpReconnect(tid, server, id),
+        server,
+      ),
+    [writeMcp],
+  );
+  const mcpToggle = useCallback(
+    (tid: number, server: string, enabled: boolean) =>
+      writeMcp(
+        tid,
+        (connection, id) => connection.mcpToggle(tid, server, enabled, id),
+        server,
+      ),
+    [writeMcp],
+  );
+
   const requestTaskSettings = useCallback((tid: number) => {
     const task = findByTid(tid);
     if (!task || task.status === "importable") return;
@@ -4869,6 +4948,9 @@ export function useTaskManager(
     taskSettings,
     taskPrompts,
     requestTaskSettings,
+    requestMcpStatus,
+    mcpReconnect,
+    mcpToggle,
     onExistingAgentChange,
     onExistingTaskTypeChange,
     onExistingOverridesChange,

@@ -1,3 +1,5 @@
+import { copyFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   currentTaskTid,
   enterSession,
@@ -10,6 +12,8 @@ import {
 import type { Page } from "@playwright/test";
 
 type Configuration = "stock" | "long" | "pathological";
+const longMcpName =
+  "analytics-reporting-production-us-east-services-observability-and-data-warehouse";
 const longAlias = "claude-sonnet-4-5-20250929";
 const pathologicalTitle =
   "Review the proposal for the next quarterly planning meeting and the associated implementation status";
@@ -50,6 +54,24 @@ workspaces:
 
 function sweep(config: Configuration) {
   return async ({ page, agentType }: { page: Page; agentType: string }) => {
+    const layoutMcp = config === "stock" && agentType === "claude";
+    if (layoutMcp) {
+      const repo = "/tmp/cydo-test-workspace";
+      const script = join(repo, "third-party-mcp-fixture.mjs");
+      copyFileSync("third-party-mcp-fixture.mjs", script);
+      writeFileSync(
+        join(repo, ".mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            [longMcpName]: { command: process.execPath, args: [script] },
+          },
+        }),
+      );
+      writeFileSync(
+        join(repo, ".claude/settings.local.json"),
+        JSON.stringify({ enableAllProjectMcpServers: true }),
+      );
+    }
     await page.setViewportSize({ width: 1440, height: 900 });
     await enterSession(page);
     await page.locator("button.task-type-row", { hasText: "blank" }).click();
@@ -100,7 +122,7 @@ function sweep(config: Configuration) {
         );
         await toggle.click();
         await expect(panel.getByTestId("banner-created-by")).toBeVisible();
-        await expect(panel.locator("summary")).toBeVisible();
+        await expect(panel.getByText("Session", { exact: true })).toBeVisible();
         await expect(
           panel
             .getByRole("group", { name: "Task settings", exact: true })
@@ -108,7 +130,85 @@ function sweep(config: Configuration) {
         ).toBeVisible();
       }
       if (state === "existing edit") {
-        await panel.locator("summary").click();
+        await panel.getByText("Session", { exact: true }).click();
+        if (layoutMcp) {
+          const row = panel
+            .getByRole("listitem")
+            .filter({ hasText: longMcpName });
+          await expect(
+            row.getByText("Connected", { exact: true }),
+          ).toBeVisible();
+          await expect(row.getByRole("button")).toHaveCount(2);
+          for (const width of [320, 390]) {
+            await page.setViewportSize({ width, height: 844 });
+            const geometry = await row.evaluate((element) => {
+              const port = element.closest(".task-panel-body")!;
+              const { left, right } = port.getBoundingClientRect();
+              const state = document.createRange();
+              state.selectNodeContents(
+                element.querySelector(".mcp-server-state > span")!,
+              );
+              return {
+                overflow: port.scrollWidth - port.clientWidth,
+                statusLines: state.getClientRects().length,
+                visibleActions: [...element.querySelectorAll("button")].filter(
+                  (button) => {
+                    const bounds = button.getBoundingClientRect();
+                    return bounds.left >= left && bounds.right <= right;
+                  },
+                ).length,
+              };
+            });
+            expect(geometry, `MCP row at ${width}px`).toEqual({
+              overflow: 0,
+              statusLines: 1,
+              visibleActions: 2,
+            });
+          }
+          await page.setViewportSize({ width: 1440, height: 900 });
+          const desktop = await row.evaluate((element) => {
+            const name =
+              element.querySelector<HTMLElement>(".mcp-server-name")!;
+            const text = document.createRange();
+            text.selectNodeContents(name);
+            const natural = name.cloneNode(true) as HTMLElement;
+            natural.style.position = "absolute";
+            natural.style.inlineSize = "max-content";
+            natural.style.whiteSpace = "nowrap";
+            element.append(natural);
+            const naturalWidth = natural.getBoundingClientRect().width;
+            natural.remove();
+
+            const nameStart = name.getBoundingClientRect().left;
+            const gap = parseFloat(
+              getComputedStyle(element.parentElement!).columnGap,
+            );
+            const state = element
+              .querySelector(".mcp-server-state")!
+              .getBoundingClientRect();
+            const reconnect = element
+              .querySelector(".mcp-server-reconnect")!
+              .getBoundingClientRect();
+            const toggle = element
+              .querySelector(".mcp-server-toggle")!
+              .getBoundingClientRect();
+            const reconnectStart =
+              nameStart + naturalWidth + state.width + 2 * gap;
+            return {
+              nameLines: text.getClientRects().length,
+              reconnectShift: Math.round(reconnect.left - reconnectStart),
+              toggleShift: Math.round(
+                toggle.left - (reconnectStart + reconnect.width + gap),
+              ),
+            };
+          });
+          expect(desktop, "MCP row with space for its natural width").toEqual({
+            nameLines: 1,
+            reconnectShift: 0,
+            toggleShift: 0,
+          });
+        }
+
         await expect(
           panel.getByText("Session ID", { exact: true }),
         ).toBeVisible();
@@ -408,7 +508,7 @@ function sweep(config: Configuration) {
           const infoRows = infoSection
             ? [
                 ...infoSection.parentElement!.querySelectorAll(
-                  ".task-panel-row, summary",
+                  ".task-panel-info > .task-panel-row, :scope > details > summary",
                 ),
               ].filter(visibleInPanel)
             : [];
@@ -555,7 +655,11 @@ stock("sweep task settings with stock model aliases", agents, sweep("stock"));
 // Both drivers expose the long Anthropic model aliases in their task settings.
 long("sweep task settings with long model aliases", agents, sweep("long"));
 // Both drivers expose the pathological aliases used to measure clipping.
-pathological("sweep task settings with pathological model aliases", agents, sweep("pathological"));
+pathological(
+  "sweep task settings with pathological model aliases",
+  agents,
+  sweep("pathological"),
+);
 
 // Use the same Claude creator and child as the stock sweep.
 stock(
@@ -564,17 +668,20 @@ stock(
   async ({ page }) => {
     const pendingSettings: (() => void)[] = [];
     let heldTask: number | undefined;
-    await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
-      const server = socket.connectToServer();
-      server.onMessage((raw) => {
-        const frame = JSON.parse(raw.toString());
-        if (frame.type === "task_settings" && frame.tid === heldTask) {
-          pendingSettings.push(() => socket.send(raw));
-          return;
-        }
-        socket.send(raw);
-      });
-    });
+    await page.routeWebSocket(
+      (url) => url.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        server.onMessage((raw) => {
+          const frame = JSON.parse(raw.toString());
+          if (frame.type === "task_settings" && frame.tid === heldTask) {
+            pendingSettings.push(() => socket.send(raw));
+            return;
+          }
+          socket.send(raw);
+        });
+      },
+    );
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await enterSession(page);
@@ -595,7 +702,7 @@ stock(
       exact: true,
     });
     await expect(panel.getByTestId("banner-created-by")).toBeVisible();
-    await expect(panel.locator("summary")).toBeVisible();
+    await expect(panel.getByText("Session", { exact: true })).toBeVisible();
     await expect.poll(() => pendingSettings.length).toBeGreaterThan(0);
     const loading = [];
     for (const [width, height] of [

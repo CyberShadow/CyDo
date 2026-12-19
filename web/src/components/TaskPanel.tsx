@@ -10,7 +10,8 @@ import { useDevMode } from "../devMode";
 import { ContextMeter } from "./ContextMeter";
 import { SourceView } from "./SourceView";
 import type { CompactOperation, TaskListEntry } from "../protocol";
-import { McpServerList } from "./McpServerList";
+import { McpServerList, type McpControls } from "./McpServerList";
+import type { McpStatusSnapshot } from "../generated/protocol";
 import { CompactAction } from "./CompactAction";
 import { useCopyFeedback } from "./CopyButton";
 
@@ -69,6 +70,8 @@ interface Props {
   entryPoint?: string;
   sessionInfo?: SessionInfo | null;
   model?: string | null;
+  mcpStatus?: McpStatusSnapshot | null;
+  mcpControls?: McpControls;
   agent_session_id?: TaskListEntry["agent_session_id"];
   livePermissionMode?: string;
   cost?: number;
@@ -104,6 +107,8 @@ export function TaskPanel({
   entryPoint,
   sessionInfo,
   model,
+  mcpStatus,
+  mcpControls,
   agent_session_id,
   livePermissionMode,
   cost,
@@ -117,6 +122,8 @@ export function TaskPanel({
   onCompact,
   onClose,
 }: Props) {
+  const initMcp = sessionInfo?.mcp_servers;
+  const showMcp = !!(mcpStatus || initMcp?.length || mcpControls?.canRefresh);
   const overlayRef = useOverlay();
   const titleInputId = useId();
   const compactStripId = useId();
@@ -355,62 +362,67 @@ export function TaskPanel({
               </div>
             )}
           </dl>
-          {sessionInfo && (
+          {(sessionInfo || showMcp) && (
             <details>
               <summary>Session</summary>
               <dl class="task-panel-info task-panel-details">
-                {sessionInfo.version && (
+                {sessionInfo?.version && (
                   <div class="task-panel-row">
                     <dt>Version</dt>
                     <dd>{sessionInfo.version}</dd>
                   </div>
                 )}
-                <div class="task-panel-row">
-                  <dt>Directory</dt>
-                  <dd>{sessionInfo.cwd}</dd>
-                </div>
-                <div class="task-panel-row">
-                  <dt>Permissions</dt>
-                  <dd>{livePermissionMode ?? sessionInfo.permission_mode}</dd>
-                </div>
-                {sessionInfo.api_key_source && (
+                {sessionInfo && (
+                  <div class="task-panel-row">
+                    <dt>Directory</dt>
+                    <dd>{sessionInfo.cwd}</dd>
+                  </div>
+                )}
+                {sessionInfo && (
+                  <div class="task-panel-row">
+                    <dt>Permissions</dt>
+                    <dd>{livePermissionMode ?? sessionInfo.permission_mode}</dd>
+                  </div>
+                )}
+                {sessionInfo?.api_key_source && (
                   <div class="task-panel-row">
                     <dt>API Key</dt>
                     <dd>{sessionInfo.api_key_source}</dd>
                   </div>
                 )}
-                {sessionInfo.fast_mode_state &&
+                {sessionInfo?.fast_mode_state &&
                   sessionInfo.fast_mode_state !== "off" && (
                     <div class="task-panel-row">
                       <dt>Fast mode</dt>
                       <dd>{sessionInfo.fast_mode_state}</dd>
                     </div>
                   )}
-                {sessionInfo.tools.length > 0 && (
+                {!!sessionInfo?.tools.length && (
                   <div class="task-panel-row">
                     <dt>Tools ({sessionInfo.tools.length})</dt>
                     <dd>{sessionInfo.tools.join(", ")}</dd>
                   </div>
                 )}
-                {sessionInfo.skills && sessionInfo.skills.length > 0 && (
+                {sessionInfo?.skills && sessionInfo.skills.length > 0 && (
                   <div class="task-panel-row">
                     <dt>Skills</dt>
                     <dd>{sessionInfo.skills.join(", ")}</dd>
                   </div>
                 )}
-                {sessionInfo.mcp_servers &&
-                  sessionInfo.mcp_servers.length > 0 && (
-                    <div class="task-panel-row">
-                      <dt>MCP</dt>
-                      <dd>
-                        <McpServerList
-                          servers={sessionInfo.mcp_servers}
-                          showSessionStart
-                        />
-                      </dd>
-                    </div>
-                  )}
-                {sessionInfo.agents && sessionInfo.agents.length > 0 && (
+                {showMcp && (
+                  <div class="task-panel-row">
+                    <dt>MCP</dt>
+                    <dd>
+                      <McpServerList
+                        servers={initMcp ?? []}
+                        showSessionStart={!!initMcp?.length}
+                        snapshot={mcpStatus}
+                        controls={mcpControls}
+                      />
+                    </dd>
+                  </div>
+                )}
+                {sessionInfo?.agents && sessionInfo.agents.length > 0 && (
                   <div class="task-panel-row">
                     <dt>Agents</dt>
                     <dd>
@@ -420,7 +432,7 @@ export function TaskPanel({
                     </dd>
                   </div>
                 )}
-                {sessionInfo.plugins && sessionInfo.plugins.length > 0 && (
+                {sessionInfo?.plugins && sessionInfo.plugins.length > 0 && (
                   <div class="task-panel-row">
                     <dt>Plugins</dt>
                     <dd>

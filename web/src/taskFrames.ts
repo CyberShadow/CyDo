@@ -65,6 +65,7 @@ export const controlDisposition = {
   draft_images_updated: "task",
   history_operations: "task",
   task_state: "task",
+  task_mcp_status: "task",
   undo_preview: "task",
   undo_result: "task",
   agent_dialog: "task",
@@ -114,6 +115,7 @@ export const subscriberOnlyControl = {
   draft_images_updated: false,
   history_operations: true,
   task_state: true,
+  task_mcp_status: true,
   undo_preview: false,
   undo_result: false,
   agent_dialog: true,
@@ -430,6 +432,15 @@ export function updatesComposer(msg: DraftUpdatedMessage): boolean {
   return msg.op !== "drain" && msg.op !== "sent";
 }
 
+function mcpSnapshotFields(task: TaskState, snapshot: TaskState["mcpStatus"]) {
+  const writes = task.mcpRowWrites;
+  const pending = [...writes].filter(([, write]) => write.error === undefined);
+  return {
+    mcpStatus: snapshot,
+    mcpRowWrites: pending.length === writes.size ? writes : new Map(pending),
+  };
+}
+
 export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
   switch (msg.type) {
     case "title_update":
@@ -454,6 +465,8 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         msg.history_operations,
         msg.undo_history_appended,
       );
+    case "task_mcp_status":
+      return { ...task, ...mcpSnapshotFields(task, msg.snapshot) };
     case "task_state": {
       const withoutLiveStatus = {
         ...task,
@@ -481,6 +494,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       return applyHistoryOperations(
         {
           ...working,
+          ...mcpSnapshotFields(working, msg.mcp_status),
           pendingAgentDialog: msg.agent_dialog
             ? { ...msg.agent_dialog, type: "agent_dialog", tid: msg.tid }
             : null,

@@ -183,6 +183,13 @@ interface SessionViewProps {
   settings?: TaskPanelSettings;
   settingsPrompts?: TaskPromptsMessage;
   requestTaskSettings?: (tid: number) => void;
+  requestMcpStatus?: (tid: number) => Promise<string | undefined>;
+  mcpReconnect?: (tid: number, server: string) => Promise<string | undefined>;
+  mcpToggle?: (
+    tid: number,
+    server: string,
+    enabled: boolean,
+  ) => Promise<string | undefined>;
   onExistingOverridesChange?: (tid: number, overrides: TaskOverrides) => void;
   onSetTaskTitle?: (
     tid: number,
@@ -310,6 +317,9 @@ function SessionViewInner({
   settings,
   settingsPrompts,
   requestTaskSettings,
+  requestMcpStatus,
+  mcpReconnect,
+  mcpToggle,
   onExistingOverridesChange,
   onSetTaskTitle,
   onSetArchived,
@@ -359,6 +369,11 @@ function SessionViewInner({
   const agentIsPool = Boolean(settingsAgent?.pool_members.length);
   const unallocatedPool = agentIsPool && !agentBound;
   const [settingsOpen, setSettingsOpen] = useState(initiallyOpenSettings);
+  const canRequestMcp = task.canRequestMcp;
+  useEffect(() => {
+    if (settingsOpen && isActive && canRequestMcp && task.tid !== null)
+      void requestMcpStatus?.(task.tid);
+  }, [settingsOpen, isActive, canRequestMcp, task.tid, requestMcpStatus]);
   const orphan =
     canConfigure && requestTaskSettings !== undefined && !settingsAgent;
   useEffect(() => {
@@ -835,6 +850,17 @@ function SessionViewInner({
         agentDriver={boundPoolName ? undefined : task.driver}
         sessionInfo={task.sessionInfo}
         model={task.model}
+        mcpStatus={task.mcpStatus}
+        mcpControls={{
+          rowWrites: task.mcpRowWrites,
+          canRefresh: canRequestMcp,
+          canReconnect: task.canReconnectMcp,
+          canToggle: task.canToggleMcp,
+          refresh: requestMcpStatus && (() => requestMcpStatus(tid)),
+          reconnect: mcpReconnect && ((server) => mcpReconnect(tid, server)),
+          toggle:
+            mcpToggle && ((server, enabled) => mcpToggle(tid, server, enabled)),
+        }}
         agent_session_id={task.agent_session_id}
         livePermissionMode={task.livePermissionMode}
         entryPoint={task.entryPoint}

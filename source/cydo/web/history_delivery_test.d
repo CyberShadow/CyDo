@@ -269,7 +269,8 @@ unittest
 		"ask_user_question":null,
 		"permission_prompt":null,
 		"agent_dialog":null,
-		"history_operations":null
+		"history_operations":null,
+		"mcp_status":null
 	}`));
 	assert(ws.sent[1 .. $ - 2] == live,
 		"live and replay must have the same stderr and intervening diagnostic");

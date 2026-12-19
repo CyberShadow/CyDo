@@ -234,6 +234,7 @@ function emptySnapshotState(): HistoryFields<"snapshot"> {
     sessionStatus: null,
     compactOutputChars: null,
     livePermissionMode: undefined,
+    mcpStatus: null,
     turnWorking: false,
     historyOperations: null,
     pendingAgentDialog: undefined,

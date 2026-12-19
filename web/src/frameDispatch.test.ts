@@ -27,6 +27,7 @@ function handlers() {
 describe("task state snapshots", () => {
   const snapshot = {
     type: "task_state",
+    mcp_status: null,
     tid: 1,
     session_status: null,
     session_status_ts: null,

@@ -11,7 +11,7 @@ import ae.utils.promise : Promise;
 
 import cydo.agent.process : ExecFailure;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallRuling;
-import cydo.protocol : AgentDialogKind, AgentDialogResult, ContentBlock, TranslatedEvent;
+import cydo.protocol : AgentDialogKind, AgentDialogResult, ContentBlock, McpServerStatus, TranslatedEvent;
 
 /// The earliest submission boundary a concrete agent driver can prove.
 enum AgentSubmissionReceipt
@@ -305,6 +305,22 @@ mixin template ResourceSessionCallbacks()
 	{
 		resourceRows = callback;
 	}
+}
+
+struct McpStatusReply
+{
+	McpServerStatus[] servers;
+	JSONFragment source;
+}
+
+interface McpStatusSession : AgentSession
+{
+	@property string reservedMcpServerName();
+	@property string mcpTogglePersistence();
+	Promise!McpStatusReply mcpStatus();
+	Promise!void mcpReconnect(string name);
+	Promise!void mcpToggle(string name, bool enabled);
+	@property void onMcpStatusChanged(void delegate() callback);
 }
 
 /// Live readiness and preview changes for driver-served history mutations.

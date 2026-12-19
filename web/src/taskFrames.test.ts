@@ -10,6 +10,9 @@ import {
   stashOf,
 } from "./historyReplayReset";
 import { dispatchServerFrame } from "./frameDispatch";
+import { taskStateFieldClasses } from "./taskStateFields";
+import { TaskStore } from "./taskStore";
+import type { McpStatusSnapshot } from "./generated/protocol";
 import { submissionIdentityCases } from "./testing/submissionIdentityCases";
 import { describe, expect, it } from "vitest";
 import type {
@@ -1066,6 +1069,7 @@ it("resets the transcript on reload and restores omitted prompts when the last F
 
 const emptyTaskSnapshot = {
   type: "task_state",
+  mcp_status: null,
   tid,
   session_status: null,
   session_status_ts: null,
@@ -1076,6 +1080,74 @@ const emptyTaskSnapshot = {
   agent_dialog: null,
   history_operations: null,
 } satisfies Extract<ControlMessage, { type: "task_state" }>;
+
+const initialMcpSnapshot = {
+  live: true,
+  observed_at: 123,
+  servers: [
+    { name: "fixture", state: "connected", native_status: "connected" },
+  ],
+  toggle_persistence: "profile/.claude.json",
+  source: { mcpServers: [{ name: "fixture", status: "connected" }] },
+} satisfies McpStatusSnapshot;
+
+function mcpSnapshotStore() {
+  const store = new TaskStore();
+  const task = makeTaskState(tid);
+  store.publish([[task.uuid, task]], "always");
+  return {
+    store,
+    dispatch: (frame: ControlMessage) => {
+      dispatchServerFrame(
+        { ...frame },
+        {
+          onControlMessage: (message) => {
+            if (
+              message.type !== "task_state" &&
+              message.type !== "task_mcp_status"
+            )
+              throw new Error(message.type);
+            const current = store.getTask(task.uuid)!;
+            store.publish(
+              [[task.uuid, applyTaskControl(current, message)]],
+              "if-present",
+            );
+          },
+          onTaskMessage: null,
+          onUnconfirmedUserMessage: null,
+          reportClientError: (message) => {
+            throw new Error(message);
+          },
+        },
+      );
+    },
+  };
+}
+
+it("bootstraps the MCP snapshot from task state", () => {
+  const { store, dispatch } = mcpSnapshotStore();
+  dispatch({ ...emptyTaskSnapshot, mcp_status: initialMcpSnapshot });
+  expect(store.getByTid(tid)?.mcpStatus).toEqual(initialMcpSnapshot);
+  dispatch(emptyTaskSnapshot);
+  expect(store.getByTid(tid)?.mcpStatus).toBeNull();
+});
+
+it("replaces the full MCP snapshot on task_mcp_status", () => {
+  const { store, dispatch } = mcpSnapshotStore();
+  dispatch({ ...emptyTaskSnapshot, mcp_status: initialMcpSnapshot });
+  const replacement = {
+    live: false,
+    observed_at: 456,
+    servers: [],
+    source: { mcpServers: [] },
+  } satisfies McpStatusSnapshot;
+  dispatch({ type: "task_mcp_status", tid, snapshot: replacement });
+  expect(store.getByTid(tid)?.mcpStatus).toEqual(replacement);
+});
+
+it("classifies MCP status as snapshot state", () => {
+  expect(taskStateFieldClasses.mcpStatus).toBe("snapshot");
+});
 
 function startEmptyHistory(task: TaskState): TaskState {
   return applyTaskControl(enqueueHistoryRequest(task, "replace"), {
@@ -1196,6 +1268,7 @@ it("clears every snapshot field when detaching and keeps the history by identity
   );
   const subscribed = applyTaskControl(loaded, {
     ...emptyTaskSnapshot,
+    mcp_status: initialMcpSnapshot,
     session_status: {
       type: "session/status",
       status: "compacting",

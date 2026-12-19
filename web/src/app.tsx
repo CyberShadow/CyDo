@@ -378,6 +378,9 @@ function AppContent() {
     taskSettings,
     taskPrompts,
     requestTaskSettings,
+    requestMcpStatus,
+    mcpReconnect,
+    mcpToggle,
     onExistingOverridesChange,
     onExistingAgentChange,
     onExistingTaskTypeChange,
@@ -1018,6 +1021,9 @@ function AppContent() {
                           settings={taskSettings.get(pane.tid)}
                           settingsPrompts={taskPrompts[pane.tid]}
                           requestTaskSettings={requestTaskSettings}
+                          requestMcpStatus={requestMcpStatus}
+                          mcpReconnect={mcpReconnect}
+                          mcpToggle={mcpToggle}
                           onExistingOverridesChange={onExistingOverridesChange}
                           onExistingAgentChange={onExistingAgentChange}
                           onExistingTaskTypeChange={onExistingTaskTypeChange}

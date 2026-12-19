@@ -9,11 +9,19 @@ import { deliverFixtureEvent } from "./testing/isolatedEventFixtures";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 /** @vitest-environment jsdom */
 
-import { composer, draftBannerMetadata, sidebarRow } from "./taskProjections";
+import {
+  composer,
+  draftBannerMetadata,
+  sessionChrome,
+  sidebarRow,
+} from "./taskProjections";
 import { projectSidebarTasks } from "./sidebarLayout";
 import { TaskStoreContext, useTidProjection } from "./useTaskStore";
 
-import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
+import {
+  PROTOCOL_FINGERPRINT,
+  type McpStatusSnapshot,
+} from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
 import type { Connection } from "./connection";
 import {
@@ -25,6 +33,7 @@ import { DraftImageUploadRefused } from "./draftImages";
 import type { DraftImageUploadResponse } from "./protocol";
 import { DraftSessionView } from "./components/SessionView";
 import { TaskSettingsForm } from "./components/TaskSettingsForm";
+import { McpServerList } from "./components/McpServerList";
 import renderToString from "preact-render-to-string";
 import { waitFor } from "./test-support/waitFor";
 import * as draftReconciler from "./draftReconciler";
@@ -100,7 +109,9 @@ const testState = vi.hoisted(() => {
       sendMessage: ReturnType<typeof vi.fn<() => never>>;
       requestTaskTypes: ReturnType<typeof vi.fn>;
       requestHistory: ReturnType<typeof vi.fn>;
+      unsubscribeHistory: ReturnType<typeof vi.fn>;
       setTaskTitle: ReturnType<typeof vi.fn>;
+      mcpReconnect: ReturnType<typeof vi.fn<Connection["mcpReconnect"]>>;
       setTaskOverrides: ReturnType<typeof vi.fn>;
       setDraftSelection: ReturnType<typeof vi.fn>;
       requestTaskPrompts: ReturnType<typeof vi.fn>;
@@ -199,6 +210,7 @@ vi.mock("./connection", () => {
     readonly deleteTask = vi.fn();
     readonly sendKill = vi.fn<Connection["sendKill"]>();
     readonly setTaskTitle = vi.fn();
+    readonly mcpReconnect = vi.fn<Connection["mcpReconnect"]>(() => true);
     readonly setTaskOverrides = vi.fn();
     readonly setDraftSelection = vi.fn();
     readonly requestTaskPrompts = vi.fn();
@@ -216,6 +228,7 @@ vi.mock("./connection", () => {
     });
     readonly requestTaskTypes = vi.fn();
     readonly requestHistory = vi.fn(() => true);
+    readonly unsubscribeHistory = vi.fn();
     readonly sendAgentDialogResponse = vi.fn();
     readonly sendAskUserResponse = vi.fn();
 
@@ -361,6 +374,7 @@ function serverStatus(initialEvents = 500): ControlMessage {
 function replyWithEmptyHistory(
   connection: NonNullable<typeof testState.connection>,
   tid: number,
+  state?: Extract<ControlMessage, { type: "task_state" }>,
 ): void {
   connection.onControlMessage?.({
     type: "task_history_start",
@@ -373,6 +387,7 @@ function replyWithEmptyHistory(
     epoch: "test-epoch",
     generation: 1,
   });
+  if (state) connection.onControlMessage?.(state);
   connection.onControlMessage?.({ type: "task_history_end", tid });
 }
 
@@ -7443,6 +7458,168 @@ describe("submission acknowledgement routing", () => {
     expect(connection.deleteTask).not.toHaveBeenCalled();
   });
 
+  it("keeps an MCP action disabled when Task details is reopened and shows its error until the next snapshot", async () => {
+    const tid = 42;
+    const { connection } = await seedOrdinaryTask(tid);
+    const snapshot: McpStatusSnapshot = {
+      live: true,
+      observed_at: 1,
+      servers: [
+        { name: "fixture", state: "connected", native_status: "connected" },
+      ],
+      source: {},
+    };
+    const publish = (observed_at: number) =>
+      connection.onControlMessage?.({
+        type: "task_mcp_status",
+        tid,
+        snapshot: { ...snapshot, observed_at },
+      });
+    let open = true;
+    function Details({ manager }: { manager: TaskManager }) {
+      const task = useTidProjection(tid, sessionChrome, manager.store)!;
+      return open
+        ? h(McpServerList, {
+            servers: [],
+            snapshot: task.mcpStatus,
+            controls: {
+              rowWrites: task.mcpRowWrites,
+              canRefresh: false,
+              canReconnect: true,
+              canToggle: true,
+              reconnect: (server: string) => manager.mcpReconnect(tid, server),
+            },
+          })
+        : null;
+    }
+    const row = () => {
+      const element = root.querySelector("li");
+      expect(element?.textContent).toContain("fixture");
+      return element!;
+    };
+    const reconnect = () => {
+      const button = row().querySelector("button");
+      expect(button?.textContent).toBe("Reconnect");
+      return button!;
+    };
+    renderOrdinaryComposer = (manager) => h(Details, { manager });
+    await act(() => publish(1));
+    await renderManager();
+    expect(reconnect().disabled).toBe(false);
+    await act(() => {
+      reconnect().click();
+    });
+    const id = requireWriteId(connection.mcpReconnect.mock.lastCall?.[2]);
+    expect(reconnect().disabled).toBe(true);
+
+    open = false;
+    await renderManager();
+    expect(root.querySelector("li")).toBeNull();
+    await act(() => publish(2));
+    open = true;
+    await renderManager();
+    expect(reconnect().disabled).toBe(true);
+
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid,
+        correlation_id: id,
+        error: "Reconnect refused",
+      });
+    });
+    expect(reconnect().disabled).toBe(false);
+    expect(row().textContent).toContain("Reconnect refused");
+    await act(() => publish(3));
+    expect(row().textContent).not.toContain("Reconnect refused");
+  });
+
+  it("clears a detached MCP refusal when history reattaches and keeps pending writes", async () => {
+    const tid = 42;
+    testState.route.tid = String(tid);
+    await bootstrapProject();
+    const { connection } = await seedOrdinaryTask(tid);
+    expect(connection.requestHistory).toHaveBeenCalledTimes(1);
+    const state = {
+      type: "task_state",
+      tid,
+      mcp_status: {
+        live: true,
+        observed_at: 1,
+        servers: [
+          { name: "fixture", state: "connected", native_status: "connected" },
+          { name: "other", state: "connected", native_status: "connected" },
+        ],
+        source: {},
+      },
+      session_status: null,
+      session_status_ts: null,
+      turn_working_ts: null,
+      ask_user_question: null,
+      permission_prompt: null,
+      agent_dialog: null,
+      history_operations: null,
+      permission_mode: null,
+    } satisfies Extract<ControlMessage, { type: "task_state" }>;
+    await act(() => {
+      replyWithEmptyHistory(connection, tid, state);
+      void manager!.mcpReconnect(tid, "fixture");
+      void manager!.mcpReconnect(tid, "other");
+    });
+    const [refused, pending] = connection.mcpReconnect.mock.calls;
+    const refusalId = requireWriteId(refused?.[2]);
+    const pendingId = requireWriteId(pending?.[2]);
+
+    testState.route.tid = null;
+    await renderManager();
+    await act(() => {
+      manager!.retainHistory(new Set());
+    });
+    expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(tid);
+
+    const refreshed = { ...state.mcp_status, observed_at: 2 };
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid,
+        correlation_id: refusalId,
+        error: "Reconnect refused",
+      });
+      connection.onControlMessage?.({
+        type: "task_mcp_status",
+        tid,
+        snapshot: refreshed,
+      });
+    });
+    const detached = manager!.getByTid(tid)!;
+    expect(detached.mcpStatus).toBeNull();
+    expect(detached.mcpRowWrites.get("fixture")).toEqual({
+      error: "Reconnect refused",
+    });
+
+    testState.route.tid = String(tid);
+    await renderManager();
+    expect(connection.requestHistory).toHaveBeenCalledTimes(2);
+    await act(() => {
+      replyWithEmptyHistory(connection, tid, {
+        ...state,
+        mcp_status: refreshed,
+      });
+    });
+    const reattached = manager!.getByTid(tid)!;
+    expect(reattached.mcpStatus).toEqual(refreshed);
+    expect(reattached.mcpRowWrites).toEqual(new Map([["other", {}]]));
+
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid,
+        correlation_id: pendingId,
+      });
+    });
+    expect(manager!.getByTid(tid)!.mcpRowWrites.size).toBe(0);
+  });
+
   it("applies the first peer draft update after a timeline reload without a snapshot", async () => {
     const tid = 42;
     const { connection, task } = await seedOrdinaryTask(tid, "Before");
@@ -7877,6 +8054,7 @@ describe("submission acknowledgement routing", () => {
       await act(() => {
         connection.onControlMessage?.({
           type: "task_state",
+          mcp_status: null,
           tid,
           session_status: status
             ? { type: "session/status", status: "compacting" }
@@ -8001,6 +8179,7 @@ describe("submission acknowledgement routing", () => {
           });
           connection.onControlMessage?.({
             type: "task_state",
+            mcp_status: null,
             tid,
             session_status: status
               ? { type: "session/status", status: "compacting" }

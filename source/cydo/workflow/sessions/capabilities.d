@@ -128,3 +128,42 @@ unittest
 	task.status = TaskStatus.completed;
 	assert(taskCapabilities(task, null) == TaskCapabilities(manage: true, configure: true));
 }
+
+@("MCP capabilities require a live Claude whole session")
+unittest
+{
+	import cydo.agent.drivers.agy : AgyAgent;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.codex : CodexAgent;
+	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.agent.drivers.opencode : OpencodeAgent;
+	import cydo.agent.drivers.pi : PiAgent;
+	import cydo.protocol : TaskResourceKind;
+
+	alias Kind = TaskResourceKind;
+	static struct Driver
+	{
+		Agent agent;
+		Kind[] children;
+		bool supportsMcp;
+	}
+	TaskData task;
+	task.status = TaskStatus.completed;
+	foreach (driver; [
+		Driver(new ClaudeCodeAgent, [Kind.claude_subagent, Kind.claude_pre_undo], true),
+		Driver(new CodexAgent, [Kind.codex_thread]),
+		Driver(new CopilotAgent, [Kind.copilot_subagent]),
+		Driver(new OpencodeAgent, [Kind.opencode_session]),
+		Driver(new AgyAgent, [Kind.agy_subagent]),
+		Driver(new PiAgent),
+	])
+		foreach (kind; [Kind.whole_session] ~ driver.children)
+			foreach (alive; [false, true])
+			{
+				task.resource = typeof(task.resource)(kind, task.resource.id);
+				const caps = taskCapabilities(task, driver.agent, alive);
+				const expected = driver.supportsMcp && kind == Kind.whole_session && alive;
+				assert(caps.mcp_status == expected && caps.mcp_reconnect == expected
+					&& caps.mcp_toggle == expected);
+			}
+}

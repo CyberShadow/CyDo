@@ -191,6 +191,7 @@ export class TaskModel {
       case "task_history_resume":
       case "task_history_start":
       case "task_history_end":
+      case "task_mcp_status":
       case "task_state":
       case "history_operations":
       case "undo_preview":

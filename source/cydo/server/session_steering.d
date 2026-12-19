@@ -41,7 +41,8 @@ package(cydo):
 alias PausedActions = AliasSeq!(TaskAction.send, TaskAction.interrupt,
 	TaskAction.stop, TaskAction.resume, TaskAction.fork, TaskAction.undo,
 	TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.unsend,
-	TaskAction.background_tool_call, TaskAction.approve_retry);
+	TaskAction.background_tool_call, TaskAction.approve_retry,
+	TaskAction.mcp_status, TaskAction.mcp_reconnect, TaskAction.mcp_toggle);
 
 Nullable!TaskAction commandAction(string command)
 {
@@ -79,6 +80,12 @@ Nullable!TaskAction commandAction(string command)
 		return Nullable!TaskAction(TaskAction.manage);
 	case WsRequestType.promote_task:
 		return Nullable!TaskAction(TaskAction.promote);
+	case WsRequestType.request_mcp_status:
+		return Nullable!TaskAction(TaskAction.mcp_status);
+	case WsRequestType.mcp_reconnect:
+		return Nullable!TaskAction(TaskAction.mcp_reconnect);
+	case WsRequestType.mcp_toggle:
+		return Nullable!TaskAction(TaskAction.mcp_toggle);
 	case WsRequestType.background_tool_call:
 		return Nullable!TaskAction(TaskAction.background_tool_call);
 	default:
@@ -142,7 +149,7 @@ bool rejectPausedTaskRequest(Client ws, WsMessage json, Nullable!TaskAction acti
 		case WsRequestType.undo_task:
 			TaskMutationService.rejectUndoTask((Data data) => reply(ws, data), json, reason);
 			return true;
-		case WsRequestType.resume:
+		case WsRequestType.resume, WsRequestType.request_mcp_status, WsRequestType.mcp_reconnect, WsRequestType.mcp_toggle:
 			if (!json.correlation_id.length)
 				goto default;
 			goto case;

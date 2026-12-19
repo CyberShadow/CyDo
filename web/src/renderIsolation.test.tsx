@@ -3101,6 +3101,7 @@ it("restores raw editing on the unchanged row after a same-socket resume", async
     connection.onControlMessage({
       type: "task_state",
       tid,
+      mcp_status: null,
       history_operations: { fork: {}, undo: {}, edit_raw_event: true },
       agent_dialog: null,
       ask_user_question: null,

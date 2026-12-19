@@ -32,7 +32,7 @@ import cydo.protocol : TaskCapabilities, TaskResourceKind, TaskStatus;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
-import cydo.agent.session : unsupportedImageInput, InputState, AgentDialog, AgentDialogOutcome, ExtensionDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, NativeHistoryMutationSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
+import cydo.agent.session : unsupportedImageInput, InputState, AgentDialog, AgentDialogOutcome, ExtensionDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, McpStatusSession, NativeHistoryMutationSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
@@ -392,6 +392,7 @@ enum TaskAction
 {
 	send, interrupt, stop, resume, fork, undo, edit_message, edit_raw_event,
 	unsend, draft, configure, respond, approve_retry, manage, promote, ask_target, background_tool_call,
+	mcp_status, mcp_reconnect, mcp_toggle,
 }
 
 struct TaskRefusal
@@ -612,6 +613,7 @@ struct TaskSessionRunnerHost
 	void delegate(int owner) releaseResourceRuns;
 	void delegate(int tid, TranslatedEvent event) appendResourceEvent;
 	void delegate(int owner) resourceOwnerBindingChanged;
+	void delegate(int tid) mcpStatusChanged;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
 	void delegate(int tid) publishTaskSnapshot;
 	void delegate(int tid, string reason) taskLaunchFailed;
@@ -1792,7 +1794,7 @@ class TaskSessionRunner
 	private void mapSession(int tid, SessionBinding binding)
 	{
 		if (auto previous = tid in sessions_)
-			previous.session.onPublishedStateChanged = null;
+			detachSessionCallbacks(previous.session);
 		sessions_[tid] = binding;
 		auto session = binding.session;
 		session.onPublishedStateChanged = () {
@@ -1811,11 +1813,25 @@ class TaskSessionRunner
 				startup.fulfill();
 			}
 		};
+		if (auto mcp = cast(McpStatusSession) session)
+			mcp.onMcpStatusChanged = () {
+				auto binding = tid in sessions_;
+				if (binding !is null && binding.session is session
+					&& host_.mcpStatusChanged !is null && !host_.shuttingDown())
+					host_.mcpStatusChanged(tid);
+			};
+	}
+
+	private static void detachSessionCallbacks(AgentSession session)
+	{
+		session.onPublishedStateChanged = null;
+		if (auto mcp = cast(McpStatusSession) session)
+			mcp.onMcpStatusChanged = null;
 	}
 
 	private void unmapSession(int tid)
 	{
-		sessions_[tid].session.onPublishedStateChanged = null;
+		detachSessionCallbacks(sessions_[tid].session);
 		sessions_.remove(tid);
 	}
 
@@ -1835,6 +1851,8 @@ class TaskSessionRunner
 		if (task !is null && task.nativeIdOnStartOwner is binding.session)
 			task.nativeIdOnStartOwner = null;
 		unmapSession(tid);
+		if (publish && host_.mcpStatusChanged !is null)
+			host_.mcpStatusChanged(tid);
 		if (binding.provisionalWake && task !is null && task.status == TaskStatus.sleeping)
 			host_.conditionWaits().abandonWake(tid);
 		liveUsageBindings_.remove(tid);

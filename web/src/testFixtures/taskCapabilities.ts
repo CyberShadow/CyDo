@@ -19,4 +19,7 @@ export const testTaskCapabilities: TaskCapabilities = {
   ask_target: true,
   file_revert: true,
   background_tool_call: true,
+  mcp_status: false,
+  mcp_reconnect: false,
+  mcp_toggle: false,
 };

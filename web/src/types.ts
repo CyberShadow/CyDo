@@ -7,6 +7,7 @@ import type {
   AskData,
   HistoryOutlineEntry,
   McpServerStatus,
+  McpStatusSnapshot,
   TaskListEntry,
 } from "./generated/protocol";
 import type { StoredSubmissions } from "./storedSubmissions";
@@ -428,6 +429,8 @@ export interface TaskState {
   replacementEvents: Map<number, import("./protocol").AgnosticEvent>;
   sessionInfo: SessionInfo | null;
   model: string | null;
+  mcpStatus: McpStatusSnapshot | null;
+  mcpRowWrites: ReadonlyMap<string, { error?: string }>;
   sessionStatus?: string | null;
   livePermissionMode?: string;
   compactOutputChars?: number | null;
@@ -622,6 +625,8 @@ export function makeTaskState(
     replacementEvents: sharedEmptyMap,
     sessionInfo: null,
     model: null,
+    mcpStatus: null,
+    mcpRowWrites: new Map(),
     agent_session_id: "",
     sessionStatus: null,
     compactOutputChars: null,

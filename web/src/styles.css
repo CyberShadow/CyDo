@@ -3713,6 +3713,81 @@ dialog.modal::backdrop {
   padding: 1px 0;
 }
 
+/* MCP server list: name | status (+ errors) | actions, aligned across rows */
+.mcp-server-header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.init-detail-list.mcp-server-list {
+  display: grid;
+  inline-size: fit-content;
+  grid-template-columns:
+    minmax(min-content, max-content)
+    minmax(min-content, 1fr) max-content max-content;
+  gap: 8px 8px;
+  align-items: baseline;
+  margin: 6px 0 8px 16px;
+  overflow-wrap: anywhere;
+}
+
+.mcp-server-list li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: baseline;
+  padding: 0;
+}
+
+.mcp-server-state {
+  max-inline-size: 32em;
+}
+
+.mcp-server-state-label {
+  white-space: nowrap;
+}
+
+.mcp-server-header .btn-background,
+.mcp-server-list .btn-background {
+  margin-left: 0;
+}
+
+.mcp-server-reconnect {
+  grid-column: 3;
+}
+
+.mcp-server-toggle {
+  grid-column: 4;
+}
+
+@container task-panel (width < 32rem) {
+  .init-detail-list.mcp-server-list {
+    inline-size: auto;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mcp-server-reconnect,
+  .mcp-server-toggle {
+    grid-row: 2;
+    justify-self: start;
+  }
+
+  .mcp-server-reconnect {
+    grid-column: 1;
+  }
+
+  .mcp-server-toggle {
+    grid-column: 2;
+  }
+}
+
+.mcp-server-list ~ p,
+.mcp-server-list ~ details {
+  margin-top: 8px;
+}
+
 /* Compact boundary message */
 .compact-boundary-message {
   background: rgba(160, 144, 176, 0.06);

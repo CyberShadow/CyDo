@@ -342,6 +342,34 @@ export class Connection {
     this.send({ type: "request_task_prompts", tid, content });
   }
 
+  requestMcpStatus(tid: number, correlation_id: string) {
+    return this.send({ type: "request_mcp_status", tid, correlation_id });
+  }
+
+  mcpReconnect(tid: number, mcp_server: string, correlation_id: string) {
+    return this.send({
+      type: "mcp_reconnect",
+      tid,
+      mcp_server,
+      correlation_id,
+    });
+  }
+
+  mcpToggle(
+    tid: number,
+    mcp_server: string,
+    enabled: boolean,
+    correlation_id: string,
+  ) {
+    return this.send({
+      type: "mcp_toggle",
+      tid,
+      mcp_server,
+      enabled,
+      correlation_id,
+    });
+  }
+
   requestTaskSettings(tid: number) {
     this.send({ type: "request_task_settings", tid });
   }

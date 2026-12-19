@@ -37,6 +37,7 @@ import cydo.server.task_settings : TaskSettings, TaskSettingsHost;
 import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorkspaceReason,
 	taskCreationRefusal, unresolvedProjectRefusal;
 import cydo.server.session_steering;
+import cydo.server.session_mcp : SessionMcp, SessionMcpHost;
 import cydo.server.history_lineage : HistoryLineage, HistoryLineageHost;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
@@ -166,6 +167,7 @@ class App
 	package(cydo.server) HistoryLineage historyLineage;
 	package(cydo.server) DraftSync draftSync;
 	package(cydo.server) TaskSettings taskSettings;
+	private SessionMcp sessionMcp;
 	package(cydo.server) TaskPrompts taskPrompts;
 	package(cydo.server) TaskCreation taskCreation;
 	package(cydo.server) SessionSteering sessionSteering;
@@ -859,6 +861,9 @@ class App
 			shuttingDown: () => shuttingDown,
 		));
 		initializeDerivedTextJobs();
+		sessionMcp = new SessionMcp(SessionMcpHost(&lookupTask, tid => taskSessionRunner.writableSession(tid),
+			&sessionForTask, tid => taskSessionRunner.sessionEnding(tid), (tid, data) => clientHub.sendToSubscribed(tid, data),
+			(ws, json, error) => clientHub.finishTaskWrite(ws, json, error, asynchronous: true), &clientHub.reply));
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 			attachExtensionDialogs: &workflowTools.attachExtensionDialogs,
 			pauseAvailabilityChanged: &schedulePauseAvailability,
@@ -909,6 +914,7 @@ class App
 			releaseResourceRuns: &taskResources.releaseRuns,
 			appendResourceEvent: &historyPipeline.appendLive,
 			resourceOwnerBindingChanged: &taskResources.refreshOwnerHistory,
+			mcpStatusChanged: &sessionMcp.statusChanged,
 			appendTaskDiagnostic: (int tid, string subject, string body) {
 				historyPipeline.appendTaskDiagnostic(tid, subject, body);
 			},
@@ -1551,7 +1557,8 @@ class App
 					if (json.correlation_id.length &&
 						(json.type == WsRequestType.set_draft || json.type == WsRequestType.remove_draft_images
 							|| json.type == WsRequestType.set_ask_user_draft || json.type == WsRequestType.set_permission_draft
-							|| json.type == WsRequestType.resume || settingWrite))
+							|| json.type == WsRequestType.resume || settingWrite || json.type == WsRequestType.request_mcp_status
+							|| json.type == WsRequestType.mcp_reconnect || json.type == WsRequestType.mcp_toggle))
 						return clientHub.finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
 					auto reply = json.type == WsRequestType.undo_task
 						? MutationReplySocket.forUndo((Data data) => clientHub.reply(ws, data), json)
@@ -1571,6 +1578,9 @@ class App
 				return;
 		switch (json.type)
 		{
+			case WsRequestType.request_mcp_status, WsRequestType.mcp_reconnect, WsRequestType.mcp_toggle:
+				sessionMcp.handle(ws, json);
+				break;
 			case WsRequestType.pause, WsRequestType.unpause:
 				auto reason = task is null ? "Task does not exist"
 					: json.type == WsRequestType.pause ? taskSessionRunner.pauseTask(json.tid)
@@ -1877,7 +1887,7 @@ class App
 		auto td = tid in tasks;
 		assert(td !is null, format!"Task state requested for missing task %d"(tid));
 
-		auto state = TaskStateMessage(tid: tid);
+		auto state = TaskStateMessage(tid: tid, mcp_status: td.mcpStatus);
 		if (td.livePermissionMode.length)
 			state.permission_mode = td.livePermissionMode;
 		if (td.processing && td.hasLastSessionStatus)

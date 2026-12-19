@@ -123,6 +123,7 @@ const tid = 1;
 const lineage = { epoch: "0123456789abcdef0123456789abcdef", generation: 1 };
 const snapshot = {
   type: "task_state",
+  mcp_status: null,
   tid,
   session_status: null,
   session_status_ts: null,

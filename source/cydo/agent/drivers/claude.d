@@ -34,7 +34,7 @@ import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsag
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, interactiveLaunch;
-import cydo.agent.session : ResourceSessionCallbacks, AgentSession, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
+import cydo.agent.session : ResourceSessionCallbacks, AgentSession, McpStatusSession, McpStatusReply, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
 	PermissionPromptSession, SubmissionHistoryCancelled, ToolPermissionRequest, betweenTurnsRejection, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -115,6 +115,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		caps.edit_raw_event = true;
 		caps.unsend = true;
 		caps.file_revert = true;
+		caps.mcp_status = caps.mcp_reconnect = caps.mcp_toggle = state.ownerAlive;
 		return caps;
 	}
 	override @property NativeHistoryRule nativeHistoryRule()
@@ -2602,8 +2603,10 @@ class ClaudeRewindUnconfirmed : Exception
 }
 
 /// Claude Code session using stream-json protocol.
-class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
+class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSession
 {
+	private string togglePersistence_;
+	private void delegate() mcpStatusChanged_;
 	private string lastRequestedEffort_;
 	private AgentProcess process;
 	private string nativeSessionId_;
@@ -2901,6 +2904,12 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		executablePath_ = executablePath;
 		agentName_ = config.agentName;
 		historyPathRegistrar_ = historyPathRegistrar;
+		import std.path : buildPath;
+		const profile = launch.nativeHistoryProfile;
+		auto stateRoot = profile.rootFromEnv ? profile.root : dirName(profile.root);
+		togglePersistence_ = "Enable/Disable is saved in " ~ buildPath(stateRoot, ".claude.json")
+			~ " for " ~ launch.workDir ~ " (projects → disabledMcpServers) and applies to every "
+			~ "Claude Code session started in this directory, including the Claude CLI.";
 		lastRequestedEffort_ = config.effort;
 		resumeSessionId_ = resumeSessionId;
 
@@ -3056,6 +3065,33 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 						throw new PlanUsageSourceClosed(error.msg);
 					throw error;
 				});
+	}
+
+	@property string reservedMcpServerName() { return claudeReservedMcpServerName; }
+	@property string mcpTogglePersistence() { return togglePersistence_; }
+	@property void onMcpStatusChanged(void delegate() callback) { mcpStatusChanged_ = callback; }
+
+	Promise!McpStatusReply mcpStatus()
+	{
+		static struct Request { string subtype; }
+		return initialized_.then(() => sendControlRequest(Request("mcp_status"), null))
+			.then((JSONFragment response) => parseClaudeMcpStatus(response));
+	}
+
+	Promise!void mcpReconnect(string name)
+	{
+		assert(name != reservedMcpServerName);
+		static struct Request { string subtype, serverName; }
+		return initialized_.then(() => sendControlRequest(Request("mcp_reconnect", name), null))
+			.then((JSONFragment) {});
+	}
+
+	Promise!void mcpToggle(string name, bool enabled)
+	{
+		assert(name != reservedMcpServerName);
+		static struct Request { string subtype, serverName; bool enabled; }
+		return initialized_.then(() => sendControlRequest(Request("mcp_toggle", name, enabled), null))
+			.then((JSONFragment) {});
 	}
 
 	private enum preToolUseCallbackId = "cydo-permission-policy";
@@ -4074,7 +4110,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		}
 		else
 		{
-			auto error = new Exception(awaiting.refusal ~ ": " ~ answer.error);
+			auto error = new Exception(awaiting.refusal is null ? answer.error : awaiting.refusal ~ ": " ~ answer.error);
 			if (initializes)
 				recordInitializeRefusal(error);
 			awaiting.promise.reject(error);
@@ -4275,6 +4311,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				settleStartupEnding();
 			resolveRewindSupport(init.claude_code_version);
 			emitEvent(TranslatedEvent(translateSessionInit(rawLine, agentName_), rawLine));
+			if (mcpStatusChanged_ !is null)
+				mcpStatusChanged_();
 			emitPluginDiagnostics(init.plugin_errors, lastPluginErrors_, "Plugin errors", rawLine);
 			emitPluginDiagnostics(init.plugin_warnings, lastPluginWarnings_, "Plugin warnings", rawLine);
 			const wasReady = pauseReady;
@@ -10826,11 +10864,14 @@ private struct PluginDiagnostic
 	@JSONOptional string path;
 }
 
+private enum claudeReservedMcpServerName = "cydo";
+
 @JSONPartial private struct ClaudeMcpServer
 {
 	string name;
 	string status;
 	@JSONOptional string source;
+	@JSONOptional @JSONName("scope") string scope_;
 	@JSONOptional string error;
 }
 
@@ -10847,7 +10888,17 @@ private McpServerStatus normalizeClaudeMcpServer(ClaudeMcpServer server)
 		default: state = McpServerState.unknown; break;
 	}
 	return McpServerStatus(name: server.name, state: state, native_status: server.status,
-		error: server.error, reserved: server.name == "cydo", scope_: server.source);
+		error: server.error, reserved: server.name == claudeReservedMcpServerName,
+		scope_: server.source.length ? server.source : server.scope_);
+}
+
+private McpStatusReply parseClaudeMcpStatus(JSONFragment response)
+{
+	import std.algorithm.iteration : map;
+	import std.array : array;
+	@JSONPartial static struct Reply { ClaudeMcpServer[] mcpServers; }
+	auto rows = jsonParse!Reply(response.json).mcpServers;
+	return McpStatusReply(rows.map!normalizeClaudeMcpServer.array, response);
 }
 
 @JSONPartial private struct InitProbe
@@ -10870,7 +10921,7 @@ private string claudeMcpStartupFailure(InitProbe init)
 			~ init.mcp_server_errors.map!(error => error.name ~ " (" ~ error.type ~ "): " ~ error.message).join("; ");
 
 	foreach (server; init.mcp_servers)
-		if (server.name == "cydo" && server.status == "failed")
+		if (server.name == claudeReservedMcpServerName && server.status == "failed")
 			return "Claude reported that the CyDo MCP server failed to connect.";
 	return null;
 }
@@ -15548,4 +15599,120 @@ unittest
 
 	import std.array : join;
 	assert(!failures.length, failures.join("\n"));
+}
+
+@("Claude MCP status maps captured inventories and preserves the native response")
+unittest
+{
+	@JSONPartial static struct Response { JSONFragment response; }
+	@JSONPartial static struct Frame { Response response; }
+
+	// The startup-0 control_response from each spike log, excluding the timing wrapper.
+	enum defaultFrame = `{"type": "control_response", "response": {"subtype": "success", "request_id": "startup-0", "response": {"mcpServers": [{"name": "cydo", "status": "connected", "serverInfo": {"name": "mcpfixture", "version": "1"}, "config": {"type": "stdio", "command": "/home/vladimir/.nix-profile/bin/node", "args": ["/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "dynamic", "source": "dynamic", "tools": [{"name": "structured_note", "annotations": {}}]}, {"name": "user-only", "status": "connected", "serverInfo": {"name": "mcpfixture", "version": "1"}, "config": {"type": "stdio", "command": "/home/vladimir/.nix-profile/bin/node", "args": ["/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "user", "source": "user", "tools": [{"name": "structured_note", "annotations": {}}]}, {"name": "healthy", "status": "pending", "config": {"type": "stdio", "command": "/home/vladimir/.nix-profile/bin/node", "args": ["/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "project", "source": "project"}, {"name": "failure", "status": "failed", "error": "Connection closed", "config": {"type": "stdio", "command": "/bin/sh", "args": ["-c", "test -f \"$1\" || exit 1; sleep 0.3; exec \"$2\" \"$3\"", "fixture", "/tmp/cydo-task-68962/claude-mcp-izshshtm/default/recover", "/home/vladimir/.nix-profile/bin/node", "/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "project", "source": "project"}, {"name": "death", "status": "pending", "config": {"type": "stdio", "command": "/bin/sh", "args": ["-c", "printf \"%s\" \"$$\" > \"$1\"; sleep 0.45; exec \"$2\" \"$3\"", "fixture", "/tmp/cydo-task-68962/claude-mcp-izshshtm/default/mcp.pid", "/home/vladimir/.nix-profile/bin/node", "/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "project", "source": "project"}, {"name": "disabled", "status": "disabled", "config": {"type": "stdio", "command": "/home/vladimir/.nix-profile/bin/node", "args": ["/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "project", "source": "project"}, {"name": "auth", "status": "pending", "config": {"type": "http", "url": "http://127.0.0.1:35419/mcp", "headers": {"X-Fixture": "fake-header"}}, "transport": "http", "urlHost": "127.0.0.1:35419", "scope": "project", "source": "project"}]}}}`;
+	enum extraFrame = `{"type": "control_response", "response": {"subtype": "success", "request_id": "startup-0", "response": {"mcpServers": [{"name": "cydo", "status": "connected", "serverInfo": {"name": "mcpfixture", "version": "1"}, "config": {"type": "stdio", "command": "/home/vladimir/.nix-profile/bin/node", "args": ["/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "dynamic", "source": "dynamic", "tools": [{"name": "structured_note", "annotations": {}}]}, {"name": "user-only", "status": "connected", "serverInfo": {"name": "mcpfixture", "version": "1"}, "config": {"type": "stdio", "command": "/home/vladimir/.nix-profile/bin/node", "args": ["/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "user", "source": "user", "tools": [{"name": "structured_note", "annotations": {}}]}, {"name": "healthy", "status": "connected", "serverInfo": {"name": "mcpfixture", "version": "1"}, "config": {"type": "stdio", "command": "/home/vladimir/.nix-profile/bin/node", "args": ["/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "project", "source": "project", "tools": [{"name": "structured_note", "annotations": {}}]}, {"name": "failure", "status": "failed", "error": "Connection closed", "config": {"type": "stdio", "command": "/bin/sh", "args": ["-c", "test -f \"$1\" || exit 1; sleep 0.3; exec \"$2\" \"$3\"", "fixture", "/tmp/cydo-task-68962/claude-mcp-up8zidql/extra/recover", "/home/vladimir/.nix-profile/bin/node", "/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "project", "source": "project"}, {"name": "death", "status": "pending", "config": {"type": "stdio", "command": "/bin/sh", "args": ["-c", "printf \"%s\" \"$$\" > \"$1\"; sleep 0.45; exec \"$2\" \"$3\"", "fixture", "/tmp/cydo-task-68962/claude-mcp-up8zidql/extra/mcp.pid", "/home/vladimir/.nix-profile/bin/node", "/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "project", "source": "project"}, {"name": "disabled", "status": "disabled", "config": {"type": "stdio", "command": "/home/vladimir/.nix-profile/bin/node", "args": ["/mnt/2020-nvme-2t-raid/@fastscratch/vladimir/moved/home/vladimir/work/.cydo/tasks/68962/worktree/tests/third-party-mcp-fixture.mjs"]}, "transport": "stdio", "scope": "project", "source": "project"}, {"name": "auth", "status": "needs-auth", "config": {"type": "http", "url": "http://127.0.0.1:46033/mcp", "headers": {"X-Fixture": "fake-header"}}, "transport": "http", "urlHost": "127.0.0.1:46033", "scope": "project", "source": "project"}]}}}`;
+
+	alias S = McpServerState;
+	foreach (i, raw; [defaultFrame, extraFrame])
+	{
+		auto response = jsonParse!Frame(raw).response.response;
+		auto reply = parseClaudeMcpStatus(response);
+		const expected = i == 0
+			? [S.connected, S.connected, S.pending, S.failed, S.pending, S.disabled, S.pending]
+			: [S.connected, S.connected, S.connected, S.failed, S.pending, S.disabled, S.needs_auth];
+		const names = ["cydo", "user-only", "healthy", "failure", "death", "disabled", "auth"];
+		assert(reply.source.json == response.json);
+		assert(reply.servers.length == names.length);
+		foreach (j, row; reply.servers)
+		{
+			assert(row.name == names[j] && row.state == expected[j]);
+			assert(row.native_status == (row.state == S.needs_auth ? "needs-auth" : cast(string) row.state));
+			assert(row.reserved == (j == 0));
+			assert(row.error == (row.state == S.failed ? "Connection closed" : null));
+			assert(row.scope_ == (j == 0 ? "dynamic" : j == 1 ? "user" : "project"));
+		}
+	}
+}
+
+@("Claude MCP status preserves an unrecognized native state")
+unittest
+{
+	auto reply = parseClaudeMcpStatus(JSONFragment(
+		`{"mcpServers":[{"name":"fixture","status":"unrecognized"}]}`));
+	assert(reply.servers.length == 1);
+	assert(reply.servers[0].state == McpServerState.unknown);
+	assert(reply.servers[0].native_status == "unrecognized");
+}
+
+@("Only live Claude init invalidates MCP status")
+unittest
+{
+	enum initFrame = `{"type":"system","subtype":"init","cwd":"/project","session_id":"00000000-0000-4000-8000-000000000042","claude_code_version":"2.1.348","model":"test-model","mcp_servers":[{"name":"cydo","status":"connected","source":"dynamic"}]}`;
+	auto session = new ClaudeCodeSession("cat", wrapperPrefix: ["sh", "-c", "exec cat >/dev/null"]);
+	scope (exit) endAndAwaitExit(session);
+	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
+
+	SessionInitEvent[] liveInits;
+	size_t invalidations;
+	session.onOutput = (TranslatedEvent event) {
+		@JSONPartial static struct Probe { string type; }
+		if (jsonParse!Probe(event.translated).type == "session/init")
+			liveInits ~= jsonParse!SessionInitEvent(event.translated);
+	};
+	session.onMcpStatusChanged = () {
+		assert(liveInits.length == 1);
+		++invalidations;
+	};
+
+	auto replay = translateClaudeHistoryEvent(initFrame);
+	assert(replay.length == 1);
+	auto replayInit = jsonParse!SessionInitEvent(replay[0].translated);
+	assert(replayInit.mcp_servers.length == 1 && replayInit.mcp_servers[0].reserved);
+	assert(invalidations == 0 && liveInits.length == 0);
+
+	session.translateLiveLine(initFrame);
+	assert(invalidations == 1 && liveInits.length == 1);
+	assert(liveInits[0].mcp_servers == replayInit.mcp_servers);
+}
+
+@("Claude MCP actions send native requests and preserve native refusal text")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.file : readText;
+	import std.path : buildPath;
+	import std.string : splitLines;
+
+	auto scratch = TestDir("cl");
+	auto transcript = buildPath(scratch.path, "stdin.jsonl");
+	auto session = new ClaudeCodeSession("cat",
+		wrapperPrefix: ["sh", "-c", "exec cat > \"$1\"", "record-stdin", transcript]);
+	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
+
+	bool reconnected;
+	session.mcpReconnect("auth").then(() { reconnected = true; }).ignoreResult();
+	drainNextTicks();
+	auto reconnectId = pendingTestControlRequestId(session);
+	assert(!reconnected);
+	answerUsageTestRequest(session, `"subtype":"success"`);
+	assert(reconnected);
+
+	string refusal;
+	session.mcpToggle("auth", true).then(() { assert(false, "Expected native refusal"); },
+		(Exception error) { refusal = error.msg; }).ignoreResult();
+	drainNextTicks();
+	auto toggleId = pendingTestControlRequestId(session);
+	answerUsageTestRequest(session, `"subtype":"error","error":"Server status: needs-auth"`);
+	assert(refusal == "Server status: needs-auth");
+
+	session.end(EndMode.finishTurn);
+	socketManager.loop();
+	auto input = readText(transcript);
+	auto sent = input.splitLines();
+	assert(sent.length == 4, input);
+	assert(parseJSON(sent[0])["request"]["subtype"].str == "initialize");
+	assert(parseJSON(sent[1])["request"]["subtype"].str == "get_context_usage");
+	auto envelope = (string id, string request) => parseJSON(
+		`{"type":"control_request","request_id":` ~ toJson(id) ~ `,"request":` ~ request ~ `}`);
+	assert(parseJSON(sent[2]) == envelope(reconnectId, `{"subtype":"mcp_reconnect","serverName":"auth"}`));
+	assert(parseJSON(sent[3]) == envelope(toggleId, `{"subtype":"mcp_toggle","serverName":"auth","enabled":true}`));
 }

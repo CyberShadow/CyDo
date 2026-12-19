@@ -2947,6 +2947,9 @@ unittest
 		"set_archived": A.manage, "set_task_title": A.manage, "dismiss_attention": A.manage,
 		"delete_task": A.manage, "promote_task": A.promote,
 		"background_tool_call": A.background_tool_call,
+		"request_mcp_status": A.mcp_status,
+		"mcp_reconnect": A.mcp_reconnect,
+		"mcp_toggle": A.mcp_toggle,
 	];
 	// Compact shares the live history operation between its projection and handler.
 	string[] globals = ["create_task", "request_history", "unsubscribe_history", "recall_outbox_item", "compact_task", "pause", "unpause",
@@ -2987,6 +2990,7 @@ unittest
 	enum common = [A.send, A.interrupt, A.stop, A.resume, A.fork, A.undo,
 		A.draft, A.configure, A.respond, A.approve_retry, A.manage, A.ask_target, A.background_tool_call];
 	enum claudeExtra = [A.edit_message, A.edit_raw_event, A.unsend];
+	enum claudeLive = [A.mcp_status, A.mcp_reconnect, A.mcp_toggle];
 	enum fallback = [A.manage, A.configure];
 
 	void verify(AgentDriver driver, Mapping mapping, Alias change)
@@ -3120,13 +3124,24 @@ unittest
 		Agent displayed;
 		auto caps = app.currentTaskCapabilities(*task, &displayed);
 		assert(displayed is (available ? configured : null), cell);
+		if (driver == AgentDriver.claude && mapping == Mapping.idle && change == Alias.available)
+		{
+			assert(caps.mcp_status && caps.mcp_reconnect && caps.mcp_toggle);
+			task.paused = true;
+			const paused = app.currentTaskCapabilities(*task);
+			assert(paused.actions_paused && !paused.mcp_status
+				&& !paused.mcp_reconnect && !paused.mcp_toggle);
+			task.paused = false;
+		}
 		static foreach (name; __traits(allMembers, TaskAction))
 		{{
 			enum action = __traits(getMember, A, name);
 			auto decision = admission.decide(action);
 			auto context = cell ~ " / " ~ name;
 			auto supported = effective is null ? fallback.canFind(action)
-				: common.canFind(action) || (effectiveDriver == AgentDriver.claude && claudeExtra.canFind(action));
+				: common.canFind(action) || (effectiveDriver == AgentDriver.claude
+					&& (claudeExtra.canFind(action)
+						|| (mapped && session.alive && claudeLive.canFind(action))));
 			Nullable!K refusal;
 			string reason;
 			if (!supported && (effective !is null || !family.canFind(action)))
@@ -3264,7 +3279,8 @@ unittest
 				bool found;
 				auto correlatedWrite = action == A.draft || action == A.configure || command == "resume"
 					|| command == "set_task_title" || command == "set_ask_user_draft"
-					|| command == "set_permission_draft" || command == "seal_draft";
+					|| command == "set_permission_draft" || command == "seal_draft"
+					|| claudeLive.canFind(action);
 				foreach (payload; fixture.socket.sent)
 				{
 					switch (jsonParse!TestPublicationProbe(payload).type)

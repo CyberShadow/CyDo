@@ -3231,6 +3231,7 @@ describe("task event batches", () => {
             ...operations,
             compact: { ...operations.compact, ready: false },
           },
+          mcp_status: null,
           agent_dialog: kind === "dialog" ? dialog : null,
           ask_user_question: kind === "question" ? ask : null,
           permission_prompt: kind === "permission" ? permission : null,

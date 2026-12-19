@@ -34,6 +34,8 @@ export const taskStateFieldClasses = {
   sessionInfo: "history",
   model: "history",
   sessionStatus: "snapshot",
+  mcpStatus: "snapshot",
+  mcpRowWrites: "connection",
   livePermissionMode: "snapshot",
   compactOutputChars: "snapshot",
   turnWorking: "snapshot",
