@@ -20,6 +20,7 @@ harnessTest(
   async ({ client, agentType, backend }) => {
     const marker = join(backend.wsDir, ".worktree-gate-entered");
     const release = join(backend.wsDir, ".worktree-gate-release");
+    const replacementRelease = join(backend.wsDir, ".replacement-release");
     const gitDir = execFileSync(
       "git",
       ["-C", backend.wsDir, "rev-parse", "--absolute-git-dir"],
@@ -98,7 +99,8 @@ test -f "${release}"
         );
       });
 
-      const command = "sleep 12";
+      // Keep the replacement turn open until the registration assertions finish.
+      const command = `while [ ! -f '${replacementRelease}' ]; do sleep 0.1; done`;
       client.sendMessage(tid, `run command ${command}`);
       const [replacementTool] = await client.waitFor(
         "replacement shell command is running",
@@ -107,7 +109,7 @@ test -f "${release}"
             ([, block]) =>
               block.type === "tool_use" &&
               !block.result &&
-              JSON.stringify(block.input)?.includes(command),
+              JSON.stringify(block.input)?.includes(replacementRelease),
           ),
       );
       assert.equal(status(), "active");
@@ -141,6 +143,7 @@ test -f "${release}"
       );
       assert.deepEqual(results(), []);
 
+      writeFileSync(replacementRelease, "");
       const result = await client.waitForOne(
         "Sub-task results",
         results,
@@ -168,6 +171,7 @@ test -f "${release}"
         () => dependencies().length === 0,
       );
     } finally {
+      writeFileSync(replacementRelease, "");
       writeFileSync(release, "");
     }
   },
