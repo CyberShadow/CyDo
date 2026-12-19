@@ -3298,6 +3298,24 @@ export function useTaskManager(
       setSignedOut(true);
     };
 
+    conn.onConnectionDelayed = (delayed) => {
+      setLocalNotices((prev) => {
+        if (delayed)
+          return {
+            ...prev,
+            connection_delayed: {
+              level: "warning",
+              description:
+                "Your browser is delaying the connection after earlier failures.",
+              impact: "Close other CyDo tabs or restart the browser.",
+            },
+          };
+        if (!("connection_delayed" in prev)) return prev;
+        const { connection_delayed: _, ...rest } = prev;
+        return rest;
+      });
+    };
+
     conn.onProtocolMismatch = (serverBuildId) => {
       const action = classifyProtocolMismatch(
         localBuildId,

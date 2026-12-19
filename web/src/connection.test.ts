@@ -7,7 +7,9 @@ import {
 } from "./generated/protocol";
 
 class MockWebSocket {
+  static CONNECTING = 0;
   static OPEN = 1;
+  static CLOSED = 3;
   static instances: MockWebSocket[] = [];
 
   binaryType: BinaryType = "blob";
@@ -33,10 +35,12 @@ class MockWebSocket {
   }
 
   emitOpen() {
+    this.readyState = MockWebSocket.OPEN;
     this.onopen?.call(this as unknown as WebSocket, new Event("open"));
   }
 
   emitClose() {
+    this.readyState = MockWebSocket.CLOSED;
     return this.onclose?.call(this as unknown as WebSocket, {} as CloseEvent);
   }
 
@@ -189,6 +193,107 @@ describe("Connection client behavior", () => {
     expect(url.pathname).toBe("/_/ws");
     expect(url.searchParams.get("build_id")).toBe("build+branch & revision");
     conn.disconnect();
+  });
+
+  describe("WebSocket delay detection", () => {
+    let conn: Connection;
+    let socket: MockWebSocket;
+    let onDelayed: ReturnType<typeof vi.fn<(delayed: boolean) => void>>;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.stubGlobal("crypto", {
+        getRandomValues: crypto.getRandomValues.bind(crypto),
+      });
+      conn = new Connection();
+      onDelayed = vi.fn<(delayed: boolean) => void>();
+      conn.onConnectionDelayed = onDelayed;
+      conn.connect();
+      socket = MockWebSocket.instances[0]!;
+      socket.readyState = MockWebSocket.CONNECTING;
+    });
+
+    afterEach(() => {
+      conn.disconnect();
+    });
+
+    const unseen = { status: 200, json: () => ({ seen: false }) };
+
+    it("generates a fresh attempt ID without secure-context APIs", () => {
+      const first = new URL(socket.url).searchParams.get("attempt");
+      conn.connect();
+      const second = new URL(MockWebSocket.instances[1]!.url).searchParams.get(
+        "attempt",
+      );
+      expect(first).toMatch(/^[a-f0-9]{32}$/);
+      expect(second).toMatch(/^[a-f0-9]{32}$/);
+      expect(second).not.toBe(first);
+    });
+
+    it.each(["open", "close", "disconnect"] as const)(
+      "reports an unseen attempt once and clears it on %s",
+      async (action) => {
+        vi.mocked(fetch).mockResolvedValueOnce(unseen as unknown as Response);
+        await vi.advanceTimersByTimeAsync(2999);
+        expect(fetch).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        const attempt = new URL(socket.url).searchParams.get("attempt");
+        expect(fetch).toHaveBeenCalledExactlyOnceWith(
+          `/_/api/websocket-attempt?attempt=${attempt}`,
+          { cache: "no-store" },
+        );
+        expect(onDelayed).toHaveBeenCalledExactlyOnceWith(true);
+        if (action === "open") socket.emitOpen();
+        else if (action === "close") await socket.emitClose();
+        else conn.disconnect();
+        expect(onDelayed.mock.calls).toEqual([[true], [false]]);
+      },
+    );
+
+    it.each([
+      [
+        "the server saw the attempt",
+        { status: 200, json: () => ({ seen: true }) },
+      ],
+      ["the probe returned 401", { status: 401 }],
+      ["the probe failed", null],
+    ])("leaves Connecting… in place when %s", async (_reason, response) => {
+      const onSessionEnded = vi.fn();
+      conn.onSessionEnded = onSessionEnded;
+      if (response)
+        vi.mocked(fetch).mockResolvedValueOnce(response as Response);
+      else vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"));
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(onDelayed).not.toHaveBeenCalled();
+      expect(onSessionEnded).not.toHaveBeenCalled();
+    });
+
+    it.each(["open", "disconnect"] as const)(
+      "cancels the delay probe on %s before the timer expires",
+      async (action) => {
+        if (action === "open") socket.emitOpen();
+        else conn.disconnect();
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(fetch).not.toHaveBeenCalled();
+        expect(onDelayed).not.toHaveBeenCalled();
+      },
+    );
+
+    it("ignores an unseen result when the socket opened during the probe", async () => {
+      let resolve!: (response: Response) => void;
+      vi.mocked(fetch).mockReturnValueOnce(
+        new Promise<Response>((complete) => {
+          resolve = complete;
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      socket.emitOpen();
+      resolve(unseen as unknown as Response);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onDelayed).not.toHaveBeenCalled();
+    });
   });
 
   it("sends an agent name only for an explicit create choice", () => {

@@ -3528,6 +3528,29 @@ describe("missing numeric tasks", () => {
     expectPlaceholderFrame(renderToString(h(App, {})), "connecting");
   });
 
+  it("explains a delayed connection in the overlay", () => {
+    state.connected = false;
+    state.connectionStatus = "connecting";
+    state.tasksLoaded = false;
+    state.localNotices = {
+      connection_delayed: {
+        level: "warning",
+        description:
+          "Your browser is delaying the connection after earlier failures.",
+        impact: "Close other CyDo tabs or restart the browser.",
+      },
+    };
+
+    const html = renderToString(h(App, {}));
+
+    expect(html).toContain('class="connection-overlay"');
+    expect(html).toContain(
+      "Your browser is delaying the connection after earlier failures.",
+    );
+    expect(html).toContain("Close other CyDo tabs or restart the browser.");
+    expect(html).not.toContain("Connecting…");
+  });
+
   it.each([null, String(tid)])(
     "shows the protocol mismatch reload action while connecting on route %s",
     (activeTaskId) => {
@@ -3536,6 +3559,12 @@ describe("missing numeric tasks", () => {
       state.connectionStatus = "connecting";
       state.tasksLoaded = false;
       state.localNotices = {
+        connection_delayed: {
+          level: "warning",
+          description:
+            "Your browser is delaying the connection after earlier failures.",
+          impact: "Close other CyDo tabs or restart the browser.",
+        },
         protocol_mismatch: {
           level: "alert",
           description: "Reloading did not load a matching UI.",
@@ -3549,6 +3578,7 @@ describe("missing numeric tasks", () => {
 
       expect(html).toContain('class="connection-overlay"');
       expect(html).toContain("Reloading did not load a matching UI.");
+      expect(html).not.toContain("Your browser is delaying the connection");
       expect(html).toMatch(
         /<button[^>]*notice-action-button[^>]*>Reload<\/button>/,
       );

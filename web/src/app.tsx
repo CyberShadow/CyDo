@@ -472,7 +472,10 @@ function AppContent() {
       delete window.__cydoE2e?.undo;
     };
   }, [fork, undo]);
-  const connectionNotice = localNotices.protocol_mismatch;
+  const connectionNoticeKey = localNotices.protocol_mismatch
+    ? "protocol_mismatch"
+    : "connection_delayed";
+  const connectionNotice = localNotices[connectionNoticeKey];
   const mergedNotices = useMemo(
     () => ({ ...notices, ...localNotices }),
     [notices, localNotices],
@@ -495,7 +498,7 @@ function AppContent() {
           </a>
         </main>
       ) : connectionNotice ? (
-        <NoticeBar notices={{ protocol_mismatch: connectionNotice }} />
+        <NoticeBar notices={{ [connectionNoticeKey]: connectionNotice }} />
       ) : (
         <span>Connecting…</span>
       )}

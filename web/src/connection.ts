@@ -19,6 +19,7 @@ import type {
   WsRequest,
   WsMessage,
   PermissionPromptDraft,
+  WebSocketAttemptStatus,
   TaskOverrides,
 } from "./protocol";
 import {
@@ -35,12 +36,16 @@ export type ConnectionStatus = "connecting" | "connected" | "disconnected";
 
 export type { DraftSaveTrigger } from "./protocol";
 
+const WEBSOCKET_DELAY_CHECK_MS = 3000;
+
 export class Connection {
   constructor(private readonly frontendBuildId = "") {}
 
   private status: ConnectionStatus = "connecting";
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private delayCheckTimer: ReturnType<typeof setTimeout> | undefined;
+  private delayed = false;
   private disposed = false;
   private socketGeneration = 0;
   private teardownRawFrameGate: (() => void) | null = null;
@@ -69,6 +74,7 @@ export class Connection {
     | null = null;
   onControlMessage: ((msg: ControlMessage) => void) | null = null;
   onProtocolMismatch: ((serverBuildId: string | null) => void) | null = null;
+  onConnectionDelayed: ((delayed: boolean) => void) | null = null;
   onSessionEnded: (() => void) | null = null;
   onStatusChange: ((status: ConnectionStatus) => void) | null = null;
   onClientError: ((message: string) => void) | null = null;
@@ -90,6 +96,7 @@ export class Connection {
   }
 
   connect() {
+    this.clearDelayCheck();
     this.teardownRawFrameGate?.();
     this.teardownRawFrameGate = null;
     const generation = ++this.socketGeneration;
@@ -101,6 +108,11 @@ export class Connection {
     const focus = parseTaskId(readBrowserRoute().tid);
     if (focus !== null && focus > 0 && focus <= 2_147_483_647)
       url.searchParams.set("focus", String(focus));
+    const attempt = Array.from(
+      crypto.getRandomValues(new Uint8Array(16)),
+      (byte) => byte.toString(16).padStart(2, "0"),
+    ).join("");
+    url.searchParams.set("attempt", attempt);
     const ws = new WebSocket(url.href);
     this.ws = ws;
     this.status = "connecting";
@@ -115,6 +127,30 @@ export class Connection {
     let acceptingRawFrames = true;
     const isCurrent = () =>
       !this.disposed && this.socketGeneration === generation && this.ws === ws;
+    const isConnecting = () =>
+      isCurrent() && ws.readyState === WebSocket.CONNECTING;
+    this.delayCheckTimer = setTimeout(() => {
+      if (!isConnecting()) return;
+      void fetch(`${serverEndpoints.webSocketAttempt}?attempt=${attempt}`, {
+        cache: "no-store",
+      })
+        .then(async (response) =>
+          response.status === 200 && isConnecting()
+            ? ((await response.json()) as WebSocketAttemptStatus)
+            : null,
+        )
+        .catch(() => null)
+        .then((result) => {
+          if (isConnecting() && result?.seen === false) {
+            this.delayed = true;
+            this.onConnectionDelayed?.(true);
+          }
+        });
+    }, WEBSOCKET_DELAY_CHECK_MS);
+    ws.onopen = () => {
+      if (isCurrent()) this.clearDelayCheck();
+    };
+
     const canDispatchRawFrames = () => acceptingRawFrames && isCurrent();
     const cancelGateFrames = () => {
       if (firstAnimationFrame !== null) {
@@ -235,6 +271,7 @@ export class Connection {
     ws.onclose = async () => {
       teardownRawFrameGate();
       if (!isCurrent()) return;
+      this.clearDelayCheck();
       if (this.status === "connected") {
         this.status = "disconnected";
         this.onStatusChange?.(this.status);
@@ -608,8 +645,18 @@ export class Connection {
     }, 2000);
   }
 
+  private clearDelayCheck() {
+    clearTimeout(this.delayCheckTimer);
+    this.delayCheckTimer = undefined;
+    if (this.delayed) {
+      this.delayed = false;
+      this.onConnectionDelayed?.(false);
+    }
+  }
+
   disconnect() {
     this.disposed = true;
+    this.clearDelayCheck();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

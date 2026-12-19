@@ -2,6 +2,7 @@ export const serverPrefix = "/_";
 
 export const serverEndpoints = {
   ws: `${serverPrefix}/ws`,
+  webSocketAttempt: `${serverPrefix}/api/websocket-attempt`,
   preview: `${serverPrefix}/preview`,
   assets: `${serverPrefix}/assets`,
   authLogin: `${serverPrefix}/auth/login`,
