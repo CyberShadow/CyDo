@@ -43,6 +43,49 @@ alias PausedActions = AliasSeq!(TaskAction.send, TaskAction.interrupt,
 	TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.unsend,
 	TaskAction.background_tool_call, TaskAction.approve_retry);
 
+Nullable!TaskAction commandAction(string command)
+{
+	switch (command)
+	{
+	case WsRequestType.seal_draft:
+		return Nullable!TaskAction(TaskAction.send);
+	case WsRequestType.interrupt:
+		return Nullable!TaskAction(TaskAction.interrupt);
+	case WsRequestType.close_stdin:
+		return Nullable!TaskAction(TaskAction.stop);
+	case WsRequestType.resume, WsRequestType.check_condition_wait:
+		return Nullable!TaskAction(TaskAction.resume);
+	case WsRequestType.fork_task:
+		return Nullable!TaskAction(TaskAction.fork);
+	case WsRequestType.undo_task:
+		return Nullable!TaskAction(TaskAction.undo);
+	case WsRequestType.edit_message:
+		return Nullable!TaskAction(TaskAction.edit_message);
+	case WsRequestType.edit_raw_event:
+		return Nullable!TaskAction(TaskAction.edit_raw_event);
+	case WsRequestType.unsend_message:
+		return Nullable!TaskAction(TaskAction.unsend);
+	case WsRequestType.set_draft, WsRequestType.remove_draft_images:
+		return Nullable!TaskAction(TaskAction.draft);
+	case WsRequestType.set_task_type, WsRequestType.set_entry_point, WsRequestType.set_agent_name, WsRequestType.set_task_overrides, WsRequestType.set_draft_selection:
+		return Nullable!TaskAction(TaskAction.configure);
+	case WsRequestType.permission_prompt_response, WsRequestType.permission_prompt_cancel_timeout,
+		WsRequestType.ask_user_response, WsRequestType.agent_dialog_response, WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
+		return Nullable!TaskAction(TaskAction.respond);
+	case WsRequestType.approve_retry:
+		return Nullable!TaskAction(TaskAction.approve_retry);
+	case WsRequestType.set_archived, WsRequestType.set_task_title, WsRequestType.dismiss_attention,
+		WsRequestType.delete_task:
+		return Nullable!TaskAction(TaskAction.manage);
+	case WsRequestType.promote_task:
+		return Nullable!TaskAction(TaskAction.promote);
+	case WsRequestType.background_tool_call:
+		return Nullable!TaskAction(TaskAction.background_tool_call);
+	default:
+		return Nullable!TaskAction.init;
+	}
+}
+
 string taskRefusalReason(const ref TaskActionDecision decision, string command)
 {
 	auto refusal = decision.refusal.get;

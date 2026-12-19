@@ -2953,9 +2953,10 @@ unittest
 		"request_task_settings", "request_task_prompts", "refresh_workspaces", "request_task_types"];
 	// Kill uses the same dedicated predicate as the published Kill capability.
 	string[] separatelyAdmitted = ["kill"];
-	auto source = readText(repositoryTestPath("source/cydo/server/app.d"));
-	string[] commandCases(string signature, string switchHead)
+	import cydo.server.session_steering : commandAction;
+	string[] commandCases(string file, string signature, string switchHead)
 	{
+		auto source = readText(repositoryTestPath("source/cydo/server/" ~ file));
 		auto start = source.indexOf(signature);
 		assert(start >= 0);
 		auto body = source[start .. $];
@@ -2972,14 +2973,14 @@ unittest
 				result ~= value[1];
 		return result.sort().release;
 	}
-	assert(commandCases("static Nullable!TaskAction commandAction", "switch (command)")
+	assert(commandCases("session_steering.d", "Nullable!TaskAction commandAction", "switch (command)")
 		== commands.keys.sort().release);
-	assert(commandCases("void handleWsMessage(", "switch (json.type)")
+	assert(commandCases("app.d", "void handleWsMessage(", "switch (json.type)")
 		== (commands.keys ~ globals ~ separatelyAdmitted).sort().release);
 	foreach (command, action; commands)
-		assert(App.commandAction(command).get == action, command);
+		assert(commandAction(command).get == action, command);
 	foreach (command; globals ~ separatelyAdmitted)
-		assert(App.commandAction(command).isNull, command);
+		assert(commandAction(command).isNull, command);
 
 	enum family = [A.send, A.respond, A.approve_retry, A.ask_target, A.resume, A.unsend,
 		A.background_tool_call, A.fork, A.undo, A.edit_message, A.edit_raw_event];
