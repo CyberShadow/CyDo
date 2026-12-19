@@ -236,19 +236,19 @@ it("rejects row_base on item abandonment", () => {
 });
 
 it.each([
-  [undefined, "Missing history base on cydo/boundary_patch"],
-  [null, "Null history base on cydo/boundary_patch"],
+  [undefined, "Missing history base on cydo/event_patch"],
+  [null, "Null history base on cydo/event_patch"],
   [3, "Invalid history base reference (base)"],
-])("rejects an invalid boundary patch base %s", (base, message) => {
+])("rejects an invalid event patch base %s", (base, message) => {
   const callbacks = handlers();
   expect(() => {
     dispatchServerFrame(
       {
         tid: 1,
         seq: 3,
-        base,
+        ...(base === undefined ? {} : { base }),
         event: {
-          type: "cydo/boundary_patch",
+          type: "cydo/event_patch",
           boundary: null,
           native_uuid_ambiguous: true,
         },

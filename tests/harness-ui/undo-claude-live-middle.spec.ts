@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { TaskUpdatedMessage } from "../../web/src/protocol";
-import { liveBoundaryPatches } from "../lib/history-wire";
+import { liveEventPatches } from "../lib/history-wire";
 import {
   test,
   expect,
@@ -346,7 +346,7 @@ test(
       expect(originals).toHaveLength(1);
       const seq = originals[0].seq;
       expect(typeof seq).toBe("number");
-      const canonicalUserFrames = liveBoundaryPatches(frames).filter(
+      const canonicalUserFrames = liveEventPatches(frames).filter(
         ({ patch, target }) =>
           target === originals[0] &&
           patch.base === seq &&
@@ -510,7 +510,7 @@ test(
 
     const seqToAnchor = new Map<number, string>();
     const conflicts: string[] = [];
-    const anchoredPatches = liveBoundaryPatches(frames).flatMap(
+    const anchoredPatches = liveEventPatches(frames).flatMap(
       ({ patch, target }) => {
         const boundary = patch.event.boundary;
         return boundary ? [{ patch, target, boundary }] : [];

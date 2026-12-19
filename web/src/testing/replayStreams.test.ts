@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { reduceMessage, replaceHistoryBoundary } from "../sessionReducer";
+import { reduceMessage, patchHistoryEvent } from "../sessionReducer";
 import { replayReferenceRecorder } from "./replayReferences";
 import { replayInitialState, replayStream } from "./replayStreams";
 
@@ -369,7 +369,7 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
           break;
         }
         case "boundary":
-          state = replaceHistoryBoundary(state, operation.event, operation.seq);
+          state = patchHistoryEvent(state, operation.event, operation.seq);
           expect(state.replacementEvents.get(operation.seq)).toEqual(
             operation.event,
           );

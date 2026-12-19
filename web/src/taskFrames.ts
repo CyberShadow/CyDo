@@ -31,7 +31,7 @@ import {
   invalidateUndoPreviewIn,
   resolveUserRow,
   reduceMessageIn,
-  replaceHistoryBoundaryIn,
+  patchHistoryEventIn,
 } from "./sessionReducer";
 import { recordStoredSubmission } from "./storedSubmissions";
 import { browserSubmissionNonce } from "./userText";
@@ -730,17 +730,11 @@ export function reduceTaskEventIn(
   const beforeWindow = origin === "beforeWindow";
   if (seq !== undefined)
     task = applyCheckpoint(batch, task, seq, cursor, origin);
-  if (msg.type === "cydo/boundary_patch") {
+  if (msg.type === "cydo/event_patch") {
     const target = refs?.base;
     if (target == null) throw new Error("Boundary patch requires a base");
     if (beforeWindow || target < task.historyWindowStart) return task;
-    return replaceHistoryBoundaryIn(
-      batch,
-      task,
-      msg,
-      target,
-      origin === "live",
-    );
+    return patchHistoryEventIn(batch, task, msg, target, origin === "live");
   }
   const nonce = browserSubmissionNonce(msg);
   if (nonce !== undefined)
@@ -765,13 +759,7 @@ export function reduceTaskEventIn(
         msg.item_type === "user_message" &&
         msg.native_uuid_ambiguous))
   )
-    updated = replaceHistoryBoundaryIn(
-      batch,
-      updated,
-      msg,
-      seq,
-      origin === "live",
-    );
+    updated = patchHistoryEventIn(batch, updated, msg, seq, origin === "live");
   if (
     origin === "live" &&
     (msg.type === "turn/working" ||

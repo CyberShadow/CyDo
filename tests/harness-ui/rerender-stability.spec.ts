@@ -1,4 +1,4 @@
-import { liveBoundaryPatches } from "../lib/history-wire";
+import { liveEventPatches } from "../lib/history-wire";
 import {
   test,
   expect,
@@ -92,7 +92,7 @@ test(
       timeout,
     });
     await expect(async () => {
-      const canonicalFrames = liveBoundaryPatches(frames).filter(
+      const canonicalFrames = liveEventPatches(frames).filter(
         ({ patch, target }) =>
           target?.event?.type === "item/started" &&
           target?.event?.item_type === "user_message" &&
@@ -111,7 +111,7 @@ test(
     await expect(canonicalPrompt).toHaveCount(1, { timeout });
     await expect(async () => {
       const kinds = new Set(
-        liveBoundaryPatches(frames).map(
+        liveEventPatches(frames).map(
           ({ patch }) => patch.event.boundary?.kind,
         ),
       );

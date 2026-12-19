@@ -7,10 +7,12 @@ import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { describe, expect, it } from "vitest";
 import {
   reduceMessage,
-  replaceHistoryBoundary,
+  patchHistoryEvent,
   reduceMessage as reduceStoredMessage,
 } from "./sessionReducer";
 import { makeTaskState, type TaskState } from "./types";
+import { messageBadges } from "./components/MessageBadges";
+import { historyBoundaryOf } from "./historyBoundary";
 import { deriveBandStatus } from "./components/StatusBand";
 import { reduceTaskEvent, reduceUnconfirmedUserMessage } from "./taskFrames";
 import { toolInputView } from "./components/ToolCall";
@@ -735,11 +737,7 @@ describe("history boundary replacement", () => {
       history_boundary: { anchor: "empty-user", kind: "user" as const },
     };
     expect(
-      replaceHistoryBoundary(
-        materialized,
-        replacement,
-        4,
-      ).replacementEvents.get(4),
+      patchHistoryEvent(materialized, replacement, 4).replacementEvents.get(4),
     ).toEqual(replacement);
   });
 
@@ -767,11 +765,7 @@ describe("history boundary replacement", () => {
       history_boundary: { anchor: "empty-user", kind: "user" as const },
     };
     expect(
-      replaceHistoryBoundary(
-        materialized,
-        replacement,
-        4,
-      ).replacementEvents.get(4),
+      patchHistoryEvent(materialized, replacement, 4).replacementEvents.get(4),
     ).toEqual(replacement);
   });
 
@@ -804,7 +798,7 @@ describe("history boundary replacement", () => {
       item_id: "u",
       history_boundary: { anchor: "anchor", kind: "user" as const },
     };
-    const next = replaceHistoryBoundary(state, replacement, 4);
+    const next = patchHistoryEvent(state, replacement, 4);
     expect(next.messages).toBe(state.messages);
     expect(next.messages[0]?.rawSource).toBe(state.messages[0]?.rawSource);
     expect(next.replacementEvents.get(4)).toEqual(replacement);
@@ -828,12 +822,12 @@ describe("history boundary replacement", () => {
         },
       ],
     };
-    const published = replaceHistoryBoundary(
+    const published = patchHistoryEvent(
       state,
       { ...event, history_boundary: { anchor: "prompt", kind: "user" } },
       4,
     );
-    const withdrawn = replaceHistoryBoundary(published, event, 4);
+    const withdrawn = patchHistoryEvent(published, event, 4);
     expect(withdrawn.messages).toBe(state.messages);
     expect(withdrawn.replacementEvents.get(4)).toEqual(event);
   });
@@ -845,7 +839,7 @@ describe("history boundary replacement", () => {
       reduceTaskEvent(
         state,
         {
-          type: "cydo/boundary_patch",
+          type: "cydo/event_patch",
           boundary: { anchor: "prompt", kind: "user" },
           native_uuid_ambiguous: false,
         },
@@ -859,7 +853,7 @@ describe("history boundary replacement", () => {
   it("rejects invalid replacement targets", () => {
     const state = makeState();
     expect(() =>
-      replaceHistoryBoundary(
+      patchHistoryEvent(
         state,
         {
           type: "turn/stop",
@@ -888,7 +882,7 @@ describe("history boundary replacement", () => {
       ],
     };
     expect(() =>
-      replaceHistoryBoundary(
+      patchHistoryEvent(
         state,
         {
           type: "item/started",
@@ -924,7 +918,7 @@ describe("history boundary replacement", () => {
       item_id: "different",
       history_boundary: { anchor: "line:12", kind: "user" as const },
     };
-    expect(() => replaceHistoryBoundary(state, replacement, 4)).toThrow(
+    expect(() => patchHistoryEvent(state, replacement, 4)).toThrow(
       "item identity",
     );
   });
@@ -951,12 +945,140 @@ describe("history boundary replacement", () => {
       uuid: "turn",
       history_boundary: { anchor: "a", kind: "agent_turn" as const },
     };
-    const next = replaceHistoryBoundary(state, replacement, 7);
+    const next = patchHistoryEvent(state, replacement, 7);
     expect(next.messages).toHaveLength(1);
     expect(next.messages[0]?.content).toEqual(state.messages[0]?.content);
     expect(next.messages[0]?.blockIds).toEqual(["b"]);
     expect(next.historyRequests).toEqual(["replace", "replace"]);
   });
+});
+
+describe("compact summary event patches", () => {
+  const seq = 4;
+  const summary = {
+    type: "item/started",
+    item_type: "user_message",
+    item_id: "summary",
+    content: [{ type: "text", text: "Summary of the previous conversation" }],
+    is_synthetic: true,
+  } satisfies ItemStartedEvent;
+  const enrichment = {
+    type: "cydo/event_patch",
+    boundary: null,
+    native_uuid_ambiguous: false,
+    isCompactSummary: true,
+  } as const;
+  const boundary = { kind: "user", anchor: "summary" } as const;
+
+  function summaryState(fields: Partial<ItemStartedEvent> = {}) {
+    return reduceMessage(
+      makeState(),
+      { ...summary, ...fields },
+      seq,
+      undefined,
+      {
+        base: null,
+      },
+    );
+  }
+
+  it("replaces the synthetic badge with a compact summary badge", () => {
+    const initial = summaryState();
+    expect(messageBadges(initial.messages[0]!)).toEqual([
+      { class: "synthetic", label: "synthetic" },
+    ]);
+
+    const patched = patchHistoryEvent(initial, enrichment, seq);
+    expect(patched.messages[0]?.isCompactSummary).toBe(true);
+    expect(patched.replacementEvents.get(seq)).toEqual({
+      ...summary,
+      isCompactSummary: true,
+    });
+    expect(messageBadges(patched.messages[0]!)).toEqual([
+      { class: "compact-summary", label: "compact summary" },
+    ]);
+  });
+
+  it.each([
+    ["boundary first", { ...enrichment, boundary, isCompactSummary: false }],
+    ["enrichment first", enrichment],
+  ] as const)("applies two folded snapshots with %s", (_order, first) => {
+    const intermediate = patchHistoryEvent(summaryState(), first, seq);
+    expect(
+      historyBoundaryOf(
+        intermediate.messages[0]!,
+        intermediate.replacementEvents,
+      ),
+    ).toEqual(first.boundary ?? undefined);
+    expect(intermediate.messages[0]?.isCompactSummary).toBe(
+      first.isCompactSummary || undefined,
+    );
+
+    const patched = patchHistoryEvent(
+      intermediate,
+      { ...enrichment, boundary },
+      seq,
+    );
+    expect(
+      historyBoundaryOf(patched.messages[0]!, patched.replacementEvents),
+    ).toEqual(boundary);
+    expect(patched.messages[0]?.isCompactSummary).toBe(true);
+  });
+
+  it("clears the boundary when the next snapshot has a null boundary", () => {
+    const intermediate = patchHistoryEvent(
+      summaryState(),
+      { ...enrichment, boundary },
+      seq,
+    );
+    expect(
+      historyBoundaryOf(
+        intermediate.messages[0]!,
+        intermediate.replacementEvents,
+      ),
+    ).toEqual(boundary);
+
+    const patched = patchHistoryEvent(intermediate, enrichment, seq);
+    expect(
+      historyBoundaryOf(patched.messages[0]!, patched.replacementEvents),
+    ).toBeUndefined();
+    expect(patched.messages[0]?.isCompactSummary).toBe(true);
+  });
+
+  it("rejects setting the compact summary flag on a turn stop", () => {
+    const state: TaskState = {
+      ...makeState(),
+      messages: [
+        {
+          id: "assistant",
+          type: "assistant",
+          content: [{ type: "text", text: "Answer" }],
+          seq,
+          rawSource: { type: "turn/stop", uuid: "turn" },
+        },
+      ],
+    };
+
+    expect(() =>
+      patchHistoryEvent(
+        state,
+        { ...enrichment, boundary: { kind: "agent_turn", anchor: "turn" } },
+        seq,
+      ),
+    ).toThrow("Compact summary patch requires a root user message");
+  });
+
+  it.each([
+    ["nested", { parent_tool_use_id: "parent" }],
+    ["sidechain", { is_sidechain: true }],
+  ] as const)(
+    "rejects setting the compact summary flag on a %s user",
+    (_scope, fields) => {
+      expect(() =>
+        patchHistoryEvent(summaryState(fields), enrichment, seq),
+      ).toThrow("Compact summary patch requires a root user message");
+    },
+  );
 });
 
 it.each([
@@ -1548,7 +1670,7 @@ describe("live user echo reconciliation", () => {
     expect(echoed.messages[0]?.seq).toBe(12);
     expect(echoed.messages[0]?.nonce).toBe("local-nonce");
     expect(
-      replaceHistoryBoundary(
+      patchHistoryEvent(
         echoed,
         {
           ...echo,

@@ -255,7 +255,7 @@ harnessTest(
     if (agentType === "claude") {
       await client.waitFor("Claude publishes a sequenced boundary patch", () =>
         storedFrames(taskWireFrames(client, tid)).find(
-          ({ event }) => event?.type === "cydo/boundary_patch",
+          ({ event }) => event?.type === "cydo/event_patch",
         ),
       );
     }

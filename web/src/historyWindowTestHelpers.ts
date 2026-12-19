@@ -1,5 +1,5 @@
 import { beginTaskHistoryReplay } from "./historyReplayReset";
-import { reduceMessage, replaceHistoryBoundary } from "./sessionReducer";
+import { reduceMessage, patchHistoryEvent } from "./sessionReducer";
 import { reduceUnconfirmedUserMessage } from "./taskFrames";
 import type { AgnosticEvent } from "./protocol";
 import { replayReferenceRecorder } from "./testing/replayReferences";
@@ -53,7 +53,7 @@ export function append(state: TaskState, operations: HistoryOperation[]) {
         op.base,
       );
     } else if (op.seq >= state.historyWindowStart) {
-      state = replaceHistoryBoundary(state, op.event, op.seq);
+      state = patchHistoryEvent(state, op.event, op.seq);
     }
   }
   return state;

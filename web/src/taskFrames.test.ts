@@ -483,14 +483,14 @@ const undoBoundaryEvent = {
   ...userEvent,
   history_boundary: { anchor: "line:13", kind: "user" },
 } satisfies ItemStartedEvent;
-function applyBoundaryPatch(
+function applyEventPatch(
   task: TaskState,
   boundary: NonNullable<ItemStartedEvent["history_boundary"]> | null,
   { seq = 2, base = 1, ambiguous = false } = {},
 ) {
   return reduceTaskEvent(
     task,
-    { type: "cydo/boundary_patch", boundary, native_uuid_ambiguous: ambiguous },
+    { type: "cydo/event_patch", boundary, native_uuid_ambiguous: ambiguous },
     seq,
     undefined,
     { base },
@@ -522,7 +522,7 @@ it.each<ItemStartedEvent>([
       base: null,
     });
     const original = reduceTaskEvent(task, event, 1, undefined, { base: null });
-    const patched = applyBoundaryPatch(original, expected.history_boundary);
+    const patched = applyEventPatch(original, expected.history_boundary);
     expect(inline.replacementEvents.get(1)).toEqual(expected);
     expect(patched.replacementEvents.get(1)).toEqual(
       inline.replacementEvents.get(1),
@@ -563,7 +563,7 @@ it("preserves the full wire turn stop when applying a boundary patch", () => {
     { rowBase: 0 },
   );
   const original = reduceTaskEvent(started, stop, 1, undefined, { rowBase: 0 });
-  const patched = applyBoundaryPatch(original, boundary);
+  const patched = applyEventPatch(original, boundary);
   expect(inline.replacementEvents.get(1)).toEqual({
     ...stop,
     history_boundary: boundary,
@@ -575,7 +575,7 @@ it("preserves the full wire turn stop when applying a boundary patch", () => {
 
 it("skips a patch targeting a row before the history window", () => {
   const task = { ...makeTaskState(tid), historyWindowStart: 2 };
-  const patched = applyBoundaryPatch(task, undoBoundaryEvent.history_boundary, {
+  const patched = applyEventPatch(task, undoBoundaryEvent.history_boundary, {
     seq: 3,
   });
   expect(patched.replacementEvents.size).toBe(0);
@@ -589,7 +589,7 @@ it("backfills a boundary after an ambiguous prompt boundary was withheld", () =>
     undefined,
     { base: null },
   );
-  const withheld = applyBoundaryPatch(original, null, { ambiguous: true });
+  const withheld = applyEventPatch(original, null, { ambiguous: true });
   expect(withheld.replacementEvents.get(1)).toMatchObject({
     native_uuid_ambiguous: true,
   });
@@ -598,7 +598,7 @@ it("backfills a boundary after an ambiguous prompt boundary was withheld", () =>
   );
 
   const boundary = { kind: "user", anchor: "line:14" } as const;
-  const backfilled = applyBoundaryPatch(withheld, boundary, { seq: 3 });
+  const backfilled = applyEventPatch(withheld, boundary, { seq: 3 });
   expect(backfilled.replacementEvents.get(1)).toEqual({
     ...userEvent,
     history_boundary: boundary,
@@ -610,7 +610,7 @@ it("backfills a boundary after an ambiguous prompt boundary was withheld", () =>
 
 it("throws when the in-window target of a patch is missing", () => {
   expect(() =>
-    applyBoundaryPatch(makeTaskState(tid), undoBoundaryEvent.history_boundary),
+    applyEventPatch(makeTaskState(tid), undoBoundaryEvent.history_boundary),
   ).toThrow(/seq 1|target 1/);
 });
 
@@ -630,7 +630,7 @@ it.each(["published", "replaced"] as const)(
     const next =
       action === "published"
         ? reduceTaskEvent(task, undoBoundaryEvent, 1, undefined, { base: null })
-        : applyBoundaryPatch(
+        : applyEventPatch(
             reduceTaskEvent(task, userEvent, 1, undefined, { base: null }),
             undoBoundaryEvent.history_boundary,
           );
@@ -1085,7 +1085,7 @@ it.each(["idle", "turn:changed"] as const)(
     expect(original.undoPending).toBe(shownUndoPreview);
     const patched = reduceStoredEvent(
       original,
-      { type: "cydo/boundary_patch", boundary, native_uuid_ambiguous: false },
+      { type: "cydo/event_patch", boundary, native_uuid_ambiguous: false },
       1,
       undefined,
       { base: 0 },
@@ -1655,7 +1655,7 @@ it.each([
       windowStart === 0
         ? reduceTaskEvent(replay, userEvent, 1, undefined, { base: null })
         : replay;
-    const afterPatch = applyBoundaryPatch(
+    const afterPatch = applyEventPatch(
       beforePatch,
       undoBoundaryEvent.history_boundary,
     );
@@ -1682,6 +1682,97 @@ function startCheckpointReplay(
     user_before_window: windowStart > 0,
   });
 }
+
+it("ignores a compact summary patch targeting a row before the history window", () => {
+  const state = { ...makeTaskState(tid), historyWindowStart: 2 };
+  const patched = reduceTaskEvent(
+    state,
+    {
+      type: "cydo/event_patch",
+      boundary: null,
+      native_uuid_ambiguous: false,
+      isCompactSummary: true,
+    },
+    2,
+    undefined,
+    { base: 1 },
+  );
+  expect(patched).toBe(state);
+});
+
+it("replays a folded compact summary followed by its patch idempotently", () => {
+  const summary = { ...userEvent, is_synthetic: true, isCompactSummary: true };
+  const folded = reduceTaskEvent(
+    startCheckpointReplay(2),
+    summary,
+    0,
+    undefined,
+    {
+      base: null,
+    },
+  );
+  const patched = reduceTaskEvent(
+    folded,
+    {
+      type: "cydo/event_patch",
+      boundary: null,
+      native_uuid_ambiguous: false,
+      isCompactSummary: true,
+    },
+    1,
+    undefined,
+    { base: 0 },
+  );
+
+  expect(folded.messages).toMatchObject([{ seq: 0, isCompactSummary: true }]);
+  expect(patched.messages).toEqual(folded.messages);
+  expect(patched.replacementEvents.get(0)).toEqual(summary);
+});
+
+it.each([
+  ["boundary first", false],
+  ["enrichment first", false],
+  ["boundary first", undefined],
+  ["enrichment first", undefined],
+] as const)(
+  "replays a folded compact summary with %s and historical flag %s",
+  (order, previousFlag) => {
+    const boundary = undoBoundaryEvent.history_boundary;
+    const summary = {
+      ...userEvent,
+      history_boundary: boundary,
+      isCompactSummary: true,
+    };
+    const boundaryEventPatch = {
+      type: "cydo/event_patch",
+      boundary,
+      native_uuid_ambiguous: false,
+      ...(previousFlag === undefined ? {} : { isCompactSummary: previousFlag }),
+    } as const;
+    const enrichmentPatch = { ...boundaryEventPatch, isCompactSummary: true };
+    const patches =
+      order === "boundary first"
+        ? [boundaryEventPatch, enrichmentPatch]
+        : [enrichmentPatch, boundaryEventPatch];
+    let replay = reduceTaskEvent(
+      startCheckpointReplay(3),
+      summary,
+      0,
+      undefined,
+      { base: null },
+    );
+    for (const [index, patch] of patches.entries()) {
+      replay = reduceTaskEvent(replay, patch, index + 1, undefined, {
+        base: 0,
+      });
+      expect(replay.messages).toMatchObject([
+        { seq: 0, isCompactSummary: true },
+      ]);
+      expect(replay.replacementEvents.get(0)).toEqual(summary);
+    }
+    expect(endCheckpointReplay(replay).historyCheckpoint?.length).toBe(3);
+  },
+);
 
 function endCheckpointReplay(task: TaskState) {
   return applyTaskControl(task, { type: "task_history_end", tid });

@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   reduceMessage,
   reduceMessageIn,
-  replaceHistoryBoundary,
-  replaceHistoryBoundaryIn,
+  patchHistoryEvent,
+  patchHistoryEventIn,
 } from "./sessionReducer";
 import { deepFreeze } from "./testing/deepFreeze";
 import { receiptAndCancellation } from "./test-support/receiptCopyWorkload";
@@ -30,8 +30,8 @@ function apply(state: TaskState, op: ReplayOperation, batch?: WriteBatch) {
         : reduceMessage(state, op.event, op.seq, op.ts, op.refs);
     case "boundary":
       return batch
-        ? replaceHistoryBoundaryIn(batch, state, op.event, op.seq, true)
-        : replaceHistoryBoundary(state, op.event, op.seq);
+        ? patchHistoryEventIn(batch, state, op.event, op.seq, true)
+        : patchHistoryEvent(state, op.event, op.seq);
   }
 }
 

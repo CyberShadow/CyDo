@@ -394,7 +394,7 @@ test(
           if (
             expanding &&
             (f.event?.history_boundary ||
-              f.event?.type === "cydo/boundary_patch")
+              f.event?.type === "cydo/event_patch")
           )
             countBoundaryRows++;
           socket.send(payload);

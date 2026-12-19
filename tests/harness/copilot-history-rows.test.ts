@@ -5,7 +5,7 @@ import { serverEndpoints } from "../../web/src/serverEndpoints";
 import type { TaskState } from "../../web/src/types";
 import type { TestBackend } from "../lib/backend";
 import { harnessTest } from "../lib/harness";
-import { liveBoundaryPatches } from "../lib/history-wire";
+import { liveEventPatches } from "../lib/history-wire";
 import { endTask } from "../lib/session-lifecycle";
 import { taskFrames } from "./history-actions";
 
@@ -192,7 +192,7 @@ harnessTest(
     );
 
     await client.waitFor("agent-turn boundary patch", () =>
-      liveBoundaryPatches(client.rawFrames).some(
+      liveEventPatches(client.rawFrames).some(
         ({ patch, target }) =>
           patch.tid === tid &&
           (target?.event?.type === "item/started" ||

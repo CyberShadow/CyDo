@@ -2795,7 +2795,7 @@ ask item start/completion: ask      decoded questions                           
 ask item result: ask                decoded answers and optional comment        no
 agent/context: base                 tool or message identified by owner         no
 agent/context: anchor_base          context message identified by setup_anchor  no
-cydo/boundary_patch: base           exact patched event sequence                 no
+cydo/event_patch: base           exact patched event sequence                 no
 
 Confirmation lists contain strictly ascending origins and are absent when empty.
 
@@ -2846,12 +2846,13 @@ package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)
 		~ (base.confirmed.length ? `,"confirmed_bases":` ~ Base.wire(base.confirmed).json : "") ~ "}").idup;
 }
 
-@WireSemantics("A boundary patch assigns boundary and native UUID ambiguity to the earlier event named by base. Null clears the boundary.")
-struct BoundaryPatchEvent
+@WireSemantics("An event patch assigns history boundary and native UUID ambiguity to the earlier event named by base. Null boundary clears it. isCompactSummary can only set the flag, on a root user_message target classified by the transcript. An absent or false value leaves the target flag unchanged.")
+struct EventPatchEvent
 {
-	string type = "cydo/boundary_patch";
+	string type = "cydo/event_patch";
 	Nullable!HistoryBoundary boundary;
 	bool native_uuid_ambiguous;
+	@JSONOptional bool isCompactSummary;
 }
 
 @WireSemantics("For Codex, an accepted steer's receipt is published before the live turn/result for the turn it targeted.")

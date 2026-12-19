@@ -1317,7 +1317,7 @@ describe("Connection client behavior", () => {
     conn.onTaskMessage = ordinary;
     conn.connect();
     const event = {
-      type: "cydo/boundary_patch",
+      type: "cydo/event_patch",
       boundary: { anchor: "a", kind: "agent_turn" },
       native_uuid_ambiguous: false,
     };

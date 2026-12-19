@@ -888,7 +888,7 @@ public:
         return assumeSorted(issued_.get(seq, null)).contains(cursor);
     }
 
-    size_t appendBoundaryPatch(Data patch, size_t target)
+    size_t appendEventPatch(Data patch, size_t target)
     {
         assert(isLoaded && target < length);
         auto seq = appendLive(patch, null);
@@ -4903,12 +4903,12 @@ unittest
     import std.exception : assertThrown;
 
     auto target = Data(`{"tid":1,"ts":0,"event":{"type":"turn/stop"}}`);
-    auto patch = Data(`{"tid":1,"ts":1,"event":{"type":"cydo/boundary_patch","boundary":null,"native_uuid_ambiguous":false}}`);
+    auto patch = Data(`{"tid":1,"ts":1,"event":{"type":"cydo/event_patch","boundary":null,"native_uuid_ambiguous":false}}`);
     HistoryStore history;
     history.reset(Watermark.none());
     history.appendLive(target, null);
-    assertThrown!AssertError(history.appendBoundaryPatch(patch, 1));
-    auto seq = history.appendBoundaryPatch(patch, 0);
+    assertThrown!AssertError(history.appendEventPatch(patch, 1));
+    auto seq = history.appendEventPatch(patch, 0);
     assert(seq == 1 && history.baseAt(seq).primary == 0);
     history.noteDelivered();
     assertThrown!AssertError(history.foldBoundaryBeforeDelivery(0, target));

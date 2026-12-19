@@ -219,8 +219,18 @@ export function createWireReferenceChecker(configuredDriver = "") {
         const origin = parent.seq;
         const start = parent.event;
         switch (kind) {
-          case "boundary": {
-            assert.equal(event?.type, "cydo/boundary_patch");
+          case "patch": {
+            assert.equal(event?.type, "cydo/event_patch");
+            if (event.isCompactSummary) {
+              if (
+                !userStart(start) ||
+                start.pending ||
+                start.is_sidechain ||
+                start.parent_tool_use_id
+              )
+                return false;
+              if (!event.boundary) return true;
+            }
             switch (event.boundary?.kind) {
               case "agent_turn":
                 return (

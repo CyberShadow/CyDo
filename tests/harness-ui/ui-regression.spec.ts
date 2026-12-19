@@ -1,4 +1,4 @@
-import { liveBoundaryPatches } from "../lib/history-wire";
+import { liveEventPatches } from "../lib/history-wire";
 import {
   test,
   expect,
@@ -173,7 +173,7 @@ test(
 
     if (agentType === "claude") {
       await expect(async () => {
-        const completedTurns = liveBoundaryPatches(frames).filter(
+        const completedTurns = liveEventPatches(frames).filter(
           ({ patch }) => patch.event.boundary?.kind === "agent_turn",
         );
         expect(completedTurns).toHaveLength(3);
@@ -209,7 +209,7 @@ test(
       );
       expect(targetUsers).toHaveLength(1);
       const target = targetUsers[0];
-      const targetReplacements = liveBoundaryPatches(frames).filter(
+      const targetReplacements = liveEventPatches(frames).filter(
         ({ patch, target: original }) =>
           original === target && patch.event.boundary?.kind === "user",
       );

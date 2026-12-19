@@ -34,7 +34,7 @@ import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistor
 import cydo.protocol : CydoMeta, HistoryOutlineEntry, ResumePoint, TaskHistoryResumeMessage, TaskStateMessage;
 import cydo.foundation.server_epoch : serverEpoch;
 import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskEventEnvelope, TaskResourceKind,
-	BoundaryPatchEvent, TaskEventSeqEnvelope, TranslatedEvent,
+	EventPatchEvent, TaskEventSeqEnvelope, TranslatedEvent,
 	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageOriginEvent, HistoryBoundary,
 	HistoryBoundaryKind, extractContentText, historyFrame, sequencedUserReceipt, translatedEventAs, ErrorMessage, HistoryOperations, HistoryOperationsMessage, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskStatus, ErrorOperation;
 import cydo.runtime.config : AgentDriver;
@@ -2411,22 +2411,28 @@ class HistoryEventPipeline
 
 	private void patchBoundary(TaskData* td, size_t seq, long ts, JSONFragment event)
 	{
+		td.history.foldBoundary(seq, Data(toJson(TaskEventEnvelope(td.tid, ts, event)).representation));
+		patchEvent(td, seq, event);
+		host_.broadcastHistoryOperations(td.tid);
+	}
+
+	private void patchEvent(TaskData* td, size_t seq, JSONFragment event)
+	{
 		import std.typecons : nullable;
 		import std.datetime : Clock;
 
-		auto tid = td.tid;
-		td.history.foldBoundary(seq, Data(toJson(TaskEventEnvelope(tid, ts, event)).representation));
 		auto folded = translatedEventAs!HistoryBoundaryEvent(event.json);
-		BoundaryPatchEvent patch;
+		EventPatchEvent patch;
 		if (folded.history_boundary.anchor.length)
 			patch.boundary = nullable(folded.history_boundary);
 		patch.native_uuid_ambiguous = folded.native_uuid_ambiguous;
+		if (folded.type == "item/started" && folded.item_type == "user_message")
+			patch.isCompactSummary = folded.isCompactSummary;
 		auto now = Clock.currStdTime;
 		auto payload = toJson(patch);
-		auto data = Data(toJson(TaskEventEnvelope(tid, now, JSONFragment(payload))).representation);
-		auto patchSeq = td.history.appendBoundaryPatch(data, seq);
+		auto data = Data(toJson(TaskEventEnvelope(td.tid, now, JSONFragment(payload))).representation);
+		auto patchSeq = td.history.appendEventPatch(data, seq);
 		publishSequenced(td, sequencedFrame(td, patchSeq, now, payload));
-		host_.broadcastHistoryOperations(tid);
 	}
 
 private:
@@ -2770,8 +2776,8 @@ unittest
 	assert(publicationOrder == ["replacement", "operations"]);
 	auto frame = jsonParse!TaskEventSeqEnvelope(published[0]);
 	assert(frame.tid == 1 && frame.seq == 1 && jsonParse!int(frame.base.json) == 0);
-	auto patch = jsonParse!BoundaryPatchEvent(frame.event.json);
-	assert(patch.type == "cydo/boundary_patch" && patch.boundary.get == boundary
+	auto patch = jsonParse!EventPatchEvent(frame.event.json);
+	assert(patch.type == "cydo/event_patch" && patch.boundary.get == boundary
 		&& !patch.native_uuid_ambiguous);
 	assert(td.history.length == 2 && td.history.baseAt(1).primary == 0);
 	@JSONPartial static struct FoldedPrompt
@@ -4677,8 +4683,8 @@ unittest
 	assert(fixture.sent.length == 4);
 	auto frame = jsonParse!TaskEventSeqEnvelope(fixture.sent[3]);
 	assert(frame.tid == tid && frame.seq == 7 && jsonParse!int(frame.base.json) == 4);
-	auto patch = jsonParse!BoundaryPatchEvent(frame.event.json);
-	assert(patch.type == "cydo/boundary_patch" && !patch.native_uuid_ambiguous
+	auto patch = jsonParse!EventPatchEvent(frame.event.json);
+	assert(patch.type == "cydo/event_patch" && !patch.native_uuid_ambiguous
 		&& patch.boundary.get == HistoryBoundary("through:t2", HistoryBoundaryKind.agent_turn));
 	pipeline.broadcastTask(tid, result("t2"));
 	assert(boundaries(fixture.task) == ["", "through:t1", "", "", "through:t2", "", "", "", ""]);
@@ -5144,8 +5150,8 @@ unittest
 		if (loaded)
 		{
 			assert(f.task.history.baseAt(4).primary == 0);
-			auto patch = jsonParse!BoundaryPatchEvent(historyEvent(f.task.history[4]));
-			assert(patch.type == "cydo/boundary_patch" && patch.boundary.get == result.turnBoundary);
+			auto patch = jsonParse!EventPatchEvent(historyEvent(f.task.history[4]));
+			assert(patch.type == "cydo/event_patch" && patch.boundary.get == result.turnBoundary);
 		}
 		auto stop = jsonParse!HistoryBoundaryEvent(historyEvent(f.task.history[0]));
 		assert(stop.history_boundary == result.turnBoundary);
@@ -6626,7 +6632,7 @@ unittest
 			f.pipeline.host_.broadcastHistoryOperations = (int) {};
 			f.pipeline.host_.sendToSubscribed = (int, Data data, Nullable!ulong, scope void delegate() onEnqueued) {
 				auto frame = cast(string) data.toGC();
-				order ~= frame.canFind("cydo/boundary_patch") ? "boundary_patch" : "event";
+				order ~= frame.canFind("cydo/event_patch") ? "event_patch" : "event";
 				if (onEnqueued !is null)
 					onEnqueued();
 			};
@@ -6637,7 +6643,7 @@ unittest
 			auto result = TranslatedEvent(`{"type":"turn/result","subtype":"success"}`, null);
 			result.turnBoundary = HistoryBoundary("through:run-end", HistoryBoundaryKind.agent_turn);
 			f.pipeline.appendLive(f.tid, result);
-			assert(order == ["event", "activity", "boundary_patch"]);
+			assert(order == ["event", "activity", "event_patch"]);
 		}, a1),
 	];
 
@@ -7325,7 +7331,7 @@ unittest
 unittest
 {
 	import cydo.domain.tasks.model : Watermark;
-	import cydo.protocol : ItemStartedEvent, BoundaryPatchEvent;
+	import cydo.protocol : ItemStartedEvent, EventPatchEvent;
 
 	TaskData task = TaskData(1, "", "");
 	task.history.reset(Watermark.none());
@@ -7360,8 +7366,8 @@ unittest
 	{
 		auto frame = jsonParse!TaskEventSeqEnvelope(replacements[i]);
 		assert(frame.tid == 1 && frame.seq == 5 + i && jsonParse!int(frame.base.json) == seq);
-		auto patch = jsonParse!BoundaryPatchEvent(frame.event.json);
-		assert(patch.type == "cydo/boundary_patch" && patch.native_uuid_ambiguous == (seq != 4));
+		auto patch = jsonParse!EventPatchEvent(frame.event.json);
+		assert(patch.type == "cydo/event_patch" && patch.native_uuid_ambiguous == (seq != 4));
 		if (seq == 4)
 			assert(patch.boundary.get == HistoryBoundary("unique-second", HistoryBoundaryKind.user));
 		else
@@ -7400,8 +7406,8 @@ unittest
 		assert(f.task.history.rawAt(1) == "live turn");
 		auto stop = jsonParse!HistoryBoundaryEvent(historyEvent(f.task.history[1]));
 		assert(stop.history_boundary == result.turnBoundary);
-		auto patch = jsonParse!BoundaryPatchEvent(historyEvent(f.task.history[3]));
-		assert(patch.type == "cydo/boundary_patch" && patch.boundary.get == result.turnBoundary);
+		auto patch = jsonParse!EventPatchEvent(historyEvent(f.task.history[3]));
+		assert(patch.type == "cydo/event_patch" && patch.boundary.get == result.turnBoundary);
 		assert(f.task.history.baseAt(3).primary == 1);
 	});
 	assert(reopened && f.reads.length == 1 && f.task.history.isLoaded && f.task.history.length == 4);
@@ -7550,7 +7556,7 @@ unittest
 	foreach (seq; [2, 3, 5])
 	{
 		auto target = task.history.baseAt(seq).primary;
-		auto patch = jsonParse!BoundaryPatchEvent(HistoryEventPipeline.readHistoryEnvelope(task.history[seq]).event);
+		auto patch = jsonParse!EventPatchEvent(HistoryEventPipeline.readHistoryEnvelope(task.history[seq]).event);
 		JSONFragment apply(string event)
 		{
 			auto probe = translatedEventAs!HistoryBoundaryEvent(event);
@@ -7574,8 +7580,8 @@ unittest
 	history.reset(Watermark.none());
 	history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"session/init"}}`), null);
 	history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":"user_message"}}`), null);
-	history.appendBoundaryPatch(
-		Data(`{"tid":1,"ts":0,"event":{"type":"cydo/boundary_patch","boundary":null,"native_uuid_ambiguous":true}}`), 1);
+	history.appendEventPatch(
+		Data(`{"tid":1,"ts":0,"event":{"type":"cydo/event_patch","boundary":null,"native_uuid_ambiguous":true}}`), 1);
 	history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":"user_message"}}`), null);
 	auto latest = selectReplayWindow(history, 2, 0);
 	assert(latest.start == 3 && latest.context == [0]);

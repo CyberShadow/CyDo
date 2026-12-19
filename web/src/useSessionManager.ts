@@ -2153,7 +2153,7 @@ export function useTaskManager(
     ) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
       const effects =
-        msg.type === "cydo/boundary_patch" ? [] : observeTaskMessage(tid);
+        msg.type === "cydo/event_patch" ? [] : observeTaskMessage(tid);
       const uuid = tidToUuid.get(tid);
       if (!uuid) {
         executeDraftEffectsRef.current(effects);

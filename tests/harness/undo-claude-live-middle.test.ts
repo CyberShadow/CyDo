@@ -7,7 +7,7 @@ import {
 } from "../../web/src/headless/client";
 import { expect, type ProbeView } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
-import { liveBoundaryPatches } from "../lib/history-wire";
+import { liveEventPatches } from "../lib/history-wire";
 import { harnessTest } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
 import { endTask } from "../lib/session-lifecycle";
@@ -116,7 +116,7 @@ harnessTest(
       client,
       "canonical boundary patches",
       function assertCanonicalBoundaries() {
-        const replacements = liveBoundaryPatches(frames).filter(
+        const replacements = liveEventPatches(frames).filter(
           ({ patch }) =>
             patch.tid === tid &&
             typeof patch.event.boundary?.anchor === "string",
@@ -500,7 +500,7 @@ harnessTest(
       assert.ok(client.tasks.get(tid)!.isProcessing);
       for (const frame of taskFrames(client, tid, cursor)) {
         if (!("type" in frame)) {
-          assert.notEqual(frame.event.type, "cydo/boundary_patch");
+          assert.notEqual(frame.event.type, "cydo/event_patch");
           assert.notEqual(frame.event.type, "turn/result");
           assert.notEqual(frame.event.type, "turn/working");
           assert.equal(

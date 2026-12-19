@@ -27,7 +27,7 @@ import { installedTreeSitterBytes } from "./test-support/treeSitterAssets";
 import { createDraftImageUploads } from "./draftImageUploads";
 import type { Connection } from "./connection";
 import type { HistoryBoundary, TaskListEntry } from "./protocol";
-import { replaceHistoryBoundary } from "./sessionReducer";
+import { patchHistoryEvent } from "./sessionReducer";
 import { sidebarRow } from "./taskProjections";
 import { deepFreeze } from "./testing/deepFreeze";
 import { replayStream, type ReplayOperation } from "./testing/replayStreams";
@@ -120,7 +120,7 @@ function deliver({ event, seq, ts, refs }: ReplayEvent) {
   deliverFixtureEvent(connection.onTaskMessage, tid, event, seq, ts, refs);
 }
 
-function deliverBoundaryPatch(
+function deliverEventPatch(
   boundary: HistoryBoundary | null,
   base: number,
   seq: number,
@@ -130,7 +130,7 @@ function deliverBoundaryPatch(
     connection.onTaskMessage,
     tid,
     {
-      type: "cydo/boundary_patch",
+      type: "cydo/event_patch",
       boundary,
       native_uuid_ambiguous: ambiguous,
     },
@@ -537,17 +537,17 @@ describe("task event batches", () => {
     } as const;
     await flush(() => {
       deliver(nextUser);
-      deliverBoundaryPatch(replacement.history_boundary, user.seq, 3);
-      deliverBoundaryPatch(deferred.history_boundary, nextUser.seq, 4);
+      deliverEventPatch(replacement.history_boundary, user.seq, 3);
+      deliverEventPatch(deferred.history_boundary, nextUser.seq, 4);
     });
 
-    const updated = replaceHistoryBoundary(
+    const updated = patchHistoryEvent(
       reduceEvent(before, nextUser),
       replacement,
       user.seq,
     );
     expect(currentTask()).toEqual(
-      replaceHistoryBoundary(updated, deferred, nextUser.seq),
+      patchHistoryEvent(updated, deferred, nextUser.seq),
     );
     expect(currentTask().messages).toContainEqual(
       expect.objectContaining({ nonce, ackState: 2 }),
@@ -574,11 +574,11 @@ describe("task event batches", () => {
 
     await flush(() => {
       deliver(user);
-      deliverBoundaryPatch(publication.history_boundary, user.seq, 2);
+      deliverEventPatch(publication.history_boundary, user.seq, 2);
     });
     expect(currentTask().replacementEvents.get(user.seq)).toEqual(publication);
     await flush(() => {
-      deliverBoundaryPatch(null, user.seq, 3, true);
+      deliverEventPatch(null, user.seq, 3, true);
     });
     expect(currentTask().replacementEvents.get(user.seq)).toEqual({
       ...user.event,
@@ -2607,7 +2607,7 @@ describe("task event batches", () => {
 
     const before = currentTask();
     await flush(() => {
-      deliverBoundaryPatch({ kind: "user", anchor: "stale-anchor" }, 1, 3);
+      deliverEventPatch({ kind: "user", anchor: "stale-anchor" }, 1, 3);
     });
     expect(currentTask().messages).toBe(before.messages);
     expect(currentTask().historyCheckpoint?.length).toBe(4);
@@ -3406,7 +3406,7 @@ describe("task event batches", () => {
           });
         } else {
           await flush(() => {
-            deliverBoundaryPatch(
+            deliverEventPatch(
               operation.event.history_boundary ?? null,
               sequenceByOriginal.get(operation.seq)!,
               seq++,

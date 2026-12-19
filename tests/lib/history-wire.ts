@@ -13,10 +13,10 @@ type PatchFrame = {
   tid: number;
   seq: number;
   base: number;
-  event: Extract<AgnosticEvent, { type: "cydo/boundary_patch" }>;
+  event: Extract<AgnosticEvent, { type: "cydo/event_patch" }>;
 };
 
-export function liveBoundaryPatches(frames: readonly unknown[]) {
+export function liveEventPatches(frames: readonly unknown[]) {
   const replays = new Set<number>();
   const targets = new Map<number, Map<number, WireFrame>>();
   const patches: { patch: PatchFrame; target: WireFrame | undefined }[] = [];
@@ -30,7 +30,7 @@ export function liveBoundaryPatches(frames: readonly unknown[]) {
     } else if (frame.type === "task_history_end") {
       replays.delete(tid);
     } else if (frame.type === undefined && seq !== undefined && event) {
-      if (event.type === "cydo/boundary_patch") {
+      if (event.type === "cydo/event_patch") {
         if (!replays.has(tid)) {
           assert.ok(typeof frame.base === "number" && frame.base < seq);
           patches.push({

@@ -1,4 +1,4 @@
-import { liveBoundaryPatches } from "../lib/history-wire";
+import { liveEventPatches } from "../lib/history-wire";
 import {
   test,
   expect,
@@ -137,7 +137,7 @@ test(
       )
       .toBe(1);
     await expect(() => {
-      const baselineFrames = liveBoundaryPatches(frames).filter(
+      const baselineFrames = liveEventPatches(frames).filter(
         ({ patch, target }) =>
           target?.event?.type === "item/started" &&
           target?.event?.item_type === "user_message" &&
@@ -191,7 +191,7 @@ test(
       )
       .toBe(1);
     await expect(() => {
-      const resumedFrames = liveBoundaryPatches(frames).filter(
+      const resumedFrames = liveEventPatches(frames).filter(
         ({ patch, target }) =>
           target?.event?.type === "item/started" &&
           target?.event?.item_type === "user_message" &&
@@ -306,7 +306,7 @@ test(
       )
       .toBe(true);
     expect(
-      liveBoundaryPatches(frames).filter(
+      liveEventPatches(frames).filter(
         ({ patch, target }) =>
           target?.event?.type === "item/started" &&
           target?.event?.item_type === "user_message" &&

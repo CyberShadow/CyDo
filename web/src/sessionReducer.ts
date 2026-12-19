@@ -1472,7 +1472,7 @@ export function invalidateUndoPreviewIn(b: WriteBatch, task: SessionState) {
   return t;
 }
 
-export function replaceHistoryBoundaryIn(
+export function patchHistoryEventIn(
   b: WriteBatch,
   s: SessionState,
   event: AgnosticEvent & { history_boundary?: HistoryBoundary },
@@ -1480,15 +1480,14 @@ export function replaceHistoryBoundaryIn(
   invalidatePreview: boolean,
 ): SessionState {
   const boundary =
-    event.type === "cydo/boundary_patch"
-      ? event.boundary
-      : event.history_boundary;
+    event.type === "cydo/event_patch" ? event.boundary : event.history_boundary;
   const isUserBoundary =
     !boundary ||
     boundary.kind === "user" ||
     boundary.kind === "provisional_user";
   const expectedType = isUserBoundary ? "user" : "assistant";
   let message: DisplayMessage | undefined;
+  let messageIndex = -1;
   for (let i = s.messages.length - 1; i >= 0; i--) {
     const candidate = s.messages[i]!;
     if (
@@ -1497,6 +1496,7 @@ export function replaceHistoryBoundaryIn(
         (Array.isArray(candidate.seq) && candidate.seq.includes(seq)))
     ) {
       message = candidate;
+      messageIndex = i;
       break;
     }
   }
@@ -1518,10 +1518,11 @@ export function replaceHistoryBoundaryIn(
     throw new Error(
       `History replacement matched ${rawMatches} raw contributions at seq ${seq}`,
     );
-  const existing = (message.originalUserEvent ?? raw[rawIndex]) as (
-    | ItemStartedEvent
-    | TurnStopEvent
-  ) & { native_uuid_ambiguous?: boolean };
+  const existing = (s.replacementEvents.get(seq) ??
+    message.originalUserEvent ??
+    raw[rawIndex]) as (ItemStartedEvent | TurnStopEvent) & {
+    native_uuid_ambiguous?: boolean;
+  };
   const existingMatchesBoundary = isUserBoundary
     ? existing.type === "item/started" && existing.item_type === "user_message"
     : existing.type === "turn/stop";
@@ -1529,12 +1530,22 @@ export function replaceHistoryBoundaryIn(
     throw new Error(
       "Replacement target identity does not match history boundary",
     );
-  if (event.type === "cydo/boundary_patch") {
+  if (event.type === "cydo/event_patch") {
     const patched = { ...existing };
     if (event.boundary) patched.history_boundary = event.boundary;
     else delete patched.history_boundary;
     if (event.native_uuid_ambiguous) patched.native_uuid_ambiguous = true;
     else delete patched.native_uuid_ambiguous;
+    if (event.isCompactSummary) {
+      if (
+        patched.type !== "item/started" ||
+        patched.parent_tool_use_id ||
+        patched.is_sidechain ||
+        patched.pending
+      )
+        throw new Error("Compact summary patch requires a root user message");
+      patched.isCompactSummary = true;
+    }
     event = patched;
   }
   const eventMatchesBoundary = isUserBoundary
@@ -1559,7 +1570,18 @@ export function replaceHistoryBoundaryIn(
   const t = b.object(s);
   t.replacementEvents = b.map(t.replacementEvents);
   t.replacementEvents.set(seq, event);
+  if (event.type === "item/started") {
+    const fields = userPatchFields(event);
+    if (message.isCompactSummary !== fields.isCompactSummary) {
+      t.messages = b.array(t.messages);
+      t.messages[messageIndex] = { ...message, ...fields };
+    }
+  }
   return invalidatePreview ? invalidateUndoPreviewIn(b, t) : t;
+}
+
+function userPatchFields(event: ItemStartedEvent) {
+  return { isCompactSummary: event.isCompactSummary || undefined };
 }
 
 function reduceItemStartedUserMessage(
@@ -1640,7 +1662,7 @@ function reduceItemStartedUserMessage(
       isMeta: event.is_meta || undefined,
       metaKinds: event.meta_kinds,
       isSteering: event.is_steering || undefined,
-      isCompactSummary: event.isCompactSummary || undefined,
+      ...userPatchFields(event),
       parentToolUseId: event.parent_tool_use_id,
       extraFields: mergeExtras(getExtras(event), contentExtras(content)),
       ...source,
@@ -1676,7 +1698,7 @@ function reduceItemStartedUserMessage(
     metaKinds: event.meta_kinds,
     isSteering:
       event.is_steering || displacedPlaceholder?.isSteering || undefined,
-    isCompactSummary: event.isCompactSummary || undefined,
+    ...userPatchFields(event),
     parentToolUseId: event.parent_tool_use_id,
     extraFields: mergeExtras(getExtras(event), contentExtras(content)),
     ...source,
@@ -2878,13 +2900,13 @@ function reduceItemEnriched(
   return t;
 }
 
-export function replaceHistoryBoundary(
+export function patchHistoryEvent(
   s: SessionState,
   event: AgnosticEvent & { history_boundary?: HistoryBoundary },
   seq: number,
 ): SessionState {
   const batch = new WriteBatch();
-  const next = replaceHistoryBoundaryIn(batch, s, event, seq, true);
+  const next = patchHistoryEventIn(batch, s, event, seq, true);
   batch.close();
   return next;
 }

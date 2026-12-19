@@ -7698,7 +7698,7 @@ describe("submission acknowledgement routing", () => {
             connection.onTaskMessage,
             tid,
             {
-              type: "cydo/boundary_patch",
+              type: "cydo/event_patch",
               boundary,
               native_uuid_ambiguous: false,
             },
@@ -8513,7 +8513,7 @@ describe("submission acknowledgement routing", () => {
         connection.onTaskMessage,
         71,
         {
-          type: "cydo/boundary_patch",
+          type: "cydo/event_patch",
           boundary: event.history_boundary,
           native_uuid_ambiguous: false,
         },

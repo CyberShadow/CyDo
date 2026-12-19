@@ -184,7 +184,7 @@ it("records original and patch events with their history sequences", () => {
     tid: 7,
     seq: 4,
     event: {
-      type: "cydo/boundary_patch",
+      type: "cydo/event_patch",
       boundary: { kind: "user", anchor: "line:2" },
       native_uuid_ambiguous: false,
     },

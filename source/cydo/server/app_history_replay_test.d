@@ -744,7 +744,7 @@ unittest
 		string uuid;
 		@JSONOptional ContextTarget owner;
 	}
-	import cydo.protocol : BoundaryPatchEvent;
+	import cydo.protocol : EventPatchEvent;
 
 	string[] indexed;
 	foreach (payload; fixture.submissionMessages)
@@ -752,9 +752,9 @@ unittest
 			indexed ~= payload;
 	assert(td.history.length == 4 && indexed.length == 4);
 	auto frame = jsonParse!TaskEventSeqEnvelope(indexed[1]);
-	auto patch = jsonParse!BoundaryPatchEvent(frame.event.json);
+	auto patch = jsonParse!EventPatchEvent(frame.event.json);
 	assert(frame.seq == 1 && jsonParse!int(frame.base.json) == 0);
-	assert(patch.type == "cydo/boundary_patch" && patch.boundary.get.anchor == "prompt");
+	assert(patch.type == "cydo/event_patch" && patch.boundary.get.anchor == "prompt");
 	foreach (i, seq; [0, 2, 3])
 	{
 		auto uuid = ["prompt", "first", "second"][i];
@@ -1174,7 +1174,7 @@ unittest
 			{
 				auto envelope = jsonParse!TestPublicationProbe(message);
 				if (envelope.event.json.length)
-					assert(jsonParse!TestPublicationProbe(envelope.event.json).type != "cydo/boundary_patch");
+					assert(jsonParse!TestPublicationProbe(envelope.event.json).type != "cydo/event_patch");
 			}
 			fixture.app.jsonlTracker.startJsonlWatch(tid);
 			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[10 .. $]);
@@ -1183,7 +1183,7 @@ unittest
 			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows);
 		assert(td.nativeSubmission(nativeOne).tailState == SubmissionTailState.absorbed
 			&& td.nativeSubmission(nativeTwo).tailState == SubmissionTailState.absorbed);
-		import cydo.protocol : HistoryBoundaryKind, BoundaryPatchEvent;
+		import cydo.protocol : HistoryBoundaryKind, EventPatchEvent;
 
 		size_t canonicalBoundaries;
 		size_t canonicalSeq;
@@ -1216,10 +1216,10 @@ unittest
 		foreach (message; fixture.submissionMessages[publicationStart .. $])
 		{
 			auto probe = jsonParse!TestPublicationProbe(message);
-			if (!probe.event.json.length || jsonParse!TestPublicationProbe(probe.event.json).type != "cydo/boundary_patch")
+			if (!probe.event.json.length || jsonParse!TestPublicationProbe(probe.event.json).type != "cydo/event_patch")
 				continue;
 			auto frame = jsonParse!TaskEventSeqEnvelope(message);
-			auto patch = jsonParse!BoundaryPatchEvent(frame.event.json);
+			auto patch = jsonParse!EventPatchEvent(frame.event.json);
 			assert(frame.tid == tid && frame.seq > canonicalSeq && frame.seq < td.history.length
 				&& jsonParse!int(frame.base.json) == canonicalSeq);
 			assert(!patch.native_uuid_ambiguous && patch.boundary.get.kind == HistoryBoundaryKind.user

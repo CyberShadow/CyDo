@@ -211,7 +211,7 @@ for (const mode of ["reconnect", "reconnect-tail", "unsubscribe"] as const) {
           if (agentType === "claude") {
             assert.ok(
               frames.some(
-                (frame) => frame.event?.type === "cydo/boundary_patch",
+                (frame) => frame.event?.type === "cydo/event_patch",
               ),
             );
           }

@@ -199,7 +199,7 @@ describe("TaskModel", () => {
     model.applyEvent(
       1,
       {
-        type: "cydo/boundary_patch",
+        type: "cydo/event_patch",
         boundary,
         native_uuid_ambiguous: false,
       },

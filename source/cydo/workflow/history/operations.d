@@ -165,6 +165,7 @@ package(cydo) struct HistoryBoundaryEvent
 	@JSONOptional string parent_tool_use_id;
 	@JSONOptional HistoryBoundary history_boundary;
 	@JSONOptional bool native_uuid_ambiguous;
+	@JSONOptional bool isCompactSummary;
 
 	bool isConversationUser() const
 	{
