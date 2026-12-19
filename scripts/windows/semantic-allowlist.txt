@@ -12,6 +12,7 @@ cydo.auth
 cydo.auth.credential
 cydo.auth.rate_limit
 cydo.auth.sessions
+cydo.cli.open_matching
 cydo.cli.tasktype_tooling
 cydo.domain.agents.pool_selection
 cydo.domain.policy.permissions
@@ -29,6 +30,7 @@ cydo.domain.usage.plan_usage
 cydo.domain.usage.tracker
 cydo.foundation.json
 cydo.foundation.owned_string_set
+cydo.foundation.platform.directory
 cydo.foundation.platform.fs
 cydo.foundation.platform.path
 cydo.foundation.platform.process
@@ -55,6 +57,7 @@ cydo.protocol.fingerprint
 cydo.protocol.references
 cydo.protocol.typescript
 cydo.protocol.user_event
+cydo.runtime.config
 cydo.runtime.config.limits
 cydo.runtime.config.paths
 cydo.runtime.config.yaml

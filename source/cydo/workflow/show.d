@@ -2,19 +2,22 @@ module cydo.workflow.show;
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
-import core.sys.posix.fcntl : open, O_CLOEXEC, O_NOCTTY, O_NONBLOCK, O_RDONLY;
-import core.sys.posix.sys.stat : fstat, S_ISDIR, S_ISREG, stat_t;
-import core.sys.posix.unistd : close, read;
-import std.algorithm : min;
-import std.exception : assumeUnique, enforce, errnoEnforce;
-import std.format : format;
+version (unittest)
+{
+	import std.exception : errnoEnforce;
+	import std.format : format;
+	import std.string : toStringz;
+}
+
+import std.exception : enforce;
 import std.path : extension, isAbsolute;
-import std.string : toStringz;
 import std.typecons : Nullable;
 import std.uni : toLower;
 import std.utf : validate, UTFException;
 
 import cydo.foundation.json : jsonParse, toJson;
+import cydo.foundation.platform.directory : DirectoryChildKind, readFileOrDirectory,
+	validateContentReadPaths;
 import ae.utils.promise : Promise;
 import cydo.protocol : DirectoryEntry, DirectoryEntryKind, DirectoryListing;
 import cydo.runtime.launch.sandbox : cydoBinaryPath;
@@ -32,216 +35,39 @@ struct ShownEntry
 
 ShownEntry readShowableEntry(string path)
 {
-	enforce(isAbsolute(path), path ~ ": expected an absolute path");
-	auto fd = open(path.toStringz, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
-	errnoEnforce(fd >= 0, path);
-	scope (exit) close(fd);
-
-	stat_t info;
-	errnoEnforce(fstat(fd, &info) == 0, path);
-	if (S_ISDIR(info.st_mode))
-		return ShownEntry(ShownEntryKind.directory, cast(immutable(ubyte)[]) toJson(listDirectory(fd)));
-	return ShownEntry(ShownEntryKind.file, readShowableFile(fd, path, info));
-}
-
-private extern (C) nothrow @nogc
-{
-	import core.sys.posix.dirent : DIR;
-	import core.sys.posix.sys.types : ssize_t;
-
-	DIR* fdopendir(int fd);
-	int fstatat(int fd, const(char)* path, stat_t* info, int flags);
-	ssize_t readlinkat(int fd, const(char)* path, char* buffer, size_t size);
-}
-
-private DirectoryListing listDirectory(int fd)
-{
-	import core.stdc.errno : errno, EACCES, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR;
-	import core.sys.posix.dirent : closedir, readdir, DT_DIR, DT_LNK, DT_REG, DT_UNKNOWN;
-	import core.sys.posix.fcntl : AT_SYMLINK_NOFOLLOW;
-	import core.sys.posix.sys.stat : S_ISLNK;
-	import core.sys.posix.unistd : dup;
-	import std.algorithm : among, sort;
 	import std.encoding : sanitize;
-	import std.exception : ErrnoException;
-	import std.string : fromStringz;
 
-	auto dupFd = dup(fd);
-	errnoEnforce(dupFd >= 0, "dup");
-	auto dir = fdopendir(dupFd);
-	if (dir is null)
-	{
-		auto failure = new ErrnoException("fdopendir");
-		close(dupFd);
-		throw failure;
-	}
-	scope (exit) closedir(dir);
-
-	alias Kind = DirectoryEntryKind;
-	Kind modeKind(stat_t info)
-	{
-		if (S_ISDIR(info.st_mode))
-			return Kind.directory;
-		if (S_ISREG(info.st_mode))
-			return Kind.file;
-		return Kind.other;
-	}
-
-	struct Candidate
-	{
-		string name;
-		Kind kind;
-		bool symlink;
-		Nullable!ulong size;
-	}
-
-	Candidate[] candidates;
-	while (true)
-	{
-		errno = 0;
-		auto entry = readdir(dir);
-		if (entry is null)
-		{
-			errnoEnforce(errno == 0, "readdir");
-			break;
-		}
-
-		auto rawName = entry.d_name.ptr;
-		auto name = rawName.fromStringz;
-		if (name.among(".", ".."))
-			continue;
-
-		Kind kind = Kind.other;
-		bool symlink = entry.d_type == DT_LNK;
-		stat_t info;
-		switch (entry.d_type)
-		{
-		case DT_DIR: kind = Kind.directory; break;
-		case DT_REG: kind = Kind.file; break;
-		case DT_UNKNOWN:
-			errnoEnforce(fstatat(fd, rawName, &info, AT_SYMLINK_NOFOLLOW) == 0, "fstatat");
-			kind = modeKind(info);
-			symlink = S_ISLNK(info.st_mode);
-			break;
-		default: break;
-		}
-		if (symlink)
-		{
-			if (fstatat(fd, rawName, &info, 0) == 0)
-				kind = modeKind(info);
-			else
-			{
-				errnoEnforce(errno.among(EACCES, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR), "fstatat");
-				kind = Kind.broken_symlink;
-			}
-		}
-		Nullable!ulong size;
-		if (kind == Kind.file && (symlink || entry.d_type == DT_UNKNOWN))
-			size = cast(ulong) info.st_size;
-		candidates ~= Candidate(name.idup, kind, symlink, size);
-	}
-
-	candidates.sort!((a, b) {
-		bool aDir = a.kind == Kind.directory;
-		bool bDir = b.kind == Kind.directory;
-		return aDir == bDir ? a.name < b.name : aDir;
-	});
 	enum maxEntries = 500;
+	auto entry = readFileOrDirectory(path, showMaxBytes, maxEntries);
+	if (!entry.isDirectory)
+		return ShownEntry(ShownEntryKind.file, entry.bytes);
+
 	DirectoryListing listing;
-	listing.total = candidates.length;
-	listing.entries = new DirectoryEntry[min(maxEntries, candidates.length)];
-	char[] targetBuffer = new char[256];
-	foreach (i, candidate; candidates[0 .. listing.entries.length])
+	listing.total = entry.directory.total;
+	listing.entries = new DirectoryEntry[entry.directory.entries.length];
+	foreach (i, child; entry.directory.entries)
 	{
-		auto name = sanitize(candidate.name);
-		string target;
-		if (candidate.symlink)
+		auto name = sanitize(child.name);
+		DirectoryEntryKind kind;
+		final switch (child.kind)
 		{
-			auto rawName = candidate.name.toStringz;
-			while (true)
-			{
-				auto count = readlinkat(fd, rawName, targetBuffer.ptr, targetBuffer.length);
-				errnoEnforce(count >= 0, "readlinkat");
-				if (count < targetBuffer.length)
-				{
-					target = sanitize(targetBuffer[0 .. count].idup);
-					break;
-				}
-				targetBuffer.length *= 2;
-			}
+		case DirectoryChildKind.other: kind = DirectoryEntryKind.other; break;
+		case DirectoryChildKind.file: kind = DirectoryEntryKind.file; break;
+		case DirectoryChildKind.directory: kind = DirectoryEntryKind.directory; break;
+		case DirectoryChildKind.brokenSymlink: kind = DirectoryEntryKind.broken_symlink; break;
 		}
-		if (candidate.kind == Kind.file && candidate.size.isNull)
-		{
-			// A readable directory can list names even without search permission.
-			stat_t info;
-			if (fstatat(fd, candidate.name.toStringz, &info, AT_SYMLINK_NOFOLLOW) == 0)
-			{
-				if (S_ISREG(info.st_mode))
-					candidate.size = cast(ulong) info.st_size;
-			}
-			else
-				errnoEnforce(errno.among(EACCES, ENOENT), "fstatat");
-		}
-		listing.entries[i] = DirectoryEntry(name, candidate.kind, target, name != candidate.name, candidate.size);
+		listing.entries[i] = DirectoryEntry(name, kind, sanitize(child.symlinkTarget),
+			name != child.name, child.size);
 	}
-	return listing;
+	return ShownEntry(ShownEntryKind.directory, cast(immutable(ubyte)[]) toJson(listing));
 }
 
 version (linux)
+immutable(ubyte)[] readContentFile(string root, string relative)
 {
-	private extern(C) long syscall(long number, ...);
+	import cydo.foundation.platform.directory : readFileBeneath;
 
-	immutable(ubyte)[] readContentFile(string root, string relative)
-	{
-		import core.sys.posix.fcntl : O_DIRECTORY, O_PATH;
-		import std.algorithm : all, splitter;
-
-		validateContentReadPaths(root, relative);
-		enforce(relative.length && relative.splitter('/').all!(part => part.length && part != "." && part != ".."),
-			relative ~ ": expected a normalized relative path");
-
-		auto rootFd = open(root.toStringz, O_PATH | O_DIRECTORY | O_CLOEXEC);
-		errnoEnforce(rootFd >= 0, root);
-		scope (exit) close(rootFd);
-
-		struct OpenHow
-		{
-			ulong flags, mode, resolve;
-		}
-
-		enum sysOpenat2 = 437;
-		enum resolveNoMagicLinks = 0x02;
-		enum resolveBeneath = 0x08;
-		auto how = OpenHow(O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC,
-			0, resolveBeneath | resolveNoMagicLinks);
-		auto fd = cast(int) syscall(sysOpenat2, rootFd, relative.toStringz, &how, how.sizeof);
-		errnoEnforce(fd >= 0, "Cannot open " ~ relative ~ " beneath " ~ root);
-		scope (exit) close(fd);
-		stat_t info;
-		errnoEnforce(fstat(fd, &info) == 0, relative);
-		return readShowableFile(fd, relative, info);
-	}
-}
-
-private immutable(ubyte)[] readShowableFile(int fd, string path, ref const stat_t info)
-{
-	enforce(S_ISREG(info.st_mode), path ~ " is not a regular file");
-	enforce(info.st_size <= showMaxBytes,
-		format("%s is %s bytes; at most %s bytes can be shown", path, info.st_size, showMaxBytes));
-
-	ubyte[] bytes;
-	ubyte[64 * 1024] buffer;
-	while (bytes.length <= showMaxBytes)
-	{
-		auto count = read(fd, buffer.ptr, min(buffer.length, showMaxBytes + 1 - bytes.length));
-		errnoEnforce(count >= 0, path);
-		if (count == 0)
-			break;
-		bytes ~= buffer[0 .. count];
-	}
-	enforce(bytes.length <= showMaxBytes,
-		format("%s exceeds %s bytes; at most %s bytes can be shown", path, showMaxBytes, showMaxBytes));
-	return assumeUnique(bytes);
+	return readFileBeneath(root, relative, showMaxBytes);
 }
 
 struct ShownFile
@@ -275,15 +101,6 @@ Promise!ShownFile readShownFile(Promise!SandboxedCommandResult delegate(int, str
 				return ShownFile("application/json", cast(immutable(ubyte)[]) toJson(listing));
 			}
 		});
-}
-
-private void validateContentReadPaths(string root, string relative)
-{
-	import std.algorithm : canFind;
-
-	enforce(isAbsolute(root), "The content root must be absolute");
-	enforce(!isAbsolute(relative), "The content file path must be relative");
-	enforce(!root.canFind('\0') && !relative.canFind('\0'), "The content path contains a NUL character");
 }
 
 Promise!(immutable(ubyte)[]) readContentFileInSandbox(

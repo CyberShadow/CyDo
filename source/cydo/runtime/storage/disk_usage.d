@@ -2,18 +2,16 @@ module cydo.runtime.storage.disk_usage;
 
 import cydo.runtime.launch.sandbox_materialization : isTaskTmpDirName, tmpRuntimeDirName;
 import core.stdc.errno : EACCES, ENOENT, EPERM, errno;
-import core.sys.posix.dirent : closedir, opendir, readdir;
-import core.sys.posix.fcntl : AT_FDCWD, AT_SYMLINK_NOFOLLOW;
-import core.sys.posix.unistd : X_OK, access;
-import core.sys.posix.sys.stat : S_ISDIR, S_ISLNK, S_ISREG, lstat, stat_t;
-import core.sys.posix.sys.types : mode_t;
+import cydo.foundation.platform.fs : canSearchDirectory, inspectPathNoFollow, inspectPathWithBirthTime,
+	readLink, BirthFileMetadata, FileKind, PathMetadata;
+public import cydo.foundation.platform.directory : listDirectory = listChildPaths;
 import std.algorithm : any, sort, startsWith;
 import std.conv : to;
 import std.exception : enforce;
-import std.file : FileException, readLink;
+import std.file : FileException;
 import std.path : baseName, buildNormalizedPath, buildPath, isAbsolute;
 import cydo.foundation.process : executeDetachedSeparateStderr;
-import std.string : indexOf, fromStringz, lastIndexOf, split, toStringz;
+import std.string : indexOf, lastIndexOf, split;
 import std.traits : EnumMembers;
 
 enum maxDiskTopPaths = 10;
@@ -288,95 +286,14 @@ DiskUsageResult aggregateDiskUsage(DiskScanInput input, DiskEntry[] entries,
 	return result;
 }
 
-string[] listDirectory(string path)
-{
-	auto dir = opendir(path.toStringz);
-	if (dir is null)
-		throw new FileException(path, errno);
-	scope (exit) closedir(dir);
-
-	string[] children;
-	while (true)
-	{
-		errno = 0;
-		auto child = readdir(dir);
-		if (child is null)
-		{
-			if (errno != 0)
-				throw new FileException(path, errno);
-			return children;
-		}
-		auto name = (&child.d_name[0]).fromStringz;
-		if (name != "." && name != "..")
-			children ~= buildPath(path, name.idup);
-	}
-}
-
 private bool permissionDenied(int error)
 {
 	return error == EACCES || error == EPERM;
 }
 
-// Linux statx ABI.
-private struct StatxTimestamp
+private SharedTmpEntryId sharedTmpEntryId(ref const BirthFileMetadata info)
 {
-	long seconds;
-	uint nanoseconds;
-	int reserved;
-}
-
-private struct Statx
-{
-	uint mask;
-	uint blockSize;
-	ulong attributes;
-	uint links;
-	uint uid;
-	uint gid;
-	ushort mode;
-	ushort reserved;
-	ulong inode;
-	ulong size;
-	ulong blocks;
-	ulong attributesMask;
-	StatxTimestamp accessTime;
-	StatxTimestamp birthTime;
-	StatxTimestamp changeTime;
-	StatxTimestamp modificationTime;
-	uint rdevMajor;
-	uint rdevMinor;
-	uint devMajor;
-	uint devMinor;
-	ulong[14] remaining;
-}
-
-static assert(Statx.birthTime.offsetof == 80 && Statx.devMajor.offsetof == 136
-	&& Statx.sizeof == 256);
-private enum STATX_BTIME = 0x0800;
-private enum STATX_TYPE = 0x0001;
-private enum STATX_INO = 0x0100;
-private enum STATX_SIZE = 0x0200;
-private extern(C) int statx(int dirfd, const(char)* path, int flags, uint mask,
-	Statx* info) nothrow @nogc;
-
-private bool readSharedTmpEntry(string path, out Statx info)
-{
-	enum basicMask = STATX_TYPE | STATX_INO | STATX_SIZE;
-	if (statx(AT_FDCWD, path.toStringz, AT_SYMLINK_NOFOLLOW, basicMask | STATX_BTIME, &info) != 0)
-	{
-		auto error = errno;
-		if (error == ENOENT) return false;
-		throw new FileException(path, error);
-	}
-	enforce((info.mask & basicMask) == basicMask, "Disk usage metadata unavailable for " ~ path);
-	enforce((info.mask & STATX_BTIME) != 0, "Disk usage birth time unavailable for " ~ path);
-	return true;
-}
-
-private SharedTmpEntryId sharedTmpEntryId(ref const Statx info)
-{
-	return SharedTmpEntryId(makedev(info.devMajor, info.devMinor), info.inode,
-		info.birthTime.seconds, info.birthTime.nanoseconds);
+	return SharedTmpEntryId(info.device, info.inode, info.birthSeconds, info.birthNanoseconds);
 }
 
 immutable(SharedTmpBaseline) snapshotSharedTmp(string sharedTmpDir)
@@ -384,25 +301,12 @@ immutable(SharedTmpBaseline) snapshotSharedTmp(string sharedTmpDir)
 	bool[SharedTmpEntryId] ids;
 	foreach (path; listDirectory(sharedTmpDir))
 	{
-		Statx info;
-		if (readSharedTmpEntry(path, info))
+		BirthFileMetadata info;
+		if (inspectPathWithBirthTime(path, info))
 			ids[sharedTmpEntryId(info)] = true;
 	}
 	// The snapshot owns the only reference to the assembled set.
 	return new immutable SharedTmpBaseline(cast(immutable) ids);
-}
-
-// Linux dev_t encoding shared by glibc and musl.
-private ulong makedev(uint major, uint minor) pure nothrow @nogc
-{
-	return ((cast(ulong) major & 0xfffff000) << 32) | ((major & 0xfff) << 8)
-		| ((cast(ulong) minor & 0xffffff00) << 12) | (minor & 0xff);
-}
-
-unittest
-{
-	assert(makedev(8, 1) == 0x0801);
-	assert(makedev(0x12345abc, 0x89abcdef) == 0x1234589abcdabcefUL);
 }
 
 private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entries,
@@ -418,45 +322,45 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 
 	void walk(string path, bool isRoot, bool sharedTopLevel = false)
 	{
-		mode_t mode;
+		FileKind kind;
 		long bytes;
 		ulong device, inode;
 		if (sharedTopLevel)
 		{
-			Statx info;
-			if (!readSharedTmpEntry(path, info)) return;
+			BirthFileMetadata info;
+			if (!inspectPathWithBirthTime(path, info)) return;
 			auto name = path.baseName;
-			if (S_ISDIR(info.mode) && (isTaskTmpDirName(name) || name == runtimeName))
+			if (info.kind == FileKind.directory && (isTaskTmpDirName(name) || name == runtimeName))
 				return;
 			auto identity = sharedTmpEntryId(info);
 			if (identity in sharedBaseline.ids) return;
-			mode = info.mode;
+			kind = info.kind;
 			bytes = cast(long) info.size;
 			device = identity.device;
 			inode = identity.inode;
 		}
 		else
 		{
-			stat_t info;
-			if (lstat(path.toStringz, &info) != 0)
+			PathMetadata info;
+			if (inspectPathNoFollow(path, info) != 0)
 			{
 				auto error = errno;
 				if (error == ENOENT && !isRoot) return;
 				if (error == ENOENT) throw new Exception("Disk usage root does not exist: " ~ root);
 				throw new Exception("Cannot inspect disk usage path: " ~ path);
 			}
-			mode = info.st_mode;
-			bytes = info.st_size;
-			device = info.st_dev;
-			inode = info.st_ino;
+			kind = info.kind;
+			bytes = info.size;
+			device = info.device;
+			inode = info.inode;
 		}
-		auto isDirectory = S_ISDIR(mode) != 0;
+		auto isDirectory = kind == FileKind.directory;
 		if (isRoot && !isDirectory)
 			throw new Exception("Disk usage root is not a directory: " ~ root);
 		if (isDirectory)
 		{
 			// Listing needs read permission, but measuring children also needs search permission.
-			if (access(path.toStringz, X_OK) != 0)
+			if (!canSearchDirectory(path))
 			{
 				auto error = errno;
 				if (error == ENOENT && !isRoot) return;
@@ -485,7 +389,7 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 			foreach (child; children) walk(child, false, isRoot && category == DiskCategory.sharedTemporary);
 			return;
 		}
-		if (!S_ISREG(mode) && !S_ISLNK(mode)) return;
+		if (kind != FileKind.file && kind != FileKind.symlink) return;
 		DiskEntry entry;
 		entry.category = category;
 		entry.absolutePath = path;
@@ -493,7 +397,7 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 		entry.apparentBytes = bytes;
 		entry.device = device;
 		entry.inode = inode;
-		entry.symlink = S_ISLNK(mode);
+		entry.symlink = kind == FileKind.symlink;
 		if (entry.symlink)
 		{
 			try entry.symlinkTarget = readLink(path);

@@ -11,6 +11,15 @@ struct PathMetadata
 	ulong device, inode;
 }
 
+struct BirthFileMetadata
+{
+	FileKind kind;
+	ulong size;
+	ulong device, inode;
+	long birthSeconds;
+	uint birthNanoseconds;
+}
+
 version (Posix)
 {
 	public import ae.sys.file : realPath;
@@ -41,20 +50,35 @@ version (Posix)
 	/// Return the native result and leave errno available on failure.
 	int inspectPathNoFollow(string path, out PathMetadata metadata)
 	{
-		import core.sys.posix.sys.stat : S_ISDIR, S_ISLNK, S_ISREG, lstat, stat_t;
+		import core.sys.posix.sys.stat : lstat, stat_t;
 		import std.string : toStringz;
 
 		stat_t info;
 		auto result = lstat(path.toStringz, &info);
 		if (result == 0)
 		{
-			auto kind = S_ISDIR(info.st_mode) ? FileKind.directory :
-				S_ISREG(info.st_mode) ? FileKind.file :
-				S_ISLNK(info.st_mode) ? FileKind.symlink : FileKind.other;
-			metadata = PathMetadata(kind, info.st_mode, info.st_uid, info.st_size,
+			metadata = PathMetadata(kindFromMode(info.st_mode), info.st_mode, info.st_uid, info.st_size,
 				info.st_dev, info.st_ino);
 		}
 		return result;
+	}
+
+	private FileKind kindFromMode(uint mode)
+	{
+		import core.sys.posix.sys.stat : S_ISDIR, S_ISLNK, S_ISREG;
+
+		if (S_ISDIR(mode)) return FileKind.directory;
+		if (S_ISREG(mode)) return FileKind.file;
+		if (S_ISLNK(mode)) return FileKind.symlink;
+		return FileKind.other;
+	}
+
+	bool canSearchDirectory(string path)
+	{
+		import core.sys.posix.unistd : X_OK, access;
+		import std.string : toStringz;
+
+		return access(path.toStringz, X_OK) == 0;
 	}
 
 	string userConfigDir()
@@ -208,6 +232,8 @@ else version (Windows)
 	string userStateDir();
 	bool attributesAreDirectory(uint attributes);
 	int inspectPathNoFollow(string path, out PathMetadata metadata);
+	bool canSearchDirectory(string path);
+	bool inspectPathWithBirthTime(string path, out BirthFileMetadata metadata);
 	uint currentUserId() pure nothrow @nogc @trusted;
 	uint currentGroupId() pure nothrow @nogc @trusted;
 	void makePrivateDirectory(string path);
@@ -249,4 +275,86 @@ void makePrivateDirectory(string path)
 	if ((metadata.st_mode & octal!7777) != octal!700)
 		errnoEnforce(chmod(buildPath("/proc/self/fd", fd.to!string).toStringz, octal!700) == 0,
 			"Cannot set permissions for " ~ path);
+}
+
+version (linux)
+{
+	// Linux statx ABI.
+	private struct StatxTimestamp
+	{
+		long seconds;
+		uint nanoseconds;
+		int reserved;
+	}
+
+	private struct Statx
+	{
+		uint mask;
+		uint blockSize;
+		ulong attributes;
+		uint links;
+		uint uid;
+		uint gid;
+		ushort mode;
+		ushort reserved;
+		ulong inode;
+		ulong size;
+		ulong blocks;
+		ulong attributesMask;
+		StatxTimestamp accessTime;
+		StatxTimestamp birthTime;
+		StatxTimestamp changeTime;
+		StatxTimestamp modificationTime;
+		uint rdevMajor;
+		uint rdevMinor;
+		uint devMajor;
+		uint devMinor;
+		ulong[14] remaining;
+	}
+
+	static assert(Statx.birthTime.offsetof == 80 && Statx.devMajor.offsetof == 136
+		&& Statx.sizeof == 256);
+	private enum STATX_BTIME = 0x0800;
+	private enum STATX_TYPE = 0x0001;
+	private enum STATX_INO = 0x0100;
+	private enum STATX_SIZE = 0x0200;
+	private extern(C) int statx(int dirfd, const(char)* path, int flags, uint mask,
+		Statx* info) nothrow @nogc;
+
+	bool inspectPathWithBirthTime(string path, out BirthFileMetadata metadata)
+	{
+		import core.stdc.errno : ENOENT, errno;
+		import core.sys.posix.fcntl : AT_FDCWD, AT_SYMLINK_NOFOLLOW;
+		import std.exception : enforce;
+		import std.file : FileException;
+		import std.string : toStringz;
+
+		Statx info;
+		enum basicMask = STATX_TYPE | STATX_INO | STATX_SIZE;
+		if (statx(AT_FDCWD, path.toStringz, AT_SYMLINK_NOFOLLOW, basicMask | STATX_BTIME, &info) != 0)
+		{
+			auto error = errno;
+			if (error == ENOENT) return false;
+			throw new FileException(path, error);
+		}
+		enforce((info.mask & basicMask) == basicMask, "Disk usage metadata unavailable for " ~ path);
+		enforce((info.mask & STATX_BTIME) != 0, "Disk usage birth time unavailable for " ~ path);
+		metadata = BirthFileMetadata(kindFromMode(info.mode), info.size,
+			makedev(info.devMajor, info.devMinor), info.inode,
+			info.birthTime.seconds, info.birthTime.nanoseconds);
+		return true;
+	}
+
+	// Linux dev_t encoding shared by glibc and musl.
+	private ulong makedev(uint major, uint minor) pure nothrow @nogc
+	{
+		return ((cast(ulong) major & 0xfffff000) << 32) | ((major & 0xfff) << 8)
+			| ((cast(ulong) minor & 0xffffff00) << 12) | (minor & 0xff);
+	}
+
+	unittest
+	{
+		assert(makedev(8, 1) == 0x0801);
+		assert(makedev(0x12345abc, 0x89abcdef) == 0x1234589abcdabcefUL);
+	}
 }
