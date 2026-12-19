@@ -38,7 +38,7 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverSe
 	PersistedHistoryBoundary,
 	RewindResult, SessionConfig, SessionMeta;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
-	ProcessStderrEvent, SessionContextUsageEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind;
+	ProcessStderrEvent, SessionContextUsageEvent, SessionStatusEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind;
 import cydo.agent.session : ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
@@ -2137,6 +2137,16 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 				case "assistant.turn_start":
 					if (!jsonParse!CpScope(event.data.toJson()).parentToolCallId.length)
 						output_.publish(withEvent(translatedSource(event), TurnWorkingEvent()));
+					break;
+				case "session.compaction_start":
+					output_.publish(withEvent(translatedSource(event), SessionStatusEvent(status: "Compacting context...")));
+					publish(rows);
+					break;
+				case "session.compaction_complete":
+					output_.publish(withEvent(translatedSource(event), SessionStatusEvent()));
+					if (onLiveHistoryEvent)
+						onLiveHistoryEvent(event.id);
+					publish(rows);
 					break;
 				case "session.model_change":
 					currentModel_ = event.data.deserializeTo!CpModelChange().newModel;
@@ -6262,6 +6272,169 @@ version (unittest) private SdkEvent historyTestEvent(string type, string id, str
 	event.timestamp = "2026-03-30T14:29:14.993Z";
 	event.data = jsonParse!(typeof(event.data))(data);
 	return event;
+}
+
+version (unittest) private SdkEvent[] copilotManualCompactionJournal()
+{
+	// Two finished exchanges, a manual compaction and the next prompt, trimmed
+	// from the Copilot 1.0.123 spike's manual.closed.disk.jsonl.
+	return [
+		historyTestEvent("user.message", "6a9dacc1-a6f9-4566-a518-e6eea7121ad2",
+			`{"content":"reply with \"first-fixture-answer\""}`),
+		historyTestEvent("assistant.message", "7d3a1aa2-266b-451c-a1d1-463e6b4a09b3",
+			`{"messageId":"f609a447-7b4d-4d04-902d-786f8267fbf0","content":"first-fixture-answer"}`),
+		historyTestEvent("assistant.turn_end", "5254625d-265c-449e-83e8-885c83abae0e"),
+		historyTestEvent("user.message", "c5869ae9-9b35-4d36-a25e-6eafbe830d1e",
+			`{"content":"reply with \"second-fixture-answer\""}`),
+		historyTestEvent("assistant.message", "06de6695-8d05-44ed-8bcd-391d4af775ce",
+			`{"messageId":"37f803b0-e7c4-4fa1-9ee3-b286630539c9","content":"second-fixture-answer"}`),
+		historyTestEvent("assistant.turn_end", "0bafb8a6-722d-4d38-85f8-7cbc6da92a4b"),
+		historyTestEvent("session.compaction_start", "14f85987-a139-4d61-9434-98bb17cd79c4",
+			`{"compactionAttemptId":"ae05c936-1d7d-49ad-88b3-f50ce9c1099a","trigger":"manual"}`),
+		historyTestEvent("session.compaction_complete", "a3c1f41b-1333-446b-8e62-40935b5fbba6",
+			`{"success":true,"outcome":"applied","compactionAttemptId":"ae05c936-1d7d-49ad-88b3-f50ce9c1099a","preCompactionTokens":10509,"trigger":"manual"}`),
+		historyTestEvent("user.message", "03383a52-0924-48fd-b7c9-23c8b32524de",
+			`{"content":"reply with \"follow-up-fixture-answer\""}`),
+	];
+}
+
+@("Copilot persisted manual compaction follows the preceding turn result")
+unittest
+{
+	import cydo.protocol : SessionCompactedEvent;
+
+	auto journal = copilotManualCompactionJournal();
+	auto history = (new CopilotAgent).translatePersistedHistory(journal, null);
+	string[] order;
+	foreach (row; history.events)
+	{
+		auto head = translatedEventHead(row.translated);
+		switch (head.type)
+		{
+			case "item/started":
+				if (head.item_type == "user_message")
+					order ~= translatedEventAs!ItemStartedEvent(row.translated).uuid;
+				break;
+			case "turn/result":
+				order ~= translatedEventAs!TurnResultEvent(row.translated).result;
+				break;
+			case "session/compacted":
+				auto boundary = translatedEventAs!SessionCompactedEvent(row.translated);
+				assert(boundary.uuid == journal[$ - 2].id);
+				assert(boundary.compact_metadata.trigger == "manual");
+				assert(boundary.compact_metadata.pre_tokens == 10509);
+				order ~= head.type;
+				break;
+			case "session/status":
+			case "agent/unrecognized":
+				assert(false, row.translated);
+			default:
+				break;
+		}
+	}
+	assert(order == [journal[0].id, "first-fixture-answer", journal[3].id,
+		"second-fixture-answer", "session/compacted", journal[$ - 1].id, ""], toJson(order));
+}
+
+@("Copilot threshold compaction clears live status before the boundary and leaves the turn open")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : SessionCompactedEvent;
+
+	auto test = new TestCopilotEchoOrder(false);
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	test.echo();
+	drainNextTicks();
+	assert(test.session.core.runOpen && !test.session.output_.hasHeldOutput);
+
+	string[] order;
+	test.session.onOutput = (row) {
+		auto head = translatedEventHead(row.translated);
+		if (head.type == "session/status")
+			order ~= translatedEventAs!SessionStatusEvent(row.translated).status;
+		else
+			order ~= head.type;
+		if (head.type == "session/compacted")
+		{
+			auto boundary = translatedEventAs!SessionCompactedEvent(row.translated);
+			assert(boundary.uuid == "complete");
+			assert(boundary.compact_metadata.trigger == "threshold");
+			assert(boundary.compact_metadata.pre_tokens == 10511);
+		}
+	};
+	// Threshold compactions occur within a run. The payload is trimmed from
+	// default.closed.disk.jsonl with the SDK's threshold trigger added.
+	test.event("session.compaction_start", "start", `{"trigger":"threshold","compactionAttemptId":"attempt"}`);
+	test.event("session.compaction_summarized", "summarized", "{}", true);
+	test.event("session.compaction_complete", "complete",
+		`{"success":true,"outcome":"applied","trigger":"threshold","preCompactionTokens":10511,"compactionAttemptId":"attempt"}`);
+	assert(order == ["Compacting context...", "", "session/compacted"], toJson(order));
+	test.idle("complete");
+	assert(order == ["Compacting context...", "", "session/compacted", "turn/result"], toJson(order));
+}
+
+@("Copilot replay omits a live compaction boundary and keeps the preceding result during journal lag")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotEchoOrder(false);
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	test.echo();
+	drainNextTicks();
+	test.idle("native");
+	assert(test.session.nativeHistoryIdle);
+
+	string[] owned;
+	bool[string] liveIds;
+	test.session.onLiveHistoryEvent = (id) {
+		owned ~= id;
+		liveIds[id] = true;
+	};
+	auto journal = copilotManualCompactionJournal();
+	foreach (event; journal[$ - 3 .. $ - 1])
+		test.event(event.type, event.id, event.data.toJson());
+	assert(owned == [journal[$ - 2].id]);
+
+	foreach (snapshot; [journal[0 .. $ - 1], journal[0 .. $ - 2]])
+	{
+		string[] results;
+		foreach (row; (new CopilotAgent).translatePersistedHistory(snapshot, liveIds).events)
+		{
+			auto head = translatedEventHead(row.translated);
+			assert(head.type != "session/compacted" && head.type != "agent/unrecognized", row.translated);
+			if (head.type == "turn/result")
+				results ~= translatedEventAs!TurnResultEvent(row.translated).result;
+		}
+		assert(results == ["first-fixture-answer", "second-fixture-answer"], toJson(results));
+	}
+}
+
+@("Copilot persisted failed compaction becomes a warning")
+unittest
+{
+	// Trimmed from failure.closed.disk.jsonl.
+	auto event = historyTestEvent("session.compaction_complete", "56a7ac2d-4a4f-4157-92ed-121153bcb5ed",
+			`{"success":false,"error":"400 summary-spike-http-400","outcome":"failed","compactionAttemptId":"07a36ca8-9635-48df-baab-90e827fea99d"}`);
+	auto rows = (new CopilotAgent).translatePersistedHistory([event], null).events;
+	assert(rows.length == 1);
+	auto notice = translatedEventAs!AgentNoticeEvent(rows[0].translated);
+	assert(notice.type == "agent/notice");
+	assert(notice.severity == TaskDiagnosticSeverity.warning);
+	assert(notice.subject == "Copilot compaction failed");
+	assert(notice.body == "400 summary&#45;spike&#45;http&#45;400");
+}
+
+@("Copilot persisted cancelled compaction produces no row")
+unittest
+{
+	// Trimmed from abort-manual.closed.disk.jsonl.
+	auto event = historyTestEvent("session.compaction_complete", "45d48366-c37d-481f-b21d-5337cd02dd1d",
+			`{"success":false,"error":"Compaction Cancelled","outcome":"cancelled","outcomeReason":"manual_abort","compactionAttemptId":"9b2e6ca9-4a3e-44b5-a1d3-2b2f07d89217"}`);
+	assert((new CopilotAgent).translatePersistedHistory([event], null).events.length == 0);
 }
 
 version (unittest) private void historyTestPage(TestCopilotConnection connection, SdkEvent[] events,

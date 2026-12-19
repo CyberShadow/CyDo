@@ -13,9 +13,9 @@ import cydo.agent.session_output : SessionOutput;
 import cydo.foundation.system.framing : isSystemFramed, ParsedSystemFraming, tryParseSystemFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSystemMessageMatch,
 	systemMessageSubject, tryKnownSystemMessageMatch;
-import cydo.protocol : AgentNoticeEvent, ContentBlock, CydoMeta, HistoryBoundary, HistoryBoundaryKind,
+import cydo.protocol : AgentNoticeEvent, CompactMetadata, ContentBlock, CydoMeta, HistoryBoundary, HistoryBoundaryKind,
 	ItemCompletedEvent, ItemDeltaEvent, ItemResultEvent, ItemStartedEvent, ProcessStderrEvent,
-	SessionContextUsageEvent, SessionInitEvent, SessionMetadataEvent, TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
+	SessionCompactedEvent, SessionContextUsageEvent, SessionInitEvent, SessionMetadataEvent, TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
 	UsageInfo, makeUnrecognizedEvent, markdownLiteral, parseIso8601Timestamp, translatedEventAs,
 	translatedEventHead;
 
@@ -43,6 +43,22 @@ package(cydo.agent):
 	string reasoningId;
 	string deltaContent;
 	string parentToolCallId;
+}
+
+@JSONPartial struct CpCompactionStart
+{
+	string trigger;
+	string compactionAttemptId;
+}
+
+@JSONPartial struct CpCompactionComplete
+{
+	bool success;
+	string trigger;
+	int preCompactionTokens;
+	string outcome;
+	string error;
+	string compactionAttemptId;
 }
 
 @JSONPartial struct CpScope { string parentToolCallId; }
@@ -193,6 +209,21 @@ struct CopilotHistoryCore
 				break;
 			case "session.model_change":
 				rows ~= withEvent(source, SessionMetadataEvent(model: event.data.deserializeTo!CpModelChange().newModel));
+				break;
+			case "session.compaction_start":
+				if (event.data.deserializeTo!CpCompactionStart().trigger == "manual")
+					return endOpenRun(source);
+				break;
+			case "session.compaction_complete":
+				const complete = event.data.deserializeTo!CpCompactionComplete();
+				if (complete.success)
+					rows ~= withEvent(source, SessionCompactedEvent(uuid: event.id,
+						compact_metadata: CompactMetadata(complete.trigger.length ? complete.trigger : "auto",
+							complete.preCompactionTokens)));
+				else if (complete.outcome != "cancelled")
+					rows ~= withEvent(source, AgentNoticeEvent(uuid: event.id,
+						severity: TaskDiagnosticSeverity.warning, subject: "Copilot compaction failed",
+						body: markdownLiteral(complete.error)));
 				break;
 			case "session.warning":
 				rows ~= sessionWarning(event, source);
@@ -511,6 +542,7 @@ TranslatedEvent[] ignored(SdkEvent event)
 		case "pending_messages.modified":
 		case "session.title_changed":
 		case "session.tools_updated":
+		case "session.compaction_summarized":
 		case "assistant.streaming_delta":
 		case "assistant.usage":
 		case "permission.requested":
