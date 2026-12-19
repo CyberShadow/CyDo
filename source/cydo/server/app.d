@@ -1579,7 +1579,6 @@ class App
 			clientHub.reply(ws, Data(toJson(ErrorMessage("error", json.type ~ " requires correlation_id", json.tid)).representation));
 			return;
 		}
-
 		version (unittest) Nullable!TaskActionDecision gateDecision;
 		auto task = json.tid in tasks;
 		if (task !is null && (json.type == WsRequestType.close_stdin
@@ -1607,7 +1606,7 @@ class App
 			}
 		}
 		else if (task !is null && json.type != WsRequestType.request_history
-			&& json.type != WsRequestType.recall_outbox_item)
+			&& json.type != WsRequestType.recall_outbox_item && json.type != WsRequestType.unsubscribe_history)
 		{
 			auto action = commandAction(json.type);
 			if (!action.isNull)
@@ -1621,6 +1620,8 @@ class App
 				}
 				else if (!decision.admitted)
 				{
+					if (json.type == WsRequestType.unsend_message)
+						return clientHub.reply(ws, SessionSteering.unsendError(json, taskRefusalReason(decision, json.type)));
 					if (json.correlation_id.length &&
 						(json.type == WsRequestType.set_draft || json.type == WsRequestType.remove_draft_images
 							|| json.type == WsRequestType.set_ask_user_draft || json.type == WsRequestType.set_permission_draft
@@ -1638,12 +1639,10 @@ class App
 				return;
 			}
 		}
-
 		version (unittest)
 			if (interceptTaskCommand !is null
 				&& interceptTaskCommand(json.type, gateDecision))
 				return;
-
 		switch (json.type)
 		{
 			case WsRequestType.pause, WsRequestType.unpause:
@@ -1661,6 +1660,7 @@ class App
 				break;
 			case WsRequestType.create_task:       taskCreation.createTask(ws, json); break;
 			case WsRequestType.request_history:   handleRequestHistory(ws, historyRequest); break;
+			case WsRequestType.unsubscribe_history: historyPipeline.unsubscribe(ws, json.tid, &clientHub.unsubscribe); break;
 			case WsRequestType.resume:            sessionSteering.resumeTask(ws, json); break;
 			case WsRequestType.interrupt:         handleInterruptMsg(ws, json); break;
 			case WsRequestType.unsend_message:    sessionSteering.unsendMessage(ws, json); break;

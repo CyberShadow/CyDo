@@ -409,6 +409,29 @@ class HistoryEventPipeline
 		drainHistoryQueue(tid, queue);
 	}
 
+	void unsubscribe(Client ws, int tid, void delegate(Client, int) unsubscribeSocket)
+	{
+		void deactivate()
+		{
+			if (host_.clientConnected(ws))
+				unsubscribeSocket(ws, tid);
+		}
+
+		if (auto entry = tid in historyQueues_)
+		{
+			auto queue = *entry;
+			foreach (ref item; queue.pending[])
+			{
+				if (item.reply !is null && item.reply.requester == ws)
+				{
+					queue.pending ~= PendingHistory(&deactivate, null, false);
+					return;
+				}
+			}
+		}
+		deactivate();
+	}
+
 	/// Run queued replies after publication has removed the task.
 	void taskDeleted(int tid)
 	{

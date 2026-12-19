@@ -1597,6 +1597,12 @@ struct RequestHistory
 	@JSONOptional Nullable!ResumePoint resume;
 }
 
+struct UnsubscribeHistory
+{
+	string type = "unsubscribe_history";
+	int tid;
+}
+
 struct DraftImage
 {
 	string id;
@@ -1620,6 +1626,11 @@ enum WsRequestType : string
 {
 	create_task = "create_task",
 	request_history = "request_history",
+	@WireSemantics(`Ends this socket's live delivery for the task after its earlier
+ request_history replies for that task. Frames already sent still arrive.
+ It is ignored if the socket holds no active subscription. A later
+ request_history on the same socket can resume from the client's checkpoint.`)
+	unsubscribe_history = "unsubscribe_history",
 	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session. Refusals and startup failures return an error.")
 	resume = "resume",
 	@WireSemantics("Runs the sleeping task's WaitUntil check now. Refused with error when the task is not sleeping, is paused, is already waking, or a check is already running. Exit 0 wakes the task.")
@@ -1630,6 +1641,7 @@ enum WsRequestType : string
 	@WireSemantics("For pause and unpause, an unchanged state is silent and a refusal sends error. A state change publishes task_updated for the task and its virtual resources and schedules history_operations updates for their active subscribers.")
 	unpause = "unpause",
 	interrupt = "interrupt",
+	@WireSemantics("A successful withdrawal sends user_message/consumed with consumed_as cancelled and the submission correlation_id. A refusal sends a directed error with operation unsend_message and the same correlation_id. Task reload or deletion cancels a withdrawal tied to the previous history.")
 	unsend_message = "unsend_message",
 	@WireSemantics("Uses tool_use_id to target a blocked correlated CyDo call or a native foreground tool call. A matching live CyDo call takes precedence.")
 	background_tool_call = "background_tool_call",
@@ -2308,6 +2320,7 @@ struct HistoryOperationsMessage
 enum ErrorOperation : string
 {
 	none = "none",
+	unsend_message = "unsend_message",
 	undo_preview = "undo_preview",
 	undo = "undo",
 	request_history = "request_history",

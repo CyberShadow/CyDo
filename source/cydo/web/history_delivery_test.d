@@ -967,6 +967,42 @@ version (unittest) private void openProvisionalResourceTabs(DriverHistoryPipelin
 	tabs.requester.sent = null;
 }
 
+@("A detached virtual history subscriber replays the new resource generation on revisit")
+unittest
+{
+	import cydo.protocol : ResumePoint;
+
+	auto f = new DriverHistoryPipelineFixture(true);
+	auto pipeline = f.pipeline;
+	auto tabs = new ResourceHistoryTabs(pipeline);
+	scope (exit) tabs.close();
+	pipeline.host_.resourceFeedActivity = (int) {};
+	wireProvisionalResourceReload(f, tabs);
+	auto detached = tabs.survivor;
+	pipeline.handleRequestHistory(detached.client, f.tid);
+	f.reads[0].fulfill(DriverHistory(recheckResource: true));
+	drainNextTicks();
+	tabs.assertReply(f.tid, detached.sent, []);
+	auto start = jsonParse!TaskHistoryStartMessage(detached.sent[0]);
+	auto point = ResumePoint(start.epoch, start.generation, start.history_length);
+	detached.sent = null;
+	pipeline.unsubscribe(detached.client, f.tid, &tabs.hub.unsubscribe);
+
+	enum current = `{"type":"turn/stop","uuid":"replacement-child-row"}`;
+	pipeline.handleRequestHistory(tabs.requester.client, f.tid);
+	f.reads[1].fulfill(DriverHistory([TranslatedEvent(current, current)], 2, recheckResource: true));
+	drainNextTicks();
+	tabs.assertReply(f.tid, tabs.requester.sent, [current]);
+	assert(detached.sent.length == 0, "Detached socket received a directed resource reload");
+	assert(!tabs.hub.isSubscribed(detached.client, f.tid));
+
+	pipeline.handleRequestHistory(detached.client, f.tid, resume: Nullable!ResumePoint(point));
+	tabs.assertReply(f.tid, detached.sent, [current]);
+	auto replacement = jsonParse!TaskHistoryStartMessage(detached.sent[0]);
+	assert(replacement.generation != start.generation);
+	assert(tabs.hub.isSubscribed(detached.client, f.tid));
+}
+
 @("A failed provisional child read reloads the peer and replays the diagnostic to the requester")
 unittest
 {

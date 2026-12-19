@@ -1477,6 +1477,9 @@ version (unittest)
 				sendToSubscribed: &app.clientHub.sendToSubscribed,
 				subscribe: &app.clientHub.subscribe,
 				onHistorySubscribed: (int) {},
+				isSubscribed: &app.clientHub.isSubscribed,
+				lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
+				recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
 				taskState: (int tid) => TaskStateMessage(tid: tid),
 
 				loadDriverHistory: (int, HistoryAccess) => read,
@@ -1517,6 +1520,40 @@ version (unittest)
 			assert(app.clientHub.isSubscribed(socket.client, tid));
 		}
 	}
+}
+
+private void unsubscribeHistory(App app, TestWebSocket socket, int tid)
+{
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: "unsubscribe_history", tid: tid)));
+}
+
+@("Explicit unsubscribe schedules idle release and same-socket replay cancels it")
+unittest
+{
+	auto scratch = TestDir("idle-history");
+	auto test = new IdleHistoryTest(scratch.path);
+	scope (exit) test.disconnect(test.socket);
+	test.loadFile();
+	auto header = jsonParse!TaskHistoryStartMessage(test.socket.sent[0]);
+	auto point = ResumePoint(header.epoch, header.generation, header.history_length);
+	test.socket.sent = null;
+
+	unsubscribeHistory(test.app, test.socket, test.tid);
+	auto release = test.scheduledRelease();
+	assert(!test.app.clientHub.isSubscribed(test.socket.client, test.tid));
+	test.request(test.socket, Nullable!ResumePoint(point));
+	assert(jsonParse!TaskHistoryResumeMessage(test.socket.sent[0]).type == "task_history_resume");
+	assert(!release.isWaiting() && test.app.historyLineage.pendingTimer(test.tid) is null);
+
+	unsubscribeHistory(test.app, test.socket, test.tid);
+	test.expireRelease();
+	assert(!test.task.history.isLoaded && !test.task.history.isLoading);
+	test.socket.sent = null;
+	test.request(test.socket, Nullable!ResumePoint(point));
+	drainNextTicks();
+	auto freshHeader = jsonParse!TaskHistoryStartMessage(test.socket.sent[0]);
+	assert(freshHeader.type == "task_history_start" && freshHeader.generation != point.generation);
+	assert(jsonParse!TaskHistoryEndMessage(test.socket.sent[$ - 1]).type == "task_history_end");
 }
 
 @("Reconnecting during the idle grace period resumes the same history generation")
@@ -1939,6 +1976,88 @@ version (unittest) private final class ResumeFixture
 		auto envelope = jsonParse!TaskEventSeqEnvelope(frame);
 		assert(envelope.seq == seq && envelope.cursor.get == cursor);
 		return jsonParse!ItemDeltaEvent(envelope.event.json).content;
+	}
+}
+
+@("Explicit unsubscribe stops live delivery to one socket and allows same-socket suffix replay")
+unittest
+{
+	auto scratch = TestDir("resume");
+	auto f = new ResumeFixture(scratch.path);
+	scope (exit) f.close();
+	auto header = f.open();
+	auto point = ResumePoint(header.epoch, header.generation, header.history_length);
+	auto peer = new TestWebSocket;
+	addTestClient(f.hub, peer);
+	scope (exit)
+	{
+		f.hub.remove(peer.client);
+		peer.disconnectIfConnected("test complete", DisconnectType.requested);
+	}
+	f.app.handleWsMessage(peer.client, toJson(RequestHistory(tid: f.tid)));
+	peer.sent = null;
+
+	unsubscribeHistory(f.app, f.ws, f.tid);
+	assert(!f.hub.isSubscribed(f.ws.client, f.tid));
+	assert(f.hub.isSubscribed(peer.client, f.tid));
+	f.delta("missed");
+	assert(f.ws.sent.length == 0);
+	assert(peer.sent.length == 1 && f.assertDelta(peer.sent[0], point.length, 6) == "missed");
+
+	f.resume(point);
+	f.assertBundle(point, point.length + 1, 1);
+	assert(f.assertDelta(f.ws.sent[1], point.length, 6) == "missed");
+}
+
+@("Explicit unsubscribe waits for a preceding queued history bundle")
+unittest
+{
+	auto scratch = TestDir("resume");
+	auto f = new ResumeFixture(scratch.path);
+	scope (exit) f.close();
+	f.requestHistory();
+	assert(f.driver.reads.length == 1 && f.ws.sent.length == 0);
+	unsubscribeHistory(f.app, f.ws, f.tid);
+	assert(f.ws.sent.length == 0);
+	f.driver.reads[0].fulfill(DriverHistory.init);
+	drainNextTicks();
+	assert(f.ws.sent.length == 3);
+	assert(jsonParse!TaskHistoryStartMessage(f.ws.sent[0]).type == "task_history_start");
+	assert(jsonParse!TaskHistoryEndMessage(f.ws.sent[$ - 1]).type == "task_history_end");
+	assert(!f.hub.isSubscribed(f.ws.client, f.tid));
+	f.delta("after bundle");
+	assert(f.ws.sent.length == 3);
+}
+
+@("Explicit unsubscribe is silent for unknown, never subscribed, and inactive tasks")
+unittest
+{
+	auto scratch = TestDir("resume");
+	auto f = new ResumeFixture(scratch.path);
+	scope (exit) f.close();
+	unsubscribeHistory(f.app, f.ws, f.tid + 1);
+	unsubscribeHistory(f.app, f.ws, f.tid);
+	assert(f.ws.sent.length == 0 && f.driver.reads.length == 0);
+	f.open();
+	f.hub.unsubscribeAll(f.tid);
+	unsubscribeHistory(f.app, f.ws, f.tid);
+	assert(!f.hub.isSubscribed(f.ws.client, f.tid) && f.ws.sent.length == 0);
+}
+
+@("Explicit unsubscribe is accepted for paused and importable tasks")
+unittest
+{
+	foreach (paused; [true, false])
+	{
+		auto scratch = TestDir("resume");
+		auto f = new ResumeFixture(scratch.path);
+		scope (exit) f.close();
+		f.open();
+		f.task.paused = paused;
+		if (!paused)
+			f.task.status = TaskStatus.importable;
+		unsubscribeHistory(f.app, f.ws, f.tid);
+		assert(!f.hub.isSubscribed(f.ws.client, f.tid) && f.ws.sent.length == 0);
 	}
 }
 

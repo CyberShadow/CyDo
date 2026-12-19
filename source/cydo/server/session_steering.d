@@ -26,7 +26,7 @@ import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, systemMessagePrefix, wrapKnownSystemMessage;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher;
 import cydo.server.task_resume : resumeBrowserTask;
-import cydo.protocol : CompactOperation, CompactionMechanism, ContentBlock, DeniedCall, ErrorMessage,
+import cydo.protocol : CompactOperation, CompactionMechanism, ContentBlock, DeniedCall, ErrorMessage, ErrorOperation,
 	KillScope, RetryCommandInput, TaskStatus, TranslatedEvent,
 	UserMessageConsumedEvent, WsMessage, WsRequestType;
 import cydo.runtime.config : CydoConfig;
@@ -76,6 +76,9 @@ bool rejectPausedTaskRequest(Client ws, WsMessage json, Nullable!TaskAction acti
 	enum reason = "Task is paused";
 	switch (json.type)
 	{
+		case WsRequestType.unsend_message:
+			reply(ws, SessionSteering.unsendError(json, reason));
+			return true;
 		case WsRequestType.undo_task:
 			TaskMutationService.rejectUndoTask((Data data) => reply(ws, data), json, reason);
 			return true;
@@ -260,6 +263,13 @@ final class SessionSteering
 			host.reply(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
 	}
 
+	static Data unsendError(const ref WsMessage request, string reason)
+	{
+		auto operation = request.correlation_id.length ? ErrorOperation.unsend_message : ErrorOperation.none;
+		return Data(toJson(ErrorMessage("error", reason, request.tid,
+			operation, request.correlation_id)).representation);
+	}
+
 	/// Withdraw a user message the agent has queued but not yet consumed.
 	/// On success every client drops the message (a "cancelled" queue
 	/// confirmation); the requesting client returns its text to the composer.
@@ -271,17 +281,15 @@ final class SessionSteering
 			return;
 		void refuse(string message)
 		{
-			host.sendTo(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
+			host.sendTo(ws, unsendError(json, message));
 		}
 		auto claude = cast(ClaudeCodeSession) host.taskSessionRunner().writableSession(tid);
 		if (claude is null)
-			return host.reply(ws, Data(toJson(ErrorMessage("error",
-				"Only messages queued in a running Claude session can be un-sent", tid)).representation));
+			return host.reply(ws, unsendError(json, "Only messages queued in a running Claude session can be un-sent"));
 		auto nonce = json.correlation_id;
 		auto uuid = td.unconsumedBrowserNativeSubmission(nonce);
 		if (uuid.length == 0)
-			return host.reply(ws, Data(toJson(ErrorMessage("error",
-				"The message was already delivered", tid)).representation));
+			return host.reply(ws, unsendError(json, "The message was already delivered"));
 		auto generation = td.history.generation;
 		claude.withdrawQueuedMessage(uuid).then((bool withdrawn) {
 			import std.datetime : Clock;
@@ -641,11 +649,12 @@ unittest
 	steering.unsendMessage(socket, WsMessage(type: "unsend_message", tid: 2));
 	assert(socket.sent.length == 0);
 
-	steering.unsendMessage(socket, WsMessage(type: "unsend_message", tid: 1));
+	steering.unsendMessage(socket, WsMessage(type: "unsend_message", tid: 1, correlation_id: "queued"));
 	assert(socket.sent.length == 1);
 	auto error = jsonParse!ErrorMessage(socket.sent[0]);
 	assert(error.type == "error" && error.tid == 1);
 	assert(error.message == "Only messages queued in a running Claude session can be un-sent");
+	assert(error.operation == ErrorOperation.unsend_message && error.correlation_id == "queued");
 }
 
 @("approve-retry ignores unavailable tasks and leaves a task without a writable session idle")
