@@ -1233,7 +1233,7 @@ unittest
 			promptSearchPath: &app.taskTypeCatalog.promptSearchPath,
 			taskSystemPromptForMessage: &app.taskPrompts.taskSystemPromptForMessage,
 			taskDir: &app.taskPathResolver.resolveTaskDirForTask,
-			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => CydoMeta.init,
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 			emitTaskReload: (int id, TaskReloadReason reason) { assert(false, "Invalid continuation reached submission"); },
 		));
 		app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);

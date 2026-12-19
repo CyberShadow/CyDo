@@ -344,7 +344,8 @@ public:
 		string[] envelopes;
 		foreach (ref const(Data) d; td.history)
 			envelopes ~= cast(string) d.toGC();
-		auto built = buildSuggestionPrompt(envelopes, host_.loadPromptTemplate(tid, suggestionTemplatePath));
+		auto built = buildSuggestionPrompt(envelopes, host_.loadPromptTemplate(tid, suggestionTemplatePath),
+			parentTid: td.parentTid);
 		if (built.history is null)
 			return;
 		auto prompt = built.prompt;

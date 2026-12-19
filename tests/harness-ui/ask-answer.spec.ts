@@ -227,7 +227,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
   await expect(
     page.locator(
       '[style*="display: contents"] .message-list .message.user-message.system-user-message',
-      { hasText: "Follow-up from parent" },
+      { hasText: "Follow-up from parent task" },
     ),
   ).toBeVisible();
 
@@ -254,7 +254,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
   await expect(
     page.locator(
       '[style*="display: contents"] .message-list .message.user-message.system-user-message',
-      { hasText: "Follow-up from parent" },
+      { hasText: "Follow-up from parent task" },
     ),
   ).toBeVisible();
 });

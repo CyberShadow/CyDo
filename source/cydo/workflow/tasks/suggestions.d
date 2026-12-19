@@ -16,7 +16,7 @@ package(cydo) struct SuggestionPrompt
 }
 
 package(cydo) SuggestionPrompt buildSuggestionPrompt(string[] envelopes,
-	lazy string templateText, string sourcePath = null)
+	lazy string templateText, string sourcePath = null, int parentTid = 0)
 {
 	import std.exception : enforce;
 	import std.logger : warningf;
@@ -24,7 +24,7 @@ package(cydo) SuggestionPrompt buildSuggestionPrompt(string[] envelopes,
 
 	SuggestionContext context;
 	try
-		context = buildSuggestionContext(envelopes, sourcePath);
+		context = buildSuggestionContext(envelopes, sourcePath, parentTid);
 	catch (UTFException e)
 	{
 		warningf("generateSuggestions: invalid history text: %s", e.msg);

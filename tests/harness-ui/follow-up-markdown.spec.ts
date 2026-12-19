@@ -76,7 +76,7 @@ test("Follow-up from parent renders body as Markdown (live and after reload)", a
   const followUpMessage = page
     .locator(
       '[data-tid="2"] .message-list .message.user-message.system-user-message',
-      { hasText: "Follow-up from parent" },
+      { hasText: "Follow-up from parent task" },
     )
     .last();
   await expect(followUpMessage).toBeVisible();
@@ -93,7 +93,7 @@ test("Follow-up from parent renders body as Markdown (live and after reload)", a
   const followUpMessageAfterReload = page
     .locator(
       '[data-tid="2"] .message-list .message.user-message.system-user-message',
-      { hasText: "Follow-up from parent" },
+      { hasText: "Follow-up from parent task" },
     )
     .last();
   await expect(followUpMessageAfterReload).toBeVisible();

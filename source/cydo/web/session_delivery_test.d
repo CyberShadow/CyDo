@@ -226,7 +226,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 					return resolve().then(() => write(runner.sessionForTask(tid)));
 				},
 				buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
-					string subject, string[string] vars, string bodyVar) => CydoMeta.init,
+					string subject, string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 				sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
 					const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 					assert(blocks.length == 1);

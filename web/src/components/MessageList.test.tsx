@@ -1549,6 +1549,43 @@ describe("MessageList task diagnostics", () => {
     );
   });
 
+  it("renders a long chip-less session-start label as direct header text", () => {
+    const label =
+      "Session start: Review the implementation and verify the proposed changes";
+    const html = renderToString(
+      <MessageListWithTaskLinks
+        taskTid={1}
+        messages={[
+          {
+            id: "cydo-start-long-label",
+            type: "user",
+            isMeta: true,
+            content: [{ type: "text", text: "SYSTEM rendered prompt body" }],
+            cydoMetas: [
+              {
+                label,
+                vars: { task_description: "Review the changes." },
+                bodyVar: "task_description",
+              },
+            ],
+          },
+        ]}
+        blocks={new Map()}
+        replacementEvents={new Map()}
+        isProcessing={false}
+        bandStatus=""
+      />,
+    );
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const header = doc.querySelector(".system-user-header")!;
+    const directText = Array.from(header.childNodes)
+      .filter((node) => node.nodeType === Node.TEXT_NODE)
+      .map((node) => node.textContent)
+      .join("");
+    expect(directText).toBe(label);
+    expect(header.querySelector(".system-user-heading")).toBeNull();
+  });
+
   it("hides message editing when the prompt UUID is ambiguous", () => {
     const prompt: DisplayMessage = {
       id: "prompt",
@@ -3340,6 +3377,62 @@ describe("bundled system messages", () => {
       )?.textContent,
     ).toBe("Flattened text");
     expect(doc.querySelector(".user-content-items")).toBeNull();
+  });
+
+  it("links the task in template and divider labels without expanding the divider", async () => {
+    stubResizeObserver();
+    const root = roots.create();
+    roots.render(
+      bundle([
+        { ...first, tid: 5 },
+        { ...result, tid: 6 },
+      ]),
+      root,
+    );
+
+    const header = root.querySelector(".system-user-header")!;
+    expect(
+      header.querySelector('a.task-link.task-link-chip[href="/task/5"]'),
+    ).not.toBeNull();
+    expect(header.querySelector(".system-user-heading")?.textContent).toBe(
+      first.label,
+    );
+    const reachedWindow = vi.fn();
+    window.addEventListener("click", reachedWindow);
+    try {
+      const divider = root.querySelector(
+        ".result-divider.system-user-message",
+      )!;
+      const chipSelector = 'a.task-link.task-link-chip[href="/task/6"]';
+      const dividerChip =
+        divider.querySelector<HTMLAnchorElement>(chipSelector)!;
+      await act(() => {
+        dividerChip
+          .querySelector(".task-link-title")!
+          .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      expect(reachedWindow).toHaveBeenCalledTimes(1);
+      expect(root.querySelector(".system-user-expanded")).toBeNull();
+
+      await act(() => {
+        divider
+          .querySelector(".system-user-heading")!
+          .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      const expanded = root.querySelector(".system-user-expanded")!;
+      await act(() => {
+        expanded
+          .querySelector(chipSelector)!
+          .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      expect(reachedWindow).toHaveBeenCalledTimes(3);
+      expect(root.querySelector(".system-user-expanded")).toBe(expanded);
+    } finally {
+      window.removeEventListener("click", reachedWindow);
+    }
+
+    const html = renderToString(bundle([first, result]));
+    expect(html).not.toContain('data-testid="system-message-task-link"');
   });
 
   it("requires framed text on every bundled part", () => {

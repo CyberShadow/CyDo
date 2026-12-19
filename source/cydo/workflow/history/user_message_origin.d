@@ -9,9 +9,10 @@ version (unittest) import cydo.foundation.json : toJson;
 
 import cydo.foundation.system.framing : ParsedSystemFraming, tryExtractSubject, tryParseSystemFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
-	KnownSystemMessageMatch, knownSystemMessageLabelKind, splitMailboxSystemMessages, tryKnownSystemMessageMatch;
+	KnownSystemMessageMatch, knownSystemMessageLabelKind, splitMailboxSystemMessages, systemMessageLabelWithTid, tryKnownSystemMessageMatch;
 import cydo.protocol : translatedEventAs;
 import cydo.protocol.user_event : MessageTextFields, messageText;
+import cydo.workflow.system_message_normalizer : systemMessageSourceTid;
 
 package(cydo) mixin template UserMessageOriginFields()
 {
@@ -63,7 +64,7 @@ package(cydo) bool mergeUserOriginSignals(Target, Claim)(ref Target target, ref 
 	return true;
 }
 
-UserMessageOrigin classifyUserMessageOrigin(Head)(const ref Head head, string systemKeyword)
+UserMessageOrigin classifyUserMessageOrigin(Head)(const ref Head head, string systemKeyword, int parentTid = 0)
 {
 	import std.exception : enforce;
 
@@ -74,6 +75,7 @@ UserMessageOrigin classifyUserMessageOrigin(Head)(const ref Head head, string sy
 	@JSONPartial static struct Meta
 	{
 		string label;
+		@JSONOptional int tid;
 		@JSONOptional string[string] vars;
 		@JSONOptional Nullable!string bodyVar;
 	}
@@ -84,13 +86,13 @@ UserMessageOrigin classifyUserMessageOrigin(Head)(const ref Head head, string sy
 		auto meta = metas[0];
 		auto kind = knownSystemMessageLabelKind(meta.label);
 		auto origin = UserMessageOrigin(Kind.cydoSystem, kind,
-			label: meta.label, hasEvidence: true);
+			label: systemMessageLabelWithTid(meta.label, meta.tid), hasEvidence: true);
 		if ((kind == KnownSystemMessageKind.sessionStart || kind == KnownSystemMessageKind.questionFromTask
 			|| kind == KnownSystemMessageKind.subTaskResults) && !meta.bodyVar.isNull)
 			if (auto body = meta.bodyVar.get in meta.vars)
 				origin.body = *body;
 		if (metas.length > 1)
-			origin.label ~= ", " ~ metas[1 .. $].map!(part => part.label).join(", ");
+			origin.label ~= ", " ~ metas[1 .. $].map!(part => systemMessageLabelWithTid(part.label, part.tid)).join(", ");
 		return origin;
 	}
 
@@ -113,7 +115,7 @@ UserMessageOrigin classifyUserMessageOrigin(Head)(const ref Head head, string sy
 		ParsedSystemFraming framing;
 		tryParseSystemFraming(framingKeyword, parts is null ? text : parts[0], framing);
 		auto origin = UserMessageOrigin(Kind.cydoSystem, Nullable!KnownSystemMessageKind(match.kind),
-			label: match.label,
+			label: systemMessageLabelWithTid(match.label, systemMessageSourceTid(match, framing.body, parentTid)),
 			hasEvidence: synthetic || !head.native_origin.isNull);
 		if (match.kind == KnownSystemMessageKind.questionFromTask || match.kind == KnownSystemMessageKind.subTaskResults)
 			origin.body = framing.body;
@@ -128,7 +130,10 @@ UserMessageOrigin classifyUserMessageOrigin(Head)(const ref Head head, string sy
 				auto recognized = tryExtractSubject(framingKeyword, part, partSubject) &&
 					tryKnownSystemMessageMatch(partSubject, partMatch);
 				assert(recognized);
-				labels ~= partMatch.label;
+				ParsedSystemFraming partFraming;
+				tryParseSystemFraming(framingKeyword, part, partFraming);
+				auto sourceTid = systemMessageSourceTid(partMatch, partFraming.body, parentTid);
+				labels ~= systemMessageLabelWithTid(partMatch.label, sourceTid);
 			}
 			origin.label = labels.join(", ");
 		}
@@ -282,14 +287,52 @@ unittest
 	auto text = wrapSystemMessage("SYSTEM", "Question from task 42 (qid=7)", "Should I retry?")
 		~ wrapSystemMessage("SYSTEM", "Sub-task results", "Build passed.");
 	auto head = UserMessageOriginHead(text: JSONFragment(toJson(text)));
-	foreach (meta; [null, `[{"label":"Question from task","bodyVar":"message","vars":{"message":"Should I retry?"}},{"label":"Sub-task results"}]`])
+	foreach (meta; [null, `[{"label":"Question from task","tid":42,"bodyVar":"message","vars":{"message":"Should I retry?"}},{"label":"Sub-task results"}]`])
 	{
 		head.meta = JSONFragment(meta);
 		auto origin = classifyUserMessageOrigin(head, "SYSTEM");
 		assert(origin.kind == UserMessageOrigin.Kind.cydoSystem);
 		assert(origin.systemKind == KnownSystemMessageKind.questionFromTask);
 		assert(origin.body == "Should I retry?");
-		assert(origin.label == "Question from task, Sub-task results");
+		assert(origin.label == "Question from task 42, Sub-task results");
+	}
+}
+
+@("Chip-bearing metadata and framing produce the same suggestion label")
+unittest
+{
+	import cydo.foundation.system.known_messages : followUpFromParentSubject, questionFromTaskSubject,
+		subTaskWaitingForAnswerSubject, wrapKnownSystemMessage;
+	import cydo.protocol : AnswerResult;
+	import cydo.workflow.system_message_normalizer : SystemMessageNormalizer, SystemMessageNormalizerHost;
+
+	alias Kind = KnownSystemMessageKind;
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
+	struct Case
+	{
+		Kind kind;
+		string subject, body;
+		int tid, explicitTid;
+	}
+	enum answer = "Answer to your question 3";
+	foreach (test; [
+		Case(Kind.questionFromTask, questionFromTaskSubject(7, 3), "Question", 7),
+		Case(Kind.followUpFromParent, followUpFromParentSubject(4), "Follow-up", 5, 5),
+		Case(Kind.subTaskWaitingForAnswer, subTaskWaitingForAnswerSubject("Child", 6, 3), "Waiting", 6),
+		Case(Kind.subTaskResults, answer, answer ~ "\n"
+			~ toJson(AnswerResult("answered", 8, 3, null, "Answer", null)), 8, 8),
+		Case(Kind.subTaskResults, answer, answer ~ "\nMalformed", 0),
+	])
+	{
+		auto meta = normalizer.buildKnownSystemMessageMeta(test.kind, test.subject, tid: test.explicitTid);
+		assert(meta.tid == test.tid);
+		assert(knownSystemMessageLabelKind(meta.label) == test.kind);
+		auto text = wrapKnownSystemMessage("SYSTEM", test.kind, test.body, test.subject);
+		auto head = UserMessageOriginHead(text: JSONFragment(toJson(text)));
+		auto fromText = classifyUserMessageOrigin(head, "SYSTEM", 5);
+		head.meta = JSONFragment(toJson([meta]));
+		auto fromMeta = classifyUserMessageOrigin(head, "SYSTEM", 5);
+		assert(fromMeta.label == fromText.label);
 	}
 }
 

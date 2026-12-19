@@ -10,7 +10,12 @@ import {
 } from "../messageHeight";
 import { usePaneHold } from "../mountedPanes";
 import { historyBoundaryOf, nativeUuidAmbiguousOf } from "../historyBoundary";
-import { Fragment, type ComponentChildren, type RefObject } from "preact";
+import {
+  Fragment,
+  type ComponentChildren,
+  type RefObject,
+  type TargetedMouseEvent,
+} from "preact";
 import { TaskLink } from "./TaskLink";
 import { ExtraFields } from "./ExtraFields";
 import { memo } from "preact/compat";
@@ -38,7 +43,13 @@ import type {
 } from "../protocol";
 import type { ConditionWaitView } from "../generated/protocol";
 import { ConditionWaitSection, TaskWaitingView } from "./ToolCall";
-import { useTaskBlocks, useToolChildren } from "../useTaskStore";
+import {
+  TaskStoreContext,
+  useTaskBlocks,
+  useToolChildren,
+} from "../useTaskStore";
+import { useLayoutExternalStore } from "../useLayoutExternalStore";
+import { linkView } from "../taskProjections";
 import { usePendingOutbox, type PendingOutboxEntry } from "../usePendingOutbox";
 import { browserSubmissionMessageId } from "../messageId";
 import { submissionIdentities } from "../userText";
@@ -55,6 +66,7 @@ import { encodeMarkdownDestination } from "../lib/markdownSerialization";
 import { TaskDiagnosticView } from "./TaskDiagnosticView";
 import { ReplacementEventsContext, SourceView } from "./SourceView";
 import {
+  expandedSystemMessageHeight,
   selectSystemUserMessageDisplay,
   systemUserMessageHeight,
   type SystemPartDisplay,
@@ -435,6 +447,31 @@ function CompactBoundaryMessageView({ message }: { message: DisplayMessage }) {
 
 function SystemUserMessage({ message }: { message: DisplayMessage }) {
   const metas = message.cydoMetas!;
+  const store = useContext(TaskStoreContext);
+  const subscribe = useMemo(() => {
+    const tids = new Set(metas.map((meta) => meta.tid));
+    tids.delete(undefined);
+    return (listener: () => void) => {
+      const unsubscribes = [...tids].map((tid) =>
+        store!.subscribeTid(tid!)(listener),
+      );
+      return () => {
+        for (const unsubscribe of unsubscribes) unsubscribe();
+      };
+    };
+  }, [metas, store]);
+  const cachedStatuses = useRef<readonly (string | undefined)[]>([]);
+  const statuses = useLayoutExternalStore(subscribe, () => {
+    const next = metas.map(({ tid }) =>
+      tid === undefined ? undefined : store!.projectTid(tid, linkView)?.label,
+    );
+    if (
+      next.length !== cachedStatuses.current.length ||
+      next.some((status, index) => status !== cachedStatuses.current[index])
+    )
+      cachedStatuses.current = next;
+    return cachedStatuses.current;
+  });
   const { displays, height, imageBlocks } = useMemo(() => {
     const displays = metas.map(selectSystemUserMessageDisplay);
     // Session-start attachments stay alongside the rendered prompt.
@@ -443,9 +480,14 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
         b.type === "image" &&
         typeof (b as Record<string, unknown>).data === "string",
     );
-    const height = systemUserMessageHeight(displays, imageBlocks);
+    const height = systemUserMessageHeight(
+      displays,
+      metas,
+      imageBlocks,
+      statuses,
+    );
     return { displays, height, imageBlocks };
-  }, [message.content, metas]);
+  }, [message.content, metas, statuses]);
 
   const images = imageBlocks.length > 0 && (
     <div class="user-images">
@@ -519,16 +561,28 @@ function SystemMessagePart({
   const pendingClass = pending ? " pending" : "";
   const severityClass = meta.severity === "error" ? " severity-error" : "";
 
+  const taskLink = meta.tid !== undefined && (
+    <TaskLink tid={meta.tid} layout="chip" testId="system-message-task-link" />
+  );
+  const toggleFull = (event: TargetedMouseEvent<HTMLDivElement>) => {
+    if (event.target instanceof Element && event.target.closest(".task-link"))
+      return;
+    setShowFull(!showFull);
+  };
+  const header = taskLink ? (
+    <span class="system-user-heading-with-chip">
+      <span class="system-user-heading">{meta.label}</span>
+      {taskLink}
+    </span>
+  ) : (
+    meta.label
+  );
+
   if (!display) {
     // Nudge-style: collapsed divider or expanded full text
     if (!showFull) {
-      return (
-        <div
-          class={`result-divider system-user-message${severityClass}${pendingClass}`}
-          onClick={() => {
-            setShowFull(true);
-          }}
-        >
+      const divider = (
+        <>
           <hr />
           <svg
             class="result-divider-icon system-user-icon cydo-tool-logo"
@@ -548,22 +602,43 @@ function SystemMessagePart({
               d="M5.5 4L3 8l2.5 4"
             />
           </svg>
-          <span class="system-user-label">{meta.label}</span>
+          <span class="system-user-label">{header}</span>
           <hr />
+        </>
+      );
+      const dividerClass = `result-divider system-user-message${severityClass}${pendingClass}`;
+      return height ? (
+        <MessageBox class={dividerClass} height={height} onClick={toggleFull}>
+          {divider}
+        </MessageBox>
+      ) : (
+        <div class={dividerClass} onClick={toggleFull}>
+          {divider}
         </div>
       );
     }
-    return (
-      <div
-        class={`${multipart ? "user-content-item system-user-message" : "message user-message"} system-user-expanded${pendingClass}`}
-        onClick={() => {
-          setShowFull(false);
-        }}
-      >
-        <div class="system-user-header">{meta.label}</div>
+    const expanded = (
+      <>
+        <div class="system-user-header">{header}</div>
         {images}
         <pre class="system-user-pre">{text}</pre>
+      </>
+    );
+    return multipart ? (
+      <div
+        class={`user-content-item system-user-message system-user-expanded${pendingClass}`}
+        onClick={toggleFull}
+      >
+        {expanded}
       </div>
+    ) : (
+      <MessageBox
+        class={`user-message system-user-expanded${pendingClass}`}
+        height={expandedSystemMessageHeight(height, text)}
+        onClick={toggleFull}
+      >
+        {expanded}
+      </MessageBox>
     );
   }
 
@@ -589,7 +664,7 @@ function SystemMessagePart({
           />
           <path style={{ stroke: "var(--processing)" }} d="M5.5 4L3 8l2.5 4" />
         </svg>
-        {meta.label}
+        {header}
       </div>
       {images}
       {body && (

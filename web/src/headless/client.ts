@@ -18,7 +18,10 @@ import type {
   WsRequest,
 } from "../protocol";
 import type { AgentDialogResponseRequest } from "../generated/protocol";
-import { canonicalUserTextFromDisplayMessage } from "../userText";
+import {
+  canonicalUserTextFromDisplayMessage,
+  systemMessageLabel,
+} from "../userText";
 import type { TaskState } from "../types";
 import { normalizeParentTid } from "../taskFrames";
 import { toolIs } from "../toolIdentity";
@@ -332,7 +335,9 @@ export class HarnessClient {
         (message) =>
           message.type === "user" &&
           message.cydoMetas &&
-          (message.cydoMetas.some((part) => part.label.includes(text)) ||
+          (message.cydoMetas.some((part) =>
+            systemMessageLabel(part).includes(text),
+          ) ||
             canonicalUserTextFromDisplayMessage(message).includes(text)),
       ) ?? []
     );

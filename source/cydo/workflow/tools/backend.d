@@ -146,7 +146,7 @@ struct WorkflowToolsHost
 	string delegate(string relativePath, string projectPath,
 		string[string] vars) readPromptFile;
 	CydoMeta delegate(KnownSystemMessageKind kind, string subject,
-		string[string] vars, string bodyVar) buildKnownSystemMessageMeta;
+		string[string] vars, string bodyVar, int sourceTid) buildKnownSystemMessageMeta;
 	string delegate() systemKeyword;
 
 	string delegate(int tid, string workspace, string projectPath) taskDir;
@@ -293,7 +293,7 @@ unittest
 		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
 		taskSystemPromptForMessage: (const TaskData* task, const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath, string[string] vars) => "",
-		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => CydoMeta.init,
+		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar, int sourceTid) => CydoMeta.init,
 		systemKeyword: () => "SYSTEM",
 		taskDir: (int tid, string workspace, string projectPath) => buildPath(root, "tasks", tid.to!string),
 		outputPath: (const TaskData* td) => buildPath(root, "tasks", td.tid.to!string, "output.md"),
@@ -617,7 +617,7 @@ public:
 					auto subtaskMeta = host_.buildKnownSystemMessageMeta(
 						KnownSystemMessageKind.taskPrompt,
 						taskPromptMsgSubject,
-						["task_description": prompt], "task_description");
+						["task_description": prompt], "task_description", 0);
 					submitInitialTaskMessage(childTid, KnownSystemMessageKind.taskPrompt,
 						renderedPrompt, taskPromptMsgSubject, [subtaskMeta], (Exception e) {
 							auto failed = requireTask(childTid,
@@ -2390,7 +2390,7 @@ public:
 			catch (Exception e)
 				return resolve(SubmissionOutcome(e));
 			auto msg = wrapKnownSystemMessage(host_.systemKeyword(), kind, body);
-			auto outputsMeta = host_.buildKnownSystemMessageMeta(kind, null, null, null);
+			auto outputsMeta = host_.buildKnownSystemMessageMeta(kind, null, null, null, 0);
 			return host_.sendTaskMessage(tid, target, claim, [ContentBlock("text", msg)], null,
 				[outputsMeta], null, null);
 		}).then((SubmissionOutcome outcome) {
@@ -2472,7 +2472,7 @@ public:
 		auto askReminderMeta = host_.buildKnownSystemMessageMeta(
 			KnownSystemMessageKind.subTaskWaitingForAnswer,
 			reminderSubject,
-			["question": question], "question");
+			["question": question], "question", 0);
 		observeSubmission(tid, claim, host_.sendTaskMessage(tid, target, claim, [ContentBlock("text", reminder)],
 			null, [askReminderMeta], null, null), &failReminder, {});
 		return true;
@@ -3250,7 +3250,7 @@ public:
 						resultJsons ~= result.structuredContent
 							? result.structuredContent.json : toJson(result.text);
 					body = renderBatchResults(resultJsons);
-					meta = host_.buildKnownSystemMessageMeta(kind, subject, null, null);
+					meta = host_.buildKnownSystemMessageMeta(kind, subject, null, null, 0);
 					nonce = "batch:" ~ event.batchId.to!string;
 					break;
 				case MailboxEvent.Kind.question:
@@ -3268,7 +3268,7 @@ public:
 					catch (Exception e)
 						return resolve(SubmissionOutcome(e));
 					meta = host_.buildKnownSystemMessageMeta(kind, subject,
-						body.length ? ["message": q.text] : null, body.length ? "message" : null);
+						body.length ? ["message": q.text] : null, body.length ? "message" : null, followUp ? q.askerTid : 0);
 					nonce = (followUp ? "follow-up:" : "question:")
 						~ q.qid.to!string;
 					claim.bindQuestionDelivery();
@@ -3280,14 +3280,14 @@ public:
 					subject = "Answer to your question " ~ q.qid.to!string;
 					body = subject ~ "\n" ~ toJson(AnswerResult("answered",
 						q.answererTid, q.qid, null, q.answer, null));
-					meta = host_.buildKnownSystemMessageMeta(kind, subject, null, null);
+					meta = host_.buildKnownSystemMessageMeta(kind, subject, null, null, q.answererTid);
 					nonce = "answer:" ~ q.qid.to!string;
 					break;
 				case MailboxEvent.Kind.failed:
 					kind = KnownSystemMessageKind.subTaskResults;
 					subject = systemMessageSubject(kind);
 					body = event.error;
-					meta = host_.buildKnownSystemMessageMeta(kind, subject, null, null);
+					meta = host_.buildKnownSystemMessageMeta(kind, subject, null, null, 0);
 					nonce = "failed:" ~ event.qid.to!string;
 					break;
 				}
@@ -3685,7 +3685,7 @@ private:
 				modeSwitchMsgSubject ~= " reset: " ~ reasons;
 			auto contMeta = host_.buildKnownSystemMessageMeta(
 				KnownSystemMessageKind.modeSwitch,
-				modeSwitchMsgSubject, null, null);
+				modeSwitchMsgSubject, null, null, 0);
 			Promise!void delegate(AgentSession) beforeSubmit;
 			if (acceptedSwitchMode.length > 0)
 				beforeSubmit = (AgentSession target) => host_.correctAbortedToolCall(tid, target, correction);
@@ -3772,7 +3772,7 @@ private:
 				KnownSystemMessageKind.handoff,
 				handoffMsgSubject,
 				["task_description": successorPrompt],
-				"task_description");
+				"task_description", 0);
 			submitInitialTaskMessage(childTid, KnownSystemMessageKind.handoff,
 				renderedSuccessorPrompt, handoffMsgSubject, [handoffMeta],
 				(Exception e) { failContinuation(childTid, "Handoff failed", e.msg); });
@@ -3904,7 +3904,7 @@ import std.typecons : Nullable;
 		readPromptFile: (string relativePath, string projectPath,
 			string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
-			string subject, string[string] vars, string bodyVar) => CydoMeta.init,
+			string subject, string[string] vars, string bodyVar, int sourceTid) => CydoMeta.init,
 		systemKeyword: () => "SYSTEM",
 		taskDir: (int tid, string workspace, string projectPath) => buildPath(taskRoot,
 			"tasks", tid.to!string),
@@ -4179,6 +4179,7 @@ version (unittest)
 		Promise!void wakeGate;
 		Promise!SubmissionOutcome preparedSendGate;
 		string[] sentBodies;
+		int[] sentSourceTids;
 		string sendFailure;
 		string[] diagnosticSubjects;
 		string[] diagnosticBodies;
@@ -4248,6 +4249,9 @@ version (unittest)
 
 		WorkflowToolsBackend makeBackend()
 		{
+			import cydo.workflow.system_message_normalizer : SystemMessageNormalizer, SystemMessageNormalizerHost;
+
+			auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
 			WorkflowToolsBackend backend;
 			backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 				canReceiveAsk: (int tid) => tasks[tid].status != TaskStatus.importable,
@@ -4307,9 +4311,7 @@ version (unittest)
 					return vars[relativePath == "prompts/sub_task_waiting_for_answer.md"
 						? "question" : "message"];
 				},
-				buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
-					string subject, string[string] vars,
-					string bodyVar) => CydoMeta.init,
+				buildKnownSystemMessageMeta: &normalizer.buildKnownSystemMessageMeta,
 				taskDir: (int tid, string workspace, string projectPath) => "",
 				outputPath: (const TaskData* task) => "",
 				worktreePath: (const TaskData* task) => "",
@@ -4412,6 +4414,7 @@ version (unittest)
 					sendCalls++;
 					sentTids ~= tid;
 					foreach (block; blocks) sentBodies ~= block.text;
+					foreach (ref meta; cydoMeta) sentSourceTids ~= meta.tid;
 					return (preparedSendGate is null ? resolve(SubmissionOutcome()) : preparedSendGate).then((SubmissionOutcome outcome) {
 						auto mapping = backend.host_.sessionForTask;
 						bool ownsTarget = (mapping is null ? null : mapping(tid)) is target;
@@ -5866,6 +5869,7 @@ unittest
 		drainNextTicks();
 		assert(!accepted.isError && accepted.text.jsonParse!AnswerResult.status == "delivered");
 		assert(f.sentTids == [2, 1] && f.sentBodies[1].canFind("answer after restart"));
+		assert(f.sentSourceTids == [1, 2]);
 	}
 
 	// Classify rebuilt waits at the runner's actual resume/nudge boundary.
@@ -6732,6 +6736,7 @@ unittest
 		assert(qid > 0);
 		assert(f.sentTids == [2] && f.sentBodies.length == (failed ? 2 : 1)
 			&& f.sentBodies[0].canFind(followUpFromParentSubject(qid)));
+		assert(f.sentSourceTids[0] == f.tasks[2].parentTid);
 		assert(f.tasks[2].turns.busy && askResult.text.length == 0);
 		f.tasks[2].status = TaskStatus.active;
 		if (answer)
@@ -7029,6 +7034,7 @@ unittest
 				assert(metas.length == 2 && blocks.length == 2);
 				assert(metas[0].label == "Question from task" && metas[1].label == "Sub-task results");
 				assert(metas[0].vars["message"] == "held question");
+				assert(metas[0].tid == 3 && metas[1].tid == 0);
 				foreach (index, ref meta; metas)
 					assert(meta.text == blocks[index].text);
 				auto event = ItemStartedEvent(item_type: "user_message", content: blocks.dup);
@@ -11349,10 +11355,10 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		string subject;
 		CydoMeta liveMeta;
 		b.host_.buildKnownSystemMessageMeta = (KnownSystemMessageKind kind, string label,
-			string[string] vars, string bodyVar) {
+			string[string] vars, string bodyVar, int sourceTid) {
 			assert(kind == KnownSystemMessageKind.modeSwitch);
 			subject = label;
-			liveMeta = normalizer.buildKnownSystemMessageMeta(kind, label, vars, bodyVar);
+			liveMeta = normalizer.buildKnownSystemMessageMeta(kind, label, vars, bodyVar, sourceTid);
 			return liveMeta;
 		};
 		b.host_.readPromptFile = (string path, string projectPath, string[string] vars) => vars["result"];
@@ -16117,7 +16123,7 @@ unittest
 			broadcastFocusHint: (int, int) {},
 			broadcastTaskUpdate: (int) {},
 			systemKeyword: () => "SYSTEM",
-			buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar) => CydoMeta.init,
+			buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar, sourceTid) => CydoMeta.init,
 			readPromptFile: (path, project, vars) => vars["message"],
 			wakeSession: (id, write) => f.runner.wakeSession(id, write),
 			sessionForTask: &f.runner.sessionForTask,

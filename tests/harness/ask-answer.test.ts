@@ -354,7 +354,7 @@ harnessTest(
     );
     const followUpLabel = currentMessageList(taskView(client, child)).locator(
       ".message.user-message.system-user-message",
-      { hasText: "Follow-up from parent" },
+      { hasText: "Follow-up from parent task" },
     );
     await expect(followUpLabel).toBeVisible();
     await client.reloadHistory(child);
@@ -1091,7 +1091,7 @@ harnessTest(
     // master ask-answer.spec.ts:1650
     await expect(
       currentMessageList(first)
-        .getByText(/sub-task waiting for answer/i)
+        .getByText(/question pending from sub-task/i)
         .last(),
     ).toBeVisible();
     client.disconnect();
@@ -1103,7 +1103,7 @@ harnessTest(
     // master ask-answer.spec.ts:1659
     await expect(
       currentMessageList(reloaded)
-        .getByText(/sub-task waiting for answer/i)
+        .getByText(/question pending from sub-task/i)
         .last(),
     ).toBeVisible();
   },

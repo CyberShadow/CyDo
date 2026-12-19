@@ -220,7 +220,7 @@ const reminderBlocks = [{ type: "text", text: reminderText }];
 const reminderMeta = [{ label: reminderLabel }];
 
 // The D replay parity test uses the fixture template Context: {{ message }}.
-const followUpLabel = "Follow-up from parent";
+const followUpLabel = "Follow-up from parent task";
 const followUpBody = "Follow-up details";
 const followUpText = `[SYSTEM: Follow-up question from parent task (qid=1)]\n\nContext: ${followUpBody}\n\n[/SYSTEM]`;
 const followUpMeta = [
@@ -229,6 +229,7 @@ const followUpMeta = [
     vars: { message: followUpBody },
     bodyVar: "message",
     bodyMarkdown: true,
+    tid: 5,
   },
 ];
 
@@ -267,7 +268,7 @@ const normalizationCases = [
     appendedMeta: followUpMeta,
     expected: {
       text: followUpBody,
-      label: followUpLabel,
+      label: `${followUpLabel} 5`,
       label_is_preview: false,
     },
   },
@@ -296,7 +297,7 @@ const normalizationCases = [
     fields: { meta: followUpMeta, content: reminderBlocks },
     expected: {
       text: followUpBody,
-      label: followUpLabel,
+      label: `${followUpLabel} 5`,
       label_is_preview: false,
     },
   },

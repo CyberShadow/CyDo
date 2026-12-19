@@ -1159,6 +1159,8 @@ struct CydoMeta
 	@JSONOptional CydoMetaSeverity severity;
 	@WireSemantics("Framed text of this system message. Present only when the user message carries more than one.")
 	@JSONOptional string text;
+	@WireSemantics("The task the message comes from: the asker of a question, the parent asking a follow-up, the answerer of an answer, or the sub-task waiting for an answer. Rendered immediately after label.")
+	@JSONOptional int tid;
 }
 
 @WireSemantics("Introduces a content item.")

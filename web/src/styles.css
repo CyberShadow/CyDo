@@ -6219,6 +6219,11 @@ a.task-link:hover,
   gap: 8px;
 }
 
+.message.result-divider.system-user-message {
+  margin-bottom: 0;
+  padding: 0;
+}
+
 .system-user-icon {
   color: var(--text-dim);
 }
@@ -6242,6 +6247,38 @@ a.task-link:hover,
   white-space: nowrap;
   text-transform: uppercase;
   letter-spacing: 0.05em;
+}
+
+.system-user-label:has(> .system-user-heading-with-chip) {
+  min-width: 0;
+}
+
+.system-user-heading-with-chip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.system-user-heading-with-chip > .system-user-heading {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 14px;
+}
+
+.system-user-heading-with-chip > .task-link {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  flex: 1 0 min-content;
+  max-width: max-content;
+  min-width: min-content;
+  white-space: nowrap;
+  text-transform: none;
+  letter-spacing: normal;
+  font-weight: normal;
 }
 
 /* On collapsed dividers, the top and bottom action bars overlap because the
@@ -6271,7 +6308,7 @@ a.task-link:hover,
 
 .system-user-header {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
   font-size: 12px;
   font-weight: bold;
@@ -6282,7 +6319,7 @@ a.task-link:hover,
 }
 
 .system-user-header .cydo-tool-logo {
-  align-self: center;
+  flex: none;
   position: relative;
   top: -1px;
 }

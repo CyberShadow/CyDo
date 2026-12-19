@@ -273,7 +273,7 @@ unittest
 			broadcastTaskUpdate: (int) {},
 			systemKeyword: () => "CYDO",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars,
-				string bodyVar) => CydoMeta.init,
+				string bodyVar, int tid) => CydoMeta.init,
 			sendPreparedKnownSystemMessage: (int, AgentSession target, TurnClaim claim,
 				const(ContentBlock)[] blocks, const(CydoMeta)[], string nonce, void delegate(TaskData*) commit) {
 				assert(nonce == "answer:1" && blocks.length == 1);

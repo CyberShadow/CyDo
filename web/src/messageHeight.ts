@@ -23,6 +23,15 @@ export type Segment =
   | ({ kind: "pre-wrapped"; lines: readonly (readonly number[])[] } & TextStyle)
   | ({ kind: "mono"; lines: number } & MonoStyle)
   | { kind: "capped"; model: HeightModel; chrome: number; cap: HeightCap }
+  | {
+      kind: "label-and-chip";
+      label: Segment;
+      labelWidth: number;
+      chipWidth: number;
+      chipHeight: number;
+      gap: number;
+      inset: number;
+    }
   | { kind: "image"; width: number; height: number }
   | {
       kind: "inline-flow";
@@ -139,6 +148,20 @@ function modelHeight(
             segment.cap === "half-viewport" ? viewportHeight / 2 : segment.cap,
           );
         break;
+      case "label-and-chip": {
+        const available = width - segment.inset;
+        const besideChip = available - segment.chipWidth - segment.gap;
+        const stacked = segment.labelWidth > besideChip;
+        const labelHeight = modelHeight(
+          { inset: 0, segments: [segment.label] },
+          stacked ? available : besideChip,
+          viewportHeight,
+        );
+        height += stacked
+          ? labelHeight + segment.gap + segment.chipHeight
+          : Math.max(labelHeight, segment.chipHeight);
+        break;
+      }
       case "inline-flow": {
         let used = 0;
         let rowHeight = 0;

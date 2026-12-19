@@ -461,8 +461,8 @@ unittest
 					sessionForTask: &app.sessionForTask,
 					readPromptFile: &app.taskPrompts.readPromptFile,
 					systemKeyword: () => app.config.system_keyword,
-					buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar) =>
-						app.systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar),
+					buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar, sourceTid) =>
+						app.systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar, sourceTid),
 					sendTaskMessage: (tid, target, claim, blocks, broadcast, meta, nonce, commit) =>
 						app.sendTaskMessage(tid, target, claim, blocks, broadcast, meta, nonce, acceptedSubmissionMutation: commit),
 					appendTaskDiagnostic: (tid, subject, body) =>

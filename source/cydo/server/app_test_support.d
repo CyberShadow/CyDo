@@ -1005,7 +1005,7 @@ version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 			shuttingDown: () => false,
 			systemKeyword: () => "SYSTEM",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-				string[string] vars, string bodyVar) => CydoMeta.init,
+				string[string] vars, string bodyVar, int sourceTid) => CydoMeta.init,
 			sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
 				const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				assert(tid == parent && blocks.length == 1);
@@ -1241,6 +1241,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	fixture.app.systemMessageNormalizer = new SystemMessageNormalizer(
 		SystemMessageNormalizerHost(
 			systemKeyword: () => fixture.app.config.system_keyword,
+			parentTid: (int tid) => fixture.app.tasks[tid].parentTid,
 			projectPathForTask: (int tid) {
 				auto task = tid in fixture.app.tasks;
 				return task is null ? null : task.projectPath;
@@ -1315,11 +1316,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		},
 		systemKeyword: () => "SYSTEM",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-			string[string] vars, string bodyVar) =>
+			string[string] vars, string bodyVar, int sourceTid) =>
 			(kind == KnownSystemMessageKind.missingRequiredOutputs
 				|| kind == KnownSystemMessageKind.diskCleanupRequest
 				|| kind == KnownSystemMessageKind.worktreeBranchRequest)
-				? fixture.app.systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar)
+				? fixture.app.systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar, sourceTid)
 				: CydoMeta.init,
 		sendTaskMessage: (int tid, AgentSession target, TurnClaim claim,
 			const(ContentBlock)[] blocks, const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string correlationId, void delegate(TaskData*) commit) =>
@@ -4568,8 +4569,8 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		persistYieldGatesNagged: &app.persistence.setYieldGatesNagged,
 		readPromptFile: &app.taskPrompts.readPromptFile,
 		systemKeyword: () => app.config.system_keyword,
-		buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar) =>
-			app.systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar),
+		buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar, sourceTid) =>
+			app.systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar, sourceTid),
 		sendTaskMessage: (tid, target, claim, blocks, broadcast, meta, nonce, commit) =>
 			app.sendTaskMessage(tid, target, claim, blocks, broadcast, meta, nonce, acceptedSubmissionMutation: commit),
 		appendTaskDiagnostic: (tid, subject, body) =>

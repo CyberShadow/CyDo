@@ -82,15 +82,30 @@ string systemMessageSubject(KnownSystemMessageKind kind)
 
 private string canonicalSystemMessageLabel(KnownSystemMessageKind kind)
 {
-	return kind == KnownSystemMessageKind.followUpFromParent
-		? "Follow-up from parent" : systemMessageSubject(kind);
+	switch (kind)
+	{
+	case KnownSystemMessageKind.followUpFromParent:
+		return "Follow-up from parent task";
+	case KnownSystemMessageKind.subTaskWaitingForAnswer:
+		return "Question pending from sub-task";
+	default:
+		return systemMessageSubject(kind);
+	}
 }
 
 private enum answerLabelPrefix = "Answer to your question ";
+private enum answerLabelSuffix = " from task";
+
+string systemMessageLabelWithTid(string label, int tid)
+{
+	import std.conv : to;
+
+	return tid == 0 ? label : label ~ " " ~ tid.to!string;
+}
 
 Nullable!KnownSystemMessageKind knownSystemMessageLabelKind(string label)
 {
-	import std.algorithm : startsWith;
+	import std.algorithm : endsWith, startsWith;
 	import std.traits : EnumMembers;
 
 	foreach (kind; EnumMembers!KnownSystemMessageKind)
@@ -113,8 +128,9 @@ Nullable!KnownSystemMessageKind knownSystemMessageLabelKind(string label)
 		}
 	}
 	int qid;
-	if (label.startsWith(answerLabelPrefix)
-		&& tryParseStrictPositiveInt(label[answerLabelPrefix.length .. $], qid) && qid > 0)
+	if (label.length > answerLabelPrefix.length + answerLabelSuffix.length
+		&& label.startsWith(answerLabelPrefix) && label.endsWith(answerLabelSuffix)
+		&& tryParseStrictPositiveInt(label[answerLabelPrefix.length .. $ - answerLabelSuffix.length], qid) && qid > 0)
 		return Nullable!KnownSystemMessageKind(KnownSystemMessageKind.subTaskResults);
 	return Nullable!KnownSystemMessageKind.init;
 }
@@ -441,7 +457,7 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 		if (!tryParseStrictPositiveInt(subject[answerLabelPrefix.length .. $], qid) || qid <= 0)
 			return false;
 		match.kind = KnownSystemMessageKind.subTaskResults;
-		match.label = subject;
+		match.label = subject ~ answerLabelSuffix;
 		match.qid = Nullable!int(qid);
 		return true;
 	}
@@ -547,7 +563,7 @@ unittest
 	auto subject = "Answer to your question 42";
 	assert(tryKnownSystemMessageMatch(subject, match));
 	assert(match.kind == KnownSystemMessageKind.subTaskResults);
-	assert(match.label == subject);
+	assert(match.label == subject ~ answerLabelSuffix);
 	assert(match.qid.get == 42);
 	assert(!tryKnownSystemMessageMatch("Answer to your question 0", match));
 	assert(!tryKnownSystemMessageMatch("Answer to your question 42 more", match));

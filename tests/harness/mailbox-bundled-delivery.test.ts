@@ -97,11 +97,14 @@ async function expectDelivery(
   return text;
 }
 
+const taskChip = '[data-testid="system-message-task-link"]';
+
 async function expectMultipart(
   client: HarnessClient,
   tid: number,
   first: string,
-  second: string
+  second: string,
+  askerTids?: [number, number]
 ) {
   const list = currentMessageList(taskView(client, tid));
   const bundle = list.locator(".multipart-user-message");
@@ -110,6 +113,11 @@ async function expectMultipart(
   assert.equal(await parts.count(), 2, "Expected two system message parts");
   await expect(parts.nth(0).getByText(first, { exact: true })).toBeVisible();
   await expect(parts.nth(1).getByText(second, { exact: true })).toBeVisible();
+  for (const [index, asker] of (askerTids ?? []).entries())
+    await expect(parts.nth(index).locator(taskChip)).toHaveAttribute(
+      "href",
+      `/task/${asker}`
+    );
 }
 
 harnessTest(
@@ -140,7 +148,10 @@ harnessTest(
       firstHeader,
       secondHeader
     );
-    await expectMultipart(client, receiver, first, second);
+    await expectMultipart(client, receiver, first, second, [
+      firstAsker,
+      secondAsker,
+    ]);
 
     // Startup redelivers unanswered questions. Settle both asks before
     // restarting so replay shows the original delivery.
@@ -244,11 +255,22 @@ harnessTest(
           await expect(
             secondRow.getByText(second, { exact: true })
           ).toBeVisible();
+          await expect(firstRow.locator(taskChip)).toHaveAttribute(
+            "href",
+            `/task/${firstAsker}`
+          );
+          await expect(secondRow.locator(taskChip)).toHaveAttribute(
+            "href",
+            `/task/${secondAsker}`
+          );
           return;
         }
       }
 
-      await expectMultipart(replay, receiver, first, second);
+      await expectMultipart(replay, receiver, first, second, [
+        firstAsker,
+        secondAsker,
+      ]);
     } finally {
       replay.close();
     }

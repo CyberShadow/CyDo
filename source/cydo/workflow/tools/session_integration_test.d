@@ -582,7 +582,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					},
 					systemKeyword: () => "SYSTEM",
 					buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-						string[string] vars, string bodyVar) => CydoMeta.init,
+						string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 					sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
 						const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 						assert(tid == 2 && target is parentSession);
@@ -710,7 +710,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					readPromptFile: (string path, string projectPath, string[string] vars) =>
 						vars[path == "prompts/sub_task_waiting_for_answer.md" ? "question" : "message"],
 					buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
-						string subject, string[string] vars, string bodyVar) => CydoMeta.init,
+						string subject, string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 					sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
 						const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 						assert(tid == 1 && blocks.length == 1);
@@ -1230,7 +1230,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					},
 					systemKeyword: () => "SYSTEM",
 					buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
-						string subject, string[string] vars, string bodyVar) => CydoMeta.init,
+						string subject, string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 					sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
 						const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 						assert(tid == 1 && blocks.length == 1);
@@ -2249,7 +2249,7 @@ private void assertHeldClosedInputBatch(HeldClosedInput path)
 		taskProducesCommitOutput: (string projectPath, string taskType) => false,
 		systemKeyword: () => "SYSTEM",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-			string[string] vars, string bodyVar) => CydoMeta.init,
+			string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 		sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
 			const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			assert(tid == 1 && blocks.length == 1 && blocks[0].text.canFind(report));
@@ -2542,7 +2542,7 @@ unittest
 			persistRemoveTaskBatch: (ulong batchId) { assert(batchId == 1); ++removals; },
 			systemKeyword: () => "SYSTEM",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-				string[string] vars, string bodyVar) => CydoMeta.init,
+				string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 			sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
 				const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				assert(tid == 1 && target is runner.sessionForTask(tid));
@@ -2808,7 +2808,7 @@ unittest
 			},
 			systemKeyword: () => "SYSTEM",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-				string[string] vars, string bodyVar) => CydoMeta.init,
+				string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 			sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
 				const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 				assert(tid == 1 && target is session);

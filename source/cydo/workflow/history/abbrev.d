@@ -359,7 +359,7 @@ package(cydo) struct QueueHistory
 
 	bool hidden(size_t row) const { return presentation.hidden(row); }
 
-	UserMessageOriginHead originHead(size_t row, string systemKeyword, out bool conflict) const
+	UserMessageOriginHead originHead(size_t row, string systemKeyword, int parentTid, out bool conflict) const
 	{
 		import std.typecons : Nullable;
 
@@ -368,8 +368,8 @@ package(cydo) struct QueueHistory
 		if (auto echoIndex = row in echoesByConfirmation)
 		{
 			auto echo = &heads[*echoIndex];
-			auto echoOrigin = classifyUserMessageOrigin(*echo, systemKeyword);
-			auto confirmedOrigin = classifyUserMessageOrigin(head, systemKeyword);
+			auto echoOrigin = classifyUserMessageOrigin(*echo, systemKeyword, parentTid);
+			auto confirmedOrigin = classifyUserMessageOrigin(head, systemKeyword, parentTid);
 			auto target = links.linkedTarget(echo.uuid, head.uuid);
 			auto kind = links.linkedOrigin(echo.uuid, target, conflict);
 			if (echoOrigin.hasEvidence && confirmedOrigin.hasEvidence && echoOrigin.kind != confirmedOrigin.kind)
@@ -378,7 +378,7 @@ package(cydo) struct QueueHistory
 				conflict = true;
 			if (kind !is null)
 			{
-				auto mergedOrigin = classifyUserMessageOrigin(head, systemKeyword);
+				auto mergedOrigin = classifyUserMessageOrigin(head, systemKeyword, parentTid);
 				if ((head.uuid.length && target != head.uuid)
 					|| (mergedOrigin.hasEvidence && mergedOrigin.kind != UserMessageOrigin.Kind.agentInjected)
 					|| (!head.native_origin.isNull && kind != head.native_origin.get))
@@ -398,8 +398,8 @@ package(cydo) struct QueueHistory
 		foreach (echoIndex; supersededEchoes.get(row, null))
 		{
 			auto echo = &heads[echoIndex];
-			auto echoOrigin = classifyUserMessageOrigin(*echo, systemKeyword);
-			auto origin = classifyUserMessageOrigin(head, systemKeyword);
+			auto echoOrigin = classifyUserMessageOrigin(*echo, systemKeyword, parentTid);
+			auto origin = classifyUserMessageOrigin(head, systemKeyword, parentTid);
 			bool linkedConflict;
 			auto kind = links.linkedOrigin(echo.uuid, links.linkedTarget(echo.uuid, head.uuid), linkedConflict);
 			conflict |= linkedConflict;
@@ -448,7 +448,7 @@ private struct HistoryEventHead
 	bool isToolStart() const { return type == "item/started" && item_type == "tool_use"; }
 }
 
-private HistoryEventHead[] parseHistory(string[] envelopes, string sourcePath)
+private HistoryEventHead[] parseHistory(string[] envelopes, string sourcePath, int parentTid)
 {
 	import std.algorithm : filter;
 	import std.array : array;
@@ -497,8 +497,8 @@ private HistoryEventHead[] parseHistory(string[] envelopes, string sourcePath)
 	foreach (ref event; history)
 		if (event.isUserMessage && !queue.hidden(event.row))
 		{
-			auto head = queue.originHead(event.row, "SYSTEM", event.originConflict);
-			event.origin = classifyUserMessageOrigin(head, "SYSTEM");
+			auto head = queue.originHead(event.row, "SYSTEM", parentTid, event.originConflict);
+			event.origin = classifyUserMessageOrigin(head, "SYSTEM", parentTid);
 		}
 	return history.filter!(head => !head.isUserMessage || !queue.hidden(head.row)).array;
 }
@@ -974,9 +974,9 @@ package(cydo) struct SuggestionContext
 }
 
 /// A separate final message has its own cap and is excluded from the conversation budget.
-package(cydo) SuggestionContext buildSuggestionContext(string[] envelopes, string sourcePath = null)
+package(cydo) SuggestionContext buildSuggestionContext(string[] envelopes, string sourcePath = null, int parentTid = 0)
 {
-	return buildSuggestionContext(envelopes, productionContext, sourcePath);
+	return buildSuggestionContext(envelopes, productionContext, sourcePath, parentTid);
 }
 
 version (unittest)
@@ -986,12 +986,12 @@ private string buildAbbreviatedHistoryFromStrings(string[] envelopes, string sou
 }
 
 private SuggestionContext buildSuggestionContext(bool separateFinalReply = true)(string[] envelopes, ContextLimits limits,
-	string sourcePath = null)
+	string sourcePath = null, int parentTid = 0)
 {
 	import std.algorithm : filter, map, reverse;
 	import std.array : join;
 	import std.conv : to;
-	auto history = parseHistory(envelopes, sourcePath);
+	auto history = parseHistory(envelopes, sourcePath, parentTid);
 	int userMsgCount = 0;
 	int toolUseCount = 0;
 	foreach (ref head; history)
@@ -1649,7 +1649,7 @@ unittest
 	assert(!context.canFind("USER: [") && !context.canFind("USER: <")
 		&& !context.canFind("USER: result wrapper"), context);
 	assert(!context.canFind("hidden mode body") && !context.canFind("hidden native body"), context);
-	foreach (label; ["Mode switch: back", "task-notification", "Question from task, Sub-task results", "Sub-task results"])
+	foreach (label; ["Mode switch: back", "task-notification", "Question from task 42, Sub-task results", "Sub-task results"])
 		assert(context.canFind("SYSTEM (" ~ label ~ ")"), context);
 	foreach (body; ["Should I retry?", "Build passed."])
 		assert(!context.canFind(body), context);

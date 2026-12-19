@@ -1,5 +1,6 @@
 module cydo.domain.tasks.outline_text;
 
+import cydo.foundation.system.known_messages : systemMessageLabelWithTid;
 import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse;
 import cydo.protocol.user_event : UserEventInput;
 import std.typecons : Nullable;
@@ -53,6 +54,7 @@ bool isOutlineWhitespaceOnly(string text)
 @JSONPartial private struct OutlineUserMeta
 {
 	string label, bodyVar;
+	int tid;
 	string[string] vars;
 }
 
@@ -76,7 +78,7 @@ OutlineUserBody selectOutlineUser(ref const UserEventInput event, JSONFragment m
 	if (!fields.isNull)
 	{
 		const data = fields.get[0];
-		label = data.label;
+		label = systemMessageLabelWithTid(data.label, data.tid);
 		if (data.bodyVar.length)
 		{
 			auto body = data.vars.get(data.bodyVar, null);

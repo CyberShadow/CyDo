@@ -626,9 +626,11 @@ class App
 					auto td = tid in tasks;
 					return td !is null ? td.projectPath : null;
 				},
-				taskTypesForProject: (string projectPath) {
-					return taskTypeCatalog.getTaskTypesForProject(projectPath);
+				parentTid: (int tid) {
+					auto td = tid in tasks;
+					return td !is null ? td.parentTid : 0;
 				},
+				taskTypesForProject: projectPath => taskTypeCatalog.getTaskTypesForProject(projectPath),
 				entryPointsForProject: (string projectPath) {
 					return taskTypeCatalog.getEntryPointsForProject(projectPath);
 				},
@@ -720,11 +722,8 @@ class App
 			canReceiveAsk: (int tid) => currentTaskCapabilities(tasks[tid]).ask_target,
 			taskSystemPromptForMessage: &taskPrompts.taskSystemPromptForMessage,
 			readPromptFile: &taskPrompts.readPromptFile,
-			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
-				string subject, string[string] vars, string bodyVar) {
-				return systemMessageNormalizer.buildKnownSystemMessageMeta(
-					kind, subject, vars, bodyVar);
-			},
+			buildKnownSystemMessageMeta: (kind, subject, vars, bodyVar, sourceTid) =>
+				systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar, sourceTid),
 			systemKeyword: () => config.system_keyword,
 			taskDir: &taskPathResolver.resolveTaskDirForTask,
 			outputPath: &taskPathResolver.outputPath,

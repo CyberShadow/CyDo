@@ -1045,7 +1045,7 @@ harnessTest(
     assert.equal(client.systemMessages(parent, "Sub-task results").length, 1);
     assert.deepEqual(batch, [waiting, fast]);
     assert.equal(client.systemMessages(parent, "Restart nudge").length, 0);
-    const answerLabel = `Answer to your question ${qid}`;
+    const answerLabel = `Answer to your question ${qid} from task`;
     await client.waitFor(answerLabel, () =>
       client.systemMessages(waiting, answerLabel).some((message) =>
         canonicalUserTextFromDisplayMessage(message)

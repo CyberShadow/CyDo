@@ -436,7 +436,7 @@ unittest
 		broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
 		broadcastFocusHint: (int, int) {},
 		systemKeyword: () => "SYSTEM",
-		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => CydoMeta.init,
+		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 		sendPreparedKnownSystemMessage: (int id, AgentSession target, TurnClaim claim,
 			const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
 			assert(id == tid && target is fixture.session);
@@ -1044,7 +1044,7 @@ unittest
 			taskDir: (int tid, string workspace, string projectPath) => "",
 			taskSystemPromptForMessage: (const TaskData* task, const(TaskTypeDef)* type, Nullable!string source) => "",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-				string[string] vars, string bodyVar) => CydoMeta.init,
+				string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 			broadcastTaskUpdate: (int taskId) {},
 			systemKeyword: () => "SYSTEM",
 			wakeSession: (int lookupTid, TaskWakeWrite write) => app.taskSessionRunner.wakeSession(lookupTid, write),

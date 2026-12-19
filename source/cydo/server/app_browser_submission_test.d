@@ -461,7 +461,7 @@ unittest
 			taskProducesCommitOutput: (string project, string taskType) => false,
 			outputPath: (const TaskData*) => "",
 			taskSystemPromptForMessage: (const TaskData*, const(TaskTypeDef)*, Nullable!string) => "",
-			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => CydoMeta.init,
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar, int tid) => CydoMeta.init,
 			systemKeyword: () => app.config.system_keyword,
 			broadcastTaskCreated: (TaskCreatedMessage) {},
 			broadcastFocusHint: (int, int) {},

@@ -3,7 +3,7 @@ module cydo.workflow.system_message_normalizer;
 import std.logger : warningf;
 import std.typecons : Nullable, nullable;
 
-import cydo.foundation.json : toJson;
+import cydo.foundation.json : jsonParse, toJson;
 
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName;
 import cydo.foundation.system.framing : CompiledTemplate, ParsedSystemFraming,
@@ -11,7 +11,7 @@ import cydo.foundation.system.framing : CompiledTemplate, ParsedSystemFraming,
 	tryMatchTemplate, tryParseSystemFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	KnownSystemMessageMatch, splitMailboxSystemMessages, systemMessageSubject, tryKnownSystemMessageMatch;
-import cydo.protocol : CydoMeta, CydoMetaSeverity, translatedEventAs;
+import cydo.protocol : AnswerResult, CydoMeta, CydoMetaSeverity, translatedEventAs;
 version (unittest) import cydo.protocol : translatedEventHead, translatedEventParses;
 import cydo.protocol.user_event : UserEventInput, messageText;
 
@@ -21,6 +21,7 @@ struct SystemMessageNormalizerHost
 {
 	string delegate() systemKeyword;
 	string delegate(int tid) projectPathForTask;
+	int delegate(int tid) parentTid;
 	const(TaskTypeDef)[] delegate(string projectPath) taskTypesForProject;
 	const(UserEntryPointDef)[] delegate(string projectPath) entryPointsForProject;
 	string delegate(string templateName, string projectPath) loadTemplateText;
@@ -30,6 +31,26 @@ CydoMeta buildCydoMeta(string label, string[string] vars = null,
 	string bodyVar = null, bool bodyMarkdown = false, CydoMetaSeverity severity = CydoMetaSeverity.none)
 {
 	return CydoMeta(label, vars, bodyVar, bodyMarkdown, severity);
+}
+
+int systemMessageSourceTid(ref const KnownSystemMessageMatch match, string body, int parentTid)
+{
+	import std.string : indexOf;
+
+	if (!match.tid.isNull)
+		return match.tid.get;
+	if (match.kind == KnownSystemMessageKind.followUpFromParent)
+		return parentTid;
+	if (match.kind == KnownSystemMessageKind.subTaskResults && !match.qid.isNull)
+	{
+		auto newline = body.indexOf('\n');
+		if (newline >= 0)
+			try
+				return jsonParse!AnswerResult(body[cast(size_t) newline + 1 .. $]).tid;
+			catch (Exception)
+				return 0;
+	}
+	return 0;
 }
 
 class SystemMessageNormalizer
@@ -45,14 +66,16 @@ public:
 	}
 
 	CydoMeta buildKnownSystemMessageMeta(KnownSystemMessageKind kind,
-		string subject = null, string[string] vars = null, string bodyVar = null)
+		string subject = null, string[string] vars = null, string bodyVar = null, int tid = 0)
 	{
 		auto resolvedSubject = subject.length > 0 ? subject : systemMessageSubject(kind);
 		KnownSystemMessageMatch match;
 		auto label = tryKnownSystemMessageMatch(resolvedSubject, match)
 			? match.label
 			: resolvedSubject;
-		return buildCydoMeta(label, vars, bodyVar, bodyVar.length != 0 && bodyMarkdownForKind(kind));
+		auto meta = buildCydoMeta(label, vars, bodyVar, bodyVar.length != 0 && bodyMarkdownForKind(kind));
+		meta.tid = tid == 0 ? systemMessageSourceTid(match, null, 0) : tid;
+		return meta;
 	}
 
 	string normalizeKnownSystemMessageMeta(string translated, int tid = -1)
@@ -207,13 +230,13 @@ private:
 			!tryKnownSystemMessageMatch(subject, match))
 			return Nullable!CydoMeta.init;
 
-		auto bodyVar = bodyVarForKind(match.kind);
-		if (bodyVar is null)
-			return nullable(CydoMeta(match.label));
-
 		ParsedSystemFraming framing;
-		if (!tryParseSystemFraming(host_.systemKeyword(), text, framing))
-			return nullable(CydoMeta(match.label));
+		auto parsed = tryParseSystemFraming(host_.systemKeyword(), text, framing);
+		auto parentTid = match.kind == KnownSystemMessageKind.followUpFromParent ? host_.parentTid(tid) : 0;
+		auto meta = CydoMeta(match.label, tid: systemMessageSourceTid(match, framing.body, parentTid));
+		auto bodyVar = bodyVarForKind(match.kind);
+		if (bodyVar is null || !parsed)
+			return nullable(meta);
 
 		auto inner = stripTaskSystemPromptWrapper(framing.body);
 
@@ -221,14 +244,14 @@ private:
 		auto templatePath = resolveEdgePromptTemplate(projectPath, match.kind,
 			match.sourceType, match.edgeName);
 		if (templatePath.length == 0)
-			return nullable(CydoMeta(match.label));
+			return nullable(meta);
 
 		auto templateText = host_.loadTemplateText(templatePath, projectPath);
 		if (templateText.length == 0)
 		{
 			warningf("template '%s' not found on prompt search path; falling back to label-only meta",
 				templatePath);
-			return nullable(CydoMeta(match.label));
+			return nullable(meta);
 		}
 
 		if (templateText !in compiledTemplateCache_)
@@ -237,13 +260,16 @@ private:
 
 		string[string] vars;
 		if (!tryMatchTemplate(compiled, inner, vars))
-			return nullable(CydoMeta(match.label));
+			return nullable(meta);
 
 		string[string] bodyVars;
 		if (auto value = bodyVar in vars)
 			bodyVars[bodyVar] = *value;
 
-		return nullable(CydoMeta(match.label, bodyVars, bodyVar, bodyMarkdownForKind(match.kind)));
+		meta.vars = bodyVars;
+		meta.bodyVar = bodyVar;
+		meta.bodyMarkdown = bodyMarkdownForKind(match.kind);
+		return nullable(meta);
 	}
 }
 
@@ -290,6 +316,7 @@ unittest
 	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
 		systemKeyword: () => "SYSTEM",
 		projectPathForTask: (int tid) => "",
+		parentTid: (int tid) => 5,
 		loadTemplateText: (string name, string project) {
 			assert(name == "prompts/follow_up_from_parent.md", name);
 			return hasTemplate ? "Context: {{ message }}" : "";
@@ -301,8 +328,8 @@ unittest
 	auto blocks = `[{"type":"text","text":` ~ quoted ~ "}]";
 	auto label = systemMessageSubject(reminderKind);
 	auto reminderMeta = toJson([CydoMeta(label)]);
-	enum followUpLabel = "Follow-up from parent";
-	auto followUpMeta = toJson([CydoMeta(followUpLabel, ["message": "Follow-up details"], "message", true)]);
+	enum followUpLabel = "Follow-up from parent task";
+	auto followUpMeta = toJson([CydoMeta(followUpLabel, ["message": "Follow-up details"], "message", true, tid: 5)]);
 	enum header = `{"type":"item/started","item_type":"user_message",`;
 
 	struct Case
@@ -313,17 +340,17 @@ unittest
 
 	foreach (test; [
 		Case(`"meta":null,"content":` ~ blocks, null, reminder),
-		Case(`"meta":` ~ followUpMeta ~ `,"content":` ~ blocks, null, "Follow-up details", followUpLabel),
+		Case(`"meta":` ~ followUpMeta ~ `,"content":` ~ blocks, null, "Follow-up details", followUpLabel ~ " 5"),
 		Case(`"text":` ~ quoted, reminderMeta, label, label, true),
 		Case(`"pending":true,"text":` ~ quoted),
 		Case(`"result":` ~ quoted, reminderMeta, label, label, true),
 		Case(`"delta_type":"text_delta","content":` ~ quoted, reminderMeta, label, label, true),
 		Case(`"message":{"content":` ~ quoted ~ "}", reminderMeta, label, label, true),
-		Case(`"params":{"item":{"text":` ~ toJson(followUp) ~ "}}", followUpMeta, "Follow-up details", followUpLabel),
+		Case(`"params":{"item":{"text":` ~ toJson(followUp) ~ "}}", followUpMeta, "Follow-up details", followUpLabel ~ " 5"),
 		Case(`"content":` ~ blocks, reminderMeta, label, label, true),
 		Case(`"message":{"content":` ~ blocks ~ "}", reminderMeta, label, label, true),
 		Case(`"text":"Plain text","content":` ~ blocks, null, reminder),
-		Case(`"text":` ~ toJson(followUp), toJson([CydoMeta(followUpLabel)]), followUpLabel, followUpLabel, true, true),
+		Case(`"text":` ~ toJson(followUp), toJson([CydoMeta(followUpLabel, tid: 5)]), followUpLabel ~ " 5", followUpLabel ~ " 5", true, true),
 	])
 	{
 		hasTemplate = !test.missingTemplate;
@@ -360,6 +387,7 @@ unittest
 	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
 		systemKeyword: () => "SYSTEM",
 		projectPathForTask: (int tid) => "",
+		parentTid: (int tid) => 5,
 		loadTemplateText: (string name, string project) {
 			assert(name == "prompts/question_from_task.md" || name == "prompts/follow_up_from_parent.md");
 			return name == "prompts/question_from_task.md"
@@ -382,8 +410,8 @@ unittest
 		normalizer.buildKnownSystemMessageMeta(Kind.questionFromTask, questionFromTaskSubject(7, 3),
 			["message": verifierQuestion], "message"),
 		normalizer.buildKnownSystemMessageMeta(Kind.followUpFromParent, followUpFromParentSubject(4),
-			["message": "Follow-up"], "message"),
-		normalizer.buildKnownSystemMessageMeta(Kind.subTaskResults, answerSubject),
+			["message": "Follow-up"], "message", 5),
+		normalizer.buildKnownSystemMessageMeta(Kind.subTaskResults, answerSubject, tid: 8),
 		normalizer.buildKnownSystemMessageMeta(Kind.subTaskResults),
 		normalizer.buildKnownSystemMessageMeta(Kind.subTaskResults),
 		normalizer.buildKnownSystemMessageMeta(Kind.questionFromTask, questionFromTaskSubject(9, 5)),
@@ -400,5 +428,32 @@ unittest
 		auto event = ItemStartedEvent(item_type: "user_message", content: representation);
 		auto input = jsonParse!UserEventInput(toJson(event));
 		assert(normalizer.replayMetaJson(input, 1) == toJson(sentMetas));
+	}
+}
+
+@("Replay recovers task chips from waiting subjects and safely ignores malformed answers")
+unittest
+{
+	import cydo.foundation.json : jsonParse;
+	import cydo.foundation.system.known_messages : subTaskWaitingForAnswerSubject, wrapKnownSystemMessage;
+	import cydo.protocol : ItemStartedEvent;
+
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+		systemKeyword: () => "SYSTEM",
+		projectPathForTask: (int tid) => "",
+		loadTemplateText: (string name, string project) => "Context: {{ question }}"));
+	alias Kind = KnownSystemMessageKind;
+	auto waiting = subTaskWaitingForAnswerSubject("Child", 6, 3);
+	auto waitingText = wrapKnownSystemMessage("SYSTEM", Kind.subTaskWaitingForAnswer, "Context: Question", waiting);
+	auto malformed = wrapKnownSystemMessage("SYSTEM", Kind.subTaskResults,
+		"Answer to your question 3\nMalformed", "Answer to your question 3");
+	foreach (index, text; [waitingText, malformed])
+	{
+		auto input = jsonParse!UserEventInput(toJson(ItemStartedEvent(item_type: "user_message", text: text)));
+		auto json = normalizer.replayMetaJson(input, 1);
+		auto metas = jsonParse!(CydoMeta[])(json);
+		assert(metas.length == 1 && metas[0].tid == (index == 0 ? 6 : 0));
+		if (index == 1)
+			assert(json == `[{"label":"Answer to your question 3 from task"}]`);
 	}
 }

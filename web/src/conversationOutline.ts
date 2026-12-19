@@ -8,6 +8,7 @@ import { readAskUserQuestion } from "./askUserQuestion";
 import type { Block, DisplayMessage, TaskState } from "./types";
 import {
   canonicalUserTextFromContentAndMeta,
+  systemMessageLabel,
   canonicalUserTextFromDisplayMessage,
 } from "./userText";
 
@@ -107,7 +108,8 @@ export function conversationOutline({
       )
         continue;
 
-      const cydoLabel = msg.cydoMetas?.[0]?.label;
+      const firstPart = msg.cydoMetas?.[0];
+      const cydoLabel = firstPart && systemMessageLabel(firstPart);
       const body = outlineUserBody(msg);
       const labelIsPreview = !!cydoLabel && isOutlineWhitespaceOnly(body);
       entries.push({

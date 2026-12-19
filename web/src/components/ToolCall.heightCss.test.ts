@@ -163,6 +163,7 @@ it("tracks height-sensitive CSS on subjects visited by the fixture walks", () =>
       ".task-link { display: flex }",
       ".markdown-task-reference > .task-link { display: inline-flex }",
       ".resource-task-notice-text > .task-link { display: inline-flex }",
+      ".system-user-heading-with-chip > .task-link { display: grid; white-space: nowrap }",
       ".permission-prompt-tool-details .tool-subtitle { white-space: pre-wrap; overflow-wrap: anywhere }",
       ".permission-prompt-input > .tool-input-formatted:empty { display: none }",
       ".tool-input-field:has(> .tool-path-wrap) { display: flex }",

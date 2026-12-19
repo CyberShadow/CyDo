@@ -70,6 +70,7 @@ private SystemMessageNormalizer outlineNormalizer()
 	return new SystemMessageNormalizer(SystemMessageNormalizerHost(
 		systemKeyword: () => "SYSTEM",
 		projectPathForTask: (int tid) => "",
+		parentTid: (int tid) => 5,
 		loadTemplateText: (string name, string project) {
 			assert(name == "prompts/follow_up_from_parent.md", name);
 			return "Context: {{ message }}";
@@ -356,6 +357,7 @@ unittest
 	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
 		systemKeyword: () => "SYSTEM",
 		projectPathForTask: (int tid) => "",
+		parentTid: (int tid) => 5,
 		loadTemplateText: (string name, string project) {
 			assert(name == "prompts/follow_up_from_parent.md", name);
 			if (unavailable) throw failure;
@@ -384,7 +386,7 @@ unittest
 	auto entries = historyOutline(history, history.length, replayMeta);
 	assert(selections == 3 && entries.length == 2);
 	assert(entries[0].label == "Post-compaction task mode reminder");
-	assert(entries[1].label == "Follow-up from parent" && entries[1].text == "Follow-up details");
+	assert(entries[1].label == "Follow-up from parent task 5" && entries[1].text == "Follow-up details");
 	assert(historyOutline(history, history.length, replayMeta) == entries && selections == 3);
 
 	auto backfilled = second[0 .. $ - 2] ~ `,"history_boundary":{}}}`;

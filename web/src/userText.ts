@@ -3,6 +3,10 @@ import type { CydoMeta, DisplayMessage } from "./types";
 
 type UserTextBlock = { type: string; text?: string };
 
+export function systemMessageLabel({ label, tid }: CydoMeta): string {
+  return tid === undefined ? label : `${label} ${tid}`;
+}
+
 function getBodyVarValue(cydoMeta?: CydoMeta): string | undefined {
   const bodyVar = cydoMeta?.bodyVar;
   if (!bodyVar) return undefined;

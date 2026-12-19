@@ -377,7 +377,7 @@ test(
     // Completed batch children are hidden by default after restart.
     await page.goto(waitingChildUrl);
     const answer = messages.locator(".result-divider.system-user-message", {
-      hasText: `Answer to your question ${answeredQid}`,
+      hasText: `Answer to your question ${answeredQid} from task`,
     });
     await expect(answer).toHaveCount(1);
     await answer.click();

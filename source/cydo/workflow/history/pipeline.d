@@ -1813,7 +1813,7 @@ class HistoryEventPipeline
 			string[string] vars;
 			foreach (key, value; part.vars)
 				vars[key] = value;
-			ev.meta ~= CydoMeta(part.label, vars, part.bodyVar, part.bodyMarkdown, part.severity, part.text);
+			ev.meta ~= CydoMeta(part.label, vars, part.bodyVar, part.bodyMarkdown, part.severity, part.text, part.tid);
 		}
 		auto userEvent = toJson(ev);
 		auto envelope = UnconfirmedUserEventEnvelope(tid, JSONFragment(userEvent), nonce, browserNonce, nativeUuid, agentAcked);
@@ -4923,6 +4923,7 @@ version (unittest) private void assertHistoryTemplateReadRetry(bool windowed)
 	size_t templateReads;
 	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
 		systemKeyword: () => "SYSTEM",
+		parentTid: (int tid) => 0,
 		projectPathForTask: (int) => fixture.task.projectPath,
 		loadTemplateText: (string name, string) {
 			assert(name == templateName);
