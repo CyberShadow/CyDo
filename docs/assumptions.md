@@ -107,9 +107,14 @@ Cases listed under "Must be handled" are real and in scope.
   on one stdout stream. Claude may delete withdrawn rows, including rows it
   already mirrored, by truncating at the row and rewriting what follows or by
   rewriting the whole file in place on the same inode. It emits no removal
-  frame and may skip deletion for large files. The mirror contains the file's
-  rows in order, minus disk-only `api-request*` diagnostics, plus any rows
-  later withdrawn. When Claude announces a withdrawal, it does so in a later
+  frame and may skip deletion for large files. Starting or resuming a process
+  leaves the rows already in the file unchanged. From launch on, the mirror
+  carries every row the process appends, in file order and with the file's
+  bytes, including frames before `system/init`, minus UUID-less disk-only
+  bookkeeping (`api-request*` diagnostics and startup metadata such as
+  `atis-latch`), plus any rows later withdrawn. The live feed is the file as
+  read before launch followed by the mirror; replay and exit reconciliation
+  classify the file itself. When Claude announces a withdrawal, it does so in a later
   row carrying `retractedMessageUuids`. Byte offsets and row positions can
   change during a live session. Claude changes its transcript in place only
   while its process runs, so CyDo trusts a byte offset into it only when no

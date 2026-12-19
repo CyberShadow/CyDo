@@ -960,14 +960,13 @@ class App
 			spawnOnYieldContinuation: &workflowTools.spawnOnYieldContinuation,
 			acknowledgeNativeSubmission: &historyPipeline.appendHarnessAcknowledgement,
 			ingestTranscriptRows: (tid, rows) => jsonlTracker.ingestMirrorRows(tid, rows),
+			startClaudeFeed: &jsonlTracker.startClaudeFeed,
 			startJsonlWatch: (int tid) {
 				jsonlTracker.startJsonlWatch(tid);
 				historyOperationsPublisher.schedule(tid);
 			},
 			ensureHistoryLoadedForExit: (int tid) => historyPipeline.ensureHistoryLoadedForExit(tid),
-			finalReconcileJsonlIfPresent: (int tid, Nullable!TaskHistoryResolution resolution) {
-				jsonlTracker.finalReconcileJsonlIfPresent(tid, resolution);
-			},
+			finalReconcileJsonlIfPresent: &jsonlTracker.finalReconcileJsonlIfPresent,
 			stopJsonlWatch: (int tid) => jsonlTracker.stopJsonlWatch(tid),
 			readPromptFile: &taskPrompts.readPromptFile,
 			broadcastHistoryOperations: (int tid) { outbox.schedule(tid); historyOperationsPublisher.schedule(tid); },

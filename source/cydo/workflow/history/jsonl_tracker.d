@@ -46,6 +46,27 @@ import cydo.workflow.history.operations : hasPersistedBoundaryOperations;
 
 version (unittest) package(cydo) size_t claudePromptVerdictReads;
 
+struct ClaudeLaunchBaseline
+{
+	string path;
+	string content;
+	size_t observedBytes;
+
+	static ClaudeLaunchBaseline read(string path)
+	{
+		import cydo.foundation.platform.fs : exists = pathExists;
+
+		string tail;
+		auto content = exists(path) ? readCompleteJsonl(path, tail) : null;
+		return ClaudeLaunchBaseline(path, content, content.length + tail.length);
+	}
+
+	static ClaudeLaunchBaseline fresh()
+	{
+		return ClaudeLaunchBaseline.init;
+	}
+}
+
 /// The Claude feed relies on the operating assumptions in docs/assumptions.md,
 /// especially "The mirror follows the file", "A rewind marker follows its
 /// rewind_conversation response", and "Exit is a barrier". It rejects inputs
@@ -149,8 +170,6 @@ struct JsonlTracker
 		private ClaudeContextDiagnosticLedger contextDiagnostics;
 		private ClaudeHistoryRowEligibility mirrorContextEligibility;
 		private bool[JsonlRowDigest] inactiveContextRows;
-		// From here, mirror rows were appended after the attach read.
-		private bool pastAttachRead;
 
 		void rememberContextVerdict(const(ClassifiedRow)[] rows, const bool[int] inactive)
 		{
@@ -185,16 +204,6 @@ struct JsonlTracker
 				if (input.probe.uuid.length && input.digest !in fedRows)
 					return i;
 			return rows.length;
-		}
-
-		bool admitMirror(const ref ClassifiedRow input)
-		{
-			if (input.probe.uuid.length == 0)
-				return pastAttachRead;
-			if (!recordNew(input.digest))
-				return false;
-			pastAttachRead = true;
-			return true;
 		}
 	}
 
@@ -943,28 +952,33 @@ struct JsonlTracker
 	}
 
 
-	private void attachClaudeFeed(int tid, LiveHistoryWatchTarget target)
+	void startClaudeFeed(int tid, ClaudeLaunchBaseline baseline)
 	{
-		import cydo.foundation.platform.fs : exists = pathExists;
+		startClaudeFeed(tid, resolveLiveHistoryWatch(tid).requireTarget(), baseline);
+	}
 
-		auto previous = tid in claudeFeeds;
-		if (previous !is null && previous.attached)
+	private void startClaudeFeed(int tid, LiveHistoryWatchTarget target, ClaudeLaunchBaseline baseline)
+	{
+		assert(target.context.agent.driver == AgentDriver.claude);
+		assert(tid !in claudeFeeds);
+		assert(baseline.path is null || baseline.path == target.path);
+		attachLiveContext(tid, target.context);
+		if (claudeHistoryRejected(tid))
 			return;
-		string tail;
-		auto content = exists(target.path) ? readCompleteJsonl(target.path, tail) : null;
-		auto rows = classifyClaudeFileRows(content, target.path);
+
+		auto rows = classifyClaudeFileRows(baseline.content, target.path);
 		bool[int] inactive;
-		try inactive = target.context.agent.inactiveHistoryLines(content, target.path);
+		try inactive = target.context.agent.inactiveHistoryLines(baseline.content, target.path);
 		catch (ClaudeHistoryError error)
 		{
 			rejectClaudeHistory(tid, error.msg);
 			return;
 		}
-		attachClaudeFeed(tid, target, content, rows, inactive, content.length + tail.length);
+		attachClaudeFeed(tid, target, baseline.content, rows, inactive, baseline.observedBytes);
 	}
 
 	private void attachClaudeFeed(int tid, LiveHistoryWatchTarget target, string content,
-		ClassifiedRow[] rows, bool[int] inactive, size_t observedBytes, bool exactFrontier = false)
+		ClassifiedRow[] rows, bool[int] inactive, size_t observedBytes)
 	{
 		import std.algorithm : count, min;
 
@@ -1011,7 +1025,6 @@ struct JsonlTracker
 		feed.historyGeneration = history.generation;
 		feed.attached = true;
 		feed.path = target.path;
-		feed.pastAttachRead = exactFrontier || content.length == 0;
 		resetClaudePromptUuidVerdict(tid, *feed, rows, content, observedBytes, !sameHistory);
 		if (claudeHistoryRejected(tid))
 			return;
@@ -1391,7 +1404,7 @@ struct JsonlTracker
 			enforce(!input.probe.invalidJson, input.probe.structuralError);
 			if (!attached)
 				continue;
-			bool deliver = feed.admitMirror(input);
+			bool deliver = !input.probe.uuid.length || feed.recordNew(input.digest);
 			auto isInactive = input.line > 0 ? (input.line in inactive) !is null
 				: (input.digest in feed.inactiveContextRows) !is null;
 			if (deliver)
@@ -1461,7 +1474,7 @@ struct JsonlTracker
 		assert(target.context.agent.driver == AgentDriver.claude);
 		auto rows = classifyClaudeFileRows(prefix, target.path);
 		auto inactive = target.context.agent.inactiveHistoryLines(prefix, target.path);
-		attachClaudeFeed(tid, target, prefix, rows, inactive, prefix.length, true);
+		attachClaudeFeed(tid, target, prefix, rows, inactive, prefix.length);
 		enforce(!claudeHistoryRejected(tid), "Claude rejected the confirmed rewind prefix");
 	}
 
@@ -1491,13 +1504,9 @@ struct JsonlTracker
 			break;
 		}
 		auto target = resolution.requireTarget();
+		// Claude feeds attach once at init from the launch baseline.
 		if (target.context.agent.driver == AgentDriver.claude)
-		{
-			attachLiveContext(tid, target.context);
-			if (!claudeHistoryRejected(tid))
-				attachClaudeFeed(tid, target);
 			return;
-		}
 		attachLiveContext(tid, target.context);
 		auto jsonlPath = target.path;
 		tracef("[jsonl] startJsonlWatch tid=%d sessionId=%s jsonlPath=%s exists=%s",
@@ -1817,7 +1826,7 @@ private void startTestClaudeFeed(ref JsonlTracker tracker, int tid, string path 
 		path = buildPath(scratch.path, "mirror.jsonl");
 	}
 	auto context = tracker.liveContexts[tid];
-	tracker.attachClaudeFeed(tid, LiveHistoryWatchTarget(context, path));
+	tracker.startClaudeFeed(tid, LiveHistoryWatchTarget(context, path), ClaudeLaunchBaseline.read(path));
 }
 
 version (unittest)
@@ -2173,7 +2182,7 @@ unittest
 	assert(resolved == ["P:9"], "P must resolve exactly once at its own stdout sequence");
 }
 
-@("Fresh Claude attachment ingests a persisted prompt before its mirror frame")
+@("Fresh Claude attachment waits for the mirror of an already persisted prompt")
 unittest
 {
 	import std.file : remove, write;
@@ -2196,9 +2205,10 @@ unittest
 	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { lines ~= row; };
 	tracker.noteLiveBoundaryCandidate(1, 0,
 		`{"type":"item/started","item_type":"user_message","uuid":"df9fe96a-5ba5-4188-8ad9-ef654a518202"}`);
-	startTestClaudeFeed(tracker, 1, path);
-	assert(resolved == ["df9fe96a-5ba5-4188-8ad9-ef654a518202"]);
-	tracker.ingestMirrorRows(1, [prompt]);
+	tracker.startClaudeFeed(1, LiveHistoryWatchTarget(tracker.liveContexts[1], path),
+		ClaudeLaunchBaseline.fresh());
+	assert(!resolved.length && !lines.length);
+	tracker.ingestMirrorRows(1, [initRow, prompt]);
 	assert(lines == [initRow, prompt]);
 	tracker.stopJsonlWatch(1);
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent(), true);
@@ -2597,7 +2607,8 @@ unittest
 		assert(resolved == ["saved:3", "reply:7"]);
 	}
 
-	tracker.invalidateLineage(1);
+	tracker.stopJsonlWatch(1);
+	setTestLiveContext(tracker, 1, agent, true);
 	auto nextBaseline = prompt ~ "\n" ~ assistant ~ "\n";
 	write(path, nextBaseline);
 	startTestClaudeFeed(tracker, 1, path);
@@ -3590,8 +3601,9 @@ unittest
 	tracker.ingestMirrorRows(2, [next]);
 	assert(publishedTasks == [2]);
 
-	tracker.invalidateLineage(1);
+	tracker.stopJsonlWatch(1);
 	tasks[1].history.reset(Watermark.none());
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 	startTestClaudeFeed(tracker, 1);
 	tracker.noteLiveBoundaryCandidate(1, 1, stop);
 	tracker.ingestMirrorRows(1, [next]);
@@ -3658,7 +3670,6 @@ unittest
 		assert(PersistedHistoryBoundaryKind.user !in tracker.boundaryState[1].persistedByKind);
 
 		tracker.invalidateLineage(1);
-		startTestClaudeFeed(tracker, 1);
 		tracker.ingestMirrorRows(1, [rows[3], rows[10]]);
 		assert(resolved == ["X"]);
 		assert(1 !in tracker.boundaryState, "already-delivered rows must not reach boundary reconciliation");
@@ -3670,8 +3681,9 @@ unittest
 			assert(tid == 1);
 			diagnostics ~= body;
 		};
-		tracker.invalidateLineage(1);
+		tracker.stopJsonlWatch(1);
 		task.history.reset(Watermark.none());
+		setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 		startTestClaudeFeed(tracker, 1);
 		tracker.ingestMirrorRows(1, [rows[3], rows[13]]);
 		tracker.ingestMirrorRows(1, [rows[10]]);
@@ -4072,7 +4084,7 @@ unittest
 	assert(received == [row]);
 }
 
-@("Claude resume classifies pre-attach mirror rows from disk")
+@("Claude resume joins pre-init mirror rows to the launch baseline")
 unittest
 {
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
@@ -4080,6 +4092,7 @@ unittest
 	import cydo.agent.contract : HistoryAccess;
 	import std.array : join;
 	import std.file : remove, write;
+	import cydo.domain.storage.persistence : LoadedHistory;
 
 	auto scratch = TestDir("jt");
 	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-pre-init.jsonl");
@@ -4092,13 +4105,18 @@ unittest
 		`{"type":"queue-operation","operation":"dequeue","sessionId":"session"}`,
 		`{"type":"tools-used","sessionId":"session","tools":[]}`,
 	];
+	enum prior = `{"type":"user","uuid":"prior","message":{"content":"baseline"}}`;
+	auto appended = preInit ~ [prompt, attachment, cost];
 	foreach (scenario; ["exit", "resume", "deferred"])
 	{
-		write(path, preInit.join("\n") ~ "\n");
+		write(path, prior ~ "\n");
+		auto baseline = ClaudeLaunchBaseline.read(path);
+		File(path, "a").write(appended.join("\n") ~ "\n");
 		scope(exit) remove(path);
 
 		TaskData task = TaskData(1, "", "");
-		task.history.reset(scenario == "deferred" ? Watermark.atBytes(0) : Watermark.none());
+		task.history.reset(scenario == "resume" ? Watermark.none()
+			: Watermark.atBytes(scenario == "exit" ? baseline.content.length : 0));
 		JsonlTracker tracker;
 		tracker.getTask = (int) => &task;
 		tracker.historyGeneration = (int) => task.history.generation;
@@ -4120,36 +4138,178 @@ unittest
 		assert(1 !in tracker.claudeFeeds && received.length == 0);
 		if (scenario == "exit")
 		{
+			task.history.load((ulong) => LoadedHistory.init);
 			tracker.finalReconcileJsonlIfPresent(1);
-			assert(received.length == 0);
+			assert(received == appended);
 			tracker.stopJsonlWatch(1);
 			assert(1 !in tracker.claudeFeeds);
 			continue;
 		}
 
-		tracker.startJsonlWatch(1);
-		auto expected = scenario == "deferred" ? preInit : null;
+		tracker.startClaudeFeed(1, baseline);
+		string[] expected = scenario == "deferred" ? [prior] : [];
 		assert(received == expected);
 		tracker.ingestMirrorRows(1, preInit);
-		assert(received == expected);
-		File(path, "a").write(prompt ~ "\n" ~ attachment ~ "\n" ~ cost ~ "\n");
+		assert(received == expected ~ preInit);
 		tracker.ingestMirrorRows(1, [prompt, attachment]);
 		tracker.ingestMirrorRows(1, [cost]);
-		assert(received == expected ~ [prompt, attachment, cost]);
+		assert(received == expected ~ appended);
 	}
 }
 
-@("Claude reattach reads rows mirrored while detached")
+@("Claude interrupted resume ignores unmirrored startup bookkeeping")
+unittest
+{
+	import std.array : join;
+	import std.file : write;
+
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "session.jsonl");
+	enum prior = `{"type":"user","uuid":"prior","message":{"role":"user","content":"Use a tool"}}`;
+	enum tool = `{"type":"assistant","uuid":"tool","parentUuid":"prior","message":{"id":"m1","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"true"}}]}}`;
+	enum latch = `{"type":"atis-latch","atis":"","sessionId":"session"}`;
+	enum route = `{"type":"api-request-route","provider":"customEndpoint","sessionId":"session"}`;
+	enum enqueue = `{"type":"queue-operation","operation":"enqueue","sessionId":"session","content":"continue"}`;
+	enum dequeue = `{"type":"queue-operation","operation":"dequeue","sessionId":"session"}`;
+	enum recovery = `{"type":"user","uuid":"recovery","parentUuid":"tool","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"Tool ran without output"}]}}`;
+	enum reply = `{"type":"assistant","uuid":"reply","parentUuid":"recovery","isApiErrorMessage":false,"message":{"id":"m2","model":"<synthetic>","content":[{"type":"text","text":"Recovered"}]}}`;
+	foreach (mirrorReply; [false, true])
+	{
+		auto prefix = [prior, tool].join("\n") ~ "\n";
+		write(path, prefix);
+		auto baseline = ClaudeLaunchBaseline.read(path);
+		enum cost = `{"type":"cost-state","sessionId":"session"}`;
+		auto mirrored = [enqueue, dequeue, recovery];
+		if (mirrorReply)
+			mirrored ~= reply;
+		auto disk = [latch, route, enqueue, dequeue, recovery, reply, cost];
+		File(path, "a").write(disk.join("\n") ~ "\n");
+
+		TaskData task = TaskData(1, "", "");
+		task.history.reset(Watermark.none());
+		auto agent = new ClaudeCodeAgent;
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		setTestLiveContext(tracker, 1, agent, true);
+		auto target = LiveHistoryWatchTarget(tracker.liveContexts[1], path);
+		tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
+			HistoryAccess(agent, target.context.profile, "session", path));
+		string[] errors;
+		string[] received;
+		tracker.onHistoryError = (int, string error) { errors ~= error; };
+		tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { received ~= row; };
+		tracker.startClaudeFeed(1, target, baseline);
+		assert(received.length == 0);
+		tracker.ingestMirrorRows(1, mirrored[0 .. 2]);
+		tracker.ingestMirrorRows(1, mirrored[2 .. $]);
+		assert(received == mirrored);
+		tracker.finalReconcileJsonlIfPresent(1);
+		auto expected = mirrorReply ? mirrored : mirrored ~ [reply];
+		assert(received == expected && errors.length == 0);
+	}
+}
+
+@("Claude file-fork first resume preserves the source rows' context and boundaries")
+unittest
+{
+	import std.array : join;
+	import std.file : write;
+	import std.json : parseJSON;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "fork.jsonl");
+	enum prior = `{"type":"user","uuid":"prior","sessionId":"source","message":{"role":"user","content":"Seeded prompt"}}`;
+	enum latch = `{"type":"atis-latch","atis":"","sessionId":"fork"}`;
+	enum route = `{"type":"api-request-route","provider":"customEndpoint","sessionId":"fork"}`;
+	enum enqueue = `{"type":"queue-operation","operation":"enqueue","sessionId":"fork","content":"Follow up"}`;
+	enum prompt = `{"type":"user","uuid":"prompt","parentUuid":"prior","sessionId":"fork","message":{"role":"user","content":"Follow up"}}`;
+	enum attachment = `{"type":"attachment","uuid":"hook","parentUuid":"prior","sessionId":"fork","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
+	enum reply = `{"type":"assistant","uuid":"block","parentUuid":"prompt","sessionId":"fork","apiBlockIndex":0,"message":{"id":"reply","content":[{"type":"text","text":"Done"}]}}`;
+	write(path, prior ~ "\n");
+	auto baseline = ClaudeLaunchBaseline.read(path);
+	auto rows = [prior, latch, route, attachment, enqueue, prompt, reply];
+	auto content = rows.join("\n") ~ "\n";
+	write(path, content);
+
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.atBytes(baseline.content.length));
+	auto agent = new ClaudeCodeAgent;
+	auto target = LiveHistoryWatchTarget(
+		LiveHistoryContext(agent, NativeHistoryProfile(agent.driver, scratch.path), "fork", true), path);
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	tracker.onHistoryError = (int, string body) { assert(false, body); };
+	ClaudeContextKey[] liveContext;
+	tracker.onClaudeTranscriptRow = (int, string, TranslatedEvent[] events) {
+		foreach (event; events)
+			liveContext ~= claudeContextKeys(parseJSON(event.translated));
+	};
+	string[] liveBoundaries;
+	tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, ulong) {
+		liveBoundaries ~= boundary.anchor;
+	};
+
+	tracker.startClaudeFeed(1, target, baseline);
+	tracker.noteLiveBoundaryCandidate(1, 1,
+		`{"type":"item/started","item_type":"user_message","uuid":"prompt"}`);
+	tracker.ingestMirrorRows(1, rows[3 .. $]);
+	tracker.noteLiveBoundaryCandidate(1, 2,
+		`{"type":"turn/stop","uuid":"reply","api_block_count":1}`);
+
+	ClaudeContextKey[] replayContext;
+	auto replay = agent.createHistoryReplay();
+	foreach (i, row; rows)
+		foreach (event; replay.translateHistoryLine(row, cast(int) i + 1))
+			replayContext ~= claudeContextKeys(parseJSON(event.translated));
+	foreach (event; replay.finishHistoryReplay())
+		replayContext ~= claudeContextKeys(parseJSON(event.translated));
+	string[] replayBoundaries;
+	foreach (boundary; agent.extractPersistedHistoryBoundaries(content))
+		if (boundary.kind != PersistedHistoryBoundaryKind.provisional_user)
+			replayBoundaries ~= boundary.anchor;
+	assert(liveContext.length == 1 && liveContext == replayContext);
+	assert(replayBoundaries == ["prior", "prompt", "reply"]);
+	assert(liveBoundaries == replayBoundaries[1 .. $]);
+}
+
+@("Claude attaches one feed per process")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	auto scratch = TestDir("jt");
+	auto agent = new ClaudeCodeAgent;
+	auto target = LiveHistoryWatchTarget(
+		LiveHistoryContext(agent, NativeHistoryProfile(agent.driver, scratch.path), "session"),
+		buildPath(scratch.path, "session.jsonl"));
+	tracker.resolveLiveHistoryWatch = (int) => LiveHistoryWatchResolution.target(target);
+	auto baseline = ClaudeLaunchBaseline.fresh();
+	tracker.startClaudeFeed(1, baseline);
+	assertThrown!AssertError(tracker.startClaudeFeed(1, baseline));
+}
+
+@("A detached Claude feed stays detached until exit")
 unittest
 {
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.domain.storage.persistence : LoadedHistory;
 	import std.file : remove, write;
 
 	auto scratch = TestDir("jt");
 	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-detached.jsonl");
 	enum baseline = `{"type":"user","uuid":"baseline","message":{"content":"retained"}}`;
 	enum next = `{"type":"user","uuid":"next","message":{"content":"new"}}`;
-	write(path, "");
+	write(path, baseline ~ "\n");
 	scope(exit) remove(path);
 
 	TaskData task = TaskData(1, "", "");
@@ -4163,17 +4323,21 @@ unittest
 	string[] rows;
 	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { rows ~= row; };
 
-	tracker.startJsonlWatch(1);
-	assert(1 in tracker.claudeFeeds);
+	tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
+		HistoryAccess(target.context.agent, target.context.profile, "session", path));
+	tracker.startClaudeFeed(1, ClaudeLaunchBaseline.read(path));
 	tracker.invalidateLineage(1);
-	write(path, baseline ~ "\n" ~ next ~ "\n");
+	File(path, "a").write(next ~ "\n");
 	task.history.reset(Watermark.atBytes(baseline.length + 1));
-	tracker.ingestMirrorRows(1, [baseline, next]);
+	tracker.ingestMirrorRows(1, [next]);
 	assert(rows.length == 0);
 
 	tracker.startJsonlWatch(1);
-	assert(rows == [next]);
 	tracker.ingestMirrorRows(1, [next]);
+	assert(rows.length == 0);
+	task.history.load((ulong) => LoadedHistory.init);
+	tracker.finalReconcileJsonlIfPresent(1);
+	tracker.finalReconcileJsonlIfPresent(1);
 	assert(rows == [next]);
 }
 
@@ -4203,7 +4367,7 @@ unittest
 	string[] rows;
 	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { rows ~= row; };
 
-	tracker.startJsonlWatch(1);
+	tracker.startClaudeFeed(1, ClaudeLaunchBaseline.read(path));
 	scope(exit) tracker.stopJsonlWatch(1);
 	assert(1 !in tracker.jsonlWatches);
 	File(path, "a").write(prompt ~ "\n");
@@ -4242,7 +4406,7 @@ unittest
 	assert(resolved == [2]);
 	tracker.noteLiveBoundaryCandidate(1, 3, stop);
 
-	tracker.invalidateLineage(1);
+	tracker.stopJsonlWatch(1);
 	task.history.reset(Watermark.none());
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 	startTestClaudeFeed(tracker, 1);
@@ -4302,82 +4466,71 @@ unittest
 		assert(generation == task.history.generation && boundary.anchor == "reply");
 		published ~= seq;
 	};
-	tracker.startJsonlWatch(1);
+	tracker.startClaudeFeed(1, ClaudeLaunchBaseline.read(path));
 	tracker.invalidateLineage(1);
 	tracker.ingestMirrorRows(1, [base, head, head]);
 	tracker.invalidateLineage(1);
 	task.history.reset(Watermark.atBytes(base.length + 1));
 	write(path, base ~ "\n" ~ head ~ "\n" ~ torn);
-	tracker.startJsonlWatch(1);
-	assert(received == [head]);
 	import cydo.domain.storage.persistence : LoadedHistory;
 	task.history.load((ulong) => LoadedHistory.init);
+	tracker.finalReconcileJsonlIfPresent(1);
+	assert(received == [head]);
 	tracker.noteLiveBoundaryCandidate(1, 7,
 		`{"type":"turn/stop","uuid":"reply","api_block_count":2}`);
 	tracker.finalReconcileJsonlIfPresent(1);
 	assert(received == [head] && published.length == 0);
 	File(path, "a").write("\xA7\xAA" ~ `"}]}}` ~ "\n" ~ tail ~ "\n");
 	tracker.finalReconcileJsonlIfPresent(1);
-	tracker.ingestMirrorRows(1, [base, head, tail]);
 	tracker.finalReconcileJsonlIfPresent(1);
 	assert(received == [head, tail] && published == [7]);
 	assert(1 !in tracker.jsonlWatches && 1 !in tracker.jsonlRetryTimers);
 }
 
-@("Delayed mirror copies of the attach catch-up do not split a reply")
+@("Delayed consumption delivers a split reply once")
 unittest
 {
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.array : join;
-	import std.file : remove, write;
+	import std.file : write;
 
 	auto scratch = TestDir("jt");
-	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-attach-overlap.jsonl");
+	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-delayed-consumption.jsonl");
 	enum enqueue = `{"type":"queue-operation","operation":"enqueue","content":"prompt"}`;
-	enum tools = `{"type":"tools-used","sessionId":"session","tools":[]}`;
 	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"prompt"}}`;
 	enum head = `{"type":"assistant","uuid":"head","apiBlockIndex":0,"message":{"id":"reply","content":[{"type":"text","text":"fixture"}]}}`;
 	enum tail = `{"type":"assistant","uuid":"tail","apiBlockIndex":1,"message":{"id":"reply","content":[{"type":"text","text":"fixture"}]}}`;
 	enum cost = `{"type":"cost-state","sessionId":"session"}`;
 
-	foreach (initialRows; [[enqueue, prompt, head], [enqueue, prompt, head, tools]])
-		foreach (combinedFrame; [false, true])
-		{
-			write(path, initialRows.join("\n") ~ "\n");
-			scope(exit) remove(path);
+	auto initialRows = [enqueue, prompt, head, tail, cost];
+	write(path, initialRows.join("\n") ~ "\n");
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+	string[] received;
+	string[] published;
+	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { received ~= row; };
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
+		assert(seq == 7);
+		published ~= boundary.anchor;
+	};
+	tracker.startClaudeFeed(1, LiveHistoryWatchTarget(tracker.liveContexts[1], path),
+		ClaudeLaunchBaseline.fresh());
+	assert(received.length == 0);
+	tracker.noteLiveBoundaryCandidate(1, 7,
+		`{"type":"turn/stop","uuid":"reply","api_block_count":2}`);
+	tracker.ingestMirrorRows(1, initialRows[0 .. 3]);
+	assert(received == initialRows[0 .. 3] && published.length == 0);
+	tracker.ingestMirrorRows(1, [tail]);
+	tracker.ingestMirrorRows(1, [cost]);
+	assert(received == initialRows && published == ["reply"]);
 
-			TaskData task = TaskData(1, "", "");
-			task.history.reset(Watermark.none());
-			JsonlTracker tracker;
-			tracker.getTask = (int) => &task;
-			tracker.historyGeneration = (int) => task.history.generation;
-			setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
-			string[] received;
-			string[] published;
-			tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { received ~= row; };
-			tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
-				assert(seq == 7);
-				published ~= boundary.anchor;
-			};
-			startTestClaudeFeed(tracker, 1, path);
-			assert(received == initialRows);
-			tracker.noteLiveBoundaryCandidate(1, 7,
-				`{"type":"turn/stop","uuid":"reply","api_block_count":2}`);
-			assert(published.length == 0);
-
-			File(path, "a").write(tail ~ "\n" ~ cost ~ "\n");
-			if (combinedFrame)
-				tracker.ingestMirrorRows(1, initialRows ~ [tail, cost]);
-			else
-			{
-				tracker.ingestMirrorRows(1, initialRows);
-				assert(received == initialRows);
-				tracker.ingestMirrorRows(1, [tail]);
-				tracker.ingestMirrorRows(1, [cost]);
-			}
-			assert(received == initialRows ~ [tail, cost]);
-			assert(published == ["reply"]);
-		}
+	File(path, "a").write(enqueue ~ "\n");
+	tracker.ingestMirrorRows(1, [enqueue]);
+	assert(received == initialRows ~ [enqueue] && published == ["reply"]);
 }
 
 @("Claude attach over an empty or missing transcript delivers the whole first frame")
@@ -4526,18 +4679,17 @@ unittest
 			HistoryAccess(agent, tracker.liveContexts[1].profile, "session", path));
 		string[] rows;
 		tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { rows ~= row; };
-		tracker.ingestMirrorRows(1, [malformed]);
 		startTestClaudeFeed(tracker, 1, path);
 		assert(rows == [head, malformed]);
+		File(path, "a").write(malformed ~ "\n" ~ tail ~ "\n" ~ malformed ~ "\n");
 		tracker.ingestMirrorRows(1, [malformed]);
-		assert(rows == [head, malformed]);
+		assert(rows == [head, malformed, malformed]);
 		tracker.ingestMirrorRows(1, [tail, malformed]);
-		assert(rows == [head, malformed, tail, malformed]);
-		write(path, head ~ "\n" ~ malformed ~ "\n" ~ tail ~ "\n" ~ malformed ~ "\n");
+		assert(rows == [head, malformed, malformed, tail, malformed]);
 		tracker.finalReconcileJsonlIfPresent(1);
 		tracker.invalidateLineage(1);
 		tracker.finalReconcileJsonlIfPresent(1);
-		assert(rows == [head, malformed, tail, malformed]);
+		assert(rows == [head, malformed, malformed, tail, malformed]);
 	}
 	foreach (row; [
 		`{"uuid":"saved"}`,
@@ -4641,7 +4793,7 @@ unittest
 			if (reattach)
 			{
 				tracker.invalidateLineage(1);
-				tracker.startJsonlWatch(1);
+				tracker.finalReconcileJsonlIfPresent(1);
 			}
 			else
 				tracker.finalReconcileJsonlIfPresent(1);
@@ -4673,7 +4825,7 @@ unittest
 	}
 }
 
-@("Claude reattach retains the chain after ordered mirror delivery")
+@("Claude exit after detaching retains the chain from mirrored rows")
 unittest
 {
 	import std.json : parseJSON;
@@ -4709,9 +4861,8 @@ unittest
 		write(path, unread ~ "\n" ~ prior ~ "\n");
 		tracker.ingestMirrorRows(1, [unread, prior]);
 		tracker.invalidateLineage(1);
-		tracker.finalReconcileJsonlIfPresent(1);
 		write(path, unread ~ "\n" ~ prior ~ "\n" ~ child ~ "\n");
-		tracker.ingestMirrorRows(1, [child]);
+		tracker.finalReconcileJsonlIfPresent(1);
 		assert(delivered == [unread, prior, child]);
 		auto event = parseJSON(contextEvent);
 		assert(event["type"].str == "agent/context");
@@ -4769,16 +4920,10 @@ unittest
 		assert(retained["owner"]["kind"].str == "message" && retained["owner"]["id"].str == "u1");
 		assert(retained["setup_anchor"].str == "u1");
 
-		if (stop)
-		{
-			tracker.stopJsonlWatch(1);
-			setTestLiveContext(tracker, 1, agent, true);
-		}
-		else
-		{
-			tracker.invalidateLineage(1);
+		tracker.stopJsonlWatch(1);
+		if (!stop)
 			task.history.reset(Watermark.atBytes(newPrompt.length + 1));
-		}
+		setTestLiveContext(tracker, 1, agent, stop);
 		write(path, newPrompt ~ "\n");
 		startTestClaudeFeed(tracker, 1, path);
 		tracker.ingestMirrorRows(1, [reappearing]);
@@ -5176,7 +5321,7 @@ version (unittest)
 			knownInactive = agent.inactiveHistoryLines(attachContent);
 		}
 		auto replayPublications = run.published.length;
-		tracker.startJsonlWatch(1);
+		tracker.startClaudeFeed(1, ClaudeLaunchBaseline.read(path));
 		if (freshAttach)
 			checkPublications(replayPublications, initialDiskEnd ? initialDiskEnd : split);
 		else
@@ -5195,7 +5340,7 @@ version (unittest)
 		if (completion == ClaudeRewindCompletion.reattach)
 		{
 			tracker.invalidateLineage(1);
-			tracker.startJsonlWatch(1);
+			tracker.finalReconcileJsonlIfPresent(1);
 			assert(task.history.generation == generation);
 			checkHistory();
 			if (!inactive.length && split == rows.length)
@@ -5316,7 +5461,7 @@ unittest
 		assert(stored == expected);
 	}
 
-	tracker.startJsonlWatch(tid);
+	tracker.startClaudeFeed(tid, ClaudeLaunchBaseline.read(path));
 	assert(sourceRows == [bound, malformed, setup]);
 	assert(rawRows == [bound, malformed, deferred]);
 	assert(eventTypes == ["agent/context", "agent/unrecognized", "agent/context"]);
@@ -5627,7 +5772,7 @@ unittest
 			if (reattach)
 			{
 				tracker.invalidateLineage(1);
-				tracker.startJsonlWatch(1);
+				tracker.finalReconcileJsonlIfPresent(1);
 			}
 			else
 				tracker.finalReconcileJsonlIfPresent(1);
@@ -5661,7 +5806,7 @@ unittest
 		assert(tid == 1);
 		diagnostics ~= body;
 	};
-	tracker.startJsonlWatch(1);
+	tracker.startClaudeFeed(1, ClaudeLaunchBaseline.read(path));
 	assert(tracker.claudeHistoryRejected(1));
 	assert(diagnostics == ["Claude rewind marker names a leaf not recorded before it: missing [line 2, field leafUuid]"]);
 }
@@ -6178,7 +6323,7 @@ unittest
 		LiveHistoryWatchResolution.target(LiveHistoryWatchTarget(context, path));
 
 	assert(tracker.latchClaudeHistoryRejection(1));
-	tracker.startJsonlWatch(1);
+	tracker.startClaudeFeed(1, ClaudeLaunchBaseline.read(path));
 	scope(exit) tracker.stopJsonlWatch(1);
 	write(path, first ~ "\n" ~ withdrawn ~ "\n");
 	assert(tracker.persistedClaudeUserUuids(1).containsUser("p1"));
@@ -6333,9 +6478,10 @@ unittest
 		assert(diagnostics[0].canFind("Live mirror row " ~ uuid ~ ": "));
 	}
 
-	tracker.invalidateLineage(tid);
+	tracker.stopJsonlWatch(tid);
 	task.history.reset(Watermark.none());
 	task.clearSubmissionCorrelationState();
+	setTestLiveContext(tracker, tid, new ClaudeCodeAgent());
 	startTestClaudeFeed(tracker, tid);
 	task.reserveNativeSubmission(uuid, true, task.history.generation, "new-nonce");
 

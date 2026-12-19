@@ -79,6 +79,7 @@ import cydo.workflow.workspace.worktree_allocator : createWorktreeUnavailableRea
 import cydo.domain.task_types.definition : OutputType, TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
 	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, copyTaskTypeDefinition, resolveModelClass, waitUntilAllowed, promptTemplateSource;
 import cydo.foundation.process : executeDetached;
+import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 
 version (unittest) import std.exception : assertThrown;
@@ -666,6 +667,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid) spawnOnYieldContinuation;
 	void delegate(int tid, const(string)[] rows) ingestTranscriptRows;
 	void delegate(int tid, string uuid, string rawLine) acknowledgeNativeSubmission;
+	void delegate(int tid, ClaudeLaunchBaseline baseline) startClaudeFeed;
 	void delegate(int tid) startJsonlWatch;
 	/// Returns the resolution used, or null when history was already loaded
 	/// (no resolution was performed). Never reports an unavailable
@@ -1874,7 +1876,8 @@ class TaskSessionRunner
 		launch.sessionConfig = sessionConfig;
 		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
 		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
-		installTaskSession(tid, StartedTaskSession(session, agent, launch, sharedTmpRun: sharedTmpRun));
+		installTaskSession(tid, StartedTaskSession(session, agent, launch, sharedTmpRun: sharedTmpRun,
+			claudeBaseline: claudeLaunchBaseline(agent, profile, null)));
 	}
 
 	private void bindRunHost(int owner, NativeRunHost host)
@@ -3581,6 +3584,7 @@ public:
 		string resumeSessionId;
 		Rebindable!(immutable(SharedTmpBaseline)) sharedBaseline;
 		SharedTmpRuns.Run sharedTmpRun;
+		Nullable!ClaudeLaunchBaseline claudeBaseline;
 	}
 
 	version (unittest) package(cydo) void spawnTaskSession(int tid)
@@ -3595,6 +3599,16 @@ public:
 		assert(td.taskType.length > 0,
 			"Task must have a task_type before spawning session");
 		return td;
+	}
+
+	private static Nullable!ClaudeLaunchBaseline claudeLaunchBaseline(Agent agent,
+		const ref NativeHistoryProfile profile, string resumeId)
+	{
+		if (agent.driver != AgentDriver.claude)
+			return Nullable!ClaudeLaunchBaseline.init;
+		return Nullable!ClaudeLaunchBaseline(resumeId.length
+			? ClaudeLaunchBaseline.read(agent.historyPath(resumeId, profile))
+			: ClaudeLaunchBaseline.fresh());
 	}
 
 	private StartedTaskSession startTaskSession(int tid, GitMetadataSource gitMetadata)
@@ -3643,6 +3657,8 @@ public:
 				return task is null ? 0 : task.parentTid;
 			});
 		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
+		auto claudeBaseline = claudeLaunchBaseline(taskAgent,
+			launch.processLaunch.nativeHistoryProfile, resumeSessionId);
 		auto session = taskAgent.createSession(tid, resumeSessionId,
 			launch.processLaunch, launch.sessionConfig);
 		if (cast(NativeTitleAgent) taskAgent !is null && cast(NativeTitleSource) session is null)
@@ -3651,7 +3667,7 @@ public:
 			validateSessionCapabilities(taskAgent, session);
 		}
 		return StartedTaskSession(session, taskAgent, launch, resumeSessionId,
-			rebindable(sharedBaseline), sharedTmpRun);
+			rebindable(sharedBaseline), sharedTmpRun, claudeBaseline);
 	}
 
 	private static void validateSessionCapabilities(Agent taskAgent, AgentSession session)
@@ -3667,7 +3683,8 @@ public:
 		auto launch = TaskSessionLaunch(ProcessLaunch(nativeHistoryProfile: profile), SessionConfig.init);
 		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
 		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
-		installTaskSession(tid, StartedTaskSession(session, agent, launch, resumeId, sharedTmpRun: sharedTmpRun));
+		installTaskSession(tid, StartedTaskSession(session, agent, launch, resumeId, sharedTmpRun: sharedTmpRun,
+			claudeBaseline: claudeLaunchBaseline(agent, profile, resumeId)));
 	}
 
 	private void publishNativeSessionOwnershipChange(string sessionId)
@@ -3725,6 +3742,7 @@ public:
 		validateSessionCapabilities(taskAgent, session);
 		auto launch = started.launch;
 		auto resumeSessionId = started.resumeSessionId;
+		auto claudeBaseline = started.claudeBaseline;
 		if (auto binding = tid in liveHistoryBindings_)
 		{
 			auto previous = tid in sessions_;
@@ -3774,7 +3792,14 @@ public:
 			{
 				if (!wasBound)
 					host_.publishTaskSnapshot(tid);
-				host_.startJsonlWatch(tid);
+				if (taskAgent.driver == AgentDriver.claude)
+				{
+					assert(!claudeBaseline.isNull);
+					host_.startClaudeFeed(tid, claudeBaseline.get);
+					claudeBaseline.nullify();
+				}
+				else
+					host_.startJsonlWatch(tid);
 				if (host_.resourceOwnerBindingChanged !is null)
 					host_.resourceOwnerBindingChanged(tid);
 			}
@@ -6663,6 +6688,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 					finalReconcileJsonlIfPresent: (int tid, Nullable!TaskHistoryResolution) {},
 					ingestTranscriptRows: (int tid, const(string)[] rows) {},
 					acknowledgeNativeSubmission: (int tid, string uuid, string rawLine) {},
+					startClaudeFeed: (int tid, ClaudeLaunchBaseline) {},
 					startJsonlWatch: (int tid) {},
 					stopJsonlWatch: (int tid) {},
 					broadcastHistoryOperations: (int tid) {},
@@ -8844,6 +8870,7 @@ unittest
 				persistResultText = (int tid, string result) {};
 				shuttingDown = () => false;
 				broadcastTask = (int tid, TranslatedEvent event) {};
+				startClaudeFeed = (int tid, ClaudeLaunchBaseline) {};
 				startJsonlWatch = (int tid) {};
 				broadcastHistoryOperations = (int tid) {};
 				failPendingPermissionPromptOnExit = (int tid) {};
@@ -9110,6 +9137,7 @@ version (unittest) package(cydo) void configureControllableSessionHost(
 	host.shuttingDown = () => false;
 	host.ingestTranscriptRows = (int tid, const(string)[] rows) {};
 	host.acknowledgeNativeSubmission = (int tid, string uuid, string rawLine) {};
+	host.startClaudeFeed = (int tid, ClaudeLaunchBaseline) {};
 	host.startJsonlWatch = (int tid) {};
 	host.broadcastHistoryOperations = (int tid) {};
 }
@@ -9368,6 +9396,7 @@ unittest
 		broadcastHistoryOperations = (int tid) {};
 		ingestTranscriptRows = (int tid, const(string)[] rows) {};
 		acknowledgeNativeSubmission = (int tid, string uuid, string rawLine) {};
+		startClaudeFeed = (int tid, ClaudeLaunchBaseline) {};
 		startJsonlWatch = (int tid) {};
 		stopJsonlWatch = (int tid) {};
 		failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
@@ -9441,6 +9470,7 @@ unittest
 		touchAndPersistLastActive = (int) {};
 		ensureHistoryLoadedForExit = (int) => Nullable!TaskHistoryResolution.init;
 		finalReconcileJsonlIfPresent = (int, Nullable!TaskHistoryResolution) {};
+		startClaudeFeed = (int, ClaudeLaunchBaseline) {};
 		startJsonlWatch = (int) {};
 		stopJsonlWatch = (int) {};
 		failSessionQuestionsOnExit = (int, bool) {};
@@ -9482,6 +9512,103 @@ unittest
 	drainNextTicks();
 	assert(!task.processQueue.deadPending);
 	assert(runner.historyOwner(tid) == HistoryOwner.none);
+}
+
+version (unittest) private final class ClaudeLaunchHandoffTestAgent : ClaudeCodeAgent
+{
+	string path;
+	string appendedRows;
+	string[] wrapper;
+
+	override string executableName(string[string] env) { return "/bin/true"; }
+
+	override string historyPath(string id, const ref NativeHistoryProfile profile,
+		HistoryTarget target = HistoryTarget.init)
+	{
+		return path;
+	}
+
+	override AgentSession createSession(int tid, string resumeId, ProcessLaunch launch,
+		SessionConfig config)
+	{
+		import std.file : append;
+
+		// Put the write at the launch boundary so scheduling the child cannot
+		// hide a baseline read that moves to after createSession.
+		append(path, appendedRows);
+		return new ClaudeCodeSession("true", resumeId, wrapperPrefix: wrapper, config: config);
+	}
+}
+
+@("Claude runner joins the pre-launch file and pre-init mirrors in order")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.array : join;
+	import std.file : write;
+	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
+	import cydo.domain.tasks.model : Watermark;
+
+	enum tid = 1;
+	enum id = "resumed-session";
+	enum prefix = `{"type":"user","uuid":"prior","message":{"content":"previous prompt"}}` ~ "\n";
+	enum enqueue = `{"type":"queue-operation","operation":"enqueue","content":"new prompt"}`;
+	enum dequeue = `{"type":"queue-operation","operation":"dequeue"}`;
+	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"new prompt"}}`;
+	auto scratch = TestDir("tr");
+	auto workspace = buildPath(scratch.path, "workspace");
+	mkdirRecurse(workspace);
+	auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: workspace);
+	auto catalog = gitMetadataTaskCatalog(fixture,
+		"task_types:\n  runner:\n    model_class: large\n");
+	auto agent = new ClaudeLaunchHandoffTestAgent;
+	agent.path = buildPath(scratch.path, id ~ ".jsonl");
+	write(agent.path, prefix);
+	auto frame = `{"type":"transcript_mirror","filePath":` ~ toJson(agent.path) ~ `,"entries":[`;
+	auto init = `{"type":"system","subtype":"init","session_id":"` ~ id ~ `","cwd":`
+		~ toJson(workspace) ~ `,"claude_code_version":"fixture"}`;
+	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
+	agent.appendedRows = [enqueue, dequeue, prompt].join("\n") ~ "\n";
+	agent.wrapper = ["sh", "-c", `printf '%s\n' "$@"`, "claude-handoff-test",
+		frame ~ [enqueue, dequeue].join(",") ~ "]}", init, frame ~ prompt ~ "]}"];
+
+	TaskTable tasks;
+	tasks[tid] = TaskData(tid, "local", "");
+	auto task = &tasks[tid];
+	task.taskType = "runner";
+	task.agentName = "claude";
+	task.agentSessionId = id;
+	task.status = TaskStatus.completed;
+	task.history.reset(Watermark.none());
+	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+		unrestrictedLaunchTestSandbox(), "", workspace);
+	scope(exit) runner.cleanupTaskLaunch(task);
+	configureControllableSessionHost(runner.host_, agent);
+	runner.host_.hasPendingChildQuestion = (int) => false;
+	runner.host_.hasLiveBatchOwner = (int) => false;
+	runner.host_.recordChildTerminal = (int) => true;
+
+	JsonlTracker tracker;
+	tracker.getTask = runner.host_.getTask;
+	tracker.historyGeneration = (int) => task.history.generation;
+	tracker.resolveLiveHistoryWatch = &runner.resolveLiveHistoryWatch;
+	tracker.onHistoryError = (int, string body) { assert(false, body); };
+	string[] received;
+	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { received ~= row; };
+	ClaudeLaunchBaseline[] baselines;
+	runner.host_.startClaudeFeed = (int taskId, ClaudeLaunchBaseline baseline) {
+		baselines ~= baseline;
+		tracker.startClaudeFeed(taskId, baseline);
+	};
+	runner.host_.ingestTranscriptRows = &tracker.ingestMirrorRows;
+	runner.host_.stopJsonlWatch = &tracker.stopJsonlWatch;
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
+	runner.resumeTask(tid).except((Exception e) { assert(false, e.msg); }).ignoreResult();
+	drainNextTicks();
+	socketManager.loop();
+
+	assert(baselines == [ClaudeLaunchBaseline(agent.path, prefix, prefix.length)]);
+	assert(received == [enqueue, dequeue, prompt]);
 }
 
 @("Task exit reports malformed history ahead of a mirrored row and removes the session")
@@ -9564,7 +9691,7 @@ unittest
 				assert(stoppedWatches.length == 0);
 
 				write(path, "");
-				tracker.startJsonlWatch(1);
+				tracker.startClaudeFeed(1, ClaudeLaunchBaseline.read(path));
 				enum row = `{"type":"mode","mode":"normal","uuid":"prior","sessionId":"existing-session"}`;
 				File(path, "a").write(malformed ~ "\n" ~ row ~ "\n");
 				tracker.ingestMirrorRows(1, [row]);
@@ -9723,6 +9850,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 					exitCodes ~= cast(int) fields["code"].integer;
 			};
 			setAgentSessionId = (int tid, string id) {};
+			startClaudeFeed = (int tid, ClaudeLaunchBaseline) {};
 			startJsonlWatch = (int tid) {};
 			hasLiveBatchOwner = (int tid) => false;
 			hasPendingChildQuestion = (int tid) => false;
@@ -11007,6 +11135,7 @@ unittest
 	auto session = fixture.agent.sessions[0];
 	enum nativeId = "provisional-native-id";
 	string[] persisted;
+	fixture.runner.host_.startClaudeFeed = (int tid, ClaudeLaunchBaseline) {};
 	fixture.runner.host_.startJsonlWatch = (int tid) {};
 	fixture.runner.host_.setAgentSessionId = (int tid, string id) { persisted ~= id; };
 
@@ -11031,6 +11160,7 @@ unittest
 	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "");
 	auto runner = fixture.runner;
 	auto task = fixture.task;
+	runner.host_.startClaudeFeed = (int tid, ClaudeLaunchBaseline) {};
 	runner.host_.startJsonlWatch = (int tid) {};
 	runner.host_.setAgentSessionId = (int tid, string id) {};
 	assert(runner.ownedNativeSession(1).isNull);
@@ -11067,6 +11197,7 @@ unittest
 	{
 		auto scratch = TestDir("fresh-memory-exit");
 		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "");
+		fixture.runner.host_.startClaudeFeed = (int tid, ClaudeLaunchBaseline) {};
 		fixture.runner.host_.startJsonlWatch = (int tid) {};
 		fixture.runner.host_.setAgentSessionId = (int tid, string id) {};
 		auto original = fixture.agent.sessions[0];
@@ -11123,6 +11254,7 @@ unittest
 		auto session = fixture.agent.sessions[0];
 		if (scenario == "persisted")
 		{
+			fixture.runner.host_.startClaudeFeed = (int tid, ClaudeLaunchBaseline) {};
 			fixture.runner.host_.startJsonlWatch = (int tid) {};
 			fixture.runner.host_.setAgentSessionId = (int tid, string id) {};
 			session.nativeSessionStarted("new-session");
@@ -11146,6 +11278,7 @@ unittest
 	task.relationType = "subtask";
 	runner.host_.hasLiveBatchOwner = (int tid) => false;
 	runner.host_.onTaskTurnCompletedAlive = (int tid) {};
+	runner.host_.startClaudeFeed = (int tid, ClaudeLaunchBaseline) {};
 	runner.host_.startJsonlWatch = (int tid) {};
 	runner.host_.broadcastHistoryOperations = (int tid) {};
 	task.acceptTurn(runner.claimTurn(1, TurnPurpose.userWork));
@@ -11287,6 +11420,7 @@ unittest
 	{
 		auto scratch = TestDir("memory-exit");
 		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "");
+		fixture.runner.host_.startClaudeFeed = (int tid, ClaudeLaunchBaseline) {};
 		fixture.runner.host_.startJsonlWatch = (int tid) {};
 		if (nativeId.length)
 			fixture.agent.sessions[0].nativeSessionStarted(nativeId);

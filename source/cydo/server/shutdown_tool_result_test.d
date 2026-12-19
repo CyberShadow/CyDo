@@ -15,6 +15,7 @@ import cydo.foundation.testing : drainNextTicks, repositoryTestPath, TestDir;
 import cydo.protocol : TaskStatus;
 import cydo.runtime.launch.types : NativeHistoryProfile;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost;
+import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
 import cydo.workflow.sessions.task_runner : DeferredExitTestSession, MemoryExitFixture;
 
 private final class ShutdownRepairTestAgent : ClaudeCodeAgent
@@ -68,6 +69,7 @@ private void checkShutdownRepair(ExitCase scenario)
 	auto session = new DeferredExitTestSession;
 
 	string[] events;
+	runner.host_.startClaudeFeed = (int, ClaudeLaunchBaseline) {};
 	runner.host_.startJsonlWatch = (int) {};
 	runner.host_.broadcastHistoryOperations = (int) {};
 	runner.host_.hasLiveBatchOwner = (int) => false;

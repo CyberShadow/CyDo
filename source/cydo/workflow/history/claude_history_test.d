@@ -42,7 +42,7 @@ unittest
 	import cydo.domain.tasks.model : TaskData, Watermark;
 	import cydo.protocol : HistoryBoundary, HistoryBoundaryKind;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
+	import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline, JsonlTracker;
 	import cydo.agent.contract : LiveHistoryContext, LiveHistoryWatchTarget, LiveHistoryWatchResolution;
 
 	enum tid = 1;
@@ -68,7 +68,7 @@ unittest
 		assert(eventSeq == seq && boundary.kind == HistoryBoundaryKind.user);
 		resolved ~= boundary.anchor;
 	};
-	tracker.startJsonlWatch(tid);
+	tracker.startClaudeFeed(tid, ClaudeLaunchBaseline.fresh());
 	scope(exit) tracker.stopJsonlWatch(tid);
 	tracker.ingestMirrorRows(tid, [enqueue, dequeue]);
 

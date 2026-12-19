@@ -5336,7 +5336,7 @@ unittest
 	import std.path : buildPath;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
+	import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline, JsonlTracker;
 	import cydo.agent.contract : LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchTarget;
 
 	enum tid = 1;
@@ -5410,7 +5410,7 @@ JSONL");
 	enum stop = `{"type":"turn/stop","uuid":"Next","api_block_count":1}`;
 	void mirrorTurn()
 	{
-		tracker.startJsonlWatch(tid);
+		tracker.startClaudeFeed(tid, ClaudeLaunchBaseline.read(path));
 		tracker.noteLiveBoundaryCandidate(tid, 1, stop);
 		tracker.ingestMirrorRows(tid, [prompt, contextRow, reply]);
 	}
@@ -5432,7 +5432,7 @@ unittest
 	import std.file : remove, write;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
+	import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline, JsonlTracker;
 	import cydo.agent.contract : LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchTarget;
 
 	enum tid = 1;
@@ -5482,7 +5482,7 @@ unittest
 		assert(task.history.isLoaded && task.history.length > 0);
 		auto replayed = task.history.length;
 		if (delivery != Delivery.exitAttach)
-			tracker.startJsonlWatch(tid);
+			tracker.startClaudeFeed(tid, ClaudeLaunchBaseline.read(path));
 		write(path, first ~ sibling ~ "\n" ~ repeated ~ "\n");
 		final switch (delivery)
 		{

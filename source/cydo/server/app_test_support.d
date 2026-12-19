@@ -2,6 +2,7 @@ module cydo.server.app_test_support;
 
 version (unittest):
 
+import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
 import cydo.foundation.testing.websocket : TestWebSocket;
 
 version (unittest) import cydo.workflow.sessions.task_runner : GitMetadataSource, makeTestTaskSessionRunner, withTestAdmissionDefaults;
@@ -609,7 +610,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			assert(lookupTid == tid);
 			return LiveHistoryWatchResolution.target(target);
 		};
-		app.jsonlTracker.startJsonlWatch(tid);
+		app.jsonlTracker.startClaudeFeed(tid, ClaudeLaunchBaseline.read(target.path));
 		return scratch;
 	}
 
@@ -1347,6 +1348,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		agentForTask: (int tid) => cast(Agent) agent,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 		setAgentSessionId: (int tid, string sessionId) {},
+		startClaudeFeed: (int, ClaudeLaunchBaseline) {},
 		startJsonlWatch: (int tid) {},
 		broadcastHistoryOperations: (int tid) { fixture.app.outbox.schedule(tid); },
 		currentAgentScopeHost: () => fixture.app.runtimeState.agentScopeHost,

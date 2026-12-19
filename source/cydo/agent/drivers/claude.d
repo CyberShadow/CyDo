@@ -476,59 +476,28 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		registeredHistoryPaths_[profile.root][sessionId] = path;
 	}
 
-	/// Bind a live session to its history file, given the CWD its init event
-	/// reported.
-	///
-	/// Claude names a project directory after the CLI process's own observed
-	/// CWD, so that CWD locates the transcript of a session Claude is
-	/// *creating*. It does not locate the transcript of one that already
-	/// exists — Claude keeps appending to the file it has, wherever that is,
-	/// and merely materializes an empty project directory for the new name.
-	/// The two disagree in two ways seen in practice:
-	///
-	/// - the session CWD moves under a running process (a `cd` in a Bash tool
-	///   call), and Claude re-announces it in a fresh init event on a later
-	///   turn of that same process;
-	/// - a process resumes a session somewhere other than where it was
-	///   created, because the project directory moved or its CWD is respelled
-	///   across sandbox changes.
-	///
-	/// The derived location is therefore a candidate, never an authority.
-	private void registerLiveHistoryPath(string sessionId, string cwd,
+	/// Bind a live session to its history file. Claude appends to the copy
+	/// in its CWD's project directory if present, or to the sole copy elsewhere.
+	/// Claude never copies a transcript. Only a new session needs a location
+	/// derived from its reported CWD; a second copy conflicts with a known path.
+	package(cydo) void registerLiveHistoryPath(string sessionId, string cwd,
 		const ref NativeHistoryProfile profile)
 	{
+		import cydo.foundation.platform.fs : exists = pathExists;
 		import std.logger : tracef;
 		import std.path : buildPath;
 		enforce(cwd.length > 0,
 			"Claude session initialization did not provide a CWD");
 		auto derived = buildPath(profile.root, "projects", mangleProjectPath(cwd),
 			sessionId ~ ".jsonl");
-		auto chosen = preferExistingHistoryPath(derived,
-			historyPath(sessionId, profile));
-		if (chosen != derived)
+		auto known = historyPath(sessionId, profile);
+		enforce(!known.length || known == derived || !exists(derived),
+			"Claude session " ~ sessionId ~ " has a second transcript at " ~ derived
+			~ ", which Claude appends to instead of " ~ known);
+		if (known.length && known != derived)
 			tracef("Claude session %s reported CWD %s; keeping its history at %s "
-				~ "rather than the CWD-derived %s", sessionId, cwd, chosen, derived);
-		registeredHistoryPaths_[profile.root][sessionId] = chosen;
-	}
-
-	/// Choose between a CWD-derived candidate and a location CyDo already
-	/// knows. A file that exists beats one that does not; when both exist the
-	/// newest wins, the same way the profile scan resolves a session ID that
-	/// appears in two project directories. When neither exists the known path
-	/// wins: it was learned first-hand (a fork destination, an imported
-	/// locator, an earlier init of this same session), while the candidate is
-	/// only a guess about where a file is about to appear.
-	private static string preferExistingHistoryPath(string derived, string known)
-	{
-		import std.file : timeLastModified;
-		import cydo.foundation.platform.fs : exists = pathExists;
-		if (known.length == 0 || known == derived)
-			return derived;
-		auto derivedExists = exists(derived);
-		if (derivedExists && exists(known))
-			return timeLastModified(derived) >= timeLastModified(known)
-				? derived : known;
-		return derivedExists ? derived : known;
+				~ "rather than the CWD-derived %s", sessionId, cwd, known, derived);
+		registeredHistoryPaths_[profile.root][sessionId] = known.length ? known : derived;
 	}
 
 	string createHistoryForkDestination(string sessionId, string sourceHistoryPath,
@@ -618,6 +587,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	unittest
 	{
 		import std.datetime.systime : SysTime;
+		import std.exception : assertThrown;
 		import std.file : exists, mkdirRecurse, rmdirRecurse, setTimes, write;
 		import std.path : buildPath;
 
@@ -653,8 +623,8 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		agent.registerLiveHistoryPath(idA, resumed, profile);
 		assert(agent.historyPath(idA, profile) == createdPath);
 
-		// 26. when both locations hold a transcript the newest wins, matching
-		// how the profile scan resolves a session ID in two directories
+		// 26. Claude would append to the CWD-local duplicate regardless
+		// of mtime, so reject it and leave the known path registered.
 		auto stale = buildPath(createdDir, idB ~ ".jsonl");
 		auto fresh = buildPath(resumedDir, idB ~ ".jsonl");
 		write(stale, "");
@@ -664,8 +634,18 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		setTimes(stale, older, older);
 		setTimes(fresh, newer, newer);
 		agent.registerHistoryPath(idB, stale, profile);
-		agent.registerLiveHistoryPath(idB, resumed, profile);
-		assert(agent.historyPath(idB, profile) == fresh);
+		assertThrown(agent.registerLiveHistoryPath(idB, resumed, profile));
+		assert(agent.historyPath(idB, profile) == stale);
+		setTimes(fresh, older, older);
+		setTimes(stale, newer, newer);
+		assertThrown(agent.registerLiveHistoryPath(idB, resumed, profile));
+		assert(agent.historyPath(idB, profile) == stale);
+
+		// 27. after restart, the profile scan supplies the same known path.
+		auto restarted = new ClaudeCodeAgent();
+		assert(restarted.historyPath(idA, profile) == createdPath);
+		restarted.registerLiveHistoryPath(idA, resumed, profile);
+		assert(restarted.historyPath(idA, profile) == createdPath);
 	}
 
 	/// Rule E (task 42281, revised in task 67412 plan v2): prompts,
@@ -2629,6 +2609,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	private string nativeSessionId_;
 	private string resumeSessionId_;
 	private string preInitMirrorSessionId_;
+	private string[] preInitMirrorRows_;
 	private void delegate(string sessionId) nativeSessionStartedHandler_;
 	private void delegate(string sessionId) nativeSessionPersistedHandler_;
 	private bool nativeSessionPersisted_;
@@ -3322,6 +3303,13 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		preInitMirrorSessionId_ = null;
 		if (nativeSessionStartedHandler_)
 			nativeSessionStartedHandler_(sessionId);
+		auto rows = preInitMirrorRows_;
+		preInitMirrorRows_ = null;
+		if (rows.length)
+		{
+			enforce(transcriptRowsHandler_ !is null, "Claude main transcript mirror requires a row handler");
+			transcriptRowsHandler_(rows);
+		}
 	}
 
 	mixin ResourceSessionCallbacks;
@@ -4661,7 +4649,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			auto row = jsonParse!RowProbe(raw);
 			auto uuid = ClaudeCodeAgent.transcriptUuid(row.uuid);
 			// Claude can mirror bookkeeping before init. A UUID-bearing row
-			// would be silently skipped by the attach baseline.
+			// would precede the native session binding.
 			enforce(nativeSessionId_ !is null || uuid.length == 0,
 				"Claude transcript mirror carried a conversation row before session init");
 			enforce(!freshBeforeInit || row.sessionId.length == 0 || row.sessionId == sessionId,
@@ -4732,10 +4720,13 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				return;
 			}
 
-			if (freshBeforeInit)
+			if (nativeSessionId_ is null)
 			{
-				// The init callback will attach the feed and read these rows from disk.
-				preInitMirrorSessionId_ = sessionId;
+				// The init callback attaches the launch baseline before we deliver these rows.
+				foreach (row; batch)
+					preInitMirrorRows_ ~= row.idup;
+				if (freshBeforeInit)
+					preInitMirrorSessionId_ = sessionId;
 				return;
 			}
 			enforce(transcriptRowsHandler_ !is null, "Claude main transcript mirror requires a row handler");
@@ -5763,8 +5754,16 @@ unittest
 	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
 	auto session = new ClaudeCodeSession("true", "resumed-id");
 	scope(exit) killAndAwaitExit(session);
-	const(string)[] received;
-	session.onTranscriptRows = (const(string)[] rows) { received ~= rows; };
+	string[] order;
+	string[][] received;
+	session.onTranscriptRows = (const(string)[] rows) {
+		import std.algorithm : map;
+		import std.array : array;
+
+		order ~= "rows";
+		received ~= rows.map!(row => row.idup).array;
+	};
+	session.onNativeSessionStarted = (id) { order ~= "started:" ~ id; };
 
 	string[] persisted;
 	session.onNativeSessionPersisted = (id) { persisted ~= id; };
@@ -5773,19 +5772,35 @@ unittest
 	enum enqueue = `{"type":"queue-operation","operation":"enqueue","sessionId":"resumed-id","content":"hello"}`;
 	enum dequeue = `{"type":"queue-operation","operation":"dequeue","sessionId":"resumed-id"}`;
 	enum tools = `{"type":"tools-used","sessionId":"resumed-id","tools":[]}`;
-	session.translateLiveLine(frame ~ mode ~ "]}");
+	auto source = (frame ~ mode ~ "]}").dup;
+	session.translateLiveLine(cast(string) source);
+	source[] = 'x';
 	session.translateLiveLine(frame ~ enqueue ~ "," ~ dequeue ~ "," ~ tools ~ "]}");
 	session.translateLiveLine(
 		`{"type":"transcript_mirror","filePath":"/p/resumed-id/subagents/agent-x.jsonl",`
 		~ `"entries":[{"type":"agent_metadata"}]}`);
-	assert(received == [mode, enqueue, dequeue, tools] && persisted.length == 0);
+	assert(received.length == 0 && order.length == 0 && persisted.length == 0);
 
 	session.translateLiveLine(
 		`{"type":"system","subtype":"init","session_id":"resumed-id","claude_code_version":"fixture"}`);
-	assert(persisted == ["resumed-id"]);
+	assert(order == ["started:resumed-id", "rows"]);
+	assert(received == [[mode, enqueue, dequeue, tools]] && persisted == ["resumed-id"]);
 	enum user = `{"type":"user","uuid":"prompt"}`;
 	session.translateLiveLine(frame ~ user ~ "]}");
-	assert(received == [mode, enqueue, dequeue, tools, user] && persisted == ["resumed-id"]);
+	assert(received == [[mode, enqueue, dequeue, tools], [user]] && persisted == ["resumed-id"]);
+}
+
+@("Claude drops buffered mirrors if the process exits before init")
+unittest
+{
+	auto session = new ClaudeCodeSession("true", "resumed-id");
+	bool delivered;
+	session.onTranscriptRows = (const(string)[]) { delivered = true; };
+	session.translateLiveLine(
+		`{"type":"transcript_mirror","filePath":"/p/resumed-id.jsonl",`
+		~ `"entries":[{"type":"queue-operation","operation":"dequeue","sessionId":"resumed-id"}]}`);
+	killAndAwaitExit(session);
+	assert(!delivered);
 }
 
 @("Claude resume rejects pre-init conversation rows, foreign paths and a mismatched init")
@@ -5830,17 +5845,25 @@ unittest
 	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
 	auto session = new ClaudeCodeSession("true");
 	scope(exit) killAndAwaitExit(session);
-	const(string)[] received;
-	session.onTranscriptRows = (const(string)[] rows) { received ~= rows; };
-	string initializedId;
-	session.onNativeSessionStarted = (string sessionId) { initializedId = sessionId; };
+	string[] order;
+	string[][] received;
+	session.onTranscriptRows = (const(string)[] rows) {
+		import std.algorithm : map;
+		import std.array : array;
 
+		order ~= "rows";
+		received ~= rows.map!(row => row.idup).array;
+	};
+	session.onNativeSessionStarted = (string sessionId) { order ~= "started:" ~ sessionId; };
+
+	enum title = `{"type":"custom-title","customTitle":"test","sessionId":"` ~ id ~ `"}`;
+	enum name = `{"type":"agent-name","agentName":"test","sessionId":"` ~ id ~ `"}`;
 	string[] failures;
 	foreach (line; [
-		frame ~ `{"type":"custom-title","customTitle":"test","sessionId":"` ~ id ~ `"}]}`,
+		frame ~ title ~ "]}",
 		`{"type":"system","subtype":"session_title_changed","title":"test",`
 			~ `"uuid":"79fb6452-c4f6-4c73-a179-218c5585d385","session_id":"` ~ id ~ `"}`,
-		frame ~ `{"type":"agent-name","agentName":"test","sessionId":"` ~ id ~ `"}]}`,
+		frame ~ name ~ "]}",
 		`{"type":"system","subtype":"init","session_id":"` ~ id ~ `","cwd":"/project",`
 			~ `"model":"claude-sonnet-5-5","claude_code_version":"fixture",`
 			~ `"mcp_servers":[{"name":"cydo","status":"connected"}]}`,
@@ -5849,12 +5872,12 @@ unittest
 		if (auto failure = collectException(session.translateLiveLine(line)))
 			failures ~= "Failed to process agent stdout: " ~ failure.msg;
 	}
-	assert(initializedId == id, "Claude must initialize after renaming the fresh session");
+	assert(order == ["started:" ~ id, "rows"]);
 	assert(failures.length == 0, failures.join("\n"));
-	assert(received.length == 0, "Attach reads the pre-init mirrors from disk");
+	assert(received == [[title, name]]);
 	enum user = `{"type":"user","uuid":"prompt"}`;
 	session.translateLiveLine(frame ~ user ~ "]}");
-	assert(received == [user]);
+	assert(received == [[title, name], [user]]);
 }
 
 @("Claude fresh pre-init mirrors reject foreign sessions and conversation rows")
@@ -7932,6 +7955,29 @@ unittest
 		&& order[0] == "register:reg-id:/mnt/scratch/proj"
 		&& order[1] == "native:reg-id",
 		"Claude must register the history path before delivering its native ID");
+}
+
+@("Claude contains a history registrar error before announcing the native session")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.protocol : TaskDiagnosticEvent;
+
+	enum init = `{"type":"system","subtype":"init","session_id":"reg-id","cwd":"/project","claude_code_version":"fixture"}`;
+	ClaudeCodeSession.rewindSupportByVersion_["fixture"] = false;
+	auto session = new ClaudeCodeSession("true",
+		historyPathRegistrar: (string id, string cwd) { throw new Exception("second transcript"); },
+		wrapperPrefix: ["sh", "-c", `printf '%s\n' "$1"`, "claude-registrar-test", init]);
+	bool started;
+	string[] diagnostics;
+	session.onNativeSessionStarted = (string) { started = true; };
+	session.onOutput = (TranslatedEvent event) {
+		if (parseJSON(event.translated)["type"].str == TaskDiagnosticEvent.init.type)
+			diagnostics ~= jsonParse!TaskDiagnosticEvent(event.translated).body;
+	};
+	socketManager.loop();
+	assert(!started);
+	assert(diagnostics == ["Failed to process agent stdout: second transcript"]);
 }
 
 // Live assistant frames carry the block they announce at frame index 0, just

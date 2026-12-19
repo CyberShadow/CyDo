@@ -853,7 +853,6 @@ unittest
 	auto historyScratch = TestDir("a");
 	auto path = buildPath(historyScratch.path, "history.jsonl");
 	scope(exit) remove(path);
-	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 	auto agent = fixture.app.runtimeState.registeredAgent("claude");
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
 		HistoryAccess(agent, NativeHistoryProfile(agent.driver, historyScratch.path), "attachment-session", path)));
@@ -866,11 +865,11 @@ unittest
 	{
 		auto prefix = rows[0 .. split].join("\n") ~ "\n";
 		write(path, prefix);
-		fixture.app.jsonlTracker.invalidateLineage(tid);
 		td.history.reset(watermarkFromPath(path));
 		auto catchUpEnd = split + (rows.length - split) / 2;
 		write(path, rows[0 .. catchUpEnd].join("\n") ~ "\n");
 		auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
+		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 		write(path, nativeRewind);
 		fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[catchUpEnd .. $]);
 		publishClaudeFixtureOwners(fixture, rows[split .. $]);
@@ -896,7 +895,7 @@ unittest
 	verifyClaudeRewindCatchUp(true);
 }
 
-@("Claude continuation reattach retains deferred context in the history pipeline")
+@("Claude exit after continuation reload retains deferred context in the history pipeline")
 unittest
 {
 	import cydo.runtime.launch.types : NativeHistoryProfile;
@@ -924,9 +923,8 @@ unittest
 	write(path, unread ~ "\n");
 	fixture.app.jsonlTracker.ingestMirrorRows(tid, [unread]);
 	fixture.app.emitTaskReload(tid, TaskReloadReason.continuation);
-	fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
 	write(path, unread ~ "\n" ~ prior ~ "\n" ~ child ~ "\n");
-	fixture.app.jsonlTracker.ingestMirrorRows(tid, [prior, child]);
+	fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
 	publishClaudeFixtureOwners(fixture, [prior]);
 
 	auto live = collectClaudeContext(fixture);
@@ -1052,12 +1050,11 @@ unittest
 	assert(ClaudeCodeAgent.historyRowClassifications - before == 1, "registered mirror row");
 	assert(td.nativeSubmission(canonical).tailState == SubmissionTailState.canonical);
 
-	tracker.invalidateLineage(tid);
 	content ~= unread ~ "\n";
 	write(path, content);
 	before = ClaudeCodeAgent.historyRowClassifications;
 	tracker.startJsonlWatch(tid);
-	assert(ClaudeCodeAgent.historyRowClassifications - before == 3, "same-generation reattach");
+	assert(ClaudeCodeAgent.historyRowClassifications - before == 0, "Claude turn-result watch does not reattach");
 
 	content ~= finalRow ~ "\n";
 	write(path, content);
@@ -1160,24 +1157,16 @@ unittest
 		{
 			write(path, rows[0 .. 2].join("\n") ~ "\n");
 			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[0 .. 2]);
-			fixture.app.jsonlTracker.invalidateLineage(tid);
 		}
 		fixture.app.historyPipeline.broadcastTask(tid,
 			fixture.session.nativeUserEcho("turn opener", null, "native-user"));
 		if (split)
 		{
-			write(path, rows[0 .. 10].join("\n") ~ "\n");
-			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[2 .. 10]);
+			write(path, rows.join("\n") ~ "\n");
+			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[2 .. 8]);
 			assert(td.nativeSubmission(nativeOne).tailState == SubmissionTailState.pending
 				&& td.nativeSubmission(nativeTwo).tailState == SubmissionTailState.pending);
-			foreach (message; fixture.submissionMessages[publicationStart .. $])
-			{
-				auto envelope = jsonParse!TestPublicationProbe(message);
-				if (envelope.event.json.length)
-					assert(jsonParse!TestPublicationProbe(envelope.event.json).type != "cydo/event_patch");
-			}
-			fixture.app.jsonlTracker.startJsonlWatch(tid);
-			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[10 .. $]);
+			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[8 .. $]);
 		}
 		else
 			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows);

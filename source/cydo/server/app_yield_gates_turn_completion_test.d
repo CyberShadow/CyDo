@@ -2242,6 +2242,7 @@ unittest
 @("Resource history requests replace missing and displaced owner lineages")
 unittest
 {
+	import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
 	import cydo.agent.contract : HistoryReplay, PersistedHistoryBoundary, ResourceLiveState;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import std.algorithm : any;
@@ -2357,6 +2358,7 @@ unittest
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: &app.lookupTask,
 			openToolCalls: (int) {},
+			startClaudeFeed: (int, ClaudeLaunchBaseline) {},
 			startJsonlWatch: (int) {},
 			setAgentSessionId: &app.persistence.setAgentSessionId,
 			taskAgent: &app.taskAgent,
