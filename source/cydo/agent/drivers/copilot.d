@@ -1275,6 +1275,8 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 	return session;
 }
 
+package(cydo) enum copilotHistoryCompactionRefusal = "Copilot history cannot be changed during compaction";
+
 // ---------------------------------------------------------------------------
 // CopilotSession — one Copilot session, implementing AgentSession + SdkSessionHandler.
 // ---------------------------------------------------------------------------
@@ -1286,9 +1288,27 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	package(cydo) void delegate(string) onLiveHistoryEvent;
 	private void delegate() nativeIdleChanged;
 	private void delegate() nativeScopeChanged;
+	private final class ManualCompaction
+	{
+		Promise!void acceptance;
+		SessionOutput.Barrier barrier;
+		string attemptId;
+		bool started;
+		bool ended;
+		bool cancelled;
+		bool abortDeferred;
+		Exception failure;
+	}
+
+	private ManualCompaction manualCompaction;
+
+	@property bool manualCompactionInProgress() const { return manualCompaction !is null; }
+
+	private bool busy() const { return core.runOpen || manualCompactionInProgress; }
+
 	@property bool nativeHistoryIdle()
 	{
-		return sessionReady_ && !inputClosed && nativeUndoScopeBound && !core.runOpen;
+		return sessionReady_ && !inputClosed && nativeUndoScopeBound && !busy;
 	}
 	@property void onNativeHistoryIdleChanged(void delegate() callback) { nativeIdleChanged = callback; }
 	@property void onNativeUndoScopeChanged(void delegate() callback) { nativeScopeChanged = callback; }
@@ -1314,13 +1334,13 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 
 	private bool mayDispatch()
 	{
-		return ledger.mayDispatch(alive_, sessionReady_, inputClosed, core.runOpen);
+		return ledger.mayDispatch(alive_, sessionReady_, inputClosed, busy);
 	}
 
 	private void reconcile(bool beforeBound, bool beforeIdle)
 	{
 		notifyNativeState(beforeBound, beforeIdle);
-		if (ledger.mayImport(alive_, sessionReady_, inputClosed, core.runOpen))
+		if (ledger.mayImport(alive_, sessionReady_, inputClosed, busy))
 			apply(() { deliverCorrection(ledger.dispatchCorrection()); });
 		else if (mayDispatch())
 			output_.whenIdle(&drainReady);
@@ -1346,17 +1366,27 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 
 	package(cydo) bool nativeUndoScopeBound() const
 	{
-		return ledger.settled && !output_.hasHeldOutput;
+		// Manual compaction holds output for acceptance and adds no Undo anchors.
+		return undoScopeBound(output_.hasHeldOutput);
+	}
+
+	private bool undoScopeBound(bool heldOutput) const
+	{
+		return ledger.settled && (!heldOutput || manualCompactionInProgress);
 	}
 
 	package(cydo) Promise!string forkHistory(string sourceId, HistoryBoundary boundary)
 	{
+		if (manualCompactionInProgress)
+			return reject!string(new Exception(copilotHistoryCompactionRefusal));
 		assert(sourceId == sessionId);
 		return forkHistoryOn(server, sessionId, boundary);
 	}
 
 	package(cydo) Promise!void truncateHistory(HistoryBoundary boundary)
 	{
+		if (manualCompactionInProgress)
+			return reject!void(new Exception(copilotHistoryCompactionRefusal));
 		struct TruncateRequest
 		{
 			string sessionId;
@@ -1471,8 +1501,8 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		output_.onHoldChanged = () {
 			if (nativeStateDepth == 0)
 			{
-				const beforeBound = ledger.settled && output_.hasHeldOutput;
-				notifyNativeState(beforeBound, sessionReady_ && !inputClosed && beforeBound && !core.runOpen);
+				const beforeBound = undoScopeBound(!output_.hasHeldOutput);
+				notifyNativeState(beforeBound, sessionReady_ && !inputClosed && beforeBound && !busy);
 			}
 		};
 	}
@@ -1708,9 +1738,97 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		return "The current Copilot model (" ~ currentModel_ ~ ") does not support image input";
 	}
 
+	Promise!void compact(string instructions)
+	{
+		enforce(nativeHistoryIdle, "Copilot compact requires a live, idle session");
+		auto operation = manualCompaction = new ManualCompaction;
+		operation.acceptance = new Promise!void;
+		operation.barrier = new SessionOutput.Barrier;
+		apply(() { output_.hold(operation.barrier); });
+		if (nativeIdleChanged)
+			nativeIdleChanged();
+
+		static struct CompactParams
+		{
+			string sessionId;
+			@JSONOptional string customInstructions;
+			string trigger = "manual";
+		}
+		server.sendRequest("session.history.compact", toJson(CompactParams(sessionId, instructions.length ? instructions : null)))
+			.then((JsonRpcResponse response) {
+				if (!alive_)
+					return;
+				Exception failure;
+				if (response.isError)
+					failure = new Exception(response.error.get.message);
+				else
+				{
+					@JSONPartial static struct CompactResult { bool success; }
+					enforce(jsonParse!CompactResult(response.result.toJson()).success,
+						"Copilot returned an unsuccessful compaction result");
+				}
+				if (operation.started)
+					enforce(operation.ended, "Copilot replied before ending manual compaction");
+				finishCompaction(failure, operation.cancelled);
+			}, (Exception error) {
+				// Transport retirement settles the operation at confirmed exit.
+				if (!server.dead && alive_)
+					finishCompaction(error);
+			}).ignoreResult();
+		return operation.acceptance;
+	}
+
+	private void finishCompaction(Exception failure, bool interrupted = false)
+	{
+		auto operation = manualCompaction;
+		assert(operation !is null);
+		if (!operation.started)
+		{
+			enforce(failure !is null, "Copilot replied to a compaction it did not start");
+			if (operation.failure)
+				return;
+			operation.failure = failure;
+			operation.acceptance.reject(failure);
+			output_.commit(operation.barrier);
+			// FIFO next ticks let commit flush and notify the hold change while
+			// this operation still owns the barrier.
+			onNextTick(socketManager, () => apply(() { manualCompaction = null; }));
+			return;
+		}
+
+		apply(() {
+			auto result = TurnResultEvent(subtype: "success",
+				end_reason: interrupted ? TurnEndReason.interrupted : TurnEndReason.completed);
+			if (failure && !interrupted)
+				result = TurnResultEvent(subtype: "error", is_error: true, errors: [failure.msg]);
+			emitEvent(toJson(result));
+			manualCompaction = null;
+		});
+	}
+
+	private void abortCompaction()
+	{
+		if (!manualCompaction.started)
+		{
+			manualCompaction.abortDeferred = true;
+			return;
+		}
+		server.sendRequest("session.history.abortManualCompaction", toJson(SessionIdParams(sessionId)))
+			.then((JsonRpcResponse response) {
+				if (response.isError)
+					warningf("session.history.abortManualCompaction failed: %s", response.error.get.message);
+			}, (Exception error) {
+				warningf("session.history.abortManualCompaction failed: %s", error.msg);
+			}).ignoreResult();
+	}
+
 	void interrupt()
 	{
-		if (!inputClosed)
+		if (inputClosed)
+			return;
+		if (manualCompactionInProgress)
+			abortCompaction();
+		else
 			abortTurn();
 	}
 
@@ -1932,7 +2050,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	{
 		if (!sessionReady_)
 			return InputState.starting;
-		return ledger.mayDispatchNew(alive_, sessionReady_, inputClosed, core.runOpen)
+		return ledger.mayDispatchNew(alive_, sessionReady_, inputClosed, busy)
 			&& !ending_.begun && output_.idle ? InputState.ready : InputState.busy;
 	}
 
@@ -2139,10 +2257,34 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 						output_.publish(withEvent(translatedSource(event), TurnWorkingEvent()));
 					break;
 				case "session.compaction_start":
+					if (auto operation = manualCompaction)
+					{
+						const start = event.data.deserializeTo!CpCompactionStart();
+						if (!operation.started && start.trigger == "manual")
+						{
+							enforce(start.compactionAttemptId.length, "Copilot manual compaction has no attempt ID");
+							operation.attemptId = start.compactionAttemptId;
+							operation.started = true;
+							operation.acceptance.fulfill();
+							output_.commit(operation.barrier);
+							output_.publish(withEvent(translatedSource(event), TurnWorkingEvent()));
+							if (operation.abortDeferred)
+								abortCompaction();
+						}
+					}
 					output_.publish(withEvent(translatedSource(event), SessionStatusEvent(status: "Compacting context...")));
 					publish(rows);
 					break;
 				case "session.compaction_complete":
+					if (auto operation = manualCompaction)
+					{
+						const complete = event.data.deserializeTo!CpCompactionComplete();
+						if (operation.started && complete.compactionAttemptId == operation.attemptId)
+						{
+							operation.ended = true;
+							operation.cancelled = complete.outcome == "cancelled";
+						}
+					}
 					output_.publish(withEvent(translatedSource(event), SessionStatusEvent()));
 					if (onLiveHistoryEvent)
 						onLiveHistoryEvent(event.id);
@@ -2219,6 +2361,8 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		stopFirstPromptWatch();
 		apply(() {
 			alive_ = false;
+			if (manualCompactionInProgress)
+				finishCompaction(new Exception("Copilot session exited during compaction"));
 			pendingSdkEvents = null;
 			publish(core.interruptRun());
 			if (!sessionReady_ && historyReady_ !is null)
@@ -6437,6 +6581,277 @@ unittest
 	assert((new CopilotAgent).translatePersistedHistory([event], null).events.length == 0);
 }
 
+version (unittest) private final class TestCopilotCompaction
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import cydo.foundation.testing : drainNextTicks;
+
+	enum sessionId = "compact-test";
+	enum failure = "compaction refused";
+	TestCopilotConnection connection;
+	SdkProcess server;
+	CopilotSession session;
+	JsonRpcRequest request;
+	string[] order;
+	string rejection;
+	TurnResultEvent[] results;
+	bool[] idleSamples;
+	size_t scopeChanges;
+
+	this()
+	{
+		connection = new TestCopilotConnection;
+		server = makeTestSdkProcess(connection);
+		session = new CopilotSession(server, sessionId, "model", "/work");
+		server.registerSession(sessionId, session);
+		session.onSessionStarted("model", "/work");
+		assert(session.nativeHistoryIdle && session.inputState == InputState.ready);
+		session.onNativeHistoryIdleChanged = () { idleSamples ~= session.nativeHistoryIdle; };
+		session.onNativeUndoScopeChanged = () { ++scopeChanges; };
+		session.onOutput = (row) {
+			auto type = translatedEventHead(row.translated).type;
+			order ~= type;
+			if (type == "turn/result")
+				results ~= translatedEventAs!TurnResultEvent(row.translated);
+		};
+	}
+
+	void compact(string instructions = "")
+	{
+		session.compact(instructions).then(() { order ~= "accepted"; },
+			(Exception error) { rejection = error.msg; }).ignoreResult();
+		request = connection.takeRequest("session.history.compact");
+	}
+
+	void event(string type, string id, string data)
+	{
+		auto event = historyTestEvent(type, id, data);
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":`
+			~ toJson(sessionId) ~ `,"event":` ~ toJson(event) ~ "}}");
+	}
+
+	void start()
+	{
+		event("session.compaction_start", "start", `{"trigger":"manual","compactionAttemptId":"manual"}`);
+		drainNextTicks();
+	}
+
+	void complete(string data = `{"success":true,"outcome":"applied","trigger":"manual","compactionAttemptId":"manual"}`)
+	{
+		event("session.compaction_complete", "complete", data);
+		drainNextTicks();
+	}
+
+	void reply(string error = null)
+	{
+		JsonRpcResponse response;
+		if (error.length)
+			response.error = JsonRpcError.fromCode(JsonRpcErrorCode.internalError, error);
+		else
+			response.result = jsonParse!(typeof(response.result))(`{"success":true}`);
+		connection.respond(request, response);
+		drainNextTicks();
+	}
+}
+
+@("Copilot manual compaction sends focus and stays busy through the reply")
+unittest
+{
+	import std.exception : assertThrown;
+	import std.json : parseJSON;
+
+	auto test = new TestCopilotCompaction;
+	test.compact("keep X");
+	auto params = parseJSON(test.request.params.toJson()).object;
+	assert(params["sessionId"].str == test.sessionId && params["trigger"].str == "manual");
+	assert(params["customInstructions"].str == "keep X");
+
+	void assertBusy()
+	{
+		assert(!test.session.nativeHistoryIdle && test.session.inputState == InputState.busy);
+		assert(test.idleSamples == [false] && test.scopeChanges == 0);
+	}
+
+	assertBusy();
+	assertThrown!Exception(test.session.compact(""));
+	assert(test.connection.sentMessages.length == 0);
+	test.start();
+	assertBusy();
+	test.complete();
+	assertBusy();
+	assert(test.results.length == 0);
+	test.reply();
+
+	assert(test.session.nativeHistoryIdle && test.session.inputState == InputState.ready);
+	assert(test.idleSamples == [false, true] && test.scopeChanges == 0);
+	assert(test.order == ["accepted", "turn/working", "session/status", "session/status",
+		"session/compacted", "turn/result"], toJson(test.order));
+	assert(test.results.length == 1 && !test.results[0].is_error);
+	assert(test.results[0].end_reason == TurnEndReason.completed);
+}
+
+@("Copilot releases compaction output held before the manual start after accepting")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCopilotCompaction;
+	test.compact();
+	test.event("session.compaction_start", "background-start",
+		`{"trigger":"threshold","compactionAttemptId":"background"}`);
+	drainNextTicks();
+	assert(test.order.length == 0);
+	test.start();
+	assert(test.order == ["accepted", "session/status", "turn/working", "session/status"],
+		toJson(test.order));
+	test.complete();
+	test.reply();
+}
+
+@("Copilot compaction failure after start publishes one error result on reply")
+unittest
+{
+	auto test = new TestCopilotCompaction;
+	test.compact();
+	test.start();
+	test.complete(`{"success":false,"outcome":"failed","error":"compaction refused","compactionAttemptId":"manual"}`);
+	assert(test.results.length == 0);
+	test.reply(test.failure);
+	assert(test.rejection is null);
+	assert(test.results.length == 1 && test.results[0].is_error);
+	assert(test.results[0].errors == [test.failure]);
+}
+
+@("Copilot Stop routes to manual compaction abort and defers until start when needed")
+unittest
+{
+	foreach (early; [false, true])
+	{
+		auto test = new TestCopilotCompaction;
+		test.compact();
+		if (early)
+		{
+			test.session.interrupt();
+			assert(test.connection.sentMessages.length == 0);
+		}
+		test.start();
+		if (!early)
+			test.session.interrupt();
+		test.connection.respond(test.connection.takeRequest("session.history.abortManualCompaction"),
+			TestCopilotImageSession.response(`{"aborted":true}`));
+		assert(test.connection.sentMessages.length == 0);
+
+		test.complete(`{"success":false,"outcome":"cancelled","compactionAttemptId":"manual"}`);
+		assert(test.results.length == 0);
+		test.reply("Compaction Cancelled");
+		assert(test.results.length == 1 && !test.results[0].is_error);
+		assert(test.results[0].end_reason == TurnEndReason.interrupted);
+		assert(test.idleSamples == [false, true] && test.scopeChanges == 0);
+	}
+}
+
+@("Copilot dispatches a queued prompt only after the compaction reply")
+unittest
+{
+	auto test = new TestCopilotCompaction;
+	test.compact();
+	test.session.sendMessage([ContentBlock("text", "follow-up")], "queued").ignoreResult();
+	test.start();
+	assert(test.connection.sentMessages.length == 0);
+	test.complete();
+	assert(test.connection.sentMessages.length == 0);
+	test.reply();
+
+	auto send = test.connection.takeRequest("session.send");
+	assert(jsonParse!SessionSendParams(send.params.toJson()).prompt == "follow-up");
+	assert(test.connection.sentMessages.length == 0);
+}
+
+@("Copilot confirmed exit settles compaction before and after acceptance")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (started; [false, true])
+	{
+		auto test = new TestCopilotCompaction;
+		test.compact();
+		if (started)
+			test.start();
+		test.server.confirmedExit(1);
+		drainNextTicksAndDueTimers();
+
+		enum error = "Copilot session exited during compaction";
+		if (started)
+		{
+			assert(test.rejection is null && test.results.length == 1);
+			assert(test.results[0].is_error && test.results[0].errors == [error]);
+		}
+		else
+			assert(test.rejection == error && test.order.length == 0);
+	}
+}
+
+@("Copilot exit after cancelled compaction completion reports an error without a reply")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotCompaction;
+	test.compact();
+	test.start();
+	test.complete(`{"success":false,"outcome":"cancelled","compactionAttemptId":"manual"}`);
+	assert(test.results.length == 0);
+
+	test.server.confirmedExit(1);
+	drainNextTicksAndDueTimers();
+
+	assert(test.rejection is null);
+	assert(test.results.length == 1 && test.results[0].is_error);
+	assert(test.results[0].errors == ["Copilot session exited during compaction"]);
+}
+
+@("Copilot rejects live history mutations while manual compaction is pending")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotCompaction;
+	test.compact();
+	test.start();
+	auto boundary = HistoryBoundary("user", HistoryBoundaryKind.user);
+	string truncateError, forkError;
+	test.session.truncateHistory(boundary)
+		.then(() { assert(false, "truncated during compaction"); },
+			(Exception error) { truncateError = error.msg; }).ignoreResult();
+	test.session.forkHistory(test.sessionId, boundary)
+		.then((string child) { assert(false, "forked during compaction"); },
+			(Exception error) { forkError = error.msg; }).ignoreResult();
+	drainNextTicksAndDueTimers();
+
+	enum refusal = "Copilot history cannot be changed during compaction";
+	assert(truncateError == refusal && forkError == refusal);
+	assert(test.connection.sentMessages.length == 0);
+	assert(test.session.nativeUndoScopeBound && test.scopeChanges == 0);
+	test.complete();
+	test.reply();
+}
+
+@("Copilot ignores a foreign completion when determining the manual result")
+unittest
+{
+	auto test = new TestCopilotCompaction;
+	test.compact();
+	test.start();
+	test.complete();
+	test.event("session.compaction_complete", "background-complete",
+		`{"success":false,"outcome":"cancelled","compactionAttemptId":"background"}`);
+	test.reply();
+
+	assert(test.results.length == 1 && !test.results[0].is_error);
+	assert(test.results[0].end_reason == TurnEndReason.completed);
+}
+
 version (unittest) private void historyTestPage(TestCopilotConnection connection, SdkEvent[] events,
 	string expectedCursor = null, string nextCursor = null, string status = "ok")
 {
@@ -8877,4 +9292,31 @@ unittest
 unittest
 {
 	checkCopilotFirstPromptExitRead(false, true);
+}
+
+@("Copilot refusal before compaction starts rejects acceptance and restores idleness")
+unittest
+{
+	auto test = new TestCopilotCompaction;
+	test.compact();
+	assert(!test.session.nativeHistoryIdle && test.session.inputState == InputState.busy);
+	assert(test.idleSamples == [false] && test.scopeChanges == 0);
+	test.reply(test.failure);
+	assert(test.rejection == test.failure && test.order.length == 0);
+	assert(test.session.nativeHistoryIdle && test.session.inputState == InputState.ready);
+	assert(test.idleSamples == [false, true] && test.scopeChanges == 0,
+		"idle samples " ~ toJson(test.idleSamples) ~ ", Undo scope changes " ~ toJson(test.scopeChanges));
+}
+
+@("Copilot omits custom instructions for an empty compaction request")
+unittest
+{
+	import std.json : parseJSON;
+
+	auto test = new TestCopilotCompaction;
+	test.compact("");
+	auto params = parseJSON(test.request.params.toJson()).object;
+	assert(params["sessionId"].str == test.sessionId && params["trigger"].str == "manual");
+	assert("customInstructions" !in params, test.request.params.toJson());
+	test.reply(test.failure);
 }
