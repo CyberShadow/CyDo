@@ -1,5 +1,6 @@
 // Vendored from https://github.com/github/quote-selection (MIT license)
-// CyDo extensions: preserve annotated source and serialize inline HTML in fallback quotes.
+// CyDo extensions: preserve annotated source, split prose around verbatim
+// regions, and serialize inline HTML in fallback quotes.
 
 import {
   encodeHtmlElement,
@@ -9,25 +10,6 @@ import {
   encodeMarkdownText,
   encodeMarkdownTitle,
 } from "../../lib/markdownSerialization";
-
-function indexInList(li: Element): number {
-  const parent = li.parentNode;
-
-  if (parent === null || !(parent instanceof HTMLElement)) throw new Error();
-
-  let start = 0;
-  if (parent instanceof HTMLOListElement && parent.start !== 1) {
-    start = parent.start - 1;
-  }
-
-  const ref = parent.children;
-  for (let i = 0; i < ref.length; ++i) {
-    if (ref[i] === li) {
-      return start + i;
-    }
-  }
-  return start;
-}
 
 function quoteDestination(el: HTMLElement): string | null {
   // Markdown provides its authored destination. Other DOM producers only
@@ -70,7 +52,19 @@ function isCheckbox(node: Node): boolean {
   );
 }
 
-let listIndexOffset = 0;
+const listNumberAttribute = "data-quote-list-number";
+const escapedListMarkerAttribute = "data-quote-escaped-list-marker";
+const continuedItemAttribute = "data-quote-continued";
+
+function listItemMarker(li: Element): string {
+  const list = li.parentElement;
+  if (!(list instanceof HTMLOListElement)) return "* ";
+  const number =
+    li.getAttribute(listNumberAttribute) ??
+    list.start + Array.from(list.children).indexOf(li);
+  const period = list.hasAttribute(escapedListMarkerAttribute) ? "\\." : ".";
+  return `${number}${period} `;
+}
 
 function nestedListExclusive(li: Element): boolean {
   const first = li.childNodes[0];
@@ -155,25 +149,14 @@ const filters: Filters = {
     );
   },
   LI(el) {
-    const list = el.parentNode;
-    if (!list) throw new Error();
-
-    let bullet = "";
-    if (!nestedListExclusive(el)) {
-      if (list.nodeName === "OL") {
-        if (listIndexOffset > 0 && !list.previousSibling) {
-          const num = indexInList(el) + listIndexOffset + 1;
-          bullet = `${num}\\. `;
-        } else {
-          bullet = `${indexInList(el) + 1}. `;
-        }
-      } else {
-        bullet = "* ";
-      }
-    }
-
+    const continuation = el.getAttribute(continuedItemAttribute);
+    const bullet =
+      continuation ?? (nestedListExclusive(el) ? "" : listItemMarker(el));
     const indent = bullet.replace(/\S/g, " ");
-    const text = (el.textContent || "").trim().replace(/^/gm, indent);
+    const content = el.textContent;
+    const trimmed =
+      continuation === null ? content.trim() : trimBlankLines(content);
+    const text = trimmed.replace(/^/gm, indent);
     const pre = document.createElement("pre");
     pre.textContent = text.replace(indent, bullet);
     return pre;
@@ -217,14 +200,10 @@ function completeParagraphParts(head: Element): Element[] {
   return [];
 }
 
-// Legacy filters flatten ancestors to text and prefix its lines. Carry each
-// source through them as one private code point per source line, chosen
-// absent from the fragment so no text join can form one. The filters still
-// see the line breaks, so they add their prefixes between the lines.
+// Legacy filters flatten ancestors to text and prefix their lines. Carry
+// each source line through them as one private code point.
 function replaceMarkdownSource(root: DocumentFragment): Map<string, string[]> {
-  const markup = new XMLSerializer().serializeToString(root);
-  const occupied = new Set<string>();
-  for (const character of markup) occupied.add(character);
+  const occupied = new Set(new XMLSerializer().serializeToString(root));
   const sources = new Map<string, string[]>();
   let code = 0xe000;
   for (const el of root.querySelectorAll<HTMLElement>(`[${sourceAttribute}]`)) {
@@ -247,6 +226,7 @@ function replaceMarkdownSource(root: DocumentFragment): Map<string, string[]> {
       if (code > 0x10fffd) throw new Error("No private code point is free");
       marker = String.fromCodePoint(code++);
     } while (occupied.has(marker));
+
     const lines = source.split("\n");
     sources.set(marker, lines);
     const text = lines.map(() => marker).join("\n");
@@ -385,7 +365,7 @@ function partialCloneAncestors(
   return ancestors;
 }
 
-export function insertMarkdownSyntax(root: DocumentFragment): void {
+function collectDefinitions(root: DocumentFragment): Map<string, string> {
   const definitions = new Map<string, string>();
   for (const el of root.querySelectorAll(`[${definitionAttribute}]`)) {
     if (el.closest(`[${sourceAttribute}=""]`)) continue;
@@ -395,6 +375,17 @@ export function insertMarkdownSyntax(root: DocumentFragment): void {
     ];
     if (!definitions.has(key)) definitions.set(key, source);
   }
+  return definitions;
+}
+
+export function insertMarkdownSyntax(root: DocumentFragment): void {
+  convertMarkdownSyntax(root, collectDefinitions(root));
+}
+
+function convertMarkdownSyntax(
+  root: DocumentFragment,
+  definitions?: ReadonlyMap<string, string>,
+): void {
   const sources = replaceMarkdownSource(root);
   root.normalize();
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -451,7 +442,7 @@ export function insertMarkdownSyntax(root: DocumentFragment): void {
   }
 
   restoreMarkdownSource(root, sources);
-  if (definitions.size > 0) {
+  if (definitions?.size) {
     const block = document.createElement("span");
     block.style.whiteSpace = "pre-wrap";
     block.textContent = "\n\n" + [...definitions.values()].join("\n");
@@ -459,11 +450,119 @@ export function insertMarkdownSyntax(root: DocumentFragment): void {
   }
 }
 
-export function extractFragment(
+const verbatimAttribute = "data-markdown-verbatim";
+
+interface VerbatimRegionLayout {
+  root: Element;
+  display: string;
+  whiteSpace: string;
+}
+
+function markVerbatim(clone: HTMLElement, layout: VerbatimRegionLayout): void {
+  clone.setAttribute(verbatimAttribute, "");
+  clone.style.display = layout.display;
+  clone.style.whiteSpace = layout.whiteSpace;
+}
+
+function preservesNewlines(whiteSpace: string): boolean {
+  return ["pre", "pre-wrap", "pre-line", "break-spaces"].includes(whiteSpace);
+}
+
+function verbatimRegionFinder() {
+  const validSubtrees = new Map<Element, boolean>();
+  const styles = new Map<Element, CSSStyleDeclaration>();
+  function styleOf(element: Element): CSSStyleDeclaration {
+    const cached = styles.get(element);
+    if (cached) return cached;
+    const style = getComputedStyle(element);
+    styles.set(element, style);
+    return style;
+  }
+
+  function isVerbatimSubtree(element: Element): boolean {
+    const cached = validSubtrees.get(element);
+    if (cached !== undefined) return cached;
+    const valid =
+      styleOf(element).whiteSpace !== "normal" &&
+      Array.from(element.children).every(isVerbatimSubtree);
+    validSubtrees.set(element, valid);
+    return valid;
+  }
+
+  return (element: Element): VerbatimRegionLayout | undefined => {
+    const { display, whiteSpace } = styleOf(element);
+    let root: Element | undefined;
+    for (
+      let node: Element | null = element;
+      node &&
+      preservesNewlines(styleOf(node).whiteSpace) &&
+      isVerbatimSubtree(node);
+      node = node.parentElement
+    ) {
+      if (styleOf(node).display !== "inline") root = node;
+    }
+    if (root) return { root, display, whiteSpace };
+  };
+}
+
+function annotateFragment(
   range: Range,
+  fragment: DocumentFragment,
+  findVerbatimRegion: ReturnType<typeof verbatimRegionFinder>,
+  escapedList: Element | undefined,
+): void {
+  const live = document.createTreeWalker(
+    range.commonAncestorContainer,
+    NodeFilter.SHOW_ALL,
+    {
+      acceptNode: (node) =>
+        range.intersectsNode(node)
+          ? NodeFilter.FILTER_ACCEPT
+          : NodeFilter.FILTER_REJECT,
+    },
+  );
+  const clones = document.createTreeWalker(fragment, NodeFilter.SHOW_ALL);
+  const listNumbers = new Map<Element, number>();
+  let regionOrAnnotation: Element | undefined;
+  for (let node = live.nextNode(); node; node = live.nextNode()) {
+    const clone = clones.nextNode();
+    if (!clone) throw new Error("The quote clone diverged from the selection");
+    if (!(node instanceof Element)) continue;
+    const element = clone as HTMLElement;
+    if (node === escapedList && !element.previousSibling)
+      element.setAttribute(escapedListMarkerAttribute, "");
+    // Each copied item keeps its live number through cuts and shell removal.
+    if (node instanceof HTMLOListElement) {
+      for (const [index, item] of Array.from(node.children).entries())
+        listNumbers.set(item, node.start + index);
+    }
+    const number = listNumbers.get(node);
+    if (number !== undefined)
+      element.setAttribute(listNumberAttribute, String(number));
+    if (regionOrAnnotation?.contains(node)) continue;
+    if (element.hasAttribute(sourceAttribute)) {
+      regionOrAnnotation = node;
+      continue;
+    }
+    const region = findVerbatimRegion(node);
+    if (region?.root === node) {
+      markVerbatim(element, region);
+      regionOrAnnotation = node;
+    }
+  }
+  if (clones.nextNode())
+    throw new Error("The quote clone diverged from the selection");
+}
+
+export function extractFragment(
+  selectionRange: Range,
   selector: string,
 ): DocumentFragment {
-  range = range.cloneRange();
+  // Firefox can clone an incomplete fragment from a range copied with
+  // cloneRange() after Selection.setBaseAndExtent().
+  const range = document.createRange();
+  range.setStart(selectionRange.startContainer, selectionRange.startOffset);
+  range.setEnd(selectionRange.endContainer, selectionRange.endOffset);
   includeMarkdownAncestors(range);
   const startNode = range.startContainer;
   if (
@@ -474,6 +573,17 @@ export function extractFragment(
     throw new Error("the range must start within an Element");
   }
   const parent = startNode.parentNode;
+  const li = parent.closest("li");
+  const originalList = li?.parentElement;
+  const startingNumber =
+    li && originalList instanceof HTMLOListElement
+      ? originalList.start + Array.from(originalList.children).indexOf(li)
+      : undefined;
+  // The legacy escape depends on the starting item's number, including start.
+  const escapedList =
+    startingNumber !== undefined && startingNumber > 1
+      ? originalList!
+      : undefined;
 
   let fragment = range.cloneContents();
   const partialAncestors = new Set([
@@ -484,6 +594,18 @@ export function extractFragment(
     ancestor.removeAttribute(sourceAttribute);
     ancestor.removeAttribute(partAttribute);
     ancestor.removeAttribute(definitionAttribute);
+  }
+
+  const common = range.commonAncestorContainer;
+  const commonElement =
+    common instanceof Element ? common : common.parentElement!;
+  const findVerbatimRegion = verbatimRegionFinder();
+  const verbatim = findVerbatimRegion(commonElement);
+  // A range within one text node cannot contain a mixed region.
+  if (!verbatim && common instanceof Element)
+    annotateFragment(range, fragment, findVerbatimRegion, escapedList);
+
+  for (const ancestor of partialAncestors) {
     // Keep a partial draggable label's content in the quote without the
     // interactive wrapper that Chromium treats as a separate flex line.
     if (ancestor.getAttribute("draggable") === "true")
@@ -497,30 +619,154 @@ export function extractFragment(
     }
   }
 
-  listIndexOffset = 0;
-  const li = parent.closest("li");
-  const codeBlock = parent.closest("pre");
-  if (codeBlock) {
-    const pre = document.createElement("pre");
-    pre.appendChild(fragment);
-    fragment = document.createDocumentFragment();
-    fragment.appendChild(pre);
-  } else if (li && li.parentNode) {
-    if (li.parentNode.nodeName === "OL") {
-      listIndexOffset = indexInList(li);
+  if (verbatim) {
+    const region = commonElement.cloneNode(false) as HTMLElement;
+    markVerbatim(region, verbatim);
+    region.appendChild(fragment);
+    fragment.appendChild(region);
+    return fragment;
+  }
+
+  if (li && originalList && !fragment.querySelector("li")) {
+    const item = document.createElement("li");
+    const list = document.createElement(originalList.nodeName);
+    if (startingNumber !== undefined)
+      (list as HTMLOListElement).start = startingNumber;
+    if (escapedList) list.setAttribute(escapedListMarkerAttribute, "");
+    item.appendChild(fragment);
+    list.appendChild(item);
+    fragment.appendChild(list);
+  }
+  return fragment;
+}
+
+function trimBlankLines(text: string): string {
+  return text.replace(/^(?:[^\S\n]*\n)+/, "").trimEnd();
+}
+
+type QuotePiece = { text: string };
+
+function hasSelectedContent(root: Node): boolean {
+  const walker = document.createTreeWalker(
+    root,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    {
+      acceptNode(node) {
+        if (node instanceof Element) {
+          const source = node.getAttribute(sourceAttribute);
+          if (source === "") return NodeFilter.FILTER_REJECT;
+          if (source || node.tagName === "IMG" || isCheckbox(node))
+            return NodeFilter.FILTER_ACCEPT;
+        }
+        if (node instanceof Text && node.data.trim())
+          return NodeFilter.FILTER_ACCEPT;
+        return NodeFilter.FILTER_SKIP;
+      },
+    },
+  );
+  return walker.nextNode() !== null;
+}
+
+function regionAncestors(region?: Element): Element[] {
+  const ancestors: Element[] = [];
+  for (let node = region?.parentElement; node; node = node.parentElement)
+    ancestors.push(node);
+  return ancestors.reverse();
+}
+
+function cloneProse(
+  fragment: DocumentFragment,
+  before?: Element,
+  after?: Element,
+): DocumentFragment {
+  const range = document.createRange();
+  range.selectNodeContents(fragment);
+  if (before) range.setStartAfter(before);
+  if (after) range.setEndBefore(after);
+
+  const startShells = regionAncestors(before);
+  const endShells = regionAncestors(after);
+  const continuedItems = startShells.filter((node) => node.tagName === "LI");
+  for (const item of continuedItems) {
+    item.setAttribute(
+      continuedItemAttribute,
+      listItemMarker(item).replace(/\S/g, " "),
+    );
+  }
+
+  const prose = range.cloneContents();
+  // cloneContents leaves out the shared ancestors. Restore their filter context.
+  for (
+    let node = range.commonAncestorContainer;
+    node !== fragment;
+    node = node.parentNode!
+  ) {
+    const wrapper = node.cloneNode(false) as Element;
+    wrapper.append(prose);
+    prose.append(wrapper);
+  }
+  for (const item of continuedItems)
+    item.removeAttribute(continuedItemAttribute);
+
+  const shells = new Set<Element>();
+  let startCopy: Node = prose;
+  for (const _original of startShells) {
+    const copy = startCopy.firstChild as Element;
+    shells.add(copy);
+    startCopy = copy;
+  }
+  let endCopy: Node = prose;
+  for (const _original of endShells) {
+    const copy = endCopy.lastChild as Element;
+    shells.add(copy);
+    endCopy = copy;
+  }
+  // Leave the shell childless so the Markdown filters skip it.
+  for (const shell of shells) {
+    if (!hasSelectedContent(shell)) shell.replaceChildren();
+  }
+  return prose;
+}
+
+export function* quotePieces(
+  fragment: DocumentFragment,
+  render: (node: Node) => string,
+): Iterable<QuotePiece> {
+  const definitions = collectDefinitions(fragment);
+  const regions: { boundary: Element; piece: QuotePiece }[] = [];
+  for (const boundary of fragment.querySelectorAll(`[${verbatimAttribute}]`)) {
+    // Measure a clone so the boundary stays attached until the cuts are made.
+    const region = boundary.cloneNode(true) as Element;
+    for (const annotation of region.querySelectorAll(`[${sourceAttribute}]`)) {
+      if (region.contains(annotation))
+        annotation.replaceWith(annotation.getAttribute(sourceAttribute)!);
     }
-    if (!fragment.querySelector("li")) {
-      const item = document.createElement("li");
-
-      if (!li.parentNode) throw new Error();
-      const list = document.createElement(li.parentNode.nodeName);
-
-      item.appendChild(fragment);
-      list.appendChild(item);
-      fragment = document.createDocumentFragment();
-      fragment.appendChild(list);
+    const text = trimBlankLines(render(region));
+    if (text) {
+      regions.push({ boundary, piece: { text } });
+    } else {
+      let shell = boundary.parentElement;
+      boundary.remove();
+      while (shell && !hasSelectedContent(shell)) {
+        const parent = shell.parentElement;
+        shell.remove();
+        shell = parent;
+      }
     }
   }
 
-  return fragment;
+  for (let index = 0; index <= regions.length; index++) {
+    const region = regions[index];
+    const segment = regions.length
+      ? cloneProse(fragment, regions[index - 1]?.boundary, region?.boundary)
+      : fragment;
+    convertMarkdownSyntax(
+      segment,
+      index === regions.length ? definitions : undefined,
+    );
+    const rendered = render(segment);
+    const prose = index === 0 ? rendered.trim() : trimBlankLines(rendered);
+    if (prose) yield { text: prose };
+    if (region) yield region.piece;
+  }
 }

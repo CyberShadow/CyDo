@@ -391,10 +391,18 @@ export function HunkDiffView({
         const newNum = newLineNum++;
         elements.push(
           <div key={`${keyPrefix}-${rowKey++}`} class="diff-context">
-            <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
+            <span
+              class="diff-gutter"
+              data-markdown=""
+              style={{ minWidth: gutterWidth }}
+            >
               {positioned ? oldNum : null}
             </span>
-            <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
+            <span
+              class="diff-gutter"
+              data-markdown=""
+              style={{ minWidth: gutterWidth }}
+            >
               {positioned ? newNum : null}
             </span>
             {"  "}
@@ -439,10 +447,18 @@ export function HunkDiffView({
             );
             elements.push(
               <div key={`${keyPrefix}-${rowKey++}`} class="diff-removed">
-                <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
+                <span
+                  class="diff-gutter"
+                  data-markdown=""
+                  style={{ minWidth: gutterWidth }}
+                >
                   {positioned ? oldNum : null}
                 </span>
-                <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
+                <span
+                  class="diff-gutter"
+                  data-markdown=""
+                  style={{ minWidth: gutterWidth }}
+                />
                 {"- "}
                 {renderDiffCode(
                   oldPending,
@@ -453,10 +469,18 @@ export function HunkDiffView({
           } else {
             elements.push(
               <div key={`${keyPrefix}-${rowKey++}`} class="diff-removed">
-                <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
+                <span
+                  class="diff-gutter"
+                  data-markdown=""
+                  style={{ minWidth: gutterWidth }}
+                >
                   {positioned ? oldNum : null}
                 </span>
-                <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
+                <span
+                  class="diff-gutter"
+                  data-markdown=""
+                  style={{ minWidth: gutterWidth }}
+                />
                 {"- "}
                 {renderDiffCode(
                   oldPending,
@@ -482,8 +506,16 @@ export function HunkDiffView({
             );
             elements.push(
               <div key={`${keyPrefix}-${rowKey++}`} class="diff-added">
-                <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
-                <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
+                <span
+                  class="diff-gutter"
+                  data-markdown=""
+                  style={{ minWidth: gutterWidth }}
+                />
+                <span
+                  class="diff-gutter"
+                  data-markdown=""
+                  style={{ minWidth: gutterWidth }}
+                >
                   {positioned ? newNum : null}
                 </span>
                 {"+ "}
@@ -496,8 +528,16 @@ export function HunkDiffView({
           } else {
             elements.push(
               <div key={`${keyPrefix}-${rowKey++}`} class="diff-added">
-                <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
-                <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
+                <span
+                  class="diff-gutter"
+                  data-markdown=""
+                  style={{ minWidth: gutterWidth }}
+                />
+                <span
+                  class="diff-gutter"
+                  data-markdown=""
+                  style={{ minWidth: gutterWidth }}
+                >
                   {positioned ? newNum : null}
                 </span>
                 {"+ "}
@@ -515,8 +555,16 @@ export function HunkDiffView({
         const newNum = newLineNum++;
         elements.push(
           <div key={`${keyPrefix}-${rowKey++}`} class="diff-added">
-            <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
-            <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
+            <span
+              class="diff-gutter"
+              data-markdown=""
+              style={{ minWidth: gutterWidth }}
+            />
+            <span
+              class="diff-gutter"
+              data-markdown=""
+              style={{ minWidth: gutterWidth }}
+            >
               {positioned ? newNum : null}
             </span>
             {"+ "}

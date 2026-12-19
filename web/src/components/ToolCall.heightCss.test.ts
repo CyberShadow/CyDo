@@ -153,6 +153,7 @@ it("tracks height-sensitive CSS on subjects visited by the fixture walks", () =>
       ".field-value-block { white-space: pre-wrap }",
       ".filechange-list { display: flex }",
       ".filechange-meta { display: flex; flex-wrap: wrap }",
+      ".diff-view { white-space: pre-wrap }",
       ".write-content { white-space: pre-wrap }",
       ".todo-item { display: flex }",
       ".ask-options { display: flex }",

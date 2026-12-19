@@ -2,7 +2,7 @@
 import { createIncremarkParser } from "@incremark/core";
 import { render } from "preact";
 import { act } from "preact/test-utils";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { Markdown } from "./Markdown";
 import { SuggestionMarkedAstBuilder } from "../lib/markdownParser";
 import {
@@ -35,6 +35,27 @@ function hasCode(node: Nodes, value: string): boolean {
   return (
     "children" in node && node.children.some((child) => hasCode(child, value))
   );
+}
+
+function copyWithBlockLineBreaks(range: Range): string {
+  const selection = window.getSelection()!;
+  // A Chromium selection over layout 4 puts the quoted list's pre and the
+  // following paragraph on separate lines. jsdom only joins their text.
+  const renderedText = vi
+    .spyOn(selection, "toString")
+    .mockImplementation(() => {
+      const fragment = selection.getRangeAt(0).cloneContents();
+      for (const pre of fragment.querySelectorAll("pre")) {
+        pre.before("\n");
+        pre.after("\n");
+      }
+      return fragment.textContent;
+    });
+  try {
+    return rangeToMarkdown(range);
+  } finally {
+    renderedText.mockRestore();
+  }
 }
 
 it("checks generated valid fence shapes against the actual renderer, copy and quote", async () => {
@@ -210,7 +231,7 @@ it("checks generated valid fence shapes against the actual renderer, copy and qu
               const selection = document.createRange();
               const markdown = mount;
               selection.selectNodeContents(markdown);
-              const copied = rangeToMarkdown(selection);
+              const copied = copyWithBlockLineBreaks(selection);
               const fragment = extractFragment(selection, "");
               const result = {
                 scanned,

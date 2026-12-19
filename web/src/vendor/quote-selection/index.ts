@@ -1,24 +1,35 @@
 // Vendored from https://github.com/github/quote-selection (MIT license)
 
-import { extractFragment, insertMarkdownSyntax } from "./markdown";
+import { extractFragment, quotePieces } from "./markdown";
+
+export type QuoteLine = { text: string; quoted: boolean };
 
 export function rangeToMarkdown(range: Range): string {
   return selectionToMarkdown(window.getSelection()!, range);
 }
 
-// Selection.toString preserves the browser's rendered line breaks and skips
-// unselectable text. Restore the user's selection before returning.
 export function selectionToMarkdown(
   selection: Selection,
   range?: Range,
 ): string {
+  return selectionToLines(selection, range)
+    .map((line) => line.text)
+    .join("\n");
+}
+
+// Selection.toString preserves the browser's rendered line breaks and skips
+// unselectable text. Restore the user's selection before returning.
+export function selectionToLines(
+  selection: Selection,
+  range?: Range,
+): QuoteLine[] {
   const ranges = Array.from({ length: selection.rangeCount }, (_, index) =>
     selection.getRangeAt(index),
   );
   const input = (range ? [range] : ranges)
     .filter((range) => !range.collapsed)
     .sort((a, b) => a.compareBoundaryPoints(Range.START_TO_START, b));
-  if (input.length === 0) return "";
+  if (input.length === 0) return [];
   const { anchorNode, anchorOffset, focusNode, focusOffset, direction } =
     selection;
   const active = ranges.find(
@@ -37,17 +48,23 @@ export function selectionToMarkdown(
   div.style.cssText = "position:absolute;left:-9999px;";
   document.body.appendChild(div);
   try {
-    return input
-      .map((range) => {
-        const fragment = extractFragment(range, "");
-        insertMarkdownSyntax(fragment);
-        div.replaceChildren(fragment);
-        renderedRange.selectNodeContents(div);
-        selection.removeAllRanges();
-        selection.addRange(renderedRange);
-        return selection.toString().trim();
-      })
-      .join("\n\n");
+    const render = (node: Node): string => {
+      div.replaceChildren(node);
+      renderedRange.selectNodeContents(div);
+      selection.removeAllRanges();
+      selection.addRange(renderedRange);
+      return selection.toString();
+    };
+
+    const lines: QuoteLine[] = [];
+    for (const range of input) {
+      for (const piece of quotePieces(extractFragment(range, ""), render)) {
+        if (lines.length > 0) lines.push({ text: "", quoted: true });
+        for (const text of piece.text.split("\n"))
+          lines.push({ text, quoted: true });
+      }
+    }
+    return lines;
   } finally {
     selection.removeAllRanges();
     div.remove();
@@ -111,7 +128,11 @@ function addDirectedRange(
 export class MarkdownQuote {
   get quotedText(): string {
     const selection = window.getSelection();
-    const text = selection ? selectionToMarkdown(selection) : "";
-    return `> ${text.replace(/\n/g, "\n> ")}\n\n`;
+    const lines = selection ? selectionToLines(selection) : [];
+    return (
+      lines
+        .map((line) => (line.quoted ? `> ${line.text}` : line.text))
+        .join("\n") + "\n\n"
+    );
   }
 }

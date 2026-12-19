@@ -3870,6 +3870,8 @@ dialog.modal::backdrop {
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .diff-header {
@@ -3879,22 +3881,16 @@ dialog.modal::backdrop {
 
 .diff-context {
   color: var(--text-dim);
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 .diff-removed {
   color: var(--error);
   background: rgba(244, 67, 54, 0.08);
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 .diff-added {
   color: var(--success);
   background: rgba(76, 175, 80, 0.08);
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 .diff-word-removed {

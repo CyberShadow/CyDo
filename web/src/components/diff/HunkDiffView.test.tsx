@@ -37,4 +37,7 @@ it("shows native chunk headers and leaves both gutters empty on every row", asyn
       (gutter) => gutter.textContent,
     ),
   ).toEqual(Array<string>(8).fill(""));
+  expect(root.querySelectorAll('.diff-gutter[data-markdown=""]')).toHaveLength(
+    8,
+  );
 });

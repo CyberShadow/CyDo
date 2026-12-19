@@ -1,4 +1,8 @@
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
+  assistantText,
   enterSession,
   expect,
   responseTimeout,
@@ -56,3 +60,60 @@ test(
     );
   },
 );
+
+test("quote-reply preserves diff lines from a commit link in a list item", async ({
+  page,
+  backend,
+  agentType,
+}) => {
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: backend.wsDir, encoding: "utf8" }).trim();
+  const path = "quote.txt";
+  const writeVersion = (changedLine: string) => {
+    writeFileSync(join(backend.wsDir, path), `before\n${changedLine}\nafter\n`);
+    git("add", "--", path);
+  };
+  writeVersion("old *value*");
+  git("commit", "-qm", "Add quote sample");
+  writeVersion("new _value_");
+  git("commit", "-qm", "Edit quote sample");
+  const hash = git("rev-parse", "HEAD");
+
+  await enterSession(page);
+  await sendMessage(page, `reply with "- [edit](x-git-object:${hash})"`);
+
+  const reply = assistantText(page, "edit");
+  await reply.locator("li .git-commit-chip .task-link-title").click();
+  const item = reply.locator("li").filter({
+    has: page.locator(".git-commit-card"),
+  });
+  await item
+    .getByRole("button", { name: `Expand ${path}`, exact: true })
+    .click();
+  const diff = item.locator(".git-commit-card .diff-view");
+  await expect(diff.locator(".diff-added .diff-code")).toHaveText(
+    "new _value_",
+  );
+  await expect(page.locator(".btn-stop:visible")).toHaveCount(0, {
+    timeout: responseTimeout(agentType),
+  });
+
+  await diff.evaluate((element) => {
+    (document.activeElement as HTMLElement).blur();
+    const first = element.querySelector(
+      ".diff-context .diff-code",
+    )!.previousSibling!;
+    const addedCode = element.querySelector(".diff-added .diff-code")!;
+    const range = document.createRange();
+    range.setStart(first, 0);
+    range.setEnd(addedCode, addedCode.childNodes.length);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  await page.keyboard.press("r");
+
+  await expect(page.locator(".input-textarea:visible").first()).toHaveValue(
+    ">   before\n> - old *value*\n> + new _value_\n\n",
+  );
+});
