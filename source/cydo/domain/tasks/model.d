@@ -20,7 +20,7 @@ import cydo.agent.contract : HistoryAccess, HistoryReplay, TaskResource, Resourc
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.domain.task_types.definition : TaskTypeDef;
-import cydo.protocol : PermissionPromptPayload;
+import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, PermissionPromptPayload;
 import cydo.protocol : AskUserQuestionDraftAnswer, Base, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, McpStatusSnapshot, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
@@ -481,6 +481,7 @@ private:
     size_t[] bufferedReceiptIndices_;
     size_t[] retainedIndices_;
     string[] pendingRaw_;
+    HistoryBoundary deferredTurnBoundary_;
     bool[string] liveNativeTurnIds_;
     string[] nativeTurnIds_;
     enum State : ubyte { uninitialized, loaded, resourceLoaded, resourceProvisional, deferred, resourceDeferred, loading }
@@ -1067,6 +1068,7 @@ public:
         issued_ = null;
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
+        deferredTurnBoundary_ = HistoryBoundary.init;
         liveNativeTurnIds_ = null;
         nativeTurnIds_ = null;
         historyMode_ = 0;
@@ -1138,6 +1140,22 @@ public:
             if (done)
                 return;
         }
+    }
+
+    package(cydo) void deferTurnBoundary(HistoryBoundary boundary)
+    {
+        assert(!isLoaded && isDriverServed);
+        assert(boundary.anchor.length && boundary.kind == HistoryBoundaryKind.agent_turn);
+        assert(!deferredTurnBoundary_.anchor.length, "A deferred turn boundary is already awaiting its prefix");
+        deferredTurnBoundary_ = boundary;
+    }
+
+    package(cydo) HistoryBoundary takeDeferredTurnBoundary()
+    {
+        assert(!isLoaded);
+        auto boundary = deferredTurnBoundary_;
+        deferredTurnBoundary_ = HistoryBoundary.init;
+        return boundary;
     }
 
     ulong beginDriverLoad()

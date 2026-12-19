@@ -31,3 +31,23 @@ Optionally pass an explicit `opencode` binary path as the first argument to skip
 | `steer-queue` | `steer` and `queue` prompts submitted while a shell permission is pending |
 | `interrupt` | `POST /api/session/:id/interrupt` during a stalled provider request |
 | `background-shell` | Background `shell` call (`background: true`), `shell.exited`, and autonomous wake turn |
+| `git-write` | Write, edit, and shell steps in three idle-separated turns in a dedicated Git workspace, followed by a staged revert with file diffs |
+| `git-failed-step` | Interrupt a shell after it writes a Git workspace file, then stage a revert that includes that file |
+| `fork-revert` | Fork before the first user, through a turn, and at the tip, then stage and commit a root revert |
+
+## Child captures
+
+| Fixture | Scenario |
+| --- | --- |
+| `child-revert` | Stage and commit a revert at an idle child's first user record |
+
+`OPENCODE_RECORD_ONLY` takes a comma-separated list of scenarios from the
+selected root or child group. Set `OPENCODE_RECORD_CHILDREN=1` for the child
+group.
+
+The revert captures include `*.pre-revert.history.json` snapshots taken
+before staging. Each `fork-revert.fork-<label>.json` is the verbatim fork
+response. Its `opening.history.json` and `opening.inbox.json` snapshots
+capture what a CyDo task reads when opening the fork. The corresponding
+`sse.ndjson` starts at that opening point, and `history.json` captures the
+fork after the first prompt.

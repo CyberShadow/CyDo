@@ -8,7 +8,7 @@
 // If no binary path is given, builds `.#opencode-cli` via `nix build`.
 
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -21,6 +21,10 @@ const repoDir = resolve(here, "../../..");
 
 const SUBSCRIBED_TYPES = [
   "session.created",
+  "session.forked",
+  "session.revert.staged",
+  "session.revert.cleared",
+  "session.revert.committed",
   "session.inbox.enqueued",
   "session.inbox.delivered",
   "session.inbox.cancelled",
@@ -73,6 +77,7 @@ if (!opencodeBin) {
 }
 
 // Record just the native child cases when updating Unit F fixtures.
+const recordOnly = process.env.OPENCODE_RECORD_ONLY?.split(",");
 const recordChildren = process.env.OPENCODE_RECORD_CHILDREN === "1";
 
 const work = mkdtempSync(join(tmpdir(), "opencode-record-"));
@@ -315,14 +320,15 @@ try {
     await sseLoop;
   }
 
-  async function recordScenario(name, fn) {
+  async function recordScenario(name, fn, directory = ws) {
+    if (recordOnly && !recordOnly.includes(name)) return;
     if (name.startsWith("child-") !== recordChildren) return;
     const initialFrames = allFrames;
     const initialConnected = connectedRaw;
     const startIdx = allFrames.length;
     const created = await apiRaw("POST", "/api/session", {
       title: name,
-      location: { directory: ws },
+      location: { directory },
     });
     const sid = created.json.data.id;
     const root = `/api/session/${sid}`;
@@ -381,7 +387,7 @@ try {
   }
 
   if (recordChildren) {
-    for (const scenario of ["approve", "deny", "interrupt", "follow-up", "owner-interrupt", "provider-failure", "nested", "instructions", "restart"]) {
+    for (const scenario of ["approve", "deny", "interrupt", "follow-up", "owner-interrupt", "provider-failure", "nested", "instructions", "restart", "revert"]) {
       await recordScenario(`child-${scenario}`, async ({ root, send, waitEvent, apiRaw, children }) => {
         const terminal = /^session\.execution\.(succeeded|failed|interrupted)$/;
         const shell = "spawn task run command echo hello-child";
@@ -455,6 +461,18 @@ try {
         }
         const done = await waitEvent(terminal, permission.index, child.id);
         await wakeAfter(done.index);
+        if (scenario === "revert") {
+          const pre = await apiRaw("GET", `${childPath}/message?order=asc&limit=200`);
+          const owner = await apiRaw("GET", `${root}/message?order=asc&limit=200`);
+          writeFileSync(join(here, "child-revert.child-0.pre-revert.history.json"), pre.raw + "\n");
+          writeFileSync(join(here, "child-revert.pre-revert.history.json"), owner.raw + "\n");
+          const first = pre.json.data[0];
+          if (first?.type !== "user") throw new Error("Expected first child record to be a user");
+          const mark = allFrames.length;
+          await apiRaw("POST", `${childPath}/revert/stage`, { messageID: first.id, files: false });
+          await apiRaw("POST", `${childPath}/revert/commit`);
+          await waitEvent("session.revert.committed", mark, child.id);
+        }
         if (scenario === "restart") {
           const openingPath = `${childPath}/message?order=asc&limit=200`;
           const before = await apiRaw("GET", openingPath);
@@ -552,6 +570,95 @@ try {
     const first = await waitEvent("session.execution.succeeded");
     await send("edit file notes.txt replace world with opencode", "msg_fixture_edit_1");
     await waitEvent("session.execution.succeeded", first.index + 1);
+  });
+
+  if (!recordChildren && (!recordOnly || recordOnly.includes("git-write"))) {
+    const gitWs = join(work, "git-workspace");
+    mkdirSync(gitWs);
+    execFileSync("git", ["init", "-q", gitWs]);
+    execFileSync("git", ["-C", gitWs, "-c", "user.name=Fixture", "-c",
+      "user.email=fixture@example.invalid", "commit", "-qm", "Baseline", "--allow-empty"]);
+    await recordScenario("git-write", async ({ root, send, waitEvent, replyPermission, apiRaw }) => {
+      await send("create file written.txt with content hello world", "msg_fixture_git_1");
+      const write = await waitEvent("session.step.ended");
+      if (!write.event.data.files?.includes("written.txt"))
+        throw new Error("Expected a Git snapshot for the written.txt write step");
+      const first = await waitEvent("session.execution.succeeded", write.index);
+      await send("edit file written.txt replace world with opencode", "msg_fixture_git_2");
+      const edit = await waitEvent("session.execution.succeeded", first.index + 1);
+      await send("run command echo shell > shell.txt", "msg_fixture_git_3");
+      await replyPermission("once", edit.index + 1);
+      const shell = await waitEvent("session.execution.succeeded", edit.index + 1);
+      await apiRaw("POST", `${root}/revert/stage`, { messageID: "msg_fixture_git_2", files: true });
+      const stage = await waitEvent("session.revert.staged", shell.index + 1);
+      if (!stage.event.data.revert.files?.some((diff) => diff.file === "written.txt"))
+        throw new Error("Expected a staged file diff for written.txt");
+    }, gitWs);
+  }
+
+  if (!recordChildren && (!recordOnly || recordOnly.includes("git-failed-step"))) {
+    const gitWs = join(work, "git-failed-workspace");
+    mkdirSync(gitWs);
+    execFileSync("git", ["init", "-q", gitWs]);
+    execFileSync("git", ["-C", gitWs, "-c", "user.name=Fixture", "-c",
+      "user.email=fixture@example.invalid", "commit", "-qm", "Baseline", "--allow-empty"]);
+    await recordScenario("git-failed-step", async ({ root, send, waitEvent, replyPermission, apiRaw }) => {
+      await send("run command printf interrupted > written.txt; sleep 60", "msg_fixture_failed_git");
+      const permission = await replyPermission("once");
+      await until(() => existsSync(join(gitWs, "written.txt")), "shell write");
+      await apiRaw("POST", `${root}/interrupt`);
+      const failed = await waitEvent("session.step.failed", permission);
+      const terminal = await waitEvent("session.execution.interrupted", failed.index);
+      const pre = await apiRaw("GET", `${root}/message?order=asc&limit=200`);
+      const assistant = pre.json.data.find((r) => r.type === "assistant");
+      if (JSON.stringify(assistant.snapshot?.files) !== '["written.txt"]' || !assistant.error)
+        throw new Error("Expected failed assistant history snapshot, got " + JSON.stringify(assistant));
+      await apiRaw("POST", `${root}/revert/stage`, { messageID: "msg_fixture_failed_git", files: true });
+      const stage = await waitEvent("session.revert.staged", terminal.index);
+      if (!stage.event.data.revert.files?.some((diff) => diff.file === "written.txt"))
+        throw new Error("Native staged revert omitted written.txt");
+    }, gitWs);
+  }
+
+  await recordScenario("fork-revert", async ({ sid, root, send, waitEvent, apiRaw }) => {
+    const historyPath = (path) => `${path}/message?order=asc&limit=200`;
+    const save = (suffix, raw) => writeFileSync(join(here, `fork-revert.${suffix}`), raw + "\n");
+    await send('reply with "fork-one"', "msg_fixture_fr_1");
+    const first = await waitEvent("session.execution.succeeded");
+    await send('reply with "fork-two"', "msg_fixture_fr_2");
+    const second = await waitEvent("session.execution.succeeded", first.index + 1);
+    for (const [label, before] of [["first-user", "msg_fixture_fr_1"], ["turn", "msg_fixture_fr_2"], ["full", undefined]]) {
+      const fork = await apiRaw("POST", `${root}/fork`, { before });
+      const id = fork.json.data.id;
+      const path = `/api/session/${id}`;
+      const prefix = `fork-${label}`;
+      save(`${prefix}.json`, fork.raw);
+      const forked = await waitEvent("session.forked", second.index + 1, id);
+      if (forked.event.data.parentID !== sid) throw new Error("Unexpected fork parent");
+      const notice = await waitEvent("session.inbox.enqueued", forked.index + 1, id);
+      if (notice.event.data.item.type !== "synthetic") throw new Error("Expected a fork notice");
+      const mark = allFrames.length;
+      save(`${prefix}.opening.history.json`, (await apiRaw("GET", historyPath(path))).raw);
+      save(`${prefix}.opening.inbox.json`, (await apiRaw("GET", `${path}/inbox`)).raw);
+      if (allFrames.slice(mark).some(({ parsed }) => parsed.data?.sessionID === id))
+        throw new Error("Fork changed while opening");
+      await apiRaw("POST", `${path}/prompt`, {
+        id: `msg_fixture_fr_fork_${label}`,
+        text: `reply with "fork-${label}"`,
+        delivery: "steer",
+        metadata: { cydo: { source: "user" } },
+      });
+      await waitEvent("session.execution.succeeded", mark, id);
+      save(`${prefix}.history.json`, (await apiRaw("GET", historyPath(path))).raw);
+      save(`${prefix}.sse.ndjson`, [connectedRaw, ...allFrames.slice(mark).map(({ raw }) => raw)].join("\n"));
+    }
+    save("pre-revert.history.json", (await apiRaw("GET", historyPath(root))).raw);
+    const mark = allFrames.length;
+    await apiRaw("POST", `${root}/revert/stage`, { messageID: "msg_fixture_fr_2", files: false });
+    await apiRaw("POST", `${root}/revert/commit`);
+    const committed = await waitEvent("session.revert.committed", mark);
+    await send('reply with "after-revert"', "msg_fixture_fr_3");
+    await waitEvent("session.execution.succeeded", committed.index + 1);
   });
 
   await recordScenario("failed-tool", async ({ send, waitEvent }) => {

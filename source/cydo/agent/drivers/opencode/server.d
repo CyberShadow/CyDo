@@ -26,6 +26,10 @@ import cydo.foundation.json : JSONFragment, JSONOptional, JSONRequired, jsonPars
 /// `server.connected` is always emitted first by OpenCode regardless of `types`.
 immutable string[] subscribedEventTypes = [
 	"session.created",
+	"session.forked",
+	"session.revert.staged",
+	"session.revert.cleared",
+	"session.revert.committed",
 	"session.inbox.enqueued",
 	"session.inbox.delivered",
 	"session.inbox.cancelled",

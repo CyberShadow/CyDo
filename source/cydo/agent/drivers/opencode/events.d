@@ -15,7 +15,7 @@ import cydo.agent.session : BackgroundWork;
 import cydo.foundation.json : JsonParser, JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired,
 	SerializedObject, jsonParse, toJson;
 import cydo.protocol : AgentNoticeEvent, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
-	ItemResultEvent, ItemStartedEvent, SessionCompactedEvent, SessionStatusEvent,
+	HistoryBoundary, HistoryBoundaryKind, ItemResultEvent, ItemStartedEvent, SessionCompactedEvent, SessionStatusEvent,
 	TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
 	TurnWorkingEvent, UsageInfo, UserMessageConsumedEvent, decomposeToolName,
 	makeUnrecognizedEvent;
@@ -54,6 +54,12 @@ struct TokenUsageInfo
 	@JSONRequired double output;
 	@JSONRequired double reasoning;
 	@JSONRequired TokenCache cache;
+}
+
+UsageInfo opencodeStepUsage(const ref TokenUsageInfo tokens)
+{
+	return UsageInfo(cast(int)(tokens.input + tokens.cache.read + tokens.cache.write),
+		cast(int)(tokens.output + tokens.reasoning));
 }
 
 struct SessionErrorResponse
@@ -502,6 +508,75 @@ struct InboxRefData
 struct SessionBaseData
 {
 	@JSONRequired string sessionID;
+}
+
+enum SessionForkBoundaryType : string { before = "before", through = "through" }
+
+struct SessionForkBoundary
+{
+	@JSONRequired SessionForkBoundaryType type;
+	@JSONRequired string messageID;
+}
+
+struct SessionInstructionEntry
+{
+	@JSONRequired string key;
+	@JSONRequired JSONFragment value;
+	@JSONRequired bool removed;
+}
+
+struct SessionForkedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string parentID;
+	@JSONRequired SessionForkBoundary boundary;
+	@JSONOptional string[string] instructions;
+	@JSONOptional SessionInstructionEntry[] instructionEntries;
+}
+
+enum SessionRevertFileStatus : string { added = "added", deleted = "deleted", modified = "modified" }
+
+struct SessionRevertFileDiff
+{
+	@JSONRequired string file;
+	@JSONRequired string patch;
+	@JSONRequired ulong additions;
+	@JSONRequired ulong deletions;
+	@JSONRequired SessionRevertFileStatus status;
+	@JSONOptional Nullable!bool more;
+}
+
+struct SessionRevertInfo
+{
+	@JSONRequired string messageID;
+	@JSONOptional string partID;
+	@JSONOptional string snapshot;
+	@JSONOptional SessionRevertFileDiff[] files;
+}
+
+struct SessionRevertStagedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired SessionRevertInfo revert;
+}
+
+struct SessionRevertCommittedData
+{
+	@JSONRequired string sessionID;
+	@JSONRequired string to;
+}
+
+SessionForkedData decodeSessionForkedEvent(string raw)
+{
+	return parseDurableEvent!(SessionForkedData, 2)(raw).data;
+}
+
+SessionRevertStagedData decodeSessionRevertStagedEvent(string raw)
+{
+	auto data = parseDurableEvent!SessionRevertStagedData(raw).data;
+	foreach (ref file; data.revert.files)
+		enforce(file.more.isNull || file.more.get, "Invalid OpenCode file diff more marker");
+	return data;
 }
 
 struct SyntheticData
@@ -1264,6 +1339,7 @@ final class OpencodeSessionFold
 	// Execution & turn state
 	private bool inExecution_;
 	private bool executionHadStep_;
+	private bool stepSinceIdle_;
 	private bool executionHadOpener_;
 	private int stepCount_;
 	private string assistantText_;
@@ -1329,6 +1405,8 @@ final class OpencodeSessionFold
 
 	void expectEcho(string id, string correlation) { expectedEchoes_[id] = correlation; }
 	void forbidEcho(string id) { forbiddenEchoes_[id] = true; }
+
+	void seedStepSinceIdle(bool stepSinceIdle) { stepSinceIdle_ = stepSinceIdle; }
 
 	void seedInbox(const JSONFragment[] rows)
 	{
@@ -1399,6 +1477,18 @@ final class OpencodeSessionFold
 				auto ev = parseDurableEvent!(SessionCreatedData, 1)(rawJson);
 				foreach (ref rule; ev.data.permissions)
 					validatePermissionEffect(rule.effect);
+				return null;
+			case "session.forked":
+				decodeSessionForkedEvent(rawJson);
+				return null;
+			case "session.revert.staged":
+				decodeSessionRevertStagedEvent(rawJson);
+				return null;
+			case "session.revert.cleared":
+				parseDurableEvent!SessionBaseData(rawJson);
+				return null;
+			case "session.revert.committed":
+				parseDurableEvent!SessionRevertCommittedData(rawJson);
 				return null;
 			case "session.inbox.enqueued":
 				return handleInboxEnqueued(parseDurableEvent!(InboxEnqueuedData, 1)(rawJson), rawJson);
@@ -1604,12 +1694,27 @@ final class OpencodeSessionFold
 		const opensTurn = inExecution_ && !executionHadStep_ && !executionHadOpener_;
 		if (opensTurn)
 			executionHadOpener_ = true;
+		HistoryBoundary boundary;
+		if (!stepSinceIdle_ && !entry.message.is_synthetic)
+			boundary = HistoryBoundary(id, HistoryBoundaryKind.user);
 		TranslatedEvent[] rows;
 		if (entry.fromSnapshot)
+		{
+			if (boundary.anchor.length)
+			{
+				entry.message.history_boundary = boundary;
+				entry.snapshotEcho.translated = toJson(entry.message);
+			}
 			rows ~= entry.snapshotEcho;
+		}
 		if (entry.fromSnapshot || !entry.message.is_synthetic)
-			rows ~= TranslatedEvent(toJson(UserMessageConsumedEvent(uuid: id,
+		{
+			auto consumed = TranslatedEvent(toJson(UserMessageConsumedEvent(uuid: id,
 				consumed_as: opensTurn ? "turn_start" : "steering", correlation_id: entry.message.correlation_id)), raw, ts);
+			if (!entry.fromSnapshot)
+				consumed.userBoundary = boundary;
+			rows ~= consumed;
+		}
 		return rows;
 	}
 
@@ -1658,7 +1763,7 @@ final class OpencodeSessionFold
 			result.errors = [lastStepError_.get.message];
 			result.api_error_type = lastStepError_.get.type;
 		}
-		return finishExecution(result, raw, epochMillisToAbsTime(ev.created));
+		return finishExecution(result, raw, epochMillisToAbsTime(ev.created), ev.id);
 	}
 
 	private TranslatedEvent[] handleExecutionInterrupted(DurableEventEnvelope!ExecutionInterruptedData ev, string raw)
@@ -1678,7 +1783,7 @@ final class OpencodeSessionFold
 			result.errors = [lastStepError_.get.message];
 			result.api_error_type = lastStepError_.get.type;
 		}
-		return finishExecution(result, raw, epochMillisToAbsTime(ev.created));
+		return finishExecution(result, raw, epochMillisToAbsTime(ev.created), ev.id);
 	}
 
 	private TranslatedEvent[] handleExecutionFailed(DurableEventEnvelope!ExecutionFailedData ev, string raw)
@@ -1691,22 +1796,27 @@ final class OpencodeSessionFold
 			usage: turnUsage_,
 			errors: [ev.data.error.message],
 			api_error_type: ev.data.error.type,
-		), raw, epochMillisToAbsTime(ev.created));
+		), raw, epochMillisToAbsTime(ev.created), ev.id);
 	}
 
-	private TranslatedEvent[] finishExecution(TurnResultEvent result, string terminalRaw, AbsTime ts)
+	private TranslatedEvent[] finishExecution(TurnResultEvent result, string terminalRaw, AbsTime ts, string eventId)
 	{
 		inExecution_ = false;
+		stepSinceIdle_ = false;
 		++completedTurns_;
 		lastStepError_.nullify();
 		auto rawBundle = bundleRawJson(turnStepRaws_ ~ terminalRaw);
 		turnStepRaws_ = null;
-		return [TranslatedEvent(toJson(result), rawBundle, ts)];
+		auto event = TranslatedEvent(toJson(result), rawBundle, ts);
+		if (result.stop_reason != "shutdown")
+			event.turnBoundary = HistoryBoundary("through:" ~ recordIdFromEvent(eventId), HistoryBoundaryKind.agent_turn);
+		return [event];
 	}
 
 	private TranslatedEvent[] handleStepStarted(DurableEventEnvelope!StepStartedData ev, string raw)
 	{
 		executionHadStep_ = true;
+		stepSinceIdle_ = true;
 		assistantText_ = null;
 		++stepCount_;
 		currentModel_ = ev.data.model.providerID ~ "/" ~ ev.data.model.id;
@@ -1716,16 +1826,15 @@ final class OpencodeSessionFold
 	private TranslatedEvent[] handleStepEnded(DurableEventEnvelope!StepEndedData ev, string raw)
 	{
 		validateFinishReason(ev.data.finish);
-		auto stepInput = cast(int)(ev.data.tokens.input + ev.data.tokens.cache.read + ev.data.tokens.cache.write);
-		auto stepOutput = cast(int)(ev.data.tokens.output + ev.data.tokens.reasoning);
-		turnUsage_.input_tokens += stepInput;
-		turnUsage_.output_tokens += stepOutput;
+		const usage = opencodeStepUsage(ev.data.tokens);
+		turnUsage_.input_tokens += usage.input_tokens;
+		turnUsage_.output_tokens += usage.output_tokens;
 		turnCost_ += ev.data.cost;
 		turnStepRaws_ ~= raw;
 
 		auto stop = TurnStopEvent(
 			model: currentModel_,
-			usage: UsageInfo(stepInput, stepOutput),
+			usage: usage,
 			uuid: ev.data.assistantMessageID,
 		);
 		return [TranslatedEvent(toJson(stop), raw, epochMillisToAbsTime(ev.created))];

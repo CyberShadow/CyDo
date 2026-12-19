@@ -37,7 +37,7 @@ import cydo.agent.contract : ResourceDiscovery, HistoryAccess, HistoryTarget, Re
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverServedHistoryAgent, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
 	PersistedHistoryBoundary,
 	RewindResult, SessionConfig, SessionMeta;
-import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
+import cydo.protocol : stampTurnBoundary, translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionContextUsageEvent, SessionStatusEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind,
 	McpServerState, McpServerStatus;
 import cydo.agent.session : ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,

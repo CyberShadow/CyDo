@@ -17,8 +17,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSyst
 import cydo.protocol : AgentNoticeEvent, CompactMetadata, ContentBlock, CydoMeta, HistoryBoundary, HistoryBoundaryKind,
 	ItemCompletedEvent, ItemDeltaEvent, ItemResultEvent, ItemStartedEvent, ProcessStderrEvent,
 	SessionCompactedEvent, SessionContextUsageEvent, SessionInitEvent, SessionMetadataEvent, TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
-	UsageInfo, makeUnrecognizedEvent, markdownLiteral, parseIso8601Timestamp, translatedEventAs,
-	translatedEventHead;
+	UsageInfo, makeUnrecognizedEvent, markdownLiteral, parseIso8601Timestamp;
 
 package(cydo.agent):
 
@@ -1082,27 +1081,4 @@ struct CpClosedWrites
 {
 	Vec!Submission submissions;
 	Correction correction;
-}
-
-void stampTurnBoundary(ref TranslatedEvent[] rows)
-{
-	if (!rows.length || !rows[$ - 1].turnBoundary.anchor.length)
-		return;
-	auto boundary = rows[$ - 1].turnBoundary;
-	rows[$ - 1].turnBoundary = HistoryBoundary.init;
-	foreach_reverse (ref row; rows[0 .. $ - 1])
-	{
-		auto head = translatedEventHead(row.translated);
-		if (head.type == "turn/result")
-			return;
-		if (head.type != "turn/stop")
-			continue;
-		auto stop = translatedEventAs!TurnStopEvent(row.translated);
-		if (stop.is_sidechain || stop.parent_tool_use_id.length)
-			continue;
-		assert(stop.uuid.length);
-		stop.history_boundary = boundary;
-		row.translated = toJson(stop);
-		return;
-	}
 }

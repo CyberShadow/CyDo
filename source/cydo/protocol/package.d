@@ -1615,6 +1615,9 @@ struct TranslatedEvent
 	/// On a turn/result whose agent knows it: the boundary at the end of the
 	/// turn, which belongs on the turn's last turn/stop. Never sent on the wire.
 	HistoryBoundary turnBoundary;
+	/// On user_message/consumed: the boundary for the earlier confirmed user row.
+	/// Never sent on the wire.
+	HistoryBoundary userBoundary;
 
 	this(string translated, string raw, AbsTime ts = AbsTime.init,
 		int sourceLine = 0, bool isContextBootstrap = false) @safe nothrow
@@ -1624,6 +1627,33 @@ struct TranslatedEvent
 		this.ts = ts;
 		this.sourceLine = sourceLine;
 		this.isContextBootstrap = isContextBootstrap;
+	}
+}
+
+
+/// Replay counterpart of the pipeline's attachTurnBoundary: moves a turn/result's
+/// turnBoundary onto the turn's last main-chain turn/stop, or drops it when the
+/// turn has none.
+void stampTurnBoundary(ref TranslatedEvent[] rows)
+{
+	if (!rows.length || !rows[$ - 1].turnBoundary.anchor.length)
+		return;
+	auto boundary = rows[$ - 1].turnBoundary;
+	rows[$ - 1].turnBoundary = HistoryBoundary.init;
+	foreach_reverse (ref row; rows[0 .. $ - 1])
+	{
+		auto head = translatedEventHead(row.translated);
+		if (head.type == "turn/result")
+			return;
+		if (head.type != "turn/stop")
+			continue;
+		auto stop = translatedEventAs!TurnStopEvent(row.translated);
+		if (stop.is_sidechain || stop.parent_tool_use_id.length)
+			continue;
+		assert(stop.uuid.length);
+		stop.history_boundary = boundary;
+		row.translated = toJson(stop);
+		return;
 	}
 }
 

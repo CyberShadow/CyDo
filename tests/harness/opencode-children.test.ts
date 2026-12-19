@@ -774,6 +774,15 @@ harnessTest(
         { encoding: "utf8" },
       ).trim();
       assert.equal(pending, echo.uuid);
+      const latest = execFileSync(
+        "sqlite3",
+        [
+          db,
+          `SELECT type FROM session_message WHERE session_id = '${childId}' ORDER BY seq DESC LIMIT 1;`,
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      assert.equal(latest, "assistant");
 
       await backend.start();
       await client.reconnect();
@@ -804,9 +813,41 @@ harnessTest(
             )[0],
       );
       assert.equal(consumed.correlation_id, nonce);
+      const liveEcho = client.frames
+        .slice(offset)
+        .flatMap((frame) =>
+          "event" in frame &&
+          frame.tid === child &&
+          frame.event.type === "item/started" &&
+          frame.event.uuid === echo.uuid
+            ? [frame.event]
+            : [],
+        )[0];
+      assert.ok(liveEcho);
+      assert.equal(
+        liveEcho.history_boundary,
+        undefined,
+        "Live snapshot echo after an interrupted execution gained a boundary",
+      );
       await expect(
         taskView(client, child).getByText("restarted child", { exact: true }),
       ).toBeVisible();
+      await client.waitForTurnIdle(child);
+      client.closeStdin(owner);
+      await client.waitFor(
+        "owner lease closes before replay",
+        () => !client.tasks.get(owner)?.alive,
+      );
+      client.disconnect();
+      await backend.restart();
+      await client.reconnect();
+      await client.reloadHistory(owner);
+      await client.reloadHistory(child);
+      const restored = userRows(client, child, parked).filter(
+        (row) => row.is_replay && row.uuid === echo.uuid,
+      );
+      assert.ok(restored.length);
+      assert.ok(restored.every((row) => row.history_boundary === undefined));
     } finally {
       held.release();
     }

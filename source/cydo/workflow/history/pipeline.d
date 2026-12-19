@@ -618,6 +618,7 @@ class HistoryEventPipeline
 				value = DriverHistory.init;
 				failure = error;
 			}
+			resolveDeferredTurnBoundary(td, loaded);
 			const bufferedStart = loaded.history.length;
 			import std.algorithm.mutation : move;
 			td.history.completeDriverLoad(load.generation, move(loaded), value.mode,
@@ -778,6 +779,7 @@ class HistoryEventPipeline
 			if (resourceLoads_.get(tid, null) is load)
 				resourceLoads_.remove(tid);
 		auto outcome = buildResourceOutcome(task, load, build, failureContext);
+		resolveDeferredTurnBoundary(task, outcome.history);
 		if (!task.history.installResource(load.generation, outcome.history, load.replay, mode,
 			outcome.diagnostic, outcome.feedHistory, missing: outcome.missing, recheck: recheck))
 			return false;
@@ -2155,6 +2157,8 @@ class HistoryEventPipeline
 			host_.resourceFeedActivity(tid);
 		if (event.turnBoundary.anchor.length > 0)
 			attachTurnBoundary(tid, task, event.turnBoundary);
+		if (event.userBoundary.anchor.length > 0)
+			attachUserBoundary(tid, task, event.userBoundary);
 	}
 
 	void retainResourceDiagnostic(int tid, Object scopeToken, TranslatedEvent event)
@@ -2267,6 +2271,8 @@ class HistoryEventPipeline
 		}
 		if (ev.turnBoundary.anchor.length > 0)
 			attachTurnBoundary(tid, td, ev.turnBoundary);
+		if (ev.userBoundary.anchor.length > 0)
+			attachUserBoundary(tid, td, ev.userBoundary);
 
 		// appendLive also appends to the pending buffer when the store is deferred.
 		if (!merged)
@@ -2307,6 +2313,7 @@ class HistoryEventPipeline
 		if (!td.history.isLoaded)
 		{
 			bool newest = true;
+			TurnEvent matched;
 			td.history.amendPending((ref Data event) {
 				if (newest)
 				{
@@ -2314,23 +2321,21 @@ class HistoryEventPipeline
 					newest = false;
 					return false;
 				}
-				TurnEvent kind;
-				Data replacement;
-				event.enter((scope const(ubyte)[] bytes) {
-					auto envelope = bytes.as!(const(char)[]);
-					auto view = parseRawTaskEnvelope(envelope);
-					if (view.isUnconfirmed)
-						return;
-					auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
-					kind = turnEventOf(probe);
-					if (kind == TurnEvent.stop)
-						replacement = Data(toJson(TaskEventEnvelope(tid, view.ts,
-							withHistoryBoundary(view.event, boundary))).representation);
-				});
-				if (kind == TurnEvent.stop)
-					event = replacement;
-				return kind != TurnEvent.other;
+				auto view = readHistoryEnvelope(event);
+				if (view.isUnconfirmed)
+					return false;
+				auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
+				matched = turnEventOf(probe);
+				if (matched == TurnEvent.stop)
+				{
+					auto replacement = validatedHistoryBoundary(view.event, probe, boundary);
+					if (replacement.json !is null)
+						event = Data(toJson(TaskEventEnvelope(tid, view.ts, replacement)).representation);
+				}
+				return matched != TurnEvent.other;
 			});
+			if (matched == TurnEvent.other && td.history.isDriverServed)
+				td.history.deferTurnBoundary(boundary);
 			return;
 		}
 		foreach_reverse (seq; 0 .. td.history.length - 1)
@@ -2355,6 +2360,71 @@ class HistoryEventPipeline
 				patchBoundary(td, seq, ts, event);
 			if (kind != TurnEvent.other)
 				return;
+		}
+	}
+
+	private static void resolveDeferredTurnBoundary(TaskData* task, ref LoadedHistory prefix)
+	{
+		auto boundary = task.history.takeDeferredTurnBoundary();
+		if (!boundary.anchor.length)
+			return;
+		foreach_reverse (ref row; prefix.history)
+		{
+			auto view = readHistoryEnvelope(row);
+			if (view.isUnconfirmed)
+				continue;
+			auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
+			auto kind = turnEventOf(probe);
+			if (kind == TurnEvent.other)
+				continue;
+			if (kind == TurnEvent.stop)
+			{
+				auto replacement = validatedHistoryBoundary(view.event, probe, boundary);
+				if (replacement.json !is null)
+					row = Data(toJson(TaskEventEnvelope(task.tid, view.ts, replacement)).representation);
+			}
+			return;
+		}
+		// Full replay also leaves the terminal unanchored if its turn has no stop.
+	}
+
+	private void attachUserBoundary(int tid, TaskData* td, HistoryBoundary boundary)
+	{
+		assert(boundary.kind == HistoryBoundaryKind.user);
+		bool matchTarget(RawTaskEnvelope view, out JSONFragment replacement)
+		{
+			if (view.isUnconfirmed)
+				return false;
+			auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
+			if (probe.uuid != boundary.anchor || probe.type == "user_message/consumed")
+				return false;
+			replacement = validatedHistoryBoundary(view.event, probe, boundary);
+			return true;
+		}
+
+		if (!td.history.isLoaded)
+		{
+			td.history.amendPending((ref Data entry) {
+				auto view = readHistoryEnvelope(entry);
+				JSONFragment event;
+				if (!matchTarget(view, event))
+					return false;
+				if (event.json !is null)
+					entry = Data(toJson(TaskEventEnvelope(tid, view.ts, event)).representation);
+				return true;
+			});
+			return;
+		}
+
+		foreach_reverse (seq; 0 .. td.history.length - 1)
+		{
+			auto view = readHistoryEnvelope(td.history[seq]);
+			JSONFragment event;
+			if (!matchTarget(view, event))
+				continue;
+			if (event.json !is null)
+				patchBoundary(td, seq, view.ts, event);
+			return;
 		}
 	}
 
@@ -8124,4 +8194,154 @@ unittest
 		assert(jsonParse!size_t(frame.base.json) == seq && patch.isCompactSummary == summary
 			&& patch.boundary.get == boundary);
 	}
+}
+
+version (unittest)
+{
+	private enum boundaryTestPrompt =
+		`{"type":"item/started","item_type":"user_message","item_id":"prompt","uuid":"prompt"}`;
+
+	private TranslatedEvent boundaryTestConsumption()
+	{
+		auto event = TranslatedEvent(
+			`{"type":"user_message/consumed","uuid":"prompt","consumed_as":"turn_start"}`, null);
+		event.userBoundary = HistoryBoundary("prompt", HistoryBoundaryKind.user);
+		return event;
+	}
+
+	private DriverHistoryPipelineFixture boundaryTestFixture(bool resource)
+	{
+		auto f = new DriverHistoryPipelineFixture(resource);
+		if (resource)
+		{
+			f.pipeline.resolveResource(f.tid);
+			f.pipeline.resourceRouteAttached(f.tid);
+			f.pipeline.host_.resourceFeedActivity = (int) {};
+		}
+		return f;
+	}
+
+	private void appendBoundaryTestEvent(DriverHistoryPipelineFixture f, bool resource, TranslatedEvent event)
+	{
+		if (resource)
+			f.pipeline.appendLive(f.tid, event);
+		else
+			f.pipeline.appendAndBroadcastTaskEvent(f.tid, event);
+	}
+}
+
+@("User consumption patches the matching confirmed prompt in loaded and pending history")
+unittest
+{
+	foreach (resource; [false, true])
+		foreach (loaded; [false, true])
+		{
+			auto f = boundaryTestFixture(resource);
+			void load()
+			{
+				f.pipeline.whenHistoryLoaded(f.tid, () {});
+				finishEnrichmentHistoryRead(f, []);
+			}
+			if (loaded)
+				load();
+			assert(f.task.history.isLoaded == loaded);
+
+			appendBoundaryTestEvent(f, resource, TranslatedEvent(boundaryTestPrompt, null));
+			enum other = `{"type":"item/started","item_type":"user_message","item_id":"later","uuid":"later"}`;
+			appendBoundaryTestEvent(f, resource, TranslatedEvent(other, null));
+
+			size_t publications;
+			f.pipeline.host_.broadcastHistoryOperations = (int tid) {
+				assert(tid == f.tid);
+				++publications;
+			};
+			f.sent = null;
+			auto consumed = boundaryTestConsumption();
+			appendBoundaryTestEvent(f, resource, consumed);
+
+			if (loaded)
+			{
+				assert(publications == 1 && f.sent.length == 2);
+				auto delivered = jsonParse!TaskEventSeqEnvelope(f.sent[0]);
+				assert(delivered.event.json == consumed.translated);
+				auto envelope = jsonParse!TaskEventSeqEnvelope(f.sent[1]);
+				assert(envelope.seq == 3 && jsonParse!int(envelope.base.json) == 0);
+				auto patch = jsonParse!EventPatchEvent(envelope.event.json);
+				assert(patch.type == "cydo/event_patch" && patch.boundary.get == consumed.userBoundary
+					&& !patch.isCompactSummary && !patch.native_uuid_ambiguous);
+			}
+			else
+			{
+				// Pending history folds the boundary into the base row before
+				// the first replay. There is no published sequence to patch.
+				assert(publications == 0 && f.sent.length == 0);
+				load();
+			}
+
+			assert(f.task.history.length == (loaded ? 4 : 3));
+			auto prompt = jsonParse!ItemStartedEvent(historyEvent(f.task.history[0]));
+			assert(prompt.uuid == "prompt" && prompt.history_boundary == consumed.userBoundary);
+			assert(historyEvent(f.task.history[1]) == other);
+			assert(historyEvent(f.task.history[2]) == consumed.translated);
+			if (loaded)
+				assert(f.task.history.baseAt(3).primary == 0);
+		}
+}
+
+@("User consumption rejects a matching non-user row as a boundary target")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	foreach (resource; [false, true])
+		foreach (loaded; [false, true])
+		{
+			auto f = boundaryTestFixture(resource);
+			if (loaded)
+			{
+				f.pipeline.whenHistoryLoaded(f.tid, () {});
+				finishEnrichmentHistoryRead(f, []);
+			}
+			enum stop = `{"type":"turn/stop","uuid":"prompt"}`;
+			appendBoundaryTestEvent(f, resource, TranslatedEvent(stop, null));
+			assertThrown!AssertError(appendBoundaryTestEvent(f, resource, boundaryTestConsumption()));
+		}
+}
+
+
+@("A terminal without a new stop anchors the opening driver prefix")
+unittest
+{
+	import cydo.protocol : stampTurnBoundary, TurnResultEvent, TurnStopEvent;
+
+	foreach (resource; [false, true])
+		foreach (loaded; [false, true])
+			foreach (prefixHasStop; [false, true])
+			{
+				auto f = boundaryTestFixture(resource);
+				auto stop = TranslatedEvent(toJson(TurnStopEvent(uuid: "before-shutdown")), "assistant record");
+				auto prefix = prefixHasStop ? [stop] : null;
+				auto result = TranslatedEvent(toJson(TurnResultEvent(subtype: "error", is_error: true)), "new idle");
+				result.turnBoundary = HistoryBoundary("through:next-idle", HistoryBoundaryKind.agent_turn);
+				auto replay = prefix ~ result;
+				stampTurnBoundary(replay);
+
+				void load(TranslatedEvent[] openings)
+				{
+					f.pipeline.whenHistoryLoaded(f.tid, () {});
+					f.reads[$ - 1].fulfill(DriverHistory(openings, 1));
+					drainNextTicks();
+				}
+				if (loaded)
+					load(prefix);
+				appendBoundaryTestEvent(f, resource, result);
+				if (!loaded)
+					load(prefix);
+
+				assert(f.task.history.isLoaded);
+				assert(f.task.history.length == replay.length + (loaded && prefixHasStop));
+				foreach (seq, ref row; replay)
+					assert(historyEvent(f.task.history[seq]) == row.translated);
+			}
 }

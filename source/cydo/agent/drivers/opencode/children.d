@@ -27,6 +27,7 @@ package struct OpencodeChild
 	JSONFragment[] inbox;
 	string compactionId;
 	Nullable!string windowStart;
+	bool stepSinceIdle;
 }
 
 package string childRecordId(const EventScopeEnvelope event, ref string compactionId)
@@ -167,6 +168,7 @@ package Promise!DriverHistory loadOpencodeChildHistory(OpencodeHttpClient client
 						enforce(recordId !in published,
 							"OpenCode pre-window record was published live: " ~ recordId);
 						rows ~= translator.translateRecord(record.json.idup);
+						stampTurnBoundary(rows);
 						++prefix;
 						if (recordId == windowStart)
 							break;
@@ -183,6 +185,7 @@ package Promise!DriverHistory loadOpencodeChildHistory(OpencodeHttpClient client
 						break;
 					before.remove(recordId);
 					rows ~= translated;
+					stampTurnBoundary(rows);
 					++end;
 				}
 				if (end > prefix)
@@ -191,6 +194,8 @@ package Promise!DriverHistory loadOpencodeChildHistory(OpencodeHttpClient client
 							~ readJsonDiscriminator(records[end - 1].json, "id"));
 				foreach (recordId; before.byKey)
 					throw new Exception("OpenCode previously published record lies outside history prefix: " ~ recordId);
+				foreach (ref row; rows)
+					assert(!row.turnBoundary.anchor.length);
 				return DriverHistory(rows);
 			});
 		}).then(&result.fulfill, (Exception error) {

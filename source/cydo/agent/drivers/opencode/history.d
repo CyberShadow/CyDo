@@ -7,7 +7,8 @@ import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
 import cydo.agent.drivers.opencode.events : AgentAttachmentInfo, CydoPromptMetadata,
-	LocationRef, ModelRef, SessionErrorInfo, SkillAttachmentInfo, TokenUsageInfo,
+	LocationRef, ModelRef, SessionErrorInfo, SkillAttachmentInfo, StepEndedData, StepFailedData, TokenUsageInfo,
+	opencodeStepUsage,
 	cydoPromptMetadata, epochMillisToAbsTime, extractShellToolMetadata, formatToolErrorContent,
 	formatToolResultContent, readJsonDiscriminator, reasoningItemId, skillRecordRow, syntheticRecordRow, systemRecordRow, textItemId,
 	userContentBlocks, validateCompactionReason, validateFinishReason,
@@ -16,7 +17,8 @@ import cydo.agent.drivers.opencode.server : OpencodeHttpClient;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, JSONRequired, jsonParse, toJson;
 import cydo.protocol : AgentNoticeEvent, ContentBlock, ItemCompletedEvent, ItemResultEvent,
 	ItemStartedEvent, SessionCompactedEvent, SessionMetadataEvent, SessionStatusEvent,
-	TaskDiagnosticSeverity, TaskResourceKind, TranslatedEvent, TurnEndReason, TurnResultEvent, UsageInfo,
+	TaskDiagnosticSeverity, TaskResourceKind, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent, UsageInfo,
+	HistoryBoundary, HistoryBoundaryKind, stampTurnBoundary,
 	decomposeToolName, makeUnrecognizedEvent;
 
 // ── Projected history DTOs (packages/schema/src/session-message.ts) ──────────
@@ -335,10 +337,26 @@ final class OpencodeHistoryTranslator
 		child_ = child;
 	}
 
+	private bool stepSinceIdle_;
 	private int turnSteps_;
 	private string assistantText_;
 	private UsageInfo turnUsage_;
 	private double turnCost_ = 0.0;
+
+	@property bool stepSinceIdle() const { return stepSinceIdle_; }
+
+	TranslatedEvent[] translateRecords(const JSONFragment[] records)
+	{
+		TranslatedEvent[] rows;
+		foreach (ref record; records)
+		{
+			rows ~= translateRecord(record.json.idup);
+			stampTurnBoundary(rows);
+		}
+		foreach (ref row; rows)
+			assert(!row.turnBoundary.anchor.length);
+		return rows;
+	}
 
 	/// Translate a single projected message record JSON into zero or more `TranslatedEvent`s.
 	/// Throws `OpencodeHistoryException` (carrying `rawJson`) on an unknown record `type`
@@ -417,6 +435,8 @@ final class OpencodeHistoryTranslator
 			native_origin: child_ && marker.isNull ? "parent_agent" : null,
 			correlation_id: marker.isNull ? null : marker.get.correlation_id,
 		);
+		if (!stepSinceIdle_)
+			item.history_boundary = HistoryBoundary(rec.id, HistoryBoundaryKind.user);
 		return [TranslatedEvent(toJson(item), raw, epochMillisToAbsTime(rec.time.created))];
 	}
 
@@ -525,16 +545,17 @@ final class OpencodeHistoryTranslator
 		}
 
 		// Commit turn accounting only after the entire assistant record has validated.
+		stepSinceIdle_ = true;
 		++turnSteps_;
 		assistantText_ = assistantText;
-		if (!rec.tokens.isNull)
-		{
-			auto t = rec.tokens.get;
-			turnUsage_.input_tokens += cast(int)(t.input + t.cache.read + t.cache.write);
-			turnUsage_.output_tokens += cast(int)(t.output + t.reasoning);
-		}
+		const stepUsage = rec.tokens.isNull ? UsageInfo.init : opencodeStepUsage(rec.tokens.get);
+		turnUsage_.input_tokens += stepUsage.input_tokens;
+		turnUsage_.output_tokens += stepUsage.output_tokens;
 		if (!rec.cost.isNull)
 			turnCost_ += rec.cost.get;
+		if (!rec.time.completed.isNull && rec.error.isNull)
+			events ~= TranslatedEvent(toJson(TurnStopEvent(
+				model: rec.model.providerID ~ "/" ~ rec.model.id, usage: stepUsage, uuid: rec.id)), raw, ts);
 
 		return events;
 	}
@@ -607,11 +628,14 @@ final class OpencodeHistoryTranslator
 		}
 
 		// Clear accumulated totals only after the idle outcome has validated.
+		stepSinceIdle_ = false;
 		turnSteps_ = 0;
 		assistantText_ = null;
 		turnUsage_ = UsageInfo.init;
 		turnCost_ = 0.0;
-		return [TranslatedEvent(toJson(result), raw, ts)];
+		auto event = TranslatedEvent(toJson(result), raw, ts);
+		event.turnBoundary = HistoryBoundary("through:" ~ rec.id, HistoryBoundaryKind.agent_turn);
+		return [event];
 	}
 }
 
@@ -625,11 +649,24 @@ TranslatedEvent[] translateHistoryPage(string pageJson)
 /// Translate a sequence of projected message records from one or more pages.
 TranslatedEvent[] translateHistoryRecords(const JSONFragment[] records)
 {
-	auto translator = new OpencodeHistoryTranslator;
-	TranslatedEvent[] events;
-	foreach (ref rec; records)
-		events ~= translator.translateRecord(rec.json.idup);
-	return events;
+	return new OpencodeHistoryTranslator().translateRecords(records);
+}
+
+string[] opencodeStepFiles(const(char)[] raw)
+{
+	@JSONPartial static struct Step(Data) { @JSONRequired Data data; }
+	switch (readJsonDiscriminator(raw, "type"))
+	{
+	case "session.step.ended":
+		return jsonParse!(Step!StepEndedData)(raw).data.files;
+	case "session.step.failed":
+		return jsonParse!(Step!StepFailedData)(raw).data.files;
+	case "assistant":
+		auto snapshot = jsonParse!AssistantMessageRecord(raw).snapshot;
+		return !snapshot.isNull && snapshot.get.start.length ? snapshot.get.files : null;
+	default:
+		assert(false, "Expected OpenCode step event or assistant record");
+	}
 }
 
 string idleMessageId(const(char)[] raw)
@@ -663,6 +700,29 @@ Promise!string fetchLastRecordId(OpencodeHttpClient client, string sessionId)
 {
 	return client.requestJson!MessagePage("GET", "/api/session/" ~ sessionId ~ "/message?order=desc&limit=1")
 		.then((MessagePage page) => page.data.length ? readJsonDiscriminator(page.data[0].json, "id") : "");
+}
+
+Promise!bool fetchStepSinceIdle(OpencodeHttpClient client, string sessionId)
+{
+	import std.uri : encodeComponent;
+
+	Promise!bool fetchPage(string query)
+	{
+		auto path = "/api/session/" ~ sessionId ~ "/message?limit=200&" ~ query;
+		return client.requestJson!MessagePage("GET", path).then((MessagePage page) {
+			foreach (ref record; page.data)
+			{
+				auto type = readJsonDiscriminator(record.json, "type");
+				if (type == "assistant" || type == "idle")
+					return resolve(type == "assistant");
+			}
+			if (!page.data.length || !page.cursor.next.length)
+				return resolve(false);
+			return fetchPage("cursor=" ~ encodeComponent(page.cursor.next));
+		});
+	}
+
+	return fetchPage("order=desc");
 }
 
 /// Fetch the message listing in ascending order, following the native cursor.
@@ -701,18 +761,21 @@ Promise!(JSONFragment[]) fetchSessionRecords(OpencodeHttpClient client, string s
 	return result;
 }
 
-Promise!(TranslatedEvent[]) fetchSessionHistory(OpencodeHttpClient client, string sessionId,
+struct OpencodeReplay
+{
+	TranslatedEvent[] rows;
+	bool stepSinceIdle;
+}
+
+Promise!OpencodeReplay fetchSessionHistory(OpencodeHttpClient client, string sessionId,
 	int pageLimit = 200, bool child = false)
 {
 	return fetchSessionRecords(client, sessionId, pageLimit).then((JSONFragment[] records) {
 		auto translator = new OpencodeHistoryTranslator(child);
-		TranslatedEvent[] rows;
-		foreach (ref record; records)
-			rows ~= translator.translateRecord(record.json.idup);
-		return rows;
+		auto rows = translator.translateRecords(records);
+		return OpencodeReplay(rows, translator.stepSinceIdle);
 	});
 }
-
 
 package Promise!(ResourceDiscovery[]) fetchChildResources(OpencodeHttpClient client, string ownerId)
 {
@@ -763,7 +826,8 @@ version (unittest)
 	import std.algorithm.searching : canFind, startsWith;
 	import std.string : splitLines, strip;
 	import cydo.agent.drivers.opencode.events : InboxEnqueuedData, InboxUserPayload, OpencodeSessionFold;
-	import cydo.protocol : ItemDeltaEvent, translatedEventHead, translatedEventAs, UserMessageConsumedEvent;
+	import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ItemDeltaEvent,
+		translatedEventHead, translatedEventAs, UserMessageConsumedEvent;
 
 	package struct ProjectedItem
 	{
@@ -862,6 +926,172 @@ version (unittest)
 		return items;
 	}
 
+	private TranslatedEvent[] applyLiveBoundaries(const TranslatedEvent[] live)
+	{
+		import cydo.protocol : stampTurnBoundary;
+
+		auto rows = live.dup;
+		foreach (i, ref row; rows)
+		{
+			auto type = translatedEventHead(row.translated).type;
+			if (row.userBoundary.anchor.length)
+			{
+				assert(type == "user_message/consumed");
+				auto consumed = translatedEventAs!UserMessageConsumedEvent(row.translated);
+				bool found;
+				foreach_reverse (ref target; rows[0 .. i])
+				{
+					if (translatedEventHead(target.translated).type != "item/started")
+						continue;
+					auto item = translatedEventAs!ItemStartedEvent(target.translated);
+					if (item.item_type != "user_message" || item.uuid != consumed.uuid)
+						continue;
+					assert(!item.history_boundary.anchor.length);
+					item.history_boundary = row.userBoundary;
+					target.translated = toJson(item);
+					found = true;
+					break;
+				}
+				assert(found, consumed.uuid);
+				row.userBoundary = HistoryBoundary.init;
+			}
+			if (row.turnBoundary.anchor.length)
+			{
+				assert(type == "turn/result");
+				auto prefix = rows[0 .. i + 1];
+				stampTurnBoundary(prefix);
+			}
+		}
+		return rows;
+	}
+
+	// OpenCode echoes admitted prompts immediately and writes history at delivery.
+	// Normalize only the prompts whose recorded delivery crosses other rows.
+	private TranslatedEvent[] projectAtDelivery(const TranslatedEvent[] live, string[] deferred)
+	{
+		auto stamped = applyLiveBoundaries(live);
+		TranslatedEvent[string] echoes;
+		TranslatedEvent[] rows;
+		foreach (ref row; stamped)
+		{
+			auto type = translatedEventHead(row.translated).type;
+			if (type == "item/started")
+			{
+				auto item = translatedEventAs!ItemStartedEvent(row.translated);
+				if (item.item_type == "user_message" && deferred.canFind(item.uuid))
+				{
+					assert(item.uuid !in echoes);
+					echoes[item.uuid] = row;
+					continue;
+				}
+			}
+			if (type == "user_message/consumed")
+			{
+				auto consumed = translatedEventAs!UserMessageConsumedEvent(row.translated);
+				if (deferred.canFind(consumed.uuid))
+				{
+					rows ~= echoes[consumed.uuid];
+					echoes.remove(consumed.uuid);
+				}
+			}
+			rows ~= row;
+		}
+		assert(echoes.length == 0);
+		return rows;
+	}
+
+	private ItemStartedEvent userRow(const TranslatedEvent[] rows, string uuid)
+	{
+		foreach (ref row; rows)
+			if (translatedEventHead(row.translated).type == "item/started")
+			{
+				auto item = translatedEventAs!ItemStartedEvent(row.translated);
+				if (item.item_type == "user_message" && item.uuid == uuid)
+					return item;
+			}
+		assert(false, "Missing user row " ~ uuid);
+	}
+
+	private struct ProjectedBoundary
+	{
+		string type, uuid;
+		HistoryBoundary boundary;
+		string model;
+		UsageInfo usage;
+	}
+
+	private ProjectedBoundary[] projectBoundaries(const TranslatedEvent[] rows)
+	{
+		import cydo.protocol : TurnStopEvent;
+
+		ProjectedBoundary[] result;
+		foreach (ref row; rows)
+		{
+			assert(!row.turnBoundary.anchor.length && !row.userBoundary.anchor.length);
+			auto type = translatedEventHead(row.translated).type;
+			if (type == "turn/stop")
+			{
+				auto stop = translatedEventAs!TurnStopEvent(row.translated);
+				if (!stop.is_sidechain && !stop.parent_tool_use_id.length)
+					result ~= ProjectedBoundary(type, stop.uuid, stop.history_boundary, stop.model, stop.usage);
+			}
+			else if (type == "item/started")
+			{
+				auto item = translatedEventAs!ItemStartedEvent(row.translated);
+				if (item.is_synthetic)
+					assert(!item.history_boundary.anchor.length);
+				else if (item.item_type == "user_message" && !item.is_meta && !item.pending
+					&& !item.is_sidechain && !item.parent_tool_use_id.length)
+					result ~= ProjectedBoundary(type, item.uuid, item.history_boundary);
+			}
+		}
+		return result;
+	}
+
+	private void assertReplayStops(const JSONFragment[] records, const TranslatedEvent[] rows)
+	{
+		ProjectedBoundary[] expected;
+		size_t turnStart;
+		foreach (ref raw; records)
+		{
+			auto fields = jsonParse!(JSONFragment[string])(raw.json);
+			auto type = jsonParse!string(fields["type"].json);
+			auto id = jsonParse!string(fields["id"].json);
+			if (type == "assistant")
+			{
+				auto assistant = jsonParse!AssistantMessageRecord(raw.json);
+				if (!assistant.time.completed.isNull && assistant.error.isNull)
+					expected ~= ProjectedBoundary("turn/stop", id);
+			}
+			else if (type == "idle")
+			{
+				if (expected.length > turnStart)
+					expected[$ - 1].boundary = HistoryBoundary("through:" ~ id, HistoryBoundaryKind.agent_turn);
+				turnStart = expected.length;
+			}
+		}
+		ProjectedBoundary[] actual;
+		foreach (ref projection; projectBoundaries(rows))
+			if (projection.type == "turn/stop")
+				actual ~= ProjectedBoundary(projection.type, projection.uuid, projection.boundary);
+		assert(actual == expected, toJson(actual) ~ " != " ~ toJson(expected));
+	}
+
+	private void assertWindowParity(const TranslatedEvent[] live, const TranslatedEvent[] replay,
+		string context, string[] deferred = null)
+	{
+		foreach (rows; [live, replay])
+			foreach (ref row; rows)
+				assert(row.raw.length && translatedEventHead(row.translated).type != "agent/unrecognized", row.translated);
+
+		auto stamped = projectAtDelivery(live, deferred);
+		auto items = projectAllItems(stamped);
+		foreach (ref item; items)
+			item.deltaText = null;
+		assert(items == projectAllItems(replay), context ~ " items");
+		assert(projectBoundaries(stamped) == projectBoundaries(replay), context ~ " boundaries");
+	}
+
 	/// Return non-empty lines after consuming the initial `server.connected` handshake frame,
 	/// mirroring `OpencodeEventSubscription`.
 	private string[] fixtureEventLines(string sseNdjson)
@@ -887,7 +1117,7 @@ version (unittest)
 	}
 }
 
-@("Live fold and history produce identical items, user rows, and tool_result metadata across all 10 fixtures")
+@("Live fold and history produce identical items, user rows, tool metadata, and boundaries")
 unittest
 {
 	import std.algorithm.searching : find;
@@ -910,6 +1140,8 @@ unittest
 		FixtureCase("steer-queue", import("opencode/steer-queue.sse.ndjson"), import("opencode/steer-queue.history.json")),
 		FixtureCase("interrupt", import("opencode/interrupt.sse.ndjson"), import("opencode/interrupt.history.json")),
 		FixtureCase("background-shell", import("opencode/background-shell.sse.ndjson"), import("opencode/background-shell.history.json")),
+		FixtureCase("git-write", import("opencode/git-write.sse.ndjson"), import("opencode/git-write.history.json")),
+		FixtureCase("git-failed-step", import("opencode/git-failed-step.sse.ndjson"), import("opencode/git-failed-step.history.json")),
 	];
 
 	foreach (ref tc; fixtures)
@@ -975,6 +1207,22 @@ unittest
 				assert(shell[0].resultIsError == (tc.name == "shell-exit"), tc.name);
 			}
 		}
+
+		assertReplayStops(jsonParse!MessagePage(tc.history).data, hist);
+		auto stamped = applyLiveBoundaries(live);
+		auto liveBoundaries = projectBoundaries(stamped);
+		auto replayBoundaries = projectBoundaries(hist);
+		if (tc.name == "steer-queue")
+		{
+			assert(userRow(stamped, "msg_fixture_sq_1").history_boundary ==
+				HistoryBoundary("msg_fixture_sq_1", HistoryBoundaryKind.user));
+			assert(!userRow(stamped, "msg_fixture_steer").history_boundary.anchor.length);
+			assert(!userRow(stamped, "msg_fixture_queue").history_boundary.anchor.length);
+
+			liveBoundaries = projectBoundaries(projectAtDelivery(live, ["msg_fixture_steer", "msg_fixture_queue"]));
+		}
+		assert(liveBoundaries == replayBoundaries, tc.name ~ " boundaries: "
+			~ toJson(liveBoundaries) ~ " != " ~ toJson(replayBoundaries));
 
 		// Verify is_replay is false live and true in history on every item/started.
 		foreach (ref ev; live)
@@ -1720,8 +1968,9 @@ unittest
 	Exception gotErr;
 
 	fetchSessionHistory(client, "ses_page", 200).then(
-		(TranslatedEvent[] evs) {
-			got = evs;
+		(OpencodeReplay replay) {
+			assert(!replay.stepSinceIdle);
+			got = replay.rows;
 			guard.cancel();
 			client.close();
 			server.close();
@@ -1786,7 +2035,7 @@ unittest
 	bool fulfilled, rejected;
 
 	fetchSessionHistory(client, "ses_close", 200).then(
-		(TranslatedEvent[]) { fulfilled = true; guard.cancel(); server.close(); },
+		(OpencodeReplay) { fulfilled = true; guard.cancel(); server.close(); },
 		(Exception) { rejected = true; guard.cancel(); server.close(); },
 	);
 
@@ -1828,6 +2077,7 @@ unittest
 		@JSONOptional string sessionID;
 		@JSONOptional string id;
 		@JSONOptional string inboxID;
+		@JSONOptional string to;
 		@JSONOptional JSONFragment info;
 	}
 	@JSONPartial static struct Shell
@@ -1844,7 +2094,7 @@ unittest
 	@JSONPartial static struct EchoEnvelope { InboxEnqueuedData data; }
 
 	static foreach (name; ["child-approve", "child-deny", "child-follow-up", "child-interrupt",
-		"child-nested", "child-owner-interrupt", "child-provider-failure", "child-instructions"])
+		"child-nested", "child-owner-interrupt", "child-provider-failure", "child-instructions", "child-revert", "child-restart"])
 	{{
 		string root;
 		string[] ids;
@@ -1852,7 +2102,11 @@ unittest
 		TranslatedEvent[][string] live;
 		string[string] shells;
 		string[string] delivered;
-		foreach (raw; fixtureEventLines(import("opencode/" ~ name ~ ".sse.ndjson")))
+		string revertTarget;
+		bool staged;
+		static if (name == "child-approve")
+			bool heldChecked;
+		void foldFrame(string raw)
 		{
 			auto frame = jsonParse!Envelope(raw);
 			auto id = frame.data.sessionID;
@@ -1890,80 +2144,514 @@ unittest
 			default:
 				break;
 			}
-			live[id] ~= folds[id].fold(raw);
+			auto rows = folds[id].fold(raw);
+			static if (name == "child-revert")
+				if (frame.type.startsWith("session.revert."))
+				{
+					assert(id != root && rows.length == 0, raw);
+					if (frame.type == "session.revert.staged")
+						staged = true;
+					if (frame.type == "session.revert.committed")
+					{
+						assert(staged && !revertTarget.length, raw);
+						revertTarget = frame.data.to;
+					}
+				}
+			live[id] ~= rows;
+			static if (name == "child-approve")
+				if (id != root && frame.type == "permission.asked" && !heldChecked)
+				{
+					auto held = jsonParse!MessagePage(import("opencode/child-approve.child-0.held.history.json")).data;
+					auto translator = new OpencodeHistoryTranslator(true);
+					auto replay = translator.translateRecords(held);
+					assert(recordType(held[$ - 1]) == "assistant");
+					auto assistant = jsonParse!AssistantMessageRecord(held[$ - 1].json);
+					assert(assistant.time.completed.isNull && assistant.error.isNull && translator.stepSinceIdle);
+					assert(!opencodeStepFiles(held[$ - 1].json).length);
+					assertReplayStops(held, replay);
+					assertWindowParity(live[id], replay, "child-approve held at shell permission");
+					heldChecked = true;
+				}
 		}
+
+		foreach (raw; fixtureEventLines(import("opencode/" ~ name ~ ".sse.ndjson")))
+			foldFrame(raw);
+		static if (name == "child-approve")
+			assert(heldChecked);
 
 		string[] pages = [import("opencode/" ~ name ~ ".history.json"),
 			import("opencode/" ~ name ~ ".child-0.history.json")];
 		static if (name == "child-nested")
 			pages ~= import("opencode/child-nested.child-0.child-0.history.json");
 		assert(ids.length == pages.length, name);
-		bool parentFollowup, userSteer;
-		foreach (i, id; ids)
+		static if (name == "child-revert")
 		{
-			auto translator = new OpencodeHistoryTranslator(id != root);
-			TranslatedEvent[] replay;
-			foreach (record; jsonParse!MessagePage(pages[i]).data)
-				replay ~= translator.translateRecord(record.json.idup);
+			auto rootBefore = jsonParse!MessagePage(import("opencode/child-revert.pre-revert.history.json")).data;
+			assert(rawRecords(jsonParse!MessagePage(pages[0]).data) == rawRecords(rootBefore));
+			auto childBefore = jsonParse!MessagePage(import("opencode/child-revert.child-0.pre-revert.history.json")).data;
+			assert(childBefore.length && recordType(childBefore[0]) == "user");
+			assert(revertTarget == recordId(childBefore[0]));
+			auto childAfter = jsonParse!MessagePage(pages[1]).data;
+			assert(childAfter.length == 0);
+			assert(new OpencodeHistoryTranslator(true).translateRecords(childAfter).length == 0);
+			auto listing = jsonParse!MessagePage(import("opencode/child-revert.children.json")).data;
+			assert(listing.length == 1 && recordId(listing[0]) == ids[1]);
+			assert(readJsonDiscriminator(listing[0].json, "parentID") == root);
+			pages[1] = import("opencode/child-revert.child-0.pre-revert.history.json");
+		}
 
-			foreach (events; [live[id], replay])
-				foreach (row; events)
-					assert(row.raw.length && translatedEventHead(row.translated).type != "agent/unrecognized", row.translated);
-
-			auto items = projectAllItems(live[id]);
-			foreach (ref item; items)
-			{
-				item.deltaText = null;
-				if (id == root)
-					item.correlationId = null;
-			}
-			auto replayItems = projectAllItems(replay);
-			assert(items.length && items == replayItems, name ~ ": " ~ id);
-			foreach (item; replayItems)
-				if (id != root && item.itemType == "user_message" && item.uuid.startsWith("msg_fixture_child_"))
-					assert(item.correlationId == "correlation_" ~ item.uuid, name);
-
-			static if (name == "child-approve")
-			if (id != root)
-				foreach (row; live[id])
-					if (translatedEventHead(row.translated).type == "user_message/consumed")
-					{
-						auto message = translatedEventAs!UserMessageConsumedEvent(row.translated);
-						if (message.uuid == "msg_fixture_child_steer")
-						{
-							assert(row.raw == delivered[message.uuid] && message.consumed_as == "steering");
-							userSteer = true;
-						}
-					}
-
-			static if (name == "child-follow-up")
-			if (id != root)
-			{
-				string[] parentIds;
-				foreach (row; live[id])
+		static if (name == "child-restart")
+		{
+			string rootBoundary;
+			foreach_reverse (ref row; live[root])
+				if (row.turnBoundary.anchor.length)
 				{
-					auto type = translatedEventHead(row.translated).type;
-					if (type == "item/started")
-					{
-						auto item = translatedEventAs!ItemStartedEvent(row.translated);
-						if (item.native_origin == "parent_agent")
-							parentIds ~= item.uuid;
-					}
-					if (type == "user_message/consumed")
-					{
-						auto message = translatedEventAs!UserMessageConsumedEvent(row.translated);
-						if (parentIds.length == 2 && message.uuid == parentIds[1])
+					rootBoundary = row.turnBoundary.anchor;
+					break;
+				}
+			assert(rootBoundary.startsWith("through:"));
+			auto childOpening = jsonParse!MessagePage(import("opencode/child-restart.child-0.opening.history.json")).data;
+			TranslatedEvent[][string] suffixes;
+			foreach (i, id; ids)
+			{
+				auto records = jsonParse!MessagePage(pages[i]).data;
+				size_t count = childOpening.length;
+				if (id == root)
+				{
+					count = 0;
+					foreach (j, ref record; records)
+						if (recordType(record) == "idle" && recordId(record) == rootBoundary["through:".length .. $])
 						{
-							assert(row.raw == delivered[message.uuid] && message.consumed_as == "steering");
-							parentFollowup = true;
+							count = j + 1;
+							break;
+						}
+				}
+				assert(count && count < records.length);
+				auto prefix = records[0 .. count];
+				if (id != root)
+					assert(rawRecords(prefix) == rawRecords(childOpening));
+
+				auto openingTranslator = new OpencodeHistoryTranslator(id != root);
+				auto opening = openingTranslator.translateRecords(prefix);
+				assertReplayStops(prefix, opening);
+				assertWindowParity(live[id], opening, "child-restart before restarting " ~ id);
+				auto finalRows = new OpencodeHistoryTranslator(id != root).translateRecords(records);
+				assertReplayStops(records, finalRows);
+				suffixes[id] = replaySuffix(finalRows, prefix, opening);
+
+				folds[id] = new OpencodeSessionFold(id, id != root);
+				folds[id].seedStepSinceIdle(openingTranslator.stepSinceIdle);
+				live[id] = null;
+			}
+			foreach (raw; fixtureEventLines(import("opencode/child-restart.restarted.sse.ndjson")))
+				foldFrame(raw);
+			foreach (id; ids)
+				assertWindowParity(live[id], suffixes[id], "child-restart after restarting " ~ id);
+		}
+		else
+		{
+			bool parentFollowup, userSteer;
+			foreach (i, id; ids)
+			{
+				auto translator = new OpencodeHistoryTranslator(id != root);
+				auto records = jsonParse!MessagePage(pages[i]).data;
+				auto replay = translator.translateRecords(records);
+				assertReplayStops(records, replay);
+				string[] deferred;
+				static if (name == "child-approve")
+					if (id != root)
+						deferred = ["msg_fixture_child_steer"];
+				static if (name == "child-follow-up")
+					if (id != root)
+					{
+						// The parent steers while the child's shell permission is pending.
+						// The live enqueue precedes the stop, but delivery and replay follow it.
+						foreach (record; records)
+							if (readJsonDiscriminator(record.json, "type") == "user")
+							{
+								auto user = jsonParse!UserMessageRecord(record.json);
+								if (user.text == `reply with "child steer arrived"`)
+									deferred ~= user.id;
+							}
+						assert(deferred.length == 1);
+					}
+				auto liveBoundaries = projectBoundaries(projectAtDelivery(live[id], deferred));
+				auto replayBoundaries = projectBoundaries(replay);
+				assert(liveBoundaries == replayBoundaries, name ~ ": " ~ id ~ " boundaries: "
+					~ toJson(liveBoundaries) ~ " != " ~ toJson(replayBoundaries));
+
+				foreach (events; [live[id], replay])
+					foreach (row; events)
+						assert(row.raw.length && translatedEventHead(row.translated).type != "agent/unrecognized", row.translated);
+
+				auto items = projectAllItems(live[id]);
+				foreach (ref item; items)
+				{
+					item.deltaText = null;
+					if (id == root)
+						item.correlationId = null;
+				}
+				auto replayItems = projectAllItems(replay);
+				assert(items.length && items == replayItems, name ~ ": " ~ id);
+				foreach (item; replayItems)
+					if (id != root && item.itemType == "user_message" && item.uuid.startsWith("msg_fixture_child_"))
+						assert(item.correlationId == "correlation_" ~ item.uuid, name);
+
+				static if (name == "child-approve")
+				if (id != root)
+					foreach (row; live[id])
+						if (translatedEventHead(row.translated).type == "user_message/consumed")
+						{
+							auto message = translatedEventAs!UserMessageConsumedEvent(row.translated);
+							if (message.uuid == "msg_fixture_child_steer")
+							{
+								assert(row.raw == delivered[message.uuid] && message.consumed_as == "steering");
+								userSteer = true;
+							}
+						}
+
+				static if (name == "child-follow-up")
+				if (id != root)
+				{
+					string[] parentIds;
+					foreach (row; live[id])
+					{
+						auto type = translatedEventHead(row.translated).type;
+						if (type == "item/started")
+						{
+							auto item = translatedEventAs!ItemStartedEvent(row.translated);
+							if (item.native_origin == "parent_agent")
+								parentIds ~= item.uuid;
+						}
+						if (type == "user_message/consumed")
+						{
+							auto message = translatedEventAs!UserMessageConsumedEvent(row.translated);
+							if (parentIds.length == 2 && message.uuid == parentIds[1])
+							{
+								assert(row.raw == delivered[message.uuid] && message.consumed_as == "steering");
+								parentFollowup = true;
+							}
 						}
 					}
 				}
 			}
+			static if (name == "child-follow-up")
+				assert(parentFollowup);
+			static if (name == "child-approve")
+				assert(userSteer);
 		}
-		static if (name == "child-follow-up")
-			assert(parentFollowup);
-		static if (name == "child-approve")
-			assert(userSteer);
 	}}
+}
+
+version (unittest)
+{
+	private string recordId(JSONFragment record) { return readJsonDiscriminator(record.json, "id"); }
+	private string recordType(JSONFragment record) { return readJsonDiscriminator(record.json, "type"); }
+
+	private string[] rawRecords(const JSONFragment[] records)
+	{
+		string[] raw;
+		foreach (ref record; records)
+			raw ~= record.json.idup;
+		return raw;
+	}
+
+	private TranslatedEvent[] replaySuffix(const TranslatedEvent[] rows, const JSONFragment[] prefix,
+		const TranslatedEvent[] opening)
+	{
+		auto prefixRaw = rawRecords(prefix);
+		size_t cut;
+		while (cut < rows.length && prefixRaw.canFind(rows[cut].raw))
+			++cut;
+		assert(projectAllItems(rows[0 .. cut]) == projectAllItems(opening));
+		assert(projectBoundaries(rows[0 .. cut]) == projectBoundaries(opening));
+		return rows[cut .. $].dup;
+	}
+
+	@JSONPartial private struct FixtureFrame
+	{
+		string type;
+		JSONFragment data;
+	}
+}
+
+@("OpenCode keeps root history boundaries across an in-place revert")
+unittest
+{
+	import cydo.agent.drivers.opencode.events : decodeSessionCreatedEvent;
+
+	auto frames = fixtureEventLines(import("opencode/fork-revert.sse.ndjson"));
+	auto root = decodeSessionCreatedEvent(frames[0]).data.sessionID;
+	auto fold = new OpencodeSessionFold(root);
+	TranslatedEvent[] before, after;
+	bool staged;
+	string target;
+	foreach (raw; frames)
+	{
+		auto frame = jsonParse!FixtureFrame(raw);
+		if (readJsonDiscriminator(frame.data.json, "sessionID") != root)
+			continue;
+		auto rows = fold.fold(raw);
+		switch (frame.type)
+		{
+		case "session.revert.staged":
+			assert(!staged && rows.length == 0, raw);
+			staged = true;
+			break;
+		case "session.revert.committed":
+			assert(staged && !target.length && rows.length == 0, raw);
+			target = readJsonDiscriminator(frame.data.json, "to");
+			break;
+		default:
+			if (!staged)
+				before ~= rows;
+			else if (target.length)
+				after ~= rows;
+			else
+				assert(rows.length == 0, raw);
+			break;
+		}
+	}
+
+	auto pre = jsonParse!MessagePage(import("opencode/fork-revert.pre-revert.history.json")).data;
+	auto fin = jsonParse!MessagePage(import("opencode/fork-revert.history.json")).data;
+	assert(target == "msg_fixture_fr_2");
+	size_t cut;
+	while (cut < pre.length && recordId(pre[cut]) != target)
+		++cut;
+	assert(cut > 0 && cut < pre.length && fin.length > cut);
+	assert(rawRecords(pre[0 .. cut]) == rawRecords(fin[0 .. cut]));
+	assert(recordId(fin[cut]) == "msg_fixture_fr_3");
+
+	auto translator = new OpencodeHistoryTranslator;
+	auto preRows = translator.translateRecords(pre);
+	assertReplayStops(pre, preRows);
+	assertWindowParity(before, preRows, "root before revert");
+
+	auto finRows = new OpencodeHistoryTranslator().translateRecords(fin);
+	assertReplayStops(fin, finRows);
+	auto prefix = new OpencodeHistoryTranslator().translateRecords(pre[0 .. cut]);
+	auto suffix = replaySuffix(finRows, fin[0 .. cut], prefix);
+	assertWindowParity(after, suffix, "root after revert");
+	assert(userRow(suffix, "msg_fixture_fr_3").history_boundary ==
+		HistoryBoundary("msg_fixture_fr_3", HistoryBoundaryKind.user));
+	assert(recordType(fin[$ - 1]) == "idle");
+	assert(projectBoundaries(suffix)[$ - 1].boundary ==
+		HistoryBoundary("through:" ~ recordId(fin[$ - 1]), HistoryBoundaryKind.agent_turn));
+}
+
+@("OpenCode forks replay their copied prefix and deliver a synthetic notice before the first prompt")
+unittest
+{
+	import cydo.agent.drivers.opencode.events : InboxResponse, decodeSessionCreatedEvent;
+
+	auto frames = fixtureEventLines(import("opencode/fork-revert.sse.ndjson"));
+	auto root = decodeSessionCreatedEvent(frames[0]).data.sessionID;
+	auto source = jsonParse!MessagePage(import("opencode/fork-revert.pre-revert.history.json")).data;
+	size_t firstTurn;
+	foreach (i, ref record; source)
+		if (recordType(record) == "idle")
+		{
+			firstTurn = i + 1;
+			break;
+		}
+	assert(firstTurn && firstTurn < source.length);
+	static foreach (label; ["first-user", "turn", "full"])
+	{{
+		enum path = "opencode/fork-revert.fork-" ~ label;
+		enum prompt = "msg_fixture_fr_fork_" ~ label;
+		auto id = recordId(jsonParse!FixtureFrame(import(path ~ ".json")).data);
+		size_t forks;
+		foreach (raw; frames)
+		{
+			auto frame = jsonParse!FixtureFrame(raw);
+			if (frame.type == "session.forked" && readJsonDiscriminator(frame.data.json, "sessionID") == id)
+			{
+				assert(readJsonDiscriminator(frame.data.json, "parentID") == root, raw);
+				++forks;
+			}
+		}
+		assert(forks == 1, label);
+
+		auto pre = jsonParse!MessagePage(import(path ~ ".opening.history.json")).data;
+		static if (label == "first-user")
+			assert(pre.length == 0);
+		else
+		{
+			const length = label == "turn" ? firstTurn : source.length;
+			assert(pre.length == length);
+			foreach (i, ref record; pre)
+			{
+				auto copied = jsonParse!(JSONFragment[string])(record.json);
+				auto original = jsonParse!(JSONFragment[string])(source[i].json);
+				// OpenCode assigns new record IDs to the copied prefix.
+				copied.remove("id");
+				original.remove("id");
+				assert(copied == original, label ~ ": fork prefix differs from source record " ~ i.to!string);
+			}
+		}
+		auto translator = new OpencodeHistoryTranslator;
+		auto opening = translator.translateRecords(pre);
+		auto inbox = jsonParse!InboxResponse(import(path ~ ".opening.inbox.json")).data;
+		assert(inbox.length == 1 && recordType(inbox[0]) == "synthetic");
+		auto notice = recordId(inbox[0]);
+		auto fold = new OpencodeSessionFold(id);
+		fold.seedStepSinceIdle(translator.stepSinceIdle);
+		fold.seedInbox(inbox);
+		TranslatedEvent[] live;
+		foreach (raw; fixtureEventLines(import(path ~ ".sse.ndjson")))
+		{
+			auto frame = jsonParse!FixtureFrame(raw);
+			if (readJsonDiscriminator(frame.data.json, "sessionID") == id)
+				live ~= fold.fold(raw);
+		}
+
+		auto fin = jsonParse!MessagePage(import(path ~ ".history.json")).data;
+		assert(fin.length >= pre.length + 2 && rawRecords(fin[0 .. pre.length]) == rawRecords(pre));
+		auto replay = new OpencodeHistoryTranslator().translateRecords(fin);
+		assertReplayStops(fin, replay);
+		auto suffix = replaySuffix(replay, pre, opening);
+		assertWindowParity(live, suffix, label, [prompt]);
+		assert(recordId(fin[pre.length]) == notice && recordId(fin[pre.length + 1]) == prompt);
+		foreach (rows; [applyLiveBoundaries(live), suffix])
+		{
+			auto synthetic = userRow(rows, notice);
+			assert(synthetic.is_synthetic && !synthetic.history_boundary.anchor.length);
+			assert(userRow(rows, prompt).history_boundary == HistoryBoundary(prompt, HistoryBoundaryKind.user));
+		}
+		size_t consumed;
+		foreach (ref row; live)
+			if (translatedEventHead(row.translated).type == "user_message/consumed")
+			{
+				auto event = translatedEventAs!UserMessageConsumedEvent(row.translated);
+				if (event.uuid == prompt)
+				{
+					assert(event.consumed_as == "steering");
+					++consumed;
+				}
+			}
+		assert(consumed == 1);
+		static if (label == "first-user")
+			assert(pre.length == 0);
+		else
+		{
+			assert(pre.length && recordType(pre[$ - 1]) == "idle");
+			assert(projectBoundaries(opening)[$ - 1].boundary ==
+				HistoryBoundary("through:" ~ recordId(pre[$ - 1]), HistoryBoundaryKind.agent_turn));
+		}
+	}}
+}
+
+@("OpenCode extracts the written path from live steps and replay snapshots")
+unittest
+{
+	auto history = jsonParse!MessagePage(import("opencode/git-write.history.json")).data;
+	string writeStep;
+	foreach (ref record; history)
+	{
+		if (recordType(record) != "assistant")
+			continue;
+		auto fields = jsonParse!(JSONFragment[string])(record.json);
+		foreach (part; jsonParse!(JSONFragment[])(fields["content"].json))
+			if (recordType(part) == "tool" && readJsonDiscriminator(part.json, "name") == "write")
+			{
+				assert(!writeStep.length);
+				writeStep = recordId(record);
+				assert(opencodeStepFiles(record.json.idup) == ["written.txt"]);
+			}
+	}
+	assert(writeStep.length);
+
+	size_t matched;
+	foreach (raw; fixtureEventLines(import("opencode/git-write.sse.ndjson")))
+	{
+		auto frame = jsonParse!FixtureFrame(raw);
+		if (frame.type == "session.step.ended" &&
+			readJsonDiscriminator(frame.data.json, "assistantMessageID") == writeStep)
+		{
+			assert(opencodeStepFiles(raw) == ["written.txt"]);
+			++matched;
+		}
+	}
+	assert(matched == 1);
+
+	auto noGit = jsonParse!MessagePage(import("opencode/text.history.json")).data;
+	assert(recordType(noGit[1]) == "assistant");
+	assert(opencodeStepFiles(noGit[1].json.idup).length == 0);
+}
+
+@("OpenCode retains file snapshots for an interrupted Git step")
+unittest
+{
+	auto history = jsonParse!MessagePage(import("opencode/git-failed-step.history.json")).data;
+	string assistantId;
+	foreach (ref record; history)
+		if (recordType(record) == "assistant")
+		{
+			assert(!assistantId.length);
+			auto assistant = jsonParse!AssistantMessageRecord(record.json);
+			assert(!assistant.error.isNull);
+			assistantId = assistant.id;
+			assert(opencodeStepFiles(record.json) == ["written.txt"]);
+		}
+	assert(assistantId.length);
+
+	size_t failedSteps;
+	foreach (raw; fixtureEventLines(import("opencode/git-failed-step.sse.ndjson")))
+	{
+		auto frame = jsonParse!FixtureFrame(raw);
+		if (frame.type == "session.step.failed")
+		{
+			assert(readJsonDiscriminator(frame.data.json, "assistantMessageID") == assistantId);
+			assert(opencodeStepFiles(raw) == ["written.txt"]);
+			++failedSteps;
+		}
+	}
+	assert(failedSteps == 1);
+}
+
+@("OpenCode shutdown interruption leaves its last completed step without a turn boundary")
+unittest
+{
+	auto lines = fixtureEventLines(import("opencode/text.sse.ndjson"));
+	auto fold = new OpencodeSessionFold("fixture");
+	TranslatedEvent[] live;
+	foreach (raw; lines[0 .. $ - 1])
+		live ~= fold.fold(raw);
+	auto terminal = jsonParse!FixtureFrame(lines[$ - 1]);
+	assert(terminal.type == "session.execution.succeeded");
+	auto id = readJsonDiscriminator(terminal.data.json, "sessionID");
+	auto raw = `{"id":"evt_shutdown","created":1797367359000,"type":"session.execution.interrupted",`
+		~ `"durable":{"aggregateID":` ~ toJson(id) ~ `,"seq":99,"version":1},"data":{"sessionID":`
+		~ toJson(id) ~ `,"reason":"shutdown"}}`;
+	auto ended = fold.fold(raw);
+	assert(ended.length == 1 && translatedEventHead(ended[0].translated).type == "turn/result");
+	assert(!ended[0].turnBoundary.anchor.length);
+
+	auto records = jsonParse!MessagePage(import("opencode/text.history.json")).data;
+	assert(recordType(records[$ - 1]) == "idle");
+	auto translator = new OpencodeHistoryTranslator;
+	auto replay = translator.translateRecords(records[0 .. $ - 1]);
+	assert(translator.stepSinceIdle);
+	assertReplayStops(records[0 .. $ - 1], replay);
+	assertWindowParity(live ~ ended, replay, "shutdown");
+
+	auto reopen = new OpencodeSessionFold("fixture");
+	reopen.seedStepSinceIdle(translator.stepSinceIdle);
+	// Reuse the recorded opening inbox frames as a new sequence on the resumed fold.
+	foreach (line; lines)
+	{
+		auto type = readJsonDiscriminator(line, "type");
+		if (type == "session.inbox.enqueued" || type == "session.execution.started")
+			reopen.fold(line);
+		else if (type == "session.inbox.delivered")
+		{
+			auto consumed = reopen.fold(line);
+			assert(consumed.length == 1 &&
+				translatedEventHead(consumed[0].translated).type == "user_message/consumed");
+			assert(!consumed[0].userBoundary.anchor.length);
+			return;
+		}
+	}
+	assert(false, "Fixture must deliver its recorded user prompt");
 }
