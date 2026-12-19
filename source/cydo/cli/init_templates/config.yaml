@@ -767,7 +767,8 @@ workspaces: {}
 ##
 ## An `agents:` entry can name a pool of configured agents. Use the pool name
 ## in `default_agent`, in a task type's `agent:`, or when selecting an agent
-## for a new task. CyDo chooses a member at the task's first session start.
+## for a new task. CyDo chooses a member when the first message is sent,
+## or when a sub-task or successor is created.
 ## The task keeps that member for subsequent sessions.
 ## Set hidden: true alongside pool: to hide the pool from agent pickers.
 ## A hidden pool can still be selected by a task type's agent field.

@@ -39,6 +39,7 @@ struct OutboxHost
 	void delegate(void delegate()) nextTick;
 	string delegate(int tid) refusal;
 	TaskSessionRunner delegate() runner;
+	void delegate(int tid) bindTaskAgent;
 	void delegate(int tid) materialize;
 	void delegate(int tid) resumeGranted;
 	SubmissionOutcome delegate(int tid, scope void delegate()) prepareLaunchPrompt;
@@ -390,7 +391,9 @@ final class Outbox
 		const resume = task.firstSubmissionAccepted;
 		try
 		{
-			if (resume && !task.agentSessionId.length)
+			if (!resume)
+				host.bindTaskAgent(tid);
+			else if (!task.agentSessionId.length)
 				throw new Exception("This task has no saved session to resume");
 			host.runner().preflightRetryableTaskLaunch(tid);
 			if (!resume)

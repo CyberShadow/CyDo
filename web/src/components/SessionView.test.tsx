@@ -2432,11 +2432,11 @@ describe("existing task details", () => {
       roots.render(
         session(
           {
-            status: "completed",
+            status: pool ? "pending" : "completed",
             agentName: current.name,
             configuredDriver: "claude",
             agentBound: !pool,
-            firstSubmissionAccepted: true,
+            firstSubmissionAccepted: !pool,
           },
           false,
           undefined,

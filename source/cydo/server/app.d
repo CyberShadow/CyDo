@@ -77,7 +77,7 @@ import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
 import cydo.workflow.tasks.mutations : MutationReplySocket, TaskMutationService, TaskMutationServiceHost;
 import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
-import cydo.domain.agents.pool_selection : MemberFacts;
+import cydo.server.task_agent_binding : bindPoolTaskAgent = bindTaskAgent;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
@@ -98,7 +98,7 @@ import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, re
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : CydoMeta, TaskStateMessage;
 import cydo.protocol : KillScope;
-import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, GitCommitSubjectsRequest, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, ImportUnavailableReason;
+import cydo.protocol : WsRequestType, WsMessage, GitCommitSubjectsRequest, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, ImportUnavailableReason;
 import cydo.server.attention_feed : publishTaskAttention;
 import cydo.protocol : ProjectInfo, RawHistorySource, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -123,7 +123,7 @@ import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDir
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, TaskTypeDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	formatCompactSingletonToolSummary, PromptTemplate, parsePromptTemplateText,
-	isInteractive, resolveAgent, resolveModelClass;
+	isInteractive, resolveAgent;
 import cydo.foundation.system.framing : validateTemplateSource;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	wrapKnownSystemMessage,
@@ -249,7 +249,7 @@ class App
 		));
 		outbox = new Outbox(OutboxHost(&persistence, &clientHub.broadcast,
 			&reportOutboxDiagnostic, tid => tid in tasks, cb => onNextTick(socketManager, cb),
-			&outboxDrainRefusal, () => taskSessionRunner, &materializePendingTask, tid => sessionSteering.onResumeGranted(tid),
+			&outboxDrainRefusal, () => taskSessionRunner, &bindTaskAgent, &materializePendingTask, tid => sessionSteering.onResumeGranted(tid),
 			&prepareTaskLaunchPrompt, td => taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint),
 			() => taskPrompts,
 			(tid, target, claim, content, broadcast, meta, itemId, isContextBootstrap, accepted, releaseSessionStart) =>
@@ -640,6 +640,7 @@ class App
 			taskSessionRunner: () => taskSessionRunner,
 			liveToolCalls: liveToolCalls,
 			taskAgent: tid => taskAgent(tid),
+			bindTaskAgent: &bindTaskAgent,
 			activateRunningTurn: tid => activateRunningTurn(tid, false),
 			isSingletonTask: &taskCreation.isSingletonTask,
 			persistYieldGatesNagged: &persistence.setYieldGatesNagged,
@@ -893,7 +894,6 @@ class App
 			mcpSocketPath: () => transport.mcpSocketPath,
 			agentForTask: &agentForTask,
 			taskAgent: &taskAgent,
-			allocatePoolMember: &allocatePoolMember,
 			setAgentSessionId: (int tid, string agentSessionId) {
 				persistence.setAgentSessionId(tid, agentSessionId);
 				taskList.broadcastTaskUpdate(tid);
@@ -1844,7 +1844,7 @@ class App
 			// TaskSessionRunner already owns a failed launch and its diagnostic.
 			if (cast(TaskAgentUnavailable) e)
 			{
-				if (failed.agentBound || taskAlive(tid))
+				if (failed.agentBound || sessionForTask(tid) !is null)
 					reportUnavailableTaskAgent(tid, "Failed to submit initial message", e.msg);
 			}
 			else if (!cast(SessionSubmissionCancelled) e && failed.status != TaskStatus.failed
@@ -1864,6 +1864,13 @@ class App
 
 		auto td = &tasks[tid];
 		auto textContent = extractContentText(blocks);
+		try
+			bindTaskAgent(tid);
+		catch (Exception e)
+		{
+			rejectInitialSubmission(e);
+			return resolve(SubmissionOutcome(e));
+		}
 		auto prepared = outbox.prepareUserPrompt(td, blocks, textContent);
 		if (prepared.outcome.rejection !is null)
 		{
@@ -3064,53 +3071,10 @@ class App
 		return taskAgent(&tasks[tid]);
 	}
 
-	package(cydo.server) void allocatePoolMember(int tid)
+	package(cydo.server) void bindTaskAgent(int tid)
 	{
-		import std.algorithm : canFind;
-		import std.conv : to;
-		import std.datetime : Clock;
-		import std.algorithm : filter;
-		import std.array : array;
-		import cydo.domain.usage.model_keys : appliesTo, usageModelKey;
-		import cydo.protocol : PoolStrategy;
-
-		auto td = &tasks[tid];
-		const nowUnix = Clock.currTime.toUnixTime;
-		assert(taskAgent(td).name.state == TaskAgentState.unallocatedPool);
-		auto pool = config.agents.pools[td.agentName].pool;
-		Nullable!long[string] lastUsedStdTime;
-		if (pool.strategy != PoolStrategy.round_robin)
-			foreach (ref task; tasks)
-			{
-				auto previous = &lastUsedStdTime.require(task.agentName);
-				if (previous.isNull || previous.get < task.lastActive)
-					*previous = task.lastActive;
-			}
-		auto member = runtimeState.poolAllocator.allocate(td.agentName, (string name) {
-			MemberFacts facts;
-			facts.member = name;
-			facts.lastUsedStdTime = lastUsedStdTime.get(name, Nullable!long.init);
-			if (pool.strategy == PoolStrategy.score)
-			{
-				auto agent = runtimeState.tryAgentByName(name);
-				facts.driver = agent.driver.to!string;
-				auto def = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
-				auto definition = def is null ? TaskTypeDef.init : *def;
-				facts.modelClass = td.overrides.model_class.isNull
-					? resolveModelClass(definition.model_class, td.workspace, name)
-					: td.overrides.model_class.get;
-				facts.model = TaskSessionRunner.launchModelSpec(td.workspace, name, agent, def, td.overrides).model;
-				auto modelKey = usageModelKey(agent.driver, facts.model);
-				facts.rows = planUsageService.rowsFor(name, nowUnix)
-					.filter!(usage => appliesTo(usage.row, modelKey)).array;
-			}
-			return facts;
-		}, nowUnix);
-		persistence.setAgentName(tid, member);
-		td.agentName = member;
-		configureHistoryDriver(*td);
-		touchAndPersistLastActive(tid);
-		taskList.broadcastTaskUpdate(tid);
+		bindPoolTaskAgent(&tasks[tid], tasks, runtimeState, taskTypeCatalog, planUsageService,
+			persistence, id => sessionForTask(id) !is null, &configureHistoryDriver, &touchAndPersistLastActive, &taskList.broadcastTaskUpdate);
 	}
 
 	package(cydo.server) Agent agentForTask(int tid)

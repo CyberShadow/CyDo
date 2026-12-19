@@ -81,6 +81,8 @@ import { SessionConfig } from "./SessionConfig";
 import {
   AgentPicker,
   canReplaceUnavailableAgent,
+  canSelectTaskPool,
+  type PoolSelectionTask,
   pickerAgents,
   taskAgentChoices,
 } from "./AgentPicker";
@@ -518,6 +520,7 @@ function SessionViewInner({
   );
 
   const agentBound = task.agentBound;
+  const allowPool = canSelectTaskPool(task);
   const agentIsPool = Boolean(settingsAgent?.pool_members.length);
   const boundPoolName = agentIsPool && agentBound;
   const recoverAgent = canReplaceUnavailableAgent(settingsAgent, agentBound);
@@ -530,13 +533,13 @@ function SessionViewInner({
       taskAgentChoices(
         settingsAgents ?? [],
         task.driver,
-        agentBound,
+        allowPool,
         recoverAgent,
       ).filter(({ name }) => settingsAllowedAgents?.includes(name)),
     [
       settingsAgents,
       task.driver,
-      agentBound,
+      allowPool,
       recoverAgent,
       settingsAllowedAgents,
     ],
@@ -1810,8 +1813,7 @@ interface DraftSessionViewProps {
   draftView: DraftView;
   unresolvedProjectMessage?: string;
   taskDriver?: TaskState["driver"];
-  agentBound?: boolean;
-  firstSubmissionAccepted?: boolean;
+  savedTask?: PoolSelectionTask;
   savedAgentName?: string;
   savedTypeRetainedAgents?: readonly string[];
   savedTypeAllowedAgents?: readonly string[];
@@ -1844,8 +1846,7 @@ export function DraftSessionView({
   draftView,
   unresolvedProjectMessage,
   taskDriver,
-  agentBound = false,
-  firstSubmissionAccepted = false,
+  savedTask,
   savedAgentName,
   savedTypeRetainedAgents,
   savedTypeAllowedAgents,
@@ -1954,6 +1955,11 @@ export function DraftSessionView({
     };
   }, [disabled, isOverlayOpen]);
 
+  const { agentBound = false, firstSubmissionAccepted = false } =
+    savedTask ?? {};
+  const allowPool =
+    draftView.remoteTid === null ||
+    (savedTask !== undefined && canSelectTaskPool(savedTask));
   const agentName = draftView.agent;
   const agent = agents.find((entry) => entry.name === agentName);
   const savedAgent = agents.find(({ name }) => name === savedAgentName);
@@ -1967,15 +1973,17 @@ export function DraftSessionView({
       ? savedTypeAllowedAgents
       : entryPoint?.allowed_agents;
   const availableAgents = policyReady
-    ? (draftView.usesStoppedSelection || agentBound
-        ? taskAgentChoices(
-            agents,
-            taskDriver,
-            agentBound,
-            savedAgentName !== undefined &&
-              canReplaceUnavailableAgent(savedAgent, agentBound),
-          )
-        : agents
+    ? taskAgentChoices(
+        agents,
+        taskDriver,
+        allowPool,
+        !(
+          draftView.usesStoppedSelection ||
+          agentBound ||
+          firstSubmissionAccepted
+        ) ||
+          (savedAgentName !== undefined &&
+            canReplaceUnavailableAgent(savedAgent, agentBound)),
       ).filter(({ name }) => allowedAgents?.includes(name))
     : [];
   const agentChoices = pickerAgents(availableAgents);

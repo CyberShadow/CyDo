@@ -1706,6 +1706,7 @@ enum WsRequestType : string
 	set_entry_point = "set_entry_point",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
+	@WireSemantics("A pool may be selected only on an unstarted draft. An accepted task requires a concrete agent even when it has no native session history.")
 	set_agent_name = "set_agent_name",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
@@ -1897,6 +1898,7 @@ unittest
 }
 
 @WireSemantics("Uses send admission without requiring a history subscription. Effectively paused tasks return paused and archived or archiving tasks return archived. On success, atomically queues the item, moves the listed images, replaces the composer and increments its revision. Blank text without images returns validation.")
+@WireSemantics("On the first launch from a pool draft, the outbox binds a concrete member and broadcasts its agent_name in task_updated before launch preflight and before the first alive update. If binding fails, the sealed item returns to the composer with the error and the task retains the pool name.")
 @JSONPartial struct SealDraftRequest
 {
 	@JSONRequired string type = "seal_draft";
@@ -2183,6 +2185,7 @@ struct TaskListEntry
 	TaskStatus status;
 	string task_type;
 	string entry_point;
+	@WireSemantics("The stored agent name. A draft can name a pool until its first message binds a member. A sub-task or successor binds its member before framing its first prompt.")
 	string agent_name;
 	Nullable!string driver;
 	Nullable!string runtime_driver;

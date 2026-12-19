@@ -1943,12 +1943,15 @@ unittest
 		&& !fixture.app.taskAlive(failedTid));
 }
 
-unittest // Request creates a steward singleton and renders its name and domain via prompts/steward.md.
+@("Request frames a steward singleton and rejects a retry when its closing agent becomes a pool")
+unittest
 {
 	import std.algorithm : canFind;
 	import std.file : mkdirRecurse, write;
 	import std.path : buildPath, dirName;
 	import cydo.domain.task_types.definition : packagedTaskTypesPath;
+	import cydo.protocol : PoolStrategy;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
 
 	auto scratch = TestDir("steward-request-startup");
 	auto root = scratch.path;
@@ -2016,4 +2019,46 @@ unittest // Request creates a steward singleton and renders its name and domain 
 	auto firstMessage = extractContentText(fixture.session.contents[0]);
 	assert(firstMessage.canFind("You are this project's `docs_steward` steward."), firstMessage);
 	assert(firstMessage.canFind("User-facing documentation."), firstMessage);
+
+	fixture.session.reject(0, "First submission refused");
+	drainNextTicks();
+	assert(results.length == 1 && results[0].isError && results[0].text.canFind("First submission refused"));
+	assert(steward.status == TaskStatus.failed && !steward.firstSubmissionAccepted);
+
+	auto closing = new Promise!ProcessState;
+	steward.installProcessQueue(new TaskProcessQueue((ProcessState state) {
+		assert(state == ProcessState.Dead);
+		fixture.session.end(EndMode.finishTurn);
+		return closing;
+	}, ProcessState.Alive));
+	steward.processQueue.requestDead().ignoreResult();
+	drainNextTicks();
+	assert(steward.processQueue.deadPending && fixture.session.inputClosed && app.taskAlive(stewardTid));
+	auto updatedLaunch = steward.copyLaunch();
+	updatedLaunch.nativeHistoryProfile.root = root;
+	steward.installLaunch(updatedLaunch);
+
+	// Publish a reload candidate that replaces the closing session's configured agent with a pool.
+	auto config = app.runtimeState.testConfig;
+	config.agents["a"] = config.agents["claude"];
+	config.agents["b"] = config.agents["claude"];
+	config.agents.remove("claude");
+	config.agents.pools["claude"] = AgentPoolConfig(null, PoolSpec(["a", "b"], PoolStrategy.round_robin));
+	auto prepared = app.runtimeState.preparePools(config);
+	app.runtimeState.testConfig = config;
+	app.runtimeState.poolAllocator.commit(prepared);
+
+	app.workflowTools.dispatchTool("Request", caller.to!string, "steward-retry",
+		JSONFragment(`{"to":"docs_steward","message":"Review docs"}`), new ToolCallCancellation)
+		.then((McpResult r) { results ~= r; }).ignoreResult();
+	drainNextTicks();
+
+	assert(results.length == 2 && results[1].isError
+		&& results[1].text.canFind("Restore the original agent under this name"));
+	assert(steward.agentName == "claude" && steward.status == TaskStatus.failed
+		&& steward.processQueue.deadPending && fixture.session.sendCalls == 1);
+	assert(app.persistence.loadTasks().length == 2);
+	assert(app.runtimeState.poolAllocator.allocate("claude", null, 0) == "a");
+	closing.fulfill(ProcessState.Dead);
+	drainNextTicks();
 }

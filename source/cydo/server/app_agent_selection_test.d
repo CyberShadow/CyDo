@@ -107,7 +107,7 @@ import cydo.agent.session : InputState, ResourceSessionCallbacks, AbortedToolCal
 	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
-import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, agentLimitsConfigured;
+import cydo.runtime.config : AgentConfig, AgentDriver, AgentPoolConfig, CydoConfig, ModelSpec, PoolSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, agentLimitsConfigured;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
 import cydo.server.config_resolution : loadRuntimeConfig;
@@ -1165,7 +1165,7 @@ unittest // A native session cannot switch to a pool. A draft can, without selec
 	configureTestPool(fixture, PoolStrategy.round_robin);
 	auto request = fixture.changeAgent("pool");
 	fixture.send(request);
-	fixture.assertRejected(request, ["Pick a concrete agent", "history"], "agent");
+	fixture.assertRejected(request, ["Pick a concrete agent", "first message"], "agent");
 
 	// A reload can reinterpret the stored name of a task with native history.
 	fixture.task.agentName = "pool";
@@ -1175,7 +1175,7 @@ unittest // A native session cannot switch to a pool. A draft can, without selec
 	assert(fixture.base.socket.sent.length == 1);
 	auto rejection = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
 	assertTaskWriteResult(fixture.base.socket.sent[0], request,
-		"Pick a concrete agent; this task's history lives in one profile.");
+		"Pick a concrete agent; a pool assigns an agent when a draft's first message is sent.");
 	assert(rejection.error_field == "agent");
 	fixture.task.agentName = "claude";
 	fixture.app.persistence.setAgentName(fixture.tid, "claude");
@@ -1469,6 +1469,7 @@ EOS");
 
 	fixture.task.agentSessionId = null;
 	fixture.task.status = TaskStatus.pending;
+	fixture.task.firstSubmissionAccepted = false;
 	{
 		TaskOverrides updatedOverrides = fixture.task.overrides;
 		updatedOverrides.model_class = "invalid-for-target";
@@ -1518,7 +1519,7 @@ EOS");
 	assert(fixture.base.socket.sent.length == 1);
 	auto settings = jsonParse!TaskSettingsMessage(fixture.base.socket.sent[0]);
 	assert(settings.agent_name == "pool" && settings.defaults.model.length == 0);
-	app.allocatePoolMember(tid);
+	app.bindTaskAgent(tid);
 	assert(app.persistence.loadTasks()[1].agentName == "claude");
 	assert(fixture.base.socket.sent.length == 2);
 	auto allocated = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[1]).task;
@@ -1556,14 +1557,139 @@ unittest // Pool LRU uses the newest task touch per member, including directly s
 		auto first = app.createTask("local", scratch.path, "pool");
 		auto second = app.createTask("local", scratch.path, "pool");
 		app.tasks[first].lastActive = 0;
-		app.allocatePoolMember(first);
-		app.allocatePoolMember(second);
+		app.bindTaskAgent(first);
+		app.bindTaskAgent(second);
 		auto rows = app.persistence.loadTasks();
 		auto expected = hasPriorUse ? ["target", "claude"] : ["claude", "target"];
 		assert(rows[$ - 2].tid == first && rows[$ - 2].agentName == expected[0]);
 		assert(rows[$ - 2].lastActive == app.tasks[first].lastActive && rows[$ - 2].lastActive > 0);
 		assert(rows[$ - 1].tid == second && rows[$ - 1].agentName == expected[1]);
 	}
+}
+
+private class DeveloperPromptTestAgent : CodexAgent
+{
+	override @property bool supportsDeveloperPrompt() { return true; }
+	override string executableName(string[string] env) { return "/bin/sh"; }
+}
+
+private void configurePoolSubmission(GatedSubmissionFixture fixture, string root, PoolSpec pool)
+{
+	configureUnavailableAgentTaskType(fixture, root);
+	auto app = fixture.app;
+	app.runtimeState.testConfig.agents["developer-prompt"] = app.runtimeState.testConfig.agents["test"];
+	app.runtimeState.testAgentsByName["developer-prompt"] = new DeveloperPromptTestAgent;
+	app.runtimeState.testConfig.agents.pools["pool"] = AgentPoolConfig(null, pool);
+	auto prepared = app.runtimeState.preparePools(app.runtimeState.testConfig);
+	app.runtimeState.poolAllocator.commit(prepared);
+	auto task = fixture.tid in app.tasks;
+	task.agentName = "pool";
+	task.status = TaskStatus.pending;
+	task.firstSubmissionAccepted = false;
+	task.description = null;
+	app.persistence.setAgentName(task.tid, task.agentName);
+	app.persistence.setStatus(task.tid, cast(string) task.status);
+	auto runner = new GatedSubmissionRunner(app, fixture.session, true, TaskSessionRunnerHost(
+		persistResultText: &app.persistence.setResultText,
+		appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
+		recordChildTerminal: &app.workflowTools.recordChildTerminal,
+	));
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid), ProcessState.Dead));
+	app.taskSessionRunner = runner;
+}
+
+@("Sealing a pool draft persists and publishes its leaf before launch preflight")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	configurePoolSubmission(fixture, scratch.path, PoolSpec(["developer-prompt", "test"], PoolStrategy.round_robin));
+	auto app = fixture.app;
+	auto task = fixture.tid in app.tasks;
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	size_t preflights;
+	runner.onPreflight = (int tid) {
+		assert(tid == task.tid && task.agentName == "developer-prompt");
+		assert(app.persistence.loadTasks()[0].agentName == "developer-prompt");
+		size_t leafPublications;
+		foreach (payload; fixture.socket.sent)
+			if (jsonParse!TestPublicationProbe(payload).type == "task_updated")
+			{
+				auto update = jsonParse!TaskUpdatedMessage(payload).task;
+				if (update.tid == tid && update.agent_name == "developer-prompt" && !update.alive)
+					++leafPublications;
+			}
+		assert(leafPublications == (preflights == 0 ? 1 : 0));
+		++preflights;
+		throw new Exception("Controlled preflight refusal");
+	};
+
+	foreach (nonce; ["00000000-0000-4000-8000-000000000086", "00000000-0000-4000-8000-000000000087"])
+	{
+		fixture.socket.sent = null;
+		auto request = testSealDraft(app, task.tid, "hello", nonce);
+		app.handleWsMessage(fixture.socket.client, toJson(request));
+		drainNextTicks();
+		assert(task.status == TaskStatus.pending && task.outbox.length == 0);
+	}
+	assert(preflights == 2 && fixture.session.sendCalls == 0);
+	assert(app.runtimeState.poolAllocator.allocate("pool", null, 0) == "test");
+}
+
+@("A score formula failure returns the sealed message and keeps the pool draft")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto spec = PoolSpec(["developer-prompt", "test"], PoolStrategy.score);
+	spec.score_formula.value = "{{ rows[0].utilization if model != '' else 0 }}";
+	configurePoolSubmission(fixture, scratch.path, spec);
+	auto app = fixture.app;
+	auto task = fixture.tid in app.tasks;
+	enum prompt = "Return this message to the composer";
+	foreach (nonce; ["00000000-0000-4000-8000-000000000088", "00000000-0000-4000-8000-000000000089"])
+	{
+		fixture.socket.sent = null;
+		auto request = testSealDraft(app, task.tid, prompt, nonce);
+		app.handleWsMessage(fixture.socket.client, toJson(request));
+		drainNextTicks();
+		auto row = app.persistence.loadTasks()[0];
+		assert(task.status == TaskStatus.pending && !task.firstSubmissionAccepted && !task.agentBound);
+		assert(task.agentName == "pool" && row.agentName == "pool");
+		assert(task.draft == prompt && row.draft == prompt && task.outbox.length == 0);
+		assert(app.persistence.loadOutbox().length == 0 && fixture.session.sendCalls == 0);
+		auto returned = testOutboxReturns(fixture.socket.sent);
+		assert(returned.length == 1 && returned[0].text == prompt);
+		assert(returned[0].reason.canFind("Pool pool: score_formula failed for member developer-prompt"));
+	}
+}
+
+@("An initial harness message uses the bound leaf's role framing")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	configurePoolSubmission(fixture, scratch.path,
+		PoolSpec(["developer-prompt", "test"], PoolStrategy.round_robin));
+	assert(app.runtimeState.poolAllocator.allocate("pool", null, 0) == "developer-prompt");
+	auto task = fixture.tid in app.tasks;
+	enum role = "Role embedded for the Codex pool member";
+	TaskOverrides updatedOverrides = task.overrides;
+	updatedOverrides.system_prompt_template = Nullable!string(role);
+	task.overrides = updatedOverrides;
+	app.runtimeState.testConfig.agents["developer-prompt"].sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	app.runtimeState.testConfig.agents["test"].sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+
+	app.submitInitialMessage(task.tid, [ContentBlock("text", "hello")]).ignoreResult();
+	drainNextTicks();
+	assert(task.agentName == "test" && app.persistence.loadTasks()[0].agentName == "test");
+	assert(fixture.session.sendCalls == 1 && fixture.session.contents[0][0].text.canFind(role));
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
 }
 
 @("A pool draft uses the first member for settings and description, and requires allocation to run")
@@ -1635,7 +1761,7 @@ unittest
 	assertUnavailableTaskAgent(fixture, TaskAgentState.boundPool, boundTestPoolReason);
 }
 
-@("A failed workflow child can replace a removed pool before binding")
+@("A failed workflow child can replace a removed pool only with a concrete agent")
 unittest
 {
 	auto scratch = TestDir("a");
@@ -1647,7 +1773,17 @@ unittest
 	fixture.task.agentSessionId = null;
 	fixture.task.firstSubmissionAccepted = true;
 	fixture.task.status = TaskStatus.failed;
+	fixture.app.runtimeState.testConfig.agents.pools["other-pool"] =
+		fixture.app.runtimeState.testConfig.agents.pools["pool"];
 	fixture.app.runtimeState.testConfig.agents.pools.remove("pool");
+
+	auto poolRequest = fixture.changeAgent("other-pool");
+	fixture.base.socket.sent = null;
+	fixture.send(poolRequest);
+	assert(fixture.base.socket.sent.length == 1);
+	assertTaskWriteResult(fixture.base.socket.sent[0], poolRequest,
+		"Pick a concrete agent; a pool assigns an agent when a draft's first message is sent.");
+	assert(fixture.task.agentName == "pool" && fixture.app.persistence.loadTasks()[0].agentName == "pool");
 
 	auto request = fixture.changeAgent("target");
 	fixture.base.socket.sent = null;
@@ -1767,10 +1903,7 @@ unittest
 }
 
 @("A stopped task keeps its allocated pool member when changing type")
-unittest { testPoolTypeChange(true); }
-
-@("A stopped task keeps its unallocated pool when changing type")
-unittest { testPoolTypeChange(false); }
+unittest { testPoolTypeChange(); }
 
 @("Claude fresh browser admission does constant work with a detached or attached mirror")
 unittest

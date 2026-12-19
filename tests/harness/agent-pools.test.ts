@@ -201,7 +201,7 @@ async function restart(client: HarnessClient, backend: TestBackend) {
 }
 
 harnessTest(
-  "a pool draft allocates at its first session start after restart",
+  "a pool draft binds at its first message after restart",
   { cydoConfig: poolConfig() },
   async ({ client, agentType, backend }) => {
     setupProfiles(agentType, backend);
@@ -232,20 +232,24 @@ harnessTest(
       "Rotation (pool, assigned at first message)",
     );
 
+    const since = client.frames.length;
     await sendTurn(client, tid);
     assert.equal(client.tasks.get(tid)?.agentName, "a");
     assert.equal(client.tasks.get(tid)?.agentBound, true);
+    const updates = client.frames
+      .slice(since)
+      .flatMap((frame) =>
+        "type" in frame &&
+        frame.type === "task_updated" &&
+        frame.task.tid === tid
+          ? [frame.task]
+          : [],
+      );
+    const firstLeaf = updates.findIndex((task) => task.agent_name === "a");
+    const firstAlive = updates.findIndex((task) => task.alive);
     assert.ok(
-      client.frames.some(
-        (frame) =>
-          "type" in frame &&
-          frame.type === "task_updated" &&
-          frame.task.tid === tid &&
-          frame.task.alive &&
-          frame.task.agent_name === "a" &&
-          frame.task.agent_bound,
-      ),
-      "the running task update publishes the bound pool member",
+      firstLeaf >= 0 && firstAlive > firstLeaf,
+      "the concrete agent is published before the task first becomes alive",
     );
     await expect(infoAgent).toHaveText("a (First member)");
     await expect(view.getByText("pool, assigned at first message")).toHaveCount(

@@ -426,6 +426,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 	private bool[int] launched_;
 	size_t[int] sessionForTaskLookups;
 	void delegate(int) onLaunch;
+	void delegate(int) onPreflight;
 	/// When set, replaces the default `noSession()` resolution — used by
 	/// tests that need `resolveTaskHistory` to resolve some other kind.
 	TaskHistoryResolution delegate(int tid) resolveTaskHistoryOverride;
@@ -478,7 +479,11 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 			: resolveTaskHistoryOverride(tid);
 	}
 
-	override void preflightRetryableTaskLaunch(int tid) {}
+	override void preflightRetryableTaskLaunch(int tid)
+	{
+		if (onPreflight !is null)
+			onPreflight(tid);
+	}
 
 	override Promise!ProcessState delegate(ProcessState) makeProcessQueueSF(int tid)
 	{
@@ -5439,7 +5444,7 @@ version (unittest) package(cydo.server) void assertUnavailableLiveBrowserSend(Ga
 	assert(next.sending.isNull && next.outbox.length == 0);
 }
 
-version (unittest) package(cydo.server) void testPoolTypeChange(bool allocated)
+version (unittest) package(cydo.server) void testPoolTypeChange()
 {
 	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
 	import cydo.protocol : PoolStrategy;
@@ -5477,13 +5482,10 @@ version (unittest) package(cydo.server) void testPoolTypeChange(bool allocated)
 		app.taskTypeCatalog.installTaskTypeForTest(task.projectPath, type);
 	}
 
-	if (allocated)
-	{
-		app.allocatePoolMember(tid);
-		task.agentSessionId = "allocated-session";
-		app.persistence.setAgentSessionId(tid, task.agentSessionId);
-	}
-	auto expectedAgent = allocated ? "claude" : "pool";
+	app.bindTaskAgent(tid);
+	task.agentSessionId = "allocated-session";
+	app.persistence.setAgentSessionId(tid, task.agentSessionId);
+	enum expectedAgent = "claude";
 	assert(task.agentName == expectedAgent);
 	task.status = TaskStatus.completed;
 	task.firstSubmissionAccepted = true;

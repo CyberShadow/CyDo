@@ -123,8 +123,8 @@ the merged configuration. Use separate packs for setups that need
 different wording for different model families.
 
 `agent:` can name a configured agent or pool. A task that requests a pool
-gets a concrete member at its first session start. When a running parent
-creates a child, `parent_agent_type` is the parent's concrete agent name.
+gets a concrete member when its first message is sent, or when it is created
+as a sub-task or successor. When a running parent creates a child, `parent_agent_type` is the parent's concrete agent name.
 Before allocation, settings evaluate `model_class` with the pool name as
 `agent`. CyDo maps that class through each member's model aliases and displays
 the resolved model and effort when all members agree. Write validation evaluates

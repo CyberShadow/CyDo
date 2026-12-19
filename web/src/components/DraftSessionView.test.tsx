@@ -186,7 +186,12 @@ describe("DraftSessionView draft availability", () => {
             draftView={draftView}
             taskDriver={taskDriver}
             savedTypeAllowedAgents={savedTypeAllowedAgents}
-            firstSubmissionAccepted={firstSubmissionAccepted}
+            savedTask={{
+              status: draftView.usesStoppedSelection ? "failed" : "pending",
+              alive: false,
+              agentBound: false,
+              firstSubmissionAccepted,
+            }}
             savedAgentName={savedAgentName}
             savedTypeRetainedAgents={retained ? [retained] : undefined}
             imageStore={imageStore}

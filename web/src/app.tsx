@@ -916,10 +916,7 @@ function AppContent() {
                         unresolvedProjectMessage={unresolvedProjectMessage}
                         taskDriver={draftTask?.driver}
                         taskError={draftTask?.error}
-                        agentBound={draftTask?.agentBound}
-                        firstSubmissionAccepted={
-                          draftTask?.firstSubmissionAccepted
-                        }
+                        savedTask={draftTask}
                         savedAgentName={draftTask?.agentName}
                         savedTypeAllowedAgents={draftType?.allowed_agents}
                         savedTypeRetainedAgents={draftType?.retained_agents}

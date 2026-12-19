@@ -507,10 +507,6 @@ final class TaskSettings
 			return host.finishTaskWrite(ws, json, "The task is starting", null, null);
 		if (json.agent_name.length == 0)
 			return host.finishTaskWrite(ws, json, "Unknown agent: ", null, null);
-		const pool = isPoolName(config, json.agent_name);
-		if (pool && td.agentBound)
-			return host.finishTaskWrite(ws, json,
-				"Pick a concrete agent; this task's history lives in one profile.", "agent", null);
 		if (td.agentName != json.agent_name && host.taskRunning(*td))
 			return host.finishTaskWrite(ws, json, "End the task to change agent", null, null);
 		if (!isSelectableAgentName(config, json.agent_name))
@@ -520,6 +516,9 @@ final class TaskSettings
 			auto result = applyDraftSelection(td, Nullable!string.init, json.agent_name, Nullable!TaskOverrides.init);
 			return host.finishTaskWrite(ws, json, result.error, result.errorField, result.notice);
 		}
+		if (isPoolName(config, json.agent_name))
+			return host.finishTaskWrite(ws, json,
+				"Pick a concrete agent; a pool assigns an agent when a draft's first message is sent.", "agent", null);
 		try
 		{
 			auto type = host.taskTypesForProject(td.projectPath).byName(td.taskType);
@@ -531,13 +530,6 @@ final class TaskSettings
 			if (error.length)
 				return host.finishTaskWrite(ws, json, error, "agent", null);
 			validateStoredTemplateOverrides(td, td.overrides, !td.firstSubmissionAccepted, json.agent_name);
-			if (pool)
-			{
-				string errorField;
-				error = validateModelOverrides(td.workspace, json.agent_name, *type, td.overrides, false, &errorField);
-				if (error.length)
-					return host.finishTaskWrite(ws, json, error, errorField, null);
-			}
 		}
 		catch (Exception e)
 			return host.finishTaskWrite(ws, json, e.msg, "agent", null);
@@ -696,7 +688,7 @@ final class TaskSettings
 			return "Agent '" ~ td.agentName
 				~ "' is no longer configured; CyDo can't tell which driver this task's history needs";
 		auto current = selected.require().driver;
-		auto candidate = resolveConfiguredAgent(config, viewAgentName(config, newName)).driver;
+		auto candidate = resolveConfiguredAgent(config, newName).driver;
 		if (current != candidate)
 			return format!"This task uses the %s driver; agent '%s' uses %s. A started task can only move to an agent with the same driver."(
 				current, newName, candidate);

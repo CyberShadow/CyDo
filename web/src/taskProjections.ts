@@ -232,6 +232,9 @@ export function draftBannerMetadata(task: TaskState) {
   return {
     error: task.error,
     canManage: !!task.capabilities?.manage,
+    status: task.status,
+    alive: task.alive,
+    resourceKind: task.resourceKind,
     agentName: task.agentName,
     agentBound: task.agentBound,
     firstSubmissionAccepted: task.firstSubmissionAccepted,

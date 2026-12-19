@@ -95,6 +95,7 @@ struct WorkflowToolsHost
 	ConditionWaits delegate() conditionWaits;
 	LiveToolCalls liveToolCalls;
 	TaskAgent delegate(int tid) taskAgent;
+	void delegate(int tid) bindTaskAgent;
 	bool delegate(int tid) activateRunningTurn;
 	bool delegate(const TaskData*) isSingletonTask;
 	void delegate(int tid, NaggedYieldGates) persistYieldGatesNagged;
@@ -605,6 +606,7 @@ public:
 					string renderedPrompt;
 					try
 					{
+						host_.bindTaskAgent(childTid);
 						renderedPrompt = frameChildPrompt(childTid, childTd, childTypeDef, prompt, edgeTemplate);
 					}
 					catch (Exception e)
@@ -3777,9 +3779,12 @@ private:
 
 			string renderedSuccessorPrompt;
 			try
+			{
+				host_.bindTaskAgent(childTid);
 				renderedSuccessorPrompt = frameChildPrompt(childTid, childTd,
 					newTypeDef, successorPrompt, contDef.prompt_template,
 					["result_text": resultText]);
+			}
 			catch (Exception e)
 			{
 				failLaunch(childTid, childTd, e.msg);
@@ -4466,6 +4471,8 @@ version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToo
 		host.taskAgent = (int) => TaskAgent.init;
 	if (host.activateRunningTurn is null)
 		host.activateRunningTurn = (int) => false;
+	if (host.bindTaskAgent is null)
+		host.bindTaskAgent = (int) {};
 	if (host.validateNewTaskPoolModel is null)
 		host.validateNewTaskPoolModel = (string workspace, string agentName, const TaskTypeDef destination) {};
 	if (host.validateContinuationLaunch is null)
@@ -13677,10 +13684,12 @@ unittest
 	assert(f.tasks.length == 2 && f.wakeCalls == 0);
 }
 
-unittest // Batch preflight and child creation preserve a pool name until the runner wakes the child.
+version (unittest) private void testPooledChildBatch(bool invalidSpec, bool failedBind)
 {
+	import cydo.domain.agents.pool_selection : PoolAllocator, PoolScoreError;
 	import cydo.mcp.tools : CydoToolsImpl, TaskSpec;
-	import std.algorithm : find;
+	import cydo.protocol : PoolStrategy;
+	import cydo.runtime.config : AgentConfig, AgentPoolConfig, CydoConfig, PoolSpec;
 
 	auto scratch = TestDir("bi");
 	auto fixture = new BatchInvariantFixture(scratch.path);
@@ -13689,32 +13698,111 @@ unittest // Batch preflight and child creation preserve a pool name until the ru
 	assert(fixture.persistence.createTask() == 1);
 	assert(fixture.persistence.createTask() == 2);
 	auto backend = fixture.makeBackend();
+	backend.host_.treeReadOnlyForProject = (string) => ["child": true];
 	backend.host_.resolveTaskAgent = (DjinjaTemplate requested, string parent, string workspace) =>
 		resolveAgent(requested, parent, workspace);
-	backend.host_.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
-		auto choice = agent;
-		assert(choice == "pool");
-		return choice;
-	};
 	backend.host_.reserveTask = (string workspace, string project, string agentName) =>
 		fixture.persistence.createTask(workspace, project, agentName);
-	auto caller = new RecordingEnricher;
-	auto tools = new CydoToolsImpl(backend, "1", caller, new ToolCallCancellation);
-	auto child = TaskSpec("pooled child", "child", "hello");
-	auto rejected = tools.createTasks([child, TaskSpec("bad child", "missing", "hello")]);
-	assert(rejected.isError && rejected.text.canFind("missing"), rejected.text);
-	assert(fixture.persistence.loadTasks().length == 2 && fixture.wakeCalls == 0);
 
-	auto validated = backend.handleCreateTask("1", caller, 0, child.description, child.task_type, child.prompt);
-	assert(validated.prepare !is null && fixture.wakeCalls == 0);
-	auto launch = prepareTestTask(validated);
-	assert(fixture.wakeCalls == 0);
-	auto launched = launch();
-	assert(fixture.tasks[launched.childTid].agentName == "pool");
-	auto rows = fixture.persistence.loadTasks().find!(row => row.tid == launched.childTid);
-	assert(rows.length && rows[0].agentName == "pool");
+	CydoConfig config;
+	foreach (name; ["a", "b"])
+		config.agents[name] = AgentConfig.init;
+	config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["a", "b"], PoolStrategy.round_robin));
+	auto allocator = new PoolAllocator;
+	allocator.commit(allocator.prepare(config.agents, 0));
+	string[] events;
+	enum refusal = "Pool score failed for the first child";
+	backend.host_.bindTaskAgent = (int tid) {
+		auto task = &fixture.tasks[tid];
+		assert(task.agentName == "pool");
+		events ~= "bind " ~ task.title;
+		if (failedBind && task.title == "first")
+			throw new PoolScoreError(refusal);
+		task.agentName = allocator.allocate(task.agentName, null, 0);
+		fixture.persistence.setAgentName(tid, task.agentName);
+	};
+	backend.host_.taskSystemPromptForMessage = (const TaskData* task, const(TaskTypeDef)*, Nullable!string) {
+		events ~= "frame " ~ task.agentName;
+		return null;
+	};
+
+	fixture.tasks[1].observeTurn();
+	auto tools = new CydoToolsImpl(backend, "1", new RecordingEnricher, new ToolCallCancellation);
+	auto specs = [TaskSpec("first", "child", "hello"),
+		TaskSpec("second", invalidSpec ? "missing" : "child", "hello")];
+	Nullable!McpResult result;
+	async(() => tools.createTasks(specs))
+		.then((McpResult reply) { result = reply; }).ignoreResult();
 	drainNextTicks();
-	assert(fixture.tasks[launched.childTid].agentName == "pool");
+
+	if (invalidSpec)
+	{
+		assert(!result.isNull && result.get.isError && result.get.text.canFind("missing"));
+		assert(events.length == 0 && fixture.wakeCalls == 0);
+		assert(fixture.persistence.loadTasks().length == 2);
+		return;
+	}
+
+	assert(result.isNull, result.isNull ? "" : result.get.text);
+	if (failedBind)
+	{
+		assert(events == ["bind first", "bind second", "frame a"]);
+		assert(fixture.tasks[3].status == TaskStatus.failed && fixture.tasks[3].failureText == refusal);
+		assert(fixture.tasks[4].agentName == "a" && fixture.tasks[4].status == TaskStatus.active);
+		assert(fixture.sendCalls == 1);
+	}
+	else
+	{
+		assert(events == ["bind first", "frame a", "bind second", "frame b"]);
+		assert(fixture.tasks[3].agentName == "a" && fixture.tasks[4].agentName == "b");
+		assert(fixture.sendCalls == 2);
+		assert(backend.finalizeCompletedSubTask(3));
+	}
+	assert(backend.finalizeCompletedSubTask(4));
+	drainNextTicks();
+	assert(!result.isNull);
+	if (failedBind)
+		assert(result.get.structuredContent.json.canFind(refusal), result.get.text);
+	backend.onToolCallDelivered("1", result.get);
+}
+
+@("A pooled child batch binds each member in spec order before framing")
+unittest { testPooledChildBatch(false, false); }
+
+@("An invalid second child prevents a pooled batch from binding any agent")
+unittest { testPooledChildBatch(true, false); }
+
+@("A child binding failure reports the error and the sibling still launches")
+unittest { testPooledChildBatch(false, true); }
+
+@("Handoff binds a pooled successor before framing")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto fixture = new BatchInvariantFixture(scratch.path);
+	auto backend = restoreContinuationBatch(fixture, PendingContinuation(
+		PendingContinuation.Kind.handoff, "continue", "successor prompt"));
+	fixture.taskTypes[1].agent = "pool";
+	backend.host_.resolveTaskAgent = (DjinjaTemplate requested, string parent, string workspace) =>
+		resolveAgent(requested, parent, workspace);
+
+	string[] events;
+	backend.host_.bindTaskAgent = (int tid) {
+		auto successor = &fixture.tasks[tid];
+		assert(tid == 3 && successor.agentName == "pool");
+		successor.agentName = "a";
+		events ~= "bind";
+	};
+	backend.host_.taskSystemPromptForMessage = (const TaskData* task, const(TaskTypeDef)*, Nullable!string) {
+		events ~= "frame " ~ task.agentName;
+		return null;
+	};
+
+	backend.spawnContinuation(2);
+	drainNextTicks();
+	assert(events == ["bind", "frame a"]);
+	assert(fixture.tasks[3].agentName == "a" && fixture.tasks[3].status == TaskStatus.active);
+	assert(fixture.sendCalls == 1);
 }
 
 version (unittest) private enum unavailablePermissionReason = "Unknown configured agent: removed";

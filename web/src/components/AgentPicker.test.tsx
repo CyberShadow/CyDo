@@ -4,7 +4,11 @@ import { agentInfoEntry } from "../testFixtures/controlMessages";
 import { expect, it } from "vitest";
 import type { AgentInfoEntry } from "../protocol";
 import { ownedRoots } from "../test-support/preactAct";
-import { AgentPicker, taskAgentChoices } from "./AgentPicker";
+import {
+  AgentPicker,
+  canSelectTaskPool,
+  taskAgentChoices,
+} from "./AgentPicker";
 
 const roots = ownedRoots();
 const agents: AgentInfoEntry[] = [
@@ -40,13 +44,27 @@ const agents: AgentInfoEntry[] = [
 ];
 
 it.each([
-  [false, ["work", "personal", "rotation"]],
-  [true, ["work", "personal"]],
-] as const)("filters task agents with agent bound = %s", (bound, names) => {
-  expect(
-    taskAgentChoices(agents, "claude", bound).map(({ name }) => name),
-  ).toEqual(names);
-});
+  ["pending", false, false, false, undefined, ["work", "personal", "rotation"]],
+  ["pending", true, false, false, undefined, ["work", "personal"]],
+  ["pending", false, true, false, undefined, ["work", "personal"]],
+  ["pending", false, false, true, undefined, ["work", "personal"]],
+  ["pending", false, false, false, "codex_thread", ["work", "personal"]],
+  ["failed", false, false, false, undefined, ["work", "personal"]],
+] as const)(
+  "filters task agents with status %s, bound %s, accepted %s, alive %s, resource %s",
+  (status, agentBound, firstSubmissionAccepted, alive, resourceKind, names) => {
+    const allowPool = canSelectTaskPool({
+      status,
+      agentBound,
+      firstSubmissionAccepted,
+      alive,
+      resourceKind,
+    });
+    expect(
+      taskAgentChoices(agents, "claude", allowPool).map(({ name }) => name),
+    ).toEqual(names);
+  },
+);
 
 it.each([
   ["draft", undefined, "Rotation — pool of 2", "Work"],

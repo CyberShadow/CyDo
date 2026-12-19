@@ -599,7 +599,6 @@ struct TaskSessionRunnerHost
 	string delegate() mcpSocketPath;
 	Agent delegate(int tid) agentForTask;
 	TaskAgent delegate(const TaskData*) taskAgent;
-	void delegate(int tid) allocatePoolMember;
 	void delegate(int tid, string agentSessionId) setAgentSessionId;
 	void delegate(string sessionId) nativeSessionOwnershipChanged;
 	void delegate(int tid, TranslatedEvent ev) broadcastTask;
@@ -936,8 +935,6 @@ class TaskSessionRunner
 	private LiveHistoryBinding[int] liveHistoryBindings_;
 	private NativeHistorySourceOperation[int] forkSourceOperations_;
 	private Promise!void sessionDrain_;
-	/// Pool members are allocated in the order Alive transitions began, even if probes finish out of order.
-	private Promise!void allocationTail_;
 	private ulong nextDiskGateToken_;
 	private PendingDiskExit[int] pendingDiskExits_;
 	private struct EndScan { ulong token; void delegate() ready; }
@@ -3616,12 +3613,8 @@ public:
 		auto td = requireTaskForStart(tid);
 		auto selected = host_.taskAgent(td);
 		if (selected.name.state == TaskAgentState.unallocatedPool)
-		{
-			host_.allocatePoolMember(tid);
-			td = requireTask(tid, "Task disappeared during pool allocation");
-			selected = host_.taskAgent(td);
-			assert(selected.name.state == TaskAgentState.configured);
-		}
+			throw new TaskAgentUnavailable(TaskAgentState.unallocatedPool,
+				"Task names pool '" ~ td.agentName ~ "'. Pick a concrete agent to start the session.");
 		auto resume = admitTask(*td).decide(TaskAction.resume);
 		if (!resume.admitted)
 		{
@@ -4605,35 +4598,18 @@ public:
 			return refused;
 
 		LaunchGitProbes delegate() job;
-		bool needsAllocation;
 		try
 		{
 			auto td = requireTaskForStart(tid);
 			job = launchProbeJob(td);
-			needsAllocation = host_.taskAgent(td).name.state == TaskAgentState.unallocatedPool;
 		}
 		catch (Exception e)
 			return failStart(tid, e);
 
 		auto probed = job is null ? null : host_.runLaunchProbe(job);
-		Promise!void ready, done;
-		if (needsAllocation)
-		{
-			ready = allocationTail_;
-			done = new Promise!void;
-			allocationTail_ = done;
-		}
 
 		Promise!ProcessState finish(LaunchGitProbes probes, Exception probeFailure = null)
 		{
-			scope (exit)
-				if (done !is null)
-				{
-					if (allocationTail_ is done)
-						allocationTail_ = null;
-					done.fulfill();
-				}
-
 			if (auto refused = aliveRefusal(tid))
 				return refused;
 			if (probeFailure !is null)
@@ -4656,15 +4632,8 @@ public:
 			return resolve(ProcessState.Alive);
 		}
 
-		if (probed is null && ready is null)
+		if (probed is null)
 			return finish(LaunchGitProbes.init);
-
-		auto gap = probed is null ? resolve(LaunchGitProbes.init) : probed;
-		if (ready !is null)
-		{
-			auto probe = gap;
-			gap = ready.then(() => probe);
-		}
 
 		Promise!ProcessState finishAsync(LaunchGitProbes probes, Exception failure)
 		{
@@ -4678,7 +4647,7 @@ public:
 			}
 		}
 
-		return gap.then((LaunchGitProbes probes) => finishAsync(probes, null),
+		return probed.then((LaunchGitProbes probes) => finishAsync(probes, null),
 			(Exception failure) => finishAsync(LaunchGitProbes.init, failure));
 	}
 
@@ -6235,7 +6204,6 @@ EOS");
 			config.agents["target"] = config.agents["claude"];
 			config.agents.pools["pool"] = AgentPoolConfig(null,
 				PoolSpec(["claude", "target"], PoolStrategy.round_robin));
-			runner.host_.allocatePoolMember = (int) { assert(false, "Operation allocated a pool member"); };
 
 			auto typeDef = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("operation");
 			auto launch = runner.prepareOperationSessionLaunch(1, runner.host_.taskAgent(task), typeDef);
@@ -11452,19 +11420,18 @@ unittest
 	assert(fixture.terminalResults.length == 0);
 }
 
-unittest // Pool allocation occurs at the launch boundary and is sticky on failure.
+unittest // Launch failures preserve the stored agent and existing native history.
 {
-	import cydo.domain.agents.pool_selection : PoolScoreError;
 	import cydo.domain.storage.persistence : Durability, Persistence;
 	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
 	import cydo.protocol : PoolStrategy;
 	import std.algorithm : canFind;
 
-	foreach (scenario; ["first launch", "already allocated", "startup recovery", "score failure", "native history", "removed recovery"])
+	foreach (scenario; ["concrete launch", "native history", "removed recovery"])
 	{
 		auto persistence = Persistence(":memory:", Durability.fast);
 		auto name = scenario == "removed recovery" ? "removed"
-			: scenario == "already allocated" ? "claude" : "rotation";
+			: scenario == "concrete launch" ? "claude" : "rotation";
 		auto tid = persistence.createTask("local", "", name);
 		auto task = TaskData(tid, "local", "");
 		task.taskType = "worker";
@@ -11479,9 +11446,8 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 
 		CydoConfig config;
 		config.agents.pools["rotation"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
-		string[] observations;
 		string subject, body;
-		size_t allocations, lookups;
+		size_t lookups;
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: id => id == tid ? &task : null,
 			currentConfig: () => &config,
@@ -11491,16 +11457,6 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 			hasLiveBatchOwner: id => false,
 			pump: id => false,
 			publishTaskSnapshot: (int id) {},
-			allocatePoolMember: (int id) {
-				allocations++;
-				if (scenario == "score failure")
-					throw new PoolScoreError("Pool rotation: score failed for member claude");
-				persistence.setAgentName(id, "claude");
-				task.agentName = "claude";
-				task.lastActive = 123456;
-				persistence.setLastActive(id, task.lastActive);
-				observations ~= "allocation published";
-			},
 			taskAgent: delegate TaskAgent(const TaskData* current) {
 				if (current.agentName == "removed")
 					return TaskAgent(resolveTaskAgentName(config, current.tid, current.agentName, current.agentBound), null);
@@ -11509,12 +11465,6 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 						current.agentBound ? null : new ClaudeCodeAgent);
 				lookups++;
 				assert(task.agentName == "claude");
-				if (scenario != "already allocated")
-				{
-					auto row = persistence.loadTasks()[0];
-					assert(row.agentName == "claude" && row.lastActive == task.lastActive);
-					assert(observations == ["allocation published"]);
-				}
 				throw new Exception("Controlled launch failure");
 			},
 			persistFailureText: &persistence.setFailureText,
@@ -11543,26 +11493,16 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 			&& subject == "Failed to resume session", scenario);
 		final switch (scenario)
 		{
-			case "first launch":
-			case "startup recovery":
-				assert(allocations == 1 && lookups == 1);
-				assert(task.agentName == "claude" && persistence.loadTasks()[0].agentName == "claude");
+			case "concrete launch":
+				assert(lookups == 1 && persistence.loadTasks()[0].agentName == "claude");
 				assert(body.canFind("Controlled launch failure"));
 				break;
-			case "already allocated":
-				assert(allocations == 0 && lookups == 1);
-				break;
-			case "score failure":
-				assert(allocations == 1 && lookups == 0);
-				assert(task.agentName == "rotation" && persistence.loadTasks()[0].agentName == "rotation");
-				assert(body.canFind("Pool rotation"));
-				break;
 			case "removed recovery":
-				assert(allocations == 0 && lookups == 0);
+				assert(lookups == 0);
 				assert(body.canFind("Unknown configured agent: removed"));
 				break;
 			case "native history":
-				assert(allocations == 0 && lookups == 0);
+				assert(lookups == 0);
 				auto row = persistence.loadTasks()[0];
 				assert(row.agentName == "rotation" && row.agentSessionId == "existing-history");
 				assert(body.canFind("Restore the original agent under this name in the config"));
@@ -11585,7 +11525,6 @@ unittest
 			config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
 			runner.host_.permissionSettings = (const TaskData* td) =>
 				resolvePermissionSettings(*config, runner.host_.taskAgent(td).name.require(), td.workspace);
-			runner.host_.allocatePoolMember = (int tid) { assert(false, "Sandbox read allocated a pool member"); };
 			task.agentName = "pool";
 			auto result = waitForSandboxedCommand(runner.runInTaskSandbox(task.tid,
 				["/bin/sh", "-c", "printf ok"]));
@@ -11640,7 +11579,7 @@ unittest
 {
 	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
 	import cydo.protocol : PoolStrategy;
-	import std.exception : assertThrown;
+	import std.exception : collectException;
 
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-failed-construction-pool-reload",
@@ -11659,7 +11598,9 @@ unittest
 			auto config = runner.host_.currentConfig();
 			config.agents[task.agentName] = config.agents["claude"];
 
-			assertThrown(runner.spawnTaskSession(task.tid));
+			auto constructionFailure = collectException(runner.spawnTaskSession(task.tid));
+			assert(constructionFailure !is null && constructionFailure.msg == agent.createFailure);
+			assert(task.agentName == "reloadable");
 			assert(runner.sessionForTask(task.tid) is null && !task.agentBound);
 
 			config.agents.remove(task.agentName);
@@ -11667,7 +11608,10 @@ unittest
 				PoolSpec(["claude"], PoolStrategy.round_robin));
 			auto selected = runner.host_.taskAgent(task);
 			assert(selected.name.state == TaskAgentState.unallocatedPool);
-			assert(selected.name.require() == "claude");
+			auto refusal = collectException!TaskAgentUnavailable(
+				runner.startTaskSession(task.tid, inlineGitMetadataSource()));
+			assert(refusal !is null && refusal.state == TaskAgentState.unallocatedPool);
+			assert(task.agentName == "reloadable" && runner.sessionForTask(task.tid) is null);
 		});
 }
 
@@ -12346,7 +12290,6 @@ version (unittest) private final class LaunchProbeFixture
 	Promise!LaunchGitProbes pendingProbe;
 	int probeCalls;
 	int historyResets;
-	string[] assignments;
 	Exception rejection;
 	bool resumed;
 
@@ -12447,142 +12390,6 @@ unittest
 		scope (exit) launchSandbox.cleanup(inlineLaunch.processLaunch.sandbox);
 		assert(paths.snapshot() == inlineLaunch.processLaunch.sandbox.paths.snapshot());
 		assert(!paths.exact(git.commonGitDir).isNull && !paths.exact(git.linkedGitDir).isNull);
-	});
-}
-
-version (unittest) private void configureLaunchProbePool(LaunchProbeFixture fixture, GitMetadataLaunchFixture git)
-{
-	import cydo.domain.agents.pool_selection : PoolAllocator;
-	import cydo.protocol : PoolStrategy;
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
-
-	auto lifecycle = fixture.lifecycle;
-	auto runner = fixture.runner;
-	lifecycle.addTask(2, TaskStatus.active, "", false);
-
-	auto config = runner.host_.currentConfig();
-	foreach (name; ["a", "b"])
-		config.agents.runnable[name] = config.agents.runnable["claude"];
-	config.agents.pools["rotation"] = AgentPoolConfig(null, PoolSpec(["a", "b"], PoolStrategy.round_robin));
-	auto allocator = new PoolAllocator;
-	allocator.commit(allocator.prepare(config.agents, 0));
-	runner.host_.allocatePoolMember = (int tid) {
-		auto task = tid in lifecycle.tasks;
-		task.agentName = allocator.allocate(task.agentName, null, 0);
-		fixture.assignments ~= task.agentName;
-	};
-	runner.host_.taskAgent = (const TaskData* task) => TaskAgent(
-		resolveTaskAgentName(*config, task.tid, task.agentName, task.agentBound),
-		lifecycle.agent);
-	lifecycle.tasks[2].projectPath = git.primaryRepo;
-	lifecycle.tasks[2].worktreeTid = 1;
-	foreach (ref task; lifecycle.tasks)
-		task.agentName = "rotation";
-}
-
-@("Pool assignment follows wake order when the second launch probe finishes first")
-unittest
-{
-	auto gitEnv = testGitEnvironment();
-	withGitMetadataLaunchFixture(gitEnv, "launch-probe-pool-order", (GitMetadataLaunchFixture git) {
-		auto fixture = new LaunchProbeFixture(git);
-		configureLaunchProbePool(fixture, git);
-		auto lifecycle = fixture.lifecycle;
-		auto runner = fixture.runner;
-		LaunchGitProbes delegate()[] jobs;
-		Promise!LaunchGitProbes[] gates;
-		runner.host_.runLaunchProbe = (LaunchGitProbes delegate() job) {
-			jobs ~= job;
-			auto gate = new Promise!LaunchGitProbes;
-			gates ~= gate;
-			return gate;
-		};
-		runner.resumeTask(1).ignoreResult();
-		drainNextTicks();
-		runner.resumeTask(2).ignoreResult();
-		drainNextTicks();
-		assert(jobs.length == 2 && lifecycle.agent.sessions.length == 0);
-
-		gates[1].fulfill(jobs[1]());
-		drainNextTicks();
-		assert(runner.sessionForTask(1) is null && runner.sessionForTask(2) is null);
-		gates[0].fulfill(jobs[0]());
-		drainNextTicks();
-		assert(runner.sessionForTask(1) !is null && runner.sessionForTask(2) !is null);
-		assert(runner.allocationTail_ is null);
-		assert([lifecycle.tasks[1].agentName, lifecycle.tasks[2].agentName] == ["a", "b"]);
-	});
-}
-
-@("A pool launch without Git waits for an earlier pool launch with a held probe")
-unittest
-{
-	auto gitEnv = testGitEnvironment();
-	withGitMetadataLaunchFixture(gitEnv, "launch-probe-pool-without-git", (GitMetadataLaunchFixture git) {
-		auto fixture = new LaunchProbeFixture(git);
-		configureLaunchProbePool(fixture, git);
-		fixture.lifecycle.tasks[2].projectPath = null;
-		fixture.lifecycle.tasks[2].worktreeTid = 0;
-		fixture.holdWake();
-		fixture.runner.resumeTask(2).ignoreResult();
-		drainNextTicks();
-		assert(fixture.probeCalls == 1 && fixture.lifecycle.agent.sessions.length == 0);
-		assert(fixture.assignments.length == 0);
-
-		fixture.release();
-		assert(fixture.lifecycle.agent.sessions.length == 2);
-		assert(fixture.assignments == ["a", "b"]);
-		assert(fixture.runner.allocationTail_ is null);
-	});
-}
-
-@("A carried Git probe failure releases the next pool launch")
-unittest
-{
-	import std.algorithm : startsWith;
-	import std.file : remove;
-
-	auto gitEnv = testGitEnvironment();
-	withGitMetadataLaunchFixture(gitEnv, "launch-probe-pool-failure", (GitMetadataLaunchFixture git) {
-		auto fixture = new LaunchProbeFixture(git);
-		configureLaunchProbePool(fixture, git);
-		fixture.lifecycle.tasks[2].projectPath = null;
-		fixture.lifecycle.tasks[2].worktreeTid = 0;
-		fixture.holdWake();
-		fixture.runner.resumeTask(2).ignoreResult();
-		drainNextTicks();
-		assert(fixture.lifecycle.agent.sessions.length == 0);
-		remove(buildPath(git.linkedCheckout, ".git"));
-
-		fixture.release();
-		assert(cast(TaskWakeFailed) fixture.rejection
-			&& fixture.rejection.msg.startsWith("Failed to resolve Git metadata --git-dir for "));
-		assert(fixture.runner.sessionForTask(1) is null && fixture.task.status == TaskStatus.failed);
-		assert(fixture.historyResets == 1 && fixture.lifecycle.diagnostics.length == 1);
-		assert(fixture.runner.sessionForTask(2) !is null && fixture.assignments == ["a", "b"]);
-		assert(fixture.runner.allocationTail_ is null);
-	});
-}
-
-@("A rejected Git probe promise releases the next pool launch")
-unittest
-{
-	auto gitEnv = testGitEnvironment();
-	withGitMetadataLaunchFixture(gitEnv, "launch-probe-pool-rejection", (GitMetadataLaunchFixture git) {
-		auto fixture = new LaunchProbeFixture(git);
-		configureLaunchProbePool(fixture, git);
-		fixture.lifecycle.tasks[2].projectPath = null;
-		fixture.lifecycle.tasks[2].worktreeTid = 0;
-		fixture.holdWake();
-		fixture.runner.resumeTask(2).ignoreResult();
-		drainNextTicks();
-		assert(fixture.lifecycle.agent.sessions.length == 0);
-
-		fixture.pendingProbe.reject(new Exception("Git probe worker rejected"));
-		drainNextTicks();
-		assert(cast(TaskWakeFailed) fixture.rejection && fixture.rejection.msg == "Git probe worker rejected");
-		assert(fixture.runner.sessionForTask(1) is null && fixture.runner.sessionForTask(2) !is null);
-		assert(fixture.assignments == ["a"] && fixture.runner.allocationTail_ is null);
 	});
 }
 
@@ -12712,55 +12519,6 @@ unittest
 unittest
 {
 	checkEndWithWorkflowWake(true);
-}
-
-version (unittest) private void checkRefusedPoolProbe(bool shutdown)
-{
-	auto gitEnv = testGitEnvironment();
-	withGitMetadataLaunchFixture(gitEnv, "launch-probe-refused-pool", (GitMetadataLaunchFixture git) {
-		auto fixture = new LaunchProbeFixture(git);
-		configureLaunchProbePool(fixture, git);
-		auto runner = fixture.runner;
-		fixture.task.status = TaskStatus.pending;
-		fixture.task.firstSubmissionAccepted = false;
-		fixture.holdWake(userReopen: true);
-		if (shutdown)
-		{
-			fixture.lifecycle.shuttingDown = true;
-			fixture.task.processQueue.refuseWakesOnShutdown();
-			fixture.release();
-			assert(cast(TaskWakeFailed) fixture.rejection && fixture.rejection.msg == "Shutting down");
-		}
-		else
-		{
-			assert(runner.killTask(1, true) is null);
-			fixture.lifecycle.tasks[2].projectPath = null;
-			fixture.lifecycle.tasks[2].worktreeTid = 0;
-			runner.resumeTask(2).ignoreResult();
-			drainNextTicks();
-			fixture.release();
-			assert(cast(SessionSubmissionCancelled) fixture.rejection);
-			assert(runner.sessionForTask(2) !is null);
-		}
-
-		assert(runner.sessionForTask(1) is null && fixture.task.agentName == "rotation",
-			"Refused task was pinned to " ~ fixture.task.agentName);
-		assert(fixture.task.status == TaskStatus.pending && !fixture.task.agentBound);
-		assert(fixture.assignments == (shutdown ? null : ["a"]));
-		assert(runner.allocationTail_ is null);
-	});
-}
-
-@("Kill during a held Git probe preserves the pool cursor for the following wake")
-unittest
-{
-	checkRefusedPoolProbe(false);
-}
-
-@("Shutdown during a held Git probe leaves the pool draft unallocated")
-unittest
-{
-	checkRefusedPoolProbe(true);
 }
 
 @("Kill and subtree Kill prevent a held Git probe from starting a session")

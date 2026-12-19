@@ -1,4 +1,20 @@
 import type { AgentInfoEntry } from "../useSessionManager";
+import type { TaskState } from "../types";
+
+export type PoolSelectionTask = Pick<
+  TaskState,
+  "status" | "agentBound" | "firstSubmissionAccepted" | "alive" | "resourceKind"
+>;
+
+export function canSelectTaskPool(task: PoolSelectionTask) {
+  return (
+    task.status === "pending" &&
+    !task.agentBound &&
+    !task.firstSubmissionAccepted &&
+    !task.alive &&
+    !task.resourceKind
+  );
+}
 
 export function canReplaceUnavailableAgent(
   agent: AgentInfoEntry | undefined,
@@ -10,13 +26,13 @@ export function canReplaceUnavailableAgent(
 export function taskAgentChoices(
   agents: readonly AgentInfoEntry[],
   driver: string | undefined,
-  agentBound: boolean,
+  allowPool: boolean,
   allowAnyDriver = false,
 ) {
   return agents.filter(
     (agent) =>
       (allowAnyDriver || agent.driver === driver) &&
-      !(agentBound && agent.pool_members.length),
+      (allowPool || !agent.pool_members.length),
   );
 }
 
