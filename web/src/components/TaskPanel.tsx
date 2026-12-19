@@ -5,7 +5,10 @@ import { TaskOrigin } from "./TaskOrigin";
 import type { ComponentChildren, Ref } from "preact";
 import { useId, useState } from "preact/hooks";
 import editIcon from "../icons/edit.svg?raw";
-import type { SessionInfo } from "../types";
+import type { SessionInfo, TaskState } from "../types";
+import { useDevMode } from "../devMode";
+import { ContextMeter } from "./ContextMeter";
+import { SourceView } from "./SourceView";
 import type { CompactOperation, TaskListEntry } from "../protocol";
 import { CompactAction } from "./CompactAction";
 import { useCopyFeedback } from "./CopyButton";
@@ -67,6 +70,7 @@ interface Props {
   agent_session_id?: TaskListEntry["agent_session_id"];
   livePermissionMode?: string;
   cost?: number;
+  contextUsage?: TaskState["contextUsage"];
   createdAt?: number;
   lastActive?: number;
   mobileAction: ComponentChildren;
@@ -100,6 +104,7 @@ export function TaskPanel({
   agent_session_id,
   livePermissionMode,
   cost,
+  contextUsage,
   createdAt,
   lastActive,
   mobileAction,
@@ -112,6 +117,9 @@ export function TaskPanel({
   const overlayRef = useOverlay();
   const titleInputId = useId();
   const compactStripId = useId();
+  const devMode = useDevMode();
+  const [sourceOpen, setSourceOpen] = useState(false);
+  const usage = alive && tid !== undefined ? contextUsage : undefined;
   const [focusOpen, setFocusOpen] = useState(false);
   const [focusDraft, setFocusDraft] = useState("");
   const compactReady = !paused && compact?.ready;
@@ -139,6 +147,19 @@ export function TaskPanel({
             </>
           )}
           <div class="task-panel-header-actions">
+            {usage && (
+              <ContextMeter
+                usedTokens={usage.usedTokens}
+                contextWindow={usage.contextWindow}
+                autoCompactTokens={usage.autoCompactTokens}
+                sourceToggle={{
+                  open: sourceOpen,
+                  onToggle: () => {
+                    setSourceOpen(!sourceOpen);
+                  },
+                }}
+              />
+            )}
             {compact && submitCompact && (
               <button
                 type="button"
@@ -173,6 +194,18 @@ export function TaskPanel({
             />
           </button>
         </div>
+        {devMode && sourceOpen && usage && tid !== undefined && (
+          <SourceView
+            tid={tid}
+            msg={{
+              id: "context-usage",
+              type: "system",
+              content: [],
+              rawSource: usage.event,
+              seq: usage.seq,
+            }}
+          />
+        )}
         {compact && submitCompact && compact.instructions && focusOpen && (
           <CompactAction
             id={compactStripId}

@@ -887,6 +887,20 @@ struct SessionSummaryEvent
 	string summary;
 }
 
+@WireSemantics(`session/context_usage — the agent's native measurement of how much
+of the model's context window the conversation occupies. Each event replaces the
+previous one. An event without used_tokens or context_window means the occupancy is
+currently unknown. Live only: history replayed from session files never contains it.`)
+struct SessionContextUsageEvent
+{
+	string type = "session/context_usage";
+	@JSONOptional Nullable!int used_tokens;
+	@WireSemantics(`Positive when present.`)
+	@JSONOptional Nullable!int context_window;
+	@WireSemantics(`Token count at which the agent compacts automatically, present only when the agent reports it and automatic compaction is enabled.`)
+	@JSONOptional Nullable!int auto_compact_tokens;
+}
+
 @WireSemantics(`session/cost — the session's running total cost, as the agent last
 recorded it.`)
 struct SessionCostEvent

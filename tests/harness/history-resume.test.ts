@@ -7,6 +7,8 @@ import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
 import type { HistoryCheckpoint, TaskState } from "../../web/src/types";
+import type { AgentType } from "../lib/agent";
+import { waitForSettledTurnHistory } from "../lib/settled-history";
 import { harnessTest } from "../lib/harness";
 import { enableClaudePromptSnapshots } from "../lib/history";
 import { activeStatusBand, assistantText } from "../lib/rendered-fixtures";
@@ -162,7 +164,7 @@ for (const tailOnly of [false, true]) {
         );
         if (!tailOnly) {
           writeFileSync(endRelease, "");
-          await peer.waitForTurnIdle(tid);
+          await waitForSettledTurnHistory(peer, tid, agentType);
         }
 
         const { header, frames } = await resume(client, tid);
@@ -264,14 +266,11 @@ harnessTest(
   },
 );
 
-async function seed(
-  client: HarnessClient,
-  agentType: Parameters<HarnessClient["createTask"]>[0],
-) {
+async function seed(client: HarnessClient, agentType: AgentType) {
   const marker = "history-resume-fallback-seed";
   const tid = await client.createTask(agentType, `reply with "${marker}"`);
   await expect(assistantText(taskView(client, tid), marker)).toBeVisible();
-  await client.waitForTurnIdle(tid);
+  await waitForSettledTurnHistory(client, tid, agentType);
   assert.ok(client.tasks.get(tid)?.historyCheckpoint);
   return tid;
 }
@@ -434,6 +433,7 @@ harnessTest(
     const view = taskView(client, tid);
     await expect(assistantText(view, marker)).toBeVisible();
     await waitForReplyBoundary(client, tid, view, marker);
+    await waitForSettledTurnHistory(client, tid, agentType);
     const old = client.tasks.get(tid)!.historyCheckpoint!;
     const peer = new HarnessClient();
     try {
@@ -539,7 +539,7 @@ harnessTest(
     client.sendMessage(tid, `reply with "${removed}"`);
     await expect(assistantText(view, removed)).toBeVisible();
     await waitForReplyBoundary(client, tid, view, removed);
-    await client.waitForTurnIdle(tid);
+    await waitForSettledTurnHistory(client, tid, agentType);
 
     const peer = new HarnessClient();
     const send = WebSocket.prototype.send;
@@ -633,7 +633,7 @@ harnessTest(
       client.disconnect();
       peer.sendMessage(tid, `reply with "${marker}"`);
       await expect(assistantText(taskView(peer, tid), marker)).toBeVisible();
-      await peer.waitForTurnIdle(tid);
+      await waitForSettledTurnHistory(peer, tid, agentType);
 
       for (const secondReconnect of [false, true]) {
         const offset = client.sentFrames.length;
@@ -805,7 +805,7 @@ harnessTest(
       client.sendMessage(tid, `reply with "${marker}"`);
       await expect(assistantText(view, marker)).toBeVisible();
       await waitForReplyBoundary(client, tid, view, marker);
-      await client.waitForTurnIdle(tid);
+      await waitForSettledTurnHistory(client, tid, agentType);
     }
     const supportsResume = Boolean(client.tasks.get(tid)?.historyCheckpoint);
     client.disconnect();

@@ -65,6 +65,7 @@ interface Props {
   outlineOpen?: boolean;
   onToggleOutline?: () => void;
   cost?: number;
+  contextUsage?: TaskState["contextUsage"];
   entryPoint?: string;
   createdAt?: number;
   lastActive?: number;
@@ -132,6 +133,7 @@ export const SystemBanner = memo(function SystemBanner({
   outlineOpen,
   onToggleOutline,
   cost,
+  contextUsage,
   entryPoint,
   createdAt,
   lastActive,
@@ -518,6 +520,7 @@ export const SystemBanner = memo(function SystemBanner({
           taskType={taskType}
           entryPoint={entryPoint}
           cost={cost}
+          contextUsage={contextUsage}
           createdAt={createdAt}
           lastActive={lastActive}
           mobileAction={

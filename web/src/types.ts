@@ -28,6 +28,7 @@ import type {
   AgentContextEvent,
   TurnEndReason,
   ResultMessage,
+  SessionContextUsageEvent,
   TaskOverrides,
   TaskCapabilities,
   TaskResourceKind,
@@ -440,6 +441,13 @@ export interface TaskState {
   needsAttention: boolean;
   hasPendingQuestion: boolean;
   totalCost?: number;
+  contextUsage?: {
+    usedTokens: number;
+    contextWindow: number;
+    autoCompactTokens?: number;
+    event: SessionContextUsageEvent;
+    seq?: number;
+  };
   alive: boolean;
   resumable: boolean;
   browseOnly: boolean;

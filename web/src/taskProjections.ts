@@ -425,6 +425,7 @@ export function sessionChrome(task: TaskState) {
     tid: task.tid,
     title: task.title,
     totalCost: task.totalCost,
+    contextUsage: task.contextUsage,
     trackedFiles: task.trackedFiles,
     undoResult: task.undoResult,
     undoApplying:

@@ -213,6 +213,7 @@ function emptyHistoryProjection(): HistoryFields<"history"> {
     sessionInfo: null,
     historyIdentity: undefined,
     totalCost: undefined,
+    contextUsage: undefined,
     storedSubmissions: undefined,
     trackedFiles: new Map(),
     trackedEditPathsByToolUseId: new Map(),

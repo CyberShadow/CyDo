@@ -4283,6 +4283,13 @@ dialog.modal::backdrop {
   flex: none;
 }
 
+.task-panel > header > .source-view {
+  max-block-size: min(20rem, 30dvh);
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
 .task-panel-body {
   overflow: auto;
   overscroll-behavior: contain;
@@ -4307,6 +4314,11 @@ dialog.modal::backdrop {
   align-items: center;
   gap: inherit;
   margin-inline-start: auto;
+}
+
+.task-panel-context {
+  color: var(--text-dim);
+  white-space: nowrap;
 }
 
 .task-panel-header-row > .close-btn {
@@ -5255,13 +5267,19 @@ div.task-panel-title .task-panel-title-control {
   }
 
   .task-panel-header-actions,
-  .task-panel-mobile-action,
   .task-panel-mobile-action > .task-settings-note {
     min-width: 0;
   }
 
+  .task-panel-context {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .task-panel-mobile-action {
     display: flex;
+    flex: none;
     align-items: center;
     gap: inherit;
   }

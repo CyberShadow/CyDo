@@ -12,6 +12,14 @@ import { harnessTest } from "../lib/harness";
 import { assistantText, lastAssistantText } from "../lib/rendered-fixtures";
 import { endTask } from "../lib/session-lifecycle";
 import {
+  addPiCompactionHistory,
+  initialReply,
+  piRetainedReply,
+  shortenPiCompactionWindow,
+  startIdleTask,
+  waitForCompactReady,
+} from "../lib/compact";
+import {
   assertStaleUndoRefused,
   confirmConversationUndo,
   previewUndo,
@@ -20,65 +28,10 @@ import {
 } from "./history-actions";
 
 const boundary = ".compact-boundary-message";
-const initialReply = "before-manual-compact";
 const followUpReply = "after-manual-compact";
-const piRetainedReply = "retained-pi-context";
 const notReady =
   "Context can only be compacted while the agent is running and idle";
 const followUpPrompt = `Please reply with "${followUpReply}"`;
-
-function waitForCompactReady(
-  client: HarnessClient,
-  tid: number,
-  ready: boolean,
-) {
-  return client.waitFor(
-    `task ${tid} publishes compact readiness ${ready}`,
-    () => {
-      const compact = client.tasks.get(tid)?.historyOperations?.compact;
-      return compact && Boolean(compact.ready) === ready ? compact : undefined;
-    },
-  );
-}
-
-function shortenPiCompactionWindow() {
-  const agentDir = process.env.PI_CODING_AGENT_DIR;
-  assert.ok(agentDir, "PI_CODING_AGENT_DIR is required");
-  const path = join(agentDir, "settings.json");
-  const settings = JSON.parse(readFileSync(path, "utf8"));
-  writeFileSync(
-    path,
-    JSON.stringify({ ...settings, compaction: { keepRecentTokens: 12 } }),
-  );
-}
-
-async function addPiCompactionHistory(client: HarnessClient, tid: number) {
-  // A second turn leaves Pi an earlier complete turn to summarize.
-  client.sendMessage(tid, `Please reply with "${piRetainedReply}"`);
-  await expect(
-    lastAssistantText(taskView(client, tid), piRetainedReply),
-  ).toBeVisible();
-  await client.waitForTurnIdle(tid);
-}
-
-async function startIdleTask(
-  client: HarnessClient,
-  agentType: string,
-  withCompactionHistory = false,
-) {
-  if (withCompactionHistory && agentType === "pi") shortenPiCompactionWindow();
-  const tid = await client.createTask(
-    agentType,
-    `Please reply with "${initialReply}"`,
-  );
-  await expect(
-    lastAssistantText(taskView(client, tid), initialReply),
-  ).toBeVisible();
-  await client.waitForTurnIdle(tid);
-  if (withCompactionHistory && agentType === "pi")
-    await addPiCompactionHistory(client, tid);
-  return tid;
-}
 
 // Claude supports files-only undo through its live checkpoint rewind.
 harnessTest(

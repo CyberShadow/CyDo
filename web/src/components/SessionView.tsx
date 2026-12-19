@@ -826,6 +826,7 @@ function SessionViewInner({
         connectionStatus={connectionStatus}
         tasksLoading={tasksLoading}
         cost={task.totalCost}
+        contextUsage={task.contextUsage}
         ending={task.ending}
         endRequested={task.endRequested}
         alive={task.alive}

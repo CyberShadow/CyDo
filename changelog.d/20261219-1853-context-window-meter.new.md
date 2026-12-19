@@ -1,0 +1,3 @@
+Task details shows how full the context window is
+
+The Task details header shows the agent's measured context use next to Compact, such as 42% · 84K / 200K, and the auto-compaction point when the agent reports it. Claude tasks update it after every turn and after compaction.

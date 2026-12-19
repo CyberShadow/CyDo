@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import type { TaskState } from "../../web/src/types";
+import { waitForSettledTurnHistory } from "../lib/settled-history";
 import { harnessTest } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
 import { taskFrames } from "./history-actions";
@@ -22,6 +23,7 @@ harnessTest(
     );
     const view = taskView(client, tid);
     await expect(assistantText(view, "release-ready")).toBeVisible();
+    await waitForSettledTurnHistory(client, tid, agentType);
     const live = await client.waitFor("idle live session", () => {
       const task = client.tasks.get(tid);
       return task?.alive && !task.isProcessing && task;

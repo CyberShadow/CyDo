@@ -7,6 +7,8 @@ import {
 } from "../../web/src/conversationOutline";
 import type { HarnessClient } from "../../web/src/headless/client";
 import type { TaskState } from "../../web/src/types";
+import type { AgentType } from "../lib/agent";
+import { waitForSettledTurnHistory } from "../lib/settled-history";
 import { harnessTest } from "../lib/harness";
 import { claudeHasEnqueued } from "../lib/history";
 import { waitForUserHistoryAnchor } from "./history-actions";
@@ -35,7 +37,12 @@ function semanticOutline(task: TaskState) {
   );
 }
 
-async function expectWindowParity(client: HarnessClient, tid: number) {
+async function expectWindowParity(
+  client: HarnessClient,
+  tid: number,
+  agentType: AgentType,
+) {
+  await waitForSettledTurnHistory(client, tid, agentType);
   const full = await client.reloadHistory(tid);
   assert.equal(full.historyWindowStart, 0);
   assert.deepEqual(full.outlinePrefix, []);
@@ -89,7 +96,7 @@ harnessTest(
     await waitForText(client, tid, "Done.");
     await addTail(client, tid);
 
-    const full = await expectWindowParity(client, tid);
+    const full = await expectWindowParity(client, tid, agentType);
     assert.deepEqual(
       full.filter(({ kind }) => kind === "agent").map(({ preview }) => preview),
       ["outline-opening", "pre-tool-visible-text", "Done.", "outline-tail"],
@@ -122,7 +129,7 @@ harnessTest(
     await client.waitForTurnIdle(tid);
     await addTail(client, tid);
 
-    const full = await expectWindowParity(client, tid);
+    const full = await expectWindowParity(client, tid, agentType);
     assert.ok(
       full.some(
         ({ originKind, preview, questionCount }) =>
@@ -162,7 +169,7 @@ harnessTest(
     await client.waitForTurnIdle(tid);
     await addTail(client, tid);
 
-    const full = await expectWindowParity(client, tid);
+    const full = await expectWindowParity(client, tid, agentType);
     assert.ok(full.some(({ preview }) => preview === "outline-tail"));
   },
 );
@@ -257,7 +264,7 @@ harnessTest(
       await waitForText(client, tid, "outline-queued");
       await addTail(client, tid);
 
-      const full = await expectWindowParity(client, tid);
+      const full = await expectWindowParity(client, tid, agentType);
       assert.equal(
         full.find(({ preview }) => preview === steered)?.badge?.label,
         "steering",

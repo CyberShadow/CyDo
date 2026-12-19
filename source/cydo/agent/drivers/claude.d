@@ -2626,10 +2626,13 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		}
 	}
 
+	private alias ControlResponseHandler = void delegate(string rawLine, string subtype, JSONFragment response, string error);
+
 	private struct PendingControlRequest
 	{
 		Promise!JSONFragment promise;
 		string refusal;
+		ControlResponseHandler handle;
 	}
 
 	private PendingControlRequest[string] pendingControlRequests_;
@@ -2919,7 +2922,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			auto unanswered = pendingControlRequests_;
 			pendingControlRequests_ = null;
 			foreach (_, request; unanswered)
-				request.promise.reject(new ClaudeControlClosed);
+				if (request.promise !is null)
+					request.promise.reject(new ClaudeControlClosed);
 			resolvePendingSubagentRows();
 			if (exitHandler)
 				exitHandler(status);
@@ -2958,6 +2962,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				notifyInputState();
 				if (!wasReady && pauseReady)
 					process.whenLaunchSettled(&notifyPublishedStateChanged);
+				if (betweenTurns() && !turnProcessing_)
+					requestContextUsage();
 			});
 		initialized_.then(() {}, (Exception) {}).ignoreResult();
 	}
@@ -3842,13 +3848,53 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 					message.receipt.fulfill(AgentSubmissionReceipt.localEnqueued);
 		}
 
-		applyModel().then(() { finish(null); }, &finish).ignoreResult();
+		applyModel().then(() {
+			if (!change.model.isNull)
+				requestContextUsage();
+			finish(null);
+		}, &finish).ignoreResult();
 		return switched;
+	}
+
+	private void requestContextUsage()
+	{
+		if (inputClosed || ending_.begun)
+			return;
+
+		static struct Request { string subtype; string detail; }
+		@JSONPartial static struct Response
+		{
+			int totalTokens;
+			int maxTokens;
+			@JSONOptional Nullable!int autoCompactThreshold;
+			@JSONOptional bool isAutoCompactEnabled;
+		}
+
+		sendControlRequest(Request("get_context_usage", "summary"), handle:
+			(string rawLine, string subtype, JSONFragment response, string error) {
+				if (subtype != "success")
+				{
+					if (!ending_.begun)
+						emitEvent(TranslatedEvent(toJson(ProcessStderrEvent(
+							text: "Claude refused get_context_usage: " ~ error)), rawLine));
+					return;
+				}
+
+				auto usage = jsonParse!Response(response.json);
+				SessionContextUsageEvent event;
+				if (usage.totalTokens > 0)
+					event.used_tokens = usage.totalTokens;
+				if (usage.maxTokens > 0)
+					event.context_window = usage.maxTokens;
+				if (usage.isAutoCompactEnabled && usage.autoCompactThreshold.get(0) > 0)
+					event.auto_compact_tokens = usage.autoCompactThreshold;
+				emitEvent(TranslatedEvent(toJson(event), rawLine));
+			}).ignoreResult();
 	}
 
 	private Promise!JSONFragment sendControlRequest(Request)(Request request,
 		string refusal = "Claude refused the control request", PendingRewind rewind = PendingRewind.init,
-		string requestId = null)
+		string requestId = null, ControlResponseHandler handle = null)
 	{
 		if (inputClosed)
 			return reject!JSONFragment(new Exception("agent input is closed"));
@@ -3862,7 +3908,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		catch (Exception e) return reject!JSONFragment(e);
 
 		auto promise = new Promise!JSONFragment;
-		pendingControlRequests_[requestId] = PendingControlRequest(promise, refusal);
+		pendingControlRequests_[requestId] = PendingControlRequest(handle is null ? promise : null, refusal, handle);
 		if (rewind.atMarker !is null)
 		{
 			rewind.requestId = requestId;
@@ -3870,7 +3916,11 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			rewind_ = rewind;
 		}
 		try
+		{
 			process.sendMessage(line);
+			if (handle !is null)
+				promise.fulfill(JSONFragment.init);
+		}
 		catch (Exception e)
 		{
 			if (requestId == rewind_.requestId)
@@ -3940,6 +3990,11 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			return false;
 		auto awaiting = *promise;
 		pendingControlRequests_.remove(answer.request_id);
+		if (awaiting.handle !is null)
+		{
+			awaiting.handle(rawLine, answer.subtype, answer.response, answer.error);
+			return true;
+		}
 		const initializes = answer.request_id == initializeRequestId_;
 		if (initializes)
 			initializeRequestId_ = null;
@@ -4199,6 +4254,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				@JSONOptional string startup_failure_reason;
 				@JSONOptional string[] errors;
 				@JSONOptional bool is_error;
+				@JSONOptional bool isSidechain;
+				@JSONOptional string parent_tool_use_id;
 			}
 
 			turnProcessing_ = false;
@@ -4230,6 +4287,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			if (planUsageHandler_ !is null && credentialExpiry.length != 0)
 				planUsageHandler_(PlanUsageReport(null, false, credentialExpiry));
 			emitEvent(TranslatedEvent(translated, rawLine));
+			if (!result.isSidechain && !result.parent_tool_use_id.length)
+				requestContextUsage();
 			return;
 		}
 		else if (probe.type == "assistant")
@@ -5395,8 +5454,7 @@ unittest
 	}, (Exception e) {
 		error = e.msg;
 	}).ignoreResult();
-	assert(session.pendingControlRequests_.length == 1);
-	auto id = session.pendingControlRequests_.keys[0];
+	auto id = pendingTestControlRequestId(session);
 	session.translateLiveLine(`{"type":"control_response","response":{"request_id":"`
 		~ id ~ `","subtype":"error","error":"Task a2 cannot be stopped"}}`);
 	drainNextTicks();
@@ -6049,10 +6107,10 @@ unittest
 {
 
 	import cydo.foundation.testing : drainNextTicks;
+	import std.algorithm : any;
 	string answerProbe(ClaudeCodeSession session, string body)
 	{
-		assert(session.pendingControlRequests_.length == 1);
-		auto requestId = session.pendingControlRequests_.keys[0];
+		auto requestId = pendingTestControlRequestId(session);
 		session.translateLiveLine(`{"type":"control_response","response":{"request_id":"`
 			~ requestId ~ `",` ~ body ~ `}}`);
 		drainNextTicks();
@@ -6085,12 +6143,12 @@ unittest
 	supporting.translateLiveLine(result);
 	assert(changes == 2 && supporting.idle && supporting.canRewindConversation);
 	init(supporting, "probe-supported");
-	assert(supporting.pendingControlRequests_.length == 0);
+	assert(!supporting.pendingControlRequests_.byValue.any!(request => request.promise !is null));
 
 	auto cached = start();
 	scope(exit) killAndAwaitExit(cached);
 	init(cached, "probe-supported");
-	assert(cached.pendingControlRequests_.length == 0);
+	assert(!cached.pendingControlRequests_.byValue.any!(request => request.promise !is null));
 	assert(cached.rewindSupported_.get);
 
 	auto older = start();
@@ -6120,12 +6178,14 @@ struct ClaudeUndoTestSession
 
 	this(string id, string[] wrapperPrefix = null)
 	{
+		import std.algorithm : any;
+
 		session = new ClaudeCodeSession("true", wrapperPrefix: wrapperPrefix);
 		scope(failure) close();
 		answer(`{}`);
 		session.translateLiveLine(`{"type":"system","subtype":"init","session_id":"`
 			~ id ~ `","claude_code_version":"app-native-undo-test"}`);
-		if (session.pendingControlRequests_.length)
+		if (session.pendingControlRequests_.byValue.any!(request => request.promise !is null))
 			answer(`{"rewound":false,"reason":"target_not_found"}`);
 		line(`{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"`
 			~ id ~ `"}`);
@@ -6136,8 +6196,7 @@ struct ClaudeUndoTestSession
 	{
 		import cydo.foundation.testing : drainNextTicks;
 
-		assert(session.pendingControlRequests_.length == 1);
-		auto id = session.pendingControlRequests_.keys[0];
+		auto id = pendingTestControlRequestId(session);
 		line(`{"type":"control_response","response":{"subtype":"success","request_id":"`
 			~ id ~ `","response":` ~ response ~ "}}");
 		if (drain)
@@ -6800,16 +6859,24 @@ version (unittest)
 {
 	import cydo.foundation.testing : drainNextTicks;
 
-	private string pendingUsageTestRequestId(ClaudeCodeSession session)
+	private string pendingTestControlRequestId(ClaudeCodeSession session)
 	{
-		assert(session.pendingControlRequests_.length == 1);
-		return session.pendingControlRequests_.keys[0];
+		string id;
+		foreach (key, pending; session.pendingControlRequests_)
+		{
+			if (pending.promise is null)
+				continue;
+			assert(id is null);
+			id = key;
+		}
+		assert(id !is null);
+		return id;
 	}
 
 	private void answerUsageTestRequest(ClaudeCodeSession session, string body)
 	{
 		session.translateLiveLine(`{"type":"control_response","response":{"request_id":"`
-			~ pendingUsageTestRequestId(session) ~ `",` ~ body ~ `}}`);
+			~ pendingTestControlRequestId(session) ~ `",` ~ body ~ `}}`);
 		drainNextTicks();
 	}
 
@@ -6844,13 +6911,13 @@ unittest
 	auto session = new ClaudeCodeSession("cat",
 		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
 	scope(exit) killAndAwaitExit(session);
-	auto initializeId = pendingUsageTestRequestId(session);
+	auto initializeId = pendingTestControlRequestId(session);
 	auto usage = session.requestPlanUsage();
 	drainNextTicks();
-	assert(pendingUsageTestRequestId(session) == initializeId);
+	assert(pendingTestControlRequestId(session) == initializeId);
 
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
-	auto usageId = pendingUsageTestRequestId(session);
+	auto usageId = pendingTestControlRequestId(session);
 	assert(usageId != initializeId);
 
 	// Captured Claude CLI response from the research fixture scoped.jsonl, line 2.
@@ -6888,9 +6955,9 @@ unittest
 	session.end(EndMode.finishTurn);
 	socketManager.loop();
 	auto sent = readText(transcript).splitLines();
-	assert(sent.length == 2);
+	assert(sent.length == 3);
 	assert(parseJSON(sent[0])["request"]["subtype"].str == "initialize");
-	assert(parseJSON(sent[1]) == parseJSON(`{"type":"control_request","request_id":"`
+	assert(parseJSON(sent[2]) == parseJSON(`{"type":"control_request","request_id":"`
 		~ usageId ~ `","request":{"subtype":"get_usage","skip_behaviors":true,"detached":true}}`));
 }
 
@@ -6943,7 +7010,7 @@ unittest
 
 	auto usage = session.requestPlanUsage();
 	drainNextTicks();
-	assert(session.pendingControlRequests_.length == 1);
+	assert(pendingTestControlRequestId(session));
 	session.end(EndMode.finishTurn);
 	socketManager.loop();
 	assertUsageTestRejection(usage, "Claude exited before answering", true);
@@ -6990,6 +7057,106 @@ unittest
 	assert(reports[0].credentialExpiresAt == result.credential_expires_at);
 }
 
+@("Claude queries context usage at initialization and main results and publishes replies in stdout order")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.file : readText;
+	import std.path : buildPath;
+	import std.string : splitLines;
+
+	auto scratch = TestDir("cl");
+	auto transcript = buildPath(scratch.path, "stdin.jsonl");
+	auto session = new ClaudeCodeSession("cat",
+		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
+	scope(exit) killAndAwaitExit(session);
+
+	TranslatedEvent[] outputs;
+	session.onOutput = (TranslatedEvent event) { outputs ~= event; };
+
+	string answerContext(string reply)
+	{
+		assert(session.pendingControlRequests_.length == 1);
+		auto id = session.pendingControlRequests_.keys[0];
+		auto raw = `{"type":"control_response","response":{"request_id":"`
+			~ id ~ `",` ~ reply ~ `}}`;
+		session.translateLiveLine(raw);
+		assert(session.pendingControlRequests_.length == 0);
+		assert(outputs[$ - 1].raw == raw);
+		return id;
+	}
+
+	enum result = `{"type":"result","subtype":"success","is_error":false,"result":"before-compact"}`;
+	enum success = `"subtype":"success","response":{`
+		~ `"totalTokens":2290,"maxTokens":400000,"rawMaxTokens":1000000,"autoCompactThreshold":367000,`;
+	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
+	auto initializeUsageId = answerContext(success ~ `"isAutoCompactEnabled":true}`);
+	auto usage = jsonParse!SessionContextUsageEvent(outputs[$ - 1].translated);
+	assert(usage.type == "session/context_usage");
+	assert(usage.used_tokens.get == 2290 && usage.context_window.get == 400000);
+	assert(usage.auto_compact_tokens.get == 367000);
+
+	session.translateLiveLine(result[0 .. $ - 1] ~ `,"isSidechain":true}`);
+	session.translateLiveLine(result[0 .. $ - 1] ~ `,"parent_tool_use_id":"toolu_child"}`);
+	assert(session.pendingControlRequests_.length == 0);
+	session.translateLiveLine(result);
+	assert(jsonParse!TurnResultEvent(outputs[$ - 1].translated).type == "turn/result");
+	const before = outputs.length;
+	auto resultUsageId = answerContext(success ~ `"isAutoCompactEnabled":false}`);
+	session.translateLiveLine(result);
+	assert(outputs.length == before + 2);
+	usage = jsonParse!SessionContextUsageEvent(outputs[before].translated);
+	assert(usage.type == "session/context_usage" && usage.auto_compact_tokens.isNull);
+	assert(jsonParse!TurnResultEvent(outputs[before + 1].translated).type == "turn/result");
+	auto errorUsageId = answerContext(`"subtype":"error","error":"unavailable"`);
+	auto error = jsonParse!ProcessStderrEvent(outputs[$ - 1].translated);
+	assert(error.type == "process/stderr" && error.text == "Claude refused get_context_usage: unavailable");
+
+	session.end(EndMode.finishTurn);
+	assert(session.inputClosed);
+	session.translateLiveLine(result);
+	assert(session.pendingControlRequests_.length == 0);
+	socketManager.loop();
+	auto sent = readText(transcript).splitLines();
+	assert(sent.length == 4);
+	assert(parseJSON(sent[0])["request"]["subtype"].str == "initialize");
+	foreach (i, requestId; [initializeUsageId, resultUsageId, errorUsageId])
+		assert(parseJSON(sent[i + 1]) == parseJSON(`{"type":"control_request","request_id":"`
+			~ requestId ~ `","request":{"subtype":"get_context_usage","detail":"summary"}}`));
+}
+
+@("Claude skips the startup context query when a prompt was already sent")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.file : readText;
+	import std.path : buildPath;
+	import std.string : splitLines;
+
+	auto scratch = TestDir("cl");
+	auto transcript = buildPath(scratch.path, "stdin.jsonl");
+	auto session = new ClaudeCodeSession("cat",
+		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
+	scope(exit) killAndAwaitExit(session);
+
+	session.sendMessage([ContentBlock("text", "first prompt")]).ignoreResult();
+	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
+	assert(session.pendingControlRequests_.length == 0);
+
+	session.translateLiveLine(`{"type":"result","subtype":"success","is_error":false,"result":"done"}`);
+	assert(session.pendingControlRequests_.length == 1);
+	auto usageId = session.pendingControlRequests_.keys[0];
+	session.end(EndMode.finishTurn);
+	socketManager.loop();
+
+	auto sent = readText(transcript).splitLines();
+	assert(sent.length == 3);
+	assert(parseJSON(sent[0])["request"]["subtype"].str == "initialize");
+	assert(parseJSON(sent[1])["type"].str == "user");
+	assert(parseJSON(sent[2]) == parseJSON(`{"type":"control_request","request_id":"`
+		~ usageId ~ `","request":{"subtype":"get_context_usage","detail":"summary"}}`));
+}
+
 @("Claude backgrounds a foreground tool call by tool use ID")
 unittest
 {
@@ -7012,7 +7179,7 @@ unittest
 	auto requestBackgrounding()
 	{
 		auto result = session.backgroundToolCall("toolu_x");
-		requestIds ~= pendingUsageTestRequestId(session);
+		requestIds ~= pendingTestControlRequestId(session);
 		return result;
 	}
 
@@ -7041,10 +7208,10 @@ unittest
 	session.end(EndMode.cancelTurn);
 	socketManager.loop();
 	auto sent = readText(transcript).splitLines();
-	assert(sent.length == 1 + requestIds.length);
+	assert(sent.length == 2 + requestIds.length);
 	assert(parseJSON(sent[0])["request"]["subtype"].str == "initialize");
 	foreach (i, requestId; requestIds)
-		assert(parseJSON(sent[i + 1]) == parseJSON(`{"type":"control_request","request_id":"`
+		assert(parseJSON(sent[i + 2]) == parseJSON(`{"type":"control_request","request_id":"`
 			~ requestId ~ `","request":{"subtype":"background_tasks","tool_use_id":"toolu_x"}}`));
 }
 
@@ -7069,7 +7236,7 @@ unittest
 	{
 		auto preview = session.previewFileRewind(messageId);
 		drainNextTicks();
-		auto requestId = pendingUsageTestRequestId(session);
+		auto requestId = pendingTestControlRequestId(session);
 		expectedRequests ~= `{"type":"control_request","request_id":"` ~ requestId
 			~ `","request":{"subtype":"rewind_files","user_message_id":"` ~ messageId
 			~ `","dry_run":true}}`;
@@ -7117,10 +7284,10 @@ unittest
 	session.end(EndMode.finishTurn);
 	socketManager.loop();
 	auto sent = readText(transcript).splitLines();
-	assert(sent.length == 1 + expectedRequests.length);
+	assert(sent.length == 2 + expectedRequests.length);
 	assert(parseJSON(sent[0])["request"]["subtype"].str == "initialize");
 	foreach (i, expected; expectedRequests)
-		assert(parseJSON(sent[i + 1]) == parseJSON(expected), sent[i + 1]);
+		assert(parseJSON(sent[i + 2]) == parseJSON(expected), sent[i + 2]);
 }
 
 // A message replayed while another message's turn is running was absorbed
@@ -10186,8 +10353,8 @@ unittest
 		errnoEnforce(releaseFd >= 0);
 		scope (exit) if (releaseFd >= 0) close(releaseFd);
 		auto script = reapFirst
-			? `IFS= read -r init; IFS= read -r user; printf '%s\n' "$init" "$user" > "$1"; exec 3< "$2" 4> "$3"; (IFS= read -r release <&3 && test "$release" = x && printf x >&4) & exit 23`
-			: `IFS= read -r init; IFS= read -r user; exec 1>&-; while ! test -f "$4"; do sleep 0.05; done; printf x > "$3" && exit 23`;
+			? `IFS= read -r init; IFS= read -r context; IFS= read -r user; printf '%s\n' "$init" "$context" "$user" > "$1"; exec 3< "$2" 4> "$3"; (IFS= read -r release <&3 && test "$release" = x && printf x >&4) & exit 23`
+			: `IFS= read -r init; IFS= read -r context; IFS= read -r user; exec 1>&-; while ! test -f "$4"; do sleep 0.05; done; printf x > "$3" && exit 23`;
 		ClaudeCodeSession session;
 		auto handshake = new FixtureExitHandshake("Claude exit after the first EOF or reap notification", {
 			close(releaseFd);
@@ -10240,7 +10407,7 @@ unittest
 		handshake.assertComplete();
 		assert(endingsAtExit == 1 && exits == [23]);
 		if (reapFirst)
-			assert(readText(transcript).splitLines().length == 2);
+			assert(readText(transcript).splitLines().length == 3);
 	}
 }
 
@@ -14191,7 +14358,7 @@ unittest
 		{
 			assert(!fulfilled && outputs.length == 0, label);
 			assert(session.inputState == InputState.busy, label);
-			auto id = pendingUsageTestRequestId(session);
+			auto id = pendingTestControlRequestId(session);
 			auto model = label == "default-model" ? "default" : case_.change.model.get;
 			expected ~= "{\"type\":\"control_request\",\"request_id\":" ~ toJson(id)
 				~ ",\"request\":{\"subtype\":\"set_model\",\"model\":" ~ toJson(model) ~ "}}";
@@ -14205,7 +14372,7 @@ unittest
 			if (holdPrompt)
 				assert(!received && session.heldMessages_.length == 1
 					&& session.queuedCommands_.length == 0);
-			auto id = pendingUsageTestRequestId(session);
+			auto id = pendingTestControlRequestId(session);
 			auto effort = label == "clear-unset" ? "null" : label == "same" ? `"high"` : `"low"`;
 			expected ~= "{\"type\":\"control_request\",\"request_id\":" ~ toJson(id)
 				~ ",\"request\":{\"subtype\":\"apply_flag_settings\",\"settings\":{\"effortLevel\":" ~ effort ~ "}}}";
@@ -14234,19 +14401,24 @@ unittest
 
 		assert(received == holdPrompt);
 		if (holdPrompt)
-		{
 			assert(heldUuid in session.queuedCommands_);
-			expected ~= ClaudeCodeSession.serializeClaudeInput(
-				[ContentBlock("text", "held prompt")], heldUuid, MessageSource.harness).line;
-		}
 		session.end(EndMode.finishTurn);
 		socketManager.loop();
 		assert(session.inputState == InputState.busy, label);
 		assert(inputChanges[$ - 1] == InputState.busy, label);
 		auto sent = readText(transcript).splitLines();
-		assert(sent.length == expected.length + 1, label);
+		const refreshed = sendsModel && label != "error";
+		assert(sent.length == expected.length + 2 + refreshed + holdPrompt, label);
 		foreach (i, line; expected)
-			assert(parseJSON(sent[i + 1]) == parseJSON(line), sent[i + 1]);
+			assert(parseJSON(sent[i + 2]) == parseJSON(line), sent[i + 2]);
+		if (refreshed)
+			assert(parseJSON(sent[expected.length + 2])["request"]["subtype"].str == "get_context_usage", label);
+		if (holdPrompt)
+		{
+			auto prompt = ClaudeCodeSession.serializeClaudeInput(
+				[ContentBlock("text", "held prompt")], heldUuid, MessageSource.harness).line;
+			assert(parseJSON(sent[$ - 1]) == parseJSON(prompt), label);
+		}
 	}
 }
 
@@ -14616,7 +14788,7 @@ unittest
 				fixture.kill();
 		}).ignoreResult();
 		session.translateLiveLine(`{"type":"control_response","response":{"request_id":"`
-			~ pendingUsageTestRequestId(session) ~ `","subtype":"success","response":{}}}`);
+			~ pendingTestControlRequestId(session) ~ `","subtype":"success","response":{}}}`);
 	});
 	socketManager.loop();
 	guard.assertNotFired();
@@ -14751,7 +14923,7 @@ unittest
 				fixture.kill();
 		}).ignoreResult();
 		session.translateLiveLine(`{"type":"control_response","response":{"request_id":"`
-			~ pendingUsageTestRequestId(session) ~ `","subtype":"success","response":{}}}`);
+			~ pendingTestControlRequestId(session) ~ `","subtype":"success","response":{}}}`);
 	});
 	socketManager.loop();
 	guard.assertNotFired();

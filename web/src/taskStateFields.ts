@@ -44,6 +44,7 @@ export const taskStateFieldClasses = {
   needsAttention: "catalog",
   hasPendingQuestion: "catalog",
   totalCost: "history",
+  contextUsage: "history",
   alive: "catalog",
   resumable: "catalog",
   inputState: "catalog",

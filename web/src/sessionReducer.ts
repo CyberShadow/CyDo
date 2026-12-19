@@ -2682,6 +2682,35 @@ function reduceEvent(
     case "session/summary":
       return reduceSummary(b, s, msg, seq);
 
+    case "session/context_usage": {
+      const current = s.contextUsage;
+      const usedTokens = msg.used_tokens;
+      const contextWindow = msg.context_window;
+      const autoCompactTokens = msg.auto_compact_tokens ?? undefined;
+      if (usedTokens == null || contextWindow == null) {
+        if (current === undefined) return s;
+        const t = b.object(s);
+        delete t.contextUsage;
+        return t;
+      }
+      if (
+        current?.usedTokens === usedTokens &&
+        current.contextWindow === contextWindow &&
+        current.autoCompactTokens === autoCompactTokens &&
+        current.seq === seq
+      )
+        return s;
+      const t = b.object(s);
+      t.contextUsage = {
+        usedTokens,
+        contextWindow,
+        autoCompactTokens,
+        event: msg,
+        seq,
+      };
+      return t;
+    }
+
     case "session/cost": {
       if (
         msg.total_cost_usd === undefined ||
