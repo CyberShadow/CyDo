@@ -386,7 +386,11 @@ final class Outbox
 				throw new Exception("This task has no saved session to resume");
 			host.runner().preflightRetryableTaskLaunch(tid);
 			if (!resume)
+			{
+				if (!task.overrides.prompt_template.isNull)
+					host.prompts().validateFirstMessageOverride(task);
 				host.materialize(tid);
+			}
 		}
 		catch (Exception failure)
 		{

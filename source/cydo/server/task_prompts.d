@@ -141,10 +141,16 @@ final class TaskPrompts
 		ws.send(Data(toJson(result).representation));
 	}
 
+	void validateFirstMessageOverride(const TaskData* task)
+	{
+		host.taskSettings.validateStoredTemplateOverrides(task,
+			TaskOverrides(prompt_template: task.overrides.prompt_template), true);
+	}
+
 	private string renderFirstMessageTemplate(TaskData* td, TaskTypeDef* typeDef,
 		string textContent, string epTemplate, string* templateText = null)
 	{
-		host.taskSettings.validateStoredTemplateOverrides(td, TaskOverrides(prompt_template: td.overrides.prompt_template), true);
+		validateFirstMessageOverride(td);
 		if (typeDef is null && td.overrides.prompt_template.isNull)
 			return textContent;
 		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;

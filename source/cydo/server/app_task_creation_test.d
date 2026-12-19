@@ -13,7 +13,7 @@ import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
-import std.algorithm : sort, uniq;
+import std.algorithm : any, sort, uniq;
 import std.array : appender, join;
 import std.exception : collectException, enforce;
 import std.file : FileException, exists, isFile, thisExePath;
@@ -496,7 +496,12 @@ unittest
 		},
 	), new TreeTurns);
 	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
-	auto runner = new GatedSubmissionRunner(fixture.app, fixture.session, true);
+	auto runner = new GatedSubmissionRunner(fixture.app, fixture.session, true,
+		TaskSessionRunnerHost(
+			persistResultText: &fixture.app.persistence.setResultText,
+			appendTaskDiagnostic: &fixture.app.historyPipeline.appendTaskDiagnostic,
+			recordChildTerminal: (int) => false,
+		));
 	size_t launchCount;
 	bool launchSawAssignedWorktree;
 	runner.onLaunch = (int launchTid) {
@@ -1820,18 +1825,24 @@ unittest
 		auto sends = fixture.session.sendCalls;
 		fixture.socket.sent = null;
 		fixture.app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
-		fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "first request", "10000000-0000-4000-8000-00000000020a"));
+		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "seal_draft", tid: tid, base_rev: Nullable!long(task.draftRev),
+			item_id: "10000000-0000-4000-8000-00000000020a", text: "first request")));
 		drainNextTicks();
-		assert(submissionRejectionCount(fixture.socket.sent) == 1);
-		assert(fixture.socket.sent[$ - 1].canFind(gateKey));
+		assert(task.worktreeTid == 0 && !exists(path) && fixture.session.sendCalls == sends,
+			"A refused stored first-prompt override must not create a worktree");
 		assert(task.status == TaskStatus.pending && rowFor(tid).status == TaskStatus.pending);
-		assert(task.worktreeTid == 0 && !exists(path) && fixture.session.sendCalls == sends);
+		assert(task.draft == "first request" && rowFor(tid).draft == task.draft);
+		assert(fixture.socket.sent.any!(frame => frame.canFind(gateKey)
+			&& frame.canFind(`"op":"return"`)));
 		assert(rowFor(tid).overrides == toJson(overrideRequest.overrides));
 
 		overrideRequest.overrides = TaskOverrides.init;
 		fixture.app.handleWsMessage(fixture.socket, toJson(overrideRequest));
 		assert(task.overrides == TaskOverrides.init);
-		fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "first request", "10000000-0000-4000-8000-00000000020b"));
+		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(
+			type: "seal_draft", tid: tid, base_rev: Nullable!long(task.draftRev),
+			item_id: "10000000-0000-4000-8000-00000000020b", text: "first request")));
 		drainNextTicks();
 		assert(task.worktreeTid == tid && rowFor(tid).worktreeTid == tid && exists(path));
 		assert(fixture.session.sendCalls == sends + 1);
