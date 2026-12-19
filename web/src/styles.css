@@ -840,7 +840,10 @@ button.task-bar-title {
   )
   > .action-icon,
 .task-panel-mobile-action > button > .action-icon,
-.task-bar-id > .action-icon {
+.task-bar-id > .action-icon,
+.result-divider-icon .action-icon,
+.sidebar-back-btn .action-icon,
+.hamburger-btn .action-icon {
   width: 16px;
   height: 16px;
 }
@@ -990,18 +993,6 @@ button.task-bar-title {
 .theme-toggle:hover {
   border-color: var(--accent);
   color: var(--text);
-}
-
-.theme-toggle .action-icon {
-  display: block;
-  width: 14px;
-  height: 14px;
-}
-
-.theme-toggle .action-icon > svg {
-  display: block;
-  width: 100%;
-  height: 100%;
 }
 
 .session-body {
@@ -1174,17 +1165,6 @@ button.task-bar-title {
 .subtask-end.result-error {
   background: rgba(244, 67, 54, 0.08);
   border-left: 3px solid var(--error);
-}
-
-.subtask-end-icon {
-  width: 16px;
-  height: 16px;
-}
-
-.subtask-end-icon > svg {
-  display: block;
-  width: 100%;
-  height: 100%;
 }
 
 .subtask-end.result-success .subtask-end-icon,
@@ -1427,7 +1407,7 @@ button.task-bar-title {
   border-color: var(--warn);
 }
 
-/* SVG icon sizing inside action buttons */
+/* Icons in this slot must use a 14-unit canvas (*-14.svg). */
 .action-icon {
   display: block;
   width: 14px;
@@ -1842,18 +1822,6 @@ button.task-bar-title {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-}
-
-.tool-icon .action-icon {
-  display: block;
-  width: 14px;
-  height: 14px;
-}
-
-.tool-icon .action-icon > svg {
-  display: block;
-  width: 100%;
-  height: 100%;
 }
 
 .tool-icon-spinner {
@@ -3523,18 +3491,6 @@ dialog.modal::backdrop {
   line-height: 1;
 }
 
-.result-divider-icon .action-icon {
-  display: block;
-  width: 16px;
-  height: 16px;
-}
-
-.result-divider-icon .action-icon > svg {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
 .result-divider.init-message .result-divider-icon {
   color: var(--init);
 }
@@ -4815,18 +4771,6 @@ div.task-panel-title .task-panel-title-control {
   color: var(--accent);
 }
 
-.sidebar-back-btn .action-icon {
-  display: block;
-  width: 16px;
-  height: 16px;
-}
-
-.sidebar-back-btn .action-icon > svg {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
 .sidebar-back-btn.has-attention {
   background: rgba(76, 175, 80, 0.1);
   border-color: var(--success);
@@ -5068,18 +5012,6 @@ div.task-panel-title .task-panel-title-control {
 .hamburger-btn.has-question {
   background: rgba(255, 152, 0, 0.12);
   border-color: #f0a030;
-}
-
-.hamburger-btn .action-icon {
-  display: block;
-  width: 16px;
-  height: 16px;
-}
-
-.hamburger-btn .action-icon > svg {
-  display: block;
-  width: 100%;
-  height: 100%;
 }
 
 .hamburger-floating {
@@ -6234,18 +6166,6 @@ a.task-link:hover,
 
 .system-user-icon {
   color: var(--text-dim);
-}
-
-.system-user-icon .action-icon {
-  display: block;
-  width: 14px;
-  height: 14px;
-}
-
-.system-user-icon .action-icon > svg {
-  display: block;
-  width: 100%;
-  height: 100%;
 }
 
 .system-user-label {

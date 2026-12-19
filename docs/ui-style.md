@@ -22,6 +22,9 @@ Read this before changing anything visible in the web UI.
 
 ## Overall look
 
+- Draw icons on a canvas the size of their slot. A 16-unit icon shown in a
+  14 px slot gets a hand-drawn `<name>-14.svg` beside the original. Keep both
+  the artwork and the slot at their native sizes.
 - No rounded corners. Do not set `border-radius`, except `50%` on elements
   that are genuinely circles, such as spinners.
 - Take colors from the theme variables in `web/src/theme.css` and

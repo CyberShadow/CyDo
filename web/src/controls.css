@@ -91,18 +91,6 @@ body,
   cursor: not-allowed;
 }
 
-.close-btn .action-icon {
-  display: block;
-  width: 14px;
-  height: 14px;
-}
-
-.close-btn .action-icon > svg {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
 .tabs {
   display: flex;
   flex-wrap: wrap;
