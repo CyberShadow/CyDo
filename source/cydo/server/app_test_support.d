@@ -3667,7 +3667,6 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 {
 	import std.algorithm : any, count, filter;
 	import std.array : array, join;
-	import std.exception : collectException;
 	import cydo.protocol : UndoPreviewMessage;
 	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 	import cydo.agent.drivers.claude : ClaudeUndoTestSession;
@@ -3853,16 +3852,10 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		driverClosed = true;
 		break;
 	case Scenario.markerMissingOnDisk:
-	{
 		driver.answer(success);
 		assertAwaitingMarker();
-		// The test driver invokes the line handler directly. Forwarding the absent
-		// marker to the old feed can throw from the ordinary tracker path.
-		auto failure = collectException(mirror(marker));
-		if (failure !is null)
-			assert(failure.msg.canFind("Claude rewind mirror frame is missing from its transcript"), failure.msg);
+		mirror(marker);
 		break;
-	}
 	case Scenario.refusal:
 		driver.answer(`{"rewound":false,"reason":"target_not_found"}`);
 		break;
@@ -3896,7 +3889,21 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		assert(error.message.canFind(refused ? "Claude refused to rewind"
 			: "sends are blocked only in this running CyDo process"), error.message);
 		if (scenario == Scenario.markerMissingOnDisk)
+		{
 			assert(error.message.canFind("Claude rewind marker is missing from its transcript"), error.message);
+			TaskDiagnosticEvent[] diagnostics;
+			td.history.anyEvent((const(char)[] payload) {
+				if (isDiagnostic(payload))
+				{
+					auto event = jsonParse!TestPublicationProbe(cast(string) payload).event;
+					diagnostics ~= jsonParse!TaskDiagnosticEvent(event.json);
+				}
+				return false;
+			});
+			assert(diagnostics.length == 1);
+			assert(diagnostics[0].subject == "Failed to load session history");
+			assert(diagnostics[0].body == "Claude rewound the conversation without a CyDo rewind request");
+		}
 		if (scenario == Scenario.exitBeforeMarker)
 		{
 			assert(error.message.canFind("Claude exited before mirroring its rewind marker"), error.message);

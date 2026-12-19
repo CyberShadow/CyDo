@@ -121,7 +121,8 @@ Cases listed under "Must be handled" are real and in scope.
   process has owned it since the offset was read. A violation rejects the
   history.
 - **A rewind marker follows its `rewind_conversation` response** on stdout,
-  and at most one rewind is in flight at a time.
+  and at most one rewind is in flight at a time. A marker with no CyDo rewind
+  waiting for it is unsolicited and rejects the history.
 
 ## Pi
 

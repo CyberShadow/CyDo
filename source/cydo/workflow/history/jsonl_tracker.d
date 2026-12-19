@@ -1352,39 +1352,34 @@ struct JsonlTracker
 
 	void ingestMirrorRows(int tid, const(string)[] rows)
 	{
-		import std.algorithm : canFind, find;
+		import std.algorithm : canFind;
 		import std.exception : enforce;
 
 		if (claudeHistoryRejected(tid))
 			return;
 		auto feed = tid in claudeFeeds;
-		// The CLI appends before mirroring. Attachment or exit reads rows
-		// received before we have a feed.
 		auto attached = feed !is null && feed.attached;
 		ClassifiedRow[] inputs;
 		foreach (row; rows)
 			inputs ~= ClassifiedRow(row, ClaudeCodeAgent.parseHistoryRow(row));
 
 		bool[int] inactive;
-		// Apply the complete marker's verdict before visiting any row in its
-		// frame. Earlier rows in the frame can belong to the abandoned branch.
 		auto rewound = attached && inputs.canFind!((ref input) {
 			auto rewound = input.probe.wire.rewound.json;
 			return !input.probe.structuralError.length && input.probe.type == "last-prompt"
 				&& rewound.length && rewound[0] == 't';
 		});
-		if (rewound || (attached && inputs.canFind!(input =>
-			!input.probe.structuralError.length && input.probe.retractedMessageUuids.length)))
+		if (rewound)
+		{
+			rejectClaudeHistory(tid, "Claude rewound the conversation without a CyDo rewind request");
+			return;
+		}
+		if (attached && inputs.canFind!(input =>
+			!input.probe.structuralError.length && input.probe.retractedMessageUuids.length))
 		{
 			string tail;
 			auto content = readCompleteJsonl(feed.path, tail);
 			auto fileRows = classifyClaudeFileRows(content, feed.path);
-			if (rewound)
-			{
-				auto frame = fileRows.find!((ref disk, mirror) => disk.row == mirror)(rows);
-				enforce(frame.length >= rows.length, "Claude rewind mirror frame is missing from its transcript");
-				inputs = frame[0 .. rows.length];
-			}
 			try inactive = requireLiveContext(tid).agent.inactiveHistoryLines(content, feed.path);
 			catch (ClaudeHistoryError error)
 			{
@@ -3168,7 +3163,7 @@ unittest
 	}
 }
 
-@("Claude applies the replay verdict before ingesting a frame with a rewind marker")
+@("Claude exit reconciliation applies the replay verdict across a rewind marker")
 unittest
 {
 	import std.array : join;
@@ -3187,46 +3182,39 @@ unittest
 	auto suffix = [abandoned, cost, repeated, marker, active, cost];
 
 	scope(exit) remove(path);
-	foreach (mirror; [true, false])
-	{
-		write(path, initial);
-		auto task = TaskData(1, "", "");
-		task.history.reset(Watermark.atBytes(initial.length));
-		task.history.load((ulong) => LoadedHistory.init);
-		auto agent = new ClaudeCodeAgent;
-		JsonlTracker tracker;
-		tracker.getTask = (int) => &task;
-		tracker.historyGeneration = (int) => task.history.generation;
-		setTestLiveContext(tracker, 1, agent, true);
-		tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
-			HistoryAccess(agent, tracker.liveContexts[1].profile, "session", path));
-		startTestClaudeFeed(tracker, 1, path);
-		string[] admitted, published;
-		tracker.onHistoryError = (int t, string body) { assert(false, body); };
-		tracker.admitClaudeQueueRow = (int t, string row, int line, bool identityOnly, string uuid) {
-			if (!identityOnly)
-				admitted ~= row;
-			return true;
-		};
-		tracker.onClaudeTranscriptRow = (int t, string row, TranslatedEvent[]) { published ~= row; };
-		write(path, initial ~ suffix.join("\n") ~ "\n");
-		if (mirror)
-			tracker.ingestMirrorRows(1, suffix);
-		else
-			tracker.finalReconcileJsonlIfPresent(1);
-		auto expected = mirror ? [active, cost] : [active];
-		assert(admitted == expected && published == expected);
-	}
+	write(path, initial);
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.atBytes(initial.length));
+	task.history.load((ulong) => LoadedHistory.init);
+	auto agent = new ClaudeCodeAgent;
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, agent, true);
+	tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
+		HistoryAccess(agent, tracker.liveContexts[1].profile, "session", path));
+	startTestClaudeFeed(tracker, 1, path);
+	string[] admitted, published;
+	tracker.onHistoryError = (int t, string body) { assert(false, body); };
+	tracker.admitClaudeQueueRow = (int t, string row, int line, bool identityOnly, string uuid) {
+		if (!identityOnly)
+			admitted ~= row;
+		return true;
+	};
+	tracker.onClaudeTranscriptRow = (int t, string row, TranslatedEvent[]) { published ~= row; };
+	write(path, initial ~ suffix.join("\n") ~ "\n");
+	tracker.finalReconcileJsonlIfPresent(1);
+	assert(admitted == [active] && published == [active]);
 }
 
-@("Claude applies a mirrored rewind marker containing literal angle brackets")
+@("An unsolicited Claude rewind marker rejects the history")
 unittest
 {
 	import ae.net.asockets : socketManager;
 	import cydo.foundation.json : JSONPartial, jsonParse, toJson;
 	import std.algorithm : canFind;
 	import std.array : join;
-	import std.file : write;
+	import std.file : remove, write;
 	import cydo.agent.drivers.claude : ClaudeCodeSession;
 	import cydo.protocol : TaskDiagnosticEvent;
 
@@ -3247,21 +3235,32 @@ unittest
 	tracker.historyGeneration = (int) => task.history.generation;
 	setTestLiveContext(tracker, 1, agent, true);
 	startTestClaudeFeed(tracker, 1, path);
-	string[] admitted;
-	tracker.onHistoryError = (int, string body) { assert(false, body); };
+	string[] admitted, published, historyErrors;
+	tracker.onHistoryError = (int tid, string body) {
+		assert(tid == 1);
+		historyErrors ~= body;
+	};
+	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { published ~= row; };
 	tracker.admitClaudeQueueRow = (int, string row, int, bool identityOnly, string) {
 		if (!identityOnly)
 			admitted ~= row;
 		return true;
 	};
 
-	write(path, root ~ suffix.join("\n") ~ "\n");
+	// The marker must reject even when there is no transcript to read.
+	remove(path);
 	auto frame = `{"type":"transcript_mirror","filePath":` ~ toJson(path)
 		~ `,"entries":[` ~ suffix.join(",") ~ "]}";
 	enum init = `{"type":"system","subtype":"init","session_id":"session","claude_code_version":"fixture"}`;
+	auto laterFrame = `{"type":"transcript_mirror","filePath":` ~ toJson(path)
+		~ `,"entries":[{"type":"cost-state"}]}`;
 	auto session = new ClaudeCodeSession("true", "session", wrapperPrefix:
-		["sh", "-c", `printf '%s\n' "$1" "$2"`, "claude-mirror-test", init, frame]);
-	session.onTranscriptRows = (const(string)[] rows) { tracker.ingestMirrorRows(1, rows); };
+		["sh", "-c", `printf '%s\n' "$1" "$2" "$3"`, "claude-mirror-test", init, frame, laterFrame]);
+	size_t deliveredFrames;
+	session.onTranscriptRows = (const(string)[] rows) {
+		++deliveredFrames;
+		tracker.ingestMirrorRows(1, rows);
+	};
 	@JSONPartial static struct EventType { string type; }
 	string[] stdoutErrors;
 	session.onOutput = (TranslatedEvent event) {
@@ -3274,7 +3273,9 @@ unittest
 	socketManager.loop();
 
 	assert(stdoutErrors.length == 0, stdoutErrors.join("\n"));
-	assert(admitted == [active], "the rewind must admit the replacement and skip the abandoned row");
+	assert(deliveredFrames == 2);
+	assert(historyErrors == ["Claude rewound the conversation without a CyDo rewind request"]);
+	assert(admitted.length == 0 && published.length == 0);
 }
 
 @("Claude rewind prefix waits for the mirror before delivering later queue rows")
@@ -3381,7 +3382,7 @@ unittest
 	auto suffix = [marker, replacement, active];
 
 	scope(exit) remove(path);
-	foreach (mirror; [true, false])
+	foreach (nativeRewind; [true, false])
 	{
 		write(path, "");
 		auto task = TaskData(1, "", "");
@@ -3393,7 +3394,9 @@ unittest
 		setTestLiveContext(tracker, 1, agent);
 		tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
 			HistoryAccess(agent, tracker.liveContexts[1].profile, "session", path));
-		startTestClaudeFeed(tracker, 1, path);
+		tracker.resolveLiveHistoryWatch = (int) => LiveHistoryWatchResolution.target(
+			LiveHistoryWatchTarget(tracker.liveContexts[1], path));
+		tracker.startClaudeFeed(1, ClaudeLaunchBaseline.read(path));
 		string[] published;
 		tracker.onHistoryError = (int t, string body) { assert(false, body); };
 		tracker.onBoundaryResolved = (int t, size_t seq, HistoryBoundary boundary, ulong generation) {
@@ -3405,8 +3408,14 @@ unittest
 		tracker.ingestMirrorRows(1, prefix);
 		assert(published.length == 0);
 		write(path, (prefix ~ suffix).join("\n") ~ "\n");
-		if (mirror)
-			tracker.ingestMirrorRows(1, suffix);
+		if (nativeRewind)
+		{
+			auto rewindPrefix = (prefix ~ [marker]).join("\n") ~ "\n";
+			task.history.reset(Watermark.atBytes(rewindPrefix.length));
+			tracker.invalidateLineage(1);
+			tracker.attachClaudeRewindPrefix(1, rewindPrefix);
+			tracker.ingestMirrorRows(1, suffix[1 .. $]);
+		}
 		else
 			tracker.finalReconcileJsonlIfPresent(1);
 		tracker.noteLiveBoundaryCandidate(1, 1, `{"type":"turn/stop","uuid":"M","api_block_count":1}`);
@@ -4972,7 +4981,7 @@ private void recordTestContextPublication(ref TaskData task, TranslatedEvent[] e
 
 version (unittest)
 {
-	private enum ClaudeRewindCompletion { exit, reattach, mirror }
+	private enum ClaudeRewindCompletion { exit, detachedExit, nativeBarrier }
 
 	private struct ClaudeContextKey
 	{
@@ -5047,6 +5056,14 @@ version (unittest)
 		`{"type":"attachment","uuid":"after","parentUuid":"retained",` ~ rewindAttachment ~ "}",
 	];
 
+	private string[] rewindRevivalLiveRows()
+	{
+		auto rows = rewindRevivalRows.dup;
+		// The cut retains its ancestors, including attachments after the leaf.
+		rows[6] = `{"type":"last-prompt","leafUuid":"a","cutUuid":"cut","rewound":true}`;
+		return rows;
+	}
+
 	private string[] rewindOrphanRows()
 	{
 		import cydo.agent.drivers.claude_branches : attachmentRewindRows;
@@ -5064,8 +5081,8 @@ version (unittest)
 		ClaudeContextKey[] published;
 		ClaudeContextKey[] replayed;
 		JSONValue[] broadcastEvents;
-		size_t publicationsAtSplit;
-		size_t publicationsAtMarker;
+		ClaudeContextKey[] publicationsAtSplit;
+		ClaudeContextKey[] publicationsAtMarker;
 		bool[string] inactiveUuids;
 	}
 
@@ -5089,8 +5106,8 @@ version (unittest)
 	}
 
 	private ClaudeRewindRun runClaudeRewind(const(string)[] rows, size_t split,
-		ClaudeRewindCompletion completion, bool expectBoundaryState, bool reconcileAfterDelivery = true,
-		bool diskAhead = false, bool splitMarkers = true, bool everyPrefix = false,
+		ClaudeRewindCompletion completion, bool reconcileAfterDelivery = true,
+		bool everyPrefix = false,
 		bool freshAttach = false, size_t initialDiskEnd = 0, string missingOwner = null)
 	{
 		import core.memory : GC;
@@ -5235,10 +5252,8 @@ version (unittest)
 		{
 			if (begin == end)
 				return;
-			auto diskEnd = diskAhead ? rows.length : (begin == 0 && initialDiskEnd ? initialDiskEnd : end);
-			auto content = rows[0 .. diskEnd].join("\n") ~ "\n";
+			auto content = rows[0 .. end].join("\n") ~ "\n";
 			write(path, content);
-			size_t markers;
 			void send(size_t through)
 			{
 				if (begin == through)
@@ -5246,28 +5261,22 @@ version (unittest)
 				auto published = run.published.length;
 				auto frame = mirrorRows[begin .. through];
 				size_t extra;
-				if (markers)
-				{
-					extra = diskEnd;
-					inspectedThrough = diskEnd;
-				}
-				else if (frame.canFind!(row =>
+				if (frame.canFind!(row =>
 					ClaudeCodeAgent.parseHistoryRow(row).kind == ClaudeCodeAgent.HistoryRowKind.prompt))
 				{
 					// Before publishing a prompt, classify each unread disk
 					// row absent from the frame exactly once.
-					extra = rows[inspectedThrough .. diskEnd]
+					extra = rows[inspectedThrough .. end]
 						.count!(row => row.length && !frame.canFind(row));
-					inspectedThrough = diskEnd;
+					inspectedThrough = end;
 				}
 				auto before = ClaudeCodeAgent.historyRowClassifications;
 				tracker.ingestMirrorRows(1, frame);
 				assert(ClaudeCodeAgent.historyRowClassifications - before == frame.length + extra,
-					"mirror classifies the frame and only the rows required by rewind or the unread suffix");
+					"mirror classifies the frame and only the rows required by the unread suffix");
 				checkPublications(published, through);
 				checkHistory();
 				begin = through;
-				markers = 0;
 			}
 			foreach (i; begin .. end)
 			{
@@ -5275,18 +5284,25 @@ version (unittest)
 				auto rewound = "rewound" in row.object;
 				if (row["type"].str != "last-prompt" || !rewound || !rewound.boolean)
 					continue;
-				// Sample each verdict separately for the property test. The explicit
-				// disk-ahead regression also exercises unsplit mirror batches.
-				if (splitMarkers)
-					send(i);
-				knownInactive = agent.inactiveHistoryLines(content);
+				send(i);
+				auto prefix = rows[0 .. i + 1].join("\n") ~ "\n";
+				knownInactive = agent.inactiveHistoryLines(prefix);
 				verdictKnown = true;
-				++markers;
-				if (splitMarkers)
-				{
-					send(i + 1);
-					run.publicationsAtMarker = run.published.length;
-				}
+				task.history.reset(Watermark.atBytes(prefix.length));
+				tracker.invalidateLineage(1);
+				task.history.load((ulong) => LoadedHistory.init);
+				run.broadcastEvents = null;
+				run.published = null;
+				simulatedStdout = null;
+				replayThrough(i + 1, knownInactive, (TranslatedEvent[] events) {
+					foreach (event; events)
+						pipeline.appendAndBroadcastTaskEvent(1, event);
+				});
+				tracker.attachClaudeRewindPrefix(1, prefix);
+				checkPublications(0, i + 1);
+				checkHistory();
+				run.publicationsAtMarker = run.published;
+				inspectedThrough = begin = i + 1;
 			}
 			send(end);
 		}
@@ -5309,7 +5325,6 @@ version (unittest)
 				mirrorBatch(begin, end);
 		}
 
-		auto generation = task.history.generation;
 		if (freshAttach)
 		{
 			knownInactive = agent.inactiveHistoryLines(baseline);
@@ -5327,9 +5342,9 @@ version (unittest)
 		else
 			mirror(0, split);
 		checkHistory();
-		run.publicationsAtSplit = run.published.length;
+		run.publicationsAtSplit = run.published;
 		auto mirroredBroadcasts = run.broadcastEvents.length;
-		if (completion == ClaudeRewindCompletion.mirror)
+		if (completion == ClaudeRewindCompletion.nativeBarrier)
 			mirror(split, rows.length);
 		auto content = rows.join("\n") ~ "\n";
 		write(path, content);
@@ -5337,8 +5352,9 @@ version (unittest)
 		auto publishedBeforeRead = run.published.length;
 		knownInactive = inactive;
 		verdictKnown = true;
-		if (completion == ClaudeRewindCompletion.reattach)
+		if (completion == ClaudeRewindCompletion.detachedExit)
 		{
+			auto generation = task.history.generation;
 			tracker.invalidateLineage(1);
 			tracker.finalReconcileJsonlIfPresent(1);
 			assert(task.history.generation == generation);
@@ -5346,7 +5362,7 @@ version (unittest)
 			if (!inactive.length && split == rows.length)
 				assert(run.broadcastEvents.length == mirroredBroadcasts);
 		}
-		if (completion == ClaudeRewindCompletion.exit || reconcileAfterDelivery)
+		if (completion == ClaudeRewindCompletion.exit || (completion == ClaudeRewindCompletion.nativeBarrier && reconcileAfterDelivery))
 			tracker.finalReconcileJsonlIfPresent(1);
 		if (!inactive.length && split == rows.length)
 			assert(run.broadcastEvents.length == mirroredBroadcasts);
@@ -5364,16 +5380,14 @@ version (unittest)
 			}
 		auto forbidden = transcriptBuffers.values ~ [cast(const(void)[]) frameBuffer];
 		assertDetachedSlices(tracker.claudeFeeds[1], forbidden);
-		auto boundary = 1 in tracker.boundaryState;
-		assert((boundary !is null) == expectBoundaryState);
-		if (expectBoundaryState)
+		if (auto boundary = 1 in tracker.boundaryState)
 			assertDetachedBoundaryState(*boundary, forbidden);
 		return run;
 	}
 
 	private void assertRewindOrphanParity(ClaudeRewindCompletion completion)
 	{
-		auto run = runClaudeRewind(rewindOrphanRows(), 12, completion, true, false);
+		auto run = runClaudeRewind(rewindOrphanRows(), 12, completion, false);
 		assert("orphan" in run.inactiveUuids);
 		assert(run.replayed == [ClaudeContextKey("at1", "message", "m1"),
 			ClaudeContextKey("child", "message", "u3")]);
@@ -5496,22 +5510,22 @@ unittest
 	assertRewindOrphanParity(ClaudeRewindCompletion.exit);
 }
 
-@("A-T2 Claude same-generation reattach drops abandoned deferred context")
+@("A-T2 Claude detached exit drops abandoned deferred context")
 unittest
 {
-	assertRewindOrphanParity(ClaudeRewindCompletion.reattach);
+	assertRewindOrphanParity(ClaudeRewindCompletion.detachedExit);
 }
 
-@("A-T3 Claude mirror rewind drops abandoned deferred context")
+@("A-T3 Claude native rewind drops abandoned deferred context")
 unittest
 {
-	assertRewindOrphanParity(ClaudeRewindCompletion.mirror);
+	assertRewindOrphanParity(ClaudeRewindCompletion.nativeBarrier);
 }
 
 @("A-T4 Claude rewind rebuilds attachment ownership and preserves earlier publication")
 unittest
 {
-	auto run = runClaudeRewind(rewindOwnerRows, 2, ClaudeRewindCompletion.exit, true);
+	auto run = runClaudeRewind(rewindOwnerRows, 2, ClaudeRewindCompletion.exit);
 	assert(run.replayed == [ClaudeContextKey("orphan", "message", "u3", "u3"),
 		ClaudeContextKey("child", "message", "u3", "u3")]);
 	assert(run.published == [ClaudeContextKey("orphan", "message", "u2", "u2"), run.replayed[1]],
@@ -5521,10 +5535,10 @@ unittest
 @("A-T4 Claude rebinds unpublished context on a new rewind verdict")
 unittest
 {
-	auto run = runClaudeRewind(rewindOwnerRows, 2, ClaudeRewindCompletion.mirror, true,
-		true, false, true, false, false, 0, "u2");
-	assert(run.publicationsAtSplit == 0);
-	assert(run.publicationsAtMarker == 0);
+	auto run = runClaudeRewind(rewindOwnerRows, 2, ClaudeRewindCompletion.nativeBarrier,
+		false, false, false, 0, "u2");
+	assert(run.publicationsAtSplit.length == 0);
+	assert(run.publicationsAtMarker.length == 0);
 	assert(run.published == [ClaudeContextKey("orphan", "message", "u3", "u3"),
 		ClaudeContextKey("child", "message", "u3", "u3")]);
 	size_t ownerIndex = size_t.max, contextIndex = size_t.max;
@@ -5542,11 +5556,13 @@ unittest
 version (unittest)
 private void assertRewindSetupParity(ClaudeRewindCompletion completion)
 {
-	auto run = runClaudeRewind(rewindSetupRows, 3, completion, true, false);
+	auto run = runClaudeRewind(rewindSetupRows, 3, completion, false);
 	assert("old-setup" in run.inactiveUuids);
 	assert(run.replayed == [ClaudeContextKey("new-setup", "message", "u2", "u2")]);
-	assert(run.published == [ClaudeContextKey("old-setup", "message", "u1", "u1"), run.replayed[0]],
-		"replacement setup context did not follow replay");
+	assert(run.publicationsAtSplit.length == 1, "initial setup context must publish before rewind");
+	auto expected = completion == ClaudeRewindCompletion.nativeBarrier
+		? run.replayed : [ClaudeContextKey("old-setup", "message", "u1", "u1"), run.replayed[0]];
+	assert(run.published == expected, "replacement setup context did not follow replay");
 }
 
 @("A-T5 Claude rewind to the root reopens the setup epoch on exit")
@@ -5555,34 +5571,21 @@ unittest
 	assertRewindSetupParity(ClaudeRewindCompletion.exit);
 }
 
-@("A-T5 Claude rewind to the root reopens the setup epoch through the mirror")
+@("A-T5 Claude rewind to the root reopens the setup epoch at the native barrier")
 unittest
 {
-	assertRewindSetupParity(ClaudeRewindCompletion.mirror);
+	assertRewindSetupParity(ClaudeRewindCompletion.nativeBarrier);
 }
 
-@("A-T6 Claude exit and same-generation reattach publish nothing new without rewind")
+@("A-T6 Claude attached and detached exit publish nothing new without rewind")
 unittest
 {
 	auto rows = rewindSetupRows[0 .. 3];
-	foreach (completion; [ClaudeRewindCompletion.exit, ClaudeRewindCompletion.reattach])
+	foreach (completion; [ClaudeRewindCompletion.exit, ClaudeRewindCompletion.detachedExit])
 	{
-		auto run = runClaudeRewind(rows, rows.length, completion,
-			completion == ClaudeRewindCompletion.exit);
+		auto run = runClaudeRewind(rows, rows.length, completion);
 		assert(run.replayed == [ClaudeContextKey("old-setup", "message", "u1", "u1")]);
 		assert(run.published == run.replayed);
-	}
-}
-
-@("Claude mirror honors a later rewind already present on disk")
-unittest
-{
-	foreach (split; [2, 4])
-	{
-		auto run = runClaudeRewind(rewindTwoRootRows, split, ClaudeRewindCompletion.mirror,
-			true, false, true, false);
-		assert("abandoned" in run.inactiveUuids);
-		assert(run.published == run.replayed && !run.published.length);
 	}
 }
 
@@ -5602,29 +5605,19 @@ unittest
 	auto duplicateAfterAssistantRows = rewindSetupRows[1 .. 3] ~ [rewindSetupRows[1], attachment];
 	auto duplicateAttachmentRows = rewindSetupRows[1 .. 3] ~ [attachment, attachment];
 	auto malformedThenValidRows = rewindSetupRows[1 .. 3] ~ [malformed, attachment];
-	struct Fixture
-	{
-		string[] rows;
-		// Once only these trailing rows remain, reattach has no eligible suffix.
-		size_t trailingIneligible;
-	}
 	auto fixtures = [
-		Fixture(rewindOrphanRows()), Fixture(rewindOwnerRows.dup), Fixture(rewindSetupRows.dup),
-		Fixture(claudeQueueRewindRows.dup, 10), Fixture(claudeLegacyQueueRewindRows.dup, 7),
-		Fixture(nativeRewind.jsonlRows.array), Fixture(rewindTwoRootRows.dup),
-		Fixture(rewindNestedRows.dup), Fixture(rewindRevivalRows.dup), Fixture(duplicatePromptRows),
-		Fixture(duplicateAfterAssistantRows), Fixture(duplicateAttachmentRows, 1),
-		Fixture(malformedThenValidRows),
+		rewindOrphanRows(), rewindOwnerRows.dup, rewindSetupRows.dup,
+		claudeQueueRewindRows.dup, claudeLegacyQueueRewindRows.dup,
+		nativeRewind.jsonlRows.array, rewindTwoRootRows.dup,
+		rewindNestedRows.dup, rewindRevivalLiveRows(), duplicatePromptRows,
+		duplicateAfterAssistantRows, duplicateAttachmentRows, malformedThenValidRows,
 	];
-	foreach (fixture, example; fixtures)
-		foreach (split; 0 .. example.rows.length + 1)
-			foreach (completion; [ClaudeRewindCompletion.exit, ClaudeRewindCompletion.reattach,
-				ClaudeRewindCompletion.mirror])
+	foreach (fixture, rows; fixtures)
+		foreach (split; 0 .. rows.length + 1)
+			foreach (completion; [ClaudeRewindCompletion.exit, ClaudeRewindCompletion.detachedExit,
+				ClaudeRewindCompletion.nativeBarrier])
 			{
-				auto expectBoundaryState = completion != ClaudeRewindCompletion.reattach
-					|| split < example.rows.length - example.trailingIneligible;
-				auto run = runClaudeRewind(example.rows, split, completion, expectBoundaryState,
-					true, false, true, true);
+				auto run = runClaudeRewind(rows, split, completion, true, true);
 				auto scenario = format("fixture %s, split %s, %s", fixture, split, completion);
 				bool[string] expected;
 				foreach (key; run.replayed)
@@ -5644,36 +5637,39 @@ unittest
 }
 
 version (unittest)
-private void assertRewindRevival(ClaudeRewindCompletion completion)
+private void assertRetainedContextAcrossRewind(ClaudeRewindCompletion completion)
 {
-	// The first mirrored marker reads through the second marker on disk.
-	// The second marker itself is delivered only when the active branch changes.
-	auto run = runClaudeRewind(rewindRevivalRows, 6, completion, true, false,
-		false, true, false, false, 7);
-	assert(!run.publicationsAtSplit, "the early verdict must suppress the retained attachment");
+	auto run = runClaudeRewind(rewindRevivalRows, 6, completion);
+	assert(run.publicationsAtSplit.length == 1 && run.publicationsAtSplit[0].uuid == "retained");
 	assert(run.replayed.length == 2 && run.replayed[0].uuid == "retained"
 		&& run.replayed[1].uuid == "after");
-	assert(run.published == run.replayed, "revived context must be published in replay order");
-	if (completion == ClaudeRewindCompletion.mirror)
-		assert(run.publicationsAtMarker == 1, "the mirror marker itself must publish the revived attachment");
+	assert(run.published == [run.publicationsAtSplit[0], run.replayed[1]],
+		"exit must preserve the published attachment and deliver the post-marker attachment");
 }
 
-@("Claude mirror marker publishes revived context")
+@("Claude native barrier restores retained context after the marker")
 unittest
 {
-	assertRewindRevival(ClaudeRewindCompletion.mirror);
+	import std.algorithm : map;
+	import std.array : array;
+
+	auto run = runClaudeRewind(rewindRevivalLiveRows(), 6, ClaudeRewindCompletion.nativeBarrier, false);
+	assert(run.publicationsAtSplit.map!(key => key.uuid).array == ["retained"]);
+	assert(run.publicationsAtMarker.map!(key => key.uuid).array == ["retained"]);
+	assert(run.published.map!(key => key.uuid).array == ["retained", "after"]);
+	assert(run.published == run.replayed);
 }
 
-@("Claude same-generation reattach publishes revived context")
+@("Claude detached exit preserves retained context")
 unittest
 {
-	assertRewindRevival(ClaudeRewindCompletion.reattach);
+	assertRetainedContextAcrossRewind(ClaudeRewindCompletion.detachedExit);
 }
 
-@("Claude attached exit publishes revived context")
+@("Claude attached exit preserves retained context")
 unittest
 {
-	assertRewindRevival(ClaudeRewindCompletion.exit);
+	assertRetainedContextAcrossRewind(ClaudeRewindCompletion.exit);
 }
 
 @("Claude fresh attach publishes one UUID-bearing diagnostic across a same-generation rebuild")
@@ -5684,27 +5680,27 @@ unittest
 
 	enum malformed = `{"type":"attachment","uuid":"malformed","parentUuid":"a1","timestamp":"bogus","attachment":{"type":"hook_success"}}`;
 	auto rows = rewindSetupRows[0 .. 3] ~ [malformed];
-	auto run = runClaudeRewind(rows, rows.length, ClaudeRewindCompletion.reattach, false,
-		false, false, true, false, true);
+	auto run = runClaudeRewind(rows, rows.length, ClaudeRewindCompletion.detachedExit,
+		false, false, true);
 	assert(run.replayed == [ClaudeContextKey("old-setup", "message", "u1", "u1")]);
-	assert(run.publicationsAtSplit == 1 && run.published == run.replayed);
+	assert(run.publicationsAtSplit.length == 1 && run.published == run.replayed);
 	assert(run.broadcastEvents.count!((JSONValue event) => event["type"].str == "agent/unrecognized") == 1);
 }
 
 @("Claude fresh attach publishes a baseline record revived by the suffix")
 unittest
 {
-	auto run = runClaudeRewind(rewindRevivalRows, 7, ClaudeRewindCompletion.reattach, false,
-		false, false, true, false, true, rewindRevivalRows.length);
-	assert(run.publicationsAtSplit == 2 && run.published == run.replayed);
+	auto run = runClaudeRewind(rewindRevivalRows, 7, ClaudeRewindCompletion.detachedExit,
+		false, false, true, rewindRevivalRows.length);
+	assert(run.publicationsAtSplit.length == 2 && run.published == run.replayed);
 }
 
 @("Claude fresh attach retains the ledger for baseline records made inactive by the suffix")
 unittest
 {
-	auto run = runClaudeRewind(rewindRevivalRows, 5, ClaudeRewindCompletion.reattach, true,
-		false, false, true, false, true, 7);
-	assert(run.publicationsAtSplit == 1 && run.published == run.replayed);
+	auto run = runClaudeRewind(rewindRevivalRows, 5, ClaudeRewindCompletion.detachedExit,
+		false, false, true, 7);
+	assert(run.publicationsAtSplit.length == 1 && run.published == run.replayed);
 }
 
 @("Claude live and replay agree on row eligibility")
