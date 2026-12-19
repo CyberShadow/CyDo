@@ -190,7 +190,8 @@ harnessTest(
       const processing = followUpFrames.findIndex(
         (frame) =>
           "type" in frame &&
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" ||
+            frame.type === "task_catalog_updated") &&
           frame.task.tid === parent &&
           frame.task.isProcessing,
       );
@@ -404,7 +405,8 @@ harnessTest(
       const ending = frames.findIndex(
         (frame) =>
           "type" in frame &&
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" ||
+            frame.type === "task_catalog_updated") &&
           frame.task.tid === parent &&
           frame.task.ending,
       );

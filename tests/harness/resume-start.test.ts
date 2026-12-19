@@ -58,7 +58,11 @@ harnessTest(
           frame.type === "task_updated" &&
           frame.task.tid === tid,
       );
-    assert.ok(latestSnapshot && "task" in latestSnapshot);
+    assert.ok(
+      latestSnapshot &&
+        "type" in latestSnapshot &&
+        latestSnapshot.type === "task_updated",
+    );
     assert.equal(latestSnapshot.details.input_state, "ready");
   },
 );
@@ -102,7 +106,7 @@ async function assertQueuedResumeCancelled(
       .some(
         (frame) =>
           "type" in frame &&
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
           frame.task.tid === tid &&
           (frame.task.alive || frame.task.status === "alive"),
       ),
@@ -140,7 +144,7 @@ async function assertNoReplacement(
       .some(
         (frame) =>
           "type" in frame &&
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
           frame.task.tid === tid &&
           frame.task.alive,
       ),

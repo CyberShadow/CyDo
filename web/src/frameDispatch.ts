@@ -14,6 +14,7 @@ import type {
 const controlMessageTypes = {
   task_created: true,
   task_updated: true,
+  task_catalog_updated: true,
   task_details: true,
   task_prompts: true,
   task_settings: true,

@@ -2437,8 +2437,8 @@ struct TurnLedger
 		claim.purpose_ = purpose;
 		if (endGate) endGateClaim_ = claim;
 		claim.submissionStateChanged_ = submissionStateChanged;
-		++pending_;
 		setIdleWaitingOnCydo(false);
+		++pending_;
 		if (pending_ == 1 && submissionStateChanged)
 			submissionStateChanged();
 		return claim;
@@ -2469,10 +2469,10 @@ struct TurnLedger
 	bool observeTurn()
 	{
 		bool wasClosed = !turnOpen_;
+		setIdleWaitingOnCydo(false);
 		if (wasClosed)
 			turnPurpose_ = TurnPurpose.mainWork;
 		turnOpen_ = true;
-		setIdleWaitingOnCydo(false);
 		return wasClosed;
 	}
 

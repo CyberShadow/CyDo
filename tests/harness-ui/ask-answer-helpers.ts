@@ -120,7 +120,7 @@ export function observeTaskStatuses(page: Page, tid: number): string[] {
     ws.on("framereceived", ({ payload }) => {
       try {
         const frame = JSON.parse(payload.toString());
-        if (frame.type === "task_updated" && frame.task.tid === tid)
+        if ((frame.type === "task_updated" || frame.type === "task_catalog_updated") && frame.task.tid === tid)
           statuses.push(frame.task.status);
       } catch {
         // Ignore non-JSON frames and unrelated events.

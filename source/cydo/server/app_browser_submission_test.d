@@ -264,7 +264,7 @@ unittest
 			import std.algorithm : filter;
 			import std.array : array;
 			auto replies = fixture.socket.sent[before .. $]
-				.filter!(frame => jsonParse!TestPublicationProbe(frame).type != "task_updated").array;
+				.filter!(frame => !jsonParse!TestPublicationProbe(frame).isCatalogUpdate).array;
 			assert(replies.length == 1, toJson(fixture.socket.sent[before .. $]));
 			auto error = jsonParse!ErrorMessage(replies[0]);
 			assert(error.type == "error" && error.tid == tid
@@ -1815,6 +1815,7 @@ unittest
 	task.agentName = "work-claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
 		fixture.app.runtimeState.registeredAgent(task.agentName);
+	fixture.app.taskList.catalogChanged(fixture.tid);
 	task.status = TaskStatus.active;
 	task.history.reset(Watermark.none());
 	task.installProcessQueue(new TaskProcessQueue(
@@ -2623,6 +2624,7 @@ unittest
 
 	fixture.session.frozenForTest = true;
 	app.tasks[owner].paused = true;
+	app.taskList.catalogChanged(tid);
 	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.fork_task, tid: tid)));
 	error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(error.tid == tid && error.message == "Task is paused" && !task.paused);

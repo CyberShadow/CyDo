@@ -159,6 +159,7 @@ function* packets(focus) {
       payload: JSON.stringify({
         type: "tasks_list",
         complete: index === buckets.length - 1,
+        ...(index === buckets.length - 1 ? { catalog_rev: 0, catalog_epoch: "synthetic" } : {}),
         draft_images_seq: 0,
         tasks,
       }),

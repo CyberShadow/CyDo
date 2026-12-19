@@ -381,8 +381,8 @@ unittest
 	expectedOverrides.model_class = "small";
 	assert(jsonParse!TaskOverrides(row.overrides) == expectedOverrides);
 	assert(observer.sent.length == 1);
-	auto update = jsonParse!TaskUpdatedMessage(observer.sent[0]);
-	assert(update.type == "task_updated" && update.task.tid == tid
+	auto update = jsonParse!TestCatalogPublication(observer.sent[0]);
+	assert((update.type == "task_catalog_updated" || update.type == "task_updated") && update.task.tid == tid
 		&& update.task.task_type == "conversation" && update.task.entry_point == "blank"
 		&& update.task.overrides == expectedOverrides);
 	assert(fixture.socket.sent.length == 2);
@@ -1190,7 +1190,7 @@ unittest
 			correlation_id: "live-model", overrides: TaskOverrides(
 				model_class: Nullable!string("claude-opus-4-8")));
 		auto oldRow = app.persistence.loadTasks()[0].overrides;
-		app.taskList.publisher.flush();
+		app.taskList.publisher.detailsFor(tid);
 		fixture.socket.sent = null;
 		app.handleWsMessage(fixture.socket.client, toJson(request));
 		assert(task.overrides == TaskOverrides.init);
@@ -1244,8 +1244,8 @@ unittest
 			assert(jsonParse!TaskOverrides(app.persistence.loadTasks()[0].overrides)
 				== request.overrides);
 			assert(fixture.socket.sent.length >= 2, toJson(fixture.socket.sent));
-			auto update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 2]);
-			assert(update.type == "task_updated" && update.task.tid == tid
+			auto update = jsonParse!TestCatalogPublication(fixture.socket.sent[$ - 2]);
+			assert((update.type == "task_catalog_updated" || update.type == "task_updated") && update.task.tid == tid
 				&& update.task.overrides == request.overrides);
 			assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 		}
@@ -1686,9 +1686,9 @@ unittest
 	{
 		if (frame == replies[0])
 			break;
-		if (jsonParse!TestPublicationProbe(frame).type == "task_updated")
+		if (jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
 		{
-			auto update = jsonParse!TaskUpdatedMessage(frame);
+			auto update = jsonParse!TestCatalogPublication(frame);
 			updated |= update.task.tid == tid && update.task.overrides == request.overrides;
 		}
 	}

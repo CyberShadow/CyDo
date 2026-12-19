@@ -1,3 +1,4 @@
+import { CatalogRevision } from "../catalogRevision";
 import { serverEndpoints } from "../serverEndpoints";
 import { dispatchServerFrame, ServerFrameGate } from "../frameDispatch";
 import type {
@@ -55,6 +56,7 @@ interface ConnectOptions {
 }
 export class HarnessClient {
   private model = new TaskModel();
+  private catalogRevision = new CatalogRevision();
   private readonly priorDiagnostics = new Set<string>();
 
   get connected() {
@@ -255,6 +257,7 @@ export class HarnessClient {
         }
       }
     }
+    this.catalogRevision.observe(msg);
     this.model.applyControl(msg);
     switch (msg.type) {
       case "tasks_list":
@@ -267,6 +270,7 @@ export class HarnessClient {
         this.historyRequests.subscribe(msg.tid);
         break;
       }
+      case "task_catalog_updated":
       case "task_updated":
         this.observeTaskSnapshot(msg.task.tid);
         if (normalizeParentTid(msg.task.parent_tid) !== undefined)
@@ -999,6 +1003,7 @@ export class HarnessClient {
     for (const diagnostic of this.model.unknownAgentData())
       this.priorDiagnostics.add(diagnostic);
     this.model = new TaskModel(this.model.stashHistory());
+    this.catalogRevision = new CatalogRevision();
     this.historyRequests = this.createHistoryRequests();
     this.ready = false;
     this.close();

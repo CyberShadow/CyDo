@@ -308,7 +308,7 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
                 : undefined,
           });
         } else if (
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
           isJsonRecord(frame.task) &&
           typeof frame.task.tid === "number" &&
           typeof frame.task.status === "string"
@@ -559,7 +559,7 @@ test(
             });
           } else if (data.type === "focus_hint" && data.to_tid === 1) {
             returnFocusSources.add(data.from_tid);
-          } else if (data.type === "task_updated") {
+          } else if ((data.type === "task_updated" || data.type === "task_catalog_updated")) {
             taskUpdatedEvents.push({
               tid: data.task.tid,
               alive: data.task.alive ?? false,

@@ -39,7 +39,7 @@ test(
           task?: Partial<Pick<TaskCatalogRow, "tid" | "status" | "isProcessing">>;
         };
         if (
-          data.type === "task_updated" &&
+          (data.type === "task_updated" || data.type === "task_catalog_updated") &&
           data.task?.tid === 1 &&
           data.task.status
         ) {

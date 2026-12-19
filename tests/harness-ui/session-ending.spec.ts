@@ -197,7 +197,7 @@ test("background command output re-enters processing state", { tag: ["@no-copilo
     ws.on("framereceived", (event) => {
       try {
         const data = JSON.parse(event.payload.toString());
-        if (data.type === "task_updated" && data.task) {
+        if ((data.type === "task_updated" || data.type === "task_catalog_updated") && data.task) {
           const processing = data.task.isProcessing ?? false;
           const last = processingTransitions.at(-1);
           if (last !== processing) {

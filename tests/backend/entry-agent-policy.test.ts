@@ -43,7 +43,9 @@ async function createDraft(
   assert.equal(result.type, "task_created", JSON.stringify(result));
   return client.waitFor("created draft metadata", () => {
     const task = client.tasks.get(result.tid);
-    return task?.detailsLoaded && task.entryPoint === entryPoint ? task : undefined;
+    return task?.detailsLoaded && task.entryPoint === entryPoint
+      ? task
+      : undefined;
   });
 }
 
@@ -140,7 +142,9 @@ harnessTest(
 
     const updated = await client.waitFor("updated draft metadata", () => {
       const task = client.tasks.get(result.tid);
-      return task?.detailsLoaded && task.entryPoint === "agentic" ? task : undefined;
+      return task?.detailsLoaded && task.entryPoint === "agentic"
+        ? task
+        : undefined;
     });
     assert.equal(updated.agentName, entryAgentPolicyAlternate);
   },
@@ -178,7 +182,12 @@ harnessTest(
     const end = client.frames.indexOf(receipt, start);
     const updates = client.frames
       .slice(start, end)
-      .filter((frame) => "type" in frame && frame.type === "task_updated")
+      .filter(
+        (frame) =>
+          "type" in frame &&
+          (frame.type === "task_updated" ||
+            frame.type === "task_catalog_updated"),
+      )
       .filter((frame) => frame.task.tid === tid);
     assert.equal(updates.length, 1);
     const snapshot = updates[0]!.task;

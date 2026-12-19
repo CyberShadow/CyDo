@@ -30,6 +30,7 @@ final class CatalogStore
 		TaskCatalogRow row;
 		TaskLaunchAvailability availability;
 		AttentionTriple attention;
+		long lastRev;
 	}
 
 	private struct StoredEntry
@@ -38,9 +39,12 @@ final class CatalogStore
 		TaskDetails* details;
 	}
 	private StoredEntry[int] entries;
+	private long revision;
+	immutable string epoch;
 
-	this(Entry[] seed)
+	this(string epoch, Entry[] seed)
 	{
+		this.epoch = epoch;
 		foreach (entry; seed)
 		{
 			assert(entry.row.tid !in entries);
@@ -48,6 +52,7 @@ final class CatalogStore
 		}
 	}
 
+	@property long rev() const { return revision; }
 	@property int[] tids() const { return entries.keys; }
 
 	const(Entry)* opBinaryRight(string op : "in")(int tid) const
@@ -65,10 +70,13 @@ final class CatalogStore
 		entries.require(entry.row.tid).value = entry;
 	}
 
-	void upsert(Entry entry, TaskDetails details)
+	long upsert(Entry entry, Nullable!TaskDetails details = Nullable!TaskDetails.init)
 	{
+		entry.lastRev = ++revision;
 		store(entry);
-		setDetails(entry.row.tid, details);
+		if (!details.isNull)
+			setDetails(entry.row.tid, details.get);
+		return entry.lastRev;
 	}
 
 	void setAttention(int tid, AttentionTriple attention)
@@ -78,10 +86,11 @@ final class CatalogStore
 		entry.value.attention = attention;
 	}
 
-	void tombstone(int tid)
+	long tombstone(int tid)
 	{
 		assert(tid in entries, "Catalog tombstone requires a published task");
 		entries.remove(tid);
+		return ++revision;
 	}
 
 	TaskCatalogRow row(int tid, size_t childCount)

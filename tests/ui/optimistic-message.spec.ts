@@ -113,7 +113,7 @@ startingTest(
           const frame = JSON.parse(data.toString());
           if (
             holdPeerStartup &&
-            frame.type === "task_updated" &&
+            (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
             frame.task.tid === tid
           ) {
             startupFrames.push(() => socket.send(data));

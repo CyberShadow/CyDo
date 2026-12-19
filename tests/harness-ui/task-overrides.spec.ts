@@ -143,7 +143,8 @@ test(
       socket.on("framereceived", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" ||
+            frame.type === "task_catalog_updated") &&
           frame.task.overrides?.model_class === model
         )
           saved = true;
@@ -393,7 +394,8 @@ restrictedTest(
         serverSocket.onMessage((frame) => {
           const message = JSON.parse(frame.toString());
           if (
-            message.type === "task_updated" &&
+            (message.type === "task_updated" ||
+              message.type === "task_catalog_updated") &&
             message.task.overrides?.model_class === "peer-model"
           )
             peerObserved = true;

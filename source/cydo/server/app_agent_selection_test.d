@@ -7,7 +7,7 @@ version (unittest):
 import cydo.server.task_resources : ResourceDiscoveryOrigin;
 import cydo.server.task_creation : outsideWorkspaceReason;
 
-import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
+import cydo.protocol : TasksListMessage, TaskCatalogUpdatedMessage, TaskUpdatedMessage, TaskCatalogRow;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
@@ -194,8 +194,8 @@ unittest
 	auto request = fixture.changeAgent("target");
 	fixture.send(request);
 	assert(fixture.base.socket.sent.length == 2);
-	auto update = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]);
-	assert(update.type == "task_updated" && update.task.tid == fixture.tid && update.task.agent_name == "target");
+	auto update = jsonParse!TestCatalogPublication(fixture.base.socket.sent[0]);
+	assert((update.type == "task_updated" || update.type == "task_catalog_updated") && update.task.tid == fixture.tid && update.task.agent_name == "target");
 	assertTaskWriteResult(fixture.base.socket.sent[1], request);
 	assert(fixture.app.persistence.loadTasks()[0].agentName == "target");
 	auto access = fixture.app.resolveTaskHistory(fixture.tid).requireAccess();
@@ -227,8 +227,8 @@ unittest
 	app.taskList.publisher.flush();
 
 	assert(fixture.base.socket.sent.length == 1);
-	auto update = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]);
-	assert(update.type == "task_updated" && update.task.tid == fixture.tid
+	auto update = jsonParse!TestCatalogPublication(fixture.base.socket.sent[0]);
+	assert((update.type == "task_updated" || update.type == "task_catalog_updated") && update.task.tid == fixture.tid
 		&& update.task.usage_agent == "target");
 }
 
@@ -607,16 +607,16 @@ unittest
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && app.tasks[tid].processing);
 	assert(fixture.socket.sent.any!(frame =>
-		jsonParse!TestPublicationProbe(frame).type == "task_updated"
-			&& jsonParse!TaskUpdatedMessage(frame).task.isProcessing));
+		jsonParse!TestPublicationProbe(frame).type == "task_catalog_updated"
+			&& jsonParse!TaskCatalogUpdatedMessage(frame).task.isProcessing));
 
 	fixture.socket.sent = null;
 	fixture.session.reject(0, "test refusal");
 	drainNextTicks();
 	assert(!app.tasks[tid].processing);
 	assert(fixture.socket.sent.any!(frame =>
-		jsonParse!TestPublicationProbe(frame).type == "task_updated"
-			&& !jsonParse!TaskUpdatedMessage(frame).task.isProcessing));
+		jsonParse!TestPublicationProbe(frame).isCatalogUpdate()
+			&& !jsonParse!TestCatalogPublication(frame).task.isProcessing));
 	assert(testOutboxReturns(fixture.socket.sent).length == 1);
 }
 
@@ -1004,7 +1004,7 @@ YAML");
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 	auto result = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
 	assert(result.notice.canFind("Agent switched to copilot") && result.notice.canFind("Reset overrides: Effort"));
-	auto published = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
+	auto published = jsonParse!TestCatalogPublication(fixture.socket.sent[0]);
 	assert(published.task.agent_name == "copilot" && published.task.overrides.effort.isNull);
 	auto stored = app.persistence.loadTasks()[0];
 	assert(stored.agentName == "copilot" && stored.entryPoint == "no_effort" && stored.taskType == "no_effort");
@@ -1022,7 +1022,7 @@ YAML");
 	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 	assert(task.taskType == "empty_default" && task.entryPoint == "empty_default" && task.agentName == "copilot");
-	auto pendingUpdate = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
+	auto pendingUpdate = jsonParse!TestCatalogPublication(fixture.socket.sent[0]);
 	assert(pendingUpdate.task.task_type == "empty_default" && pendingUpdate.task.agent_name == "copilot");
 	stored = app.persistence.loadTasks()[0];
 	assert(stored.taskType == "empty_default" && stored.entryPoint == "empty_default" && stored.agentName == "copilot");
@@ -1073,8 +1073,8 @@ YAML");
 		assert(expectedEffort.length ? savedEffort.get == expectedEffort : savedEffort.isNull);
 		if (publishes)
 		{
-			auto update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
-			assert(update.type == "task_updated" && update.task.entry_point == after.entryPoint
+			auto update = jsonParse!TestCatalogPublication(fixture.socket.sent[0]);
+			assert((update.type == "task_updated" || update.type == "task_catalog_updated") && update.task.entry_point == after.entryPoint
 				&& update.task.agent_name == expectedAgent);
 		}
 	}
@@ -1266,7 +1266,7 @@ unittest // A native session cannot switch to a pool. A draft can, without selec
 	enum reason = " (pool pool assigns an agent when the draft is sent)";
 	assert(reply.notice.canFind("Effort" ~ reason) && reply.notice.canFind("Filesystem isolation" ~ reason),
 		reply.notice);
-	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]).task;
+	auto snapshot = jsonParse!TestCatalogPublication(fixture.base.socket.sent[0]).task;
 	assert(snapshot.agent_name == "pool" && snapshot.driver is null);
 	assert(snapshot.usage_agent is null && snapshot.usage_model is null);
 	assert(snapshot.capabilities.send && snapshot.capabilities.draft && snapshot.capabilities.configure);
@@ -1522,13 +1522,13 @@ unittest
 		if (preflights == 1)
 		{
 			auto leaf = fixture.socket.sent.countUntil!((payload) {
-				if (jsonParse!TestPublicationProbe(payload).type != "task_updated")
+				if (!jsonParse!TestPublicationProbe(payload).isCatalogUpdate)
 					return false;
-				auto row = jsonParse!TaskUpdatedMessage(payload).task;
+				auto row = jsonParse!TestCatalogPublication(payload).task;
 				return row.tid == task.tid && row.agent_name == "developer-prompt" && !row.alive;
 			});
 			auto refusal = fixture.socket.sent.countUntil!(payload =>
-				jsonParse!TestPublicationProbe(payload).type != "task_updated"
+				!jsonParse!TestPublicationProbe(payload).isCatalogUpdate
 					&& payload.canFind("Controlled preflight refusal"));
 			assert(leaf >= 0 && refusal > leaf, toJson(fixture.socket.sent));
 		}
@@ -2939,6 +2939,7 @@ unittest
 	auto task = &app.tasks[tid];
 	auto runner = app.taskSessionRunner;
 	runner.unmapTestSession(tid);
+	app.taskList.catalogChanged(tid);
 	app.runtimeState.testConfig.workspaces = [WorkspaceConfig("local", scratch.path)];
 	app.runtimeState.testConfig.agents["claude"].sandbox.env["CLAUDE_CONFIG_DIR"] = scratch.path;
 	app.runtimeState.testConfig.sandbox = SandboxConfig(
@@ -2973,6 +2974,7 @@ unittest
 	assert(anchor.length > 0);
 	auto workspaces = app.runtimeState.testConfig.workspaces;
 	app.runtimeState.testConfig.workspaces = [];
+	app.taskList.catalogChanged(tid);
 	cap = app.currentTaskCapabilities(*task);
 	assert(!cap.fork && !cap.undo);
 	foreach (command; ["fork_task", "undo_task"])
@@ -2985,6 +2987,7 @@ unittest
 	}
 	assert(child == 0);
 	app.runtimeState.testConfig.workspaces = workspaces;
+	app.taskList.catalogChanged(tid);
 	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: WsRequestType.fork_task, tid: tid, anchor: anchor)));
 	assert(child != 0 && app.tasks[child].parentTid == tid, toJson(fixture.socket.sent));
 }
@@ -3449,7 +3452,7 @@ unittest
 					auto expectedError = mapped
 						? (message ? "Stop the session before editing messages" : "Stop the session before editing events")
 						: (message ? "Message UUID not found in history" : "Seq out of range or no raw source");
-					auto replies = fixture.socket.sent.filter!(frame => jsonParse!TestPublicationProbe(frame).type != "task_updated").array;
+					auto replies = fixture.socket.sent.filter!(frame => !jsonParse!TestPublicationProbe(frame).isCatalogUpdate).array;
 					assert(replies.length == 1, context ~ ": " ~ text(fixture.socket.sent));
 					auto error = jsonParse!ErrorMessage(replies[0]);
 					assert(error.type == "error" && error.tid == tid && error.message == expectedError,

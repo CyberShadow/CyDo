@@ -28,7 +28,11 @@ test(
       ws.on("framereceived", (event) => {
         try {
           const data = JSON.parse(event.payload.toString());
-          if (data.type === "task_updated" && data.task) {
+          if (
+            (data.type === "task_updated" ||
+              data.type === "task_catalog_updated") &&
+            data.task
+          ) {
             taskUpdatedEvents.push({
               tid: data.task.tid,
               task_type: data.task.task_type,

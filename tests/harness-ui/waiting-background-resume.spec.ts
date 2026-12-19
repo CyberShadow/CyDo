@@ -39,7 +39,7 @@ test(
               event?: Partial<Pick<AgnosticEvent, "type"> & Pick<ItemStartedEvent, "item_type"> & Pick<ItemDeltaEvent, "delta_type">>;
             };
             if (
-              data.type === "task_updated" &&
+              (data.type === "task_updated" || data.type === "task_catalog_updated") &&
               data.task?.tid === 1 &&
               typeof data.task.status === "string"
             ) {

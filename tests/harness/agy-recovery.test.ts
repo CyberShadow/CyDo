@@ -289,7 +289,7 @@ harnessTest(
         postCancelFrames.some(
           (frame) =>
             "type" in frame &&
-            frame.type === "task_updated" &&
+            (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
             frame.task.tid === tid &&
             (frame.task.isProcessing || !frame.task.alive),
         ),

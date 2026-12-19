@@ -213,11 +213,16 @@ harnessTest(
       client.frames.find(
         (frame) =>
           "type" in frame &&
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" ||
+            frame.type === "task_catalog_updated") &&
           frame.task.tid === tid,
       ),
     );
-    assert.ok("type" in snapshot && snapshot.type === "task_updated");
+    assert.ok(
+      "type" in snapshot &&
+        (snapshot.type === "task_updated" ||
+          snapshot.type === "task_catalog_updated"),
+    );
     assert.equal(snapshot.task.agent_name, "rr");
     assert.equal(snapshot.task.agent_bound ?? false, false);
     assert.equal(snapshot.task.driver, undefined);
@@ -249,7 +254,8 @@ harnessTest(
       .slice(since)
       .flatMap((frame) =>
         "type" in frame &&
-        frame.type === "task_updated" &&
+        (frame.type === "task_updated" ||
+          frame.type === "task_catalog_updated") &&
         frame.task.tid === tid
           ? [frame.task]
           : [],
@@ -521,13 +527,10 @@ harnessTest(
         agent_name: driver,
         correlation_id,
       });
-      await client.waitFor(
-        "the failed draft changes agent",
-        () => {
-          const task = client.tasks.get(tid);
-          return task?.detailsLoaded && task.agentName === driver;
-        },
-      );
+      await client.waitFor("the failed draft changes agent", () => {
+        const task = client.tasks.get(tid);
+        return task?.detailsLoaded && task.agentName === driver;
+      });
       await sendTurn(client, tid, "The draft still works");
     }
   },
@@ -590,9 +593,11 @@ harnessTest(
     const live = client.tasks.get(liveTid);
     assert(live?.workspace && live.projectPath);
     await client.requestTaskTypes(live.workspace, live.projectPath);
-    const livePicker = (await taskView(client, liveTid, {
-      openSettings: true,
-    })).locator('select[id$="-agent"]');
+    const livePicker = (
+      await taskView(client, liveTid, {
+        openSettings: true,
+      })
+    ).locator('select[id$="-agent"]');
     // The configured alias owns display and selection. The mapped Codex
     // driver remains available to event handling after the alias becomes a pool.
     await expect(livePicker).toHaveCount(0);

@@ -560,7 +560,7 @@ it("removes the deleted task and retires its draft", () => {
     taskUpdateFixture(taskListEntry({ tid: 1, draft: "Draft" })),
   );
   expect(model.draftStore.read(uuid)).toBe("Draft");
-  model.applyControl({ type: "task_deleted", tid: 1 });
+  model.applyControl({ type: "task_deleted", catalog_rev: 1, tid: 1 });
   expect([...model.tasks.keys()]).toEqual([2]);
   expect(model.draftStore.read(uuid)).toBeUndefined();
 });
@@ -848,7 +848,7 @@ describe("TaskModel stashed history for an adopted task", () => {
 
   it("drops the stash on task_deleted", () => {
     const { model } = adoptStashedTask(2);
-    model.applyControl({ type: "task_deleted", tid: 2 });
+    model.applyControl({ type: "task_deleted", catalog_rev: 1, tid: 2 });
     expect(model.stashHistory().has(2)).toBe(false);
   });
 
@@ -924,7 +924,7 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
       tasksListFixture([taskListEntry({ tid: 1, title: "Root" })], false),
     );
 
-    reconnected.applyControl({ type: "task_deleted", tid: 2 });
+    reconnected.applyControl({ type: "task_deleted", catalog_rev: 1, tid: 2 });
     reconnected.applyControl(
       tasksListFixture([taskListEntry({ tid: 2, title: "Fresh row" })], true),
     );

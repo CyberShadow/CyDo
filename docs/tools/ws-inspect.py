@@ -223,17 +223,24 @@ def _text(raw):
 async def list_tasks():
     """Print catalog rows, decoding omitted title, alive and parent values."""
     async with _connect(_session_dir()) as ws:
-        tasks = []
+        tasks = {}
         while True:
             msg = json.loads(_text(await asyncio.wait_for(ws.recv(), timeout=5)))
-            if msg.get("type") == "tasks_list":
-                tasks.extend(msg.get("tasks", []))
+            frame_type = msg.get("type")
+            if frame_type in ("task_catalog_updated", "task_updated"):
+                row = msg["task"]
+                tasks[row["tid"]] = row
+            elif frame_type == "task_deleted":
+                tasks.pop(msg["tid"], None)
+            elif frame_type == "tasks_list":
+                for row in msg["tasks"]:
+                    tasks[row["tid"]] = row
                 if msg.get("complete") is not True:
                     continue
                 if not tasks:
                     print("No tasks.")
                     return
-                for t in sorted(tasks, key=lambda x: x["tid"]):
+                for _, t in sorted(tasks.items()):
                     tid = t["tid"]
                     title = t.get("title", "(untitled)")
                     status = t["status"]

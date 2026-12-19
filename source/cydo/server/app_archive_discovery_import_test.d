@@ -1243,14 +1243,13 @@ unittest
 		string[] result;
 		foreach (payload; sent)
 		{
+			if (jsonParse!TestPublicationProbe(payload).isCatalogUpdate)
+				continue;
 			auto frame = parseJSON(payload);
 			if (auto seq = "seq" in frame)
 				result ~= seq.integer.to!string;
 			else if (auto type = "type" in frame)
-			{
-				if (type.str != "task_updated")
-					result ~= type.str;
-			}
+				result ~= type.str;
 		}
 		return result;
 	}

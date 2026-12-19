@@ -2483,6 +2483,17 @@
             touch "$out"
           '';
 
+          release-checking-residue = pkgs.runCommand "cydo-release-checking-residue" { } ''
+            for marker in 'Unpublished catalog' verifyCatalogStore CatalogPublicationChecking; do
+              if grep -aFq -- "$marker" ${self.packages.${system}.backend}/bin/cydo; then
+                echo "Release binary contains checking marker: $marker" >&2
+                exit 1
+              fi
+              grep -aFq -- "$marker" "${backendDebug}/bin/cydo"
+            done
+            touch "$out"
+          '';
+
           release-notes = pkgs.runCommand "cydo-release-notes" {
             nativeBuildInputs = [ pkgs.nodejs_22 pkgs.git ];
             src = lib.fileset.toSource {

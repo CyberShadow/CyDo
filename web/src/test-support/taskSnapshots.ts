@@ -56,6 +56,7 @@ export function taskUpdateFixture(
   } = snapshot;
   return {
     type: "task_updated",
+    catalog_rev: 1,
     draft_images_seq: draft_images?.seq ?? 0,
     task: {
       ...row,
@@ -91,6 +92,7 @@ export function tasksListFixture(
   return {
     type: "tasks_list",
     complete,
+    ...(complete ? { catalog_rev: 0, catalog_epoch: "test" } : {}),
     draft_images_seq: Math.max(
       0,
       ...updates.map((update) => update.draft_images_seq),

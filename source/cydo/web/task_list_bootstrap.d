@@ -25,10 +25,13 @@ final class TaskListBootstrap
 	private TaskCatalogRow[] delegate(int[] tids, Client ws) buildRows;
 	private long delegate() draftImagesSeq;
 	private void delegate() finish;
+	private long delegate() revision;
+	private string epoch;
 
 	this(Client ws, int focusTid, ClientHub hub,
 		TaskListPlacement[] delegate() capturePlacements,
-		TaskCatalogRow[] delegate(int[], Client) buildRows, long delegate() draftImagesSeq, void delegate() finish)
+		TaskCatalogRow[] delegate(int[], Client) buildRows, long delegate() draftImagesSeq, void delegate() finish,
+		long delegate() revision, string epoch)
 	{
 		this.ws = ws;
 		this.focusTid = focusTid;
@@ -37,6 +40,8 @@ final class TaskListBootstrap
 		this.buildRows = buildRows;
 		this.draftImagesSeq = draftImagesSeq;
 		this.finish = finish;
+		this.revision = revision;
+		this.epoch = epoch;
 	}
 
 	void step()
@@ -60,7 +65,7 @@ final class TaskListBootstrap
 
 		auto rows = buildRows(tids, ws);
 		auto jsonStart = MonoTime.currTime;
-		auto payload = buildTasksList(rows, complete, draftImagesSeq());
+		auto payload = buildTasksList(rows, complete, draftImagesSeq(), complete ? revision() : 0, epoch);
 		auto jsonUs = (MonoTime.currTime - jsonStart).total!"usecs";
 		hub.sendTo(ws, Data(payload.representation));
 		infof("task-list-bootstrap packet=%d rows=%d build_us=%d json_us=%d bytes=%d",

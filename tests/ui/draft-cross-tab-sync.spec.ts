@@ -20,7 +20,12 @@ import type {
 
 type SocketMessage = string | Buffer;
 
-type TaskFrame = Partial<Pick<TaskCatalogRow, "tid" | "draft" | "entry_point" | "agent_name" | "overrides">>;
+type TaskFrame = Partial<
+  Pick<
+    TaskCatalogRow,
+    "tid" | "draft" | "entry_point" | "agent_name" | "overrides"
+  >
+>;
 
 type ControlFrame = Partial<
   Pick<
@@ -45,7 +50,7 @@ interface PageObserver {
     query?: { tid?: number; since?: number },
   ): readonly ObservedControl[];
   inbound(
-    type?: string,
+    type?: string | readonly string[],
     query?: { tid?: number; since?: number },
   ): readonly ObservedControl[];
 }
@@ -76,12 +81,15 @@ function frameTid(frame: ControlFrame): number | undefined {
 
 function filterControls(
   controls: readonly ObservedControl[],
-  type: string | undefined,
+  type: string | readonly string[] | undefined,
   query: { tid?: number; since?: number } | undefined,
 ): readonly ObservedControl[] {
   return controls.filter(
     (control) =>
-      (type === undefined || control.frame.type === type) &&
+      (type === undefined ||
+        (typeof type === "string"
+          ? control.frame.type === type
+          : type.includes(control.frame.type))) &&
       (query?.tid === undefined || frameTid(control.frame) === query.tid) &&
       (query?.since === undefined || control.sequence > query.since),
   );
@@ -498,7 +506,7 @@ test("a pristine persisted editor accepts peer text and configuration", async ({
         .inbound("draft_updated", { tid })
         .some((control) => control.frame.text === peerText);
       const peerConfigurationArrived = observer2
-        .inbound("task_updated", { tid })
+        .inbound(["task_updated", "task_catalog_updated"], { tid })
         .some(
           (control) =>
             control.frame.task?.entry_point === "blank" &&
@@ -627,8 +635,11 @@ test("a diverged persisted editor retains local fields until its held write wins
       const senderEntryPointSent = observer1
         .outbound("set_draft_selection", { tid, since: senderStart })
         .some((control) => control.frame.entry_point === "blank");
-      const peerFullSnapshotArrived = observer2
-        .inbound("task_updated", { tid, since: peerStart })
+      const peerRowArrived = observer2
+        .inbound(["task_updated", "task_catalog_updated"], {
+          tid,
+          since: peerStart,
+        })
         .some((control) => {
           const task = control.frame.task;
           return (
@@ -637,7 +648,7 @@ test("a diverged persisted editor retains local fields until its held write wins
             control.frame.task?.agent_name === baselineAgent
           );
         });
-      return senderEntryPointSent && peerFullSnapshotArrived;
+      return senderEntryPointSent && peerRowArrived;
     })
     .toBe(true);
   await expect(page2.locator(".input-textarea:visible")).toHaveValue(
@@ -691,7 +702,10 @@ test("a diverged persisted editor retains local fields until its held write wins
   await expect
     .poll(() => {
       const receiverConfigurationArrived = observer1
-        .inbound("task_updated", { tid, since: releaseStart })
+        .inbound(["task_updated", "task_catalog_updated"], {
+          tid,
+          since: releaseStart,
+        })
         .some(
           (control) =>
             control.frame.task?.entry_point === "isolated" &&
@@ -781,7 +795,7 @@ test("an agent change after a held entry receipt preserves a peer entry", async 
   await expect
     .poll(() =>
       sender
-        .inbound("task_updated", { tid, since })
+        .inbound(["task_updated", "task_catalog_updated"], { tid, since })
         .some(({ frame }) => frame.task?.entry_point === "blank"),
     )
     .toBe(true);
@@ -854,7 +868,10 @@ test("a delayed effort edit preserves a peer's saved entry point", async ({
     await expect
       .poll(() =>
         receiver
-          .inbound("task_updated", { tid, since: peerStart })
+          .inbound(["task_updated", "task_catalog_updated"], {
+            tid,
+            since: peerStart,
+          })
           .some(({ frame }) => frame.task?.entry_point === "blank"),
       )
       .toBe(true);
@@ -864,7 +881,10 @@ test("a delayed effort edit preserves a peer's saved entry point", async ({
     sender.releaseOutgoingHold();
     const savedEffort = () =>
       receiver
-        .inbound("task_updated", { tid, since: releaseStart })
+        .inbound(["task_updated", "task_catalog_updated"], {
+          tid,
+          since: releaseStart,
+        })
         .find(({ frame }) => frame.task?.overrides?.effort === "low")?.frame
         .task;
     await expect.poll(savedEffort).toBeDefined();
@@ -950,7 +970,7 @@ templateTest(
     await expect
       .poll(() =>
         sender
-          .inbound("task_updated", { tid, since })
+          .inbound(["task_updated", "task_catalog_updated"], { tid, since })
           .some(
             ({ frame }) => frame.task?.overrides?.prompt_template === latest,
           ),
@@ -1021,7 +1041,7 @@ test("persisted editors keep blur writes scoped to their tids across A/B/A routi
   await expect
     .poll(() =>
       observer1
-        .inbound("task_updated", { tid: tidB })
+        .inbound(["task_updated", "task_catalog_updated"], { tid: tidB })
         .some(
           (control) =>
             control.frame.task?.entry_point === "blank" &&
@@ -1157,7 +1177,7 @@ test("an active task sender adopts a later peer update", async ({
     peerReceiverStart,
   );
   const row = observerA
-    .inbound("task_updated", { tid, since: peerReceiverStart })
+    .inbound("task_catalog_updated", { tid, since: peerReceiverStart })
     .find((control) => control.frame.task?.draft === textB);
   const peerDraft = observerA
     .inbound("draft_updated", { tid, since: peerReceiverStart })

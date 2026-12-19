@@ -1714,7 +1714,8 @@ private void unsubscribeHistory(App app, TestWebSocket socket, int tid)
 @("Deferred file history flushes catalog changes before the first reply frame")
 unittest
 {
-	import cydo.protocol : TaskDetailsMessage, TaskUpdatedMessage;
+	import cydo.protocol : TaskDetailsMessage;
+	import cydo.server.app_test_support : TestCatalogPublication;
 	import cydo.workflow.history.file_load : FileHistoryRead;
 	import cydo.workflow.history.pipeline : FileHistoryDone;
 
@@ -1737,8 +1738,8 @@ unittest
 
 	completeRead();
 	assert(!publisher.hasPending);
-	auto update = jsonParse!TaskUpdatedMessage(test.socket.sent[0]);
-	assert(update.type == "task_updated" && update.task.tid == test.tid
+	auto update = jsonParse!TestCatalogPublication(test.socket.sent[0]);
+	assert(update.type == "task_catalog_updated" && update.task.tid == test.tid
 		&& update.task.title == test.task.title);
 	assert(jsonParse!TaskDetailsMessage(test.socket.sent[1]).type == "task_details");
 	assert(jsonParse!TaskHistoryStartMessage(test.socket.sent[2]).type == "task_history_start");

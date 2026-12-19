@@ -588,7 +588,7 @@ harnessTest(
         .some(
           (frame) =>
             "type" in frame &&
-            frame.type === "task_updated" &&
+            (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
             frame.task.tid === parent &&
             frame.task.status === "waiting" &&
             frame.task.isProcessing,
@@ -1323,7 +1323,7 @@ harnessTest(
           .slice(killCursor)
           .flatMap((frame) =>
             "type" in frame &&
-            frame.type === "task_updated" &&
+            (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
             frame.task.tid === tid &&
             !frame.task.alive &&
             frame.task.status === "failed"
@@ -1483,7 +1483,7 @@ harnessTest(
     const row = frames.findIndex(
       (frame) =>
         "type" in frame &&
-        frame.type === "task_updated" &&
+        (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
         frame.task.tid === tid &&
         frame.task.alive &&
         frame.task.status === "alive",

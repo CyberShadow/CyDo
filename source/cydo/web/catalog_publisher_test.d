@@ -2,6 +2,9 @@ module cydo.web.catalog_publisher_test;
 
 version (unittest):
 
+import core.exception : AssertError;
+import std.algorithm : startsWith;
+import std.exception : assertThrown, collectException;
 import std.string : representation;
 import std.typecons : Nullable;
 
@@ -13,7 +16,7 @@ import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.foundation.client : Client, TestClient;
 import cydo.foundation.observed : Observed;
 import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
-import cydo.protocol : ImportUnavailableReason, TaskResourceKind, AttentionSnapshotMessage, TaskAttentionMessage, TaskCatalogRow,
+import cydo.protocol : ImportUnavailableReason, TaskResourceKind, AttentionSnapshotMessage, TaskAttentionMessage, TaskCatalogUpdatedMessage,
 	TaskDeletedMessage, TasksListMessage, TaskStatus, TaskUpdatedMessage;
 import cydo.web.catalog_publisher : CatalogPublisher, CatalogPublisherHost;
 import cydo.web.catalog_store : TaskLaunchAvailability;
@@ -32,6 +35,7 @@ private final class Fixture
 	string driver = "codex";
 	Observed!bool alive;
 	Observed!bool canKill;
+	bool rawAlive;
 	bool resourceChild;
 	int[] preparedTids;
 
@@ -54,7 +58,7 @@ private final class Fixture
 		publisher = new CatalogPublisher(CatalogPublisherHost(
 			getTask: (int tid) => tid in tasks,
 			row: (ref TaskData task, const TaskLaunchAvailability availability) {
-				return buildCatalogRow(task, 0, task.tid == 1 && alive,
+				return buildCatalogRow(task, 0, task.tid == 1 && (alive || rawAlive),
 					task.projectPath, availability.browseOnly, canKill: task.tid == 1 && canKill);
 			},
 			batchAvailability: (size_t) => (ref const TaskData task) =>
@@ -70,8 +74,8 @@ private final class Fixture
 				return counts;
 			},
 			details: (ref TaskData task, TaskLaunchAvailability availability) =>
-				buildTaskDetails(task,
-					availability.importDestinations, availability.importUnavailableReason, runtimeDriver: driver),
+				buildTaskDetails(task, availability.importDestinations,
+					availability.importUnavailableReason, runtimeDriver: driver),
 			draftImagesSeq: () => 0L,
 			visibleTids: () {
 				int[] visible;
@@ -83,7 +87,7 @@ private final class Fixture
 			hub: hub));
 		hub.beforeSend = &publisher.flush;
 		hub.beforeFakeSend = { assert(!publisher.hasPending); };
-		publisher.seed();
+		publisher.seed("test");
 		tasks.bindObserver(publisher);
 		alive.bind({ publisher.taskChanged(1); });
 		canKill.bind({ publisher.taskChanged(1); });
@@ -114,6 +118,7 @@ unittest
 unittest
 {
 	auto f = new Fixture;
+	assert(f.publisher.rev == 0);
 	f.tasks[2].title = "second";
 	f.tasks[1].title = "first";
 	f.tasks[1].draft = "draft";
@@ -122,13 +127,13 @@ unittest
 	drainNextTicks();
 
 	assert(f.socket.sent.length == 2 && f.attention.sent.length == 1);
-	auto first = jsonParse!TaskUpdatedMessage(f.socket.sent[0]);
-	auto row = jsonParse!TaskUpdatedMessage(f.socket.sent[1]);
+	auto first = jsonParse!TaskCatalogUpdatedMessage(f.socket.sent[0]);
+	auto row = jsonParse!TaskCatalogUpdatedMessage(f.socket.sent[1]);
 	auto attention = jsonParse!TaskAttentionMessage(f.attention.sent[0]);
-	assert(first.type == "task_updated");
+	assert(first.type == "task_catalog_updated" && first.catalog_rev == 1);
 	assert(first.task.tid == 1 && first.task.title == "first" && first.task.draft == "draft");
-	assert(first.task.needsAttention);
-	assert(row.type == "task_updated");
+	assert(first.task.needsAttention && f.publisher.rev == 2);
+	assert(row.type == "task_catalog_updated" && row.catalog_rev == 2);
 	assert(row.task.tid == 2 && row.task.title == "second");
 	assert(attention.type == "task_attention" && attention.tid == 1);
 	assert(attention.needsAttention && attention.title == "first");
@@ -143,13 +148,15 @@ unittest
 	drainNextTicks();
 
 	assert(f.socket.sent.length == 1 && f.attention.sent.length == 0);
-	auto row = jsonParse!TaskUpdatedMessage(f.socket.sent[0]);
-	assert(row.type == "task_updated" && row.task.title == "new title");
+	auto row = jsonParse!TaskCatalogUpdatedMessage(f.socket.sent[0]);
+	assert(row.type == "task_catalog_updated" && row.task.title == "new title");
+	const revision = f.publisher.rev;
 
 	f.tasks[1].title = "new title";
 	f.tasks[1].notificationBody = "different notification text";
 	drainNextTicks();
 	assert(f.socket.sent.length == 1 && f.attention.sent.length == 0);
+	assert(f.publisher.rev == revision);
 }
 
 @("The hub flushes catalog publication before sending an attention snapshot")
@@ -163,14 +170,14 @@ unittest
 	f.hub.sendAttentionTo(f.attention, Data(payload.representation));
 
 	assert(f.socket.sent.length == 1 && f.attention.sent.length == 2);
-	assert(jsonParse!TaskUpdatedMessage(f.socket.sent[0]).task.needsAttention);
+	assert(jsonParse!TaskCatalogUpdatedMessage(f.socket.sent[0]).task.needsAttention);
 	assert(jsonParse!TaskAttentionMessage(f.attention.sent[0]).type == "task_attention");
 	assert(f.attention.sent[1] == payload);
 	drainNextTicks();
 	assert(f.socket.sent.length == 1 && f.attention.sent.length == 2);
 }
 
-@("Deleting a published task emits one tombstone")
+@("Deleting a published task emits one delta and removes the row from bootstrap")
 unittest
 {
 	auto f = new Fixture;
@@ -180,7 +187,9 @@ unittest
 
 	assert(f.socket.sent.length == 1);
 	auto frame = jsonParse!TaskDeletedMessage(f.socket.sent[0]);
-	assert(frame.type == "task_deleted" && frame.tid == 1);
+	assert(frame.type == "task_deleted" && frame.tid == 1 && frame.catalog_rev == 1);
+	assert(f.publisher.rev == frame.catalog_rev);
+	assertThrown!AssertError(f.publisher.rowsForBootstrap([1]));
 }
 
 @("A task created and deleted within one tick leaves the catalog unchanged")
@@ -191,6 +200,7 @@ unittest
 	assert(f.tasks.remove(3));
 	drainNextTicks();
 	assert(f.socket.sent.length == 0 && f.attention.sent.length == 0);
+	assert(f.publisher.rev == 0);
 }
 
 @("A status transition publishes a full row with unchanged details")
@@ -204,7 +214,7 @@ unittest
 	assert(f.socket.sent.length == 1);
 	auto frame = jsonParse!TaskUpdatedMessage(f.socket.sent[0]);
 	assert(frame.type == "task_updated" && frame.task.status == TaskStatus.failed);
-	assert(frame.task.error.length == 0);
+	assert(frame.task.error.length == 0 && frame.catalog_rev == 1);
 }
 
 @("Details stay lazy until read or sent in a full update")
@@ -214,8 +224,9 @@ unittest
 	assert(!f.publisher.hasStoredDetailsForTest(1));
 	assert(!f.publisher.hasStoredDetailsForTest(2));
 	assert(f.publisher.detailsFor(1).runtime_driver == "codex");
-	assert(f.socket.sent.length == 0);
+	assert(f.socket.sent.length == 0 && f.publisher.rev == 0);
 	assert(f.publisher.hasStoredDetailsForTest(1));
+	auto originalRow = f.publisher.rowsForBootstrap([1])[0];
 
 	f.driver = "claude";
 	f.publisher.taskChangedAll();
@@ -224,16 +235,17 @@ unittest
 	assert(f.socket.sent.length == 1);
 	auto frame = jsonParse!TaskUpdatedMessage(f.socket.sent[0]);
 	assert(frame.type == "task_updated" && frame.task.tid == 1);
-	assert(frame.details.runtime_driver == "claude");
+	assert(frame.task == originalRow && frame.details.runtime_driver == "claude");
+	assert(frame.catalog_rev == 1 && f.publisher.rev == 1);
 	assert(!f.publisher.hasStoredDetailsForTest(2));
 
 	f.tasks[2].title = "Renamed";
 	drainNextTicks();
 	assert(f.socket.sent.length == 2);
-	frame = jsonParse!TaskUpdatedMessage(f.socket.sent[1]);
-	assert(frame.type == "task_updated" && frame.task.tid == 2);
-	assert(frame.task.title == "Renamed" && frame.details.runtime_driver == "claude");
-	assert(f.publisher.hasStoredDetailsForTest(2));
+	auto row = jsonParse!TaskCatalogUpdatedMessage(f.socket.sent[1]);
+	assert(row.type == "task_catalog_updated" && row.task.tid == 2);
+	assert(row.task.title == "Renamed" && row.catalog_rev == 2);
+	assert(!f.publisher.hasStoredDetailsForTest(2));
 }
 
 @("An import availability change reaches both sockets and later bootstrap packets")
@@ -248,21 +260,13 @@ unittest
 	auto bootstrap = new TaskListBootstrap(peer, 0, f.hub,
 		() => [TaskListPlacement(1, 0, false, "active", true),
 			TaskListPlacement(2, 1, false, "importable", false)],
-		(int[] tids, Client) {
-			TaskCatalogRow[] rows;
-			foreach (tid; tids)
-			{
-				auto task = tid in f.tasks;
-				rows ~= buildCatalogRow(*task, tid == 1 ? 1 : 0, tid == 1, task.projectPath,
-					task.status == TaskStatus.importable && f.offer.browseOnly);
-			}
-			return rows;
-		},
-		() => 0L, { finished = true; });
+		(int[] tids, Client) => f.publisher.rowsForBootstrap(tids),
+		() => 0L, { finished = true; }, () => f.publisher.rev, f.publisher.epoch);
 	bootstrap.step();
 	assert(peer.sent.length == 1);
 	auto first = jsonParse!TasksListMessage(peer.sent[0]);
 	assert(first.type == "tasks_list" && !first.complete);
+	assert(first.catalog_rev.isNull && first.catalog_epoch.length == 0);
 	assert(first.tasks.length == 1 && first.tasks[0].tid == 1);
 
 	f.offer.importDestinations = Nullable!(string[])(cast(string[]) null);
@@ -283,7 +287,8 @@ unittest
 	assert(second.tasks.length == 1 && second.tasks[0].tid == 2 && second.tasks[0].browse_only);
 	assert(second.tasks[0] == update.task);
 	auto complete = jsonParse!TasksListMessage(peer.sent[$ - 1]);
-	assert(complete.type == "tasks_list" && complete.complete);
+	assert(complete.type == "tasks_list" && complete.complete && complete.catalog_epoch == "test");
+	assert(complete.catalog_rev.get == update.catalog_rev && update.catalog_rev == f.publisher.rev);
 }
 
 @("An observed session edge publishes to both clients before runner settlement")
@@ -296,18 +301,18 @@ unittest
 	f.alive = true;
 	drainNextTicks();
 	assert(f.socket.sent == peer.sent && peer.sent.length == 1);
-	assert(jsonParse!TaskUpdatedMessage(peer.sent[0]).task.alive);
+	assert(jsonParse!TaskCatalogUpdatedMessage(peer.sent[0]).task.alive);
 
-	assert(!jsonParse!TaskUpdatedMessage(peer.sent[0]).task.canKill);
+	assert(!f.publisher.rowsForBootstrap([1])[0].canKill);
 	f.canKill = true;
 	drainNextTicks();
 	assert(f.socket.sent == peer.sent && peer.sent.length == 2);
-	assert(jsonParse!TaskUpdatedMessage(peer.sent[1]).task.canKill);
+	assert(jsonParse!TaskCatalogUpdatedMessage(peer.sent[1]).task.canKill);
 
 	f.alive = false;
 	drainNextTicks();
 	assert(f.socket.sent == peer.sent && peer.sent.length == 3);
-	assert(!jsonParse!TaskUpdatedMessage(peer.sent[2]).task.alive);
+	assert(!jsonParse!TaskCatalogUpdatedMessage(peer.sent[2]).task.alive);
 }
 
 @("Duplicate session marks with unchanged state produce no frames")
@@ -318,7 +323,7 @@ unittest
 	f.publisher.taskChanged(1);
 	drainNextTicks();
 	assert(f.socket.sent.length == 1);
-	assert(jsonParse!TaskUpdatedMessage(f.socket.sent[0]).task.alive);
+	assert(jsonParse!TaskCatalogUpdatedMessage(f.socket.sent[0]).task.alive);
 
 	f.socket.sent = null;
 	f.publisher.taskChanged(1);
@@ -326,4 +331,40 @@ unittest
 	drainNextTicks();
 
 	assert(f.socket.sent.length == 0 && f.attention.sent.length == 0);
+}
+
+@("The verifier catches a derived edge that bypasses notification")
+unittest
+{
+	auto f = new Fixture;
+	f.rawAlive = true;
+	scope (exit)
+	{
+		f.rawAlive = false;
+		drainNextTicks();
+	}
+	f.tasks[2].title = "mark another task";
+
+	auto error = collectException!AssertError(f.publisher.flush());
+	assert(error !is null);
+	assert(error.msg.startsWith("Unpublished catalog change for task 1: alive "), error.msg);
+}
+
+
+@("The verifier reports a derived details change that bypasses notification")
+unittest
+{
+	auto f = new Fixture;
+	assert(f.publisher.detailsFor(1).runtime_driver == "codex");
+	f.driver = "claude";
+	scope (exit)
+	{
+		f.driver = "codex";
+		drainNextTicks();
+	}
+	f.tasks[2].title = "mark another task";
+
+	auto error = collectException!AssertError(f.publisher.flush());
+	assert(error !is null);
+	assert(error.msg.startsWith("Unpublished catalog change for task 1: details: runtime_driver "), error.msg);
 }

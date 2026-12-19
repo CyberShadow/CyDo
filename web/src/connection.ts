@@ -1,3 +1,4 @@
+import { CatalogRevision } from "./catalogRevision";
 import { parseTaskId, readBrowserRoute } from "./routing";
 import { serverEndpoints } from "./serverEndpoints";
 import {
@@ -127,6 +128,7 @@ export class Connection {
 
     type RawFrame = string | ArrayBuffer;
     let firstTaskListSeen = false;
+    const catalogRevision = new CatalogRevision();
     let gatePaused = false;
     let queuedFrames: RawFrame[] = [];
     let firstAnimationFrame: number | null = null;
@@ -235,6 +237,7 @@ export class Connection {
           raw,
           {
             onControlMessage: (message) => {
+              catalogRevision.observe(message);
               if (message.type === "tasks_list") {
                 performance.measure("cydo:tasks-list:decode", {
                   start: decodeStart,

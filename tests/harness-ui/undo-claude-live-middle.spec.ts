@@ -172,7 +172,7 @@ test(
         .slice(framesBeforeUndo)
         .filter(
           (frame) =>
-            frame?.type === "task_updated" &&
+            (frame?.type === "task_updated" || frame?.type === "task_catalog_updated") &&
             frame.task?.tid === tid &&
             !frame.task.alive,
         ),

@@ -114,6 +114,7 @@ function tasksList(complete: unknown, tasks: unknown = []) {
   return JSON.stringify({
     type: "tasks_list",
     complete,
+    ...(complete === true ? { catalog_rev: 0, catalog_epoch: "test" } : {}),
     draft_images_seq: 0,
     tasks,
   });
@@ -703,7 +704,7 @@ describe("Connection client behavior", () => {
     expect(onStatus).toHaveBeenCalledExactlyOnceWith("connected");
     expect(onControl.mock.calls).toEqual([
       [matchingServerStatus],
-      [{ type: "tasks_list", complete: true, draft_images_seq: 0, tasks: [] }],
+      [JSON.parse(tasksList(true))],
     ]);
     expect(onMismatch).toHaveBeenCalledOnce();
   });
@@ -878,7 +879,7 @@ describe("Connection client behavior", () => {
       expect(parse).toHaveBeenCalledTimes(1);
       expect(animationFrames.pendingIds()).toHaveLength(1);
 
-      ws.emitMessage(JSON.stringify({ type: "task_updated" }));
+      ws.emitMessage(JSON.stringify({ type: "task_updated", catalog_rev: 1 }));
       ws.emitMessage(taskEvent(7));
       ws.emitMessage(JSON.stringify({ type: "title_update" }));
 
@@ -1054,7 +1055,7 @@ describe("Connection client behavior", () => {
       conn.connect();
       const ws = completeHandshake(MockWebSocket.instances[0]!);
       ws.emitMessage(tasksList(false));
-      ws.emitMessage(JSON.stringify({ type: "task_updated" }));
+      ws.emitMessage(JSON.stringify({ type: "task_updated", catalog_rev: 1 }));
       ws.emitMessage(taskEvent(8));
 
       animationFrames.runNext();

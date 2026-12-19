@@ -5,7 +5,7 @@ version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTe
 version (unittest):
 
 import cydo.foundation.platform.process : ProcessSpec;
-import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
+import cydo.protocol : TasksListMessage, TaskCatalogUpdatedMessage, TaskUpdatedMessage, TaskCatalogRow;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
@@ -1265,8 +1265,8 @@ unittest
 	assert(jsonParse!FrameHeader(ws.sent[5]).type == "notices_list");
 	drainNextTicksAndDueTimers();
 	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
-		assert(runner.sessionForTaskLookups[tid] == 7,
-			"Each task samples liveness for four partition plans and builds its row once");
+		assert(runner.sessionForTaskLookups[tid] == 16,
+			"Each packet samples liveness once and verifies the canonical row");
 	foreach (tid; [1, 4, 3])
 		app.tasks[tid].title = "Catalog update";
 	app.taskList.publisher.flush();
@@ -1303,14 +1303,14 @@ unittest
 	assert(finalPacket.tasks[1].tid == 3 && !finalPacket.tasks[1].archived,
 		"Archived ancestry delivers descendants last without changing raw archive state");
 
-	auto update = jsonParse!TaskUpdatedMessage(ws.sent[9]);
-	assert(update.type == "task_updated" && update.task.tid == 1);
+	auto update = jsonParse!TaskCatalogUpdatedMessage(ws.sent[9]);
+	assert(update.type == "task_catalog_updated" && update.task.tid == 1);
 	assert(decodedCatalogCwd(update.task) == expectedCwds[1], ws.sent[9]);
 	foreach (index, tid; [3, 4])
 	{
 		auto frame = ws.sent[10 + index];
-		auto taskUpdate = jsonParse!TaskUpdatedMessage(frame);
-		assert(taskUpdate.type == "task_updated" && taskUpdate.task.tid == tid, frame);
+		auto taskUpdate = jsonParse!TaskCatalogUpdatedMessage(frame);
+		assert(taskUpdate.type == "task_catalog_updated" && taskUpdate.task.tid == tid, frame);
 		assert(decodedCatalogCwd(taskUpdate.task) == expectedCwds[tid], frame);
 	}
 	assert(update.task.childCount == 1,
@@ -1327,9 +1327,9 @@ unittest
 		drainNextTicks();
 		TaskCatalogRow[] updates;
 		foreach (frame; ws.sent[start .. $])
-			if (jsonParse!FrameHeader(frame).type == "task_updated")
+			if (jsonParse!FrameHeader(frame).type == "task_catalog_updated")
 			{
-				auto updated = jsonParse!TaskUpdatedMessage(frame).task;
+				auto updated = jsonParse!TaskCatalogUpdatedMessage(frame).task;
 				if (updated.tid == 3)
 					updates ~= updated;
 			}
@@ -1610,7 +1610,8 @@ unittest
 				}
 				break;
 			case "task_updated":
-				auto entry = jsonParse!TaskUpdatedMessage(frame).task;
+			case "task_catalog_updated":
+				auto entry = jsonParse!TestCatalogPublication(frame).task;
 				catalog[entry.tid] = entry;
 				break;
 			case "task_deleted":

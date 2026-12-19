@@ -36,7 +36,7 @@ function captureTaskSnapshots(page: Page): Snapshot[] {
       } catch {
         return; // not a JSON frame
       }
-      if (data.type !== "task_updated" || !data.task) return;
+      if ((data.type !== "task_updated" && data.type !== "task_catalog_updated") || !data.task) return;
       snapshots.push({
         tid: data.task.tid,
         parentTid: data.task.parent_tid,

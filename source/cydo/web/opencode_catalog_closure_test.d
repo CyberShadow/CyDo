@@ -13,8 +13,9 @@ import cydo.agent.drivers.opencode.session : OpencodeFixtureClosure, runOpencode
 import cydo.agent.session : AgentSession, InputState;
 import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.foundation.client : TestClient;
-import cydo.foundation.json : jsonParse;
-import cydo.protocol : TaskInputState, TaskResourceKind, TaskUpdatedMessage;
+import cydo.foundation.json : JSONPartial, jsonParse;
+import cydo.protocol : TaskCatalogRow, TaskCatalogUpdatedMessage, TaskInputState,
+	TaskResourceKind, TaskStatus, TaskUpdatedMessage;
 import cydo.web.catalog_publisher : CatalogPublisher, CatalogPublisherHost;
 import cydo.web.catalog_store : TaskLaunchAvailability;
 import cydo.web.client_hub : ClientHub;
@@ -59,12 +60,13 @@ private void assertClosurePublication(OpencodeFixtureClosure closure)
 		visibleTids: () => tids,
 		hub: hub));
 	hub.beforeSend = &publisher.flush;
-	publisher.seed();
+	publisher.seed("test-epoch");
 	tasks.bindObserver(publisher);
 
 	void bind(int tid, AgentSession session)
 	{
 		sessions[tid] = session;
+		tasks[tid].status = TaskStatus.active;
 		session.onPublishedStateChanged = { publisher.taskChanged(tid); };
 		publisher.taskChanged(tid);
 	}
@@ -88,19 +90,36 @@ private void assertClosurePublication(OpencodeFixtureClosure closure)
 		});
 	});
 
-	TaskUpdatedMessage[int] last;
+	@JSONPartial static struct FrameHeader { string type; }
+	TaskCatalogRow[int] lastRows;
+	TaskInputState[int] lastInputs;
+	foreach (tid; tids)
+		lastInputs[tid] = TaskInputState.ready;
 	foreach (frame; socket.sent[readyFrames .. $])
 	{
-		auto update = jsonParse!TaskUpdatedMessage(frame);
-		assert(update.type == "task_updated" && (update.task.tid in sessions) !is null, frame);
-		assert(update.task.alive || update.details.input_state != TaskInputState.ready,
+		TaskCatalogRow row;
+		switch (jsonParse!FrameHeader(frame).type)
+		{
+		case "task_updated":
+			auto update = jsonParse!TaskUpdatedMessage(frame);
+			row = update.task;
+			lastInputs[row.tid] = update.details.input_state;
+			break;
+		case "task_catalog_updated":
+			row = jsonParse!TaskCatalogUpdatedMessage(frame).task;
+			break;
+		default:
+			assert(false, frame);
+		}
+		assert(row.tid in sessions, frame);
+		assert(row.alive || lastInputs[row.tid] != TaskInputState.ready,
 			closure.to!string ~ " published a dead task with ready input: " ~ frame);
-		last[update.task.tid] = update;
+		lastRows[row.tid] = row;
 	}
 	foreach (tid; tids)
 	{
-		auto update = tid in last;
-		assert(update !is null && !update.task.alive && update.details.input_state == TaskInputState.busy,
+		auto row = tid in lastRows;
+		assert(row !is null && !row.alive && lastInputs[tid] == TaskInputState.busy,
 			closure.to!string ~ " did not publish closed input and lost liveness for task " ~ tid.to!string);
 	}
 }

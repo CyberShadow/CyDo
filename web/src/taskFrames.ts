@@ -57,6 +57,7 @@ export const controlDisposition = {
   tasks_list: "task",
   task_created: "task",
   task_updated: "task",
+  task_catalog_updated: "task",
   title_update: "task",
   task_reload: "task",
   task_history_resume: "task",
@@ -110,6 +111,7 @@ export const subscriberOnlyControl = {
   tasks_list: false,
   task_created: false,
   task_updated: false,
+  task_catalog_updated: false,
   title_update: false,
   task_reload: false,
   task_history_resume: false,
@@ -138,7 +140,11 @@ type TaskControl = Extract<
   {
     type: Exclude<
       TaskControlType,
-      "tasks_list" | "task_created" | "task_updated" | "task_deleted"
+      | "tasks_list"
+      | "task_created"
+      | "task_catalog_updated"
+      | "task_updated"
+      | "task_deleted"
     >;
   }
 >;

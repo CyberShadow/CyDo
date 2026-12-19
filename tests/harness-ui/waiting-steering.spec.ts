@@ -77,7 +77,7 @@ async function expectWaitingAfterSteering(
   page.on("websocket", (ws) => {
     ws.on("framereceived", ({ payload }) => {
       const frame = JSON.parse(payload.toString());
-      if (frame.type === "task_updated" && frame.task.tid === tid)
+      if ((frame.type === "task_updated" || frame.type === "task_catalog_updated") && frame.task.tid === tid)
         statuses.push(frame.task.status);
       if (frame.type === "focus_hint")
         hints.push({ from: frame.from_tid, to: frame.to_tid });

@@ -227,7 +227,7 @@ function closedAt(client: HarnessClient, tid: number, from: number) {
     liveFrameEntries(client, tid, from).find(
       ({ frame }) =>
         "type" in frame &&
-        frame.type === "task_updated" &&
+        (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
         frame.task.tid === tid &&
         !frame.task.alive,
     )?.index ?? -1

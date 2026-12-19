@@ -139,7 +139,7 @@ test("oldest-first sidebar anchors task updates and reveals selections", async (
         JSON.parse = (...args: Parameters<typeof JSON.parse>) => {
           const frame = parse(...args);
           if (
-            frame?.type === "task_updated" &&
+            (frame?.type === "task_updated" || frame?.type === "task_catalog_updated") &&
             frame.task.tid === restored &&
             !frame.task.archived
           ) {

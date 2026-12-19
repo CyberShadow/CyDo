@@ -145,7 +145,8 @@ final class TaskList
 			},
 			hub: hub,
 		));
-		seeded.seed();
+		import cydo.foundation.server_epoch : serverEpoch;
+		seeded.seed(serverEpoch());
 		publisher = seeded;
 		hub.beforeSend = &publisher.flush;
 		version (unittest)
@@ -206,7 +207,8 @@ final class TaskList
 	void startBootstrap(Client ws, int focusTid, ClientHub hub)
 	{
 		auto bootstrap = new TaskListBootstrap(ws, focusTid, hub, &captureTaskListPlacements,
-			&buildCurrentTaskListRows, host.draftImageSequence, { bootstraps.remove(ws); });
+			&buildStoredTaskListRows, host.draftImageSequence, { bootstraps.remove(ws); },
+			() => publisher.rev, publisher.epoch);
 		bootstraps[ws] = bootstrap;
 		bootstrap.step();
 	}
@@ -241,7 +243,7 @@ final class TaskList
 		return placements;
 	}
 
-	TaskCatalogRow[] buildCurrentTaskListRows(int[] tids, Client connectingSocket)
+	private TaskCatalogRow[] buildStoredTaskListRows(int[] tids, Client connectingSocket)
 	{
 		version (unittest)
 			if (onBuildTaskListRows)
@@ -249,8 +251,15 @@ final class TaskList
 		foreach (tid; tids)
 			if (host.getTask(tid).status == TaskStatus.importable)
 				publisher.taskChanged(tid);
-		publisher.flush();
+		return publisher.rowsForBootstrap(tids);
+	}
 
+	version (unittest) TaskCatalogRow[] buildCurrentTaskListRows(int[] tids, Client connectingSocket)
+	{
+		foreach (tid; tids)
+			if (host.getTask(tid).status == TaskStatus.importable)
+				publisher.taskChanged(tid);
+		publisher.flush();
 		auto childCounts = countTaskListChildren(captureTaskListScopes());
 		auto owners = host.snapshotImportOfferOwners();
 		TaskCatalogRow[] entries;
@@ -390,7 +399,7 @@ version (unittest) private final class TaskListFixture
 unittest
 {
 	import cydo.foundation.json : jsonParse;
-	import cydo.protocol : TaskUpdatedMessage;
+	import cydo.protocol : TaskCatalogUpdatedMessage;
 
 	auto fixture = new TaskListFixture;
 	fixture.tasks[1] = TaskData(1, "main", "/repo");
@@ -400,19 +409,19 @@ unittest
 	fixture.imageRefusals[1] = reason;
 	fixture.list.catalogChanged(1);
 	fixture.list.publisher.flush();
-	assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]).task.image_input_unavailable == reason);
+	assert(jsonParse!TaskCatalogUpdatedMessage(fixture.socket.sent[0]).task.image_input_unavailable == reason);
 
 	fixture.imageRefusals.remove(1);
 	fixture.list.catalogChanged(1);
 	fixture.list.publisher.flush();
-	assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[1]).task.image_input_unavailable is null);
+	assert(jsonParse!TaskCatalogUpdatedMessage(fixture.socket.sent[1]).task.image_input_unavailable is null);
 }
 
 @("Task list child counts agree across bootstrap and incremental publication")
 unittest
 {
 	import cydo.foundation.json : jsonParse;
-	import cydo.protocol : TaskUpdatedMessage;
+	import cydo.protocol : TaskCatalogUpdatedMessage, TaskUpdatedMessage;
 
 	auto fixture = new TaskListFixture;
 	foreach (tid; 1 .. 9)
@@ -443,8 +452,8 @@ unittest
 	assert(fixture.socket.sent.length == 2);
 	foreach (frame; fixture.socket.sent)
 	{
-		auto update = jsonParse!TaskUpdatedMessage(frame);
-		assert(update.type == "task_updated");
+		auto update = jsonParse!TaskCatalogUpdatedMessage(frame);
+		assert(update.type == "task_catalog_updated");
 		assert(update.task.childCount == expectedCounts[update.task.tid]);
 	}
 }

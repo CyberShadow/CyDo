@@ -25,11 +25,13 @@ def until(description, predicate):
     deadline = monotonic() + HANG_TIMEOUT
     while (remaining := deadline - monotonic()) > 0:
         frame = json.loads(ws.recv(timeout=remaining))
-        if frame.get("type") == "task_updated":
+        kind = frame.get("type")
+        if kind in ("task_updated", "task_catalog_updated"):
             row = frame["task"]
             task_rows[row["tid"]] = row
-            task_details[row["tid"]] = frame["details"]
-        elif frame.get("type") == "task_details":
+            if kind == "task_updated":
+                task_details[row["tid"]] = frame["details"]
+        elif kind == "task_details":
             task_details[frame["tid"]] = frame["details"]
         if predicate(frame):
             return frame

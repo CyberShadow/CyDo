@@ -60,6 +60,9 @@ Each e2e test is its own check, named
 its own. Checks build
 from the git-tracked tree: `git add` new files before running them.
 
+The `release-checking-residue` check verifies that the release binary excludes
+the catalog publication verifier.
+
 The `windows-semantics` check compiles the production modules in
 `scripts/windows/semantic-allowlist.txt` for Windows on Linux without linking.
 When a change ports a module to Windows, add it to the sorted allowlist.

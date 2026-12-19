@@ -69,6 +69,7 @@ export type {
   TaskStateMessage,
   TaskTypesListMessage,
   TaskUpdatedMessage,
+  TaskCatalogUpdatedMessage,
   TitleUpdateMessage,
   UndoCountUnit,
   UndoPreviewMessage,

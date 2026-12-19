@@ -54,7 +54,8 @@ harnessTest(
         .find(
           (frame) =>
             "type" in frame &&
-            frame.type === "task_updated" &&
+            (frame.type === "task_updated" ||
+              frame.type === "task_catalog_updated") &&
             frame.task.tid === tid &&
             frame.task.driver === "claude" &&
             frame.task.capabilities?.fork === false,

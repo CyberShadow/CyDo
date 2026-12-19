@@ -34,7 +34,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
   page.on("websocket", (ws) => {
     ws.on("framereceived", (frame) => {
       const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type">> & { task?: Pick<TaskCatalogRow, "tid" | "status"> };
-      if (data.type === "task_updated" && data.task?.status === "completed") {
+      if ((data.type === "task_updated" || data.type === "task_catalog_updated") && data.task?.status === "completed") {
         completedTasks.push({
           tid: data.task.tid,
           eventIndex: observedTaskEvents.length,

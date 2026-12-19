@@ -79,14 +79,14 @@ agents:
       const childIdle = frames.findIndex(
         (frame) =>
           "type" in frame &&
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
           frame.task.tid === childTid &&
           !frame.task.isProcessing,
       );
       const ownerEnded = frames.findIndex(
         (frame) =>
           "type" in frame &&
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
           frame.task.tid === ownerTid &&
           !frame.task.alive,
       );

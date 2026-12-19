@@ -623,7 +623,7 @@ unittest
 				fixture.submissionPublicationFailure = error;
 				fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 				assert(collectException(drainNextTicks()) is error);
-				assert(fixture.socket.sent.all!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated"));
+				assert(fixture.socket.sent.all!(frame => jsonParse!TestPublicationProbe(frame).isCatalogUpdate));
 				assert(!td.history.lastEventContents().canFind(compactionDiagnostic));
 				assert((td.compactionReminder.outstanding.length != 0) == (sender == Sender.compaction));
 			}
@@ -632,7 +632,7 @@ unittest
 				fixture.session.closed_ = true;
 				fixture.session.gates[0].reject(error);
 				drainNextTicks();
-				assert(fixture.socket.sent.all!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated"));
+				assert(fixture.socket.sent.all!(frame => jsonParse!TestPublicationProbe(frame).isCatalogUpdate));
 				assert(td.status == TaskStatus.active && td.history.length == 0);
 				assert(td.compactionReminder.sendable == (sender == Sender.compaction)
 					&& td.compactionReminder.outstanding is null);
@@ -659,7 +659,7 @@ unittest
 					assert(td.history.lastEventContents().canFind(compactionDiagnostic));
 					break;
 				case Sender.background:
-					assert(fixture.socket.sent.all!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated") && td.history.length == 0);
+					assert(fixture.socket.sent.all!(frame => jsonParse!TestPublicationProbe(frame).isCatalogUpdate) && td.history.length == 0);
 					assert(logger.warnings.length == 1);
 					assert(logger.warnings[0].canFind(format(
 						"Could not send background work reminder to tid=%d: %s", fixture.tid, error.msg)));
@@ -2335,6 +2335,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:", root);
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
+	scope (success) app.taskList.publisher.flush();
 	auto owner = fixture.tid;
 	app.clientHub.unsubscribeAll(owner);
 	fixture.configureInitialSubmission(root);
@@ -2387,13 +2388,13 @@ unittest
 
 	// A missing Claude resource publishes the typed flag even before a switch.
 	assert(app.historyPipeline.resolveResource(tid).kind == TaskHistoryResolutionKind.missingResource);
-	TaskUpdatedMessage resourceUpdate()
+	TestCatalogPublication resourceUpdate()
 	{
 		app.taskList.publisher.flush();
 		foreach_reverse (frame; fixture.socket.sent)
-			if (jsonParse!TestPublicationProbe(frame).type == "task_updated")
+			if (jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
 			{
-				auto update = jsonParse!TaskUpdatedMessage(frame);
+				auto update = jsonParse!TestCatalogPublication(frame);
 				if (update.task.tid == tid)
 					return update;
 			}
@@ -2509,6 +2510,7 @@ unittest
 		auto fixture = new GatedSubmissionFixture(":memory:", root);
 		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto app = fixture.app;
+		scope (success) app.taskList.publisher.flush();
 		auto writer = new TestWebSocket;
 		scope (exit) writer.disconnectIfConnected("test complete", DisconnectType.requested);
 		registerTestWebSocket(app, writer);
@@ -2848,7 +2850,8 @@ unittest
 				switch (jsonParse!TestPublicationProbe(frame).type)
 				{
 				case "task_updated":
-					auto row = jsonParse!TaskUpdatedMessage(frame).task;
+				case "task_catalog_updated":
+					auto row = jsonParse!TestCatalogPublication(frame).task;
 					if (row.tid == tid)
 					{
 						assert(row.driver == "codex");
@@ -3102,9 +3105,9 @@ unittest
 			drainNextTicks();
 			assert(app.tasks[tid].resourceRunState == ResourceRunState.unknown);
 			assert(fixture.socket.sent[start .. $].any!((frame) {
-				if (jsonParse!TestPublicationProbe(frame).type != "task_updated")
+				if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
 					return false;
-				auto entry = jsonParse!TaskUpdatedMessage(frame).task;
+				auto entry = jsonParse!TestCatalogPublication(frame).task;
 				return entry.tid == tid && !entry.isProcessing && !entry.capabilities.interrupt;
 			}));
 			assert(fixture.socket.sent[start .. $].any!(frame =>
@@ -4554,9 +4557,9 @@ unittest
 		app.taskList.publisher.flush();
 		const expectedMs = stdTimeToUnixMillis(expected);
 		assert(fixture.socket.sent[sentBefore .. $].any!((frame) {
-			if (jsonParse!TestPublicationProbe(frame).type != "task_updated")
+			if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
 				return false;
-			auto updated = jsonParse!TaskUpdatedMessage(frame);
+			auto updated = jsonParse!TestCatalogPublication(frame);
 			return updated.task.tid == child && updated.task.last_active == expectedMs;
 		}), toJson(fixture.socket.sent[sentBefore .. $]));
 	}

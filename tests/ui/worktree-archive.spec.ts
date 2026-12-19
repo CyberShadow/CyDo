@@ -26,7 +26,7 @@ test("cannot archive parent with alive descendant", async ({
             tid: data.tid,
             relation_type: data.relation_type,
           });
-        } else if (data.type === "task_updated") {
+        } else if ((data.type === "task_updated" || data.type === "task_catalog_updated")) {
           taskUpdatedEvents.push({
             tid: data.task.tid,
             alive: data.task.alive ?? false,
@@ -117,7 +117,7 @@ test("archiving parent task archives spike's worktree", async ({
             tid: data.tid,
             relation_type: data.relation_type,
           });
-        } else if (data.type === "task_updated") {
+        } else if ((data.type === "task_updated" || data.type === "task_catalog_updated")) {
           taskUpdatedEvents.push({
             tid: data.task.tid,
             alive: data.task.alive ?? false,

@@ -15,7 +15,7 @@ import cydo.agent.process : AgentProcess;
 import cydo.domain.tasks.model : TaskData, TaskTable;
 import cydo.foundation.client : TestClient;
 import cydo.foundation.testing : HangGuard;
-import cydo.protocol : TaskDetails, TaskUpdatedMessage;
+import cydo.protocol : TaskDetails, TaskCatalogUpdatedMessage;
 import cydo.web.catalog_publisher : CatalogPublisher, CatalogPublisherHost;
 import cydo.web.catalog_store : TaskLaunchAvailability;
 import cydo.web.client_hub : ClientHub;
@@ -53,7 +53,7 @@ unittest
 		visibleTids: () => tids,
 		hub: hub));
 	hub.beforeSend = &publisher.flush;
-	publisher.seed();
+	publisher.seed("test");
 	tasks.bindObserver(publisher);
 	foreach (child; children)
 		assert(child.canKill);
@@ -89,8 +89,8 @@ unittest
 	int[] changed;
 	foreach (frame; socket.sent)
 	{
-		auto update = jsonParse!TaskUpdatedMessage(frame);
-		assert(update.type == "task_updated" && !update.task.canKill);
+		auto update = jsonParse!TaskCatalogUpdatedMessage(frame);
+		assert(update.type == "task_catalog_updated" && !update.task.canKill);
 		changed ~= update.task.tid;
 	}
 	assert(sort(changed).release == tids);

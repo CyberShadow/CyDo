@@ -1343,7 +1343,11 @@ it("never publishes a deleted task as drafted between its local clear and remova
   );
   try {
     await flushPublication(() => {
-      connection.onControlMessage({ type: "task_deleted", tid });
+      connection.onControlMessage({
+        type: "task_deleted",
+        catalog_rev: 1,
+        tid,
+      });
     });
     expect(store.getByTid(tid)).toBeUndefined();
     expect(observed).toEqual([undefined]);
@@ -2750,7 +2754,11 @@ it.each(["task", "animation frame"])(
     expect(pane(tid)?.querySelector(".session-loading")).not.toBeNull();
     expect(list(tid)).toBeNull();
     await flushPublication(() => {
-      connection.onControlMessage({ type: "task_deleted", tid: 44 });
+      connection.onControlMessage({
+        type: "task_deleted",
+        catalog_rev: 1,
+        tid: 44,
+      });
     });
     expect(pane(44)).toBeNull();
     await advance(0);

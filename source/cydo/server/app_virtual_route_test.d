@@ -29,7 +29,7 @@ import cydo.protocol : ContentBlock, DraftUpdatedMessage, ErrorMessage, TaskWrit
 	TaskStateMessage, TaskStatus, TranslatedEvent, UserMessageConsumedEvent, WsMessage, WsRequestType;
 import cydo.runtime.config : AgentDriver, AgentPoolConfig, PoolSpec;
 import cydo.runtime.launch.types : NativeHistoryProfile;
-import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionSession, TestPublicationProbe, assertTaskWriteResult;
+import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionSession, TestCatalogPublication, TestPublicationProbe, assertTaskWriteResult;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskSessionRunnerHost, makeTestTaskSessionRunner;
 import cydo.workflow.tools.backend : WorkflowToolsHost, makeTestWorkflowToolsBackend;
@@ -294,13 +294,12 @@ private final class VirtualRouteHistoryFixture
 
 	@property TaskCapabilities[] childSnapshots()
 	{
-		import cydo.protocol : TaskUpdatedMessage;
 		base.app.taskList.publisher.flush();
 		TaskCapabilities[] capabilities;
 		foreach (frame; base.socket.sent[firstCatalogFrame .. $])
-			if (jsonParse!TestPublicationProbe(frame).type == "task_updated")
+			if (jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
 			{
-				auto row = jsonParse!TaskUpdatedMessage(frame).task;
+				auto row = jsonParse!TestCatalogPublication(frame).task;
 				if (row.tid == task.tid)
 					capabilities ~= row.capabilities;
 			}
@@ -855,12 +854,13 @@ unittest
 	f.pipeline.handleRequestHistory(f.base.socket.client, f.task.tid, 1);
 	f.route.emitEcho(f.prompt, f.nonce);
 	drainNextTicks();
-	assert(f.frames.length == f.publications("task_updated").length);
+	assert(f.frames.length == f.publications("task_updated").length
+		+ f.publications("task_catalog_updated").length);
 	f.reads[0].fulfill(DriverHistory.init);
 	drainNextTicks();
 
 	f.assertInstalled(2);
-	auto frames = f.frames.filter!(frame => jsonParse!TestPublicationProbe(frame).type != "task_updated").array;
+	auto frames = f.frames.filter!(frame => !jsonParse!TestPublicationProbe(frame).isCatalogUpdate).array;
 	assert(frames.length == 6, toJson(f.frames));
 	assert(jsonParse!TestPublicationProbe(frames[0]).type == "task_details");
 	auto start = jsonParse!TaskHistoryStartMessage(frames[1]);

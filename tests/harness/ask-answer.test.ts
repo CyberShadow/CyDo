@@ -328,7 +328,7 @@ harnessTest(
       answer.index + 1,
       (frame) =>
         "type" in frame &&
-        frame.type === "task_updated" &&
+        (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
         frame.task.tid === child &&
         frame.task.status === "completed",
     );
@@ -969,7 +969,7 @@ harnessTest(
         start,
         (frame) =>
           "type" in frame &&
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
           frame.task.tid === parent &&
           frame.task.status === "waiting",
       );

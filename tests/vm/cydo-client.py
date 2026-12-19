@@ -12,6 +12,7 @@ from websockets.sync.client import connect
 
 
 HANG_TIMEOUT = 540
+TASK_UPDATES = ("task_updated", "task_catalog_updated")
 
 
 def receive(ws, deadline, *, allow_exit=False, allow_diagnostic=False, allow_rejection=False):
@@ -45,7 +46,7 @@ def wait_for(ws, message_type, **fields):
 
 def observe_held_death(ws, tid, task, ready):
     def assert_paused(frame):
-        if frame.get("type") == "task_updated" and frame["task"]["tid"] == tid:
+        if frame.get("type") in TASK_UPDATES and frame["task"]["tid"] == tid:
             current = frame["task"]
             assert current.get("paused", False) and current["status"] == task["status"], current
 
@@ -78,7 +79,7 @@ def observe_held_death(ws, tid, task, ready):
         event = frame.get("event", {})
         if frame.get("tid") == tid and event.get("type") == "process/exit":
             exit_event = event
-        if frame.get("type") == "task_updated":
+        if frame.get("type") in TASK_UPDATES:
             current = frame["task"]
             if current["tid"] == tid and current["status"] == "failed" and not current.get("alive", False):
                 failed_task = current
@@ -132,7 +133,7 @@ def run(args):
             deadline = time.monotonic() + HANG_TIMEOUT
             while True:
                 frame = receive(ws, deadline)
-                if frame.get("type") == "task_updated":
+                if frame.get("type") in TASK_UPDATES:
                     task = frame["task"]
                     if (task["tid"] == tid and task.get("alive", False) and not task.get("isProcessing", False)
                             and frame["details"].get("pause_unavailable") is None):
@@ -145,7 +146,7 @@ def run(args):
             deadline = time.monotonic() + HANG_TIMEOUT
             while True:
                 frame = receive(ws, deadline, allow_exit=args.command == "kill")
-                if frame.get("type") != "task_updated":
+                if frame.get("type") not in TASK_UPDATES:
                     continue
                 task = frame["task"]
                 if (task["tid"] == tid and task.get("paused", False) is (args.command == "pause")

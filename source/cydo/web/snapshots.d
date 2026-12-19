@@ -177,9 +177,10 @@ unittest
 	assert(parseJSON(toJson(entry))["usage_model"].str == "opus");
 }
 
-string buildTasksList(TaskCatalogRow[] entries, bool complete, long draftImagesSeq)
+string buildTasksList(TaskCatalogRow[] entries, bool complete, long draftImagesSeq, long revision = 0, string epoch = null)
 {
-	return toJson(TasksListMessage("tasks_list", complete, draftImagesSeq, entries));
+	return toJson(TasksListMessage("tasks_list", complete, draftImagesSeq, entries,
+		complete ? Nullable!long(revision) : Nullable!long.init, complete ? epoch : null));
 }
 
 struct TaskListPlacement
@@ -672,7 +673,7 @@ unittest
 	assert(packet ==
 		`{"type":"tasks_list","complete":true,"draft_images_seq":5,"tasks":[`
 		~ `{"tid":7,"status":"sleeping","child_count":0,"draft":"Next prompt","draft_rev":4,`
-		~ `"outbox":[{"id":"sealed-1","text":"Queued","images":[],"state":"queued"}]}]}`, packet);
+		~ `"outbox":[{"id":"sealed-1","text":"Queued","images":[],"state":"queued"}]}],"catalog_rev":0}`, packet);
 }
 
 unittest
@@ -694,7 +695,7 @@ unittest
 	}
 
 	auto exact = buildTasksList([entry(1, 0, false, false, TaskStatus.completed, 2)], true, 0);
-	assert(exact == `{"type":"tasks_list","complete":true,"draft_images_seq":0,"tasks":[{"tid":1,"status":"completed","child_count":2}]}`,
+	assert(exact == `{"type":"tasks_list","complete":true,"draft_images_seq":0,"tasks":[{"tid":1,"status":"completed","child_count":2}],"catalog_rev":0}`,
 		exact);
 	assert(!exact.canFind(`"stage"`), exact);
 	assert(buildTasksList([], false, 0).canFind(`"complete":false`));

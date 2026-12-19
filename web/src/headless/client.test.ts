@@ -750,7 +750,7 @@ it("rejects a deleted task’s pending reload while another task finishes replay
   await vi.advanceTimersByTimeAsync(25);
   expect(drained).not.toHaveBeenCalled();
 
-  socket.receive({ type: "task_deleted", tid: 1 });
+  socket.receive({ type: "task_deleted", catalog_rev: 1, tid: 1 });
   await Promise.all([
     expect(reload).rejects.toThrow(/task .*deleted/i),
     vi.advanceTimersByTimeAsync(100),
@@ -792,7 +792,7 @@ it.each(["queued", "started", "crossing"] as const)(
       tid: 2,
       capabilities: testTaskCapabilities,
     });
-    socket.receive({ type: "task_deleted", tid: 1 });
+    socket.receive({ type: "task_deleted", catalog_rev: 1, tid: 1 });
 
     const drained = vi.fn();
     const history = client

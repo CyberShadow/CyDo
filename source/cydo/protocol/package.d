@@ -1772,14 +1772,14 @@ enum WsRequestType : string
  It is ignored if the socket holds no active subscription. A later
  request_history on the same socket can resume from the client's checkpoint.`)
 	unsubscribe_history = "unsubscribe_history",
-	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session and the task_updated frame publishing the started state when it changes. Refusals and startup failures return an error.")
+	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session and the task_updated or row-only task_catalog_updated frame publishing the started state when it changes. Refusals and startup failures return an error.")
 	resume = "resume",
 	@WireSemantics("Runs the sleeping task's WaitUntil check now. Refused with error when the task is not sleeping, is paused, is already waking, or a check is already running. Exit 0 wakes the task.")
 	check_condition_wait = "check_condition_wait",
 	@WireSemantics("Pauses the task and holds live agent output and the transport ending and exit callbacks. Cancels scheduled and running WaitUntil checks. Reaping a paused worker can still publish an informational cydo/task_diagnostic immediately.")
 	pause = "pause",
 	@WireSemantics("Clears pause, reschedules sleeping WaitUntil checks, resumes interrupted recovery when applicable, and releases held output before the held ending and exit callbacks.")
-	@WireSemantics("For pause and unpause, an unchanged state is silent and a refusal sends error. A state change publishes task_updated for the task and its virtual resources and schedules history_operations updates for their active subscribers.")
+	@WireSemantics("For pause and unpause, an unchanged state is silent and a refusal sends error. A state change publishes task_updated or row-only task_catalog_updated for the task and its virtual resources and schedules history_operations updates for their active subscribers.")
 	unpause = "unpause",
 	@WireSemantics("Interrupt of a running Copilot subagent cancels that subagent permanently.")
 	interrupt = "interrupt",
@@ -2196,7 +2196,7 @@ struct HistoryOutlineEntry
 	@JSONOptional string native_origin;
 }
 
-@WireSemantics(`A full request_history reply sends task_details and task_history_start, then sends any sequenced replay frames, one task_state snapshot, and task_history_end. Buffered frames omitted from the replay can follow before subscription. A well-formed request whose replay fails receives one error with operation "request_history", preceded by task_details when the task exists. Replies follow request order on the same socket for the task.`)
+@WireSemantics(`A full request_history reply sends task_details before task_history_start, then sends any sequenced replay frames, one task_state snapshot, and task_history_end. Buffered frames omitted from the replay can follow before subscription. A well-formed request whose replay fails receives one error with operation "request_history", preceded by task_details when the task exists. Replies follow request order on the same socket for the task.`)
 struct TaskHistoryStartMessage
 {
 	string type = "task_history_start";
@@ -2262,21 +2262,35 @@ struct TaskAttentionMessage
 }
 
 @WireSemantics(`The first packet contains unarchived non-importable roots plus the focus task's closure (the focused task, its ancestor chain, and its direct children) when focus names an existing task. Subsequent packets include remaining unarchived descendants of alive roots, other unarchived tasks, then all remaining tasks. Only the last packet has complete=true. Each tid appears once. Catalog rows omit details, which are sent with history or a full task update.`)
+@WireSemantics("Only complete carries catalog_rev and catalog_epoch. The revision is the store revision for that turn and may equal the last delta on the socket. The epoch is the server process identity also used by history.")
 struct TasksListMessage
 {
 	string type = "tasks_list";
 	bool complete;
 	long draft_images_seq;
 	TaskCatalogRow[] tasks;
+	@JSONOptional Nullable!long catalog_rev;
+	@JSONOptional string catalog_epoch;
 }
 
-@WireSemantics("Full task row and details upsert. During initial catalog delivery, task_updated can introduce a tid before its tasks_list row arrives; the later row carries the same or newer state. When a change also produces title_update, draft_updated, or draft_images_updated, its task_updated is sent first.")
+@WireSemantics("Full task row and details upsert. During initial catalog delivery, task_updated can introduce a tid before its tasks_list row arrives; the later row carries the same or newer state. When a change also produces title_update, draft_updated, or draft_images_updated, its catalog update is sent first.")
+@WireSemantics("Every catalog delta has a strictly increasing catalog_rev per socket. Row or stored details changes and deletions advance the revision.")
 struct TaskUpdatedMessage
 {
 	string type = "task_updated";
+	long catalog_rev;
 	long draft_images_seq;
 	TaskCatalogRow task;
 	TaskDetails details;
+}
+
+@WireSemantics("Row-only upsert preserves previously received details. Status changes use task_updated. Catalog revisions follow the delta order documented on TaskUpdatedMessage.")
+struct TaskCatalogUpdatedMessage
+{
+	string type = "task_catalog_updated";
+	long catalog_rev;
+	long draft_images_seq;
+	TaskCatalogRow task;
 }
 
 struct TaskDetailsMessage
@@ -2629,6 +2643,7 @@ struct TaskDeletedMessage
 {
 	string type = "task_deleted";
 	int tid;
+	long catalog_rev;
 }
 
 enum AgentDialogKind : string

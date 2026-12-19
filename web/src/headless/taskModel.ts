@@ -182,6 +182,9 @@ export class TaskModel {
         });
         if (msg.complete) this.stashedHistory.clear();
         break;
+      case "task_catalog_updated":
+        this.snapshot(msg.task, msg.draft_images_seq);
+        break;
       case "task_updated":
         this.snapshot(msg.task, msg.draft_images_seq, msg.details);
         break;

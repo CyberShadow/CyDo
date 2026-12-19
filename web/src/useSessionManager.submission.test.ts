@@ -1272,7 +1272,11 @@ describe("submission acknowledgement routing", () => {
     expect(connection.requestHistory).toHaveBeenCalledWith(2, "", 500, 0);
 
     await act(() => {
-      connection.onControlMessage?.({ type: "task_deleted", tid: 1 });
+      connection.onControlMessage?.({
+        type: "task_deleted",
+        catalog_rev: 1,
+        tid: 1,
+      });
       connection.onControlMessage?.({
         type: "task_history_start",
         outline: [],
@@ -1600,6 +1604,7 @@ describe("submission acknowledgement routing", () => {
 
         await closeAndReconnect(connection, receive, {
           type: "task_deleted",
+          catalog_rev: 1,
           tid: 2,
         });
 
@@ -1654,7 +1659,7 @@ describe("submission acknowledgement routing", () => {
       expect(connection.deleteTask.mock.calls).toEqual([[71]]);
       expect(manager!.getByTid(71)).toBeUndefined();
       await act(() => {
-        receive({ type: "task_deleted", tid: 71 });
+        receive({ type: "task_deleted", catalog_rev: 1, tid: 71 });
       });
       expect(manager!.getByTid(71)).toBeUndefined();
     },
@@ -1698,7 +1703,7 @@ describe("submission acknowledgement routing", () => {
       tid: 2,
       draft_images: { seq: 1, images: [] },
     },
-    { type: "task_deleted", tid: 2 },
+    { type: "task_deleted", catalog_rev: 1, tid: 2 },
     { type: "task_reload", tid: 2, reason: "exit" },
     { type: "focus_hint", from_tid: 0, to_tid: 2 },
     {
@@ -1752,7 +1757,7 @@ describe("submission acknowledgement routing", () => {
     });
     expect(manager!.getByTid(2)).toBeDefined();
     await act(() => {
-      receive({ type: "task_deleted", tid: 2 });
+      receive({ type: "task_deleted", catalog_rev: 1, tid: 2 });
     });
     expect(manager!.getByTid(2)).toBeUndefined();
     expect(manager!.tasksLoaded).toBe(false);
@@ -1835,7 +1840,11 @@ describe("submission acknowledgement routing", () => {
         tid: 2,
         reason: "exit",
       };
-      const deleted: ControlMessage = { type: "task_deleted", tid: 2 };
+      const deleted: ControlMessage = {
+        type: "task_deleted",
+        catalog_rev: 1,
+        tid: 2,
+      };
 
       async function receiveAndReconnect(
         connection: NonNullable<typeof testState.connection>,
@@ -2578,6 +2587,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       testState.connection!.onControlMessage?.({
         type: "task_deleted",
+        catalog_rev: 1,
         tid: 71,
       } satisfies ControlMessage);
     });
@@ -2610,6 +2620,7 @@ describe("submission acknowledgement routing", () => {
     await act(() =>
       testState.connection!.onControlMessage?.({
         type: "task_deleted",
+        catalog_rev: 1,
         tid: 71,
       }),
     );
@@ -2635,6 +2646,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       testState.connection!.onControlMessage?.({
         type: "task_deleted",
+        catalog_rev: 1,
         tid: 71,
       } satisfies ControlMessage);
     });
@@ -2660,6 +2672,7 @@ describe("submission acknowledgement routing", () => {
       // yet been replaced by the passive route effect.
       testState.connection!.onControlMessage?.({
         type: "task_deleted",
+        catalog_rev: 1,
         tid: 71,
       } satisfies ControlMessage);
 
@@ -3343,6 +3356,7 @@ describe("submission acknowledgement routing", () => {
       }
       testState.connection!.onControlMessage?.({
         type: "task_deleted",
+        catalog_rev: 1,
         tid: 95,
       });
       await flushAnimationFrames();
@@ -3391,6 +3405,7 @@ describe("submission acknowledgement routing", () => {
       render(h(ManagerProbe, {}), root);
       testState.connection!.onControlMessage?.({
         type: "task_deleted",
+        catalog_rev: 1,
         tid: 95,
       });
       expect(testState.navigate.mock.calls).toEqual([
@@ -3409,6 +3424,7 @@ describe("submission acknowledgement routing", () => {
       acknowledgeRouteProbe(correlation);
       testState.connection!.onControlMessage?.({
         type: "task_deleted",
+        catalog_rev: 1,
         tid: 95,
       });
       await flushAnimationFrames();
@@ -3446,6 +3462,7 @@ describe("submission acknowledgement routing", () => {
       }
       testState.connection!.onControlMessage?.({
         type: "task_deleted",
+        catalog_rev: 1,
         tid: 95,
       });
       await flushAnimationFrames();
@@ -3508,7 +3525,11 @@ describe("submission acknowledgement routing", () => {
       testState.hidden = false;
       acknowledgeRouteProbe(correlation);
       publishRouteProjects([]);
-      connection.onControlMessage?.({ type: "task_deleted", tid: 95 });
+      connection.onControlMessage?.({
+        type: "task_deleted",
+        catalog_rev: 1,
+        tid: 95,
+      });
       testState.navigateBrowser(
         direction === "back" ? "/source/project" : "/source/project/task/71",
       );
@@ -3870,7 +3891,11 @@ describe("submission acknowledgement routing", () => {
         if (action === "clear") {
           (attached as DraftViewSnapshot).onTextChange("");
         } else {
-          connection.onControlMessage?.({ type: "task_deleted", tid: 95 });
+          connection.onControlMessage?.({
+            type: "task_deleted",
+            catalog_rev: 1,
+            tid: 95,
+          });
         }
       });
       if (action === "clear") {
@@ -6112,6 +6137,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       testState.connection!.onControlMessage?.({
         type: "task_deleted",
+        catalog_rev: 1,
         tid: 81,
       } satisfies ControlMessage);
     });
@@ -6229,7 +6255,11 @@ describe("submission acknowledgement routing", () => {
         const { connection, signal } = await startUpload();
         if (retirement === "task_deleted") {
           await act(() =>
-            connection.onControlMessage?.({ type: "task_deleted", tid }),
+            connection.onControlMessage?.({
+              type: "task_deleted",
+              catalog_rev: 1,
+              tid,
+            }),
           );
         } else {
           await act(() => connection.onStatusChange?.("disconnected"));
@@ -7802,6 +7832,7 @@ describe("submission acknowledgement routing", () => {
       manager!.ordinaryDraftStore.edit(replaced.uuid, "local B");
       connection.onControlMessage?.({
         type: "task_deleted",
+        catalog_rev: 1,
         tid: 42,
       } satisfies ControlMessage);
       expect(manager!.ordinaryDraftStore.read(replaced.uuid)).toBeUndefined();
@@ -7879,7 +7910,11 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
     expect(manager!.getByTid(71)).toBeUndefined();
 
-    connection.onControlMessage?.({ type: "task_deleted", tid: 71 });
+    connection.onControlMessage?.({
+      type: "task_deleted",
+      catalog_rev: 1,
+      tid: 71,
+    });
     await flushAnimationFrames();
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
   });
@@ -7914,7 +7949,11 @@ describe("submission acknowledgement routing", () => {
             acceptSubmission(71, "attachment-send", attached.text);
             break;
           case "external delete":
-            connection.onControlMessage?.({ type: "task_deleted", tid: 71 });
+            connection.onControlMessage?.({
+              type: "task_deleted",
+              catalog_rev: 1,
+              tid: 71,
+            });
             break;
           case "activity":
             connection.onControlMessage?.(
@@ -8950,7 +8989,7 @@ describe("submission acknowledgement routing", () => {
           deliverTaskList(conn.onControlMessage, [active]);
           break;
         case "task_deleted":
-          conn.onControlMessage?.({ type: retirement, tid });
+          conn.onControlMessage?.({ type: retirement, tid, catalog_rev: 1 });
           break;
       }
       await flushAnimationFrames();
@@ -9020,7 +9059,11 @@ describe("submission acknowledgement routing", () => {
     });
 
     await act(() => {
-      connection.onControlMessage?.({ type: "task_deleted", tid: 71 });
+      connection.onControlMessage?.({
+        type: "task_deleted",
+        catalog_rev: 1,
+        tid: 71,
+      });
       connection.onControlMessage?.({
         ...ack,
         tid: 72,
@@ -9062,7 +9105,11 @@ describe("submission acknowledgement routing", () => {
     if (a?.kind !== "resolved") throw new Error("A did not open");
     await act(() => {
       a.onTextChange(" \t");
-      connection.onControlMessage?.({ type: "task_deleted", tid: 91 });
+      connection.onControlMessage?.({
+        type: "task_deleted",
+        catalog_rev: 1,
+        tid: 91,
+      });
     });
     expect(connection.deleteTask.mock.calls).toEqual([[91]]);
     expect(connection.writeComposer).not.toHaveBeenCalled();

@@ -22,7 +22,7 @@ test(
               parent_tid: data.parent_tid,
               relation_type: data.relation_type,
             });
-          } else if (data.type === "task_updated") {
+          } else if ((data.type === "task_updated" || data.type === "task_catalog_updated")) {
             taskUpdatedEvents.push({
               tid: data.task.tid,
               alive: data.task.alive ?? false,

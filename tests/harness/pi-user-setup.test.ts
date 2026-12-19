@@ -47,7 +47,7 @@ async function waitForRewriteExit(
       (frame, index) =>
         index >= cursor &&
         "type" in frame &&
-        frame.type === "task_updated" &&
+        (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
         frame.task.tid === tid &&
         !frame.task.alive
     );
@@ -399,7 +399,7 @@ async function waitForDiagnosticReload(
         (frame, idx) =>
           idx >= cursor &&
           "type" in frame &&
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
           frame.task.tid === tid &&
           !frame.task.alive,
       );

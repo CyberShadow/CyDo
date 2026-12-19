@@ -488,12 +488,12 @@ harnessTest(
         client.frames.find(
           (frame) =>
             "type" in frame &&
-            frame.type === "task_updated" &&
+            (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
             frame.task.tid === tid &&
             frame.task.usage_model === initialModel,
         ),
     );
-    assert.ok("type" in before && before.type === "task_updated");
+    assert.ok("type" in before && (before.type === "task_updated" || before.type === "task_catalog_updated"));
     assert.equal(before.task.alive ?? false, false);
     assert.equal(before.task.browse_only ?? false, false);
     const since = client.frames.length;
@@ -523,12 +523,12 @@ harnessTest(
           .find(
             (frame) =>
               "type" in frame &&
-              frame.type === "task_updated" &&
+              (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
               frame.task.tid === tid &&
               frame.task.usage_model === updatedModel,
           ),
     );
-    assert.ok("type" in after && after.type === "task_updated");
+    assert.ok("type" in after && (after.type === "task_updated" || after.type === "task_catalog_updated"));
     assert.equal(after.task.alive ?? false, false);
     assert.equal(after.task.browse_only ?? false, before.task.browse_only ?? false);
     assert.equal(after.task.resumable ?? false, before.task.resumable ?? false);
@@ -587,7 +587,7 @@ harnessTest(
           .find(
             (frame) =>
               "type" in frame &&
-              frame.type === "task_updated" &&
+              (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
               frame.task.tid === tid &&
               !frame.task.alive &&
               frame.task.usage_model === model,
@@ -682,7 +682,7 @@ ${readFileSync(path, "utf8")}`,
       .flatMap((frame) => {
         if (!("type" in frame)) return [];
         if (frame.type === "tasks_list") return frame.tasks;
-        if (frame.type === "task_updated") return [frame.task];
+        if ((frame.type === "task_updated" || frame.type === "task_catalog_updated")) return [frame.task];
         return [];
       })
       .filter((entry) => entry.tid === tid);
@@ -794,7 +794,7 @@ harnessTest(
         .some(
           (frame) =>
             "type" in frame &&
-            frame.type === "task_updated" &&
+            (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
             frame.task.tid === tid &&
             frame.task.usage_model === "sonnet",
         ),

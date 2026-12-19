@@ -7,7 +7,7 @@ version (unittest) import cydo.workflow.history.pipeline : taskDetailsFrameForTe
 version (unittest):
 
 import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
-import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
+import cydo.protocol : TasksListMessage, TaskDetails, TaskUpdatedMessage, TaskCatalogRow;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
@@ -314,6 +314,8 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	void deliverServerExit(int status)
 	{
 		alive_ = false;
+		if (publishedStateChanged !is null)
+			publishedStateChanged();
 		beginEnding(EndingCause.exited);
 		auto cb = exitHandler_;
 		exitHandler_ = null;
@@ -714,6 +716,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			auto publication = jsonParse!TestPublicationProbe(payload);
 			switch (publication.type)
 			{
+			case "task_catalog_updated":
 			case "task_updated": publicationOrder ~= "task_update"; break;
 			case "task_reload", "title_update", "draft_updated":
 				publicationOrder ~= publication.type;
@@ -1102,8 +1105,16 @@ version (unittest) @JSONPartial package(cydo.server) struct TestDiagnosticProbe
 version (unittest) @JSONPartial package(cydo.server) struct TestPublicationProbe
 {
 	@JSONOptional string type;
+	bool isCatalogUpdate() const { return type == "task_updated" || type == "task_catalog_updated"; }
 	@JSONOptional JSONFragment unconfirmedUserEvent;
 	@JSONOptional JSONFragment event;
+}
+
+version (unittest) @JSONPartial package(cydo.server) struct TestCatalogPublication
+{
+	string type;
+	TaskCatalogRow task;
+	TaskDetails details;
 }
 
 version (unittest) package(cydo.server) enum ObsoleteEndScanOutcome { pass, retry, fail }
@@ -1484,6 +1495,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		fixture.app.taskPathResolver.workspaceRootForTask(tid, current.workspace, current.projectPath);
 	} : null);
 	fixture.app.taskSessionRunner = runner;
+	fixture.app.taskList.catalogChanged(fixture.tid);
+	fixture.app.taskList.publisher.flush();
+	fixture.socket.sent = null;
 
 	WsMessage message;
 	message.type = WsRequestType.create_task;
@@ -1781,8 +1795,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			size_t heldSnapshots()
 			{
 				return fixture.socket.sent.count!(frame =>
-					jsonParse!TestPublicationProbe(frame).type == "task_updated"
-					&& jsonParse!TaskUpdatedMessage(frame).task.end_requested);
+					jsonParse!TestPublicationProbe(frame).isCatalogUpdate
+					&& jsonParse!TestCatalogPublication(frame).task.end_requested);
 			}
 
 			switch (scenario)
@@ -2185,9 +2199,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assertHeld();
 				assert(task.processing && old.sendCalls == 2 && yieldWakes == 1);
 				assert(fixture.socket.sent.any!(frame =>
-					jsonParse!TestPublicationProbe(frame).type == "task_updated"
-					&& jsonParse!TaskUpdatedMessage(frame).task.isProcessing
-					&& jsonParse!TaskUpdatedMessage(frame).task.end_requested));
+					jsonParse!TestPublicationProbe(frame).isCatalogUpdate
+					&& jsonParse!TestCatalogPublication(frame).task.isProcessing
+					&& jsonParse!TestCatalogPublication(frame).task.end_requested));
 				assert(old.contents[1][0].text == wrapKnownSystemMessage("SYSTEM",
 					KnownSystemMessageKind.missingRequiredOutputs, "missing output\n"));
 				accept(1);
@@ -2271,18 +2285,22 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				break;
 			case "held End idle":
 				result();
+				auto inputState = app.taskList.publisher.detailsFor(createdTid).input_state;
 				fixture.socket.sent = null;
 				end();
 				assertClose();
 				assert(old.sendCalls == 1);
 				auto snapshots = fixture.socket.sent
-					.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated")
-					.map!(frame => jsonParse!TaskUpdatedMessage(frame)).array;
+					.filter!(frame => jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+					.map!(frame => jsonParse!TestCatalogPublication(frame)).array;
 				auto endingSnapshots = snapshots.find!(snapshot => snapshot.task.ending);
 				auto heldSnapshotsBeforeEnding = snapshots[0 .. $ - endingSnapshots.length];
 				assert(heldSnapshotsBeforeEnding.length
 					&& heldSnapshotsBeforeEnding.all!(snapshot => snapshot.task.end_requested && !snapshot.task.ending));
-				assert(heldSnapshotsBeforeEnding[$ - 1].details.input_state == "busy",
+				foreach (snapshot; heldSnapshotsBeforeEnding)
+					if (snapshot.type == "task_updated")
+						inputState = snapshot.details.input_state;
+				assert(inputState == "busy",
 					"An idle End must publish busy before the exit grant");
 				assert(endingSnapshots.length && endingSnapshots.all!(snapshot => snapshot.task.ending));
 				break;
@@ -2834,9 +2852,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			old.deliverServerExit(0);
 			drainNextTicks();
 			assert(fixture.socket.sent.any!(frame =>
-				jsonParse!TestPublicationProbe(frame).type == "task_updated"
-					&& jsonParse!TaskUpdatedMessage(frame).task.tid == createdTid
-					&& !jsonParse!TaskUpdatedMessage(frame).task.isProcessing));
+				jsonParse!TestPublicationProbe(frame).isCatalogUpdate
+					&& jsonParse!TestCatalogPublication(frame).task.tid == createdTid
+					&& !jsonParse!TestCatalogPublication(frame).task.isProcessing));
 			assert(task.status == TaskStatus.completed);
 			assert(latestSession is old && app.taskSessionRunner.sessionForTask(createdTid) is null,
 				"An accepted delivery must not wake a successor session after End");
@@ -3195,8 +3213,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			assertTaskWriteResult(replies[1], second, "superseded by a later end of the session");
 			assert(latestSession is old && runner.sessionForTask(createdTid) is null && task.status == TaskStatus.completed);
 			foreach (frame; tab.sent[beforeStop .. $])
-				if (jsonParse!TestPublicationProbe(frame).type == "task_updated")
-					assert(jsonParse!TaskUpdatedMessage(frame).task.status != "alive");
+				if (jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+					assert(jsonParse!TestCatalogPublication(frame).task.status != "alive");
 			foreach (row; app.persistence.loadTasks())
 				if (row.tid == createdTid)
 					assert(row.status == "completed");
@@ -4445,6 +4463,9 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog,
 		));
+		app.taskList.catalogChanged(base.tid);
+		app.taskList.publisher.flush();
+		base.socket.sent = null;
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			sendTo: &app.clientHub.sendTo,
 			sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),
@@ -4542,6 +4563,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			auto type = frame["type"].str;
 			switch (type)
 			{
+			case "task_catalog_updated":
 			case "task_updated":
 				actual ~= TaskFrame(type, cast(int) frame["task"]["tid"].integer);
 				break;
@@ -6164,7 +6186,7 @@ package(cydo.server) string decodedCatalogCwd(TaskCatalogRow row)
 version (unittest) package(cydo.server) struct CatalogPublicationModel
 {
 	import cydo.foundation.json : JSONPartial;
-	import cydo.protocol : TaskCatalogRow, TaskCreatedMessage, TaskDeletedMessage, TaskUpdatedMessage;
+	import cydo.protocol : TaskCatalogRow, TaskCatalogUpdatedMessage, TaskCreatedMessage, TaskDeletedMessage, TaskUpdatedMessage;
 
 	@JSONPartial static struct FrameHeader { string type; }
 
@@ -6179,6 +6201,10 @@ version (unittest) package(cydo.server) struct CatalogPublicationModel
 			auto ack = jsonParse!TaskCreatedMessage(frame);
 			assert(ack.tid !in rows && ack.tid !in provisional);
 			provisional[ack.tid] = true;
+			break;
+		case "task_catalog_updated":
+			auto update = jsonParse!TaskCatalogUpdatedMessage(frame);
+			rows[update.task.tid] = update.task;
 			break;
 		case "task_updated":
 			auto update = jsonParse!TaskUpdatedMessage(frame);

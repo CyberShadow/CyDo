@@ -158,6 +158,7 @@ test(
     let holding = false;
     let endSent = false;
     let stopped = false;
+    let inputState: TaskDetails["input_state"];
     let restoredSaved = false;
     let canceledSeals = 0;
     let resumeServerFrames: (() => void) | undefined;
@@ -188,9 +189,12 @@ test(
           if (frame.tid === tid && frame.text === restored) restoredSaved = true;
         }
         // The Playwright manifest loads tests without the frontend runtime modules.
-        if (frame.type === "task_updated" && frame.task.tid === tid) {
+        if (
+          (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
+          frame.task.tid === tid
+        ) {
           const alive: TaskCatalogRow["alive"] = frame.task.alive;
-          const inputState: TaskDetails["input_state"] = frame.details.input_state;
+          if (frame.type === "task_updated") inputState = frame.details.input_state;
           if (endSent) stopped = (inputState ?? "stopped") === "stopped" && !(alive ?? false);
         }
         if (holding) held.push(payload);

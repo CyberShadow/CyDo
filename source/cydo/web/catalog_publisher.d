@@ -6,7 +6,7 @@ else version (unittest) version = CatalogPublicationChecking;
 import core.time : MonoTime;
 import std.algorithm : sort;
 import std.logger : infof;
-import std.string : representation;
+import std.string : format, representation;
 import std.typecons : Nullable;
 
 import ae.net.asockets : onNextTick, socketManager;
@@ -14,7 +14,7 @@ import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
 
 import cydo.domain.tasks.model : CatalogObserver, TaskData;
-import cydo.protocol : TaskAttentionMessage, TaskCatalogRow,
+import cydo.protocol : TaskAttentionMessage, TaskCatalogRow, TaskCatalogUpdatedMessage,
 	TaskDeletedMessage, TaskDetails, TaskStatus, TaskUpdatedMessage;
 import cydo.web.catalog_store : AttentionTriple, CatalogStore, TaskLaunchAvailability;
 import cydo.web.client_hub : ClientHub;
@@ -50,7 +50,7 @@ final class CatalogPublisher : CatalogObserver
 
 	this(CatalogPublisherHost host) { this.host = host; }
 
-	void seed()
+	void seed(string epoch)
 	{
 		assert(store is null);
 		auto tids = host.visibleTids();
@@ -66,7 +66,7 @@ final class CatalogPublisher : CatalogObserver
 			entries[i].availability = availability(*host.getTask(tid));
 		foreach (i, tid; tids)
 			entries[i] = snapshot(*host.getTask(tid), entries[i].availability);
-		store = new CatalogStore(entries);
+		store = new CatalogStore(epoch, entries);
 	}
 
 	private CatalogStore.Entry snapshot(ref TaskData task, TaskLaunchAvailability availability)
@@ -134,13 +134,16 @@ final class CatalogPublisher : CatalogObserver
 		const batchSize = dirty.length;
 		const measure = batchSize >= 60_000;
 		const started = measure ? MonoTime.currTime : MonoTime.init;
+		bool[int] checkedDetails;
 		while (hasPending)
 		{
 			auto availability = prepareBatch();
 			flushing = true;
 			scope (exit) flushing = false;
-			flushBatch(detailTid, availability);
+			flushBatch(detailTid, availability, checkedDetails);
 		}
+		version (CatalogPublicationChecking)
+			verifyCatalogStore(checkedDetails);
 		if (measure)
 			infof("catalog flush tids=%d elapsed_us=%d",
 				batchSize, (MonoTime.currTime - started).total!"usecs");
@@ -174,7 +177,8 @@ final class CatalogPublisher : CatalogObserver
 		return prepared;
 	}
 
-	private void flushBatch(int detailTid, TaskLaunchAvailability[int] availability)
+	private void flushBatch(int detailTid, TaskLaunchAvailability[int] availability,
+		ref bool[int] checkedDetails)
 	{
 		auto pending = dirty;
 		dirty = null;
@@ -187,6 +191,7 @@ final class CatalogPublisher : CatalogObserver
 			CatalogStore.Entry entry;
 			Nullable!TaskDetails details;
 			bool deleted;
+			bool full;
 			bool attentionChanged;
 			bool rowChanged;
 		}
@@ -205,20 +210,23 @@ final class CatalogPublisher : CatalogObserver
 
 			auto entry = snapshot(*task, availability[tid]);
 			auto attentionChanged = previous is null ? entry.attention.needed : entry.attention != previous.attention;
-			bool rowChanged = previous is null || entry.row != previous.row
+			bool full = previous is null || entry.row.status != previous.row.status
 				|| (task.status == TaskStatus.importable && entry.availability != previous.availability);
 			auto storedDetails = store.storedDetails(tid);
 			Nullable!TaskDetails details;
-			if (rowChanged || !storedDetails.isNull || tid == detailTid)
+			if (full || !storedDetails.isNull || tid == detailTid)
 			{
 				details = Nullable!TaskDetails(host.details(*task, entry.availability));
+				version (CatalogPublicationChecking)
+					checkedDetails[tid] = true;
 				if (!storedDetails.isNull && details != storedDetails)
-					rowChanged = true;
-				if (!rowChanged && storedDetails.isNull)
+					full = true;
+				if (!full && storedDetails.isNull)
 					store.setDetails(tid, details.get);
 			}
+			auto rowChanged = full || entry.row != previous.row;
 			if (rowChanged || attentionChanged)
-				changes ~= Change(tid, entry, details, false, attentionChanged, rowChanged);
+				changes ~= Change(tid, entry, details, false, full, attentionChanged, rowChanged);
 			changedRows += rowChanged;
 		}
 
@@ -228,16 +236,22 @@ final class CatalogPublisher : CatalogObserver
 			auto tid = change.tid;
 			if (change.deleted)
 			{
-				store.tombstone(tid);
-				host.hub.publishCatalog(toJson(TaskDeletedMessage("task_deleted", tid)));
+				auto revision = store.tombstone(tid);
+				host.hub.publishCatalog(toJson(TaskDeletedMessage("task_deleted", tid, revision)));
 				continue;
 			}
 			if (change.rowChanged)
 			{
-				store.upsert(change.entry, change.details.get);
+				auto revision = store.upsert(change.entry, change.details);
 				auto count = childCounts is null ? host.childCountOf(tid) : childCounts[tid];
-				host.hub.publishCatalog(toJson(TaskUpdatedMessage("task_updated", host.draftImagesSeq(),
-					store.row(tid, count), change.details.get)));
+				auto row = store.row(tid, count);
+				auto imagesSeq = host.draftImagesSeq();
+				if (change.full)
+					host.hub.publishCatalog(toJson(TaskUpdatedMessage("task_updated", revision,
+						imagesSeq, row, change.details.get)));
+				else
+					host.hub.publishCatalog(toJson(TaskCatalogUpdatedMessage("task_catalog_updated", revision,
+						imagesSeq, row)));
 			}
 			else
 				store.setAttention(tid, change.entry.attention);
@@ -249,6 +263,24 @@ final class CatalogPublisher : CatalogObserver
 			}
 		}
 	}
+
+	TaskCatalogRow[] rowsForBootstrap(int[] tids)
+	{
+		flush();
+		version (CatalogPublicationChecking)
+			verifyCatalogStore();
+		auto children = host.allChildCounts();
+		auto rows = new TaskCatalogRow[tids.length];
+		foreach (i, tid; tids)
+		{
+			assert(tid in store, "Catalog row requires a published task");
+			rows[i] = store.row(tid, children[tid]);
+		}
+		return rows;
+	}
+
+	@property long rev() { flush(); return store.rev; }
+	@property string epoch() { flush(); return store.epoch; }
 
 	TaskDetails detailsFor(int tid)
 	{
@@ -273,4 +305,58 @@ final class CatalogPublisher : CatalogObserver
 		return tids;
 	}
 
+
+	version (CatalogPublicationChecking)
+	{
+		private void verifyCatalogStore(bool[int] checkedDetails = null)
+		{
+			const alreadyFlushing = flushing;
+			flushing = true;
+			scope (exit) flushing = alreadyFlushing;
+			CatalogPublicationChecking.verify(host, store, checkedDetails);
+		}
+
+		private struct CatalogPublicationChecking
+		{
+			static void verify(ref CatalogPublisherHost host, CatalogStore store, bool[int] checkedDetails)
+			{
+				auto ids = host.visibleTids();
+				assert(ids.length == store.tids.length, "Unpublished catalog change: task count");
+				foreach (tid; ids)
+				{
+					auto task = host.getTask(tid);
+					auto published = tid in store;
+					assert(published !is null, format!"Unpublished catalog change for task %d: missing row"(tid));
+					auto current = host.row(*task, published.availability);
+					static foreach (i; 0 .. TaskCatalogRow.tupleof.length)
+					{
+						// task_dir templates can read files that have no catalog change event.
+						static if (__traits(identifier, current.tupleof[i]) != "effective_cwd"
+							&& __traits(identifier, current.tupleof[i]) != "childCount"
+							&& __traits(identifier, current.tupleof[i]) != "browse_only")
+						if (current.tupleof[i] != published.row.tupleof[i])
+							assert(false, format!"Unpublished catalog change for task %d: %s (current %s, published %s, project %s)"(
+								tid, __traits(identifier, current.tupleof[i]), current.tupleof[i], published.row.tupleof[i], task.projectPath));
+					}
+					assert(attentionFor(*task) == published.attention, format!"Unpublished catalog change for task %d: attention"(tid));
+					auto storedDetails = store.storedDetails(tid);
+					if (!storedDetails.isNull && tid !in checkedDetails)
+					{
+						TaskLaunchAvailability availability;
+						if (current.status == TaskStatus.importable)
+							availability.importDestinations = Nullable!(string[])(null);
+						// Import history file availability is probed during preparation.
+						// The file has no catalog change event, so these details use that observation.
+						auto details = host.details(*task, availability);
+						static foreach (i; 0 .. TaskDetails.tupleof.length)
+							static if (__traits(identifier, details.tupleof[i]) != "import_workspaces"
+								&& __traits(identifier, details.tupleof[i]) != "import_unavailable_reason")
+								if (details.tupleof[i] != storedDetails.get.tupleof[i])
+									assert(false, format!"Unpublished catalog change for task %d: details: %s (current %s, published %s)"(
+										tid, __traits(identifier, details.tupleof[i]), details.tupleof[i], storedDetails.get.tupleof[i]));
+					}
+				}
+			}
+		}
+	}
 }

@@ -212,6 +212,8 @@ EOS");
 	];
 
 	app.projectRepos.admitBeforeLoop([canonicalProjectPath(projectA), canonicalProjectPath(projectB)]);
+	app.taskList.publisher.taskChangedAll();
+	app.taskList.publisher.flush();
 
 	void send(WsMessage request)
 	{
@@ -274,6 +276,8 @@ EOS");
 
 	// Model two stopped tasks that already accepted a first submission.
 	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.base.session, true);
+	app.taskList.publisher.taskChangedAll();
+	app.taskList.publisher.flush();
 	foreach (tid; [generalA, generalB])
 	{
 		app.tasks[tid].firstSubmissionAccepted = true;
@@ -369,6 +373,8 @@ unittest
 	app.taskTypeCatalog.reloadGlobal();
 
 	app.projectRepos.admitBeforeLoop([configRoot, ordinaryRoot]);
+	app.taskList.publisher.taskChangedAll();
+	app.taskList.publisher.flush();
 	fixture.base.socket.sent = null;
 	fixture.send(WsMessage(type: WsRequestType.create_task, workspace: "cydo-config", project_path: configRoot,
 		entry_point: "configure", agent_name: "claude", correlation_id: "configure-settings"));
@@ -561,6 +567,9 @@ private final class FirstSendWorktreeFixture
 				recordChildTerminal: (int) => false,
 			));
 		app.taskSessionRunner = runner;
+		app.taskList.catalogChanged(fixture.tid);
+		app.taskList.publisher.flush();
+		fixture.socket.sent = null;
 		app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
 			getTask: (int tid) => tid in app.tasks,
 			shuttingDown: () => app.shuttingDown,
@@ -1359,6 +1368,9 @@ unittest
 
 	};
 	fixture.app.taskSessionRunner = runner;
+	fixture.app.taskList.catalogChanged(fixture.tid);
+	fixture.app.taskList.publisher.flush();
+	fixture.socket.sent = null;
 
 	Persistence.TaskRow rowFor(int lookupTid)
 	{
@@ -1516,7 +1528,13 @@ unittest
 			resetHistoryWatermarkOnly: &fixture.app.historyLineage.resetHistoryWatermarkOnly,
 		));
 		fixture.app.taskSessionRunner = failingRunner;
-		scope (exit) fixture.app.taskSessionRunner = runner;
+		fixture.app.taskList.publisher.taskChangedAll();
+		fixture.app.taskList.publisher.flush();
+		scope (exit)
+		{
+			fixture.app.taskSessionRunner = runner;
+			fixture.app.taskList.publisher.taskChangedAll();
+		}
 
 		auto tid = fixture.app.createTask("create", projectPath, "claude", "isolated");
 		fixture.app.tasks[tid].taskType = "direct_test";
@@ -1814,8 +1832,10 @@ unittest
 			const rowFirst = prior == "draft_updated" || prior == "title_update";
 			assert(fixture.socket.sent.length == 1 + (prior.length != 0) + rowFirst, toJson(fixture.socket.sent));
 			if (rowFirst)
-				assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]).task.tid == tid);
-			if (prior.length)
+				assert(jsonParse!TestCatalogPublication(fixture.socket.sent[0]).task.tid == tid);
+			if (prior == "catalog")
+				assert(jsonParse!TestPublicationProbe(fixture.socket.sent[$ - 2]).isCatalogUpdate);
+			else if (prior.length)
 				assert(parseJSON(fixture.socket.sent[$ - 2])["type"].str == prior);
 			assertTaskWriteResult(fixture.socket.sent[$ - 1], request, error);
 		}
@@ -1829,13 +1849,13 @@ unittest
 			content: JSONFragment(toJson("description"))), "draft_updated");
 		expectResult(WsMessage(type: WsRequestType.set_task_title, correlation_id: "settings-test", tid: tid, title: "Preset"), "title_update");
 		expectResult(WsMessage(type: WsRequestType.set_agent_name, correlation_id: "settings-test", tid: tid, agent_name: "claude"));
-		expectResult(WsMessage(type: WsRequestType.set_agent_name, correlation_id: "settings-test", tid: tid, agent_name: "test"), "task_updated");
-		auto agentUpdate = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
+		expectResult(WsMessage(type: WsRequestType.set_agent_name, correlation_id: "settings-test", tid: tid, agent_name: "test"), "catalog");
+		auto agentUpdate = jsonParse!TestCatalogPublication(fixture.socket.sent[0]);
 		assert(agentUpdate.task.tid == tid && agentUpdate.task.agent_name == "test");
-		expectResult(WsMessage(type: WsRequestType.set_entry_point, correlation_id: "settings-test", tid: tid, entry_point: "blank"), "task_updated");
+		expectResult(WsMessage(type: WsRequestType.set_entry_point, correlation_id: "settings-test", tid: tid, entry_point: "blank"), "catalog");
 		auto overrides = WsMessage(type: WsRequestType.set_task_overrides, correlation_id: "settings-test", tid: tid);
 		overrides.overrides.model_class = "small";
-		expectResult(overrides, "task_updated");
+		expectResult(overrides, "catalog");
 		expectResult(overrides);
 		expectResult(WsMessage(type: WsRequestType.set_draft, tid: -1, base_rev: Nullable!long(0), content: JSONFragment(`""`)),
 			null, "Task does not exist");
@@ -1928,8 +1948,8 @@ unittest
 	fixture.socket.sent = null;
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(setOverrides));
 	assert(fixture.socket.sent.length == 2);
-	auto publishedOverrides = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
-	assert(publishedOverrides.type == "task_updated" && publishedOverrides.task.tid == draftTid
+	auto publishedOverrides = jsonParse!TestCatalogPublication(fixture.socket.sent[0]);
+	assert((publishedOverrides.type == "task_updated" || publishedOverrides.type == "task_catalog_updated") && publishedOverrides.task.tid == draftTid
 		&& publishedOverrides.task.overrides == setOverrides.overrides);
 	assertTaskWriteResult(fixture.socket.sent[1], setOverrides);
 	assert(jsonParse!TaskOverrides(rowFor(draftTid).overrides) == setOverrides.overrides);
@@ -2215,7 +2235,7 @@ unittest
 		auto switchRow = rowFor(switchTid);
 		assert(switchRow.entryPoint == entry && jsonParse!TaskOverrides(switchRow.overrides) == switchOverrides.overrides);
 		assert(fixture.socket.sent.length == 2);
-		auto published = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
+		auto published = jsonParse!TestCatalogPublication(fixture.socket.sent[0]);
 		assert(published.task.tid == switchTid && published.task.entry_point == entry);
 		assert(published.task.overrides == switchOverrides.overrides);
 	}
@@ -2259,7 +2279,7 @@ unittest
 		assert(rowFor(amendmentTid).entryPoint == "blank");
 		assert(jsonParse!TaskOverrides(rowFor(amendmentTid).overrides) == amendment.overrides);
 		assert(fixture.socket.sent.length == 2);
-		assert(jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]).task.overrides == amendment.overrides);
+		assert(jsonParse!TestCatalogPublication(fixture.socket.sent[0]).task.overrides == amendment.overrides);
 		auto afterSwitch = readPreview();
 		assert(afterSwitch.first_message.outcome == TaskPromptOutcome.rendered);
 		assert(afterSwitch.system_prompt.outcome == TaskPromptOutcome.rendered && afterSwitch.system_prompt_template.isNull);
@@ -2446,6 +2466,7 @@ unittest
 
 		auto sends = fixture.session.sendCalls;
 		fixture.session.acceptsImages = true;
+	fixture.app.taskList.publisher.taskChangedAll();
 		enum imageOnlyId = "10000000-0000-4000-8000-00000000020c";
 		auto image = fixture.uploadTestDraftPng(tid, imageOnlyId);
 		auto imageOnly = testSealDraft(fixture.app, tid, "", imageOnlyId, [image.id]);
@@ -2507,7 +2528,13 @@ unittest
 	{
 		auto app = fixture.app;
 		app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, true);
-		scope (exit) app.taskSessionRunner = runner;
+		app.taskList.publisher.taskChangedAll();
+		scope (exit)
+		{
+			app.taskSessionRunner = runner;
+			app.taskList.publisher.taskChangedAll();
+			app.taskList.publisher.flush();
+		}
 		auto previousWorkflow = app.workflowTools;
 		scope (exit) app.workflowTools = previousWorkflow;
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
@@ -2539,6 +2566,7 @@ unittest
 			currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
 			shuttingDown: () => true,
 		));
+		app.taskList.publisher.taskChangedAll();
 		auto stoppedTid = app.createTask("create", projectPath, "claude");
 		auto stopped = &app.tasks[stoppedTid];
 		stopped.agentSessionId = "session-before-shutdown";
@@ -2578,7 +2606,13 @@ unittest
 			recordChildTerminal: (int tid) => false,
 		));
 		app.taskSessionRunner = blockedLaunchRunner;
-		scope (exit) app.taskSessionRunner = runner;
+		app.taskList.publisher.taskChangedAll();
+		scope (exit)
+		{
+			app.taskSessionRunner = runner;
+			app.taskList.publisher.taskChangedAll();
+			app.taskList.publisher.flush();
+		}
 
 		enum LaunchPath { draftSend, resume }
 		foreach (field, stored; [
@@ -2927,6 +2961,7 @@ unittest
 	auto prepared = app.runtimeState.preparePools(config);
 	app.runtimeState.testConfig = config;
 	app.runtimeState.poolAllocator.commit(prepared);
+	app.taskList.publisher.taskChangedAll();
 
 	app.workflowTools.dispatchTool("Request", caller.to!string, "steward-retry",
 		JSONFragment(`{"to":"docs_steward","message":"Review docs"}`), new ToolCallCancellation)

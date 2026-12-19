@@ -53,7 +53,7 @@ harnessTest(
       }
       if (
         "type" in frame &&
-        frame.type === "task_updated" &&
+        (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
         frame.task.tid === parent
       ) {
         assert.notEqual(

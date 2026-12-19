@@ -790,7 +790,11 @@ describe("task event batches", () => {
         undefined,
         { base: null },
       );
-      connection.onControlMessage({ type: "task_deleted", tid });
+      connection.onControlMessage({
+        type: "task_deleted",
+        catalog_rev: 1,
+        tid,
+      });
     });
 
     expect(manager.getByTid(tid)).toBeUndefined();
@@ -924,7 +928,11 @@ describe("task event batches", () => {
       startHistory(1);
     });
     await flush(() => {
-      connection.onControlMessage({ type: "task_deleted", tid });
+      connection.onControlMessage({
+        type: "task_deleted",
+        catalog_rev: 1,
+        tid,
+      });
     });
 
     path = `/source/project/task/${survivorTid}`;
@@ -1324,7 +1332,11 @@ describe("task event batches", () => {
     });
     expect(currentTask().historyRequests).toEqual(["resume"]);
     await flush(() => {
-      connection.onControlMessage({ type: "task_deleted", tid });
+      connection.onControlMessage({
+        type: "task_deleted",
+        tid,
+        catalog_rev: 1,
+      });
       connection.onControlMessage({
         type: "error",
         tid,

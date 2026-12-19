@@ -595,9 +595,9 @@ harnessTest(
           .some(
             (frame) =>
               "type" in frame &&
-              frame.type === "task_updated" &&
+              (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
               frame.task.tid === childTid &&
-              (frame.task.alive || frame.details.input_state === "starting"),
+              (frame.task.alive || (frame.type === "task_updated" && frame.details.input_state === "starting")),
           ),
         "subtree Kill allowed the child to restart",
       );
@@ -656,9 +656,9 @@ harnessTest(
         .some(
           (frame) =>
             "type" in frame &&
-            frame.type === "task_updated" &&
+            (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
             frame.task.tid === tid &&
-            (frame.task.alive || frame.details.input_state === "starting"),
+            (frame.task.alive || (frame.type === "task_updated" && frame.details.input_state === "starting")),
         ),
       "task Kill allowed the task to restart",
     );

@@ -2937,11 +2937,13 @@ export function useTaskManager(
           executeDraftEffects(result.effects);
           break;
         }
+        case "task_catalog_updated":
         case "task_updated": {
+          const details = msg.type === "task_updated" ? msg.details : undefined;
           const result = applyTaskSnapshotEntry(
             msg.task.tid,
             msg.task,
-            msg.details,
+            details,
             msg.draft_images_seq,
           );
           if (!result) break;

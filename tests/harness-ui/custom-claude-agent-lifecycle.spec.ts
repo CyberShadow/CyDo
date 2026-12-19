@@ -1,4 +1,8 @@
-import type { SessionInitEvent, TaskEventEnvelope, WsMessage } from "../../web/src/protocol";
+import type {
+  SessionInitEvent,
+  TaskEventEnvelope,
+  WsMessage,
+} from "../../web/src/protocol";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
 import { test as base } from "../playwright-fixtures";
@@ -100,7 +104,11 @@ workspaces:
         ws.on("framereceived", (event) => {
           try {
             const data = JSON.parse(event.payload.toString());
-            if (data.type === "task_updated" && data.task) {
+            if (
+              (data.type === "task_updated" ||
+                data.type === "task_catalog_updated") &&
+              data.task
+            ) {
               taskUpdatedEvents.push({
                 tid: data.task.tid,
                 agent_name: data.task.agent_name,

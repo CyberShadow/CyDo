@@ -8,7 +8,7 @@ import cydo.domain.tasks.model : TaskTable;
 
 version (unittest):
 
-import cydo.protocol : TasksListMessage, TaskUpdatedMessage, TaskCatalogRow;
+import cydo.protocol : TasksListMessage, TaskCatalogUpdatedMessage, TaskUpdatedMessage, TaskCatalogRow;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
@@ -286,9 +286,9 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 		bool[] updates;
 		foreach (payload; socket.sent)
 		{
-			if (jsonParse!TestPublicationProbe(payload).type != "task_updated")
+			if (jsonParse!TestPublicationProbe(payload).type != "task_catalog_updated")
 				continue;
-			auto update = jsonParse!TaskUpdatedMessage(payload);
+			auto update = jsonParse!TaskCatalogUpdatedMessage(payload);
 			assert(update.task.tid == 1);
 			updates ~= update.task.browse_only;
 		}
@@ -916,8 +916,8 @@ unittest
 		app.taskList.publisher.flush();
 		TaskCatalogRow[] updates;
 		foreach (frame; socket.sent[start .. $])
-			if (jsonParse!FrameHeader(frame).type == "task_updated")
-				updates ~= jsonParse!TaskUpdatedMessage(frame).task;
+			if (jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+				updates ~= jsonParse!TestCatalogPublication(frame).task;
 		return updates;
 	}
 

@@ -85,8 +85,11 @@ span several megabytes. Wait for a `tasks_list` frame with `complete: true` befo
 requests. Connect with `/_/ws?focus=<tid>` to include a task, its ancestors and
 its direct children alongside the sidebar roots in the first list packet.
 The TID must be a positive integer. An unknown TID leaves the usual packet
-order in place. A live `task_updated` may precede the task's list row while
-the list is incomplete. Apply both as upserts in arrival order.
+order in place. A live catalog update may precede the task's list row while
+the list is incomplete. Apply rows and `task_deleted` in arrival order.
+Each live catalog update and deletion has a strictly increasing `catalog_rev`
+on its socket. The complete packet carries the server's `catalog_epoch`
+and current `catalog_rev`, which may equal the most recent delta revision.
 
 Each catalog row requires `tid`, `status` and `child_count`. Other row fields
 omit their defaults. A missing `effective_cwd` uses `project_path`, and an
@@ -94,9 +97,10 @@ empty value indicates that no effective directory is available. The optional
 `draft_images` array uses the enclosing message's `draft_images_seq`.
 
 A live `task_updated` carries a catalog row in `task` and per-task metadata
-in `details`. Rows carry the entry point, saved agent and binding, configured
-driver, overrides, and launch and attachment errors so a pending draft can
-open before requesting history. The catalog list carries rows only. The server sends `task_details`
+in `details`. Both `task_catalog_updated` and the catalog list carry rows only.
+Rows carry the entry point, saved agent and binding, configured driver,
+overrides, and launch and attachment errors so a pending draft can open
+before requesting history. The server sends `task_details`
 for the requested task immediately before `task_history_start`,
 `task_history_resume`, or the history error if the task still exists. Keep
 those details when a later catalog row arrives on the same connection.
