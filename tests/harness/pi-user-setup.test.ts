@@ -148,10 +148,9 @@ task_types:
     const correlation = client.sendMessage(tid, skillCommand);
     await waitForRewriteExit(client, tid, cursor);
     const receipts = client.rawFrames
-      .map((raw) => raw as { type?: string; correlation_id?: string; agent_acked?: boolean })
+      .map((raw) => raw as { correlation_id?: string; agent_acked?: boolean })
       .filter((frame) => frame.correlation_id === correlation);
     assert.ok(receipts.some((frame) => frame.agent_acked === true));
-    assert.ok(!receipts.some((frame) => frame.type === "cydo/submission_rejected"));
     const journal = historyPathForTask(tid);
 
     const prompt = 'reply with "resumed-opener"';
@@ -200,7 +199,11 @@ harnessTest(
         () => existsSync(started) && client.tasks.get(tid)?.turnWorking === true
       );
       const cursor = client.frames.length;
-      const correlation = client.sendMessage(tid, skillCommand);
+      const correlation = client.seal(
+        tid,
+        client.tasks.get(tid)!.draftRev,
+        skillCommand,
+      );
       await client.waitFor("rewritten steer returns to the composer", () =>
         client.frames.slice(cursor).some(
           (frame) =>

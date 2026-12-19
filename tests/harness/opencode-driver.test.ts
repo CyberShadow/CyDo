@@ -18,7 +18,7 @@ import {
   getCydoTaskResultItems,
 } from "../../web/src/toolResultFields";
 import { blockedCommand } from "../lib/blocked-command";
-import { harnessTest, sendDirectMessage } from "../lib/harness";
+import { expectSealedPromptReturn, harnessTest, sealTaskMessage } from "../lib/harness";
 import { toolResult } from "../lib/rendered-fixtures";
 import { endTask } from "../lib/session-lifecycle";
 import { suggestionTracePath } from "../lib/suggestion-trace";
@@ -562,7 +562,7 @@ harnessTest(
     const steer = 'reply with "OpenCode late admission steer"';
     try {
       await held.waitForStart(client);
-      const correlation = sendDirectMessage(client, tid, steer);
+      const correlation = sealTaskMessage(client, tid, steer);
       assert.equal(await relay.waitForResponse(client), "200");
       client.closeStdin(tid);
       client.closeStdin(tid);
@@ -591,9 +591,10 @@ harnessTest(
       const rejected = client.frames.filter(
         (frame) =>
           "type" in frame &&
-          frame.type === "cydo/submission_rejected" &&
+          frame.type === "draft_updated" &&
           frame.tid === tid &&
-          frame.correlation_id === correlation,
+          frame.op === "return" &&
+          frame.prefix === steer,
       );
       assert.deepEqual(rejected, []);
       const receipts = acceptedReceiptFrames(client, tid, correlation);
@@ -1200,7 +1201,8 @@ harnessTest(
     const message =
       "Invalid OpenCode model 'missing-separator'. Use provider/model.";
     const prompt = 'reply with "OpenCode invalid model"';
-    client.sendMessage(tid, prompt);
+    const cursor = client.frames.length;
+    sealTaskMessage(client, tid, prompt);
     await client.waitFor("invalid model launch diagnostic", () =>
       client.frames.some(
         (frame) =>
@@ -1210,14 +1212,10 @@ harnessTest(
           frame.event.body.includes(message),
       ),
     );
-    await client.waitFor("invalid model prompt returns to the composer", () => {
+    await expectSealedPromptReturn(client, tid, cursor, prompt);
+    await client.waitFor("task remains pending without a live session", () => {
       const task = client.tasks.get(tid);
-      return (
-        task?.status === "pending" &&
-        !task.alive &&
-        task.serverDraft === prompt &&
-        task.outbox.length === 0
-      );
+      return task?.status === "pending" && !task.alive;
     });
 
     const healthy = await client.createDraftTask(
@@ -1249,7 +1247,8 @@ harnessTest(
   async ({ client }) => {
     const tid = await client.createTask(agent, undefined, "blank");
     const prompt = 'reply with "OpenCode effort-only launch"';
-    client.sendMessage(tid, prompt);
+    const cursor = client.frames.length;
+    sealTaskMessage(client, tid, prompt);
     await client.waitFor("effort-only launch fails with a diagnostic", () =>
       client.frames.some(
         (frame) =>
@@ -1261,14 +1260,10 @@ harnessTest(
           ),
       ),
     );
-    await client.waitFor("effort-only prompt returns to the composer", () => {
+    await expectSealedPromptReturn(client, tid, cursor, prompt);
+    await client.waitFor("task remains pending without a live session", () => {
       const task = client.tasks.get(tid);
-      return (
-        task?.status === "pending" &&
-        !task.alive &&
-        task.serverDraft === prompt &&
-        task.outbox.length === 0
-      );
+      return task?.status === "pending" && !task.alive;
     });
   },
 );

@@ -842,20 +842,9 @@ struct Persistence
 
 	auto loadDraftImage(int tid, string id)
 	{
-		return readDraftImage!false(tid, id);
-	}
-
-	auto loadComposerImage(int tid, string id)
-	{
-		return readDraftImage!true(tid, id);
-	}
-
-	private auto readDraftImage(bool composerOnly)(int tid, string id)
-	{
 		import std.typecons : Nullable, nullable;
 
-		enum query = "SELECT name, media_type, data FROM draft_images WHERE tid = ? AND id = ?"
-			~ (composerOnly ? " AND item_seq IS NULL" : "");
+		enum query = "SELECT name, media_type, data FROM draft_images WHERE tid = ? AND id = ?";
 		Nullable!StoredDraftImage image;
 		foreach (string name, string mediaType, ubyte[] data;
 			db.stmt!query.iterate(tid, id))
@@ -1102,7 +1091,6 @@ struct LoadedHistory
 	DataVec history;
 	string[] rawSource;
 	int[] sourceLine;
-	bool[string] legacyClaudeMergeMembers;
 }
 
 /// A virtual parent uses its owner as the source of inherited overrides.

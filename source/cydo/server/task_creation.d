@@ -10,14 +10,14 @@ import cydo.foundation.json : jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.resolver : isPoolName, isSelectableAgentName, resolveTaskAgentPolicy;
-import cydo.agent.session : MessageSource, SubmissionOutcome;
+import cydo.agent.session : SubmissionOutcome;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.task_types.definition : SingletonDef, TaskTypeDef, UserEntryPointDef, byName;
 import cydo.domain.tasks.audience : singletonOf;
 import cydo.domain.tasks.model : TaskData;
 import cydo.foundation.platform.path : canonicalProjectPath;
-import cydo.protocol : BrowserSubmissionRejectionKind, ContentBlock, ErrorMessage, TaskCreatedMessage,
-	TaskOverrides, TaskStatus, WsMessage, extractContentText;
+import cydo.protocol : ContentBlock, ErrorMessage, TaskCreatedMessage, TaskWriteResultMessage,
+	TaskOverrides, TaskStatus, WsMessage;
 import cydo.runtime.config : CydoConfig;
 import cydo.server.runtime_state : RuntimeState;
 import cydo.server.task_list : TaskList;
@@ -45,11 +45,7 @@ struct TaskCreationHost
 	string delegate(string projectPath) taskTypeLoadRefusal;
 	void delegate(WebSocketAdapter ws, Data payload) sendTo;
 	void delegate(WebSocketAdapter ws, int fromTid, int toTid) unicastFocusHint;
-	bool delegate(WebSocketAdapter ws, string nonce, int tid) validateBrowserMessageNonce;
-	void delegate(WebSocketAdapter ws, string correlationId, int tid, BrowserSubmissionRejectionKind kind,
-		string reason, int attachment, string errorField) sendBrowserSubmissionRejected;
-	void delegate(WebSocketAdapter ws, int tid, ContentBlock[] blocks, string nonce, ulong lineage) submitCreatedTaskMessage;
-	Promise!SubmissionOutcome delegate(int tid, ContentBlock[] blocks, MessageSource source) submitInitialMessage;
+	Promise!SubmissionOutcome delegate(int tid, ContentBlock[] blocks) submitInitialMessage;
 }
 
 final class TaskCreation
@@ -64,14 +60,14 @@ final class TaskCreation
 
 	private ref const(CydoConfig) config() => host.runtimeState.config;
 
-	// Correlated browser creates report validation through the submission receipt.
+	// Correlated browser creates use the task-write result for refusals.
 	private void rejectBrowserTaskCreation(WebSocketAdapter ws, string correlationId, string reason, string errorField = null)
 	{
 		if (correlationId.length == 0)
 			host.sendTo(ws, Data(toJson(ErrorMessage("error", reason)).representation));
 		else
-			host.sendBrowserSubmissionRejected(ws, correlationId, -1,
-				BrowserSubmissionRejectionKind.validation, reason, -1, errorField);
+			host.sendTo(ws, Data(toJson(TaskWriteResultMessage(tid: -1, correlation_id: correlationId,
+				error: reason, error_field: errorField)).representation));
 	}
 
 	void createTask(WebSocketAdapter ws, WsMessage json)
@@ -106,23 +102,7 @@ final class TaskCreation
 		if (ep is null)
 			return;
 
-		ContentBlock[] blocks;
-		if (json.content.json !is null)
-			blocks = jsonParse!(ContentBlock[])(json.content.json);
-		if (blocks.length > 0 && !host.validateBrowserMessageNonce(ws, json.correlation_id, -1))
-			return;
-		foreach (ref block; blocks)
-		{
-			if (block.type != "image" && block.type != "draft_image")
-				continue;
-			auto reason = block.type == "image"
-				? "inline images are not supported"
-				: "draft images can only be sent in a message";
-			host.sendBrowserSubmissionRejected(ws, json.correlation_id, -1,
-				BrowserSubmissionRejectionKind.attachment_rejected, reason, 0, null);
-			return;
-		}
-		createBrowserTask(ws, json, projectPath, ep, blocks);
+		createBrowserTask(ws, json, projectPath, ep);
 	}
 
 	private const(UserEntryPointDef)* validateBrowserEntryPoint(WebSocketAdapter ws,
@@ -143,7 +123,7 @@ final class TaskCreation
 	}
 
 	private void createBrowserTask(WebSocketAdapter ws, WsMessage json, string projectPath,
-		const UserEntryPointDef* ep, ContentBlock[] blocks)
+		const UserEntryPointDef* ep)
 	{
 		string agentName;
 		string title;
@@ -175,7 +155,7 @@ final class TaskCreation
 					proposed.entryPoint = ep.name;
 					proposed.taskType = ep.resolvedType;
 					error = host.taskSettings.validateOverridesForTask(&proposed, json.overrides,
-						extractContentText(blocks), &errorField, renderFirstPrompt: json.draft.json is null || blocks.length > 0);
+						null, &errorField, renderFirstPrompt: json.draft.json is null);
 				}
 			}
 			catch (Exception e)
@@ -196,10 +176,6 @@ final class TaskCreation
 			host.persistence().setTitle(tid, title);
 		if (json.overrides != TaskOverrides.init)
 			host.persistence().setOverrides(tid, toJson(json.overrides));
-		const nonce = json.correlation_id;
-		const lineage = td.history.lineage;
-		if (blocks.length > 0)
-			td.inFlightUiNonceLineage[nonce] = lineage;
 		// Send task_created only to the requesting client (unicast) so that
 		// parallel test workers don't steal each other's task IDs.
 		host.sendTo(ws, Data(host.taskList.encodeTaskCreated(TaskCreatedMessage("task_created", tid,
@@ -207,8 +183,6 @@ final class TaskCreation
 		host.unicastFocusHint(ws, 0, tid);
 		// Broadcast updated task state so all other clients see the new task.
 		host.taskList.broadcastTaskUpdate(tid);
-
-		host.submitCreatedTaskMessage(ws, tid, blocks, nonce, lineage);
 	}
 
 	/// Create a top-level task at an entry point. It has no session until it
@@ -311,7 +285,7 @@ final class TaskCreation
 
 		Promise!SubmissionOutcome submission;
 		try
-			submission = host.submitInitialMessage(tid, [ContentBlock("text", prompt)], MessageSource.harness);
+			submission = host.submitInitialMessage(tid, [ContentBlock("text", prompt)]);
 		catch (Exception e)
 			return reject!int(e);
 		auto start = submission.then((SubmissionOutcome outcome) {
@@ -433,7 +407,6 @@ unittest // Reuse an existing singleton and refuse creation outside configured w
 
 unittest // Browser creation refusals report the error without creating a task.
 {
-	import cydo.foundation.json : JSONFragment;
 	import cydo.foundation.testing.websocket : TestWebSocket;
 	import cydo.runtime.config : WorkspaceConfig;
 	import cydo.server.runtime_state : RuntimeStateHost;
@@ -442,13 +415,6 @@ unittest // Browser creation refusals report the error without creating a task.
 	state.testConfig.workspaces = [WorkspaceConfig(name: "main", root: "/workspace")];
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected();
-	struct Rejection
-	{
-		BrowserSubmissionRejectionKind kind;
-		string reason;
-		int attachment;
-	}
-	Rejection[] rejections;
 	auto creation = new TaskCreation(TaskCreationHost(
 		runtimeState: state,
 		createTask: delegate int(string workspace, string project, string agent, string entryPoint, string draft, string draftSite) {
@@ -460,36 +426,20 @@ unittest // Browser creation refusals report the error without creating a task.
 			assert(ws is socket);
 			ws.send(payload);
 		},
-		validateBrowserMessageNonce: (WebSocketAdapter ws, string nonce, int tid) {
-			assert(ws is socket && nonce == "image" && tid == -1);
-			return true;
-		},
-		sendBrowserSubmissionRejected: (WebSocketAdapter ws, string correlationId, int tid,
-			BrowserSubmissionRejectionKind kind, string reason, int attachment, string errorField) {
-			assert(ws is socket && tid == -1 && errorField is null);
-			assert(correlationId == (rejections.length == 0 ? "unknown" : "image"));
-			rejections ~= Rejection(kind, reason, attachment);
-		},
 	));
 
 	creation.createTask(socket, WsMessage(type: "create_task", workspace: "main"));
-	assert(socket.sent.length == 1 && rejections.length == 0);
+	assert(socket.sent.length == 1);
 	auto error = jsonParse!ErrorMessage(socket.sent[0]);
 	assert(error.type == "error");
 	assert(error.message == "Top-level task creation requires an entry point");
 
 	creation.createTask(socket, WsMessage(type: "create_task", workspace: "main",
 		entry_point: "x", correlation_id: "unknown"));
-	assert(socket.sent.length == 1 && rejections == [
-		Rejection(BrowserSubmissionRejectionKind.validation, "Unknown entry point: x", -1),
-	]);
-
-	creation.createTask(socket, WsMessage(type: "create_task", workspace: "main",
-		entry_point: "start", correlation_id: "image", content: JSONFragment(toJson([ContentBlock("image")]))));
-	assert(socket.sent.length == 1 && rejections == [
-		Rejection(BrowserSubmissionRejectionKind.validation, "Unknown entry point: x", -1),
-		Rejection(BrowserSubmissionRejectionKind.attachment_rejected, "inline images are not supported", 0),
-	]);
+	assert(socket.sent.length == 2);
+	auto result = jsonParse!TaskWriteResultMessage(socket.sent[1]);
+	assert(result.type == "task_write_result" && result.tid == -1);
+	assert(result.correlation_id == "unknown" && result.error == "Unknown entry point: x");
 }
 
 unittest // Creation requires a known workspace and a project inside its root when provided.
@@ -529,8 +479,8 @@ unittest
 			foreach (ref task; tasks)
 				visit(task);
 		},
-		submitInitialMessage: (int tid, ContentBlock[] blocks, MessageSource source) {
-			assert(tid == 2 && source == MessageSource.harness && blocks.length == 1);
+		submitInitialMessage: (int tid, ContentBlock[] blocks) {
+			assert(tid == 2 && blocks.length == 1);
 			auto attempt = new Promise!SubmissionOutcome;
 			attempts ~= attempt;
 			return attempt;

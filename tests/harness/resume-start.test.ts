@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { sendWhileBackendStopped } from "../lib/backend-commands";
-import { harnessTest } from "../lib/harness";
+import { expectSealedPromptReturn, harnessTest } from "../lib/harness";
 import { defaultBackendDbPath, queryLiveBackendDb } from "../lib/history";
 
 async function stoppedAcceptedTask(client: HarnessClient, agentType: string) {
@@ -195,7 +195,7 @@ harnessTest(
 );
 
 harnessTest(
-  "A stop cancels a browser submission and Resume behind a stale fenced wake",
+  "A stop returns a sealed message and cancels Resume behind a stale fenced wake",
   {},
   async ({ client, agentType, backend }) => {
     for (const stop of ["task Kill", "End"]) {
@@ -203,25 +203,18 @@ harnessTest(
       const status = client.tasks.get(tid)!.status;
       await client.reloadHistory(tid);
       const cursor = client.frames.length;
-      const { stale, joined, nonce } = await sendWhileBackendStopped(
+      const prompt = "Please reply with fenced-browser-marker";
+      const { stale, joined } = await sendWhileBackendStopped(
         client,
         backend.pid,
         () => {
           const stale = beginResume(client, tid);
           client.killTask(tid, "subtree");
-          const nonce = crypto.randomUUID();
-          client["send"]({
-            type: "message",
-            tid,
-            correlation_id: nonce,
-            content: [
-              { type: "text", text: "Please reply with fenced-browser-marker" },
-            ],
-          });
+          client.seal(tid, client.tasks.get(tid)!.draftRev, prompt);
           const joined = beginResume(client, tid);
           if (stop === "task Kill") client.killTask(tid, "task");
           else client.closeStdin(tid);
-          return { stale, joined, nonce };
+          return { stale, joined };
         },
       );
       const replies = await Promise.all([stale, joined]);
@@ -231,17 +224,7 @@ harnessTest(
         "superseded by a later end of the session",
         stop,
       );
-      await client.waitFor("browser submission rejected", () =>
-        client.frames
-          .slice(cursor)
-          .find(
-            (frame) =>
-              "type" in frame &&
-              frame.type === "cydo/submission_rejected" &&
-              frame.tid === tid &&
-              frame.correlation_id === nonce,
-          ),
-      );
+      await expectSealedPromptReturn(client, tid, cursor, prompt);
       assert.ok(
         !client.frames
           .slice(cursor)

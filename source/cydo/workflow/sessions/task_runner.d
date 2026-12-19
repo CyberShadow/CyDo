@@ -4055,10 +4055,6 @@ public:
 			endScans_.remove(tid);
 			if (current !is null)
 			{
-				// Copilot's served history never uses these records for replay
-				// recovery. Other drivers can still need theirs after exit.
-				if (cast(CopilotSession) session)
-					current.clearCopilotBrowserSubmissions();
 				if (current.turns.detach())
 				{
 					host_.touchAndPersistLastActive(tid);
@@ -4775,18 +4771,6 @@ public:
 		if (auto task = host_.getTask(tid))
 			if (task.turns.quiescent)
 				settleIdle(tid);
-	}
-
-	void settleUndeliveredTurn(int tid)
-	{
-		auto task = requireTask(tid, "Undelivered turn requires a live task");
-		task.hadTurnResult = true;
-		host_.touchAndPersistLastActive(tid);
-		task.turns.turnResult(TurnResult(null, false, host_.hasLiveBatchOwner(tid)));
-		task.resultText = null;
-		host_.publishTaskSnapshot(tid);
-		if (task.turns.quiescent)
-			settleIdle(tid);
 	}
 
 	private void settleIdle(int tid)
@@ -9214,7 +9198,6 @@ unittest
 	drainNextTicks();
 	assert(!runner.taskAlive(1) && runner.sessionForTask(1) is retiring);
 	auto submissionGeneration = task.history.generation;
-	task.inFlightUiNonceLineage["queued"] = task.history.lineage;
 	bool resumed;
 	runner.resumeTask(1)
 		.then(() { resumed = true; }, (Exception e) { assert(false, e.msg); })
@@ -9225,7 +9208,6 @@ unittest
 	retiring.exit(0);
 	drainNextTicks();
 	assert(task.history.generation > submissionGeneration);
-	assert("queued" in task.inFlightUiNonceLineage);
 	assert(task.status == TaskStatus.completed);
 	assert(resumed && agent.sessions.length == 2);
 	assert(runner.sessionForTask(1) is agent.sessions[1] && runner.taskAlive(1));

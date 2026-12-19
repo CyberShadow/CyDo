@@ -13,7 +13,7 @@ import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
-import std.algorithm : any, sort, uniq;
+import std.algorithm : sort, uniq;
 import std.array : appender, join;
 import std.exception : collectException, enforce;
 import std.file : FileException, exists, isFile, thisExePath;
@@ -99,7 +99,7 @@ import cydo.protocol : TaskStateMessage;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, ModelChoice, ProjectTaskTypesListMessage, TaskCreatedMessage, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
@@ -276,7 +276,7 @@ unittest
 	}
 }
 
-@("First browser message receives one correlated rejection when a required worktree cannot be created")
+@("A sealed first message returns when a required worktree cannot be created")
 unittest
 {
 	import cydo.protocol : RequestHistory;
@@ -307,7 +307,12 @@ unittest
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
 		definitions, (string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
-	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, true);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, true,
+		TaskSessionRunnerHost(
+			persistResultText: &app.persistence.setResultText,
+			appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
+			recordChildTerminal: (int) => false,
+		));
 	app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
 		getTask: (int tid) => tid in app.tasks,
 		persistWorktreeTid: &app.persistence.setWorktreeTid,
@@ -331,16 +336,15 @@ unittest
 
 	assert(!app.taskAlive(created.tid));
 	enum nonce = "00000000-0000-4000-8000-00000000005f";
-	auto message = testBrowserSubmission(created.tid, "First message in an unborn repository", nonce);
+	auto message = testSealDraft(app, created.tid, "First message in an unborn repository", nonce);
 	app.handleWsMessage(fixture.socket, toJson(message));
 	drainNextTicks();
 
-	auto rejection = assertBrowserRejection(fixture.socket, nonce, created.tid,
-		BrowserSubmissionRejectionKind.delivery_failed);
-	assert(rejection["reason"].str.canFind("Failed to create required worktree"), rejection["reason"].str);
+	auto returns = testOutboxReturns(fixture.socket.sent);
+	assert(returns.length == 1 && returns[0].reason.canFind("Failed to create required worktree"));
 	auto task = &app.tasks[created.tid];
 	assert(task.status == TaskStatus.pending && task.worktreeTid == 0);
-	assert(nonce !in task.inFlightUiNonceLineage && fixture.session.sendCalls == 0);
+	assert(task.sending.isNull && task.draft == message.text && fixture.session.sendCalls == 0);
 	assert(fixture.socket.state == ConnectionState.connected);
 }
 
@@ -502,18 +506,12 @@ unittest
 			appendTaskDiagnostic: &fixture.app.historyPipeline.appendTaskDiagnostic,
 			recordChildTerminal: (int) => false,
 		));
-	size_t launchCount;
 	bool launchSawAssignedWorktree;
 	runner.onLaunch = (int launchTid) {
-		launchCount++;
 		auto launched = &fixture.app.tasks[launchTid];
 		launchSawAssignedWorktree = launched.worktreeTid == launchTid
 			&& exists(fixture.app.taskPathResolver.worktreePath(launched));
-		if (launched.status == TaskStatus.pending)
-		{
-			launched.status = TaskStatus.active;
-			fixture.app.persistence.setStatus(launchTid, cast(string) TaskStatus.active);
-		}
+
 	};
 	fixture.app.taskSessionRunner = runner;
 
@@ -534,7 +532,7 @@ unittest
 		return result;
 	}
 
-	WsMessage createMessage(string content, string correlationId = "")
+	WsMessage createMessage(string draft, string correlationId = "")
 	{
 		WsMessage message;
 		message.type = "create_task";
@@ -542,7 +540,8 @@ unittest
 		message.project_path = projectPath;
 		message.agent_name = "claude";
 		message.entry_point = "isolated";
-		message.content = JSONFragment(toJson([ContentBlock("text", content)]));
+		if (draft.length)
+			message.draft = JSONFragment(toJson(draft));
 		message.correlation_id = correlationId;
 		return message;
 	}
@@ -560,23 +559,13 @@ unittest
 		}
 		else
 		{
-			auto rejection = parseJSON(fixture.socket.sent[0]);
-			assert(rejection["type"].str == "cydo/submission_rejected"
-				&& rejection["correlation_id"].str == message.correlation_id
-				&& rejection["kind"].str == "validation"
-				&& rejection["reason"].str == reason && "tid" !in rejection);
-			if (field.length)
-				assert(rejection["error_field"].str == field);
+			auto result = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+			assert(result.type == "task_write_result" && result.tid == -1
+				&& result.correlation_id == message.correlation_id
+				&& result.error == reason && result.error_field == field, fixture.socket.sent[0]);
 		}
 		assert(latestTid() == previousTid);
 	}
-
-	auto beforeInvalidNonce = latestTid();
-	fixture.app.taskCreation.createTask(fixture.socket,
-		createMessage("invalid nonce submission", "invalid-create-nonce"));
-	assert(latestTid() == beforeInvalidNonce
-		&& fixture.socket.sent.length == 1
-		&& jsonParse!SubmissionRejectionProbe(fixture.socket.sent[0]).kind == "invalid_message_nonce");
 
 	auto invalid = createMessage("invalid submission", "create-invalid-path-nonce");
 	invalid.project_path = buildPath(root, "missing-project");
@@ -594,11 +583,11 @@ unittest
 
 	invalid = createMessage("invalid submission", "10000000-0000-4000-8000-000000000200");
 	invalid.title = "first line\nsecond line";
-	assertCreateValidationRejected(invalid, "Title must be a single line without control characters");
+	assertCreateValidationRejected(invalid, "Title must be a single line without control characters", "title");
 
 	invalid = createMessage("invalid submission", "10000000-0000-4000-8000-000000000201");
 	invalid.agent_name = "deleted-agent";
-	assertCreateValidationRejected(invalid, "Unknown configured agent: deleted-agent");
+	assertCreateValidationRejected(invalid, "Unknown configured agent: deleted-agent", "agent");
 
 	invalid = createMessage("invalid submission", "10000000-0000-4000-8000-000000000209");
 	invalid.agent_name = "";
@@ -613,7 +602,7 @@ unittest
 	invalid.entry_point = "removed-entry-point";
 	assertCreateValidationRejected(invalid, outsideWorkspaceReason);
 	invalid.project_path = "";
-	invalid.content = JSONFragment.init;
+
 	assertCreateValidationRejected(invalid, outsideWorkspaceReason);
 
 	invalid = createMessage("invalid draft", "10000000-0000-4000-8000-000000000204");
@@ -621,7 +610,7 @@ unittest
 	mkdirRecurse(buildPath(outsideProject.path, ".cydo"));
 	write(buildPath(outsideProject.path, ".cydo", "task-types.yaml"), "task_types: [");
 	invalid.project_path = outsideProject.path;
-	invalid.content = JSONFragment.init;
+
 	assertCreateValidationRejected(invalid, outsideWorkspaceReason);
 
 	auto systemEntryPoint = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath)
@@ -631,292 +620,6 @@ unittest
 	invalid.entry_point = "internal";
 	assertCreateValidationRejected(invalid, "Unknown entry point: internal");
 
-	fixture.socket.sent = null;
-	fixture.app.taskCreation.createTask(fixture.socket,
-		createMessage("cancelled direct first message", "00000000-0000-4000-8000-000000000030"));
-	assert(fixture.socket.sent.length > 0
-		&& fixture.socket.sent[0].canFind(`"type":"task_created"`), "Text-only creation is synchronous");
-	auto cancelledTid = latestTid();
-	auto cancelled = &fixture.app.tasks[cancelledTid];
-	drainNextTicks();
-	assert(fixture.session.sendCalls == 1);
-	fixture.app.historyLineage.resetHistoryWatermarkOnly(cancelledTid);
-	fixture.session.gates[0].reject(new SubmissionHistoryCancelled("Message submission invalidated"));
-	drainNextTicks();
-	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	assert(cancelled.status == TaskStatus.failed && cancelled.history.length == 1);
-	auto cancelledReceipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
-	assert(cancelledReceipt.type == "cydo/submission_rejected"
-		&& cancelledReceipt.correlation_id == "00000000-0000-4000-8000-000000000030"
-		&& cancelledReceipt.tid == cancelledTid && cancelledReceipt.kind == "history_cancelled");
-
-	fixture.publicationOrder = null;
-	fixture.submissionMessages = null;
-	fixture.submissionTids = null;
-	fixture.socket.sent = null;
-	fixture.app.taskCreation.createTask(fixture.socket,
-		createMessage("rejected direct first message", "00000000-0000-4000-8000-000000000031"));
-	auto rejectedTid = latestTid();
-	assert(fixture.app.clientHub.isSubscribed(fixture.socket, rejectedTid));
-	auto rejected = &fixture.app.tasks[rejectedTid];
-	auto rejectedCreationPublications = fixture.socket.sent.dup;
-	assert(rejectedCreationPublications.length == 6
-		&& jsonParse!TaskCreatedMessage(rejectedCreationPublications[0]).type == "task_created"
-		&& jsonParse!FocusHintMessage(rejectedCreationPublications[1]).type == "focus_hint"
-		&& jsonParse!TaskUpdatedMessage(rejectedCreationPublications[2]).type == "task_updated"
-		&& jsonParse!TaskHistoryStartMessage(rejectedCreationPublications[3]).tid == rejectedTid
-		&& jsonParse!TaskStateMessage(rejectedCreationPublications[4]).tid == rejectedTid
-		&& jsonParse!TaskHistoryEndMessage(rejectedCreationPublications[5]).tid == rejectedTid);
-	assert(rejected.worktreeTid == rejectedTid
-		&& exists(fixture.app.taskPathResolver.worktreePath(rejected)));
-	auto beforeRejectedReceipt = rowFor(rejectedTid);
-	assert(rejected.description.length == 0 && rejected.title.length == 0
-		&& beforeRejectedReceipt.description.length == 0
-		&& beforeRejectedReceipt.title.length == 0 && beforeRejectedReceipt.draft.length == 0);
-	fixture.publicationOrder = null;
-	fixture.submissionMessages = null;
-	fixture.submissionTids = null;
-	fixture.socket.sent = null;
-	drainNextTicks();
-	assert(launchSawAssignedWorktree && fixture.session.sendCalls == 2);
-	assert(rejected.status == TaskStatus.active && rejected.history.length == 0
-		&& rejected.nativeSubmissionCount == 1
-		&& rejected.pendingSubmissions.length == 0 && rejected.recentNonces.length == 0
-		&& !rejected.turns.turnOpen && rejected.suggestionTraceId.length == 0
-		&& fixture.titlePromptReads == 0 && fixture.socket.sent.length == 0
-		&& fixture.submissionMessages.length == 0 && fixture.publicationOrder.length == 0);
-
-	// An agent can reject its outstanding delivery before exit resets history.
-	fixture.session.reject(1, "initial direct submission rejected");
-	fixture.app.historyLineage.resetHistoryWatermarkOnly(rejectedTid);
-	drainNextTicks();
-	auto afterRejectedReceipt = rowFor(rejectedTid);
-	assert(rejected.status == TaskStatus.failed && rejected.history.length == 1
-		&& rejected.nativeSubmissionCount == 0
-		&& rejected.description.length == 0 && rejected.title.length == 0
-		&& afterRejectedReceipt.description.length == 0
-		&& afterRejectedReceipt.title.length == 0
-		&& rejected.worktreeTid == rejectedTid
-		&& exists(fixture.app.taskPathResolver.worktreePath(rejected)));
-	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	auto rejectedReceipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
-	assert(rejectedReceipt.type == "cydo/submission_rejected"
-		&& rejectedReceipt.correlation_id == "00000000-0000-4000-8000-000000000031"
-		&& rejectedReceipt.tid == rejectedTid && rejectedReceipt.kind == "delivery_failed"
-		&& rejectedReceipt.reason == "initial direct submission rejected");
-
-	// A failed, promoted task remains a valid draft target. This is what lets
-	// browser recovery persist its retained editor text before a retry/reload.
-	fixture.app.draftSync.setDraft(fixture.socket, WsMessage(type: "set_draft",
-		tid: rejectedTid, base_rev: Nullable!long(rejected.draftRev),
-		content: JSONFragment(toJson("rejected direct first message"))));
-	assert(rejected.draft == "rejected direct first message"
-		&& rowFor(rejectedTid).draft == "rejected direct first message");
-
-	fixture.publicationOrder = null;
-	fixture.submissionMessages = null;
-	fixture.submissionTids = null;
-	fixture.socket.sent = null;
-	fixture.app.clientHub.subscribe(fixture.socket, rejectedTid, Nullable!HistoryOperations.init, rejected.history.deliveryGeneration);
-	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(rejectedTid,
-		"rejected direct first message", "00000000-0000-4000-8000-00000000000d"));
-	drainNextTicks();
-	assert(fixture.session.sendCalls == 3 && rejected.status == TaskStatus.failed);
-	fixture.session.accept(2, AgentSubmissionReceipt.appServerAccepted);
-	drainNextTicks();
-	assert(rejected.status == TaskStatus.active
-		&& rejected.description == "rejected direct first message"
-		&& rejected.title == truncateTitle("rejected direct first message", 80)
-		&& rejected.draft.length == 0 && rowFor(rejectedTid).draft.length == 0
-		&& rejected.history.length == 2 && rejected.turns.busy
-		&& ("00000000-0000-4000-8000-00000000000d" in rejected.recentNonces) !is null);
-
-	fixture.publicationOrder = null;
-	fixture.submissionMessages = null;
-	fixture.submissionTids = null;
-	fixture.socket.sent = null;
-	fixture.titlePromptReads = 0;
-	fixture.titlePromptTids = null;
-	fixture.app.taskCreation.createTask(fixture.socket,
-		createMessage("accepted direct first message", "00000000-0000-4000-8000-000000000032"));
-	auto acceptedTid = latestTid();
-	assert(fixture.app.clientHub.isSubscribed(fixture.socket, acceptedTid));
-	auto accepted = &fixture.app.tasks[acceptedTid];
-	auto acceptedCreationPublications = fixture.socket.sent.dup;
-	auto created = jsonParse!TaskCreatedMessage(acceptedCreationPublications[0]);
-	auto updated = jsonParse!TaskUpdatedMessage(acceptedCreationPublications[2]);
-	assert(acceptedCreationPublications.length == 6
-		&& created.type == "task_created"
-		&& jsonParse!FocusHintMessage(acceptedCreationPublications[1]).type == "focus_hint"
-		&& updated.type == "task_updated"
-		&& jsonParse!TaskHistoryStartMessage(acceptedCreationPublications[3]).tid == acceptedTid
-		&& jsonParse!TaskStateMessage(acceptedCreationPublications[4]).tid == acceptedTid
-		&& jsonParse!TaskHistoryEndMessage(acceptedCreationPublications[5]).tid == acceptedTid);
-	assert(created.capabilities.draft && created.capabilities.send
-		&& created.capabilities == updated.task.capabilities);
-	assert(accepted.worktreeTid == acceptedTid
-		&& exists(fixture.app.taskPathResolver.worktreePath(accepted)));
-	auto beforeAcceptedReceipt = rowFor(acceptedTid);
-	assert(accepted.description.length == 0 && accepted.title.length == 0
-		&& beforeAcceptedReceipt.description.length == 0
-		&& beforeAcceptedReceipt.title.length == 0 && beforeAcceptedReceipt.draft.length == 0);
-	fixture.publicationOrder = null;
-	fixture.submissionMessages = null;
-	fixture.submissionTids = null;
-	fixture.socket.sent = null;
-	drainNextTicks();
-	assert(fixture.session.sendCalls == 4 && accepted.status == TaskStatus.active);
-	assert(fixture.session.nativeSubmissionUuids[3] == "00000000-0000-4000-8000-000000000032");
-	assert(accepted.history.length == 0 && accepted.nativeSubmissionCount == 1
-		&& accepted.recentNonces.length == 0
-		&& accepted.pendingSubmissions.length == 0 && !accepted.turns.turnOpen
-		&& accepted.suggestionTraceId.length == 0 && fixture.titlePromptReads == 0
-		&& fixture.socket.sent.length == 0 && fixture.submissionMessages.length == 0
-		&& fixture.publicationOrder.length == 0);
-	enum atomicNonce = "00000000-0000-4000-8000-000000000032";
-	assert(accepted.inFlightUiNonceLineage[atomicNonce] == accepted.history.lineage);
-	auto peer = new TestWebSocket;
-	scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
-	registerTestWebSocket(fixture.app, peer);
-	auto replay = testBrowserSubmission(acceptedTid, "duplicate first send", atomicNonce);
-	fixture.app.handleUserMessage(peer, replay);
-	fixture.app.handleUserMessage(fixture.socket, replay);
-	drainNextTicks();
-	assert(peer.sent.length == 0 && fixture.socket.sent.length == 0);
-	assert(fixture.session.sendCalls == 4 && atomicNonce !in accepted.cancelledNonces);
-	fixture.session.accept(3, AgentSubmissionReceipt.localEnqueued);
-	drainNextTicks();
-	assert(atomicNonce !in accepted.inFlightUiNonceLineage && atomicNonce in accepted.recentNonces);
-	auto afterAcceptedReceipt = rowFor(acceptedTid);
-	assert(accepted.description == "accepted direct first message"
-		&& accepted.title == truncateTitle("accepted direct first message", 80)
-		&& afterAcceptedReceipt.description == accepted.description
-		&& afterAcceptedReceipt.title == accepted.title);
-	assert(accepted.history.length == 1 && accepted.nativeSubmissionCount == 1
-		&& accepted.pendingSubmissions.length == 1);
-	assert(fixture.titlePromptReads == 1 && fixture.titlePromptTids == [acceptedTid]);
-	assert(fixture.submissionTids == [acceptedTid]);
-	assert(fixture.publicationOrder == ["title_update", "unconfirmed", "task_update"]);
-	assert(!jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]).agent_acked);
-
-	fixture.publicationOrder = null;
-	fixture.submissionMessages = null;
-	fixture.submissionTids = null;
-	fixture.socket.sent = null;
-	fixture.titlePromptReads = 0;
-	fixture.titlePromptTids = null;
-	auto orderedStart = fixture.session.sendCalls;
-	fixture.app.taskCreation.createTask(fixture.socket,
-		createMessage("ordered atomic first", "00000000-0000-4000-8000-00000000003a"));
-	auto orderedTid = latestTid();
-	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserSubmission(orderedTid, "ordered normal second", "00000000-0000-4000-8000-00000000000e"));
-	drainNextTicks();
-	assert(fixture.session.sendCalls == orderedStart + 2);
-	assert(extractContentText(fixture.session.contents[orderedStart]).canFind("ordered atomic first"));
-	assert(extractContentText(fixture.session.contents[orderedStart + 1]).canFind("ordered normal second"));
-	fixture.session.accept(orderedStart, AgentSubmissionReceipt.appServerAccepted);
-	fixture.session.accept(orderedStart + 1, AgentSubmissionReceipt.appServerAccepted);
-	drainNextTicks();
-	assert(fixture.app.tasks[orderedTid].description == "ordered atomic first");
-	assert(submissionRejectionCount(fixture.socket.sent) == 0);
-
-	auto browserTid = fixture.app.createTask("create", projectPath, "claude", "isolated");
-	fixture.app.tasks[browserTid].taskType = "direct_test";
-	fixture.app.persistence.setTaskType(browserTid, "direct_test");
-	fixture.app.tasks[browserTid].draft = "browser worktree retry draft";
-	++fixture.app.tasks[browserTid].draftRev;
-	fixture.app.persistence.writeDraft(browserTid, "browser worktree retry draft");
-	fixture.app.clientHub.subscribe(fixture.socket, browserTid, Nullable!HistoryOperations.init, fixture.app.tasks[browserTid].history.deliveryGeneration);
-	auto browserMessage = testBrowserSubmission(browserTid,
-		"browser worktree retry message", "00000000-0000-4000-8000-00000000000f");
-	fixture.app.handleUserMessage(fixture.socket, browserMessage);
-	drainNextTicks();
-	auto browser = &fixture.app.tasks[browserTid];
-	auto browserWorktreePath = fixture.app.taskPathResolver.worktreePath(browser);
-	auto beforeBrowserReceipt = rowFor(browserTid);
-	assert(fixture.session.sendCalls == 7 && browser.status == TaskStatus.active
-		&& browser.worktreeTid == browserTid && exists(browserWorktreePath));
-	assert(browser.description.length == 0 && browser.title.length == 0
-		&& browser.draft == "browser worktree retry draft"
-		&& browser.history.length == 0 && !browser.turns.turnOpen
-		&& beforeBrowserReceipt.description.length == 0
-		&& beforeBrowserReceipt.title.length == 0
-		&& beforeBrowserReceipt.draft == "browser worktree retry draft");
-
-	fixture.session.reject(6, "browser worktree submission rejected");
-	drainNextTicks();
-	auto afterBrowserRejection = rowFor(browserTid);
-	assert(browser.status == TaskStatus.active && browser.worktreeTid == browserTid
-		&& fixture.app.taskPathResolver.worktreePath(browser) == browserWorktreePath
-		&& exists(browserWorktreePath));
-	assert(browser.description.length == 0 && browser.title.length == 0
-		&& browser.draft == "browser worktree retry draft"
-		&& afterBrowserRejection.description.length == 0
-		&& afterBrowserRejection.title.length == 0
-		&& afterBrowserRejection.draft == "browser worktree retry draft"
-		&& ("00000000-0000-4000-8000-00000000000f" in browser.recentNonces) is null
-		&& ("00000000-0000-4000-8000-00000000000f" in browser.inFlightUiNonceLineage) is null);
-	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
-	assert(receipt.type == "cydo/submission_rejected"
-		&& receipt.correlation_id == "00000000-0000-4000-8000-00000000000f"
-		&& receipt.tid == browserTid
-		&& receipt.kind == "delivery_failed");
-
-	fixture.app.handleUserMessage(fixture.socket, browserMessage);
-	drainNextTicks();
-	assert(fixture.session.sendCalls == 8
-		&& fixture.session.correlations[6] == fixture.session.correlations[7]
-		&& toJson(fixture.session.contents[6]) == toJson(fixture.session.contents[7])
-		&& browser.worktreeTid == browserTid
-		&& fixture.app.taskPathResolver.worktreePath(browser) == browserWorktreePath);
-
-	// A client can disconnect after create_task dispatch but before the async
-	// failure surfaces. The captured ws in handleCreateTaskMsg's continuation is
-	// then stale; the rejection must not be delivered to it and must not crash
-	// (a bare ws.send would assert on a disconnected socket). Uses a throwaway
-	// socket rather than fixture.socket, since disconnecting the shared one
-	// would break every scenario after it in this test.
-	auto disconnectingSocket = new TestWebSocket();
-	scope (exit)
-		disconnectingSocket.disconnectIfConnected("test complete", DisconnectType.requested);
-	registerTestWebSocket(fixture.app, disconnectingSocket);
-	fixture.app.taskCreation.createTask(disconnectingSocket,
-		createMessage("disconnected direct first message", "00000000-0000-4000-8000-000000000033"));
-	auto disconnectingTid = latestTid();
-	auto disconnecting = &fixture.app.tasks[disconnectingTid];
-	drainNextTicks();
-	assert(fixture.session.sendCalls == 9);
-	assert(disconnectingSocket.state == ConnectionState.connected);
-	disconnectingSocket.disconnect();
-	disconnectingSocket.sent = null;
-	fixture.session.reject(8, "disconnected direct first message rejected");
-	drainNextTicks();
-	assert(disconnectingSocket.sent.length == 0,
-		"A disconnected client must not receive a submission rejection");
-	assert(disconnecting.status == TaskStatus.failed && disconnecting.history.length == 1);
-
-	{
-		import std.exception : collectException;
-
-		fixture.socket.sent = null;
-		auto submissionIndex = fixture.session.sendCalls;
-		fixture.app.taskCreation.createTask(fixture.socket,
-			createMessage("direct first message with publication failure", "00000000-0000-4000-8000-0000000000f1"));
-		auto tid = latestTid();
-		drainNextTicks();
-		assert(fixture.session.sendCalls == submissionIndex + 1);
-		auto error = new Exception("injected first-message publication failure");
-		fixture.submissionPublicationFailure = error;
-		scope (exit) fixture.submissionPublicationFailure = null;
-		fixture.session.accept(submissionIndex, AgentSubmissionReceipt.appServerAccepted);
-		assert(collectException(drainNextTicks()) is error);
-		assert(fixture.app.tasks[tid].status == TaskStatus.active);
-		assert(submissionRejectionCount(fixture.socket.sent) == 0);
-	}
-
-	// Keep the production runner's launch failure bookkeeping and diagnostic.
 	enum launchFailure = "test session launch failed";
 	static class FailingLaunchRunner : TaskSessionRunner
 	{
@@ -935,69 +638,57 @@ unittest
 		}
 	}
 
-	auto failingRunner = new FailingLaunchRunner(TaskSessionRunnerHost(
-		currentConfig: () => &fixture.app.runtimeState.testConfig(),
-		getTask: (int tid) => tid in fixture.app.tasks,
-		worktreePath: &fixture.app.taskPathResolver.worktreePath,
-		taskAgent: &fixture.app.taskAgent,
-		shuttingDown: () => false,
-		hasLiveBatchOwner: (int tid) => false,
-		pump: (int tid) => false,
-		publishTaskSnapshot: (int tid) {},
-		taskTypeCatalog: fixture.app.taskTypeCatalog,
-		persistResultText: (int tid, string result) {
-			fixture.app.persistence.setResultText(tid, result);
-		},
-		transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
-			TaskNotificationChange notification) {
-			fixture.app.taskLifecycle.transitionTask(tid, from, to, notification);
-		},
-		appendTaskDiagnostic: &fixture.app.historyPipeline.appendTaskDiagnostic,
-		recordChildTerminal: (int tid) => false,
-		resetHistoryWatermarkOnly: &fixture.app.historyLineage.resetHistoryWatermarkOnly,
-
-	));
-	fixture.app.taskSessionRunner = failingRunner;
-
-	auto sendsBeforeLaunchFailures = fixture.session.sendCalls;
-	void assertLaunchRejected(int tid, string correlationId, bool historyCancelled = false)
 	{
+		import cydo.protocol : RequestHistory;
+		import std.algorithm : any;
+		import std.range : iota;
+
+		auto failingRunner = new FailingLaunchRunner(TaskSessionRunnerHost(
+			currentConfig: () => &fixture.app.runtimeState.testConfig(),
+			getTask: (int tid) => tid in fixture.app.tasks,
+			worktreePath: &fixture.app.taskPathResolver.worktreePath,
+			taskAgent: &fixture.app.taskAgent,
+			shuttingDown: () => false,
+			hasLiveBatchOwner: (int tid) => false,
+			pump: (int tid) => false,
+			publishTaskSnapshot: (int tid) {},
+			taskTypeCatalog: fixture.app.taskTypeCatalog,
+			persistResultText: &fixture.app.persistence.setResultText,
+			transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
+				TaskNotificationChange notification) {
+				fixture.app.taskLifecycle.transitionTask(tid, from, to, notification);
+			},
+			appendTaskDiagnostic: &fixture.app.historyPipeline.appendTaskDiagnostic,
+			recordChildTerminal: (int tid) => false,
+			resetHistoryWatermarkOnly: &fixture.app.historyLineage.resetHistoryWatermarkOnly,
+		));
+		fixture.app.taskSessionRunner = failingRunner;
+		scope (exit) fixture.app.taskSessionRunner = runner;
+
+		auto tid = fixture.app.createTask("create", projectPath, "claude", "isolated");
+		fixture.app.tasks[tid].taskType = "direct_test";
+		fixture.app.persistence.setTaskType(tid, "direct_test");
+		fixture.app.handleWsMessage(fixture.socket, toJson(RequestHistory(tid: tid)));
 		drainNextTicks();
+		fixture.socket.sent = null;
+
+		auto sends = fixture.session.sendCalls;
+		auto message = testSealDraft(fixture.app, tid, "normal launch failure",
+			"00000000-0000-4000-8000-000000000010");
+		fixture.app.handleWsMessage(fixture.socket, toJson(message));
+		drainNextTicks();
+
 		auto task = &fixture.app.tasks[tid];
 		assert(task.status == TaskStatus.pending && task.error == launchFailure);
-		assert(rowFor(tid).resultText == launchFailure);
-		assert(task.history.length == 1);
-		auto storedEvent = jsonParse!TestPublicationProbe(task.history.lastEventContents()).event;
-		assert(jsonParse!TestDiagnosticProbe(storedEvent.json).subject == "Failed to resume session");
-		assert(fixture.session.sendCalls == sendsBeforeLaunchFailures);
-		assert(submissionRejectionCount(fixture.socket.sent) == 1);
-		auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
-		assert(receipt.type == "cydo/submission_rejected" && receipt.correlation_id == correlationId
-			&& receipt.tid == tid);
-		assert(receipt.kind == (historyCancelled ? "history_cancelled" : "delivery_failed"));
-		assert(receipt.reason == (historyCancelled
-			? "Submission was cancelled because task history changed" : launchFailure));
+		assert(rowFor(tid).status == TaskStatus.pending && rowFor(tid).resultText == launchFailure);
+		assert(iota(task.history.length).any!(i =>
+			(cast(const(char)[]) task.history[i].unsafeContents).canFind(`"subject":"Failed to resume session"`)));
+		assert(failingRunner.launchAttempts == 1 && fixture.session.sendCalls == sends);
+		auto returns = testOutboxReturns(fixture.socket.sent);
+		assert(returns.length == 1 && returns[0].tid == tid && returns[0].reason == launchFailure);
+		assert(task.draft == message.text);
 	}
 
-	fixture.socket.sent = null;
-	fixture.app.taskCreation.createTask(fixture.socket,
-		createMessage("atomic launch failure", "00000000-0000-4000-8000-000000000034"));
-	assertLaunchRejected(latestTid(), "00000000-0000-4000-8000-000000000034");
-
-	auto normalTid = fixture.app.createTask("create", projectPath, "claude", "isolated");
-	fixture.app.tasks[normalTid].taskType = "direct_test";
-	fixture.app.persistence.setTaskType(normalTid, "direct_test");
-	fixture.app.clientHub.subscribe(fixture.socket, normalTid, Nullable!HistoryOperations.init, fixture.app.tasks[normalTid].history.deliveryGeneration);
-	fixture.socket.sent = null;
-	enum normalLaunchNonce = "00000000-0000-4000-8000-000000000010";
-	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserSubmission(normalTid, "normal launch failure", normalLaunchNonce));
-	assertLaunchRejected(normalTid, normalLaunchNonce, true);
-	assert(failingRunner.launchAttempts == 2 && fixture.session.sendCalls == sendsBeforeLaunchFailures);
-
-	assert(normalLaunchNonce !in fixture.app.tasks[normalTid].inFlightUiNonceLineage);
-
-	fixture.app.taskSessionRunner = runner;
 	fixture.app.runtimeState.testConfig.default_agent = "test";
 	fixture.app.runtimeState.testConfig.workspaces[0].default_agent = "claude";
 	fixture.app.tasks[fixture.tid].agentName = "test";
@@ -1125,18 +816,17 @@ unittest
 		scope (exit) type.system_prompt_template = inheritedRole;
 		auto replacement = jsonParse!TaskOverrides(stored);
 		auto draft = createMessage("", "privileged-template-" ~ field);
-		draft.content = JSONFragment.init;
+
 		draft.overrides = replacement;
 		auto beforeCreate = latestTid();
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
 		assert(latestTid() == beforeCreate && fixture.socket.sent.length == 1);
-		auto createRejection = parseJSON(fixture.socket.sent[0]);
-		assert(createRejection["type"].str == "cydo/submission_rejected"
-			&& createRejection["correlation_id"].str == draft.correlation_id
-			&& createRejection["kind"].str == "validation");
-		auto reason = createRejection["reason"].str;
-		assert(createRejection["error_field"].str == field && reason.canFind(taskOverrideLabel(field)) && reason.canFind(gateKey), reason);
+		auto createRejection = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+		assert(createRejection.type == "task_write_result" && createRejection.tid == -1
+			&& createRejection.correlation_id == draft.correlation_id);
+		auto reason = createRejection.error;
+		assert(createRejection.error_field == field && reason.canFind(taskOverrideLabel(field)) && reason.canFind(gateKey), reason);
 
 		*gate = SetInfo!bool(true);
 		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
@@ -1199,19 +889,17 @@ unittest
 
 	*gate = SetInfo!bool(true);
 	// Validate direct creation before inserting a task, and preserve the preset through launch.
-	auto invalidTemplate = createMessage("invalid template", "10000000-0000-4000-8000-000000000203");
+	auto invalidTemplate = createMessage("", "10000000-0000-4000-8000-000000000203");
 	invalidTemplate.overrides.prompt_template = "{{ unknown_variable }}";
 	auto beforeInvalid = latestTid();
 	fixture.socket.sent = null;
 	fixture.app.handleWsMessage(fixture.socket, toJson(invalidTemplate));
 	assert(latestTid() == beforeInvalid && fixture.socket.sent.length == 1);
-	auto rejection = parseJSON(fixture.socket.sent[0]);
-	assert(rejection["type"].str == "cydo/submission_rejected"
-		&& rejection["correlation_id"].str == invalidTemplate.correlation_id
-		&& rejection["kind"].str == "validation" && "tid" !in rejection);
-	auto rejectionReason = rejection["reason"].str;
-	assert(rejection["error_field"].str == "prompt_template" && rejectionReason.canFind("First message template") && rejectionReason.canFind("unknown_variable"),
-		rejectionReason);
+	auto rejection = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+	assert(rejection.type == "task_write_result" && rejection.tid == -1
+		&& rejection.correlation_id == invalidTemplate.correlation_id);
+	assert(rejection.error_field == "prompt_template" && rejection.error.canFind("First message template")
+		&& rejection.error.canFind("unknown_variable"), rejection.error);
 
 	auto preset = createMessage("review with a preset", "10000000-0000-4000-8000-000000000204");
 	preset.title = "  Preset title  ";
@@ -1226,6 +914,8 @@ unittest
 	assert(presetTid > beforeInvalid);
 	assert(rowFor(presetTid).title == "Preset title"
 		&& jsonParse!TaskOverrides(rowFor(presetTid).overrides) == preset.overrides);
+	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, presetTid,
+		"review with a preset", "10000000-0000-4000-8000-000000000204")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == presetSendIndex + 1);
 	auto presetText = extractContentText(fixture.session.contents[presetSendIndex]);
@@ -1240,7 +930,7 @@ unittest
 	// Correlated writes finish after publishing their observations.
 	{
 		auto create = createMessage("", "write-result-draft");
-		create.content = JSONFragment.init;
+
 		create.draft = JSONFragment(toJson("seeded by the browser"));
 		fixture.app.handleWsMessage(fixture.socket, toJson(create));
 		auto tid = latestTid();
@@ -1310,7 +1000,7 @@ unittest
 
 	// A pending task's preview and first submission share framing and the actual task path.
 	auto draft = createMessage("", "override-draft-nonce");
-	draft.content = JSONFragment.init;
+
 	fixture.app.handleWsMessage(fixture.socket, toJson(draft));
 	auto draftTid = latestTid();
 	auto taskTypes = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath);
@@ -1461,8 +1151,7 @@ unittest
 
 	fixture.app.clientHub.subscribe(fixture.socket, draftTid, Nullable!HistoryOperations.init, fixture.app.tasks[draftTid].history.deliveryGeneration);
 	auto previewSendIndex = fixture.session.sendCalls;
-	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserSubmission(draftTid, previewContent, "10000000-0000-4000-8000-000000000207"));
+	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, draftTid, previewContent, "10000000-0000-4000-8000-000000000207")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == previewSendIndex + 1);
 	assert(extractContentText(fixture.session.contents[previewSendIndex]) == preview.first_message.text);
@@ -1654,8 +1343,7 @@ unittest
 		assert(afterSwitch.first_message.text.canFind("later binding Blank prompt"));
 		fixture.app.clientHub.subscribe(fixture.socket, amendmentTid, Nullable!HistoryOperations.init, fixture.app.tasks[amendmentTid].history.deliveryGeneration);
 		auto sendIndex = fixture.session.sendCalls;
-		fixture.app.handleUserMessage(fixture.socket,
-			testBrowserSubmission(amendmentTid, "description after type switch", "10000000-0000-4000-8000-000000000208"));
+		fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, amendmentTid, "description after type switch", "10000000-0000-4000-8000-000000000208")));
 		drainNextTicks();
 		assert(fixture.session.sendCalls == sendIndex + 1);
 		assert(extractContentText(fixture.session.contents[sendIndex]) == afterSwitch.first_message.text);
@@ -1770,8 +1458,7 @@ unittest
 
 		fixture.app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
 		auto sendIndex = fixture.session.sendCalls;
-		fixture.app.handleUserMessage(fixture.socket,
-			testBrowserSubmission(tid, description, "10000000-0000-4000-8000-000000000209"));
+		fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, tid, description, "10000000-0000-4000-8000-000000000209")));
 		drainNextTicks();
 		assert(fixture.session.sendCalls == sendIndex + 1);
 		assert(extractContentText(fixture.session.contents[sendIndex]) == after.first_message.text);
@@ -1779,36 +1466,6 @@ unittest
 		drainNextTicks();
 	}
 
-	// Reuse the valid entry point to exercise submission validation before creation.
-	auto beforeAttachmentTid = latestTid();
-	auto beforeAttachmentTaskCount = fixture.app.tasks.length;
-	auto beforeAttachmentSends = fixture.session.sendCalls;
-
-	auto inlineImageCreate = createMessage("first photo", "00000000-0000-4000-8000-000000000059");
-	inlineImageCreate.content = JSONFragment(toJson([ContentBlock("text", "first photo"),
-		ContentBlock(type: "image", data: "iVBORw0KGgo=", media_type: "image/png")]));
-	fixture.socket.sent = null;
-	fixture.app.taskCreation.createTask(fixture.socket, inlineImageCreate);
-	drainNextTicks();
-	auto inlineImageRejection = assertBrowserRejection(fixture.socket, inlineImageCreate.correlation_id, -1,
-		BrowserSubmissionRejectionKind.attachment_rejected);
-	assert(inlineImageRejection["attachment"].integer == 0);
-	assert(inlineImageRejection["reason"].str == "inline images are not supported");
-	assert(latestTid() == beforeAttachmentTid && fixture.app.tasks.length == beforeAttachmentTaskCount
-		&& fixture.session.sendCalls == beforeAttachmentSends);
-
-	auto draftImageCreate = createMessage("draft photo", "00000000-0000-4000-8000-00000000005b");
-	draftImageCreate.content = JSONFragment(toJson([ContentBlock("text", "draft photo"),
-		ContentBlock(type: "draft_image", id: "00000000-0000-4000-8000-000000000201")]));
-	fixture.socket.sent = null;
-	fixture.app.taskCreation.createTask(fixture.socket, draftImageCreate);
-	drainNextTicks();
-	auto draftImageRejection = assertBrowserRejection(fixture.socket, draftImageCreate.correlation_id, -1,
-		BrowserSubmissionRejectionKind.attachment_rejected);
-	assert(draftImageRejection["attachment"].integer == 0);
-	assert(draftImageRejection["reason"].str == "draft images can only be sent in a message");
-	assert(latestTid() == beforeAttachmentTid && fixture.app.tasks.length == beforeAttachmentTaskCount
-		&& fixture.session.sendCalls == beforeAttachmentSends);
 
 	{
 		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
@@ -1824,25 +1481,22 @@ unittest
 
 		auto sends = fixture.session.sendCalls;
 		fixture.socket.sent = null;
+
 		fixture.app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
-		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(
-			type: "seal_draft", tid: tid, base_rev: Nullable!long(task.draftRev),
-			item_id: "10000000-0000-4000-8000-00000000020a", text: "first request")));
+		fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, tid, "first request", "10000000-0000-4000-8000-00000000020a")));
 		drainNextTicks();
+		auto returns = testOutboxReturns(fixture.socket.sent);
+		assert(returns.length == 1 && returns[0].reason.canFind(gateKey));
+		assert(task.status == TaskStatus.pending && rowFor(tid).status == TaskStatus.pending);
 		assert(task.worktreeTid == 0 && !exists(path) && fixture.session.sendCalls == sends,
 			"A refused stored first-prompt override must not create a worktree");
-		assert(task.status == TaskStatus.pending && rowFor(tid).status == TaskStatus.pending);
 		assert(task.draft == "first request" && rowFor(tid).draft == task.draft);
-		assert(fixture.socket.sent.any!(frame => frame.canFind(gateKey)
-			&& frame.canFind(`"op":"return"`)));
 		assert(rowFor(tid).overrides == toJson(overrideRequest.overrides));
 
 		overrideRequest.overrides = TaskOverrides.init;
 		fixture.app.handleWsMessage(fixture.socket, toJson(overrideRequest));
 		assert(task.overrides == TaskOverrides.init);
-		fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(
-			type: "seal_draft", tid: tid, base_rev: Nullable!long(task.draftRev),
-			item_id: "10000000-0000-4000-8000-00000000020b", text: "first request")));
+		fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, tid, "first request", "10000000-0000-4000-8000-00000000020b")));
 		drainNextTicks();
 		assert(task.worktreeTid == tid && rowFor(tid).worktreeTid == tid && exists(path));
 		assert(fixture.session.sendCalls == sends + 1);
@@ -1863,11 +1517,11 @@ unittest
 
 		auto sends = fixture.session.sendCalls;
 		fixture.session.acceptsImages = true;
-		auto imageOnly = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020c");
-		auto image = fixture.uploadTestDraftPng(tid, imageOnly.correlation_id);
-		imageOnly.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: image.id)]));
+		enum imageOnlyId = "10000000-0000-4000-8000-00000000020c";
+		auto image = fixture.uploadTestDraftPng(tid, imageOnlyId);
+		auto imageOnly = testSealDraft(fixture.app, tid, "", imageOnlyId, [image.id]);
 		fixture.app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
-		fixture.app.handleUserMessage(fixture.socket, imageOnly);
+		fixture.app.handleWsMessage(fixture.socket, toJson(imageOnly));
 		drainNextTicks();
 		assert(fixture.session.sendCalls == sends + 1);
 		assert(!task.firstSubmissionAccepted && !rowFor(tid).firstSubmissionAccepted);
@@ -1878,13 +1532,13 @@ unittest
 
 		*gate = SetInfo!bool(false);
 		fixture.socket.sent = null;
-		fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "text follow-up", "10000000-0000-4000-8000-00000000020d"));
+		fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, tid, "text follow-up", "10000000-0000-4000-8000-00000000020d")));
 		drainNextTicks();
 		assert(fixture.session.sendCalls == sends + 2);
 		assert(fixture.session.contents[sends + 1] == [ContentBlock("text", "text follow-up")]);
 		fixture.session.accept(sends + 1, AgentSubmissionReceipt.appServerAccepted);
 		drainNextTicks();
-		assert(submissionRejectionCount(fixture.socket.sent) == 0);
+		assert(testOutboxReturns(fixture.socket.sent).length == 0);
 		assert(rowFor(tid).description == "text follow-up" && rowFor(tid).overrides == toJson(overrideRequest.overrides));
 		*gate = SetInfo!bool(true);
 	}
@@ -1894,9 +1548,9 @@ unittest
 		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
 		auto tid = fixture.app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
 		fixture.app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, fixture.app.tasks[tid].history.deliveryGeneration);
-		auto imageSend = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020e");
-		auto image = fixture.uploadTestDraftPng(tid, imageSend.correlation_id);
-		imageSend.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: image.id)]));
+		enum imageSendId = "10000000-0000-4000-8000-00000000020e";
+		auto image = fixture.uploadTestDraftPng(tid, imageSendId);
+		auto imageSend = testSealDraft(fixture.app, tid, "", imageSendId, [image.id]);
 		fixture.app.handleWsMessage(fixture.socket, toJson(imageSend));
 
 		drainNextTicks();
@@ -1911,7 +1565,7 @@ unittest
 		assert(rowFor(tid).firstSubmissionAccepted && rowFor(tid).description.length == 0);
 
 		enum firstText = "Describe the image";
-		fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, firstText, "10000000-0000-4000-8000-00000000020f"));
+		fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, tid, firstText, "10000000-0000-4000-8000-00000000020f")));
 		drainNextTicks();
 		assert(fixture.session.sendCalls == sends + 2);
 		assert(fixture.session.contents[sends + 1] == [ContentBlock("text", firstText)]);
@@ -1999,62 +1653,47 @@ unittest
 		app.taskSessionRunner = blockedLaunchRunner;
 		scope (exit) app.taskSessionRunner = runner;
 
-		enum LaunchPath { draftSend, createWithContent, resume }
+		enum LaunchPath { draftSend, resume }
 		foreach (field, stored; [
 			"system_prompt_template": `{"system_prompt_template":"Saved Claude role"}`,
 			"isolate_environment": `{"isolate_environment":false}`,
 		])
-		foreach (launchPath; [LaunchPath.draftSend, LaunchPath.createWithContent, LaunchPath.resume])
+		foreach (launchPath; [LaunchPath.draftSend, LaunchPath.resume])
 		{
 			*gate = SetInfo!bool(true);
 			auto overrides = jsonParse!TaskOverrides(stored);
-			auto socket = new TestWebSocket((string payload) {
-				if (launchPath == LaunchPath.createWithContent && payload.canFind(`"type":"task_created"`))
-					*gate = SetInfo!bool(false);
-			});
+			auto socket = new TestWebSocket;
 			scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 			registerTestWebSocket(app, socket);
 			int tid;
 			WsMessage resume;
-			if (launchPath == LaunchPath.createWithContent)
+			auto ep = app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
+			tid = app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
+			auto task = &app.tasks[tid];
+			app.handleWsMessage(socket, toJson(WsMessage(
+				type: "set_task_overrides", correlation_id: "settings-test", tid: tid, overrides: overrides)));
+			assert(task.overrides == overrides);
+			if (launchPath == LaunchPath.resume)
 			{
-				auto request = createMessage("first request", "10000000-0000-4000-8000-000000000206");
-				request.overrides = overrides;
-				app.handleWsMessage(socket, toJson(request));
-				tid = latestTid();
-				assert(!gate.value, "The gate must turn off after create-time validation");
+				// The override was already stored when the task first launched.
+				task.agentSessionId = "resumable-session";
+				task.firstSubmissionAccepted = true;
+				task.status = TaskStatus.completed;
+				app.persistence.setStatus(tid, cast(string) task.status);
+			}
+			*gate = SetInfo!bool(false);
+			if (launchPath == LaunchPath.resume)
+			{
+				resume = WsMessage(type: "resume", tid: tid, correlation_id: "resume-preflight");
+				app.handleWsMessage(socket, toJson(resume));
 			}
 			else
 			{
-				auto ep = app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
-				tid = app.taskCreation.createEntryPointTask("create", projectPath, "claude", ep);
-				auto task = &app.tasks[tid];
-				app.handleWsMessage(socket, toJson(WsMessage(
-					type: "set_task_overrides", correlation_id: "settings-test", tid: tid, overrides: overrides)));
-				assert(task.overrides == overrides);
-				if (launchPath == LaunchPath.resume)
-				{
-					// The override was already stored when the task first launched.
-					task.agentSessionId = "resumable-session";
-					task.firstSubmissionAccepted = true;
-					task.status = TaskStatus.completed;
-					app.persistence.setStatus(tid, cast(string) task.status);
-				}
-				*gate = SetInfo!bool(false);
-				if (launchPath == LaunchPath.resume)
-				{
-					resume = WsMessage(type: "resume", tid: tid, correlation_id: "resume-preflight");
-					app.handleWsMessage(socket, toJson(resume));
-				}
-				else
-				{
-					app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
-					app.handleWsMessage(socket, toJson(testBrowserSubmission(tid, "first request", "10000000-0000-4000-8000-000000000210")));
-				}
+				app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
+				app.handleWsMessage(socket, toJson(testSealDraft(app, tid, "first request", "10000000-0000-4000-8000-000000000210")));
 			}
 
 			drainNextTicks();
-			auto task = &app.tasks[tid];
 			auto expectedStatus = launchPath == LaunchPath.resume ? TaskStatus.completed : TaskStatus.pending;
 			assert(task.status == expectedStatus && rowFor(tid).status == expectedStatus);
 			assert(task.worktreeTid == 0 && rowFor(tid).worktreeTid == 0
@@ -2069,7 +1708,7 @@ unittest
 			}
 			else
 			{
-				assert(submissionRejectionCount(socket.sent) == 1);
+				assert(testOutboxReturns(socket.sent).length == 1);
 				assert(socket.sent[$ - 1].canFind(taskOverrideLabel(field)) && socket.sent[$ - 1].canFind(gateKey));
 			}
 		}
@@ -2163,7 +1802,7 @@ unittest
 
 		app.clientHub.subscribe(fixture.socket, childTid, Nullable!HistoryOperations.init, app.tasks[childTid].history.deliveryGeneration);
 		enum recovery = "Continue from the browser";
-		app.handleWsMessage(fixture.socket, toJson(testBrowserSubmission(childTid, recovery, "10000000-0000-4000-8000-000000000211")));
+		app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, childTid, recovery, "10000000-0000-4000-8000-000000000211")));
 		drainNextTicks();
 		assert(fixture.session.sendCalls == sends + 2);
 		assert(fixture.session.contents[sends + 1] == [ContentBlock("text", recovery)]);

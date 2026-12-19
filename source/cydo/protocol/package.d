@@ -132,7 +132,7 @@ struct TaskWriteResultMessage
 	string type = "task_write_result";
 	int tid;
 	string correlation_id;
-	@WireSemantics("Draft writes can fail with draft_conflict, validation, paused, archived or already_returned. already_sent is reserved for an item that has begun draining.")
+	@WireSemantics("A failed correlated create reports tid -1 (no task created), error and optional error_field. Draft writes can fail with draft_conflict, validation, paused, archived or already_returned. already_sent is reserved for an item that has begun draining.")
 	@JSONOptional string error;
 	@JSONOptional string error_field;
 	@JSONOptional string notice;
@@ -621,7 +621,7 @@ enum TaskReloadReason : string
 	undo = "undo",
 }
 
-@WireSemantics("On Copilot history replay, unfinished browser sends are matched by correlation ID and unmatched sends are restored to the draft.")
+@WireSemantics("A task reload invalidates the displayed history and prompts the client to request it again.")
 struct TaskReloadMessage
 {
 	string type = "task_reload";
@@ -694,11 +694,11 @@ struct WorkspacesListMessage
 @WireSemantics(`Content block in a message (assistant or user).`)
 struct ContentBlock
 {
-	@WireSemantics(`Content blocks include "text", "tool_use", "thinking", and "image". Browser message requests can use "draft_image" to reference an uploaded draft image by id.`)
+	@WireSemantics(`Content blocks include "text", "tool_use", "thinking", and "image".`)
 	string type;
 	@WireSemantics(`text and thinking blocks`)
 	@JSONOptional string text;
-	@WireSemantics("A tool call ID, or the uploaded draft image ID in a message request.")
+	@WireSemantics("A tool call ID.")
 	@JSONOptional string id;
 	@WireSemantics(`tool_use blocks`)
 	@JSONOptional string name;
@@ -1091,43 +1091,6 @@ struct TurnRetractedEvent
 	TaskDiagnosticEvent notice;
 }
 
-@WireSemantics(`Why a browser submission was rejected.`)
-enum BrowserSubmissionRejectionKind : string
-{
-	validation = "validation",
-	invalid_message_nonce = "invalid_message_nonce",
-	task_unavailable = "task_unavailable",
-	task_archiving = "task_archiving",
-	native_undo_refused = "native_undo_refused",
-	history_cancelled = "history_cancelled",
-	delivery_failed = "delivery_failed",
-	@WireSemantics(`Also sent after admission when the task's agent or current model refuses images. Draft text and images stay in the composer.`)
-	attachment_rejected = "attachment_rejected",
-	session_ended = "session_ended",
-}
-
-@WireSemantics("When Pi rewrites a submitted message, CyDo retains one cydo/task_diagnostic and ends the session. A rewritten steer and any submissions still awaiting acceptance are rejected.")
-@WireSemantics(`Terminal disposition for a browser submission. The sender receives it, and some rejections are also sent to other subscribers. correlation_id identifies the create_task request or message nonce. tid is included when nonnegative, even if the task does not exist. Rejection for sending before subscribing to task history reserves the nonce for that task for the lifetime of the server process.`)
-struct BrowserSubmissionRejectedEvent
-{
-	string type = "cydo/submission_rejected";
-	string correlation_id;
-	@JSONOptional int tid = -1;
-	BrowserSubmissionRejectionKind kind;
-	string reason;
-	@JSONOptional int attachment = -1;
-	@JSONOptional string error_field;
-}
-
-@WireSemantics(`Sender-only receipt for a browser submission already accepted.`)
-struct BrowserSubmissionDuplicateEvent
-{
-	string type = "cydo/submission_duplicate";
-	int tid;
-	string browser_nonce;
-	string correlation_id;
-}
-
 enum HistoryBoundaryKind
 {
 	user,
@@ -1222,7 +1185,7 @@ struct ItemStartedEvent
 	@JSONOptional string parent_tool_use_id;
 	@JSONOptional bool is_sidechain;
 	@JSONOptional string correlation_id;
-	@WireSemantics(`Present only for submissions from a browser.`)
+	@WireSemantics(`The outbox item ID that produced this user row. Older history can carry a legacy browser submission ID.`)
 	@JSONOptional string browser_nonce;
 	@JSONOptional JSONFragment extras;
 	@JSONOptional CydoMeta meta;
@@ -1332,7 +1295,7 @@ struct UserMessageConsumedEvent
 	string uuid;
 	@WireSemantics(`"steering" is a mid-turn injection, "turn_start" is a turn opener, "removed" stays visible as undelivered, and "cancelled" removes the pending row.`)
 	string consumed_as;
-	@WireSemantics(`send nonce, when the backend can link it`)
+	@WireSemantics(`Correlation ID of the send, when the backend can link it.`)
 	@JSONOptional string correlation_id;
 	@WireSemantics("The native identity of the consumption echo, when available. History can match the row by its original UUID or by this alias.")
 	@JSONOptional string native_uuid;
@@ -1593,9 +1556,7 @@ struct ResumePoint
 	int window_start;
 }
 
-@WireSemantics(`The workspace is empty for an unscoped task view. A message is judged
-after the same socket's earlier history request for the task unless the task is effectively paused. An atomic
-create with a first prompt receives the history reply as part of creation.`)
+@WireSemantics(`Request the history of an existing task. The workspace is empty for an unscoped task view.`)
 struct RequestHistory
 {
 	string type = "request_history";
@@ -1628,11 +1589,7 @@ struct DraftImageUploadResponse
 enum WsRequestType : string
 {
 	create_task = "create_task",
-	@WireSemantics(`A subsequent message on the same socket for this task is judged after the history request unless the task is effectively paused.`)
 	request_history = "request_history",
-	@WireSemantics(`Use a fresh canonical lowercase non-nil correlation_id UUID for a new submission. Replays are deduplicated by nonce. After live history delivery ends, a replay of the current lineage still admits messages until the socket sends its next history request for the task.`)
-	@WireSemantics("An effectively paused task bypasses the history queue. A submission leaving the queue checks effective pause again. After nonce validation and deduplication, a new paused submission gets cydo/submission_rejected with kind validation and reason Task is paused. The origin and other subscribers receive the rejection. The refusal leaves the nonce reusable after unpause.")
-	message = "message",
 	@WireSemantics("A resume request with correlation_id receives one task_write_result. Success follows startup readiness of the joined or newly launched session. Refusals and startup failures return an error.")
 	resume = "resume",
 	@WireSemantics("Runs the sleeping task's WaitUntil check now. Refused with error when the task is not sleeping, is paused, is already waking, or a check is already running. Exit 0 wakes the task.")
@@ -1648,7 +1605,7 @@ enum WsRequestType : string
 	background_tool_call = "background_tool_call",
 	@WireSemantics("For Codex, Compact leaves any task-mode reminder pending for steering into the next turn started by another submission.")
 	compact_task = "compact_task",
-	@WireSemantics("End cancels queued user wakes from Resume and browser submissions. Plain End allows a claimed turn to reach its result before closing.")
+	@WireSemantics("End cancels queued user wakes from Resume and returns queued outbox items. Plain End allows a claimed turn to reach its result before closing.")
 	close_stdin = "close_stdin",
 	@WireSemantics("Kill remains available on a task with its own pause flag set. It clears pause, then kills or settles the session when there is one. A failed thaw sends error and leaves the task paused.")
 	@WireSemantics("Task-scope Kill can cancel a pending user wake from the current subtree-Kill generation when there is no process to signal. Cancelling only a wake preserves the task status and prior session exit classification.")
@@ -1704,22 +1661,15 @@ enum WsRequestType : string
 
 enum DraftSaveTrigger
 {
-	mount,
-	registration,
 	edit,
 	blur,
 	pagehide,
 	unmount,
-	submit_clear,
 	controlled_edit,
-	controlled_task_created,
 	controlled_pagehide,
 	controlled_teardown,
 	controlled_clear,
 	recovery,
-	recovery_replay,
-	submission_flush,
-	restore_started_draft,
 }
 
 enum SuggestionOutcomeAction : string
@@ -1736,7 +1686,7 @@ enum KillScope : string
 	subtree = "subtree",
 }
 
-@WireSemantics("For an effectively paused task, interrupt, close_stdin, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived, compact_task and check_condition_wait return error with message Task is paused. Message, correlated Resume, Undo and override writes have their own refusal replies. Uncorrelated Resume returns error. End still settles a sleeping task or closes a session with an armed WaitUntil.")
+@WireSemantics("For an effectively paused task, interrupt, close_stdin, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived, compact_task and check_condition_wait return error with message Task is paused. Seal, correlated Resume, Undo and override writes have their own refusal replies. Uncorrelated Resume returns error. End still settles a sleeping task or closes a session with an armed WaitUntil.")
 @WireSemantics(`A malformed request_history with a 32-bit integer tid receives a history error. A malformed undo_task with a nonempty string correlation_id receives an undo rejection. Other malformed requests fail.`)
 struct WsMessage
 {
@@ -1745,7 +1695,7 @@ struct WsMessage
 	string type;
 	@JSONOptional string title;
 	@JSONOptional TaskOverrides overrides;
-	@WireSemantics("Content is request-specific. Message and first-prompt content use a ContentBlock array. Requests with JSON-in-string payloads carry a string.")
+	@WireSemantics("Content is request-specific. Composer writes and requests with JSON-in-string payloads carry a string.")
 	@JSONOptional JSONFragment content;
 	@JSONOptional string[] ids;
 	@JSONOptional JSONFragment draft;
@@ -1868,7 +1818,7 @@ unittest
 	assertThrown(jsonParse!PermissionPromptResponse(`{"behavior":"allow","extra":true}`));
 }
 
-@WireSemantics("The task is created with this composer draft before publication. Legacy content still starts an initial submission.")
+@WireSemantics("The task is created with this composer draft before publication. A failed correlated create sends task_write_result with tid -1 because no task was created, the request correlation_id, error, and optional error_field. A failed uncorrelated create sends error; success sends task_created.")
 @JSONPartial struct CreateTaskRequest
 {
 	@JSONRequired string type = "create_task";
@@ -1879,7 +1829,6 @@ unittest
 	@JSONOptional string title;
 	@JSONOptional TaskOverrides overrides;
 	@JSONOptional string correlation_id;
-	@JSONOptional ContentBlock[] content;
 	@WireSemantics("Nonempty draft text seeds the composer at revision 1.")
 	@JSONOptional string draft;
 }
@@ -2846,20 +2795,19 @@ struct BoundaryPatchEvent
 
 @WireSemantics("For Codex, an accepted steer's receipt is published before the live turn/result for the turn it targeted.")
 @WireSemantics("Pi's started reply accepts the opening submission; if the opener's echo is rewritten, CyDo retains that acceptance and records the rewrite as a cydo/task_diagnostic. Pi's handled reply accepts the submission, publishes its correlated user_message row live, and emits turn/result only when idle.")
-@WireSemantics("Copilot browser submissions are accepted on the SDK reply and confirmed on the native user echo. An accepted submission that fails before its echo sends a cancelled consumption event and restores the prompt to the draft.")
 @WireSemantics("OpenCode offers the receipt only on HTTP 200 with a matching admission. The canonical echo follows receipt settlement and carries correlation only when accepted. Inbox delivery confirms consumption. Parked native inbox rows appear when OpenCode delivers them after resume. End waits for the current execution and leaves the native inbox intact.")
-@WireSemantics("For virtual routes, an accepted submission's matching canonical user echo can settle the browser receipt before the send promise continuation runs. The receipt is appended before that echo in the receiving history generation. A superseding replay can publish a durable echo before a retained receipt.")
+@WireSemantics("For virtual routes, an accepted submission's matching canonical user echo can settle the outbox receipt before the send promise continuation runs. The receipt is appended before that echo in the receiving history generation. A superseding replay can publish a durable echo before a retained receipt.")
 @WireSemantics("For Antigravity, pause holds the provisional user history row and the agent echo while the prompt write can proceed. The provisional row is published before the echo. A fresh request_history replay while paused omits the buffered prompt.")
 @WireSemantics(`Envelope for an unconfirmed user event broadcast.
-Browser message submissions carry their required correlation UUID here.
+Outbox submissions carry their item ID as correlation_id.
 Harness sends can carry a correlation ID; a Codex post-compaction reminder's receipt and matching live native user echo share that ID.
-Stored receipts gain seq. base is absent when there is neither a browser nonce nor a native UUID. With either identity, base names the existing root user row by sequence number or is null for a new row.`)
+Stored receipts gain seq. base is absent when there is neither a browser_nonce field nor a native UUID. With either identity, base names the existing root user row by sequence number or is null for a new row.`)
 @JSONPartial struct UnconfirmedUserEventEnvelope
 {
 	int tid;
 	@TSType("AgnosticEvent") JSONFragment unconfirmedUserEvent;
 	@JSONOptional string correlation_id;
-	@WireSemantics(`Present only for submissions from a browser.`)
+	@WireSemantics(`The outbox item ID that produced this user row. Older history can carry a legacy browser submission ID.`)
 	@JSONOptional string browser_nonce;
 	@JSONOptional string native_uuid;
 	@JSONOptional bool agent_acked;
@@ -2870,7 +2818,7 @@ struct SequencedUserReceipt
 	int tid;
 	@TSType("AgnosticEvent") JSONFragment unconfirmedUserEvent;
 	@JSONOptional string correlation_id;
-	@WireSemantics(`Present only for submissions from a browser.`)
+	@WireSemantics(`The outbox item ID that produced this user row. Older history can carry a legacy browser submission ID.`)
 	@JSONOptional string browser_nonce;
 	@JSONOptional string native_uuid;
 	@JSONOptional bool agent_acked;

@@ -15,7 +15,6 @@ import {
 } from "./testing/replayStreams";
 import { makeTaskState, type TaskState } from "./types";
 import {
-  applyTaskControl,
   reduceTaskEventIn,
   reduceUnconfirmedUserMessageIn,
 } from "./taskFrames";
@@ -33,13 +32,6 @@ function apply(state: TaskState, op: ReplayOperation, batch?: WriteBatch) {
       return batch
         ? replaceHistoryBoundaryIn(batch, state, op.event, op.seq, true)
         : replaceHistoryBoundary(state, op.event, op.seq);
-    case "reject":
-      return applyTaskControl(state, {
-        type: "cydo/submission_rejected",
-        correlation_id: op.nonce,
-        kind: "validation",
-        reason: "Invalid submission",
-      });
   }
 }
 
@@ -584,15 +576,8 @@ it("returns the original state for a batch of no-ops", () => {
   const output = reduceMessageIn(batch, input, unknownItemDelta, 1, undefined, {
     base: 0,
   });
-  const afterReject = applyTaskControl(output, {
-    type: "cydo/submission_rejected",
-    correlation_id: "unknown-nonce",
-    kind: "validation",
-    reason: "Invalid submission",
-  });
   batch.close();
   expect(output).toBe(input);
-  expect(afterReject).toBe(input);
 });
 
 it.each([

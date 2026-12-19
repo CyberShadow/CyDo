@@ -28,7 +28,7 @@ import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
 
-import cydo.agent.session : AgentDialog, ExtensionDialogSession, SubmissionOutcome, submissionRejectionKind;
+import cydo.agent.session : AgentDialog, ExtensionDialogSession, SubmissionOutcome, isSubmissionDeliveryFailure;
 import cydo.domain.tasks.model : submitThroughWake;
 import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.policy.permissions : PermissionDecision, PermissionEscalation, PermissionPrompt,
@@ -57,7 +57,7 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.binding : mcpToolDispatcher;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : CydoTools, CydoToolsImpl, LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
-import cydo.protocol : AgentDialogMessage, AgentDialogPayload, AgentDialogResponseRequest, BrowserSubmissionRejectionKind, AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
+import cydo.protocol : AgentDialogMessage, AgentDialogPayload, AgentDialogResponseRequest, AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
 import cydo.protocol : AskUserQuestionPayload, PermissionPromptPayload;
 import cydo.protocol : AnswerResult, AskUserQuestionDraft, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
@@ -2396,7 +2396,7 @@ public:
 				if (canCloseOwner && e !is null)
 					runner.endTask(tid);
 			if (e is null || outcome.cancelled || (owner !is null
-				&& (!canCloseOwner || submissionRejectionKind(e) != BrowserSubmissionRejectionKind.delivery_failed)))
+				&& (!canCloseOwner || !isSubmissionDeliveryFailure(e))))
 				return;
 			auto failed = enforce(host_.getTask(tid), "Gate retry task disappeared during submission");
 			if (failed.status == TaskStatus.failed)

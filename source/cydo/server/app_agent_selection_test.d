@@ -97,7 +97,7 @@ import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : ErrorOperation, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, PoolStrategy, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
@@ -535,18 +535,22 @@ unittest
 	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.isProcessing);
 	fixture.socket.sent = null;
 
-	app.handleUserMessage(fixture.socket, testBrowserSubmission(tid,
-		"hold the receipt", "00000000-0000-4000-8000-000000000250"));
+	app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, tid,
+		"hold the receipt", "00000000-0000-4000-8000-000000000250")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && app.tasks[tid].processing);
 	assert(fixture.socket.sent.any!(frame =>
 		jsonParse!TestPublicationProbe(frame).type == "task_updated"
 			&& jsonParse!TaskUpdatedMessage(frame).task.isProcessing));
 
+	fixture.socket.sent = null;
 	fixture.session.reject(0, "test refusal");
 	drainNextTicks();
 	assert(!app.tasks[tid].processing);
-	assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.isProcessing);
+	assert(fixture.socket.sent.any!(frame =>
+		jsonParse!TestPublicationProbe(frame).type == "task_updated"
+			&& !jsonParse!TaskUpdatedMessage(frame).task.isProcessing));
+	assert(testOutboxReturns(fixture.socket.sent).length == 1);
 }
 
 @("Verifier: End preserves an accepted delivery during an observed turn")
@@ -1298,13 +1302,12 @@ EOS");
 	fixture.send(request);
 
 	assert(fixture.base.socket.sent.length == 1, toJson(fixture.base.socket.sent));
-	auto rejection = jsonParse!BrowserSubmissionRejectedEvent(fixture.base.socket.sent[0]);
-	assert(rejection.type == "cydo/submission_rejected", fixture.base.socket.sent[0]);
+	auto rejection = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
+	assert(rejection.type == "task_write_result" && rejection.tid == -1, fixture.base.socket.sent[0]);
 	assert(rejection.correlation_id == request.correlation_id);
-	assert(rejection.kind == BrowserSubmissionRejectionKind.validation);
 	assert(rejection.error_field == "model_class");
-	assert(rejection.reason.canFind("Pool member 'target':") && rejection.reason.canFind("missing_model"),
-		rejection.reason);
+	assert(rejection.error.canFind("Pool member 'target':") && rejection.error.canFind("missing_model"),
+		rejection.error);
 	assert(app.persistence.loadTasks() == before);
 }
 
@@ -1419,11 +1422,10 @@ EOS");
 	fixture.send(request);
 	assert(app.persistence.loadTasks().length == 1);
 	assert(fixture.base.socket.sent.length == 1);
-	auto rejection = jsonParse!BrowserSubmissionRejectedEvent(fixture.base.socket.sent[0]);
+	auto rejection = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
 	assert(rejection.correlation_id == request.correlation_id);
-	assert(rejection.kind == BrowserSubmissionRejectionKind.validation);
 	assert(rejection.error_field == "model_class");
-	assert(rejection.reason.canFind("Pool member 'target': Invalid effort 'invalid-effort'"), rejection.reason);
+	assert(rejection.error.canFind("Pool member 'target': Invalid effort 'invalid-effort'"), rejection.error);
 
 	fixture.task.agentSessionId = null;
 	fixture.task.status = TaskStatus.pending;
@@ -1620,10 +1622,10 @@ unittest
 @("A first harness message records a failed launch when the concrete agent was removed")
 unittest { testRemovedAgentFirstMessage(false); }
 
-@("A first browser message records a failed launch and rejects the submission when the agent was removed")
+@("Sealing a first message refuses a removed agent before launch")
 unittest { testRemovedAgentFirstMessage(true); }
 
-@("A browser send to a stopped bound task records a failed launch when the agent was removed")
+@("Sealing to a stopped bound task refuses a removed agent before launch")
 unittest { testRemovedAgentFirstMessage(true, true); }
 
 @("Compaction reports a skipped reminder when native history names a pool")
@@ -1690,30 +1692,26 @@ unittest
 	task.firstSubmissionAccepted = false;
 	task.launch.nativeHistoryProfile.root = scratch.path;
 
-	auto first = testBrowserSubmission(fixture.tid, "hold the first receipt",
+	auto first = testSealDraft(app, fixture.tid, "hold the first receipt",
 		"00000000-0000-4000-8000-000000000079");
-	app.handleUserMessage(fixture.socket, first);
+	app.handleWsMessage(fixture.socket, toJson(first));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && !task.firstSubmissionAccepted);
 	assert(app.taskAlive(fixture.tid));
 
 	app.runtimeState.testConfig.agents.remove("test");
-	auto second = testBrowserSubmission(fixture.tid, "send before the first receipt",
+	auto second = testSealDraft(app, fixture.tid, "send before the first receipt",
 		"00000000-0000-4000-8000-00000000007a");
-	app.handleUserMessage(fixture.socket, second);
+	app.handleWsMessage(fixture.socket, toJson(second));
 	drainNextTicks();
-	assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	auto receipt = fixture.socket.sent.map!(line => jsonParse!SubmissionRejectionProbe(line))
-		.find!(frame => frame.type == "cydo/submission_rejected").front;
-	assert(receipt.tid == fixture.tid && receipt.correlation_id == second.correlation_id);
-	assert(receipt.reason.canFind("Unknown configured agent: test"));
-	assert(task.history.lastEventContents().canFind("Unknown configured agent: test"));
-	assert(task.status == TaskStatus.active && app.taskAlive(fixture.tid));
-	assert(fixture.session.sendCalls == 1 && !task.firstSubmissionAccepted);
-
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], second, "Unknown configured agent: test");
+	assert(task.outbox.length == 0 && fixture.session.sendCalls == 1);
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
-	assert(task.firstSubmissionAccepted && first.correlation_id in task.recentNonces);
+
+	assert(task.status == TaskStatus.active && app.taskAlive(fixture.tid));
+	assert(fixture.session.sendCalls == 1 && task.firstSubmissionAccepted);
+	assert(task.sending.isNull && task.draft.length == 0);
 }
 
 @("A stopped task keeps its allocated pool member when changing type")
@@ -2085,7 +2083,7 @@ unittest
 	assert(task.archived && !task.archiving && refusals.length == 1);
 }
 
-@("The server rejects unsupported message, undo, and resume commands for Codex children")
+@("The server rejects unsupported seal, undo, and resume commands for Codex children")
 unittest
 {
 	import cydo.agent.drivers.codex : CodexChildRouteFixture;
@@ -2111,12 +2109,10 @@ unittest
 	registerTestWebSocket(app, socket);
 
 	enum nonce = "00000000-0000-4000-8000-000000000093";
-	app.handleWsMessage(socket, toJson(testBrowserSubmission(tid, "hello", nonce)));
+	auto request = testSealDraft(app, tid, "hello", nonce);
+	app.handleWsMessage(socket, toJson(request));
 	assert(socket.sent.length == 1);
-	auto denied = jsonParse!SubmissionRejectionProbe(socket.sent[0]);
-	assert(denied.type == "cydo/submission_rejected" && denied.tid == tid);
-	assert(denied.correlation_id == nonce && denied.kind == "delivery_failed");
-	assert(denied.reason == "This task does not support message");
+	assertTaskWriteResult(socket.sent[0], request, "This task does not support seal_draft");
 
 	foreach (command; ["undo_task", "resume"])
 	{
@@ -2796,7 +2792,7 @@ unittest
 	alias K = TaskRefusal.Kind;
 
 	auto commands = [
-		"message": A.send, "seal_draft": A.send, "interrupt": A.interrupt, "close_stdin": A.stop,
+		"seal_draft": A.send, "interrupt": A.interrupt, "close_stdin": A.stop,
 		"resume": A.resume, "check_condition_wait": A.resume, "fork_task": A.fork, "undo_task": A.undo,
 		"edit_message": A.edit_message, "edit_raw_event": A.edit_raw_event, "unsend_message": A.unsend,
 		"set_draft": A.draft, "remove_draft_images": A.draft,
@@ -3061,8 +3057,6 @@ unittest
 		Nullable!TaskActionDecision gateDecision;
 		app.clientHub.subscribe(fixture.socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 		app.interceptTaskCommand = (string command, Nullable!TaskActionDecision decision) {
-			if (command == "message" && !admission.decide(A.send).admitted)
-				return false;
 			gateDecision = decision;
 			entries ~= command;
 			return command != "fork_task" && command != "undo_task"
@@ -3127,14 +3121,6 @@ unittest
 				{
 					switch (jsonParse!TestPublicationProbe(payload).type)
 					{
-					case "cydo/submission_rejected":
-						auto receipt = jsonParse!SubmissionRejectionProbe(payload);
-						auto kind = decision.refusal.get.kind == K.launch ? "validation" : "delivery_failed";
-						assert(command == "message" && receipt.tid == tid && receipt.reason == reason
-							&& receipt.kind == kind
-							&& receipt.correlation_id == request.correlation_id, context ~ ": " ~ payload);
-						found = true;
-						break;
 					case "error":
 						auto error = jsonParse!ErrorMessage(payload);
 						assert(action != A.send && !correlatedWrite && error.tid == tid
@@ -3153,21 +3139,11 @@ unittest
 					}
 				}
 				assert(found, context ~ ": " ~ text(fixture.socket.sent));
-				if (command == "message" && decision.refusal.get.kind == K.unavailableAgent)
-				{
-					assert((task.status == TaskStatus.failed) == !mapped, context);
-					if (change == Alias.unboundRemoved)
-						assert(task.agentSessionId.length == 0 && submissionRejectionCount(fixture.socket.sent) == 1, context);
-					auto diagnostic = task.history.lastEventContents();
-					assert(diagnostic.canFind(mapped ? "Failed to submit message" : "Failed to resume session")
-						&& diagnostic.canFind(reason), context);
-				}
 			}
 			else
 			{
 				assert(entries == [command], context);
-				if (command != "message")
-					assert(!gateDecision.isNull && gateDecision.get.admitted && gateDecision.get.action == action, context);
+				assert(!gateDecision.isNull && gateDecision.get.admitted && gateDecision.get.action == action, context);
 				if (isEdit)
 				{
 					const message = action == A.edit_message;

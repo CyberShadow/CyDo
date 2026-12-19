@@ -229,8 +229,7 @@ alias allProtocolEnums = _buildProtocolEnumList!(__traits(allMembers, cydo.proto
 // Filter to event structs only.
 private template isAgnosticEventStruct(T)
 {
-	enum isAgnosticEventStruct = isEventStruct!T
-		&& !is(T == BrowserSubmissionDuplicateEvent) && !is(T == BrowserSubmissionRejectedEvent);
+	enum isAgnosticEventStruct = isEventStruct!T;
 }
 
 alias EventStructs = Filter!(isAgnosticEventStruct, allProtocolStructs);
@@ -291,7 +290,7 @@ alias ServerControlMessages = AliasSeq!(
 	TaskSettingsMessage, TaskReloadMessage, FocusHintMessage, TitleUpdateMessage,
 	TaskHistoryStartMessage, TaskHistoryResumeMessage, TaskHistoryEndMessage, WorkspacesListMessage,
 	TaskTypesListMessage, ProjectTaskTypesListMessage, AgentsListMessage,
-	HistoryOperationsMessage, BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent,
+	HistoryOperationsMessage,
 	ErrorMessage, UndoPreviewMessage, UndoResultMessage, SuggestionTraceMessage,
 	AgentDialogMessage,
 	TaskStateMessage, AskUserQuestionClearedMessage, PermissionPromptClearedMessage, AskUserQuestionMessage, AskUserDraftUpdatedMessage, PermissionPromptMessage,

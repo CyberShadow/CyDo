@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { reduceMessage, replaceHistoryBoundary } from "../sessionReducer";
-import { applyTaskControl } from "../taskFrames";
 import { replayReferenceRecorder } from "./replayReferences";
 import { replayInitialState, replayStream } from "./replayStreams";
 
@@ -218,7 +217,7 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
       }
       previousType = event.type;
     }
-    expect(kinds).toEqual(new Set(["event", "boundary", "reject"]));
+    expect(kinds).toEqual(new Set(["event", "boundary"]));
     expect(boundaries).toEqual(
       new Set(["user", "provisional_user", "agent_turn"]),
     );
@@ -374,16 +373,6 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
           expect(state.replacementEvents.get(operation.seq)).toEqual(
             operation.event,
           );
-          break;
-        case "reject":
-          expect(
-            applyTaskControl(state, {
-              type: "cydo/submission_rejected",
-              correlation_id: operation.nonce,
-              kind: "validation",
-              reason: "Invalid submission",
-            }),
-          ).toBe(state);
           break;
       }
       expect(

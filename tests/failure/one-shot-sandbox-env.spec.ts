@@ -176,10 +176,14 @@ test("title generation one-shot receives sandbox env", async ({ backend }) => {
 
   ws.send(
     JSON.stringify({
-      type: "message",
+      type: "seal_draft",
       correlation_id: randomUUID(),
       tid,
-      content: [{ type: "text", text: 'Please reply with "done"' }],
+      base_rev: 0,
+      item_id: randomUUID(),
+      text: 'Please reply with "done"',
+      image_ids: [],
+      composer: "",
     }),
   );
 

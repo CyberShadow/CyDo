@@ -89,7 +89,6 @@ function fixture(
 function seededOperations(driver: "claude" | "codex", seed: number) {
   const operations: HistoryOperation[] = [];
   for (const op of replayStream(driver, seed, { windowed: true })) {
-    if (op.kind !== "event" && op.kind !== "boundary") continue;
     if (op.event.type === "item/started" && op.event.item_id === "turn-4-user")
       break;
     operations.push(op);

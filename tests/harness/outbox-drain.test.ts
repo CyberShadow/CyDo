@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { rmSync, writeFileSync } from "node:fs";
-import type { HarnessClient } from "../../web/src/headless/client";
+import { HarnessClient } from "../../web/src/headless/client";
 import type { TaskState } from "../../web/src/types";
 import type { AgentType } from "../lib/agent";
 import { sendWhileBackendStopped } from "../lib/backend-commands";
@@ -469,6 +469,58 @@ harnessTest(
             frame.reason === "This agent does not support image attachments",
         ),
     );
+  },
+);
+
+// Codex declines image attachments, giving a deterministic outbox return.
+harnessTest(
+  "a headless send rejects when its sealed item returns",
+  {
+    only: ["codex"],
+    because: "Codex declines image attachments",
+  },
+  async ({ client, agentType }) => {
+    const prompt = 'reply with "outbox-rejected-send"';
+    const requests = requestPrompts(agentType, prompt);
+    const tid = await client.createTask(agentType);
+    // Keep the runner's client healthy while the sender observes the rejection.
+    const sender = new HarnessClient();
+    try {
+      await sender.waitForTaskList();
+      const data =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==";
+      const { image } = await sender.uploadDraftImage(
+        tid,
+        crypto.randomUUID(),
+        "photo.png",
+        "image/png",
+        Uint8Array.from(Buffer.from(data, "base64")),
+      );
+      await sender.waitFor("uploaded image in the composer", () =>
+        sender.tasks
+          .get(tid)
+          ?.serverDraftImages.images.some(({ id }) => id === image.id) ?? false,
+      );
+      const cursor = sender.frames.length;
+      sender.sendMessage(tid, prompt, [{ type: "draft_image", id: image.id }]);
+      // Without fast rejection this wait resolves on the return itself.
+      await assert.rejects(
+        sender.waitFor("the sent item returns", () =>
+          sender.frames.slice(cursor).some(
+            (frame) =>
+              "type" in frame &&
+              frame.type === "draft_updated" &&
+              frame.tid === tid &&
+              frame.op === "return" &&
+              frame.prefix === prompt,
+          ),
+        ),
+        /This agent does not support image attachments/,
+      );
+    } finally {
+      sender.close();
+    }
+    assert.deepEqual(requests(), []);
   },
 );
 

@@ -2,7 +2,11 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView } from "../../web/src/headless/render";
-import { harnessTest } from "../lib/harness";
+import {
+  expectSealedPromptReturn,
+  harnessTest,
+  sealTaskMessage,
+} from "../lib/harness";
 
 const profile = "/tmp/cydo-claude-startup-failure-profile";
 
@@ -30,7 +34,9 @@ harnessTest(
 
     const prompt = "Reply with ready";
     const tid = await client.createTask(agentType);
-    client.sendMessage(tid, prompt);
+    const cursor = client.frames.length;
+    sealTaskMessage(client, tid, prompt);
+    await expectSealedPromptReturn(client, tid, cursor, prompt);
     await client.waitFor("Claude startup failure returns the draft", () => {
       const task = client.tasks.get(tid);
       return (

@@ -2858,10 +2858,10 @@ describe("submission acknowledgement routing", () => {
     await omitCurrentProject();
     await act(() => {
       connection.onControlMessage?.({
-        type: "cydo/submission_rejected",
+        type: "task_write_result",
+        tid: -1,
         correlation_id: correlationId,
-        kind: "validation",
-        reason:
+        error:
           "Tasks cannot be started for projects outside their configured workspace.",
       });
       vi.runOnlyPendingTimers();
@@ -6410,10 +6410,10 @@ describe("submission acknowledgement routing", () => {
       const connection = testState.connection!;
       await act(() => {
         connection.onControlMessage?.({
-          type: "cydo/submission_rejected",
+          type: "task_write_result",
+          tid: -1,
           correlation_id: correlationId,
-          kind: "validation",
-          reason,
+          error: reason,
         });
       });
       const result = await renderManager();

@@ -1,3 +1,4 @@
+import { recordStoredSubmission } from "./storedSubmissions";
 import {
   taskListEntry,
   taskCreatedMessage,
@@ -1575,19 +1576,10 @@ it.each(submissionIdentityCases(browserNonce))(
         expectedNativeUuid: browserNonce,
       });
     }
-    const reject = () =>
-      applyTaskControl(task, {
-        type: "cydo/submission_rejected",
-        tid,
-        correlation_id: browserNonce,
-        kind: "session_ended",
-        reason: "Rejected",
-      });
-    if (settles) {
-      expect(reject).toThrow(/rejection matches stored user row/);
-    } else {
-      expect(reject()).toBe(task);
-    }
+    const root = task.storedSubmissions;
+    expect(recordStoredSubmission(root, browserNonce, "echo") === root).toBe(
+      settles,
+    );
   },
 );
 

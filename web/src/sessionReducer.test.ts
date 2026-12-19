@@ -12,11 +12,7 @@ import {
 } from "./sessionReducer";
 import { makeTaskState, type TaskState } from "./types";
 import { deriveBandStatus } from "./components/StatusBand";
-import {
-  reduceTaskEvent,
-  applyTaskControl,
-  reduceUnconfirmedUserMessage,
-} from "./taskFrames";
+import { reduceTaskEvent, reduceUnconfirmedUserMessage } from "./taskFrames";
 import { toolInputView } from "./components/ToolCall";
 import {
   applyPatchCompetingAliases,
@@ -1629,34 +1625,6 @@ describe("user echo meta kinds", () => {
 
     expect(next.messages).toHaveLength(1);
     expect(next.messages[0]?.metaKinds).toBeUndefined();
-  });
-});
-
-describe("submission rejection", () => {
-  const rejection = {
-    type: "cydo/submission_rejected",
-    correlation_id: "rejected-nonce",
-    kind: "validation",
-    reason: "Invalid submission",
-  } as const;
-
-  it("throws if the rejected nonce belongs to a stored user row", () => {
-    const task = reduceTaskEvent(
-      makeState(),
-      {
-        type: "item/started",
-        item_type: "user_message",
-        item_id: "confirmed",
-        browser_nonce: rejection.correlation_id,
-        text: "Stored prompt",
-      },
-      undefined,
-      undefined,
-      { base: null },
-    );
-    expect(() => applyTaskControl(task, rejection)).toThrow(
-      "Submission rejection matches stored user row",
-    );
   });
 });
 

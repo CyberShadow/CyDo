@@ -96,7 +96,7 @@ import cydo.protocol : TaskStateMessage;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskListEntry, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
@@ -259,46 +259,36 @@ unittest
 	assert(app.injectAgentNameIntoSessionInit(translated, "other-agent") is translated);
 }
 
+@("Native undo returns sealed sends and refuses internal delivery")
 unittest
 {
-	import ae.net.asockets : ConnectionState;
-	import ae.utils.array : as;
 	import std.algorithm : canFind;
 
-	enum tid = 91;
-	auto configScratch = TestDir("a");
-	auto app = new App(configScratch.path);
-	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: (int id) => id in app.tasks,
-	));
-	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
-		taskAgent: &app.taskAgent));
-	app.tasks[tid] = TaskData(tid, "local", "/tmp");
-	app.tasks[tid].taskType = "implement";
-	app.tasks[tid].processQueue = new TaskProcessQueue(
-		(ProcessState state) => resolve(state), ProcessState.Alive);
-	auto ws = new TestWebSocket;
-	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
-	registerTestWebSocket(app, ws);
-	app.clientHub.subscribe(ws, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
-
-	auto target = new GatedSubmissionSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(app, target);
+	auto scratch = TestDir("undo-seal");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto ws = fixture.socket;
+	auto target = fixture.session;
 	app.tasks[tid].beginConfirmedNativeUndo((int) {});
 
-	// The entry guard precedes idle-start/active-steer work. It rejects both
-	// paths to the task's subscribers without materializing a message.
-	app.handleUserMessage(ws, WsMessage(type: "message", tid: tid,
-		correlation_id: "00000000-0000-4000-8000-000000000020"));
+	// The outbox returns seals refused by native undo, whether idle or during a turn.
+	import cydo.foundation.testing : drainNextTicks;
+	auto first = testSealDraft(app, tid, "idle send", "00000000-0000-4000-8000-000000000020");
+	app.handleWsMessage(ws, toJson(first));
+	drainNextTicks();
 	app.tasks[tid].turns.observeTurn();
-	app.handleUserMessage(ws, WsMessage(type: "message", tid: tid,
-		correlation_id: "00000000-0000-4000-8000-000000000020"));
-	assert(ws.sent.length == 4);
-	foreach (index; [0, 2])
-		assert(jsonParse!ErrorMessage(ws.sent[index]).message.canFind("in progress"));
+	auto second = testSealDraft(app, tid, "active send", "00000000-0000-4000-8000-000000000021");
+	app.handleWsMessage(ws, toJson(second));
+	drainNextTicks();
+	auto returns = testOutboxReturns(ws.sent);
+	assert(returns.length == 2);
+	foreach (update; returns)
+		assert(update.reason.canFind("in progress"));
 
 	// The delivery funnel also reports undo refusal to internal callers.
-	import cydo.foundation.testing : drainNextTicks;
+	const beforeFunnel = ws.sent.length;
 
 	string[] funnelRefusals;
 	foreach (text; ["internal", "queued before undo"])
@@ -311,19 +301,15 @@ unittest
 	assert(funnelRefusals.length == 2 && funnelRefusals[0].canFind("not sent")
 		&& funnelRefusals[1].canFind("not sent"),
 		"Refused funnel delivery must report native rejection");
-	assert(ws.sent.length == 4, "Funnel refusal must not emit a socket error");
+	assert(ws.sent.length == beforeFunnel, "Funnel refusal must not emit a socket error");
 
 	app.tasks[tid].markNativeUndoUnverified((int) {});
-	app.handleUserMessage(ws, WsMessage(type: "message", tid: tid,
-		correlation_id: "00000000-0000-4000-8000-000000000001"));
-	assert(ws.sent.length == 6);
-	auto error = jsonParse!ErrorMessage(ws.sent[$ - 2]);
-	assert(error.message.canFind("may already have changed or lost history")
-		&& error.message.canFind("blocked only in this running CyDo process"));
-	auto receipt = jsonParse!SubmissionRejectionProbe(ws.sent[$ - 1]);
-	assert(receipt.type == "cydo/submission_rejected"
-		&& receipt.correlation_id == "00000000-0000-4000-8000-000000000001"
-		&& receipt.tid == tid && receipt.kind == "native_undo_refused");
+	auto third = testSealDraft(app, tid, "unverified send", "00000000-0000-4000-8000-000000000001");
+	app.handleWsMessage(ws, toJson(third));
+	drainNextTicks();
+	returns = testOutboxReturns(ws.sent[beforeFunnel .. $]);
+	assert(returns.length == 1 && returns[0].reason.canFind("may already have changed or lost history")
+		&& returns[0].reason.canFind("blocked only in this running CyDo process"));
 }
 
 @("Shutdown keeps MCP and tool calls open until a runner session exits")
@@ -553,7 +539,7 @@ private void checkCopilotColdReaderOnShutdown(App app, TaskSessionRunner runner,
 	import std.exception : errnoEnforce;
 	import std.file : readText;
 	import std.string : toStringz;
-	import cydo.agent.drivers.copilot : CopilotSession;
+	import cydo.agent.drivers.copilot : CopilotSession, copilotFirstPromptReplyForTest;
 	import cydo.foundation.testing : HangGuard;
 	import cydo.protocol : translatedEventHead;
 
@@ -717,7 +703,7 @@ JS");
 
 	const expectsId = scenario == CopilotShutdownCase.persistedPrompt || scenario == CopilotShutdownCase.replyRace;
 	const readerObserved = startupFault ? "reader spawned" : "reader pending";
-	bool accepted;
+	bool rejected;
 	string nativeId;
 	string[] order;
 	observe = (TranslatedEvent event) {
@@ -748,11 +734,19 @@ JS");
 		guard.cancel();
 	};
 	poll = setInterval({
+		if (!app.shuttingDown)
+		{
+			if (copilotFirstPromptReplyForTest(session) != "written")
+				return;
+			assert(!rejected && liveAgentProcesses().length == 1 && task.agentSessionId.length == 0);
+			app.shutdown();
+			return;
+		}
 		if (!exists(startupFault ? readerReady : readerRequest))
 			return;
 		poll.cancel();
 		readerPid = readText(readerReady).to!int;
-		assert(accepted && app.shuttingDown && liveAgentProcesses().length == 1);
+		assert(liveAgentProcesses().length == 1);
 		assert(kill(readerPid, 0) == 0);
 		assert(task.agentSessionId.length == 0 && app.persistence.loadTasks()[0].agentSessionId.length == 0);
 		assert(runner.sessionForTask(tid) !is null && mcp.closes == 0);
@@ -765,15 +759,15 @@ JS");
 			write(release, "");
 	}, 10.msecs);
 
-	session.sendWithReceiptDecision([ContentBlock("text", "first prompt")], "nonce", false, () => cast(Exception) null)
-		.then((AgentSubmissionReceipt receipt) {
-			assert(receipt == AgentSubmissionReceipt.appServerAccepted);
-			accepted = true;
-			assert(liveAgentProcesses().length == 1 && task.agentSessionId.length == 0);
-			app.shutdown();
-		}, (Exception error) { assert(guard.fired(), error.msg); }).ignoreResult();
+	session.sendMessage([ContentBlock("text", "first prompt")], "nonce")
+		.then((AgentSubmissionReceipt) { assert(false, "Fixture never sends a live echo"); },
+			(Exception error) {
+				assert(app.shuttingDown || guard.fired(), error.msg);
+				rejected = true;
+			}).ignoreResult();
 	socketManager.loop();
 	guard.assertNotFired();
+	assert(rejected);
 	assert(!startupFault || (exists(executable ~ ".fault-entered") && !exists(release)));
 	assert(order == (expectsId ? [readerObserved, "ID write", "MCP close"]
 		: [readerObserved, "MCP close"]) && mcp.closes == 1);
@@ -792,84 +786,6 @@ unittest
 		socketManager.loop();
 		assert(error !is null && error.msg == "agent spawn during shutdown");
 	});
-}
-
-@("Shutdown rejects queued browser submissions before disconnecting their sender")
-unittest
-{
-	import cydo.agent.process : withAgentProcessRegistryForTest;
-
-	foreach (scenario; ["send", "send behind Dead", "atomic create"])
-	{
-		withAgentProcessRegistryForTest({
-			auto projectScratch = TestDir("a");
-			auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-			scope (exit)
-				fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-			auto app = fixture.app;
-			auto task = fixture.tid in app.tasks;
-			app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
-				getTask: (int tid) => tid in app.tasks,
-				snapshotTaskIds: () => app.tasks.keys,
-			));
-			app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
-				getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
-			));
-			auto exited = new Promise!ProcessState;
-			if (scenario == "send behind Dead")
-			{
-				task.processQueue = new TaskProcessQueue(
-					(ProcessState goal) => goal == ProcessState.Dead ? exited : resolve(goal),
-					ProcessState.Alive);
-				task.processQueue.requestDead().ignoreResult();
-			}
-
-			enum nonce = "00000000-0000-4000-8000-000000000114";
-			if (scenario == "atomic create")
-			{
-				auto workspaceRoot = canonicalProjectPath(tempDir());
-				app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot)];
-				app.runtimeState.testConfig.agents["claude"] = app.runtimeState.testConfig.agents["test"];
-				app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
-					workspaces: () => app.config.workspaces,
-					taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
-				));
-				app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
-					systemKeyword: () => app.config.system_keyword,
-				));
-				app.taskLifecycle = TaskLifecycle(
-					getTask: (int tid) => tid in app.tasks,
-					persistStatus: &app.persistence.setLifecycleStatus,
-					publishSnapshot: &app.taskList.broadcastTaskUpdate,
-				);
-				app.taskCreation.createTask(fixture.socket, WsMessage(type: "create_task",
-					workspace: "local", project_path: workspaceRoot, agent_name: "claude", entry_point: "blank",
-					content: JSONFragment(toJson([ContentBlock("text", "Queued first message")])),
-					correlation_id: nonce));
-				auto created = jsonParse!TaskCreatedMessage(fixture.socket.sent[0]);
-				assert(created.type == "task_created" && created.agent_name == "claude", fixture.socket.sent[0]);
-				task = created.tid in app.tasks;
-			}
-			else
-				app.handleWsMessage(fixture.socket, toJson(
-					testBrowserSubmission(fixture.tid, "Queued message", nonce)));
-			assert(task.processQueue.alivePending && fixture.session.sendCalls == 0);
-			app.shutdown();
-
-			assert(fixture.socket.state == ConnectionState.disconnected);
-			assert(submissionRejectionCount(fixture.socket.sent) == 1);
-			auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
-			assert(receipt.type == "cydo/submission_rejected"
-				&& receipt.correlation_id == nonce && receipt.tid == task.tid
-				&& receipt.reason == "Shutting down");
-			assert(nonce !in task.inFlightUiNonceLineage);
-			if (scenario == "send behind Dead")
-				exited.fulfill(ProcessState.Dead);
-			socketManager.loop();
-			assert(submissionRejectionCount(fixture.socket.sent) == 1);
-			assert(fixture.session.sendCalls == 0);
-		});
-	}
 }
 
 @("A Copilot SDK with a lost transport keeps MCP open until it exits")

@@ -94,7 +94,7 @@ import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskInputState, TaskStatus, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
@@ -496,19 +496,16 @@ unittest // A deferred first submission uses the override after its type and ent
 	assert(rendered is blocks && metadata is null);
 	task.overrides.prompt_template = "{{ default }}";
 	app.handleWsMessage(fixture.socket,
-		toJson(testBrowserSubmission(fixture.tid, "first request", "10000000-0000-4000-8000-000000000212")));
+		toJson(testSealDraft(app, fixture.tid, "first request", "10000000-0000-4000-8000-000000000212")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 0 && task.description.length == 0);
-	assert("10000000-0000-4000-8000-000000000212" !in task.inFlightUiNonceLineage);
-	auto receipt = fixture.socket.sent[$ - 1];
-	assert(receipt.canFind(`"type":"cydo/submission_rejected"`)
-		&& receipt.canFind("10000000-0000-4000-8000-000000000212")
-		&& receipt.canFind("nothing further down the prompt search path"));
+	assert(task.sending.isNull && task.draft == "first request");
+	auto returns = testOutboxReturns(fixture.socket.sent);
+	assert(returns.length == 1 && returns[0].reason.canFind("nothing further down the prompt search path"));
 
 	task.overrides.prompt_template = "Override instruction for {{ task_description }}";
 
-	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserSubmission(fixture.tid, "first request", "10000000-0000-4000-8000-000000000213"));
+	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid, "first request", "10000000-0000-4000-8000-000000000213")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1);
 	assert(extractContentText(fixture.session.contents[0]).canFind(
@@ -688,7 +685,8 @@ unittest
 		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto task = &fixture.app.tasks[fixture.tid];
 		task.agentSessionId = "resume";
-		fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, null);
+		fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, null, false,
+			TaskSessionRunnerHost(taskStopRequested: &fixture.app.outbox.stopRequested));
 		fixture.app.taskLifecycle = TaskLifecycle(
 			getTask: (int tid) => tid in fixture.app.tasks,
 			persistStatus: &fixture.app.persistence.setLifecycleStatus,
@@ -700,17 +698,22 @@ unittest
 		auto request = WsMessage(type: "resume", tid: fixture.tid, correlation_id: "resume");
 		auto status = task.status;
 		if (manualRecovery)
+		{
 			fixture.app.sessionSteering.resumeTask(fixture.socket, request);
+			task.processQueue.requestDead().ignoreResult();
+		}
 		else
-			fixture.app.handleUserMessage(fixture.socket,
-				testBrowserSubmission(fixture.tid, "superseded message", "00000000-0000-4000-8000-000000000113"));
-		task.processQueue.requestDead().ignoreResult();
+		{
+			fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid, "superseded message", "00000000-0000-4000-8000-000000000113")));
+			fixture.app.taskSessionRunner.requestTaskEnd(fixture.tid);
+		}
 		drainNextTicks();
-		assert(task.status == status && task.history.length == 0 && fixture.session.sendCalls == 0);
-		assert(task.inFlightUiNonceLineage.length == 0);
-		assert(submissionRejectionCount(fixture.socket.sent) == (manualRecovery ? 0 : 1));
+		assert(task.status == status && fixture.session.sendCalls == 0);
+		assert(task.sending.isNull);
 		if (manualRecovery)
 			assertTaskWriteResult(fixture.socket.sent[$ - 1], request, "superseded by a later end of the session");
+		else
+			assert(task.draft == "superseded message");
 	}
 }
 
@@ -1563,19 +1566,19 @@ unittest
 
 	app.tasks[tid].agentName = "test";
 	enum nonce = "00000000-0000-4000-8000-000000000020";
-	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "message", tid: tid,
-		correlation_id: nonce, content: JSONFragment(toJson([ContentBlock("text", "prompt")])))));
-	assert(session.sendCalls == 0 && app.tasks[tid].browserSubmissionInFlight);
-	app.handleWsMessage(fixture.socket, toJson(request));
-	assert(session.requests.length == 0 && fixture.socket.sent.length == 1);
-	assertTaskWriteResult(fixture.socket.sent[0], request, betweenTurnsRejection);
-	assert(jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]).error_field == "model_class");
-
+	app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, tid, "prompt", nonce)));
 	drainNextTicks();
-	assert(session.sendCalls == 1 && app.tasks[tid].overrides == TaskOverrides.init);
+	assert(session.sendCalls == 1 && app.tasks[tid].sending.get.id == nonce);
+	auto before = fixture.socket.sent.length;
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assert(session.requests.length == 0 && fixture.socket.sent.length == before + 1);
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], request, betweenTurnsRejection);
+	assert(jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]).error_field == "model_class");
+	assert(app.tasks[tid].overrides == TaskOverrides.init);
+
 	session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
-	assert(!app.tasks[tid].browserSubmissionInFlight);
+	assert(app.tasks[tid].sending.isNull);
 	app.handleWsMessage(fixture.socket, toJson(request));
 	assert(session.requests.length == 1);
 	session.gate.fulfill();

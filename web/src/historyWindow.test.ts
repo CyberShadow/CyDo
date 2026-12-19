@@ -18,7 +18,6 @@ type Driver = Parameters<typeof replayStream>[0];
 function historyFixture(driver: Driver, seed: number) {
   const operations: HistoryOperation[] = [];
   for (const op of replayStream(driver, seed, { windowed: true })) {
-    if (op.kind !== "event" && op.kind !== "boundary") continue;
     if (op.event.type === "item/started" && op.event.item_id === "turn-3-user")
       break;
     operations.push(op);

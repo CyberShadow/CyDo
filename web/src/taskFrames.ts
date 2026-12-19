@@ -33,10 +33,7 @@ import {
   reduceMessageIn,
   replaceHistoryBoundaryIn,
 } from "./sessionReducer";
-import {
-  hasStoredSubmission,
-  recordStoredSubmission,
-} from "./storedSubmissions";
+import { recordStoredSubmission } from "./storedSubmissions";
 import { browserSubmissionNonce } from "./userText";
 import { WriteBatch } from "./writeBatch";
 import {
@@ -77,8 +74,6 @@ export const controlDisposition = {
   permission_draft_updated: "task",
   permission_prompt_timeout_cancelled: "task",
   task_deleted: "task",
-  "cydo/submission_rejected": "task",
-  "cydo/submission_duplicate": "task",
   server_status: "global", // Sets dev mode and checks the frontend build ID.
   focus_hint: "navigation", // Changes the active browser route.
   workspaces_list: "global", // Populates the workspace picker.
@@ -482,16 +477,6 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         },
         msg.history_operations,
       );
-    }
-    case "cydo/submission_duplicate":
-      return task;
-    case "cydo/submission_rejected": {
-      const nonce = msg.correlation_id;
-      if (hasStoredSubmission(task.storedSubmissions, nonce))
-        throw new Error(
-          `Submission rejection matches stored user row for nonce ${nonce}`,
-        );
-      return task;
     }
     case "undo_preview": {
       if (

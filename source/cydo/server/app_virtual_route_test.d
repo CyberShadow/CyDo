@@ -19,15 +19,14 @@ import cydo.domain.tasks.model : HistoryReplayDelivery, PendingPermission, Proce
 	permissionPromptMessage;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks;
-import cydo.protocol : BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+import cydo.protocol : ContentBlock, DraftUpdatedMessage, TaskWriteResultMessage,
 	HistoryOperations, ItemStartedEvent, PermissionAllow, PermissionDeny, PermissionPromptClearedMessage, PermissionPromptMessage, PoolStrategy, RequestHistory, SequencedUserReceipt,
 	TaskCapabilities, TaskDiagnosticEvent,
 	TaskEventSeqEnvelope, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskReloadMessage, TaskResourceKind,
 	TaskStateMessage, TaskStatus, TranslatedEvent, UserMessageConsumedEvent, WsMessage;
 import cydo.runtime.config : AgentDriver, AgentPoolConfig, PoolSpec;
 import cydo.runtime.launch.types : NativeHistoryProfile;
-import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionSession, TestPublicationProbe,
-	testBrowserSubmission;
+import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionSession, TestPublicationProbe;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskSessionRunnerHost, makeTestTaskSessionRunner;
 import cydo.workflow.tools.backend : WorkflowToolsHost, makeTestWorkflowToolsBackend;
@@ -275,7 +274,7 @@ private final class VirtualRouteHistoryFixture
 	{
 		const gen = task.history.deliveryGeneration;
 		base.app.clientHub.recordHistoryDelivery(base.socket, task.tid,
-			HistoryReplayDelivery(gen, 0, task.history.lineage));
+			HistoryReplayDelivery(gen, 0));
 		base.app.clientHub.subscribe(base.socket, task.tid, Nullable!HistoryOperations.init, gen);
 	}
 
@@ -296,11 +295,10 @@ private final class VirtualRouteHistoryFixture
 
 	void submit(string draftImageId = null, string correlation = nonce)
 	{
-		auto message = testBrowserSubmission(task.tid, prompt, correlation);
-		if (draftImageId.length)
-			message.content = JSONFragment(toJson([ContentBlock("text", prompt),
-				ContentBlock(type: "draft_image", id: draftImageId)]));
-		base.app.handleWsMessage(base.socket, toJson(message));
+		base.app.handleWsMessage(base.socket, toJson(WsMessage(
+			type: "seal_draft", tid: task.tid, base_rev: Nullable!long(task.draftRev),
+			item_id: correlation, text: prompt, correlation_id: correlation,
+			image_ids: draftImageId.length ? [draftImageId] : null)));
 		drainNextTicks();
 	}
 
@@ -369,8 +367,14 @@ private final class VirtualRouteHistoryFixture
 	void appendReceipt()
 	{
 		pipeline.appendUnconfirmedUserMessage(task.tid, [ContentBlock("text", prompt)],
-			null, null, nonce, null, nonce, true, base.socket);
+			null, null, nonce, null, nonce, true);
 		assert(reads.length == 1 && !task.history.isLoaded && frames.length == 0);
+	}
+
+	DraftUpdatedMessage[] returns()
+	{
+		return publications("draft_updated").map!(frame => jsonParse!DraftUpdatedMessage(frame))
+			.filter!(update => update.op.json == `"return"`).array;
 	}
 
 	@property string[] frames()
@@ -449,7 +453,7 @@ unittest
 	const publications = f.frames.length;
 	drainNextTicks();
 	assert(f.frames.length == publications);
-	assert(f.publications("cydo/submission_rejected").length == 0);
+	assert(f.returns.length == 0);
 }
 
 @("A route echo excludes its durable turn after a reset between report and delivery")
@@ -466,9 +470,8 @@ unittest
 	f.route.reportLiveTurn(turn);
 	f.beginReload();
 	f.requestReload();
-	assert(f.nonce in f.task.inFlightUiNonceLineage);
+	assert(f.task.sending.get.id == f.nonce);
 	f.route.emitReportedEcho(f.prompt, f.nonce);
-	assert(f.nonce !in f.task.inFlightUiNonceLineage);
 	drainNextTicks();
 	f.completeAnnouncedReload(turn);
 
@@ -538,7 +541,7 @@ unittest
 	assert(jsonParse!SequencedUserReceipt(f.historyFrames[2]).base.json == "1");
 }
 
-@("Concurrent route submissions settle in echo order without delaying intervening output")
+@("Queued route submissions settle in seal order without delaying intervening output")
 unittest
 {
 	auto scratch = TestDir("vr");
@@ -546,40 +549,24 @@ unittest
 	scope (exit) f.close();
 	f.loadForSend();
 	enum second = "00000000-0000-4000-8000-000000000002";
-	enum third = "00000000-0000-4000-8000-000000000003";
 	f.submit();
 	f.submit(null, second);
-	f.submit(null, third);
-	f.submit(null, second);
-	assert(f.route.sendCalls == 3);
+	assert(f.route.sendCalls == 1 && f.task.outbox.length == 1);
 
-	f.route.reject(0, "native send refused");
-	f.route.accept(2, AgentSubmissionReceipt.appServerAccepted);
-	f.route.acceptAndEcho(1, "second-user", "second-turn");
+	f.route.acceptAndEcho(0);
 	f.route.emitAssistant();
-	f.route.emitEcho(f.prompt, third, "third-user", "third-turn");
-	assert(f.historyFrames.length == 5);
+	drainNextTicks();
+	assert(f.route.sendCalls == 2);
+	f.route.acceptAndEcho(1, "second-user", "second-turn");
 	drainNextTicks();
 
 	auto frames = f.historyFrames;
-	assert(frames.length == 5 && f.task.inFlightUiNonceLineage.length == 0);
-	f.assertReceipt(frames[0], 0, second);
-	f.assertEcho(frames[1], 1, 0, second);
+	assert(frames.length == 5 && f.task.sending.isNull);
+	f.assertReceipt(frames[0], 0);
+	f.assertEcho(frames[1], 1, 0);
 	assert(f.itemAt(frames[2], 2).text == "native reply");
-	f.assertReceipt(frames[3], 3, third);
-	f.assertEcho(frames[4], 4, 3, third);
-	auto rejected = f.publications("cydo/submission_rejected");
-	assert(rejected.length == 1);
-	auto rejection = jsonParse!BrowserSubmissionRejectedEvent(rejected[0]);
-	assert(rejection.kind == BrowserSubmissionRejectionKind.delivery_failed && rejection.correlation_id == f.nonce);
-
-	f.submit();
-	assert(f.route.sendCalls == 4);
-	f.route.acceptAndEcho(3, "retried-user", "retried-turn");
-	drainNextTicks();
-	assert(f.historyFrames.length == 7 && f.task.inFlightUiNonceLineage.length == 0);
-	f.assertReceipt(f.historyFrames[5], 5);
-	f.assertEcho(f.historyFrames[6], 6, 5);
+	f.assertReceipt(frames[3], 3, second);
+	f.assertEcho(frames[4], 4, 3, second);
 }
 
 @("Deleting the task permits reusing its receipt key after native settlement")
@@ -605,7 +592,7 @@ unittest
 		drainNextTicks();
 
 		assert(f.historyFrames == historyBeforeDeletion);
-		assert(f.publications("cydo/submission_rejected").length == 0);
+		assert(f.returns.length == 0);
 		if (echo)
 		{
 			f.assertReceipt(f.historyFrames[0], 0);
@@ -639,7 +626,7 @@ unittest
 	f.route.reject(0, "rejected after echo");
 	auto failure = collectException(drainNextTicks());
 	assert(failure !is null && failure.msg == "A rejected route submission already echoed");
-	assert(f.publications("cydo/submission_rejected").length == 0);
+	assert(f.returns.length == 0);
 }
 
 @("A deferred resource receipt follows the loaded history prefix")
@@ -840,15 +827,13 @@ unittest
 		assert(!published.send && !published.draft && !published.respond);
 
 		const start = f.base.socket.sent.length;
-		app.handleWsMessage(f.base.socket, toJson(testBrowserSubmission(f.task.tid, f.prompt, f.nonce)));
-		drainNextTicks();
+		f.submit();
 		auto rejected = f.base.socket.sent[start .. $]
-			.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "cydo/submission_rejected")
-			.map!(frame => jsonParse!BrowserSubmissionRejectedEvent(frame)).array;
-		assert(rejected.length == 1);
-		assert(rejected[0].tid == f.task.tid && rejected[0].correlation_id == f.nonce
-			&& rejected[0].kind == BrowserSubmissionRejectionKind.delivery_failed);
-		assert(f.route.sendCalls == 0 && f.ownerSession.sendCalls == 0);
+			.find!(frame => jsonParse!TestPublicationProbe(frame).type == "task_write_result");
+		assert(rejected.length > 0);
+		auto result = jsonParse!TaskWriteResultMessage(rejected[0]);
+		assert(result.error.canFind("does not support seal_draft"));
+		assert(f.route.sendCalls == 0);
 	}
 }
 
@@ -1073,18 +1058,12 @@ unittest
 	assert(f.historyFrames.length == 2);
 	f.assertReceipt(f.historyFrames[0], 0);
 	f.assertEcho(f.historyFrames[1], 1, 0);
-	assert(f.nonce !in f.task.inFlightUiNonceLineage);
+	assert(f.task.sending.isNull);
 	assert(f.task.status == childStatus && f.task.title == "Existing child title");
 	assert(f.task.needsAttention && !f.task.firstSubmissionAccepted && f.task.turns.quiescent);
 	assert(f.ownerSession.sendCalls == 0 && ownerQueueChanges == 0 && !owner.processQueue.alivePending);
 	assert(owner.status == ownerStatus && owner.turns.quiescent);
 
-	f.submit();
-	auto duplicates = f.publications("cydo/submission_duplicate");
-	assert(duplicates.length == 1 && f.route.sendCalls == 1 && f.historyFrames.length == 2);
-	auto duplicate = jsonParse!BrowserSubmissionDuplicateEvent(duplicates[0]);
-	assert(duplicate.tid == f.task.tid && duplicate.browser_nonce == f.nonce
-		&& duplicate.correlation_id == f.nonce);
 }
 
 @("A sealed browser message is delivered through the writable virtual route")
@@ -1111,7 +1090,7 @@ unittest
 	assert(f.task.sending.isNull && f.task.outbox.length == 0);
 }
 
-@("Accepting a virtual browser send clears its draft and removes its submitted draft image")
+@("Sealing clears a virtual draft and accepting consumes its image")
 unittest
 {
 	auto scratch = TestDir("vr");
@@ -1125,7 +1104,7 @@ unittest
 	f.task.draft = f.prompt;
 
 	f.submit(imageId);
-	assert(f.route.sendCalls == 1 && f.task.draft == f.prompt && f.task.draftImages.length == 1);
+	assert(f.route.sendCalls == 1 && f.task.draft.length == 0 && f.task.draftImages.length == 0);
 	f.route.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
 	assert(f.task.draft.length == 0 && f.task.draftImages.length == 0);
@@ -1146,26 +1125,22 @@ unittest
 	app.handleWsMessage(f.base.socket, toJson(WsMessage(type: "set_draft", tid: tid,
 		base_rev: Nullable!long(f.task.draftRev), content: JSONFragment(toJson(f.prompt)))));
 	f.base.uploadTestDraftPng(tid, imageId);
-	auto image = app.persistence.loadComposerImage(tid, imageId).get;
+	auto image = app.persistence.loadDraftImage(tid, imageId).get;
 	assert(f.task.draft == f.prompt && f.task.draftImages == [image.meta]);
 
 	f.submit(imageId);
 
 	assert(f.route.sendCalls == 0);
-	auto rejected = f.publications("cydo/submission_rejected");
-	assert(rejected.length == 1);
-	auto rejection = jsonParse!BrowserSubmissionRejectedEvent(rejected[0]);
-	assert(rejection.tid == tid && rejection.correlation_id == f.nonce);
-	assert(rejection.kind == BrowserSubmissionRejectionKind.attachment_rejected);
-	assert(rejection.reason == "This agent does not support image attachments");
-	assert(f.nonce !in f.task.inFlightUiNonceLineage);
-	assert(f.historyFrames.length == 0 && f.task.history.length == 0);
+	assert(f.returns.length == 1);
+	assert(f.returns[0].reason == "This agent does not support image attachments");
+	assert(f.task.sending.isNull);
 	assert(f.task.draft == f.prompt && f.task.draftImages == [image.meta]);
 	assert(app.persistence.loadTasks().find!(row => row.tid == tid)[0].draft == f.prompt);
-	assert(app.persistence.loadComposerImage(tid, imageId).get == image);
+	assert(app.persistence.loadDraftImage(tid, imageId).get == image);
+	assert(app.persistence.loadComposerImages(tid) == [image.meta]);
 }
 
-@("A stale virtual route receipt rejects the browser nonce and releases its lease")
+@("A stale virtual route receipt returns the outbox item")
 unittest
 {
 	enum Transition { replacement, ownerEnding, ownerEndRequested }
@@ -1179,7 +1154,7 @@ unittest
 		auto owner = f.base.app.lookupTask(f.base.tid);
 
 		f.submit();
-		assert(f.route.sendCalls == 1 && f.nonce in f.task.inFlightUiNonceLineage);
+		assert(f.route.sendCalls == 1 && f.task.sending.get.id == f.nonce);
 		auto original = f.route;
 		final switch (transition)
 		{
@@ -1202,25 +1177,16 @@ unittest
 		original.accept(0, AgentSubmissionReceipt.appServerAccepted);
 		drainNextTicks();
 
-		auto rejected = f.publications("cydo/submission_rejected");
-		assert(rejected.length == 1);
-		auto rejection = jsonParse!BrowserSubmissionRejectedEvent(rejected[0]);
-		assert(rejection.tid == f.task.tid && rejection.correlation_id == f.nonce
-			&& rejection.kind == BrowserSubmissionRejectionKind.session_ended);
-		assert(f.nonce !in f.task.inFlightUiNonceLineage && f.nonce in f.task.cancelledNonces);
-		assert(f.historyFrames.length == 0 && f.task.history.length == 0);
-
-		f.submit();
-		rejected = f.publications("cydo/submission_rejected");
-		assert(rejected.length == 2);
-		assert(jsonParse!BrowserSubmissionRejectedEvent(rejected[1]) == rejection);
+		assert(f.returns.length == 1);
+		assert(f.returns[0].reason == "Session ended before the message was delivered");
+		assert(f.task.sending.isNull && f.task.draft == f.prompt);
 		assert(original.sendCalls == 1);
 		if (transition == Transition.replacement)
 			assert(f.route.sendCalls == 0);
 	}
 }
 
-@("A native rejection on a current virtual route leaves the nonce available to retry")
+@("A native rejection on a current virtual route returns the item for another seal")
 unittest
 {
 	auto scratch = TestDir("vr");
@@ -1229,23 +1195,21 @@ unittest
 	f.loadForSend();
 
 	f.submit();
-	assert(f.route.sendCalls == 1 && f.nonce in f.task.inFlightUiNonceLineage);
+	assert(f.route.sendCalls == 1 && f.task.sending.get.id == f.nonce);
 	f.route.reject(0, "native send refused");
 	drainNextTicks();
-	auto rejected = f.publications("cydo/submission_rejected");
-	assert(rejected.length == 1);
-	auto rejection = jsonParse!BrowserSubmissionRejectedEvent(rejected[0]);
-	assert(rejection.tid == f.task.tid && rejection.correlation_id == f.nonce);
-	assert(rejection.kind == BrowserSubmissionRejectionKind.delivery_failed && rejection.reason == "native send refused");
-	assert(f.historyFrames.length == 0 && f.task.history.length == 0);
-	assert(f.nonce !in f.task.inFlightUiNonceLineage);
+	assert(f.returns.length == 1 && f.returns[0].reason == "native send refused");
+	assert(f.task.sending.isNull && f.task.draft == f.prompt);
 
-	f.submit();
+	enum retry = "00000000-0000-4000-8000-000000000209";
+	f.submit(null, retry);
 	assert(f.route.sendCalls == 2);
 	f.route.accept(1, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
-	assert(f.historyFrames.length == 1);
-	f.assertReceipt(f.historyFrames[0], 0);
+	assert(f.historyFrames.length == 2);
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(jsonParse!TaskEventSeqEnvelope(f.historyFrames[0]).event.json);
+	assert(diagnostic.subject == "Message returned to the composer" && diagnostic.body == "native send refused");
+	f.assertReceipt(f.historyFrames[1], 1, retry);
 }
 
 @("A virtual send accepted during resource reload reaches the subscriber after the install")
@@ -1259,7 +1223,7 @@ unittest
 		scope (exit) f.close();
 		f.loadForSend();
 		f.submit();
-		assert(f.route.sendCalls == 1 && f.nonce in f.task.inFlightUiNonceLineage);
+		assert(f.route.sendCalls == 1 && f.task.sending.get.id == f.nonce);
 
 		const lineage = f.task.history.lineage;
 		f.pipeline.resolveResource(f.task.tid, true);
@@ -1277,8 +1241,8 @@ unittest
 		}
 		f.route.acceptAndEcho(0);
 		drainNextTicks();
-		assert(f.historyFrames.length == 0 && f.publications("cydo/submission_rejected").length == 0);
-		assert(!f.task.history.isLoaded && f.nonce !in f.task.inFlightUiNonceLineage);
+		assert(f.historyFrames.length == 0 && f.returns.length == 0);
+		assert(!f.task.history.isLoaded && f.task.sendingReceiptAccepted);
 
 		final switch (install)
 		{
@@ -1326,7 +1290,7 @@ unittest
 	scope (exit) f.close();
 	f.loadForSend();
 	f.submit();
-	assert(f.route.sendCalls == 1 && f.nonce in f.task.inFlightUiNonceLineage);
+	assert(f.route.sendCalls == 1 && f.task.sending.get.id == f.nonce);
 
 	// Seed a generation-scoped reservation to verify that the reload clears it.
 	assert(!f.task.hasAppServerAcceptedCorrelationForTest(f.nonce));
@@ -1337,7 +1301,7 @@ unittest
 	f.route.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
 	assert(!f.task.history.isLoaded && f.historyFrames.length == 0);
-	assert(f.publications("cydo/submission_rejected").length == 0);
+	assert(f.returns.length == 0);
 	f.completeAnnouncedReload();
 	f.assertInstalled(2);
 	assert(f.historyFrames.length == 2);
@@ -1410,7 +1374,7 @@ unittest
 	assert(frames.length == 2);
 	f.assertReceipt(frames[0], 0);
 	f.assertEcho(frames[1], 1, 0);
-	assert(f.nonce !in f.task.inFlightUiNonceLineage);
+	assert(f.task.sending.isNull);
 }
 
 @("Two inline virtual route echoes follow their own receipts and preserve intervening output")
@@ -1426,6 +1390,7 @@ unittest
 
 	f.route.acceptAndEcho(0);
 	f.route.emitAssistant();
+	drainNextTicks();
 	f.route.acceptAndEcho(1, "other-native-user", "other-native-turn");
 	drainNextTicks();
 
@@ -1451,8 +1416,8 @@ unittest
 	f.route.detach();
 	drainNextTicks();
 
-	assert(f.publications("cydo/submission_rejected").length == 0);
-	assert(f.nonce !in f.task.cancelledNonces && f.nonce in f.task.recentNonces && f.nonce !in f.task.inFlightUiNonceLineage);
+	assert(f.returns.length == 0);
+	assert(f.task.sending.isNull && f.task.draft.length == 0);
 	auto frames = f.historyFrames;
 	assert(frames.length == 2);
 	f.assertReceipt(frames[0], 0);
@@ -1474,15 +1439,12 @@ unittest
 	f.route.emitReportedEcho(f.prompt, f.nonce);
 	drainNextTicks();
 
-	auto rejected = f.publications("cydo/submission_rejected");
-	assert(rejected.length == 1);
-	auto event = jsonParse!BrowserSubmissionRejectedEvent(rejected[0]);
-	assert(event.kind == BrowserSubmissionRejectionKind.session_ended && event.correlation_id == f.nonce);
-	assert(f.nonce in f.task.cancelledNonces);
-	assert(f.historyFrames.length == 0);
+	assert(f.returns.length == 1);
+	assert(f.returns[0].reason == "Session ended before the message was delivered");
+	assert(f.task.sending.isNull && f.task.draft == f.prompt);
 }
 
-@("Owner End before a route echo rejects the submission before publishing native output")
+@("Owner End before a route echo returns the outbox item and preserves native output")
 unittest
 {
 	auto scratch = TestDir("vr");
@@ -1498,22 +1460,15 @@ unittest
 	f.route.emitEcho(f.prompt, f.nonce);
 	f.route.emitAssistant();
 
-	// Both the rejection and output must already have been published on this callback.
-	auto rejected = f.publications("cydo/submission_rejected");
-	assert(rejected.length == 1);
-	auto event = jsonParse!BrowserSubmissionRejectedEvent(rejected[0]);
-	assert(event.kind == BrowserSubmissionRejectionKind.session_ended && event.correlation_id == f.nonce);
 	auto frames = f.historyFrames;
 	assert(frames.length == 2);
 	assertPlainNativeEcho(f, frames[0], 0);
 	assert(f.itemAt(frames[1], 1).text == "native reply");
-	foreach (size_t i, frame; f.frames)
-		if (frame == rejected[0])
-			assert(f.frames[i + 1 .. $].canFind(frames[0]));
 
-	const publications = f.frames.length;
 	drainNextTicks();
-	assert(f.frames.length == publications && f.nonce in f.task.cancelledNonces);
+	assert(f.returns.length == 1);
+	assert(f.returns[0].reason == "Session ended before the message was delivered");
+	assert(f.task.sending.isNull && f.task.draft == f.prompt);
 	assert(!f.childSnapshots[$ - 1].send && !f.childSnapshots[$ - 1].respond);
 }
 
@@ -1564,7 +1519,7 @@ unittest
 	assert(f.itemAt(frames[2], 2).uuid == "native-user");
 }
 
-@("A synchronous virtual route refusal leaves the nonce available to retry")
+@("A synchronous virtual route refusal returns the item for another seal")
 unittest
 {
 	auto scratch = TestDir("vr");
@@ -1574,22 +1529,21 @@ unittest
 
 	f.route.throwOnSend = true;
 	f.submit();
-	auto rejected = f.publications("cydo/submission_rejected");
-	assert(rejected.length == 1);
-	auto event = jsonParse!BrowserSubmissionRejectedEvent(rejected[0]);
-	assert(event.kind == BrowserSubmissionRejectionKind.delivery_failed
-		&& event.reason == "synchronous route refusal");
-	assert(f.nonce !in f.task.inFlightUiNonceLineage && f.nonce !in f.task.cancelledNonces);
+	assert(f.returns.length == 1 && f.returns[0].reason == "synchronous route refusal");
+	assert(f.task.sending.isNull && f.task.draft == f.prompt);
 
 	f.route.throwOnSend = false;
-	f.submit();
+	enum retry = "00000000-0000-4000-8000-000000000209";
+	f.submit(null, retry);
 	assert(f.route.sendCalls == 1);
 	f.route.acceptAndEcho(0);
 	drainNextTicks();
 	auto frames = f.historyFrames;
-	assert(frames.length == 2);
-	f.assertReceipt(frames[0], 0);
-	f.assertEcho(frames[1], 1, 0);
+	assert(frames.length == 3);
+	auto diagnostic = jsonParse!TaskDiagnosticEvent(jsonParse!TaskEventSeqEnvelope(frames[0]).event.json);
+	assert(diagnostic.subject == "Message returned to the composer" && diagnostic.body == "synchronous route refusal");
+	f.assertReceipt(frames[1], 1, retry);
+	f.assertEcho(frames[2], 2, 1, retry);
 }
 
 @("Virtual route dispatch refuses closed input even if the driver advertises send")
@@ -1607,15 +1561,12 @@ unittest
 
 	f.submit();
 
-	auto rejected = f.publications("cydo/submission_rejected");
-	assert(rejected.length == 1);
-	assert(jsonParse!BrowserSubmissionRejectedEvent(rejected[0]).kind
-		== BrowserSubmissionRejectionKind.session_ended);
-	assert(f.route.sendCalls == 0 && f.nonce !in f.task.inFlightUiNonceLineage);
-	assert(f.nonce in f.task.cancelledNonces);
+	assert(f.returns.length == 1);
+	assert(f.returns[0].reason == "Session ended before the message was delivered");
+	assert(f.route.sendCalls == 0 && f.task.sending.isNull && f.task.draft == f.prompt);
 }
 
-@("Typed virtual route cancellations and stale failures release and cancel the browser nonce")
+@("Typed virtual route cancellations and stale failures return the sealed item")
 unittest
 {
 	enum Failure { session, history, stale }
@@ -1626,33 +1577,27 @@ unittest
 		scope (exit) f.close();
 		f.loadForSend();
 		f.submit();
-		f.submit();
 		assert(f.route.sendCalls == 1);
-		BrowserSubmissionRejectionKind expected;
+		string expected;
 		final switch (failure)
 		{
 			case Failure.session:
-				expected = BrowserSubmissionRejectionKind.session_ended;
-				f.route.gates[0].reject(new SessionSubmissionCancelled("native session closed"));
+				expected = "Session ended before the message was delivered";
+				f.route.gates[0].reject(new SessionSubmissionCancelled(expected));
 				break;
 			case Failure.history:
-				expected = BrowserSubmissionRejectionKind.history_cancelled;
+				expected = "native history replaced";
 				f.route.gates[0].reject(new SubmissionHistoryCancelled("native history replaced"));
 				break;
 			case Failure.stale:
-				expected = BrowserSubmissionRejectionKind.session_ended;
+				expected = "Session ended before the message was delivered";
 				f.route.closeInput();
 				f.route.reject(0, "native failure after closing route input");
 				break;
 		}
 		drainNextTicks();
-		auto rejected = f.publications("cydo/submission_rejected");
-		assert(rejected.length == 1 && f.historyFrames.length == 0);
-		assert(jsonParse!BrowserSubmissionRejectedEvent(rejected[0]).kind == expected);
-		assert(f.nonce !in f.task.inFlightUiNonceLineage && f.nonce in f.task.cancelledNonces);
-
-		f.submit();
-		assert(f.route.sendCalls == 1 && f.publications("cydo/submission_rejected").length == 2);
+		assert(f.returns.length == 1 && f.returns[0].reason == expected);
+		assert(f.task.sending.isNull && f.task.draft == f.prompt);
 	}
 }
 
@@ -1672,7 +1617,7 @@ unittest
 	auto failure = collectException!AssertError(f.route.emitConsumption(f.nonce, "turn_start", f.nonce));
 	assert(failure !is null && failure.msg == "Route reported user message consumption before its canonical echo");
 	assert(f.historyFrames.length == 0);
-	assert(f.publications("cydo/submission_rejected").length == 0);
+	assert(f.returns.length == 0);
 	drainNextTicks();
 }
 
@@ -1744,7 +1689,7 @@ unittest
 	drainNextTicks();
 
 	assert(f.historyFrames.length == 0);
-	assert(f.publications("cydo/submission_rejected").length == 0);
+	assert(f.returns.length == 0);
 }
 
 @("Antigravity attaches child routes through the App across root opening, End and Interrupt")

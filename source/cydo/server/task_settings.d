@@ -306,7 +306,7 @@ final class TaskSettings
 			{
 				auto agent = host.agentForTask(tid);
 				auto error = validateLiveOverrideChange(changed, agent.supportsLiveModelChange,
-					td.browserSubmissionInFlight,
+					!td.sending.isNull,
 					displayNameForDriver(agent.driver), &errorField);
 				if (error.length > 0)
 					return host.finishTaskWrite(ws, json, error, errorField, null);

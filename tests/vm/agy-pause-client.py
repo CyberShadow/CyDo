@@ -22,7 +22,9 @@ def until(description, predicate):
         frame = json.loads(ws.recv(timeout=remaining))
         if predicate(frame):
             return frame
-        if frame.get("type") in ("error", "cydo/submission_rejected"):
+        if (frame.get("type") == "error"
+                or frame.get("type") == "task_write_result" and frame.get("error")
+                or frame.get("type") == "draft_updated" and frame.get("op") == "return"):
             raise AssertionError((description, frame))
     raise TimeoutError(description)
 
@@ -32,9 +34,9 @@ def task_update(tid, predicate):
                  and f["task"]["tid"] == tid and predicate(f["task"]))["task"]
 
 
-def message(tid, prompt):
-    send("message", tid=tid, content=[dict(type="text", text=prompt)],
-         correlation_id=str(uuid4()))
+def seal(tid, revision, prompt):
+    send("seal_draft", tid=tid, base_rev=revision, item_id=str(uuid4()),
+         text=prompt, image_ids=[], composer="", correlation_id=str(uuid4()))
 
 
 def turn_result(tid):
@@ -46,15 +48,15 @@ def turn_result(tid):
 def create_ready(label):
     nonce = str(uuid4())
     send("create_task", workspace="local", project_path=str(project), entry_point="blank",
-         agent_name="agy", content=[], correlation_id=nonce)
+         agent_name="agy", correlation_id=nonce)
     tid = until("task created", lambda f: f.get("type") == "task_created"
                 and f.get("correlation_id") == nonce)["tid"]
     send("request_history", tid=tid)
     until("history", lambda f: f.get("type") == "task_history_end" and f["tid"] == tid)
-    message(tid, f'reply with "{label}"')
+    seal(tid, 0, f'reply with "{label}"')
     turn_result(tid)
-    task_update(tid, lambda task: task["alive"] and not task["isProcessing"])
-    return tid
+    task = task_update(tid, lambda task: task["alive"] and not task["isProcessing"])
+    return tid, task["draft_rev"]
 
 
 def scope_directories(path, prefix, suffix):
@@ -110,13 +112,13 @@ def ws_connect():
 
 with ws_connect() as ws:
     until("initial tasks", lambda f: f.get("type") == "tasks_list" and f["complete"])
-    target = create_ready("pause-target-ready")
-    asker = create_ready("pause-asker-ready")
+    target, _ = create_ready("pause-target-ready")
+    asker, asker_revision = create_ready("pause-asker-ready")
     send("pause", tid=target)
     paused = task_update(target, lambda task: task["paused"])
     assert paused.get("pause_unavailable") is None, paused
     assert_frozen()
-    message(asker, f"call ask {target} pause-mailbox-question")
+    seal(asker, asker_revision, f"call ask {target} pause-mailbox-question")
     task_update(target, lambda task: task["paused"] and task["isProcessing"])
     with ws_connect() as reader:
         reader.send(json.dumps(dict(type="request_history", tid=target)))

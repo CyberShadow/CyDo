@@ -88,6 +88,8 @@ The TID must be a positive integer. An unknown TID leaves the usual packet
 order in place. A live `task_updated` may precede the task's list row while
 the list is incomplete. Apply both as upserts in arrival order.
 
+Raw WebSocket clients send messages with `seal_draft`.
+
 The notification worker connects to `/_/ws?feed=attention` with the same session
 authentication and receives an `attention_snapshot` followed by `task_attention`
 updates. Sending application data on this feed closes the connection.

@@ -27,7 +27,6 @@ async function createPendingTask(client: HarnessClient, agentName: string) {
     project_path: "/tmp/cydo-test-workspace",
     entry_point: "agentic",
     agent_name: agentName,
-    content: [],
     correlation_id: correlationId,
   });
   const tid = await client.waitFor("pending draft task", () => {

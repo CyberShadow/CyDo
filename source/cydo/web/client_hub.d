@@ -34,7 +34,6 @@ class ClientHub
 		Nullable!HistoryReplayDelivery delivery;
 		ulong generation;
 		bool active;
-		bool requestedSinceDelivery;
 	}
 	private Subscription[int][WebSocketAdapter] clientSubscriptions;
 	void delegate(int tid) onSubscriptionsEnded;
@@ -112,27 +111,10 @@ class ClientHub
 			onSubscriptionStarted(tid);
 	}
 
-	void recordHistoryRequest(WebSocketAdapter ws, int tid)
-	{
-		if (auto subs = ws in clientSubscriptions)
-			if (auto entry = tid in *subs)
-				entry.requestedSinceDelivery = true;
-	}
-
 	void recordHistoryDelivery(WebSocketAdapter ws, int tid, HistoryReplayDelivery delivery)
 	{
 		auto entry = &clientSubscriptions.require(ws).require(tid);
 		entry.delivery = Nullable!HistoryReplayDelivery(delivery);
-		entry.requestedSinceDelivery = false;
-	}
-
-	bool holdsLineage(WebSocketAdapter ws, int tid, ulong lineage)
-	{
-		if (auto subs = ws in clientSubscriptions)
-			if (auto entry = tid in *subs)
-				return entry.active || (!entry.delivery.isNull
-					&& entry.delivery.get.lineage == lineage && !entry.requestedSinceDelivery);
-		return false;
 	}
 
 	Nullable!HistoryReplayDelivery lastHistoryDelivery(WebSocketAdapter ws, int tid)

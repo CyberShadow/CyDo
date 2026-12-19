@@ -96,7 +96,7 @@ import cydo.protocol : ErrorMessage, HistoryOutlineKind, ItemDeltaEvent, ResumeP
 import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
@@ -197,7 +197,7 @@ unittest
 
 unittest
 {
-	foreach (scenario; ["queued sends during startup failure", "initial wake superseded", "atomic create then end", "first message then end", "send then delete", "stale tab", "same nonce after exit", "carried submission ends",
+	foreach (scenario; ["queued sends during startup failure", "initial wake superseded", "first message then end", "send then delete", "stale tab", "carried submission ends",
 		"terminal mailbox wake", "yield retry wake", "unrelated history reset",
 		"manual resume first", "manual resume loses workspace", "manual resume second", "manual resume after drain",
 		"pre-exit wake after reset", "same tick", "two stale sends", "kill after send",
@@ -231,7 +231,7 @@ unittest { testSubmissionThroughExit("refused completed child follow-up"); }
 @("End returns a pending mailbox delivery for the replacement session")
 unittest { testSubmissionThroughExit("mailbox rejected before exit"); }
 
-@("refusing the initial message closes the idle failed session")
+@("refusing the initial sealed message returns it to the composer")
 unittest { testSubmissionThroughExit("initial rejection"); }
 
 @("a pending browser message holds an Ask until the message is refused")
@@ -310,10 +310,10 @@ unittest { testSubmissionThroughExit("held End gate queued at shutdown"); }
 @("End now cancels an End gate before its queued wake grant")
 unittest { testSubmissionThroughExit("held End gate cancelled by End now"); }
 
-@("a refused End gate closes despite an accepted browser follow-up")
+@("a refused End gate closes and returns the queued follow-up")
 unittest { testSubmissionThroughExit("held End gate refusal with follow-up"); }
 
-@("transport loss cancels a queued End gate and preserves the browser wake")
+@("transport loss cancels a queued End gate and a later seal reaches the successor")
 unittest { testSubmissionThroughExit("held End gate queued at transport loss"); }
 
 @("a late End gate receipt leaves the replacement session alone")
@@ -346,7 +346,7 @@ unittest { testSubmissionThroughExit("held End with refused terminal delivery");
 @("held End with rejected wake")
 unittest { testSubmissionThroughExit("held End with rejected wake"); }
 
-@("End now cancels a browser submission waiting for its wake grant")
+@("End now returns a queued seal before it reaches the agent")
 unittest { testSubmissionThroughExit("held End with queued browser wake"); }
 
 @("held End from two tabs")
@@ -377,7 +377,7 @@ unittest
 @("held End already ending")
 unittest { testSubmissionThroughExit("held End already ending"); }
 
-@("a user message extends a held End through its result")
+@("a sealed message in flight extends a held End through its result")
 unittest { testSubmissionThroughExit("held End extended by browser message"); }
 
 @("held End with pending continuation")
@@ -386,7 +386,7 @@ unittest { testSubmissionThroughExit("held End with pending continuation"); }
 @("held End overtaken by exit")
 unittest { testSubmissionThroughExit("held End overtaken by exit"); }
 
-@("A completed browser turn starts a fresh held-End disk scan")
+@("A completed native turn starts a fresh held-End disk scan")
 unittest
 {
 	foreach (outcome; [ObsoleteEndScanOutcome.pass, ObsoleteEndScanOutcome.retry, ObsoleteEndScanOutcome.fail])
@@ -402,7 +402,7 @@ unittest { testSubmissionThroughExit("held End disk scan precedes owed question"
 @("MCP-first native turns invalidate a pending End scan")
 unittest { testSubmissionThroughExit("held End MCP first"); }
 
-@("A pending End scan survives a rejected browser claim")
+@("A pending End scan survives a queued seal")
 unittest { testSubmissionThroughExit("held End disk scan with rejected claim"); }
 
 @("Held End runs after MCP-first answer delivery")
@@ -468,37 +468,27 @@ unittest
 	foreach (index; 0 .. td.history.length)
 		historyPrefix ~= cast(string) td.history.opIndex(index).toGC().as!string;
 
-	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"rejected newer message", "00000000-0000-4000-8000-000000000011"));
-	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"unrelated pending message", "00000000-0000-4000-8000-000000000012"));
+	enum rejected = "00000000-0000-4000-8000-000000000011";
+	enum unrelated = "00000000-0000-4000-8000-000000000012";
+	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid,
+		"rejected newer message", rejected)));
+	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid,
+		"unrelated pending message", unrelated)));
 	drainNextTicks();
-	assert(fixture.session.sendCalls == 5);
-	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceLineage) !is null
-		&& ("00000000-0000-4000-8000-000000000012" in td.inFlightUiNonceLineage) !is null);
+	assert(fixture.session.sendCalls == 4 && td.sending.get.id == rejected);
+	assert(td.outbox.length == 1 && td.outbox[0].id == unrelated);
 
 	fixture.session.reject(3, "newer submission rejected");
 	drainNextTicks();
 	assert(td.pendingSubmissions[] == pendingSubmissions);
-	assert(td.nativeSubmissionCount == nativeSubmissionCount + 1);
-	assert(td.history.generation == historyGeneration
-		&& td.history.length == historyPrefix.length + 1);
+	assert(td.nativeSubmissionCount == nativeSubmissionCount);
+	assert(td.history.generation == historyGeneration);
 	foreach (index; 0 .. historyPrefix.length)
 		assert(cast(string) td.history.opIndex(index).toGC().as!string == historyPrefix[index]);
-	auto storedEvent = jsonParse!TestPublicationProbe(td.history.lastEventContents()).event;
-	auto diagnostic = jsonParse!TestDiagnosticProbe(storedEvent.json);
-	assert(diagnostic.type == "cydo/task_diagnostic"
-		&& diagnostic.subject == "Failed to submit message"
-		&& diagnostic.body == "newer submission rejected");
-	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceLineage) is null);
-	assert(("00000000-0000-4000-8000-000000000011" in td.recentNonces) is null);
-	assert(("00000000-0000-4000-8000-000000000012" in td.inFlightUiNonceLineage) !is null);
-
-	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"rejected newer message", "00000000-0000-4000-8000-000000000011"));
-	drainNextTicks();
-	assert(fixture.session.sendCalls == 6 && fixture.session.gates.length == 6);
-	assert(("00000000-0000-4000-8000-000000000011" in td.inFlightUiNonceLineage) !is null);
+	auto returns = testOutboxReturns(fixture.socket.sent);
+	assert(returns.length == 1 && returns[0].reason == "newer submission rejected");
+	assert(td.sending.isNull && td.outbox.length == 0);
+	assert(td.draft.canFind("rejected newer message") && td.draft.canFind("unrelated pending message"));
 }
 
 unittest
@@ -606,7 +596,7 @@ unittest
 	task.reserveAppServerAcceptedCorrelation(nonce, task.history.generation, true);
 	fixture.app.historyPipeline.appendUnconfirmedUserMessage(fixture.tid,
 		[ContentBlock("text", "Pi prompt")], [ContentBlock("text", "Pi prompt")],
-		null, nonce, null, nonce, true, fixture.socket);
+		null, nonce, null, nonce, true);
 
 	fixture.app.historyPipeline.broadcastTask(fixture.tid,
 		fixture.session.nativeUserEcho("Pi prompt", nonce));
@@ -1270,12 +1260,11 @@ unittest
 		assert(cast(SubmissionHistoryCancelled) outcome.rejection !is null);
 		oldReceiptRejected = true;
 	}).ignoreResult();
-	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"old rejected prompt", "00000000-0000-4000-8000-000000000013"));
+	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid,
+		"old rejected prompt", "00000000-0000-4000-8000-000000000013")));
 	drainNextTicks();
 	assert(fixture.session.gates.length == 3);
-	assert(("00000000-0000-4000-8000-000000000013" in fixture.app.tasks[fixture.tid]
-		.inFlightUiNonceLineage) !is null);
+	assert(fixture.app.tasks[fixture.tid].sending.get.id == browserNonce);
 
 	auto oldGeneration = fixture.app.tasks[fixture.tid].history.generation;
 	fixture.app.historyLineage.resetHistoryWatermarkOnly(fixture.tid);
@@ -1284,12 +1273,7 @@ unittest
 	// The old local echo record must not label the first native echo of the
 	// replacement lineage.
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 0);
-	assert(browserNonce in fixture.app.tasks[fixture.tid].inFlightUiNonceLineage);
-
-	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"old rejected prompt", browserNonce));
-	drainNextTicks();
-	assert(fixture.session.gates.length == 3);
+	assert(fixture.app.tasks[fixture.tid].sending.get.id == browserNonce);
 	assert(fixture.session.nativeSubmissionUuids[2] == browserNonce);
 
 	auto beforeStaleReceipts = fixture.socket.sent.length;
@@ -1298,29 +1282,16 @@ unittest
 	assert(fixture.socket.sent.length == beforeStaleReceipts);
 	assert(oldReceiptRejected);
 
-	fixture.session.closed_ = true;
 	fixture.session.gates[2].reject(new SubmissionHistoryCancelled("Message submission invalidated"));
 	drainNextTicks();
-	fixture.session.closed_ = false;
-	assert(fixture.socket.sent.length == beforeStaleReceipts + 1);
-	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
-	assert(receipt.kind == "history_cancelled" && receipt.correlation_id == browserNonce);
-	assert(fixture.app.tasks[fixture.tid].history.length == 0);
-	assert("old-receipt-nonce" !in fixture.app.tasks[fixture.tid].recentNonces);
-	assert(browserNonce !in fixture.app.tasks[fixture.tid].recentNonces);
-	assert(browserNonce !in fixture.app.tasks[fixture.tid].inFlightUiNonceLineage);
-
-	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"old rejected prompt", browserNonce));
-	drainNextTicks();
-	assert(fixture.session.gates.length == 3);
-	auto replay = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
-	assert(replay == receipt);
+	auto returns = testOutboxReturns(fixture.socket.sent[beforeStaleReceipts .. $]);
+	assert(returns.length == 1 && returns[0].reason == "Message submission invalidated");
+	assert(fixture.app.tasks[fixture.tid].sending.isNull);
 
 	fixture.app.clientHub.subscribe(fixture.socket, fixture.tid, Nullable!HistoryOperations.init,
 		fixture.app.tasks[fixture.tid].history.deliveryGeneration);
-	fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"new generation prompt", freshNonce));
+	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid,
+		"new generation prompt", freshNonce)));
 	drainNextTicks();
 	assert(fixture.session.gates.length == 4);
 	assert(fixture.session.nativeSubmissionUuids[3] == freshNonce);
@@ -1328,11 +1299,8 @@ unittest
 
 	fixture.session.accept(3, AgentSubmissionReceipt.localEnqueued);
 	drainNextTicks();
-	assert(fixture.app.tasks[fixture.tid].history.length == 1);
-	assert((freshNonce in fixture.app.tasks[fixture.tid].recentNonces)
-		!is null);
-	assert((freshNonce in fixture.app.tasks[fixture.tid]
-		.inFlightUiNonceLineage) is null);
+	assert(fixture.app.tasks[fixture.tid].history.length == 2);
+	assert(fixture.app.tasks[fixture.tid].sending.isNull);
 	assert(fixture.app.tasks[fixture.tid].nativeSubmissionCount == 1);
 
 	auto newEcho = fixture.app.planHistoryBroadcast(fixture.tid,
@@ -2293,15 +2261,14 @@ unittest
 	auto point = ResumePoint(serverEpoch(), f.task.history.generation, 1);
 	f.resume(point);
 	f.delta("buffered");
-	assert(f.pipeline.deferSubmission(f.tid, f.ws, {
-		f.assertBundle(point, 2, 1);
-		assert(f.assertDelta(f.ws.sent[1], 1, 8) == "buffered");
-		f.delta("after", "next-item");
-	}));
+
 	assert(f.ws.sent.length == 0);
 	f.driver.reads[0].fulfill(DriverHistory([TranslatedEvent(
 		`{"type":"process/stderr","text":"checkpoint prefix"}`, null)], 0));
 	drainNextTicks();
+	f.assertBundle(point, 2, 1);
+	assert(f.assertDelta(f.ws.sent[1], 1, 8) == "buffered");
+	f.delta("after", "next-item");
 	assert(f.ws.sent.length == 5);
 	assert(f.assertDelta(f.ws.sent[4], 2, 5) == "after");
 

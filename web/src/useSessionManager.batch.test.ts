@@ -2477,9 +2477,7 @@ describe("task event batches", () => {
         if (operations.length === 200) break;
       }
       await flush(() => {
-        startHistory(
-          operations.filter((operation) => operation.kind !== "reject").length,
-        );
+        startHistory(operations.length);
       });
       expectLoadingView(0);
       const sequenceByOriginal = new Map<number, number>();
@@ -2506,23 +2504,13 @@ describe("task event batches", () => {
               },
             });
           });
-        } else if (operation.kind === "boundary") {
+        } else {
           await flush(() => {
             deliverBoundaryPatch(
               operation.event.history_boundary ?? null,
               sequenceByOriginal.get(operation.seq)!,
               seq++,
             );
-          });
-        } else {
-          await act(() => {
-            connection.onControlMessage({
-              type: "cydo/submission_rejected",
-              tid,
-              correlation_id: operation.nonce,
-              kind: "session_ended",
-              reason: "Rejected",
-            });
           });
         }
         expectLoadingView(seq);

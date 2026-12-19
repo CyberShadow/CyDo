@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView } from "../../web/src/headless/render";
-import { harnessTest } from "../lib/harness";
+import { expectSealedPromptReturn, harnessTest } from "../lib/harness";
 import { requestPrompts } from "../lib/outbox-requests";
 import { assistantText } from "../lib/rendered-fixtures";
 
@@ -16,7 +16,7 @@ const png = Uint8Array.from(
 
 // The mock emits this image acknowledgment for Claude, Pi, and OpenCode.
 harnessTest(
-  "delivers a referenced draft image and consumes it on acceptance",
+  "delivers an image sealed from the draft",
   {
     only: ["claude", "pi", "opencode"],
     because: "Uses the Anthropic mock’s image acknowledgment",
@@ -35,15 +35,7 @@ harnessTest(
         ?.serverDraftImages.images.some((image) => image.id === id),
     );
 
-    client["send"]({
-      type: "message",
-      tid,
-      content: [
-        { type: "text", text: "Describe this image" },
-        { type: "draft_image", id },
-      ],
-      correlation_id: crypto.randomUUID(),
-    });
+    client.sendMessage(tid, "Describe this image", [{ type: "draft_image", id }]);
     await expect(
       assistantText(view, "image received: image/png 89504e"),
     ).toBeVisible();
@@ -53,7 +45,7 @@ harnessTest(
 
 // Codex declines image input.
 harnessTest(
-  "refuses a legacy message with an unsupported image",
+  "returns a sealed message with an unsupported image",
   {
     only: ["codex"],
     because: "Codex declines image input",
@@ -92,40 +84,12 @@ harnessTest(
     const images = client.tasks.get(tid)!.serverDraftImages.images.slice();
     const requests = requestPrompts(agentType, probe);
     const cursor = client.frames.length;
-    const nonce = crypto.randomUUID();
-    client["send"]({
-      type: "message",
+    client.seal(tid, client.tasks.get(tid)!.draftRev, probe, [id]);
+    await expectImageReturn(
+      client,
       tid,
-      content: [
-        { type: "text", text: probe },
-        { type: "draft_image", id },
-      ],
-      correlation_id: nonce,
-    });
-
-    const outcome = await client.waitFor(
-      "attachment refusal or agent turn result",
-      () =>
-        client.frames
-          .slice(cursor)
-          .find(
-            (frame) =>
-              ("type" in frame &&
-                frame.type === "cydo/submission_rejected" &&
-                frame.tid === tid &&
-                frame.correlation_id === nonce) ||
-              ("event" in frame &&
-                frame.tid === tid &&
-                frame.event.type === "turn/result"),
-          ),
-    );
-    assert.ok(
-      "type" in outcome && outcome.type === "cydo/submission_rejected",
-      "Expected an attachment refusal, but the agent returned a turn result",
-    );
-    assert.equal(outcome.kind, "attachment_rejected");
-    assert.equal(
-      outcome.reason,
+      cursor,
+      probe,
       "This agent does not support image attachments",
     );
 
@@ -133,18 +97,6 @@ harnessTest(
     assert.equal(client.tasks.get(tid)?.serverDraft, probe);
     assert.deepEqual(client.tasks.get(tid)?.serverDraftImages.images, images);
     assert.deepEqual(requests(), []);
-    assert.ok(
-      !client.frames
-        .slice(cursor)
-        .some(
-          (frame) =>
-            "event" in frame &&
-            frame.tid === tid &&
-            frame.event.type === "cydo/task_diagnostic" &&
-            frame.event.subject === "Failed to submit message",
-        ),
-      "Attachment refusal must not add a diagnostic to task history",
-    );
   },
 );
 
@@ -192,57 +144,32 @@ async function uploadImage(client: HarnessClient, tid: number) {
   return image;
 }
 
-function sendImage(
-  client: HarnessClient,
-  tid: number,
-  prompt: string,
-  id: string,
-) {
-  const nonce = crypto.randomUUID();
-  client.send({
-    type: "message",
-    tid,
-    content: [
-      ...(prompt ? [{ type: "text" as const, text: prompt }] : []),
-      { type: "draft_image", id },
-    ],
-    correlation_id: nonce,
-  });
-  return nonce;
-}
-
-async function expectImageRefusal(
+async function expectImageReturn(
   client: HarnessClient,
   tid: number,
   cursor: number,
-  nonce: string,
-  model: string,
+  prompt: string,
+  reason: string,
 ) {
-  const outcome = await client.waitFor("Copilot attachment refusal", () =>
-    client.frames
-      .slice(cursor)
-      .find(
-        (frame) =>
-          "type" in frame &&
-          frame.type === "cydo/submission_rejected" &&
-          frame.tid === tid &&
-          frame.correlation_id === nonce,
-      ),
+  const returned = await expectSealedPromptReturn(client, tid, cursor, prompt);
+  assert.equal(returned.reason, reason);
+  await client.waitFor("attachment return diagnostic", () =>
+    client.frames.slice(cursor).some(
+      (frame) =>
+        "event" in frame &&
+        frame.tid === tid &&
+        frame.event.type === "cydo/task_diagnostic" &&
+        frame.event.subject === "Message returned to the composer" &&
+        frame.event.body === reason,
+    ),
   );
-  assert.ok("type" in outcome && outcome.type === "cydo/submission_rejected");
-  assert.equal(outcome.kind, "attachment_rejected");
-  assert.equal(
-    outcome.reason,
-    `The current Copilot model (${model}) does not support image input`,
-  );
-  return outcome.reason;
 }
 
-for (const mode of ["legacy", "image-only", "sealed"] as const) {
+for (const mode of ["image-only", "sealed"] as const) {
   const title =
     mode === "image-only"
       ? "Copilot delivers an image-only vision attachment"
-      : `Copilot delivers a ${mode} vision attachment`;
+      : "Copilot delivers a sealed vision attachment";
   // Copilot image acceptance depends on the catalog's vision flag.
   harnessTest(
     title,
@@ -259,29 +186,9 @@ for (const mode of ["legacy", "image-only", "sealed"] as const) {
       const logPath = "/tmp/copilot-proxy.log";
       const offset = readFileSync(logPath, "utf8").length;
 
-      const cursor = client.frames.length;
-      const nonce =
-        mode === "sealed"
-          ? client.seal(tid, client.tasks.get(tid)!.draftRev, prompt, [
-              image.id,
-            ])
-          : sendImage(client, tid, prompt, image.id);
-
+      client.sendMessage(tid, prompt, [{ type: "draft_image", id: image.id }]);
       const view = messageListView(client, tid);
-      const reply = assistantText(view, imageReply);
-      await client.waitFor("Copilot acknowledges the image", () => {
-        for (const frame of client.frames.slice(cursor)) {
-          if (
-            "type" in frame &&
-            ((frame.type === "cydo/submission_rejected" &&
-              frame.correlation_id === nonce) ||
-              (frame.type === "draft_updated" && frame.op === "return")) &&
-            frame.tid === tid
-          )
-            assert.fail(frame.reason);
-        }
-        return reply.isVisible();
-      });
+      await expect(assistantText(view, imageReply)).toBeVisible();
       await client.waitForTurnIdle(tid);
       assert.deepEqual(client.tasks.get(tid)?.serverDraftImages.images, []);
       const dataUrl = `data:image/png;base64,${Buffer.from(png).toString(
@@ -333,7 +240,7 @@ for (const mode of ["legacy", "image-only", "sealed"] as const) {
 for (const model of [haiku, opus]) {
   // Copilot image acceptance depends on the catalog's vision flag.
   harnessTest(
-    `Copilot refuses legacy and sealed images on ${model}`,
+    `Copilot returns sealed images on ${model}`,
     {
       only: ["copilot"],
       because: visionFlag,
@@ -354,47 +261,15 @@ for (const model of [haiku, opus]) {
       const image = await uploadImage(client, tid);
       const requests = requestPrompts("copilot", prompt);
 
-      const legacyCursor = client.frames.length;
-      const nonce = sendImage(client, tid, prompt, image.id);
-      const reason = await expectImageRefusal(
+      const cursor = client.frames.length;
+      client.seal(tid, client.tasks.get(tid)!.draftRev, prompt, [image.id]);
+      await expectImageReturn(
         client,
         tid,
-        legacyCursor,
-        nonce,
-        model,
+        cursor,
+        prompt,
+        `The current Copilot model (${model}) does not support image input`,
       );
-      const legacy = await client.reloadHistory(tid);
-      assert.equal(legacy.serverDraft, prompt);
-      assert.deepEqual(legacy.serverDraftImages.images, [image]);
-      assert.ok(
-        !client.frames
-          .slice(legacyCursor)
-          .some(
-            (frame) =>
-              "event" in frame &&
-              frame.tid === tid &&
-              frame.event.type === "cydo/task_diagnostic" &&
-              frame.event.subject === "Failed to submit message",
-          ),
-      );
-
-      const sealCursor = client.frames.length;
-      client.seal(tid, client.tasks.get(tid)!.draftRev, prompt, [image.id]);
-      const returned = await client.waitFor(
-        "sealed attachment returned to draft",
-        () =>
-          client.frames
-            .slice(sealCursor)
-            .find(
-              (frame) =>
-                "type" in frame &&
-                frame.type === "draft_updated" &&
-                frame.tid === tid &&
-                frame.op === "return",
-            ),
-      );
-      assert.ok("reason" in returned);
-      assert.equal(returned.reason, reason);
       const restored = await client.reloadHistory(tid);
       assert.equal(restored.serverDraft, prompt);
       assert.deepEqual(restored.serverDraftImages.images, [image]);
@@ -420,7 +295,9 @@ harnessTest(
       hasText: imageReply,
     });
     const first = await uploadImage(client, tid);
-    sendImage(client, tid, "Describe the first image", first.id);
+    client.sendMessage(tid, "Describe the first image", [
+      { type: "draft_image", id: first.id },
+    ]);
     await expect(imageReplies).toHaveCount(1);
     await client.waitForTurnIdle(tid);
 
@@ -445,14 +322,9 @@ harnessTest(
     );
     const next = await uploadImage(client, tid);
     const cursor = client.frames.length;
-    const rejected = sendImage(client, tid, prompt, next.id);
-    const reason = await expectImageRefusal(
-      client,
-      tid,
-      cursor,
-      rejected,
-      haiku,
-    );
+    const reason = `The current Copilot model (${haiku}) does not support image input`;
+    client.seal(tid, client.tasks.get(tid)!.draftRev, prompt, [next.id]);
+    await expectImageReturn(client, tid, cursor, prompt, reason);
     await client.waitFor(
       "resumed Haiku advertises the image refusal",
       () => client.tasks.get(tid)?.imageInputUnavailable === reason,
@@ -461,7 +333,7 @@ harnessTest(
     assert.deepEqual(client.tasks.get(tid)?.serverDraftImages.images, [next]);
 
     await stopAndSelect("medium");
-    sendImage(client, tid, prompt, next.id);
+    client.seal(tid, client.tasks.get(tid)!.draftRev, prompt, [next.id]);
     await expect(imageReplies).toHaveCount(2);
     await client.waitForTurnIdle(tid);
     assert.equal(client.tasks.get(tid)!.imageInputUnavailable, undefined);

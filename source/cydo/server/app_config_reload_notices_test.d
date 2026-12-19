@@ -93,7 +93,7 @@ import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, HistoryOperations, NoticeLevel, TaskListEntry, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
@@ -874,7 +874,6 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	registerTestWebSocket(app, socket);
 	message.correlation_id = "create-after-repair";
 	app.taskCreation.createTask(socket, message);
-	assert(submissionRejectionCount(socket.sent) == 0);
 	assert(socket.sent[0].canFind(`"type":"task_created"`)
 		&& socket.sent[0].canFind(`"correlation_id":"create-after-repair"`));
 	auto rows = app.persistence.loadTasks();
@@ -901,6 +900,8 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.tasks[tid].history.reset(Watermark.none());
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int id) => id in app.tasks,
+		makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
+		sendToSubscribed: &app.clientHub.sendToSubscribed,
 	));
 	app.tasks[tid].taskType = "worker";
 	app.tasks[tid].entryPoint = "start";
@@ -924,8 +925,11 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.clientHub.subscribe(socket, tid, Nullable!HistoryOperations.init, app.tasks[tid].history.deliveryGeneration);
 
 	enum nonce = "00000000-0000-4000-8000-00000000003c";
-	app.handleUserMessage(socket, testBrowserSubmission(tid, "Start work", nonce));
-	fixture.assertSubmissionRefused(socket, nonce, tid);
+	app.handleWsMessage(socket, toJson(testSealDraft(app, tid, "Start work", nonce)));
+	drainNextTicks();
+	auto returns = testOutboxReturns(socket.sent);
+	assert(returns.length == 1);
+	assert(returns[0].reason.canFind("Task types for this project failed to load"));
 	auto rows = app.persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid);
 	assert(rows[0].status == TaskStatus.pending && rows[0].description.length == 0);

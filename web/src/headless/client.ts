@@ -76,8 +76,8 @@ export class HarnessClient {
   readonly sentFrames: readonly Readonly<Record<string, unknown>>[] = this.sent;
   private historyRequests = this.createHistoryRequests();
   private readonly heldHistoryReloads = new Map<number, boolean>();
-  private readonly atomicCreates = new Set<string>();
   private readonly createdTasks = new Map<string, number>();
+  private readonly ownOutboxItems = new Set<string>();
   private readonly pendingSeals = new Map<number, Promise<void>>();
   private failure?: Error;
   onTaskEvent?: (tid: number, event: TaskEventEnvelope["event"]) => void;
@@ -212,6 +212,13 @@ export class HarnessClient {
     ) {
       if (this.historyRequests.isDeleted(msg.tid)) return;
     }
+    if (msg.type === "draft_updated" && msg.outbox) {
+      for (const { id } of this.tasks.get(msg.tid)?.outbox ?? []) {
+        if (msg.outbox.some((item) => item.id === id)) continue;
+        if (this.ownOutboxItems.delete(id) && msg.op === "return")
+          this.failure ??= new Error(msg.reason);
+      }
+    }
     this.model.applyControl(msg);
     switch (msg.type) {
       case "tasks_list":
@@ -221,15 +228,7 @@ export class HarnessClient {
       case "task_created": {
         if (msg.correlation_id)
           this.createdTasks.set(msg.correlation_id, msg.tid);
-        if (
-          msg.correlation_id &&
-          this.atomicCreates.delete(msg.correlation_id)
-        ) {
-          this.historyRequests.expectReply(msg.tid);
-          this.model.requestHistory(msg.tid, "replace");
-        } else {
-          this.historyRequests.subscribe(msg.tid);
-        }
+        this.historyRequests.subscribe(msg.tid);
         break;
       }
       case "task_updated":
@@ -344,13 +343,6 @@ export class HarnessClient {
     if (!this.socket || !this.connected)
       throw new Error("WebSocket handshake is incomplete");
     const wire = JSON.stringify(frame);
-    if (
-      frame.type === "create_task" &&
-      frame.correlation_id &&
-      Array.isArray(frame.content) &&
-      frame.content.length
-    )
-      this.atomicCreates.add(frame.correlation_id);
     this.socket.send(wire);
     this.sent.push(JSON.parse(wire) as Readonly<Record<string, unknown>>);
   }
@@ -398,14 +390,19 @@ export class HarnessClient {
       const itemId = crypto.randomUUID();
       await this.sealMessage(tid, itemId, text, [], true);
       await this.waitFor("first outbox message in history", () => {
+        let inOutbox = false;
         for (const frame of this.frames.slice(cursor)) {
           if (
             "type" in frame &&
             frame.type === "draft_updated" &&
             frame.tid === tid &&
-            frame.op === "return"
-          )
-            throw new Error(frame.reason);
+            frame.outbox
+          ) {
+            const present = frame.outbox.some((item) => item.id === itemId);
+            if (inOutbox && !present && frame.op === "return")
+              throw new Error(frame.reason);
+            inOutbox = present;
+          }
         }
         return this.tasks
           .get(tid)
@@ -456,10 +453,12 @@ export class HarnessClient {
         for (const frame of this.frames.slice(cursor)) {
           if (
             "type" in frame &&
-            frame.type === "cydo/submission_rejected" &&
+            frame.type === "task_write_result" &&
+            frame.tid === -1 &&
+            frame.error !== undefined &&
             frame.correlation_id === correlation_id
           )
-            throw new Error(frame.reason);
+            throw new Error(frame.error);
         }
         return this.createdTasks.get(correlation_id);
       });
@@ -524,7 +523,9 @@ export class HarnessClient {
         throw new Error("Expected an uploaded draft image");
       return attachment.id;
     });
+    this.ownOutboxItems.add(itemId);
     void this.sealMessage(tid, itemId, text, images).catch((error: unknown) => {
+      this.ownOutboxItems.delete(itemId);
       this.failure ??=
         error instanceof Error ? error : new Error(String(error));
     });

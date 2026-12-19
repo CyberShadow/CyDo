@@ -6407,6 +6407,7 @@ unittest
 	resumed.event("assistant.message", "second-assistant", `{"messageId":"m2","content":"reply"}`);
 	resumed.event("assistant.turn_end", "second-end");
 	resumed.idle("second-end");
+	drainNextTicksAndDueTimers();
 
 	enum journal = [
 		`{"id":"first-user","type":"user.message","data":{"content":"prompt"}}`,
@@ -6473,6 +6474,7 @@ unittest
 	pending.echo("later");
 	pending.event("assistant.message", "later-assistant", `{"messageId":"m","content":"reply"}`);
 	pending.event("assistant.turn_end", "later-end");
+	drainNextTicksAndDueTimers();
 
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int) => &task,
@@ -6526,7 +6528,7 @@ version (unittest) private void testCopilotStandaloneOverlap(bool suppressedRoot
 	enum tid = 1;
 	enum sessionId = "echo-order";
 	auto agent = new CopilotAgent;
-	auto test = new TestCopilotEchoOrder(false, "SYSTEM", true, true);
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", true);
 	test.reject(); // The fixture starts with a send. Retire it without opening a run.
 	drainNextTicksAndDueTimers();
 

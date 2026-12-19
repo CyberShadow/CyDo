@@ -21,7 +21,6 @@ function requestDraft(
     project_path: "/tmp/cydo-test-workspace",
     entry_point: entryPoint,
     agent_name: agentName,
-    content: [],
     correlation_id,
   });
   return client.waitForOne("draft creation receipt", () =>
@@ -30,7 +29,7 @@ function requestDraft(
         (frame) =>
           "type" in frame &&
           (frame.type === "task_created" ||
-            frame.type === "cydo/submission_rejected"),
+            frame.type === "task_write_result"),
       )
       .filter((frame) => frame.correlation_id === correlation_id),
   );
@@ -76,10 +75,10 @@ harnessTest(
       "blank",
       entryAgentPolicyAlternate,
     );
-    assert.equal(result.type, "cydo/submission_rejected");
-    assert.equal(result.kind, "validation");
+    assert.equal(result.type, "task_write_result");
+    assert.equal(result.tid, -1);
     assert.equal(result.error_field, "agent");
-    assert.match(result.reason, new RegExp(entryAgentPolicyAlternate));
+    assert.match(result.error ?? "", new RegExp(entryAgentPolicyAlternate));
   },
 );
 

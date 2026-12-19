@@ -69,11 +69,6 @@ export class HistoryRequests {
     );
   }
 
-  expectReply(tid: number) {
-    this.wanted.add(tid);
-    this.channel.expect(tid, "");
-  }
-
   private ensureHistory(tid: number, allowResume: boolean) {
     if (!this.channel.covers(tid, "")) this.sendRequest(tid, allowResume);
   }

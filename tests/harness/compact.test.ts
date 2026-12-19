@@ -873,6 +873,7 @@ harnessTest(
     const tid = await startIdleTask(client, agentType, true);
     await waitForCompactReady(client, tid, true);
 
+    const cursor = client.frames.length;
     client.compactTask(tid);
     client.sendMessage(tid, followUpPrompt);
 
@@ -891,15 +892,15 @@ harnessTest(
         canonicalUserTextFromDisplayMessage(message) === followUpPrompt,
     );
     assert.ok(compactIndex >= 0 && userIndex > compactIndex);
-    assert.ok(
-      !task.messages.some(
-        (message) => message.diagnostic?.subject === "Failed to submit message",
-      ) &&
-        ![...task.blocks.values()].some(
-          (block) =>
-            block.type === "diagnostic" &&
-            block.subject === "Failed to submit message",
-        ),
+    assert.deepEqual(
+      taskFrames(client, tid, cursor).filter(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "draft_updated" &&
+          frame.op === "return",
+      ),
+      [],
+      "The compact follow-up should stay delivered",
     );
   },
 );
@@ -1185,8 +1186,7 @@ harnessTest(
         const peerOutcomes = taskFrames(peer, tid, peerStart).filter(
           (frame) =>
             "type" in frame &&
-            (frame.type === "error" ||
-              frame.type === "cydo/submission_rejected"),
+            frame.type === "error",
         );
         assert.deepEqual(peerOutcomes, []);
         peer.assertHealthy();

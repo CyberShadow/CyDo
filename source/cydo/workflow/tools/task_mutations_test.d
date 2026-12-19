@@ -302,7 +302,6 @@ unittest
 			mailbox.rebuildWaits();
 			assert(mailbox.pump(tid));
 		}
-		task.recentNonces["accepted-before-undo"] = true;
 		if (ordering == Ordering.wakeBeforeUndo)
 			queueSubmission();
 		if (ordering == Ordering.endBeforeUndo)
@@ -346,7 +345,6 @@ unittest
 		assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result",
 			ordering.to!string ~ ": " ~ toJson(replies));
 		assert(reloads == 1 && readText(path) == retained);
-		assert("accepted-before-undo" in task.recentNonces);
 		assert(resumes == 1 && agent.sessions.length == (cold ? 1 : 2));
 		auto replacement = agent.sessions[$-1];
 		assert(agent.historyAtLaunch[$-1] == retained);

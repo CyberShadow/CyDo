@@ -1275,7 +1275,7 @@ harnessTest(
       : undefined;
     const reopenCursor = client.frames.length;
     const followUp = 'reply with "follow-up-replied"';
-    client.sendMessage(tid, followUp);
+    client.seal(tid, client.tasks.get(tid)!.draftRev, followUp);
     const reopenedExit = () =>
       client.frames.slice(reopenCursor).flatMap((frame) =>
         "event" in frame &&

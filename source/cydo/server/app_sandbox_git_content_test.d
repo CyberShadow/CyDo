@@ -92,7 +92,7 @@ import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : SuggestionOutcomeAction, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskStatus, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
@@ -431,8 +431,7 @@ unittest // A draft title cleared during submission falls back to automatic gene
 	task.firstSubmissionAccepted = false;
 	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",
 		tid: fixture.tid, title: "Preset title")));
-	app.handleUserMessage(socket,
-		testBrowserSubmission(fixture.tid, "First prompt", "10000000-0000-4000-8000-000000000014"));
+	app.handleWsMessage(socket, toJson(testSealDraft(app, fixture.tid, "First prompt", "10000000-0000-4000-8000-000000000014")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && task.description == "");
 	app.handleWsMessage(socket, toJson(WsMessage(type: "set_task_title", correlation_id: "settings-test",

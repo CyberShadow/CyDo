@@ -11,7 +11,7 @@ import ae.utils.promise : Promise;
 
 import cydo.agent.process : ExecFailure;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallRuling;
-import cydo.protocol : AgentDialogKind, AgentDialogResult, BrowserSubmissionRejectionKind, ContentBlock, TranslatedEvent;
+import cydo.protocol : AgentDialogKind, AgentDialogResult, ContentBlock, TranslatedEvent;
 
 /// The earliest submission boundary a concrete agent driver can prove.
 enum AgentSubmissionReceipt
@@ -80,17 +80,12 @@ Exception refuseUnacceptedImages(const(ContentBlock)[] content, AgentSession tar
 	return null;
 }
 
-BrowserSubmissionRejectionKind submissionRejectionKind(Exception failure)
+bool isSubmissionDeliveryFailure(Exception failure)
 {
-	if (cast(SessionSubmissionCancelled) failure)
-		return BrowserSubmissionRejectionKind.session_ended;
-	if (cast(SubmissionHistoryCancelled) failure)
-		return BrowserSubmissionRejectionKind.history_cancelled;
-	if (cast(NativeUndoSubmissionRefusal) failure)
-		return BrowserSubmissionRejectionKind.native_undo_refused;
-	if (cast(ImageInputRefused) failure)
-		return BrowserSubmissionRejectionKind.attachment_rejected;
-	return BrowserSubmissionRejectionKind.delivery_failed;
+	return !cast(SessionSubmissionCancelled) failure
+		&& !cast(SubmissionHistoryCancelled) failure
+		&& !cast(NativeUndoSubmissionRefusal) failure
+		&& !cast(ImageInputRefused) failure;
 }
 
 /// The process queue's transition failed before reaching its goal.

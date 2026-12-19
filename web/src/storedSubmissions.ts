@@ -23,13 +23,6 @@ function leafFor(root: StoredSubmissions, key: string): Submission {
   return node;
 }
 
-export function hasStoredSubmission(
-  root: StoredSubmissions | undefined,
-  nonce: string,
-): boolean {
-  return root !== undefined && leafFor(root, nonce).nonce === nonce;
-}
-
 export function recordStoredSubmission(
   root: StoredSubmissions | undefined,
   nonce: string,

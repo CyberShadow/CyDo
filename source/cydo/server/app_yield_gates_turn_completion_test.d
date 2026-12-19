@@ -96,7 +96,7 @@ import cydo.protocol : TaskStateMessage;
 import cydo.protocol : TaskHistoryStartMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
@@ -376,7 +376,7 @@ unittest
 	}
 }
 
-@("Browser submission surfaces unexpected publication failure without a rejection frame")
+@("Browser submission surfaces unexpected publication failure without returning the message")
 unittest
 {
 	import std.exception : collectException;
@@ -386,20 +386,21 @@ unittest
 	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto error = new Exception("could not publish accepted browser submission");
 	fixture.submissionPublicationFailure = error;
-	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserSubmission(fixture.tid, "browser message", "00000000-0000-4000-8000-0000000000f2"));
+	fixture.app.handleWsMessage(fixture.socket, toJson(testSealDraft(fixture.app, fixture.tid, "browser message", "00000000-0000-4000-8000-0000000000f2")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1);
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	assert(collectException(drainNextTicks()) is error);
-	assert(submissionRejectionCount(fixture.socket.sent) == 0);
-	assert(!fixture.app.tasks[fixture.tid].history.lastEventContents().canFind("Failed to submit message"));
+	assert(testOutboxReturns(fixture.socket.sent).length == 0);
+	assert(!fixture.app.tasks[fixture.tid].history.lastEventContents().canFind("Message returned to the composer"));
 }
 
 @("Initial submission and missing-output retry handle only native refusal")
 unittest
 {
+	import std.algorithm : any;
 	import std.exception : collectException;
+	import std.range : iota;
 
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
@@ -432,10 +433,13 @@ unittest
 			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => [name]);
 			td.entryPoint = "direct";
 			td.projectPath = root;
-			SubmissionOutcome[] outcomes;
 			if (initial)
-				app.submitInitialMessage(fixture.tid, [ContentBlock("text", "first message")],
-					MessageSource.user).then((SubmissionOutcome outcome) { outcomes ~= outcome; }).ignoreResult();
+			{
+				td.firstSubmissionAccepted = false;
+				td.description = "";
+				app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, fixture.tid,
+					"first message", "00000000-0000-4000-8000-0000000000f4")));
+			}
 			else
 			{
 				auto child = fixture.tid;
@@ -486,28 +490,36 @@ unittest
 			drainNextTicks();
 			assert(fixture.session.sendCalls == 1);
 			auto error = new Exception("injected sender failure");
-			auto subject = initial ? "Failed to submit initial message" : "Failed to request missing outputs";
+			enum retryFailure = "Failed to request missing outputs";
+			enum returned = "Message returned to the composer";
 			if (accepted)
 			{
 				fixture.submissionPublicationFailure = error;
 				fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 				assert(collectException(drainNextTicks()) is error);
-				assert(td.status == TaskStatus.active && outcomes.length == 0);
-				assert(!td.history.lastEventContents().canFind(subject));
-				assert(submissionRejectionCount(fixture.socket.sent) == 0);
+				assert(td.status == TaskStatus.active);
+				assert(!td.history.lastEventContents().canFind(initial ? returned : retryFailure));
+				assert(testOutboxReturns(fixture.socket.sent).length == 0);
 			}
 			else
 			{
 				fixture.session.gates[0].reject(error);
 				drainNextTicks();
-				auto summary = initial ? error.msg
-					: "main report\n\nNote added after a pre-yield check: " ~ error.msg;
-				assert(td.status == TaskStatus.failed && td.resultText == summary);
-				assert(td.history.lastEventContents().canFind(subject));
 				if (initial)
-					assert(outcomes.length == 1 && outcomes[0].rejection is error);
+				{
+					auto returns = testOutboxReturns(fixture.socket.sent);
+					assert(returns.length == 1 && returns[0].reason == error.msg);
+					assert(td.draft == "first message" && td.status == TaskStatus.active
+						&& !td.firstSubmissionAccepted && td.resultText.length == 0);
+					assert(td.history.lastEventContents().canFind(returned));
+				}
 				else
+				{
+					auto summary = "main report\n\nNote added after a pre-yield check: " ~ error.msg;
+					assert(td.status == TaskStatus.failed && td.resultText == summary);
+					assert(td.history.lastEventContents().canFind(retryFailure));
 					assert(app.persistence.loadTaskDeps()[0].results[0].length > 0);
+				}
 			}
 			if (!initial)
 				assert(app.persistence.loadTasks()[0].yielded);
@@ -729,28 +741,6 @@ unittest { assertLateBrowserReceipt(false, AgentSubmissionReceipt.appServerAccep
 @("an app-server receipt is rejected after synchronous detachment")
 unittest { assertLateBrowserReceipt(true, AgentSubmissionReceipt.appServerAccepted); }
 
-@("a browser replay deduplicated at wake grant releases its pending turn")
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto task = tid in app.tasks;
-	enum nonce = "00000000-0000-4000-8000-000000000059";
-	app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "replayed at grant", nonce));
-	assert(task.turns.busy && fixture.session.sendCalls == 0);
-
-	task.recentNonces[nonce] = true;
-	drainNextTicks();
-
-	assert(fixture.session.sendCalls == 0 && task.turns.quiescent);
-	assert(task.history.length == 0);
-	assert(fixture.socket.sent.count!(frame =>
-		jsonParse!TestPublicationProbe(frame).type == "cydo/submission_duplicate") == 1);
-}
-
 @("a refused browser message pumps idle work without reporting a completed turn")
 unittest
 {
@@ -765,8 +755,8 @@ unittest
 			pump: (int tid) { assert(tid == fixture.tid); ++pumps; return false; },
 			onTaskTurnCompletedAlive: (int tid) { ++completions; },
 		));
-	app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid,
-		"browser message refused", "00000000-0000-4000-8000-00000000005a"));
+	app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, fixture.tid,
+		"browser message refused", "00000000-0000-4000-8000-00000000005a")));
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1 && pumps == 0);
 
@@ -775,7 +765,7 @@ unittest
 
 	assert(pumps == 1 && completions == 0);
 	assert(app.tasks[fixture.tid].turns.quiescent);
-	assert(submissionRejectionCount(fixture.socket.sent) == 1);
+	assert(testOutboxReturns(fixture.socket.sent).length == 1);
 }
 
 @("Message system prompts validate Claude templates and use the requested Codex type")
@@ -881,7 +871,7 @@ unittest
 	initTestRepo(gitEnv, project);
 	checkedTestGit(["-C", project, "commit", "--allow-empty", "-qm", "init"]);
 
-	enum Sender { create, message, compaction }
+	enum Sender { seal, compaction }
 	void checkSender(string agentName, Sender sender, string role, string reason,
 		string taskDirTemplate = null, bool renameWorkspace = false, bool unexpected = false)
 	{
@@ -907,9 +897,8 @@ unittest
 		), new TreeTurns);
 		auto tid = fixture.tid;
 		int launches;
-		// An already-running task can reach prompt preparation after its workspace is removed.
-		auto runner = new GatedSubmissionRunner(fixture.app, fixture.session,
-			sender != Sender.compaction && !renameWorkspace);
+		// A live task validates the prompt at drain time.
+		auto runner = new GatedSubmissionRunner(fixture.app, fixture.session);
 		runner.onLaunch = (int launchedTid) { launches++; };
 		app.taskSessionRunner = runner;
 		auto td = &app.tasks[tid];
@@ -943,24 +932,12 @@ unittest
 		onNextTick(socketManager, {
 			final switch (sender)
 			{
-			case Sender.create:
-				auto message = testBrowserSubmission(0, "first message", "00000000-0000-4000-8000-0000000000f3");
-				message.type = "create_task";
-				message.agent_name = agentName;
-				message.project_path = project;
-				message.workspace = "local";
-				message.entry_point = "direct";
-				app.taskCreation.createTask(fixture.socket, message);
-				tid = fixture.tid + 1;
-				subject = "Failed to submit initial message";
-				break;
-			case Sender.message:
+			case Sender.seal:
 				td.description = "";
 				td.firstSubmissionAccepted = false;
 				td.entryPoint = "direct";
-				app.handleUserMessage(fixture.socket,
-					testBrowserSubmission(tid, "browser message", "00000000-0000-4000-8000-0000000000f3"));
-				subject = "Failed to submit message";
+				app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, tid, "browser message", "00000000-0000-4000-8000-0000000000f3")));
+				subject = "Message returned to the composer";
 				break;
 			case Sender.compaction:
 				assert(!app.sessionSteering.maybeSendCompactionReminderSteering(tid));
@@ -979,15 +956,7 @@ unittest
 		assert(diagnostic.canFind(subject) && diagnostic.canFind(reason), diagnostic);
 		assert(!task.compactionReminder.owed);
 		auto row = app.persistence.loadTasks().find!(row => row.tid == tid)[0];
-		if (sender == Sender.create)
-		{
-			assert(task.status == TaskStatus.failed && task.resultText.canFind(reason));
-			assert(!task.processQueue.deadPending && !task.processQueue.alivePending);
-			assert(app.sessionForTask(tid) is null);
-			assert(task.worktreeTid == 0 && row.worktreeTid == 0);
-			assert(!exists(worktreePathForTaskDir(app.taskPathResolver.taskDir(task))));
-		}
-		else if (unexpected)
+		if (unexpected)
 		{
 			assert(task.status == TaskStatus.completed && row.status == "completed");
 			assert(task.turns.quiescent && stops == 0 && !task.processQueue.deadPending);
@@ -995,15 +964,15 @@ unittest
 		}
 		else
 			assert(task.status == TaskStatus.active);
-		if (sender == Sender.message)
+		if (sender == Sender.seal)
 			assert(task.description.length == 0 && row.description.length == 0);
 		if (sender == Sender.compaction)
-			assert(submissionRejectionCount(fixture.socket.sent) == 0);
+			assert(testOutboxReturns(fixture.socket.sent).length == 0);
 		else
 		{
-			assert(submissionRejectionCount(fixture.socket.sent) == 1);
-			assert(fixture.socket.sent.any!(frame => frame.canFind("cydo/submission_rejected")
-				&& frame.canFind("00000000-0000-4000-8000-0000000000f3") && frame.canFind(reason)));
+			assert(testOutboxReturns(fixture.socket.sent).length == 1);
+			assert(testOutboxReturns(fixture.socket.sent)[0].reason.canFind(reason));
+			assert(task.draft == "browser message");
 		}
 	}
 
@@ -1018,20 +987,17 @@ unittest
 	];
 	foreach (role, reason; brokenRoles)
 		foreach (agentName; ["claude", "test"])
-			foreach (sender; [Sender.create, Sender.message, Sender.compaction])
+			foreach (sender; [Sender.seal, Sender.compaction])
 				checkSender(agentName, sender, role, reason);
 	checkSender("claude", Sender.compaction, "Valid role",
 		"Unexpected task directory failure during compaction", null, false, true);
-	checkSender("claude", Sender.message, "Valid role", "Trying to convert long", "/x/{{ range(tid) }}");
-	checkSender("claude", Sender.message, "Valid role", "must render an absolute path", "tasks/{{ tid }}");
-	checkSender("claude", Sender.message, "Valid role", "unknown workspace 'local'", null, true);
+	checkSender("claude", Sender.seal, "Valid role", "Trying to convert long", "/x/{{ range(tid) }}");
+	checkSender("claude", Sender.seal, "Valid role", "must render an absolute path", "tasks/{{ tid }}");
+	checkSender("claude", Sender.seal, "Valid role", "unknown workspace 'local'", null, true);
 }
 
-@("Unexpected first prompt preparation failure marks a newly submitted task failed")
-unittest { testUnexpectedFirstPromptFailure(false); }
-
 @("Unexpected first prompt preparation failure leaves a saved draft retryable")
-unittest { testUnexpectedFirstPromptFailure(true); }
+unittest { testUnexpectedFirstPromptFailure(); }
 
 @("A Claude pre-undo task refuses draft image and prompt draft mutations")
 unittest
@@ -3916,8 +3882,8 @@ unittest
 
 		if (!frozen)
 		{
-			app.handleUserMessage(fixture.socket, testBrowserSubmission(root, "Send after scope failure",
-				"00000000-0000-4000-8000-0000000000f4"));
+			app.handleWsMessage(fixture.socket, toJson(testSealDraft(app, root, "Send after scope failure",
+				"00000000-0000-4000-8000-0000000000f4")));
 			drainNextTicks();
 			assert(session.sendCalls == 1 && session.sources == [MessageSource.user]);
 			assert(runner.sessionForTask(root) is session && !app.tasks[root].treeKilled);

@@ -564,10 +564,8 @@ private JSONFragment extractStructuredToolResult(JSONFragment result)
 }
 
 
-enum SubmissionOrigin { internal, browser }
 enum SubmissionPhase { queued, dispatched, replied, echoed, terminal }
-enum SubmissionTerminal { rpcError, blocked, failed }
-enum ReceiptEffect { none, accept, reject, recover }
+enum ReceiptEffect { none, accept, reject }
 
 final class Submission
 {
@@ -576,24 +574,19 @@ final class Submission
 	string correlationId;
 	bool isContextBootstrap;
 	Promise!AgentSubmissionReceipt promise;
-	SubmissionOrigin origin;
 	SubmissionPhase phase;
-	bool accepted;
-	Exception delegate() decideReceipt;
 	string messageId;
 	SessionOutput.Barrier echoBarrier;
 	bool cancelled;
 
 	this(string text, string correlationId,
-		bool isContextBootstrap, SubmissionOrigin origin = SubmissionOrigin.internal)
+		bool isContextBootstrap)
 	{
 		this.text = text;
 		this.correlationId = correlationId;
 		this.isContextBootstrap = isContextBootstrap;
-		this.origin = origin;
 		this.promise = new Promise!AgentSubmissionReceipt;
-		if (origin == SubmissionOrigin.internal)
-			this.echoBarrier = new SessionOutput.Barrier;
+		this.echoBarrier = new SessionOutput.Barrier;
 	}
 }
 
@@ -623,7 +616,6 @@ struct CopilotSendLedger
 	private Submission[] written;
 	private bool[string] unrepresentedRoots;
 	private Correction correction_;
-	private bool owedTurn;
 
 	version (unittest) size_t queuedCount() const { return queued_.length; }
 	version (unittest) size_t awaitingEchoCount() const { return written.length; }
@@ -668,15 +660,6 @@ struct CopilotSendLedger
 			&& correction_ && correction_.phase == CorrectionPhase.pending;
 	}
 
-	bool settlementDue(bool runOpen) const
-	{
-		// Cancelled writes keep undo unbound but no longer own a task turn.
-		return owedTurn && !runOpen && !queued_.length && !written.any!(entry => !entry.cancelled)
-			&& !(correction_ && !correction_.cancelled);
-	}
-
-	void closeTurn() { owedTurn = false; }
-
 	void enqueue(Submission submission)
 	{
 		assert(submission.phase == SubmissionPhase.queued);
@@ -693,11 +676,6 @@ struct CopilotSendLedger
 		return submission;
 	}
 
-	bool contains(Submission submission) const
-	{
-		return written.canFind(submission);
-	}
-
 	void reply(Submission submission, string messageId)
 	{
 		assert(submission.phase == SubmissionPhase.dispatched && messageId.length && !findReplied(messageId));
@@ -705,18 +683,10 @@ struct CopilotSendLedger
 		submission.messageId = messageId;
 	}
 
-	void completeBrowserReceipt(Submission submission, bool committed)
-	{
-		assert(submission.origin == SubmissionOrigin.browser && submission.phase == SubmissionPhase.replied);
-		submission.accepted = committed;
-		submission.cancelled |= !committed;
-		owedTurn |= committed;
-	}
-
 	ReceiptEffect replyFailed(Submission submission)
 	{
 		assert(submission.phase == SubmissionPhase.dispatched);
-		return terminal(submission, SubmissionTerminal.rpcError);
+		return terminal(submission);
 	}
 
 	Submission findReplied(string messageId)
@@ -738,23 +708,16 @@ struct CopilotSendLedger
 			unrepresentedRoots[nativeId] = true;
 			return ReceiptEffect.none;
 		}
-		if (submission.accepted)
-			return ReceiptEffect.none;
-		assert(submission.origin == SubmissionOrigin.internal);
-		submission.accepted = true;
 		return ReceiptEffect.accept;
 	}
 
-	ReceiptEffect terminal(Submission submission, SubmissionTerminal kind)
+	ReceiptEffect terminal(Submission submission)
 	{
 		removeWritten(submission);
 		submission.phase = SubmissionPhase.terminal;
 		if (submission.cancelled)
 			return ReceiptEffect.none;
-		if (!submission.accepted)
-			return ReceiptEffect.reject;
-		return kind == SubmissionTerminal.blocked || kind == SubmissionTerminal.failed
-			? ReceiptEffect.recover : ReceiptEffect.none;
+		return ReceiptEffect.reject;
 	}
 
 	private void removeWritten(Submission submission)
@@ -832,7 +795,7 @@ struct CopilotSendLedger
 		auto rejected = closeQueue();
 		foreach (submission; written)
 		{
-			if (!submission.cancelled && !submission.accepted && submission.promise)
+			if (!submission.cancelled)
 				rejected ~= submission;
 			submission.cancelled = true;
 		}
@@ -864,14 +827,13 @@ struct CopilotSendLedger
 		foreach (submission; written)
 		{
 			submission.phase = SubmissionPhase.terminal;
-			if (!submission.accepted && !submission.cancelled && submission.promise)
+			if (!submission.cancelled)
 				rejected ~= submission;
 		}
 		written = null;
 		auto correction = correction_;
 		correction_ = null;
 		unrepresentedRoots = null;
-		closeTurn();
 		return CpClosedWrites(move(rejected), correction && !correction.cancelled ? correction : null);
 	}
 }

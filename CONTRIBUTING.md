@@ -267,7 +267,7 @@ Before changing anything visible, read the UI style guide in `docs/ui-style.md`.
 
 ### Message Flow
 
-1. Browser sends WebSocket JSON `{type: "message", tid, content, correlation_id}` to the backend with a fresh UUID for each new send.
+1. The browser sends `seal_draft` with the task ID, composer revision, prompt text, uploaded image IDs, remaining composer text, and a fresh outbox item UUID.
 2. Backend writes NDJSON to claude's stdin
 3. Claude outputs NDJSON on stdout
 4. Backend wraps each line with `{sid, timestamp, event}` envelope and broadcasts to all WebSocket clients

@@ -17,8 +17,7 @@ export type ReplayOperation =
       ts: number;
       refs?: HistoryReferences;
     }
-  | { kind: "boundary"; event: BoundaryEvent; seq: number }
-  | { kind: "reject"; nonce: string };
+  | { kind: "boundary"; event: BoundaryEvent; seq: number };
 
 type Driver = "claude" | "codex" | "pi";
 type AskUserQuestionOutcome =
@@ -95,7 +94,6 @@ export function* replayStream(
     agent: driver,
   });
   yield* emit({ type: "session/metadata", model: "updated-model" });
-  yield { kind: "reject", nonce: "reject" };
   yield* emit({
     type: "item/started",
     item_type: "user_message",

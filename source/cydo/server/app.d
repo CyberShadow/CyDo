@@ -9,7 +9,7 @@ import std.path : buildPath;
 import std.algorithm : sort, uniq;
 import std.array : join;
 import std.exception : collectException, enforce;
-import std.file : FileException, exists, isFile, thisExePath;
+import std.file : exists, isFile, thisExePath;
 import std.format : format;
 import std.logger : tracef, infof, warningf, errorf, fatalf;
 import std.stdio : File, stderr;
@@ -65,7 +65,7 @@ import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost, LocalUserProvenance, withBrowserNonce;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
-import cydo.server.route_submissions : RouteSubmissions, RouteSubmissionsHost, browserSubmissionRejectionReason;
+import cydo.server.route_submissions : RouteSubmissions, RouteSubmissionsHost;
 import cydo.server.runtime_state : RuntimeState, RuntimeStateHost;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.protocol.user_event : MessageTextFields;
@@ -93,7 +93,7 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 	readGitCommitSubjects;
 import cydo.workflow.usage.service : PlanUsageService;
 
-import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, TaskAgentCheck, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
+import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, TaskAgentCheck, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : TaskStateMessage;
@@ -102,13 +102,13 @@ import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, GitCommitSubjects
 import cydo.server.attention_feed : publishTaskAttention;
 import cydo.protocol : ProjectInfo, RawHistorySource, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	ContentBlock,
 	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent, UnconfirmedUserEventEnvelope,
+	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure;
-import cydo.agent.session : refuseUnacceptedImages, ActiveTurnInput, NativeUndoSubmissionRefusal, submissionRejectionKind, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
+import cydo.agent.session : refuseUnacceptedImages, ActiveTurnInput, NativeUndoSubmissionRefusal, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
 	MessageSource, ReceiptDecisionSession, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
@@ -117,7 +117,7 @@ import cydo.runtime.config : AgentDriver, CydoConfig, PathMode, WorkspaceConfig;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, OutboxItem, Persistence, logDraftWrite, openDatabase;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
-import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
+import cydo.server.draft_images : DraftImageService;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule, TaskIsolationOverrides;
@@ -251,14 +251,14 @@ class App
 			&reportOutboxDiagnostic, tid => tid in tasks, cb => onNextTick(socketManager, cb),
 			&outboxDrainRefusal, () => taskSessionRunner, &materializePendingTask, tid => sessionSteering.onResumeGranted(tid),
 			&prepareTaskLaunchPrompt, td => taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint),
-			() => taskPrompts, &sendTaskMessage, &activateRunningTurn,
+			() => taskPrompts,
+			(tid, target, claim, content, broadcast, meta, itemId, isContextBootstrap, accepted, releaseSessionStart) =>
+				sendTaskMessage(tid, target, claim, content, broadcast, meta, itemId,
+					isContextBootstrap, accepted, MessageSource.user, true, releaseSessionStart),
+			&activateRunningTurn,
 			(tid, text) => derivedTextJobs.titleAcceptedSubmission(tid, text), &taskList.broadcastTaskUpdate,
 			(tid, settled) => historyPipeline.afterSubmissionHistory(tid, settled),
-			(task, text, images) {
-				draftSync.clearOnAcceptance(*task, text);
-				if (images.length)
-					draftImages.remove(*task, images);
-			}, &reopensForUser, (tid, itemId, blocks) => routeSubmissions.submit(tid, itemId, blocks)));
+			&reopensForUser, &failFast, (tid, itemId, blocks) => routeSubmissions.submit(tid, itemId, blocks)));
 		conditionWaits = new ConditionWaits(ConditionWaitsHost(
 			getTask: tid => tid in tasks,
 			snapshotTaskIds: &snapshotTaskIdsForResume,
@@ -345,11 +345,7 @@ class App
 			taskTypeLoadRefusal: &taskTypeLoadRefusal,
 			sendTo: &clientHub.sendTo,
 			unicastFocusHint: &unicastFocusHint,
-			validateBrowserMessageNonce: &validateBrowserMessageNonce,
-			sendBrowserSubmissionRejected: (ws, correlationId, tid, kind, reason, attachment, errorField) =>
-				sendBrowserSubmissionRejected(ws, correlationId, tid, kind, reason, attachment, errorField),
-			submitCreatedTaskMessage: &submitCreatedTaskMessage,
-			submitInitialMessage: (tid, blocks, source) => submitInitialMessage(tid, blocks, source),
+			submitInitialMessage: (tid, blocks) => submitInitialMessage(tid, blocks),
 		));
 		notices = new NoticeBoard(NoticeBoardHost(&clientHub.broadcast));
 		taskTypeSubscriptions = new TaskTypeSubscriptions(TaskTypeSubscriptionsHost(
@@ -381,10 +377,7 @@ class App
 		));
 		routeSubmissions = new RouteSubmissions(RouteSubmissionsHost(
 			&lookupTask, () => taskSessionRunner, () => historyPipeline,
-			(ws, nonce, tid, kind, reason) => sendBrowserSubmissionRejected(ws, nonce, tid, kind, reason),
-			&touchAndPersistLastActive, &taskList.broadcastTaskUpdate,
-			&draftSync.clearOnAcceptance, (ref TaskData task, const string[] ids) => draftImages.remove(task, ids),
-			&failFast));
+			&touchAndPersistLastActive, &taskList.broadcastTaskUpdate, &failFast));
 		sessionSteering = new SessionSteering(SessionSteeringHost(
 			runtimeState: runtimeState,
 			taskList: taskList,
@@ -837,7 +830,6 @@ class App
 			sendToSubscribed: (int tid, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
 				clientHub.sendToSubscribed(tid, data, generation, onEnqueued);
 			},
-			sendBrowserSubmissionReceipt: &sendBrowserSubmissionReceipt,
 			isSubscribed: &clientHub.isSubscribed,
 			subscribers: &clientHub.subscribers,
 			sendBufferedHistory: &clientHub.sendToSubscribedExcept,
@@ -845,7 +837,6 @@ class App
 				clientHub.subscribe(ws, tid, operations, generation);
 			},
 			lastHistoryDelivery: &clientHub.lastHistoryDelivery,
-			recordHistoryRequest: &clientHub.recordHistoryRequest,
 			recordHistoryDelivery: &clientHub.recordHistoryDelivery,
 			historyOperations: (int tid, Agent) => historyOperationsPublisher.forTask(tid),
 			broadcastHistoryOperations: &historyOperationsPublisher.schedule,
@@ -1441,7 +1432,7 @@ class App
 	{
 		switch (command)
 		{
-		case WsRequestType.message, WsRequestType.seal_draft:
+		case WsRequestType.seal_draft:
 			return Nullable!TaskAction(TaskAction.send);
 		case WsRequestType.interrupt:
 			return Nullable!TaskAction(TaskAction.interrupt);
@@ -1585,7 +1576,7 @@ class App
 		if (task !is null && (json.type == WsRequestType.close_stdin
 			|| (json.type == WsRequestType.kill && !json.scope_.isNull && json.scope_.get == KillScope.task)))
 			outbox.stopRequested(json.tid);
-		const paused = task !is null && json.type != WsRequestType.message && effectivelyPaused(*task);
+		const paused = task !is null && effectivelyPaused(*task);
 		if (paused && json.type != WsRequestType.seal_draft
 			&& !(json.type == WsRequestType.close_stdin && (task.hasPendingWait || task.status == TaskStatus.sleeping))
 			&& rejectPausedTaskRequest(ws, json, commandAction(json.type),
@@ -1605,8 +1596,7 @@ class App
 					json.tid, decision, json.type);
 			}
 		}
-		// Browser submissions check send after nonce deduplication.
-		else if (task !is null && json.type != WsRequestType.message && json.type != WsRequestType.request_history
+		else if (task !is null && json.type != WsRequestType.request_history
 			&& json.type != WsRequestType.recall_outbox_item)
 		{
 			auto action = commandAction(json.type);
@@ -1640,7 +1630,7 @@ class App
 		}
 
 		version (unittest)
-			if (json.type != WsRequestType.message && interceptTaskCommand !is null
+			if (interceptTaskCommand !is null
 				&& interceptTaskCommand(json.type, gateDecision))
 				return;
 
@@ -1661,7 +1651,6 @@ class App
 				break;
 			case WsRequestType.create_task:       taskCreation.createTask(ws, json); break;
 			case WsRequestType.request_history:   handleRequestHistory(ws, historyRequest); break;
-			case WsRequestType.message:           handleUserMessage(ws, json); break;
 			case WsRequestType.resume:            sessionSteering.resumeTask(ws, json); break;
 			case WsRequestType.interrupt:         handleInterruptMsg(ws, json); break;
 			case WsRequestType.unsend_message:    sessionSteering.unsendMessage(ws, json); break;
@@ -1730,38 +1719,7 @@ class App
 		onNextTick(socketManager, { throw e; });
 	}
 
-	/// Send a terminal submission disposition to its originating browser.
-	private void sendBrowserSubmissionRejected(WebSocketAdapter ws,
-		string correlationId, int tid, BrowserSubmissionRejectionKind kind,
-		string reason, int attachment = -1, string errorField = null, bool publish = true)
-	{
-		if (kind == BrowserSubmissionRejectionKind.native_undo_refused)
-			clientHub.sendToSubscribed(tid,
-				Data(toJson(ErrorMessage("error", reason, tid)).representation));
-		// Malformed message requests can lack the very field being rejected.
-		if (correlationId.length == 0 && kind != BrowserSubmissionRejectionKind.invalid_message_nonce)
-			return;
-		BrowserSubmissionRejectedEvent event;
-		event.correlation_id = correlationId;
-		if (tid >= 0)
-			event.tid = tid;
-		event.kind = kind;
-		event.reason = reason;
-		event.attachment = attachment;
-		event.error_field = errorField;
-		auto payload = Data(toJson(event).representation);
-		clientHub.sendTo(ws, payload);
-		if (publish)
-			clientHub.sendToSubscribedExcept(tid, ws, payload);
-	}
-
-	private void sendBrowserSubmissionDuplicate(WebSocketAdapter ws, int tid, string nonce)
-	{
-		auto event = BrowserSubmissionDuplicateEvent(tid: tid, browser_nonce: nonce, correlation_id: nonce);
-		clientHub.sendTo(ws, Data(toJson(event).representation));
-	}
-
-	package(cydo.server) void commitTaskSelection(TaskData* task, string taskType, string entryPoint,
+		package(cydo.server) void commitTaskSelection(TaskData* task, string taskType, string entryPoint,
 		string agentName, TaskOverrides overrides)
 	{
 		auto agentChanged = task.agentName != agentName;
@@ -1880,41 +1838,15 @@ class App
 		return TaskLaunchAvailability(false, Nullable!(string[])(destinations), reason);
 	}
 
-	private void submitCreatedTaskMessage(WebSocketAdapter ws, int tid, ContentBlock[] blocks,
-		string nonce, ulong lineage)
-	{
-		// The initial replay subscribes the origin before the atomic send.
-		if (blocks.length > 0)
-		{
-			handleRequestHistory(ws, RequestHistory(tid: tid));
-			if (!requireSubmissionLineage(ws, &tasks[tid], nonce))
-			{
-				tasks[tid].releaseUiNonceLease(nonce, lineage);
-				return;
-			}
-			submitInitialMessage(tid, blocks, MessageSource.user, nonce, (Exception failure) {
-				auto kind = submissionRejectionKind(failure);
-				auto reason = browserSubmissionRejectionReason(failure);
-				tasks[tid].releaseUiNonceLease(nonce, lineage, kind, reason);
-				sendBrowserSubmissionRejected(ws, nonce, tid, kind, reason);
-			}, ws).then((SubmissionOutcome outcome) {
-				if (outcome.rejection is null)
-					tasks[tid].releaseUiNonceLease(nonce, lineage);
-			}).ignoreResult();
-		}
-	}
-
 	package(cydo.server) Promise!SubmissionOutcome startUserTask(int tid, string prompt)
 	{
-		return submitInitialMessage(tid, [ContentBlock("text", prompt)], MessageSource.harness);
+		return submitInitialMessage(tid, [ContentBlock("text", prompt)]);
 	}
 
 	/// Start a new top-level task's session with its first message: `blocks`,
 	/// wrapped in the prompt of the task's entry point. Record any failure
 	/// on the task before propagating it to the caller.
-	package(cydo.server) Promise!SubmissionOutcome submitInitialMessage(int tid, ContentBlock[] blocks, MessageSource source,
-		string browserNonce = null, void delegate(Exception) onRejected = null,
-		WebSocketAdapter submitter = null)
+	package(cydo.server) Promise!SubmissionOutcome submitInitialMessage(int tid, ContentBlock[] blocks)
 	{
 		bool reported;
 		void rejectInitialSubmission(Exception e)
@@ -1926,13 +1858,11 @@ class App
 			// TaskSessionRunner already owns a failed launch and its diagnostic.
 			if (cast(TaskAgentUnavailable) e)
 			{
-				if (failed.agentBound || taskAlive(tid)
-					|| (browserNonce.length > 0 && failed.status != TaskStatus.failed))
+				if (failed.agentBound || taskAlive(tid))
 					reportUnavailableTaskAgent(tid, "Failed to submit initial message", e.msg);
 			}
 			else if (!cast(SessionSubmissionCancelled) e && failed.status != TaskStatus.failed
-				&& !(cast(TaskWakeFailed) e && failed.error.length)
-				&& !(source == MessageSource.user && cast(PrivilegedTaskOverrideRefusal) e))
+				&& !(cast(TaskWakeFailed) e && failed.error.length))
 			{
 				assert(failed.status == TaskStatus.pending || failed.status == TaskStatus.active,
 					"Initial message submission failed outside a pending or active task");
@@ -1945,13 +1875,11 @@ class App
 				workflowTools.recordChildTerminal(tid);
 				taskList.broadcastTaskUpdate(tid);
 			}
-			if (onRejected !is null)
-				onRejected(e);
 		}
 
 		auto td = &tasks[tid];
 		auto textContent = extractContentText(blocks);
-		auto prepared = outbox.prepareUserPrompt(td, blocks, textContent, preflight: source == MessageSource.user);
+		auto prepared = outbox.prepareUserPrompt(td, blocks, textContent);
 		if (prepared.outcome.rejection !is null)
 		{
 			rejectInitialSubmission(prepared.outcome.rejection);
@@ -1959,7 +1887,7 @@ class App
 		}
 		void commitAcceptedInitialSubmission(TaskData* accepted)
 		{
-			if (source == MessageSource.user || !accepted.firstSubmissionAccepted)
+			if (!accepted.firstSubmissionAccepted)
 				outbox.recordAcceptedDescription(accepted, textContent);
 			derivedTextJobs.titleAcceptedSubmission(tid, textContent);
 		}
@@ -1969,12 +1897,11 @@ class App
 				onRejected: (Exception e) {
 					if (cast(SessionSubmissionCancelled) e || cast(TaskWakeFailed) e)
 						rejectInitialSubmission(e);
-				}, userReopen: source == MessageSource.user),
+				}),
 			tid, (AgentSession target) {
 			prepared.beginDispatch(&tasks[tid], blocks);
 			return sendTaskMessage(tid, target, claim, prepared.message, blocks, prepared.meta,
-				browserNonce, prepared.ownsSessionStart, &commitAcceptedInitialSubmission, source, browserNonce.length > 0,
-				submitter, releaseSessionStart: () => prepared.releaseSessionStart());
+				null, prepared.ownsSessionStart, &commitAcceptedInitialSubmission, releaseSessionStart: () => prepared.releaseSessionStart());
 		}).then((SubmissionOutcome outcome) {
 			if (outcome.rejection !is null && !reported)
 				rejectInitialSubmission(outcome.rejection);
@@ -2111,8 +2038,6 @@ class App
 				&& td.consumeAppServerAcceptedCorrelation(probe.correlation_id, td.history.generation))
 			{
 				browserNonce = probe.correlation_id;
-				if (cast(CopilotSession) sessionForTask(tid))
-					td.takeCopilotBrowserSubmission(browserNonce);
 			}
 			if (browserNonce.length > 0)
 				plan.currentEvent.translated = withBrowserNonce(plan.currentEvent.translated, browserNonce);
@@ -2152,47 +2077,6 @@ class App
 		td.cancelUnobservedNativeSubmission(nativeUuid, generation);
 	}
 
-	private struct BrowserSubmissionRefusal
-	{
-		BrowserSubmissionRejectionKind kind;
-		string reason;
-		TaskAgentUnavailable unavailableAgent;
-		bool workspaceUnavailable;
-	}
-
-	private BrowserSubmissionRefusal browserSubmissionRefusal(int tid, ulong lineage, Agent* probeAgent = null)
-	{
-		auto td = tid in tasks;
-		if (td is null)
-			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.task_unavailable,
-				"Task is no longer available");
-		if (td.history.lineage != lineage)
-			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.history_cancelled,
-				"Submission was cancelled because task history changed");
-		if (auto refusal = nativeUndoDeliveryRefusal(td))
-			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.native_undo_refused,
-				refusal);
-		auto send = taskSessionRunner.admitTask(*td).decide(TaskAction.send);
-		if (probeAgent !is null)
-			*probeAgent = send.agent;
-		if (!send.admitted)
-		{
-			auto reason = taskRefusalReason(send, "message");
-			if (send.refusal.get.kind == TaskRefusal.Kind.launch)
-				return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.validation, reason, null, true);
-			auto unavailable = send.refusal.get.kind == TaskRefusal.Kind.unavailableAgent
-				? new TaskAgentUnavailable(send.refusal.get.agentState, reason) : null;
-			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.delivery_failed, reason, unavailable);
-		}
-		if (isArchiveTransitioning(tid))
-			return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.task_archiving,
-				"Task is being archived");
-		if (!td.resource.isVirtual)
-			if (auto refusal = taskTypeLoadRefusal(td.projectPath))
-				return BrowserSubmissionRefusal(BrowserSubmissionRejectionKind.validation, refusal);
-		return BrowserSubmissionRefusal.init;
-	}
-
 	private void reportOutboxDiagnostic(int tid, string subject, string body, bool publish)
 	{
 		if (publish)
@@ -2210,337 +2094,26 @@ class App
 			return "Task is paused";
 		if (taskSessionRunner.nativeHistorySourceOperationInProgress(tid))
 			return "Wait for the history operation before sending a message";
-		auto refusal = browserSubmissionRefusal(tid, task.history.lineage);
-		if (refusal.unavailableAgent !is null)
-			reportUnavailableTaskLaunch(tid, refusal.unavailableAgent);
-		return refusal.reason;
+		if (auto refusal = nativeUndoDeliveryRefusal(task))
+			return refusal;
+		auto send = taskSessionRunner.admitTask(*task).decide(TaskAction.send);
+		if (!send.admitted)
+		{
+			auto reason = taskRefusalReason(send, "message");
+			if (send.refusal.get.kind == TaskRefusal.Kind.unavailableAgent)
+				reportUnavailableTaskLaunch(tid, new TaskAgentUnavailable(send.refusal.get.agentState, reason));
+			return reason;
+		}
+		if (isArchiveTransitioning(tid))
+			return "Task is being archived";
+		return task.resource.isVirtual ? null : taskTypeLoadRefusal(task.projectPath);
 	}
 
-	private static bool isValidBrowserMessageNonce(string nonce)
-	{
-		import std.uuid : UUIDParsingException, parseUUID;
-		try
-		{
-			auto range = nonce;
-			auto uuid = parseUUID(range);
-			if (!uuid.empty && uuid.toString() == nonce)
-				return true;
-		}
-		catch (UUIDParsingException)
-		{
-			// Report malformed input through the same rejection path.
-		}
-		return false;
-	}
-
-	private bool validateBrowserMessageNonce(WebSocketAdapter ws, string nonce, int tid)
-	{
-		if (isValidBrowserMessageNonce(nonce))
-			return true;
-		sendBrowserSubmissionRejected(ws, nonce, tid,
-			BrowserSubmissionRejectionKind.invalid_message_nonce,
-			"Message correlation id must be a canonical lowercase non-nil UUID");
-		return false;
-	}
-
-	private enum submissionSubscriptionReason = "Request task history before sending a message";
-
-	private bool requireSubmissionLineage(WebSocketAdapter ws, TaskData* task, string nonce)
-	{
-		if (clientHub.holdsLineage(ws, task.tid, task.history.lineage))
-			return true;
-		task.cancelledNonces[nonce] = BrowserSubmissionRejection(
-			BrowserSubmissionRejectionKind.validation, submissionSubscriptionReason);
-		sendBrowserSubmissionRejected(ws, nonce, task.tid, BrowserSubmissionRejectionKind.validation,
-			submissionSubscriptionReason, publish: false);
-		return false;
-	}
-
-	package(cydo.server) void handleUserMessage(WebSocketAdapter ws, WsMessage json)
-	{
-		// Decide paused submissions now, even when a history reply is pending.
-		// The same admission path checks again when an earlier send leaves that queue.
-		auto task = json.tid in tasks;
-		if ((task !is null && effectivelyPaused(*task))
-			|| !historyPipeline.deferSubmission(json.tid, ws, () { admitUserMessage(ws, json); }))
-			admitUserMessage(ws, json);
-	}
-
-	private void admitUserMessage(WebSocketAdapter ws, WsMessage json)
-	{
-		auto tid = json.tid;
-		auto msgNonce = json.correlation_id;
-		auto td = tid in tasks;
-		if (tid < 0 || td is null)
-		{
-			sendBrowserSubmissionRejected(ws, msgNonce, tid,
-				BrowserSubmissionRejectionKind.task_unavailable,
-				"Task is no longer available");
-			return;
-		}
-		if (auto cancellation = msgNonce in td.cancelledNonces)
-		{
-			sendBrowserSubmissionRejected(ws, msgNonce, tid, cancellation.kind, cancellation.reason);
-			return;
-		}
-		if (msgNonce in td.recentNonces)
-		{
-			sendBrowserSubmissionDuplicate(ws, tid, msgNonce);
-			return;
-		}
-		if (msgNonce in td.inFlightUiNonceLineage)
-			return;
-		const submissionLineage = td.history.lineage;
-		const paused = effectivelyPaused(*td);
-		Agent agent;
-		BrowserSubmissionRefusal eligibility;
-		if (paused)
-		{
-			if (!td.resource.isVirtual)
-				agent = taskSessionRunner.taskAgent(tid);
-		}
-		else
-			eligibility = browserSubmissionRefusal(tid, submissionLineage, &agent);
-		if (eligibility.kind == BrowserSubmissionRejectionKind.delivery_failed && eligibility.reason.length)
-		{
-			if (isValidBrowserMessageNonce(msgNonce))
-			{
-				if (eligibility.unavailableAgent !is null)
-					rejectUnavailableBrowserSubmission(ws, tid, msgNonce, eligibility.unavailableAgent);
-				else
-					sendBrowserSubmissionRejected(ws, msgNonce, tid, eligibility.kind, eligibility.reason);
-			}
-			else
-				ws.send(Data(toJson(ErrorMessage("error", eligibility.reason, tid)).representation));
-			return;
-		}
-		version (unittest)
-			if (!paused && interceptTaskCommand !is null && interceptTaskCommand(json.type, Nullable!TaskActionDecision.init))
-				return;
-		if (!validateBrowserMessageNonce(ws, msgNonce, tid))
-			return;
-		auto workspaceRefusal = eligibility.workspaceUnavailable ? eligibility.reason : null;
-		if (!td.resource.isVirtual && agent !is null && agent.driver == AgentDriver.claude)
-		{
-			bool delivered;
-			auto failure = collectException!FileException({
-				historyPipeline.ensureHistoryLoaded(tid);
-				delivered = td.history.hasPersistedUserIdentity(msgNonce)
-					&& !jsonlTracker.persistedClaudeUserUuids(tid).ambiguous(msgNonce);
-			}());
-			if (failure !is null && workspaceRefusal !is null)
-				warningf("Could not check the persisted submission nonce for task %d: %s", tid, failure.msg);
-			else if (!paused && failure !is null && td.history.lineage == submissionLineage)
-			{
-				rejectBrowserSubmission(ws, tid, msgNonce, failure);
-				return;
-			}
-			if (td.history.lineage == submissionLineage && delivered)
-			{
-				sendBrowserSubmissionDuplicate(ws, tid, msgNonce);
-				return;
-			}
-		}
-
-		if (paused)
-		{
-			sendBrowserSubmissionRejected(ws, msgNonce, tid,
-				BrowserSubmissionRejectionKind.validation, "Task is paused");
-			return;
-		}
-
-		// Loading durable history can itself invalidate the submission lineage.
-		if (td.history.lineage == submissionLineage && !requireSubmissionLineage(ws, td, msgNonce))
-			return;
-
-		if (workspaceRefusal !is null)
-		{
-			sendBrowserSubmissionRejected(ws, msgNonce, tid,
-				BrowserSubmissionRejectionKind.validation, workspaceRefusal);
-			return;
-		}
-
-		auto refusal = browserSubmissionRefusal(tid, submissionLineage);
-		if (refusal.reason.length)
-		{
-			if (refusal.kind == BrowserSubmissionRejectionKind.history_cancelled)
-				td.cancelledNonces[msgNonce] = BrowserSubmissionRejection(refusal.kind, refusal.reason);
-			sendBrowserSubmissionRejected(ws, msgNonce, tid, refusal.kind, refusal.reason);
-			return;
-		}
-		assert(td.resource.isVirtual || td.taskType.length > 0, "Task must have a task_type when receiving a message");
-
-		ContentBlock[] blocks;
-		if (json.content.json !is null)
-			blocks = jsonParse!(ContentBlock[])(json.content.json);
-		auto draftAtSubmission = td.draft;
-		string[] draftImagesAtSubmission;
-		int attachment = -1;
-		foreach (ref block; blocks)
-		{
-			if (block.type != "image" && block.type != "draft_image")
-				continue;
-			attachment++;
-			if (block.type == "image")
-			{
-				sendBrowserSubmissionRejected(ws, msgNonce, tid,
-					BrowserSubmissionRejectionKind.attachment_rejected,
-					"inline images are not supported", attachment);
-				return;
-			}
-
-			auto stored = draftImages.loadComposerImage(tid, block.id);
-			if (stored.isNull)
-			{
-				sendBrowserSubmissionRejected(ws, msgNonce, tid,
-					BrowserSubmissionRejectionKind.attachment_rejected,
-					"image is no longer in the draft", attachment);
-				return;
-			}
-			draftImagesAtSubmission ~= block.id;
-			block = draftImageSubmissionBlock(stored.get.meta, stored.get.data);
-		}
-		if (msgNonce.length > 0)
-			td.inFlightUiNonceLineage[msgNonce] = submissionLineage;
-
-		dispatchBrowserSubmission(ws, tid, msgNonce, submissionLineage, blocks,
-			draftAtSubmission, draftImagesAtSubmission);
-	}
-
-	/// A user action on a finished non-interactive child takes ownership of the session.
 	private bool reopensForUser(const TaskData* td)
 	{
 		return td.relationType == "subtask" && (td.status == TaskStatus.completed || td.status == TaskStatus.failed)
 			&& !taskTypeCatalog.getTaskTypesForProject(td.projectPath).isInteractive(
 				taskTypeCatalog.getEntryPointsForProject(td.projectPath), td.taskType);
-	}
-
-	package(cydo.server) void dispatchBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce,
-		ulong submissionLineage, ContentBlock[] blocks,
-		string draftAtSubmission, const string[] draftImagesAtSubmission)
-	{
-		auto td = tid in tasks;
-		auto refusal = browserSubmissionRefusal(tid, submissionLineage);
-		if (refusal.reason.length)
-		{
-			if (td !is null)
-				td.releaseUiNonceLease(msgNonce, submissionLineage, refusal.kind, refusal.reason);
-			if (refusal.unavailableAgent !is null)
-				rejectUnavailableBrowserSubmission(ws, tid, msgNonce, refusal.unavailableAgent);
-			else
-				sendBrowserSubmissionRejected(ws, msgNonce, tid, refusal.kind, refusal.reason);
-			return;
-		}
-		if (td.resource.isVirtual)
-			return routeSubmissions.dispatch(ws, tid, msgNonce, submissionLineage, blocks,
-				draftAtSubmission, draftImagesAtSubmission);
-		scope (failure) td.releaseUiNonceLease(msgNonce, submissionLineage);
-		auto prepared = outbox.prepareBrowserSubmission(td, blocks, draftAtSubmission, draftImagesAtSubmission);
-		auto processQueue = td.processQueue;
-		bool startedDispatch, reported;
-		void rejectSubmission(Exception e)
-		{
-			reported = true;
-			if (processQueue.taskDeleted)
-				return;
-			auto rejected = tid in tasks;
-			assert(rejected !is null,
-				"User message submission task disappeared");
-			if (!startedDispatch && rejected.history.lineage != submissionLineage)
-				e = new SubmissionHistoryCancelled("Submission was cancelled because task history changed");
-			auto kind = submissionRejectionKind(e);
-			auto reason = browserSubmissionRejectionReason(e);
-			rejected.releaseUiNonceLease(msgNonce, submissionLineage, kind, reason);
-			rejectBrowserSubmission(ws, tid, msgNonce, e);
-		}
-		if (prepared.outcome.rejection !is null)
-		{
-			rejectSubmission(prepared.outcome.rejection);
-			return;
-		}
-		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.mainWork);
-		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
-			taskSessionRunner.wakeSession(wakeTid, write, onRejected: (Exception e) {
-				if (cast(SessionSubmissionCancelled) e || cast(TaskWakeFailed) e)
-					rejectSubmission(e);
-			}, userReopen: true),
-			tid, (AgentSession target) {
-			auto queued = tid in tasks;
-			assert(queued !is null, "User message submission task disappeared before dispatch");
-			if (msgNonce.length > 0)
-			{
-				auto owner = msgNonce in queued.inFlightUiNonceLineage;
-				assert(owner !is null && *owner == submissionLineage,
-					"Browser submission lost its nonce before dispatch");
-				if (msgNonce in queued.recentNonces)
-				{
-					queued.inFlightUiNonceLineage.remove(msgNonce);
-					sendBrowserSubmissionDuplicate(ws, tid, msgNonce);
-					return resolve(SubmissionOutcome());
-				}
-			}
-			Agent agent;
-			try
-				agent = agentForTask(tid);
-			catch (TaskAgentUnavailable e)
-				return resolve(SubmissionOutcome(e));
-			if (agent.driver == AgentDriver.claude)
-			{
-				assert(!queued.history.isDriverServed);
-				historyPipeline.ensureHistoryLoaded(tid);
-			}
-			if (queued.history.lineage != submissionLineage)
-				return resolve(SubmissionOutcome(new SubmissionHistoryCancelled(
-					"Submission was cancelled because task history changed")));
-			claim.bindPurpose(reopensForUser(queued) ? TurnPurpose.userWork : TurnPurpose.mainWork);
-			prepared.beginDispatch(queued, blocks);
-			startedDispatch = true;
-			return sendTaskMessage(tid, target, claim, prepared.message, blocks, prepared.meta, msgNonce,
-				prepared.meta.length > 0, prepared.commit, MessageSource.user, true, ws,
-				releaseSessionStart: () => prepared.releaseSessionStart());
-		}).then((SubmissionOutcome outcome) {
-			if (outcome.rejection !is null)
-			{
-				if (!reported)
-					rejectSubmission(outcome.rejection);
-			}
-			else if (startedDispatch && msgNonce.length > 0)
-				tasks[tid].releaseUiNonceLease(msgNonce, submissionLineage);
-			taskSessionRunner.settleClaim(tid, claim, outcome);
-		}).except(&failFast).ignoreResult();
-	}
-
-	private void rejectUnavailableBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce,
-		TaskAgentUnavailable failure)
-	{
-		reportUnavailableTaskLaunch(tid, failure);
-		rejectBrowserSubmission(ws, tid, msgNonce, failure);
-	}
-
-	private void rejectBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce, Exception e)
-	{
-		auto task = tid in tasks;
-		assert(task !is null, "User message submission task disappeared");
-		auto kind = submissionRejectionKind(e);
-		const unavailable = cast(TaskAgentUnavailable) e !is null;
-		if (kind != BrowserSubmissionRejectionKind.session_ended && kind != BrowserSubmissionRejectionKind.attachment_rejected
-			&& kind != BrowserSubmissionRejectionKind.history_cancelled
-			&& !((cast(TaskWakeFailed) e || (unavailable && !taskAlive(tid))) && task.error.length)
-			&& (task.status != TaskStatus.failed || (unavailable && taskAlive(tid))))
-		{
-			if (unavailable)
-				reportUnavailableTaskAgent(tid, "Failed to submit message", e.msg);
-			else
-				historyPipeline.appendTaskDiagnostic(tid, "Failed to submit message", e.msg);
-			taskList.broadcastTaskUpdate(tid);
-		}
-		sendBrowserSubmissionRejected(ws, msgNonce, tid, kind, browserSubmissionRejectionReason(e));
-	}
-
-
-	package(cydo.server) void recoverFailedCopilotSubmission(int tid, string nonce)
-	{
-		outbox.recoverFailedCopilotSubmission(tid in tasks, nonce, historyPipeline);
 	}
 
 	private void handleInterruptMsg(WebSocketAdapter ws, WsMessage json)
@@ -2713,7 +2286,6 @@ class App
 		auto deleted = persistence.deleteTask(tid);
 		if (!deleted.isNull)
 			logDraftWrite(tid, deleted.get.status, "task-delete", deleted.get.draft, "");
-		draftSync.forgetTask(tid);
 		taskSessionRunner.discardPendingExit(tid);
 		if (auto task = tid in tasks)
 		{
@@ -2778,11 +2350,10 @@ class App
 		string nonce = null, bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
-		WebSocketAdapter submitter = null, bool outboxSubmission = false, void delegate() releaseSessionStart = null)
+		void delegate() releaseSessionStart = null)
 	{
 		return sendPreparedTaskMessage(tid, target, claim, content, broadcastContent, cydoMeta, nonce,
-			isContextBootstrap, acceptedSubmissionMutation, source, browserOriginated, submitter,
-			outboxSubmission: outboxSubmission, releaseSessionStart: releaseSessionStart);
+			isContextBootstrap, acceptedSubmissionMutation, source, browserOriginated, releaseSessionStart: releaseSessionStart);
 	}
 
 
@@ -2796,8 +2367,8 @@ class App
 		bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
-		WebSocketAdapter submitter = null, Agent compactAgent = null,
-		PreparedMessageDispatch dispatch = PreparedMessageDispatch.message, bool outboxSubmission = false, bool cancelsPendingWait = true,
+		Agent compactAgent = null, PreparedMessageDispatch dispatch = PreparedMessageDispatch.message,
+		bool cancelsPendingWait = true,
 		void delegate() releaseSessionStart = null)
 	{
 		import std.uuid : randomUUID;
@@ -2863,15 +2434,13 @@ class App
 		void releaseReservation()
 		{
 			auto current = tid in tasks;
-			// A new lineage may have reserved the same browser UUID while
-			// this submission's receipt was pending.
+			// A newer history generation owns its own native reservations.
 			if (current !is null && current.history.generation == submissionGeneration)
 				removeUnobservedNativeSubmissionReservation(current, nativeSubmissionUuid,
 					submissionGeneration);
 		}
 		auto copilotSession = cast(CopilotSession) target;
-		auto copilot = browserOriginated && !outboxSubmission ? copilotSession : null;
-		auto receiptSession = (!copilotSession || copilot) ? cast(ReceiptDecisionSession) target : null;
+		auto receiptSession = cast(ReceiptDecisionSession) target;
 		SubmissionOutcome commitReceipt(AgentSubmissionReceipt receipt)
 		{
 			// The mapped session owns acceptance and output until it exits.
@@ -2888,7 +2457,7 @@ class App
 				break;
 			case AgentSubmissionReceipt.appServerAccepted:
 				taskSessionRunner.confirmSleepWake(tid, target);
-				if (!copilot && nonce.length > 0)
+				if (nonce.length > 0)
 					accepted.reserveAppServerAcceptedCorrelation(nonce, accepted.history.generation, browserOriginated);
 				break;
 			}
@@ -2904,8 +2473,6 @@ class App
 			}
 			if (acceptedSubmissionMutation !is null)
 				acceptedSubmissionMutation(accepted);
-			if (copilot && nonce.length)
-				accepted.reserveAppServerAcceptedCorrelation(nonce, accepted.history.generation, browserOriginated);
 			accepted.acceptSubmission(claim);
 			sessionSteering.submissionAccepted(tid);
 			if (cancelsPendingWait)
@@ -2917,9 +2484,7 @@ class App
 				accepted.history.generation == submissionGeneration ? nativeSubmissionUuid : null,
 				browserOriginated ? nonce : null,
 				receipt == AgentSubmissionReceipt.appServerAccepted,
-				browserOriginated ? submitter : null, copilotSession !is null);
-			if (browserOriginated)
-				accepted.recentNonces[nonce] = true;
+				copilotSession !is null);
 			touchAndPersistLastActive(tid);
 			if (accepted.clearTaskNotification())
 				persistence.setNeedsAttention(tid, false);
@@ -2929,8 +2494,6 @@ class App
 		}
 
 		Exception receiptCommitFailure;
-		if (copilotSession !is null && browserOriginated)
-			copilotSession.onUndeliveredTurn = () => taskSessionRunner.settleUndeliveredTurn(tid);
 		taskSessionRunner.recordPromptSubmission(tid, target);
 		try
 			if (dispatch == PreparedMessageDispatch.manualClaudeCompact)
@@ -2947,10 +2510,6 @@ class App
 			}
 			else if (receiptSession)
 			{
-				if (copilot)
-					copilot.onAcceptedSubmissionFailed = (string correlationId) {
-						recoverFailedCopilotSubmission(tid, correlationId);
-					};
 				submission = receiptSession.sendWithReceiptDecision(content, nonce, isContextBootstrap,
 					() => decideInlineReceipt(sessionForTask(tid) is target
 						&& tasks[tid].history.generation != submissionGeneration,
@@ -3674,14 +3233,6 @@ class App
 		return taskSessionRunner.makeProcessQueueSF(tid);
 	}
 
-	package(cydo.server) void sendBrowserSubmissionReceipt(WebSocketAdapter submitter, int tid,
-		Data payload, bool publishLive, ulong generation)
-	{
-		if (submitter !is null && clientHub.isSubscribed(submitter, tid))
-			clientHub.sendSequencedToSubscriber(submitter, tid, payload, generation);
-		if (publishLive)
-			clientHub.sendToSubscribedExcept(tid, payload, [submitter], generation);
-	}
 	/// Publish context already translated by the feed.
 	package(cydo.server) void onClaudeTranscriptRow(int tid, string, TranslatedEvent[] events)
 	{

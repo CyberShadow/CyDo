@@ -169,6 +169,7 @@ test("suggestion one-shot rejection keeps session responsive", async ({
   ws.send(JSON.stringify({ type: "request_history", tid }));
   await historyEndPromise;
 
+  let revision = 0;
   for (let i = 0; i < 6; i++) {
     const resultPromise = waitForMessage(
       ws,
@@ -176,14 +177,29 @@ test("suggestion one-shot rejection keeps session responsive", async ({
         data.event?.type === "turn/result" && data.event?.subtype === "success",
       540_000,
     );
+    const correlationId = randomUUID();
+    const sealed = waitForMessage(
+      ws,
+      (data) =>
+        data.type === "draft_updated" &&
+        data.tid === tid &&
+        data.op === "seal" &&
+        data.correlation_id === correlationId,
+      540_000,
+    );
     ws.send(
       JSON.stringify({
-        type: "message",
-        correlation_id: randomUUID(),
+        type: "seal_draft",
+        correlation_id: correlationId,
         tid,
-        content: [{ type: "text", text: 'Please reply with "done"' }],
+        base_rev: revision,
+        item_id: randomUUID(),
+        text: 'Please reply with "done"',
+        image_ids: [],
+        composer: "",
       }),
     );
+    revision = (await sealed).rev;
     await resultPromise;
   }
 
@@ -200,7 +216,7 @@ test("top-level task creation rejects missing entry point", async ({
   const rejectionPromise = waitForMessage(
     ws,
     (data) =>
-      data.type === "cydo/submission_rejected" &&
+      data.type === "task_write_result" &&
       data.correlation_id === correlationId,
     540_000,
   );
@@ -215,7 +231,8 @@ test("top-level task creation rejects missing entry point", async ({
   );
 
   const rejection = await rejectionPromise;
-  expect(rejection.reason).toBe(
+  expect(rejection.tid).toBe(-1);
+  expect(rejection.error).toBe(
     "Top-level task creation requires an entry point",
   );
   ws.close();

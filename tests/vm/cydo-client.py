@@ -20,7 +20,9 @@ def receive(ws, deadline, *, allow_exit=False, allow_diagnostic=False, allow_rej
         raise TimeoutError("Timed out waiting for a matching CyDo message")
     message = json.loads(ws.recv(timeout=remaining))
     if message.get("type") == "error" or (
-        message.get("type") == "cydo/submission_rejected" and not allow_rejection
+        message.get("type") == "task_write_result"
+        and message.get("error")
+        and not allow_rejection
     ):
         raise RuntimeError(message)
     event = message.get("event", {})
@@ -117,7 +119,6 @@ def run(args):
                 "entry_point": "direct",
                 "agent_name": "claude",
                 "overrides": {"isolate_processes": False} if args.no_process_isolation else {},
-                "content": [],
                 "correlation_id": correlation_id,
             }))
             tid = wait_for(ws, "task_created", correlation_id=correlation_id)["tid"]
@@ -173,18 +174,21 @@ def run(args):
             ws.send(json.dumps({"type": "unpause", "tid": tid}))
         else:
             ws.send(json.dumps({
-                "type": "message",
+                "type": "seal_draft",
                 "tid": tid,
-                "content": [{"type": "text", "text": args.text}],
+                "base_rev": 0 if creating else tasks[tid]["draft_rev"],
+                "item_id": str(uuid.uuid4()),
+                "text": args.text,
+                "image_ids": [],
+                "composer": "" if creating else tasks[tid].get("draft", ""),
                 "correlation_id": nonce,
             }))
         if args.command == "expect-paused-rejection":
             deadline = time.monotonic() + HANG_TIMEOUT
             while True:
                 frame = receive(ws, deadline, allow_rejection=True)
-                if frame.get("type") == "cydo/submission_rejected":
-                    assert frame["tid"] == tid and frame["correlation_id"] == nonce, frame
-                    assert frame["kind"] == "validation" and frame["reason"] == "Task is paused", frame
+                if frame.get("type") == "task_write_result" and frame.get("correlation_id") == nonce:
+                    assert frame["tid"] == tid and frame["error"] == "paused", frame
                     return frame
 
         titles = []
@@ -197,6 +201,8 @@ def run(args):
             message = receive(ws, deadline, allow_exit=args.command == "kill-and-resume")
             if message.get("tid") != tid:
                 continue
+            if message.get("type") == "draft_updated" and message.get("op") == "return":
+                raise RuntimeError(message)
             if message.get("type") == "title_update":
                 # The first update contains the provisional title from the prompt.
                 titles.append(message["title"])

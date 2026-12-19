@@ -998,46 +998,17 @@ describe("Connection client behavior", () => {
     });
   });
 
-  it("routes a duplicate submission receipt as a control message", () => {
-    const conn = new Connection();
-    const controls = vi.fn();
-    const taskMessages = vi.fn();
-    conn.onControlMessage = controls;
-    conn.onTaskMessage = taskMessages;
-
-    conn.connect();
-    const socket = completeHandshake(MockWebSocket.instances[0]!);
-    controls.mockClear();
-    const receipt = {
-      type: "cydo/submission_duplicate",
-      tid: 17,
-      browser_nonce: "browser-nonce",
-      correlation_id: "submission-correlation",
-    };
-    socket.emitMessage(JSON.stringify(receipt));
-
-    expect(controls).toHaveBeenCalledExactlyOnceWith(receipt);
-    expect(taskMessages).not.toHaveBeenCalled();
-  });
-
-  it("routes correlated submission rejections as control messages", () => {
+  it("routes correlated create rejections as control messages", () => {
     const conn = new Connection();
     const controls: unknown[] = [];
     conn.onControlMessage = (msg) => controls.push(msg);
 
     const rejections = [
       {
-        type: "cydo/submission_rejected",
-        correlation_id: "browser-nonce",
-        tid: 17,
-        kind: "delivery_failed",
-        reason: "Agent session rejected the message",
-      },
-      {
-        type: "cydo/submission_rejected",
+        type: "task_write_result",
+        tid: -1,
         correlation_id: "create-id",
-        kind: "validation",
-        reason: "Unknown entry point",
+        error: "Unknown entry point",
       },
     ];
 

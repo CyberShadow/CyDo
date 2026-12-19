@@ -87,11 +87,6 @@ final class DraftImageService
 		return persistence.loadDraftImage(tid, id);
 	}
 
-	auto loadComposerImage(int tid, string id)
-	{
-		return persistence.loadComposerImage(tid, id);
-	}
-
 	void remove(ref TaskData task, const string[] ids)
 	{
 		auto remaining = task.draftImages.filter!(image => !ids.canFind(image.id)).array;

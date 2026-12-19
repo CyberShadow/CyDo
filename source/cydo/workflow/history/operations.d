@@ -23,22 +23,22 @@ Nullable!CompactionMechanism compactionMechanism(AgentDriver driver)
 	}
 }
 
-enum UnjournaledSubmissionRecovery { historyRows, reloadDraft }
+enum UnjournaledHistoryRecovery { historyRows, none }
 
-/// Claude can recover queued history rows. Other drivers recover
-/// undelivered sends by correlation.
-UnjournaledSubmissionRecovery unjournaledSubmissionRecovery(AgentDriver driver)
+/// Whether history loading can reconstruct accepted prompts missing from the native journal.
+/// Only Claude supports this recovery.
+UnjournaledHistoryRecovery unjournaledHistoryRecovery(AgentDriver driver)
 {
 	final switch (driver)
 	{
 	case AgentDriver.claude:
-		return UnjournaledSubmissionRecovery.historyRows;
+		return UnjournaledHistoryRecovery.historyRows;
 	case AgentDriver.copilot:
 	case AgentDriver.codex:
 	case AgentDriver.pi:
 	case AgentDriver.agy:
 	case AgentDriver.opencode:
-		return UnjournaledSubmissionRecovery.reloadDraft;
+		return UnjournaledHistoryRecovery.none;
 	}
 }
 
@@ -323,14 +323,14 @@ unittest
 	assert(!supportsRawEventEditing(codex));
 }
 
-@("Unjournaled submission recovery is explicit for each driver")
+@("Only Claude recovers unjournaled prompts as history rows")
 unittest
 {
-	alias Recovery = UnjournaledSubmissionRecovery;
-	assert(unjournaledSubmissionRecovery(AgentDriver.claude) == Recovery.historyRows);
-	assert(unjournaledSubmissionRecovery(AgentDriver.codex) == Recovery.reloadDraft);
-	assert(unjournaledSubmissionRecovery(AgentDriver.copilot) == Recovery.reloadDraft);
-	assert(unjournaledSubmissionRecovery(AgentDriver.pi) == Recovery.reloadDraft);
+	alias Recovery = UnjournaledHistoryRecovery;
+	assert(unjournaledHistoryRecovery(AgentDriver.claude) == Recovery.historyRows);
+	assert(unjournaledHistoryRecovery(AgentDriver.codex) == Recovery.none);
+	assert(unjournaledHistoryRecovery(AgentDriver.copilot) == Recovery.none);
+	assert(unjournaledHistoryRecovery(AgentDriver.pi) == Recovery.none);
 }
 
 @("Pi history disables mutations and persisted boundaries in every session state")

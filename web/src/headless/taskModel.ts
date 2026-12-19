@@ -182,13 +182,6 @@ export class TaskModel {
         if (task) this.set(msg.tid, applyTaskControl(task, msg));
         break;
       }
-      case "cydo/submission_rejected": {
-        if (msg.tid === undefined) break;
-        const task = this.tasks.get(msg.tid);
-        if (task) this.set(msg.tid, applyTaskControl(task, msg));
-        break;
-      }
-      case "cydo/submission_duplicate":
       case "title_update":
       case "task_history_resume":
       case "task_history_start":

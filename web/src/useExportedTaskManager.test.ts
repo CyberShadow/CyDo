@@ -9,7 +9,7 @@ import {
   measureBatchCopies,
   receiptAndCancellation,
 } from "./test-support/receiptCopyWorkload";
-import { applyTaskControl } from "./taskFrames";
+import { recordStoredSubmission } from "./storedSubmissions";
 import { makeTaskState } from "./types";
 import {
   parseExportDataText,
@@ -167,15 +167,13 @@ describe("useExportedTaskManager", () => {
       expect(copies).toBeLessThan(100);
       const task = manager!.getByTid(tid)!;
       expect(task.messages).toEqual([]);
-      expect(() =>
-        applyTaskControl(task, {
-          type: "cydo/submission_rejected",
-          tid,
-          correlation_id: receiptAndCancellation(tid, 0)[0].browser_nonce,
-          kind: "session_ended",
-          reason: "Rejected",
-        }),
-      ).toThrow(/rejection matches stored user row/);
+      expect(
+        recordStoredSubmission(
+          task.storedSubmissions,
+          receiptAndCancellation(tid, 0)[0].browser_nonce,
+          "echo",
+        ),
+      ).toBe(task.storedSubmissions);
     } finally {
       data.remove();
     }

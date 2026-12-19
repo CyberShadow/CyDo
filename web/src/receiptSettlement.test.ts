@@ -1,9 +1,5 @@
 import { expect, it } from "vitest";
-import {
-  applyTaskControl,
-  reduceTaskEvent,
-  reduceUnconfirmedUserMessageIn,
-} from "./taskFrames";
+import { reduceTaskEvent, reduceUnconfirmedUserMessageIn } from "./taskFrames";
 import { makeTaskState } from "./types";
 import { WriteBatch } from "./writeBatch";
 
@@ -54,24 +50,6 @@ it.each([1000, 2000])(
       { base: null },
     );
     expect(task.messages).toHaveLength(count + 1);
-    expect(visits).toBe(0);
-    expect(
-      applyTaskControl(task, {
-        type: "cydo/submission_duplicate",
-        tid: 1,
-        browser_nonce: "duplicate",
-        correlation_id: "duplicate",
-      }),
-    ).toBe(task);
-    expect(
-      applyTaskControl(task, {
-        type: "cydo/submission_rejected",
-        tid: 1,
-        correlation_id: "rejected",
-        kind: "session_ended",
-        reason: "Rejected",
-      }),
-    ).toBe(task);
     expect(visits).toBe(0);
   },
 );

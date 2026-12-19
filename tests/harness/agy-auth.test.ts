@@ -12,7 +12,7 @@ import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
 import { readGeminiRequests } from "../lib/gemini-capture";
 import { writeTestConfig } from "../lib/config";
-import { harnessTest } from "../lib/harness";
+import { expectSealedPromptReturn, harnessTest } from "../lib/harness";
 
 function waitForAgy(client: HarnessClient, name: string) {
   return client.waitFor("Antigravity agent catalog entry", () => {
@@ -75,12 +75,9 @@ workspaces:
     const before = readGeminiRequests().length;
 
     const tid = await client.createTask(agentType);
-    client["send"]({
-      type: "message",
-      tid,
-      correlation_id: crypto.randomUUID(),
-      content: [{ type: "text", text: "This task requires Google account sign-in" }],
-    });
+    const prompt = "This task requires Google account sign-in";
+    const cursor = client.frames.length;
+    client.seal(tid, client.tasks.get(tid)!.draftRev, prompt);
     const reason = agent.unavailable_reason;
     await client.waitFor("task diagnostic carries the catalog reason", () =>
       client.frames.some(
@@ -92,6 +89,8 @@ workspaces:
           frame.event.body.includes(reason),
       ),
     );
+
+    await expectSealedPromptReturn(client, tid, cursor, prompt);
 
     client.disconnect();
     await backend.stop();
@@ -123,12 +122,9 @@ harnessTest(
       await client.reconnect();
 
       const tid = await client.createTask(agentType);
-      client["send"]({
-        type: "message",
-        tid,
-        correlation_id: crypto.randomUUID(),
-        content: [{ type: "text", text: "This task needs a Google account" }],
-      });
+      const prompt = "This task needs a Google account";
+      const cursor = client.frames.length;
+      client.seal(tid, client.tasks.get(tid)!.draftRev, prompt);
       const instruction =
         "Sign in to Antigravity with a Google account by running `agy acp --login` in a terminal, then retry.";
       const nativeError =
@@ -136,6 +132,7 @@ harnessTest(
       await expect(diagnosticBody(client, tid)).toHaveText(
         `${instruction} ${nativeError}`,
       );
+      await expectSealedPromptReturn(client, tid, cursor, prompt);
     } finally {
       renameSync(backup, token);
     }

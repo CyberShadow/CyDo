@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
-import { HarnessClient } from "../../web/src/headless/client";
+import type { HarnessClient } from "../../web/src/headless/client";
 import type {
   AgnosticEvent,
   TaskEventSeqEnvelope,
@@ -239,94 +239,6 @@ function expectBaseline(frames: StoredFrame[]) {
   expectForegroundRowReferences(frames);
   expectReceiptEcho(frames, "run command echo reference-tool");
 }
-
-harnessTest(
-  "requires subscription before sending and replays before the atomic first receipt",
-  {},
-  async ({ client, agentType }) => {
-    const prompt = 'Please reply with "subscription-ready"';
-    const correlation_id = crypto.randomUUID();
-    client["send"]({
-      type: "create_task",
-      agent_name: agentType,
-      entry_point: "agentic",
-      workspace: "local",
-      project_path: "/tmp/cydo-test-workspace",
-      correlation_id,
-      content: [{ type: "text", text: prompt }],
-    });
-    const tid = await client.waitFor("legacy atomic task creation", () => {
-      for (const frame of client.frames)
-        if (
-          "type" in frame &&
-          frame.type === "task_created" &&
-          frame.correlation_id === correlation_id
-        )
-          return frame.tid;
-      return undefined;
-    });
-    const originFrames = () => taskWireFrames(client, tid);
-    await client.waitFor("first receipt", () =>
-      originFrames().find((frame) => "unconfirmedUserEvent" in frame),
-    );
-    const opening = originFrames();
-    const start = opening.findIndex(
-      ({ type }) => type === "task_history_start",
-    );
-    const end = opening.findIndex(({ type }) => type === "task_history_end");
-    const receipt = opening.findIndex(
-      (frame) => "unconfirmedUserEvent" in frame,
-    );
-    assert.ok(start >= 0 && start < end && end < receipt);
-    assert.equal(
-      client.sentFrames.some(({ type }) => type === "request_history"),
-      false,
-    );
-
-    const other = new HarnessClient();
-    try {
-      await other.waitForTaskList();
-      const rejectedText = "Unsubscribed message must never be stored";
-      const nonce = crypto.randomUUID();
-      other["send"]({
-        type: "message",
-        tid,
-        correlation_id: nonce,
-        content: [{ type: "text", text: rejectedText }],
-      });
-      const rejection = await other.waitForOne("unsubscribed rejection", () =>
-        taskWireFrames(other, tid).filter(
-          (frame) =>
-            frame.type === "cydo/submission_rejected" &&
-            frame.correlation_id === nonce,
-        ),
-      );
-      assert.equal(
-        rejection.reason,
-        "Request task history before sending a message",
-      );
-
-      const cursor = other.rawFrames.length;
-      await other.reloadHistory(tid);
-      const frames = storedFrames(taskWireFrames(other, tid, cursor));
-      assert.ok(
-        frames.some(({ unconfirmedUserEvent }) =>
-          userHasText(unconfirmedUserEvent, prompt),
-        ),
-      );
-      assert.ok(
-        frames.every(
-          ({ event, unconfirmedUserEvent, browser_nonce }) =>
-            browser_nonce !== nonce &&
-            !userHasText(event ?? unconfirmedUserEvent, rejectedText),
-        ),
-      );
-      other.assertHealthy();
-    } finally {
-      other.close();
-    }
-  },
-);
 
 harnessTest(
   "tool events name their bases live and in a full replay",

@@ -6,7 +6,7 @@ import {
   applyTaskControl,
   reduceUnconfirmedUserMessage,
 } from "./taskFrames";
-import { hasStoredSubmission } from "./storedSubmissions";
+import { recordStoredSubmission } from "./storedSubmissions";
 import { describe, expect, it } from "vitest";
 import type { ItemStartedEvent } from "./protocol";
 import {
@@ -990,9 +990,9 @@ describe("history replay reset", () => {
     expect(
       settled.messages.filter((message) => message.nonce === "nonce-1"),
     ).toMatchObject([{ ackState: 3, originSeq: 1 }]);
-    expect(hasStoredSubmission(settled.storedSubmissions, "nonce-1")).toBe(
-      true,
-    );
+    expect(
+      recordStoredSubmission(settled.storedSubmissions, "nonce-1", "echo"),
+    ).toBe(settled.storedSubmissions);
     const matchingReplay = reduceMessage(
       settled,
       asEvent({

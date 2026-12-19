@@ -2,7 +2,7 @@ module cydo.server.drafts;
 
 import std.exception : enforce;
 import std.format : format;
-import std.logger : infof, warningf;
+import std.logger : infof;
 import std.string : representation;
 import std.typecons : Nullable;
 
@@ -11,9 +11,8 @@ import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 
-import cydo.domain.storage.persistence : draftHash;
 import cydo.domain.tasks.model : TaskData;
-import cydo.protocol : DraftSaveTrigger, DraftUpdatedMessage, TaskStatus, WsMessage;
+import cydo.protocol : DraftSaveTrigger, DraftUpdatedMessage, WsMessage;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraft, AskUserQuestionDraftAnswer, PermissionDraftUpdatedMessage, PermissionPromptDraft;
 
 package(cydo):
@@ -41,7 +40,6 @@ final class DraftSync
 	}
 	private ulong nextConnectionId;
 	private Connection[WebSocketAdapter] connections;
-	private ubyte[32][int] acceptanceCleared;
 
 	this(DraftSyncHost host)
 	{
@@ -94,9 +92,6 @@ final class DraftSync
 		}
 		auto browser = format!" conn=%d build=%s trigger=%s"(connection.id, connection.buildId, trigger);
 		td.updateComposer(draft, "browser", browser);
-		if (auto clearedHash = tid in acceptanceCleared)
-			if (td.status != TaskStatus.pending && *clearedHash == draftHash(draft))
-				warningf("draft-writeback tid=%d status=%s%s", tid, td.status, browser);
 		host.broadcast(toJson(DraftUpdatedMessage(tid: tid, rev: td.draftRev,
 			text: draft, correlation_id: json.correlation_id)));
 		host.finishTaskWrite(senderWs, json, null);
@@ -124,23 +119,6 @@ final class DraftSync
 			host.finishTaskWrite(ws, json, oldDraft.isNull ? "Permission prompt is no longer active" : null);
 	}
 
-	void clearOnAcceptance(ref TaskData accepted, string draftAtSubmission)
-	{
-		auto tid = accepted.tid;
-		if (draftAtSubmission.length > 0 && accepted.draft == draftAtSubmission)
-		{
-			auto oldDraft = accepted.draft;
-			host.persistDraft(tid, "");
-			acceptanceCleared[tid] = draftHash(oldDraft);
-			accepted.updateComposer("", "acceptance-clear");
-			host.broadcast(toJson(DraftUpdatedMessage(tid: tid, rev: accepted.draftRev, text: "")));
-		}
-	}
-
-	void forgetTask(int tid)
-	{
-		acceptanceCleared.remove(tid);
-	}
 }
 
 // The pinned decoder supplies defaults for omitted struct fields.
@@ -193,7 +171,6 @@ version (unittest)
 	package(cydo.server) final class DraftTestLogger : Logger
 	{
 		string[] writes;
-		string[] warnings;
 		string[] connections;
 
 		this()
@@ -207,8 +184,6 @@ version (unittest)
 
 			if (entry.logLevel == LogLevel.info && entry.msg.startsWith("draft-write "))
 				writes ~= entry.msg.idup;
-			if (entry.logLevel == LogLevel.warning && entry.msg.startsWith("draft-writeback "))
-				warnings ~= entry.msg.idup;
 			if (entry.logLevel == LogLevel.info && entry.msg.startsWith("draft-connection "))
 				connections ~= entry.msg.idup;
 		}
@@ -391,7 +366,7 @@ unittest
 	assert(events == ["persist", "broadcast", "receipt tid=42 correlation=saved error="]);
 }
 
-@("Draft writeback diagnostics track browser connections and accepted drafts")
+@("Draft diagnostics track browser connections")
 unittest
 {
 	import std.algorithm : endsWith;
@@ -407,7 +382,6 @@ unittest
 	auto unregistered = new TestWebSocket;
 	scope (exit) unregistered.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto task = TaskData(42, "", "");
-	task.status = TaskStatus.active;
 	task.draft = "seed";
 	string[] events;
 	auto sync = new DraftSync(DraftSyncHost(
@@ -441,28 +415,11 @@ unittest
 	assert(logger.connections == ["draft-connection event=open conn=1 build=b"]);
 	save(unregistered, "seed");
 	assert(logger.writes[$ - 1].endsWith(" conn=0 build=- trigger=-"));
-	assert(logger.warnings.length == 0);
-
-	events = [];
-	sync.clearOnAcceptance(task, "seed");
-	assert(task.draft == "");
-	assert(events == ["persist ", "broadcast clear"]);
 
 	save(sender, "seed", `"blur"`);
 	assert(logger.writes[$ - 1].endsWith(" conn=1 build=b trigger=blur"));
-	auto warning = "draft-writeback tid=42 status=active conn=1 build=b trigger=blur";
-	assert(logger.warnings == [warning]);
-
-	task.status = TaskStatus.pending;
 	save(sender, "seed", `{"source":"edit"}`);
 	assert(logger.writes[$ - 1].endsWith(" conn=1 build=b trigger=unknown"));
-	assert(logger.warnings == [warning]);
-
-	task.status = TaskStatus.active;
-	sync.forgetTask(task.tid);
-	save(sender, "seed");
-	assert(logger.writes[$ - 1].endsWith(" conn=1 build=b trigger=-"));
-	assert(logger.warnings == [warning]);
 
 	sync.connectionClosed(sender, "test complete", DisconnectType.requested);
 	assert(logger.connections == [
@@ -471,31 +428,4 @@ unittest
 	]);
 	save(sender, "seed");
 	assert(logger.writes[$ - 1].endsWith(" conn=0 build=- trigger=-"));
-	assert(logger.warnings == [warning]);
-}
-
-@("Draft acceptance leaves empty submissions and intervening edits alone")
-unittest
-{
-	auto previousLogger = stdThreadLocalLog;
-	scope (exit) stdThreadLocalLog = previousLogger;
-	auto logger = new DraftTestLogger;
-	stdThreadLocalLog = logger;
-
-	string[] events;
-	auto sync = new DraftSync(DraftSyncHost(
-		persistDraft: (int, string) { events ~= "persist"; },
-		broadcast: (string) { events ~= "broadcast"; },
-	));
-
-	auto task = TaskData(42, "", "");
-	task.status = TaskStatus.active;
-	sync.clearOnAcceptance(task, "");
-	assert(task.draft == "");
-	assert(events.length == 0 && logger.writes.length == 0);
-
-	task.draft = "edited";
-	sync.clearOnAcceptance(task, "seed");
-	assert(task.draft == "edited");
-	assert(events.length == 0 && logger.writes.length == 0);
 }

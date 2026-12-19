@@ -58,19 +58,38 @@ export function harnessTest(title: string, options: Options, body: Body) {
   tests.push({ title, options, body });
 }
 
-export function sendDirectMessage(
+export function sealTaskMessage(
   client: HarnessClient,
   tid: number,
   text: string,
 ) {
-  const correlation_id = crypto.randomUUID();
-  client.send({
-    type: "message",
-    tid,
-    content: [{ type: "text", text }],
-    correlation_id,
-  });
-  return correlation_id;
+  const task = client.tasks.get(tid);
+  assert.ok(task, `Task ${tid} is unavailable`);
+  return client.seal(tid, task.draftRev, text);
+}
+
+export async function expectSealedPromptReturn(
+  client: HarnessClient,
+  tid: number,
+  cursor: number,
+  prompt: string,
+) {
+  const returned = await client.waitFor(
+    "sealed prompt returned to composer",
+    () =>
+      client.frames.slice(cursor).find(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "draft_updated" &&
+          frame.tid === tid &&
+          frame.op === "return",
+      ),
+  );
+  assert.ok("type" in returned && returned.type === "draft_updated");
+  assert.equal(returned.prefix, prompt);
+  assert.equal(client.tasks.get(tid)?.serverDraft, prompt);
+  assert.deepEqual(client.tasks.get(tid)?.outbox, []);
+  return returned;
 }
 
 export function commandResults(
@@ -212,7 +231,7 @@ export async function runHarness(file: string) {
       0,
       `Claude protocol review (docs/claude-cli-upgrades.md):\n${problems.join(
         "\n",
-      )}`
+      )}`,
     );
   }
   if (!options.allowUnknownAgentData) {

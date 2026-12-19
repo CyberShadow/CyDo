@@ -98,7 +98,7 @@ import cydo.foundation.server_epoch : serverEpoch;
 import cydo.protocol : ErrorOperation, TaskHistoryEndMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskDeletedMessage, TaskStatus, TaskUpdatedMessage, ImportUnavailableReason, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
-	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
+	ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
@@ -594,13 +594,10 @@ unittest
 	agent.caps = supported;
 	agent.caps.send = false;
 	enum nonce = "00000000-0000-4000-8000-000000000093";
-	app.handleWsMessage(socket, toJson(WsMessage(type: "message", tid: tid,
-		correlation_id: nonce, content: JSONFragment(`[{"type":"text","text":"not admitted"}]`))));
+	auto send = testSealDraft(app, tid, "not admitted", nonce);
+	app.handleWsMessage(socket, toJson(send));
 	assert(socket.sent.length == 1);
-	auto denied = jsonParse!SubmissionRejectionProbe(socket.sent[0]);
-	assert(denied.type == "cydo/submission_rejected" && denied.tid == tid);
-	assert(denied.correlation_id == nonce && denied.reason == "This task does not support message");
-	assert(denied.kind == "delivery_failed");
+	assertTaskWriteResult(socket.sent[0], send, "This task does not support seal_draft");
 	assertDenied!"interrupt"(["interrupt"]);
 	assertDenied!"stop"(["close_stdin"]);
 	assertDenied!"resume"(["resume"]);
@@ -1139,7 +1136,7 @@ unittest
 		app.handleWsMessage(origin, request ~ "}");
 		enum nonce = "00000000-0000-4000-8000-000000000001";
 		app.historyPipeline.appendUnconfirmedUserMessage(fixture.tid,
-			[ContentBlock("text", "accepted")], null, null, nonce, null, nonce, true, origin);
+			[ContentBlock("text", "accepted")], null, null, nonce, null, nonce, true);
 		app.historyPipeline.appendAndBroadcastTaskEvent(fixture.tid,
 			TranslatedEvent(CodexOfferFixture.retainedEvent, null));
 		assert(fixture.driverReads == 1 && origin.sent.length == 0);
@@ -1203,7 +1200,7 @@ unittest
 		app.handleWsMessage(outsider, invalid);
 		enum nonce = "00000000-0000-4000-8000-000000000001";
 		app.historyPipeline.appendUnconfirmedUserMessage(tid,
-			[ContentBlock("text", "accepted")], null, null, nonce, null, nonce, true, origin);
+			[ContentBlock("text", "accepted")], null, null, nonce, null, nonce, true);
 		app.historyPipeline.appendAndBroadcastTaskEvent(tid,
 			TranslatedEvent(CodexOfferFixture.retainedEvent, null));
 		assert(fixture.driverReads == 1 && app.tasks[tid].history.isLoading);
@@ -1414,14 +1411,11 @@ unittest
 	auto message = WsMessage(tid: fixture.tid, workspace: "local");
 	enum sendNonce = "00000000-0000-4000-8000-000000000094";
 	auto beforeSend = socket.sent.length;
-	app.handleWsMessage(socket, toJson(WsMessage(type: "message", tid: fixture.tid,
-		correlation_id: sendNonce)));
+	auto send = testSealDraft(app, fixture.tid, "not admitted", sendNonce);
+	app.handleWsMessage(socket, toJson(send));
 	assert(socket.sent.length == beforeSend + 1);
-	auto denied = jsonParse!SubmissionRejectionProbe(socket.sent[$ - 1]);
-	assert(denied.type == "cydo/submission_rejected" && denied.correlation_id == sendNonce
-		&& denied.kind == "delivery_failed"
-		&& denied.reason == "Import this session before using task commands");
-	foreach (command; ["create_task", "message", "resume", "interrupt", "unsend_message",
+	assertTaskWriteResult(socket.sent[$ - 1], send, "Import this session before using task commands");
+	foreach (command; ["create_task", "resume", "interrupt", "unsend_message",
 		"background_tool_call", "compact_task", "close_stdin", "kill", "dismiss_attention", "fork_task", "undo_task",
 		"edit_message", "edit_raw_event", "set_archived", "set_draft", "delete_task",
 		"ask_user_response", "set_ask_user_draft", "set_permission_draft", "permission_prompt_response", "permission_prompt_cancel_timeout",

@@ -404,15 +404,6 @@ describe.each([
       event: { ...user, browser_nonce: nonce },
     }),
   ],
-  [
-    "duplicate",
-    (nonce: unknown) => ({
-      type: "cydo/submission_duplicate",
-      tid: 1,
-      correlation_id: "send",
-      browser_nonce: nonce,
-    }),
-  ],
 ] as const)("%s browser nonce validation", (_, frame) => {
   it.each(["", 42, null, false, {}])("rejects %j before delivery", (nonce) => {
     const callbacks = handlers();

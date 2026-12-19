@@ -685,8 +685,7 @@ struct ReferenceIndex
         return eventFacts(envelope);
     }
 
-    CommitResult commit(size_t seq, scope const(char)[] raw, bool indexRawUser = false,
-        scope string* persistedUserUuid = null)
+    CommitResult commit(size_t seq, scope const(char)[] raw)
     {
         // HistoryStore also accepts opaque entries in its unit fixtures.
         if (raw.length == 0 || raw[0] != '{') return CommitResult.init;
@@ -697,30 +696,13 @@ struct ReferenceIndex
             result.facts.kind == EventKind.userOrigin)
             if (!envelope.event.native_origin.isNull)
                 result.nativeOrigin = nullable(ownString(envelope.event.native_origin.get));
-        result.base = commitEnvelope(seq, envelope, indexRawUser, persistedUserUuid, result.consumption);
+        result.base = commitEnvelope(seq, envelope, result.consumption);
         return result;
     }
 
-    private Base commitEnvelope(size_t seq, ref EnvelopeView envelope, bool indexRawUser,
-        scope string* persistedUserUuid, ref UserConsumption consumption)
+    private Base commitEnvelope(size_t seq, ref EnvelopeView envelope, ref UserConsumption consumption)
     {
         auto event = &envelope.event;
-        // Canonical events take precedence for identity lookup, even when a
-        // receipt is also present. Display references keep their own precedence.
-        if (persistedUserUuid !is null)
-            switch (event.type)
-            {
-            case "item/started":
-                if (indexRawUser && event.item_type == "user_message")
-                    *persistedUserUuid = ownString(event.uuid);
-                break;
-            case "user_message/consumed":
-                if (event.consumed_as == "steering")
-                    *persistedUserUuid = ownString(event.native_uuid);
-                break;
-            default:
-                break;
-            }
         if (envelope.hasUnconfirmedUserEvent)
             return commitReceipt(seq, envelope);
         if (event.type == "agent/context")
@@ -1501,31 +1483,6 @@ unittest
     assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"owner"},"setup_anchor":"repeat"}}`).base == Base(2, 1));
 }
 
-@("Claude persisted send identities come from canonical starts and steering")
-unittest
-{
-    ReferenceIndex index = ReferenceIndex("claude");
-    size_t seq;
-    auto identities(string envelope, bool hasRaw = false)
-    {
-        string result;
-        index.commit(seq++, envelope, hasRaw, &result);
-        return result;
-    }
-
-    enum start = `{"event":{"type":"item/started","item_type":"user_message","uuid":"start"}}`;
-    assert(identities(start, true) == "start");
-    assert(identities(start) == null);
-    assert(identities(`{"event":{"type":"item/started","item_type":"text","uuid":"reply"}}`,
-        true) == null);
-    assert(identities(`{"event":{"type":"user_message/consumed","uuid":"queue","native_uuid":"steered","consumed_as":"steering"}}`)
-        == "steered");
-    assert(identities(`{"event":{"type":"user_message/consumed","uuid":"queue","native_uuid":"cancelled","consumed_as":"cancelled"}}`)
-        == null);
-    assert(identities(`{"unconfirmedUserEvent":{},"browser_nonce":"receipt","native_uuid":"receipt"}`,
-        true) == null);
-}
-
 @("Assistant starts open, join and reopen rows in their own scope")
 unittest
 {
@@ -1681,9 +1638,7 @@ unittest
 
     auto userStart = `{"event":{"type":"item/started","item_type":"user_message","uuid":"u1","native_origin":"user"}}`.idup;
     auto sourceBlock = GC.addrOf(userStart.ptr);
-    string persistedUuid;
-    auto userResult = index.commit(0, userStart, true, &persistedUuid);
-    assert(persistedUuid == "u1" && GC.addrOf(persistedUuid.ptr) !is sourceBlock);
+    auto userResult = index.commit(0, userStart);
     assert(!userResult.nativeOrigin.isNull && userResult.nativeOrigin.get == "user");
     assert(GC.addrOf(userResult.nativeOrigin.get.ptr) !is sourceBlock);
 

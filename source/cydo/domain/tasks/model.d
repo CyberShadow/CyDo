@@ -28,7 +28,7 @@ import cydo.agent.contract : HistoryAccess, HistoryReplay, TaskResource, Resourc
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : PermissionPromptPayload;
-import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
+import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : UserConsumption, EventFacts, EventKind, ReferenceIndex;
@@ -300,7 +300,6 @@ struct HistoryReplayDelivery
 {
 	ulong generation;
 	size_t length;
-	ulong lineage;
 }
 
 version (unittest) package(cydo) size_t historyStoreFullTraversals;
@@ -476,7 +475,6 @@ private:
     string[] rawSource_;
     int[]    sourceLine_;
     ReferenceIndex references_;
-    bool[string] persistedUserIdentities_;
     int[] base_;
     int[] rowBases_;
     EventFacts[] facts_;
@@ -589,13 +587,12 @@ public:
     }
 
 private:
-    Base indexReference(ref const Data event, string raw)
+    Base indexReference(ref const Data event)
     {
         Base base;
         auto seq = history_.length;
         event.enter((scope const(ubyte)[] bytes) {
-            string persistedUserUuid;
-            auto indexed = references_.commit(seq, cast(const(char)[]) bytes, raw !is null, &persistedUserUuid);
+            auto indexed = references_.commit(seq, cast(const(char)[]) bytes);
             base = indexed.base;
             facts_ ~= indexed.facts;
             if (!indexed.nativeOrigin.isNull)
@@ -604,8 +601,6 @@ private:
             if (indexed.consumption != UserConsumption.confirm)
                 userConsumption_[seq] = indexed.consumption;
             hasSessionInit_ |= indexed.facts.kind == EventKind.sessionInit;
-            if (persistedUserUuid.length)
-                persistedUserIdentities_[persistedUserUuid] = true;
             auto envelope = cast(const(char)[]) bytes;
             if (envelope.length && envelope[0] == '{')
             {
@@ -627,18 +622,6 @@ private:
     }
 
 public:
-    /// Looks for a nonce in the active transcript lineage. Sends before
-    /// 83e8381a used random UUIDs. A send enqueued on stdin before the
-    /// crash may lack an identifying transcript record, including when
-    /// only a text-only enqueue-N record was written. Live rows beyond
-    /// the replay snapshot awaiting catch-up and unavailable or unreadable
-    /// transcripts cannot establish a match.
-    package(cydo) bool hasPersistedUserIdentity(string uuid) const
-    {
-        assert(isLoaded && uuid.length);
-        return (uuid in persistedUserIdentities_) !is null;
-    }
-
     @property bool hasResourceResolution() const
     {
         return state_ == State.resourceDeferred || isLoadedResource;
@@ -843,7 +826,7 @@ public:
             pendingRaw_ ~= raw;
             return cast(size_t) -1;
         }
-        base = indexReference(event, raw);
+        base = indexReference(event);
         history_ ~= event;
         rawSource_ ~= raw;
         sourceLine_ ~= noSourceLine;
@@ -1065,7 +1048,6 @@ public:
         rawSource_ = null;
         sourceLine_ = null;
         references_.reset();
-        persistedUserIdentities_ = null;
         base_ = null;
         rowBases_ = null;
         facts_ = null;
@@ -1197,7 +1179,7 @@ private:
             if (nextRetained < retainedIndices_.length && retainedIndices_[nextRetained] == i)
                 retainedIndices_[nextRetained++] = history_.length;
             auto raw = (i < pendingRaw_.length ? pendingRaw_[i] : null);
-            indexReference(ev, raw);
+            indexReference(ev);
             history_ ~= ev;
             rawSource_ ~= raw;
             sourceLine_ ~= noSourceLine;
@@ -1211,12 +1193,10 @@ private:
 
     void appendLoaded(ref LoadedHistory loaded)
     {
-        foreach (uuid, _; loaded.legacyClaudeMergeMembers)
-            persistedUserIdentities_[uuid] = true;
         foreach (i, ref ev; loaded.history)
         {
             auto raw = (i < loaded.rawSource.length ? loaded.rawSource[i] : null);
-            indexReference(ev, raw);
+            indexReference(ev);
             history_ ~= ev;
             rawSource_ ~= raw;
             sourceLine_ ~= (i < loaded.sourceLine.length ? loaded.sourceLine[i] : noSourceLine);
@@ -2143,13 +2123,6 @@ struct PendingSubmission
 {
 	string text;
 	string nativeUuid;
-	string browserCorrelation; // Copilot draft recovery before the native echo.
-}
-
-struct BrowserSubmissionRejection
-{
-	BrowserSubmissionRejectionKind kind;
-	string reason;
 }
 
 /// Why CyDo put a submission into the session. When several submissions fold
@@ -2956,24 +2929,13 @@ struct TaskData
 	}
 
 	// Runtime state (not persisted)
-	/// Nonces of messages accepted or cancelled during the task's lifetime.
-	bool[string] recentNonces;
-	BrowserSubmissionRejection[string] cancelledNonces;
-	/// Exact caller UUID registrations for this history lineage. Browser nonces
-	/// are correlation metadata only; UUID ownership is never FIFO-derived.
+	/// Exact caller UUID registrations for this history lineage.
+	/// The outbox item ID correlates the echo. Native UUID ownership is explicit.
 	private NativeSubmission[string] nativeSubmissions;
 	private enum nativeSendTraceCapacity = 32;
 	private NativeSendTrace[] nativeSendTrace;
 	private size_t nativeSendTraceCount;
 	private AppServerAcceptedSubmission[string] appServerAcceptedSubmissions;
-	/// Browser nonce delivery leases held until the matching submission settles.
-	ulong[string] inFlightUiNonceLineage;
-
-	bool browserSubmissionInFlight() const
-	{
-		import std.algorithm : canFind;
-		return inFlightUiNonceLineage.byValue.canFind(history.lineage);
-	}
 	ProcessLaunch launch;
 	UnsandboxedCommandExecution unsandboxedCommandExecution;
 	HistoryStore history;     // unified: JSONL file events + live stdout events
@@ -3070,30 +3032,10 @@ struct TaskData
 	VisibleTurnAnchors visibleTurnAnchors;
 	CompactionReminder compactionReminder;
 
-	void releaseUiNonceLease(string nonce, ulong lineage,
-		BrowserSubmissionRejectionKind kind = BrowserSubmissionRejectionKind.init, string reason = null)
-	{
-		if (nonce.length > 0)
-			if (auto leasedLineage = nonce in inFlightUiNonceLineage)
-				if (*leasedLineage == lineage)
-				{
-					if (kind == BrowserSubmissionRejectionKind.session_ended
-						|| kind == BrowserSubmissionRejectionKind.history_cancelled)
-						cancelledNonces[nonce] = BrowserSubmissionRejection(kind, reason);
-					inFlightUiNonceLineage.remove(nonce);
-				}
-	}
-
 	void clearSubmissionCorrelationState()
 	{
-		clearCopilotBrowserSubmissions();
 		nativeSubmissions = null;
 		appServerAcceptedSubmissions = null;
-	}
-
-	void clearCopilotBrowserSubmissions()
-	{
-		pendingSubmissions.remove((PendingSubmission entry) => entry.browserCorrelation.length != 0);
 	}
 
 	void reserveNativeSubmission(string uuid, bool browserOriginated, ulong generation,
@@ -3297,18 +3239,6 @@ struct TaskData
 		return (correlationId in appServerAcceptedSubmissions) !is null;
 	}
 
-	PendingSubmission takeCopilotBrowserSubmission(string correlationId)
-	{
-		import std.algorithm : countUntil;
-
-		assert(correlationId.length);
-		auto index = pendingSubmissions[].countUntil!(entry => entry.browserCorrelation == correlationId);
-		assert(index >= 0, "Copilot receipt has no pending submission");
-		auto submission = pendingSubmissions[cast(size_t) index];
-		pendingSubmissions.remove(cast(size_t) index);
-		return submission;
-	}
-
 	bool consumeAppServerAcceptedCorrelation(string correlationId, ulong generation)
 	{
 		auto accepted = correlationId in appServerAcceptedSubmissions;
@@ -3389,8 +3319,7 @@ struct TaskData
 		return lastSessionStatus.length > 0;
 	}
 
-	/// Accepted prompts for file-backed replay recovery and pre-echo Copilot
-	/// browser receipts for draft recovery.
+	/// Accepted prompts for file-backed replay recovery.
 	Vec!PendingSubmission pendingSubmissions;
 	string error;  // last stderr text on non-zero exit; cleared on restart
 }
@@ -4541,46 +4470,6 @@ unittest
         return loaded;
     });
     assert(history.baseAt(1) == Base(0));
-}
-
-@("HistoryStore indexes live, replayed and installed pending user identities")
-unittest
-{
-    import core.exception : AssertError;
-    import std.exception : assertThrown;
-
-    auto user(string uuid)
-    {
-        auto envelope = `{"event":{"type":"item/started","item_type":"user_message","uuid":"` ~ uuid ~ `"}}`;
-        return Data(cast(void[]) envelope.dup);
-    }
-
-    HistoryStore history;
-    history.reset(Watermark.atBytes(1));
-    history.appendLive(user("discarded"), "discarded pending row");
-    history.reload(Watermark.atBytes(1));
-    history.appendLive(user("pending"), "native pending row");
-    assertThrown!AssertError(history.hasPersistedUserIdentity("pending"));
-    history.load((ulong) {
-        LoadedHistory loaded;
-        loaded.history ~= user("replayed");
-        loaded.rawSource ~= "native replayed row";
-        return loaded;
-    });
-    assert(history.hasPersistedUserIdentity("replayed"));
-    assert(history.hasPersistedUserIdentity("pending"));
-    assert(!history.hasPersistedUserIdentity("discarded"));
-
-    history.appendLive(user("live"), "native live row");
-    assert(history.hasPersistedUserIdentity("live"));
-    history.reload(Watermark.none());
-    foreach (uuid; ["replayed", "pending", "live"])
-        assert(!history.hasPersistedUserIdentity(uuid));
-
-    history.appendLive(user("new-lineage"), "native row");
-    assert(history.hasPersistedUserIdentity("new-lineage"));
-    history.reset(Watermark.none());
-    assert(!history.hasPersistedUserIdentity("new-lineage"));
 }
 
 @("History preserves row references through mutation and rebuilds them on reload")

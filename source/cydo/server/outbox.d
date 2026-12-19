@@ -6,19 +6,17 @@ import std.logger : errorf;
 import std.string : strip, stripLeft, stripRight;
 import std.typecons : nullable;
 
-import ae.net.http.websocket : WebSocketAdapter;
 import cydo.foundation.json : JSONFragment, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
-import cydo.agent.session : AgentSession, InputState, MessageSource, SubmissionOutcome;
+import cydo.agent.session : AgentSession, InputState, SubmissionOutcome;
 import cydo.domain.storage.persistence : OutboxItem, Persistence;
 import cydo.domain.task_types.definition : UserEntryPointDef;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
 import cydo.protocol : ContentBlock, DraftImageList, DraftOperation, DraftUpdatedMessage, TaskStatus,
-	WsMessage, extractContentText;
+	WsMessage;
 import cydo.server.draft_images : draftImageSubmissionBlock, validDraftId;
 import cydo.server.task_prompts : TaskPrompts;
-import cydo.workflow.history.pipeline : HistoryEventPipeline;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner;
 import cydo.workflow.workspace.worktree_allocator : WorktreePreparationFailure;
 
@@ -49,13 +47,13 @@ struct OutboxHost
 	Promise!SubmissionOutcome delegate(int tid, AgentSession owner, TurnClaim claim,
 		const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent, string meta,
 		string nonce, bool isContextBootstrap, void delegate(TaskData*) accepted,
-		MessageSource source, bool browserOriginated, WebSocketAdapter submitter, bool outboxSubmission, void delegate() releaseSessionStart) send;
+		void delegate() releaseSessionStart) send;
 	bool delegate(int tid, bool resumeWait) activateRunningTurn;
 	void delegate(int tid, string text) titleAcceptedSubmission;
 	void delegate(int tid) publishTask;
 	void delegate(int tid, void delegate()) afterSubmissionHistory;
-	void delegate(TaskData* task, string text, const string[] images) clearLegacyDraft;
 	bool delegate(const(TaskData)* task) reopensForUser;
+	void delegate(Exception) failFast;
 	Promise!SubmissionOutcome delegate(int tid, string itemId, ContentBlock[] blocks) sendRoute;
 }
 
@@ -239,7 +237,7 @@ final class Outbox
 				return;
 			if (auto reason = host.refusal(tid))
 				return returnAll(task, reason);
-			drain(task, null).ignoreResult();
+			drain(task, null).except(host.failFast).ignoreResult();
 			return;
 		}
 
@@ -345,7 +343,9 @@ final class Outbox
 				returnAll(*task, reason);
 				return resolve();
 			}
-		return drain(*task, target);
+		// Delivery refusals are SubmissionOutcomes. A rejected drain promise
+		// is an unexpected failure, such as a failure to publish its receipt.
+		return drain(*task, target).except(host.failFast);
 	}
 
 	private Promise!void drain(ref TaskData task, AgentSession target)
@@ -427,7 +427,7 @@ final class Outbox
 		prepared.beginDispatch(task, blocks);
 		return host.send(tid, owner, claim, prepared.message, blocks, prepared.meta, item.id,
 			prepared.meta.length > 0, accepted => commitAcceptedUserMessage(accepted, item.text, owner),
-			MessageSource.user, true, null, true, () => prepared.releaseSessionStart()).then((SubmissionOutcome outcome) {
+			() => prepared.releaseSessionStart()).then((SubmissionOutcome outcome) {
 			host.runner().settleClaim(tid, claim, outcome);
 			return outcome;
 		});
@@ -438,7 +438,6 @@ final class Outbox
 		ContentBlock[] message;
 		string meta;
 		SubmissionOutcome outcome;
-		void delegate(TaskData*) commit;
 		private TaskData* sessionStartOwner;
 
 		bool ownsSessionStart() const { return sessionStartOwner !is null; }
@@ -463,20 +462,8 @@ final class Outbox
 		}
 	}
 
-	PreparedSubmission prepareBrowserSubmission(TaskData* td, ContentBlock[] blocks,
-		string draftAtSubmission, const string[] draftImagesAtSubmission)
-	{
-		auto textContent = extractContentText(blocks);
-		auto prepared = prepareUserPrompt(td, blocks, textContent, preflight: true);
-		prepared.commit = (TaskData* accepted) {
-			commitAcceptedUserMessage(accepted, textContent);
-			host.clearLegacyDraft(accepted, draftAtSubmission, draftImagesAtSubmission);
-		};
-		return prepared;
-	}
-
 	PreparedSubmission prepareUserPrompt(TaskData* td, ContentBlock[] blocks, string textContent,
-		bool preflight = false, bool materialize = true)
+		bool materialize = true)
 	{
 		auto prepared = PreparedSubmission(message: blocks);
 		if (td.firstSubmissionAccepted)
@@ -484,8 +471,6 @@ final class Outbox
 		const tid = td.tid;
 		try
 			prepared.outcome = host.prepareLaunchPrompt(tid, {
-				if (preflight)
-					host.runner().preflightRetryableTaskLaunch(tid);
 				string entryPointTemplate;
 				if (td.entryPoint.length > 0)
 				{
@@ -511,7 +496,7 @@ final class Outbox
 		return prepared;
 	}
 
-	private void commitAcceptedUserMessage(TaskData* accepted, string textContent, AgentSession outboxOwner = null)
+	private void commitAcceptedUserMessage(TaskData* accepted, string textContent, AgentSession outboxOwner)
 	{
 		const tid = accepted.tid;
 		recordAcceptedDescription(accepted, textContent, outboxOwner);
@@ -554,34 +539,6 @@ final class Outbox
 			task.status = status;
 			host.publishTask(tid);
 		}
-	}
-
-	void recoverFailedCopilotSubmission(TaskData* task, string nonce, HistoryEventPipeline historyPipeline)
-	{
-		import std.datetime : Clock;
-		import ae.utils.time.types : AbsTime;
-
-		import cydo.protocol : TranslatedEvent, UserMessageConsumedEvent;
-
-		assert(task && nonce.length);
-		const tid = task.tid;
-		const browser = task.consumeAppServerAcceptedCorrelation(nonce, task.history.generation);
-		assert(browser);
-		auto text = task.takeCopilotBrowserSubmission(nonce).text;
-		// Cancelled removes the accepted bubble because it never entered the conversation.
-		auto event = UserMessageConsumedEvent(uuid: nonce, consumed_as: "cancelled", correlation_id: nonce);
-		historyPipeline.appendAndBroadcastTaskEvent(tid,
-			TranslatedEvent(toJson(event), null, AbsTime(Clock.currStdTime)));
-
-		task.updateComposer(mergeRecoveredSubmissionDraft(task.draft, text), "recovery");
-		host.persistence.writeDraft(tid, task.draft);
-		publish(*task, DraftOperation.set, null);
-	}
-
-	private static string mergeRecoveredSubmissionDraft(string current, string text)
-	{
-		// Match the browser's recovery merge in useSessionManager.ts.
-		return current.length ? current ~ "\n\n" ~ text : text;
 	}
 
 	private void returnItems(ref TaskData task, OutboxItem[] items, string prefix, string site)

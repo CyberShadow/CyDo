@@ -23,8 +23,6 @@ const controlMessageTypes = {
   task_types_list: true,
   project_task_types_list: true,
   agents_list: true,
-  "cydo/submission_duplicate": true,
-  "cydo/submission_rejected": true,
   error: true,
   undo_preview: true,
   undo_result: true,
@@ -384,8 +382,6 @@ export function dispatchServerFrame(
     ordinary.item_type === "user_message"
   )
     validateBrowserNonce(ordinary.browser_nonce);
-  if (raw.type === "cydo/submission_duplicate")
-    validateBrowserNonce(raw.browser_nonce);
   const nativeUuid =
     typeof userReceipt.native_uuid === "string"
       ? userReceipt.native_uuid

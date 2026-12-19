@@ -2364,6 +2364,24 @@ export function useTaskManager(
         return;
       switch (msg.type) {
         case "task_write_result": {
+          if (msg.tid === -1 && msg.error !== undefined) {
+            const editorId = correlationToEditorRef.current.get(
+              msg.correlation_id,
+            );
+            if (editorId !== undefined) {
+              const model = composers.current.get(editorId)?.model;
+              executeDraftEffects(
+                applyDraftEvent({
+                  type: "create-rejected",
+                  editorId,
+                  reason: msg.error,
+                  errorField: msg.error_field,
+                  hasText: model && hasDraftText(model.local),
+                }).effects,
+              );
+            }
+            break;
+          }
           const owner = writeOwnersRef.current.get(msg.correlation_id);
           if (!owner || owner.tid !== msg.tid)
             throw new Error(`Unknown task write result: ${msg.correlation_id}`);
@@ -2710,31 +2728,6 @@ export function useTaskManager(
           commitTask(updated.uuid, updated);
           executeDraftEffects(effects);
           if (updated.pendingSeals.length) requestTaskHistory(updated.tid!);
-          break;
-        }
-        case "cydo/submission_duplicate": {
-          const task = findByTid(msg.tid);
-          if (!task) break;
-          const updated = applyTaskControl(task, msg);
-          if (updated !== task) commitTask(task.uuid, updated);
-          break;
-        }
-        case "cydo/submission_rejected": {
-          const editorId = correlationToEditorRef.current.get(
-            msg.correlation_id,
-          );
-          if (editorId !== undefined) {
-            const model = composers.current.get(editorId)?.model;
-            executeDraftEffects(
-              applyDraftEvent({
-                type: "create-rejected",
-                editorId,
-                reason: msg.reason,
-                errorField: msg.error_field,
-                hasText: model && hasDraftText(model.local),
-              }).effects,
-            );
-          }
           break;
         }
         case "focus_hint": {
@@ -3129,7 +3122,7 @@ export function useTaskManager(
         else if (item.kind === "control") {
           const { msg } = item;
           handleControlMessage(dirty, msg);
-          if ("tid" in msg && msg.tid !== undefined) historyTids.add(msg.tid);
+          if ("tid" in msg && msg.tid >= 0) historyTids.add(msg.tid);
           if (msg.type === "tasks_list")
             for (const entry of msg.tasks) historyTids.add(entry.tid);
           else if (msg.type === "task_updated") historyTids.add(msg.task.tid);
@@ -3393,9 +3386,7 @@ export function useTaskManager(
       }
       enqueue(
         { kind: "control", msg },
-        msg.type === "task_write_result" ||
-          msg.type === "cydo/submission_rejected" ||
-          msg.type === "draft_images_updated",
+        msg.type === "task_write_result" || msg.type === "draft_images_updated",
       );
     };
     conn.onClientError = (message) => {

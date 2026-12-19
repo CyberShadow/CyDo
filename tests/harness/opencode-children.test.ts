@@ -8,7 +8,7 @@ import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { blockedCommand } from "../lib/blocked-command";
-import { harnessTest, sendDirectMessage } from "../lib/harness";
+import { harnessTest, sealTaskMessage } from "../lib/harness";
 
 const nativeChildren = {
   only: ["opencode"] as ["opencode"],
@@ -177,7 +177,7 @@ harnessTest(
     ).toHaveAttribute("href", `/task/${child}`);
 
     const prompt = 'reply with "idle child response"';
-    const correlation = sendDirectMessage(client, child, prompt);
+    const correlation = sealTaskMessage(client, child, prompt);
     await expect(
       taskView(client, child).getByText("idle child response", { exact: true }),
     ).toBeVisible();
@@ -279,7 +279,7 @@ for (const sender of ["user", "parent"] as const) {
           .filter({ hasText: prompt });
         const correlation =
           sender === "user"
-            ? sendDirectMessage(client, child, prompt)
+            ? sealTaskMessage(client, child, prompt)
             : client.sendMessage(owner, `spawn task again ${prompt}`);
         if (releaseEcho) {
           await expect(pending).toHaveCount(1);
@@ -657,7 +657,7 @@ harnessTest(
     );
     const followUp = "child reply after restart";
     const followUpPrompt = `reply with "${followUp}"`;
-    sendDirectMessage(client, tid, followUpPrompt);
+    sealTaskMessage(client, tid, followUpPrompt);
     await expect(
       taskView(client, tid).getByText(followUp, { exact: true }),
     ).toHaveCount(1);
@@ -757,7 +757,7 @@ harnessTest(
     try {
       await held.waitForStart(client);
       await client.waitForTurnIdle(owner);
-      const nonce = sendDirectMessage(client, child, parked);
+      const nonce = sealTaskMessage(client, child, parked);
       const echo = await client.waitForOne("parked native echo", () =>
         userRows(client, child, parked),
       );
@@ -788,7 +788,7 @@ harnessTest(
       client.subscribeHistory(child);
       await client.waitForHistory();
       const offset = client.frames.length;
-      sendDirectMessage(client, child, 'reply with "restarted child"');
+      sealTaskMessage(client, child, 'reply with "restarted child"');
       const consumed = await client.waitFor(
         "delivery of parked child steer",
         () =>

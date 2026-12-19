@@ -109,7 +109,6 @@ it.each(["claude", "codex", "pi"] as const)(
     const initial = { ...makeTaskState(1), driver };
     const operations: HistoryOperation[] = [];
     for (const op of replayStream(driver, 42, { windowed: true })) {
-      if (op.kind === "reject") continue;
       if (
         op.kind === "event" &&
         op.event.type === "item/started" &&
