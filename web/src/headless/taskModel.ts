@@ -1,4 +1,5 @@
 import {
+  detachTaskHistory,
   seedRetainedTask,
   stashInvalidatedBy,
   stashOf,
@@ -149,6 +150,10 @@ export class TaskModel {
     );
     this.stashedHistory.delete(entry.tid);
     this.set(entry.tid, stash ? seedRetainedTask(seeded, stash) : seeded);
+  }
+
+  detachHistory(tid: number) {
+    this.update(tid, detachTaskHistory);
   }
 
   applyControl(msg: ControlMessage) {

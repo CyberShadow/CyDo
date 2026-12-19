@@ -11,6 +11,7 @@ export class MockConnection {
   onStatusChange!: NonNullable<Connection["onStatusChange"]>;
 
   requestHistory = vi.fn<Connection["requestHistory"]>(() => true);
+  unsubscribeHistory = vi.fn<Connection["unsubscribeHistory"]>(() => true);
   setAskUserDraft = vi.fn<Connection["setAskUserDraft"]>();
   setPermissionDraft = vi.fn<Connection["setPermissionDraft"]>();
   sendAgentDialogResponse = vi.fn<Connection["sendAgentDialogResponse"]>();

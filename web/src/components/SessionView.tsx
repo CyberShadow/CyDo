@@ -918,7 +918,10 @@ function SessionViewInner({
         />
       )}
       <div class="session-body">
-        {!task.historyLoaded && pendingOutbox.length === 0 ? (
+        {task.historyBusy &&
+        !task.historyLoaded &&
+        !task.hasRetainedMessages &&
+        pendingOutbox.length === 0 ? (
           <SessionLoading
             received={task.historyReceived}
             total={task.historyTotal}
@@ -1095,7 +1098,7 @@ const OutlineHost = memo(function OutlineHost({
   return (
     <ConversationOutline
       entries={entries}
-      loading={!historyLoaded}
+      loading={task.historyBusy && !historyLoaded}
       historyBusy={task.historyBusy}
       onSelect={(entry) => {
         if (entry.messageKey !== undefined) {
@@ -1212,7 +1215,10 @@ const TranscriptHost = memo(function TranscriptHost({
       replacementEvents={task.replacementEvents}
       userBeforeWindow={task.historyUserBeforeWindow}
       historyWindow={
-        !exportMode && onLoadMoreHistory && onLoadAllHistory
+        !exportMode &&
+        !task.historyRefreshing &&
+        onLoadMoreHistory &&
+        onLoadAllHistory
           ? {
               start: task.historyWindowStart,
               expanding: task.historyBusy,

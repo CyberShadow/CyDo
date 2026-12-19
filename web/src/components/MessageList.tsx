@@ -1178,6 +1178,7 @@ const MessageView = memo(
     prev.onBackgroundToolCall === next.onBackgroundToolCall &&
     prev.onApproveRetry === next.onApproveRetry &&
     prev.onEdit === next.onEdit &&
+    prev.onEditRaw === next.onEditRaw &&
     prev.actionBoundary?.kind === next.actionBoundary?.kind &&
     prev.actionBoundary?.checkpoint_uuid ===
       next.actionBoundary?.checkpoint_uuid &&

@@ -459,7 +459,7 @@ export interface TaskState {
   messageIdEpoch: number;
   historyRowLineage?: Pick<TaskHistoryStartMessage, "epoch" | "generation">;
   title?: string;
-  /** Whether the task's JSONL history has been loaded from the backend. */
+  /** Whether the transcript is current through a completed history reply. */
   historyLoaded: boolean;
   /** Latched true once history has loaded at least once; never resets.
    *  Used to keep tasks the user has visited rendered in the DOM across

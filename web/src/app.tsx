@@ -260,6 +260,7 @@ function TaskPaneHost({
   panes,
   activeTaskId,
   browserTaskId,
+  retainHistory,
   draftTid,
   ui,
   renderPane,
@@ -267,6 +268,7 @@ function TaskPaneHost({
   panes: PaneIndex;
   activeTaskId: string | null;
   browserTaskId: string | null;
+  retainHistory: TaskManager["retainHistory"];
   draftTid: number | null;
   ui: TaskManager["ui"];
   renderPane: (
@@ -303,6 +305,18 @@ function TaskPaneHost({
     isEligible,
     ui,
   );
+  useLayoutEffect(() => {
+    const tids = new Set<number>();
+    for (const uuid of mountedSet) {
+      const pane = panes.get(uuid);
+      if (pane?.tid != null && isEligible(uuid)) tids.add(pane.tid);
+    }
+    for (const id of [activeTaskId, browserTaskId]) {
+      const tid = parseTaskId(id);
+      if (tid !== null) tids.add(tid);
+    }
+    retainHistory(tids);
+  }, [panes, mountedSet, activeTaskId, browserTaskId, draftTid, retainHistory]);
   return (
     <>
       {Array.from(panes.values(), (pane) => {
@@ -333,6 +347,7 @@ function AppContent() {
     automaticSelection,
     getActiveTaskId,
     setActiveTaskId,
+    retainHistory,
     connected,
     connectionStatus,
     signedOut,
@@ -938,6 +953,7 @@ function AppContent() {
                     panes={panes}
                     activeTaskId={activeTaskId}
                     browserTaskId={browserTaskId}
+                    retainHistory={retainHistory}
                     draftTid={draftTid}
                     ui={ui}
                     renderPane={(

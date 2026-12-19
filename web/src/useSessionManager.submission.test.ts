@@ -1900,7 +1900,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       historyError(connection, tid);
     });
-    expect(manager!.getByTid(tid)?.historyLoaded).toBe(true);
+    expect(manager!.getByTid(tid)?.historyLoaded).toBe(false);
     await renderManager();
     expect(connection.requestHistory).toHaveBeenCalledTimes(1);
 
@@ -6906,7 +6906,7 @@ describe("submission acknowledgement routing", () => {
             historyReceived: offset + chunk.length,
             publishedReplay: {
               draftIndicatorPresent: false,
-              suggestionSendAllowed: true,
+              suggestionSendAllowed: !start.everLoaded,
             },
           });
           expect(progress.messages).toBe(firstPublication.messages);

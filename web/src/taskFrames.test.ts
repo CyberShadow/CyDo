@@ -3,7 +3,12 @@ import {
   taskListEntry,
   taskCreatedMessage,
 } from "./testFixtures/controlMessages";
-import { seedRetainedTask, stashHistory, stashOf } from "./historyReplayReset";
+import {
+  detachTaskHistory,
+  seedRetainedTask,
+  stashHistory,
+  stashOf,
+} from "./historyReplayReset";
 import { dispatchServerFrame } from "./frameDispatch";
 import { submissionIdentityCases } from "./testing/submissionIdentityCases";
 import { expect, it } from "vitest";
@@ -33,6 +38,7 @@ import {
   sessionChrome,
 } from "./taskProjections";
 import { makeTaskState, type TaskState, type UndoPending } from "./types";
+import { fieldsOfClass } from "./taskStateFields";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 
 it.each([
@@ -947,7 +953,7 @@ it("clears a pending Pi dialog when replacement history fails after reload", () 
   const failed = settleHistoryRequestError(
     enqueueHistoryRequest(reloading, "replace"),
   );
-  expect(failed.historyLoaded).toBe(true);
+  expect(failed.historyLoaded).toBe(false);
   expect(composer(failed).agentDialog).toBeUndefined();
 });
 
@@ -1128,6 +1134,48 @@ const snapshotQuestion = {
     comment: "",
   },
 };
+
+it("clears every snapshot field when detaching and keeps the history by identity", () => {
+  const empty = makeTaskState(tid);
+  const loaded = endCheckpointReplay(
+    reduceTaskEvent(startCheckpointReplay(1), userEvent, 0, undefined, {
+      base: null,
+    }),
+  );
+  const subscribed = applyTaskControl(loaded, {
+    ...emptyTaskSnapshot,
+    session_status: {
+      type: "session/status",
+      status: "compacting",
+      compact_output_chars: 37,
+    },
+    session_status_ts: 1234,
+    turn_working_ts: 1235,
+    permission_mode: "default",
+    suggestion_trace_id: "trace",
+    ask_user_question: snapshotQuestion,
+    permission_prompt: snapshotPermission,
+    agent_dialog: {
+      dialog_id: "pick",
+      kind: "select",
+      title: "Pick",
+      options: ["a"],
+    },
+    history_operations: {
+      fork: {},
+      undo: {},
+      compact: { mechanism: "claude_command", ready: true },
+    },
+  });
+  const detached = detachTaskHistory(subscribed);
+  expect(detached.historyLoaded).toBe(false);
+  for (const field of fieldsOfClass("snapshot")) {
+    expect(subscribed[field], field).not.toEqual(empty[field]);
+    expect(detached[field], field).toEqual(empty[field]);
+  }
+  for (const field of fieldsOfClass("history", "window"))
+    expect(detached[field], field).toBe(subscribed[field]);
+});
 
 it("clears stale status, work, prompts and history operations from a null snapshot", () => {
   const previous = applyTaskControl(makeTaskState(tid), {
@@ -1661,75 +1709,130 @@ it("publishes a checkpoint only when a full replay ends and invalidates it on st
   }
 });
 
-it("preserves the prefix and advances only through applied resume frames", () => {
-  const textStart = {
-    type: "item/started",
-    item_type: "text",
-    item_id: "stream",
-    content: [],
-  } as const;
-  const delta = {
-    type: "item/delta",
-    item_id: "stream",
-    delta_type: "text_delta",
-    content: "é",
-  } as const;
-  const started = reduceStoredEvent(
-    startCheckpointReplay(2),
-    { ...textStart, content: [] },
-    0,
-    0,
-    { rowBase: 0 },
-  );
-  const loaded = endCheckpointReplay(
-    reduceStoredEvent(started, delta, 1, 0, { base: 0 }, 2),
-  );
-  expect(loaded.historyCheckpoint).toEqual({
-    ...lineage,
-    length: 2,
-    window_start: 0,
-    cursor: 2,
-  });
+it.each(["reconnect", "same socket"] as const)(
+  "preserves the prefix and advances only through applied resume frames on %s",
+  (mode) => {
+    const textStart = {
+      type: "item/started",
+      item_type: "text",
+      item_id: "stream",
+      content: [],
+    } as const;
+    const delta = {
+      type: "item/delta",
+      item_id: "stream",
+      delta_type: "text_delta",
+      content: "é",
+    } as const;
+    const started = reduceStoredEvent(
+      startCheckpointReplay(2),
+      { ...textStart, content: [] },
+      0,
+      0,
+      { rowBase: 0 },
+    );
+    const loaded = endCheckpointReplay(
+      reduceStoredEvent(started, delta, 1, 0, { base: 0 }, 2),
+    );
+    expect(loaded.historyCheckpoint).toEqual({
+      ...lineage,
+      length: 2,
+      window_start: 0,
+      cursor: 2,
+    });
 
-  const resumed = applyTaskControl(
-    enqueueHistoryRequest(
-      seedRetainedTask(makeTaskState(tid), stashHistory(loaded)),
-      "resume",
-    ),
-    {
+    const resumed = applyTaskControl(
+      enqueueHistoryRequest(
+        mode === "reconnect"
+          ? seedRetainedTask(makeTaskState(tid), stashHistory(loaded))
+          : loaded,
+        "resume",
+      ),
+      {
+        type: "task_history_resume",
+        outline: [],
+        tid,
+        ...lineage,
+        from_length: 2,
+        history_length: 3,
+      },
+    );
+    expect(resumed.resume?.phase).toBe("applying");
+    expect(resumed.messages).toBe(loaded.messages);
+    const partial = reduceStoredEvent(
+      resumed,
+      { ...delta, content: "😀" },
+      1,
+      1,
+      { base: 0 },
+      6,
+    );
+    expect(partial.historyCheckpoint).toEqual({
+      ...lineage,
+      length: 2,
+      window_start: 0,
+      cursor: 6,
+    });
+    expect(() =>
+      reduceStoredEvent(partial, delta, 1, 1, { base: 0 }, 6),
+    ).toThrow(/sequence/);
+    const next = reduceStoredEvent(partial, userEvent, 2, 2, { base: null });
+    expect(next.historyCheckpoint).toEqual({
+      ...lineage,
+      length: 3,
+      window_start: 0,
+    });
+    expect(endCheckpointReplay(next)).toMatchObject({
+      historyLoaded: true,
+      historyRequests: [],
+      resume: undefined,
+    });
+  },
+);
+
+it("rejects a resume header that disagrees with the loaded checkpoint", () => {
+  const loaded = endCheckpointReplay(startCheckpointReplay(0));
+  const pending = enqueueHistoryRequest(loaded, "resume");
+  expect(() =>
+    applyTaskControl(pending, {
       type: "task_history_resume",
       outline: [],
       tid,
       ...lineage,
-      from_length: 2,
-      history_length: 3,
-    },
+      from_length: 1,
+      history_length: 1,
+    }),
+  ).toThrow("Resume header does not match the history checkpoint");
+});
+
+it("replaces a loaded prefix when a resume falls back to full replay", () => {
+  const loaded = endCheckpointReplay(
+    reduceStoredEvent(startCheckpointReplay(1), userEvent, 0, 0, {
+      base: null,
+    }),
   );
-  expect(resumed.messages).toBe(loaded.messages);
-  const partial = reduceStoredEvent(
-    resumed,
-    { ...delta, content: "😀" },
-    1,
-    1,
-    { base: 0 },
-    6,
-  );
-  expect(partial.historyCheckpoint).toEqual({
+  expect(loaded.messages).toHaveLength(1);
+  const event = { ...userEvent, uuid: "replacement" };
+  const generation = lineage.generation + 1;
+  const replay = applyTaskControl(enqueueHistoryRequest(loaded, "resume"), {
+    type: "task_history_start",
+    outline: [],
+    tid,
     ...lineage,
-    length: 2,
+    generation,
+    total: 1,
+    history_length: 1,
     window_start: 0,
-    cursor: 6,
+    user_before_window: false,
   });
-  expect(() => reduceStoredEvent(partial, delta, 1, 1, { base: 0 }, 6)).toThrow(
-    /sequence/,
+  const rebuilt = endCheckpointReplay(
+    reduceStoredEvent(replay, event, 0, 0, { base: null }),
   );
-  const next = reduceStoredEvent(partial, userEvent, 2, 2, { base: null });
-  expect(next.historyCheckpoint).toEqual({
-    ...lineage,
-    length: 3,
-    window_start: 0,
+  expect(rebuilt.messages).toMatchObject([{ uuid: "replacement" }]);
+  expect(rebuilt.historyCheckpoint).toMatchObject({
+    generation,
+    length: 1,
   });
-  expect(endCheckpointReplay(next).historyRequests).toEqual([]);
 });
 
 it.each(["before", "after"] as const)(
@@ -2068,7 +2171,7 @@ it("keeps an awaiting candidate across catalog updates and a second disconnect",
   assertHistorySync(rejected);
   expect(rejected).toMatchObject({
     resume: undefined,
-    historyLoaded: true,
+    historyLoaded: false,
     historyRequests: [],
   });
 });

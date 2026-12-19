@@ -2889,7 +2889,7 @@ it("keeps an inline message edit until the user cancels it", async () => {
   expectMounted(backgroundTid, 44, 45, 46);
 });
 
-it("remounts the evicted transcript from the store without requesting history", async () => {
+it("remounts the evicted transcript and requests its history suffix", async () => {
   const { advance, list, pane, runIdle, visitOtherTasks, revisitEvicted } =
     await mountPaneCapApp();
   const originalList = list(tid);
@@ -2899,20 +2899,107 @@ it("remounts the evicted transcript from the store without requesting history", 
   await runIdle();
   expect(pane(tid)).toBeNull();
 
+  const checkpoint = store.getByTid(tid)!.historyCheckpoint;
+  assert(checkpoint);
+  expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(tid);
   connection.requestHistory.mockClear();
   await revisitEvicted(tid);
   expect(list(tid)).not.toBe(originalList);
   expect(list(tid)?.textContent).toContain(`Answer for ${tid}`);
-  expect(connection.requestHistory).not.toHaveBeenCalled();
+  expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+    tid,
+    "",
+    expect.any(Number),
+    0,
+    checkpoint,
+  );
 });
 
-it("updates the store without rendering when a delta arrives for an evicted pane", async () => {
+it("restores raw editing on the unchanged row after a same-socket resume", async () => {
   const {
     advance,
     flushPublication,
     list,
+    runIdle,
+    visitOtherTasks,
+    revisitEvicted,
+  } = await mountPaneCapApp({ editable: true });
+  let deliverRaw!: (response: Response) => void;
+  const response = new Promise<Response>((resolve) => {
+    deliverRaw = resolve;
+  });
+  const fetch = vi.spyOn(globalThis, "fetch").mockReturnValue(response);
+  onTestFinished(() => {
+    fetch.mockRestore();
+  });
+  const checkpoint = store.getByTid(tid)!.historyCheckpoint!;
+  const message = store.getByTid(tid)!.messages[0];
+  await visitOtherTasks();
+  await advance(defaultUnrenderAfter);
+  await runIdle();
+  await revisitEvicted(tid);
+
+  const row = list(tid)!.querySelector(".message-wrapper")!;
+  const editRaw = () => row.querySelector('button[title="Edit raw event"]');
+  await act(() => {
+    row.querySelector<HTMLButtonElement>(".view-source-btn")!.click();
+  });
+  await act(() => {
+    row.querySelector<HTMLElement>(".source-event-header")!.click();
+  });
+  await act(() => {
+    [...row.querySelectorAll<HTMLButtonElement>(".tabs button")]
+      .find((button) => button.textContent === "Raw")!
+      .click();
+  });
+  await act(async () => {
+    deliverRaw(Response.json({ type: "user", message: "Original message" }));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(row.querySelector(".source-event-body pre")?.textContent).toContain(
+    "Original message",
+  );
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_history_resume",
+      tid,
+      outline: [],
+      epoch: checkpoint.epoch,
+      generation: checkpoint.generation,
+      from_length: checkpoint.length,
+      history_length: checkpoint.length,
+    });
+    connection.onControlMessage({
+      type: "task_state",
+      tid,
+      history_operations: { fork: {}, undo: {}, edit_raw_event: true },
+      agent_dialog: null,
+      ask_user_question: null,
+      permission_prompt: null,
+      permission_mode: null,
+      session_status: null,
+      session_status_ts: null,
+      suggestion_trace_id: null,
+      turn_working_ts: null,
+    });
+  });
+  expect(editRaw()).toBeNull();
+
+  await flushPublication(() => {
+    connection.onControlMessage({ type: "task_history_end", tid });
+  });
+  expect(store.getByTid(tid)!.messages[0]).toBe(message);
+  expect(list(tid)!.querySelector(".message-wrapper")).toBe(row);
+  expect(editRaw()).not.toBeNull();
+});
+
+it("drops a delta that arrives for an evicted pane", async () => {
+  const {
+    advance,
+    list,
     pane,
     runIdle,
+    stepFrame,
     takeCounts,
     visitOtherTasks,
     revisitEvicted,
@@ -2921,6 +3008,8 @@ it("updates the store without rendering when a delta arrives for an evicted pane
   await advance(defaultUnrenderAfter);
   await runIdle();
   expect(pane(tid)).toBeNull();
+  const checkpoint = store.getByTid(tid)!.historyCheckpoint;
+  assert(checkpoint);
   takeCounts();
 
   const renderHook = vi.spyOn(
@@ -2928,7 +3017,7 @@ it("updates the store without rendering when a delta arrives for an evicted pane
     "__r",
   );
   try {
-    await flushPublication(() => {
+    await act(() => {
       deliver(
         tid,
         {
@@ -2940,6 +3029,7 @@ it("updates the store without rendering when a delta arrives for an evicted pane
         1,
       );
     });
+    await stepFrame();
     expect(renderHook).not.toHaveBeenCalled();
     expect(takeCounts()).toEqual(idlePaneCounts);
   } finally {
@@ -2949,12 +3039,11 @@ it("updates the store without rendering when a delta arrives for an evicted pane
     [...store.getByTid(tid)!.blocks.values()].find(
       (block) => block.itemId === "answer",
     )?.text,
-  ).toBe(`Answer for ${tid} updated offscreen`);
+  ).toBe(`Answer for ${tid}`);
 
+  expect(store.getByTid(tid)!.historyCheckpoint).toEqual(checkpoint);
   await revisitEvicted(tid);
-  expect(list(tid)?.textContent).toContain(
-    `Answer for ${tid} updated offscreen`,
-  );
+  expect(list(tid)?.textContent).toContain(`Answer for ${tid}`);
 });
 
 it("restores the ordinary composer draft after eviction", async () => {
@@ -3088,6 +3177,19 @@ it.each([false, true])(
         connection.onControlMessage(draftUpdatedMessage(tid, 2, sentText));
     });
     await revisitEvicted(tid);
+    const checkpoint = store.getByTid(tid)!.historyCheckpoint!;
+    await flushPublication(() => {
+      connection.onControlMessage({
+        type: "task_history_resume",
+        tid,
+        outline: [],
+        epoch: checkpoint.epoch,
+        generation: checkpoint.generation,
+        from_length: checkpoint.length,
+        history_length: checkpoint.length,
+      });
+      connection.onControlMessage({ type: "task_history_end", tid });
+    });
     expect(
       pane(tid)?.querySelector<HTMLTextAreaElement>(".input-textarea")?.value,
     ).toBe(sentText);

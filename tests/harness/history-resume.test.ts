@@ -110,11 +110,15 @@ function markup(client: HarnessClient, tid: number) {
     .replace(/\bid="msg-[^"]+"/g, 'id="msg"');
 }
 
-for (const tailOnly of [false, true]) {
+for (const mode of ["reconnect", "reconnect-tail", "unsubscribe"] as const) {
+  const tailOnly = mode === "reconnect-tail";
+  const detach = mode === "unsubscribe";
   harnessTest(
-    tailOnly
-      ? "resumes growth of the same tail row"
-      : "resumed transcript matches full replay",
+    detach
+      ? "resumes held history after unsubscribing on the same socket"
+      : tailOnly
+        ? "resumes growth of the same tail row"
+        : "resumed transcript matches full replay",
     {},
     async ({ client, agentType }) => {
       for (const file of [prefixRelease, tailRelease, endRelease])
@@ -155,7 +159,12 @@ for (const tailOnly of [false, true]) {
         await peer.reloadHistory(tid);
         const checkpoint = client.tasks.get(tid)?.historyCheckpoint;
         assert.ok(checkpoint);
-        client.disconnect();
+        await client.waitForHistory();
+        if (detach) {
+          client.unsubscribeHistory(tid);
+          assert.equal(client.tasks.get(tid)?.historyOperations, null);
+        } else client.disconnect();
+        const offset = client.rawFrames.length;
         writeFileSync(tailRelease, "");
         await peer.waitFor("all held chunks on the same row", () =>
           [...peer.tasks.get(tid)!.blocks.values()].some(
@@ -167,7 +176,25 @@ for (const tailOnly of [false, true]) {
           await waitForSettledTurnHistory(peer, tid, agentType);
         }
 
-        const { header, frames } = await resume(client, tid);
+        let reply;
+        if (detach) {
+          client.subscribeHistory(tid);
+          await client.waitForHistory();
+          const frames = wireSince(client, tid, offset);
+          const headers = frames.filter(
+            ({ type }) =>
+              type === "task_history_resume" || type === "task_history_start",
+          );
+          assert.deepEqual(
+            headers.map(({ type }) => type),
+            ["task_history_resume"],
+          );
+          assert.ok(frames.some(({ type }) => type === "task_history_end"));
+          reply = { header: headers[0]!, frames };
+        } else {
+          reply = await resume(client, tid);
+        }
+        const { header, frames } = reply;
         assert.equal(header.from_length, checkpoint.length);
         const [tail] = frames.filter((frame) => frame.seq === held.seq);
         assert.equal(tail?.event?.content, suffix);
@@ -198,6 +225,10 @@ for (const tailOnly of [false, true]) {
             projection(fresh.tasks.get(tid)!),
           );
           assert.equal(markup(client, tid), markup(fresh, tid));
+          if (detach)
+            await expect(
+              assistantText(taskView(client, tid), "second line"),
+            ).toBeVisible();
         } finally {
           fresh.close();
         }
@@ -984,6 +1015,263 @@ agents:
     } finally {
       peer.close();
       rmSync(gate, { force: true });
+    }
+  },
+);
+
+async function waitForUnsubscribeBarrier(client: HarnessClient, tid: number) {
+  const offset = client.rawFrames.length;
+  client["send"]({ type: "request_task_settings", tid });
+  await client.waitFor("settings reply after unsubscribe", () =>
+    wireSince(client, tid, offset).find(({ type }) => type === "task_settings"),
+  );
+}
+
+harnessTest(
+  "restores a replacement question across a same-socket detach",
+  {},
+  async ({ client, agentType }) => {
+    const tid = await client.createTask(
+      agentType,
+      "call askuserquestion-multi Which regions?",
+    );
+    const original = await client.waitFor(
+      "initial question",
+      () => client.tasks.get(tid)?.pendingAskUser ?? undefined,
+    );
+    const peer = new HarnessClient();
+    try {
+      await peer.waitForTaskList();
+      await peer.reloadHistory(tid);
+      client.unsubscribeHistory(tid);
+      const checkpoint = client.tasks.get(tid)!.historyCheckpoint!;
+      await waitForUnsubscribeBarrier(client, tid);
+      const offset = client.rawFrames.length;
+
+      peer.answerAskUserQuestion(tid, [{ selectedOptions: ["East, Central"] }]);
+      await peer.waitForTurnIdle(tid, (task) => task.pendingAskUser === null);
+      peer.sendMessage(tid, "call askuserquestion-multi Which offices?");
+      const next = await peer.waitFor("replacement question", () => {
+        const prompt = peer.tasks.get(tid)?.pendingAskUser;
+        if (prompt && prompt.toolUseId !== original.toolUseId) return prompt;
+      });
+      const draft = {
+        answers: [
+          { selectedOptions: [], other: true, customText: "Remote offices" },
+        ],
+        comment: "",
+      };
+      peer.setAskUserDraft(tid, draft);
+      await peer.reloadHistory(tid);
+      assert.equal(client.tasks.get(tid)?.pendingAskUser, undefined);
+      assert.deepEqual(client.tasks.get(tid)?.historyCheckpoint, checkpoint);
+
+      client.subscribeHistory(tid);
+      await client.waitForHistory();
+      assert.deepEqual(
+        wireSince(client, tid, offset)
+          .filter(
+            ({ type }) =>
+              type === "task_history_resume" || type === "task_history_start",
+          )
+          .map(({ type, from_length }) => [type, from_length]),
+        [["task_history_resume", checkpoint.length]],
+      );
+      assert.deepEqual(client.tasks.get(tid)?.pendingAskUser, {
+        ...next,
+        draft,
+      });
+      await expect(
+        taskView(client, tid).locator(".ask-custom-input"),
+      ).toHaveText("Remote offices");
+    } finally {
+      peer.close();
+    }
+  },
+);
+
+for (const detached of [false, true]) {
+  // Use Claude's persisted user boundary and the browser's replay draft recovery.
+  harnessTest(
+    detached
+      ? "recovers a known Undo prompt after detach"
+      : "recovers a known Undo prompt with uninterrupted history",
+    { only: ["claude"], because: "Checks Claude's conversation Undo." },
+    async ({ client, agentType }) => {
+      const tid = await seed(client, agentType);
+      const marker = "known-undo-draft-from-first-tab";
+      const prompt = `reply with "${marker}"`;
+      client.sendMessage(tid, prompt);
+      const view = taskView(client, tid);
+      await expect(assistantText(view, marker)).toBeVisible();
+      await waitForReplyBoundary(client, tid, view, marker);
+      const anchor = await waitForUserHistoryAnchor(client, tid, marker);
+
+      const peer = new HarnessClient();
+      try {
+        await peer.waitForTaskList();
+        await peer.reloadHistory(tid);
+        const preview = await previewUndo(peer, tid, anchor);
+        if (detached) {
+          client.unsubscribeHistory(tid);
+          await waitForUnsubscribeBarrier(client, tid);
+        }
+        const offset = client.rawFrames.length;
+        await confirmConversationUndo(peer, tid, preview);
+        await client.waitFor("first tab receives Undo reload", () =>
+          wireSince(client, tid, offset).find(
+            ({ type }) => type === "task_reload",
+          ),
+        );
+        if (detached) client.subscribeHistory(tid);
+        await client.waitForHistory();
+        await expect(
+          assistantText(messageListView(client, tid), marker),
+        ).toHaveCount(0);
+        assert.deepEqual(
+          client.tasks.get(tid)?.recoveredDrafts.map(({ text }) => text),
+          [prompt],
+        );
+      } finally {
+        peer.close();
+      }
+    },
+  );
+}
+
+for (const detach of [true, false]) {
+  // Pi, Antigravity, and OpenCode expose no Undo history operation.
+  harnessTest(
+    detach
+      ? "revisits a detached task after a peer undoes a missed turn"
+      : "revisits a subscribed task after a peer undoes a new turn",
+    {
+      except: ["pi", "agy", "opencode"],
+      because: "Requires conversation Undo.",
+    },
+    async ({ client, agentType }) => {
+      const tid = await seed(client, agentType);
+      const old = client.tasks.get(tid)!.historyCheckpoint!;
+      assert.equal(old.window_start, 0);
+      const peer = new HarnessClient();
+      try {
+        await peer.waitForTaskList();
+        await peer.reloadHistory(tid);
+        if (detach) {
+          client.unsubscribeHistory(tid);
+          await waitForUnsubscribeBarrier(client, tid);
+        }
+        const offset = client.rawFrames.length;
+        const marker = "verifier-missed-undo-anchor";
+        peer.sendMessage(tid, `reply with "${marker}"`);
+        const view = taskView(peer, tid);
+        await expect(assistantText(view, marker)).toBeVisible();
+        await waitForReplyBoundary(peer, tid, view, marker);
+        await peer.waitForTurnIdle(tid);
+        const anchor = await waitForUserHistoryAnchor(peer, tid, marker);
+        if (detach) {
+          assert.deepEqual(client.tasks.get(tid)!.historyCheckpoint, old);
+          assert.equal(
+            wireSince(client, tid, offset).some(({ seq }) => seq !== undefined),
+            false,
+          );
+        } else {
+          await waitForUserHistoryAnchor(client, tid, marker);
+        }
+        await confirmConversationUndo(
+          peer,
+          tid,
+          await previewUndo(peer, tid, anchor),
+        );
+        await client.waitFor("undo reload reaches the first tab", () =>
+          wireSince(client, tid, offset).find(
+            ({ type }) => type === "task_reload",
+          ),
+        );
+        client.subscribeHistory(tid);
+        await client.waitForHistory();
+        assert.notEqual(
+          client.tasks.get(tid)!.historyCheckpoint!.generation,
+          old.generation,
+        );
+        const firstView = messageListView(client, tid);
+        await expect(
+          assistantText(firstView, "history-resume-fallback-seed"),
+        ).toBeVisible();
+        await expect(assistantText(firstView, marker)).toHaveCount(0);
+      } finally {
+        peer.close();
+      }
+    },
+  );
+}
+
+harnessTest(
+  "resubscribes immediately then sends after a second detach",
+  {},
+  async ({ client, agentType }) => {
+    const tid = await seed(client, agentType);
+    const old = client.tasks.get(tid)!.historyCheckpoint!;
+    let offset = client.rawFrames.length;
+    client.unsubscribeHistory(tid);
+    client.subscribeHistory(tid);
+    await client.waitForHistory();
+    assert.deepEqual(
+      wireSince(client, tid, offset)
+        .filter(
+          ({ type }) =>
+            type === "task_history_resume" || type === "task_history_start",
+        )
+        .map(({ type, from_length }) => [type, from_length]),
+      [["task_history_resume", old.length]],
+    );
+    assert.deepEqual(client.tasks.get(tid)!.historyCheckpoint, old);
+    offset = client.rawFrames.length;
+    client.unsubscribeHistory(tid);
+    const marker = "verifier-send-while-detached";
+    client.sendMessage(tid, `reply with "${marker}"`);
+    client.subscribeHistory(tid);
+    await client.waitForHistory();
+    await expect(assistantText(taskView(client, tid), marker)).toBeVisible();
+    await client.waitForTurnIdle(tid);
+    assert.ok(client.tasks.get(tid)!.historyCheckpoint!.length > old.length);
+    assert.equal(
+      wireSince(client, tid, offset).filter(
+        ({ type }) => type === "task_history_resume",
+      ).length,
+      1,
+    );
+  },
+);
+
+harnessTest(
+  "stays usable when deletion crosses an unsubscribe",
+  {},
+  async ({ client, agentType }) => {
+    const tid = await client.createDraftTask(
+      agentType,
+      "Verifier delete after detach",
+      "local",
+      "/tmp/cydo-test-workspace",
+    );
+    await client.reloadHistory(tid);
+    const peer = new HarnessClient();
+    try {
+      await peer.waitForTaskList();
+      const offset = client.rawFrames.length;
+      peer["send"]({ type: "delete_task", tid });
+      client.unsubscribeHistory(tid);
+      await client.waitFor(
+        "deleted task removed without closing socket",
+        () =>
+          !client.tasks.has(tid) &&
+          wireSince(client, tid, offset).some(
+            ({ type }) => type === "task_deleted",
+          ),
+      );
+      await seed(client, agentType);
+    } finally {
+      peer.close();
     }
   },
 );

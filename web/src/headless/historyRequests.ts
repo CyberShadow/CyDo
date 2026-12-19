@@ -24,9 +24,22 @@ export class HistoryRequests {
     this.channel.receive(msg);
   }
 
+  drops(msg: ControlMessage): boolean {
+    return this.channel.drops(msg);
+  }
+
   subscribe(tid: number) {
     this.wanted.add(tid);
     this.ensureHistory(tid, true);
+  }
+
+  detach(tid: number) {
+    this.channel.detach(tid);
+    this.wanted.delete(tid);
+  }
+
+  detached(tid: number) {
+    return this.channel.detached(tid);
   }
 
   reloadSubscribed(tid: number) {

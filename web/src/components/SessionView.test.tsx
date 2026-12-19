@@ -628,11 +628,19 @@ it("hides stale overview entries during replacement replay", ({
     "Generated text 1015568748 delta",
   );
 
-  const loading = display({ ...previous, historyLoaded: false });
+  const loading = display({
+    ...previous,
+    historyLoaded: false,
+    historyRequests: ["replace"],
+  });
   expect(entries(loading)).toEqual([]);
   expect(loading.querySelector('[role="status"]')?.textContent.trim()).toBe(
     "Loading conversation…",
   );
+
+  const failed = display({ ...previous, historyLoaded: false });
+  expect(entries(failed)).toEqual([]);
+  expect(failed.querySelector('[role="status"]')).toBeNull();
 
   const published = display({ ...transcript(2), historyLoaded: true });
   expect(published.querySelector('[role="status"]')).toBeNull();

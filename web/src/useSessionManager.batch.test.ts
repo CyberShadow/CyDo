@@ -45,6 +45,7 @@ beforeAll(() => {
 
 const tid = 42;
 let path: string;
+const route = vi.fn<(href: string, replace?: boolean) => void>();
 const frames = new Map<number, FrameRequestCallback>();
 const addToast = vi.fn();
 let frameId = 0;
@@ -59,7 +60,7 @@ const browserDocument = vi.hoisted(() => {
 });
 
 vi.mock("preact-iso", () => ({
-  useLocation: () => ({ route: vi.fn(), path }),
+  useLocation: () => ({ route, path }),
 }));
 
 vi.mock("./connection", () => ({
@@ -90,9 +91,13 @@ const MockConnection = vi.hoisted(
       readonly sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>();
       readonly sendPermissionPromptResponse =
         vi.fn<Connection["sendPermissionPromptResponse"]>();
-      readonly unsendMessage = vi.fn<Connection["unsendMessage"]>();
+      readonly unsendMessage = vi.fn<Connection["unsendMessage"]>(() => true);
+      readonly undoTask = vi.fn<Connection["undoTask"]>();
       readonly resumeTask = vi.fn<Connection["resumeTask"]>(() => true);
       readonly requestHistory = vi.fn<Connection["requestHistory"]>(() => true);
+      readonly unsubscribeHistory = vi.fn<Connection["unsubscribeHistory"]>(
+        () => true,
+      );
 
       connect() {
         this.onStatusChange("connected");
@@ -213,6 +218,7 @@ function publishServerStatus(initialEvents: number) {
 
 describe("task event batches", () => {
   beforeEach(async () => {
+    route.mockReset();
     path = "/source/project";
     vi.stubGlobal("location", { pathname: path });
     vi.stubGlobal("CSS", { supports: () => false });
@@ -673,7 +679,7 @@ describe("task event batches", () => {
     expect(currentTask().historyRequests).toEqual(["replace"]);
   }
 
-  function startHistory(total = replayEvents.length) {
+  function startHistory(total = replayEvents.length, generation = 1) {
     connection.onControlMessage({
       type: "task_history_start",
       outline: [],
@@ -683,7 +689,7 @@ describe("task event batches", () => {
       history_length: total,
       user_before_window: false,
       epoch: "test-epoch",
-      generation: 1,
+      generation,
     });
   }
 
@@ -828,7 +834,642 @@ describe("task event batches", () => {
     });
   }
 
-  it("verifier keeps an omitted live acknowledgement out of the window after replaying history", async () => {
+  function deliverHistoryUser(uuid: string, seq: number) {
+    deliverFixtureEvent(
+      connection.onTaskMessage,
+      tid,
+      historyUser(uuid),
+      seq,
+      undefined,
+      { base: null },
+    );
+  }
+
+  async function loadRetainedHistory() {
+    await act(() => {
+      manager.retainHistory(new Set([tid]));
+    });
+    await requestInitialHistory(3);
+    await publishWindow(10);
+  }
+
+  it("applies catalog and draft controls while dropping late user receipts until the resume header", async () => {
+    await loadRetainedHistory();
+    const checkpoint = currentTask().historyCheckpoint;
+    await act(() => {
+      manager.retainHistory(new Set());
+    });
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      manager.retainHistory(new Set([tid]));
+      render(h(Probe, {}), root);
+    });
+    expect(currentTask().historyRequests).toEqual(["resume"]);
+    const receipt = () => {
+      connection.onUnconfirmedUserMessage(
+        tid,
+        historyUser("queued while detached"),
+        "detached-receipt",
+        undefined,
+        false,
+        10,
+        "detached-receipt",
+        null,
+      );
+    };
+    await flush(() => {
+      receipt();
+      connection.onControlMessage({
+        type: "title_update",
+        tid,
+        title: "title from peer",
+      });
+      connection.onControlMessage({
+        type: "draft_updated",
+        tid,
+        rev: 1,
+        op: "set",
+        text: "draft from peer",
+      });
+    });
+    expect(currentTask().title).toBe("title from peer");
+    expect(currentTask().serverDraft).toBe("draft from peer");
+    expect(currentTask().historyCheckpoint).toEqual(checkpoint);
+    expect(currentTask().messages.map(({ uuid }) => uuid)).toEqual(["recent"]);
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_history_resume",
+        tid,
+        outline: [],
+        epoch: "test-epoch",
+        generation: 1,
+        from_length: 10,
+        history_length: 11,
+      });
+      receipt();
+      endHistory();
+    });
+    expect(currentTask().historyCheckpoint?.length).toBe(11);
+    expect(currentTask().messages.at(-1)?.nonce).toBe("detached-receipt");
+  });
+
+  it.each([false, true])(
+    "restores the undone prompt after the user leaves during Undo (detached=%s)",
+    async (detached) => {
+      await act(() => {
+        manager.retainHistory(new Set([tid]));
+      });
+      await requestInitialHistory(3);
+      const projectPath = path;
+      const taskPath = `${projectPath}/task/${tid}`;
+      path = taskPath;
+      vi.stubGlobal("location", { pathname: path });
+      await act(() => {
+        render(h(Probe, {}), root);
+      });
+      await flush(() => {
+        startHistory(2);
+        deliverHistoryUser("keep this turn", 0);
+        deliverFixtureEvent(
+          connection.onTaskMessage,
+          tid,
+          {
+            ...historyUser("my undone prompt"),
+            history_boundary: { kind: "user", anchor: "my undone prompt" },
+          },
+          1,
+          undefined,
+          { base: null },
+        );
+        endHistory();
+      });
+      await act(() => {
+        manager.undoPreview(tid, "my undone prompt");
+      });
+      const requestId = connection.undoTask.mock.lastCall?.at(-1) as string;
+      expect(requestId).toBeTruthy();
+      await flush(() => {
+        connection.onControlMessage({
+          type: "undo_preview",
+          tid,
+          correlation_id: requestId,
+          count_unit: "history_entries",
+          messages_removed: 1,
+          can_revert_files: false,
+          scope: "scope-before-undo",
+        });
+      });
+      await act(() => {
+        manager.undoConfirm(tid, true, false);
+      });
+      path = projectPath;
+      vi.stubGlobal("location", { pathname: path });
+      await act(() => {
+        render(h(Probe, {}), root);
+        manager.undoDismiss(tid);
+        if (detached) manager.retainHistory(new Set());
+      });
+      expect(currentTask().undoPending?.kind).toBe("applying");
+      expect(connection.undoTask).toHaveBeenCalledTimes(2);
+      expect(connection.unsubscribeHistory).toHaveBeenCalledTimes(
+        detached ? 1 : 0,
+      );
+
+      await flush(() => {
+        connection.onControlMessage({
+          type: "task_reload",
+          tid,
+          reason: "undo",
+          undo_anchor: "my undone prompt",
+        });
+        connection.onControlMessage({
+          type: "undo_result",
+          tid,
+          correlation_id: connection.undoTask.mock.lastCall?.at(-1) as string,
+          output: "",
+        });
+      });
+      path = taskPath;
+      vi.stubGlobal("location", { pathname: path });
+      await act(() => {
+        manager.retainHistory(new Set([tid]));
+        render(h(Probe, {}), root);
+      });
+      await flush(() => {
+        startHistory(1, 2);
+        deliverHistoryUser("keep this turn", 0);
+        endHistory();
+      });
+
+      expect(currentTask().messages.map(({ uuid }) => uuid)).toEqual([
+        "keep this turn",
+      ]);
+      expect(manager.ordinaryDraftStore.read(currentTask().uuid)).toBe(
+        "my undone prompt",
+      );
+    },
+  );
+
+  it("accepts undo of a live row missed while detached", async () => {
+    await act(() => {
+      manager.retainHistory(new Set([tid]));
+    });
+    await requestInitialHistory(3);
+    await flush(() => {
+      startHistory(1);
+      deliverHistoryUser("retained prefix", 0);
+      endHistory();
+    });
+    await act(() => {
+      manager.retainHistory(new Set());
+    });
+    expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(tid);
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_reload",
+        tid,
+        reason: "undo",
+        undo_anchor: "from-missed-turn",
+      });
+    });
+    expect(currentTask().historyCheckpoint).toBeUndefined();
+    expect(currentTask().preReloadDrafts).toBeUndefined();
+  });
+
+  it("does not restore an older window row when the undone row is newer than the detached cut", async () => {
+    await loadRetainedHistory();
+    await act(() => {
+      manager.retainHistory(new Set());
+    });
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_reload",
+        tid,
+        reason: "undo",
+        undo_anchor: "from-missed-turn",
+      });
+    });
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      manager.retainHistory(new Set([tid]));
+      render(h(Probe, {}), root);
+    });
+    expect(currentTask().historyRequests).toEqual(["replace"]);
+    await publishWindow(10);
+    expect(currentTask().messages.map(({ uuid }) => uuid)).toEqual(["recent"]);
+    expect(manager.ordinaryDraftStore.read(currentTask().uuid)).toBe("");
+  });
+
+  it("holds a detached send until its reply and seal both settle", async () => {
+    await loadRetainedHistory();
+    await act(() => {
+      manager.retainHistory(new Set());
+    });
+    const checkpoint = currentTask().historyCheckpoint;
+    connection.requestHistory.mockClear();
+    await act(() => {
+      expect(manager.send(currentTask().uuid, "sent after detach")).toBe(true);
+    });
+    expect(connection.unsubscribeHistory).toHaveBeenCalledTimes(1);
+    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      "",
+      3,
+      0,
+      checkpoint,
+    );
+    const seal = connection.writeComposer.mock.lastCall![0];
+    if (seal.type !== "seal_draft")
+      throw new Error("Send did not seal the draft");
+    const correlation_id = seal.correlation_id;
+    await act(() => {
+      connection.onControlMessage({
+        type: "draft_updated",
+        tid,
+        rev: 1,
+        op: "seal",
+        text: "",
+        correlation_id,
+        outbox: [
+          { id: seal.item_id, text: seal.text, images: [], state: "queued" },
+        ],
+      });
+      connection.onControlMessage({
+        type: "task_write_result",
+        tid,
+        correlation_id,
+      });
+    });
+    expect(currentTask().pendingSeals).toHaveLength(0);
+    expect(connection.unsubscribeHistory).toHaveBeenCalledTimes(1);
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_history_resume",
+        tid,
+        outline: [],
+        epoch: "test-epoch",
+        generation: 1,
+        from_length: 10,
+        history_length: 11,
+      });
+      deliverHistoryUser("sent after detach", 10);
+      endHistory();
+    });
+    expect(currentTask().messages.map(({ uuid }) => uuid)).toEqual([
+      "recent",
+      "sent after detach",
+    ]);
+    expect(connection.unsubscribeHistory).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores a stale reply after a deletion crossing a quick revisit", async () => {
+    await loadRetainedHistory();
+    await act(() => {
+      manager.retainHistory(new Set());
+    });
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      manager.retainHistory(new Set([tid]));
+      render(h(Probe, {}), root);
+    });
+    expect(currentTask().historyRequests).toEqual(["resume"]);
+    await flush(() => {
+      connection.onControlMessage({ type: "task_deleted", tid });
+      connection.onControlMessage({
+        type: "error",
+        tid,
+        operation: "request_history",
+        message: "Task history is unavailable",
+      });
+    });
+    expect(manager.getByTid(tid)).toBeUndefined();
+    expect(manager.serverError).toBeNull();
+    expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(tid);
+  });
+
+  it.each(["paused", "importable"] as const)(
+    "revisits a detached %s task with the right replay kind",
+    async (kind) => {
+      const importing = kind === "importable";
+      await flush(() => {
+        connection.onControlMessage({
+          type: "task_updated",
+          task: {
+            ...listedTask(),
+            alive: false,
+            input_state: "stopped",
+            isProcessing: false,
+            status: importing ? "importable" : "waiting",
+            paused: !importing,
+          },
+        });
+      });
+      await loadRetainedHistory();
+      const checkpoint = currentTask().historyCheckpoint;
+      expect(Boolean(checkpoint)).toBe(!importing);
+      await act(() => {
+        manager.retainHistory(new Set());
+      });
+      expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(
+        tid,
+      );
+      connection.requestHistory.mockClear();
+      path = `/source/project/task/${tid}`;
+      vi.stubGlobal("location", { pathname: path });
+      await act(() => {
+        manager.retainHistory(new Set([tid]));
+        render(h(Probe, {}), root);
+      });
+      const calls = connection.requestHistory.mock.calls;
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.slice(4)).toEqual(importing ? [] : [checkpoint]);
+      await publishWindow(10);
+      expect(currentTask().historyLoaded).toBe(true);
+      expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(
+        tid,
+      );
+    },
+  );
+
+  it("flushes before detaching and resumes from the applied checkpoint", async () => {
+    await loadRetainedHistory();
+    await act(() => {
+      deliverHistoryUser("buffered", 10);
+      expect(currentTask().historyCheckpoint?.length).toBe(10);
+      connection.unsubscribeHistory.mockImplementation(() => {
+        expect(currentTask().historyCheckpoint?.length).toBe(11);
+        return true;
+      });
+      manager.retainHistory(new Set());
+    });
+    expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(tid);
+
+    const checkpoint = currentTask().historyCheckpoint;
+    const prefix = currentTask().messages;
+    await act(() => {
+      deliverHistoryUser("missed", 11);
+      connection.onUnconfirmedUserMessage(
+        tid,
+        historyUser("stale echo"),
+        "stale echo",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        null,
+      );
+    });
+    expect(frames.size).toBe(0);
+    expect(currentTask().messages).toEqual(prefix);
+    expect(currentTask().historyCheckpoint).toEqual(checkpoint);
+
+    connection.requestHistory.mockClear();
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      manager.retainHistory(new Set([tid]));
+      render(h(Probe, {}), root);
+    });
+    expect(connection.requestHistory.mock.calls).toEqual([
+      [tid, "", 3, 0, checkpoint],
+    ]);
+    await act(() => {
+      deliverHistoryUser("still in flight from the old subscription", 11);
+    });
+    expect(frames.size).toBe(0);
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_history_resume",
+        tid,
+        outline: [],
+        epoch: "test-epoch",
+        generation: 1,
+        from_length: 11,
+        history_length: 12,
+      });
+      deliverHistoryUser("missed", 11);
+      endHistory();
+    });
+    expect(currentTask().messages).toMatchObject([
+      ...prefix,
+      { uuid: "missed" },
+    ]);
+    expect(currentTask().historyCheckpoint?.length).toBe(12);
+  });
+
+  it("detaches a task only after its unretained history request settles", async () => {
+    await act(() => {
+      manager.retainHistory(new Set([tid]));
+    });
+    await requestInitialHistory(3);
+    await flush(() => {
+      startHistory(1);
+    });
+    await act(() => {
+      manager.retainHistory(new Set());
+    });
+    expect(connection.unsubscribeHistory).not.toHaveBeenCalled();
+    await flush(() => {
+      deliverHistoryUser("last replay row", 0);
+      endHistory();
+    });
+    expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(tid);
+    expect(currentTask().historyCheckpoint?.length).toBe(1);
+  });
+
+  it("keeps the task selected by a focus hint as its history reply ends", async () => {
+    await act(() => {
+      manager.retainHistory(new Set());
+    });
+    await requestInitialHistory(3);
+    route.mockImplementation((href) => {
+      vi.stubGlobal("location", { pathname: href });
+    });
+    await flush(() => {
+      startHistory(1);
+      deliverHistoryUser("newly selected", 0);
+      connection.onControlMessage({
+        type: "focus_hint",
+        from_tid: 0,
+        to_tid: tid,
+      });
+      endHistory();
+    });
+    expect(manager.getActiveTaskId()).toBe(String(tid));
+    expect(connection.unsubscribeHistory).not.toHaveBeenCalled();
+  });
+
+  it.each(["cancelled", "refused"] as const)(
+    "holds an unretained task until un-send is %s",
+    async (result) => {
+      await loadRetainedHistory();
+      await act(() => {
+        manager.unsendMessage(tid, "recent");
+        manager.retainHistory(new Set());
+      });
+      expect(connection.unsendMessage).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        "recent",
+      );
+      expect(connection.unsubscribeHistory).not.toHaveBeenCalled();
+
+      await flush(() => {
+        if (result === "refused") {
+          connection.onControlMessage({
+            type: "error",
+            tid,
+            operation: "unsend_message",
+            correlation_id: "recent",
+            message: "The message was already delivered",
+          });
+        } else {
+          deliverFixtureEvent(
+            connection.onTaskMessage,
+            tid,
+            {
+              type: "user_message/consumed",
+              uuid: "recent",
+              consumed_as: "cancelled",
+              correlation_id: "recent",
+            },
+            10,
+            undefined,
+            { base: 9 },
+          );
+        }
+      });
+      expect(manager.ordinaryDraftStore.read(currentTask().uuid)).toBe(
+        result === "cancelled" ? "recent" : "",
+      );
+      expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(
+        tid,
+      );
+    },
+  );
+
+  it("keeps an unretained task subscribed until a pending seal settles", async () => {
+    await loadRetainedHistory();
+    await act(() => {
+      expect(manager.send(currentTask().uuid, "pending seal")).toBe(true);
+    });
+    expect(currentTask().pendingSeals).toHaveLength(1);
+    const write = connection.writeComposer.mock.lastCall?.[0];
+    expect(write?.type).toBe("seal_draft");
+    await act(() => {
+      manager.retainHistory(new Set());
+    });
+    expect(connection.unsubscribeHistory).not.toHaveBeenCalled();
+
+    await act(() => {
+      connection.onControlMessage({
+        type: "task_write_result",
+        tid,
+        correlation_id: write!.correlation_id!,
+        error: "fixture rejected seal",
+      });
+    });
+    expect(currentTask().pendingSeals).toHaveLength(0);
+    expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(tid);
+  });
+
+  it("does not eagerly restore a detached task after reconnect", async () => {
+    await loadRetainedHistory();
+    await act(() => {
+      manager.retainHistory(new Set());
+    });
+    expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(tid);
+    connection.requestHistory.mockClear();
+
+    await act(() => {
+      connection.disconnect();
+    });
+    await act(() => {
+      connection.connect();
+    });
+    await publishTaskList();
+    await publishServerStatus(3);
+    expect(connection.requestHistory).not.toHaveBeenCalled();
+    expect(currentTask().historyCheckpoint).toBeUndefined();
+
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      manager.retainHistory(new Set([tid]));
+      render(h(Probe, {}), root);
+    });
+    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      "",
+      3,
+      0,
+    );
+  });
+
+  it("detaches an eager resume after reconnect when its pane is no longer retained", async () => {
+    await loadRetainedHistory();
+    const checkpoint = currentTask().historyCheckpoint;
+    connection.requestHistory.mockClear();
+    await act(() => {
+      connection.disconnect();
+      // The pane cache has no entries after the task store is cleared.
+      manager.retainHistory(new Set());
+    });
+    await act(() => {
+      connection.connect();
+    });
+    await publishServerStatus(3);
+    await publishTaskList();
+    expect(connection.requestHistory.mock.calls).toEqual([
+      [tid, "", 3, 0, checkpoint],
+    ]);
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_history_resume",
+        tid,
+        outline: [],
+        epoch: "test-epoch",
+        generation: 1,
+        from_length: 10,
+        history_length: 10,
+      });
+    });
+    expect(connection.unsubscribeHistory).not.toHaveBeenCalled();
+    await flush(endHistory);
+    expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(tid);
+    expect(currentTask().historyCheckpoint).toEqual(checkpoint);
+  });
+
+  it("requests a full replay when a retained inactive task reloads before activation", async () => {
+    await loadRetainedHistory();
+    connection.requestHistory.mockClear();
+    await flush(() => {
+      connection.onControlMessage({ type: "task_reload", tid, reason: "edit" });
+    });
+    expect(connection.unsubscribeHistory).not.toHaveBeenCalled();
+    expect(connection.requestHistory).not.toHaveBeenCalled();
+    expect(currentTask().historyCheckpoint).toBeUndefined();
+
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      render(h(Probe, {}), root);
+    });
+    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      "",
+      3,
+      0,
+    );
+    await publishWindow(10);
+    expect(currentTask().historyLoaded).toBe(true);
+    expect(connection.unsubscribeHistory).not.toHaveBeenCalled();
+  });
+
+  it("keeps an omitted live acknowledgement out of the window after replaying history", async () => {
     await requestInitialHistory(3);
     await publishWindow(10);
     await flush(() => {
@@ -1391,6 +2032,46 @@ describe("task event batches", () => {
     });
   });
 
+  it("stops showing progress when an empty detached revisit fails", async () => {
+    await act(() => {
+      manager.retainHistory(new Set([tid]));
+    });
+    await requestInitialHistory(3);
+    await flush(() => {
+      startHistory(0);
+      endHistory();
+    });
+    await act(() => {
+      manager.retainHistory(new Set());
+    });
+    expect(connection.unsubscribeHistory).toHaveBeenCalledExactlyOnceWith(tid);
+
+    path = `/source/project/task/${tid}`;
+    vi.stubGlobal("location", { pathname: path });
+    await act(() => {
+      manager.retainHistory(new Set([tid]));
+      render(h(Probe, {}), root);
+    });
+    expect(currentTask().historyRequests).toEqual(["resume"]);
+    expect(renderSession()).toContain("Loading session…");
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "error",
+        tid,
+        operation: "request_history",
+        message: "History unavailable",
+      });
+    });
+    expect(currentTask()).toMatchObject({
+      historyRequests: [],
+      historyLoaded: false,
+      messages: [],
+      outbox: [],
+    });
+    expect(renderSession()).not.toContain("Loading session…");
+  });
+
   it("renders an import preview after a rejected preview on the same socket", async () => {
     async function route(workspace: string) {
       path = `/${workspace}/project/task/${tid}`;
@@ -1419,6 +2100,7 @@ describe("task event batches", () => {
     });
     await route("other");
     await publishServerStatus(3);
+    expect(renderSession()).toContain("Loading session…");
     const socket = connection;
     expect(socket.requestHistory).toHaveBeenLastCalledWith(tid, "other", 3, 0);
     await flush(() => {
@@ -1433,6 +2115,10 @@ describe("task event batches", () => {
       tid,
       message: "Incompatible preview workspace",
     });
+
+    expect(currentTask().historyRequests).toEqual([]);
+    expect(currentTask().historyLoaded).toBe(false);
+    expect(renderSession()).not.toContain("Loading session…");
 
     await route("local");
     expect(connection).toBe(socket);
@@ -2301,9 +2987,13 @@ describe("task event batches", () => {
           onCloseStdin: noop,
           onResume: noop,
           onFork: noop,
+          initiallyOpenSettings: true,
+          onCompactTask: noop,
           onUndo: noop,
           onUndoConfirm: noop,
           onUndoDismiss: noop,
+          onUnsend: noop,
+          onAgentDialogResponse: noop,
           ordinaryDraftStore: manager.ordinaryDraftStore,
           draftImageUploads: createDraftImageUploads(vi.fn()),
           onAskUserDraftEdit: noop,
@@ -2324,6 +3014,216 @@ describe("task event batches", () => {
   function renderSession() {
     return renderToString(sessionView());
   }
+
+  it.each([
+    "permission",
+    "handoff",
+    "question",
+    "dialog",
+    "rejection",
+  ] as const)(
+    "keeps the transcript read-only while a revisit awaits %s history",
+    async (kind) => {
+      const permission = {
+        type: "permission_prompt",
+        tid,
+        tool_use_id: permissionToolId,
+        tool_name: "Bash",
+        name: "Bash",
+        input: { command: "echo test" },
+        draft: { reasonOpen: false, reason: "" },
+      } as const;
+      const ask = {
+        type: "ask_user_question",
+        tid,
+        tool_use_id: "ask",
+        questions: [
+          {
+            header: "Choice",
+            question: "Choose",
+            options: [],
+            multiSelect: false,
+          },
+        ],
+        draft: {
+          answers: [{ selectedOptions: [], other: false, customText: "" }],
+          comment: "",
+        },
+      } satisfies Parameters<
+        InstanceType<typeof MockConnection>["onControlMessage"]
+      >[0];
+      const dialog = {
+        type: "agent_dialog",
+        tid,
+        dialog_id: "name",
+        kind: "input",
+        title: "Name",
+      } as const;
+      const prompt =
+        kind === "question" ? ask : kind === "dialog" ? dialog : permission;
+      const marker =
+        kind === "question"
+          ? 'class="ask-user-form"'
+          : kind === "dialog"
+            ? "agent-dialog-form"
+            : kind === "handoff"
+              ? "permission-prompt-sending"
+              : "permission-prompt";
+
+      const operations = {
+        fork: {},
+        undo: { first_user: "jsonl" },
+        compact: { mechanism: "claude_command", ready: true },
+      } as const;
+      const sendOperations = () => {
+        connection.onControlMessage({
+          type: "history_operations",
+          tid,
+          history_operations: operations,
+        });
+      };
+      const compactButton = (html: string) => {
+        const panel = document.createElement("template");
+        panel.innerHTML = html;
+        return [...panel.content.querySelectorAll("button")].find(
+          (button) => button.textContent.trim() === "Compact",
+        );
+      };
+
+      await act(() => {
+        manager.retainHistory(new Set([tid]));
+      });
+      await requestInitialHistory(5);
+      await flush(() => {
+        startHistory(3);
+        connection.onTaskMessage(
+          tid,
+          {
+            ...historyUser("retained prompt"),
+            history_boundary: { kind: "user", anchor: "retained prompt" },
+          },
+          0,
+          undefined,
+          { base: null },
+        );
+        connection.onUnconfirmedUserMessage(
+          tid,
+          { ...historyUser("queued prompt"), pending: true },
+          "queued",
+          undefined,
+          false,
+          1,
+          undefined,
+          null,
+        );
+        deliver({ ...permissionTool, seq: 2, refs: { rowBase: 2 } });
+        sendOperations();
+        connection.onControlMessage(prompt);
+        endHistory();
+      });
+      if (kind === "handoff") {
+        await act(() => {
+          manager.sendPermissionPromptResponse(tid, permissionToolId, "allow");
+        });
+      }
+      const loaded = renderSession();
+      expect(compactButton(loaded)?.disabled).toBe(false);
+      expect(loaded).toContain(marker);
+      expect(loaded).toContain("undo-btn");
+      expect(loaded).toContain("unsend-btn");
+      const checkpoint = currentTask().historyCheckpoint;
+      await act(() => {
+        manager.retainHistory(new Set());
+      });
+
+      expect(compactButton(renderSession())).toBeUndefined();
+      await act(() => {
+        sendOperations();
+        connection.onControlMessage(permission);
+      });
+      // Run the frame if either late control was incorrectly enqueued.
+      if (frames.size) await flush(() => {});
+      expect(currentTask().historyOperations).toBeNull();
+      expect(currentTask().pendingPermission).toBeUndefined();
+
+      path = `/source/project/task/${tid}`;
+      vi.stubGlobal("location", { pathname: path });
+      await act(() => {
+        manager.retainHistory(new Set([tid]));
+        render(h(Probe, {}), root);
+      });
+
+      const expectReadOnly = () => {
+        expect(currentTask().historyLoaded).toBe(false);
+        expect(currentTask().historyCheckpoint).toEqual(checkpoint);
+        const html = renderSession();
+        expect(compactButton(html)).toBeUndefined();
+        expect(html).toContain("retained prompt");
+        expect(html).toContain("queued prompt");
+        expect(html).not.toContain(marker);
+        expect(html).not.toContain("undo-btn");
+        expect(html).not.toContain("unsend-btn");
+      };
+      expectReadOnly();
+      if (kind === "rejection") {
+        await flush(() => {
+          connection.onControlMessage({
+            type: "error",
+            tid,
+            operation: "request_history",
+            message: "History unavailable",
+          });
+        });
+        expect(currentTask().historyRequests).toEqual([]);
+        expectReadOnly();
+        return;
+      }
+
+      await flush(() => {
+        connection.onControlMessage({
+          type: "task_history_resume",
+          tid,
+          outline: [],
+          epoch: "test-epoch",
+          generation: 1,
+          from_length: 3,
+          history_length: 3,
+        });
+      });
+      expectReadOnly();
+      await flush(() => {
+        connection.onControlMessage({
+          type: "task_state",
+          tid,
+          history_operations: {
+            ...operations,
+            compact: { ...operations.compact, ready: false },
+          },
+          agent_dialog: kind === "dialog" ? dialog : null,
+          ask_user_question: kind === "question" ? ask : null,
+          permission_prompt: kind === "permission" ? permission : null,
+          permission_mode: null,
+          session_status: null,
+          session_status_ts: null,
+          suggestion_trace_id: null,
+          turn_working_ts: null,
+        });
+      });
+      // Compact can reflect the new snapshot before the reply ends.
+      expect(currentTask().historyLoaded).toBe(false);
+      expect(compactButton(renderSession())?.disabled).toBe(true);
+      await flush(() => {
+        endHistory();
+        sendOperations();
+      });
+      expect(currentTask().historyLoaded).toBe(true);
+      const ready = renderSession();
+      expect(compactButton(ready)?.disabled).toBe(false);
+      expect(ready).toContain(marker);
+      expect(ready).toContain("undo-btn");
+      expect(ready).toContain("unsend-btn");
+    },
+  );
 
   it("clears the permission countdown while preserving a dirty local draft", async () => {
     const oldDraft = { reasonOpen: true, reason: "" };

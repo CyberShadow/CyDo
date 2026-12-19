@@ -1,5 +1,6 @@
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type { ControlMessage } from "./protocol";
+import { subscriberOnlyControl } from "./taskFrames";
 
 interface HistoryChannelEntry {
   requests: string[];
@@ -9,6 +10,7 @@ interface HistoryChannelEntry {
   subscriptionScope?: string;
   subscriptionCovers: boolean;
   deleted: boolean;
+  detached: boolean;
 }
 
 /** Socket facts, updated in wire order independently of projection reduction. */
@@ -29,6 +31,7 @@ export class HistoryChannel {
       started: false,
       subscriptionCovers: false,
       deleted: false,
+      detached: false,
     };
     entry.requests.push(workspace);
     this.entries.set(tid, entry);
@@ -55,6 +58,15 @@ export class HistoryChannel {
     }
   }
 
+  drops(msg: ControlMessage): boolean {
+    return (
+      "tid" in msg &&
+      msg.type in subscriberOnlyControl &&
+      subscriberOnlyControl[msg.type as keyof typeof subscriberOnlyControl] &&
+      this.detached(msg.tid)
+    );
+  }
+
   invalidate(tid: number, deleted: boolean) {
     const entry = this.entries.get(tid);
     if (!entry) return;
@@ -72,6 +84,7 @@ export class HistoryChannel {
     assertHistoryReplyPhase(reply, entry, tid);
     if (reply === "start") {
       entry.started = true;
+      entry.detached = false;
     } else {
       const workspace = entry.requests.shift()!;
       const preReload = entry.preReloadRequests > 0;
@@ -84,6 +97,19 @@ export class HistoryChannel {
         entry.subscriptionCovers = !preReload;
       }
     }
+  }
+
+  detach(tid: number) {
+    const entry = this.entries.get(tid);
+    if (!entry || entry.subscriptionScope === undefined || entry.outstanding)
+      throw new Error(`Cannot detach history for task ${tid}`);
+    entry.detached = true;
+    entry.subscriptionScope = undefined;
+    entry.subscriptionCovers = false;
+  }
+
+  detached(tid: number): boolean {
+    return this.entries.get(tid)?.detached ?? false;
   }
 
   covers(tid: number, workspace: string): boolean {

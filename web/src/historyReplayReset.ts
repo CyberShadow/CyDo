@@ -25,6 +25,10 @@ function isRecoverableUserInput(message: DisplayMessage): boolean {
   );
 }
 
+export function historyRefreshing(task: TaskState): boolean {
+  return task.everLoaded && !task.historyLoaded;
+}
+
 export function loadingView(task: TaskState) {
   return {
     permission: permissionAwaitingAgent(task),
@@ -100,6 +104,9 @@ export function snapshotUserDrafts(
           historyBoundaryOf(message, task.replacementEvents)?.anchor === anchor,
       )
     : -1;
+  // An opaque anchor missing from a retained window could precede it or
+  // follow the checkpoint. Recover only from a cut we can locate.
+  if (anchor && anchorIndex < 0 && historyRefreshing(task)) return undefined;
   if (
     anchor &&
     anchorIndex < 0 &&
@@ -198,7 +205,7 @@ type TaskResetLifecycle = Pick<
   | "hasPendingQuestion"
 >;
 
-type HistoryFields<C extends "history" | "window" | "carried"> = {
+type HistoryFields<C extends "history" | "window" | "carried" | "snapshot"> = {
   [K in FieldsOf<C>]-?: TaskState[K];
 };
 
@@ -221,6 +228,24 @@ function emptyHistoryProjection(): HistoryFields<"history"> {
     itemIdMap: new Map(),
     itemEnrichments: new Map(),
   };
+}
+
+function emptySnapshotState(): HistoryFields<"snapshot"> {
+  return {
+    sessionStatus: null,
+    compactOutputChars: null,
+    livePermissionMode: undefined,
+    turnWorking: false,
+    historyOperations: null,
+    suggestionTraceId: undefined,
+    pendingAgentDialog: undefined,
+    pendingAskUser: undefined,
+    pendingPermission: undefined,
+  };
+}
+
+export function detachTaskHistory(task: TaskState): TaskState {
+  return { ...task, ...emptySnapshotState(), historyLoaded: false };
 }
 
 export interface StashedHistory {
@@ -268,6 +293,8 @@ export function stashOf(task: TaskState): StashedHistory | undefined {
       carried: carryHistoryState(task),
     };
   }
+  if (!task.historyLoaded && task.resume?.phase !== "applying")
+    return undefined;
   return task.historyCheckpoint ? stashHistory(task) : undefined;
 }
 
@@ -294,7 +321,6 @@ export function graftHistory(
     ...candidate.history,
     driver: candidate.history.historyIdentity?.driver ?? task.driver,
     agentName: candidate.history.historyIdentity?.agentName ?? task.agentName,
-    historyLoaded: true,
   };
 }
 
@@ -305,14 +331,7 @@ function resetTaskTimeline(
   return {
     ...task,
     ...emptyHistoryProjection(),
-    sessionStatus: null,
-    compactOutputChars: null,
-    livePermissionMode: undefined,
-    turnWorking: false,
-    historyOperations: null,
-    pendingAgentDialog: undefined,
-    pendingAskUser: undefined,
-    pendingPermission: undefined,
+    ...emptySnapshotState(),
     historyCheckpoint: undefined,
     pendingCheckpoint: undefined,
     resume: undefined,
@@ -321,7 +340,6 @@ function resetTaskTimeline(
     historyTotal: undefined,
     historyReceived: undefined,
     undoPending: undefined,
-    suggestionTraceId: undefined,
     ...lifecycle,
   };
 }

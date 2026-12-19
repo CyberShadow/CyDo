@@ -369,7 +369,7 @@ export class Connection {
   }
 
   unsendMessage(tid: number, nonce: string) {
-    this.send({ type: "unsend_message", tid, correlation_id: nonce });
+    return this.send({ type: "unsend_message", tid, correlation_id: nonce });
   }
 
   backgroundToolCall(tid: number, toolUseId: string) {
@@ -447,6 +447,10 @@ export class Connection {
       ...(resume !== undefined && { resume }),
     };
     return this.send(request);
+  }
+
+  unsubscribeHistory(tid: number) {
+    return this.send({ type: "unsubscribe_history", tid });
   }
 
   forkTask(tid: number, anchor: string) {

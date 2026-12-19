@@ -95,11 +95,14 @@ export class HarnessClient {
 
   private createHistoryRequests() {
     return new HistoryRequests((tid, allowResume, options) => {
-      const state = this.tasks.get(tid)?.resume;
+      const task = this.tasks.get(tid);
+      const state = task?.resume;
       const resume =
         allowResume && state?.phase === "awaiting"
           ? state.candidate.history.historyCheckpoint
-          : undefined;
+          : allowResume && this.historyRequests.detached(tid)
+            ? task?.historyCheckpoint
+            : undefined;
       this.send({
         type: "request_history",
         tid,
@@ -145,6 +148,7 @@ export class HarnessClient {
               this.received.push(
                 seq === undefined ? { tid, event } : { tid, event, seq },
               );
+              if (this.historyRequests.detached(tid)) return;
               if (!this.historyRequests.isDeleted(tid))
                 this.model.applyEvent(tid, event, seq, ts, refs, cursor);
               this.onTaskEvent?.(tid, event);
@@ -159,7 +163,11 @@ export class HarnessClient {
               correlationId,
               base,
             ) => {
-              if (this.historyRequests.isDeleted(tid)) return;
+              if (
+                this.historyRequests.isDeleted(tid) ||
+                this.historyRequests.detached(tid)
+              )
+                return;
               this.model.applyUnconfirmed(
                 tid,
                 event,
@@ -186,6 +194,7 @@ export class HarnessClient {
 
   private control(msg: ControlMessage) {
     this.historyRequests.receive(msg);
+    if (this.historyRequests.drops(msg)) return;
     const historyTid =
       msg.type === "task_history_end" ||
       (msg.type === "error" && msg.operation === "request_history")
@@ -847,6 +856,12 @@ export class HarnessClient {
     if (!this.tasks.has(tid))
       throw new Error(`Cannot request history for unknown task ${tid}`);
     this.historyRequests.subscribe(tid);
+  }
+
+  unsubscribeHistory(tid: number) {
+    this.historyRequests.detach(tid);
+    this.model.detachHistory(tid);
+    this.send({ type: "unsubscribe_history", tid });
   }
 
   async reloadHistory(tid: number, options?: HistoryWindowOptions) {

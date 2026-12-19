@@ -101,6 +101,31 @@ type TaskControlType = {
     ? Type
     : never;
 }[keyof typeof controlDisposition];
+export const subscriberOnlyControl = {
+  tasks_list: false,
+  task_created: false,
+  task_updated: false,
+  title_update: false,
+  task_reload: false,
+  task_history_resume: false,
+  task_history_start: false,
+  task_history_end: false,
+  suggestion_trace: true,
+  draft_updated: false,
+  draft_images_updated: false,
+  history_operations: true,
+  task_state: true,
+  undo_preview: false,
+  undo_result: false,
+  agent_dialog: true,
+  ask_user_question: true,
+  ask_user_draft_updated: true,
+  permission_prompt: true,
+  permission_draft_updated: true,
+  permission_prompt_timeout_cancelled: true,
+  task_deleted: false,
+} satisfies Record<TaskControlType, boolean>;
+
 type TaskControl = Extract<
   ControlMessage,
   {
@@ -334,9 +359,12 @@ export function enqueueHistoryRequest(
 ): TaskState {
   if (
     kind === "resume" &&
-    (task.resume?.phase !== "awaiting" || task.historyRequests.length !== 0)
+    (historyBusy(task) ||
+      (task.resume?.phase !== "awaiting" && !task.historyCheckpoint))
   )
-    throw new Error("Resume request requires an awaiting candidate");
+    throw new Error(
+      "Resume request requires an idle projection with a checkpoint",
+    );
   return {
     ...task,
     resume:
@@ -379,7 +407,6 @@ export function settleHistoryRequestError(task: TaskState): TaskState {
     resume: undefined,
     ...(kind === "replace" || kind === "resume"
       ? {
-          historyLoaded: true,
           historyTotal: undefined,
           historyReceived: undefined,
         }
@@ -527,17 +554,18 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       });
       const candidate =
         task.resume?.phase === "awaiting" ? task.resume.candidate : undefined;
-      const checkpoint = candidate?.history.historyCheckpoint;
+      const checkpoint = candidate
+        ? candidate.history.historyCheckpoint
+        : task.historyCheckpoint;
       if (
         task.historyRequests[0] !== "resume" ||
-        !candidate ||
         checkpoint?.epoch !== msg.epoch ||
         checkpoint.generation !== msg.generation ||
         checkpoint.length !== msg.from_length
       )
         throw new Error("Resume header does not match the history checkpoint");
       return {
-        ...graftHistory(task, candidate),
+        ...(candidate ? graftHistory(task, candidate) : task),
         ...historyHeaderOutline(msg),
         historyReplyStarted: true,
         resume: { phase: "applying", historyLength: msg.history_length },
@@ -575,6 +603,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
           throw new Error("Resume ended before reaching its history length");
         return {
           ...task,
+          historyLoaded: true,
           historyLength: task.resume.historyLength,
           resume: undefined,
           historyRequests: task.historyRequests.slice(1),
@@ -625,8 +654,10 @@ export function assertHistorySync(task: TaskState): void {
   const full = isFullHistoryReplay(task);
   const applying = task.resume?.phase === "applying";
   const [head] = task.historyRequests;
-  if (task.historyCheckpoint && (!task.historyLoaded || task.pendingCheckpoint))
-    throw new Error("History checkpoint requires a loaded projection");
+  if (task.historyCheckpoint && (!task.everLoaded || task.pendingCheckpoint))
+    throw new Error(
+      "History checkpoint requires a previously loaded projection",
+    );
   if (task.pendingCheckpoint && (!task.historyReplyStarted || !full))
     throw new Error("Pending history checkpoint requires a full replay");
   if (

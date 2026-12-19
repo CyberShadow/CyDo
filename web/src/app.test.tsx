@@ -55,6 +55,8 @@ const state = vi.hoisted(() => ({
   editPermissionDraft: vi.fn<TaskManager["editPermissionDraft"]>(),
   draftView: null as DraftView | null,
   activeTaskId: null as string | null,
+  browserTaskId: undefined as string | null | undefined,
+  retainHistory: vi.fn<TaskManager["retainHistory"]>(),
   activeWorkspace: null as string | null,
   activeProject: null as string | null,
   workspaces: [] as TaskManager["workspaces"],
@@ -149,6 +151,9 @@ vi.mock("./connection", () => ({
     requestHistory() {
       return true;
     }
+    unsubscribeHistory() {
+      return true;
+    }
     undoTask = liveManager.undoTask;
     createTask = liveManager.createTask;
     promoteTask = liveManager.promoteTask;
@@ -204,7 +209,10 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         getActiveTaskId: () =>
           state.realNavigation
             ? location.pathname.split("/").at(-1) || null
-            : state.activeTaskId,
+            : state.browserTaskId === undefined
+              ? state.activeTaskId
+              : state.browserTaskId,
+        retainHistory: state.retainHistory,
         setActiveTaskId: state.realNavigation
           ? (id: string) => {
               state.setActiveTaskId(id);
@@ -465,6 +473,8 @@ beforeEach(() => {
   state.toggleTheme.mockClear();
   state.agentUsage = {};
   state.activeTaskId = null;
+  state.browserTaskId = undefined;
+  state.retainHistory.mockClear();
   state.activeWorkspace = null;
   state.activeProject = null;
   state.workspaces = [];
@@ -1374,6 +1384,39 @@ describe("server command errors", () => {
     expect(html).not.toContain("input-textarea");
   });
 
+  it("stops retaining an evicted pane while keeping both route tasks", async () => {
+    state.ui = {
+      performance: {
+        rendered_tasks: { target: 2, unrender_after_ms: 0, idle_delay_ms: 0 },
+      },
+    };
+    const tasks = [71, 72, 73].map((tid) => ({
+      ...makeTaskState(tid),
+      historyLoaded: true,
+      status: "completed" as const,
+    }));
+    state.tasks = new Map(tasks.map((task) => [task.uuid, task]));
+    const container = roots.create();
+
+    state.activeTaskId = "71";
+    await act(() => {
+      render(h(App, {}), container);
+    });
+    expect(state.retainHistory.mock.lastCall?.[0]).toEqual(new Set([71]));
+
+    state.activeTaskId = "72";
+    state.browserTaskId = "73";
+    await act(() => {
+      render(h(App, {}), container);
+    });
+    expect(state.retainHistory).toHaveBeenCalledWith(new Set([71, 72, 73]));
+    await actPoll({
+      description: "evicted pane removed from retained history",
+      ready: () => !state.retainHistory.mock.lastCall?.[0].has(71),
+    });
+    expect(state.retainHistory.mock.lastCall?.[0]).toEqual(new Set([72, 73]));
+  });
+
   it("keeps the same controlled editor mounted through numeric promotion", async () => {
     const readers: FileReader[] = [];
     const readAsDataURL = vi
@@ -1501,6 +1544,7 @@ describe("server command errors", () => {
         render(h(App, {}), container);
       });
 
+      expect(state.retainHistory.mock.lastCall?.[0]).toEqual(new Set([71]));
       expect(container.querySelector(".input-box")).toBe(beforeInputBox);
       expect(container.querySelector("textarea")).toBe(beforeTextarea);
       expect(container.querySelectorAll("textarea")).toHaveLength(1);

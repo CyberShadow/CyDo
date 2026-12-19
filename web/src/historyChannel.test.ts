@@ -1,5 +1,7 @@
 import { expect, it } from "vitest";
 import { HistoryChannel } from "./historyChannel";
+import type { ControlMessage } from "./protocol";
+import { subscriberOnlyControl } from "./taskFrames";
 
 type Step =
   | "primary"
@@ -167,3 +169,79 @@ it("rewrites a revisited scope while pre-reload replies are still draining", () 
   expect(channel.workspace(tid)).toBe("primary");
   expect(channel.covers(tid, "primary")).toBe(true);
 });
+
+function subscribedChannel() {
+  const channel = new HistoryChannel();
+  for (const step of ["primary", "start", "end"] as const) {
+    apply(channel, step);
+  }
+  return channel;
+}
+
+it("detaches a subscription until the next history header", () => {
+  const channel = subscribedChannel();
+  channel.detach(tid);
+  expect(channel.covers(tid, "primary")).toBe(false);
+  expect(channel.subscribed(tid)).toBe(false);
+  expect(channel.detached(tid)).toBe(true);
+
+  apply(channel, "reload");
+  expect(channel.detached(tid)).toBe(true);
+  apply(channel, "primary");
+  expect(channel.detached(tid)).toBe(true);
+  apply(channel, "start");
+  expect(channel.detached(tid)).toBe(false);
+  apply(channel, "end");
+  expect(channel.subscribed(tid)).toBe(true);
+});
+
+it("forgets a detached task on deletion", () => {
+  const channel = subscribedChannel();
+  channel.detach(tid);
+  apply(channel, "delete");
+  expect(channel.detached(tid)).toBe(false);
+});
+
+it("requires a settled subscription to detach", () => {
+  const channel = new HistoryChannel();
+  expect(() => {
+    channel.detach(tid);
+  }).toThrow(Error);
+  expect(channel.detached(tid)).toBe(false);
+
+  const subscribed = subscribedChannel();
+  apply(subscribed, "other");
+  expect(() => {
+    subscribed.detach(tid);
+  }).toThrow(Error);
+  expect(subscribed.detached(tid)).toBe(false);
+  expect(subscribed.subscribed(tid)).toBe(true);
+});
+
+it.each(["task_history_start", "task_history_resume"] as const)(
+  "drops only subscriber controls until %s on a detached channel",
+  (header) => {
+    const channel = new HistoryChannel();
+    channel.sent(tid, "");
+    channel.reply("start", tid);
+    channel.reply("end", tid);
+    channel.detach(tid);
+
+    for (const [type, subscriberOnly] of Object.entries(
+      subscriberOnlyControl,
+    )) {
+      expect(channel.drops({ type, tid } as ControlMessage), type).toBe(
+        subscriberOnly,
+      );
+      expect(
+        channel.drops({ type, tid: tid + 1 } as ControlMessage),
+        type,
+      ).toBe(false);
+    }
+
+    channel.sent(tid, "");
+    channel.receive({ type: header, tid } as ControlMessage);
+    for (const type of Object.keys(subscriberOnlyControl))
+      expect(channel.drops({ type, tid } as ControlMessage), type).toBe(false);
+  },
+);

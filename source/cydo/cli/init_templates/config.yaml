@@ -1219,8 +1219,8 @@ workspaces: {}
 #     rendered_tasks:
 #       # How many tasks to keep rendered.
 #       target: 4
-#       # A task not viewed for this long can be unrendered. Its history
-#       # stays loaded; switching back re-renders it.
+#       # A task not viewed for this long can be unrendered. The tab stops
+#       # receiving task updates and catches up when you switch back.
 #       unrender_after: {minutes: 5}
 #       # Unrendering waits for this long without keyboard or mouse input.
 #       idle_delay: {seconds: 2}

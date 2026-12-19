@@ -65,6 +65,7 @@ describe("taskView", () => {
       alive: false,
       resumable: true,
       historyLoaded: false,
+      historyRequests: ["replace"],
     });
     const view = taskView(client, 1);
     const loading = view.locator(".session-loading");
@@ -72,6 +73,11 @@ describe("taskView", () => {
     const resume = view.locator(".btn-banner-resume");
 
     expect(await loading.count()).toBe(1);
+    expect(await archive.count()).toBe(0);
+    expect(await resume.count()).toBe(0);
+
+    task.historyRequests = [];
+    expect(await loading.count()).toBe(0);
     expect(await archive.count()).toBe(0);
     expect(await resume.count()).toBe(0);
 

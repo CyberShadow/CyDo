@@ -245,6 +245,7 @@ export function useExportedTaskManager(): TaskManager {
     automaticSelection: false,
     getActiveTaskId: () => activeTaskIdRef.current,
     setActiveTaskId,
+    retainHistory: noop,
     connected: false,
     connectionStatus: "disconnected",
     signedOut: false,

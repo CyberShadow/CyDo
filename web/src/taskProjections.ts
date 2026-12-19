@@ -1,5 +1,6 @@
 import { hasDraftText } from "./composerModel";
-import { historyBusy } from "./taskFrames";
+import { historyBusy, stagesHistoryReplay } from "./taskFrames";
+import { historyRefreshing } from "./historyReplayReset";
 import { permissionAwaitingAgent } from "./permissionHandoff";
 import { computeStatusClass } from "./taskStatus";
 import {
@@ -369,6 +370,7 @@ export function canTaskActivateSuggestion(
 ): boolean {
   return (
     canCompose(task) &&
+    (!historyRefreshing(task) || stagesHistoryReplay(task)) &&
     (fill || !!task.capabilities?.send) &&
     (task.paused ? fill : !task.isProcessing) &&
     !task.ending &&
@@ -406,6 +408,7 @@ export function sessionChrome(task: TaskState) {
     ending: task.ending,
     entryPoint: task.entryPoint,
     historyLoaded: task.historyLoaded,
+    historyBusy: historyBusy(task),
     historyReceived: task.historyReceived,
     historyTotal: task.historyTotal,
     isProcessing: task.isProcessing,
@@ -432,6 +435,10 @@ export function sessionChrome(task: TaskState) {
       !!task.capabilities?.undo && task.undoPending?.kind === "applying",
     workspace: task.workspace,
     hasMessages: task.messages.length > 0,
+    hasRetainedMessages:
+      historyRefreshing(task) &&
+      task.historyTotal === undefined &&
+      task.messages.length > 0,
   };
 }
 
@@ -449,6 +456,8 @@ export function outlineFrame(task: TaskState) {
 }
 
 export function transcriptFrame(task: TaskState) {
+  const refreshing = historyRefreshing(task);
+  const caps = refreshing ? undefined : task.capabilities;
   return {
     browseOnly: task.browseOnly,
     alive: task.alive,
@@ -472,20 +481,23 @@ export function transcriptFrame(task: TaskState) {
     undoPending: task.undoPending,
     status: task.status,
     historyBusy: historyBusy(task),
-    supportsToolCallBackgrounding: !!task.capabilities?.background_tool_call,
-    canFork: !!task.capabilities?.fork,
-    canUndo: !!task.capabilities?.undo,
-    canEditMessage: !!task.capabilities?.edit_message,
-    canEditRawEvent: !!task.capabilities?.edit_raw_event,
-    canUnsend: !!task.capabilities?.unsend,
-    canApproveRetry: !!task.capabilities?.approve_retry,
+    historyRefreshing: refreshing,
+    supportsToolCallBackgrounding: !!caps?.background_tool_call,
+    canFork: !!caps?.fork,
+    canUndo: !!caps?.undo,
+    canEditMessage: !!caps?.edit_message,
+    canEditRawEvent: !!caps?.edit_raw_event,
+    canUnsend: !!caps?.unsend,
+    canApproveRetry: !!caps?.approve_retry,
   };
 }
 
 export function composer(task: TaskState) {
   const caps = task.capabilities;
-  const ask = caps?.respond ? task.pendingAskUser : undefined;
-  const permission = caps?.respond
+  const refreshing = historyRefreshing(task);
+  const canRespond = caps?.respond;
+  const ask = canRespond ? task.pendingAskUser : undefined;
+  const permission = canRespond
     ? (task.pendingPermission ?? permissionAwaitingAgent(task))
     : undefined;
   return {
@@ -513,10 +525,10 @@ export function composer(task: TaskState) {
     serverDraft: task.serverDraft,
     serverDraftImages: task.serverDraftImages,
     pendingSeals: task.pendingSeals,
-    composerSendBlocked: !caps?.send || task.composerSendBlocked,
+    composerSendBlocked: refreshing || !caps?.send || task.composerSendBlocked,
     status: task.status,
     uuid: task.uuid,
-    agentDialog: caps?.respond ? task.pendingAgentDialog : undefined,
+    agentDialog: canRespond ? task.pendingAgentDialog : undefined,
     askToolUseId: ask?.toolUseId,
     askQuestions: ask?.questions,
     permissionToolUseId: permission?.toolUseId,

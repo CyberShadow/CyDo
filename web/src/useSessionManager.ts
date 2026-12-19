@@ -124,6 +124,7 @@ import {
   seedRetainedTask,
   stashInvalidatedBy,
   stashOf,
+  detachTaskHistory,
   type StashedHistory,
 } from "./historyReplayReset";
 import { deepFreeze } from "./testing/deepFreeze";
@@ -308,6 +309,7 @@ export interface TaskManager {
   automaticSelection: boolean;
   getActiveTaskId: () => string | null;
   setActiveTaskId: (id: string) => void;
+  retainHistory: (tids: ReadonlySet<number>) => void;
   connected: boolean;
   connectionStatus: ConnectionStatus;
   signedOut: boolean;
@@ -989,6 +991,8 @@ export function useTaskManager(
     workspace: activeWorkspace,
     project: activeProject,
   } = parsed;
+  const activeTaskIdRef = useRef(activeTaskId);
+  activeTaskIdRef.current = activeTaskId;
   // Read the latest focus hint target during render, then clear it on commit.
   // The router can coalesce a round trip without rendering. The pending target
   // then only matches an unchanged selection, for which Sidebar ignores it.
@@ -1205,8 +1209,28 @@ export function useTaskManager(
   const connRef = useRef<Connection | null>(null);
   // Texts of the messages this client asked to un-send, by nonce: restored
   // to the composer once the agent confirms the withdrawal.
-  const unsendRequestsRef = useRef(new Map<string, string>());
+  const unsendRequestsRef = useRef(
+    new Map<number, Map<string, { text: string; pending: boolean }>>(),
+  );
+  const settleUnsend = useCallback((tid: number, nonce: string) => {
+    const requests = unsendRequestsRef.current.get(tid);
+    const text = requests?.get(nonce)?.text;
+    requests?.delete(nonce);
+    if (requests?.size === 0) unsendRequestsRef.current.delete(tid);
+    return text;
+  }, []);
+  const endUnsendDelivery = useCallback((tid: number) => {
+    // A replacement replay can still contain the recorded cancellation.
+    for (const request of unsendRequestsRef.current.get(tid)?.values() ?? [])
+      request.pending = false;
+  }, []);
   const historyChannelRef = useRef(new HistoryChannel());
+  const retainedHistoryRef = useRef<ReadonlySet<number>>();
+  const reconcileHistoryRef = useRef<() => void>();
+  const retainHistory = useCallback((tids: ReadonlySet<number>) => {
+    retainedHistoryRef.current = tids;
+    reconcileHistoryRef.current?.();
+  }, []);
   const stashedHistoryRef = useRef(new Map<number, StashedHistory>());
   const deletedHistoryRequestsRef = useRef(
     new Map<number, { outstanding: number; started: boolean }>(),
@@ -1426,7 +1450,11 @@ export function useTaskManager(
         task.resume?.phase === "awaiting" && !historyBusy(task)
           ? task.resume.candidate
           : undefined;
-      const resume = candidate?.history.historyCheckpoint;
+      const resume =
+        candidate?.history.historyCheckpoint ??
+        (!historyBusy(task) && historyChannelRef.current.detached(task.tid!)
+          ? task.historyCheckpoint
+          : undefined);
       const budget =
         maxEvents ??
         historyRequestBudget(
@@ -2100,20 +2128,16 @@ export function useTaskManager(
       let recoveredDraft: string | undefined;
       if (
         msg.type === "user_message/consumed" &&
-        msg.consumed_as === "cancelled"
-      ) {
-        if (msg.correlation_id) {
-          recoveredDraft = unsendRequestsRef.current.get(msg.correlation_id);
-          if (recoveredDraft !== undefined)
-            unsendRequestsRef.current.delete(msg.correlation_id);
-        }
-      }
+        msg.consumed_as === "cancelled" &&
+        msg.correlation_id
+      )
+        recoveredDraft = settleUnsend(tid, msg.correlation_id);
       markDirty(dirty, uuid, updated);
       if (recoveredDraft !== undefined)
         dispatchComposer(tid, { type: "prepend", text: recoveredDraft });
       executeDraftEffectsRef.current(effects);
     },
-    [observeTaskMessage, dispatchComposer],
+    [observeTaskMessage, dispatchComposer, settleUnsend],
   );
 
   const handleDraftUpdatedMessage = useCallback(
@@ -2759,6 +2783,7 @@ export function useTaskManager(
           if (tombstoneTidToEditorRef.current.has(tid)) break;
           const t = findByTid(tid);
           if (!t) break;
+          endUnsendDelivery(tid);
           const reset = applyTaskControl(t, msg);
 
           // Re-request history if this is the active task — the useEffect
@@ -2855,6 +2880,7 @@ export function useTaskManager(
           const result = editorId
             ? applyDraftEvent({ type: "task-deleted", editorId, tid })
             : null;
+          unsendRequestsRef.current.delete(tid);
           draftImageUploads?.forgetTask(tid);
           composers.current.delete(tid);
           if (taskSettingsRef.current.has(tid))
@@ -3012,6 +3038,8 @@ export function useTaskManager(
                 { ...task, undoPending: null },
                 "if-present",
               );
+          } else if (operation === "unsend_message" && correlation_id) {
+            settleUnsend(tid, correlation_id);
           } else if (operation === "request_history") {
             const task = findByTid(tid);
             if (task)
@@ -3043,6 +3071,8 @@ export function useTaskManager(
       materializeDraftTask,
       draftStore,
       removeTaskIdentity,
+      endUnsendDelivery,
+      settleUnsend,
       draftImageUploads,
       updateTaskSettings,
       invalidatePanelCatalog,
@@ -3105,6 +3135,32 @@ export function useTaskManager(
     let flushId: number | null = null;
     let flushTimerId: ReturnType<typeof setTimeout> | null = null;
 
+    const detachUnretained = (tids: Iterable<number>) => {
+      const retained = retainedHistoryRef.current;
+      if (!retained) return;
+      const channel = historyChannelRef.current;
+      for (const tid of tids) {
+        const task = findByTid(tid);
+        if (
+          task &&
+          !retained.has(tid) &&
+          String(tid) !== activeTaskIdRef.current &&
+          String(tid) !== getActiveTaskId() &&
+          channel.subscribed(tid) &&
+          !channel.inFlight(tid) &&
+          // task_updated can request history while an outbox seal is pending.
+          !task.pendingSeals.length &&
+          !Array.from(unsendRequestsRef.current.get(tid)?.values() ?? []).some(
+            (request) => request.pending,
+          )
+        ) {
+          conn.unsubscribeHistory(tid);
+          channel.detach(tid);
+          commitTask(task.uuid, detachTaskHistory(task), "if-present");
+        }
+      }
+    };
+
     const flush = () => {
       flushId = null;
       if (flushTimerId !== null) {
@@ -3119,8 +3175,10 @@ export function useTaskManager(
         if (!isCurrentOpenEpoch(item.epoch)) continue;
         if ("tid" in item && deletedHistoryRequestsRef.current.has(item.tid))
           continue;
-        if (item.kind === "draftUpdated") handleDraftUpdatedMessage(item.msg);
-        else if (item.kind === "control") {
+        if (item.kind === "draftUpdated") {
+          handleDraftUpdatedMessage(item.msg);
+          historyTids.add(item.msg.tid);
+        } else if (item.kind === "control") {
           const { msg } = item;
           handleControlMessage(dirty, msg);
           if ("tid" in msg && msg.tid >= 0) historyTids.add(msg.tid);
@@ -3150,6 +3208,8 @@ export function useTaskManager(
             item.refs,
             item.cursor,
           );
+          if (item.msg.type === "user_message/consumed")
+            historyTids.add(item.tid);
         }
       }
       for (const tid of historyTids) {
@@ -3163,6 +3223,7 @@ export function useTaskManager(
           throw new Error(`History request count differs for task ${tid}`);
       }
       publishDirtyTasks(dirty);
+      detachUnretained(historyTids);
     };
 
     // Batch via rAF when visible for render-aligned updates. When hidden,
@@ -3177,6 +3238,12 @@ export function useTaskManager(
         clearTimeout(flushTimerId);
         flushTimerId = null;
       }
+    };
+
+    reconcileHistoryRef.current = () => {
+      cancelPendingFlush();
+      flush();
+      detachUnretained(tidToUuid.keys());
     };
 
     const scheduleFlush = () => {
@@ -3277,6 +3344,8 @@ export function useTaskManager(
         openConnectionEpochRef.current = null;
         cancelPendingFlush();
         deletedHistoryRequestsRef.current.clear();
+        for (const tid of unsendRequestsRef.current.keys())
+          endUnsendDelivery(tid);
         writeOwnersRef.current.clear();
         setPendingTitleSaves(new Set());
         taskSettingsRef.current = new Map();
@@ -3354,6 +3423,7 @@ export function useTaskManager(
     };
 
     conn.onTaskMessage = (tid, msg, seq, ts, refs, cursor) => {
+      if (historyChannelRef.current.detached(tid)) return;
       enqueue({ kind: "task", tid, msg, seq, ts, refs, cursor });
     };
     conn.onUnconfirmedUserMessage = (
@@ -3366,6 +3436,7 @@ export function useTaskManager(
       correlationId,
       base,
     ) => {
+      if (historyChannelRef.current.detached(tid)) return;
       enqueue({
         kind: "unconfirmed",
         tid,
@@ -3381,6 +3452,7 @@ export function useTaskManager(
     conn.onControlMessage = (msg) => {
       if (!isCurrentOpenEpoch(openConnectionEpochRef.current)) return;
       historyChannelRef.current.receive(msg);
+      if (historyChannelRef.current.drops(msg)) return;
       if (msg.type === "draft_updated") {
         enqueue({ kind: "draftUpdated", msg });
         return;
@@ -3395,6 +3467,7 @@ export function useTaskManager(
     };
     conn.connect();
     return () => {
+      reconcileHistoryRef.current = undefined;
       cancelPendingFlush();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (typeof window !== "undefined")
@@ -3411,6 +3484,7 @@ export function useTaskManager(
     };
   }, [
     clearTasks,
+    endUnsendDelivery,
     controlledImageStore,
     draftImageUploads,
     dispatchComposer,
@@ -4118,12 +4192,19 @@ export function useTaskManager(
     const message = findByTid(tid)?.messages.find(
       (m) => m.type === "user" && submissionIdentities(m).includes(nonce),
     );
-    if (!message) return;
-    unsendRequestsRef.current.set(
-      nonce,
-      canonicalUserTextFromDisplayMessage(message),
-    );
-    connRef.current?.unsendMessage(tid, nonce);
+    const requests = unsendRequestsRef.current.get(tid);
+    if (
+      !message ||
+      requests?.get(nonce)?.pending ||
+      !connRef.current?.unsendMessage(tid, nonce)
+    )
+      return;
+    const request = {
+      text: canonicalUserTextFromDisplayMessage(message),
+      pending: true,
+    };
+    if (requests) requests.set(nonce, request);
+    else unsendRequestsRef.current.set(tid, new Map([[nonce, request]]));
   }, []);
 
   const backgroundToolCall = useCallback((tid: number, toolUseId: string) => {
@@ -4656,6 +4737,7 @@ export function useTaskManager(
     automaticSelection,
     getActiveTaskId,
     setActiveTaskId,
+    retainHistory,
     connected,
     connectionStatus,
     signedOut,
