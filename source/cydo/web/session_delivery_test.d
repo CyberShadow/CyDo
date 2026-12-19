@@ -1287,7 +1287,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		publishSnapshot: (int tid) {
 			auto entry = buildTaskEntry(*task, 0, runner.taskAlive(tid), false, task.projectPath, null, null, false, 0, TaskCapabilities.init, null);
 			publications ~= "snapshot:" ~ cast(string) task.status
-				~ ":" ~ task.error ~ ":" ~ task.resultText
+				~ ":" ~ task.failureText ~ ":" ~ task.resultText
 				~ (entry.agent_bound ? ":bound" : ":unbound")
 				~ (runner.sessionForTask(tid) is null ? ":stopped" : ":mapped");
 		},
@@ -1476,7 +1476,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 
 	const statusAfterExit = draft ? TaskStatus.pending : TaskStatus.failed;
 	assert(task.status == statusAfterExit);
-	assert(task.error == failure && task.resultText == failure);
+	assert(task.failureText == failure && task.resultText == failure);
 	string[] expectedPublications;
 	if (!failDuringCreate && !missingCredential)
 	{

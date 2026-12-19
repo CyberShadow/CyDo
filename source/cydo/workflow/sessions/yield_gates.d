@@ -1,5 +1,6 @@
 module cydo.workflow.sessions.yield_gates;
 
+import cydo.domain.tasks.model : failureNote;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
 import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity;
@@ -34,14 +35,6 @@ string appendYieldNote(string outcome, string text)
 	return text.strip.length ? outcome ~ yieldNotePrefix ~ text : outcome;
 }
 
-string failureNote(string reason, string fallback)
-{
-	import std.string : strip;
-
-	assert(fallback.strip.length);
-	return reason.strip.length ? reason : fallback;
-}
-
 string appendYieldFailure(string outcome, string reason, string fallback)
 {
 	return outcome ~ yieldNotePrefix ~ failureNote(reason, fallback);
@@ -56,13 +49,10 @@ unittest
 		== "main report\n\nNote added after a pre-yield check: first\nsecond");
 }
 
-@("failure notes retain the reason or use a nonblank diagnostic subject")
+@("blank yield failures append the diagnostic subject")
 unittest
 {
 	enum subject = "Disk usage evaluation failed";
-	assert(failureNote("", subject) == subject);
-	assert(failureNote(" \t", subject) == subject);
-	assert(failureNote("disk unavailable", subject) == "disk unavailable");
 	assert(appendYieldFailure("main report", " \t", subject)
 		== "main report\n\nNote added after a pre-yield check: " ~ subject);
 }

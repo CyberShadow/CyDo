@@ -65,7 +65,7 @@ import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
 import cydo.workflow.questions.router : makeQuestionMessage;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote;
+import cydo.workflow.sessions.yield_gates : YieldGateFinding;
 import cydo.workflow.tasks.derived_text : DerivedTextJobs;
 import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
@@ -2412,9 +2412,9 @@ public:
 				|| failed.status == TaskStatus.waiting);
 			assert((failed.turns.yielded && hasLiveBatchOwner(tid))
 				|| owner !is null);
-			failed.error = failureNote(e.msg, failureDiagnostic);
+			failed.recordFailure(e.msg, failureDiagnostic);
 			runner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
-			host_.appendTaskDiagnostic(tid, failureDiagnostic, failed.error);
+			host_.appendTaskDiagnostic(tid, failureDiagnostic, failed.failureText);
 			host_.broadcastTaskUpdate(tid);
 		}).except(&failFast).ignoreResult();
 	}
@@ -3553,7 +3553,7 @@ private:
 
 	void failLaunch(int childTid, TaskData* child, string message)
 	{
-		child.error = message;
+		child.recordFailure(message, "Task launch failed");
 		child.resultText = message;
 		host_.transitionTaskFrom(childTid,
 			[TaskStatus.pending, TaskStatus.active], TaskStatus.failed,
@@ -3598,17 +3598,17 @@ private:
 		failPresentedChildQuestions(tid, sessionEnded);
 		if (modeSwitch && td.turns.yielded && hasLiveBatchOwner(tid) && td.status != TaskStatus.failed)
 		{
-			import cydo.workflow.sessions.yield_gates : failureNote;
 
 			enum fallback = "Mode switch failed";
-			td.error = failureNote(message, fallback);
+			td.recordFailure(message, fallback);
 			host_.settleFailedOutcome(tid, message, fallback);
-			host_.appendTaskDiagnostic(tid, subject, td.error);
+			host_.appendTaskDiagnostic(tid, subject, td.failureText);
 			return;
 		}
 		if (td.status != TaskStatus.failed)
 		{
-			td.error = td.resultText = message;
+			td.recordFailure(message, subject);
+			td.resultText = message;
 			host_.transitionTaskFrom(tid,
 				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
 					TaskStatus.waiting, TaskStatus.completed], TaskStatus.failed,
@@ -4016,7 +4016,7 @@ import std.typecons : Nullable;
 	assert(taskResult.summary.canFind("Failed to capture task start HEAD"));
 	assert(taskResult.error.canFind("Failed to capture task start HEAD"));
 	assert(tasks[2].status == "failed");
-	assert(tasks[2].error.canFind("status"));
+	assert(tasks[2].failureText.canFind("status"));
 	assert(launchCalls == 0);
 	assert(persistedTaskStartHead.length == 0);
 
@@ -11979,7 +11979,7 @@ unittest
 	foreach (tid; f.created)
 	{
 		auto child = &f.batch.tasks[tid];
-		assert(child.status == TaskStatus.failed && child.error == refusal);
+		assert(child.status == TaskStatus.failed && child.failureText == refusal);
 	}
 	assert(f.batch.tasks[childTid].worktreeTid == 1);
 }
@@ -12112,7 +12112,7 @@ unittest
 	assert(checkedTestGit(["-C", checkout, "symbolic-ref", "--short", "HEAD"]).strip
 		== worktreeBranchName(childTid));
 	auto child = &f.batch.tasks[childTid];
-	assert(child.status == TaskStatus.failed && child.error == headError);
+	assert(child.status == TaskStatus.failed && child.failureText == headError);
 	assert(f.submitted.length == 0);
 	assert(child.worktreeTid == childTid);
 	auto rows = f.batch.persistence.loadTasks().find!(row => row.tid == childTid);
@@ -14604,7 +14604,7 @@ unittest
 		{
 			assert(f.created == [child]);
 			assert(f.batch.tasks[child].status == TaskStatus.failed);
-			assert(f.batch.tasks[child].error == "Killed with its parent before it started");
+			assert(f.batch.tasks[child].failureText == "Killed with its parent before it started");
 			assert(f.backend.pendingBatchParent(child) == 0);
 		}
 	}
@@ -14675,7 +14675,7 @@ unittest
 		}
 		assert(f.submitted.length == 0 && f.batch.tasks[child].treeKilled);
 		assert(f.batch.tasks[child].status == TaskStatus.failed);
-		assert(f.batch.tasks[child].error == "Killed with its parent before it started");
+		assert(f.batch.tasks[child].failureText == "Killed with its parent before it started");
 
 		f.batch.tasks[outside].observeTurn();
 		McpResult[] replies;

@@ -76,7 +76,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, evaluateWorktreeBranchGate;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
@@ -700,7 +700,7 @@ unittest
 	launch.fulfill(ProcessState.Alive);
 	drainNextTicksAndDueTimers();
 
-	assert(task.status == TaskStatus.active && task.error.length == 0);
+	assert(task.status == TaskStatus.active && task.failureText.length == 0);
 	assert(fixture.session.sendCalls == 0 && task.history.length == 0);
 }
 

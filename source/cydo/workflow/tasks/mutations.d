@@ -4277,7 +4277,7 @@ unittest
 		}
 		else
 			assert(original !is forkOwner && task.status == TaskStatus.failed
-				&& task.error == "Process exited unexpectedly" && !task.exitRequested);
+				&& task.failureText == "Process exited unexpectedly" && !task.exitRequested);
 		if (withWake)
 		{
 			{

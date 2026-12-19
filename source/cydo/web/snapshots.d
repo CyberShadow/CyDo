@@ -54,7 +54,7 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 		td.title, td.workspace, td.projectPath, effectiveCwd, td.parentTid, childCount, td.relationType,
 		td.creatorTid, runningResource ? TaskStatus.active : td.status,
 		td.taskType, td.entryPoint, td.agentName, Nullable!string(driver), Nullable!string(runtimeAgent is null ? null : to!string(runtimeAgent.driver)), Nullable!string(usageAgent), usageModel,
-		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, td.draftRev, td.outboxEntries(), DraftImageList(td.draftImages.dup, draftImagesSeq), td.error,
+		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, td.draftRev, td.outboxEntries(), DraftImageList(td.draftImages.dup, draftImagesSeq), td.failureText,
 		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides,
 		importWorkspaces, importUnavailableReason, capabilities, td.resource.kind, Nullable!string(td.resource.id), td.resourceMissing, Nullable!string(td.resourceToolUseId), conditionWait);
 }

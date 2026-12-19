@@ -896,7 +896,7 @@ private void checkOutboxStartup(bool startupFails, bool withOnYield = false, boo
 	if (synchronousFailure)
 	{
 		assert(launches == 1 && runner.sessionForTask(tid) is null && task.status == TaskStatus.pending);
-		assert(task.error == "synchronous test launch failure" && task.draft == "recall me");
+		assert(task.failureText == "synchronous test launch failure" && task.draft == "recall me");
 		assert(task.outbox.length == 0 && app.persistence.loadOutbox().length == 0);
 
 		import cydo.server.task_creation : TaskCreation, TaskCreationHost;
@@ -941,7 +941,7 @@ private void checkOutboxStartup(bool startupFails, bool withOnYield = false, boo
 		fixture.session.deliverServerExit(127);
 		drainNextTicks();
 		assert(launches == 1 && runner.sessionForTask(tid) is null && task.status == TaskStatus.pending);
-		assert(task.error == fixture.session.startupFailure_ && task.draft == "recall me");
+		assert(task.failureText == fixture.session.startupFailure_ && task.draft == "recall me");
 		assert(task.outbox.length == 0 && app.persistence.loadOutbox().length == 0);
 		return;
 	}

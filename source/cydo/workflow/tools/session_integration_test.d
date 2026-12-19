@@ -986,14 +986,14 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed();
 					break;
 				case HeldEndProbe.branchProbeThrows:
-					assert(task.status == TaskStatus.failed && task.error.canFind("rev-parse"));
+					assert(task.status == TaskStatus.failed && task.failureText.canFind("rev-parse"));
 					assert(diagnostics == ["Pre-yield check failed"]);
 					assert(scans == 0 && retries == 0 && 1 !in runner.endScans_);
 					closed();
 					break;
 				case HeldEndProbe.scanSetupThrows:
 					expect(1, 0, [], 0, diskSetupError);
-					assert(task.status == TaskStatus.failed && task.error == diskSetupError);
+					assert(task.status == TaskStatus.failed && task.failureText == diskSetupError);
 					assert(diagnostics == ["Disk usage evaluation failed"]);
 					assert(1 !in runner.endScans_);
 					closed();
@@ -1401,7 +1401,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			if (failBranchProbe)
 			{
 				drainNextTicks();
-				assert(tasks[1].status == TaskStatus.failed && tasks[1].error.canFind("rev-parse"));
+				assert(tasks[1].status == TaskStatus.failed && tasks[1].failureText.canFind("rev-parse"));
 				assert(diagnostics == ["Pre-yield check failed"]);
 				assert(!runner.hasPendingDiskExit(1));
 				assert(scans == 0 && retries == 0 && deliveries == 0 && failedDeliveries == 1);
@@ -1414,7 +1414,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				assert(runner.sharedTmpRuns_.trackedRunForTest(exitingSharedTmpPath, 1) is null);
 				assert(scans == 0 && retries == 0 && diskRetries == 0);
 				assert(!runner.hasPendingDiskExit(1) && !runner.taskCanKill(1));
-				assert(diagnostics == ["Disk usage evaluation failed"] && tasks[1].error == diskSetupError);
+				assert(diagnostics == ["Disk usage evaluation failed"] && tasks[1].failureText == diskSetupError);
 				assert(tasks[1].status == TaskStatus.failed);
 				assert(failedDeliveries == 1 && deliveries == 0);
 
@@ -1594,7 +1594,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			if (probePause)
 			{
 				assert(runner.pauseUnavailable(&tasks[1], null) != "Task is ending");
-				assert(tasks[1].status != TaskStatus.failed && !tasks[1].error.canFind("Task is paused"));
+				assert(tasks[1].status != TaskStatus.failed && !tasks[1].failureText.canFind("Task is paused"));
 				foreach (body; diagnosticBodies)
 					assert(!body.canFind("Task is paused"), body);
 				if (highDisk)

@@ -76,7 +76,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, evaluateWorktreeBranchGate;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
@@ -1527,7 +1527,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		drainNextTicksAndDueTimers();
 		assert(launchDiagnostics.length == 0 && task.history.lineage == originalLineage,
 			"Informational startup wait notice was treated as evidence of a missing executable");
-		assert(task.error == "Process exited unexpectedly");
+		assert(task.failureText == "Process exited unexpectedly");
 		@JSONPartial struct EventType { string type; }
 		int displayed;
 		foreach (frame; fixture.socket.sent)
@@ -1611,7 +1611,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			assert(launchDiagnostics == ["Failed to resume session"]
 				&& launchDiagnosticBody.canFind("CYDO_CODEX_BIN"));
 		else
-			assert(launchDiagnostics == ["Conversation not saved"] && task.error == "Process exited unexpectedly"
+			assert(launchDiagnostics == ["Conversation not saved"] && task.failureText == "Process exited unexpectedly"
 				&& launchDiagnosticBody == unsavedExitErrorNotice);
 		return;
 	}
@@ -1629,7 +1629,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		drainNextTicks();
 		assert(launchDiagnostics == ["Conversation not saved"] && task.history.lineage == originalLineage
 			&& launchDiagnosticBody == unsavedExitErrorNotice);
-		assert(task.error == (stderr.length ? stderr : "Process exited unexpectedly"));
+		assert(task.failureText == (stderr.length ? stderr : "Process exited unexpectedly"));
 		return;
 	}
 	if (scenario == "ordinary 143 during startup")
@@ -1971,12 +1971,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(branchProbes == 0 && diskScans == 0,
 					"Moot End gate refusal must close without rechecking branch or disk usage");
 				assert(yieldWakes == 1 && old.sendCalls == (historyCancelledGate ? 2 : 1));
-				assert(task.status != TaskStatus.failed && task.error.length == 0);
+				assert(task.status != TaskStatus.failed && task.failureText.length == 0);
 				assert(launchDiagnostics.length == 0 && task.history.length == historyLength
 					&& task.history.lastEventContents() == lastEvent);
 				old.deliverServerExit(0);
 				drainNextTicks();
-				assert(old.closes == 1 && task.status != TaskStatus.failed && task.error.length == 0);
+				assert(old.closes == 1 && task.status != TaskStatus.failed && task.failureText.length == 0);
 				assert(launchDiagnostics.length == 0);
 				break;
 			case "held End gate refused by native undo":
@@ -1986,7 +1986,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(yieldWakes == 1 && old.sendCalls == 1);
 				task.beginConfirmedNativeUndo((int) {});
 				drainNextTicks();
-				assert(old.sendCalls == 1 && task.status != TaskStatus.failed && task.error.length == 0);
+				assert(old.sendCalls == 1 && task.status != TaskStatus.failed && task.failureText.length == 0);
 				assert(!task.history.lastEventContents().canFind("Failed to request missing outputs"));
 				assertClose();
 				break;
@@ -2006,7 +2006,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				old.reject(1, "gate send refused");
 				drainNextTicks();
 				assert(task.status == TaskStatus.failed);
-				assert(task.error.canFind("gate send refused"));
+				assert(task.failureText.canFind("gate send refused"));
 				assert(task.history.lastEventContents().canFind("Failed to request missing outputs"));
 				assertClose();
 				assert(yieldWakes == 1);
@@ -2025,7 +2025,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				});
 				assert(!task.processQueue.alivePending && old.sendCalls == 1);
 				assert(old.closes == 1 && old.endMode == EndMode.terminate);
-				assert(task.status != TaskStatus.failed && task.error.length == 0,
+				assert(task.status != TaskStatus.failed && task.failureText.length == 0,
 					"Shutdown must not fail the task for a gate that never reached the agent");
 				assert(task.history.lastEventContents() == historyBeforeShutdown,
 					"Shutdown must not append a gate diagnostic");
@@ -2049,7 +2049,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				old.deliverServerExit(0);
 				drainNextTicks();
 				assert(old.sendCalls == 1 && old.closes == 1);
-				assert(task.status != TaskStatus.failed && task.error.length == 0);
+				assert(task.status != TaskStatus.failed && task.failureText.length == 0);
 				assert(launchDiagnostics.length == 0);
 				assert(app.persistence.loadTasks().count!(row =>
 					row.tid == createdTid && row.status != TaskStatus.failed
@@ -2067,7 +2067,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(old.sendCalls == 2 && task.outbox.length == 1);
 				old.reject(1, "gate send refused");
 				drainNextTicks();
-				assert(task.status == TaskStatus.failed && task.error.canFind("gate send refused"));
+				assert(task.status == TaskStatus.failed && task.failureText.canFind("gate send refused"));
 				assert(task.history.lastEventContents().canFind("Failed to request missing outputs"));
 				assert(task.processQueue.deadPending, "Gate refusal must close with a queued follow-up");
 				assertClose();
@@ -2119,7 +2119,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				drainNextTicks();
 				assert(task.turns.quiescent && !task.turns.endRequested && !task.processQueue.deadPending,
 					"The detached End gate must not keep the replacement busy");
-				assert(task.resultText == "resumed result" && task.error.length == 0);
+				assert(task.resultText == "resumed result" && task.failureText.length == 0);
 				assert(replacement.closes == 0 && replacement.sendCalls == 1 && yieldWakes == 1);
 				break;
 			case "held End gate turn":
@@ -2893,7 +2893,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			old.reject(1, "writer closed before acceptance");
 			drainNextTicks();
 			assertReturned(text);
-			assert(latestSession is old && task.error != "Process exited unexpectedly");
+			assert(latestSession is old && task.failureText != "Process exited unexpectedly");
 			if (scenario == "kill-reload-wire")
 				assert(task.status == TaskStatus.failed);
 			return;
@@ -3428,7 +3428,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			if (undoBeforeExit)
 				assert(undoSettled);
 			if (crash || transportLoss)
-				assert(task.status == TaskStatus.failed && task.error == "Process exited unexpectedly");
+				assert(task.status == TaskStatus.failed && task.failureText == "Process exited unexpectedly");
 			return;
 		}
 
@@ -5321,7 +5321,7 @@ version (unittest) package(cydo.server) void testRemovedAgentFirstMessage(bool b
 			app.handleWsMessage(fixture.socket.client, toJson(request));
 			drainNextTicks();
 			assertTaskWriteResult(fixture.socket.sent[$ - 1], request, removedTestAgentReason);
-			assert(task.status == status && task.error.length == 0 && task.draftRev == request.base_rev.get);
+			assert(task.status == status && task.failureText.length == 0 && task.draftRev == request.base_rev.get);
 			assert(task.outbox.length == 0 && task.sending.isNull && fixture.session.sendCalls == 0);
 		}
 		else
@@ -5331,7 +5331,7 @@ version (unittest) package(cydo.server) void testRemovedAgentFirstMessage(bool b
 				.then((SubmissionOutcome outcome) { rejection = outcome.rejection; }).ignoreResult();
 			drainNextTicks();
 			assert(cast(TaskAgentUnavailable) rejection && rejection.msg == removedTestAgentReason);
-			assert(task.status == TaskStatus.pending && task.error.canFind(removedTestAgentReason));
+			assert(task.status == TaskStatus.pending && task.failureText.canFind(removedTestAgentReason));
 			auto diagnostic = task.history.lastEventContents();
 			assert(diagnostic.canFind("Failed to resume session") && diagnostic.canFind(removedTestAgentReason));
 			assert(fixture.session.sendCalls == 0);

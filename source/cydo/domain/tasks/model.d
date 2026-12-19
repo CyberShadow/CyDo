@@ -3660,9 +3660,19 @@ struct TaskData
 
 	/// Accepted prompts for file-backed replay recovery.
 	Vec!PendingSubmission pendingSubmissions;
-	private string error_;  // last stderr text on non-zero exit; cleared on restart
-	@property string error() const { return error_; }
-	@property void error(string value) { error_ = value; catalogChanged(); }
+	private string failureText_;
+	/// Why the last session attempt failed.
+	@property string failureText() const { return failureText_; }
+	void recordFailure(string reason, string fallback)
+	{
+		failureText_ = failureNote(reason, fallback);
+		catalogChanged();
+	}
+	void clearFailure()
+	{
+		failureText_ = null;
+		catalogChanged();
+	}
 }
 
 unittest
@@ -4952,12 +4962,17 @@ unittest
 		"archivingTo", "agentSessionId", "hasPendingQuestion", "ending",
 		"needsAttention", "lastActive", "draft", "draftRev", "notificationBody",
 		"firstSubmissionAccepted", "entryPoint", "agentName", "creatorTid",
-		"createdAt", "error"])
+		"createdAt"])
 	{
 		observer.changes = null;
 		__traits(getMember, *task, name) = __traits(getMember, *task, name);
 		assert(observer.changes == [1], name);
 	}
+	observer.changes = null;
+	task.recordFailure("", "Task failed");
+	assert(task.failureText == "Task failed" && observer.changes == [1]);
+	task.clearFailure();
+	assert(task.failureText == "" && observer.changes == [1, 1]);
 	observer.changes = null;
 	auto images = [DraftImage("id", "original.png", "image/png")];
 	task.draftImages = images;
@@ -5228,4 +5243,21 @@ unittest
 		assert(!queue.userWakePending && !queue.deadPending);
 		assert(observer.marks == [3]);
 	}
+}
+
+string failureNote(string reason, string fallback)
+{
+	import std.string : strip;
+
+	assert(fallback.strip.length);
+	return reason.strip.length ? reason : fallback;
+}
+
+@("failure notes retain the reason or use a nonblank diagnostic subject")
+unittest
+{
+	enum subject = "Disk usage evaluation failed";
+	assert(failureNote("", subject) == subject);
+	assert(failureNote(" \t", subject) == subject);
+	assert(failureNote("disk unavailable", subject) == "disk unavailable");
 }

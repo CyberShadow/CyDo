@@ -1863,11 +1863,11 @@ class App
 					reportUnavailableTaskAgent(tid, "Failed to submit initial message", e.msg);
 			}
 			else if (!cast(SessionSubmissionCancelled) e && failed.status != TaskStatus.failed
-				&& !(cast(TaskWakeFailed) e && failed.error.length))
+				&& !(cast(TaskWakeFailed) e && failed.failureText.length))
 			{
 				assert(failed.status == TaskStatus.pending || failed.status == TaskStatus.active,
 					"Initial message submission failed outside a pending or active task");
-				failed.error = e.msg;
+				failed.recordFailure(e.msg, "Failed to submit initial message");
 				failed.resultText = e.msg;
 				transitionTask(tid, failed.status, TaskStatus.failed,
 					TaskNotificationChange.preserve);

@@ -57,7 +57,7 @@ import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.drivers.copilot : CopilotSession, copilotHistoryCompactionRefusal;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
-import cydo.domain.tasks.model : ConditionWaitSpec, NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, worktreePathForTaskDir;
+import cydo.domain.tasks.model : failureNote, ConditionWaitSpec, NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, worktreePathForTaskDir;
 import cydo.agent.contract : InterruptedToolCallRepair, ResourceDiscovery, ShutdownToolResultRepair, TaskResource;
 import cydo.agent.session : LiveTurnSession, NativeRunHost, NativeRunView, NativeRunWatch, NativeTitleSource;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -65,7 +65,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.policy.unsandboxed_command : effectiveUnsandboxedCommandExecution,
 	evaluateUnsandboxedCommandExecution, restrictivenessRank;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, appendYieldFailure, failureNote, checkYieldGates,
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, appendYieldFailure, checkYieldGates,
 	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate, evaluateWorktreeBranchGate;
 import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline, snapshotSharedTmp;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation, DiskUsageHost, buildDiskScanInput;
@@ -83,7 +83,7 @@ import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
 version (unittest) import std.exception : assertThrown;
 version (unittest) import cydo.foundation.testing : drainNextTicks;
 version (unittest) import std.process : execute;
-version (unittest) import std.string : strip;
+import std.string : strip;
 version (unittest) import cydo.agent.drivers.claude : ClaudeCodeAgent;
 version (unittest) import cydo.agent.drivers.copilot : CopilotAgent;
 
@@ -1085,8 +1085,8 @@ class TaskSessionRunner
 	private void applyUnexpectedExit(TaskData* task)
 	{
 		enum subject = "Process exited unexpectedly";
-		task.error = failureNote(task.error, subject);
-		applySessionFailure(task, task.error, subject);
+		task.recordFailure(task.failureText, subject);
+		applySessionFailure(task, task.failureText, subject);
 	}
 
 	private static string memoryKillLimitError(MemoryKillNotice notice)
@@ -1193,9 +1193,9 @@ class TaskSessionRunner
 		string subject = "Disk usage evaluation failed")
 	{
 		auto task = host_.getTask(tid);
-		task.error = failureNote(e.msg, subject);
+		task.recordFailure(e.msg, subject);
 		settleFailedOutcome(tid, e.msg, subject);
-		host_.appendTaskDiagnostic(tid, subject, task.error);
+		host_.appendTaskDiagnostic(tid, subject, task.failureText);
 	}
 
 	private void finishTaskExit(int tid, int exitCode)
@@ -4204,7 +4204,12 @@ public:
 
 			if (!endedWait && exitCode != 0 && current.status != TaskStatus.completed
 				&& current.status != TaskStatus.failed)
-				current.error = lastStderr;
+			{
+				if (lastStderr.strip.length)
+					current.recordFailure(lastStderr, "Process exited unexpectedly");
+				else
+					current.clearFailure();
+			}
 			reconcileExitHistory();
 			host_.stopJsonlWatch(tid);
 			repairInterruptedContinuationOnExit(tid, current, cleanExit);
@@ -4279,11 +4284,11 @@ public:
 					if (stopped.relationType == "subtask" || stopped.relationType == "continuation")
 					{
 						body ~= "The task prompt from task " ~ stopped.parentTid.to!string ~ " was not delivered";
-						body ~= stopped.error.length > 0 ? "."
+						body ~= stopped.failureText.length > 0 ? "."
 							: "; a message you send starts a new conversation without it.";
 					}
 					else
-						body ~= stopped.error.length > 0 ? "The earlier prompt was not delivered."
+						body ~= stopped.failureText.length > 0 ? "The earlier prompt was not delivered."
 							: "Your next message starts a new conversation without the earlier prompt.";
 					host_.appendTaskDiagnostic(tid, "Conversation not saved", body);
 				}
@@ -4315,14 +4320,14 @@ public:
 			{
 				if (memoryRecovers)
 				{
-					current.error = null;
+					current.clearFailure();
 					++current.memoryKillResumes;
 					auto interruption = Interruption(Nullable!MemoryKillNotice(notice));
 					resumeInterruptedTask(tid, interruption);
 					return;
 				}
 				if (memoryInterrupted)
-					current.error = current.treeKilled ? notice.reason() : memoryKillLimitError(notice);
+					current.recordFailure(current.treeKilled ? notice.reason() : memoryKillLimitError(notice), "Agent killed for memory");
 				applyUnexpectedExit(current);
 				if (!current.firstSubmissionAccepted && current.status == TaskStatus.pending)
 				{
@@ -4335,7 +4340,7 @@ public:
 					TaskNotificationChange.preserve);
 				host_.recordChildTerminal(tid);
 				if (memoryInterrupted)
-					host_.appendTaskDiagnostic(tid, "Agent killed for memory", current.error);
+					host_.appendTaskDiagnostic(tid, "Agent killed for memory", current.failureText);
 				return;
 			}
 
@@ -4385,7 +4390,7 @@ public:
 		};
 
 		// Publish the task-owned launch profile even before the native ID arrives.
-		td.error = null;
+		td.clearFailure();
 		if (td.status == TaskStatus.pending && td.firstSubmissionAccepted)
 			host_.transitionTask(tid, TaskStatus.pending, TaskStatus.active,
 				TaskNotificationChange.preserve);
@@ -5247,7 +5252,7 @@ private:
 			publishLaunchFailure(tid, subject, body);
 			return;
 		}
-		td.error = failureNote(message, subject);
+		td.recordFailure(message, subject);
 		applySessionFailure(td, message, subject);
 		if (td.status == TaskStatus.failed || (!td.firstSubmissionAccepted && td.status == TaskStatus.pending))
 		{
@@ -6774,7 +6779,7 @@ unittest
 			if (userEnd)
 				assert(delivered && classifiedAsEnd && diagnostics == 0 && session.startupFailure.length > 0);
 			else
-				assert(diagnostics == 1 && task.status == TaskStatus.pending && task.error == session.startupFailure);
+				assert(diagnostics == 1 && task.status == TaskStatus.pending && task.failureText == session.startupFailure);
 			auto interrupt = jsonParse!ControlRequest(controls[0]);
 			assert(interrupt.type == "control_request" && interrupt.request.subtype == "interrupt");
 			assert(!exists(executable ~ ".term"));
@@ -7107,7 +7112,7 @@ unittest
 			socketManager.loop();
 			assert(cast(SessionSubmissionCancelled) rejection && diagnostics == 1);
 			assert(runner.sessionForTask(1) is null && task.sessionIncarnation == 1);
-			assert(task.status == TaskStatus.pending && task.error == failure);
+			assert(task.status == TaskStatus.pending && task.failureText == failure);
 		}, childScript: q"SCRIPT
 IFS= read -r initialize || exit 1
 echo '{"jsonrpc":"2.0","id":1,"result":{}}'
@@ -10884,7 +10889,7 @@ unittest
 
 			enum prefix = "Conversation not saved\nThe agent stopped before it saved this conversation. ";
 			const hasError = exitKind != "kill";
-			assert((fixture.task.error.length > 0) == hasError);
+			assert((fixture.task.failureText.length > 0) == hasError);
 			string expected = relation.length == 0
 				? (hasError ? "The earlier prompt was not delivered."
 					: "Your next message starts a new conversation without the earlier prompt.")
@@ -10967,7 +10972,7 @@ unittest
 	fixture.exit();
 	assert(fixture.task.status == TaskStatus.failed && fixture.agent.sessions.length == 4);
 	assert(fixture.nudges.length == 3 && !fixture.pendingQuestion);
-	auto error = fixture.task.error;
+	auto error = fixture.task.failureText;
 	assert(error.canFind("kernel OOM killer") && error.canFind("automatic resume limit of 3 reached"), error);
 	assert(fixture.terminalResults == [error] && fixture.task.resultText == error);
 	assert(fixture.diagnostics == ["Agent killed for memory\n" ~ error]);
@@ -10998,9 +11003,9 @@ unittest
 	fixture.exit();
 	assert(fixture.task.status == TaskStatus.failed && fixture.task.memoryKillResumes == 3);
 	assert(fixture.agent.sessions.length == 4 && fixture.nudges.length == 0);
-	assert(fixture.task.error.canFind("kernel OOM killer") && fixture.task.error.canFind("automatic resume limit of 3 reached"));
-	assert(fixture.terminalResults == [fixture.task.error] && fixture.diagnostics.length == 4);
-	assert(fixture.diagnostics[$ - 1] == "Agent killed for memory\n" ~ fixture.task.error);
+	assert(fixture.task.failureText.canFind("kernel OOM killer") && fixture.task.failureText.canFind("automatic resume limit of 3 reached"));
+	assert(fixture.terminalResults == [fixture.task.failureText] && fixture.diagnostics.length == 4);
+	assert(fixture.diagnostics[$ - 1] == "Agent killed for memory\n" ~ fixture.task.failureText);
 }
 
 @("A failed wake after a memory kill does not report a successful relaunch")
@@ -11042,7 +11047,7 @@ unittest
 			assert(fixture.task.memoryKillResumes == 0, mode);
 		}
 		assert(attributed.task.status == ordinary.task.status, mode);
-		assert(attributed.task.error == ordinary.task.error, mode);
+		assert(attributed.task.failureText == ordinary.task.failureText, mode);
 		assert(attributed.task.resultText == ordinary.task.resultText, mode);
 		assert(attributed.terminalResults == ordinary.terminalResults, mode);
 		assert(attributed.diagnostics == ordinary.diagnostics, mode);
@@ -11057,7 +11062,7 @@ unittest
 	fixture.exit(false);
 	assert(fixture.task.status == TaskStatus.failed);
 	assert(fixture.terminalResults == ["Process exited unexpectedly"]);
-	assert(fixture.task.error == "Process exited unexpectedly" && fixture.nudges.length == 0);
+	assert(fixture.task.failureText == "Process exited unexpectedly" && fixture.nudges.length == 0);
 }
 
 
@@ -12059,7 +12064,7 @@ version (unittest) private final class LaunchProbeFixture
 		assert(cast(TaskWakeFailed) rejection && rejection.msg == reason);
 		assert(!resumed && !task.processQueue.alivePending);
 		assert(lifecycle.agent.sessions.length == 0 && runner.sessionForTask(task.tid) is null);
-		assert(task.status == TaskStatus.failed && task.error == reason);
+		assert(task.status == TaskStatus.failed && task.failureText == reason);
 		assert(historyResets == 1 && lifecycle.diagnostics.length == 1);
 		assert(lifecycle.diagnostics[0].canFind("Failed to resume session")
 			&& lifecycle.diagnostics[0].canFind(reason));
