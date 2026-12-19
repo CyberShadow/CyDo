@@ -297,7 +297,7 @@ interface BlockBase {
   ask?: AskData;
   output?: string; // accumulated output (output_delta)
   stdin?: string; // accumulated stdin (stdin_delta)
-  completed: boolean; // false while streaming, true after item/completed or turn/stop
+  completed: boolean; // text/input final: set by item/completed or when the row closes. A tool_use settles only with result.
   creationOrder: number; // monotonic counter for stable ordering
   result?: ToolResult; // tool result (tool_use only, set by item/result)
   nativeTask?: NativeTaskRun;

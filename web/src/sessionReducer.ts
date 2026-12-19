@@ -1310,7 +1310,7 @@ function reduceResultMessage(
     updated.streaming = false;
     messages[i] = updated;
 
-    // Mark all incomplete blocks as completed so partial text remains visible.
+    // Closing the row finalizes item content. A tool settles only with its item/result.
     let blocksChanged = false;
     for (const itemId of updated.blockIds ?? []) {
       const block = t.blocks.get(itemId);
@@ -2314,8 +2314,7 @@ function reduceTurnStop(
   updated.streaming = false;
   t.streamingMessageCount--;
 
-  // Mark all incomplete blocks as completed (safety net — prevents
-  // orphaned incomplete blocks from persisting past the turn boundary).
+  // Closing the row finalizes item content. A tool settles only with its item/result.
   let blocksChanged = false;
   for (const itemId of updated.blockIds ?? []) {
     const block = t.blocks.get(itemId);

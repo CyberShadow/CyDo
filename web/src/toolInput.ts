@@ -29,13 +29,11 @@ export function blockToolCall(block: Block) {
       block.ask || block.input != null
         ? {
             questions: block.ask?.questions,
-            answers:
-              block.completed && !block.denial ? block.ask?.answers : undefined,
-            comment:
-              block.completed && !block.denial ? block.ask?.comment : undefined,
+            answers: !block.denial ? block.ask?.answers : undefined,
+            comment: !block.denial ? block.ask?.comment : undefined,
           }
         : undefined,
-    result: block.completed ? block.result : undefined,
+    result: block.result,
     streaming: !block.completed,
   };
 }

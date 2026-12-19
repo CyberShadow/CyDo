@@ -888,6 +888,56 @@ it("renders formatted nested suggestions as prose under a live parent", () => {
   expect(nested.querySelector('[role="button"], [draggable]')).toBeNull();
 });
 
+it("renders nested messages before the parent tool input completes", () => {
+  const task = makeTaskState(1);
+  const tool: Block = {
+    itemId: "agent-call",
+    type: "tool_use",
+    name: "task",
+    driver: "copilot",
+    text: "",
+    input: { description: "Run the checks" },
+    completed: false,
+    creationOrder: 0,
+  };
+  const child: Block = {
+    itemId: "child-text",
+    type: "text",
+    text: "Checking the logs.",
+    completed: true,
+    creationOrder: 1,
+  };
+  task.blocks.set(child.itemId, child);
+  const childMessage: DisplayMessage = {
+    id: "child",
+    type: "assistant",
+    content: [],
+    blockIds: [child.itemId],
+    parentToolUseId: tool.itemId,
+  };
+  const result = document.createElement("div");
+  result.innerHTML = renderToString(
+    withTaskLinks(
+      <AssistantMessage
+        message={{
+          id: "parent",
+          type: "assistant",
+          content: [],
+          blockIds: [tool.itemId],
+        }}
+        taskUuid={task.uuid}
+        resolvedBlocks={[tool]}
+        childrenByTool={new Map([[tool.itemId, [childMessage]]])}
+      />,
+      { tasks: new Map([[task.uuid, task]]) },
+    ),
+  );
+
+  const nested = result.querySelector(".sub-agent-messages");
+  expect(nested).not.toBeNull();
+  expect(nested?.textContent).toContain(child.text);
+});
+
 it.each([
   { history: "owner", tid: 7, childTid: 8 },
   { history: "nested", tid: 8, childTid: 9 },

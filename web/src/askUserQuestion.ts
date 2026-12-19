@@ -77,7 +77,7 @@ export function readAskUserQuestion(block: Block) {
           decodeStreamingAskQuestions,
         ));
   if (!questions?.length) return;
-  const result = block.completed && !block.denial ? block.ask : undefined;
+  const result = !block.denial ? block.ask : undefined;
   return {
     questions,
     answers: result?.answers ?? [],

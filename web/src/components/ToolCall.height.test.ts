@@ -400,4 +400,17 @@ describe("ToolCall height", () => {
     expect(height(many)).toBeGreaterThan(height(one));
     expect(height(many) - height(base)).toBeLessThanOrEqual(300 + 16);
   });
+
+  it("includes the capped nested segment before the parent input completes", () => {
+    const block = toolBlock("copilot/task");
+    const pending = { ...block, completed: false };
+    const nested = segments(pending, 2);
+
+    expect(nested).toHaveLength(segments(pending).length + 1);
+    expect(nested.at(-1)).toMatchObject({
+      kind: "capped",
+      cap: "half-viewport",
+    });
+    expect(nested.at(-1)).toEqual(segments(block, 2).at(-1));
+  });
 });

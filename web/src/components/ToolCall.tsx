@@ -3492,7 +3492,7 @@ export function toolCallHeightSegments(
     base = baseToolHeightSegments(block);
     toolHeightMemo.set(block, base);
   }
-  if (base === null || nestedCount === 0 || !block.completed) return base;
+  if (base === null || nestedCount === 0) return base;
   return [
     ...base,
     {

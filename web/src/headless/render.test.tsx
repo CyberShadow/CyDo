@@ -81,7 +81,7 @@ describe("taskView", () => {
     expect(await resume.count()).toBe(1);
   });
 
-  it("queries Task results and nested user rows only under completed tools", async () => {
+  it("queries Task results and nested user rows before tool input completes", async () => {
     const { client, task } = fixture();
     const block: Block = {
       type: "tool_use",
@@ -113,10 +113,7 @@ describe("taskView", () => {
     const result = view.locator(".tool-result-container .text-content", {
       hasText: "Done.",
     });
-    const user = view.locator(".message.user-message");
-    expect(await result.count()).toBe(0);
-    expect(await user.count()).toBe(0);
-    block.completed = true;
+    const user = view.locator(".sub-agent-messages .message.user-message");
     expect(await result.count()).toBe(1);
     expect(await user.filter({ hasText: "Nested user" }).count()).toBe(1);
   });

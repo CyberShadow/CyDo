@@ -61,7 +61,7 @@ private struct User
 private struct Block
 {
 	int row;
-	bool ask, completed, denied;
+	bool ask, denied;
 	TextPrefix text;
 	bool hasText, hasAnswer;
 	int questionCount;
@@ -199,12 +199,12 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 
 	User[int] users;
 	Block[int] blocks;
-	bool[int] completedRows;
 	foreach (seq, facts; history.eventFacts)
 	{
 		if (facts.kind == EventKind.other || facts.kind == EventKind.itemOutputDelta ||
 			facts.kind == EventKind.sessionInit || facts.kind == EventKind.sessionMetadata ||
-			facts.kind == EventKind.turnDelta || facts.kind == EventKind.itemAbandoned)
+			facts.kind == EventKind.turnDelta || facts.kind == EventKind.itemAbandoned ||
+			facts.kind == EventKind.turnStop || facts.kind == EventKind.turnResult)
 			continue;
 
 		const origin = cast(int) seq;
@@ -267,12 +267,6 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 				user.nativeOrigin = history.nativeUserOriginAt(seq).get;
 			break;
 
-		case EventKind.turnStop:
-		case EventKind.turnResult:
-			if (base.row >= 0)
-				completedRows[base.row] = true;
-			break;
-
 		case EventKind.textStart:
 		case EventKind.toolStart:
 			if (base.row in sidechainRows) break;
@@ -313,7 +307,6 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 		case EventKind.itemCompleted:
 			if (auto block = base.primary in blocks)
 			{
-				block.completed = true;
 				if (block.ask)
 				{
 					if (facts.flags & EventFlag.hasInput)
@@ -363,7 +356,7 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 			if (!block.questionCount) continue;
 			entries ~= OrderedEntry(order, HistoryOutlineEntry(origin, HistoryOutlineKind.question,
 				block.text.text, question_count: block.questionCount, row: nullable(block.row)));
-			if ((block.completed || block.row in completedRows) && !block.denied && block.hasAnswer)
+			if (!block.denied && block.hasAnswer)
 				entries ~= OrderedEntry(order, HistoryOutlineEntry(origin, HistoryOutlineKind.answer,
 					block.answer, row: nullable(block.row)));
 		}

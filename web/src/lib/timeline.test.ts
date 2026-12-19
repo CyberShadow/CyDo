@@ -4,7 +4,8 @@ import { fixtureEventStream } from "../testing/isolatedEventFixtures";
 import { reduceMessage } from "../sessionReducer";
 import { timelineNesting } from "../taskProjections";
 import { TaskStore } from "../taskStore";
-import { makeTaskState } from "../types";
+import { makeTaskState, type Block, type DisplayMessage } from "../types";
+import { noChildren, selectToolChildren } from "./timeline";
 
 function makeTimeline() {
   const store = new TaskStore();
@@ -45,6 +46,29 @@ function delta(id: string): AgnosticEvent {
     content: " updated",
   };
 }
+
+it("selects children before the parent tool input completes", () => {
+  const tool: Block = {
+    type: "tool_use",
+    itemId: "agent-a",
+    name: "task",
+    text: "",
+    creationOrder: 0,
+    completed: false,
+  };
+  const child: DisplayMessage = {
+    id: "child",
+    type: "assistant",
+    content: [],
+    blockIds: ["child-text"],
+    parentToolUseId: tool.itemId,
+  };
+  const childrenByParent = new Map([[tool.itemId, [child]]]);
+
+  expect(selectToolChildren([tool], childrenByParent, noChildren)).toEqual(
+    childrenByParent,
+  );
+});
 
 it("reuses the nesting projection on a nested body-only delta", () => {
   const { publish, project } = makeTimeline();

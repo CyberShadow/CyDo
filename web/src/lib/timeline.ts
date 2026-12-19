@@ -34,7 +34,7 @@ export function groupNestedChildren(
 export const noChildren: TimelineChildren = Object.freeze(new Map());
 
 export function ownsToolChildren(block: Block): boolean {
-  return block.type === "tool_use" && !!block.name && block.completed;
+  return block.type === "tool_use" && !!block.name;
 }
 
 export function selectToolChildren(

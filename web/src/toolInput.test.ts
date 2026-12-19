@@ -63,8 +63,9 @@ it("keeps questions and the result for a denied call while hiding the answers an
   expect(call.result).toEqual(questionBlock.result);
 });
 
-it("keeps an incomplete call streaming and withholds its result", () => {
+it("keeps an incomplete call streaming and shows its result", () => {
   const call = blockToolCall({ ...questionBlock, completed: false });
-  expect(call.result).toBeUndefined();
   expect(call.streaming).toBe(true);
+  expect(call.result).toEqual(questionBlock.result);
+  expect(call.ask?.answers).toEqual(questionBlock.ask!.answers);
 });

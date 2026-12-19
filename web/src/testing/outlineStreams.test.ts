@@ -582,7 +582,7 @@ const denied: AgnosticEvent = {
   by: "settingsRule",
 };
 const askBoundaryCases = [
-  { name: "before the turn boundary", tail: [], showAnswer: false },
+  { name: "before the turn boundary", tail: [], showAnswer: true },
   { name: "after turn/stop", tail: [stop], showAnswer: true },
   { name: "after turn/result", tail: [result], showAnswer: true },
   { name: "denied before turn/stop", tail: [denied, stop], showAnswer: false },

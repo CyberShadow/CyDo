@@ -352,7 +352,7 @@ export const AssistantMessage = memo(
                             : block.output}
                         </StickyScroll>
                       )}
-                    {nested && nested.length > 0 && block.completed && (
+                    {nested && nested.length > 0 && (
                       <StickyScroll as="div" class="sub-agent-messages">
                         {nested.map((child) => {
                           if (
