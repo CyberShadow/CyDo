@@ -55,7 +55,7 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, Pr
 import cydo.agent.contract : HistoryAccess, LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.pi.session : PiSession;
-import cydo.agent.drivers.copilot : CopilotSession;
+import cydo.agent.drivers.copilot : CopilotSession, copilotHistoryCompactionRefusal;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : ConditionWaitSpec, NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, worktreePathForTaskDir;
 import cydo.agent.contract : InterruptedToolCallRepair, ResourceDiscovery, ShutdownToolResultRepair, TaskResource;
@@ -1535,6 +1535,14 @@ class TaskSessionRunner
 			base = TaskCapabilities(send: true, draft: true, configure: true, manage: true,
 				ask_target: base.ask_target);
 
+		auto copilot = cast(CopilotSession) mappedSession;
+		const compacting = copilot !is null && copilot.manualCompactionInProgress;
+		if (compacting)
+		{
+			base.fork = false;
+			base.undo = false;
+		}
+
 		NativeHistoryProfile source;
 		string sourceFailure;
 		if (base.fork || base.undo || base.edit_message || base.edit_raw_event)
@@ -1582,6 +1590,9 @@ class TaskSessionRunner
 
 			if (task.status == TaskStatus.importable && action != TaskAction.promote)
 				return refuse(TaskRefusal.Kind.importable, "Import this session before using task commands");
+
+			if (compacting && (action == TaskAction.undo || action == TaskAction.fork))
+				return refuse(TaskRefusal.Kind.destination, copilotHistoryCompactionRefusal);
 
 			enum family = [TaskAction.send, TaskAction.respond, TaskAction.approve_retry, TaskAction.ask_target,
 				TaskAction.resume, TaskAction.unsend, TaskAction.background_tool_call, TaskAction.fork,

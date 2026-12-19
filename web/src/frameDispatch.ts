@@ -68,7 +68,8 @@ function isHistoryOperations(value: unknown): boolean {
     if (
       (mechanism !== "claude_command" &&
         mechanism !== "codex_native" &&
-        mechanism !== "pi_native") ||
+        mechanism !== "pi_native" &&
+        mechanism !== "copilot_native") ||
       (instructions !== undefined && typeof instructions !== "boolean") ||
       (ready !== undefined && typeof ready !== "boolean")
     )

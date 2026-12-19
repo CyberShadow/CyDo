@@ -1077,6 +1077,7 @@ describe("Connection client behavior", () => {
       { mechanism: "claude_command", instructions: true, ready: true },
       { mechanism: "codex_native" },
       { mechanism: "codex_native", instructions: false, ready: false },
+      { mechanism: "copilot_native", instructions: true, ready: true },
     ]) {
       const policy = {
         ...message,

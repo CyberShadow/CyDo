@@ -12,7 +12,7 @@ import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.domain.tasks.model : TaskData, ownerTid;
 import cydo.protocol : CompactOperation, CompactionMechanism, HistoryOperations, TaskResourceKind, TaskStatus;
 import cydo.web.client_hub : ClientHub;
-import cydo.workflow.history.operations : compactionMechanism, selectHistoryOperations;
+import cydo.workflow.history.operations : compactionAcceptsInstructions, compactionMechanism, selectHistoryOperations;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
 import cydo.workflow.sessions.task_runner : LiveHistoryBinding, TaskAction, TaskSessionRunner;
 
@@ -74,6 +74,8 @@ final class HistoryOperationsPublisher
 			return CompactOperation(CompactionMechanism.codex_native, false, canCompact && codex.threadIdle);
 		if (auto pi = cast(PiSession) session)
 			return CompactOperation(CompactionMechanism.pi_native, true, canCompact && pi.idle);
+		if (auto copilot = cast(CopilotSession) session)
+			return CompactOperation(CompactionMechanism.copilot_native, true, canCompact && copilot.nativeHistoryIdle);
 		return CompactOperation.init;
 	}
 
@@ -107,7 +109,7 @@ final class HistoryOperationsPublisher
 				auto mechanism = compactionMechanism(configured.driver);
 				if (!mechanism.isNull)
 					operations.compact = CompactOperation(mechanism.get,
-						mechanism.get == CompactionMechanism.claude_command || mechanism.get == CompactionMechanism.pi_native, false);
+						compactionAcceptsInstructions(mechanism.get), false);
 			}
 		}
 		if (auto codex = cast(CodexSession) session)

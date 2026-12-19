@@ -5,6 +5,7 @@ import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
 import type { SequencedUserReceipt } from "../../web/src/protocol";
+import type { DisplayMessage } from "../../web/src/types";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { writeTestConfig } from "../lib/config";
 import { lookupTaskSession, queryLiveBackendDb } from "../lib/history";
@@ -108,12 +109,35 @@ async function expectCompactRejected(
   await expect(taskView(client, tid).locator(boundary)).toHaveCount(0);
 }
 
-// Copilot, Antigravity, and OpenCode have no manual compaction capability.
+function assertReplayedBoundary(
+  messages: DisplayMessage[],
+  liveBoundary: DisplayMessage,
+) {
+  const replayBoundaries = messages.filter(
+    (message) => message.type === "compact_boundary",
+  );
+  assert.ok(liveBoundary.nativeId);
+  assert.deepEqual(
+    replayBoundaries.map(({ nativeId, compactMetadata }) => ({
+      nativeId,
+      compactMetadata,
+    })),
+    [
+      {
+        nativeId: liveBoundary.nativeId,
+        compactMetadata: liveBoundary.compactMetadata,
+      },
+    ],
+  );
+  return messages.indexOf(replayBoundaries[0]!);
+}
+
+// Antigravity and OpenCode have no manual compaction capability.
 harnessTest(
   "compacts an idle task and accepts a follow-up",
   {
-    except: ["copilot", "agy", "opencode"],
-    because: "OpenCode, Antigravity, and Copilot have no manual compaction",
+    except: ["agy", "opencode"],
+    because: "Antigravity and OpenCode have no manual compaction",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType, true);
@@ -131,22 +155,7 @@ harnessTest(
     assert.ok(liveBoundary);
     if (agentType === "pi") {
       const replay = await client.reloadHistory(tid);
-      const replayBoundaries = replay.messages.filter(
-        (message) => message.type === "compact_boundary",
-      );
-      assert.ok(liveBoundary.nativeId);
-      assert.deepEqual(
-        replayBoundaries.map(({ nativeId, compactMetadata }) => ({
-          nativeId,
-          compactMetadata,
-        })),
-        [
-          {
-            nativeId: liveBoundary.nativeId,
-            compactMetadata: liveBoundary.compactMetadata,
-          },
-        ],
-      );
+      assertReplayedBoundary(replay.messages, liveBoundary);
       await expect(view.locator(boundary)).toHaveCount(1);
     }
     assert.ok(
@@ -184,6 +193,26 @@ harnessTest(
       },
     );
     await client.waitForTurnIdle(tid);
+    if (agentType === "copilot") {
+      await endTask(client, tid);
+      const { messages, blocks } = await client.reloadHistory(tid);
+      const compactIndex = assertReplayedBoundary(messages, liveBoundary);
+      const replyIndex = messages.findIndex(
+        (message) =>
+          message.type === "assistant" &&
+          message.blockIds?.some((id) => blocks.get(id)?.text === initialReply),
+      );
+      const resultIndex = messages.findIndex(
+        (message, index) => index > replyIndex && message.type === "result",
+      );
+      const followUpIndex = messages.findIndex(
+        (message) =>
+          message.type === "user" &&
+          canonicalUserTextFromDisplayMessage(message) === followUpPrompt,
+      );
+      assert.ok(replyIndex >= 0 && resultIndex > replyIndex);
+      assert.ok(resultIndex < compactIndex && compactIndex < followUpIndex);
+    }
     assert.deepEqual(taskErrors(client, tid, cursor), []);
   },
 );
@@ -192,8 +221,8 @@ harnessTest(
 harnessTest(
   "compacts with the live driver after config reload",
   {
-    except: ["copilot", "agy", "opencode"],
-    because: "OpenCode, Antigravity, and Copilot have no manual compaction",
+    except: ["agy", "opencode"],
+    because: "Antigravity and OpenCode have no manual compaction",
   },
   async ({ client, agentType, backend }) => {
     const tid = await startIdleTask(client, agentType, true);
@@ -237,9 +266,9 @@ agents:
         claude: "claude_command",
         codex: "codex_native",
         pi: "pi_native",
-        copilot: undefined,
+        copilot: "copilot_native",
         agy: undefined,
-      opencode: undefined,
+        opencode: undefined,
       }[agentType],
     );
     assert.equal(compact?.ready, true);
@@ -326,6 +355,14 @@ for (const {
     because: "Pi keeps task-mode prompts in its developer prompt",
     reloadedAgent: "compact-replacement-agent",
     mechanism: "pi_native",
+  },
+  {
+    driver: "copilot",
+    title:
+      "compacts a live Copilot task without a role reminder after its configured agent is removed",
+    because: "Copilot keeps task-mode prompts in its developer prompt",
+    reloadedAgent: "compact-replacement-agent",
+    mechanism: "copilot_native",
   },
   {
     driver: "claude",
@@ -712,8 +749,8 @@ harnessTest(
 harnessTest(
   "rejects compaction after the task ends",
   {
-    except: ["copilot", "agy", "opencode"],
-    because: "OpenCode, Antigravity, and Copilot have no manual compaction",
+    except: ["agy", "opencode"],
+    because: "Antigravity and OpenCode have no manual compaction",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
@@ -724,17 +761,21 @@ harnessTest(
       assert.equal(compact.mechanism, "pi_native");
       assert.equal(compact.instructions, true);
     }
+    if (agentType === "copilot") {
+      assert.equal(compact.mechanism, "copilot_native");
+      assert.equal(compact.instructions, true);
+    }
     await expectCompactRejected(client, tid, notReady);
     assert.equal(client.tasks.get(tid)?.alive, false);
   },
 );
 
-// Copilot, Antigravity, and OpenCode publish history operations without manual compaction.
+// Antigravity and OpenCode publish history operations without manual compaction.
 harnessTest(
   "omits and rejects unsupported compaction",
   {
-    only: ["copilot", "agy", "opencode"],
-    because: "CyDo does not support manual compaction for Copilot, Antigravity, or OpenCode",
+    only: ["agy", "opencode"],
+    because: "CyDo does not support manual compaction for Antigravity or OpenCode",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
@@ -815,12 +856,12 @@ for (const { title, entryPoint } of [
   );
 }
 
-// Codex and Pi queue prompts behind native compaction.
+// Codex, Pi, and Copilot queue prompts behind native compaction.
 harnessTest(
   "delivers a message submitted alongside native compaction",
   {
-    only: ["codex", "pi"],
-    because: "Codex and Pi queue prompts during native compaction",
+    only: ["codex", "pi", "copilot"],
+    because: "Codex, Pi, and Copilot queue prompts during native compaction",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType, true);
@@ -1018,8 +1059,8 @@ agents:
 harnessTest(
   "preserves the task report when manual compaction fails",
   {
-    except: ["copilot", "agy", "opencode"],
-    because: "OpenCode, Antigravity, and Copilot do not send manual compaction summary requests",
+    except: ["agy", "opencode"],
+    because: "Antigravity and OpenCode do not send manual compaction summary requests",
   },
   async ({ client, agentType, backend }) => {
     if (agentType === "pi") shortenPiCompactionWindow();
@@ -1046,13 +1087,14 @@ harnessTest(
               frame.event.text.includes("COMPACT_PROBE_REFUSED"))),
       ),
     );
-    if (agentType === "pi") {
+    if (agentType === "pi" || agentType === "copilot") {
       const failed = taskFrames(client, tid, cursor).find(
         (frame) => "event" in frame && frame.event.type === "turn/result",
       );
       assert.ok(
         failed && "event" in failed && failed.event.type === "turn/result",
       );
+      assert.equal(failed.event.is_error, true);
       assert.match(
         failed.event.errors?.join("\n") ?? "",
         /COMPACT_PROBE_REFUSED/,
@@ -1071,6 +1113,199 @@ harnessTest(
       status: "completed",
       result_text: agentType === "pi" ? piRetainedReply : initialReply,
     });
+  },
+);
+
+async function copilotResponseGate(name: string, method: "GET" | "POST") {
+  const response = await fetch(
+    new URL(`/response-gate/${name}`, process.env.HTTPS_PROXY!),
+    { method, signal: AbortSignal.timeout(30_000) },
+  );
+  assert.equal(response.status, 204);
+}
+
+// The Copilot proxy logs the focus received by the native summarizer.
+harnessTest(
+  "forwards Copilot compaction focus instructions to the summarizer",
+  { only: ["copilot"], because: "Uses the Copilot proxy summary request log" },
+  async ({ client, agentType }) => {
+    const tid = await startIdleTask(client, agentType);
+    await waitForCompactReady(client, tid, true);
+
+    const logPath = "/tmp/copilot-proxy.log";
+    const logStart = readFileSync(logPath, "utf8").length;
+    const cursor = client.frames.length;
+    const focus = "Keep COPILOT_COMPACT_FOCUS_MARKER";
+    client.compactTask(tid, focus);
+    await expect(taskView(client, tid).locator(boundary)).toHaveCount(1);
+    await client.waitForTurnIdle(tid);
+    await waitForCompactReady(client, tid, true);
+
+    const requests = readFileSync(logPath, "utf8")
+      .slice(logStart)
+      .split("\n")
+      .flatMap((line) => {
+        const match = line.match(/\] \S+ compaction summary request focus=(.*)$/);
+        return match ? [JSON.parse(match[1]!)] : [];
+      });
+    assert.deepEqual(requests, [focus]);
+    assert.deepEqual(taskErrors(client, tid, cursor), []);
+  },
+);
+
+// The Copilot proxy holds the model reply while the turn is active.
+harnessTest(
+  "rejects compaction during a streaming Copilot turn",
+  { only: ["copilot"], because: "Uses the Copilot proxy response gate" },
+  async ({ client, agentType }) => {
+    const tid = await startIdleTask(client, agentType);
+    await waitForCompactReady(client, tid, true);
+
+    const gate = "compact-readiness";
+    client.sendMessage(tid, `${followUpPrompt} copilot-response-gate=${gate}`);
+    await copilotResponseGate(gate, "GET");
+    try {
+      await waitForCompactReady(client, tid, false);
+      await expectCompactRejected(client, tid, notReady);
+    } finally {
+      await copilotResponseGate(gate, "POST");
+    }
+    await expect(
+      lastAssistantText(taskView(client, tid), followUpReply),
+    ).toBeVisible();
+    await client.waitForTurnIdle(tid);
+    await waitForCompactReady(client, tid, true);
+  },
+);
+
+// The Copilot proxy holds the summary response until Stop has settled the run.
+harnessTest(
+  "stops a Copilot compaction",
+  { only: ["copilot"], because: "Uses the Copilot proxy summary response gate" },
+  async ({ client, agentType }) => {
+    const tid = await startIdleTask(client, agentType);
+    await waitForCompactReady(client, tid, true);
+
+    const gate = "compact-stop";
+    const cursor = client.frames.length;
+    client.compactTask(tid, `copilot-response-gate=${gate}`);
+    await copilotResponseGate(gate, "GET");
+    try {
+      await waitForCompactReady(client, tid, false);
+      client.interrupt(tid);
+      const result = await client.waitForOne("compaction result after Stop", () =>
+        taskFrames(client, tid, cursor).flatMap((frame) =>
+          "event" in frame && frame.event.type === "turn/result"
+            ? [frame.event]
+            : [],
+        ),
+      );
+      assert.equal(result.end_reason, "interrupted");
+      assert.ok(!result.is_error);
+      await client.waitForTurnIdle(tid);
+      await waitForCompactReady(client, tid, true);
+      await expect(taskView(client, tid).locator(boundary)).toHaveCount(0);
+      assert.deepEqual(taskErrors(client, tid, cursor), []);
+    } finally {
+      await copilotResponseGate(gate, "POST");
+    }
+  },
+);
+
+// The Copilot proxy keeps native compaction pending during Undo confirmation.
+harnessTest(
+  "refuses scoped undo during Copilot compaction",
+  { only: ["copilot"], because: "Uses the Copilot proxy summary response gate" },
+  async ({ client, agentType }) => {
+    const tid = await startIdleTask(client, agentType);
+    const view = messageListView(client, tid);
+    const target = "copilot-busy-undo-target";
+    client.sendMessage(tid, `Please reply with "${target}"`);
+    const anchor = await waitForUserHistoryAnchor(client, tid, target);
+    await expect(lastAssistantText(view, target)).toBeVisible();
+    await client.waitForTurnIdle(tid);
+    await waitForCompactReady(client, tid, true);
+    const preview = await previewUndo(client, tid, anchor);
+    assert.ok(preview.scope);
+
+    const gate = "compact-scoped-undo";
+    const cursor = client.frames.length;
+    client.compactTask(tid, `copilot-response-gate=${gate}`);
+    try {
+      await copilotResponseGate(gate, "GET");
+      await waitForCompactReady(client, tid, false);
+      await client.waitFor(
+        "Copilot is processing the compaction",
+        () => client.tasks.get(tid)?.isProcessing,
+      );
+      const operations = client.tasks.get(tid)!.historyOperations!;
+
+      const refusal = client.expectServerError(
+        tid,
+        "Copilot history cannot be changed during compaction",
+      );
+      client.undoTask(tid, preview.anchor, false, true, false, preview.scope);
+      await refusal;
+      assert.ok(
+        Object.values(operations.undo).every((mode) => mode === "none"),
+        "Undo should be unavailable during compaction",
+      );
+      assert.ok(
+        Object.values(operations.fork).every((mode) => mode === "none"),
+        "Fork should be unavailable during compaction",
+      );
+      const task = client.tasks.get(tid)!;
+      assert.ok(task.alive && task.isProcessing && !task.ending);
+    } finally {
+      await copilotResponseGate(gate, "POST");
+    }
+
+    await expect(view.locator(boundary)).toHaveCount(1);
+    await client.waitForTurnIdle(tid);
+    await waitForCompactReady(client, tid, true);
+    await expect(assistantText(view, target)).toBeVisible();
+    assert.ok(
+      !taskFrames(client, tid, cursor).some(
+        (frame) => "type" in frame && frame.type === "task_reload",
+      ),
+    );
+    assert.ok(
+      ![...client.tasks.values()].some(
+        (task) => task.relationType === "undo-backup",
+      ),
+    );
+  },
+);
+
+// Copilot truncates the native history at the selected user message.
+harnessTest(
+  "undoes a turn before a Copilot compaction",
+  { only: ["copilot"], because: "Exercises Copilot native history truncation" },
+  async ({ client, agentType }) => {
+    const tid = await startIdleTask(client, agentType);
+    const view = messageListView(client, tid);
+    const target = "copilot-compact-undo-target";
+    client.sendMessage(tid, `Please reply with "${target}"`);
+    const anchor = await waitForUserHistoryAnchor(client, tid, target);
+    await expect(lastAssistantText(view, target)).toBeVisible();
+    await client.waitForTurnIdle(tid);
+    await waitForCompactReady(client, tid, true);
+
+    client.compactTask(tid);
+    await expect(view.locator(boundary)).toHaveCount(1);
+    await client.waitForTurnIdle(tid);
+    await waitForCompactReady(client, tid, true);
+
+    const preview = await previewUndo(client, tid, anchor);
+    await confirmConversationUndo(client, tid, preview);
+    await expect(view.locator(boundary)).toHaveCount(0);
+    await client.reloadHistory(tid);
+    await expect(view.locator(boundary)).toHaveCount(0);
+    await expect(assistantText(view, target)).toHaveCount(0);
+
+    client.sendMessage(tid, followUpPrompt);
+    await expect(lastAssistantText(view, followUpReply)).toBeVisible();
+    await client.waitForTurnIdle(tid);
   },
 );
 

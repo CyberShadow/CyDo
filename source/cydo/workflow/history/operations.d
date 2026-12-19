@@ -17,9 +17,22 @@ Nullable!CompactionMechanism compactionMechanism(AgentDriver driver)
 	case AgentDriver.claude: return Nullable!CompactionMechanism(CompactionMechanism.claude_command);
 	case AgentDriver.codex: return Nullable!CompactionMechanism(CompactionMechanism.codex_native);
 	case AgentDriver.pi: return Nullable!CompactionMechanism(CompactionMechanism.pi_native);
-	case AgentDriver.copilot:
+	case AgentDriver.copilot: return Nullable!CompactionMechanism(CompactionMechanism.copilot_native);
 	case AgentDriver.agy:
 	case AgentDriver.opencode: return Nullable!CompactionMechanism.init;
+	}
+}
+
+bool compactionAcceptsInstructions(CompactionMechanism mechanism)
+{
+	final switch (mechanism)
+	{
+	case CompactionMechanism.claude_command:
+	case CompactionMechanism.pi_native:
+	case CompactionMechanism.copilot_native:
+		return true;
+	case CompactionMechanism.codex_native:
+		return false;
 	}
 }
 
@@ -358,8 +371,12 @@ unittest
 
 	assert(compactionMechanism(AgentDriver.claude).get == CompactionMechanism.claude_command);
 	assert(compactionMechanism(AgentDriver.codex).get == CompactionMechanism.codex_native);
-	assert(compactionMechanism(AgentDriver.copilot).isNull);
+	assert(compactionMechanism(AgentDriver.copilot).get == CompactionMechanism.copilot_native);
 	assert(compactionMechanism(AgentDriver.pi).get == CompactionMechanism.pi_native);
+	assert(compactionAcceptsInstructions(CompactionMechanism.claude_command));
+	assert(compactionAcceptsInstructions(CompactionMechanism.pi_native));
+	assert(compactionAcceptsInstructions(CompactionMechanism.copilot_native));
+	assert(!compactionAcceptsInstructions(CompactionMechanism.codex_native));
 	HistoryOperations operations;
 	assert("compact" !in parseJSON(toJson(operations)).object);
 	operations.compact = CompactOperation(compactionMechanism(AgentDriver.claude).get, true, true);

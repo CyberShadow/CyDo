@@ -17,6 +17,7 @@ import ae.utils.promise : Promise;
 import cydo.agent.contract : Agent, TaskHistoryResolution, TaskHistoryResolutionKind;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
+import cydo.agent.drivers.copilot : CopilotSession;
 import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.session : AgentSession, NoActiveTurn, MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome;
 import cydo.domain.task_types.definition : TaskTypeDef, byName;
@@ -393,6 +394,11 @@ final class SessionSteering
 			assert(operation.mechanism == CompactionMechanism.pi_native);
 			acceptNativeCompaction(tid, pi, claim, pi.compact(json.instructions), refuseAsync);
 		}
+		else if (auto copilot = cast(CopilotSession) target)
+		{
+			assert(operation.mechanism == CompactionMechanism.copilot_native);
+			acceptNativeCompaction(tid, copilot, claim, copilot.compact(json.instructions), &refuse);
+		}
 		else
 		{
 			auto codex = cast(CodexSession) target;
@@ -459,10 +465,12 @@ final class SessionSteering
 		auto target = runner.sessionForTask(tid);
 		auto codex = cast(CodexSession) target;
 		auto pi = cast(PiSession) target;
+		auto copilot = cast(CopilotSession) target;
 		auto binding = runner.liveHistoryBinding(tid, target);
 		const manual = (binding !is null && binding.manualClaudeCompaction)
 			|| (codex !is null && codex.manualCompactionInProgress)
-			|| (pi !is null && pi.manualCompactionInProgress);
+			|| (pi !is null && pi.manualCompactionInProgress)
+			|| (copilot !is null && copilot.manualCompactionInProgress);
 		Agent compactAgent;
 		if (manual)
 		{

@@ -196,12 +196,26 @@ function handleChatCompletions(socket, body) {
   log(`chat completions requestMessages=${JSON.stringify(messages)}`);
 
   const gateName = userText?.match(/\bcopilot-response-gate=([a-z-]+)/)?.[1];
-  let intent = userText !== null
-    ? matchPattern(
-        userText.replace(/\bcopilot-(?:response|ack)-gate=[a-z-]+/g, ""),
-        messageTextBlocks(messages[lastUserIdx].content),
-      )
-    : { type: "text", text: "Done." };
+  const isCompaction = userText?.startsWith("Please create a detailed summary of the conversation so far.");
+  if (isCompaction) {
+    const focus = userText.match(/<user_focus_instructions>([\s\S]*?)<\/user_focus_instructions>/)?.[1].trim() ?? null;
+    log(`compaction summary request focus=${JSON.stringify(focus)}`);
+    if (messages.some(({ content }) => messageTextBlocks(content).some((text) => text.includes("COMPACT_FAILURE_FIXTURE")))) {
+      sendJson(socket, 400, "Bad Request", {
+        error: { message: "COMPACT_PROBE_REFUSED", type: "invalid_request_error" },
+      });
+      return;
+    }
+  }
+
+  let intent = isCompaction
+    ? { type: "text", text: "Copilot compaction summary" }
+    : userText !== null
+      ? matchPattern(
+          userText.replace(/\bcopilot-(?:response|ack)-gate=[a-z-]+/g, ""),
+          messageTextBlocks(messages[lastUserIdx].content),
+        )
+      : { type: "text", text: "Done." };
   if (intent.type === "text" && image) {
     const [, mime, data] = /^data:([^;]+);base64,(.*)$/.exec(image.image_url.url);
     const signature = Buffer.from(data, "base64").subarray(0, 3).toString("hex");

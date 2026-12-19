@@ -2551,6 +2551,8 @@ enum CompactionMechanism
 	codex_native,
 	@WireSemantics("A live idle Pi session can compact with optional focus instructions.")
 	pi_native,
+	@WireSemantics("A live idle Copilot session can compact with optional focus instructions.")
+	copilot_native,
 }
 
 struct CompactOperation
@@ -2561,6 +2563,7 @@ struct CompactOperation
 }
 
 @WireSemantics("Effective pause suppresses fork, undo and both edit operations, and makes compaction unready.")
+@WireSemantics("Pending manual Copilot compaction suppresses fork and undo.")
 struct HistoryOperations
 {
 	HistoryOperationKinds fork;
