@@ -8,6 +8,7 @@ cydo.agent.drivers.pi.rpc
 cydo.agent.drivers.pi.tree
 cydo.agent.queue_operation
 cydo.agent.session_output
+cydo.agent.terminal
 cydo.auth
 cydo.auth.credential
 cydo.auth.rate_limit
@@ -94,3 +95,4 @@ cydo.workflow.system_message_normalizer
 cydo.workflow.tools.live_calls
 cydo.workflow.usage.service
 cydo.workflow.workspace.tree_turns
+cydo.workflow.workspace.worktree_dedup

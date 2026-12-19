@@ -17,13 +17,14 @@ public import cydo.foundation.platform.process : isExecutableFile, resolveExecut
 import cydo.foundation.platform.process : EnvironmentEntry, ProcessSpec;
 import cydo.runtime.config : PathMode;
 import cydo.runtime.launch.control_directory : prepareControlDirectory;
-import cydo.runtime.launch.sandbox_materialization : createGitConfigOverlay, createGroupTempFile,
+version (linux) import cydo.runtime.launch.sandbox_materialization : createGitConfigOverlay, createGroupTempFile,
 	createPasswdTempFile, cleanup, emptyFilePath, globalGitConfigSources;
 import cydo.runtime.launch.environment : effectiveChildEnvValue,
 	isolatedChildHomeBaseline, resolveNativeHistoryProfile;
 import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount, PlannedSandboxSymlink,
 	SandboxPathOrigin, SandboxPathOriginKind, SandboxPaths;
-import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath, planMounts;
+import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
+version (linux) import cydo.runtime.launch.sandbox_resolver : planMounts;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule,
 	NativeProfileSupportGrant, NativeProfileSupportRequirement, NativeProfileSupportScope, LinuxLaunchRecipe, ProcessLaunch, ResolvedSandbox;
 
@@ -78,7 +79,7 @@ ProcessLaunch prepareCommandLaunch(ref ResolvedSandbox sandbox, string workDir,
 	return launch;
 }
 
-version (unittest)
+version (linux) version (unittest)
 string[] buildCommandPrefix(ref ResolvedSandbox sandbox, string workDir)
 {
 	auto launch = prepareCommandLaunch(sandbox, workDir);
@@ -124,15 +125,12 @@ string[] sandboxInitArgs(SandboxInitArgs options)
 		return null;
 }
 
+version (linux)
 private string[] buildScopePrefix(const ref ResolvedSandbox sandbox)
 {
-	version (linux)
-	{
-		import cydo.runtime.launch.agent_scope : agentScopePrefix;
-		return agentScopePrefix(sandbox);
-	}
-	else
-		return null;
+	import cydo.runtime.launch.agent_scope : agentScopePrefix;
+
+	return agentScopePrefix(sandbox);
 }
 
 private EnvironmentEntry[] isolatedLaunchEnvironment()
@@ -155,9 +153,16 @@ private ProcessSpec childSpec(ref ResolvedSandbox sandbox, string workDir)
 LinuxLaunchRecipe prepareLinuxRecipe(ref ResolvedSandbox sandbox,
 	lazy string prefixTempDir = tempDir())
 {
-	return materializeLinuxRecipe(sandbox, resolveNixCurrentSystem(), prefixTempDir);
+	version (linux)
+		return materializeLinuxRecipe(sandbox, resolveNixCurrentSystem(), prefixTempDir);
+	else
+	{
+		assert(!sandbox.useBwrap);
+		return LinuxLaunchRecipe.init;
+	}
 }
 
+version (linux)
 private LinuxLaunchRecipe materializeLinuxRecipe(ref ResolvedSandbox sandbox,
 	string currentSystem, lazy string prefixTempDir = tempDir())
 {
@@ -340,6 +345,7 @@ private LinuxLaunchRecipe materializeLinuxRecipe(ref ResolvedSandbox sandbox,
 	return recipe;
 }
 
+version (linux)
 private string[] renderSandbox(const ref LinuxLaunchRecipe recipe, ref const ProcessSpec child)
 {
 	if (recipe.bwrapArgs.length == 0)
@@ -365,10 +371,13 @@ private string[] renderSandbox(const ref LinuxLaunchRecipe recipe, ref const Pro
 
 string[] renderWrapper(const ref LinuxLaunchRecipe recipe, ref const ProcessSpec child)
 {
-	return recipe.scopeArgs ~ renderSandbox(recipe, child);
+	version (linux)
+		return recipe.scopeArgs ~ renderSandbox(recipe, child);
+	else
+		throw new Exception("Linux launch wrapper is unsupported on Windows");
 }
 
-version (unittest)
+version (linux) version (unittest)
 private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 	string currentSystem, lazy string prefixTempDir = tempDir())
 {
@@ -412,9 +421,14 @@ ProcessSpec renderCommand(ref ProcessLaunch launch, ProcessSpec child, bool scop
 	}
 	if (!usesLinuxWrapper(launch))
 		return child;
-	auto prefix = scoped ? renderWrapper(launch.recipe, child) : renderSandbox(launch.recipe, child);
-	return ProcessSpec(prefix ~ sandboxInitArgs(SandboxInitArgs.init) ~ child.argv, cwd: cwd,
-		stdin: child.stdin, stdout: child.stdout, stderr: child.stderr);
+	version (linux)
+	{
+		auto prefix = scoped ? renderWrapper(launch.recipe, child) : renderSandbox(launch.recipe, child);
+		return ProcessSpec(prefix ~ sandboxInitArgs(SandboxInitArgs.init) ~ child.argv, cwd: cwd,
+			stdin: child.stdin, stdout: child.stdout, stderr: child.stderr);
+	}
+	else
+		throw new Exception("Linux launch wrapper is unsupported on Windows");
 }
 
 /// Materialize a reusable process launch from a resolved sandbox and cwd.
@@ -500,6 +514,7 @@ void materializeNativeHistoryProfile(ref ResolvedSandbox sandbox,
 }
 
 /// Build an env-based command prefix for non-bwrap mode.
+version (linux)
 private string[] buildEnvPrefix(ref const ProcessSpec child)
 {
 	bool hasEnv = child.env.length > 0 || child.replaceEnvironment || child.trailingEnv.length > 0;
@@ -530,6 +545,7 @@ private string[] buildEnvPrefix(ref const ProcessSpec child)
 	return args;
 }
 
+version (linux)
 private string[] systemBwrapCandidates()
 {
 	string[] candidates = ["/run/wrappers/bin/bwrap", "/usr/bin/bwrap"];
@@ -539,6 +555,7 @@ private string[] systemBwrapCandidates()
 }
 
 /// Find the bwrap binary.
+version (linux)
 package(cydo.runtime.launch) string findBwrap(string[] candidates = systemBwrapCandidates())
 {
 	foreach (candidate; candidates)
@@ -552,7 +569,7 @@ package(cydo.runtime.launch) string findBwrap(string[] candidates = systemBwrapC
 		~ "Install bubblewrap using your distribution's package manager.");
 }
 
-unittest
+version (linux) unittest
 {
 	bool thrown;
 	try
@@ -567,6 +584,7 @@ unittest
 }
 
 /// Resolve /run/current-system symlink target (NixOS).
+version (linux)
 string resolveNixCurrentSystem()
 {
 	enum path = "/run/current-system";
@@ -582,6 +600,8 @@ string resolveNixCurrentSystem()
 	}
 	return "";
 }
+
+version (linux):
 
 version (unittest) private NativeHistoryRule rendererTestNativeHistoryRule()
 {
@@ -626,7 +646,7 @@ version (unittest) private ScopedEnv rendererTestGitEnv(string home = null)
 	return ScopedEnv(["HOME": home, "XDG_CONFIG_HOME": null, "GIT_CONFIG_GLOBAL": null]);
 }
 
-version (linux) version (unittest)
+version (unittest)
 private string[] expectedLinuxSandboxInitArgv()
 {
 	import std.conv : to;
@@ -637,7 +657,7 @@ private string[] expectedLinuxSandboxInitArgv()
 		inheritedOpenFileSoftLimit().to!string, "--"];
 }
 
-version (linux) @("Linux plain launch preserves the sandbox-init argv and optional cwd")
+@("Linux plain launch preserves the sandbox-init argv and optional cwd")
 unittest
 {
 	ResolvedSandbox sandbox;
@@ -647,7 +667,7 @@ unittest
 		== ["env", "-C", "/tmp/task with spaces"] ~ initArgv);
 }
 
-version (linux) @("Linux isolated env launch places HOME and NIX_PATH before the HOME override")
+@("Linux isolated env launch places HOME and NIX_PATH before the HOME override")
 unittest
 {
 	auto backendEnv = ScopedEnv(["HOME": "/tmp/backend home", "NIX_PATH": "nixpkgs=/tmp/nixpkgs"]);
@@ -661,7 +681,7 @@ unittest
 	] ~ expectedLinuxSandboxInitArgv());
 }
 
-version (linux) @("Linux bwrap launch preserves process isolation, environment and cwd argv")
+@("Linux bwrap launch preserves process isolation, environment and cwd argv")
 unittest
 {
 	import std.file : write;
@@ -1586,7 +1606,7 @@ unittest
 	}
 }
 
-version (linux) unittest // Env and direct launches execute the rendered sandbox-init stanza.
+unittest // Env and direct launches execute the rendered sandbox-init stanza.
 {
 	import std.process : execute;
 
@@ -1607,7 +1627,7 @@ version (linux) unittest // Env and direct launches execute the rendered sandbox
 		assert(execute(prefix ~ ["/bin/sh", "-c", "exit 7"]).status == 7);
 }
 
-version (linux) unittest // Scope wrapping preserves the sandbox command and survives launch cloning.
+unittest // Scope wrapping preserves the sandbox command and survives launch cloning.
 {
 	import cydo.runtime.config : MemorySize;
 	import cydo.runtime.launch.types : AgentScope, AgentScopeHost, MemoryLimits;
@@ -2542,7 +2562,6 @@ unittest // A read-only target grant makes optional linked home support usable.
 	assert(readLink(skills) == target);
 }
 
-version (linux)
 @("Sandbox init arguments restore the inherited open file limit")
 unittest
 {

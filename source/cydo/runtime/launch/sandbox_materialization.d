@@ -167,6 +167,7 @@ string taskTmpAgentPath(string sharedTmpPath, int tid, bool isolateFilesystem)
 }
 
 /// Return path to a guaranteed-empty file for ro-bind mounts.
+version (linux)
 package(cydo.runtime.launch) string emptyFilePath(RuntimeDirBase runtimeBase)
 {
 	auto path = buildPath(runtimeDir(runtimeBase), "empty-file");
@@ -182,6 +183,7 @@ package(cydo.runtime.launch) string emptyFilePath(RuntimeDirBase runtimeBase)
 }
 
 /// Create a temp file containing the current user's /etc/passwd entry.
+version (linux)
 string createPasswdTempFile(string accountDir, lazy string tempPath = tempDir())
 {
 	import std.string : lineSplitter;
@@ -209,6 +211,7 @@ string createPasswdTempFile(string accountDir, lazy string tempPath = tempDir())
 /// Create a temp file containing the current user's relevant /etc/group entries.
 /// Includes the user's primary group (matched by GID) and any supplementary
 /// groups where the username appears in the member list.
+version (linux)
 string createGroupTempFile(string accountDir, lazy string tempPath = tempDir())
 {
 	import std.conv : to;
@@ -256,6 +259,7 @@ string createGroupTempFile(string accountDir, lazy string tempPath = tempDir())
 }
 
 /// Select the global config files Git would read in the child environment.
+version (linux)
 string[] globalGitConfigSources(const ref ResolvedSandbox sandbox)
 {
 	auto global = effectiveChildEnvValue(sandbox, "GIT_CONFIG_GLOBAL");
@@ -283,6 +287,7 @@ string[] globalGitConfigSources(const ref ResolvedSandbox sandbox)
 	return sources;
 }
 
+version (linux)
 private void validateGitConfigSource(string variable, string value)
 {
 	import std.algorithm : canFind, splitter;
@@ -292,6 +297,7 @@ private void validateGitConfigSource(string variable, string value)
 		"Effective " ~ variable ~ " path '" ~ value ~ "' must not contain '..' components or '//'");
 }
 
+version (linux)
 pure string gitConfigOverlayContent(const string[] includes, string name, string email)
 {
 	string content;
@@ -310,6 +316,7 @@ pure string gitConfigOverlayContent(const string[] includes, string name, string
 	return content ~ "\tsigningkey =\n[commit]\n\tgpgsign = false\n";
 }
 
+version (linux)
 string createGitConfigOverlay(RuntimeDirBase runtimeBase, const string[] includes,
 	string name, string email)
 {
@@ -320,6 +327,7 @@ string createGitConfigOverlay(RuntimeDirBase runtimeBase, const string[] include
 		gitConfigOverlayContent(includes, name, email));
 }
 
+version (linux)
 private pure string gitConfigQuote(string value)
 {
 	import std.array : replace;
@@ -330,6 +338,7 @@ private pure string gitConfigQuote(string value)
 private:
 
 /// Write content to a temp file and return its path.
+version (linux)
 string writeTempFile(string dir, string prefix, string content)
 {
 	import core.sys.posix.stdlib : mkstemp;
@@ -354,6 +363,8 @@ string writeTempFile(string dir, string prefix, string content)
 	errnoEnforce(close(fd) == 0, "Close sandbox temporary file " ~ path);
 	return path;
 }
+
+version (linux):
 
 unittest // Materialize both runtime directory names below the selected base.
 {

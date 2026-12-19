@@ -5768,8 +5768,9 @@ unittest
 					assert(separate.exact(fixture.commonGitDir).get.effectiveMode == mode);
 					assert(separate.exact(config).get.effectiveMode == PathMode.ro);
 					assert(separate.exact(commonConfig).get.effectiveMode == PathMode.ro);
-					assert(launchSandbox.planMounts(separate, null, null).mounts
-						== launchSandbox.planMounts(inlineProbe, null, null).mounts);
+					version (linux)
+						assert(launchSandbox.planMounts(separate, null, null).mounts
+							== launchSandbox.planMounts(inlineProbe, null, null).mounts);
 				}
 			}
 		});

@@ -1081,6 +1081,7 @@ public:
 		return promise;
 	}
 
+	version (linux)
 	Promise!McpResult handleBash(string callerTid, string command)
 	{
 		import std.conv : to;
@@ -1097,8 +1098,7 @@ public:
 
 		import cydo.runtime.launch.sandbox_renderer : renderCommand, resolvedProcessSpec;
 
-		version (linux)
-			enforce(td.launch.prepared, "Task is missing its Bash launch");
+		enforce(td.launch.prepared, "Task is missing its Bash launch");
 
 		TerminalProcess terminal;
 		try
@@ -1122,6 +1122,16 @@ public:
 		return promise;
 	}
 
+	else version (Windows)
+	Promise!McpResult handleBash(string callerTid, string command)
+	{
+		import cydo.foundation.platform.features : unsupportedFeatureReason;
+
+		return resolve(McpResult("Failed to start command: "
+			~ unsupportedFeatureReason(Feature.bash, "Bash"), true));
+	}
+
+	version (linux)
 	private static string resolveCommandShell(string shell, scope string delegate() passwdShell)
 	{
 		import std.path : isAbsolute;
@@ -1139,6 +1149,7 @@ public:
 		return shell;
 	}
 
+	version (linux)
 	private static string passwdLoginShell()
 	{
 		import core.sys.posix.pwd : getpwuid;
@@ -1149,6 +1160,7 @@ public:
 		return user is null ? null : user.pw_shell.fromStringz.idup;
 	}
 
+	version (linux)
 	Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
 		string description, string cwd, int timeout, ToolCallCancellation cancellation)
 	{
@@ -1156,6 +1168,17 @@ public:
 			() => passwdLoginShell());
 	}
 
+	else version (Windows)
+	Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
+		string description, string cwd, int timeout, ToolCallCancellation cancellation)
+	{
+		import cydo.foundation.platform.features : unsupportedFeatureReason;
+
+		return resolve(McpResult("UnsandboxedCommand: "
+			~ unsupportedFeatureReason(Feature.unsandboxedCommand, "UnsandboxedCommand"), true));
+	}
+
+	version (linux)
 	private Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
 		string description, string cwd, int timeout, ToolCallCancellation cancellation,
 		scope string delegate() passwdShell)
@@ -9459,7 +9482,7 @@ unittest // Exit denies every queued request without showing another prompt.
 	assert(t.decisions["second"] == makePermissionDenyJson("Task exited"));
 }
 
-version (unittest)
+version (linux) version (unittest)
 private final class UnsandboxedCommandTest
 {
 	import cydo.foundation.testing : hangTimeout;
@@ -9504,7 +9527,7 @@ private final class UnsandboxedCommandTest
 	}
 }
 
-unittest // A task without access cannot prompt or execute.
+version (linux) unittest // A task without access cannot prompt or execute.
 {
 	import ae.net.asockets : socketManager;
 	import std.algorithm.searching : canFind;
@@ -9521,7 +9544,7 @@ unittest // A task without access cannot prompt or execute.
 	t.assertDidNotRun();
 }
 
-unittest // `yes` runs the command without a prompt.
+version (linux) unittest // `yes` runs the command without a prompt.
 {
 	import ae.net.asockets : socketManager;
 	import std.file : exists, readText;
@@ -9543,7 +9566,7 @@ unittest // `yes` runs the command without a prompt.
 	assert(t.results["trusted-timeout"].isError);
 }
 
-unittest // Approval runs the exact command with the host environment, cwd and shell.
+version (linux) unittest // Approval runs the exact command with the host environment, cwd and shell.
 {
 	import ae.net.asockets : socketManager;
 	import std.file : chdir, getcwd;
@@ -9578,7 +9601,7 @@ unittest // Approval runs the exact command with the host environment, cwd and s
 	assert(t.results["approved"].text.strip == "host-marker:/bin/sh:" ~ physicalCwd);
 }
 
-unittest // An approved command can fail and still return its output.
+version (linux) unittest // An approved command can fail and still return its output.
 {
 	import ae.net.asockets : socketManager;
 
@@ -9592,7 +9615,7 @@ unittest // An approved command can fail and still return its output.
 	assert(t.results["failed"].text == "failure");
 }
 
-unittest // Concurrent calls prompt in order and a denied call never runs.
+version (linux) unittest // Concurrent calls prompt in order and a denied call never runs.
 {
 	import ae.net.asockets : socketManager;
 	import std.file : exists;
@@ -9624,7 +9647,7 @@ unittest // Concurrent calls prompt in order and a denied call never runs.
 	assert(exists(buildPath(t.cwd, "second-marker")));
 }
 
-unittest // An unanswered prompt times out without running the command.
+version (linux) unittest // An unanswered prompt times out without running the command.
 {
 	import ae.net.asockets : socketManager;
 	import core.time : msecs;
@@ -9642,7 +9665,7 @@ unittest // An unanswered prompt times out without running the command.
 	t.assertDidNotRun();
 }
 
-unittest // Invalid arguments and an invalid configured shell fail before prompting.
+version (linux) unittest // Invalid arguments and an invalid configured shell fail before prompting.
 {
 	import ae.net.asockets : socketManager;
 	import std.algorithm.searching : canFind;
@@ -9677,7 +9700,7 @@ unittest // Invalid arguments and an invalid configured shell fail before prompt
 	check("printf ran > marker", t.description, t.cwd, 5, "SHELL");
 }
 
-unittest // Shell resolution precedes prompting, and the approved call uses that shell.
+version (linux) unittest // Shell resolution precedes prompting, and the approved call uses that shell.
 {
 	import ae.net.asockets : socketManager;
 	import std.algorithm.searching : canFind;
@@ -9711,7 +9734,7 @@ unittest // Shell resolution precedes prompting, and the approved call uses that
 	}
 }
 
-unittest // An absent SHELL and passwd login shell fail before prompting.
+version (linux) unittest // An absent SHELL and passwd login shell fail before prompting.
 {
 	import ae.net.asockets : socketManager;
 	import std.algorithm.searching : canFind;
@@ -9739,7 +9762,7 @@ unittest // An absent SHELL and passwd login shell fail before prompting.
 	t.assertDidNotRun();
 }
 
-unittest // Cancelling the visible call clears its prompt without executing.
+version (linux) unittest // Cancelling the visible call clears its prompt without executing.
 {
 	import ae.net.asockets : socketManager;
 
@@ -9758,7 +9781,7 @@ unittest // Cancelling the visible call clears its prompt without executing.
 	t.assertDidNotRun();
 }
 
-unittest // Cancelling a queued call leaves the visible request in place.
+version (linux) unittest // Cancelling a queued call leaves the visible request in place.
 {
 	import ae.net.asockets : socketManager;
 
@@ -9784,7 +9807,7 @@ unittest // Cancelling a queued call leaves the visible request in place.
 	t.assertDidNotRun();
 }
 
-unittest // A call that arrives already cancelled never prompts or executes.
+version (linux) unittest // A call that arrives already cancelled never prompts or executes.
 {
 	import ae.net.asockets : socketManager;
 
@@ -9801,7 +9824,7 @@ unittest // A call that arrives already cancelled never prompts or executes.
 	t.assertDidNotRun();
 }
 
-unittest // Cancellation after approval is dequeued prevents the deferred spawn.
+version (linux) unittest // Cancellation after approval is dequeued prevents the deferred spawn.
 {
 	import ae.net.asockets : socketManager;
 
@@ -9824,7 +9847,7 @@ unittest // Cancellation after approval is dequeued prevents the deferred spawn.
 	assert(t.queue.backend.activeTerminals_.length == 0);
 }
 
-version (unittest)
+version (linux) version (unittest)
 private void checkUnsandboxedProcessGroup(void delegate(ToolCallCancellation) cancel = null)
 {
 	import ae.net.asockets : socketManager;
@@ -10038,12 +10061,12 @@ private void checkUnsandboxedProcessGroup(void delegate(ToolCallCancellation) ca
 		assert(elapsed >= 1.seconds);
 }
 
-unittest // Execution timeout returns partial output and kills the process group.
+version (linux) unittest // Execution timeout returns partial output and kills the process group.
 {
 	checkUnsandboxedProcessGroup();
 }
 
-unittest // Cancellation during execution returns partial output and kills the process group.
+version (linux) unittest // Cancellation during execution returns partial output and kills the process group.
 {
 	checkUnsandboxedProcessGroup((ToolCallCancellation token) { token.cancel(); });
 }
@@ -10171,7 +10194,7 @@ unittest
 	assert(results.length == 0);
 }
 
-unittest
+version (linux) unittest
 {
 	import std.algorithm.searching : startsWith;
 	import std.file : exists;
@@ -13052,7 +13075,7 @@ unittest
 	assert(diagnostics == [unavailablePermissionReason]);
 }
 
-@("UnsandboxedCommand denies and reports an unavailable agent")
+version (linux) @("UnsandboxedCommand denies and reports an unavailable agent")
 unittest
 {
 	import std.file : tempDir;

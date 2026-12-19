@@ -7,7 +7,7 @@ version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 import std.algorithm : canFind, sort, startsWith;
 import std.array : join;
 import std.exception : enforce;
-import cydo.foundation.platform.fs : attributesAreDirectory, attributesAreDevice, isReadableRegularFile, readLink;
+version (linux) import cydo.foundation.platform.fs : attributesAreDirectory, attributesAreDevice, isReadableRegularFile, readLink;
 import std.file : exists, getAttributes, isFile, isSymlink, mkdirRecurse;
 import std.format : format;
 import std.logger : warningf;
@@ -300,6 +300,7 @@ private:
 /// runs on the resolved mounts before the planner applies masks. The plan
 /// lists the regular readable files exposed by default reads. It adds a
 /// read-only bind only when no existing mount covers the file.
+version (linux)
 public SandboxMountPlan planMounts(
 	const ref SandboxPaths paths,
 	const PathMode[string] builtinMounts,
@@ -470,6 +471,7 @@ public SandboxMountPlan planMounts(
 	return plan;
 }
 
+version (linux)
 const(PlannedSandboxMount)* deepestCoveringMount(const PlannedSandboxMount[] mounts, string path)
 {
 	const(PlannedSandboxMount)* covering;
@@ -482,6 +484,7 @@ const(PlannedSandboxMount)* deepestCoveringMount(const PlannedSandboxMount[] mou
 
 /// Resolve `logical` the way the host kernel does, reporting each symlink
 /// traversed at its physical location. The result contains no symlinks.
+version (linux)
 string resolvePhysicalPath(string logical,
 	scope void delegate(PlannedSandboxSymlink) onSymlink)
 {
@@ -518,6 +521,7 @@ string resolvePhysicalPath(string logical,
 /// symlink there. `mounts` is sorted parents-first, and every mount
 /// containing `location` is one of its ancestors, so the last match is the
 /// topmost.
+version (linux)
 private bool isExposedByHostMount(const PlannedSandboxMount[] mounts, string location)
 {
 	const(PlannedSandboxMount)* topmost;
@@ -543,12 +547,14 @@ private bool isExposedByHostMount(const PlannedSandboxMount[] mounts, string loc
 	}
 }
 
+version (linux)
 private bool isHostContent(PathMode mode)
 {
 	return mode == PathMode.ro || mode == PathMode.rw
 		|| mode == PathMode.always_rw || mode == PathMode.dev;
 }
 
+version (linux)
 package(cydo.runtime.launch) bool isStrictlyInside(string path, string ancestor)
 {
 	return ancestor == "/"
@@ -556,6 +562,7 @@ package(cydo.runtime.launch) bool isStrictlyInside(string path, string ancestor)
 		: path.startsWith(ancestor ~ "/");
 }
 
+version (linux)
 private SandboxPathOrigin[] viewOrigins(const ref SandboxPathView view)
 {
 	SandboxPathOrigin[] origins;
@@ -570,6 +577,7 @@ private SandboxPathOrigin[] viewOrigins(const ref SandboxPathView view)
 	return origins;
 }
 
+version (linux)
 private void sortAndDeduplicateOrigins(ref SandboxPathOrigin[] origins)
 {
 	origins.sort!originLess;
@@ -580,6 +588,7 @@ private void sortAndDeduplicateOrigins(ref SandboxPathOrigin[] origins)
 	origins.length = retained;
 }
 
+version (linux)
 private bool originLess(SandboxPathOrigin left, SandboxPathOrigin right)
 {
 	if (left.kind != right.kind)
@@ -589,12 +598,14 @@ private bool originLess(SandboxPathOrigin left, SandboxPathOrigin right)
 	return left.detail < right.detail;
 }
 
+version (linux)
 private bool sameOrigin(SandboxPathOrigin left, SandboxPathOrigin right)
 {
 	return left.kind == right.kind && left.scope_ == right.scope_
 		&& left.detail == right.detail;
 }
 
+version (linux)
 private string describeOrigins(const SandboxPathOrigin[] origins)
 {
 	string[] descriptions;
@@ -604,6 +615,7 @@ private string describeOrigins(const SandboxPathOrigin[] origins)
 	return "[" ~ descriptions.join(", ") ~ "]";
 }
 
+version (linux)
 string[] pathComponents(string path)
 {
 	string[] result;
@@ -888,7 +900,7 @@ unittest // read_file requires an absolute path.
 		"read_file(\"%s\"): the path must be absolute or start with ~", relative), error.msg);
 }
 
-unittest
+version (linux) unittest
 {
 	import std.file : exists, mkdirRecurse, rmdirRecurse, symlink;
 	import std.path : buildPath;
@@ -925,7 +937,7 @@ unittest
 	assert(discoverySandbox.paths.exact(wsLink).get.effectiveMode == PathMode.tmpfs);
 }
 
-unittest
+version (linux) unittest
 {
 	import std.file : exists, mkdirRecurse, rmdirRecurse;
 	import std.path : buildPath;
@@ -1086,7 +1098,7 @@ unittest // An explicit field overrides either base without changing the other f
 	}
 }
 
-unittest
+version (linux) unittest
 {
 	import std.file : exists, mkdirRecurse, rmdirRecurse;
 	import std.path : buildPath;
@@ -1243,7 +1255,7 @@ unittest
 	assert(maskedDiscovery.paths.exact(agentOnlyPath).isNull);
 }
 
-unittest // Project discovery stays outside the agent memory scope.
+version (linux) unittest // Project discovery stays outside the agent memory scope.
 {
 	import configy.attributes : SetInfo;
 	import cydo.runtime.config : MemorySize;
@@ -1255,7 +1267,7 @@ unittest // Project discovery stays outside the agent memory scope.
 		.agentScope.isNull);
 }
 
-unittest
+version (linux) unittest
 {
 	import std.exception : assertThrown;
 	import std.file : mkdirRecurse, rmdirRecurse, symlink;
@@ -1391,6 +1403,8 @@ unittest
 	assert(resolved.env["CYDO_TEMPLATE"] == "/tmp/cydo-sandbox-home/cfg:/tmp/cydo-sandbox-home/bin");
 	assert(resolved.env["CYDO_LITERAL_VALUE"] == "~/from-expression");
 }
+
+version (linux):
 
 version (unittest)
 {

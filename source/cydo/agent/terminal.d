@@ -2,6 +2,45 @@ module cydo.agent.terminal;
 
 import cydo.foundation.platform.features : Feature, requireFeature;
 
+version (Windows)
+{
+	import cydo.foundation.platform.process : ProcessSpec;
+	import cydo.foundation.platform.features : unsupportedFeatureReason;
+
+	class TerminalProcess
+	{
+		void delegate() onExit;
+
+		this(string[] args, string[string] env, string workDir, size_t outputByteLimit,
+			bool ownProcessGroup = false, bool killGroupOnLeaderExit = false)
+		{
+			this(ProcessSpec(args, env, workDir), outputByteLimit, ownProcessGroup, killGroupOnLeaderExit);
+		}
+
+		this(ProcessSpec launch, size_t outputByteLimit, bool ownProcessGroup = false,
+			bool killGroupOnLeaderExit = false)
+		{
+			throw unsupported();
+		}
+
+		string output() { throw unsupported(); }
+		@property bool truncated() { throw unsupported(); }
+		@property bool alive() { throw unsupported(); }
+		@property bool done() { throw unsupported(); }
+		int exitCode() { throw unsupported(); }
+		string exitSignal() { throw unsupported(); }
+		void kill() { throw unsupported(); }
+		bool forceKill() { throw unsupported(); }
+
+		private static Exception unsupported()
+		{
+			return new Exception(unsupportedFeatureReason(Feature.terminal, "terminal"));
+		}
+	}
+}
+
+version (linux):
+
 import core.stdc.config : c_long;
 import core.stdc.errno : EINTR, EINVAL, errno, ESRCH;
 import core.sys.posix.signal : SIGKILL, SIGTERM, siginfo_t, signalProcess = kill;

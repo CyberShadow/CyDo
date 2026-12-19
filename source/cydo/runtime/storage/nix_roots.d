@@ -1,19 +1,7 @@
 module cydo.runtime.storage.nix_roots;
 
-import cydo.foundation.platform.features : Feature, requireFeature;
+import cydo.foundation.platform.features : Feature, requireFeature, unsupportedFeatureReason;
 
-import core.sys.posix.stdlib : realpath;
-import core.stdc.errno : errno, EACCES, ELOOP, ENOENT, ENOTDIR;
-import core.stdc.stdlib : free;
-import std.algorithm : startsWith;
-import std.exception : errnoEnforce;
-import std.json : JSONType, parseJSON;
-import std.path : buildPath, dirName, isAbsolute;
-import cydo.foundation.platform.process : executeDetachedWithTimeout;
-import std.string : fromStringz, indexOf, toStringz;
-import std.typecons : Nullable;
-
-import cydo.runtime.launch.sandbox_renderer : resolveExecutablePath;
 import cydo.runtime.storage.disk_usage : DiskSymlink;
 
 immutable string nixClosureLabel = "Nix closure references (NAR bytes; may be GC roots)";
@@ -29,6 +17,28 @@ struct NixClosureReport
 {
 	NixClosureEntry[] entries;
 }
+
+version (Windows)
+	NixClosureReport reportNixClosures(DiskSymlink[] links, string storePrefix, string executable = null,
+		int timeoutMs = 30_000)
+	{
+		throw new Exception(unsupportedFeatureReason(Feature.nixClosures, "nix_roots"));
+	}
+
+version (linux):
+
+import core.sys.posix.stdlib : realpath;
+import core.stdc.errno : errno, EACCES, ELOOP, ENOENT, ENOTDIR;
+import core.stdc.stdlib : free;
+import std.algorithm : startsWith;
+import std.exception : errnoEnforce;
+import std.json : JSONType, parseJSON;
+import std.path : buildPath, dirName, isAbsolute;
+import cydo.foundation.platform.process : executeDetachedWithTimeout;
+import std.string : fromStringz, indexOf, toStringz;
+import std.typecons : Nullable;
+
+import cydo.runtime.launch.sandbox_renderer : resolveExecutablePath;
 
 private Nullable!long parseClosureSize(string output, string target)
 {

@@ -209,9 +209,10 @@ version (unittest)
 {
 	import std.algorithm : sort;
 	import std.exception : assertThrown;
-	import std.file : chdir, exists, mkdirRecurse, remove, rmdirRecurse, symlink, tempDir, write;
+	import std.file : chdir, exists, mkdirRecurse, remove, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.process : environment, execute;
+	import cydo.foundation.platform.fs : symlink;
 	import cydo.runtime.launch.types : NativeHistoryRule;
 
 	private void resetInitDetectionTestDir(string path)

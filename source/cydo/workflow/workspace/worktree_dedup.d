@@ -2,6 +2,20 @@ module cydo.workflow.workspace.worktree_dedup;
 
 import cydo.foundation.platform.features : Feature, requireFeature, supportsFeature;
 
+version (Windows)
+{
+	void dedupWorktree(string source, string dest)
+	{
+		requireFeature(Feature.worktreeDedup, "worktree dedup");
+	}
+
+	package(cydo) void automaticallyDedupWorktree(string source, string dest, bool background)
+	{
+	}
+}
+
+version (linux):
+
 version (unittest) import cydo.foundation.testing : TestDir, hangTimeout;
 
 import core.stdc.errno : ELOOP, ENOENT, ENOTDIR, ENOTTY, EOPNOTSUPP, EXDEV, errno;
