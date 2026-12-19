@@ -139,6 +139,16 @@ Check the screenshots for missing glyphs.
 cd web && npm run fmt   # Run prettier on frontend sources
 ```
 
+### Running Windows checks
+
+The host Nix daemon needs the VM registered as an `x86_64-windows` builder.
+See the [Windows builder setup](docs/windows-vm-setup/README.md#register-with-the-linux-hosts-nix-daemon).
+Run a check with `nix build -L .#checks.x86_64-windows.<name>`. Windows
+checks are opt-in for now and the integrator skips them.
+
+If the VM is off, Windows builds fail with an SSH connection error.
+Start it with `virsh -c qemu:///system start cydo_windows_builderdefault`.
+
 ## Documentation
 
 README.md is the landing page: the pitch and feature list, the task type

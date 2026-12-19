@@ -108,16 +108,11 @@ foreach ($user in $accounts.Keys) {
     Invoke-Icacls $auth /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F'
 
     # Keep the daemon's protocol on the native process's stdin and stdout.
-    # Inspect the original command as data in PowerShell, outside cmd expansion.
+    # Run the same daemon for every SSH command, without inspecting client input.
     $wrapper = @"
 @echo off
 setlocal
 set /p "release="<"$root\current.txt"
-powershell.exe -NoProfile -NonInteractive -Command "exit [int](`$env:SSH_ORIGINAL_COMMAND -cne 'nix-daemon-windows.exe --version')"
-if not errorlevel 1 (
-    "$root\%release%\nix-daemon-windows.exe" --version
-    exit /b
-)
 set "NIX_CONFIG=build-dir = C:/ProgramData/nix/build"
 "$root\%release%\nix-daemon-windows.exe" --stdio --extra-experimental-features daemon-trust-override $($accounts[$user])
 "@

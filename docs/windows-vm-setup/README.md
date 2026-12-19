@@ -50,9 +50,9 @@ printf '%s %s %s\n' "$ip" "$key_type" "$host_key" >> "$HOME/.ssh/known_hosts"
 ```
 
 From the CyDo repository root, deploy with the agent identity that
-Vagrant generated in the persistent VM directory. The deploy verifies the
-installed version through the trusted account's ForceCommand. Run the
-same command after a fork pin update.
+Vagrant generated in the persistent VM directory. The deployer verifies
+the installed version through the trusted account's Nix protocol
+handshake. Run the same command after a fork pin update.
 
 ```sh
 key="$vm_dir/agent_id_ed25519"
@@ -68,13 +68,14 @@ nix build --eval-store auto --store "$remote" --no-link --print-out-paths \
 The two queries should report `trusted: true` and `trusted: false`.
 The probe checks the active deployed release's version record against the
 locked build. The deployer creates the record by executing the installed
-daemon and independently verifies its version through ForceCommand. The
+daemon and independently verifies its version over the Nix protocol. The
 probe reads that record inside the build. The native startup probe below
 checks the executable directly. The `daemon-version` check belongs to
 `checks.x86_64-windows` for direct use and for normal distributed builds.
 Its output can be cached on the VM.
 To force the active VM to run the probe again after a deploy or snapshot
-restore, rebuild the existing output in check mode.
+restore, select the VM store explicitly when rebuilding. The Linux
+daemon does not delegate check mode to the remote builder.
 
 ```sh
 nix build --rebuild --eval-store auto --store "$remote" --no-link --print-out-paths \
@@ -86,8 +87,9 @@ under `legacyPackages.x86_64-linux` because `nix flake check` evaluates
 every ordinary package for the local system. The deploy app resolves the
 build at runtime. Linux checks can evaluate without fetching the fork.
 
-Like the reference VM, both ForceCommand endpoints run the daemon in
-stdio mode and share its store. The untrusted account's Modify access to
+Both ForceCommand scripts launch the active daemon in stdio mode and
+ignore the client's requested command. The endpoints share the same
+store. The untrusted account's Modify access to
 the store, state and logs is a limitation of the fork's stdio proof of
 concept. Both accounts require the agent key. The Defender exclusion
 covers `C:\ProgramData\nix`, including the dedicated build directory.
@@ -161,6 +163,30 @@ the full key type and public key data from WinRM.
 Once the owner applies this configuration, use
 `nix build .#checks.x86_64-windows.daemon-version`. The Linux daemon then
 dispatches the build and brings the result back to its own store.
+
+### Connection overhead
+
+On the shared VM, three warm trivial builds through the Linux daemon
+took 6.7–7.6 seconds after removing the PowerShell version guard, down
+from 10.6–10.9 seconds. The hook took 2.3–2.8 seconds from connecting
+to copying dependencies, down from 5.0–5.9 seconds.
+
+On the trusted endpoint, the time from SSH exec acknowledgement to the
+first Nix greeting was 2.01–2.17 seconds. Guest probes as `vagrant`
+reached the greeting in 65–155 ms with the executable and 110–145 ms
+with the batch script. A separate non-interactive PowerShell startup
+took 2.00–2.80 seconds as `vagrant`. These measurements point to the
+OpenSSH session's PowerShell startup as the main remaining cost, with
+session and profile overhead still included in the live measurement.
+
+The VM's OpenSSH 8.0 [runs external commands through its configured shell](https://github.com/PowerShell/openssh-portable/blob/1137942918204a72af0b5f1fc2a96a2cfdccc26c/contrib/win32/win32compat/w32-doexec.c#L285-L350).
+Its `DefaultShell` is PowerShell, so pointing `ForceCommand` at the
+executable would still start PowerShell. A separate VM test with
+`DefaultShell=cmd.exe` should verify interactive SSH and adapt the
+deployer's bare PowerShell release query to an explicit PowerShell
+invocation. Host-side SSH multiplexing could save transport and
+authentication time, while each channel would still start a shell and
+daemon.
 
 ## Windows native startup regression probe
 

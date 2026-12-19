@@ -2769,7 +2769,7 @@
           type = "app";
           program = lib.getExe ((pkgsFor system).writeShellApplication {
             name = "windows-vm-deploy";
-            runtimeInputs = with pkgsFor system; [ openssh gnutar coreutils ];
+            runtimeInputs = with pkgsFor system; [ openssh gnutar coreutils jq ];
             text = ''
               export CYDO_WINDOWS_NIX_FLAKE=${self}
               export CYDO_WINDOWS_PROVISIONING=${./docs/windows-vm-setup}
