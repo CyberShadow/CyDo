@@ -1813,7 +1813,7 @@ class HistoryEventPipeline
 			string[string] vars;
 			foreach (key, value; part.vars)
 				vars[key] = value;
-			ev.meta ~= CydoMeta(part.label, vars, part.bodyVar, part.bodyMarkdown, part.severity);
+			ev.meta ~= CydoMeta(part.label, vars, part.bodyVar, part.bodyMarkdown, part.severity, part.text);
 		}
 		auto userEvent = toJson(ev);
 		auto envelope = UnconfirmedUserEventEnvelope(tid, JSONFragment(userEvent), nonce, browserNonce, nativeUuid, agentAcked);

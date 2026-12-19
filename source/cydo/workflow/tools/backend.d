@@ -3231,7 +3231,7 @@ public:
 			settleDelivery = deliveryAttempt(tid, drained, target, td.mailboxTerminalGeneration);
 			ContentBlock[] blocks;
 			string[] nonces;
-			CydoMeta[] firstMeta;
+			CydoMeta[] metas;
 			int[] questionAskers;
 			foreach (event; drained)
 			{
@@ -3268,7 +3268,7 @@ public:
 					catch (Exception e)
 						return resolve(SubmissionOutcome(e));
 					meta = host_.buildKnownSystemMessageMeta(kind, subject,
-						["message": q.text], "message");
+						body.length ? ["message": q.text] : null, body.length ? "message" : null);
 					nonce = (followUp ? "follow-up:" : "question:")
 						~ q.qid.to!string;
 					claim.bindQuestionDelivery();
@@ -3296,13 +3296,15 @@ public:
 						questions_[event.qid].askerTid, event.qid, body)
 					: wrapKnownSystemMessage(host_.systemKeyword(), kind, body, subject);
 				blocks ~= ContentBlock("text", wrapped);
-				if (firstMeta.length == 0) firstMeta = [meta];
+				if (drained.length > 1)
+					meta.text = wrapped;
+				metas ~= meta;
 				nonces ~= nonce;
 			}
 			foreach (askerTid; questionAskers)
 				host_.broadcastFocusHint(askerTid, tid);
 			return host_.sendPreparedKnownSystemMessage(tid, target, claim, blocks,
-				firstMeta, nonces.join(";"), (TaskData*) { settleDelivery(true); });
+				metas, nonces.join(";"), (TaskData*) { settleDelivery(true); });
 		}).then((SubmissionOutcome outcome) {
 			if (outcome.rejection !is null && !outcome.cancelled)
 				deliveryFailed(outcome.rejection);
@@ -7004,6 +7006,14 @@ unittest
 
 	// Idle pump sends held question and batch in one accepted message.
 	{
+		import cydo.protocol : ItemStartedEvent;
+		import cydo.protocol.user_event : UserEventInput;
+		import cydo.workflow.system_message_normalizer : SystemMessageNormalizer, SystemMessageNormalizerHost;
+
+		auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+			systemKeyword: () => "SYSTEM",
+			projectPathForTask: (int tid) => "",
+			loadTemplateText: (string path, string project) => "{{ message }}"));
 		auto batchScratch = TestDir("bi");
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[3] = TaskData(3, "local", f.projectPath);
@@ -7011,6 +7021,21 @@ unittest
 		f.tasks[3].firstSubmissionAccepted = true;
 		f.tasks[1].observeTurn();
 		auto b = f.makeBackend();
+		b.host_.buildKnownSystemMessageMeta = &normalizer.buildKnownSystemMessageMeta;
+		auto send = b.host_.sendPreparedKnownSystemMessage;
+		b.host_.sendPreparedKnownSystemMessage =
+			(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
+				const(CydoMeta)[] metas, string nonce, void delegate(TaskData*) commit) {
+				assert(metas.length == 2 && blocks.length == 2);
+				assert(metas[0].label == "Question from task" && metas[1].label == "Sub-task results");
+				assert(metas[0].vars["message"] == "held question");
+				foreach (index, ref meta; metas)
+					assert(meta.text == blocks[index].text);
+				auto event = ItemStartedEvent(item_type: "user_message", content: blocks.dup);
+				auto input = jsonParse!UserEventInput(toJson(event));
+				assert(normalizer.replayMetaJson(input, tid) == toJson(metas));
+				return send(tid, target, claim, blocks, metas, nonce, commit);
+			};
 		b.handleAsk("3", new RecordingEnricher, "held question", 1, new ToolCallCancellation).ignoreResult();
 		drainNextTicks();
 

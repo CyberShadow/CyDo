@@ -1,5 +1,4 @@
 import {
-  imageSegment,
   markdownSegments,
   messageInset,
   plainSegments,
@@ -11,7 +10,7 @@ import {
 } from "../messageHeight";
 import { usePaneHold } from "../mountedPanes";
 import { historyBoundaryOf, nativeUuidAmbiguousOf } from "../historyBoundary";
-import { Fragment, type RefObject } from "preact";
+import { Fragment, type ComponentChildren, type RefObject } from "preact";
 import { TaskLink } from "./TaskLink";
 import { ExtraFields } from "./ExtraFields";
 import { memo } from "preact/compat";
@@ -24,7 +23,12 @@ import {
   useMemo,
   useCallback,
 } from "preact/hooks";
-import type { DisplayMessage, ItemEnrichment, UndoPending } from "../types";
+import type {
+  CydoMeta,
+  DisplayMessage,
+  ItemEnrichment,
+  UndoPending,
+} from "../types";
 import type { SubtaskEnd } from "../subtaskResultParent";
 import type {
   AgnosticEvent,
@@ -50,7 +54,11 @@ import { encodeLinkLabelText } from "./MdastRenderer";
 import { encodeMarkdownDestination } from "../lib/markdownSerialization";
 import { TaskDiagnosticView } from "./TaskDiagnosticView";
 import { ReplacementEventsContext, SourceView } from "./SourceView";
-import { selectSystemUserMessageDisplay } from "../systemUserMessageDisplay";
+import {
+  selectSystemUserMessageDisplay,
+  systemUserMessageHeight,
+  type SystemPartDisplay,
+} from "../systemUserMessageDisplay";
 import { StatusBand } from "./StatusBand";
 import { UndoMenu, type UndoSelection } from "./UndoMenu";
 import editIcon from "../icons/edit.svg?raw";
@@ -426,24 +434,19 @@ function CompactBoundaryMessageView({ message }: { message: DisplayMessage }) {
 }
 
 function SystemUserMessage({ message }: { message: DisplayMessage }) {
-  const meta = message.cydoMetas![0]!;
-  // Messages without vars (nudges) start collapsed; messages with vars show them by default.
-  const [showFull, setShowFull] = useState(false);
+  const metas = message.cydoMetas!;
+  const { displays, height, imageBlocks } = useMemo(() => {
+    const displays = metas.map(selectSystemUserMessageDisplay);
+    // Session-start attachments stay alongside the rendered prompt.
+    const imageBlocks = message.content.filter(
+      (b): b is { type: "image"; data: string; media_type: string } =>
+        b.type === "image" &&
+        typeof (b as Record<string, unknown>).data === "string",
+    );
+    const height = systemUserMessageHeight(displays, imageBlocks);
+    return { displays, height, imageBlocks };
+  }, [message.content, metas]);
 
-  const text = message.content
-    .filter((b): b is { type: "text"; text: string } => b.type === "text")
-    .map((b) => b.text)
-    .join("\n");
-
-  // Attachments survive the session-start framing (the backend keeps image
-  // blocks beside the rendered prompt), so they must survive its rendering
-  // too; the optimistic plain user message showed them, and losing them on
-  // replay looked like the attachment vanished.
-  const imageBlocks = message.content.filter(
-    (b): b is { type: "image"; data: string; media_type: string } =>
-      b.type === "image" &&
-      typeof (b as Record<string, unknown>).data === "string",
-  );
   const images = imageBlocks.length > 0 && (
     <div class="user-images">
       {imageBlocks.map((img, i) => (
@@ -452,33 +455,76 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
     </div>
   );
 
-  const display = useMemo(() => selectSystemUserMessageDisplay(meta), [meta]);
-  const height = useMemo<HeightModel | undefined>(() => {
-    if (!display) return undefined;
-    const { body, otherVars } = display;
-    const segments: Segment[] = [{ kind: "fixed", px: 48 }];
-    if (imageBlocks.length) segments.push({ kind: "fixed", px: 8 });
-    for (const image of imageBlocks) {
-      segments.push(imageSegment(image), { kind: "fixed", px: 4 });
-    }
-    if (body) {
-      segments.push(
-        ...(body.markdown
-          ? markdownSegments(body.text, proseStyle, "chat")
-          : plainSegments(body.text, userTextStyle)),
-      );
-    }
-    for (const [label, value] of otherVars)
-      segments.push(...plainSegments(`${label}: ${value}`, userTextStyle));
-    return { inset: userMessageInset, segments };
-  }, [display, message]);
+  if (metas.length === 1) {
+    const text = message.content
+      .filter((b): b is { type: "text"; text: string } => b.type === "text")
+      .map((b) => b.text)
+      .join("\n");
+    return (
+      <SystemMessagePart
+        meta={metas[0]!}
+        display={displays[0]!}
+        text={text}
+        pending={message.pending}
+        images={images}
+        height={height}
+      />
+    );
+  }
+
+  return (
+    <MessageBox
+      height={height}
+      class={`user-message multipart-user-message${message.pending ? " pending" : ""}`}
+    >
+      {images}
+      <div class="user-content-items">
+        {metas.map((meta, index) => {
+          if (meta.text === undefined)
+            throw new Error("Missing text for a bundled system message");
+          return (
+            <SystemMessagePart
+              key={index}
+              meta={meta}
+              display={displays[index]!}
+              text={meta.text}
+              pending={message.pending}
+              multipart
+            />
+          );
+        })}
+      </div>
+    </MessageBox>
+  );
+}
+
+function SystemMessagePart({
+  meta,
+  display,
+  text,
+  pending,
+  multipart,
+  images,
+  height,
+}: {
+  meta: CydoMeta;
+  display: SystemPartDisplay;
+  text: string;
+  pending?: boolean;
+  multipart?: boolean;
+  images?: ComponentChildren;
+  height?: HeightModel;
+}) {
+  const [showFull, setShowFull] = useState(false);
+  const pendingClass = pending ? " pending" : "";
+  const severityClass = meta.severity === "error" ? " severity-error" : "";
 
   if (!display) {
     // Nudge-style: collapsed divider or expanded full text
     if (!showFull) {
       return (
         <div
-          class={`result-divider system-user-message${meta.severity === "error" ? " severity-error" : ""}${message.pending ? " pending" : ""}`}
+          class={`result-divider system-user-message${severityClass}${pendingClass}`}
           onClick={() => {
             setShowFull(true);
           }}
@@ -509,7 +555,7 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
     }
     return (
       <div
-        class={`message user-message system-user-expanded${message.pending ? " pending" : ""}`}
+        class={`${multipart ? "user-content-item system-user-message" : "message user-message"} system-user-expanded${pendingClass}`}
         onClick={() => {
           setShowFull(false);
         }}
@@ -525,11 +571,8 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
   // Keep "user-message" class for backward compatibility with existing selectors.
   const { body, otherVars } = display;
 
-  return (
-    <MessageBox
-      height={height}
-      class={`user-message system-user-message${meta.severity === "error" ? " severity-error" : ""}${message.pending ? " pending" : ""}`}
-    >
+  const children = (
+    <>
       <div class="system-user-header">
         <svg
           class="cydo-tool-logo"
@@ -580,6 +623,14 @@ function SystemUserMessage({ message }: { message: DisplayMessage }) {
         <summary>Full message</summary>
         <CodePre copyText={text}>{text}</CodePre>
       </details>
+    </>
+  );
+  const classes = `system-user-message${severityClass}${pendingClass}`;
+  return multipart ? (
+    <div class={`user-content-item ${classes}`}>{children}</div>
+  ) : (
+    <MessageBox class={`user-message ${classes}`} height={height}>
+      {children}
     </MessageBox>
   );
 }

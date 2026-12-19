@@ -3243,3 +3243,108 @@ it("shares one nesting evaluation across two mounted lists", async () => {
   expect(evaluations() - beforeCompletion).toBe(1);
   expect(timelineGroupingCalls.count - groupsBeforeCompletion).toBe(1);
 });
+describe("bundled system messages", () => {
+  const first = {
+    label: "First question",
+    text: "[SYSTEM: First]\n\nFirst body\n\n[/SYSTEM]",
+    vars: { message: "First body" },
+    bodyVar: "message",
+  };
+  const second = {
+    label: "Second question",
+    text: "[SYSTEM: Second]\n\nSecond body\n\n[/SYSTEM]",
+    vars: { message: "Second body" },
+    bodyVar: "message",
+  };
+  const result = {
+    label: "Sub-task results",
+    text: "[SYSTEM: Sub-task results]\n\nResults body\n\n[/SYSTEM]",
+  };
+  function bundle(metas: DisplayMessage["cydoMetas"]) {
+    return (
+      <MessageListWithTaskLinks
+        taskTid={1}
+        messages={[
+          {
+            id: "bundled-system",
+            type: "user",
+            uuid: "bundled-uuid",
+            rawSource: { type: "user" },
+            content: [{ type: "text", text: "Flattened text" }],
+            cydoMetas: metas,
+          },
+        ]}
+        blocks={new Map()}
+        replacementEvents={new Map()}
+        isProcessing={false}
+        bandStatus=""
+        onFork={() => {}}
+      />
+    );
+  }
+
+  it("renders two independent template boxes with one row and action owner", () => {
+    const html = renderToString(bundle([first, second]));
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    expect(doc.querySelectorAll(".message-wrapper")).toHaveLength(1);
+    expect(doc.querySelectorAll(".message-actions")).toHaveLength(1);
+    expect(doc.querySelectorAll(".view-source-btn")).toHaveLength(1);
+    expect(
+      doc.querySelectorAll(".message.user-message.multipart-user-message"),
+    ).toHaveLength(1);
+    const parts = doc.querySelectorAll(
+      ".user-content-items > .user-content-item.system-user-message",
+    );
+    expect(parts).toHaveLength(2);
+    for (const [index, meta] of [first, second].entries()) {
+      const part = parts[index]!;
+      expect(part.querySelector(".system-user-header")?.textContent).toBe(
+        meta.label,
+      );
+      expect(
+        part.querySelector(".system-user-body .user-text")?.textContent,
+      ).toBe(meta.vars.message);
+      expect(part.querySelector("details summary")?.textContent).toBe(
+        "Full message",
+      );
+      expect(part.querySelector("details pre")?.textContent).toBe(meta.text);
+    }
+  });
+
+  it("expands the label-only part independently", async () => {
+    stubResizeObserver();
+    const root = roots.create();
+    roots.render(bundle([first, result]), root);
+    const grid = root.querySelector(".user-content-items")!;
+    expect(
+      grid.querySelector(".result-divider.system-user-message")?.textContent,
+    ).toBe(result.label);
+    await act(() => {
+      grid.querySelector<HTMLElement>(".result-divider")!.click();
+    });
+    expect(grid.querySelector(".system-user-expanded pre")?.textContent).toBe(
+      result.text,
+    );
+    expect(
+      grid.querySelector(".system-user-body .user-text")?.textContent,
+    ).toBe(first.vars.message);
+    expect(grid.querySelector("details")?.open).toBe(false);
+  });
+
+  it("uses the standalone template box and content text for a single part", () => {
+    const html = renderToString(bundle([first]));
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    expect(
+      doc.querySelector(
+        ".message-wrapper > .message.user-message.system-user-message details pre",
+      )?.textContent,
+    ).toBe("Flattened text");
+    expect(doc.querySelector(".user-content-items")).toBeNull();
+  });
+
+  it("requires framed text on every bundled part", () => {
+    expect(() =>
+      renderToString(bundle([first, { label: second.label }])),
+    ).toThrow("Missing text for a bundled system message");
+  });
+});

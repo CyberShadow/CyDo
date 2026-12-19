@@ -1,5 +1,7 @@
 module cydo.workflow.history.user_message_origin;
 
+import std.algorithm : map;
+import std.array : join;
 import std.typecons : Nullable;
 
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial;
@@ -7,7 +9,7 @@ version (unittest) import cydo.foundation.json : toJson;
 
 import cydo.foundation.system.framing : ParsedSystemFraming, tryExtractSubject, tryParseSystemFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
-	KnownSystemMessageMatch, knownSystemMessageLabelKind, tryKnownSystemMessageMatch;
+	KnownSystemMessageMatch, knownSystemMessageLabelKind, splitMailboxSystemMessages, tryKnownSystemMessageMatch;
 import cydo.protocol : translatedEventAs;
 import cydo.protocol.user_event : MessageTextFields, messageText;
 
@@ -78,13 +80,17 @@ UserMessageOrigin classifyUserMessageOrigin(Head)(const ref Head head, string sy
 
 	if (head.meta.json !is null && head.meta.json != "null")
 	{
-		auto meta = translatedEventAs!(Meta[])(head.meta.json)[0];
+		auto metas = translatedEventAs!(Meta[])(head.meta.json);
+		auto meta = metas[0];
 		auto kind = knownSystemMessageLabelKind(meta.label);
-		auto origin = UserMessageOrigin(Kind.cydoSystem, kind, label: meta.label, hasEvidence: true);
+		auto origin = UserMessageOrigin(Kind.cydoSystem, kind,
+			label: meta.label, hasEvidence: true);
 		if ((kind == KnownSystemMessageKind.sessionStart || kind == KnownSystemMessageKind.questionFromTask
 			|| kind == KnownSystemMessageKind.subTaskResults) && !meta.bodyVar.isNull)
 			if (auto body = meta.bodyVar.get in meta.vars)
 				origin.body = *body;
+		if (metas.length > 1)
+			origin.label ~= ", " ~ metas[1 .. $].map!(part => part.label).join(", ");
 		return origin;
 	}
 
@@ -103,12 +109,29 @@ UserMessageOrigin classifyUserMessageOrigin(Head)(const ref Head head, string sy
 		}
 	if (framingKeyword.length)
 	{
-		auto origin = UserMessageOrigin(Kind.cydoSystem, Nullable!KnownSystemMessageKind(match.kind),
-			label: match.label, hasEvidence: synthetic || !head.native_origin.isNull);
+		auto parts = splitMailboxSystemMessages(framingKeyword, text);
 		ParsedSystemFraming framing;
-		if ((match.kind == KnownSystemMessageKind.questionFromTask || match.kind == KnownSystemMessageKind.subTaskResults)
-			&& tryParseSystemFraming(framingKeyword, text, framing))
+		tryParseSystemFraming(framingKeyword, parts is null ? text : parts[0], framing);
+		auto origin = UserMessageOrigin(Kind.cydoSystem, Nullable!KnownSystemMessageKind(match.kind),
+			label: match.label,
+			hasEvidence: synthetic || !head.native_origin.isNull);
+		if (match.kind == KnownSystemMessageKind.questionFromTask || match.kind == KnownSystemMessageKind.subTaskResults)
 			origin.body = framing.body;
+
+		if (parts !is null)
+		{
+			string[] labels = [origin.label];
+			foreach (part; parts[1 .. $])
+			{
+				string partSubject;
+				KnownSystemMessageMatch partMatch;
+				auto recognized = tryExtractSubject(framingKeyword, part, partSubject) &&
+					tryKnownSystemMessageMatch(partSubject, partMatch);
+				assert(recognized);
+				labels ~= partMatch.label;
+			}
+			origin.label = labels.join(", ");
+		}
 		return origin;
 	}
 	if (synthetic)
@@ -249,4 +272,97 @@ unittest
 
 	head.text = JSONFragment.init;
 	assert(classifyUserMessageOrigin(head, "CYDO").kind == UserMessageOrigin.Kind.synthetic);
+}
+
+@("User origin combines the labels of mailbox deliveries")
+unittest
+{
+	import cydo.foundation.system.framing : wrapSystemMessage;
+
+	auto text = wrapSystemMessage("SYSTEM", "Question from task 42 (qid=7)", "Should I retry?")
+		~ wrapSystemMessage("SYSTEM", "Sub-task results", "Build passed.");
+	auto head = UserMessageOriginHead(text: JSONFragment(toJson(text)));
+	foreach (meta; [null, `[{"label":"Question from task","bodyVar":"message","vars":{"message":"Should I retry?"}},{"label":"Sub-task results"}]`])
+	{
+		head.meta = JSONFragment(meta);
+		auto origin = classifyUserMessageOrigin(head, "SYSTEM");
+		assert(origin.kind == UserMessageOrigin.Kind.cydoSystem);
+		assert(origin.systemKind == KnownSystemMessageKind.questionFromTask);
+		assert(origin.body == "Should I retry?");
+		assert(origin.label == "Question from task, Sub-task results");
+	}
+}
+
+@("Mailbox bundle origin preserves the first delivery kind and body")
+unittest
+{
+	import std.file : readText;
+
+	import cydo.domain.task_types.definition : substituteVars;
+	import cydo.foundation.system.known_messages : followUpFromParentSubject, questionFromTaskSubject,
+		wrapKnownSystemMessage;
+	import cydo.foundation.testing : repositoryTestPath;
+	import cydo.protocol : AnswerResult, ContentBlock, CydoMeta;
+	import cydo.workflow.system_message_normalizer : SystemMessageNormalizer, SystemMessageNormalizerHost;
+
+	alias Kind = KnownSystemMessageKind;
+	enum keyword = "SYSTEM";
+	enum question = "Should I retry?";
+	enum answerSubject = "Answer to your question 3";
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
+
+	struct Delivery
+	{
+		Kind kind;
+		ContentBlock block;
+		CydoMeta meta;
+	}
+
+	Delivery delivery(Kind kind, string subject, string body,
+		string[string] vars = null, string bodyVar = null)
+	{
+		auto wrapped = wrapKnownSystemMessage(keyword, kind, body, subject);
+		return Delivery(kind, ContentBlock("text", wrapped),
+			normalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar));
+	}
+
+	auto followUpVars = ["message": "Please continue.", "qid": "2"];
+	auto questionVars = ["message": question, "qid": "3"];
+	auto deliveries = [
+		delivery(Kind.followUpFromParent, followUpFromParentSubject(2),
+			substituteVars(readText(repositoryTestPath("defs/prompts/follow_up_from_parent.md")), followUpVars),
+			["message": followUpVars["message"]], "message"),
+		delivery(Kind.questionFromTask, questionFromTaskSubject(7, 3),
+			substituteVars(readText(repositoryTestPath("defs/prompts/question_from_task.md")), questionVars),
+			["message": question], "message"),
+		delivery(Kind.subTaskResults, answerSubject,
+			answerSubject ~ "\n" ~ toJson(AnswerResult("answered", 8, 3, null, "Please retry.", null))),
+	];
+
+	foreach (index, first; deliveries)
+	{
+		auto next = deliveries[(index + 1) % deliveries.length];
+		auto single = UserMessageOriginHead(content: JSONFragment(toJson([first.block])));
+		auto bundle = UserMessageOriginHead(content: JSONFragment(toJson([first.block, next.block])));
+
+		void assertFirstOrigin()
+		{
+			auto standalone = classifyUserMessageOrigin(single, keyword);
+			auto bundled = classifyUserMessageOrigin(bundle, keyword);
+			assert(standalone.kind == UserMessageOrigin.Kind.cydoSystem, first.meta.label);
+			assert(standalone.systemKind == first.kind, first.meta.label);
+			assert(bundled.kind == standalone.kind, first.meta.label);
+			assert(bundled.systemKind == standalone.systemKind, first.meta.label);
+			assert(bundled.body == standalone.body, first.meta.label);
+			assert(bundled.label != standalone.label, first.meta.label);
+		}
+
+		assertFirstOrigin();
+
+		single.meta = JSONFragment(toJson([first.meta]));
+		first.meta.text = first.block.text;
+		next.meta.text = next.block.text;
+		bundle.meta = JSONFragment(toJson([first.meta, next.meta]));
+		assertFirstOrigin();
+	}
 }

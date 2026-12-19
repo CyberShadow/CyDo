@@ -1490,6 +1490,7 @@ button.task-bar-title {
 
 .user-content-items {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
 }
 

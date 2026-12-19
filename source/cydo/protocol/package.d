@@ -1157,6 +1157,8 @@ struct CydoMeta
 	@JSONOptional string bodyVar;
 	@JSONOptional bool bodyMarkdown;
 	@JSONOptional CydoMetaSeverity severity;
+	@WireSemantics("Framed text of this system message. Present only when the user message carries more than one.")
+	@JSONOptional string text;
 }
 
 @WireSemantics("Introduces a content item.")
@@ -1203,7 +1205,7 @@ struct ItemStartedEvent
 	@WireSemantics(`The outbox item ID that produced this user row. Older history can carry a legacy browser submission ID.`)
 	@JSONOptional string browser_nonce;
 	@JSONOptional JSONFragment extras;
-	@WireSemantics("CyDo system-message metadata: one entry per CyDo system message in the user message, in text order.")
+	@WireSemantics("CyDo system-message metadata: one entry per CyDo system message in the user message, in text order. Several entries occur only when CyDo delivers queued task events together; each entry then carries text.")
 	@JSONOptional CydoMeta[] meta;
 }
 

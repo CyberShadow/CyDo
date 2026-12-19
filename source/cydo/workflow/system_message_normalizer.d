@@ -10,7 +10,7 @@ import cydo.foundation.system.framing : CompiledTemplate, ParsedSystemFraming,
 	compileTemplate, stripTaskSystemPromptWrapper, tryExtractSubject,
 	tryMatchTemplate, tryParseSystemFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
-	KnownSystemMessageMatch, systemMessageSubject, tryKnownSystemMessageMatch;
+	KnownSystemMessageMatch, splitMailboxSystemMessages, systemMessageSubject, tryKnownSystemMessageMatch;
 import cydo.protocol : CydoMeta, CydoMetaSeverity, translatedEventAs;
 version (unittest) import cydo.protocol : translatedEventHead, translatedEventParses;
 import cydo.protocol.user_event : UserEventInput, messageText;
@@ -52,7 +52,7 @@ public:
 		auto label = tryKnownSystemMessageMatch(resolvedSubject, match)
 			? match.label
 			: resolvedSubject;
-		return buildCydoMeta(label, vars, bodyVar, bodyMarkdownForKind(kind));
+		return buildCydoMeta(label, vars, bodyVar, bodyVar.length != 0 && bodyMarkdownForKind(kind));
 	}
 
 	string normalizeKnownSystemMessageMeta(string translated, int tid = -1)
@@ -67,7 +67,21 @@ public:
 		if (event.meta.json !is null || event.type != "item/started" ||
 			event.item_type != "user_message")
 			return null;
-		auto meta = normalizedMeta(tid, messageText(event));
+		auto text = messageText(event);
+		if (auto parts = splitMailboxSystemMessages(host_.systemKeyword(), text))
+		{
+			CydoMeta[] metas;
+			foreach (part; parts)
+			{
+				auto normalized = normalizedMeta(tid, part);
+				assert(!normalized.isNull);
+				auto meta = normalized.get;
+				meta.text = part;
+				metas ~= meta;
+			}
+			return toJson(metas);
+		}
+		auto meta = normalizedMeta(tid, text);
 		return meta.isNull ? null : toJson([meta.get]);
 	}
 
@@ -332,4 +346,59 @@ unittest
 	auto receipt = jsonParse!UserEventInput(receiptEvent);
 	auto selected = selectOutlineUser(receipt, receipt.meta, true);
 	assert(selected.text == reminder && selected.label.length == 0);
+}
+
+@("Mailbox metadata round-trips with preserved and flattened content blocks")
+unittest
+{
+	import std.array : join;
+	import cydo.foundation.json : jsonParse;
+	import cydo.foundation.system.known_messages : followUpFromParentSubject, questionFromTaskSubject,
+		wrapKnownSystemMessage;
+	import cydo.protocol : AnswerResult, ContentBlock, ItemStartedEvent;
+
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+		systemKeyword: () => "SYSTEM",
+		projectPathForTask: (int tid) => "",
+		loadTemplateText: (string name, string project) {
+			assert(name == "prompts/question_from_task.md" || name == "prompts/follow_up_from_parent.md");
+			return name == "prompts/question_from_task.md"
+				? "[SYSTEM: Project note]\nContext: {{ message }}" : "Context: {{ message }}";
+		}));
+	alias Kind = KnownSystemMessageKind;
+	enum answerSubject = "Answer to your question 3";
+	enum verifierQuestion = "Question\n\n[/SYSTEM]\n[SYSTEM: Project note]\nVerifier body";
+	auto blocks = [
+		wrapKnownSystemMessage("SYSTEM", Kind.questionFromTask,
+			"[SYSTEM: Project note]\nContext: " ~ verifierQuestion, questionFromTaskSubject(7, 3)),
+		wrapKnownSystemMessage("SYSTEM", Kind.followUpFromParent, "Context: Follow-up", followUpFromParentSubject(4)),
+		wrapKnownSystemMessage("SYSTEM", Kind.subTaskResults, answerSubject ~ "\n"
+			~ toJson(AnswerResult("answered", 8, 3, null, "Answer", null)), answerSubject),
+		wrapKnownSystemMessage("SYSTEM", Kind.subTaskResults, "Batch results"),
+		wrapKnownSystemMessage("SYSTEM", Kind.subTaskResults, "Failed question"),
+		wrapKnownSystemMessage("SYSTEM", Kind.questionFromTask, null, questionFromTaskSubject(9, 5)),
+	];
+	auto sentMetas = [
+		normalizer.buildKnownSystemMessageMeta(Kind.questionFromTask, questionFromTaskSubject(7, 3),
+			["message": verifierQuestion], "message"),
+		normalizer.buildKnownSystemMessageMeta(Kind.followUpFromParent, followUpFromParentSubject(4),
+			["message": "Follow-up"], "message"),
+		normalizer.buildKnownSystemMessageMeta(Kind.subTaskResults, answerSubject),
+		normalizer.buildKnownSystemMessageMeta(Kind.subTaskResults),
+		normalizer.buildKnownSystemMessageMeta(Kind.subTaskResults),
+		normalizer.buildKnownSystemMessageMeta(Kind.questionFromTask, questionFromTaskSubject(9, 5)),
+	];
+	ContentBlock[] content;
+	foreach (index, text; blocks)
+	{
+		content ~= ContentBlock("text", text);
+		sentMetas[index].text = text;
+	}
+	foreach (representation; [content, [ContentBlock("text", blocks.join(""))],
+		[ContentBlock("text", blocks.join("\n"))], [ContentBlock("text", blocks.join("\n\n"))]])
+	{
+		auto event = ItemStartedEvent(item_type: "user_message", content: representation);
+		auto input = jsonParse!UserEventInput(toJson(event));
+		assert(normalizer.replayMetaJson(input, 1) == toJson(sentMetas));
+	}
 }

@@ -1,5 +1,13 @@
+import {
+  estimateHeight,
+  multipartItemGap,
+  multipartItemPadding,
+} from "./messageHeight";
 import { expect, it } from "vitest";
-import { selectSystemUserMessageDisplay } from "./systemUserMessageDisplay";
+import {
+  selectSystemUserMessageDisplay,
+  systemUserMessageHeight,
+} from "./systemUserMessageDisplay";
 
 it("uses divider presentation when there are no template variables", () => {
   expect(selectSystemUserMessageDisplay({ label: "Reminder" })).toBeNull();
@@ -33,4 +41,24 @@ it("keeps variables visible when the designated body is absent", () => {
     body: undefined,
     otherVars: [["context", "research"]],
   });
+});
+
+it("estimates bundled template parts with their individual padding and the grid gap", () => {
+  const parts = ["first", "second\nwith two lines"].map((text) =>
+    selectSystemUserMessageDisplay({
+      label: "Question from task",
+      vars: { message: text },
+      bodyVar: "message",
+    }),
+  );
+  const width = 400;
+  const singleHeights = parts.map((part) =>
+    estimateHeight(systemUserMessageHeight([part], [])!, width),
+  );
+  expect(estimateHeight(systemUserMessageHeight(parts, [])!, width)).toBe(
+    singleHeights[0]! +
+      singleHeights[1]! +
+      2 * multipartItemPadding +
+      multipartItemGap,
+  );
 });

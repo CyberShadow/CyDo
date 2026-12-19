@@ -332,7 +332,7 @@ export class HarnessClient {
         (message) =>
           message.type === "user" &&
           message.cydoMetas &&
-          (message.cydoMetas[0]!.label.includes(text) ||
+          (message.cydoMetas.some((part) => part.label.includes(text)) ||
             canonicalUserTextFromDisplayMessage(message).includes(text)),
       ) ?? []
     );

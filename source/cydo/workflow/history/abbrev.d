@@ -1640,7 +1640,8 @@ unittest
 		user("Review the build"),
 		user(wrapSystemMessage("SYSTEM", "Mode switch: oversee -> back", "hidden mode body")),
 		user("<task-notification>hidden native body</task-notification>", `,"native_origin":"task-notification"`),
-		user(wrapSystemMessage("SYSTEM", "Question from task 42 (qid=7)", "Should I retry?")),
+		user(wrapSystemMessage("SYSTEM", "Question from task 42 (qid=7)", "Should I retry?")
+			~ wrapSystemMessage("SYSTEM", "Sub-task results", "Build passed.")),
 		user("result wrapper", `,"meta":[{"label":"Sub-task results","bodyVar":"results","vars":{"results":"Build passed."}}]`),
 	];
 	auto context = buildSuggestionContext(history, ContextLimits(maxTurns: 5)).conversation;
@@ -1648,7 +1649,7 @@ unittest
 	assert(!context.canFind("USER: [") && !context.canFind("USER: <")
 		&& !context.canFind("USER: result wrapper"), context);
 	assert(!context.canFind("hidden mode body") && !context.canFind("hidden native body"), context);
-	foreach (label; ["Mode switch: back", "task-notification", "Question from task", "Sub-task results"])
+	foreach (label; ["Mode switch: back", "task-notification", "Question from task, Sub-task results", "Sub-task results"])
 		assert(context.canFind("SYSTEM (" ~ label ~ ")"), context);
 	foreach (body; ["Should I retry?", "Build passed."])
 		assert(!context.canFind(body), context);

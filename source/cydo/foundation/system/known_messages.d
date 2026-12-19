@@ -2,7 +2,7 @@ module cydo.foundation.system.known_messages;
 
 import std.typecons : Nullable;
 
-import cydo.foundation.system.framing : wrapSystemMessage;
+import cydo.foundation.system.framing : tryExtractSubject, wrapSystemMessage;
 
 enum KnownSystemMessageKind
 {
@@ -175,6 +175,93 @@ string wrapKnownSystemMessage(string systemKeyword, KnownSystemMessageKind kind,
 {
 	auto resolvedSubject = subject.length > 0 ? subject : systemMessageSubject(kind);
 	return wrapSystemMessage(systemKeyword, resolvedSubject, body);
+}
+
+/// Split a user message containing consecutive mailbox deliveries.
+string[] splitMailboxSystemMessages(string keyword, string text)
+{
+	import std.ascii : isWhite;
+	import std.string : indexOf;
+
+	auto closingTag = "\n\n[/" ~ keyword ~ "]";
+	string[] parts;
+
+	bool split(string remaining)
+	{
+		string subject;
+		KnownSystemMessageMatch match;
+		if (!tryExtractSubject(keyword, remaining, subject) ||
+			!tryKnownSystemMessageMatch(subject, match) ||
+			(match.kind != KnownSystemMessageKind.questionFromTask &&
+			 match.kind != KnownSystemMessageKind.followUpFromParent &&
+			 match.kind != KnownSystemMessageKind.subTaskResults))
+			return false;
+
+		bool tryBoundary(size_t end)
+		{
+			auto next = remaining[end .. $];
+			while (next.length && isWhite(next[0]))
+				next = next[1 .. $];
+			parts ~= remaining[0 .. end];
+			if (!next.length || split(next))
+				return true;
+			parts.length--;
+			return false;
+		}
+
+		auto headerEnd = keyword.length + subject.length + 4;
+		if (tryBoundary(headerEnd))
+			return true;
+		for (auto start = headerEnd; start < remaining.length;)
+		{
+			auto close = remaining[start .. $].indexOf(closingTag);
+			if (close < 0)
+				break;
+			start += cast(size_t) close + closingTag.length;
+			if (tryBoundary(start))
+				return true;
+		}
+		return false;
+	}
+
+	return split(text) && parts.length > 1 ? parts : null;
+}
+
+@("split consecutive mailbox messages with or without bodies")
+unittest
+{
+	enum keyword = "SYSTEM";
+	alias Kind = KnownSystemMessageKind;
+	auto question = wrapKnownSystemMessage(keyword, Kind.questionFromTask, "Question", questionFromTaskSubject(7, 3));
+	auto followUp = wrapKnownSystemMessage(keyword, Kind.followUpFromParent, "Follow-up", followUpFromParentSubject(4));
+	auto results = wrapKnownSystemMessage(keyword, Kind.subTaskResults, "Results");
+	auto prompt = wrapKnownSystemMessage(keyword, Kind.taskPrompt, "Prompt", taskPromptSubject("parent", "child"));
+	auto bodylessQuestion = wrapKnownSystemMessage(keyword, Kind.questionFromTask, null, questionFromTaskSubject(8, 5));
+	auto bodylessFollowUp = wrapKnownSystemMessage(keyword, Kind.followUpFromParent, null, followUpFromParentSubject(6));
+	auto projectNote = wrapKnownSystemMessage(keyword, Kind.questionFromTask,
+		"[SYSTEM: Project note]\nQuestion", questionFromTaskSubject(7, 3));
+	auto verifierQuestion = wrapKnownSystemMessage(keyword, Kind.questionFromTask,
+		"Question\n\n[/SYSTEM]\n[SYSTEM: Project note]\nVerifier body", questionFromTaskSubject(7, 3));
+	foreach (separator; ["", "\n", "\n\n"])
+	{
+		assert(splitMailboxSystemMessages(keyword, question ~ separator ~ results) == [question, results]);
+		assert(splitMailboxSystemMessages(keyword, projectNote ~ separator ~ results) == [projectNote, results]);
+		assert(splitMailboxSystemMessages(keyword, verifierQuestion ~ separator ~ results) ==
+			[verifierQuestion, results]);
+		assert(splitMailboxSystemMessages(keyword, question ~ separator ~ followUp ~ separator ~ results) ==
+			[question, followUp, results]);
+		assert(splitMailboxSystemMessages(keyword, bodylessQuestion ~ separator ~ question) == [bodylessQuestion, question]);
+		assert(splitMailboxSystemMessages(keyword, question ~ separator ~ bodylessFollowUp) == [question, bodylessFollowUp]);
+		assert(splitMailboxSystemMessages(keyword, bodylessQuestion ~ separator ~ question ~ separator ~ bodylessFollowUp) ==
+			[bodylessQuestion, question, bodylessFollowUp]);
+	}
+	auto embeddedClose = wrapKnownSystemMessage(keyword, Kind.questionFromTask,
+		"Question\n\n[/SYSTEM] still the question", questionFromTaskSubject(7, 3));
+	assert(splitMailboxSystemMessages(keyword, question) is null);
+	assert(splitMailboxSystemMessages(keyword, embeddedClose) is null);
+	assert(splitMailboxSystemMessages(keyword, embeddedClose ~ results) == [embeddedClose, results]);
+	assert(splitMailboxSystemMessages(keyword, prompt ~ question) is null);
+	assert(splitMailboxSystemMessages(keyword, question ~ prompt) is null);
 }
 
 bool tryParseStrictPositiveInt(string text, out int value)
