@@ -7,9 +7,9 @@ import core.time : Duration, MonoTime, msecs;
 import std.file : exists;
 import std.path : baseName, buildPath, dirName;
 
-import ae.sys.inotify : INotify;
 import ae.sys.timing : TimerTask, setTimeout;
 
+import cydo.foundation.platform.watcher : WatchEvents, WatchId;
 import cydo.foundation.testing : TestDir;
 import cydo.runtime.config : configPath;
 import cydo.runtime.config.paths : userTaskTypesPath;
@@ -100,8 +100,8 @@ unittest
 	}
 
 	ConfigWatcher watcher;
-	int[] descriptorsBeforeMove;
-	int movedDescriptor;
+	WatchId[] descriptorsBeforeMove;
+	WatchId movedDescriptor;
 	struct Step
 	{
 		string name;
@@ -130,7 +130,7 @@ unittest
 			{ write(buildPath(projectPack, yamlName), base ~ "edited regular pack\n"); }, "edited regular pack"),
 		Step("move out project pack", [project], { rename(projectPack, stagedPack); }, "shipped", "shipped", {
 			assert(watcher.interest_.length == descriptorsBeforeMove.length);
-			auto wd = watcher.kernel_.add(stagedPack, ConfigWatcher.watchMask);
+			auto wd = watcher.kernel_.add(stagedPack, ConfigWatcher.watchMask, true);
 			scope (exit) watcher.kernel_.remove(wd);
 			assert(wd != movedDescriptor, "The kernel still watches the retired directory");
 		}),
@@ -207,7 +207,7 @@ unittest
 		}, "project recreated", "user recreated"),
 		Step("mark every scope after kernel queue overflow", ["config", "user", project, otherProject, late],
 			{
-				watcher.onEvent(-1, "", INotify.Mask.qOverflow);
+				watcher.onEvent(WatchId.init, "", WatchEvents.overflow);
 				watcher.onBatch();
 			}, "project recreated", "user recreated"),
 	];
@@ -337,7 +337,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 	import cydo.domain.task_types.catalog : TaskTypeCatalog;
 	import cydo.foundation.testing : HangGuard, hangTimeout;
 
-	alias Mask = INotify.Mask;
+	alias Mask = WatchEvents;
 	alias Scope = ConfigWatcher.Scope;
 	alias Kind = ConfigWatcher.Kind;
 	alias Event = ConfigWatcher.WatchEvent;
@@ -355,12 +355,12 @@ version (unittest) private void testWatchAttribution(bool structural)
 	Scope[4] scopes;
 	MonoTime[4] deadlines;
 	ConfigWatcher watcher;
-	int dirWd;
+	WatchId dirWd;
 	WatcherTestLifetime fixture;
 
-	int wd(string directory)
+	WatchId wd(string directory)
 	{
-		auto descriptor = watcher.kernel_.add(directory, ConfigWatcher.watchMask);
+		auto descriptor = watcher.kernel_.add(directory, ConfigWatcher.watchMask, true);
 		assert(descriptor in watcher.interest_, row ~ ": directory was not already watched");
 		return descriptor;
 	}
@@ -402,7 +402,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 		assert(fixture.fd >= 0);
 	}
 
-	void finish(string path, int descriptor, int[] classes)
+	void finish(string path, WatchId descriptor, int[] classes)
 	{
 		fixture.defer({
 			batch([Event(descriptor, baseName(path), Mask.closeWrite)], classes);
@@ -561,7 +561,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 		{
 			run(split ? "chmod while creation grace is pending" : "create and chmod in one batch", {}, {
 				auto create = Event(dirWd, baseName(cfg), Mask.create);
-				auto attrib = Event(dirWd, baseName(cfg), Mask.attrib);
+				auto attrib = Event(dirWd, baseName(cfg), Mask.attributes);
 				void chmodOpenFile()
 				{
 					auto result = fchmod(fixture.fd, octal!640);
@@ -587,12 +587,12 @@ version (unittest) private void testWatchAttribution(bool structural)
 		}
 
 		run("chmod settled config", { write(cfg, content); }, {
-			batch([Event(dirWd, baseName(cfg), Mask.attrib)], [complete], null, true);
+			batch([Event(dirWd, baseName(cfg), Mask.attributes)], [complete], null, true);
 			setAttributes(cfg, octal!600);
 		}, [[content]]);
 
 		run("chmod then delete config in one batch", { write(cfg, content); }, {
-			batch([Event(dirWd, baseName(cfg), Mask.attrib), Event(dirWd, baseName(cfg), Mask.remove)],
+			batch([Event(dirWd, baseName(cfg), Mask.attributes), Event(dirWd, baseName(cfg), Mask.remove)],
 				[incomplete], null, true);
 			setAttributes(cfg, octal!600);
 			remove(cfg);
@@ -605,7 +605,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 		}
 
 		run("truncate and chmod in one batch", { write(cfg, "old"); }, {
-			batch([Event(dirWd, baseName(cfg), Mask.modify), Event(dirWd, baseName(cfg), Mask.attrib)],
+			batch([Event(dirWd, baseName(cfg), Mask.modify), Event(dirWd, baseName(cfg), Mask.attributes)],
 				[incomplete], { finish(cfg, dirWd, [complete]); }, true);
 			truncateConfig();
 			auto result = fchmod(fixture.fd, octal!640);
@@ -745,7 +745,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 			mkdirRecurse(dirName(paths[U]));
 			write(paths[U], "old");
 		}, {
-			batch([Event(wd(userPacks), "p", Mask.movedFrom | Mask.isDir),
+			batch([Event(wd(userPacks), "p", Mask.movedFrom | Mask.isDirectory),
 				Event(wd(dirName(paths[U])), "task-types.yaml", Mask.closeWrite)],
 				[untouched, incomplete]);
 			rename(dirName(paths[U]), away);
@@ -760,7 +760,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 			symlink(away, dirName(paths[P]));
 		}, {
 			auto packsWd = wd(projectPacks);
-			batch([Event(packsWd, "x", Mask.remove), Event(packsWd, "x", Mask.create | Mask.isDir),
+			batch([Event(packsWd, "x", Mask.remove), Event(packsWd, "x", Mask.create | Mask.isDirectory),
 				Event(wd(away), "task-types.yaml", Mask.closeWrite)], [untouched, untouched, incomplete]);
 			remove(dirName(paths[P]));
 			mkdir(dirName(paths[P]));
@@ -770,7 +770,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 	}
 
 	run("D1", {}, {
-		batch([Event(dirWd, "", Mask.ignored)], [incomplete, incomplete], {
+		batch([Event(dirWd, "", Mask.watchEnded)], [incomplete, incomplete], {
 			auto oldWd = dirWd;
 			dirWd = wd(dir);
 			assert(dirWd != oldWd && oldWd !in watcher.interest_);
@@ -783,8 +783,8 @@ version (unittest) private void testWatchAttribution(bool structural)
 		auto previous = wd(projectDir);
 		auto projectWd = wd(project);
 		batch([Event(previous, baseName(projectYaml), Mask.remove),
-			Event(projectWd, ".cydo", Mask.remove | Mask.isDir),
-			Event(projectWd, ".cydo", Mask.create | Mask.isDir)],
+			Event(projectWd, ".cydo", Mask.remove | Mask.isDirectory),
+			Event(projectWd, ".cydo", Mask.create | Mask.isDirectory)],
 			[untouched, untouched, incomplete], {
 				auto descriptor = wd(projectDir);
 				assert(descriptor != previous);
@@ -810,7 +810,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 			if (removeTarget)
 			{
 				auto descriptor = wd(dirName(target));
-				batch([Event(descriptor, baseName(target), Mask.remove), Event(descriptor, "", Mask.ignored)],
+				batch([Event(descriptor, baseName(target), Mask.remove), Event(descriptor, "", Mask.watchEnded)],
 					[incomplete]);
 				rmdirRecurse(dirName(target));
 			}
@@ -842,7 +842,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 			auto pack = dirName(paths[scopeIndex]);
 			int[] classes = [untouched, untouched, untouched];
 			classes[scopeIndex] = incomplete;
-			batch([Event(wd(dirName(pack)), "new", Mask.movedTo | Mask.isDir)], classes, {
+			batch([Event(wd(dirName(pack)), "new", Mask.movedTo | Mask.isDirectory)], classes, {
 				if (i == 1)
 				{
 					classes[scopeIndex] = complete;
@@ -886,9 +886,9 @@ version (unittest) private void testWatchAttribution(bool structural)
 	}, [[], [content]]);
 
 	run("G1", {}, {
-		batch([Event(-1, "", Mask.qOverflow), Event(dirWd, "noise", Mask.closeWrite)],
+		batch([Event(WatchId.init, "", Mask.overflow), Event(dirWd, "noise", Mask.closeWrite)],
 			[complete, complete, complete, complete]);
-		watcher.onEvent(-1, "", Mask.qOverflow);
+		watcher.onEvent(WatchId.init, "", Mask.overflow);
 		write(buildPath(dir, "noise"), content);
 	}, [[absent], [absent], [absent], [absent]]);
 
@@ -898,9 +898,9 @@ version (unittest) private void testWatchAttribution(bool structural)
 		write(buildPath(staged, "task-types.yaml"), content);
 		paths[U] = buildPath(userPacks, "new", "task-types.yaml");
 	}, {
-		batch([Event(-1, "", Mask.qOverflow), Event(wd(userPacks), "new", Mask.movedTo | Mask.isDir)],
+		batch([Event(WatchId.init, "", Mask.overflow), Event(wd(userPacks), "new", Mask.movedTo | Mask.isDirectory)],
 			[complete, incomplete, complete, complete]);
-		watcher.onEvent(-1, "", Mask.qOverflow);
+		watcher.onEvent(WatchId.init, "", Mask.overflow);
 		rename(staged, dirName(paths[U]));
 	}, [[absent], [content], [absent], [absent]]);
 

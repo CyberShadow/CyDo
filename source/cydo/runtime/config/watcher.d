@@ -1,18 +1,17 @@
 module cydo.runtime.config.watcher;
 
 import core.stdc.errno : ENOENT, ENOTDIR;
-import core.sys.posix.sys.stat : S_ISDIR, S_ISLNK;
 import core.time : Duration, MonoTime, msecs;
 import std.exception : ErrnoException;
-import std.file : exists, FileException, getLinkAttributes, readLink;
+import std.file : exists, FileException;
 import std.logger : warningf;
 import std.path : baseName, buildPath, dirName;
 
-import ae.sys.inotify : INotify;
 import ae.sys.timing : mainTimer, setTimeout, TimerTask;
 
-import cydo.foundation.platform.inotify : KernelINotify;
+import cydo.foundation.platform.fs : FileKind, fileKindNoFollow, readLink;
 import cydo.foundation.platform.path : directoryEntryPaths;
+import cydo.foundation.platform.watcher : BatchWatcher, WatchEvents, WatchId;
 import cydo.runtime.config : configPath;
 import cydo.runtime.config.paths : userTaskTypesPath;
 
@@ -33,11 +32,11 @@ struct ConfigWatcherHost
 /// Snapshot ownership and observation after each batch, with a registration baseline for new projects.
 class ConfigWatcher
 {
-	package(cydo) enum watchMask = INotify.Mask.create | INotify.Mask.remove | INotify.Mask.move
-		| INotify.Mask.modify | INotify.Mask.closeWrite | INotify.Mask.attrib | INotify.Mask.onlyDir;
-	private enum completeMask = INotify.Mask.closeWrite | INotify.Mask.movedTo;
-	private enum incompleteMask = INotify.Mask.create | INotify.Mask.remove | INotify.Mask.movedFrom
-		| INotify.Mask.modify;
+	package(cydo) enum watchMask = WatchEvents.create | WatchEvents.remove | WatchEvents.movedFrom | WatchEvents.movedTo
+		| WatchEvents.modify | WatchEvents.closeWrite | WatchEvents.attributes;
+	private enum completeMask = WatchEvents.closeWrite | WatchEvents.movedTo;
+	private enum incompleteMask = WatchEvents.create | WatchEvents.remove | WatchEvents.movedFrom
+		| WatchEvents.modify;
 
 	package(cydo) enum Kind { config, userTaskTypes, project }
 
@@ -55,19 +54,19 @@ class ConfigWatcher
 
 	package(cydo) static struct WatchEvent
 	{
-		int wd;
+		WatchId wd;
 		string name;
-		INotify.Mask mask;
+		WatchEvents mask;
 	}
 
 	private string configDir;
 	private ConfigWatcherHost host_;
 	private string customCssPath_;
-	package(cydo) KernelINotify kernel_;
-	package(cydo) Interest[int] interest_;
-	private bool[int][Scope] owned_;
-	private bool[int][Scope] baseline_;
-	private bool[int] observed_;
+	package(cydo) BatchWatcher kernel_;
+	package(cydo) Interest[WatchId] interest_;
+	private bool[WatchId][Scope] owned_;
+	private bool[WatchId][Scope] baseline_;
+	private bool[WatchId] observed_;
 	version (unittest) package(cydo) void delegate(const(WatchEvent)[], MonoTime) batchObserver_;
 	private bool[string] projects_;
 	package(cydo) MonoTime[Scope] dirty_;
@@ -85,7 +84,7 @@ class ConfigWatcher
 	void start(string customCssPath = null)
 	{
 		customCssPath_ = customCssPath;
-		kernel_ = new KernelINotify(&onEvent, &onBatch);
+		kernel_ = new BatchWatcher(&onEvent, &onBatch);
 		if (!exists(configDir))
 			warningf("Config directory %s does not exist, skipping config watch", configDir);
 		reconcile();
@@ -147,15 +146,15 @@ private:
 
 	void reconcile()
 	{
-		Interest[int] next;
-		bool[int][Scope] nextOwned;
+		Interest[WatchId] next;
+		bool[WatchId][Scope] nextOwned;
 		foreach (target; scopes())
 			nextOwned[target] = null;
 
 		void watchDir(string dir, Scope target, string[] names...)
 		{
-			int wd;
-			if (!probe(dir, { wd = kernel_.add(dir, watchMask); }))
+			WatchId wd;
+			if (!probe(dir, { wd = kernel_.add(dir, watchMask, true); }))
 				return;
 			nextOwned[target][wd] = true;
 			auto interest = &next.require(wd);
@@ -172,16 +171,16 @@ private:
 			enum maxSymlinks = 40;
 			foreach (hop; 0 .. maxSymlinks + 1)
 			{
-				uint attributes;
-				if (!probe(path, { attributes = getLinkAttributes(path); }))
+				FileKind kind;
+				if (!probe(path, { kind = fileKindNoFollow(path); }))
 					return;
-				if (S_ISDIR(attributes))
+				if (kind == FileKind.directory)
 				{
 					if (onDir !is null)
 						onDir(path, target);
 					return;
 				}
-				if (!S_ISLNK(attributes) || hop == maxSymlinks)
+				if (kind != FileKind.symlink || hop == maxSymlinks)
 					return;
 				if (!probe(path, { path = buildPath(dirName(path), readLink(path)); }))
 					return;
@@ -247,10 +246,10 @@ private:
 		owned_ = nextOwned;
 	}
 
-	package(cydo) void onEvent(int wd, in char[] name, INotify.Mask mask)
+	package(cydo) void onEvent(WatchId wd, in char[] name, WatchEvents mask)
 	{
 		// A retired descriptor cannot become owned again in this watch lifetime.
-		if ((mask & INotify.Mask.qOverflow) || wd in interest_)
+		if ((mask & WatchEvents.overflow) || wd in interest_)
 			batch_ ~= WatchEvent(wd, name.idup, mask);
 	}
 
@@ -272,7 +271,7 @@ private:
 
 		foreach (record; records)
 		{
-			if (record.mask & INotify.Mask.qOverflow)
+			if (record.mask & WatchEvents.overflow)
 			{
 				foreach (target; targets)
 					mark(target, true);
@@ -280,7 +279,7 @@ private:
 			}
 			bool complete = (record.mask & completeMask) != 0;
 			bool metadataOnly = !complete && !(record.mask & incompleteMask);
-			if (record.name.length == 0 || (metadataOnly && !(record.mask & INotify.Mask.attrib)))
+			if (record.name.length == 0 || (metadataOnly && !(record.mask & WatchEvents.attributes)))
 				continue;
 			if (auto interest = record.wd in interest_)
 			{

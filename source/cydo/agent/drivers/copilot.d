@@ -2310,13 +2310,12 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 
 private void delegate() watchCopilotJournal(string path, void delegate() wake)
 {
-	import ae.sys.inotify : INotify;
-	import cydo.foundation.platform.inotify : RefCountedINotify;
+	import cydo.foundation.platform.watcher : SharedWatcher, WatchEvents;
 	import std.file : exists;
 	import std.path : baseName, dirName;
 
-	static RefCountedINotify watches;
-	Nullable!(RefCountedINotify.Handle) handle;
+	static SharedWatcher watches;
+	Nullable!(SharedWatcher.Handle) handle;
 	void remove()
 	{
 		watches.remove(handle.get);
@@ -2333,8 +2332,8 @@ private void delegate() watchCopilotJournal(string path, void delegate() wake)
 		}
 		const nameToWatch = baseName(target);
 		handle = watches.add(parent,
-			INotify.Mask.create | INotify.Mask.movedTo | INotify.Mask.modify | INotify.Mask.closeWrite,
-			(in char[] name, INotify.Mask, uint) {
+			WatchEvents.create | WatchEvents.movedTo | WatchEvents.modify | WatchEvents.closeWrite,
+			(in char[] name) {
 				if (name != nameToWatch)
 					return;
 				if (target != path)
@@ -8398,7 +8397,7 @@ version (linux)
 @("Journal changes can confirm the first Copilot prompt during a later turn")
 unittest
 {
-	import ae.sys.inotify : INotify, iNotify;
+	import cydo.foundation.platform.watcher : SharedWatcher, WatchEvents;
 	import cydo.foundation.testing : HangGuard;
 	import std.file : append, mkdirRecurse, rename, write;
 
@@ -8412,13 +8411,14 @@ unittest
 
 	// The marker goes through the same inotify queue after the journal writes.
 	// Run assertions on the next tick, outside the inotify dispatch callback.
-	Nullable!(INotify.WatchDescriptor) barrier;
+	SharedWatcher barrierWatch;
+	Nullable!(SharedWatcher.Handle) barrier;
 	void afterWrites(void delegate() check)
 	{
-		barrier = iNotify.add(barrierDir.path, INotify.Mask.closeWrite,
-			(in char[] name, INotify.Mask, uint) {
+		barrier = barrierWatch.add(barrierDir.path, WatchEvents.closeWrite,
+			(in char[] name) {
 				assert(name == "marker");
-				iNotify.remove(barrier.get);
+				barrierWatch.remove(barrier.get);
 				barrier.nullify();
 				onNextTick(socketManager, check);
 			});
@@ -8427,7 +8427,7 @@ unittest
 
 	auto guard = HangGuard("Copilot first-prompt journal wakes and watch teardown", {
 		if (!barrier.isNull)
-			iNotify.remove(barrier.get);
+			barrierWatch.remove(barrier.get);
 		test.session.stopFirstPromptWatch();
 	}, daemon: true);
 	scope (exit) guard.cancel();

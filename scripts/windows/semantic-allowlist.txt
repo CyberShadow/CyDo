@@ -35,6 +35,7 @@ cydo.foundation.platform.fs
 cydo.foundation.platform.path
 cydo.foundation.platform.process
 cydo.foundation.platform.reverse_lines
+cydo.foundation.platform.watcher
 cydo.foundation.process
 cydo.foundation.server_epoch
 cydo.foundation.system.framing
@@ -60,6 +61,7 @@ cydo.protocol.user_event
 cydo.runtime.config
 cydo.runtime.config.limits
 cydo.runtime.config.paths
+cydo.runtime.config.watcher
 cydo.runtime.config.yaml
 cydo.runtime.image.converter
 cydo.runtime.image.heif

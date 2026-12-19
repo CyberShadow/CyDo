@@ -29,7 +29,6 @@ import std.typecons : Nullable;
 
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
-import ae.sys.inotify : INotify;
 import ae.sys.timing : setTimeout, TimerTask;
 
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
@@ -40,7 +39,7 @@ import cydo.agent.contract : Agent, PersistedHistoryBoundary,
 	PersistedHistoryBoundaryKind;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TranslatedEvent;
 import cydo.runtime.config : AgentDriver;
-import cydo.foundation.platform.inotify : RefCountedINotify;
+import cydo.foundation.platform.watcher : SharedWatcher, WatchEvents;
 import cydo.domain.tasks.model : SubmissionTailState, TaskData, Watermark;
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl, JsonlRowDigest, jsonlRowDigest;
 import cydo.agent.contract : LiveHistoryContext, HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind;
@@ -230,8 +229,8 @@ struct JsonlTracker
 			? verdict : null;
 	}
 
-	private RefCountedINotify rcINotify;
-	private RefCountedINotify.Handle[int] jsonlWatches;
+	private SharedWatcher watches;
+	private SharedWatcher.Handle[int] jsonlWatches;
 	private size_t[int] jsonlReadPos;
 	private string[int] jsonlPaths;
 	private LiveHistoryContext[int] liveContexts;
@@ -1426,15 +1425,15 @@ struct JsonlTracker
 				return;
 			}
 			auto generation = lineageGeneration.get(tid, 0);
-			jsonlWatches[tid] = rcINotify.add(dirPath, INotify.Mask.create,
-				(in char[] name, INotify.Mask mask, uint cookie)
+			jsonlWatches[tid] = watches.add(dirPath, WatchEvents.create,
+				(in char[] name)
 				{
 					if (lineageGeneration.get(tid, 0) == generation && name == fileName)
 					{
 						// File appeared — switch to file watch
 						if (auto h = tid in jsonlWatches)
 						{
-							rcINotify.remove(*h);
+							watches.remove(*h);
 							jsonlWatches.remove(tid);
 						}
 						watchJsonlFile(tid, target);
@@ -1473,8 +1472,8 @@ struct JsonlTracker
 		if (installWatch && tid !in jsonlWatches)
 		{
 			auto generation = lineageGeneration.get(tid, 0);
-			jsonlWatches[tid] = rcINotify.add(jsonlPath, INotify.Mask.modify,
-				(in char[] name, INotify.Mask mask, uint cookie)
+			jsonlWatches[tid] = watches.add(jsonlPath, WatchEvents.modify,
+				(in char[] name)
 				{
 					if (lineageGeneration.get(tid, 0) == generation)
 						processNewJsonlContent(tid, jsonlPath);
@@ -1653,7 +1652,7 @@ struct JsonlTracker
 		}
 		if (auto h = tid in jsonlWatches)
 		{
-			rcINotify.remove(*h);
+			watches.remove(*h);
 			jsonlWatches.remove(tid);
 		}
 		claudeFeeds.remove(tid);

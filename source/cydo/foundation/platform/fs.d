@@ -47,6 +47,14 @@ version (Posix)
 		return S_ISCHR(attributes) || S_ISBLK(attributes);
 	}
 
+	/// Preserve the Phobos FileException and its errno for config watch diagnostics.
+	FileKind fileKindNoFollow(string path)
+	{
+		import std.file : getLinkAttributes;
+
+		return kindFromMode(getLinkAttributes(path));
+	}
+
 	/// Return the native result and leave errno available on failure.
 	int inspectPathNoFollow(string path, out PathMetadata metadata)
 	{
@@ -231,6 +239,7 @@ else version (Windows)
 	string userConfigDir();
 	string userStateDir();
 	bool attributesAreDirectory(uint attributes);
+	FileKind fileKindNoFollow(string path);
 	int inspectPathNoFollow(string path, out PathMetadata metadata);
 	bool canSearchDirectory(string path);
 	bool inspectPathWithBirthTime(string path, out BirthFileMetadata metadata);

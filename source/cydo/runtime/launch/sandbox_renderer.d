@@ -870,11 +870,10 @@ unittest
 
 unittest // Clean up prefix and overlay files when writing the overlay fails.
 {
-	import ae.sys.inotify : INotify;
 	import core.stdc.errno : EFBIG;
 	import core.sys.posix.signal : SIG_IGN, SIGXFSZ, sigaction, sigaction_t, sigemptyset;
 	import core.sys.posix.sys.resource : RLIMIT_FSIZE, getrlimit, rlimit, setrlimit;
-	import cydo.foundation.platform.inotify : KernelINotify;
+	import cydo.foundation.platform.watcher : BatchWatcher, WatchEvents, WatchId;
 	import std.array : replicate;
 	import std.exception : ErrnoException, collectException, errnoEnforce;
 	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
@@ -916,12 +915,12 @@ unittest // Clean up prefix and overlay files when writing the overlay fails.
 	prepareControlDirectory(sandbox.runtimeBase);
 	auto runtime = runtimeDir(sandbox.runtimeBase);
 
-	auto prefixWatch = new KernelINotify((int, in char[], INotify.Mask) {}, () {});
+	auto prefixWatch = new BatchWatcher((WatchId, in char[], WatchEvents) {}, () {});
 	scope (exit) prefixWatch.close();
-	prefixWatch.add(prefixTempDir, INotify.Mask.create);
-	auto overlayWatch = new KernelINotify((int, in char[], INotify.Mask) {}, () {});
+	prefixWatch.add(prefixTempDir, WatchEvents.create);
+	auto overlayWatch = new BatchWatcher((WatchId, in char[], WatchEvents) {}, () {});
 	scope (exit) overlayWatch.close();
-	overlayWatch.add(runtime, INotify.Mask.create);
+	overlayWatch.add(runtime, WatchEvents.create);
 
 	ErrnoException error;
 	{
