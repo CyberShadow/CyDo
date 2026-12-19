@@ -67,15 +67,12 @@ export function AccountMenu() {
       >
         <svg
           class="action-icon"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
+          viewBox="0 0 16 16"
+          fill="currentColor"
           aria-hidden="true"
         >
-          <circle cx="12" cy="7" r="4" />
-          <path d="M4 21v-2a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v2" />
+          <circle cx="8" cy="5" r="3" />
+          <path d="M2 15v-1a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v1z" />
         </svg>
       </button>
       {open && (

@@ -828,7 +828,9 @@ button.task-bar-title {
   flex: none;
 }
 
-.task-bar :is(.task-bar-panel-toggle, .theme-toggle) > .action-icon,
+.task-bar .task-bar-panel-toggle > .action-icon,
+.theme-toggle > .action-icon,
+.account-menu-trigger > .action-icon,
 .task-panel-header-row > .close-btn > .action-icon,
 .task-bar
   button:is(
