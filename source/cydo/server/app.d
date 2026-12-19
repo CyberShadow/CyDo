@@ -258,7 +258,7 @@ class App
 				draftSync.clearOnAcceptance(*task, text);
 				if (images.length)
 					draftImages.remove(*task, images);
-			}, &reopensForUser));
+			}, &reopensForUser, (tid, itemId, blocks) => routeSubmissions.submit(tid, itemId, blocks)));
 		conditionWaits = new ConditionWaits(ConditionWaitsHost(
 			getTask: tid => tid in tasks,
 			snapshotTaskIds: &snapshotTaskIdsForResume,

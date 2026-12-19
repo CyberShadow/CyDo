@@ -3,7 +3,7 @@ module cydo.server.route_submissions;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.utils.promise : Promise;
 
-import cydo.agent.session : AgentSubmissionReceipt, MessageSource, SessionSubmissionCancelled,
+import cydo.agent.session : AgentSubmissionReceipt, MessageSource, SessionSubmissionCancelled, SubmissionOutcome,
 	refuseUnacceptedImages, submissionRejectionKind;
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : BrowserSubmissionRejectionKind, ContentBlock;
@@ -42,43 +42,61 @@ final class RouteSubmissions
 	void dispatch(WebSocketAdapter ws, int tid, string nonce, ulong lineage,
 		ContentBlock[] blocks, string draft, const string[] draftImages)
 	{
-		auto runner = host_.taskSessionRunner();
-		auto dispatchTask = host_.getTask(tid);
-		auto lease = runner.writableResourceRoute(*dispatchTask);
-
-		void reject(TaskData* task, Exception failure = null)
-		{
-			const ended = failure is null || !runner.isWritable(lease.get);
-			const kind = ended ? BrowserSubmissionRejectionKind.session_ended : submissionRejectionKind(failure);
-			auto reason = ended ? "Session ended before the message was delivered"
-				: browserSubmissionRejectionReason(failure);
-			task.releaseUiNonceLease(nonce, lineage, kind, reason);
-			host_.sendBrowserSubmissionRejected(ws, nonce, tid, kind, reason);
-		}
-
-		if (lease.isNull)
-			return reject(dispatchTask);
-		auto route = lease.get.route;
-		if (auto refusal = refuseUnacceptedImages(blocks, route))
-			return reject(dispatchTask, refusal);
-		auto history = host_.historyPipeline();
-
-		void accept(AgentSubmissionReceipt receipt)
-		{
+		dispatch(tid, nonce, blocks, ws, (SubmissionOutcome outcome) {
 			auto task = host_.getTask(tid);
 			if (task is null)
 				return;
-			if (!runner.isWritable(lease.get))
-				return reject(task);
-			history.appendUnconfirmedUserMessage(tid, blocks, null, null,
-				nonce, null, nonce, receipt == AgentSubmissionReceipt.appServerAccepted, ws, false);
+			if (auto failure = outcome.rejection)
+			{
+				auto kind = submissionRejectionKind(failure);
+				auto reason = browserSubmissionRejectionReason(failure);
+				task.releaseUiNonceLease(nonce, lineage, kind, reason);
+				host_.sendBrowserSubmissionRejected(ws, nonce, tid, kind, reason);
+				return;
+			}
 			task.recentNonces[nonce] = true;
 			task.releaseUiNonceLease(nonce, lineage);
-			host_.touchAndPersistLastActive(tid);
 			host_.clearDraftOnAcceptance(*task, draft);
 			if (draftImages.length)
 				host_.removeDraftImages(*task, draftImages);
 			host_.broadcastTaskUpdate(tid);
+		});
+	}
+
+	Promise!SubmissionOutcome submit(int tid, string nonce, ContentBlock[] blocks)
+	{
+		auto result = new Promise!SubmissionOutcome;
+		dispatch(tid, nonce, blocks, null, (SubmissionOutcome outcome) {
+			if (outcome.rejection is null)
+				host_.broadcastTaskUpdate(tid);
+			result.fulfill(outcome);
+		});
+		return result;
+	}
+
+	private void dispatch(int tid, string nonce, ContentBlock[] blocks, WebSocketAdapter origin,
+		void delegate(SubmissionOutcome) settle)
+	{
+		auto runner = host_.taskSessionRunner();
+		auto lease = runner.writableResourceRoute(*host_.getTask(tid));
+		if (lease.isNull)
+			return settle(SubmissionOutcome(new SessionSubmissionCancelled("Session ended before the message was delivered")));
+		auto route = lease.get.route;
+		if (auto refusal = refuseUnacceptedImages(blocks, route))
+			return settle(SubmissionOutcome(refusal));
+		auto history = host_.historyPipeline();
+
+		void accept(AgentSubmissionReceipt receipt)
+		{
+			if (host_.getTask(tid) is null || !runner.isWritable(lease.get))
+			{
+				settle(SubmissionOutcome(new SessionSubmissionCancelled("Session ended before the message was delivered")));
+				return;
+			}
+			history.appendUnconfirmedUserMessage(tid, blocks, null, null,
+				nonce, null, nonce, receipt == AgentSubmissionReceipt.appServerAccepted, origin, false);
+			host_.touchAndPersistLastActive(tid);
+			settle(SubmissionOutcome());
 		}
 
 		history.awaitRouteReceipt(tid, nonce, () => accept(AgentSubmissionReceipt.appServerAccepted));
@@ -86,8 +104,9 @@ final class RouteSubmissions
 		{
 			const awaiting = history.takeRouteReceipt(tid, nonce);
 			assert(awaiting, "A rejected route submission already echoed");
-			if (auto task = host_.getTask(tid))
-				reject(task, e);
+			if (host_.getTask(tid) !is null && !runner.isWritable(lease.get))
+				e = new SessionSubmissionCancelled("Session ended before the message was delivered");
+			settle(SubmissionOutcome(e));
 		}
 
 		Promise!AgentSubmissionReceipt submission;

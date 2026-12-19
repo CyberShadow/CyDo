@@ -1087,6 +1087,30 @@ unittest
 		&& duplicate.correlation_id == f.nonce);
 }
 
+@("A sealed browser message is delivered through the writable virtual route")
+unittest
+{
+	auto scratch = TestDir("vr");
+	auto f = new VirtualRouteHistoryFixture(scratch.path);
+	scope (exit) f.close();
+	f.loadForSend();
+
+	f.base.app.handleWsMessage(f.base.socket, toJson(WsMessage(
+		type: "seal_draft", tid: f.task.tid, base_rev: Nullable!long(f.task.draftRev),
+		item_id: f.nonce, text: f.prompt, correlation_id: "seal")));
+	drainNextTicks();
+
+	assert(f.route.sendCalls == 1, "The sealed prompt did not reach the writable child route: "
+		~ toJson(f.frames));
+	assert(f.route.contents[0] == [ContentBlock("text", f.prompt)]);
+	assert(f.route.sources == [MessageSource.user]);
+	assert(f.ownerSession.sendCalls == 0);
+	assert(f.task.sending.get.id == f.nonce);
+	f.route.acceptAndEcho(0);
+	drainNextTicks();
+	assert(f.task.sending.isNull && f.task.outbox.length == 0);
+}
+
 @("Accepting a virtual browser send clears its draft and removes its submitted draft image")
 unittest
 {

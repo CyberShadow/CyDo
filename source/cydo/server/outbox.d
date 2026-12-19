@@ -56,6 +56,7 @@ struct OutboxHost
 	void delegate(int tid, void delegate()) afterSubmissionHistory;
 	void delegate(TaskData* task, string text, const string[] images) clearLegacyDraft;
 	bool delegate(const(TaskData)* task) reopensForUser;
+	Promise!SubmissionOutcome delegate(int tid, string itemId, ContentBlock[] blocks) sendRoute;
 }
 
 final class Outbox
@@ -232,10 +233,19 @@ final class Outbox
 	private void pump(ref TaskData task)
 	{
 		const tid = task.tid;
+		if (task.resource.isVirtual)
+		{
+			if (!task.sending.isNull || !task.outbox.length)
+				return;
+			if (auto reason = host.refusal(tid))
+				return returnAll(task, reason);
+			drain(task, null).ignoreResult();
+			return;
+		}
+
 		auto observation = observe(task);
 		if (!task.sending.isNull)
 			return;
-
 		final switch (observation.phase)
 		{
 		case Phase.ending, Phase.starting:
@@ -329,17 +339,23 @@ final class Outbox
 			returnAll(*task, reason);
 			return resolve();
 		}
-		auto item = task.outbox[0];
-		if (item.images.length)
+		if (task.outbox[0].images.length)
 			if (auto reason = target.imageInputRefusal)
 			{
 				returnAll(*task, reason);
 				return resolve();
 			}
+		return drain(*task, target);
+	}
+
+	private Promise!void drain(ref TaskData task, AgentSession target)
+	{
+		const tid = task.tid;
+		auto item = task.outbox[0];
 		task.outbox = task.outbox[1 .. $];
 		task.sending = nullable(item);
 		task.drainedOutboxIds[item.id] = true;
-		publish(*task, DraftOperation.drain, null);
+		publish(task, DraftOperation.drain, null);
 		return submitOutboxItem(tid, target, item).then((SubmissionOutcome outcome) {
 			auto current = host.lookup(tid);
 			if (current is null)
@@ -396,6 +412,9 @@ final class Outbox
 			auto stored = host.persistence.loadDraftImage(tid, image.id).get;
 			blocks ~= draftImageSubmissionBlock(stored.meta, stored.data);
 		}
+		if (task.resource.isVirtual)
+			return host.sendRoute(tid, item.id, blocks);
+
 		auto prepared = prepareUserPrompt(task, blocks, item.text, materialize: false);
 		if (prepared.outcome.rejection !is null)
 			return resolve(prepared.outcome);
