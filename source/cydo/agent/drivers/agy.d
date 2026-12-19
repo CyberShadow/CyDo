@@ -263,9 +263,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 	}
 
 	/// Close any open streaming block and assistant row without emitting a
-	/// replay `turn/result` (used when a mid-prompt `user_message_chunk`
-	/// delimits rows on the live translator while the replay translator skips
-	/// the echoed user chunk itself). Leaves openTools_ intact because
+	/// replay `turn/result`. Leaves openTools_ intact because
 	/// background/daemon tool calls can complete in a later turn.
 	TranslatedEvent[] closeOpenRow()
 	{
@@ -1001,6 +999,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private Nullable!ExecFailure execFailure_;
 	private Nullable!MemoryKill memoryKill_;
 	private Vec!QueuedPrompt pendingPrompts_;
+	private string pendingOwnerEcho_;
 
 	private void delegate() onWorkerSpawned_;
 	private void delegate(string) onNativeSessionStarted_;
@@ -1463,7 +1462,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			subagents_.clearPermissionDecisions();
 		TurnResultEvent result;
 		// A broken frame is already retained verbatim on the diagnostic and
-		// may not be valid JSON to include in the turn's usage records.
+		// may not be valid JSON to include in the turn source.
 		auto rawResponse = reply.kind == AcpReply.Kind.protocolError ? null : reply.raw;
 		auto failure = reply.failure();
 		Nullable!AcpPromptResult decoded;
@@ -1514,6 +1513,13 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		}
 		if (subagents_ !is null && reply.kind != AcpReply.Kind.lost)
 			subagents_.settleAll(result);
+		if (pendingOwnerEcho_.length > 0)
+		{
+			rawResponse = rawResponse.length > 0
+				? toJson([JSONFragment(pendingOwnerEcho_), JSONFragment(rawResponse)])
+				: pendingOwnerEcho_;
+			pendingOwnerEcho_ = null;
+		}
 		output_.publish(TranslatedEvent(toJson(result), rawResponse));
 
 		if (invalid !is null)
@@ -1986,10 +1992,19 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			handleSubagentTool(server_.boundSessionId, upd, toolName, raw, false, resourceDiscovered);
 			return;
 		case AgyAdmission.turnOutput:
+			if (upd.sessionUpdate == "user_message_chunk")
+			{
+				if (!lifecycle_.admitsOwnerEcho)
+				{
+					protocolFailure("Antigravity produced turn output without a CyDo prompt (user_message_chunk)", raw);
+					return;
+				}
+				lifecycle_.ownerEchoed();
+				pendingOwnerEcho_ = raw;
+				return;
+			}
 			if (resumeSessionId_.length == 0)
-				appendReplayAfterHeld(upd.sessionUpdate == "user_message_chunk"
-					? replayTranslator_.closeOpenRow()
-					: replayTranslator_.translate(upd, raw));
+				appendReplayAfterHeld(replayTranslator_.translate(upd, raw));
 			foreach (ev; translator_.translate(upd, raw))
 				output_.publish(ev);
 			if (upd.sessionUpdate == "usage_update")
@@ -5658,10 +5673,12 @@ unittest
 	f.finish();
 }
 
-@("Antigravity keeps live and liveHistory stop parity across mid-prompt user_message_chunk")
+@("Antigravity folds a text or image prompt echo into its turn source")
 unittest
 {
-	foreach (withId; [true, false])
+	import std.algorithm : canFind;
+
+	foreach (withImage; [true, false])
 	{
 		auto dir = TestDir("agy-live-user-chunk-parity");
 		auto f = new AgyLifecycleFixture(dir.path);
@@ -5670,12 +5687,20 @@ unittest
 		socketManager.loop();
 		f.reply(`{"sessionId":"X","configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}`);
 
-		f.session.sendMessage([ContentBlock("text", "go")]).ignoreResult();
+		auto prompt = [ContentBlock("text", "go")];
+		if (withImage)
+		{
+			ContentBlock image;
+			image.type = "image";
+			image.data = "aW1hZ2U=";
+			image.media_type = "image/png";
+			prompt ~= image;
+		}
+		f.session.sendMessage(prompt).ignoreResult();
 		socketManager.loop();
 
-		void feedUpdate(string updateJson)
+		void feedUpdate(string payload)
 		{
-			auto payload = withId ? updateJson : stripAgyMessageId(updateJson);
 			f.conn.feed(format(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":%s}}`,
 				payload));
 			socketManager.loop();
@@ -5689,13 +5714,11 @@ unittest
 
 		auto liveKinds = agyEventKinds(f.events[beforeTurn .. $]);
 		assert(liveKinds == [
-			"started:text", "delta",
-			"completed", "stop",
-			"started:user_message",
-			"started:text", "delta",
+			"started:text", "delta", "delta",
 			"completed", "stop", "turn/result",
 		]);
-		assert(translatedEventAs!TurnResultEvent(f.events[$ - 1].translated).result == "second");
+		assert(f.published("cydo/task_diagnostic").length == 0);
+		assert(f.events[$ - 1].raw.canFind("mid-prompt"));
 
 		DriverHistory liveHist;
 		f.read(() => f.session).then((DriverHistory h) { liveHist = h; },
@@ -5703,9 +5726,7 @@ unittest
 		socketManager.loop();
 		assert(agyEventKinds(liveHist.events) == [
 			"started:user_message",
-			"started:text", "delta",
-			"completed", "stop",
-			"started:text", "delta",
+			"started:text", "delta", "delta",
 			"completed", "stop", "turn/result",
 		]);
 

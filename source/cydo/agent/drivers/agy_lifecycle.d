@@ -51,6 +51,7 @@ struct AgyWorkerLifecycle
 	private Nullable!EndRequest end_;
 	private bool failed_;
 	private bool interrupted_;
+	private bool ownerEchoed_;
 
 	@property AgyPhase phase() const { return phase_; }
 	@property Nullable!AgyOp outstanding() const { return op_; }
@@ -99,12 +100,23 @@ struct AgyWorkerLifecycle
 		assert(phase_ < AgyPhase.exited && !op_.isNull && op_.get == op);
 		op_.nullify();
 		if (op == AgyOp.prompt)
-			interrupted_ = false;
+			interrupted_ = ownerEchoed_ = false;
 	}
 
 	void interruptPrompt()
 	{
 		interrupted_ = op_ == AgyOp.prompt;
+	}
+
+	@property bool admitsOwnerEcho() const
+	{
+		return op_ == AgyOp.prompt && !ownerEchoed_ && !failed_;
+	}
+
+	void ownerEchoed()
+	{
+		assert(admitsOwnerEcho);
+		ownerEchoed_ = true;
 	}
 
 	void opened()
