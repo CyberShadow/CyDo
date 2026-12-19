@@ -35,7 +35,7 @@ import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, Discovered
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
 	NativeTitleAgent, PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
-import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, FramingMode, ReadinessQueue, SandboxInitLaunch, interactiveLaunch;
+import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, FramingMode, InteractiveLaunch, ReadinessQueue, SandboxInitLaunch, interactiveLaunch;
 import cydo.agent.session : InputState, InputStateObserver, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	betweenTurnsRejection, DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
 	NativeRunHost, NativeTitleSource, PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
@@ -788,6 +788,17 @@ private string[] buildAgyAcpCmd(string exe, string geminiDir, string appDataName
 	return cmd;
 }
 
+private InteractiveLaunch agyInteractiveLaunch(ProcessLaunch launch, string[] argv,
+	string memoryScopeSlice = null, bool requireNonInitParent = false,
+	EnvironmentEntry[] driverEnv = null)
+{
+	if ("BROWSER" !in launch.core.env)
+		launch.core.driverEnv = [EnvironmentEntry("BROWSER", "false")] ~ launch.core.driverEnv;
+	return interactiveLaunch(launch, argv, memoryScopeSlice,
+		requireNonInitParent: requireNonInitParent, driverEnv: driverEnv,
+		useChildEnvForLauncher: true, useChildCwdForLauncher: true);
+}
+
 private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	string processLabel, string serverLabel,
 	string clientCapabilities = `{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}`,
@@ -795,9 +806,9 @@ private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	string memoryScopeSlice = null)
 {
 	auto profileDir = disposableProfile is null ? launch.nativeHistoryProfile.root : disposableProfile;
-	EnvironmentEntry[] trailingEnv;
+	EnvironmentEntry[] driverEnv;
 	if (disposableProfile !is null)
-		trailingEnv ~= EnvironmentEntry("ANTIGRAVITY_APP_DATA_DIR", disposableProfile);
+		driverEnv ~= EnvironmentEntry("ANTIGRAVITY_APP_DATA_DIR", disposableProfile);
 
 	auto exe = launch.executablePath.length > 0 ? launch.executablePath : launch.requestedExecutable;
 	auto cmd = buildAgyAcpCmd(exe, dirName(profileDir), baseName(profileDir), bypassPermissions);
@@ -812,7 +823,7 @@ private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	// Keep the memory-limit wrapper in the launch prefix. ACP memory-kill attribution
 	// is deferred until the session can report it for OOM recovery.
 	return new AcpProcess(
-		interactiveLaunch(launch, cmd, memoryScopeSlice, requireNonInitParent: true, trailingEnv: trailingEnv),
+		agyInteractiveLaunch(launch, cmd, memoryScopeSlice, requireNonInitParent: true, driverEnv: driverEnv),
 		processLabel, handler, opts, release);
 }
 
@@ -1805,7 +1816,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		try
 		{
 			proc = new AgentProcess(
-				interactiveLaunch(launch_, [exe, "usage", "--json"]),
+				agyInteractiveLaunch(launch_, [exe, "usage", "--json"]),
 				noStdin: true, mode: FramingMode.raw,
 				logName: format("agy-usage-%d", tid_));
 		}
@@ -2277,7 +2288,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	version (unittest)
 		private AcpProcess delegate(AcpWorkerHandler) spawnWorkerForTest_;
 
-	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
+	void configureSandbox(ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv)
 	{
 		import std.process : environment;
 

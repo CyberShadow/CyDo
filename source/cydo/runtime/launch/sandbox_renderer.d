@@ -144,7 +144,8 @@ private EnvironmentEntry[] isolatedLaunchEnvironment()
 
 private ProcessSpec childSpec(ref ResolvedSandbox sandbox, string workDir)
 {
-	auto spec = ProcessSpec(env: sandbox.env, cwd: workDir, replaceEnvironment: sandbox.isolate_environment);
+	auto spec = ProcessSpec(env: sandbox.env, cwd: workDir,
+		replaceEnvironment: sandbox.isolate_environment, driverEnv: sandbox.driverEnv);
 	if (spec.replaceEnvironment)
 		spec.baselineEnv = isolatedLaunchEnvironment();
 	return spec;
@@ -364,7 +365,7 @@ private string[] renderSandbox(const ref LinuxLaunchRecipe recipe, ref const Pro
 		args ~= ["--setenv", "GIT_CONFIG_GLOBAL", recipe.gitOverlay];
 	if (child.cwd.length > 0)
 		args ~= ["--chdir", child.cwd];
-	foreach (entry; child.trailingEnv)
+	foreach (entry; child.driverEnv)
 		args ~= ["--setenv", entry.name, entry.value];
 	return args ~ "--";
 }
@@ -398,7 +399,7 @@ bool usesLinuxWrapper(ref const ProcessLaunch launch)
 }
 
 /// Attach arguments to the carried launch. Add operation environment through
-/// trailingEnv, since env aliases the launch and preserves its rendering order.
+/// driverEnv, since env aliases the launch and preserves its rendering order.
 ProcessSpec resolvedProcessSpec(ref ProcessLaunch launch, string[] argv)
 {
 	auto core = launch.core;
@@ -517,7 +518,7 @@ void materializeNativeHistoryProfile(ref ResolvedSandbox sandbox,
 version (linux)
 private string[] buildEnvPrefix(ref const ProcessSpec child)
 {
-	bool hasEnv = child.env.length > 0 || child.replaceEnvironment || child.trailingEnv.length > 0;
+	bool hasEnv = child.env.length > 0 || child.replaceEnvironment || child.driverEnv.length > 0;
 	bool hasWorkDir = child.cwd.length > 0;
 
 	if (!hasEnv && !hasWorkDir)
@@ -539,7 +540,7 @@ private string[] buildEnvPrefix(ref const ProcessSpec child)
 
 	foreach (k, v; child.env)
 		args ~= k ~ "=" ~ v;
-	foreach (entry; child.trailingEnv)
+	foreach (entry; child.driverEnv)
 		args ~= entry.name ~ "=" ~ entry.value;
 
 	return args;
@@ -1459,7 +1460,7 @@ unittest
 	assert(withoutNixArgs[$ - 1] == "--");
 
 	AgentSandboxConfig agent;
-	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {};
+	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {};
 	auto isolated = resolveSandbox(SandboxConfig.init, SandboxConfig.init,
 		SandboxConfig.init, agent, "");
 	auto isolatedRuntime = TestDir("rt");

@@ -88,12 +88,12 @@ unittest
 }
 
 private InteractiveLaunch command(ref ProcessLaunch launch, string[] arguments,
-	EnvironmentEntry[] trailingEnv = null)
+	EnvironmentEntry[] driverEnv = null)
 {
 	auto exe = launch.executablePath.length ? launch.executablePath : launch.requestedExecutable;
 	return interactiveLaunch(launch, [exe] ~ arguments,
 		launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice,
-		trailingEnv: trailingEnv);
+		driverEnv: driverEnv);
 }
 
 private string parseVersion(string output)

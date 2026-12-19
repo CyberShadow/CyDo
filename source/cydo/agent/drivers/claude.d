@@ -1,5 +1,6 @@
 module cydo.agent.drivers.claude;
 
+import cydo.foundation.platform.process : EnvironmentEntry;
 import cydo.runtime.launch.types : MemoryKill;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
@@ -74,7 +75,7 @@ package(cydo) string normalizeClaudeEffort(string effort)
 
 class ClaudeCodeAgent : ShutdownToolResultRepair
 {
-	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
+	void configureSandbox(ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv)
 	{
 		foreach (path; executableMountPaths(resolveExecutablePath(executableName(env), env)))
 			paths.requireReadVisible(path,
@@ -88,17 +89,15 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 				env["PATH"] = hostPath;
 		}
 
-		// Enable file-history-snapshot creation in SDK/headless mode.
-		// Claude Code's KX9() guard requires this env var for checkpointing.
-		env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "1";
-
-		// Ask Claude to report known startup failures as stream-json results.
-		env["CLAUDE_CODE_STARTUP_FAILURE_RESULTS"] = "1";
-
-		// Disable Claude Code's MCP tool idle watchdog. The generated cydo server
-		// config separately raises its hard wall-clock timeout to the maximum.
-		// CyDo task-interop calls can intentionally block while a sub-task works.
-		env["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] = "0";
+		driverEnv = [
+			// Create file-history snapshots in SDK/headless mode.
+			EnvironmentEntry("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1"),
+			// Report known startup failures as stream-json results.
+			EnvironmentEntry("CLAUDE_CODE_STARTUP_FAILURE_RESULTS", "1"),
+			// Task interop can intentionally block while a sub-task works.
+			// The generated MCP config separately raises the wall-clock timeout.
+			EnvironmentEntry("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0"),
+		];
 	}
 	@property string gitName() { return "Claude Code"; }
 	@property string gitEmail() { return "noreply@anthropic.com"; }
@@ -2492,8 +2491,8 @@ unittest
 	assert(executableMounts.length == 1);
 	assert(executableMounts[0] == executableDir);
 	AgentSandboxConfig agentSandbox;
-	agentSandbox.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {
-		agent.configureSandbox(paths, env);
+	agentSandbox.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {
+		agent.configureSandbox(paths, env, driverEnv);
 	};
 	agentSandbox.agentName = "claude";
 	agentSandbox.workspaceName = "test";
@@ -2529,15 +2528,18 @@ unittest
 		== NativeProfileSupportScope.always);
 	assert(resolved.env["PATH"] == executableDir);
 	assert(resolved.env["CLAUDE_CONFIG_DIR"] == profileRoot);
-	assert(resolved.env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] == "1");
-	assert(resolved.env["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] == "0");
-	assert(resolved.env["CLAUDE_CODE_STARTUP_FAILURE_RESULTS"] == "1");
+	assert(resolved.driverEnv == [
+		EnvironmentEntry("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1"),
+		EnvironmentEntry("CLAUDE_CODE_STARTUP_FAILURE_RESULTS", "1"),
+		EnvironmentEntry("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0"),
+	]);
 	assert("ENABLE_CLAUDEAI_MCP_SERVERS" !in resolved.env);
 
 	// With no configured PATH, Claude keeps its existing host-PATH defaulting.
 	SandboxPaths defaultPaths;
 	string[string] defaultEnv = ["CYDO_CLAUDE_BIN": executable];
-	agent.configureSandbox(defaultPaths, defaultEnv);
+	EnvironmentEntry[] driverEnv;
+	agent.configureSandbox(defaultPaths, defaultEnv, driverEnv);
 	assert(defaultEnv["PATH"] == executableDir);
 	assert(("CLAUDE_CONFIG_DIR" in defaultEnv) is null);
 	assert(defaultPaths.exact(buildPath(home, ".claude")).isNull);
@@ -2554,7 +2556,7 @@ unittest
 		"CYDO_CLAUDE_BIN": executable,
 		"PATH": executableDir,
 	];
-	agent.configureSandbox(ancestorPaths, ancestorEnv);
+	agent.configureSandbox(ancestorPaths, ancestorEnv, driverEnv);
 	assert(ancestorPaths.exact(executableParent).get.effectiveMode == PathMode.rw);
 	assert(ancestorPaths.exact(executableDir).isNull);
 }

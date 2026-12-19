@@ -11,7 +11,7 @@ import cydo.runtime.launch.environment : resolveNativeHistoryProfile;
 import cydo.runtime.launch.sandbox_renderer : prepareProcessLaunch, resolvedProcessSpec;
 import cydo.runtime.launch.types : NativeHistoryRule, ResolvedSandbox;
 
-@("Direct Codex process spec preserves argv, cwd and resolved environment")
+@("Codex process spec preserves argv, cwd and environment on direct and env-wrapped launches")
 unittest
 {
 	auto scratch = TestDir("process-spec");
@@ -19,6 +19,7 @@ unittest
 	auto workDir = scratch.sub("working directory");
 	auto profileRoot = buildPath(scratch.path, "configured codex profile");
 	enum token = "CYDO_TEST_LAUNCH_TOKEN";
+	enum driverToken = "CYDO_TEST_DRIVER_TOKEN";
 	enum backendOnly = "CYDO_TEST_BACKEND_ONLY";
 	enum nixPath = "nixpkgs=/fixture/nixpkgs";
 	auto backendEnv = ScopedEnv([
@@ -34,12 +35,13 @@ unittest
 	auto rule = NativeHistoryRule(AgentDriver.codex, "CODEX_HOME", ".codex", null);
 	enum executable = "/bin/sh";
 	enum configuredToken = "child value with spaces=and equals";
+	enum requiredToken = "driver value with spaces=and equals";
 	auto result = buildPath(workDir, "launch-result");
 	auto argv = [executable, "-c", `
 		{
 			pwd -P
 			printf '%s\n' "$#" "$@" "$HOME" "$NIX_PATH" "$CODEX_HOME" \
-				"$CYDO_TEST_LAUNCH_TOKEN" "${CYDO_TEST_BACKEND_ONLY-unset}"
+				"$CYDO_TEST_LAUNCH_TOKEN" "$CYDO_TEST_DRIVER_TOKEN" "${CYDO_TEST_BACKEND_ONLY-unset}"
 		} > "$0"
 	`, result, "argument with spaces=and equals", "", "last argument"];
 	foreach (isolateEnvironment; [false, true])
@@ -50,6 +52,7 @@ unittest
 		sandbox.isolate_environment = isolateEnvironment;
 		sandbox.env["CODEX_HOME"] = profileRoot;
 		sandbox.env[token] = configuredToken;
+		sandbox.driverEnv = [EnvironmentEntry(driverToken, requiredToken)];
 		auto profile = resolveNativeHistoryProfile(sandbox, rule);
 		auto launch = prepareProcessLaunch(sandbox, rule, profile, workDir);
 		auto spec = resolvedProcessSpec(launch, argv);
@@ -69,14 +72,23 @@ unittest
 			import std.file : readText, remove;
 			import ae.sys.file : realPath;
 			import std.process : wait;
+			import cydo.foundation.platform.process : ProcessSpec;
+			import cydo.runtime.launch.sandbox_renderer : renderWrapper;
 
-			auto child = spawnDetached(spec);
-			assert(wait(child) == 0);
 			auto expected = [realPath(workDir), "3", "argument with spaces=and equals", "",
-				"last argument", backendHome, nixPath, profileRoot, configuredToken,
-				isolateEnvironment ? "unset" : "backend only"];
-			assert(readText(result) == expected.join("\n") ~ "\n");
-			remove(result);
+				"last argument", backendHome, nixPath, profileRoot, configuredToken, requiredToken,
+				isolateEnvironment ? "unset" : "backend only"].join("\n") ~ "\n";
+
+			// Run the rendered env wrapper without the separate sandbox-init executable.
+			auto wrapped = ProcessSpec(renderWrapper(launch.recipe, spec) ~ spec.argv);
+			foreach (i, command; [spec, wrapped])
+			{
+				auto path = i == 0 ? "direct" : "env-wrapped";
+				auto child = spawnDetached(command);
+				assert(wait(child) == 0, path);
+				assert(readText(result) == expected, path);
+				remove(result);
+			}
 		}
 	}
 }

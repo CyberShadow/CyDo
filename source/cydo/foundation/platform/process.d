@@ -15,7 +15,8 @@ struct ProcessSpec
 	string cwd;
 	bool replaceEnvironment;
 	EnvironmentEntry[] baselineEnv;
-	EnvironmentEntry[] trailingEnv;
+	/// Driver-required child values, applied after isolation and ordinary environment entries.
+	EnvironmentEntry[] driverEnv;
 	ProcessStream stdin, stdout, stderr;
 }
 
@@ -34,14 +35,14 @@ struct MemoryKill
 
 const(string[string]) nativeProcessEnvironment(ref const ProcessSpec launch) @safe
 {
-	if (launch.baselineEnv.length == 0 && launch.trailingEnv.length == 0)
+	if (launch.baselineEnv.length == 0 && launch.driverEnv.length == 0)
 		return launch.env;
 	string[string] env;
 	foreach (entry; launch.baselineEnv)
 		env[entry.name] = entry.value;
 	foreach (name, value; launch.env)
 		env[name] = value;
-	foreach (entry; launch.trailingEnv)
+	foreach (entry; launch.driverEnv)
 		env[entry.name] = entry.value;
 	return env;
 }

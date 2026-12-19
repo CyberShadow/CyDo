@@ -1,5 +1,6 @@
 module cydo.agent.drivers.opencode;
 
+import cydo.foundation.platform.process : EnvironmentEntry;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 import cydo.agent.contract;
@@ -20,7 +21,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 	private ModelSpec[string] aliases_;
 	private Promise!string[string] versions_;
 
-	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
+	void configureSandbox(ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv)
 	{
 		if ("PATH" !in env)
 		{
@@ -199,10 +200,11 @@ unittest
 	auto agent = new OpencodeAgent;
 	SandboxPaths paths;
 	string[string] env;
-	agent.configureSandbox(paths, env);
+	EnvironmentEntry[] driverEnv;
+	agent.configureSandbox(paths, env, driverEnv);
 	assert(env["PATH"] == "/opencode-test-bin");
 
 	env["PATH"] = "/explicit-test-bin";
-	agent.configureSandbox(paths, env);
+	agent.configureSandbox(paths, env, driverEnv);
 	assert(env["PATH"] == "/explicit-test-bin");
 }

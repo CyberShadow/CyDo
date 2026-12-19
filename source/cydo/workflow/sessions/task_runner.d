@@ -1,5 +1,6 @@
 module cydo.workflow.sessions.task_runner;
 
+import cydo.foundation.platform.process : EnvironmentEntry;
 version (unittest) import cydo.agent.resolver : resolveTaskAgentName, testTaskAgent;
 
 version (unittest) import cydo.domain.tasks.model : receiveForTest, withTestProcessQueue;
@@ -5803,7 +5804,7 @@ unittest
 		SandboxConfig configured;
 		configured.paths[fixture.commonGitDir] = PathMode.ro;
 		AgentSandboxConfig agent;
-		agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {};
+		agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {};
 		agent.workspaceName = "local";
 		auto sandbox = launchSandbox.resolveSandbox(SandboxConfig.init, SandboxConfig.init,
 			configured, agent, "");
@@ -7808,7 +7809,7 @@ unittest
 			SandboxConfig configured;
 			configured.paths[fixture.commonGitDir] = PathMode.always_rw;
 			AgentSandboxConfig agent;
-			agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {};
+			agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {};
 			agent.agentName = "test-agent";
 			agent.workspaceName = "test-workspace";
 			auto configuredSandbox = launchSandbox.resolveSandbox(SandboxConfig.init,
@@ -7843,7 +7844,7 @@ unittest
 				auto workspace = unrestrictedLaunchTestSandbox();
 				workspace.paths[fixture.linkedGitDir] = mode;
 				AgentSandboxConfig agent;
-				agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {};
+				agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {};
 				agent.agentName = "selected-agent";
 				agent.workspaceName = "selected-workspace";
 				auto sandbox = launchSandbox.resolveSandbox(

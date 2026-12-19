@@ -1,5 +1,6 @@
 module cydo.agent.contract;
 
+import cydo.foundation.platform.process : EnvironmentEntry;
 import std.exception : enforce;
 import std.file : exists, isFile;
 import std.path : isAbsolute;
@@ -145,7 +146,7 @@ interface Agent
 {
 	/// Add joined sandbox requirements and environment for this agent software.
 	/// Drivers cannot write declarations and must never downgrade access.
-	void configureSandbox(ref SandboxPaths paths, ref string[string] env);
+	void configureSandbox(ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv);
 
 	/// Opt-in Git identity for commits made by this agent.
 	@property string gitName();

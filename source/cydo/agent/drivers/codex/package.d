@@ -1,5 +1,6 @@
 module cydo.agent.drivers.codex;
 
+import cydo.foundation.platform.process : EnvironmentEntry;
 import core.lifetime : move;
 
 import cydo.runtime.launch.types : MemoryKill;
@@ -223,7 +224,7 @@ class CodexAgent : DriverServedHistoryAgent
 		});
 	}
 
-	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
+	void configureSandbox(ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv)
 	{
 		import std.process : environment;
 
@@ -1474,8 +1475,8 @@ unittest
 	assert(executableMounts.length == 1);
 	assert(executableMounts[0] == executableDir);
 	AgentSandboxConfig agentSandbox;
-	agentSandbox.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {
-		agent.configureSandbox(paths, env);
+	agentSandbox.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {
+		agent.configureSandbox(paths, env, driverEnv);
 	};
 	agentSandbox.agentName = "codex";
 	agentSandbox.workspaceName = "test";
@@ -1521,7 +1522,8 @@ unittest
 	// Missing launch values do not inherit host CODEX_HOME during driver setup.
 	SandboxPaths defaultPaths;
 	string[string] defaultEnv = ["CYDO_CODEX_BIN": executable];
-	agent.configureSandbox(defaultPaths, defaultEnv);
+	EnvironmentEntry[] driverEnv;
+	agent.configureSandbox(defaultPaths, defaultEnv, driverEnv);
 	assert(defaultEnv["PATH"] == executableDir);
 	assert(("CODEX_HOME" in defaultEnv) is null);
 	assert(defaultPaths.exact(codexHome).isNull);
@@ -1544,7 +1546,7 @@ unittest
 		"CYDO_CODEX_BIN": executable,
 		"PATH": executableDir,
 	];
-	agent.configureSandbox(ancestorPaths, ancestorEnv);
+	agent.configureSandbox(ancestorPaths, ancestorEnv, driverEnv);
 	assert(ancestorPaths.exact(executableParent).get.effectiveMode == PathMode.rw);
 	assert(ancestorPaths.exact(executableDir).isNull);
 }

@@ -1,7 +1,7 @@
 module cydo.runtime.launch.types;
 
 public import cydo.foundation.platform.process : MemoryEventCounts, MemoryKill, MemoryKiller;
-import cydo.foundation.platform.process : ProcessSpec;
+import cydo.foundation.platform.process : EnvironmentEntry, ProcessSpec;
 version (Posix) public import cydo.foundation.platform.process : classifyMemoryKill;
 
 import std.typecons : Nullable;
@@ -13,7 +13,7 @@ import cydo.runtime.config : AgentDriver, CpuWeight, MemorySize, ProcessCount;
 
 struct AgentSandboxConfig
 {
-	void delegate(ref SandboxPaths paths, ref string[string] env) configureSandbox;
+	void delegate(ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) configureSandbox;
 	string gitName;
 	string gitEmail;
 	string agentName;
@@ -78,6 +78,7 @@ struct ResolvedSandbox
 	bool isolate_environment;
 	SandboxPaths paths;
 	string[string] env;
+	EnvironmentEntry[] driverEnv;
 	string gitName;
 	string gitEmail;
 	string[] tempFiles;

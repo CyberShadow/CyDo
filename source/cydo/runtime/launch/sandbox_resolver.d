@@ -1,5 +1,6 @@
 module cydo.runtime.launch.sandbox_resolver;
 
+import cydo.foundation.platform.process : EnvironmentEntry;
 import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature;
 
 version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
@@ -97,7 +98,9 @@ ResolvedSandbox resolveSandbox(const SandboxConfig global, const SandboxConfig a
 	// additions and skip evaluating any configured values it replaced.
 	// HOME-relative launch requirements use the rendered child environment
 	// through NativeHistoryRule.homeSupportRequirements.
-	agent.configureSandbox(result.paths, result.env);
+	agent.configureSandbox(result.paths, result.env, result.driverEnv);
+	foreach (entry; result.driverEnv)
+		result.env.remove(entry.name);
 	requireCydoBinary(result.paths);
 
 	renderResolvedEnv(result.env, preparedEnv);
@@ -920,7 +923,7 @@ version (linux) unittest
 	workspace.paths = [wsLink : PathMode.tmpfs];
 
 	AgentSandboxConfig agent;
-	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {};
+	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {};
 	agent.agentName = "test-agent";
 	agent.workspaceName = "test-workspace";
 	auto taskSandbox = resolveSandbox(SandboxConfig.init, SandboxConfig.init,
@@ -975,7 +978,7 @@ version (linux) unittest
 
 	bool configureCalled;
 	AgentSandboxConfig agent;
-	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {
+	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {
 		configureCalled = true;
 		assert(env["GLOBAL_ONLY"] == "global");
 		assert(env["AGENT_ONLY"] == "agent");
@@ -1014,7 +1017,7 @@ unittest // The resolver renders environment values added by the driver.
 {
 	auto scratch = TestDir("sandbox-driver-env");
 	auto home = ScopedEnv(["HOME": scratch.path]);
-	auto agent = AgentSandboxConfig(configureSandbox: (ref SandboxPaths paths, ref string[string] env) {
+	auto agent = AgentSandboxConfig(configureSandbox: (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {
 		env["ADDED_TILDE"] = "~/bin";
 		env["ADDED_TEMPLATE"] = "{{ env.HOME }}/t";
 	});
@@ -1023,19 +1026,22 @@ unittest // The resolver renders environment values added by the driver.
 	assert(resolved.env["ADDED_TEMPLATE"] == scratch.path ~ "/t");
 }
 
-unittest // The resolver does not render a configured value replaced by the driver.
+unittest // The resolver skips configured expressions replaced or shadowed by the driver.
 {
 	auto scratch = TestDir("sandbox-overridden-env");
 	auto home = ScopedEnv(["HOME": scratch.path]);
 	auto forced = `{{ read_file("` ~ buildPath(scratch.path, "missing") ~ `") }}`;
 	enum kept = "{{ env.HOME }}/k";
-	auto global = SandboxConfig(env: ["FORCED": forced, "KEPT": kept]);
-	auto agent = AgentSandboxConfig(configureSandbox: (ref SandboxPaths paths, ref string[string] env) {
+	auto global = SandboxConfig(env: ["FORCED": forced, "SHADOWED": forced, "KEPT": kept]);
+	auto agent = AgentSandboxConfig(configureSandbox: (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {
 		assert(env["FORCED"] == forced && env["KEPT"] == kept);
 		env["FORCED"] = "0";
+		driverEnv ~= EnvironmentEntry("SHADOWED", "fixed");
 	});
 	auto resolved = resolveSandbox(global, SandboxConfig.init, SandboxConfig.init, agent, "");
 	assert(resolved.env["FORCED"] == "0");
+	assert("SHADOWED" !in resolved.env);
+	assert(resolved.driverEnv == [EnvironmentEntry("SHADOWED", "fixed")]);
 	assert(resolved.env["KEPT"] == scratch.path ~ "/k");
 }
 
@@ -1119,7 +1125,7 @@ version (linux) unittest
 	auto workspaceAlias = root ~ "//./shared";
 
 	AgentSandboxConfig agent;
-	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {};
+	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {};
 	agent.agentName = "selected-agent";
 	agent.workspaceName = "selected-workspace";
 
@@ -1165,7 +1171,7 @@ version (linux) unittest
 		== "sandbox.paths (" ~ agentAlias ~ ")");
 
 	workspace.paths[workspaceAlias] = PathMode.rw;
-	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {
+	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {
 		auto beforeRequirement = paths.exact(sharedPath).get;
 		assert(beforeRequirement.declaration.get.mode == PathMode.rw);
 		assert(beforeRequirement.declaration.get.origin.kind
@@ -1396,7 +1402,7 @@ unittest
 	workspace.env["CYDO_LITERAL_VALUE"] = `{{ "~/from-expression" }}`;
 
 	AgentSandboxConfig agent;
-	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {};
+	agent.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {};
 
 	auto resolved = resolveSandbox(SandboxConfig.init, SandboxConfig.init,
 		workspace, agent, "", "");

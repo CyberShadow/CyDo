@@ -22,7 +22,6 @@ version (linux) import cydo.foundation.platform.process : bufferedPipeBytes, cre
 import std.typecons : Nullable;
 version (linux) import std.sumtype : SumType, get, has, match;
 
-import cydo.runtime.config : AgentDriver;
 import cydo.runtime.launch.sandbox_renderer : renderWrapper, resolvedProcessSpec, usesLinuxWrapper;
 import cydo.runtime.launch.types : LinuxLaunchRecipe, MemoryKill, ProcessLaunch;
 version (linux) import cydo.runtime.launch.scope_holder : ScopeHolder;
@@ -91,15 +90,12 @@ else
 
 InteractiveLaunch interactiveLaunch(ref ProcessLaunch launch, string[] argv,
 	string memoryScopeSlice = null, bool requireNonInitParent = false,
-	bool reportBwrapChild = true, EnvironmentEntry[] trailingEnv = null)
+	bool reportBwrapChild = true, EnvironmentEntry[] driverEnv = null,
+	bool useChildEnvForLauncher = false, bool useChildCwdForLauncher = false)
 {
 	auto core = resolvedProcessSpec(launch, argv);
-	if (trailingEnv.length)
-		core.trailingEnv = core.trailingEnv ~ trailingEnv;
-	// Antigravity uses the resolved configuration, independent of the ambient
-	// BROWSER. Explicit launch entries still take precedence over the default.
-	if (launch.nativeHistoryProfile.driver == AgentDriver.agy && "BROWSER" !in core.env)
-		core.trailingEnv = [EnvironmentEntry("BROWSER", "false")] ~ core.trailingEnv;
+	if (driverEnv.length)
+		core.driverEnv = core.driverEnv ~ driverEnv;
 	version (linux)
 		if (usesLinuxWrapper(launch))
 		{
@@ -110,19 +106,14 @@ InteractiveLaunch interactiveLaunch(ref ProcessLaunch launch, string[] argv,
 			wrapped.recipe = launch.recipe;
 			version (unittest)
 				wrapped.wrapper = launch.testWrapper;
-			switch (launch.nativeHistoryProfile.driver)
+			if (useChildEnvForLauncher)
 			{
-			case AgentDriver.agy:
 				wrapped.launcherEnv = core.env.dup;
-				foreach (entry; core.trailingEnv)
+				foreach (entry; core.driverEnv)
 					wrapped.launcherEnv[entry.name] = entry.value;
-				goto case AgentDriver.pi;
-			case AgentDriver.pi:
-				wrapped.launcherCwd = core.cwd;
-				break;
-			default:
-				break;
 			}
+			if (useChildCwdForLauncher)
+				wrapped.launcherCwd = core.cwd;
 			return InteractiveLaunch(wrapped);
 		}
 
@@ -193,7 +184,7 @@ unittest
 	ProcessLaunch launch;
 	launch.core = ProcessSpec(env: ["K": "V"], cwd: "/tmp", replaceEnvironment: true,
 		baselineEnv: [EnvironmentEntry("HOME", "/tmp")],
-		trailingEnv: [EnvironmentEntry("EXTRA", "after")]);
+		driverEnv: [EnvironmentEntry("EXTRA", "after")]);
 	auto argv = ["/bin/true"];
 	auto command = renderCommand(launch, resolvedProcessSpec(launch, argv));
 	auto interactive = interactiveLaunch(launch, argv);
@@ -201,7 +192,7 @@ unittest
 	auto spec = interactive.get!ProcessSpec;
 	assert(spec.argv == command.argv && spec.env == command.env && spec.cwd == command.cwd);
 	assert(spec.replaceEnvironment == command.replaceEnvironment
-		&& spec.baselineEnv == command.baselineEnv && spec.trailingEnv == command.trailingEnv);
+		&& spec.baselineEnv == command.baselineEnv && spec.driverEnv == command.driverEnv);
 
 	ResolvedSandbox sandbox;
 	auto prepared = prepareCommandLaunch(sandbox, "/tmp");
@@ -828,7 +819,7 @@ class AgentProcess
 	{
 		assert(!launch.recipe.isNull || launch.wrapper !is null
 			|| (launch.core.env.length == 0 && launch.core.cwd.length == 0
-				&& launch.core.baselineEnv.length == 0 && launch.core.trailingEnv.length == 0
+				&& launch.core.baselineEnv.length == 0 && launch.core.driverEnv.length == 0
 				&& !launch.core.replaceEnvironment),
 			"SandboxInitLaunch needs a wrapper to apply the core environment and cwd");
 		configureStdio(launch.core, noStdin);

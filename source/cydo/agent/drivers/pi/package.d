@@ -1,5 +1,6 @@
 module cydo.agent.drivers.pi;
 
+import cydo.foundation.platform.process : EnvironmentEntry;
 import cydo.foundation.platform.fs : realPath, writeNewPrivateFile;
 import cydo.foundation.json : JSONFragment, JSONPartial, toJson;
 import ae.utils.promise : Promise, resolve;
@@ -40,7 +41,7 @@ final class PiAgent : Agent
 	private Promise!string[string] versions;
 	private string extensionPath;
 
-	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
+	void configureSandbox(ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv)
 	{
 		auto pi = resolveExecutablePath(executableName(env), env);
 		if (pi.length == 0)
@@ -203,7 +204,8 @@ final class PiAgent : Agent
 		}
 		auto process = new AgentProcess(interactiveLaunch(launch, rpc.args,
 			launch.sandbox.agentScope.isNull
-				? null : launch.sandbox.agentScope.get.host.slice), logName: "pi");
+				? null : launch.sandbox.agentScope.get.host.slice,
+			useChildCwdForLauncher: true), logName: "pi");
 		auto profile = launch.nativeHistoryProfile;
 		auto session = new PiSession(process, config, resumeSessionId, rpc.sessionDir, rpc.resumePath, rpc.correction,
 			() => versionFor(launch), (id, path) => registerHistoryPath(id, path, profile),
@@ -224,7 +226,8 @@ final class PiAgent : Agent
 	{
 		auto args = [launch.executablePath.length ? launch.executablePath : launch.requestedExecutable,
 			"--mode", "rpc", "--agent-dir", launch.nativeHistoryProfile.root, "--no-session"] ~ backgroundIsolationFlags;
-		return new AgentProcess(interactiveLaunch(launch, args), logName: "pi-defaults");
+		return new AgentProcess(interactiveLaunch(launch, args, useChildCwdForLauncher: true),
+			logName: "pi-defaults");
 	}
 
 	private Promise!string versionFor(ProcessLaunch launch)
@@ -268,7 +271,8 @@ final class PiAgent : Agent
 		auto result = new Promise!string;
 		try
 		{
-			auto child = new AgentProcess(interactiveLaunch(launch, args), noStdin: input is null,
+			auto child = new AgentProcess(interactiveLaunch(launch, args, useChildCwdForLauncher: true),
+				noStdin: input is null,
 				mode: FramingMode.raw, logName: "pi-one-shot");
 			string stdout, stderr;
 			child.onStdoutLine = (chunk) { stdout ~= chunk; };
@@ -556,7 +560,8 @@ unittest
 		if (useOverride)
 			env["CYDO_PI_BIN"] = npmPi;
 		SandboxPaths paths;
-		(new PiAgent).configureSandbox(paths, env);
+		EnvironmentEntry[] driverEnv;
+		(new PiAgent).configureSandbox(paths, env, driverEnv);
 		foreach (required; [bin, dist, modules, runtime])
 			assert(!paths.exact(required).isNull && !paths.exact(required).get.requirement.isNull);
 		assert(env["PATH"] == runtime ~ ":" ~ bin ~ ":" ~ runtime);

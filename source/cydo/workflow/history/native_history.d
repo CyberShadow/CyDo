@@ -3,6 +3,7 @@
 /// reconstruction and native ROLLBACK admission are deliberately separate.
 module cydo.workflow.history.native_history;
 
+import cydo.foundation.platform.process : EnvironmentEntry;
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.algorithm : canFind;
@@ -234,8 +235,8 @@ ResolvedNativeHistoryContext resolveNativeHistoryContext(
 {
 	auto layers = nativeHistoryConfigLayers(config, agent, context);
 	AgentSandboxConfig agentSandbox;
-	agentSandbox.configureSandbox = (ref SandboxPaths paths, ref string[string] env) {
-		agent.configureSandbox(paths, env);
+	agentSandbox.configureSandbox = (ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv) {
+		agent.configureSandbox(paths, env, driverEnv);
 	};
 	agentSandbox.gitName = agent.gitName;
 	agentSandbox.gitEmail = agent.gitEmail;
@@ -629,6 +630,8 @@ unittest
 		// preserve its runtime iteration order in the emitted argv.
 		foreach (key, value; launch.sandbox.env)
 			expected ~= key ~ "=" ~ value;
+		foreach (entry; launch.core.driverEnv)
+			expected ~= entry.name ~ "=" ~ entry.value;
 		assert(launch.wrapperPrefix == expected);
 		version (linux)
 			{
@@ -659,19 +662,12 @@ unittest
 			"PATH": executableDir,
 		];
 		expectedEnv[golden.executableEnvName] = executable;
-		if (golden.agentName == "claude")
-		{
-			expectedEnv["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "1";
-			expectedEnv["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] = "0";
-		}
 
 		CydoConfig config;
 		config.sandbox.isolate_filesystem = SetInfo!bool(false);
 		config.sandbox.isolate_processes = SetInfo!bool(false);
 		config.sandbox.isolate_environment = SetInfo!bool(false);
 		config.sandbox.env = expectedEnv.dup;
-		if (golden.agentName == "claude")
-			expectedEnv["CLAUDE_CODE_STARTUP_FAILURE_RESULTS"] = "1";
 		AgentConfig configured;
 		configured.driver = SetInfo!AgentDriver(golden.agent.driver, true);
 		config.agents[golden.agentName] = configured;
@@ -684,6 +680,14 @@ unittest
 		assert(resolved.profile.driver == golden.agent.driver);
 		assert(resolved.profile.root == profileRoot);
 		assert(launch.sandbox.env == expectedEnv);
+		EnvironmentEntry[] expectedDriverEnv;
+		if (golden.agentName == "claude")
+			expectedDriverEnv = [
+				EnvironmentEntry("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1"),
+				EnvironmentEntry("CLAUDE_CODE_STARTUP_FAILURE_RESULTS", "1"),
+				EnvironmentEntry("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0"),
+			];
+		assert(launch.core.driverEnv == expectedDriverEnv);
 		assert((golden.profileEnvName in launch.sandbox.env) is null);
 		auto actualPaths = renderedPathGolden(launch);
 		auto expectedPaths = pathGolden(executableDir, profileRoot, childHome, golden);
@@ -726,19 +730,12 @@ unittest
 			"PATH": isolatedExecutableDir,
 		];
 		isolatedExpectedEnv[golden.executableEnvName] = isolatedExecutable;
-		if (golden.agentName == "claude")
-		{
-			isolatedExpectedEnv["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "1";
-			isolatedExpectedEnv["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] = "0";
-		}
 
 		CydoConfig isolatedConfig;
 		isolatedConfig.sandbox.isolate_filesystem = SetInfo!bool(false);
 		isolatedConfig.sandbox.isolate_processes = SetInfo!bool(false);
 		isolatedConfig.sandbox.isolate_environment = SetInfo!bool(true);
 		isolatedConfig.sandbox.env = isolatedExpectedEnv.dup;
-		if (golden.agentName == "claude")
-			isolatedExpectedEnv["CLAUDE_CODE_STARTUP_FAILURE_RESULTS"] = "1";
 		AgentConfig isolatedConfigured;
 		isolatedConfigured.driver = SetInfo!AgentDriver(golden.agent.driver, true);
 		isolatedConfig.agents[golden.agentName] = isolatedConfigured;
@@ -753,6 +750,7 @@ unittest
 		assert(isolatedResolved.profile.root != backendProfileSentinel);
 		assert((golden.profileEnvName in isolatedLaunch.sandbox.env) is null);
 		assert(isolatedLaunch.sandbox.env == isolatedExpectedEnv);
+		assert(isolatedLaunch.core.driverEnv == expectedDriverEnv);
 		assert(renderedPathGolden(isolatedLaunch)
 			== pathGolden(isolatedExecutableDir, isolatedProfileRoot, isolatedHome, golden));
 		assert(isolatedLaunch.requestedExecutable == isolatedExecutable);
