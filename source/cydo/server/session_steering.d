@@ -86,6 +86,23 @@ Nullable!TaskAction commandAction(string command)
 	}
 }
 
+string taskRefusalSubject(string command)
+{
+	switch (command)
+	{
+	case WsRequestType.permission_prompt_response, WsRequestType.permission_prompt_cancel_timeout:
+		return "Permission denied";
+	case WsRequestType.resume, WsRequestType.check_condition_wait:
+		return "Failed to resume session";
+	case WsRequestType.fork_task:
+		return "Fork failed";
+	case WsRequestType.undo_task:
+		return "Undo failed";
+	default:
+		return null;
+	}
+}
+
 string taskRefusalReason(const ref TaskActionDecision decision, string command)
 {
 	auto refusal = decision.refusal.get;

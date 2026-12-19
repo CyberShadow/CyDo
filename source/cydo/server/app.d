@@ -1433,24 +1433,9 @@ class App
 		reply.sendError(tid, reason);
 		if (decision.refusal.get.kind != TaskRefusal.Kind.unavailableAgent)
 			return;
-		string subject;
-		switch (command)
-		{
-		case WsRequestType.permission_prompt_response, WsRequestType.permission_prompt_cancel_timeout:
-			subject = "Permission denied";
-			break;
-		case WsRequestType.resume, WsRequestType.check_condition_wait:
-			subject = "Failed to resume session";
-			break;
-		case WsRequestType.fork_task:
-			subject = "Fork failed";
-			break;
-		case WsRequestType.undo_task:
-			subject = "Undo failed";
-			break;
-		default:
+		auto subject = taskRefusalSubject(command);
+		if (!subject.length)
 			return;
-		}
 		reportUnavailableTaskAgent(tid, subject, reason);
 		taskList.broadcastTaskUpdate(tid);
 	}
