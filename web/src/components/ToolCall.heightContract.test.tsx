@@ -138,7 +138,7 @@ it("counts each registered leaf in isolation at a fixed width", () => {
       "ExecInput": 16,
       "FileChangePathDisplay": 24,
       "FileChangeRow": 2378,
-      "FileContentPreview": 32,
+      "FileContentPreview": 16,
       "FileDiffPreview": 2282,
       "Markdown": 24,
       "PathDisplay": 24,

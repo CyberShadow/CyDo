@@ -1,3 +1,4 @@
+import { parseNativeUpdateChunks } from "./codexApplyPatch";
 import type { FileDiffSource } from "./fileDiff";
 import { InputFields, object, oneOf, string, text } from "./inputFields";
 import type { BashEditDiff, FileChangePayload, FileEditOp } from "../types";
@@ -6,7 +7,8 @@ import {
   looksLikePatchText,
   parseApplyPatchSections,
   type ApplyPatchSection,
-  parsePatchHunksFromText,
+  parseUnifiedHunks,
+  type PatchChunk,
   type PatchHunk,
 } from "./patches";
 
@@ -28,6 +30,7 @@ export interface NormalizedFileChange {
   patchText?: string;
   patchHasBody?: boolean;
   patchHunks?: PatchHunk[];
+  patchChunks?: PatchChunk[];
   raw: unknown;
 }
 
@@ -109,7 +112,7 @@ export function decodeCodexFileChange(raw: unknown):
     change.newText = "";
   } else if (looksLikePatchText(diff)) {
     change.patchText = diff;
-    change.patchHunks = parsePatchHunksFromText(diff) ?? undefined;
+    change.patchHunks = parseUnifiedHunks(diff) ?? undefined;
   } else {
     change.content = diff;
   }
@@ -185,8 +188,12 @@ function normalizeApplyPatchSections(
     patchText: section.patchText,
     patchHasBody: section.hasBody,
     patchHunks:
-      section.op !== "add"
-        ? (parsePatchHunksFromText(section.patchText) ?? undefined)
+      section.format === "unified" && section.op !== "add"
+        ? (parseUnifiedHunks(section.patchText) ?? undefined)
+        : undefined,
+    patchChunks:
+      section.format === "native" && section.op === "update"
+        ? (parseNativeUpdateChunks(section.patchText) ?? undefined)
         : undefined,
     raw: section,
   }));
@@ -267,7 +274,9 @@ export function fileDiffSourceFromChange(
   change: NormalizedFileChange,
   preservePatchSource: boolean,
 ): FileDiffSource | null {
-  const { op, content, oldText, newText, patchText, patchHunks } = change;
+  const { op, content, oldText, newText, patchText, patchHunks, patchChunks } =
+    change;
+  const lineHunks = patchHunks ?? patchChunks;
   if (
     op === "add" &&
     typeof content === "string" &&
@@ -276,22 +285,22 @@ export function fileDiffSourceFromChange(
     return { kind: "content", content };
   if (op === "delete" && patchText !== undefined) {
     return change.patchHasBody
-      ? { kind: "patch", patchText, hunks: patchHunks ?? null }
+      ? { kind: "patch", patchText, hunks: lineHunks ?? null }
       : null;
   }
   const hasTexts = typeof oldText === "string" && typeof newText === "string";
   if (
-    !patchHunks?.length &&
+    !lineHunks?.length &&
     ((op === "delete" && !hasTexts) || (oldText === "" && newText === ""))
   )
     return null;
   if (hasTexts) return { kind: "texts", oldText, newText };
   if (
     typeof patchText === "string" &&
-    (preservePatchSource || !patchHunks?.length)
+    (preservePatchSource || !lineHunks?.length)
   )
-    return { kind: "patch", patchText, hunks: patchHunks ?? null };
-  if (patchHunks?.length) return { kind: "hunks", hunks: patchHunks };
+    return { kind: "patch", patchText, hunks: lineHunks ?? null };
+  if (lineHunks?.length) return { kind: "hunks", hunks: lineHunks };
   if (typeof content === "string") return { kind: "content", content };
   return null;
 }

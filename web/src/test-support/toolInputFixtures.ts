@@ -197,7 +197,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     derived: {
       input: (value) =>
         typeof value === "string" && value.trim() !== ""
-          ? preview(value === samplePatch ? "sample patch content" : value)
+          ? preview(value === samplePatch ? "sample patch content\n" : value)
           : undefined,
     },
   },

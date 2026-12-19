@@ -1,13 +1,13 @@
 import { isMarkdownPath, isSvgPath, looksLikeSvg } from "./fileFormats";
-import type { PatchHunk } from "./patches";
+import type { DiffHunk, HunkList, PatchHunk } from "./patches";
 
 export type FileDiffSource =
   | { kind: "content"; content: string }
   | { kind: "texts"; oldText: string; newText: string; hunks?: PatchHunk[] }
   // A pair of edit fragments. Never treated as a whole document.
   | { kind: "fragments"; oldText: string; newText: string }
-  | { kind: "hunks"; hunks: PatchHunk[] }
-  | { kind: "patch"; patchText: string; hunks: PatchHunk[] | null };
+  | { kind: "hunks"; hunks: HunkList }
+  | { kind: "patch"; patchText: string; hunks: HunkList | null };
 
 export function fileDiffSourcePreview(
   source: Exclude<FileDiffSource, { kind: "content" }>,
@@ -20,7 +20,7 @@ export function fileDiffSourcePreview(
 }
 
 export type RenderedSpec =
-  | { kind: "markdown-hunks"; hunks: PatchHunk[] }
+  | { kind: "markdown-hunks"; hunks: readonly DiffHunk[] }
   | { kind: "markdown-fragments"; oldText: string; newText: string }
   | {
       kind: "diff";

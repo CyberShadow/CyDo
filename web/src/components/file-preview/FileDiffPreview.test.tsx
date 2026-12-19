@@ -213,3 +213,33 @@ it("keeps SVG hunks in the line diff without a rendered toggle", async () => {
   expect(root.querySelector(".diff-view")).not.toBeNull();
   expect(root.querySelector(".markdown-toggle-btn")).toBeNull();
 });
+
+it("renders one Markdown section per native chunk with its original anchor", async () => {
+  const root = await renderPreview({
+    path: "guide.md",
+    source: {
+      kind: "hunks",
+      hunks: [
+        { context: null, lines: ["-first", "+intro"], endOfFile: false },
+        { context: "fn foo", lines: ["-last", "+conclusion"], endOfFile: true },
+      ],
+    },
+  });
+  const toggle = root.querySelector<HTMLButtonElement>(
+    'button[title="Show rendered"]',
+  );
+  expect(toggle).not.toBeNull();
+  await act(() => {
+    toggle!.click();
+  });
+
+  const sections = [...root.querySelectorAll(".markdown-hunk-diff section")];
+  expect(
+    sections.map(
+      (section) => section.querySelector(".diff-header")?.textContent,
+    ),
+  ).toEqual(["@@", "@@ fn foo"]);
+  expect(
+    sections.map((section) => section.querySelector("ins")?.textContent.trim()),
+  ).toEqual(["intro", "conclusion"]);
+});

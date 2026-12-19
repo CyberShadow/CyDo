@@ -2829,6 +2829,7 @@ describe("tool input views", () => {
       {
         name: "incomplete hunk",
         source: implicitDiff.replace("-1 +1", "-1,2 +1,2"),
+        preview: "pre.write-content",
       },
       {
         name: "add with LF",
@@ -2961,6 +2962,53 @@ describe("tool input views", () => {
         expect(leftSources).not.toEqual(rightSources);
       },
     );
+
+    it("shows the exact native Markdown patch and renders each chunk on demand", async () => {
+      const root = roots.create();
+      const section = [
+        "*** Update File: guide.md",
+        "-old intro",
+        "+new intro",
+        "",
+        " Shared paragraph.",
+        "@@ last paragraph",
+        "-old ending",
+        "+new ending",
+        "*** End of File",
+      ].join("\n");
+      await act(() => {
+        roots.render(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ApplyPatchChanges, {
+              patchText: `*** Begin Patch\n${section}\n*** End Patch`,
+              alwaysShowMeta: true,
+            }),
+          ),
+          root,
+        );
+      });
+
+      expect(root.querySelector(".filechange-list pre")?.textContent).toBe(
+        section,
+      );
+      const toggle = root.querySelector<HTMLButtonElement>(
+        'button[title="Show rendered"]',
+      );
+      expect(toggle).not.toBeNull();
+      await act(() => {
+        toggle!.click();
+      });
+
+      const chunks = [...root.querySelectorAll(".markdown-hunk-diff section")];
+      expect(
+        chunks.map((chunk) => chunk.querySelector(".diff-header")?.textContent),
+      ).toEqual(["@@", "@@ last paragraph"]);
+      expect(chunks[0]?.textContent).toContain("new intro");
+      expect(chunks[1]?.textContent).toContain("new ending");
+      expect(root.textContent).not.toContain("@@ -");
+    });
 
     it("preserves the exact patch in the shared shell preview", async () => {
       const root = roots.create();

@@ -4,7 +4,7 @@ import renderToString from "preact-render-to-string";
 import { sanitizeHtml } from "../../sanitize";
 import { Markdown } from "../Markdown";
 import { HunkDiffHeader } from "../diff/DiffView";
-import type { PatchHunk } from "../../lib/patches";
+import type { DiffHunk } from "../../lib/patches";
 
 export function MarkdownRenderedDiff({
   oldText,
@@ -34,7 +34,11 @@ export function MarkdownRenderedDiff({
   );
 }
 
-export function MarkdownRenderedHunks({ hunks }: { hunks: PatchHunk[] }) {
+export function MarkdownRenderedHunks({
+  hunks,
+}: {
+  hunks: readonly DiffHunk[];
+}) {
   return (
     <div class="markdown-hunk-diff">
       {hunks.map((hunk, index) => {

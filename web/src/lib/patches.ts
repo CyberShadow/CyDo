@@ -1,3 +1,5 @@
+import { stripNativeRowTerminators } from "./codexApplyPatch";
+
 /** Hunk positions use jsdiff coordinates unless the hunk has a bare header. */
 export interface PatchHunk {
   oldStart: number;
@@ -29,11 +31,34 @@ export function hunkHeaderStarts(hunk: PatchHunk) {
       };
 }
 
+/** A Codex apply_patch chunk whose place in the file is unknown. */
+export interface PatchChunk {
+  context: string | null;
+  lines: string[];
+  endOfFile: boolean;
+}
+
+export type DiffHunk = PatchHunk | PatchChunk;
+export type HunkList = PatchHunk[] | PatchChunk[];
+
+export function isPositionedHunk(hunk: DiffHunk): hunk is PatchHunk {
+  return "oldStart" in hunk;
+}
+
+export function isPositionedList(hunks: HunkList): hunks is PatchHunk[] {
+  return hunks.length === 0 || isPositionedHunk(hunks[0]!);
+}
+
+export function isHunkContentRow(row: string): boolean {
+  return !row.startsWith("\\");
+}
+
 export type ApplyPatchOperation = "add" | "update" | "delete";
 
 export interface ApplyPatchSection {
   path: string;
   op: ApplyPatchOperation;
+  format: "native" | "unified";
   patchText: string;
   hasBody: boolean;
   addedContent?: string;
@@ -160,7 +185,7 @@ export function parsePatchHunksFromText(text: string): PatchHunk[] | null {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (!line.startsWith("@@")) continue;
-    const match = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    const match = line.match(unifiedHunkHeader);
     let remainingOld = match ? (match[2] != null ? Number(match[2]) : 1) : null;
     let remainingNew = match ? (match[4] != null ? Number(match[4]) : 1) : null;
 
@@ -270,6 +295,145 @@ export function parsePatchHunksFromText(text: string): PatchHunk[] | null {
   return hunks.length > 0 ? hunks : null;
 }
 
+const unifiedHunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const noNewlineMarker = "\\ No newline at end of file";
+
+export function parseUnifiedHunks(text: string): PatchHunk[] | null {
+  const lines = text.split("\n");
+  const hunks: PatchHunk[] = [];
+  let i = lines.findIndex((line) => line.startsWith("@@"));
+  while (i >= 0 && i < lines.length) {
+    const header = lines[i++]!.match(unifiedHunkHeader);
+    if (!header) return null;
+    const oldLines = Number(header[2] ?? 1);
+    const newLines = Number(header[4] ?? 1);
+    let remainingOld = oldLines;
+    let remainingNew = newLines;
+    const rows: string[] = [];
+    while (i < lines.length) {
+      const row = lines[i]!;
+      if (row === noNewlineMarker || row === noNewlineMarker + "\r") {
+        rows.push(noNewlineMarker);
+        i++;
+        continue;
+      }
+      if (remainingOld === 0 && remainingNew === 0) break;
+      switch (row[0]) {
+        case " ":
+          remainingOld--;
+          remainingNew--;
+          break;
+        case "-":
+          remainingOld--;
+          break;
+        case "+":
+          remainingNew--;
+          break;
+        default:
+          return null;
+      }
+      if (remainingOld < 0 || remainingNew < 0) return null;
+      rows.push(row);
+      i++;
+    }
+    if (remainingOld !== 0 || remainingNew !== 0) return null;
+    hunks.push(
+      hunkFromHeaderCoordinates({
+        oldStart: Number(header[1]),
+        oldLines,
+        newStart: Number(header[3]),
+        newLines,
+        lines: rows,
+      }),
+    );
+
+    if (i === lines.length) break;
+    const next = lines[i]!;
+    if (next.startsWith("@@")) continue;
+    if (
+      (next === "" && i === lines.length - 1) ||
+      next.startsWith("diff --git ") ||
+      isLikelyUnifiedHeaderPair(lines, i)
+    )
+      break;
+    return null;
+  }
+  return hunks.length > 0 ? hunks : null;
+}
+
+export function applyHunksExact(
+  before: string,
+  hunks: PatchHunk[],
+): string | null {
+  const oldEol = before.endsWith("\n");
+  let newEol = oldEol;
+  const lines = before === "" ? [] : before.split("\n");
+  if (oldEol) lines.pop();
+
+  const result: string[] = [];
+  let end = 0;
+  let delta = 0;
+  for (const hunk of hunks) {
+    const start = hunk.oldStart - 1;
+    const hunkEnd = start + hunk.oldLines;
+    const atEnd = hunkEnd === lines.length;
+    if (
+      start < end ||
+      hunkEnd > lines.length ||
+      hunk.newStart - 1 !== start + delta
+    ) {
+      return null;
+    }
+
+    const added: string[] = [];
+    let oldCount = 0;
+    let oldMarker = false;
+    let newMarker = false;
+    let previousPrefix: string | undefined;
+    for (const row of hunk.lines) {
+      if (row === noNewlineMarker) {
+        if (previousPrefix === " " || previousPrefix === "-") {
+          if (oldCount !== hunk.oldLines || !atEnd || oldEol) return null;
+          oldMarker = true;
+        }
+        if (previousPrefix === " " || previousPrefix === "+") {
+          if (added.length !== hunk.newLines || !atEnd) return null;
+          newMarker = true;
+        }
+        if (previousPrefix === undefined) return null;
+        previousPrefix = undefined;
+        continue;
+      }
+
+      const prefix = row[0];
+      const content = row.slice(1);
+      if (prefix === " " || prefix === "-") {
+        if (oldCount >= hunk.oldLines || content !== lines[start + oldCount])
+          return null;
+        oldCount++;
+      }
+      if (prefix === " " || prefix === "+") {
+        added.push(content);
+      }
+      if (prefix !== " " && prefix !== "-" && prefix !== "+") return null;
+      previousPrefix = prefix;
+    }
+
+    if (oldCount !== hunk.oldLines || added.length !== hunk.newLines)
+      return null;
+    if (atEnd && !oldEol && lines.length > 0 && !oldMarker) return null;
+
+    for (; end < start; end++) result.push(lines[end]!);
+    for (const line of added) result.push(line);
+    end = hunkEnd;
+    delta += hunk.newLines - hunk.oldLines;
+    if (atEnd) newEol = !newMarker;
+  }
+
+  for (; end < lines.length; end++) result.push(lines[end]!);
+  return result.length ? result.join("\n") + (newEol ? "\n" : "") : "";
+}
+
 function parseBeginPatchSections(patchText: string): ApplyPatchSection[] {
   const lines = patchText.split("\n");
   const sections: ApplyPatchSection[] = [];
@@ -305,20 +469,20 @@ function parseBeginPatchSections(patchText: string): ApplyPatchSection[] {
       if (isSectionStart(next) || next.startsWith("*** End Patch")) break;
       i++;
       sectionLines.push(next);
-      if (op === "add") {
-        if (next.startsWith("+")) addedContentLines.push(next.slice(1));
-        else if (next.startsWith(" ")) addedContentLines.push(next.slice(1));
+      if (op === "add" && next.startsWith("+")) {
+        addedContentLines.push(stripNativeRowTerminators(next.slice(1)) + "\n");
       }
     }
 
     sections.push({
       path,
       op,
+      format: "native",
       patchText: sectionLines.join("\n"),
       hasBody: sectionLines
         .slice(1)
         .some((line) => line !== "" && line !== "\r"),
-      addedContent: op === "add" ? addedContentLines.join("\n") : undefined,
+      addedContent: op === "add" ? addedContentLines.join("") : undefined,
     });
   }
 
@@ -368,7 +532,7 @@ function parseUnifiedDiffSections(patchText: string): ApplyPatchSection[] {
       }
       if (line.startsWith("diff --git ")) break;
       if (line.startsWith("@@")) {
-        const match = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+        const match = line.match(unifiedHunkHeader);
         if (match) {
           remainingOld = match[2] != null ? Number(match[2]) : 1;
           remainingNew = match[4] != null ? Number(match[4]) : 1;
@@ -405,35 +569,17 @@ function parseUnifiedDiffSections(patchText: string): ApplyPatchSection[] {
     if (!op || !path) continue;
 
     const sectionLines = lines.slice(start, end);
-    let addedContent: string | undefined;
-    if (op === "add") {
-      const hunks = parsePatchHunksFromText(sectionLines.join("\n"));
-      if (hunks?.length) {
-        const newLines: string[] = [];
-        for (const hunk of hunks) {
-          for (const hunkLine of hunk.lines) {
-            const prefix = hunkLine[0];
-            if (prefix === " " || prefix === "+") {
-              newLines.push(hunkLine.slice(1));
-            }
-          }
-        }
-        addedContent = newLines.join("\n");
-      } else {
-        const newLines: string[] = [];
-        for (const line of sectionLines) {
-          if (line.startsWith("+") && !line.startsWith("+++ ")) {
-            newLines.push(line.slice(1));
-          }
-        }
-        addedContent = newLines.join("\n");
-      }
-    }
+    const sectionText = sectionLines.join("\n");
+    const hunks = op === "add" ? parseUnifiedHunks(sectionText) : null;
+    const addedContent = hunks
+      ? (applyHunksExact("", hunks) ?? undefined)
+      : undefined;
 
     sections.push({
       path,
       op,
-      patchText: sectionLines.join("\n"),
+      format: "unified",
+      patchText: sectionText,
       hasBody: sectionLines
         .slice(2)
         .some((line) => line !== "" && line !== "\r"),

@@ -125,7 +125,11 @@ import {
   getNormalizedFilePaths,
   decodeApplyPatchInput,
 } from "../lib/fileChanges";
-import { parsePatchHunksFromText, type PatchHunk } from "../lib/patches";
+import {
+  isHunkContentRow,
+  parseUnifiedHunks,
+  type PatchHunk,
+} from "../lib/patches";
 import { parseOpencodePatch } from "../lib/opencodePatch";
 import {
   InputFields,
@@ -1669,7 +1673,7 @@ const editView =
           source={{
             kind: "patch",
             patchText: nativeEdit.patch,
-            hunks: parsePatchHunksFromText(nativeEdit.patch),
+            hunks: parseUnifiedHunks(nativeEdit.patch),
           }}
           agentReported
         />
@@ -4637,7 +4641,8 @@ function walkPreview(
   if (format === "svg") return [imageSegment({})];
   if (format === "markdown")
     return markdownSegments(content, proseStyle, "document", ctx.cap);
-  return walkResultText(content, ctx);
+  // The final newline terminates the last display row.
+  return walkResultText(content.replace(/\r?\n$/, ""), ctx);
 }
 
 function walkDiff(
@@ -4679,7 +4684,11 @@ function walkDiff(
           : 36 + Math.max(0, preview.hunks.length - 1) * (style.lineHeight + 2),
       ),
       ...preview.hunks.flatMap((hunk) =>
-        plainSegments(hunk.lines.join("\n"), style, ctx.cap),
+        plainSegments(
+          hunk.lines.filter(isHunkContentRow).join("\n"),
+          style,
+          ctx.cap,
+        ),
       ),
     ];
   return [

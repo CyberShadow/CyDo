@@ -108,7 +108,7 @@ describe("fileChanges", () => {
         "*** Add File: docs/new.md",
         "+# New",
         "*** Update File: docs/existing.md",
-        "@@ -1 +1 @@",
+        "@@ heading",
         "-old",
         "+new",
         "*** Delete File: docs/removed.md",
@@ -121,7 +121,7 @@ describe("fileChanges", () => {
     expect(changes[0]).toMatchObject({
       path: "docs/new.md",
       op: "add",
-      content: "# New",
+      content: "# New\n",
     });
     expect(changes[1]).toMatchObject({
       path: "docs/existing.md",
@@ -210,23 +210,52 @@ describe("fileDiffSourceFromChange", () => {
     });
   });
 
-  it("keeps the original apply_patch update text when requested", () => {
+  it("uses unpositioned chunks for a native update and preserves raw text on request", () => {
+    const nativeText = "*** Update File: docs/guide.md\n@@ heading\n-old\n+new";
     const [change] = getApplyPatchFileChanges({
-      input: [
-        "*** Begin Patch",
-        "*** Update File: docs/guide.md",
-        patchText,
-        "*** End Patch",
-      ].join("\n"),
+      input: `*** Begin Patch
+${nativeText}
+*** End Patch`,
     });
+    const chunks = [
+      { context: "heading", lines: ["-old", "+new"], endOfFile: false },
+    ];
 
+    expect(change?.patchChunks).toEqual(chunks);
+    expect(change?.patchHunks).toBeUndefined();
     expect(fileDiffSourceFromChange(change!, true)).toEqual({
       kind: "patch",
-      patchText: `*** Update File: docs/guide.md
-${patchText}`,
-      hunks,
+      patchText: nativeText,
+      hunks: chunks,
+    });
+    expect(fileDiffSourceFromChange(change!, false)).toEqual({
+      kind: "hunks",
+      hunks: chunks,
     });
   });
+
+  it.each([
+    ["update", "--- a/guide.md\n+++ b/guide.md", patchText, hunks],
+    [
+      "delete",
+      "--- a/guide.md\n+++ /dev/null",
+      "@@ -1 +0,0 @@\n-old",
+      [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 0, lines: ["-old"] }],
+    ],
+  ])(
+    "keeps positioned hunks for a unified %s",
+    (op, headers, body, expected) => {
+      const text = `${headers}
+${body}`;
+      const [change] = getApplyPatchFileChanges({ input: text });
+      expect(change).toMatchObject({ op, patchHunks: expected });
+      expect(fileDiffSourceFromChange(change!, true)).toEqual({
+        kind: "patch",
+        patchText: text,
+        hunks: expected,
+      });
+    },
+  );
 
   describe.each([
     {

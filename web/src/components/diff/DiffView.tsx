@@ -10,7 +10,12 @@ import {
   tokenStyle,
 } from "../../highlight";
 import { splitOutputRows } from "../../lib/outputPlan";
-import { hunkHeaderStarts, type PatchHunk } from "../../lib/patches";
+import {
+  hunkHeaderStarts,
+  isHunkContentRow,
+  isPositionedHunk,
+  type DiffHunk,
+} from "../../lib/patches";
 
 function renderDiffCode(pending: boolean, content: ComponentChildren) {
   return <span class={highlightClass(pending, "diff-code")}>{content}</span>;
@@ -300,7 +305,14 @@ export function DiffView({
   );
 }
 
-export function HunkDiffHeader({ hunk }: { hunk: PatchHunk }) {
+export function HunkDiffHeader({ hunk }: { hunk: DiffHunk }) {
+  if (!isPositionedHunk(hunk)) {
+    return (
+      <div class="diff-header">
+        {hunk.context === null ? "@@" : `@@ ${hunk.context}`}
+      </div>
+    );
+  }
   const { oldStart, newStart } = hunkHeaderStarts(hunk);
   return (
     <div class="diff-header">
@@ -313,13 +325,14 @@ export function HunkDiffView({
   hunks,
   filePath,
 }: {
-  hunks: PatchHunk[];
+  hunks: readonly DiffHunk[];
   filePath?: string;
 }) {
   const lang = filePath ? langFromPath(filePath) : null;
 
   let maxLineNum = 0;
   for (const hunk of hunks) {
+    if (!isPositionedHunk(hunk)) continue;
     maxLineNum = Math.max(
       maxLineNum,
       hunk.oldStart + hunk.oldLines,
@@ -360,12 +373,14 @@ export function HunkDiffView({
       <HunkDiffHeader key={`${keyPrefix}-${rowKey++}`} hunk={hunk} />,
     );
 
-    let oldLineNum = hunk.oldStart;
-    let newLineNum = hunk.newStart;
+    const positioned = isPositionedHunk(hunk);
+    let oldLineNum = positioned ? hunk.oldStart : 0;
+    let newLineNum = positioned ? hunk.newStart : 0;
+    const lines = hunk.lines.filter(isHunkContentRow);
     let lineIndex = 0;
 
-    while (lineIndex < hunk.lines.length) {
-      const line = hunk.lines[lineIndex]!;
+    while (lineIndex < lines.length) {
+      const line = lines[lineIndex]!;
       const prefix = line[0];
       if (prefix === " ") {
         const content = line.slice(1);
@@ -376,10 +391,10 @@ export function HunkDiffView({
         elements.push(
           <div key={`${keyPrefix}-${rowKey++}`} class="diff-context">
             <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
-              {oldNum}
+              {positioned ? oldNum : null}
             </span>
             <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
-              {newNum}
+              {positioned ? newNum : null}
             </span>
             {"  "}
             {renderDiffCode(
@@ -391,24 +406,18 @@ export function HunkDiffView({
         lineIndex++;
       } else if (prefix === "-") {
         const removeStart = lineIndex;
-        while (
-          lineIndex < hunk.lines.length &&
-          hunk.lines[lineIndex]![0] === "-"
-        ) {
+        while (lineIndex < lines.length && lines[lineIndex]![0] === "-") {
           lineIndex++;
         }
-        const removedContents = hunk.lines
+        const removedContents = lines
           .slice(removeStart, lineIndex)
           .map((item) => item.slice(1));
 
         const addStart = lineIndex;
-        while (
-          lineIndex < hunk.lines.length &&
-          hunk.lines[lineIndex]![0] === "+"
-        ) {
+        while (lineIndex < lines.length && lines[lineIndex]![0] === "+") {
           lineIndex++;
         }
-        const addedContents = hunk.lines
+        const addedContents = lines
           .slice(addStart, lineIndex)
           .map((item) => item.slice(1));
 
@@ -430,7 +439,7 @@ export function HunkDiffView({
             elements.push(
               <div key={`${keyPrefix}-${rowKey++}`} class="diff-removed">
                 <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
-                  {oldNum}
+                  {positioned ? oldNum : null}
                 </span>
                 <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
                 {"- "}
@@ -444,7 +453,7 @@ export function HunkDiffView({
             elements.push(
               <div key={`${keyPrefix}-${rowKey++}`} class="diff-removed">
                 <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
-                  {oldNum}
+                  {positioned ? oldNum : null}
                 </span>
                 <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
                 {"- "}
@@ -474,7 +483,7 @@ export function HunkDiffView({
               <div key={`${keyPrefix}-${rowKey++}`} class="diff-added">
                 <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
                 <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
-                  {newNum}
+                  {positioned ? newNum : null}
                 </span>
                 {"+ "}
                 {renderDiffCode(
@@ -488,7 +497,7 @@ export function HunkDiffView({
               <div key={`${keyPrefix}-${rowKey++}`} class="diff-added">
                 <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
                 <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
-                  {newNum}
+                  {positioned ? newNum : null}
                 </span>
                 {"+ "}
                 {renderDiffCode(
@@ -507,7 +516,7 @@ export function HunkDiffView({
           <div key={`${keyPrefix}-${rowKey++}`} class="diff-added">
             <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
             <span class="diff-gutter" style={{ minWidth: gutterWidth }}>
-              {newNum}
+              {positioned ? newNum : null}
             </span>
             {"+ "}
             {renderDiffCode(

@@ -33,6 +33,37 @@ it("renders a Claude insertion into an empty file with a zero old header start",
   );
 });
 
+it("pairs word highlights across an EOF marker", async () => {
+  const root = roots.create();
+  await actStep(() => {
+    roots.render(
+      h(HunkDiffView, {
+        hunks: [
+          {
+            oldStart: 1,
+            oldLines: 1,
+            newStart: 1,
+            newLines: 1,
+            lines: [
+              "-The table has yellow paint.",
+              "\\ No newline at end of file",
+              "+The table has orange paint.",
+            ],
+          },
+        ],
+      }),
+      root,
+    );
+  });
+  expect(
+    root.querySelector(".diff-removed .diff-word-removed")?.textContent,
+  ).toContain("yellow");
+  expect(
+    root.querySelector(".diff-added .diff-word-added")?.textContent,
+  ).toContain("orange");
+  expect(root.textContent).not.toContain("No newline at end of file");
+});
+
 // The first pair gets word-level annotations and the dissimilar pair uses
 // plain code rows.
 const removed = ["const count = 1;", "foo();"];

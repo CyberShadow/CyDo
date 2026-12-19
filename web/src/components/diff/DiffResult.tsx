@@ -3,10 +3,8 @@ import {
   useHighlight,
   renderHighlightedSource,
 } from "../../highlight";
-import {
-  parseApplyPatchSections,
-  parsePatchHunksFromText,
-} from "../../lib/patches";
+import { parseApplyPatchSections, parseUnifiedHunks } from "../../lib/patches";
+import { parseNativeUpdateChunks } from "../../lib/codexApplyPatch";
 import { ResultPre } from "../ResultPre";
 import { FileDiffPreview } from "../file-preview/FileDiffPreview";
 import { DiffWithToggle } from "./DiffWithToggle";
@@ -27,7 +25,12 @@ export function structuredDiffResult(content: string) {
       <DiffWithToggle rawText={content}>
         <div class="filechange-list">
           {sections.map((section, i) => {
-            const hunks = parsePatchHunksFromText(section.patchText);
+            const hunks =
+              section.format === "unified"
+                ? parseUnifiedHunks(section.patchText)
+                : section.op === "update"
+                  ? parseNativeUpdateChunks(section.patchText)
+                  : null;
             if (!hunks || hunks.length === 0) return null;
             return (
               <div key={i} class="filechange-change">
@@ -49,7 +52,7 @@ export function structuredDiffResult(content: string) {
     );
   }
 
-  const hunks = parsePatchHunksFromText(structuredContent);
+  const hunks = parseUnifiedHunks(structuredContent);
   if (hunks && hunks.length > 0) {
     return (
       <DiffWithToggle rawText={content}>
