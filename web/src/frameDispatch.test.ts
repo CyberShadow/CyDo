@@ -39,29 +39,90 @@ describe("task state snapshots", () => {
     history_operations: null,
   };
 
-  it.each([{ fork: { user: "unsupported" }, undo: {} }, undefined])(
-    "rejects invalid history operations %j",
-    (historyOperations) => {
+  it("rejects missing history operations", () => {
+    const callbacks = handlers();
+    expect(() => {
+      dispatchServerFrame(
+        { ...snapshot, history_operations: undefined },
+        callbacks,
+      );
+    }).toThrow("Invalid task state message");
+    expect(callbacks.onControlMessage).not.toHaveBeenCalled();
+  });
+
+  const kinds = {
+    user: "jsonl",
+    first_user: "codex_native",
+    provisional_user: "copilot_native",
+    agent_turn: "claude_native",
+  };
+
+  it.each([
+    null,
+    { fork: {}, undo: {} },
+    ...["claude_command", "codex_native", "pi_native"].map((mechanism) => ({
+      fork: kinds,
+      undo: kinds,
+      compact: { mechanism, instructions: true, ready: false },
+    })),
+  ])("dispatches valid history operations %j", (historyOperations) => {
+    const callbacks = handlers();
+    const frame = { ...snapshot, history_operations: historyOperations };
+    dispatchServerFrame(frame, callbacks);
+    expect(callbacks.onControlMessage).toHaveBeenCalledWith(frame);
+  });
+
+  describe.each([
+    [
+      "compact mechanism",
+      (value: unknown) => ({ compact: { mechanism: value } }),
+    ],
+    ["fork mechanism", (value: unknown) => ({ fork: { user: value } })],
+    ["undo mechanism", (value: unknown) => ({ undo: { user: value } })],
+  ] as const)("%s", (_, operation) => {
+    it.each(
+      [
+        "unsupported",
+        "none",
+        "constructor",
+        "toString",
+        "__proto__",
+        null,
+        ["codex_native"],
+      ].map((value) => ({ value })),
+    )("rejects $value before delivery", ({ value }) => {
       const callbacks = handlers();
+      const frame = {
+        ...snapshot,
+        history_operations: { fork: {}, undo: {}, ...operation(value) },
+      };
       expect(() => {
-        dispatchServerFrame(
-          { ...snapshot, history_operations: historyOperations },
-          callbacks,
-        );
+        dispatchServerFrame(frame, callbacks);
       }).toThrow("Invalid task state message");
       expect(callbacks.onControlMessage).not.toHaveBeenCalled();
-    },
-  );
+    });
+  });
 
-  it.each([null, { fork: { user: "jsonl" }, undo: {} }])(
-    "dispatches valid history operations %j",
-    (historyOperations) => {
-      const callbacks = handlers();
-      const frame = { ...snapshot, history_operations: historyOperations };
-      dispatchServerFrame(frame, callbacks);
-      expect(callbacks.onControlMessage).toHaveBeenCalledWith(frame);
-    },
-  );
+  describe.each(["fork", "undo"])("%s boundary kind", (operation) => {
+    it.each(["unsupported", "constructor", "toString", "__proto__"])(
+      "rejects %j before delivery",
+      (kind) => {
+        const callbacks = handlers();
+        const frame = {
+          ...snapshot,
+          history_operations: {
+            fork: {},
+            undo: {},
+            [operation]: { [kind]: "jsonl" },
+          },
+        };
+        expect(() => {
+          dispatchServerFrame(frame, callbacks);
+        }).toThrow("Invalid task state message");
+        expect(callbacks.onControlMessage).not.toHaveBeenCalled();
+      },
+    );
+  });
 });
 
 describe.each([

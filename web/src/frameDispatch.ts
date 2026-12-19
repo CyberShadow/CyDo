@@ -1,6 +1,10 @@
 import { historyReferenceTargets, isUserEcho } from "./historyReferenceTargets";
 import { PROTOCOL_FINGERPRINT, type AskData } from "./generated/protocol";
 import type {
+  HistoryOperations,
+  HistoryOperationKinds,
+} from "./generated/protocol";
+import type {
   AgnosticEvent,
   ControlMessage,
   SequencedUserReceipt,
@@ -45,6 +49,54 @@ const controlMessageTypes = {
   history_operations: true,
 } satisfies Record<ControlMessage["type"], true>;
 
+const compactionMechanisms = {
+  claude_command: true,
+  codex_native: true,
+  pi_native: true,
+  copilot_native: true,
+} satisfies Record<
+  NonNullable<HistoryOperations["compact"]>["mechanism"],
+  true
+>;
+
+const historyOperationMechanisms = {
+  user: {
+    jsonl: true,
+    codex_native: true,
+    copilot_native: true,
+    claude_native: true,
+  },
+  first_user: {
+    jsonl: true,
+    codex_native: true,
+    copilot_native: true,
+    claude_native: true,
+  },
+  provisional_user: {
+    jsonl: true,
+    codex_native: true,
+    copilot_native: true,
+    claude_native: true,
+  },
+  agent_turn: {
+    jsonl: true,
+    codex_native: true,
+    copilot_native: true,
+    claude_native: true,
+  },
+} satisfies {
+  [K in keyof HistoryOperationKinds]-?: Record<
+    NonNullable<HistoryOperationKinds[K]>,
+    true
+  >;
+};
+
+function isHistoryOperationKind(
+  kind: string,
+): kind is keyof HistoryOperationKinds {
+  return Object.hasOwn(historyOperationMechanisms, kind);
+}
+
 function isHistoryOperations(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
   const operations = value as Record<string, unknown>;
@@ -66,10 +118,8 @@ function isHistoryOperations(value: unknown): boolean {
       unknown
     >;
     if (
-      (mechanism !== "claude_command" &&
-        mechanism !== "codex_native" &&
-        mechanism !== "pi_native" &&
-        mechanism !== "copilot_native") ||
+      typeof mechanism !== "string" ||
+      !Object.hasOwn(compactionMechanisms, mechanism) ||
       (instructions !== undefined && typeof instructions !== "boolean") ||
       (ready !== undefined && typeof ready !== "boolean")
     )
@@ -82,14 +132,9 @@ function isHistoryOperations(value: unknown): boolean {
       kinds !== null &&
       Object.entries(kinds).every(
         ([kind, mechanism]) =>
-          (kind === "user" ||
-            kind === "first_user" ||
-            kind === "provisional_user" ||
-            kind === "agent_turn") &&
-          (mechanism === "jsonl" ||
-            mechanism === "codex_native" ||
-            mechanism === "copilot_native" ||
-            mechanism === "claude_native"),
+          isHistoryOperationKind(kind) &&
+          typeof mechanism === "string" &&
+          Object.hasOwn(historyOperationMechanisms[kind], mechanism),
       )
     );
   });
