@@ -2616,6 +2616,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	private bool[string] startedCommands_;
 	/// User messages written to the CLI and not yet started or withdrawn.
 	private bool[string] queuedCommands_;
+	/// UUIDs written to stdin whose queued report has not arrived.
+	private bool[string] unacknowledgedWrites_;
 	private bool turnRunning_;
 	private Promise!void modelSwitch_;
 
@@ -2674,6 +2676,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	private Nullable!bool rewindSupported_;
 	private Promise!bool rewindProbe_;
 	private void delegate() idleOperationsChangedHandler_;
+	private void delegate(string uuid, string rawLine) submissionQueuedHandler_;
 	private void delegate(const(string)[]) transcriptRowsHandler_;
 	private struct SubagentRuns
 	{
@@ -2931,6 +2934,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			updateTurnState(() {
 				startedCommands_ = null;
 				queuedCommands_ = null;
+				unacknowledgedWrites_ = null;
 				turnRunning_ = false;
 			});
 			auto unanswered = pendingControlRequests_;
@@ -3055,7 +3059,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 
 	/// Send a user message formatted as Claude stream-json input.
 	/// correlationId is accepted for interface compatibility but not used:
-	/// Claude has no separable app-server acknowledgment beyond local enqueue.
+	/// The CLI acknowledges the write through command_lifecycle queued,
+	/// which is reported separately through onSubmissionQueued.
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,
 		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
 		MessageSource source = MessageSource.harness)
@@ -3121,6 +3126,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	private void writeUserLine(UserLine input)
 	{
 		process.sendMessage(input.line);
+		unacknowledgedWrites_[input.uuid] = true;
 		turnProcessing_ = true;
 		updateTurnState(() { queuedCommands_[input.uuid] = true; });
 	}
@@ -3643,6 +3649,11 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		idleOperationsChangedHandler_ = dg;
 	}
 
+	@property void onSubmissionQueued(void delegate(string uuid, string rawLine) dg)
+	{
+		submissionQueuedHandler_ = dg;
+	}
+
 	version (unittest) private void delegate(const(char)[]) observeMirrorEntriesForTest;
 
 	@property void onTranscriptRows(void delegate(const(string)[]) dg)
@@ -4040,11 +4051,17 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 					queuedCommands_[lifecycle.command_uuid] = true;
 					break;
 				case "started":
+					// The row stays acknowledged. Once dequeued, the CLI
+					// reports cancelled:false for individual withdrawal, which
+					// CyDo reports as already delivered.
+					// A coalesced batch representative can drop the whole
+					// batch even though the CLI reports cancelled:false.
 					queuedCommands_.remove(lifecycle.command_uuid);
 					startedCommands_[lifecycle.command_uuid] = true;
 					break;
 				case "completed":
 				case "cancelled":
+					unacknowledgedWrites_.remove(lifecycle.command_uuid);
 					queuedCommands_.remove(lifecycle.command_uuid);
 					startedCommands_.remove(lifecycle.command_uuid);
 					break;
@@ -4054,6 +4071,9 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 						"command_lifecycle state: " ~ lifecycle.state), rawLine));
 			}
 		});
+		if (lifecycle.state == "queued" && unacknowledgedWrites_.remove(lifecycle.command_uuid)
+			&& submissionQueuedHandler_)
+			submissionQueuedHandler_(lifecycle.command_uuid, rawLine);
 	}
 
 	/// Whether the CLI replayed this user message into a turn already in
@@ -7354,6 +7374,112 @@ unittest
 	foreach (uuid; ["u5", "u6", "u7"])
 		replay(uuid);
 	assert(steering == [false, true, false, false, false, false, false]);
+}
+
+@("Claude acknowledges idle, queued and steered writes at their queued report")
+unittest
+{
+	@JSONPartial static struct Probe
+	{
+		string type;
+		@JSONOptional string uuid;
+		@JSONOptional bool is_steering;
+	}
+
+	foreach (path; ["idle", "next turn", "steering"])
+	{
+		auto session = new ClaudeCodeSession("true");
+		scope(exit) killAndAwaitExit(session);
+		string[] acknowledged;
+		string rawAcknowledgement;
+		bool steered;
+		session.onSubmissionQueued = (string uuid, string raw) {
+			acknowledged ~= uuid;
+			rawAcknowledgement = raw;
+		};
+		enum opener = "00000000-0000-4000-8000-000000000051";
+		enum prompt = "00000000-0000-4000-8000-000000000052";
+		session.onOutput = (TranslatedEvent event) {
+			auto item = jsonParse!Probe(event.translated);
+			if (item.type == "item/started" && item.uuid == prompt)
+				steered = item.is_steering;
+		};
+		string lifecycle(string uuid, string state)
+		{
+			auto raw = `{"type":"command_lifecycle","command_uuid":` ~ toJson(uuid)
+				~ `,"state":` ~ toJson(state) ~ "}";
+			session.translateLiveLine(raw);
+			return raw;
+		}
+		void replay(string uuid)
+		{
+			session.translateLiveLine(`{"type":"user","uuid":` ~ toJson(uuid)
+				~ `,"isReplay":true,"message":{"role":"user","content":"prompt"}}`);
+		}
+
+		if (path != "idle")
+		{
+			session.sendMessage([ContentBlock("text", "opener")], nativeSubmissionUuid: opener).ignoreResult();
+			lifecycle(opener, "queued");
+			lifecycle(opener, "started");
+			replay(opener);
+			assert(acknowledged == [opener], path);
+		}
+		acknowledged = null;
+
+		session.sendMessage([ContentBlock("text", "prompt")], nativeSubmissionUuid: prompt).ignoreResult();
+		assert(acknowledged.length == 0, path);
+		auto queued = lifecycle(prompt, "queued");
+		assert(acknowledged == [prompt] && rawAcknowledgement == queued, path);
+		if (path == "steering")
+			replay(prompt);
+		else if (path == "next turn")
+			lifecycle(opener, "completed");
+		lifecycle(prompt, "started");
+		if (path != "steering")
+			replay(prompt);
+		lifecycle(prompt, "completed");
+		assert(acknowledged == [prompt], path);
+		assert(steered == (path == "steering"), path);
+	}
+}
+
+@("Claude ignores unwritten and repeated queue reports")
+unittest
+{
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) killAndAwaitExit(session);
+	enum uuid = "00000000-0000-4000-8000-000000000053";
+	enum queued = `{"type":"command_lifecycle","command_uuid":"` ~ uuid ~ `","state":"queued"}`;
+	string[] acknowledged;
+	session.onSubmissionQueued = (string id, string raw) { acknowledged ~= id; };
+
+	session.translateLiveLine(queued);
+	assert(acknowledged.length == 0);
+	session.sendMessage([ContentBlock("text", "prompt")], nativeSubmissionUuid: uuid).ignoreResult();
+	session.translateLiveLine(queued);
+	session.translateLiveLine(queued);
+	assert(acknowledged == [uuid]);
+}
+
+@("Claude does not acknowledge writes that finish before a queue report")
+unittest
+{
+	foreach (state; ["completed", "cancelled"])
+	{
+		auto session = new ClaudeCodeSession("true");
+		scope(exit) killAndAwaitExit(session);
+		enum uuid = "00000000-0000-4000-8000-000000000054";
+		string[] acknowledged;
+		session.onSubmissionQueued = (string id, string raw) { acknowledged ~= id; };
+
+		session.sendMessage([ContentBlock("text", "prompt")], nativeSubmissionUuid: uuid).ignoreResult();
+		session.translateLiveLine(`{"type":"command_lifecycle","command_uuid":"`
+			~ uuid ~ `","state":` ~ toJson(state) ~ "}");
+		session.translateLiveLine(`{"type":"command_lifecycle","command_uuid":"`
+			~ uuid ~ `","state":"queued"}`);
+		assert(acknowledged.length == 0, state);
+	}
 }
 
 @("Malformed Claude history rows are neither prompts nor fork points")
@@ -14366,6 +14492,8 @@ unittest
 		drainNextTicks();
 
 		enum heldUuid = "00000000-0000-4000-8000-000000000040";
+		string[] acknowledged;
+		session.onSubmissionQueued = (string id, string raw) { acknowledged ~= id; };
 		const bool holdPrompt = label == "both" || label == "error";
 		bool received;
 		if (holdPrompt)
@@ -14429,9 +14557,14 @@ unittest
 		else
 			assert(outputs.length == 0, label);
 
-		assert(received == holdPrompt);
+		assert(received == holdPrompt && acknowledged.length == 0);
 		if (holdPrompt)
+		{
 			assert(heldUuid in session.queuedCommands_);
+			session.translateLiveLine(`{"type":"command_lifecycle","command_uuid":"`
+				~ heldUuid ~ `","state":"queued"}`);
+			assert(acknowledged == [heldUuid], label);
+		}
 		session.end(EndMode.finishTurn);
 		socketManager.loop();
 		assert(session.inputState == InputState.busy, label);

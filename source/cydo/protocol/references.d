@@ -1198,6 +1198,17 @@ unittest
     assert(index.commit(3, `{"unconfirmedUserEvent":{}}`).base == Base.init);
 }
 
+@("A Claude acknowledgement receipt names its stdin receipt")
+unittest
+{
+    auto index = ReferenceIndex("claude");
+    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"n","native_uuid":"u","correlation_id":"n"}`).base == Base(Base.missing));
+    assert(index.commit(1, `{"unconfirmedUserEvent":{},"native_uuid":"u","correlation_id":"n","agent_acked":true}`).base == Base(0));
+    assert(index.hasPendingUserNonce("n"));
+    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"u","is_replay":true}}`).base == Base(0));
+    assert(!index.hasPendingUserNonce("n"));
+}
+
 @("A receipt after its echo names the echo")
 unittest
 {

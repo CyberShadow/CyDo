@@ -11,7 +11,7 @@ import std.algorithm.mutation : move;
 import std.exception : enforce;
 import std.file : exists, getSize, read;
 import std.format : format;
-import std.logger : infof, tracef, warningf;
+import std.logger : errorf, infof, tracef, warningf;
 version (unittest) import std.path : dirName;
 import std.string : representation;
 import std.typecons : Nullable, Tuple;
@@ -42,7 +42,7 @@ import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.user_event : UserEventInput;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.agent.queue_operation : QueueOperationProbe, parseQueueOperation;
-import cydo.domain.tasks.model : PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, TaskData, Watermark, buildSyntheticUserEvent, TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, ownerTid, runStateFromOwnerHost, watermarkFromPath;
+import cydo.domain.tasks.model : SendOrderingViolation, PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, TaskData, Watermark, buildSyntheticUserEvent, TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, ownerTid, runStateFromOwnerHost, watermarkFromPath;
 import cydo.protocol : RawHistorySource;
 import cydo.agent.contract : ResourceDiscovery, ResourceRunState;
 import cydo.workflow.history.native_history : unavailableHistoryBody;
@@ -1827,15 +1827,48 @@ class HistoryEventPipeline
 			return;
 		if (nativeUuid.length > 0)
 			td.publishNativeSubmissionReceipt(nativeUuid, td.history.generation);
-		auto seq = td.history.appendLive(data, null, agentAcked);
+		appendAndPublishReceipt(td, data, null, agentAcked);
+		if (!copilot)
+			td.pendingSubmissions ~= PendingSubmission(ev.text, nativeUuid);
+	}
+
+	void appendHarnessAcknowledgement(int tid, string nativeUuid, string rawLine)
+	{
+		auto td = host_.getTask(tid);
+		if (td is null)
+			return;
+		try
+		{
+			auto observation = td.observeNativeQueued(nativeUuid, td.history.generation);
+			if (!observation.found)
+				return;
+			enum userEvent = `{"type":"item/started","item_type":"user_message","pending":true}`;
+			auto envelope = UnconfirmedUserEventEnvelope(tid, JSONFragment(userEvent),
+				observation.correlationId, null, nativeUuid, true);
+			appendAndPublishReceipt(td, Data(toJson(envelope).representation), rawLine, false);
+		}
+		catch (SendOrderingViolation e)
+		{
+			reportSendOrderingViolation(tid, e);
+		}
+	}
+
+	void reportSendOrderingViolation(int tid, SendOrderingViolation e)
+	{
+		errorf("Send ordering violation: %s", e.msg);
+		appendTaskDiagnostic(tid, "Send ordering violation", e.msg);
+	}
+
+	private void appendAndPublishReceipt(TaskData* td, Data data, string raw, bool acceptedReceipt)
+	{
+		auto tid = td.tid;
+		auto seq = td.history.appendLive(data, raw, acceptedReceipt);
 		auto queue = tid in historyQueues_;
 		if (seq != cast(size_t) -1 && (queue is null || !(*queue).completingDriverLoad))
 		{
 			auto frame = sequencedFrame(td, seq, false);
 			host_.sendToSubscribed(tid, frame.data, Nullable!ulong(td.history.deliveryGeneration), null);
 		}
-		if (!copilot)
-			td.pendingSubmissions ~= PendingSubmission(ev.text, nativeUuid);
 	}
 
 	/// An event CyDo emits about the task outside any session's output.
@@ -7147,6 +7180,55 @@ unittest
 
 	assert(fixture.task.history.length == 1);
 	assert(fixture.task.history.lastEventContents() == envelope);
+}
+
+@("Claude queue acknowledgement publishes a raw-backed receipt for the existing row")
+unittest
+{
+	import cydo.domain.storage.persistence : noSourceLine;
+	import cydo.protocol : SequencedUserReceipt;
+
+	auto fixture = loadedReplayFixture();
+	auto task = &fixture.task;
+	auto pipeline = fixture.pipeline;
+	enum raw = `{"type":"command_lifecycle","command_uuid":"u","state":"queued"}`;
+	pipeline.whenHistoryLoaded(fixture.tid, () {});
+	task.history.configureDriver("claude");
+	task.reserveNativeSubmission("u", true, task.history.generation, "n");
+	task.recordNativeStdinEnqueueRequested("u", task.history.generation);
+	pipeline.appendUnconfirmedUserMessage(fixture.tid, [ContentBlock("text", "prompt")],
+		null, null, "n", "u", "n");
+	assert(fixture.sent.length == 1);
+	auto receipt = jsonParse!SequencedUserReceipt(fixture.sent[0]);
+	auto pending = task.pendingSubmissions[].dup;
+	assert(pending == [PendingSubmission("prompt", "u")]);
+
+	pipeline.appendHarnessAcknowledgement(fixture.tid, "u", raw);
+	assert(fixture.sent.length == 2);
+	auto ack = jsonParse!SequencedUserReceipt(fixture.sent[1]);
+	assert(ack.agent_acked && ack.native_uuid == "u" && ack.correlation_id == "n");
+	assert(ack.browser_nonce is null && ack.base.json == toJson(receipt.seq));
+	@JSONPartial static struct ReceiptPayload
+	{
+		string type;
+		string item_type;
+		bool pending;
+		@JSONOptional ContentBlock[] content;
+		@JSONOptional string text;
+	}
+	auto event = jsonParse!ReceiptPayload(ack.unconfirmedUserEvent.json);
+	assert(event.type == "item/started" && event.item_type == "user_message" && event.pending);
+	assert(event.content.length == 0 && event.text.length == 0);
+	assert(task.pendingSubmissions[] == pending);
+	assert(task.history.rawAt(ack.seq) == raw);
+	assert(task.history.sourceLineAt(ack.seq) == noSourceLine);
+
+	pipeline.rebuildVisibleTurnAnchors(fixture.tid);
+	assert(task.visibleTurnAnchors.length == 0);
+
+	pipeline.appendHarnessAcknowledgement(fixture.tid, "unknown",
+		`{"type":"command_lifecycle","command_uuid":"unknown","state":"queued"}`);
+	assert(fixture.sent.length == 2 && task.history.length == 2);
 }
 
 @("Rebuilding visible turn anchors rejects an envelope without either event key")

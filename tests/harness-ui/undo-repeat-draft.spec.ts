@@ -81,7 +81,7 @@ test(
     ).toBeVisible({ timeout });
     await sendMessage(page, prompt);
     await expect(
-      page.locator(".user-message.ack-3", { hasText: prompt }),
+      page.locator(".user-message.ack-2", { hasText: prompt }),
     ).toBeVisible({ timeout });
     await killSession(page, agentType);
 

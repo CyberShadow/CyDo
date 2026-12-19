@@ -381,5 +381,48 @@
       }
     ],
     "origins": [2, 3]
+  },
+  {
+    "name": "Claude receipt, harness acknowledgement and replay echo",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 1,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "pending": true,
+          "text": "queued"
+        },
+        "native_uuid": "u",
+        "correlation_id": "n",
+        "browser_nonce": "n",
+        "base": null
+      },
+      {
+        "seq": 2,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "pending": true
+        },
+        "native_uuid": "u",
+        "correlation_id": "n",
+        "agent_acked": true,
+        "base": 1
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "u",
+          "is_replay": true,
+          "text": "queued"
+        },
+        "base": 1
+      }
+    ],
+    "origins": [3]
   }
 ]

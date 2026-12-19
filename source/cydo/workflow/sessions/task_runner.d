@@ -666,6 +666,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid) spawnContinuation;
 	void delegate(int tid) spawnOnYieldContinuation;
 	void delegate(int tid, const(string)[] rows) ingestTranscriptRows;
+	void delegate(int tid, string uuid, string rawLine) acknowledgeNativeSubmission;
 	void delegate(int tid) startJsonlWatch;
 	/// Returns the resolution used, or null when history was already loaded
 	/// (no resolution was performed). Never reports an unavailable
@@ -4056,6 +4057,14 @@ public:
 		if (auto claude = cast(ClaudeCodeSession) session)
 		{
 			claude.onIdleOperationsChanged = () => publishMappedSessionHistoryOperations(tid, session);
+			claude.onSubmissionQueued = (string uuid, string rawLine) {
+				auto stored = tid in sessions_;
+				if (stored is null || stored.session !is session)
+					return;
+				if (host_.shuttingDown())
+					return;
+				host_.acknowledgeNativeSubmission(tid, uuid, rawLine);
+			};
 			claude.onTranscriptRows = (const(string)[] rows) {
 				auto stored = tid in sessions_;
 				if (stored is null || stored.session !is session)
@@ -6612,6 +6621,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 					ensureHistoryLoadedForExit: (int tid) => Nullable!TaskHistoryResolution.init,
 					finalReconcileJsonlIfPresent: (int tid, Nullable!TaskHistoryResolution) {},
 					ingestTranscriptRows: (int tid, const(string)[] rows) {},
+					acknowledgeNativeSubmission: (int tid, string uuid, string rawLine) {},
 					startJsonlWatch: (int tid) {},
 					stopJsonlWatch: (int tid) {},
 					broadcastHistoryOperations: (int tid) {},
@@ -8990,6 +9000,7 @@ version (unittest) package(cydo) void configureControllableSessionHost(
 	host.stopJsonlWatch = (int tid) {};
 	host.shuttingDown = () => false;
 	host.ingestTranscriptRows = (int tid, const(string)[] rows) {};
+	host.acknowledgeNativeSubmission = (int tid, string uuid, string rawLine) {};
 	host.startJsonlWatch = (int tid) {};
 	host.broadcastHistoryOperations = (int tid) {};
 }
@@ -9248,6 +9259,7 @@ unittest
 		finalReconcileJsonlIfPresent = (int tid, Nullable!TaskHistoryResolution resolution) {};
 		broadcastHistoryOperations = (int tid) {};
 		ingestTranscriptRows = (int tid, const(string)[] rows) {};
+		acknowledgeNativeSubmission = (int tid, string uuid, string rawLine) {};
 		startJsonlWatch = (int tid) {};
 		stopJsonlWatch = (int tid) {};
 		failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
@@ -9615,6 +9627,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			finalReconcileJsonlIfPresent = (int tid, Nullable!TaskHistoryResolution resolution) {};
 			broadcastHistoryOperations = (int tid) {};
 			ingestTranscriptRows = (int tid, const(string)[] rows) {};
+			acknowledgeNativeSubmission = (int tid, string uuid, string rawLine) {};
 			stopJsonlWatch = (int tid) {};
 			failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
 			failPendingPermissionPromptOnExit = (int tid) {};
@@ -10702,6 +10715,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 			ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
 			finalReconcileJsonlIfPresent = (int tid, Nullable!TaskHistoryResolution resolution) {};
 			ingestTranscriptRows = (int tid, const(string)[] rows) {};
+			acknowledgeNativeSubmission = (int tid, string uuid, string rawLine) {};
 			stopJsonlWatch = (int tid) {};
 			failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {
 				if (!plannedContinuation)

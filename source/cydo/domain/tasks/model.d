@@ -2142,7 +2142,7 @@ final class SendOrderingViolation : Exception
 	}
 }
 
-private enum NativeSendStep { reserved, stdinEnqueueRequested, receiptPublished, stdoutEchoObserved, mirrorTailObserved }
+private enum NativeSendStep { reserved, stdinEnqueueRequested, receiptPublished, harnessQueued, stdoutEchoObserved, mirrorTailObserved }
 
 private struct NativeSendTrace
 {
@@ -3493,6 +3493,20 @@ struct TaskData
 			pendingSubmissions.remove(cast(size_t) index);
 	}
 
+	NativeSubmissionObservation observeNativeQueued(string uuid, ulong generation)
+	{
+		auto submission = uuid in nativeSubmissions;
+		if (submission is null || submission.generation != generation)
+			return NativeSubmissionObservation.init;
+
+		recordNativeSendStep(NativeSendStep.harnessQueued, uuid, *submission);
+		auto observation = NativeSubmissionObservation(true, submission.browserOriginated,
+			submission.correlationId, submission.stdoutSeen, submission.tailState);
+		if (!submission.receiptPublished)
+			throw sendOrderingViolation("harness queue report before receipt", uuid, *submission, observation);
+		return observation;
+	}
+
 	NativeSubmissionObservation observeNativeStdout(string uuid, ulong generation)
 	{
 		auto submission = uuid in nativeSubmissions;
@@ -4399,6 +4413,45 @@ unittest
 	foreach (index, step; steps)
 		assert(timeline[index].endsWith(" " ~ step
 			~ " uuid=native-uuid browser_nonce=browser-nonce generation=4"), timeline[index]);
+}
+
+@("Native queue acknowledgement keeps the submission available for its echo and mirror tail")
+unittest
+{
+	auto task = TaskData(1, "local", "/tmp");
+	task.reserveNativeSubmission("u", true, 4, "n");
+	task.publishNativeSubmissionReceipt("u", 4);
+
+	assert(!task.observeNativeQueued("unknown", 4).found);
+	assert(!task.observeNativeQueued("u", 3).found);
+	auto queued = task.observeNativeQueued("u", 4);
+	assert(queued.found && queued.browserOriginated && queued.correlationId == "n");
+
+	auto echo = task.observeNativeStdout("u", 4);
+	assert(echo.found && echo.correlationId == "n");
+	task.observeNativeTail("u", SubmissionTailState.canonical, 4);
+	assert(!task.observeNativeQueued("u", 4).found);
+
+	task.reserveNativeSubmission("withdrawn", true, 4, "other-nonce");
+	task.publishNativeSubmissionReceipt("withdrawn", 4);
+	task.withdrawNativeSubmission("withdrawn", 4);
+	assert(!task.observeNativeQueued("withdrawn", 4).found);
+}
+
+@("Native queue reports before receipt publication carry an ordering timeline")
+unittest
+{
+	import std.algorithm.searching : canFind;
+	import std.exception : collectException;
+
+	auto task = TaskData(1, "local", "/tmp");
+	task.reserveNativeSubmission("u", true, 4, "n");
+	task.recordNativeStdinEnqueueRequested("u", 4);
+	auto violation = collectException!SendOrderingViolation(task.observeNativeQueued("u", 4));
+	assert(violation !is null);
+	assert(violation.msg.canFind("harness queue report before receipt; timeline:"));
+	foreach (step; ["reserved", "stdinEnqueueRequested", "harnessQueued"])
+		assert(violation.msg.canFind(step ~ " uuid=u browser_nonce=n generation=4"), violation.msg);
 }
 
 @("Duplicate native receipt fails fast after normal stdout echo")

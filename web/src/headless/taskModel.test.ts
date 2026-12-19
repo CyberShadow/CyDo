@@ -615,7 +615,7 @@ it("throws on a server error with its task and message", () => {
   }).toThrow(JSON.stringify(frame));
 });
 
-it("routes a creating receipt and ignores a receipt referencing that row", () => {
+it("routes a creating receipt and updates its row on acknowledgement", () => {
   const model = new TaskModel();
   model.applyControl(
     taskCreatedMessage({
@@ -651,7 +651,7 @@ it("routes a creating receipt and ignores a receipt referencing that row", () =>
     0,
   );
   expect(model.tasks.get(1)?.messages).toMatchObject([
-    { ackState: 3, originSeq: 0 },
+    { ackState: 2, originSeq: 0 },
   ]);
 });
 

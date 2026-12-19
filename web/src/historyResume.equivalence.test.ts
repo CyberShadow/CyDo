@@ -502,10 +502,12 @@ describe("resume equivalence", () => {
       }
     }
 
-    expect(streams).toHaveLength(47);
-    expect(cases).toBe(4110);
-    expect(partial).toBe(449);
-    expect(freshCases).toBe(2094);
+    expect({ streams: streams.length, cases, partial, freshCases }).toEqual({
+      streams: 48,
+      cases: 4114,
+      partial: 449,
+      freshCases: 2098,
+    });
     expect([...differences]).toEqual([]);
   });
 });

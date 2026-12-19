@@ -47,6 +47,38 @@ afterEach(() => {
 });
 const roots = ownedRoots();
 
+it("offers Un-send for an acknowledged provisional message", () => {
+  const root = roots.create();
+  const onUnsend = vi.fn();
+  roots.render(
+    <MessageListWithTaskLinks
+      taskTid={1}
+      messages={[
+        {
+          id: "queued",
+          type: "user",
+          content: [{ type: "text", text: "Queued prompt" }],
+          nonce: "queued-nonce",
+          pending: true,
+          isProvisional: true,
+          ackState: 2,
+        },
+      ]}
+      blocks={new Map()}
+      replacementEvents={new Map()}
+      isProcessing={false}
+      bandStatus=""
+      onUnsend={onUnsend}
+    />,
+    root,
+  );
+
+  const unsend = root.querySelector<HTMLButtonElement>(".unsend-btn");
+  expect(unsend).not.toBeNull();
+  unsend!.click();
+  expect(onUnsend).toHaveBeenCalledWith(1, "queued-nonce");
+});
+
 it.each([
   {
     status: "compacting",

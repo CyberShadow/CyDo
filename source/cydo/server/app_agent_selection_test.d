@@ -2831,6 +2831,51 @@ unittest
 	assert(child != 0 && app.tasks[child].parentTid == tid, toJson(fixture.socket.sent));
 }
 
+@("Editing a Claude queue acknowledgement requires a physical JSONL line")
+unittest
+{
+	import cydo.domain.storage.persistence : noSourceLine;
+	import cydo.foundation.client : TestClient;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.file : readText, write;
+	import std.path : buildPath;
+
+	enum tid = 1;
+	auto scratch = TestDir("claude-edit-ack");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	enum original = `{"type":"queue-operation","operation":"enqueue","content":"prompt"}` ~ "\n";
+	write(path, original);
+	auto task = TaskData(tid, "local", scratch.path);
+	task.agentSessionId = "session";
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path),
+		task.agentSessionId, path);
+	task.history.reset(watermarkFromPath(path));
+	task.history.load((ulong) => LoadedHistory.init);
+	enum raw = `{"type":"command_lifecycle","command_uuid":"u","state":"queued"}`;
+	auto receipt = UnconfirmedUserEventEnvelope(tid,
+		JSONFragment(`{"type":"item/started","item_type":"user_message","pending":true}`),
+		"n", null, "u", true);
+	auto seq = task.history.appendLive(Data(toJson(receipt).representation), raw);
+	assert(task.history.rawAt(seq) == raw && task.history.sourceLineAt(seq) == noSourceLine);
+
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: id => id == tid ? &task : null,
+		historyOwner: (int) => HistoryOwner.none,
+		admitTaskAction: (int, TaskAction action) => TaskActionDecision(action, launchTid: tid),
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		ensureHistoryLoaded: (int) {},
+	));
+	auto socket = new TestClient;
+	// The missing source line takes precedence over parsing the proposed edit.
+	service.handleEditRawEvent(&socket.sendForTest, WsMessage(type: "edit_raw_event", tid: tid,
+		seq: cast(int) seq, content: JSONFragment(toJson("invalid JSON"))));
+	assert(socket.sent.length == 1);
+	auto reply = jsonParse!ErrorMessage(socket.sent[0]);
+	assert(reply.tid == tid && reply.message == "Raw event not found in JSONL file");
+	assert(readText(path) == original);
+}
+
 @("task admission: projection, gate and handler inputs agree for every action")
 unittest
 {

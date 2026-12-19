@@ -25,6 +25,10 @@ export const userReferenceIdentityDifferences: Readonly<
   Record<string, readonly ExpectedDifference[] | undefined>
 > = {
   "Claude receipt, replay echo and steering": receiptBeforeCut("user-nonce-M"),
+  "Claude receipt, harness acknowledgement and replay echo": [
+    [3, "live", 3, "user-echo-0-3", "user-nonce-n"],
+    [3, 0, 3, "user-echo-0-3", "user-nonce-n"],
+  ],
   "Agent-acknowledged receipt": receiptBeforeCut("user-nonce-n"),
   "An echo clears the receipt’s expected native identity":
     receiptBeforeCut("user-nonce-B"),

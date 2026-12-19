@@ -1760,6 +1760,21 @@ describe("user echo meta kinds", () => {
 });
 
 describe("queue history reducer", () => {
+  it("rebuilds a pending enqueue row at stage 2", () => {
+    const state = reduceStoredMessage(
+      makeState(),
+      {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: "queued",
+        uuid: "enqueue-42",
+        pending: true,
+      },
+      5,
+    );
+    expect(state.messages).toMatchObject([{ pending: true, ackState: 2 }]);
+  });
+
   it.each([null, 4])(
     "preserves the visible enqueue row when consumption has base %s",
     (base) => {

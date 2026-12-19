@@ -11,7 +11,7 @@ import std.array : join;
 import std.exception : collectException, enforce;
 import std.file : exists, isFile, thisExePath;
 import std.format : format;
-import std.logger : tracef, infof, warningf, errorf, fatalf;
+import std.logger : tracef, infof, warningf, fatalf;
 import std.stdio : File, stderr;
 import std.string : representation, strip;
 
@@ -966,6 +966,7 @@ class App
 			requestYieldGateRetry: &workflowTools.requestYieldGateRetry,
 			spawnContinuation: &workflowTools.spawnContinuation,
 			spawnOnYieldContinuation: &workflowTools.spawnOnYieldContinuation,
+			acknowledgeNativeSubmission: &historyPipeline.appendHarnessAcknowledgement,
 			ingestTranscriptRows: (tid, rows) => jsonlTracker.ingestMirrorRows(tid, rows),
 			startJsonlWatch: (int tid) {
 				jsonlTracker.startJsonlWatch(tid);
@@ -2018,7 +2019,7 @@ class App
 			catch (SendOrderingViolation e)
 			{
 				local = e.observation;
-				reportSendOrderingViolation(tid, e);
+				historyPipeline.reportSendOrderingViolation(tid, e);
 			}
 			if (local.found)
 			{
@@ -2040,11 +2041,6 @@ class App
 		}
 
 		return plan;
-	}
-	private void reportSendOrderingViolation(int tid, SendOrderingViolation e)
-	{
-		errorf("Send ordering violation: %s", e.msg);
-		historyPipeline.appendTaskDiagnostic(tid, "Send ordering violation", e.msg);
 	}
 
 	/// Refusal text for a task whose native undo forbids delivery, or

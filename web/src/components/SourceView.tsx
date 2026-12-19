@@ -320,7 +320,13 @@ export function SourceView({
           seq={seqs[i]!}
           tid={tid}
           rawSource={null}
-          onEditRaw={onEditRaw}
+          onEditRaw={
+            event &&
+            typeof event === "object" &&
+            "unconfirmedUserEvent" in event
+              ? undefined
+              : onEditRaw
+          }
         />
       ))}
     </MessageBox>

@@ -34,7 +34,7 @@ import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexSession, codexTurnId;
 version (unittest) import cydo.agent.drivers.codex : ThreadForkOutcome;
 import cydo.agent.session : AgentSession, NativeHistoryMutationSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
-import cydo.domain.storage.persistence : Durability, Persistence, createForkTask;
+import cydo.domain.storage.persistence : Durability, Persistence, createForkTask, noSourceLine;
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.domain.tasks.model : HistoryStore, NativeUndoState, TaskEnvelope, parseTaskEnvelope, ProcessState, TaskData, TaskProcessQueue, TaskWakeWrite, Watermark, ownerTid, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -793,13 +793,20 @@ public:
 			"Raw event not found in JSONL file", access))
 			return;
 		host_.ensureHistoryLoaded(tid);
-		if (seq >= td.history.length || td.history.rawAt(seq) is null)
+		auto raw = seq < td.history.length ? td.history.rawAt(seq) : null;
+		if (raw is null)
 		{
 			reply(Data(toJson(ErrorMessage("error", "Seq out of range or no raw source", tid)).representation));
 			return;
 		}
 
 		auto sourceLine = td.history.sourceLineAt(seq);
+		if (sourceLine == noSourceLine)
+		{
+			reply(Data(toJson(ErrorMessage("error", "Raw event not found in JSONL file", tid)).representation));
+			return;
+		}
+
 		auto ta = access.agent;
 		auto jsonlPath = access.path;
 		auto newContent = json.content.json !is null ? jsonParse!string(json.content.json) : "";
@@ -808,7 +815,7 @@ public:
 		try
 		{
 			compactLines = compactEditableRawEvent(newContent,
-				ta.driver == AgentDriver.claude ? td.history.rawAt(seq) : null);
+				ta.driver == AgentDriver.claude ? raw : null);
 		}
 		catch (Exception e)
 		{

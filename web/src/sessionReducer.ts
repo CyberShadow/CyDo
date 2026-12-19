@@ -1632,7 +1632,8 @@ function reduceItemStartedUserMessage(
       id,
       type: "user" as const,
       content: displayBlocks,
-      ackState: 3,
+      // Harness queue records are already acknowledged (stage 2).
+      ackState: 2,
       pending: true,
       isSidechain: event.is_sidechain,
       isSynthetic: event.is_synthetic || undefined,

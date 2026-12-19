@@ -2854,7 +2854,8 @@ struct EventPatchEvent
 @WireSemantics(`Envelope for an unconfirmed user event broadcast.
 Outbox submissions carry their item ID as correlation_id.
 Harness sends can carry a correlation ID; a Codex post-compaction reminder's receipt and matching live native user echo share that ID.
-Stored receipts gain seq. base is absent when there is neither a browser_nonce field nor a native UUID. With either identity, base names the existing root user row by sequence number or is null for a new row.`)
+Stored receipts gain seq. base is absent when there is neither a browser_nonce field nor a native UUID. With either identity, base names the existing root user row by sequence number or is null for a new row.
+For Claude, a receipt with agent_acked, native_uuid and no browser_nonce follows the stdin receipt when the CLI reports command_lifecycle queued. Its base names the existing row, and its unconfirmedUserEvent carries no content.`)
 @JSONPartial struct UnconfirmedUserEventEnvelope
 {
 	int tid;
@@ -2863,6 +2864,7 @@ Stored receipts gain seq. base is absent when there is neither a browser_nonce f
 	@WireSemantics(`The outbox item ID that produced this user row. Older history can carry a legacy browser submission ID.`)
 	@JSONOptional string browser_nonce;
 	@JSONOptional string native_uuid;
+	@WireSemantics("The harness acknowledged the message, and it is not in the LLM's context yet.")
 	@JSONOptional bool agent_acked;
 }
 
@@ -2874,6 +2876,7 @@ struct SequencedUserReceipt
 	@WireSemantics(`The outbox item ID that produced this user row. Older history can carry a legacy browser submission ID.`)
 	@JSONOptional string browser_nonce;
 	@JSONOptional string native_uuid;
+	@WireSemantics("The harness acknowledged the message, and it is not in the LLM's context yet.")
 	@JSONOptional bool agent_acked;
 	int seq;
 	@JSONOptional @TSType("number | null") JSONFragment base;

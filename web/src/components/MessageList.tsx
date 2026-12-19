@@ -1287,14 +1287,13 @@ const MessageView = memo(
     prev.itemEnrichments === next.itemEnrichments,
 );
 
-/** A message the backend accepted that the agent has not yet consumed: its
- * local placeholder, not yet displaced by the agent's replay. */
+/** A provisional submission awaiting the agent's replay, including queued messages. */
 function isUnsendable(msg: DisplayMessage): boolean {
   return (
     msg.type === "user" &&
     msg.isProvisional === true &&
     msg.nonce !== undefined &&
-    msg.ackState === 3
+    (msg.ackState === 3 || msg.ackState === 2)
   );
 }
 

@@ -9,6 +9,7 @@ import type {
 import { createWireReferenceChecker } from "../../web/src/testing/wireReferenceChecker";
 import { harnessTest } from "../lib/harness";
 import { claudeHasEnqueued } from "../lib/history";
+import { rawSource } from "../lib/raw-source";
 
 type StoredFrame =
   | (Omit<TaskEventSeqEnvelope, "ts"> & {
@@ -272,7 +273,7 @@ harnessTest(
     only: ["claude", "codex"],
     because: "Exercises detached Bash and quick-yield command lifecycles.",
   },
-  async ({ client, agentType }) => {
+  async ({ client, backend, agentType }) => {
     const release = `/tmp/cydo-references-${crypto.randomUUID()}`;
     const foregroundRelease = `${release}-foreground`;
     const background =
@@ -378,10 +379,42 @@ harnessTest(
             userHasText(unconfirmedUserEvent, prompt),
           ),
         );
-        if (agentType === "claude")
+        if (agentType === "claude") {
+          const ack = await client.waitFor(
+            `Claude acknowledges ${prompt}`,
+            () =>
+              frames().find(
+                (frame) =>
+                  frame.unconfirmedUserEvent &&
+                  frame.agent_acked &&
+                  frame.base === receipt.seq &&
+                  frame.browser_nonce === undefined,
+              ),
+          );
+          assert.ok(receipt.native_uuid);
+          assert.equal(ack.native_uuid, receipt.native_uuid);
+          const row = client.tasks
+            .get(tid)!
+            .messages.find(({ originSeq }) => originSeq === receipt.seq);
+          assert.ok(row?.pending);
+          assert.equal(row.ackState, 2);
+          assert.equal(row.seq, ack.seq);
+          const source = row.rawSource as SequencedUserReceipt;
+          assert.equal(source.seq, ack.seq);
+          assert.equal(source.base, receipt.seq);
+          assert.equal(source.agent_acked, true);
+          const raw = (await rawSource(backend, tid, ack.seq)) as {
+            type?: string;
+            command_uuid?: string;
+            state?: string;
+          };
+          assert.equal(raw.type, "command_lifecycle");
+          assert.equal(raw.command_uuid, receipt.native_uuid);
+          assert.equal(raw.state, "queued");
           await client.waitFor(`Claude enqueues ${prompt}`, () =>
             claudeHasEnqueued(tid, prompt),
           );
+        }
         return { receipt, frames, tool };
       }
 

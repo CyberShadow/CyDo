@@ -40,7 +40,7 @@ export function replayInitialState(driver: Driver): TaskState {
       id: `opt-${index + 2}`,
       type: "user",
       content: [{ type: "text", text: nonce }],
-      ackState: 3,
+      ackState: 2,
       pending: true,
       nonce,
       isProvisional: true,

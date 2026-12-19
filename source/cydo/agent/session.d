@@ -16,9 +16,9 @@ import cydo.protocol : AgentDialogKind, AgentDialogResult, ContentBlock, Transla
 /// The earliest submission boundary a concrete agent driver can prove.
 enum AgentSubmissionReceipt
 {
-	/// Claude serialized the input and queued it to a live local stdin connection.
+	/// Written to the CLI's stdin (stage 3). Claude reports acknowledgement separately.
 	localEnqueued,
-	/// Codex or Copilot received a non-error response to the matching submission RPC.
+	/// Acknowledged by the harness (stage 2).
 	appServerAccepted,
 }
 

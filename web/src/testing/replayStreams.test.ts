@@ -275,7 +275,7 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
             ).toMatchObject({
               uuid: event.uuid,
               pending: true,
-              ackState: 3,
+              ackState: 2,
             });
           } else if (event.type === "cydo/item_enriched") {
             const key = state.itemIdMap.get(event.item_id)!;

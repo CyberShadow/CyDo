@@ -11,6 +11,7 @@ import type {
   DraftUpdatedMessage,
   HistoryBoundary,
   HistoryOperations,
+  SequencedUserReceipt,
   TaskCreatedMessage,
   TaskListEntry,
 } from "./protocol";
@@ -885,7 +886,7 @@ export function reduceUnconfirmedUserMessageIn(
 
   if (beforeWindow) return next;
   if (base !== null) {
-    resolveUserRow(
+    const target = resolveUserRow(
       next,
       base,
       (row) =>
@@ -896,6 +897,24 @@ export function reduceUnconfirmedUserMessageIn(
         }),
       "receipt user row",
     );
+    if (agentAcked && target?.row.pending && target.row.ackState === 3) {
+      next = batch.object(next);
+      next.messages = batch.array(next.messages);
+      const row = batch.object(target.row);
+      next.messages[target.index] = row;
+      row.ackState = 2;
+      row.rawSource = {
+        tid: next.tid!,
+        seq: seq!,
+        base,
+        unconfirmedUserEvent: msg,
+        browser_nonce: browserNonce,
+        native_uuid: nativeUuid,
+        correlation_id: correlationId,
+        agent_acked: true,
+      } satisfies SequencedUserReceipt;
+      row.seq = seq;
+    }
     return next;
   }
 

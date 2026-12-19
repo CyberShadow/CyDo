@@ -11,7 +11,7 @@ import {
 } from "./historyReplayReset";
 import { dispatchServerFrame } from "./frameDispatch";
 import { submissionIdentityCases } from "./testing/submissionIdentityCases";
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type {
   ControlMessage,
   ItemStartedEvent,
@@ -1457,7 +1457,88 @@ it("displays only the echo after an identity-less receipt", () => {
   expect(echoed.messages[0]?.rawSource).toEqual(userEvent);
 });
 
-it("creates a receipt row and leaves it unchanged when a later receipt names it", () => {
+describe("Claude queue acknowledgement", () => {
+  const acknowledgement: ItemStartedEvent = {
+    type: "item/started",
+    item_id: "",
+    item_type: "user_message",
+    pending: true,
+  };
+  const makeReceipt = (agentAcked = false) =>
+    reduceUnconfirmedUserMessage(
+      makeTaskState(tid),
+      userEvent,
+      "nonce",
+      "native",
+      agentAcked,
+      10,
+      "nonce",
+      null,
+    );
+  const acknowledge = (task: ReturnType<typeof makeTaskState>, base = 10) =>
+    reduceUnconfirmedUserMessage(
+      task,
+      acknowledgement,
+      undefined,
+      "native",
+      true,
+      12,
+      "nonce",
+      base,
+    );
+
+  it("moves the stdin receipt to stage 2 and points View source at the acknowledgement", () => {
+    const pending = makeReceipt();
+    expect(pending.messages[0]?.ackState).toBe(3);
+    const acknowledged = acknowledge(pending);
+    expect(acknowledged.messages).toMatchObject([
+      {
+        originSeq: 10,
+        seq: 12,
+        nonce: "nonce",
+        content: userEvent.content,
+        pending: true,
+        isProvisional: true,
+        ackState: 2,
+        rawSource: {
+          seq: 12,
+          base: 10,
+          agent_acked: true,
+          unconfirmedUserEvent: acknowledgement,
+        },
+      },
+    ]);
+  });
+
+  it("leaves a settled row unchanged", () => {
+    const settled = reduceTaskEvent(
+      makeReceipt(),
+      { ...userEvent, uuid: "native", is_replay: true },
+      11,
+      undefined,
+      { base: 10 },
+    );
+    expect(settled.messages[0]?.pending).toBeUndefined();
+    expect(acknowledge(settled, 11).messages).toBe(settled.messages);
+  });
+
+  it("leaves an already acknowledged row unchanged", () => {
+    const acknowledged = makeReceipt(true);
+    expect(acknowledged.messages[0]?.ackState).toBe(2);
+    expect(acknowledge(acknowledged).messages).toBe(acknowledged.messages);
+  });
+
+  it("does not create a row for a base before the window", () => {
+    const windowed = {
+      ...makeTaskState(tid),
+      historyLoaded: true,
+      historyWindowStart: 11,
+    };
+    expect(acknowledge(windowed).messages).toBe(windowed.messages);
+  });
+});
+
+it("leaves a receipt row unchanged when a later receipt carries no acknowledgement", () => {
   const task = makeTaskState(tid);
   const pending = reduceUnconfirmedUserMessage(
     task,
@@ -1478,7 +1559,7 @@ it("creates a receipt row and leaves it unchanged when a later receipt names it"
       userEvent,
       "nonce-2",
       "shared-native",
-      true,
+      false,
       11,
       undefined,
       10,
