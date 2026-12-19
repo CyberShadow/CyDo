@@ -293,7 +293,9 @@ alias BrowserRequests = AliasSeq!(AgentDialogResponseRequest, RequestHistory, Cr
 alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,
 	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse, SessionInfo, RawHistorySource);
 
-alias RootStructs = AliasSeq!(EventStructs, StopHookSummary, HookInfo, TaskEnvelopes,
+alias ItemInputPayloads = AliasSeq!(CommandInput, CollabAgentInput, SubAgentActivityInput);
+
+alias RootStructs = AliasSeq!(EventStructs, ItemInputPayloads, StopHookSummary, HookInfo, TaskEnvelopes,
 	ServerControlMessages, AttentionSnapshotMessage, TaskAttentionMessage, BrowserRequests, HttpPayloads, CarrierResult, FailedQuestionResult, AskUserQuestionAnswers, AskData, TaskPromptPreview.Variants);
 alias EmittedStructs = collectDependencies!RootStructs;
 
@@ -313,7 +315,7 @@ alias EmittedEnums = AliasSeq!(Filter!(isDependencyEnum, allProtocolEnums),
 	WsRequestType, DraftSaveTrigger, DraftOperation);
 
 alias NonWireProtocolDecls = AliasSeq!(
-	TSType, WireSemantics, ProtocolRules, Description, TranslatedEventHead, TranslatedEvent, Base, CommandInput,
+	TSType, WireSemantics, ProtocolRules, Description, TranslatedEventHead, TranslatedEvent, Base,
 	TaskPromptOutcome, WorkspaceRouteSegment, AskString, AskExtraFields,
 	PermissionAllow, PermissionDeny, QuestionResult, AnswerResult, BatchResultEnvelope);
 
@@ -810,4 +812,10 @@ unittest
 
 	assert(protocolTypeScriptModule.indexOf("  kind: HistoryBoundaryKind;\n") >= 0);
 	assert(protocolTypeScriptModule.indexOf("  role: LocalCommandRecoveryRole;\n") >= 0);
+}
+
+unittest
+{
+	static foreach (S; AliasSeq!(CommandInput, CollabAgentInput, SubAgentActivityInput))
+		assert(protocolTypeScriptModule.indexOf(generateStruct!S()) >= 0, S.stringof);
 }

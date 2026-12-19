@@ -1365,6 +1365,21 @@ struct CommandInput
 	string description;
 }
 
+struct CollabAgentInput
+{
+	@JSONOptional string prompt;
+	string[] receiverThreadIds;
+	@JSONOptional string model;
+	@JSONOptional string reasoningEffort;
+}
+
+struct SubAgentActivityInput
+{
+	string kind;
+	string agentThreadId;
+	string agentPath;
+}
+
 @WireSemantics("The agent emitted data CyDo could not translate.")
 struct AgentUnrecognizedEvent
 {

@@ -47,7 +47,10 @@ import { useState } from "preact/hooks";
 import type { AgentContextEvent, ItemPermissionStage } from "../protocol";
 import type {
   CarrierWait,
+  CollabAgentInput,
+  CommandInput,
   ConditionWaitView,
+  SubAgentActivityInput,
   TaskResourceKind,
 } from "../generated/protocol";
 import type {
@@ -133,6 +136,7 @@ import {
 import { parseOpencodePatch } from "../lib/opencodePatch";
 import {
   InputFields,
+  type Decoder,
   arrayOf,
   boolean,
   number,
@@ -231,13 +235,44 @@ const isFileWriteTool = (
     "agy/write_file",
   );
 
+// The constraint checks decoder output against the field type and the mapped
+// type checks the reverse. Both sides include undefined for decoder failure,
+// so required and optional fields are equivalent here.
+function defineInputDecoders<Fields>() {
+  return <Decoders extends { [K in keyof Fields]-?: Decoder<Fields[K]> }>(
+    decoders: Decoders & {
+      [K in keyof Fields]-?: [Fields[K] | undefined] extends [
+        ReturnType<Decoders[K]>,
+      ]
+        ? unknown
+        : never;
+    } & Record<Exclude<keyof Decoders, keyof Fields>, never>,
+  ): Decoders => decoders;
+}
+
+const defineCommandInputDecoders = defineInputDecoders<CommandInput>();
+
+const shellInputDecoders = defineInputDecoders<Pick<CommandInput, "command">>()(
+  {
+    command: string,
+  },
+);
+
 function extractShellInputCommand(
   input: Record<string, unknown>,
 ): string | null {
-  if (typeof input.command === "string") return input.command;
-  if (typeof input.cmd === "string") return input.cmd;
-  if (typeof input.CommandLine === "string") return input.CommandLine;
-  return null;
+  const fields = new InputFields(input);
+  const commands = fields.withDecoders({
+    ...shellInputDecoders,
+    cmd: shellInputDecoders.command,
+    CommandLine: shellInputDecoders.command,
+  });
+  return (
+    commands.take("command") ??
+    commands.take("cmd") ??
+    commands.take("CommandLine") ??
+    null
+  );
 }
 
 type ShellActionCommand = {
@@ -1338,6 +1373,35 @@ function formatToolUseResult(
   );
 }
 
+const collabAgentInputDecoders = defineInputDecoders<CollabAgentInput>()({
+  prompt: text,
+  receiverThreadIds: arrayOf(text),
+  model: text,
+  reasoningEffort: text,
+});
+
+const subAgentActivityInputDecoders =
+  defineInputDecoders<SubAgentActivityInput>()({
+    kind: text,
+    agentPath: text,
+    agentThreadId: text,
+  });
+
+const childThreadDecoders = defineInputDecoders<
+  Pick<CollabAgentInput, "receiverThreadIds"> &
+    Pick<SubAgentActivityInput, "agentThreadId">
+>()({
+  receiverThreadIds: (value: unknown) => {
+    if (Array.isArray(value))
+      return value.filter((id): id is string => typeof id === "string");
+  },
+  agentThreadId: string,
+});
+
+function childThreadInput(input: Record<string, unknown>) {
+  return new InputFields(input).withDecoders(childThreadDecoders);
+}
+
 function isCodexCollaboration(
   name: string,
   driver: string | undefined,
@@ -1358,7 +1422,7 @@ function isCodexCollaboration(
       "codex/interruptAgent",
     ) ||
     (toolIs(name, driver, toolServer, "codex/wait") &&
-      Array.isArray(input.receiverThreadIds))
+      childThreadInput(input).take("receiverThreadIds") !== undefined)
   );
 }
 
@@ -1611,18 +1675,20 @@ const waitView: ToolInputView = (fields) => {
 };
 
 const codexSubAgentActivityView: ToolInputView = (fields) => {
-  const kind = fields.take("kind", text);
-  const agentPath = fields.take("agentPath", text);
-  fields.take("agentThreadId", text);
+  const activity = fields.withDecoders(subAgentActivityInputDecoders);
+  const kind = activity.take("kind");
+  const agentPath = activity.take("agentPath");
+  activity.take("agentThreadId");
   const caption = [kind, agentPath].filter(Boolean).join(" ");
   return { subtitle: caption && subtitleText(caption) };
 };
 
 const codexCollaborationView: ToolInputView = (fields) => {
-  const prompt = fields.take("prompt", text);
-  fields.take("receiverThreadIds", arrayOf(text));
-  const model = fields.take("model", text);
-  const reasoningEffort = fields.take("reasoningEffort", text);
+  const collaboration = fields.withDecoders(collabAgentInputDecoders);
+  const prompt = collaboration.take("prompt");
+  collaboration.take("receiverThreadIds");
+  const model = collaboration.take("model");
+  const reasoningEffort = collaboration.take("reasoningEffort");
   return {
     subtitle: (
       <Fragment>
@@ -1640,7 +1706,7 @@ const codexCollaborationView: ToolInputView = (fields) => {
 
 /** `wait` is both the code-mode cell wait and the collaboration wait. */
 const codexWaitView: ToolInputView = (fields, ctx, input) =>
-  Array.isArray(input.receiverThreadIds)
+  childThreadInput(input).take("receiverThreadIds") !== undefined
     ? codexCollaborationView(fields, ctx, input)
     : waitView(fields, ctx, input);
 
@@ -1921,12 +1987,18 @@ const shellView =
         return command;
       return undefined;
     };
-    const command =
-      fields.take("command", commandDecoder) ??
-      fields.take("cmd", commandDecoder);
+    const commandDecoders = defineCommandInputDecoders({
+      command: commandDecoder,
+      description: text,
+    });
+    const commands = fields.withDecoders({
+      ...commandDecoders,
+      cmd: commandDecoders.command,
+    });
+    const command = commands.take("command") ?? commands.take("cmd");
     const displayCommand = command ?? action?.command;
     if (displayCommand === undefined) return null;
-    const description = fields.take("description", text);
+    const description = commands.take("description");
     const timeout =
       variant === undefined ? undefined : fields.take("timeout", number);
     const interval =
@@ -2783,7 +2855,7 @@ export const toolViews: Readonly<Record<string, ToolView>> = {
   "codex/wait": {
     input: codexWaitView,
     result: (call) =>
-      Array.isArray(call.input.receiverThreadIds)
+      childThreadInput(call.input).take("receiverThreadIds") !== undefined
         ? codexAgentStatesKind(call)
         : "command",
   },
@@ -5042,20 +5114,19 @@ export const ToolCall = memo(
       streaming: streaming ?? false,
     });
     const inputOpen = inputOpenOverride ?? inputView.inputOpen;
+    const childThreads = childThreadInput(input);
+    const activityThreadId = childThreads.take("agentThreadId");
     const childThreadIds = toolIs(
       name,
       driver,
       toolServer,
       "codex/subAgentActivity",
     )
-      ? typeof input.agentThreadId === "string"
-        ? [input.agentThreadId]
-        : []
-      : isCodexCollaboration(name, driver, toolServer, input) &&
-          Array.isArray(input.receiverThreadIds)
-        ? input.receiverThreadIds.filter(
-            (id): id is string => typeof id === "string",
-          )
+      ? activityThreadId === undefined
+        ? []
+        : [activityThreadId]
+      : isCodexCollaboration(name, driver, toolServer, input)
+        ? (childThreads.take("receiverThreadIds") ?? [])
         : [];
     const childSessionId = toolIs(name, driver, toolServer, "opencode/subagent")
       ? result?.toolResult &&

@@ -19,6 +19,13 @@ export class InputFields {
     return value;
   }
 
+  withDecoders<Values>(decoders: { [K in keyof Values]: Decoder<Values[K]> }) {
+    return {
+      take: <K extends string & keyof Values>(key: K) =>
+        this.take(key, decoders[key]),
+    };
+  }
+
   rest(): Record<string, unknown> {
     this.sealed = true;
     return Object.fromEntries(

@@ -18,9 +18,9 @@ import cydo.agent.drivers.codex.user_message : isCodexContextualFragment, isCode
 import cydo.agent.drivers.codex.rpc : ItemCompletedParams, ItemStartedParams, SO, Sourced, ThreadItem, ThreadItemEntry, ThreadMetadata, Turn;
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.foundation.text.title : truncateTitle;
-import cydo.protocol : ContentBlock, HistoryBoundary, HistoryBoundaryKind,
+import cydo.protocol : CollabAgentInput, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
 	ItemCompletedEvent, ItemResultEvent, ItemStartedEvent, SessionCompactedEvent,
-	SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent,
+	SessionInitEvent, SubAgentActivityInput, TranslatedEvent, TurnEndReason, TurnResultEvent,
 	TurnStopEvent, UsageInfo, extrasToFragment;
 
 void attachUserBoundary(ref ItemStartedEvent event, string turnId, bool isContext,
@@ -67,14 +67,6 @@ string threadItemEventType(string type)
 	}
 }
 
-private struct CollabAgentInput
-{
-	@JSONOptional string prompt;
-	string[] receiverThreadIds;
-	@JSONOptional string model;
-	@JSONOptional string reasoningEffort;
-}
-
 private JSONFragment collabAgentInput(ThreadItem item)
 {
 	return JSONFragment(toJson(CollabAgentInput(
@@ -82,13 +74,6 @@ private JSONFragment collabAgentInput(ThreadItem item)
 		item.receiverThreadIds,
 		item.model.length ? item.model : null,
 		item.reasoningEffort.length ? item.reasoningEffort : null)));
-}
-
-private struct SubAgentActivityInput
-{
-	string kind;
-	string agentThreadId;
-	string agentPath;
 }
 
 private JSONFragment subAgentActivityInput(ThreadItem item)
