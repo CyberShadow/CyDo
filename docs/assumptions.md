@@ -13,6 +13,9 @@ Cases listed under "Must be handled" are real and in scope.
   invariant, i.e. a CyDo bug, may crash the backend.
 - **Clients send only what CyDo's frontend sends.** Requests or frames an
   authenticated frontend never produces are out of scope.
+- **The WebSocket protocol is internal.** Only the frontend served by the same
+  backend speaks it, and it changes freely, without compatibility or changelog
+  entries. The protocol fingerprint check rejects a mismatched frontend.
 - **Only CyDo writes its database.** A hand-edited database is out of scope.
 - **One user at a time.** At most one person is acting on a given task at a
   time. Concurrent conflicting actions from several tabs/clients on the same
