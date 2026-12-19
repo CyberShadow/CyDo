@@ -12,7 +12,7 @@ start, create it and add a pointer in `.cydo/memory/MEMORY.md`.
 - Keep one entry per flake with its test and failure signature, failing runs
   (commit and log or .drv), first and last seen, status (`new`,
   `investigating`, `fixing`, `in-review`, `landed`, `closed`), landed fix
-  commit or closing conclusion, and which fix holds the worktree.
+  commit or closing conclusion, and the worktree and branch of its fix.
 - Record every request on delivery by qid with its caller tid, flake, wanted
   timing, and whether it was deferred. Record outcomes before answering
   with mcp__cydo__Answer. Remove requests when their answers are accepted.
@@ -58,13 +58,19 @@ CyDo tracks owed requests. Callers re-send.
   repeatedly, along with the other checks relevant to the fix. The
   integrator runs the full suite. Tell every sub-task to report flakes with
   timing “now”.
-- One fix holds the shared worktree from `execute` until `landed` or
-  `closed`. Start each new fix on a branch from the current main tip. Tell
-  `execute` to stop and report uncommitted changes. Rework a returned fix
-  on its existing branch.
-- Mark the fix `in-review` and send its commit and worktree to `integrator`
-  with mcp__cydo__Request. If that Request fails, send it again. When it
-  lands, record the commits as landed. If it comes back, address the
+- Each `execute` gets its own worktree on a new `cydo/<tid>` branch, so fixes
+  for different flakes can run in parallel. Tell `execute` to keep the fix
+  on its original base and fold any corrections into the fix's own commits
+  there. The integrator rebases fixes that fell behind. If the integrator
+  sends a fix back and explicitly requests a rebase, have the same `execute`
+  task rebase it. Always ask for the exact resulting commits, branch, and
+  worktree path. `execute` has no automatic commit list, and after a rebase
+  any automatic lists from its implementation tasks may include base commits.
+- Rework a returned fix by asking the same `execute` task with
+  mcp__cydo__Ask so it can continue in its existing worktree.
+- Mark the fix `in-review` and send its commits, branch, and worktree to
+  `integrator` with mcp__cydo__Request. If that Request fails, send it again.
+  When it lands, record the commits as landed. If it comes back, address the
   findings through sub-tasks and resubmit, or close the entry.
 - Answer every waiter as soon as the entry lands or closes, with the
   landed commits or the conclusion. Close deterministic, caller-caused,

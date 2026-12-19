@@ -39,6 +39,6 @@ task_types:
         result_note: "Read the plan and pass it to execute."
       execute:
         task_type: triage
-        worktree: require
+        worktree: fork
         prompt_template: prompts/triage.md
-        result_note: "Read the results. The worktree holds the fix commit to send to integrator."
+        result_note: "Read the results. The child's own worktree holds the fix commit to send to integrator."
