@@ -845,9 +845,17 @@ button.task-bar-title {
 .task-bar-id > .action-icon,
 .result-divider-icon .action-icon,
 .sidebar-back-btn .action-icon,
-.hamburger-btn .action-icon {
+.hamburger-btn .action-icon,
+.tool-icon > .action-icon:not(.tool-icon-asked),
+.subtask-end > .subtask-end-icon {
   width: 16px;
   height: 16px;
+}
+
+.tool-icon > .action-icon:not(.tool-icon-asked),
+.subtask-end > .subtask-end-icon {
+  /* Keep the 16 px status glyph centred in its 14 px layout footprint. */
+  margin: -1px;
 }
 
 .task-bar-panel-toggle[data-modified] {
