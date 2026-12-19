@@ -1,5 +1,6 @@
 import {
-  composerReady,
+  composerAcceptsPress,
+  pendingSeal,
   hasDraftText,
   trimD,
   makeComposer,
@@ -445,8 +446,9 @@ type ComposerStoreEntry = { model: ComposerModel };
 
 const noPendingSeals: readonly PendingSeal[] = [];
 function pendingSeals(model: ComposerModel, previous: readonly PendingSeal[]) {
-  if (model.op?.kind !== "seal") return noPendingSeals;
-  return previous[0] === model.op.item ? previous : [model.op.item];
+  const item = pendingSeal(model);
+  if (!item) return noPendingSeals;
+  return previous[0] === item ? previous : [item];
 }
 
 function serverComposer(task: TaskState): ServerComposer {
@@ -1330,10 +1332,8 @@ export function useTaskManager(
       tid: number,
       list = findByTid(tid)?.serverDraftImages ?? { images: [], seq: 0 },
     ) => {
-      const op = composers.current.get(tid)?.model.op;
-      const hidden = new Set(
-        op?.kind === "seal" ? op.item.images.map(({ id }) => id) : [],
-      );
+      const item = pendingSeal(composers.current.get(tid)?.model);
+      const hidden = new Set(item?.images.map(({ id }) => id));
       return (
         draftImageUploads?.view(tid, list, hidden) ?? {
           persisted: list.images.filter(({ id }) => !hidden.has(id)),
@@ -1577,7 +1577,7 @@ export function useTaskManager(
 
   const composerSendBlocked = useCallback(
     (tid: number, model = composers.current.get(tid)?.model) =>
-      !composerReady(model) || composerWritePending(tid),
+      !composerAcceptsPress(model) || composerWritePending(tid),
     [composerWritePending],
   );
 
@@ -1623,7 +1623,7 @@ export function useTaskManager(
           const editor = owner && draftStore.state.editors[owner.editorId];
           const controlled =
             editor?.desired.kind === "editing" &&
-            model.op?.kind !== "seal" &&
+            !pendingSeal(model) &&
             !task.outbox.length;
           const title = controlled
             ? editor.desired.kind === "editing" &&
@@ -2131,7 +2131,7 @@ export function useTaskManager(
       const controlled =
         controlledOwnerByTidRef.current.has(msg.tid) &&
         !updated.outbox.length &&
-        model.op?.kind !== "seal";
+        !pendingSeal(model);
       const editorId = controlledOwnerByTidRef.current.get(msg.tid)?.editorId;
       const editor = editorId ? draftStore.state.editors[editorId] : undefined;
       const title =
@@ -2726,6 +2726,7 @@ export function useTaskManager(
           if (!result) break;
           const { updated, effects } = result;
           commitTask(updated.uuid, updated);
+          if (updated.ending) dispatchComposer(msg.task.tid, { type: "end" });
           executeDraftEffects(effects);
           if (updated.pendingSeals.length) requestTaskHistory(updated.tid!);
           break;
@@ -3769,7 +3770,7 @@ export function useTaskManager(
       const model = dispatchComposer(key, { type: "edit", text });
       const hasText = hasDraftText(model.local);
       const hasPending = Boolean(
-        model.op?.kind === "seal" || model.base?.outboxIds.length,
+        pendingSeal(model) || model.base?.outboxIds.length,
       );
       dispatchDraftIntent({
         type: "edit-text",
@@ -3836,7 +3837,7 @@ export function useTaskManager(
       const model = composers.current.get(editorKey(editorId))?.model;
       const hasText = hasDraftText(model?.local ?? "");
       const hasPending = Boolean(
-        model?.op?.kind === "seal" || model?.base?.outboxIds.length,
+        pendingSeal(model) || model?.base?.outboxIds.length,
       );
       if (remote.kind === "present") {
         const task = findByTid(remote.tid)!;
@@ -3952,10 +3953,31 @@ export function useTaskManager(
     if (tid !== null) connRef.current?.sendInterrupt(tid);
   }, []);
 
-  const kill = useCallback((uuid: string, scope: KillScope) => {
-    const tid = liveStates.get(uuid)?.tid ?? null;
-    if (tid !== null) connRef.current?.sendKill(tid, scope);
-  }, []);
+  const returnQueuedSend = useCallback(
+    (tid: number) => {
+      if (composers.current.has(tid)) dispatchComposer(tid, { type: "end" });
+    },
+    [dispatchComposer],
+  );
+
+  const kill = useCallback(
+    (uuid: string, scope: KillScope) => {
+      const tid = liveStates.get(uuid)?.tid ?? null;
+      if (tid === null) return;
+      returnQueuedSend(tid);
+      if (scope === "subtree") {
+        for (const task of liveStates.values()) {
+          if (task.tid === null || !task.pendingSeals.length) continue;
+          let parentTid = task.parentTid;
+          while (parentTid !== undefined && parentTid !== tid)
+            parentTid = findByTid(parentTid)?.parentTid;
+          if (parentTid === tid) returnQueuedSend(task.tid);
+        }
+      }
+      connRef.current?.sendKill(tid, scope);
+    },
+    [returnQueuedSend],
+  );
 
   const setPaused = useCallback((tid: number, paused: boolean) => {
     connRef.current?.setPaused(tid, paused);
@@ -3965,10 +3987,15 @@ export function useTaskManager(
     connRef.current?.checkConditionWait(tid);
   }, []);
 
-  const closeStdin = useCallback((uuid: string) => {
-    const tid = liveStates.get(uuid)?.tid ?? null;
-    if (tid !== null) connRef.current?.sendCloseStdin(tid);
-  }, []);
+  const closeStdin = useCallback(
+    (uuid: string) => {
+      const tid = liveStates.get(uuid)?.tid ?? null;
+      if (tid === null) return;
+      returnQueuedSend(tid);
+      connRef.current?.sendCloseStdin(tid);
+    },
+    [returnQueuedSend],
+  );
 
   const fork = useCallback((tid: number, anchor: string) => {
     connRef.current?.forkTask(tid, anchor);

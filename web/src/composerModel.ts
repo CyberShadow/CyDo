@@ -14,8 +14,18 @@ export type ServerComposer = {
 };
 
 type Op = { correlation: string } & (
-  | { kind: "set"; trigger: DraftSaveTrigger; content: string }
-  | { kind: "seal"; item: PendingSeal; composer: string }
+  | {
+      kind: "set";
+      trigger: DraftSaveTrigger;
+      content: string;
+      queued?: PendingSeal;
+    }
+  | {
+      kind: "seal";
+      item: PendingSeal;
+      composer: string;
+      stopRequested?: true;
+    }
 );
 
 export type PendingSeal = {
@@ -31,8 +41,12 @@ export type ComposerModel = {
   op?: Op;
   saveTrigger?: DraftSaveTrigger;
   connected: boolean;
-  interruptedComposer?: string;
+  interrupted?: Interrupted;
 };
+
+// The write in flight at disconnect: `result` is the server text it would
+// leave behind; `sealed` is the text a seal was submitting.
+type Interrupted = { result: string; sealed?: string };
 
 export type ComposerRequest = SetDraftRequest | SealDraftRequest;
 export type ComposerEffect =
@@ -44,6 +58,7 @@ export type ComposerEvent =
   | { type: "prepend"; text: string }
   | { type: "flush"; trigger: DraftSaveTrigger }
   | { type: "press"; item: PendingSeal }
+  | { type: "end" }
   | { type: "frame"; frame: DraftUpdatedMessage }
   | { type: "images"; ids: readonly string[] }
   | { type: "refused"; correlation: string; error: string }
@@ -95,39 +110,70 @@ function clean(model: ComposerModel) {
   return model.op === undefined && model.local === model.base?.text;
 }
 
-export function composerReady(model: ComposerModel | undefined) {
+export function composerAcceptsPress(model: ComposerModel | undefined) {
   return (
-    !!model?.connected && model.tid !== undefined && !!model.base && !model.op
+    !!model?.connected &&
+    model.tid !== undefined &&
+    !!model.base &&
+    (!model.op || (model.op.kind === "set" && !model.op.queued))
   );
+}
+
+export function pendingSeal(
+  model: ComposerModel | undefined,
+): PendingSeal | undefined {
+  const op = model?.op;
+  return op?.kind === "seal" ? op.item : op?.queued;
+}
+
+// The prefix the server's own writes (returns and recalls) prepended to
+// `from` to produce `to`, or undefined if they cannot have produced it.
+function prependedTo(from: string, to: string) {
+  if (to === from) return "";
+  if (!hasDraftText(from)) return to;
+  const suffix = "\n\n" + trimStartD(from);
+  if (!to.endsWith(suffix)) return undefined;
+  const prefix = to.slice(0, -suffix.length);
+  return prepend(prefix, from) === to ? prefix : undefined;
 }
 
 function recover(
   model: ComposerModel,
   snapshot: ServerComposer,
 ): ComposerModel {
-  let prefix = snapshot.text;
-  for (const candidate of [model.interruptedComposer, model.base?.text]) {
-    if (candidate === undefined) continue;
-    if (snapshot.text === candidate) {
-      prefix = "";
-      break;
+  const { base, interrupted } = model;
+  let local = model.local;
+  if (!base) {
+    local = prepend(snapshot.text, local);
+  } else {
+    const writes = snapshot.rev - base.rev;
+    if (writes < 0) throw new Error("Draft revision went backwards");
+    // Our write carried base.rev, so if it landed it was the first write.
+    let landedPrefix: string | undefined;
+    if (interrupted) {
+      if (writes === 1 && snapshot.text === interrupted.result)
+        landedPrefix = "";
+      else if (writes > 1)
+        landedPrefix = prependedTo(interrupted.result, snapshot.text);
     }
-    const tail = trimStartD(candidate);
-    const suffix = "\n\n" + tail;
-    if (!tail) break;
-    if (!snapshot.text.endsWith(suffix)) continue;
-    const match = snapshot.text.slice(0, -suffix.length);
-    if (prepend(match, candidate) !== snapshot.text) continue;
-    prefix = match;
-    break;
+    if (landedPrefix !== undefined) {
+      local = prepend(landedPrefix, local);
+    } else {
+      if (interrupted?.sealed !== undefined)
+        local = prepend(interrupted.sealed, local);
+      local = prepend(
+        prependedTo(base.text, snapshot.text) ?? snapshot.text,
+        local,
+      );
+    }
   }
   return {
     ...model,
-    local: prepend(prefix, model.local),
+    local,
     base: snapshot,
     op: undefined,
     connected: true,
-    interruptedComposer: undefined,
+    interrupted: undefined,
     saveTrigger: "recovery",
   };
 }
@@ -180,11 +226,32 @@ export function reduceComposer(
       model = { ...model, saveTrigger: event.trigger };
       break;
     case "press":
-      if (!composerReady(model))
-        throw new Error("Cannot seal before the composer is ready");
+      if (!composerAcceptsPress(model))
+        throw new Error("Cannot accept Send before the composer is ready");
       model = { ...model, local: "" };
-      seal(event.item, "");
+      if (model.op?.kind === "set") {
+        model = { ...model, op: { ...model.op, queued: event.item } };
+      } else {
+        seal(event.item, model.local);
+      }
       break;
+    case "end": {
+      const { op } = model;
+      if (op?.kind === "seal") {
+        if (!op.stopRequested)
+          model = { ...model, op: { ...op, stopRequested: true } };
+        break;
+      }
+      if (!op?.queued) break;
+      model = {
+        ...model,
+        local: prepend(op.queued.text, model.local),
+        op: { ...op, queued: undefined },
+        saveTrigger: "edit",
+      };
+      prepended = true;
+      break;
+    }
     case "frame": {
       const { frame } = event;
       const base = model.base;
@@ -202,12 +269,14 @@ export function reduceComposer(
       if (frame.rev <= base.rev) break;
       next.rev = frame.rev;
       next.text = normalizeTextareaValue(frame.text);
-      if (model.op && frame.correlation_id === model.op.correlation) {
+      const op = model.op;
+      if (op && frame.correlation_id === op.correlation) {
         model = {
           ...model,
           op: undefined,
           base: next,
         };
+        if (op.kind === "set" && op.queued) seal(op.queued, model.local);
       } else {
         prepended = frame.op === "recall" || frame.op === "return";
         const pristine = clean(model);
@@ -232,7 +301,10 @@ export function reduceComposer(
       const op = model.op;
       if (op?.correlation !== event.correlation) break;
       model = { ...model, op: undefined };
-      if (event.error === "draft_conflict") {
+      if (
+        event.error === "draft_conflict" &&
+        !(op.kind === "seal" && op.stopRequested)
+      ) {
         if (op.kind === "seal") {
           const images = op.item.images.filter(({ id }) =>
             model.base!.imageIds.includes(id),
@@ -244,15 +316,18 @@ export function reduceComposer(
             });
           if (op.item.text || images.length)
             seal({ ...op.item, images }, model.local);
+        } else if (op.queued) {
+          seal(op.queued, model.local);
         } else {
           model = { ...model, saveTrigger: op.trigger };
         }
       } else {
         effects.push({ type: "toast", reason: event.error });
-        if (op.kind === "seal") {
+        const item = op.kind === "seal" ? op.item : op.queued;
+        if (item) {
           model = {
             ...model,
-            local: prepend(op.item.text, model.local),
+            local: prepend(item.text, model.local),
             saveTrigger: "edit",
           };
           prepended = true;
@@ -280,16 +355,22 @@ export function reduceComposer(
     case "recover":
       model = recover(model, event.snapshot);
       break;
-    case "disconnect":
+    case "disconnect": {
       if (!model.connected) break;
+      const { op } = model;
+      const queued = op?.kind === "set" ? op.queued : undefined;
       model = {
         ...model,
-        interruptedComposer:
-          model.op?.kind === "set" ? model.op.content : model.op?.composer,
+        interrupted:
+          op?.kind === "set"
+            ? { result: op.content }
+            : op && { result: op.composer, sealed: op.item.text },
+        local: queued ? prepend(queued.text, model.local) : model.local,
         connected: false,
         op: undefined,
       };
       break;
+    }
   }
 
   const { base, tid, local, saveTrigger, op } = model;

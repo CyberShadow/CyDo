@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  composerReady,
+  composerAcceptsPress,
   makeComposer,
+  pendingSeal,
   reduceComposer,
   type ComposerEvent,
   type ComposerModel,
@@ -107,7 +108,7 @@ function editor(initial: ComposerModel = makeComposer(true)) {
       dispatch({ type: "press", item: queued }, expected);
     },
     refuse(error: string, expected: readonly ExpectedEffect[] = []) {
-      dispatch(
+      return dispatch(
         { type: "refused", correlation: model.op!.correlation, error },
         expected,
       );
@@ -135,17 +136,17 @@ describe("composer transitions", () => {
   it("seals immediately, clears local and retains one pending item until its echo", () => {
     const view = bound(server(1, "prompt", [], [image.id]));
     const pressed = item("send", "prompt", { images: [image] });
-    expect(composerReady(view.model)).toBe(true);
+    expect(composerAcceptsPress(view.model)).toBe(true);
     view.press(pressed, [seal(1, pressed, "")]);
     expect(view.model.local).toBe("");
     expect(view.model.op).toMatchObject({ kind: "seal", item: pressed });
-    expect(composerReady(view.model)).toBe(false);
+    expect(composerAcceptsPress(view.model)).toBe(false);
     view.edit("after press");
     view.flush();
     view.echo(2, [set(2, "after press")]);
-    expect(composerReady(view.model)).toBe(false);
+    expect(composerAcceptsPress(view.model)).toBe(true);
     view.echo(3);
-    expect(composerReady(view.model)).toBe(true);
+    expect(composerAcceptsPress(view.model)).toBe(true);
   });
 
   it.each([
@@ -153,10 +154,10 @@ describe("composer transitions", () => {
     makeComposer(true, tid),
     makeComposer(false, tid),
   ])("requires a connected task with an authoritative entry", (model) => {
-    expect(composerReady(model)).toBe(false);
+    expect(composerAcceptsPress(model)).toBe(false);
     expect(() =>
       reduceComposer(model, { type: "press", item: item("send") }, "press"),
-    ).toThrow("Cannot seal before the composer is ready");
+    ).toThrow("Cannot accept Send before the composer is ready");
   });
 
   it("saves A after the receipt for an intervening B write", () => {
@@ -277,13 +278,41 @@ describe("composer transitions", () => {
     expect(view.model.op?.kind).toBe("set");
   });
 
+  it("restores a queued Send when its seal conflicts after End", () => {
+    const view = bound();
+    const pressed = item("send", "prompt");
+    view.edit(pressed.text);
+    view.flush([set(1, pressed.text)]);
+    view.press(pressed);
+    view.echo(2, [seal(2, pressed, "")]);
+    view.edit("later typing");
+    view.dispatch({ type: "end" });
+    expect(pendingSeal(view.model)).toBe(pressed);
+    view.dispatch(
+      frame({
+        op: "recall",
+        rev: 3,
+        text: "returned\n\nprompt",
+        prefix: "returned",
+      }),
+    );
+    const restored = "prompt\n\nreturned\n\nlater typing";
+    const result = view.refuse("draft_conflict", [
+      { type: "toast", reason: "draft_conflict" },
+      set(3, restored),
+    ]);
+    expect(result.prepended).toBe(true);
+    expect(view.model.local).toBe(restored);
+    expect(pendingSeal(view.model)).toBeUndefined();
+  });
+
   it("keeps local text after a definitive set refusal", () => {
     const view = bound();
     view.edit("typed");
     view.flush([set(1, "typed")]);
     view.refuse("paused", [{ type: "toast", reason: "paused" }]);
     expect(view.model.local).toBe("typed");
-    expect(composerReady(view.model)).toBe(true);
+    expect(composerAcceptsPress(view.model)).toBe(true);
   });
 
   it("rejects a draft frame before the task entry", () => {
@@ -291,6 +320,111 @@ describe("composer transitions", () => {
     expect(() =>
       view.dispatch(frame({ op: "set", rev: 1, text: "early" })),
     ).toThrow("Composer frame before task entry");
+  });
+});
+
+describe("Send behind an outstanding save", () => {
+  const pressed = item("send", "prompt");
+
+  function saving(base: ServerComposer = server(1, "")) {
+    const view = bound(base);
+    view.edit(pressed.text);
+    view.flush([set(base.rev, pressed.text)]);
+    return view;
+  }
+
+  it("accepts one press and waits for the matching save echo", () => {
+    const view = saving();
+    expect(composerAcceptsPress(view.model)).toBe(true);
+    view.press(pressed);
+    expect(view.model.local).toBe("");
+    expect(pendingSeal(view.model)).toEqual(pressed);
+    expect(composerAcceptsPress(view.model)).toBe(false);
+    view.echo(2, [seal(2, pressed, "")]);
+    view.echo(3);
+    expect(pendingSeal(view.model)).toBeUndefined();
+  });
+
+  it("carries later typing in the seal ahead of any further save", () => {
+    const view = saving();
+    view.press(pressed);
+    view.edit("later typing");
+    view.flush();
+    view.echo(2, [seal(2, pressed, "later typing")]);
+    view.echo(3);
+    expect(view.model.local).toBe("later typing");
+  });
+
+  it("seals at the peer revision when the outstanding save conflicts", () => {
+    const view = saving();
+    view.press(pressed);
+    view.edit("later typing");
+    view.dispatch(frame({ op: "set", rev: 2, text: "peer" }));
+    view.refuse("draft_conflict", [seal(2, pressed, "later typing")]);
+  });
+
+  it("drops a removed image when the queued seal itself conflicts", () => {
+    const view = saving(server(1, "", [], [image.id]));
+    const withImage = { ...pressed, images: [image] };
+    view.press(withImage);
+    view.dispatch(
+      frame({
+        op: "set",
+        rev: 2,
+        text: "peer",
+        draft_images: { seq: 1, images: [] },
+      }),
+    );
+    view.refuse("draft_conflict", [seal(2, withImage, "")]);
+    view.refuse("draft_conflict", [
+      { type: "toast", reason: "A pending image could not be attached" },
+      seal(2, pressed, ""),
+    ]);
+  });
+
+  it("restores and saves the pressed text before later typing on refusal", () => {
+    const view = saving();
+    view.press(pressed);
+    view.edit("later typing");
+    const result = view.refuse("validation", [
+      { type: "toast", reason: "validation" },
+      set(1, "prompt\n\nlater typing"),
+    ]);
+    expect(result.prepended).toBe(true);
+    expect(view.model.local).toBe("prompt\n\nlater typing");
+    expect(pendingSeal(view.model)).toBeUndefined();
+  });
+
+  it.each([
+    { scenario: "the save landed", base: "", snapshot: server(2, "prompt") },
+    { scenario: "the first save was lost", base: "", snapshot: server(1, "") },
+    {
+      scenario: "a save after a partial draft was lost",
+      base: "pro",
+      snapshot: server(1, "pro"),
+    },
+  ])(
+    "restores the text once after disconnect when $scenario",
+    ({ base, snapshot }) => {
+      const view = saving(server(1, base, [], [image.id]));
+      view.press({ ...pressed, images: [image] });
+      view.edit("later typing");
+      view.dispatch({ type: "disconnect" });
+      expect(pendingSeal(view.model)).toBeUndefined();
+      view.dispatch({ type: "recover", snapshot }, [
+        set(snapshot.rev, "prompt\n\nlater typing", "recovery"),
+      ]);
+      expect(view.model.local).toBe("prompt\n\nlater typing");
+    },
+  );
+
+  it("rejects a second press while one is queued", () => {
+    const view = saving();
+    view.press(pressed);
+    expect(() => {
+      view.press(item("second"));
+    }).toThrow("Cannot accept Send before the composer is ready");
+    view.echo(2, [seal(2, pressed, "")]);
   });
 });
 
@@ -360,6 +494,30 @@ describe("composer recovery", () => {
     reconnect(view, server(2, "unrelated"), "unrelated\n\nlocal");
   });
 
+  it("uses the acknowledged draft after a lost clear", () => {
+    const view = bound(server(4, "saved draft", ["earlier"]));
+    view.edit("");
+    view.flush([set(4, "")]);
+    view.edit("later typing");
+
+    reconnect(
+      view,
+      server(5, "returned prompt\n\nsaved draft"),
+      "returned prompt\n\nlater typing",
+    );
+  });
+
+  it("restores a queued prompt ahead of later typing after a lost clear", () => {
+    const suggestion = "run the tests";
+    const view = bound(server(4, suggestion));
+    view.edit("");
+    view.flush([set(4, "")]);
+    view.press(item("send", suggestion));
+    view.edit("later typing");
+
+    reconnect(view, server(4, suggestion), "run the tests\n\nlater typing");
+  });
+
   it("saves the returned text and follow-up when a seal retry never lands", () => {
     const view = bound(server(4, "prompt", ["earlier"]));
     const pressed = item("send", "prompt");
@@ -376,7 +534,11 @@ describe("composer recovery", () => {
     );
     view.refuse("draft_conflict", [seal(5, pressed, "returned\n\nfollow-up")]);
 
-    reconnect(view, server(5, "returned\n\nprompt"), "returned\n\nfollow-up");
+    reconnect(
+      view,
+      server(5, "returned\n\nprompt"),
+      "prompt\n\nreturned\n\nfollow-up",
+    );
     view.echo(6);
   });
 
@@ -418,4 +580,98 @@ describe("composer recovery", () => {
       expect(view.model.op).toBeUndefined();
     },
   );
+  it("restores a queued suggestion once when a whitespace-only save never landed", () => {
+    const view = bound(server(4, "run the tests"));
+    view.edit(" \t\u00a0");
+    view.flush([set(4, " \t\u00a0")]);
+    view.press(item("send", "run the tests"));
+    view.edit("later typing");
+    reconnect(
+      view,
+      server(4, "run the tests"),
+      "run the tests\n\nlater typing",
+    );
+  });
+
+  it.each([
+    { scenario: "and Send was queued", press: true },
+    { scenario: "without a queued Send", press: false },
+  ])(
+    "keeps a deleted paragraph deleted when the shortening save never landed $scenario",
+    ({ press }) => {
+      const view = bound(server(4, "deleted paragraph\n\nkept"));
+      view.edit("kept");
+      view.flush([set(4, "kept")]);
+      if (press) view.press(item("send", "kept"));
+      view.edit(press ? "later typing" : "kept\n\nlater typing");
+      reconnect(
+        view,
+        server(4, "deleted paragraph\n\nkept"),
+        "kept\n\nlater typing",
+      );
+    },
+  );
+
+  it("keeps the whole returned item when a clear landed before the return", () => {
+    const view = bound(server(4, "draft tail", ["older"]));
+    view.edit("");
+    view.flush([set(4, "")]);
+    view.press(item("send", "suggestion"));
+    reconnect(
+      view,
+      server(6, "older outbox text\n\ndraft tail"),
+      "older outbox text\n\ndraft tail\n\nsuggestion",
+    );
+  });
+
+  it("removes nothing when a shortening save landed and a return followed", () => {
+    const view = bound(server(4, "deleted paragraph\n\nkept"));
+    view.edit("kept");
+    view.flush([set(4, "kept")]);
+    view.edit("kept more");
+    reconnect(view, server(6, "returned\n\nkept"), "returned\n\nkept more");
+  });
+
+  it("restores a queued prompt once when its seal is lost after the save landed", () => {
+    const view = bound(server(1, ""));
+    view.edit("promp");
+    view.flush([set(1, "promp")]);
+    const pressed = item("send", "prompt");
+    view.press(pressed);
+    view.edit("later typing");
+    view.echo(2, [seal(2, pressed, "later typing")]);
+    reconnect(view, server(2, "promp"), "prompt\n\nlater typing");
+  });
+
+  it("restores the pressed text, not the older save, when a seal is lost", () => {
+    const view = bound(server(1, "old saved"));
+    view.edit("new prompt");
+    const pressed = item("send", "new prompt");
+    view.press(pressed, [seal(1, pressed, "")]);
+    reconnect(view, server(1, "old saved"), "new prompt");
+  });
+
+  it("restores a lost seal behind a return that landed meanwhile", () => {
+    const view = bound(server(4, "prompt"));
+    const pressed = item("send", "prompt");
+    view.press(pressed, [seal(4, pressed, "")]);
+    view.edit("later typing");
+    reconnect(
+      view,
+      server(5, "returned\n\nprompt"),
+      "returned\n\nprompt\n\nlater typing",
+    );
+  });
+
+  it("rejects a snapshot older than the acknowledged draft", () => {
+    const view = bound(server(4, "draft"));
+    view.dispatch({ type: "disconnect" });
+    expect(() =>
+      reduceComposer(
+        view.model,
+        { type: "recover", snapshot: server(3, "draft") },
+        "x",
+      ),
+    ).toThrow("Draft revision went backwards");
+  });
 });

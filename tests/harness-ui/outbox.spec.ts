@@ -74,3 +74,173 @@ test(
     expect(delivered()).toEqual([prompt]);
   },
 );
+
+// A non-steering agent keeps the submitted item queued behind the blocked turn.
+test(
+  "Send survives an ordinary draft save starting between mouse down and mouse up",
+  { tag: ["@copilot-only", "@agy-only"] },
+  async ({ page, backend }) => {
+    const gate = blockedCommand(backend.wsDir, "outbox-save-during-click");
+    const prompt = 'reply with "send-during-draft-save"';
+    const sealed: string[] = [];
+    let saveCorrelation: string | undefined;
+    let savedDraftHeld = false;
+    let resumeServerFrames: (() => void) | undefined;
+
+    await page.routeWebSocket((url) => url.pathname === "/_/ws", (browser) => {
+      const server = browser.connectToServer();
+      const held: (string | Buffer)[] = [];
+      resumeServerFrames = () => {
+        savedDraftHeld = false;
+        for (const payload of held.splice(0)) browser.send(payload);
+      };
+      browser.onMessage((payload) => {
+        const frame = JSON.parse(payload.toString());
+        if (frame.type === "set_draft" && frame.content === prompt)
+          saveCorrelation = frame.correlation_id;
+        if (frame.type === "seal_draft" && frame.text === prompt)
+          sealed.push(frame.text);
+        server.send(payload);
+      });
+      server.onMessage((payload) => {
+        const frame = JSON.parse(payload.toString());
+        if (
+          saveCorrelation !== undefined &&
+          frame.type === "draft_updated" &&
+          frame.correlation_id === saveCorrelation
+        ) {
+          saveCorrelation = undefined;
+          savedDraftHeld = true;
+        }
+        if (savedDraftHeld) held.push(payload);
+        else browser.send(payload);
+      });
+    });
+
+    await enterSession(page);
+    try {
+      await sendMessage(page, gate.prompt);
+      await expect.poll(() => existsSync(gate.started)).toBe(true);
+
+      const clockStart = new Date();
+      await page.clock.install({ time: clockStart });
+      await page.clock.pauseAt(new Date(clockStart.getTime() + 1_000));
+      const input = page.locator(".input-textarea:visible");
+      const send = page.locator(".btn-send:visible");
+      await input.fill(prompt);
+      await expect(send).toBeEnabled({ timeout: 5_000 });
+      const { x, y, width, height } = (await send.boundingBox())!;
+      await page.mouse.move(x + width / 2, y + height / 2);
+      await page.mouse.down();
+
+      // Let the real debounce fire while the pointer is down. Hold the
+      // backend's genuine acknowledgement until the click has finished.
+      await page.clock.runFor(500);
+      await expect.poll(() => savedDraftHeld, { timeout: 5_000 }).toBe(true);
+      await page.mouse.up();
+      expect(sealed).toEqual([]);
+      resumeServerFrames!();
+      await page.clock.resume();
+
+      await expect.poll(() => sealed, { timeout: 5_000 }).toEqual([prompt]);
+      await expect(
+        page
+          .locator(".user-message:visible", { hasText: prompt })
+          .filter({ hasText: "Queued" }),
+      ).toBeVisible({ timeout: 5_000 });
+    } finally {
+      gate.release();
+    }
+  },
+);
+
+// Copilot keeps the older prompt queued while the real tool runs. The browser
+// clicks End before receiving the save echo that would seal the newer prompt.
+test(
+  "End cancels a follow-up still waiting for its draft save echo",
+  { tag: "@copilot-only" },
+  async ({ page, backend, agentType }) => {
+    const gate = blockedCommand(backend.wsDir, "end-with-followup");
+    const older = 'reply with "older-followup-before-explicit-end"';
+    const prompt = 'reply with "followup-after-explicit-end"';
+    const restored = `${older}\n\n${prompt}`;
+    let tid: number;
+    let saveCorrelation: string | undefined;
+    let holding = false;
+    let endSent = false;
+    let stopped = false;
+    let restoredSaved = false;
+    let canceledSeals = 0;
+    let resumeServerFrames: (() => void) | undefined;
+
+    await page.routeWebSocket((url) => url.pathname === "/_/ws", (browser) => {
+      const server = browser.connectToServer();
+      const held: (string | Buffer)[] = [];
+      resumeServerFrames = () => {
+        holding = false;
+        for (const payload of held.splice(0)) browser.send(payload);
+      };
+      browser.onMessage((payload) => {
+        const frame = JSON.parse(payload.toString());
+        if (frame.type === "set_draft" && frame.content === prompt)
+          saveCorrelation = frame.correlation_id;
+        if (frame.type === "close_stdin") endSent = true;
+        if (frame.type === "seal_draft" && frame.text === prompt)
+          canceledSeals++;
+        server.send(payload);
+      });
+      server.onMessage((payload) => {
+        const frame = JSON.parse(payload.toString());
+        if (frame.type === "draft_updated") {
+          if (saveCorrelation && frame.correlation_id === saveCorrelation) {
+            saveCorrelation = undefined;
+            holding = true;
+          }
+          if (frame.tid === tid && frame.text === restored) restoredSaved = true;
+        }
+        if (endSent && frame.type === "task_updated" && frame.task.tid === tid)
+          stopped = frame.task.input_state === "stopped" && !frame.task.alive;
+        if (holding) held.push(payload);
+        else browser.send(payload);
+      });
+    });
+
+    await enterSession(page);
+    try {
+      await sendMessage(page, gate.prompt);
+      await expect.poll(() => existsSync(gate.started)).toBe(true);
+      tid = Number(new URL(page.url()).pathname.split("/").at(-1));
+
+      await sendMessage(page, older);
+      const olderRow = page.locator(".user-message:visible", { hasText: older });
+      await olderRow.hover();
+      await expect(
+        olderRow.getByRole("button", { name: "Return to composer" }),
+      ).toBeVisible();
+
+      const input = page.locator(".input-textarea:visible");
+      await input.fill(prompt);
+      await expect.poll(() => holding).toBe(true);
+      await page.locator(".btn-send:visible").click();
+      const row = page.locator(".user-message:visible", { hasText: prompt });
+      await expect(row.filter({ hasText: "Queued" })).toBeVisible();
+
+      await page.getByRole("button", { name: "End", exact: true }).click();
+      await expect.poll(() => endSent).toBe(true);
+      gate.release();
+      await expect
+        .poll(() => stopped, { timeout: responseTimeout(agentType) })
+        .toBe(true);
+      resumeServerFrames!();
+
+      await expect(input).toHaveValue(restored);
+      await expect.poll(() => restoredSaved).toBe(true);
+      await expect(olderRow).toHaveCount(0);
+      await expect(row).toHaveCount(0);
+      expect(stopped).toBe(true);
+      expect(canceledSeals).toBe(0);
+    } finally {
+      gate.release();
+    }
+  },
+);

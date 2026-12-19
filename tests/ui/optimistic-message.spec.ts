@@ -420,7 +420,7 @@ test("a delivered message remains visible once after reload", async ({
   expect(sends).toEqual([]);
 });
 
-test("a held draft set disables Send and reload restores the saved text", async ({
+test("Send stays available during a held draft set and reload restores the saved text", async ({
   page,
   agentType,
 }) => {
@@ -469,7 +469,7 @@ test("a held draft set disables Send and reload restores the saved text", async 
   const sends = observeSends(page);
   await composer(page).fill(intended);
   const send = page.locator(".btn-send:visible").first();
-  expect(await send.isDisabled()).toBe(true);
+  await expect(send).toBeEnabled();
   await expect(composer(page)).toHaveValue(intended);
   await expect(userRow(page, intended)).toHaveCount(0);
   expect(originalSends).toEqual([]);
@@ -745,7 +745,7 @@ startingTest(
       await expect(send).toBeEnabled();
       await composer(page).fill(inFlight);
       await expect.poll(() => setCommitted).toBe(true);
-      await expect(send).toBeDisabled();
+      await expect(send).toBeEnabled();
       await pending.hover();
       await pending.getByRole("button", { name: "Return to composer" }).click();
       await expect.poll(() => returnCommitted).toBe(item + "\n\n" + inFlight);
@@ -904,7 +904,8 @@ startingTest(
             )
               drop = true;
           }
-          if (!drop) socket.send(data);
+          // The draft view needs the project catalog to enable Send, independently of the lost echoes.
+          if (!drop || frame.type === "project_task_types_list") socket.send(data);
         });
       },
     );
@@ -919,7 +920,7 @@ startingTest(
       expect(committed.find(({ op }) => op === "seal")?.text).toBe("");
       await composer(page).fill(interrupted);
       await expect.poll(() => committed.at(-1)?.text).toBe(interrupted);
-      await expect(send).toBeDisabled();
+      await expect(send).toBeEnabled();
       await pending.hover();
       await pending.getByRole("button", { name: "Return to composer" }).click();
       await expect
@@ -934,7 +935,7 @@ startingTest(
       await expect.poll(() => committed.at(-1)?.op).toBe("set");
       const firstRecovery = committed.at(-1)!.text;
       await expect(composer(page)).toHaveValue(firstRecovery);
-      await expect(send).toBeDisabled();
+      await expect(send).toBeEnabled();
       await composer(page).fill(item + "\n\n" + finalEdit);
       await close[1]!();
       await expect.poll(() => snapshots[1]?.text).toBe(firstRecovery);
@@ -1025,7 +1026,7 @@ startingTest(
       await expect(composer(page)).toHaveValue("");
       await composer(page).fill(old);
       await expect.poll(() => committed?.text).toBe(old);
-      await expect(send).toBeDisabled();
+      await expect(send).toBeEnabled();
       await composer(page).fill(newest);
       await backend.crash();
       releaseAgent();

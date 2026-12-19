@@ -90,6 +90,7 @@ const testState = vi.hoisted(() => {
       onProtocolMismatch: Connection["onProtocolMismatch"];
       createTask: ReturnType<typeof vi.fn>;
       deleteTask: ReturnType<typeof vi.fn>;
+      sendKill: ReturnType<typeof vi.fn<Connection["sendKill"]>>;
       writeComposer: ReturnType<typeof vi.fn<Connection["writeComposer"]>>;
       recallOutboxItem: ReturnType<
         typeof vi.fn<Connection["recallOutboxItem"]>
@@ -197,6 +198,7 @@ vi.mock("./connection", () => {
     });
     readonly createTask = vi.fn<Connection["createTask"]>();
     readonly deleteTask = vi.fn();
+    readonly sendKill = vi.fn<Connection["sendKill"]>();
     readonly setTaskTitle = vi.fn();
     readonly setTaskOverrides = vi.fn();
     readonly setDraftSelection = vi.fn();
@@ -1996,7 +1998,7 @@ describe("submission acknowledgement routing", () => {
     ]);
   });
 
-  it("keeps ordinary Send unavailable through a title write and a draft echo", async () => {
+  it("blocks ordinary Send for a title write and queues it behind a draft save", async () => {
     const { connection, task } = await seedOrdinaryTask(42, "prompt");
     await act(() => {
       manager!.setTaskTitle(42, "Waiting title", vi.fn());
@@ -2021,24 +2023,185 @@ describe("submission acknowledgement routing", () => {
         correlation_id: id,
       });
     });
-    expect(manager!.getByTid(42)?.composerSendBlocked).toBe(true);
-    expect(manager!.send(task.uuid, "edited while settings wait", [])).toBe(
-      false,
-    );
-    await acknowledgeComposerSave(connection);
     expect(manager!.getByTid(42)?.composerSendBlocked).toBe(false);
     await act(() => {
       expect(manager!.send(task.uuid, "edited while settings wait", [])).toBe(
         true,
       );
     });
+    expect(sealRequests(connection)).toEqual([]);
+    await acknowledgeComposerSave(connection);
     expect(sealRequests(connection)).toMatchObject([
-      { text: "edited while settings wait", composer: "" },
+      {
+        text: "edited while settings wait",
+        base_rev: task.draftRev + 1,
+        composer: "",
+      },
     ]);
     expect(manager!.getByTid(42)?.composerSendBlocked).toBe(true);
   });
 
-  it("keeps New Task Send unavailable until the entry and draft save settle", async () => {
+  describe("ordinary Send queued behind a draft save", () => {
+    const tid = 42;
+    const prompt = "queued prompt";
+    const later = "later typing";
+
+    async function queueSend(images: (typeof storedDraftImage)[] = []) {
+      const { connection, task } = await seedOrdinaryTask(tid, "");
+      if (images.length) await publishDraftImages(tid, images);
+      await act(() => {
+        manager!.ordinaryDraftStore.edit(task.uuid, prompt);
+        manager!.saveDraft(tid, "edit");
+        expect(manager!.send(task.uuid, prompt, images)).toBe(true);
+      });
+      const save = connection.writeComposer.mock.lastCall?.[0];
+      if (save?.type !== "set_draft") throw new Error("Expected a draft save");
+      expect(sealRequests(connection)).toEqual([]);
+      return { connection, task, save };
+    }
+
+    it("publishes the queued item and rejects a second Send", async () => {
+      const { connection, task } = await queueSend();
+      expect(manager!.getByTid(tid)?.pendingSeals).toMatchObject([
+        { text: prompt },
+      ]);
+      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(true);
+      await act(() => {
+        manager!.ordinaryDraftStore.edit(task.uuid, later);
+        expect(manager!.send(task.uuid, later, [])).toBe(false);
+      });
+      expect(sealRequests(connection)).toEqual([]);
+      await acknowledgeComposerSave(connection);
+      expect(sealRequests(connection)).toMatchObject([
+        { text: prompt, composer: later },
+      ]);
+    });
+
+    it("seals at the peer revision after a save conflict", async () => {
+      const { connection, task, save } = await queueSend();
+      const peerRev = save.base_rev + 1;
+      await act(() => {
+        manager!.ordinaryDraftStore.edit(task.uuid, later);
+        connection.onControlMessage?.(
+          draftUpdatedMessage(tid, peerRev, "peer"),
+        );
+        connection.onControlMessage?.({
+          type: "task_write_result",
+          tid,
+          correlation_id: requireWriteId(save.correlation_id),
+          error: "draft_conflict",
+        });
+      });
+      await flushAnimationFrames();
+      expect(connection.writeComposer).toHaveBeenCalledTimes(2);
+      expect(sealRequests(connection)).toMatchObject([
+        { text: prompt, base_rev: peerRev, composer: later },
+      ]);
+    });
+
+    it.each([
+      { scope: "task", outcome: "echo" },
+      { scope: "task", outcome: "conflict" },
+      { scope: "subtree", outcome: "echo" },
+    ] as const)(
+      "restores a queued Send after Kill $scope and a save $outcome",
+      async ({ scope, outcome }) => {
+        const { connection, task, save } = await queueSend();
+        const rootTid = scope === "subtree" ? tid - 1 : tid;
+        if (scope === "subtree") {
+          await act(() => {
+            connection.onControlMessage?.({
+              type: "task_updated",
+              task: activeSnapshot(rootTid),
+            });
+            connection.onControlMessage?.({
+              type: "task_updated",
+              task: { ...activeSnapshot(tid), parent_tid: rootTid },
+            });
+          });
+        }
+        await act(() => {
+          manager!.ordinaryDraftStore.edit(task.uuid, later);
+          manager!.kill(manager!.getByTid(rootTid)!.uuid, scope);
+        });
+        expect(connection.sendKill).toHaveBeenCalledExactlyOnceWith(
+          rootTid,
+          scope,
+        );
+        if (outcome === "echo") {
+          await acknowledgeComposerSave(connection);
+        } else {
+          await act(() => {
+            connection.onControlMessage?.(
+              draftUpdatedMessage(tid, save.base_rev + 1, "peer"),
+            );
+            connection.onControlMessage?.({
+              type: "task_write_result",
+              tid,
+              correlation_id: requireWriteId(save.correlation_id),
+              error: "draft_conflict",
+            });
+          });
+          await flushAnimationFrames();
+        }
+        expect(sealRequests(connection)).toEqual([]);
+        expect(manager!.getByTid(tid)?.pendingSeals).toEqual([]);
+        expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(
+          `${prompt}\n\n${later}`,
+        );
+      },
+    );
+
+    it("restores the queued text and reports a definitive save refusal", async () => {
+      const { connection, task, save } = await queueSend();
+      await act(() => {
+        manager!.ordinaryDraftStore.edit(task.uuid, later);
+        connection.onControlMessage?.({
+          type: "task_write_result",
+          tid,
+          correlation_id: requireWriteId(save.correlation_id),
+          error: "validation",
+        });
+      });
+      await flushAnimationFrames();
+      expect(testState.addToast).toHaveBeenCalledWith("error", "validation");
+      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(
+        `${prompt}\n\n${later}`,
+      );
+      expect(manager!.getByTid(tid)?.pendingSeals).toEqual([]);
+      expect(sealRequests(connection)).toEqual([]);
+    });
+
+    it("restores the queued text and images after reconnect without sealing", async () => {
+      const images = [storedDraftImage];
+      const { connection, task } = await queueSend(images);
+      expect(manager!.getByTid(tid)?.pendingSeals).toMatchObject([{ images }]);
+      await act(() => {
+        manager!.ordinaryDraftStore.edit(task.uuid, later);
+        connection.onStatusChange?.("disconnected");
+      });
+      expect(sealRequests(connection)).toEqual([]);
+      await act(() => {
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(serverStatus());
+        connection.onControlMessage?.(
+          tasksList([
+            { ...activeSnapshot(tid), draft_images: { seq: 1, images } },
+          ]),
+        );
+      });
+      await flushAnimationFrames();
+      const restored = manager!.getByTid(tid)!;
+      expect(manager!.ordinaryDraftStore.read(restored.uuid)).toBe(
+        `${prompt}\n\n${later}`,
+      );
+      expect(restored.serverDraftImages.images).toEqual(images);
+      expect(restored.pendingSeals).toEqual([]);
+      expect(sealRequests(connection)).toEqual([]);
+    });
+  });
+
+  it("accepts New Task Send after binding while its draft save is outstanding", async () => {
     const correlationId = await prepareCreatingDraft();
     const connection = testState.connection!;
     const creating = (await renderManager()).draftView as DraftViewSnapshot;
@@ -2051,14 +2214,21 @@ describe("submission acknowledgement routing", () => {
     testState.route.tid = "71";
     const bound = (await renderManager()).draftView as DraftViewSnapshot;
     expect(bound.text).toBe("latest while creating");
-    expect(bound.submitReady).toBe(false);
-    expect(sealRequests(connection)).toEqual([]);
-    await acknowledgeComposerSave(connection);
-    const ready = (await renderManager()).draftView as DraftViewSnapshot;
-    expect(ready.submitReady).toBe(true);
+    expect(bound.submitReady).toBe(true);
+    expect(connection.writeComposer).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: "set_draft",
+        content: "latest while creating",
+      }),
+    );
     await act(() => {
-      ready.onSubmit([]);
+      bound.onSubmit([]);
     });
+    expect(sealRequests(connection)).toEqual([]);
+    expect(manager!.getByTid(71)?.pendingSeals).toMatchObject([
+      { text: "latest while creating" },
+    ]);
+    await acknowledgeComposerSave(connection);
     expect(sealRequests(connection)).toMatchObject([
       { text: "latest while creating", composer: "", image_ids: [] },
     ]);
@@ -5967,7 +6137,7 @@ describe("submission acknowledgement routing", () => {
         manager!.ordinaryDraftStore.edit(uuid, "save during expansion");
         manager!.saveDraft(tid, "edit");
       });
-      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(true);
+      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(false);
       await acknowledgeComposerSave(connection);
       expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(false);
 
@@ -7595,7 +7765,12 @@ describe("submission acknowledgement routing", () => {
         connection.onControlMessage?.(agents("agent"));
         connection.onControlMessage?.(projectTaskTypes("entry", "blank"));
         connection.onControlMessage?.(
-          tasksList([persistedSnapshot(tid, "Draft from the catalog")]),
+          tasksList([
+            {
+              ...persistedSnapshot(tid, "Draft from the catalog"),
+              draft_rev: 2,
+            },
+          ]),
         );
       });
       expect(connection.requestHistory).toHaveBeenLastCalledWith(
@@ -7678,7 +7853,12 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(agents("agent"));
       connection.onControlMessage?.(projectTaskTypes("entry", "blank"));
       connection.onControlMessage?.(
-        tasksList([persistedSnapshot(71, "server text in new epoch")]),
+        tasksList([
+          {
+            ...persistedSnapshot(71, "server text in new epoch"),
+            draft_rev: 2,
+          },
+        ]),
       );
     });
     await act(() => {
@@ -8035,7 +8215,7 @@ describe("submission acknowledgement routing", () => {
         expect((await renderManager()).draftView).toMatchObject({
           editorId: opened.editorId,
           text,
-          submitReady: false,
+          submitReady: true,
         });
         await acknowledgeComposerSave(connection);
       }
@@ -8272,7 +8452,7 @@ describe("submission acknowledgement routing", () => {
         editorId: "task:95",
         text: "settled local text",
         agent: "agent",
-        submitReady: false,
+        submitReady: !rejecting,
       });
       expect(controlled.getByTid(task.tid!)?.ordinaryDraftPresent).toBeFalsy();
       if (rejecting) {
@@ -8282,7 +8462,7 @@ describe("submission acknowledgement routing", () => {
           editorId: "task:95",
           text: "settled local text",
           agent: "agent",
-          submitReady: false,
+          submitReady: true,
         });
         expect(
           controlled.getByTid(task.tid!)?.ordinaryDraftPresent,
