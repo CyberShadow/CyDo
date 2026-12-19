@@ -1,5 +1,5 @@
 import { useEffect } from "preact/hooks";
-import closeIcon from "../icons/close.svg?raw";
+import closeIcon from "../icons/close-14.svg?raw";
 import type { ToastEntry } from "../useToast";
 
 interface ItemProps {

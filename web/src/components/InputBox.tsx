@@ -1,6 +1,6 @@
 import { hasDraftText, trimD, trimEndD } from "../composerModel";
 import { SuggestionChipContext } from "./SuggestionChip";
-import closeIcon from "../icons/close.svg?raw";
+import closeIcon from "../icons/close-14.svg?raw";
 import { debounce } from "../debounce";
 import { RefObject } from "preact";
 import {

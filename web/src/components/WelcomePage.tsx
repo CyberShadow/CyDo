@@ -1,4 +1,4 @@
-import closeIcon from "../icons/close.svg?raw";
+import closeIcon from "../icons/close-14.svg?raw";
 import type { TaskHref } from "../routing";
 import { BROWSE_ONLY_REASON, workspaceAcceptsTasks } from "../browseOnly";
 import { useOverlayOpen } from "../overlay";

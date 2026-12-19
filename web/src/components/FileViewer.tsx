@@ -5,7 +5,7 @@ import type { CSSProperties, PointerEventHandler } from "preact";
 import { memo } from "preact/compat";
 import { useMemo, useRef, useState } from "preact/hooks";
 import { structuredPatch } from "diff";
-import closeIcon from "../icons/close.svg?raw";
+import closeIcon from "../icons/close-14.svg?raw";
 import type { Block, FileEdit, TrackedFile } from "../types";
 import {
   highlightClass,

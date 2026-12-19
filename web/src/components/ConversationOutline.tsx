@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConversationOutlineEntry } from "../conversationOutline";
-import closeIcon from "../icons/close.svg?raw";
+import closeIcon from "../icons/close-14.svg?raw";
 import cydoIcon from "../icons/cydo.svg?raw";
 import questionIcon from "../icons/question.svg?raw";
 import { Modal } from "../overlay";
