@@ -6,6 +6,7 @@ import {
   assistantText,
   enterSession,
   expect,
+  expectNativeIcons,
   sendMessage,
   test,
 } from "./fixtures";
@@ -24,7 +25,7 @@ test(
     await enterSession(page);
     await sendMessage(
       page,
-      `reply with "- ![shot](${screenshotPath})\n- See [notes](linked.md) for details.\n- [\`File\` *label* **bold**](linked.md)"`,
+      `reply with "- ![shot](${screenshotPath})\n- See [notes](linked.md) for details.\n- [\`File\` *label* **bold**](linked.md)\n\nTry <suggestion>Read the notes</suggestion>."`,
     );
 
     const reply = assistantText(page, "notes");
@@ -69,6 +70,17 @@ test(
       name: `Expand ${notesPath}`,
       exact: true,
     });
+    const openNotes = notesChip.getByRole("button", {
+      name: `Open ${notesPath} in the file viewer`,
+      exact: true,
+    });
+    await expectNativeIcons(expandNotes);
+    await expectNativeIcons(openNotes);
+    await expectNativeIcons(notesChip);
+    const suggestion = reply.getByRole("button", { name: "Read the notes" });
+    await expect(suggestion).toBeVisible();
+    await expectNativeIcons(suggestion);
+
     await expect(expandNotes).toHaveAttribute("aria-expanded", "false");
     await expect(notesPanel).toHaveCount(0);
     const label = notesChip.getByRole("link", { name: "notes", exact: true });
@@ -90,13 +102,13 @@ test(
     await notesPanel.scrollIntoViewIfNeeded();
     const firstHeading = { name: "First heading", level: 1, exact: true };
     await expect(notesPanel.getByRole("heading", firstHeading)).toBeVisible();
+    const collapseNotes = notesChip.getByRole("button", {
+      name: `Collapse ${notesPath}`,
+      exact: true,
+    });
+    await expectNativeIcons(collapseNotes);
 
-    await notesChip
-      .getByRole("button", {
-        name: `Open ${notesPath} in the file viewer`,
-        exact: true,
-      })
-      .click();
+    await openNotes.click();
     const viewer = page.locator(".file-viewer");
     await expect(
       viewer.getByRole("button", { name: "Live", exact: true }),
@@ -105,11 +117,13 @@ test(
       viewer.locator(".content-viewer-body").getByRole("heading", firstHeading),
     ).toBeVisible();
 
+    await expectNativeIcons(
+      viewer.getByRole("button", { name: "Close", exact: true }),
+    );
+
     writeFileSync(notesPath, "# Second heading\n");
     await viewer.getByRole("button", { name: "Close", exact: true }).click();
-    await notesChip
-      .getByRole("button", { name: `Collapse ${notesPath}`, exact: true })
-      .click();
+    await collapseNotes.click();
     await expect(notesPanel).toHaveCount(0);
     await expandNotes.click();
     await notesPanel.scrollIntoViewIfNeeded();
