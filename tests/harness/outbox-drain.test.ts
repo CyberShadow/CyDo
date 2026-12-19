@@ -324,7 +324,10 @@ harnessTest(
     try {
       await seal(client, tid, gate.prompt);
       await gate.waitForStart(client);
-      assert.equal(client.tasks.get(tid)?.inputState, "busy");
+      await client.waitFor(
+        "task is busy",
+        () => client.tasks.get(tid)?.inputState === "busy",
+      );
       item = await seal(client, tid, prompt);
       assert.deepEqual(
         client.tasks.get(tid)?.outbox.map(({ id }) => id),

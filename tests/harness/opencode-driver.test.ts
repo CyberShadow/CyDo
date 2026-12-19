@@ -785,6 +785,7 @@ harnessTest(
           const heldEvents = events(client, tid, cursor);
           const echo = heldEvents.findIndex(backgroundResult);
           return (
+            client.tasks.get(tid)?.isProcessing &&
             echo >= 0 &&
             heldEvents
               .slice(echo + 1)
@@ -794,10 +795,6 @@ harnessTest(
       );
       assert.equal(results(client, tid).length, 2);
       assert.equal(deliveries().length, 0);
-      assert.ok(
-        client.tasks.get(tid)?.isProcessing,
-        "the child is still working while its wake reply is held",
-      );
       writeFileSync(wakeReplyRelease, "");
 
       await client.waitFor(
