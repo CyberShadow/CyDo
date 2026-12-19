@@ -33,7 +33,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 import cydo.cli.open_matching : findOpenProjectName, pathIsUnderRoot;
 import cydo.cli.initialize : initializeUserConfiguration;
 import cydo.cli.tasktype_config : loadCliTaskTypes;
-import cydo.foundation.platform.signals : initializeProcessSignals;
+import cydo.foundation.platform.signals : initializeProcessSignals, onShutdownRequested;
 import cydo.foundation.process : raiseOpenFileLimit;
 import cydo.runtime.config.paths : resolveConfigDir;
 import cydo.runtime.config.yaml : yamlConfigDiagnostic;
@@ -80,7 +80,6 @@ import cydo.domain.tasks.model;
 import cydo.workflow.workspace.worktree;
 import cydo.server.app : App, initLogger, applyConfiguredLogLevel;
 import cydo.server.config_resolution : loadRuntimeConfig;
-import cydo.runtime.shutdown : setupShutdownPipe;
 
 private Durability databaseDurability()
 {
@@ -215,89 +214,6 @@ unittest
 	assert(replayConfiguredAgentName(ReplayMeta(agentType: "second"), config) == "second");
 }
 
-private import core.sys.posix.termios : ECHO, TCSANOW, termios;
-
-version (CRuntime_Musl)
-{
-	// Druntime lacks these termios bindings for musl.
-	extern (C) private nothrow @nogc int tcgetattr(int, termios*);
-	extern (C) private nothrow @nogc int tcsetattr(int, int, const scope termios*);
-}
-else
-	private import core.sys.posix.termios : tcgetattr, tcsetattr;
-
-private struct PasswordPrompt
-{
-	import core.sys.posix.signal : SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM;
-	import core.sys.posix.unistd : STDIN_FILENO;
-
-	private enum terminatingSignals = [SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGPIPE];
-	private static __gshared termios original;
-
-	extern (C) private static nothrow @nogc void restoreOnSignal(int signum)
-	{
-		import core.stdc.signal : raise;
-
-		tcsetattr(STDIN_FILENO, TCSANOW, &original);
-		// SA_RESETHAND has restored the default disposition. The signal
-		// stays pending until this handler returns.
-		raise(signum);
-	}
-
-	static char[] read()
-	{
-		import core.sys.posix.signal : SA_RESETHAND, SIGTTOU, sigaction, sigaction_t,
-			sigaddset, sigemptyset;
-		import std.exception : enforce, errnoEnforce;
-		import std.stdio : stdin;
-
-		errnoEnforce(tcgetattr(STDIN_FILENO, &original) == 0, "Read terminal settings");
-		sigaction_t action;
-		action.sa_handler = &restoreOnSignal;
-		action.sa_flags = SA_RESETHAND;
-		sigemptyset(&action.sa_mask);
-		foreach (signum; terminatingSignals)
-			sigaddset(&action.sa_mask, signum);
-		sigaddset(&action.sa_mask, SIGTTOU);
-
-		// Arm every signal handler before changing the terminal. Scope exit
-		// restores the terminal before restoring the old signal dispositions.
-		sigaction_t[terminatingSignals.length] previous;
-		size_t installed;
-		scope (exit)
-			foreach (i; 0 .. installed)
-				errnoEnforce(sigaction(terminatingSignals[i], &previous[i], null) == 0,
-					"Restore password prompt signal disposition");
-		foreach (i, signum; terminatingSignals)
-		{
-			errnoEnforce(sigaction(signum, &action, &previous[i]) == 0,
-				"Install password prompt signal handler");
-			++installed;
-		}
-
-		auto hidden = original;
-		hidden.c_lflag &= ~ECHO;
-		scope (exit)
-			errnoEnforce(tcsetattr(STDIN_FILENO, TCSANOW, &original) == 0,
-				"Restore terminal echo");
-		errnoEnforce(tcsetattr(STDIN_FILENO, TCSANOW, &hidden) == 0, "Disable terminal echo");
-
-		stderr.write("New password: ");
-		stderr.flush();
-		char[] password;
-		stdin.readln(password, '\n');
-		stderr.writeln();
-
-		stderr.write("Confirm password: ");
-		stderr.flush();
-		char[] confirmation;
-		stdin.readln(confirmation, '\n');
-		stderr.writeln();
-		enforce(password == confirmation, "Passwords do not match.");
-		return password;
-	}
-}
-
 @(`CyDo backend and tooling.`)
 struct Program
 {
@@ -426,14 +342,27 @@ static:
 	@(`Set the password for signing in to CyDo and apply it to the running server.`)
 	void passwd()
 	{
-		import core.sys.posix.unistd : STDIN_FILENO, isatty;
 		import cydo.auth.credential : hashPassword, saveCredential;
+		import cydo.foundation.platform.terminal : readSecretInput, stdinIsTerminal;
 		import cydo.web.control : CredentialReload, requestCredentialReload;
+		import std.exception : enforce;
 		import std.stdio : stdin, writeln;
 
 		char[] password;
-		if (isatty(STDIN_FILENO))
-			password = PasswordPrompt.read();
+		if (stdinIsTerminal())
+			readSecretInput({
+				stderr.write("New password: ");
+				stderr.flush();
+				stdin.readln(password, '\n');
+				stderr.writeln();
+
+				stderr.write("Confirm password: ");
+				stderr.flush();
+				char[] confirmation;
+				stdin.readln(confirmation, '\n');
+				stderr.writeln();
+				enforce(password == confirmation, "Passwords do not match.");
+			});
 		else
 			stdin.readln(password, '\n');
 
@@ -471,19 +400,7 @@ static:
 		auto app = new App(resolveConfigDir());
 		app.start(databaseDurability(), noResumeTasks.value);
 
-		// Install signal-safe SIGTERM/SIGINT handlers using a self-pipe.
-		//
-		// ae.net.shutdown (and ae.sys.shutdown) calls thread_suspendAll() inside
-		// the signal handler to acquire the GC lock before invoking callbacks.
-		// When SIGTERM fires while the main thread holds the GC lock (e.g. during
-		// a GC allocation), thread_suspendAll() deadlocks and App.shutdown() is
-		// never called, leaving the event loop hanging indefinitely.
-		//
-		// Instead we bypass that mechanism entirely: a raw POSIX signal handler
-		// writes one byte to a pipe (write(2) is async-signal-safe), and a daemon
-		// FileConnection on the read end calls app.shutdown() from inside the
-		// event loop thread — no GC lock involved.
-		setupShutdownPipe(&app.shutdown, &app.forceKillAgents);
+		onShutdownRequested(&app.shutdown, &app.forceKillAgents);
 
 		socketManager.loop();
 	}

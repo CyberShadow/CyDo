@@ -88,7 +88,6 @@ layer launch
 layer config
   config: cydo.runtime.config*
   logging: cydo.runtime.logging
-  shutdown: cydo.runtime.shutdown
   mcp: cydo.mcp*
 
 layer auth

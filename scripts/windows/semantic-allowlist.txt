@@ -35,6 +35,8 @@ cydo.foundation.platform.fs
 cydo.foundation.platform.path
 cydo.foundation.platform.process
 cydo.foundation.platform.reverse_lines
+cydo.foundation.platform.signals
+cydo.foundation.platform.terminal
 cydo.foundation.platform.watcher
 cydo.foundation.process
 cydo.foundation.server_epoch
@@ -73,6 +75,7 @@ cydo.runtime.launch.sandbox_init
 cydo.runtime.launch.sandbox_paths
 cydo.runtime.launch.scope_holder
 cydo.runtime.launch.types
+cydo.runtime.logging
 cydo.server.environment
 cydo.web.auth_http
 cydo.web.endpoints
