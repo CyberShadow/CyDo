@@ -69,9 +69,10 @@ The two queries should report `trusted: true` and `trusted: false`.
 The probe checks the active deployed release's version record against the
 locked build. The deployer creates the record by executing the installed
 daemon and independently verifies its version through ForceCommand. The
-probe reads that record inside the sandbox because the MinGW daemon fails
-to initialize there. It belongs to `checks.x86_64-windows` for direct use
-and for normal distributed builds. Its output can be cached on the VM.
+probe reads that record inside the build. The native startup probe below
+checks the executable directly. The `daemon-version` check belongs to
+`checks.x86_64-windows` for direct use and for normal distributed builds.
+Its output can be cached on the VM.
 To force the active VM to run the probe again after a deploy or snapshot
 restore, rebuild the existing output in check mode.
 
@@ -161,19 +162,20 @@ Once the owner applies this configuration, use
 `nix build .#checks.x86_64-windows.daemon-version`. The Linux daemon then
 dispatches the build and brings the result back to its own store.
 
-## Windows sandbox diagnostic
+## Windows native startup regression probe
 
-On fork pin `8fe23d4a`, sandboxed PowerShell can read the deployment
-directory and write the build output. Launching the installed MinGW
-daemon from the same sandbox returned `-1073741502` (`0xC0000142`,
-`STATUS_DLL_INIT_FAILED`) with no version output. The same executable
-reports its version over the trusted ForceCommand. This is relevant to
-seeding native MinGW and MSYS2 tools for sandboxed builds.
+On fork pin `8fe23d4a`, launching the installed MinGW daemon from
+sandboxed PowerShell returned `-1073741502` (`0xC0000142`,
+`STATUS_DLL_INIT_FAILED`) without printing its version. Fork commit
+`ee304cc83ab7` fixed startup for builds running without a Windows user
+profile. The probe now records exit status `0` followed by the
+installed daemon version.
 
 Save this as `daemon-exec-repro.nix` and run
 `nix build --eval-store auto --store "$remote" --no-link --print-out-paths --file daemon-exec-repro.nix`.
 Read the output with `nix store cat --store "$remote" <out>`. The
-derivation records the native exit status as its first output line.
+derivation records the native exit status as its first output line. Change
+the derivation name for a fresh run if the VM already has a cached result.
 
 ```nix
 derivation {

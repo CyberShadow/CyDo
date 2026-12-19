@@ -1,7 +1,7 @@
 { version }:
 
-# Check the version recorded by the active deployment. Launching the daemon
-# from the Windows build sandbox fails to initialize a DLL (0xC0000142).
+# Read the active release's version record created by the deployer and
+# check it against the locked version.
 derivation {
   name = "windows-daemon-version";
   system = "x86_64-windows";
