@@ -175,6 +175,173 @@ version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 import cydo.server.app;
 import cydo.server.app_test_support;
 
+@("Workspace-scoped entry points are offered and accepted only in the configured workspace")
+unittest
+{
+	auto scratch = TestDir("entry-workspaces");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto defs = buildPath(scratch.path, "task-types.yaml");
+	write(defs, q"EOS
+task_types:
+  general: {}
+  scoped: {}
+user_entry_points:
+  general:
+    description: Start a general task
+    prompt_template: prompts/blank.md
+  scoped:
+    description: Start a scoped task
+    prompt_template: prompts/blank.md
+    workspaces: [a]
+EOS");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
+		name => agentLeaves(app.config, name));
+	app.taskTypeCatalog.reloadGlobal();
+
+	auto projectA = buildPath(scratch.path, "a");
+	auto projectB = buildPath(scratch.path, "b");
+	mkdirRecurse(projectA);
+	mkdirRecurse(projectB);
+	app.runtimeState.testConfig.workspaces = [
+		WorkspaceConfig(name: "a", root: projectA),
+		WorkspaceConfig(name: "b", root: projectB),
+	];
+
+	app.projectRepos.admitBeforeLoop([canonicalProjectPath(projectA), canonicalProjectPath(projectB)]);
+
+	void send(WsMessage request)
+	{
+		fixture.base.socket.sent = null;
+		fixture.send(request);
+		drainNextTicks();
+	}
+
+	int create(string workspace, string project, string entryPoint, string expectedError = null)
+	{
+		auto request = WsMessage(type: WsRequestType.create_task, workspace: workspace, project_path: project,
+			entry_point: entryPoint, agent_name: "claude", correlation_id: workspace ~ "-" ~ entryPoint);
+		const before = app.persistence.loadTasks();
+		send(request);
+		if (expectedError.length)
+		{
+			assert(fixture.base.socket.sent.length == 1, toJson(fixture.base.socket.sent));
+			auto result = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
+			assert(result.type == "task_write_result" && result.tid == -1
+				&& result.correlation_id == request.correlation_id && result.error == expectedError,
+				fixture.base.socket.sent[0]);
+			assert(app.persistence.loadTasks() == before);
+			return -1;
+		}
+
+		auto created = jsonParse!TaskCreatedMessage(fixture.base.socket.sent[0]);
+		assert(created.type == "task_created" && created.correlation_id == request.correlation_id
+			&& created.workspace == workspace, fixture.base.socket.sent[0]);
+		assert(app.tasks[created.tid].entryPoint == entryPoint);
+		return created.tid;
+	}
+
+	foreach (workspace; app.config.workspaces)
+	{
+		string[] agentErrors;
+		auto listing = jsonParse!TaskTypesListMessage(buildTaskTypesList(
+			app.taskTypeCatalog.getTaskTypesForProject(workspace.root),
+			app.taskTypeCatalog.getEntryPointsForProject(workspace.root),
+			"general", workspace.name, app.config, agentErrors));
+		assert(listing.entry_points.canFind!(entry => entry.name == "general"));
+		assert(listing.entry_points.canFind!(entry => entry.name == "scoped") == (workspace.name == "a"),
+			toJson(listing));
+	}
+
+	enum unknownScoped = "Unknown entry point: scoped";
+	create("a", projectA, "scoped");
+	create("b", projectB, "scoped", unknownScoped);
+	auto generalA = create("a", projectA, "general");
+	auto generalB = create("b", projectB, "general");
+
+	auto selection = WsMessage(type: WsRequestType.set_draft_selection, tid: generalB,
+		entry_point: "scoped", correlation_id: "draft-scoped");
+	const beforeSelection = app.persistence.loadTasks();
+	send(selection);
+	assert(fixture.base.socket.sent.length == 1, toJson(fixture.base.socket.sent));
+	assertTaskWriteResult(fixture.base.socket.sent[0], selection, unknownScoped);
+	assert(jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]).error_field == "entry_point");
+	assert(app.persistence.loadTasks() == beforeSelection);
+	assert(app.tasks[generalB].entryPoint == "general");
+
+	// Model two stopped tasks that already accepted a first submission.
+	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.base.session, true);
+	foreach (tid; [generalA, generalB])
+	{
+		app.tasks[tid].firstSubmissionAccepted = true;
+		app.tasks[tid].status = TaskStatus.completed;
+		send(WsMessage(type: WsRequestType.request_task_settings, tid: tid));
+		assert(fixture.base.socket.sent.length == 1);
+		auto settings = jsonParse!TaskSettingsMessage(fixture.base.socket.sent[0]);
+		assert(settings.type == "task_settings", fixture.base.socket.sent[0]);
+		assert(settings.task_types.options.canFind("general"));
+		assert(settings.task_types.options.canFind("scoped") == (tid == generalA),
+			fixture.base.socket.sent[0]);
+	}
+
+	auto change = WsMessage(type: WsRequestType.set_task_type, tid: generalB,
+		task_type: "scoped", correlation_id: "type-scoped");
+	const beforeChange = app.persistence.loadTasks();
+	send(change);
+	assert(fixture.base.socket.sent.length == 1, toJson(fixture.base.socket.sent));
+	assertTaskWriteResult(fixture.base.socket.sent[0], change, "Task type 'scoped' is not interactive");
+	assert(jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]).error_field == "task_type");
+	assert(app.persistence.loadTasks() == beforeChange);
+	assert(app.tasks[generalB].taskType == "general");
+}
+
+@("A started task can switch away from a type whose entry point becomes workspace scoped")
+unittest
+{
+	auto scratch = TestDir("scope-started-entry");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto defs = buildPath(scratch.path, "task-types.yaml");
+	enum catalog = q"EOS
+task_types:
+  general: {}
+user_entry_points:
+  general:
+    description: Start a general task
+    prompt_template: prompts/blank.md
+EOS";
+	write(defs, catalog);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
+		name => agentLeaves(app.config, name));
+	app.taskTypeCatalog.reloadGlobal();
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
+		validateContinuationLaunch: &app.taskSettings.validateContinuationLaunch,
+	));
+	auto task = fixture.task;
+	task.taskType = "general";
+	task.entryPoint = "general";
+	task.firstSubmissionAccepted = true;
+	app.persistence.setTaskType(task.tid, task.taskType);
+	app.persistence.setEntryPoint(task.tid, task.entryPoint);
+
+	write(defs, catalog ~ "    workspaces: [other]\n");
+	app.taskTypeCatalog.reloadGlobal();
+	fixture.base.socket.sent = null;
+	fixture.send(WsMessage(type: WsRequestType.request_task_settings, tid: task.tid));
+	auto settings = jsonParse!TaskSettingsMessage(fixture.base.socket.sent[0]);
+	assert(settings.task_types.options.canFind("blank"), fixture.base.socket.sent[0]);
+
+	fixture.base.socket.sent = null;
+	auto change = WsMessage(type: WsRequestType.set_task_type, tid: task.tid,
+		task_type: "blank", correlation_id: "change-scoped-source");
+	fixture.send(change);
+	assertTaskWriteResult(fixture.base.socket.sent[$ - 1], change);
+	assert(task.taskType == "blank" && task.entryPoint == "general");
+}
+
 @("Archive errors can complete after the requesting WebSocket disconnects")
 unittest
 {

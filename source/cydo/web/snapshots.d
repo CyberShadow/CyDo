@@ -476,7 +476,7 @@ private EntryPointEntry[] buildEntryPointEntries(
 	EntryPointEntry[] entries;
 	foreach (ref ep; entryPoints)
 	{
-		if (ep.system)
+		if (ep.system || !ep.allowsWorkspace(workspace))
 			continue;
 		auto typeDef = types.byName(ep.resolvedType);
 		EntryPointEntry entry;

@@ -669,6 +669,14 @@ task_types: {}
 #   start_research:
 #     prompt_template: prompts/blank.md
 
+## workspaces
+## Purpose: Limits where the browser offers and accepts this entry point.
+## Type: List of workspace names from config.yaml.
+## Default: An empty or omitted list allows every workspace.
+# user_entry_points:
+#   start_research:
+#     workspaces: [research]
+
 ## worktree
 ## Purpose: Controls worktree placement for the root task.
 ## Type: Worktree mode string.
@@ -704,6 +712,7 @@ task_types: {}
 #     prompt_template: prompts/blank.md
 #     worktree: inherit
 #     system: false
+#     workspaces: []
 #   research_console:
 #     description: Discuss a research question.
 #     prompt_template: prompts/blank.md

@@ -97,7 +97,7 @@ final class TaskCreation
 				return;
 			}
 
-			auto ep = validateBrowserEntryPoint(ws, projectPath, json.entry_point, json.correlation_id);
+			auto ep = validateBrowserEntryPoint(ws, json.workspace, projectPath, json.entry_point, json.correlation_id);
 			if (ep is null)
 				return;
 
@@ -107,7 +107,7 @@ final class TaskCreation
 	}
 
 	private const(UserEntryPointDef)* validateBrowserEntryPoint(Client ws,
-		string projectPath, string entryPoint, string correlationId)
+		string workspace, string projectPath, string entryPoint, string correlationId)
 	{
 		if (auto refusal = host.taskTypeLoadRefusal(projectPath))
 		{
@@ -115,7 +115,7 @@ final class TaskCreation
 			return null;
 		}
 		auto ep = host.entryPointsForProject(projectPath).byName(entryPoint);
-		if (ep !is null && !ep.system)
+		if (ep !is null && !ep.system && ep.allowsWorkspace(workspace))
 			return ep;
 
 		auto reason = "Unknown entry point: " ~ entryPoint;

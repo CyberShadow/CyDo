@@ -1068,8 +1068,8 @@ YAML");
 	checkSelection(select("no_effort", "copilot"), "copilot", null);
 
 	// The catalog can retarget the saved entry without changing its name.
-	UserEntryPointDef retargeted = *app.taskTypeCatalog.getEntryPointsForProject(project).byName("no_effort");
-	retargeted.task_type = "empty_intersection";
+	auto retargeted = UserEntryPointDef(name: "no_effort", task_type: "empty_intersection",
+		description: "No effort", prompt_template: "prompts/blank.md");
 	app.taskTypeCatalog.installEntryPointForTest(project, retargeted);
 	app.runtimeState.testConfig.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "copilot"], true);
 	checkSelection(select(null, null, effort.selection_overrides), "copilot", null,

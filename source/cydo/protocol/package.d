@@ -93,7 +93,7 @@ struct TaskTypeChangeChoice
 
 struct EntryPointEntry
 {
-	@WireSemantics(`entry point name (used as display name in UI)`)
+	@WireSemantics(`Entry point name used as the UI display name. Workspace-scoped lists omit entries unavailable in that workspace.`)
 	string name;
 	@WireSemantics(`resolved type name`)
 	string task_type;
@@ -1749,6 +1749,7 @@ enum WsRequestType : string
 	mcp_reconnect = "mcp_reconnect",
 	@WireSemantics("Missing required fields (correlation_id, mcp_server and enabled) close the connection. A well-formed request returns one task_write_result, including on refusal. Refuses CyDo's reserved server. A settled driver action triggers a refresh if its session is still current and has not begun ending. The refresh can publish task_mcp_status under the same conditions as request_mcp_status. After End begins, the action settlement only acknowledges the requester.")
 	mcp_toggle = "mcp_toggle",
+	@WireSemantics("The requested entry point must be available in the requested workspace.")
 	create_task = "create_task",
 	request_history = "request_history",
 	locate_question_event = "locate_question_event",
@@ -1826,9 +1827,11 @@ enum WsRequestType : string
 	refresh_workspaces = "refresh_workspaces",
 	promote_task = "promote_task",
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
+	@WireSemantics("Destination eligibility uses entry points available in the task's workspace.")
 	set_task_type = "set_task_type",
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
+	@WireSemantics("The requested entry point must be available in the task's workspace.")
 	set_entry_point = "set_entry_point",
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
@@ -1836,6 +1839,7 @@ enum WsRequestType : string
 	set_agent_name = "set_agent_name",
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
+	@WireSemantics("If set, the requested entry point must be available in the task's workspace.")
 	set_draft_selection = "set_draft_selection",
 	request_task_types = "request_task_types",
 }

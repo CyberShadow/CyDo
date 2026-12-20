@@ -144,6 +144,13 @@ struct UserEntryPointDef
 	@Optional bool system;
 	@Optional bool enabled = true;
 
+	@Optional string[] workspaces;
+
+	bool allowsWorkspace(string workspace) const
+	{
+		return workspaces.length == 0 || workspaces.canFind(workspace);
+	}
+
 	string resolvedType() const
 	{
 		return task_type.length > 0 ? task_type : name;
@@ -409,15 +416,17 @@ string taskTypeChangeDestinationRefusal(const(TaskTypeDef)[] types, const(UserEn
 }
 
 string[] taskTypeChangeDestinations(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints,
-	string source, bool hasWorktree)
+	string source, bool hasWorktree, string workspace = "")
 {
-	auto interactive = taskTypeChangeInteractiveSet(types, entryPoints);
-	if (source !in interactive || types.byName(source) is null)
+	auto sources = taskTypeChangeInteractiveSet(types, entryPoints);
+	if (source !in sources || types.byName(source) is null)
 		return null;
+	auto destinations = entryPoints.filter!(entry => entry.allowsWorkspace(workspace)).array;
+	auto interactive = taskTypeChangeInteractiveSet(types, destinations);
 	string[] options;
 	foreach (ref type; types)
 		if (type.name == source
-			|| !taskTypeChangeDestinationRefusal(types, entryPoints, interactive, type.name, hasWorktree).length)
+			|| !taskTypeChangeDestinationRefusal(types, destinations, interactive, type.name, hasWorktree).length)
 			options ~= type.name;
 	return options;
 }
@@ -612,7 +621,7 @@ string formatCompactSingletonToolSummary(const(SingletonDef)[] singletons)
 struct CreatableEntryPoint
 {
 	CreatableEntryPointDef edge;
-	UserEntryPointDef target;
+	const(UserEntryPointDef) target;
 }
 
 unittest

@@ -1,6 +1,7 @@
 module cydo.server.task_settings;
 
-import std.array : join;
+import std.algorithm : filter;
+import std.array : array, join;
 import std.exception : enforce;
 import std.format : format;
 import std.logger : infof;
@@ -421,13 +422,14 @@ final class TaskSettings
 
 		auto types = host.taskTypesForProject(td.projectPath);
 		auto entries = host.entryPointsForProject(td.projectPath);
-		auto interactive = taskTypeChangeInteractiveSet(types, entries);
+		auto sources = taskTypeChangeInteractiveSet(types, entries);
 		auto source = td.taskType;
 		auto previous = types.byName(source);
-		if (source !in interactive || previous is null)
+		if (source !in sources || previous is null)
 			return reject("Only interactive tasks can change type; '" ~ source ~ "' is not one");
 
-		if (auto refusal = taskTypeChangeDestinationRefusal(types, entries, interactive,
+		auto destinations = entries.filter!(entry => entry.allowsWorkspace(td.workspace)).array;
+		if (auto refusal = taskTypeChangeDestinationRefusal(types, destinations, taskTypeChangeInteractiveSet(types, destinations),
 			destination, td.hasWorktree))
 			return reject(refusal);
 
@@ -560,7 +562,7 @@ final class TaskSettings
 			auto entries = host.entryPointsForProject(task.projectPath);
 			auto entryPoint = requestedEntry.isNull ? task.entryPoint : requestedEntry.get;
 			auto entry = requestedEntry.isNull ? null : entries.byName(entryPoint);
-			if (!requestedEntry.isNull && entry is null)
+			if (!requestedEntry.isNull && (entry is null || !entry.allowsWorkspace(task.workspace)))
 				return DraftSelectionResult("Unknown entry point: " ~ entryPoint, "entry_point");
 
 			auto typeName = entry is null ? task.taskType : entry.resolvedType;
@@ -688,7 +690,7 @@ final class TaskSettings
 			return choice;
 		auto types = host.taskTypesForProject(td.projectPath);
 		auto entries = host.entryPointsForProject(td.projectPath);
-		choice.options = taskTypeChangeDestinations(types, entries, td.taskType, td.hasWorktree);
+		choice.options = taskTypeChangeDestinations(types, entries, td.taskType, td.hasWorktree, td.workspace);
 		choice.refusal = taskTypeChangeAgentRefusal(td);
 		return choice;
 	}
