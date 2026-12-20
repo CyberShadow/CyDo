@@ -11831,14 +11831,14 @@ unittest // A keep-context switch persists carried overrides and explains any re
 	import cydo.workflow.sessions.task_runner : GitMetadataLaunchFixture, withGitMetadataLaunchFixture,
 		gitMetadataTaskCatalog, gitMetadataTestRunner, LinkedWorktreeSandboxTestAgent;
 	import configy.attributes : SetInfo;
-	import cydo.runtime.config : AgentConfig, AgentPoolConfig, CydoConfig, PoolSpec, SandboxConfig;
+	import cydo.runtime.config : AgentConfig, AgentDriver, AgentPoolConfig, CydoConfig, PoolSpec, SandboxConfig;
 
 	enum tid = 1;
 	enum mode = "keep";
 	enum nativeReset = "allow_native_subagents (the new type has creatable tasks)";
 	enum promptReset = "system_prompt_template (no default system_prompt_template in child to extend)";
 
-	foreach (scenario; ["drops", "no drops", "self edge", "started with gate off", "pool member"])
+	foreach (scenario; ["drops", "no drops", "self edge", "started with gate off", "mixed pool member"])
 	{
 		auto batchScratch = TestDir("bi");
 		auto f = new BatchInvariantFixture(batchScratch.path);
@@ -11851,15 +11851,16 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		assert(f.persistence.createTask() == tid);
 		f.persistence.setTaskType(tid, f.tasks[tid].taskType);
 		CydoConfig poolConfig;
-		if (scenario == "pool member")
+		if (scenario == "mixed pool member")
 		{
 			f.taskTypes[1].agent = "pool";
 			f.taskTypes[1].allowed_agents = typeof(f.taskTypes[1].allowed_agents)(["pool"], true);
-			poolConfig.agents["member"] = AgentConfig.init;
-			poolConfig.agents.pools["pool"] = AgentPoolConfig(pool: PoolSpec(members: ["member"]));
+			poolConfig.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+			poolConfig.agents["codex"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.codex));
+			poolConfig.agents.pools["pool"] = AgentPoolConfig(pool: PoolSpec(members: ["codex", "claude"]));
 			f.tasks[tid].firstSubmissionAccepted = true;
-			f.tasks[tid].agentName = "member";
-			f.persistence.setAgentName(tid, "member");
+			f.tasks[tid].agentName = "claude";
+			f.persistence.setAgentName(tid, "claude");
 		}
 		if (selfEdge)
 		{
@@ -11886,7 +11887,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		f.persistence.setOverrides(tid, toJson(original));
 
 		auto b = f.makeBackend();
-		if (scenario == "pool member")
+		if (scenario == "mixed pool member")
 			b.host_.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
 				return resolveTaskAgentPolicy(poolConfig, type, workspace).typeAgent(agent, check);
 			};
@@ -11945,8 +11946,8 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		assert(f.tasks[tid].overrides == kept);
 		auto row = f.persistence.loadTasks()[0];
 		assert(row.overrides.jsonParse!TaskOverrides == kept);
-		if (scenario == "pool member")
-			assert(f.tasks[tid].agentName == "member" && row.agentName == "member");
+		if (scenario == "mixed pool member")
+			assert(f.tasks[tid].agentName == "claude" && row.agentName == "claude");
 		if (selfEdge)
 		{
 			assert(!f.tasks[tid].turns.yielded && f.tasks[tid].resultText.length == 0);
@@ -13678,6 +13679,88 @@ unittest
 	backend.spawnOnYieldContinuation(2);
 	assert(f.diagnosticBodies == [refusal], toJson(f.diagnosticBodies));
 	assert(f.tasks.length == 2 && f.wakeCalls == 0);
+}
+
+@("A mixed pool child prompt includes the role only for the Codex leaf")
+unittest
+{
+	import cydo.agent.resolver : createConfiguredAgent;
+	import cydo.domain.agents.pool_selection : PoolAllocator;
+	import cydo.domain.task_types.definition : loadTaskTypeSystemPrompt;
+	import cydo.mcp.tools : CydoToolsImpl, TaskSpec;
+	import cydo.protocol : PoolStrategy;
+	import cydo.runtime.config : AgentConfig, AgentDriver, AgentPoolConfig, CydoConfig, PoolSpec;
+	import configy.attributes : SetInfo;
+	import std.file : mkdirRecurse, write;
+	import std.path : buildPath;
+
+	enum role = "ROLE_MARKER_7";
+	auto scratch = TestDir("bi");
+	write(buildPath(scratch.path, "role.md"), role);
+	mkdirRecurse(buildPath(scratch.path, "system_prompts"));
+	write(buildPath(scratch.path, "system_prompts", "master.md"), "{{ role_prompt }}");
+	auto fixture = new BatchInvariantFixture(scratch.path);
+	fixture.taskTypes[1].agent = "mixed";
+	fixture.taskTypes[1].read_only = true;
+	fixture.taskTypes[1].system_prompt_template = "role.md";
+	assert(fixture.persistence.createTask() == 1);
+	assert(fixture.persistence.createTask() == 2);
+
+	CydoConfig config;
+	config.agents["codex-leaf"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.codex));
+	config.agents["claude-leaf"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+	config.agents.pools["mixed"] = AgentPoolConfig(null,
+		PoolSpec(["codex-leaf", "claude-leaf"], PoolStrategy.round_robin));
+	auto allocator = new PoolAllocator;
+	allocator.commit(allocator.prepare(config.agents, 0));
+
+	auto backend = fixture.makeBackend();
+	backend.host_.treeReadOnlyForProject = (string) => ["child": true];
+	backend.host_.resolveTaskAgent = (DjinjaTemplate requested, string parent, string workspace) =>
+		resolveAgent(requested, parent, workspace);
+	backend.host_.reserveTask = (string workspace, string project, string agentName) =>
+		fixture.persistence.createTask(workspace, project, agentName);
+	backend.host_.bindTaskAgent = (int tid) {
+		auto task = &fixture.tasks[tid];
+		task.agentName = allocator.allocate(task.agentName, null, 0);
+		fixture.persistence.setAgentName(tid, task.agentName);
+	};
+	backend.host_.promptSearchPath = (string) => [scratch.path];
+	backend.host_.taskSystemPromptForMessage = (const TaskData* task, const(TaskTypeDef)* type, Nullable!string) {
+		auto agent = createConfiguredAgent(config, task.agentName);
+		return agent.supportsDeveloperPrompt ? null
+			: loadTaskTypeSystemPrompt(*type, fixture.taskTypes, type.name, [scratch.path], false, false);
+	};
+
+	string[int] prompts;
+	auto send = backend.host_.sendTaskMessage;
+	backend.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
+		const(ContentBlock)[] broadcastContent, const(CydoMeta)[] cydoMeta, string nonce, void delegate(TaskData*) commit) {
+		assert(content.length == 1);
+		prompts[tid] = content[0].text;
+		return send(tid, target, claim, content, broadcastContent, cydoMeta, nonce, commit);
+	};
+
+	fixture.tasks[1].observeTurn();
+	auto tools = new CydoToolsImpl(backend, "1", new RecordingEnricher, new ToolCallCancellation);
+	auto specs = [TaskSpec("first", "child", "first request"), TaskSpec("second", "child", "second request")];
+	Nullable!McpResult result;
+	async(() => tools.createTasks(specs))
+		.then((McpResult reply) { result = reply; }).ignoreResult();
+	drainNextTicks();
+
+	assert(result.isNull, result.isNull ? "" : result.get.text);
+	assert(fixture.tasks[3].agentName == "codex-leaf");
+	assert(fixture.tasks[4].agentName == "claude-leaf");
+	assert(3 in prompts, fixture.tasks[3].resultText);
+	assert(4 in prompts, fixture.tasks[4].resultText);
+	assert(prompts[3].canFind("first request") && prompts[3].canFind(role), prompts[3]);
+	assert(prompts[4].canFind("second request") && !prompts[4].canFind(role), prompts[4]);
+	assert(backend.finalizeCompletedSubTask(3));
+	assert(backend.finalizeCompletedSubTask(4));
+	drainNextTicks();
+	assert(!result.isNull && !result.get.isError);
+	backend.onToolCallDelivered("1", result.get);
 }
 
 version (unittest) private void testPooledChildBatch(bool invalidSpec, bool failedBind)

@@ -784,28 +784,29 @@ workspaces: {}
 ##
 ## ```yaml
 ## agents:
-##   claude-work:
-##     driver: claude
-##     sandbox: {env: {CLAUDE_CONFIG_DIR: ~/.claude-work}}
-##   claude-home:
-##     driver: claude
-##     sandbox: {env: {CLAUDE_CONFIG_DIR: ~/.claude-home}}
+##   codex-work:
+##     driver: codex
+##     sandbox: {env: {CODEX_HOME: ~/.codex-work}}
+##   codex-home:
+##     driver: codex
+##     sandbox: {env: {CODEX_HOME: ~/.codex-home}}
 ##   claude-main:
 ##     driver: claude
-##   claude-accounts:
+##   codex-accounts:
 ##     pool:
-##       members: [claude-work, claude-home]
+##       members: [codex-work, codex-home]
 ##       strategy: round_robin
 ##   implementer:
 ##     pool:
-##       members: [claude-main, claude-accounts]
+##       members: [claude-main, codex-accounts]
 ##       strategy: round_robin
 ## default_agent: implementer
 ## ```
 ##
-## Pool members can be configured agents or other pools. All runnable agents
-## reached through a pool need the same driver, permissions, and sandbox
-## settings apart from `env`. A pool can have its own `display_name`.
+## Pool members can be configured agents or other pools. Agents reached
+## through a pool may differ in driver, permissions, and sandbox settings.
+## A pool can have its own `display_name`. A started task keeps its assigned
+## agent and can only switch to a concrete agent with the same driver.
 ##
 ## Each inner pool proposes an agent using its own strategy when considered
 ## by its parent. Only round-robin pools on the chosen path advance. An agent

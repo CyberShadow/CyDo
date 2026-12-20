@@ -132,13 +132,17 @@ function setupTypes() {
   );
 }
 
-async function draft(client: HarnessClient, agentName?: string) {
+async function draft(
+  client: HarnessClient,
+  agentName?: string,
+  entryPoint = "agentic",
+) {
   const correlation_id = crypto.randomUUID();
   client["send"]({
     type: "create_task",
     workspace: "local",
     project_path: workspace,
-    entry_point: "agentic",
+    entry_point: entryPoint,
     agent_name: agentName,
     correlation_id,
   });
@@ -259,6 +263,79 @@ harnessTest(
     await expect(view.getByText("pool, assigned at first message")).toHaveCount(
       0,
     );
+  },
+);
+
+// needs a second driver; Codex is a base input of every cell
+harnessTest(
+  "a mixed pool frames the first message for its selected driver",
+  {
+    only: ["claude"],
+    because: "Needs a second driver; Codex is a base input of every cell",
+    cydoConfig: `default_agent: mixed
+workspaces:
+  local: {root: ${workspace}}
+agents:
+  claude-leaf: {driver: claude}
+  codex-leaf: {driver: codex}
+  mixed:
+    pool: {strategy: round_robin, members: [claude-leaf, codex-leaf]}
+`,
+  },
+  async ({ client }) => {
+    const dir = join(workspace, ".cydo");
+    const defs = join(dir, "defs");
+    mkdirSync(defs, { recursive: true });
+    writeFileSync(join(defs, "mixed-role.md"), "ROLE_MARKER_7");
+    writeFileSync(
+      join(dir, "task-types.yaml"),
+      `user_entry_points:
+  mixed-role:
+    description: Mixed pool role test
+    prompt_template: prompts/blank.md
+task_types:
+  mixed-role:
+    agent: mixed
+    system_prompt_template: mixed-role.md
+    output_type: []
+`,
+    );
+
+    const first = await draft(client, "mixed", "mixed-role");
+    const snapshot = await client.waitFor("mixed pool draft snapshot", () =>
+      client.frames.find(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "task_updated" &&
+          frame.task.tid === first,
+      ),
+    );
+    assert.ok("type" in snapshot && snapshot.type === "task_updated");
+    assert.equal(snapshot.task.agent_name, "mixed");
+    assert.equal(snapshot.task.driver, null);
+
+    for (const [expectedDriver, hasRole] of [
+      ["claude", false],
+      ["codex", true],
+    ] as const) {
+      const tid = hasRole ? await draft(client, "mixed", "mixed-role") : first;
+      const prompt = "Mixed pool first request";
+      await sendTurn(client, tid, prompt);
+      assert.equal(client.tasks.get(tid)?.agentName, `${expectedDriver}-leaf`);
+      assert.equal(client.tasks.get(tid)?.driver, expectedDriver);
+
+      const history = await client.reloadHistory(tid);
+      const firstUser = history.messages.find(
+        (message) => message.type === "user",
+      );
+      assert.ok(firstUser);
+      const text = firstUser.content
+        ?.filter((block) => block.type === "text")
+        .map((block) => block.text)
+        .join("");
+      assert.ok(text?.includes(prompt), text);
+      assert.equal(text.includes("ROLE_MARKER_7"), hasRole, text);
+    }
   },
 );
 

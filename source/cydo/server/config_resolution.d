@@ -228,26 +228,17 @@ private void validatePools(ref CydoConfig config, Platform platform)
 
 	foreach (name, ref pool; config.agents.pools)
 	{
-		auto leaves = config.agents.leaves(name);
-		auto first = config.agents[leaves[0]];
-		foreach (member; leaves)
+		if (pool.pool.strategy != PoolStrategy.score)
+			continue;
+
+		foreach (member; config.agents.leaves(name))
 		{
 			auto memberPath = format!"agents[%s].pool.members: member '%s'"(name, member);
 			auto agent = &config.agents[member];
-			enforce(agent.driver.value == first.driver.value, memberPath ~ " uses a different driver");
-			enforce(agent.permissions == first.permissions, memberPath ~ " has different permissions");
-			auto sandbox = agent.sandbox;
-			auto firstSandbox = first.sandbox;
-			sandbox.env = null;
-			firstSandbox.env = null;
-			enforce(sandbox == firstSandbox, memberPath ~ " has a different sandbox outside env");
-			if (pool.pool.strategy == PoolStrategy.score)
-			{
-				enforce(driverSupportsPlanUsage(agent.driver.value), memberPath ~ " does not support plan usage");
-				enforce(agent.driver.value != AgentDriver.agy,
-					memberPath ~ " does not support account-wide plan usage");
-				enforce(!agent.effectiveUsagePollingPeriod(agent.driver.value).disabled, memberPath ~ " sets usage_polling_period to never");
-			}
+			enforce(driverSupportsPlanUsage(agent.driver.value), memberPath ~ " does not support plan usage");
+			enforce(agent.driver.value != AgentDriver.agy,
+				memberPath ~ " does not support account-wide plan usage");
+			enforce(!agent.effectiveUsagePollingPeriod(agent.driver.value).disabled, memberPath ~ " sets usage_polling_period to never");
 		}
 	}
 }
@@ -977,16 +968,6 @@ unittest // Invalid pool definitions identify the offending pool field or member
 		tuple("shared", "[other]", score, "  copilot: {}\n"
 			~ "  other: {pool: {members: [copilot], strategy: round_robin}}\n",
 			poolPath ~ ".members: member 'copilot' does not support plan usage"),
-		tuple("shared", "[claude, other]", roundRobin, "  codex: {}\n"
-			~ "  other: {pool: {members: [codex], strategy: round_robin}}\n",
-			poolPath ~ ".members: member 'codex' uses a different driver"),
-		tuple("shared", "[claude, codex]", roundRobin, "  codex: {}\n",
-			poolPath ~ ".members: member 'codex' uses a different driver"),
-		tuple("shared", "[claude, other]", roundRobin,
-			"  other: {driver: claude, permissions: {prompt_timeout: 30}}\n",
-			poolPath ~ ".members: member 'other' has different permissions"),
-		tuple("shared", "[claude, other]", roundRobin, "  other: {driver: claude, sandbox: {isolate_filesystem: true}}\n",
-			poolPath ~ ".members: member 'other' has a different sandbox outside env"),
 		tuple("shared", "[claude]", ", strategy: score", "", poolPath ~ formulaError),
 		tuple("shared", "[claude]", roundRobin ~ `, score_formula: "{{ 1 }}"`, "", poolPath ~ formulaError),
 		tuple("shared", "[copilot]", score, "  copilot: {}\n",
@@ -1004,6 +985,26 @@ unittest // Invalid pool definitions identify the offending pool field or member
 		assert(error !is null, yaml);
 		assert(error.msg == testCase[4], error.msg);
 	}
+}
+
+@("Pool leaves can differ in driver, permissions or sandbox")
+unittest
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	foreach (member; ["driver: codex", "driver: claude, permissions: {prompt_timeout: 30}",
+		"driver: claude, sandbox: {isolate_filesystem: true}"])
+		foreach (nested; [false, true])
+		{
+			auto yaml = "workspaces: {}\nagents:\n  claude: {}\n  other: {" ~ member ~ "}\n";
+			if (nested)
+				yaml ~= "  inner: {pool: {members: [other], strategy: round_robin}}\n";
+			yaml ~= "  shared: {pool: {strategy: round_robin, members: [claude, "
+				~ (nested ? "inner" : "other") ~ "]}}\n";
+			auto config = parseYamlConfigString!CydoConfig(yaml, "config.yaml");
+			resolveConfig(config);
+			assert(config.agents.leaves("shared") == ["claude", "other"]);
+		}
 }
 
 unittest // Score pools can rank multiple Codex profiles.
