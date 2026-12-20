@@ -202,10 +202,15 @@ struct JsonlTracker
 	// CyDo edits and truncations reset HistoryStore's lineage. A live verdict
 	// verifies its scanned prefix before reusing the cursor. A settled verdict
 	// can reuse it directly because no process has rewritten that prefix.
+	alias ClaudePromptSeed = Nullable!(ClaudeCodeAgent.HistoryPromptUuids) delegate(
+		string completeContent, size_t observedBytes, ClaudeCodeAgent.HistoryPromptUuids uuids,
+		const(string)[] ambiguous);
+
 	private struct ClaudePromptVerdict
 	{
 		string path;
 		ulong lineage;
+		ulong revision;
 		size_t completeBytes;
 		size_t observedBytes; // Includes an unfinished row at EOF.
 		Nullable!(ubyte[16]) liveDigest;
@@ -213,6 +218,22 @@ struct JsonlTracker
 	}
 
 	private ClaudePromptVerdict[int] claudePromptVerdicts;
+	private ulong claudePromptRevision;
+
+	ClaudePromptSeed captureClaudePromptSeed(int tid, string path)
+	{
+		auto previous = claudePromptVerdict(tid, path);
+		const revision = previous is null ? 0 : previous.revision;
+		const lineage = getTask(tid).history.lineage;
+		return (content, observedBytes, uuids, ambiguous) {
+			auto current = claudePromptVerdict(tid, path);
+			if (current !is null && current.revision != revision)
+				return Nullable!(ClaudeCodeAgent.HistoryPromptUuids)(current.uuids);
+			if (getTask(tid).history.lineage == lineage && (current !is null || revision == 0))
+				seedClaudePromptVerdict(tid, path, lineage, content, observedBytes, uuids, ambiguous);
+			return Nullable!(ClaudeCodeAgent.HistoryPromptUuids).init;
+		};
+	}
 
 	void seedClaudePromptVerdict(int tid, string path, ulong lineage, string completeContent, size_t observedBytes,
 		ClaudeCodeAgent.HistoryPromptUuids uuids, const(string)[] ambiguous = null)
@@ -225,7 +246,7 @@ struct JsonlTracker
 		Nullable!(ubyte[16]) liveDigest;
 		if (tid in liveContexts)
 			liveDigest = claudePromptPrefixDigest(completeContent);
-		claudePromptVerdicts[tid] = ClaudePromptVerdict(path, lineage,
+		claudePromptVerdicts[tid] = ClaudePromptVerdict(path, lineage, ++claudePromptRevision,
 			completeContent.length, observedBytes, liveDigest, uuids);
 		if (newlyAmbiguous.length && onClaudePromptUuidsBecameAmbiguous !is null)
 			onClaudePromptUuidsBecameAmbiguous(tid, newlyAmbiguous);
@@ -1276,6 +1297,7 @@ struct JsonlTracker
 			if (verdict.uuids.observe(input))
 				newlyAmbiguous ~= input.probe.uuid;
 		}
+		verdict.revision = ++claudePromptRevision;
 		verdict.completeBytes = completeBytes;
 		verdict.observedBytes = observedBytes;
 		verdict.liveDigest = liveDigest;
@@ -6071,6 +6093,46 @@ unittest
 			assert(notifications == (i == 0 ? [] : ["shared"]));
 		}
 	}
+}
+
+@("Claude keeps the newer prompt verdict when an older seed arrives for the same lineage")
+unittest
+{
+	import std.file : write;
+
+	enum first = `{"type":"user","uuid":"shared","message":{"role":"user","content":"first"}}`;
+	enum second = `{"type":"user","uuid":"shared","message":{"role":"user","content":"second"}}`;
+	enum older = first ~ "\n";
+	enum newer = older ~ second ~ "\n";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	write(path, newer);
+
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	string[] notifications;
+	tracker.onClaudePromptUuidsBecameAmbiguous = (int, const(string)[] newlyAmbiguous) {
+		notifications ~= newlyAmbiguous;
+	};
+
+	auto rows = tracker.classifyClaudeFileRows(newer, path);
+	ClaudeCodeAgent.HistoryPromptUuids newerUuids, olderUuids;
+	newerUuids.observe(rows[0]);
+	auto becameAmbiguous = newerUuids.observe(rows[1]);
+	assert(becameAmbiguous);
+	olderUuids.observe(rows[0]);
+	auto lineage = task.history.lineage;
+	auto stale = tracker.captureClaudePromptSeed(1, path);
+	tracker.seedClaudePromptVerdict(1, path, lineage, newer, newer.length, newerUuids, ["shared"]);
+	assert(notifications == ["shared"]);
+
+	assert(stale(older, newer.length, olderUuids, null).get.ambiguous("shared"));
+	assert(tracker.claudePromptVerdict(1, path).observedBytes == newer.length);
+	auto refreshed = tracker.refreshClaudePromptUuidVerdict(1, path, null);
+	assert(refreshed.ambiguous("shared"));
+	assert(notifications == ["shared"], "The older seed caused a duplicate ambiguity notification");
 }
 
 @("Claude rejects an ambiguous native UUID in pending, paired, and new stdout echoes")
