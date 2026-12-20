@@ -485,6 +485,7 @@ unittest // A deferred first submission uses the override after its type and ent
 	app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => app.projectRepos.lookup(path),
 		workspaces: () => app.runtimeState.testConfig.workspaces,
 		taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/cydo-prompt-override/{{ tid }}"),
 	));

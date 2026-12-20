@@ -50,6 +50,7 @@ import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot, archiveTaskSnapshot;
+import cydo.workflow.workspace.project_repos : ProjectRepoRegistry;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
 import cydo.workflow.sessions.disk_usage : measureDiskUsageAsync;
 import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost, WorktreePreparationFailure;
@@ -180,7 +181,6 @@ class App
 	package(cydo.server) TaskLifecycle taskLifecycle;
 	package(cydo.server) RuntimeState runtimeState;
 	package(cydo.server) ref const(CydoConfig) config() const return => runtimeState.config;
-
 	package(cydo.server) PromptTemplate taskDirTemplate;
 	package(cydo.server) DiscoveryService discoveryService;
 	package(cydo.server) ImportableScanRecord[int] importableScanRecords_;
@@ -205,6 +205,7 @@ class App
 	package(cydo.server) WorktreeAllocator worktreeAllocator;
 	package(cydo.server) HistoryEventPipeline historyPipeline;
 	package(cydo.server) TaskSessionRunner taskSessionRunner;
+	package(cydo.server) ProjectRepoRegistry projectRepos;
 	private ConditionWaits conditionWaits;
 	package(cydo.server) DerivedTextJobs derivedTextJobs;
 	package(cydo.server) TaskMutationService taskMutationService;
@@ -230,6 +231,7 @@ class App
 			worktreePath: td => taskPathResolver.worktreePath(td),
 		), treeTurns);
 		clientHub = new ClientHub();
+		projectRepos = new ProjectRepoRegistry();
 		runtimeState = new RuntimeState(configDir, RuntimeStateHost(
 			watchCustomCss: path => configWatcher.watchCustomCss(path),
 			checkTaskTypeAgents: (candidate, keepsAgentKind) => taskTypeCatalog.checkAgents(candidate, keepsAgentKind),
@@ -332,6 +334,7 @@ class App
 				commitTaskSelection(task, type, entry, agent, overrides),
 		));
 		taskPrompts = new TaskPrompts(TaskPromptsHost(
+			projectRepo: path => projectRepos.lookup(path),
 			reply: &clientHub.reply,
 			runtimeState: runtimeState,
 			taskSettings: taskSettings,
@@ -383,6 +386,7 @@ class App
 		));
 		taskDirTemplate = parsePromptTemplateText(defaultTaskDirTemplate);
 		taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+			projectRepo: path => projectRepos.lookup(path),
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			workspaces: () => config.workspaces,
 			taskDirTemplate: () => taskDirTemplate,
@@ -465,7 +469,6 @@ class App
 		import core.time : MonoTime;
 		import std.datetime : Clock;
 		import ae.sys.timing : Timer, TimerTask, mainTimer;
-
 		planUsageService = new PlanUsageService(&clientHub.broadcast,
 			(MonoTime when, void delegate() callback) {
 				auto timer = new TimerTask((Timer, TimerTask) { callback(); });
@@ -490,19 +493,15 @@ class App
 	void start(Durability durability, bool noResumeTasks, ShutdownController shutdown)
 	{
 		import std.process : environment;
-
 		// Consume server-only settings before anything can spawn a child.
 		auto serverEnv = consumeServerEnvironment();
 		initLogger();
 		applyConfiguredLogLevel("info");
-
 		import cydo.auth.credential : loadCredential, PasswordCredential;
 		import cydo.web.auth_http : AuthGate;
-
 		if (auto refusal = serverEnv.startupRefusal())
 			fatalf("%s", refusal);
 		authEnabled = serverEnv.authEnabled;
-
 		Nullable!PasswordCredential credential;
 		if (authEnabled)
 		{
@@ -512,7 +511,6 @@ class App
 		}
 		else
 			notices.reportAuthDisabled();
-
 		runtimeState.loadConfig();
 		if (config.task_dir.length > 0)
 			taskDirTemplate = parsePromptTemplateText(config.task_dir);
@@ -660,6 +658,7 @@ class App
 			));
 		auto clientPrompts = new ClientPrompts(clientHub);
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+			projectRepo: path => projectRepos.lookup(path),
 			conditionWaits: () => conditionWaits,
 			taskSessionRunner: () => taskSessionRunner,
 			liveToolCalls: liveToolCalls,
@@ -887,6 +886,7 @@ class App
 			&sessionForTask, tid => taskSessionRunner.sessionEnding(tid), (tid, data) => clientHub.sendToSubscribed(tid, data),
 			(ws, json, error) => clientHub.finishTaskWrite(ws, json, error, asynchronous: true), &clientHub.reply));
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+			projectRepo: path => projectRepos.lookup(path),
 			attachExtensionDialogs: &workflowTools.attachExtensionDialogs,
 			pauseAvailabilityChanged: &schedulePauseAvailability,
 			nativeTitleObserved: (int tid, string title) => derivedTextJobs.adoptNativeTitle(tid, title),
@@ -2940,7 +2940,7 @@ class App
 			resolution.kind == TaskHistoryResolutionKind.unavailable
 				? resolution.requireUnavailable().detail : "Import preview history is unavailable");
 		auto access = resolution.requireAccess();
-		auto context = ConfiguredNativeHistoryContext(task.agentName, workspace, task.repoPath, false,
+		auto context = ConfiguredNativeHistoryContext(task.agentName, workspace, projectRepos.lookup(task.projectPath).repoPath, false,
 			TaskIsolationOverrides(task.overrides));
 		auto resolved = resolveNativeHistoryContext(config, access.agent, context, runtimeState.agentScopeHost, runtimeBase, &runtimeState.nativeHistoryEnv);
 		enforce(resolved.profile.sameHistory(access.profile) && task.agentSessionId == access.sessionId,
@@ -3283,7 +3283,7 @@ class App
 		try
 		{
 			auto context = ConfiguredNativeHistoryContext(record.agentName,
-				workspace, task.repoPath, false, TaskIsolationOverrides(task.overrides));
+				workspace, projectRepos.lookup(task.projectPath).repoPath, false, TaskIsolationOverrides(task.overrides));
 			selectedContext = resolveNativeHistoryContext(config, selectedAgent, context, runtimeState.agentScopeHost, runtimeBase, &runtimeState.nativeHistoryEnv);
 		}
 		catch (Exception e)

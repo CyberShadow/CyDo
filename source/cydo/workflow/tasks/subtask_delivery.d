@@ -1,5 +1,7 @@
 module cydo.workflow.tasks.subtask_delivery;
 
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
+
 import cydo.protocol : TaskStatus;
 
 version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit, testGitEnvironment, TestDir;
@@ -109,6 +111,7 @@ struct SubtaskResultFacts
 
 struct SubtaskResultDeliveryHost
 {
+	ProjectRepoResolution delegate(string projectPath) projectRepo;
 	TaskData* delegate(int tid) getTask;
 	string delegate(const TaskData* td) outputPath;
 	string delegate(const TaskData* td) worktreePath;
@@ -243,7 +246,7 @@ private:
 			outputPath: output,
 			worktree: worktree,
 			hasWorktree: td.hasWorktree,
-			repoPath: td.repoPath,
+			repoPath: host_.projectRepo(td.projectPath).repoPath,
 			worktreeTid: td.worktreeTid,
 			taskStartHead: td.taskStartHead,
 			producesCommits: td.hasWorktree && (!failed || worktree.length > 0 && td.taskStartHead.length > 0)
@@ -451,6 +454,7 @@ unittest
 	tasks[2].taskStartHead = reloadedTaskStartHead;
 
 	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		getTask: (int tid) {
 			auto td = tid in tasks;
 			return td is null ? null : td;
@@ -512,6 +516,7 @@ unittest
 	task.taskType = "report";
 	task.worktreeTid = 2;
 	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		getTask: (int tid) => tid == task.tid ? &task : null,
 		outputPath: (const TaskData* td) => output,
 		worktreePath: (const TaskData* td) => repo,
@@ -550,6 +555,7 @@ unittest
 	tasks[2].status = TaskStatus.completed;
 
 	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		getTask: (int tid) {
 			auto td = tid in tasks;
 			return td is null ? null : td;
@@ -600,6 +606,7 @@ unittest
 	task.resultText = "Partial report";
 	task.recordFailure("Failed", "Task failed");
 	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		getTask: (int tid) => &task,
 		outputPath: (const TaskData*) => output,
 		worktreePath: (const TaskData*) => scratch.path,
@@ -647,6 +654,7 @@ unittest
 	task.resultText = "Partial report";
 	task.recordFailure("Failed", "Task failed");
 	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		getTask: (int tid) => &task,
 		outputPath: (const TaskData*) => output,
 		worktreePath: (const TaskData*) => scratch.path,
@@ -686,6 +694,7 @@ unittest
 	foreach (commitOutput; [false, true])
 	{
 		auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+			projectRepo: path => ProjectRepoResolution(path, false),
 			getTask: (int tid) => &task,
 			outputPath: (const TaskData*) => cast(string) null,
 			worktreePath: (const TaskData*) => worktree,
@@ -715,6 +724,7 @@ unittest
 	void delegate() tick;
 	int sends;
 	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		getTask: (int tid) => &task,
 		taskAlive: (int tid) => mapped.alive,
 		canWrite: (int tid, AgentSession target) => target is mapped && !target.inputClosed,
@@ -743,6 +753,7 @@ unittest
 unittest
 {
 	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		outputPath: (const TaskData*) => "",
 	));
 	auto child = TaskData(2, "local", "/repo");
@@ -778,6 +789,7 @@ unittest
 	child.taskStartHead = start;
 	child.resultText = "Finished";
 	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		getTask: (int) => &child,
 		outputPath: (const TaskData*) => "",
 		worktreePath: (const TaskData*) => repo.path,

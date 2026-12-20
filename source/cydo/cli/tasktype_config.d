@@ -8,13 +8,13 @@ import cydo.domain.task_types.definition : TaskTypeConfig;
 
 private string selectTaskTypeProject(string cwd, string project)
 {
-	import cydo.domain.tasks.model : resolveProjectRepo;
+	import cydo.workflow.workspace.project_repos : probeProjectRepo;
 	import cydo.foundation.platform.path : canonicalProjectPath;
 
 	if (project !is null)
 		return canonicalProjectPath(project);
 
-	auto repo = resolveProjectRepo(cwd);
+	auto repo = probeProjectRepo(cwd);
 	return repo.isGitCheckout ? repo.repoPath : null;
 }
 

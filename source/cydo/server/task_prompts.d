@@ -1,5 +1,7 @@
 module cydo.server.task_prompts;
 
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
+
 import cydo.domain.tasks.model : TaskTable;
 import std.exception : enforce;
 import std.file : FileException;
@@ -56,6 +58,7 @@ SubmissionOutcome preparePrompt(scope void delegate() prepare)
 
 struct TaskPromptsHost
 {
+	ProjectRepoResolution delegate(string projectPath) projectRepo;
 	void delegate(Client, Data) reply;
 	RuntimeState runtimeState;
 	TaskSettings taskSettings;
@@ -191,8 +194,9 @@ final class TaskPrompts
 			return;
 
 		auto dirs = host.promptSearchPath(td.projectPath);
-		auto memory = preview ? readProjectMemory(typeDef, td.repoPath, dirs)
-			: loadProjectMemory(typeDef, td.repoPath, dirs);
+		auto repoPath = host.projectRepo(td.projectPath).repoPath;
+		auto memory = preview ? readProjectMemory(typeDef, repoPath, dirs)
+			: loadProjectMemory(typeDef, repoPath, dirs);
 		rendered = prependTaskFraming(rendered, rolePrompt, memory);
 		auto sessionStartMsgName = td.entryPoint.length > 0 ? td.entryPoint : td.taskType;
 		auto subject = sessionStartSubject(sessionStartMsgName);
@@ -299,7 +303,7 @@ unittest
 	auto configScratch = TestDir("a");
 	auto catalog = new TaskTypeCatalog(configScratch.path, tmp,
 		buildPath(tmp, "task-types.yaml"), &isKnownPromptParityAgent);
-	auto prompts = new TaskPrompts(TaskPromptsHost(promptSearchPath: p => catalog.promptSearchPath(p)));
+	auto prompts = new TaskPrompts(TaskPromptsHost(projectRepo: path => ProjectRepoResolution(path, false), promptSearchPath: p => catalog.promptSearchPath(p)));
 	assert(prompts.readPromptFile("prompts/empty.md", "", null) == "");
 }
 
@@ -318,7 +322,7 @@ unittest
 		"bundled missing-output template is required");
 	auto catalog = new TaskTypeCatalog(configDir, bundled,
 		buildPath(bundled, "task-types.yaml"), &isKnownPromptParityAgent);
-	auto prompts = new TaskPrompts(TaskPromptsHost(promptSearchPath: p => catalog.promptSearchPath(p)));
+	auto prompts = new TaskPrompts(TaskPromptsHost(projectRepo: path => ProjectRepoResolution(path, false), promptSearchPath: p => catalog.promptSearchPath(p)));
 	auto project = buildPath(root, "project");
 	mkdirRecurse(project);
 	string details = "- /output/report.md\n- {{another_placeholder}}";
@@ -374,7 +378,7 @@ unittest
 	assert(exists(buildPath(bundled, "gates", "disk_cleanup.md")));
 	auto catalog = new TaskTypeCatalog(configDir, bundled,
 		buildPath(bundled, "task-types.yaml"), &isKnownPromptParityAgent);
-	auto prompts = new TaskPrompts(TaskPromptsHost(promptSearchPath: p => catalog.promptSearchPath(p)));
+	auto prompts = new TaskPrompts(TaskPromptsHost(projectRepo: path => ProjectRepoResolution(path, false), promptSearchPath: p => catalog.promptSearchPath(p)));
 	auto project = buildPath(root, "project");
 	mkdirRecurse(project);
 	DiskEvaluation minimal;
@@ -547,6 +551,7 @@ unittest // An unknown task gets one reply with a diagnostic for each preview.
 	enum tid = 42;
 	TaskTable tasks;
 	auto prompts = new TaskPrompts(TaskPromptsHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		getTask: id => id in tasks,
 		reply: (ws, payload) => (cast(TestClient) ws).sendForTest(payload),
 	));
@@ -572,6 +577,7 @@ unittest // Without a role source, prompt rendering needs no agent or session.
 	import cydo.workflow.sessions.task_runner : TaskSessionRunner;
 
 	auto prompts = new TaskPrompts(TaskPromptsHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		taskAgent: delegate TaskAgent(const TaskData*) { assert(false, "Unexpected agent lookup"); },
 		sessionBinding: delegate const(TaskSessionRunner.SessionBinding)*(int) { assert(false, "Unexpected session lookup"); },
 	));
@@ -603,6 +609,7 @@ unittest // Singleton startup renders singleton and steward_domain into prompts/
 		taskAgent: (const TaskData*) => TaskAgent(name: TaskAgentName(TaskAgentState.configured, "claude", "claude")),
 	));
 	auto prompts = new TaskPrompts(TaskPromptsHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		runtimeState: runtime,
 		taskSettings: settings,
 		promptSearchPath: (string) => [defsDir],

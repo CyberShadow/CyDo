@@ -1200,6 +1200,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir, defs,
 		buildPath(defs, "task-types.yaml"), (string name) => (name == "codex" || name == "copilot") ? [name] : null);
 	fixture.app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => fixture.app.projectRepos.lookup(path),
 		getTask: (int tid) {
 			auto task = tid in fixture.app.tasks;
 			return task is null ? null : task;
@@ -4999,6 +5000,7 @@ version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure()
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, scratch.path, definitions, (string name) => [name]);
 	bool failPreparation = true;
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => app.projectRepos.lookup(path),
 		getTask: (int tid) => tid in app.tasks,
 		workspaces: () => app.config.workspaces,
 		taskDirTemplate: () {
@@ -5056,6 +5058,7 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 	app.persistence = Persistence(":memory:", Durability.fast);
 	app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => app.projectRepos.lookup(path),
 		getTask: &app.lookupTask,
 		workspaces: () => app.config.workspaces,
 		taskDirTemplate: () => app.taskDirTemplate,

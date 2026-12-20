@@ -50,6 +50,7 @@ private final class ReminderFixture
 		app.runtimeState.testConfig.system_keyword = "SYSTEM";
 		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => [name]);
 		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+			projectRepo: path => app.projectRepos.lookup(path),
 			workspaces: () => [WorkspaceConfig(name: "local", root: root)],
 			taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}"),
 		));

@@ -1032,6 +1032,7 @@ unittest
 	fixture.app.runtimeState.testAgentsByName["claude"] = new TestClaudePromptAgent;
 	size_t taskDirReads;
 	fixture.app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => fixture.app.projectRepos.lookup(path),
 		getTask: (int lookupTid) {
 			auto task = lookupTid in fixture.app.tasks;
 			return task is null ? null : task;

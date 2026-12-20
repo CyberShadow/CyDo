@@ -1,5 +1,7 @@
 module cydo.server.task_creation;
 
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
+
 import std.exception : enforce;
 import std.format : format;
 import std.string : representation;
@@ -469,6 +471,7 @@ unittest
 	Promise!SubmissionOutcome[] attempts;
 	auto creation = new TaskCreation(TaskCreationHost(
 		taskPrompts: new TaskPrompts(TaskPromptsHost(
+			projectRepo: path => ProjectRepoResolution(path, false),
 			promptSearchPath: (string) => [repositoryTestPath("defs")])),
 		getTask: tid => &tasks[tid],
 		forEachTask: (scope void delegate(ref TaskData) visit) {

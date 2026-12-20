@@ -1,15 +1,7 @@
 module cydo.domain.tasks.model;
 
 
-version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, checkedTestGit, testGitEnvironment, TestDir;
-
-struct ProjectRepoResolution
-{
-	string repoPath;
-	bool isGitCheckout;
-}
-
-private ProjectRepoResolution[string] projectRepoResolutionCache;
+version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import core.lifetime : move;
 
@@ -66,31 +58,6 @@ TaskStatus parseTaskStatus(string value)
 	default: enforce(false, "Unknown persisted task status: " ~ value);
 	}
 	assert(0);
-}
-
-ProjectRepoResolution resolveProjectRepo(string projectPath)
-{
-	if (projectPath.length == 0)
-		return ProjectRepoResolution("", false);
-	if (auto cached = projectPath in projectRepoResolutionCache)
-		return *cached;
-
-	import cydo.foundation.process : executeDetached;
-	import std.string : chomp;
-	auto repoResult = executeDetached(["git", "-C", projectPath, "rev-parse", "--show-toplevel"]);
-	auto repoRoot = repoResult.output.chomp("\n");
-	auto resolution = repoResult.status == 0 && repoRoot.length > 0
-		? ProjectRepoResolution(repoRoot, true)
-		: ProjectRepoResolution(projectPath, false);
-	projectRepoResolutionCache[projectPath] = resolution;
-	return resolution;
-}
-
-/// Git repository root for the selected project.
-/// Falls back to projectPath if git resolution fails.
-string resolveProjectRepoPath(string projectPath)
-{
-	return resolveProjectRepo(projectPath).repoPath;
 }
 
 string resolveTaskDir(int tid, string workspace, string workspaceRoot, string projectPath,
@@ -3133,18 +3100,6 @@ struct TaskData
 	@property void lastActive(long value) { lastActive_ = value; catalogChanged(); }
 	NaggedYieldGates naggedYieldGates;
 
-	/// Git repository root for the selected project.
-	/// Falls back to projectPath if git resolution fails.
-	@property string repoPath() const
-	{
-		return resolveProjectRepoPath(projectPath);
-	}
-
-	@property bool isGitCheckout() const
-	{
-		return resolveProjectRepo(projectPath).isGitCheckout;
-	}
-
 	/// Returns true if this task owns its worktree (worktreeTid == own tid).
 	bool ownsWorktree() const
 	{
@@ -3787,84 +3742,6 @@ unittest
 		`{"type":"undo_task","tid":7,"expected_scope":"3 anchor"}`);
 	assert(confirmation.expected_scope == "3 anchor");
 	assert(jsonParse!WsMessage(`{"type":"undo_task","tid":7}`).expected_scope is null);
-}
-
-unittest
-{
-	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
-	import std.path : buildPath;
-	import std.process : execute;
-
-	auto gitEnv = testGitEnvironment();
-	auto scratch = TestDir("dt");
-	auto root = buildPath(scratch.path, "cydo-task-data-is-git-checkout");
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
-
-	auto plainDir = buildPath(root, "plain");
-	auto repoRoot = buildPath(root, "repository");
-	auto nestedDir = buildPath(repoRoot, "nested");
-	auto linkedCheckout = buildPath(root, "linked");
-	mkdirRecurse(plainDir);
-	mkdirRecurse(repoRoot);
-
-	auto plainTask = TaskData(1, "local", plainDir);
-	assert(!plainTask.isGitCheckout);
-	assert(plainTask.repoPath == plainDir);
-
-	initTestRepo(gitEnv, repoRoot);
-
-	write(buildPath(repoRoot, "README.md"), "checkout fixture\n");
-	checkedTestGit(["-C", repoRoot, "add", "README.md"]);
-	checkedTestGit(["-C", repoRoot, "commit", "-qm", "initial fixture"]);
-	mkdirRecurse(nestedDir);
-	checkedTestGit(["-C", repoRoot, "worktree", "add", "--detach", linkedCheckout]);
-
-	auto rootTask = TaskData(2, "local", repoRoot);
-	assert(rootTask.isGitCheckout);
-	assert(rootTask.repoPath == repoRoot);
-
-	auto nestedTask = TaskData(3, "local", nestedDir);
-	assert(nestedTask.isGitCheckout);
-	assert(nestedTask.repoPath == repoRoot);
-
-	auto linkedTask = TaskData(4, "local", linkedCheckout);
-	assert(linkedTask.isGitCheckout);
-	assert(linkedTask.repoPath == linkedCheckout);
-}
-
-unittest
-{
-	import std.exception : assertThrown;
-	import std.file : exists, mkdirRecurse, rmdirRecurse;
-	import std.path : buildPath;
-	import std.process : environment, execute, ProcessException;
-
-	auto gitEnv = testGitEnvironment();
-
-	auto scratch = TestDir("dt");
-	auto root = buildPath(scratch.path, "cydo-project-repo-resolution-cache-after-probe-error");
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
-
-	auto repoRoot = buildPath(root, "repository");
-	mkdirRecurse(repoRoot);
-	initTestRepo(gitEnv, repoRoot);
-
-	projectRepoResolutionCache.remove(repoRoot);
-	scope (exit)
-		projectRepoResolutionCache.remove(repoRoot);
-
-	// Make the first real Git probe fail, then allow the retry to resolve it.
-	{
-		auto env = ScopedEnv(["PATH": buildPath(root, "without-git")]);
-		assertThrown!ProcessException(resolveProjectRepo(repoRoot));
-	}
-	auto resolution = resolveProjectRepo(repoRoot);
-	assert(resolution.repoPath == repoRoot);
-	assert(resolution.isGitCheckout);
 }
 
 /// Build a synthetic item/started (type=user_message) struct with optional flags.

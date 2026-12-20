@@ -1,5 +1,7 @@
 module cydo.workflow.tools.session_integration_test;
 
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
+
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner;
 
 import cydo.domain.tasks.model : TaskTable, TurnLedger;
@@ -2526,6 +2528,7 @@ unittest
 	assert(!task.processQueue.alivePending && !task.processQueue.deadPending);
 
 	delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		getTask: (int tid) => &task,
 		taskAlive: &runner.taskAlive,
 		canWrite: &runner.canWrite,

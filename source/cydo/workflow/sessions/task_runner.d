@@ -1,5 +1,7 @@
 module cydo.workflow.sessions.task_runner;
 
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution, probeProjectRepo;
+
 import cydo.domain.tasks.model : TaskTable, TurnLedger;
 import cydo.foundation.platform.process : EnvironmentEntry;
 
@@ -571,6 +573,7 @@ struct LaunchGitProbes
 
 struct TaskSessionRunnerHost
 {
+	ProjectRepoResolution delegate(string projectPath) projectRepo;
 	Promise!LaunchGitProbes delegate(LaunchGitProbes delegate()) runLaunchProbe;
 	void delegate(int, ExtensionDialogSession) attachExtensionDialogs;
 	RuntimeDirBase runtimeBase;
@@ -850,6 +853,8 @@ version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults
 {
 	if (host.runYieldProbe is null)
 		host.runYieldProbe = (YieldProbeInput, YieldGitProbes delegate() job) => resolve(job());
+	if (host.projectRepo is null)
+		host.projectRepo = path => path.length ? probeProjectRepo(path) : ProjectRepoResolution("", false);
 	if (host.runLaunchProbe is null)
 		host.runLaunchProbe = (LaunchGitProbes delegate() job) => resolve(job());
 	if (host.currentNativeHistoryEnv is null)
@@ -3269,7 +3274,8 @@ public:
 		}
 		sessionConfig.mcpSocketPath = host_.mcpSocketPath();
 
-		auto workDir = td.repoPath.length > 0 ? td.repoPath : null;
+		auto repo = repoOf(td);
+		auto workDir = repo.repoPath.length > 0 ? repo.repoPath : null;
 
 		auto taskCwd = host_.effectiveCwd(td);
 		auto chdir = taskCwd.length > 0 ? taskCwd : workDir;
@@ -3302,7 +3308,7 @@ public:
 					"base checkout"));
 		}
 
-		if (workDir.length > 0 && (td.isGitCheckout || td.hasWorktree))
+		if (workDir.length > 0 && (repo.isGitCheckout || td.hasWorktree))
 		{
 			auto workDirView = sandbox.paths.exact(workDir);
 			enforce(!workDirView.isNull,
@@ -3358,7 +3364,7 @@ public:
 		}
 
 		auto reachesWorktree = host_.taskTypeCatalog.reachesWorktreeFor(td.projectPath);
-		if (workDir.length > 0 && (td.isGitCheckout || td.hasWorktree)
+		if (workDir.length > 0 && (repo.isGitCheckout || td.hasWorktree)
 			&& td.taskType in reachesWorktree && reachesWorktree[td.taskType])
 			gitMetadata(sandbox.paths, workDir, PathAccess.alwaysRw,
 				SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, workDir,
@@ -3388,7 +3394,7 @@ public:
 		renderedToolOptions.includeBash = taskAgent.needsBash();
 		renderedToolOptions.includeUnsandboxedCommand = verdict != UnsandboxedCommandExecution.no;
 		renderedToolOptions.includeCreateWorktree = !historyChild
-			&& createWorktreeUnavailableReason(td, taskTypes) is null;
+			&& createWorktreeUnavailableReason(td, repo.isGitCheckout, taskTypes) is null;
 		renderedToolOptions.includeWaitUntil = !historyChild && waitUntilAllowed(taskTypes, entryPoints,
 			host_.taskTypeCatalog.singletonsForProject(td.projectPath), td.taskType);
 		auto sessionTools = buildCydoSessionTools(taskTypes, entryPoints,
@@ -3503,7 +3509,7 @@ public:
 			hostsWorktree: (int taskTid) => hostsWorktree,
 			worktreePath: (int taskTid) => worktreePath,
 			forkBasePath: (int taskTid) => worktreeForkBasePath(td),
-			forkRepository: (int taskTid) => td.repoPath,
+			forkRepository: (int taskTid) => repoOf(td).repoPath,
 		));
 	}
 
@@ -4583,8 +4589,9 @@ public:
 
 	private LaunchGitProbes delegate() launchProbeJob(const TaskData* td)
 	{
-		auto workDir = td.repoPath;
-		if (workDir.length == 0 || !(td.isGitCheckout || td.hasWorktree))
+		auto repo = repoOf(td);
+		auto workDir = repo.repoPath;
+		if (workDir.length == 0 || !(repo.isGitCheckout || td.hasWorktree))
 			return null;
 
 		string[] checkouts = [workDir];
@@ -5015,7 +5022,7 @@ public:
 
 	void linkWorktreeFiles(const TaskData* td)
 	{
-		linkCheckoutFiles(td.repoPath, host_.worktreePath(td), worktreeLinks(td));
+		linkCheckoutFiles(repoOf(td).repoPath, host_.worktreePath(td), worktreeLinks(td));
 	}
 
 private:
@@ -5034,7 +5041,7 @@ private:
 						"workspace": ws.name,
 						"workspace_root": ws.root,
 						"project_path": td.projectPath,
-						"repo_path": td.repoPath,
+						"repo_path": repoOf(td).repoPath,
 					]))
 					.filter!(link => link.length > 0)
 					.array;
@@ -5162,18 +5169,23 @@ public:
 		return effectiveReadOnly(inherited, source.overrides);
 	}
 
+	private ProjectRepoResolution repoOf(const TaskData* td)
+	{
+		return host_.projectRepo(td.projectPath);
+	}
+
 	ConfiguredNativeHistoryContext taskNativeHistoryContext(const TaskData* td)
 	{
 		auto typeDef = inheritedTaskTypeDef(td);
 		auto mount = resolveTaskMountPolicy(typeDef is null ? TaskTypeDef.init : *typeDef, td.overrides, td.hasWorktree, td.ownsWorktree);
-		return ConfiguredNativeHistoryContext(td.agentName, td.workspace, td.repoPath,
+		return ConfiguredNativeHistoryContext(td.agentName, td.workspace, repoOf(td).repoPath,
 			mount.readOnly, mount.isolation);
 	}
 
 	ConfiguredNativeHistoryContext forkDestinationHistoryContext(const TaskData* source)
 	{
 		auto readOnly = forkDestinationReadOnly(source);
-		return ConfiguredNativeHistoryContext(source.agentName, source.workspace, source.repoPath,
+		return ConfiguredNativeHistoryContext(source.agentName, source.workspace, repoOf(source).repoPath,
 			readOnly, TaskIsolationOverrides(source.overrides));
 	}
 
@@ -8470,7 +8482,7 @@ unittest
 			tasks[1] = TaskData(1, "local", projectPath);
 			tasks[1].taskType = "parent";
 			tasks[1].agentName = "claude";
-			assert(!tasks[1].isGitCheckout);
+			assert(!probeProjectRepo(projectPath).isGitCheckout);
 
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				unrestrictedLaunchTestSandbox(), "", projectPath);

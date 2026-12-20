@@ -598,6 +598,7 @@ static:
 		import ae.utils.path : findProgramDirectory;
 
 		import cydo.workflow.exporter.html : buildExportHtml, collectTaskTree, exportTaskData;
+		import cydo.workflow.workspace.project_repos : ProjectRepoRegistry;
 		import cydo.domain.storage.persistence : Durability, Persistence, openDatabase;
 
 		if (tids.length == 0)
@@ -666,9 +667,10 @@ static:
 			allTasks[row.tid] = move(task);
 		}
 		auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
+		auto projectRepos = new ProjectRepoRegistry();
 		string jsonData;
 		try
-			jsonData = exportTaskData(taskRows, config, &allTasks, runtimeBase, typeInfo);
+			jsonData = exportTaskData(taskRows, config, &allTasks, runtimeBase, &projectRepos.lookup, typeInfo);
 		catch (Exception e)
 		{
 			stderr.writeln("Error: ", e.msg);

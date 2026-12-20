@@ -1,5 +1,7 @@
 module cydo.workflow.workspace.task_path_resolver;
 
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
+
 import cydo.domain.tasks.model : TaskTable;
 
 import std.algorithm : endsWith, startsWith;
@@ -8,7 +10,7 @@ import std.format : format;
 
 import cydo.domain.task_types.definition : PromptTemplate, UserEntryPointDef, WorktreeMode, byName, parsePromptTemplateText;
 import cydo.domain.tasks.model : TaskData, checkoutCwdForProject, isHistoryCopyRelation, outputPathForTaskDir, ownerTid,
-	resolveProjectRepoPath, resolveTaskDir, worktreePathForTaskDir;
+	resolveTaskDir, worktreePathForTaskDir;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.runtime.config : WorkspaceConfig;
 
@@ -16,6 +18,7 @@ package(cydo):
 
 struct TaskPathResolverHost
 {
+	ProjectRepoResolution delegate(string projectPath) projectRepo;
 	TaskData* delegate(int tid) getTask;
 	const(WorkspaceConfig)[] delegate() workspaces;
 	PromptTemplate delegate() taskDirTemplate;
@@ -71,7 +74,7 @@ class TaskPathResolver
 		auto workspace = task.workspace;
 		auto projectPath = task.projectPath;
 		auto root = workspaceRootForTask(task.tid, workspace, projectPath);
-		auto repoPath = resolveProjectRepoPath(projectPath);
+		auto repoPath = host_.projectRepo(projectPath).repoPath;
 		auto taskDirTemplate = host_.taskDirTemplate();
 		return (int tid) => resolveTaskDir(tid, workspace, root, projectPath, repoPath, taskDirTemplate);
 	}
@@ -79,7 +82,7 @@ class TaskPathResolver
 	string resolveTaskDirForTask(int tid, string workspace, string projectPath)
 	{
 		auto root = workspaceRootForTask(tid, workspace, projectPath);
-		auto repoPath = resolveProjectRepoPath(projectPath);
+		auto repoPath = host_.projectRepo(projectPath).repoPath;
 		return resolveTaskDir(tid, workspace, root, projectPath, repoPath,
 			host_.taskDirTemplate());
 	}
@@ -145,7 +148,7 @@ class TaskPathResolver
 	{
 		enforce(td !is null, "TaskData pointer must not be null");
 		return td.hasWorktree
-			? checkoutCwdForProject(td.projectPath, td.repoPath, worktreePath(td))
+			? checkoutCwdForProject(td.projectPath, host_.projectRepo(td.projectPath).repoPath, worktreePath(td))
 			: td.projectPath;
 	}
 
@@ -200,6 +203,7 @@ unittest
 	task.entryPoint = "isolated";
 	PromptTemplate taskDirTemplate;
 	auto resolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		getTask: (int tid) => tid == task.tid ? &task : null,
 		workspaces: () => [
 			WorkspaceConfig(name: "outer", root: outer),
@@ -289,8 +293,11 @@ unittest
 		UserEntryPointDef(name: "isolated", worktree: WorktreeMode.require),
 		UserEntryPointDef(name: "forked", worktree: WorktreeMode.fork),
 	];
+	import cydo.workflow.workspace.project_repos : probeProjectRepo;
+	auto projectRepo = probeProjectRepo(project);
 	int entryPointLookups;
 	auto resolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => projectRepo,
 		getTask: (int tid) => tid in tasks,
 		workspaces: () => [WorkspaceConfig(name: "local", root: scratch.path)],
 		taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),

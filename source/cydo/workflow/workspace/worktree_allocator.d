@@ -25,13 +25,13 @@ import cydo.workflow.workspace.worktree_dedup : automaticallyDedupWorktree;
 
 package(cydo):
 
-string createWorktreeUnavailableReason(const TaskData* td, const(TaskTypeDef)[] types)
+string createWorktreeUnavailableReason(const TaskData* td, bool isGitCheckout, const(TaskTypeDef)[] types)
 {
 	if (td.parentTid > 0)
 		return "CreateWorktree is only available to top-level tasks";
 	if (td.worktreeTid != 0)
 		return "This task already has a worktree";
-	if (!td.isGitCheckout)
+	if (!isGitCheckout)
 		return "This task's project is not a Git checkout";
 	if (!computeReachesRequiredWorktree(types).get(td.taskType, false))
 		return "Task type '" ~ td.taskType ~ "' has no workflow that uses a worktree";
@@ -523,19 +523,19 @@ unittest
 	];
 	auto task = TaskData(1, "local", repo);
 	task.taskType = "root";
-	assert(createWorktreeUnavailableReason(&task, types) is null);
+	assert(createWorktreeUnavailableReason(&task, true, types) is null);
 	task.parentTid = 2;
-	assert(createWorktreeUnavailableReason(&task, types)
+	assert(createWorktreeUnavailableReason(&task, true, types)
 		== "CreateWorktree is only available to top-level tasks");
 	task.parentTid = 0;
 	task.worktreeTid = 1;
-	assert(createWorktreeUnavailableReason(&task, types) == "This task already has a worktree");
+	assert(createWorktreeUnavailableReason(&task, true, types) == "This task already has a worktree");
 	task.worktreeTid = 0;
 	task.projectPath = nonGit;
-	assert(createWorktreeUnavailableReason(&task, types) == "This task's project is not a Git checkout");
+	assert(createWorktreeUnavailableReason(&task, false, types) == "This task's project is not a Git checkout");
 	task.projectPath = repo;
 	task.taskType = "child";
-	assert(createWorktreeUnavailableReason(&task, types)
+	assert(createWorktreeUnavailableReason(&task, true, types)
 		== "Task type 'child' has no workflow that uses a worktree");
 }
 
@@ -801,5 +801,5 @@ unittest // Shipped steward type is CreateWorktree-eligible.
 	auto shipped = loadTaskTypes(packagedTaskTypesPath());
 	auto td = TaskData(10, "local", scratch.path);
 	td.taskType = "steward";
-	assert(createWorktreeUnavailableReason(&td, shipped.types) is null);
+	assert(createWorktreeUnavailableReason(&td, true, shipped.types) is null);
 }

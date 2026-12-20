@@ -1,5 +1,7 @@
 module cydo.server.session_steering;
 
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
+
 import cydo.domain.tasks.model : TaskTable;
 import std.meta : AliasSeq;
 import std.typecons : Nullable;
@@ -734,7 +736,7 @@ unittest
 	TaskTable tasks;
 	tasks[1] = TaskData(1, "main", root);
 	size_t promptLookups;
-	auto prompts = new TaskPrompts(TaskPromptsHost(promptSearchPath: (string projectPath) {
+	auto prompts = new TaskPrompts(TaskPromptsHost(projectRepo: path => ProjectRepoResolution(path, false), promptSearchPath: (string projectPath) {
 		assert(projectPath == root);
 		++promptLookups;
 		return [root];

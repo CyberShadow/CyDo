@@ -14,7 +14,7 @@ import core.stdc.errno : ENOENT, ENOTDIR;
 
 import cydo.agent.resolver : createAgentByDriver;
 import cydo.cli.open_matching : pathIsUnderRoot;
-import cydo.domain.tasks.model : ProjectRepoResolution, resolveProjectRepo;
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution, probeProjectRepo;
 import cydo.foundation.platform.features : Platform, currentPlatform, registeredDriverFeature, supportsFeature;
 import cydo.foundation.platform.path : canonicalProjectPath;
 import cydo.runtime.config : AgentDriver;
@@ -85,7 +85,7 @@ DetectedWorkspace[] selectDetectedWorkspaces(string[] candidates, string canonic
 	string canonicalTemp)
 {
 	return selectDetectedWorkspaces(candidates, canonicalHome, canonicalTemp,
-		delegate ProjectRepoResolution(string path) { return resolveProjectRepo(path); });
+		delegate ProjectRepoResolution(string path) { return probeProjectRepo(path); });
 }
 
 /// Select canonical Git roots using a typed test seam for the Git probe.

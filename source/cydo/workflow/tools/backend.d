@@ -1,5 +1,7 @@
 module cydo.workflow.tools.backend;
 
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution, probeProjectRepo;
+
 import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature;
 
 version (unittest) import cydo.workflow.sessions.task_runner : withTestAdmissionDefaults;
@@ -92,6 +94,7 @@ struct UserTaskSpec
 
 struct WorkflowToolsHost
 {
+	ProjectRepoResolution delegate(string projectPath) projectRepo;
 	TaskSessionRunner delegate() taskSessionRunner;
 	ConditionWaits delegate() conditionWaits;
 	LiveToolCalls liveToolCalls;
@@ -470,6 +473,7 @@ public:
 		}
 		subtaskResultDelivery_ = new SubtaskResultDelivery(
 			SubtaskResultDeliveryHost(
+				projectRepo: host_.projectRepo,
 				getTask: host_.getTask,
 				outputPath: host_.outputPath,
 				worktreePath: host_.worktreePath,
@@ -801,7 +805,7 @@ public:
 	{
 		if (task.parentTid <= 0 && task.worktreeTid != 0)
 			return assignedWorktreeReason(task);
-		return createWorktreeUnavailableReason(task, host_.taskTypesForProject(task.projectPath));
+		return createWorktreeUnavailableReason(task, host_.projectRepo(task.projectPath).isGitCheckout, host_.taskTypesForProject(task.projectPath));
 	}
 
 	private string assignedWorktreeReason(const TaskData* task)
@@ -3815,7 +3819,7 @@ private:
 			host_.outputPath(td), edgeTemplate, vars);
 		return prependTaskFraming(renderedPrompt,
 			host_.taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template),
-			loadProjectMemory(typeDef, td.repoPath, searchPath));
+			loadProjectMemory(typeDef, host_.projectRepo(td.projectPath).repoPath, searchPath));
 	}
 
 	string prepareModeSwitchMessage(int tid, TaskData* td, const(TaskTypeDef)* typeDef,
@@ -3830,7 +3834,7 @@ private:
 		auto message = prependTaskFraming(
 			"`SwitchMode` to `" ~ edgeName ~ "` successful.\n\n" ~ prompt,
 			host_.taskSystemPromptForMessage(td, typeDef, roleOverride),
-			loadProjectMemory(typeDef, td.repoPath, searchPath));
+			loadProjectMemory(typeDef, host_.projectRepo(td.projectPath).repoPath, searchPath));
 		if (acceptedSwitchMode.length > 0)
 			abortedToolCallCorrection = host_.readPromptFile(
 				"prompts/aborted_tool_call_accepted.md", td.projectPath,
@@ -4780,6 +4784,8 @@ version (unittest)
 
 version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToolsHost host)
 {
+	if (host.projectRepo is null)
+		host.projectRepo = path => path.length ? probeProjectRepo(path) : ProjectRepoResolution("", false);
 	if (host.liveToolCalls is null)
 		host.liveToolCalls = new LiveToolCalls(LiveToolCallsHost(
 			appendTaskEvent: (int, TranslatedEvent) {},
@@ -4863,6 +4869,7 @@ version (unittest) private final class GatedBatchProbes
 	this(WorkflowToolsBackend backend)
 	{
 		backend.subtaskResultDelivery_ = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+			projectRepo: backend.host_.projectRepo,
 			getTask: backend.host_.getTask,
 			outputPath: backend.host_.outputPath,
 			worktreePath: backend.host_.worktreePath,
@@ -6481,6 +6488,7 @@ unittest
 		assert(f.persistence.loadTaskDeps()[0].results == [""]);
 		auto b = f.makeBackend();
 		b.subtaskResultDelivery_ = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+			projectRepo: path => path.length ? probeProjectRepo(path) : ProjectRepoResolution("", false),
 			getTask: b.host_.getTask,
 			outputPath: (const TaskData* task) => output,
 			worktreePath: (const TaskData* task) => worktree,
@@ -6971,6 +6979,7 @@ unittest
 			UserEntryPointDef(name: "start", task_type: "parent", worktree: WorktreeMode.inherit),
 		];
 		auto resolver = new TaskPathResolver(TaskPathResolverHost(
+			projectRepo: path => ProjectRepoResolution(path, false),
 			getTask: (int tid) => tid in f.tasks,
 			workspaces: () => [WorkspaceConfig(name: "local", root: scratch.path)],
 			taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
@@ -8892,7 +8901,7 @@ version (unittest) private class CreateWorktreeTestFixture
 
 				++linkCalls;
 				assert(td.worktreeTid == td.tid);
-				linkCheckoutFiles(td.repoPath, worktree, ["local.md"]);
+				linkCheckoutFiles(repo, worktree, ["local.md"]);
 			},
 		));
 	}
@@ -8940,7 +8949,7 @@ import std.typecons : Nullable, nullable;
 	assert(f.allocationCalls == 1 && f.linkCalls == 1);
 	auto branch = checkedTestGit(["-C", f.worktree, "rev-parse", "--abbrev-ref", "HEAD"]);
 	assert(branch.strip == "cydo/1");
-	assert(readLink(buildPath(f.worktree, "local.md")) == buildPath(f.task.repoPath, "local.md"));
+	assert(readLink(buildPath(f.worktree, "local.md")) == buildPath(f.task.projectPath, "local.md"));
 
 	auto repeated = awaitCreateWorktreeResult(f.backend.handleCreateWorktree("1"));
 	assert(repeated.isError);
@@ -9107,6 +9116,7 @@ unittest
 
 		if (failure == Failure.outputPath)
 			b.subtaskResultDelivery_ = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+				projectRepo: path => path.length ? probeProjectRepo(path) : ProjectRepoResolution("", false),
 				getTask: b.host_.getTask,
 				outputPath: b.host_.outputPath = (const TaskData* task) {
 					if (task.tid == 4)
@@ -11508,6 +11518,7 @@ unittest
 		auto error = new Exception("injected nudge failure");
 		auto recoveryError = new Exception("could not publish recovery diagnostic");
 		auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+			projectRepo: path => path.length ? probeProjectRepo(path) : ProjectRepoResolution("", false),
 			getTask: (int tid) => tid in f.tasks,
 			taskAlive: (int tid) => true,
 			canWrite: (int tid, AgentSession target) => true,

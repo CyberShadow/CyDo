@@ -1,5 +1,7 @@
 module cydo.server.shutdown_tool_result_test;
 
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
+
 version (unittest):
 
 import std.file : mkdirRecurse, readText, write;
@@ -57,7 +59,7 @@ private void checkShutdownRepair(ExitCase scenario)
 	auto defs = repositoryTestPath("defs");
 	auto catalog = new TaskTypeCatalog(buildPath(scratch.path, "config"), defs,
 		buildPath(defs, "task-types.yaml"), (string name) => [name]);
-	auto prompts = new TaskPrompts(TaskPromptsHost(promptSearchPath: &catalog.promptSearchPath));
+	auto prompts = new TaskPrompts(TaskPromptsHost(projectRepo: path => ProjectRepoResolution(path, false), promptSearchPath: &catalog.promptSearchPath));
 	auto path = buildPath(scratch.path, "projects", "fixture", nativeId ~ ".jsonl");
 	mkdirRecurse(dirName(path));
 	write(path, original ~ "\n");

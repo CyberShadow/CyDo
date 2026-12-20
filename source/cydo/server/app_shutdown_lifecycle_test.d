@@ -1188,6 +1188,7 @@ unittest
 	app.runtimeState.testConfig = loadRuntimeConfig(app.configDir);
 	app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost.init);
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => app.projectRepos.lookup(path),
 		getTask: (int tid) => tid in app.tasks,
 		workspaces: () => app.config.workspaces,
 		taskDirTemplate: () => app.taskDirTemplate,

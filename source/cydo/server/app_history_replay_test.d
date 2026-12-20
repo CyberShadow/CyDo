@@ -1369,6 +1369,7 @@ unittest
 	app.tasks[childTid] = TaskData(childTid, "local", project);
 	app.tasks[childTid].parentTid = rootTid;
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => app.projectRepos.lookup(path),
 		getTask: (int tid) => tid in app.tasks,
 		workspaces: () => app.config.workspaces,
 		taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}"),

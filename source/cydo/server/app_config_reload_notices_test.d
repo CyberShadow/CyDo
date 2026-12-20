@@ -1,5 +1,7 @@
 module cydo.server.app_config_reload_notices_test;
 
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
+
 import cydo.domain.tasks.model : TaskTable;
 
 version (unittest):
@@ -805,6 +807,7 @@ unittest
 	app.persistence = Persistence(":memory:", Durability.fast);
 	app.initializeDraftImageService();
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => app.projectRepos.lookup(path),
 		getTask: (int tid) => tid in app.tasks,
 		workspaces: () => app.config.workspaces,
 		taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
@@ -1151,6 +1154,7 @@ unittest
 	app.tasks[41].taskType = "parent";
 	app.tasks[41].agentName = "codex";
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => app.projectRepos.lookup(path),
 		getTask: (int tid) {
 			auto td = tid in app.tasks;
 			return td is null ? null : &app.tasks[tid];
@@ -1321,7 +1325,7 @@ unittest
 	// projectPath is deliberately a plain directory. Launch preparation must
 	// preserve non-Git projects rather than treating repoPath's fallback as a
 	// checkout whose metadata needs mounting.
-	assert(!app.tasks[41].isGitCheckout);
+	assert(!app.projectRepos.lookup(app.tasks[41].projectPath).isGitCheckout);
 	auto codexLaunch = runner.prepareTaskSessionLaunch(41, new TestCodexPromptAgent(),
 		currentTypeDef());
 	auto codexProjectMode = codexLaunch.processLaunch.sandbox.paths.exact(projectPath);
@@ -1478,6 +1482,7 @@ unittest
 	tasks[7].agentName = "claude";
 
 	auto taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
 		getTask: (int tid) {
 			auto td = tid in tasks;
 			return td is null ? null : &tasks[tid];

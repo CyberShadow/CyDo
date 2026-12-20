@@ -1,5 +1,8 @@
 module cydo.workflow.exporter.html;
 
+import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
+version (unittest) import cydo.workflow.workspace.project_repos : ProjectRepoRegistry;
+
 import std.conv : to;
 import std.logger : infof;
 import std.typecons : Nullable;
@@ -109,7 +112,8 @@ Persistence.TaskRow[] collectTaskTree(ref Persistence persistence, int[] rootTid
 /// Serialize task metadata and event history as the export JSON blob.
 /// Format: {"tasks": [...], "events": {"<tid>": [TaskEventSeqEnvelope, ...]}, "typeInfo": [...]}
 string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
-	TaskTable* allTasks, RuntimeDirBase runtimeBase, TypeInfoEntry[] typeInfo = null)
+	TaskTable* allTasks, RuntimeDirBase runtimeBase,
+	ProjectRepoResolution delegate(string) projectRepo, TypeInfoEntry[] typeInfo = null)
 {
 	import std.format : format;
 
@@ -179,7 +183,7 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 			throw new Exception("Cannot export task " ~ t.tid.to!string
 				~ ": task context is unavailable");
 		auto context = ConfiguredNativeHistoryContext(t.agentName, t.workspace,
-			(*td).repoPath, false, TaskIsolationOverrides(jsonParse!TaskOverrides(t.overrides)));
+			projectRepo(td.projectPath).repoPath, false, TaskIsolationOverrides(jsonParse!TaskOverrides(t.overrides)));
 		auto resolved = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init, runtimeBase);
 		if (auto driver = HistoryAccess.driverServingHistory(agent))
 		{
@@ -269,13 +273,13 @@ unittest
 	auto runtime = TestDir("rt");
 	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	CydoConfig config;
-	auto task = parseJSON(exportTaskData([row], config, null, runtimeBase))["tasks"].array[0];
+	auto task = parseJSON(exportTaskData([row], config, null, runtimeBase, path => ProjectRepoResolution(path, false)))["tasks"].array[0];
 	assert(task["entry_point"].str == "agentic");
 	assert(task["created_at"].integer == 1_700_000_000_123);
 	assert(task["last_active"].integer == 1_700_000_001_456);
 
 	row.lastActive = 0;
-	task = parseJSON(exportTaskData([row], config, null, runtimeBase))["tasks"].array[0];
+	task = parseJSON(exportTaskData([row], config, null, runtimeBase, path => ProjectRepoResolution(path, false)))["tasks"].array[0];
 	assert(task["last_active"].integer == 0);
 }
 
@@ -320,12 +324,17 @@ unittest // Export locates history in the profile inherited by a task's environm
 	write(buildPath(projects, sessionId ~ ".jsonl"),
 		`{"type":"user","uuid":"message","message":{"role":"user","content":"from inherited profile"}}` ~ "\n");
 
-	TaskTable tasks;
-	tasks[1] = TaskData(1, "", root);
-	auto row = Persistence.TaskRow(tid: 1, agentName: "claude", agentSessionId: sessionId,
-		overrides: `{"isolate_environment":false}`);
-	auto events = parseJSON(exportTaskData([row], config, &tasks, RuntimeDirBase(root, "cydo")))["events"]["1"].array;
-	assert(events.length == 1);
+	auto projectRepos = new ProjectRepoRegistry();
+	foreach (projectPath; [root, ""])
+	{
+		TaskTable tasks;
+		tasks[1] = TaskData(1, "", projectPath);
+		auto row = Persistence.TaskRow(tid: 1, projectPath: projectPath, agentName: "claude",
+			agentSessionId: sessionId, overrides: `{"isolate_environment":false}`);
+		auto events = parseJSON(exportTaskData([row], config, &tasks, RuntimeDirBase(root, "cydo"),
+			&projectRepos.lookup))["events"]["1"].array;
+		assert(events.length == 1);
+	}
 }
 
 @("Export rejects an envelope without either event key")
