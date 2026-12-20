@@ -769,6 +769,7 @@ unittest
 unittest
 {
 	import cydo.domain.tasks.model : parseTaskEnvelope;
+	import cydo.workflow.history.pipeline : assertHistoryScanCandidatesMatchParse;
 
 	enum first = `{"type":"user","uuid":"shared","message":{"role":"user","content":"first"}}` ~ "\n";
 	enum second = `{"type":"user","uuid":"shared","message":{"role":"user","content":"second"}}` ~ "\n";
@@ -779,6 +780,9 @@ unittest
 			td.history.reset(Watermark.atBytes(first.length));
 			fixture.app.historyPipeline.ensureHistoryLoaded(fixture.tid);
 			assert(td.history.length == 1);
+			auto counts = assertHistoryScanCandidatesMatchParse(td.history);
+			assert(counts.conversationUsers == 1);
+			assert(counts.boundaries == (transcript == first ? 1 : 0));
 			auto event = parseTaskEnvelope!ItemStartedEvent(cast(string) td.history[0].toGC()).event;
 			assert(event.history_boundary.anchor == (transcript == first ? "shared" : null));
 			assert(event.native_uuid_ambiguous == (transcript != first));

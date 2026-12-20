@@ -41,6 +41,7 @@ import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.protocol : TaskReloadReason, ErrorMessage, FileRevertPreview, FileRevertSkips, HistoryOperationMechanism, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, ErrorOperation, UndoCountUnit, WsMessage;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText, TranslatedEvent;
 import cydo.foundation.text.jsonl : jsonlRows, readCompleteJsonl;
+version (unittest) import cydo.workflow.history.pipeline : assertHistoryScanCandidatesMatchParse;
 import cydo.workflow.history.jsonl_edit : replaceClaudeQueueMessageContent, replaceUserMessageContent;
 import cydo.domain.tasks.history_operations : HistoryOperation, NativeSessionState;
 import cydo.workflow.history.operations : HistoryBoundaryEvent, allowsFileRevert, allowsOperation, operationMechanism,
@@ -1383,6 +1384,38 @@ private:
 		bool userBefore;
 		foreach (seq, ref const(Data) entry; history)
 		{
+			auto facts = history.factsAt(seq);
+			if (!facts.mayCarryHistoryBoundary)
+				continue;
+			TaskEnvelope!HistoryBoundaryEvent view;
+			entry.enter((scope const(ubyte)[] bytes) {
+				view = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+			});
+			auto probe = view.event;
+			auto current = probe.history_boundary;
+			if (current.anchor == anchor)
+			{
+				boundary = current;
+				matchedSeq = seq;
+				opensConversation = current.kind == HistoryBoundaryKind.user && !userBefore;
+				return true;
+			}
+			userBefore |= facts.isConversationUser;
+		}
+		return false;
+	}
+
+	version (unittest)
+	private static bool resolveLoadedBoundaryByParse(ref HistoryStore history, string anchor,
+		out HistoryBoundary boundary, out bool opensConversation, out size_t matchedSeq)
+	{
+		import ae.utils.array : as;
+
+		if (anchor.length == 0)
+			return false;
+		bool userBefore;
+		foreach (seq, ref const(Data) entry; history)
+		{
 			TaskEnvelope!HistoryBoundaryEvent view;
 			entry.enter((scope const(ubyte)[] bytes) {
 				view = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
@@ -1401,6 +1434,37 @@ private:
 			userBefore = userBefore || probe.isConversationUser;
 		}
 		return false;
+	}
+
+	version (unittest)
+	private static void assertLoadedBoundaryLookupMatchesParse(ref HistoryStore history)
+	{
+		import ae.utils.array : as;
+		import std.typecons : tuple;
+
+		bool[string] anchors;
+		foreach (ref const(Data) entry; history)
+			entry.enter((scope const(ubyte)[] bytes) {
+				auto view = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+				if (!view.isUnconfirmed && view.event.history_boundary.anchor.length > 0)
+					anchors[view.event.history_boundary.anchor] = true;
+			});
+		assert(anchors.length > 0);
+
+		enum absent = "absent-test-boundary";
+		assert(absent !in anchors);
+		anchors[absent] = true;
+		foreach (anchor, _; anchors)
+		{
+			HistoryBoundary expectedBoundary, boundary;
+			bool expectedOpens, opens;
+			size_t expectedSeq, seq;
+			auto expectedFound = resolveLoadedBoundaryByParse(history, anchor, expectedBoundary,
+				expectedOpens, expectedSeq);
+			auto found = resolveLoadedBoundary(history, anchor, boundary, opens, seq);
+			assert(tuple(found, boundary, opens, seq) == tuple(expectedFound, expectedBoundary, expectedOpens, expectedSeq),
+				anchor);
+		}
 	}
 
 	static string[] codexNativeTurnsFrom(ref HistoryStore history, size_t fromSeq)
@@ -3163,6 +3227,8 @@ unittest
 		task.history.completeDriverLoad(task.history.beginDriverLoad(), move(loaded), mode);
 	}
 	loadHistory();
+	assert(assertHistoryScanCandidatesMatchParse(task.history).boundaries == 4);
+	TaskMutationService.assertLoadedBoundaryLookupMatchesParse(task.history);
 
 	HistoryBoundary boundary;
 	bool opensConversation;
@@ -3173,6 +3239,8 @@ unittest
 	assert(TaskMutationService.codexNativeTurnsFrom(task.history, matchedSeq) == ["t1", "t2"]);
 	task.history.appendLive(Data(toJson(TaskEventEnvelope(tid, 0, JSONFragment(
 		`{"type":"turn/stop","history_boundary":{"anchor":"through:t3","kind":"agent_turn"}}`))).representation), null);
+	assert(assertHistoryScanCandidatesMatchParse(task.history).boundaries == 5);
+	TaskMutationService.assertLoadedBoundaryLookupMatchesParse(task.history);
 	assert(TaskMutationService.codexNativeTurnsFrom(task.history, matchedSeq) == ["t1", "t2", "t3"]);
 	assert(TaskMutationService.resolveLoadedBoundary(task.history, "before:t2", boundary,
 		opensConversation, matchedSeq));
@@ -6560,6 +6628,8 @@ unittest
 
 	string scopeFor(ref HistoryStore store)
 	{
+		assert(assertHistoryScanCandidatesMatchParse(store).boundaries == 3);
+		TaskMutationService.assertLoadedBoundaryLookupMatchesParse(store);
 		HistoryBoundary boundary;
 		bool opens;
 		size_t seq;
@@ -6729,6 +6799,8 @@ version (unittest) private void testCopilotStandaloneOverlap(bool suppressedRoot
 	test.connection.respond(read, page);
 	drainNextTicksAndDueTimers();
 	assert(loaded && task.history.isLoaded);
+	assert(assertHistoryScanCandidatesMatchParse(task.history).boundaries > 0);
+	TaskMutationService.assertLoadedBoundaryLookupMatchesParse(task.history);
 
 	size_t corrections, notices, unknown, suppressedNotices;
 	foreach (seq; 0 .. task.history.length)

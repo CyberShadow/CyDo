@@ -1501,6 +1501,32 @@ class HistoryEventPipeline
 		bool userBefore;
 		foreach (i, ref const(Data) entry; history)
 		{
+			auto facts = history.factsAt(i);
+			if (!facts.mayCarryHistoryBoundary)
+				continue;
+			TaskEnvelope!HistoryBoundaryEvent view;
+			entry.enter((scope const(ubyte)[] bytes) {
+				view = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+			});
+			auto event = view.event;
+			if (event.history_boundary.anchor.length > 0)
+			{
+				auto line = history.sourceLineAt(i);
+				snapshot.boundaries ~= HistorySnapshotBoundary(event.history_boundary,
+					!userBefore, firstByLastLine.get(line, line), line);
+			}
+			userBefore |= facts.isConversationUser;
+		}
+	}
+
+	version (unittest)
+	private static HistorySnapshotBoundary[] collectSnapshotBoundariesByParse(ref HistoryStore history,
+		const int[int] firstByLastLine)
+	{
+		HistorySnapshotBoundary[] boundaries;
+		bool userBefore;
+		foreach (i, ref const(Data) entry; history)
+		{
 			TaskEnvelope!HistoryBoundaryEvent view;
 			entry.enter((scope const(ubyte)[] bytes) {
 				view = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
@@ -1511,11 +1537,19 @@ class HistoryEventPipeline
 			if (event.history_boundary.anchor.length > 0)
 			{
 				auto line = history.sourceLineAt(i);
-				snapshot.boundaries ~= HistorySnapshotBoundary(event.history_boundary,
+				boundaries ~= HistorySnapshotBoundary(event.history_boundary,
 					!userBefore, firstByLastLine.get(line, line), line);
 			}
 			userBefore = userBefore || event.isConversationUser;
 		}
+		return boundaries;
+	}
+
+	version (unittest)
+	private static void assertSnapshotBoundariesMatchParse(const ref HistorySnapshot snapshot,
+		ref HistoryStore history, const int[int] firstByLastLine)
+	{
+		assert(snapshot.boundaries == collectSnapshotBoundariesByParse(history, firstByLastLine));
 	}
 
 	private static string claudeBoundaryField(PersistedHistoryBoundaryKind kind)
@@ -7310,6 +7344,83 @@ unittest
 	assert(snapshot.content == content && snapshot.boundaries.length == 0);
 }
 
+version (unittest)
+package(cydo) struct HistoryScanCandidateCounts
+{
+	size_t boundaries;
+	size_t conversationUsers;
+}
+
+version (unittest)
+package(cydo) HistoryScanCandidateCounts assertHistoryScanCandidatesMatchParse(ref HistoryStore history)
+{
+	HistoryScanCandidateCounts counts;
+	foreach (seq, ref const(Data) entry; history)
+	{
+		auto view = HistoryEventPipeline.readHistoryEnvelope(entry);
+		const facts = history.factsAt(seq);
+		if (view.isUnconfirmed)
+		{
+			assert(!facts.isConversationUser, format!"seq %s: an unconfirmed row cannot be a conversation user"(seq));
+			continue;
+		}
+		auto event = translatedEventAs!HistoryBoundaryEvent(view.event);
+		assert(facts.isConversationUser == event.isConversationUser,
+			format!"seq %s: conversation-user facts disagree with the event"(seq));
+		counts.conversationUsers += event.isConversationUser;
+		if (event.history_boundary.anchor.length > 0)
+		{
+			assert(facts.mayCarryHistoryBoundary,
+				format!"seq %s: a populated boundary must be eligible for a boundary scan"(seq));
+			counts.boundaries++;
+		}
+	}
+	return counts;
+}
+
+@("Claude rewind capture snapshot boundaries match a full parse")
+unittest
+{
+	import cydo.foundation.text.jsonl : jsonlRows;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum session = "c52ee7be-ca44-4591-927e-25814c861168";
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), session, null);
+	auto task = TaskData(1, "local", "/tmp");
+	task.agentSessionId = session;
+	task.agentName = "claude";
+	HistorySnapshot snapshot;
+	snapshot.content = completeJsonlPrefix(import("claude-virtual/rewind-repeat.jsonl"));
+	task.history.configureDriver("claude");
+	task.history.reset(Watermark.atBytes(snapshot.content.length));
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task,
+		injectAgentNameIntoSessionInit: (string event, string) => event,
+		normalizeKnownSystemMessageMeta: (string event, int) => event));
+	assert(pipeline.loadFileHistory(task.tid, &task, TaskHistoryResolution.noSession(),
+		false, null, &snapshot, access));
+
+	// Replay eligible rows to recover the native message spans independently
+	// of the snapshot's boundary list.
+	int[int] firstByLastLine;
+	auto replay = agent.createHistoryReplay((int first, int last) {
+		firstByLastLine[last] = first;
+	}, (string) {});
+	int lineNum;
+	foreach (row; snapshot.content.jsonlRows)
+	{
+		++lineNum;
+		if (replayHistoryRowEligible(row, (lineNum in snapshot.ineligible) !is null, false))
+			replay.translateHistoryLine(row, lineNum);
+	}
+	replay.finishHistoryReplay();
+
+	assert(firstByLastLine.length > 0);
+	assert(assertHistoryScanCandidatesMatchParse(task.history).boundaries == 4);
+	HistoryEventPipeline.assertSnapshotBoundariesMatchParse(snapshot, task.history, firstByLastLine);
+}
+
 @("Claude ambiguity marks live prompts with and without a published boundary")
 unittest
 {
@@ -7325,6 +7436,7 @@ unittest
 	enum staleEvent = `{"type":"item/started","item_type":"user_message","item_id":"fifth","uuid":"shared","native_uuid_ambiguous":true}`;
 	foreach (event; [publishedEvent, matchedEvent, unmatchedEvent, uniqueEvent, staleEvent])
 		task.history.appendLive(Data(toJson(TaskEventEnvelope(1, 123, JSONFragment(event))).representation), null);
+	assert(assertHistoryScanCandidatesMatchParse(task.history).conversationUsers == 5);
 	string[] replacements;
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int) => &task,

@@ -111,6 +111,7 @@ version (unittest)
 	import cydo.foundation.json : jsonParse;
 	import cydo.domain.tasks.model : Watermark, extractEventFromEnvelope;
 	import cydo.workflow.history.operations : HistoryBoundaryEvent;
+	import cydo.workflow.history.pipeline : assertHistoryScanCandidatesMatchParse;
 
 	private enum user = `{"type":"item/started","item_type":"user_message"}`;
 	private enum assistant = `{"type":"item/started","item_type":"text"}`;
@@ -154,6 +155,8 @@ version (unittest)
 
 	private HistoryStore windowTestHistory(string[] events...)
 	{
+		import std.algorithm : count;
+
 		HistoryStore history;
 		history.reset(Watermark.none());
 		foreach (event; events)
@@ -162,6 +165,7 @@ version (unittest)
 			history.appendLive(Data(envelope.representation), null);
 		}
 		assertReplayFactsMatchEvents(history);
+		assert(assertHistoryScanCandidatesMatchParse(history).conversationUsers == events.count!(event => event == user));
 		return history;
 	}
 }
@@ -311,6 +315,7 @@ unittest
 	// A one-event budget puts the cut at the user message. A spurious root
 	// stop would make that message eligible, dropping the still-open tool.
 	assertReplayFactsMatchEvents(history);
+	assert(assertHistoryScanCandidatesMatchParse(history).conversationUsers > 0);
 	assert(selectReplayWindow(history, 1, 0).start == rootStart);
 }
 
@@ -341,6 +346,7 @@ unittest
 	appendLine(`{"type":"tool.execution_start","id":"last-start","data":{"toolCallId":"last"}}`);
 
 	assertReplayFactsMatchEvents(history);
+	assert(assertHistoryScanCandidatesMatchParse(history).conversationUsers > 0);
 	assert(selectReplayWindow(history, 1, 0).start == rootStart);
 }
 
@@ -389,6 +395,7 @@ unittest
 		}
 
 		assertReplayFactsMatchEvents(history);
+		assert(assertHistoryScanCandidatesMatchParse(history).conversationUsers > 0, stream.name);
 		size_t[] starts = [0];
 		foreach (budget; 1 .. history.length)
 			starts ~= selectReplayWindow(history, budget, 0).start;
