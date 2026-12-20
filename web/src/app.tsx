@@ -668,7 +668,8 @@ function AppContent() {
           !active.paused &&
           !active.ending &&
           (active.status === "sleeping" ||
-            (active.alive && active.capabilities?.stop))
+            ((active.alive || active.resourceKind === "copilot_subagent") &&
+              active.capabilities?.stop))
         ) {
           e.preventDefault();
           closeStdin(active.uuid);

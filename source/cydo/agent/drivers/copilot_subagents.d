@@ -9,10 +9,11 @@ import cydo.agent.session;
 import cydo.foundation.json : JSONPartial, toJson;
 import cydo.protocol : ContentBlock, TranslatedEvent;
 import cydo.runtime.launch.types : MemoryKill;
+import std.exception : enforce;
 import std.logger : warningf;
 import std.typecons : Nullable;
 
-package final class CopilotSubagentRuns : NativeRunHost
+package final class CopilotSubagentRuns : NativeResourceEndHost
 {
 	private static struct ListParams { string sessionId; }
 
@@ -161,7 +162,32 @@ package final class CopilotSubagentRuns : NativeRunHost
 
 	Promise!void interruptThread(string id)
 	{
-		assert(false, "Copilot subagent interruption is unavailable");
+		assert(view(id).running);
+		return cancel(id);
+	}
+
+	Promise!void endResource(string id)
+	{
+		const current = view(id);
+		assert(current.acceptsInput && !current.running);
+		return cancel(id);
+	}
+
+	private Promise!void cancel(string id)
+	{
+		static struct Params { string sessionId; string id; }
+		@JSONPartial static struct Result { bool cancelled; string error; }
+		return request("session.tasks.cancel", toJson(Params(ownerId, id)))
+			.then((JsonRpcResponse response) {
+				refresh();
+				if (response.isError)
+					throw new JsonRpcException(response.error.get);
+				const result = response.result.deserializeTo!Result();
+				enforce(result.cancelled, result.error.length ? result.error : "Copilot declined to cancel the subagent");
+			}, (Exception error) {
+				refresh();
+				throw error;
+			});
 	}
 }
 
@@ -352,4 +378,38 @@ unittest // A change during a list request coalesces into one follow-up.
 	host.hostGone();
 	assert(seen[$ - 1] == NativeRunView(outcome: NativeRunOutcome.failed, hostGone: true));
 	watch.cancel();
+}
+
+unittest // A declined native cancellation rejects with the runtime's reason.
+{
+	import cydo.foundation.json : jsonParse;
+	import cydo.foundation.testing : drainNextTicks;
+
+	string[] methods;
+	Promise!JsonRpcResponse[] requests;
+	auto host = new CopilotSubagentRuns("owner", (string method, string params) {
+		methods ~= method;
+		if (method == "session.tasks.cancel")
+			assert(params == `{"sessionId":"owner","id":"child"}`);
+		auto next = new Promise!JsonRpcResponse;
+		requests ~= next;
+		return next;
+	});
+	void respond(string payload)
+	{
+		auto response = JsonRpcResponse.init;
+		response.result = jsonParse!(typeof(response.result))(payload);
+		requests[$ - 1].fulfill(response);
+		drainNextTicks();
+	}
+
+	host.refresh();
+	respond(`{"tasks":[{"type":"agent","id":"child","status":"running"}]}`);
+	string error;
+	host.interruptThread("child").except((Exception failure) { error = failure.msg; }).ignoreResult();
+	respond(`{"cancelled":false,"error":"child is no longer cancellable"}`);
+	assert(error == "child is no longer cancellable");
+	assert(methods == ["session.tasks.list", "session.tasks.cancel", "session.tasks.list"]);
+	host.hostGone();
+	respond(`{"tasks":[]}`);
 }

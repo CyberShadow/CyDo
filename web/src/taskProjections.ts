@@ -405,6 +405,8 @@ export function sessionChrome(task: TaskState) {
     canManage: !!task.capabilities?.manage,
     canResume: !!task.capabilities?.resume,
     canStop: !!task.capabilities?.stop,
+    virtualStop:
+      task.resourceKind === "copilot_subagent" && !!task.capabilities?.stop,
     hasConditionWait: task.conditionWait !== undefined,
     hasStatusFile: task.statusFile != null,
     createdAt: task.createdAt,

@@ -170,7 +170,7 @@ unittest
 			}
 }
 
-@("Copilot subagent history exposes management only")
+@("Copilot subagent controls follow the owner and its native run view")
 unittest
 {
 	import cydo.agent.drivers.copilot : CopilotAgent;
@@ -188,6 +188,40 @@ unittest
 	{
 		task.resourceNativeRun = NativeRunView(running: running, acceptsInput: acceptsInput);
 		assert(taskCapabilities(task, copilot, ownerAlive, routeAttached, routeInputOpen)
-			== TaskCapabilities(manage: true));
+			== TaskCapabilities(manage: true,
+				interrupt: ownerAlive && routeAttached && running,
+				stop: ownerAlive && routeAttached && acceptsInput && !running));
+	}
+}
+
+@("Only Copilot virtual tasks expose End")
+unittest
+{
+	import cydo.agent.drivers.agy : AgyAgent;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.codex : CodexAgent;
+	import cydo.agent.drivers.opencode : OpencodeAgent;
+	import cydo.protocol : TaskResourceKind;
+
+	auto claude = new ClaudeCodeAgent;
+	Agent[TaskResourceKind] drivers = [
+		TaskResourceKind.claude_subagent: cast(Agent) claude,
+		TaskResourceKind.claude_pre_undo: claude,
+		TaskResourceKind.agy_subagent: new AgyAgent,
+		TaskResourceKind.codex_thread: new CodexAgent,
+		TaskResourceKind.opencode_session: new OpencodeAgent,
+	];
+	TaskData task;
+	task.status = TaskStatus.completed;
+	foreach (kind, agent; drivers)
+	foreach (running; [false, true])
+	foreach (acceptsInput; [false, true])
+	foreach (ownerAlive; [false, true])
+	foreach (routeAttached; [false, true])
+	foreach (routeInputOpen; [false, true])
+	{
+		task.resource = TaskResource(kind);
+		task.resourceNativeRun = NativeRunView(running: running, acceptsInput: acceptsInput);
+		assert(!taskCapabilities(task, agent, ownerAlive, routeAttached, routeInputOpen).stop);
 	}
 }

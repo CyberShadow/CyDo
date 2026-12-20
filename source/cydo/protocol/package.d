@@ -1761,6 +1761,7 @@ enum WsRequestType : string
 	@WireSemantics("Clears pause, reschedules sleeping WaitUntil checks, resumes interrupted recovery when applicable, and releases held output before the held ending and exit callbacks.")
 	@WireSemantics("For pause and unpause, an unchanged state is silent and a refusal sends error. A state change publishes task_updated for the task and its virtual resources and schedules history_operations updates for their active subscribers.")
 	unpause = "unpause",
+	@WireSemantics("Interrupt of a running Copilot subagent cancels that subagent permanently.")
 	interrupt = "interrupt",
 	@WireSemantics("A successful withdrawal sends user_message/consumed with consumed_as cancelled and the submission correlation_id. A refusal sends a directed error with operation unsend_message and the same correlation_id. Task reload or deletion cancels a withdrawal tied to the previous history.")
 	unsend_message = "unsend_message",
@@ -1769,6 +1770,7 @@ enum WsRequestType : string
 	@WireSemantics("For Codex, Compact leaves any task-mode reminder pending for steering into the next turn started by another submission.")
 	compact_task = "compact_task",
 	@WireSemantics("End cancels queued user wakes from Resume and returns queued outbox items. Plain End allows a claimed turn to reach its result before closing.")
+	@WireSemantics("End on an idle Copilot subagent cancels that subagent permanently without closing the owner session.")
 	close_stdin = "close_stdin",
 	@WireSemantics("Kill remains available on a task with its own pause flag set. It clears pause, then kills or settles the session when there is one. A failed thaw sends error and leaves the task paused.")
 	@WireSemantics("Task-scope Kill can cancel a pending user wake from the current subtree-Kill generation when there is no process to signal. Cancelling only a wake preserves the task status and prior session exit classification.")

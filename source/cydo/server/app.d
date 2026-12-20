@@ -1613,7 +1613,7 @@ class App
 			case WsRequestType.unsend_message:    sessionSteering.unsendMessage(ws, json); break;
 			case WsRequestType.background_tool_call: handleBackgroundToolCallMsg(ws, json); break;
 			case WsRequestType.compact_task:      sessionSteering.compactTask(ws, json); break;
-			case WsRequestType.close_stdin:       sessionSteering.closeStdin(json); break;
+			case WsRequestType.close_stdin:       sessionSteering.closeStdin(json, ws); break;
 			case WsRequestType.kill:              sessionSteering.killTask(ws, json); break;
 			case WsRequestType.dismiss_attention: handleDismissAttention(json); break;
 			case WsRequestType.fork_task:         handleForkTaskMsg(ws, json); break;

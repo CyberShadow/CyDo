@@ -29,7 +29,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind, systemMes
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher;
 import cydo.server.task_resume : resumeBrowserTask;
 import cydo.protocol : CydoMeta, CompactOperation, CompactionMechanism, ContentBlock, DeniedCall, ErrorMessage, ErrorOperation,
-	KillScope, RetryCommandInput, TaskStatus, TranslatedEvent,
+	KillScope, RetryCommandInput, TaskResourceKind, TaskStatus, TranslatedEvent,
 	UserMessageConsumedEvent, WsMessage, WsRequestType;
 import cydo.runtime.config : CydoConfig;
 import cydo.server.runtime_state : RuntimeState;
@@ -311,12 +311,19 @@ final class SessionSteering
 		host.pumpWorkflow(tid);
 	}
 
-	void closeStdin(WsMessage json)
+	void closeStdin(WsMessage json, Client ws = Client.init)
 	{
 		auto tid = json.tid;
-		if (tid < 0 || host.getTask(tid) is null)
+		auto task = tid >= 0 ? host.getTask(tid) : null;
+		if (task is null)
 			return;
-		host.taskSessionRunner().requestTaskEnd(tid);
+		auto runner = host.taskSessionRunner();
+		if (task.resource.kind == TaskResourceKind.copilot_subagent)
+			runner.endResource(tid).then(() {}, (Exception error) {
+				host.sendTo(ws, Data(toJson(ErrorMessage("error", error.msg, tid)).representation));
+			}).ignoreResult();
+		else
+			runner.requestTaskEnd(tid);
 	}
 
 	void killTask(Client ws, WsMessage json)

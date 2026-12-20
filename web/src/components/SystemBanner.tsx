@@ -80,6 +80,7 @@ interface Props {
   endRequested?: boolean;
   alive?: boolean;
   sleeping?: boolean;
+  virtualStop?: boolean;
   canKill?: boolean;
   killScope?: string;
   compact?: CompactOperation;
@@ -151,6 +152,7 @@ export const SystemBanner = memo(function SystemBanner({
   endRequested,
   alive,
   sleeping,
+  virtualStop,
   canKill,
   killScope,
   compact,
@@ -437,7 +439,7 @@ export const SystemBanner = memo(function SystemBanner({
       ) : (
         <>
           {pause && <span class="task-bar-desktop">{pause}</span>}
-          {(alive || sleeping) && !ending && onCloseStdin && (
+          {(alive || sleeping || virtualStop) && !ending && onCloseStdin && (
             <button
               class="btn-banner-end"
               onClick={onCloseStdin}

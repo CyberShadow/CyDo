@@ -272,7 +272,9 @@ class CopilotAgent : DriverServedHistoryAgent
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.copilot_subagent)
-			return TaskCapabilities(manage: true);
+			return TaskCapabilities(manage: true,
+				interrupt: state.ownerAlive && state.routeAttached && state.resourceRunning,
+				stop: state.ownerAlive && state.routeAttached && state.resourceAcceptsInput && !state.resourceRunning);
 		assert(kind == TaskResourceKind.whole_session);
 		auto caps = wholeSessionCapabilities;
 		caps.mcp_status = state.ownerAlive;

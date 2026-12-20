@@ -920,6 +920,7 @@ function SessionViewInner({
         theme={theme}
         onToggleTheme={onToggleTheme}
         onKill={handleKill}
+        virtualStop={task.virtualStop}
         onCloseStdin={
           // The server clears stop capability while paused. Keep End visible
           // to hold Pause in place. Until the backend reports per-action

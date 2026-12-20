@@ -138,7 +138,8 @@ struct ResourceLiveState
 	bool routeAttached;
 	/// The current route and its live owner both accept input. Gate virtual
 	/// send and draft on this bit. Drivers choose whether to gate respond.
-	/// Virtual kinds cannot stop, resume, configure or ask a target.
+	/// Copilot subagents can stop through the owner. Virtual kinds cannot
+	/// resume, configure or ask a target.
 	bool routeInputOpen;
 	bool resourceAcceptsInput;
 }

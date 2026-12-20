@@ -1985,6 +1985,16 @@ class TaskSessionRunner
 		return runHosts_[ownerTid(*task, host_.getTask)].host.interruptThread(task.resource.id);
 	}
 
+	Promise!void endResource(int tid)
+	{
+		import cydo.agent.session : NativeResourceEndHost;
+		auto task = requireTask(tid, "Native resource End requires a child task");
+		assert(task.resource.kind == TaskResourceKind.copilot_subagent);
+		auto host = cast(NativeResourceEndHost) runHosts_[ownerTid(*task, host_.getTask)].host;
+		assert(host !is null);
+		return host.endResource(task.resource.id);
+	}
+
 	private void releaseSessionResources(int owner)
 	{
 		bool shuttingDown = host_.shuttingDown();

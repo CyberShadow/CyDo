@@ -633,3 +633,8 @@ interface NativeRunHost
 	NativeRunWatch watch(string threadId, void delegate(NativeRunView) push);
 	Promise!void interruptThread(string threadId);
 }
+
+interface NativeResourceEndHost : NativeRunHost
+{
+	Promise!void endResource(string id);
+}
