@@ -32,7 +32,9 @@ import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeH
 /// the backend process environment when the sandbox did not override it.
 string effectiveEnvValue(const string[string] env, string key, string fallback = "")
 {
-	if (auto value = key in env)
+	import cydo.foundation.platform.process : processEnvironmentKey;
+
+	if (auto value = processEnvironmentKey(env, key) in env)
 		return *value;
 	return environment.get(key, fallback);
 }
@@ -465,8 +467,9 @@ ProcessLaunch materializeProcessLaunch(ResolvedSandbox sandbox,
 	launch.prefixTempDir = prefixTempDir;
 
 	materializeNativeHistoryProfile(launch.sandbox, rule, profile);
-	launch.executablePath = resolveExecutablePath(executable, launch.sandbox.env);
 	launch.core = childSpec(launch.sandbox, workDir);
+	version (Windows) launch.executablePath = resolveExecutablePath(executable, launch.core);
+	else launch.executablePath = resolveExecutablePath(executable, launch.sandbox.env);
 	launch.recipe = prepareLinuxRecipe(launch.sandbox,
 		prefixTempDir.length ? prefixTempDir : tempDir());
 	launch.prepared = true;

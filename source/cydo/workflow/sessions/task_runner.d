@@ -3291,9 +3291,11 @@ public:
 		sandbox.sharedTmpPath = host_.resolveSharedTmpPath(td.tid);
 		auto taskTmpPath = launchSandbox.taskTmpHostPath(sandbox.sharedTmpPath, td.tid);
 		mkdirRecurse(taskTmpPath);
+		import cydo.foundation.platform.process : setProcessEnvironment;
+
 		sandbox.env = sandbox.env.dup;
-		sandbox.env["TMPDIR"] = launchSandbox.taskTmpAgentPath(
-			sandbox.sharedTmpPath, td.tid, sandbox.isolate_filesystem);
+		setProcessEnvironment(sandbox.env, "TMPDIR", launchSandbox.taskTmpAgentPath(
+			sandbox.sharedTmpPath, td.tid, sandbox.isolate_filesystem));
 		launch.sessionConfig.tasksDir = tasksRoot;
 		return launch;
 	}

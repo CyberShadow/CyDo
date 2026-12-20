@@ -630,6 +630,18 @@ private void applyPostLoadFixups(ref CydoConfig config)
 {
 	ensureDefaultWorkspace(config);
 	normalizeWorkspacePaths(config);
+	version (Windows)
+	{
+		import cydo.foundation.platform.process : validateProcessEnvironment;
+		import std.format : format;
+
+		validateProcessEnvironment(config.sandbox.env, "sandbox.env");
+		foreach (name, ref agent; config.agents)
+			validateProcessEnvironment(agent.sandbox.env, format("agents['%s'].sandbox.env", name));
+		foreach (ref workspace; config.workspaces)
+			validateProcessEnvironment(workspace.sandbox.env,
+				format("workspaces['%s'].sandbox.env", workspace.name));
+	}
 }
 
 private void ensureDefaultWorkspace(ref CydoConfig config)

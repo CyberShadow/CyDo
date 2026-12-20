@@ -6,6 +6,8 @@ import std.exception : enforce;
 import std.path : buildPath, isAbsolute;
 import std.process : environment;
 
+import cydo.foundation.platform.process : processEnvironmentKey, processEnvironmentSnapshot;
+
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
 	ResolvedSandbox;
 
@@ -23,13 +25,13 @@ string isolatedChildHomeBaseline()
 ChildEnvValue effectiveChildEnvValue(
 	const ref ResolvedSandbox sandbox, string name)
 {
-	if (auto value = name in sandbox.env)
+	if (auto value = processEnvironmentKey(sandbox.env, name) in sandbox.env)
 		return ChildEnvValue(true, *value);
 
 	if (!sandbox.isolate_environment)
 	{
-		auto backendEnv = environment.toAA();
-		if (auto value = name in backendEnv)
+		auto backendEnv = processEnvironmentSnapshot();
+		if (auto value = processEnvironmentKey(backendEnv, name) in backendEnv)
 			return ChildEnvValue(true, *value);
 		return ChildEnvValue(false, "");
 	}

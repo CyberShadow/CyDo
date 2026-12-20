@@ -33,19 +33,122 @@ struct MemoryKill
 	ulong oomKills;
 }
 
+version (Windows)
+{
+	import core.sys.windows.windef : BOOL, TRUE;
+	import core.sys.windows.winnls : CSTR_EQUAL;
+
+	private extern (Windows) int CompareStringOrdinal(const(wchar)*, int, const(wchar)*, int, BOOL)
+		nothrow @nogc;
+
+	package(cydo) int compareEnvironmentKeys(wstring left, wstring right) @trusted nothrow
+	{
+		if (!left.length || !right.length)
+			return cast(int) (left.length != 0) - cast(int) (right.length != 0);
+		auto order = CompareStringOrdinal(left.ptr, cast(int) left.length, right.ptr, cast(int) right.length, TRUE);
+		assert(order != 0, "CompareStringOrdinal failed");
+		return order - CSTR_EQUAL;
+	}
+
+	void validateProcessEnvironment(const string[string] source,
+		string context = "Process environment") @safe
+	{
+		import std.algorithm : map, sort;
+		import std.array : array;
+		import std.exception : enforce;
+		import std.utf : toUTF16, toUTF8;
+
+		auto names = source.keys.map!(name => name.toUTF16).array;
+		names.sort!((left, right) => compareEnvironmentKeys(left, right) < 0);
+		foreach (index; 1 .. names.length)
+			enforce(compareEnvironmentKeys(names[index - 1], names[index]) != 0,
+				context ~ " contains duplicate environment key " ~ names[index].toUTF8
+				~ " (Windows environment keys are case-insensitive)");
+	}
+}
+
+/// Find the stored spelling of a name in an environment map.
+string processEnvironmentKey(const string[string] env, string name) @safe
+{
+	version (Windows)
+	{
+		import std.utf : toUTF16;
+
+		if (name !in env)
+		{
+			auto requested = name.toUTF16;
+			foreach (key, value; env)
+				if (compareEnvironmentKeys(key.toUTF16, requested) == 0)
+					return key;
+		}
+	}
+	return name;
+}
+
+void setProcessEnvironment(ref string[string] destination, string name, string value) @safe
+{
+	version (Windows)
+	{
+		auto previous = processEnvironmentKey(destination, name);
+		if (previous != name)
+			destination.remove(previous);
+	}
+	destination[name] = value;
+}
+
+string[string] processEnvironmentSnapshot() @safe
+{
+	version (Windows)
+		return inheritedWindowsEnvironment();
+	else
+	{
+		import std.process : environment;
+
+		return environment.toAA();
+	}
+}
+
+void mergeProcessEnvironment(ref string[string] destination, const string[string] source) @safe
+{
+	version (Windows)
+	{
+		validateProcessEnvironment(source);
+		foreach (key, value; source)
+			setProcessEnvironment(destination, key, value);
+	}
+	else
+		foreach (key, value; source)
+			destination[key] = value;
+}
+
 const(string[string]) nativeProcessEnvironment(ref const ProcessSpec launch) @safe
 {
-	if (launch.baselineEnv.length == 0 && launch.driverEnv.length == 0)
-		return launch.env;
-	string[string] env;
-	foreach (entry; launch.baselineEnv)
-		env[entry.name] = entry.value;
-	foreach (name, value; launch.env)
-		env[name] = value;
-	foreach (entry; launch.driverEnv)
-		env[entry.name] = entry.value;
-	return env;
+	version (Windows)
+	{
+		string[string] env;
+		foreach (entry; launch.baselineEnv)
+			setProcessEnvironment(env, entry.name, entry.value);
+		mergeProcessEnvironment(env, launch.env);
+		foreach (entry; launch.driverEnv)
+			setProcessEnvironment(env, entry.name, entry.value);
+		return env;
+	}
+	else
+	{
+		if (launch.baselineEnv.length == 0 && launch.driverEnv.length == 0)
+			return launch.env;
+		string[string] env;
+		foreach (entry; launch.baselineEnv)
+			env[entry.name] = entry.value;
+		foreach (name, value; launch.env)
+			env[name] = value;
+		foreach (entry; launch.driverEnv)
+			env[entry.name] = entry.value;
+		return env;
+	}
 }
+
+version (Windows) public import cydo.foundation.platform.windows_process;
 
 version (Posix):
 

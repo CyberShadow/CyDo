@@ -2,8 +2,8 @@ module cydo.agent.process;
 
 version (unittest) import cydo.foundation.testing : FixtureExitHandshake, HangGuard, TestDir;
 
-version (unittest) import core.sys.posix.signal : SIGKILL, SIGTERM;
-version (unittest) import core.sys.posix.unistd : close;
+version (Posix) version (unittest) import core.sys.posix.signal : SIGKILL, SIGTERM;
+version (Posix) version (unittest) import core.sys.posix.unistd : close;
 import core.time : Duration, MonoTime, seconds;
 
 import std.exception : assumeWontThrow, enforce;
@@ -15,8 +15,10 @@ import std.process : Pid, Config;
 version (unittest) import std.process : pipe;
 version (unittest) import std.process : killProcess = kill, spawnProcess;
 public import cydo.foundation.platform.process : EnvironmentEntry, ProcessSpec;
-import cydo.foundation.platform.process : closeProcessFd, describeOsProcess, dupPipe, ProcessSignal,
-	prepareProcessStdio, ProcessStream, signalAgentTree, spawnDetached;
+import cydo.foundation.platform.process : ProcessStream;
+import cydo.foundation.platform.process : describeOsProcess;
+version (Posix) import cydo.foundation.platform.process : closeProcessFd, dupPipe, PreparedProcessStdio, ProcessSignal,
+	prepareProcessStdio, signalAgentTree, spawnDetached;
 version (linux) import cydo.foundation.platform.process : bufferedPipeBytes, createReportPipe,
 	inheritReportPipes;
 import std.typecons : Nullable;
@@ -26,11 +28,15 @@ import cydo.runtime.launch.sandbox_renderer : renderWrapper, resolvedProcessSpec
 import cydo.runtime.launch.types : LinuxLaunchRecipe, MemoryKill, ProcessLaunch;
 version (linux) import cydo.runtime.launch.scope_holder : ScopeHolder;
 
+version (Posix) import ae.net.asockets : FileConnection;
+version (Windows) import ae.net.asockets : WindowsPipeConnection, WindowsProcessExitWaiter;
+version (Windows) import core.sys.windows.windef : HANDLE;
+version (Windows) import cydo.foundation.platform.process : WindowsProcess, WindowsProcessStdio, prepareWindowsProcessStdio, spawnWindowsProcess;
 import ae.net.asockets : ConnectionAdapter, ConnectionState, DisconnectType,
-    disconnectable, FileConnection, IConnection, LineBufferedAdapter,
+    disconnectable, IConnection, LineBufferedAdapter,
 	onNextTick, socketManager;
 import ae.sys.data : Data;
-import ae.sys.process : AsyncWaitReservation, asyncWaitPrepared, prepareAsyncWait;
+version (Posix) import ae.sys.process : AsyncWaitReservation, asyncWaitPrepared, prepareAsyncWait;
 version (unittest) import ae.sys.process : pendingAsyncWaits;
 import ae.sys.timing : setTimeout, TimerTask;
 import ae.utils.array : asBytes;
@@ -117,7 +123,8 @@ InteractiveLaunch interactiveLaunch(ref ProcessLaunch launch, string[] argv,
 			return InteractiveLaunch(wrapped);
 		}
 
-	return InteractiveLaunch(core);
+	version (linux) return InteractiveLaunch(core);
+	else return core;
 }
 
 const(string[]) invocationArgv(ref const InteractiveLaunch launch)
@@ -287,7 +294,7 @@ private enum SetupPhase
 	parentEndsClosed, transportBuilt, execStatusReader, bwrapReportReader, spawning,
 }
 
-private int takeFd(ref int fd) nothrow
+version (Posix) private int takeFd(ref int fd) nothrow
 {
 	auto owned = fd;
 	fd = -1;
@@ -577,7 +584,7 @@ package(cydo.agent) struct ReadinessQueue
 
 /// Grace before starting escalation for an RPC child.
 
-private final class AgentInputPipe : FileConnection
+version (Posix) private final class AgentInputPipe : FileConnection
 {
 	this(int fd) { super(fd); }
 
@@ -591,7 +598,18 @@ private final class AgentInputPipe : FileConnection
 	}
 }
 
-private final class AgentReadPipe : FileConnection
+else version (Windows) private final class AgentInputPipe : WindowsPipeConnection
+{
+	this(HANDLE handle) { super(handle); }
+
+	void forceClose(string reason)
+	{
+		if (state.disconnectable)
+			disconnect(reason, DisconnectType.error);
+	}
+}
+
+version (Posix) private final class AgentReadPipe : FileConnection
 {
 	this(int fd) { super(fd); }
 
@@ -624,6 +642,8 @@ private final class AgentReadPipe : FileConnection
 		}
 	}
 }
+
+else version (Windows) private alias AgentReadPipe = WindowsPipeConnection;
 
 /// Suspend read interest below framing and codec ownership.
 private final class AgentReadGate : ConnectionAdapter
@@ -701,7 +721,8 @@ enum ProcessEnding { transportLost, reaped }
 /// Uses FileConnection for the pipes and a framing adapter for message splitting.
 class AgentProcess
 {
-	private Pid pid;
+	version (Posix) private Pid pid;
+	version (Windows) private WindowsProcess nativeChild;
 	private AgentRegistration registration;
 	private bool persistenceReader;
 	version (unittest) private static void delegate(SetupPhase) setupFaultForTest;
@@ -724,7 +745,8 @@ class AgentProcess
 		private int bwrapChild;
 	}
 	// ae can wait on the Pid before dispatching onChildReaped.
-	@property bool canKill() const { return pid.processID >= 0; }
+	version (Posix) @property bool canKill() const { return pid.processID >= 0; }
+	else version (Windows) @property bool canKill() const { return nativeChild.job !is null; }
 	private int exitStatus;
 	private bool stdoutEOF;
 	private bool stderrEOF;
@@ -813,7 +835,7 @@ class AgentProcess
 			this(launch.get!SandboxInitLaunch, noStdin, mode, logName, rawStderr, purpose, traceMessages);
 	}
 
-	this(SandboxInitLaunch launch, bool noStdin = false, FramingMode mode = FramingMode.ndjson, string logName = null,
+	version (Posix) this(SandboxInitLaunch launch, bool noStdin = false, FramingMode mode = FramingMode.ndjson, string logName = null,
 		bool rawStderr = false,
 		ProcessPurpose purpose = ProcessPurpose.agent, bool traceMessages = true)
 	{
@@ -932,35 +954,73 @@ class AgentProcess
 			enforce(!registry.forcedShutdown, "Copilot persistence reader spawn during forced shutdown");
 			persistenceReader = true;
 		}
-		auto reservation = prepareAsyncWait();
-		advanceSetupPhase(phase, SetupPhase.waitPrepared);
-		auto io = prepareProcessStdio(launch);
-
-		int stdinFd = -1, stdoutFd = -1, stderrFd = -1;
-		scope (exit)
-		{
-			if (stdinFd >= 0) closeProcessFd(stdinFd);
-			if (stdoutFd >= 0) closeProcessFd(stdoutFd);
-			if (stderrFd >= 0) closeProcessFd(stderrFd);
-		}
-		if (!noStdin)
-			stdinFd = dupPipe(io.parentStdin.fileno, "stdin");
-		stdoutFd = dupPipe(io.parentStdout.fileno, "stdout");
-		stderrFd = dupPipe(io.parentStderr.fileno, "stderr");
-		advanceSetupPhase(phase, SetupPhase.pipesDuplicated);
-
-		if (!noStdin)
-			io.parentStdin.close();
-		io.parentStdout.close();
-		io.parentStderr.close();
-		advanceSetupPhase(phase, SetupPhase.parentEndsClosed);
-
 		AgentInputPipe stdinConn;
-		scope (failure) if (stdinConn !is null) stdinConn.forceClose("agent setup failed");
-		if (!noStdin)
-			stdinConn = new AgentInputPipe(takeFd(stdinFd));
-		auto stdoutConn = new AgentReadPipe(takeFd(stdoutFd));
-		scope (failure) stdoutConn.disconnect("agent setup failed", DisconnectType.requested);
+		AgentReadPipe stdoutConn, stderrConn;
+		scope (failure)
+		{
+			if (stdinConn !is null)
+				stdinConn.forceClose("agent setup failed");
+			if (stdoutConn !is null)
+				stdoutConn.disconnect("agent setup failed", DisconnectType.requested);
+			if (stderrConn !is null)
+				stderrConn.disconnect("agent setup failed", DisconnectType.requested);
+		}
+		version (Posix)
+		{
+			AsyncWaitReservation reservation;
+			PreparedProcessStdio io;
+		}
+		else version (Windows)
+		{
+			WindowsProcessExitWaiter waiter;
+			WindowsProcessStdio io;
+		}
+		version (Windows)
+			waiter = new WindowsProcessExitWaiter();
+		version (Windows) scope (failure) waiter.cancel();
+		version (Windows)
+			io = prepareWindowsProcessStdio(launch);
+		version (Windows) scope (exit) io.close();
+		version (Posix)
+		{
+			reservation = prepareAsyncWait();
+			advanceSetupPhase(phase, SetupPhase.waitPrepared);
+			io = prepareProcessStdio(launch);
+
+			int stdinFd = -1, stdoutFd = -1, stderrFd = -1;
+			scope (exit)
+			{
+				if (stdinFd >= 0) closeProcessFd(stdinFd);
+				if (stdoutFd >= 0) closeProcessFd(stdoutFd);
+				if (stderrFd >= 0) closeProcessFd(stderrFd);
+			}
+			if (!noStdin)
+				stdinFd = dupPipe(io.parentStdin.fileno, "stdin");
+			stdoutFd = dupPipe(io.parentStdout.fileno, "stdout");
+			stderrFd = dupPipe(io.parentStderr.fileno, "stderr");
+			advanceSetupPhase(phase, SetupPhase.pipesDuplicated);
+
+			if (!noStdin)
+				io.parentStdin.close();
+			io.parentStdout.close();
+			io.parentStderr.close();
+			advanceSetupPhase(phase, SetupPhase.parentEndsClosed);
+
+			if (!noStdin)
+				stdinConn = new AgentInputPipe(takeFd(stdinFd));
+			stdoutConn = new AgentReadPipe(takeFd(stdoutFd));
+
+			auto stderrFdOwned = takeFd(stderrFd);
+			stderrConn = new AgentReadPipe(stderrFdOwned);
+		}
+		else version (Windows)
+		{
+			advanceSetupPhase(phase, SetupPhase.waitPrepared);
+			if (!noStdin)
+				stdinConn = new AgentInputPipe(io.takeParent(0));
+			stdoutConn = new AgentReadPipe(io.takeParent(1));
+			stderrConn = new AgentReadPipe(io.takeParent(2));
+		}
 
 		stdoutGate = new AgentReadGate(stdoutConn);
 		IConnection output = stdoutGate;
@@ -978,9 +1038,6 @@ class AgentProcess
 		else
 			framedConn = new LineBufferedAdapter(output, "\n");
 		stdoutLines = logName.length && traceMessages ? new LoggingAdapter(framedConn, logName) : framedConn;
-
-		auto stderrConn = new AgentReadPipe(takeFd(stderrFd));
-		scope (failure) stderrConn.disconnect("agent setup failed", DisconnectType.requested);
 
 		stderrGate = new AgentReadGate(stderrConn);
 
@@ -1011,62 +1068,78 @@ class AgentProcess
 		};
 
 		advanceSetupPhase(phase, SetupPhase.transportBuilt);
-		FileConnection execStatusConn, bwrapReportConn;
-		scope (failure)
+		version (Posix)
 		{
-			if (bwrapReportConn !is null)
+			FileConnection execStatusConn, bwrapReportConn;
+			scope (failure)
 			{
-				bwrapReportConn.handleDisconnect = null;
-				bwrapReportConn.disconnect("agent setup failed", DisconnectType.requested);
+				if (bwrapReportConn !is null)
+				{
+					bwrapReportConn.handleDisconnect = null;
+					bwrapReportConn.disconnect("agent setup failed", DisconnectType.requested);
+				}
+				if (execStatusConn !is null)
+				{
+					execStatusConn.handleDisconnect = null;
+					execStatusConn.disconnect("agent setup failed", DisconnectType.requested);
+				}
 			}
-			if (execStatusConn !is null)
+			if (execStatusFd >= 0)
 			{
-				execStatusConn.handleDisconnect = null;
-				execStatusConn.disconnect("agent setup failed", DisconnectType.requested);
+				execStatusConn = readExecStatus(takeFd(execStatusFd), executable);
+				advanceSetupPhase(phase, SetupPhase.execStatusReader);
 			}
-		}
-		if (execStatusFd >= 0)
-		{
-			execStatusConn = readExecStatus(takeFd(execStatusFd), executable);
-			advanceSetupPhase(phase, SetupPhase.execStatusReader);
-		}
-		version (linux)
-		if (bwrapInfoFd >= 0)
-		{
-			bwrapReportState = BwrapReportState.pending;
-			bwrapReportConn = readBwrapReport(takeFd(bwrapInfoFd));
-			advanceSetupPhase(phase, SetupPhase.bwrapReportReader);
-		}
+			version (linux)
+			if (bwrapInfoFd >= 0)
+			{
+				bwrapReportState = BwrapReportState.pending;
+				bwrapReportConn = readBwrapReport(takeFd(bwrapInfoFd));
+				advanceSetupPhase(phase, SetupPhase.bwrapReportReader);
+			}
 
-		auto argv = launch.argv;
-		auto env = launch.env;
-		tracef("Spawning agent process: %s", argv);
-		tracef("Environment: %s", env);
-		advanceSetupPhase(phase, SetupPhase.spawning);
-		version (linux)
-			inheritReportPipes(childFds);
-		auto spawned = spawnDetached(launch, io, config);
-		publish(reservation, spawned, label, noStdin);
+			auto argv = launch.argv;
+			auto env = launch.env;
+			tracef("Spawning agent process: %s", argv);
+			tracef("Environment: %s", env);
+			advanceSetupPhase(phase, SetupPhase.spawning);
+			version (linux)
+				inheritReportPipes(childFds);
+			auto spawned = spawnDetached(launch, io, config);
+			publish(reservation, spawned, label, noStdin);
+		}
+		else version (Windows)
+		{
+			advanceSetupPhase(phase, SetupPhase.spawning);
+			nativeChild = spawnWindowsProcess(launch, io);
+			waiter.start(nativeChild.process, &onChildReaped);
+			registerChild(label, nativeChild.pid, noStdin);
+		}
 	}
 
 	/// Everything after a successful spawn: a throw here would orphan the child.
-	private void publish(ref AsyncWaitReservation reservation, Pid spawned, string label, bool noStdin) nothrow
+	version (Posix) private void publish(ref AsyncWaitReservation reservation, Pid spawned, string label, bool noStdin) nothrow
 	{
 		pid = spawned;
 		asyncWaitPrepared(reservation, spawned, &onChildReaped);
+		registerChild(label, spawned.processID, noStdin);
+	}
+
+	private void registerChild(string label, int osPid, bool noStdin) nothrow
+	{
 		if (registry !is null)
 		{
-			registration = AgentRegistration(++registry.nextId, label, pid.processID, MonoTime.currTime);
+			registration = AgentRegistration(++registry.nextId, label, osPid, MonoTime.currTime);
 			if (noStdin)
 				registration.inputClosedAt = registration.spawnedAt;
 			registry.processes[registration.id] = this;
 		}
-		assumeWontThrow(tracef("agent process spawned: %s pid %s", label, spawned.processID));
+		assumeWontThrow(tracef("agent process spawned: %s pid %s", label, osPid));
 	}
 
 	private void onChildReaped(int status)
 	{
 		const wasInputClosed = inputClosed;
+		version (Windows) nativeChild.close();
 		version (linux)
 		if (scopeHolder !is null)
 		{
@@ -1126,7 +1199,7 @@ class AgentProcess
 			duplex.writer.forceClose("child exited");
 	}
 
-	private FileConnection readExecStatus(int fd, string executable)
+	version (Posix) private FileConnection readExecStatus(int fd, string executable)
 	{
 		execStatusSettled = false;
 		int errorNumber;
@@ -1165,7 +1238,7 @@ class AgentProcess
 	}
 
 	version (linux)
-	private FileConnection readBwrapReport(int fd)
+	version (Posix) private FileConnection readBwrapReport(int fd)
 	{
 		string report;
 		auto connection = new FileConnection(fd);
@@ -1308,7 +1381,12 @@ class AgentProcess
 	}
 
 	/// The child's Phobos Pid; negative `processID` once waited on.
-	@property Pid processId() { return pid; }
+	version (Posix) @property Pid processId() { return pid; }
+	@property int osPid() const
+	{
+		version (Posix) return pid.processID;
+		else version (Windows) return nativeChild.pid;
+	}
 
 	package(cydo.agent) @property int registeredPid() const { return registration.pid; }
 
@@ -1436,7 +1514,7 @@ class AgentProcess
 	version (unittest) package(cydo.agent) void delegate(int) beforeSignal;
 	version (unittest) package(cydo.agent) void delegate() beforeInputClose;
 
-	private bool signalTree(ProcessSignal signal, Nullable!int bwrapTarget = Nullable!int.init)
+	version (Posix) private bool signalTree(ProcessSignal signal, Nullable!int bwrapTarget = Nullable!int.init)
 	{
 		return signalAgentTree(pid, signal, bwrapTarget, {
 			if (signal == ProcessSignal.terminate)
@@ -1474,9 +1552,14 @@ class AgentProcess
 				return true;
 		if (!canKill)
 			return false;
-		signalTree(ProcessSignal.kill);
-		infof("signal SIGKILL to %s pid %s",
-			registry is null ? "image filter" : registration.label, pid.processID);
+		version (Posix)
+		{
+			signalTree(ProcessSignal.kill);
+			infof("signal SIGKILL to %s pid %s",
+				registry is null ? "image filter" : registration.label, pid.processID);
+		}
+		else version (Windows)
+			nativeChild.kill();
 		return true;
 	}
 
@@ -1575,12 +1658,17 @@ class AgentProcess
 
 	private void signalTerminateTarget()
 	{
-		Nullable!int bwrapTarget;
-		version (linux)
-			if (bwrapReportState == BwrapReportState.settled)
-				bwrapTarget = bwrapChild;
-		if (signalTree(ProcessSignal.terminate, bwrapTarget) && !bwrapTarget.isNull)
-			infof("signal SIGTERM to %s pid %s", registration.label, bwrapTarget.get);
+		version (Posix)
+		{
+			Nullable!int bwrapTarget;
+			version (linux)
+				if (bwrapReportState == BwrapReportState.settled)
+					bwrapTarget = bwrapChild;
+			if (signalTree(ProcessSignal.terminate, bwrapTarget) && !bwrapTarget.isNull)
+				infof("signal SIGTERM to %s pid %s", registration.label, bwrapTarget.get);
+		}
+		else version (Windows)
+			finishKill();
 	}
 
 	package(cydo.agent) void retire()

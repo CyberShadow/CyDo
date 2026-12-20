@@ -23,7 +23,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 
 	void configureSandbox(ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv)
 	{
-		if ("PATH" !in env)
+		version (Posix) if ("PATH" !in env)
 		{
 			auto inheritedPath = effectiveEnvValue(env, "PATH");
 			if (inheritedPath.length)

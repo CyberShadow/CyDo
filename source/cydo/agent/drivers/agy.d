@@ -2300,11 +2300,14 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 
 		void passthrough(string key)
 		{
-			if (key in env)
-				return;
-			auto val = environment.get(key, "");
-			if (val.length > 0)
-				env[key] = val;
+			version (Posix)
+			{
+				if (key in env)
+					return;
+				auto val = environment.get(key, "");
+				if (val.length > 0)
+					env[key] = val;
+			}
 		}
 
 		passthrough("PATH");
@@ -2319,7 +2322,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 
 		// Mount the D-Bus session bus Unix socket when present so OAuth
 		// keyring authentication works inside isolate_filesystem sandboxes.
-		if (auto dbusAddr = "DBUS_SESSION_BUS_ADDRESS" in env)
+		version (linux) if (auto dbusAddr = "DBUS_SESSION_BUS_ADDRESS" in env)
 		{
 			auto socketPath = parseDbusUnixSocketPath(*dbusAddr);
 			if (socketPath.length > 0 && exists(socketPath))

@@ -13,6 +13,7 @@ import cydo.runtime.config : AgentConfig, CydoConfig, ModelSpec, SandboxConfig, 
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
 import cydo.runtime.launch.sandbox : resolveExecutablePath;
+import cydo.foundation.platform.process : mergeProcessEnvironment;
 import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv, resolveIsolationFlags;
 import cydo.runtime.launch.types : AgentScopeHost, ResolvedSandbox, RuntimeDirBase, TaskIsolationOverrides;
 import cydo.server.config_resolution : loadRuntimeConfig;
@@ -299,10 +300,8 @@ final class RuntimeState
 			// Build merged env: global sandbox.env → per-agent sandbox.env
 			// (per-agent layered on top, matching resolveSandbox launch logic).
 			ResolvedSandbox sandbox;
-			foreach (k, v; config.sandbox.env)
-				sandbox.env[k] = v;
-			foreach (k, v; ac.sandbox.env)
-				sandbox.env[k] = v;
+			mergeProcessEnvironment(sandbox.env, config.sandbox.env);
+			mergeProcessEnvironment(sandbox.env, ac.sandbox.env);
 
 			auto driver = ac.driver.value;  // SetInfo: post-overlay always set
 			auto a = registeredAgent(name);
@@ -323,9 +322,11 @@ final class RuntimeState
 				if (reason is null)
 				{
 					auto executable = a.executableName(sandbox.env);
-					if (resolveExecutablePath(executable, sandbox.env).length)
+					version (Windows) auto resolved = resolveExecutablePath(executable, sandbox.env, reason);
+					else auto resolved = resolveExecutablePath(executable, sandbox.env);
+					if (resolved.length)
 						availability = AgentAvailability.available;
-					else
+					else if (reason is null)
 					{
 						availability = AgentAvailability.not_installed;
 						reason = executable ~ " was not found";

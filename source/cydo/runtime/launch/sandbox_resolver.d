@@ -1,6 +1,8 @@
 module cydo.runtime.launch.sandbox_resolver;
 
-import cydo.foundation.platform.process : EnvironmentEntry;
+import cydo.foundation.platform.process : EnvironmentEntry, mergeProcessEnvironment,
+	processEnvironmentKey, processEnvironmentSnapshot;
+version (Windows) import cydo.foundation.platform.process : validateProcessEnvironment;
 import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature;
 
 version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
@@ -13,7 +15,6 @@ import std.file : exists, getAttributes, isFile, isSymlink, mkdirRecurse;
 import std.format : format;
 import std.logger : warningf;
 import std.path : buildNormalizedPath, buildPath, dirName, expandTilde, isAbsolute, pathSplitter, relativePath;
-import std.process : environment;
 import std.stdio : File;
 import std.typecons : Tuple;
 import cydo.foundation.platform.path : existingPathAttributes;
@@ -88,9 +89,9 @@ ResolvedSandbox resolveSandbox(const SandboxConfig global, const SandboxConfig a
 			SandboxPathOriginKind.taskReadOnly, "task", "task read-only"));
 
 	// Merge env: global, then per-agent, then workspace overrides
-	mergeEnv(result.env, global.env);
-	mergeEnv(result.env, agentTypeConfig.env);
-	mergeEnv(result.env, workspace.env);
+	mergeProcessEnvironment(result.env, global.env);
+	mergeProcessEnvironment(result.env, agentTypeConfig.env);
+	mergeProcessEnvironment(result.env, workspace.env);
 
 	// Agent requirements run after declarations and task read-only processing.
 	// Agent sandbox setup sees the merged config env so binary/path resolution
@@ -100,7 +101,7 @@ ResolvedSandbox resolveSandbox(const SandboxConfig global, const SandboxConfig a
 	// through NativeHistoryRule.homeSupportRequirements.
 	agent.configureSandbox(result.paths, result.env, result.driverEnv);
 	foreach (entry; result.driverEnv)
-		result.env.remove(entry.name);
+		result.env.remove(processEnvironmentKey(result.env, entry.name));
 	requireCydoBinary(result.paths);
 
 	renderResolvedEnv(result.env, preparedEnv);
@@ -137,8 +138,8 @@ ResolvedSandbox resolveSandboxForDiscovery(const SandboxConfig global, const San
 		SandboxPathOriginKind.discoveryReadOnly, "discovery", "terminal read-only"));
 
 	// Merge env: global, then workspace overrides
-	mergeEnv(result.env, global.env);
-	mergeEnv(result.env, workspace.env);
+	mergeProcessEnvironment(result.env, global.env);
+	mergeProcessEnvironment(result.env, workspace.env);
 	renderResolvedEnv(result.env);
 	resolveIsolationFlags(result, global, workspace);
 
@@ -630,12 +631,20 @@ string[] pathComponents(string path)
 
 package(cydo) void renderResolvedEnv(ref string[string] env, const string[string] prepared = null)
 {
-	auto hostEnv = environment.toAA();
+	auto hostEnv = processEnvironmentSnapshot();
+	version (Windows)
+	{
+		validateProcessEnvironment(env);
+		validateProcessEnvironment(prepared);
+	}
 	string[string] expandedEnv;
 	foreach (k, v; env)
 	{
 		try
-			expandedEnv[k] = k in prepared ? prepared[k] : renderSandboxEnvValue(v, hostEnv);
+			if (auto value = processEnvironmentKey(prepared, k) in prepared)
+				expandedEnv[k] = *value;
+			else
+				expandedEnv[k] = renderSandboxEnvValue(v, hostEnv);
 		catch (Exception e)
 			throw new Exception("sandbox.env." ~ k ~ ": " ~ e.msg, __FILE__, __LINE__, e);
 	}
@@ -754,7 +763,7 @@ private final class SandboxEnvRender : Render
 
 package(cydo) string renderSandboxEnvValue(string raw, const string[string] hostEnv)
 {
-	auto home = hostEnv.get("HOME", "");
+	auto home = hostEnv.get(processEnvironmentKey(hostEnv, "HOME"), "");
 	if (!raw.canFind("{{"))
 		return expandAllTildes(raw, home);
 
@@ -771,15 +780,6 @@ package(cydo) string renderSandboxEnvValue(string raw, const string[string] host
 
 	auto renderer = createTemplateRenderer!SandboxEnvRender(loadTemplate(raw), TemplateHelpers.fileReading, home);
 	return renderer.render(UniNode(data));
-}
-
-/// Merge source env into destination (source wins on conflicts).
-void mergeEnv(ref string[string] dest, const(string[string]) source)
-{
-	if (source is null)
-		return;
-	foreach (k, v; source)
-		dest[k] = v;
 }
 
 unittest // Sandbox environment templates expose numeric helpers.

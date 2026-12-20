@@ -68,7 +68,7 @@ final class PiAgent : Agent
 			origin = SandboxPathOrigin(SandboxPathOriginKind.agentRequirement, "pi", "Pi Node.js runtime");
 			foreach (path; executableMountPaths(node))
 				paths.requireReadVisible(path, origin);
-			env["PATH"] = dirName(node) ~ ":" ~ effectiveEnvValue(env, "PATH", "/usr/bin:/bin");
+			version (Posix) env["PATH"] = dirName(node) ~ ":" ~ effectiveEnvValue(env, "PATH", "/usr/bin:/bin");
 		}
 	}
 	@property string gitName() { return "Pi"; }

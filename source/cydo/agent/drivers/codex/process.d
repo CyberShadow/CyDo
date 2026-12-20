@@ -1142,7 +1142,7 @@ unittest
 	server.onShutdown_ = {
 		if (guard.fired())
 			return;
-		pid = server.process.processId.processID;
+		pid = server.process.osPid;
 		order ~= "evicted";
 		aliveAtEviction = kill(pid, 0) == 0;
 		onNextTick(socketManager, {

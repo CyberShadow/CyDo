@@ -214,11 +214,14 @@ class CopilotAgent : DriverServedHistoryAgent
 		// Pass through Copilot-required env vars so they survive --clearenv
 		void passthrough(string key)
 		{
-			if (key in env)
-				return;
-			auto val = environment.get(key, "");
-			if (val.length > 0)
-				env[key] = val;
+			version (Posix)
+			{
+				if (key in env)
+					return;
+				auto val = environment.get(key, "");
+				if (val.length > 0)
+					env[key] = val;
+			}
 		}
 
 		passthrough("COPILOT_GITHUB_TOKEN");

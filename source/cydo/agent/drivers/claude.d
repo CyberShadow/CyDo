@@ -82,7 +82,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 				SandboxPathOrigin(SandboxPathOriginKind.agentRequirement, "claude",
 					"Claude executable"));
 
-		if ("PATH" !in env)
+		version (Posix) if ("PATH" !in env)
 		{
 			auto hostPath = effectiveEnvValue(env, "PATH", "");
 			if (hostPath.length > 0)
@@ -2968,7 +2968,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 
 	private void recordInitializeRefusal(Exception error)
 	{
-		if (ending_.begun || process.processId.processID < 0)
+		if (ending_.begun || !process.canKill)
 			return;
 		startupFailure_ = "Claude did not register the permission policy hook: " ~ error.msg;
 		beginEnding(EndingCause.startupFailed, startupFailure_);

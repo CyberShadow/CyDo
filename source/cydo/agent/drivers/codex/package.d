@@ -242,11 +242,14 @@ class CodexAgent : DriverServedHistoryAgent
 		// Pass through Codex-required env vars so they survive --clearenv
 		void passthrough(string key)
 		{
-			if (key in env)
-				return;
-			auto val = environment.get(key, "");
-			if (val.length > 0)
-				env[key] = val;
+			version (Posix)
+			{
+				if (key in env)
+					return;
+				auto val = environment.get(key, "");
+				if (val.length > 0)
+					env[key] = val;
+			}
 		}
 
 		passthrough("PATH");

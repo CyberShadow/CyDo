@@ -19,6 +19,7 @@ import cydo.agent.resolver : resolveConfiguredAgent;
 import cydo.runtime.config : CydoConfig, SandboxConfig;
 import cydo.runtime.launch.environment : resolveNativeHistoryProfile;
 import cydo.runtime.launch.sandbox_paths : SandboxPaths;
+import cydo.foundation.platform.process : processEnvironmentKey, processEnvironmentSnapshot;
 import cydo.runtime.launch.sandbox_resolver : expandAllTildes, renderSandboxEnvValue, resolveIsolationFlags, resolveSandbox;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
 	NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
@@ -161,12 +162,13 @@ public:
 		bool[string] keys = ["HOME": true];
 		foreach (agent; agents)
 			keys[agent.nativeHistoryRule.profileEnvName] = true;
-		auto hostEnv = environment.toAA();
+		auto hostEnv = processEnvironmentSnapshot();
 		Value[Key] rendered;
 		void prepare(Scope scope_, string name, const ref SandboxConfig sandbox)
 		{
+			auto env = sandbox.env;
 			foreach (key; keys.keys)
-				if (auto raw = key in sandbox.env)
+				if (auto raw = processEnvironmentKey(env, key) in env)
 				{
 					Value value;
 					value.raw = *raw;
@@ -200,14 +202,17 @@ private:
 	string[string] effectiveValues(const ref CydoConfig config, const ref NativeHistoryConfigLayers layers,
 		const ref ConfiguredNativeHistoryContext context) const
 	{
+		auto workspaceEnv = layers.workspace.env;
+		auto agentEnv = layers.agent.env;
+		auto globalEnv = config.sandbox.env;
 		string[string] result;
 		foreach (key; ["HOME", layers.rule.profileEnvName])
 		{
-			if (auto value = key in layers.workspace.env)
+			if (auto value = processEnvironmentKey(workspaceEnv, key) in workspaceEnv)
 				result[key] = preparedValue(Key(Scope.workspace, context.workspaceName, key), *value);
-			else if (auto value = key in layers.agent.env)
+			else if (auto value = processEnvironmentKey(agentEnv, key) in agentEnv)
 				result[key] = preparedValue(Key(Scope.agent, context.agentName, key), *value);
-			else if (auto value = key in config.sandbox.env)
+			else if (auto value = processEnvironmentKey(globalEnv, key) in globalEnv)
 				result[key] = preparedValue(Key(Scope.global, null, key), *value);
 		}
 		return result;
