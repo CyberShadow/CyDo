@@ -59,6 +59,19 @@ function configure(agentType: AgentType, servers: Record<string, Registration>) 
     );
     return;
   }
+  if (agentType === "copilot") {
+    const mcpServers = Object.fromEntries(
+      Object.entries(servers).map(([name, registration]) => {
+        assert.ok("command" in registration);
+        return [name, { ...registration, type: "local", tools: ["*"] }];
+      }),
+    );
+    writeFileSync(
+      join(process.env.COPILOT_HOME!, "mcp-config.json"),
+      JSON.stringify({ mcpServers }),
+    );
+    return;
+  }
   assert.equal(agentType, "claude");
   writeFileSync(
     join(repo, ".mcp.json"),
@@ -143,12 +156,12 @@ async function start(
   return tid;
 }
 
-// Claude refreshes on session init and Codex refreshes on MCP startup notifications.
+// Claude refreshes on session init. Codex and Copilot have native MCP notifications.
 harnessTest(
   "publishes live MCP status without a request",
   {
-    only: ["claude", "codex"],
-    because: "Claude and Codex publish live status on native startup signals",
+    only: ["claude", "codex", "copilot"],
+    because: "These drivers publish live status on native startup signals",
   },
   async ({ client, agentType }) => {
     installFixture();
@@ -263,12 +276,12 @@ harnessTest(
   },
 );
 
-// Claude exposes the native reconnect error and can reopen a stdio transport.
+// Claude and Copilot can retry a failed stdio transport and expose native errors.
 harnessTest(
   "reconnects a failed MCP server",
   {
-    only: ["claude"],
-    because: "Claude is the first driver to expose MCP reconnect",
+    only: ["claude", "copilot"],
+    because: "Claude and Copilot expose native MCP reconnect",
   },
   async ({ client, agentType }) => {
     installFixture();
@@ -278,7 +291,19 @@ harnessTest(
     const initial = await snapshot(client, tid, failing, "failed");
     const reconnect = { type: "mcp_reconnect", mcp_server: failing } as const;
 
-    assert.equal(await write(client, tid, reconnect), "Connection closed");
+    const error = await write(client, tid, reconnect);
+    if (agentType === "copilot") {
+      const nativeError = initial.servers.find(
+        (server) => server.name === failing,
+      )?.error;
+      assert.ok(nativeError);
+      assert.equal(
+        error,
+        `Request session.mcp.restartServer failed with message: ${nativeError}`,
+      );
+    } else {
+      assert.equal(error, "Connection closed");
+    }
     const refreshed = await snapshot(
       client,
       tid,
@@ -294,23 +319,18 @@ harnessTest(
   },
 );
 
-// Claude stores toggles in its profile per launch directory.
+// Claude persists toggles across resume. Copilot applies them to the live session.
 harnessTest(
   "toggles an MCP server",
   {
-    only: ["claude"],
-    because: "Claude persists MCP toggles in its profile across resume",
+    only: ["claude", "copilot"],
+    because: "Claude and Copilot expose native MCP enable and disable",
   },
   async ({ client, agentType, backend }) => {
     installFixture();
     configure(agentType, { [healthy]: stdio(healthy, "ok").registration });
     const tid = await start(client, agentType);
     const initial = await snapshot(client, tid, healthy, "connected");
-    const profile = join(backend.env.CLAUDE_CONFIG_DIR!, ".claude.json");
-    assert.ok(initial.toggle_persistence?.includes(profile));
-    const disabledServers = () =>
-      JSON.parse(readFileSync(profile, "utf8")).projects?.[repo]
-        ?.disabledMcpServers ?? [];
     const toggle = { type: "mcp_toggle", mcp_server: healthy } as const;
 
     assert.equal(
@@ -324,6 +344,56 @@ harnessTest(
       "disabled",
       initial.observed_at,
     );
+    if (agentType === "copilot") {
+      assert.equal(initial.toggle_persistence, undefined);
+      assert.equal(
+        await write(client, tid, { ...toggle, enabled: true }),
+        undefined,
+      );
+      const enabled = await snapshot(
+        client,
+        tid,
+        healthy,
+        "connected",
+        disabled.observed_at,
+      );
+      // Leave the server disabled when ending to check that resume resets it.
+      assert.equal(
+        await write(client, tid, { ...toggle, enabled: false }),
+        undefined,
+      );
+      const disabledAgain = await snapshot(
+        client,
+        tid,
+        healthy,
+        "disabled",
+        enabled.observed_at,
+      );
+      await endTask(client, tid);
+      await client.waitFor(
+        "ended snapshot",
+        () => client.tasks.get(tid)?.mcpStatus?.live === false,
+      );
+      client.sendMessage(tid, 'Please reply with "mcp-resumed"');
+      await snapshot(
+        client,
+        tid,
+        healthy,
+        "connected",
+        disabledAgain.observed_at,
+      );
+      await expect(
+        assistantText(taskView(client, tid), "mcp-resumed"),
+      ).toBeVisible();
+      await client.waitForTurnIdle(tid);
+      return;
+    }
+
+    const profile = join(backend.env.CLAUDE_CONFIG_DIR!, ".claude.json");
+    assert.ok(initial.toggle_persistence?.includes(profile));
+    const disabledServers = () =>
+      JSON.parse(readFileSync(profile, "utf8")).projects?.[repo]
+        ?.disabledMcpServers ?? [];
     await client.waitFor("Claude saves the disabled server", () =>
       disabledServers().includes(healthy),
     );
@@ -368,12 +438,12 @@ harnessTest(
   },
 );
 
-// Claude exposes both mutation commands and runs CyDo's task tools over MCP.
+// Claude and Copilot expose both mutation commands and run CyDo task tools over MCP.
 harnessTest(
   "refuses MCP actions on CyDo's own server",
   {
-    only: ["claude"],
-    because: "Claude is the first driver to expose both MCP mutations",
+    only: ["claude", "copilot"],
+    because: "Claude and Copilot expose both MCP mutations",
   },
   async ({ client, agentType }) => {
     const tid = await start(client, agentType, "test_create_worktree");

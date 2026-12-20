@@ -129,7 +129,7 @@ unittest
 	assert(taskCapabilities(task, null) == TaskCapabilities(manage: true, configure: true));
 }
 
-@("MCP capabilities require a live Claude whole session")
+@("MCP capabilities require a supported live whole session")
 unittest
 {
 	import cydo.agent.drivers.agy : AgyAgent;
@@ -153,7 +153,7 @@ unittest
 	foreach (driver; [
 		Driver(new ClaudeCodeAgent, [Kind.claude_subagent, Kind.claude_pre_undo], true, true),
 		Driver(new CodexAgent, [Kind.codex_thread], true),
-		Driver(new CopilotAgent, [Kind.copilot_subagent]),
+		Driver(new CopilotAgent, [Kind.copilot_subagent], true, true),
 		Driver(new OpencodeAgent, [Kind.opencode_session]),
 		Driver(new AgyAgent, [Kind.agy_subagent]),
 		Driver(new PiAgent),

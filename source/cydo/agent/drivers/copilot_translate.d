@@ -706,6 +706,16 @@ TranslatedEvent contextUsagePush(SdkEvent event)
 	return withEvent(translatedSource(event), measurement);
 }
 
+enum copilotMcpServersLoaded = "session.mcp_servers_loaded";
+enum copilotMcpServerStatusChanged = "session.mcp_server_status_changed";
+enum copilotMcpServerRemoved = "session.mcp_server_removed";
+
+bool isCopilotMcpStatusEvent(const SdkEvent event)
+{
+	return event.type == copilotMcpServersLoaded || event.type == copilotMcpServerStatusChanged
+		|| event.type == copilotMcpServerRemoved;
+}
+
 TranslatedEvent[] ignored(SdkEvent event)
 {
 	switch (event.type)
@@ -732,9 +742,10 @@ TranslatedEvent[] ignored(SdkEvent event)
 		case "permission.completed":
 		case "session.managed_settings_resolved":
 		case "session.skills_loaded":
-		case "session.mcp_servers_loaded":
+		case copilotMcpServersLoaded:
 		case "session.mcp_server_tools_loaded":
-		case "session.mcp_server_status_changed":
+		case copilotMcpServerStatusChanged:
+		case copilotMcpServerRemoved:
 		case "session.custom_agents_updated":
 		case "instruction.update":
 		case "system.message":

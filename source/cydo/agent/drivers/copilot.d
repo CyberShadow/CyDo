@@ -38,9 +38,10 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverSe
 	PersistedHistoryBoundary,
 	RewindResult, SessionConfig, SessionMeta;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
-	ProcessStderrEvent, SessionContextUsageEvent, SessionStatusEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind;
+	ProcessStderrEvent, SessionContextUsageEvent, SessionStatusEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind,
+	McpServerState, McpServerStatus;
 import cydo.agent.session : ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver;
+	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver, McpStatusSession, McpStatusReply;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -269,6 +270,9 @@ class CopilotAgent : DriverServedHistoryAgent
 			return TaskCapabilities(manage: true);
 		assert(kind == TaskResourceKind.whole_session);
 		auto caps = wholeSessionCapabilities;
+		caps.mcp_status = state.ownerAlive;
+		caps.mcp_reconnect = state.ownerAlive;
+		caps.mcp_toggle = state.ownerAlive;
 		return caps;
 	}
 	override @property NativeHistoryRule nativeHistoryRule()
@@ -1190,6 +1194,47 @@ unittest
 	assert(ancestorPaths.exact(executableDir).isNull);
 }
 
+private enum copilotReservedMcpServer = "cydo";
+
+@JSONPartial private struct CopilotMcpRow
+{
+	string name;
+	string status;
+	@JSONOptional string error;
+
+	McpServerStatus normalize() const
+	{
+		McpServerState state;
+		switch (status)
+		{
+			case "connected": state = McpServerState.connected; break;
+			case "pending": state = McpServerState.pending; break;
+			case "failed": state = McpServerState.failed; break;
+			case "needs-auth": state = McpServerState.needs_auth; break;
+			case "disabled": state = McpServerState.disabled; break;
+			case "stopped": state = McpServerState.stopped; break;
+			default: state = McpServerState.unknown; break;
+		}
+		return McpServerStatus(name, state, status, error, name == copilotReservedMcpServer);
+	}
+}
+
+@JSONPartial private struct CopilotMcpServerFailure { string message; }
+@JSONPartial private struct CopilotMcpHost
+{
+	bool mcp3pEnabled;
+	string[] filteredServers;
+	string[] disabledServers;
+	CopilotMcpServerFailure[string] failedServers;
+}
+@JSONPartial private struct CopilotMcpList { CopilotMcpHost host; CopilotMcpRow[] servers; }
+
+private struct CopilotMcpActionParams
+{
+	string sessionId;
+	string serverName;
+}
+
 private CopilotSession attachSession(SdkProcess server, int tid,
 	string sessionId, string resumeSessionId, string model, string workDir,
 	SessionConfig config, string systemKeyword = "SYSTEM")
@@ -1225,57 +1270,29 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 			.then((JsonRpcResponse response) {
 				if (response.isError)
 					throw new Exception("session.mcp.list error: " ~ response.error.get.message);
-				import std.traits : EnumMembers;
-
-				enum McpStatus : string
-				{
-					connected = "connected",
-					failed = "failed",
-					needsAuth = "needs-auth",
-					pending = "pending",
-					disabled = "disabled",
-					stopped = "stopped",
-					notConfigured = "not_configured",
-				}
-				@JSONPartial struct McpServer { string name; string status; }
-				@JSONPartial struct McpServerFailure { string message; }
-				@JSONPartial struct McpHost
-				{
-					bool mcp3pEnabled;
-					string[] filteredServers;
-					string[] disabledServers;
-					McpServerFailure[string] failedServers;
-				}
-				@JSONPartial struct McpList { McpHost host; McpServer[] servers; }
-				auto list = response.result.deserializeTo!McpList();
+				auto list = response.result.deserializeTo!CopilotMcpList();
 				enum diagnostic = "Copilot did not load CyDo's MCP server: ";
-				if (list.host.filteredServers.canFind("cydo"))
+				enum reserved = copilotReservedMcpServer;
+				if (list.host.filteredServers.canFind(reserved))
 					throw new Exception(diagnostic ~ (list.host.mcp3pEnabled
 						? "filtered by your organization's Copilot MCP registry policy"
 						: "third-party MCP servers are disabled by your organization's Copilot policy"));
-				if (auto failure = "cydo" in list.host.failedServers)
+				if (auto failure = reserved in list.host.failedServers)
 					throw new Exception(diagnostic ~ failure.message);
-				if (list.host.disabledServers.canFind("cydo"))
+				if (list.host.disabledServers.canFind(reserved))
 					throw new Exception(diagnostic ~ "disabled");
-				auto cydo = list.servers.find!(entry => entry.name == "cydo");
+				auto cydo = list.servers.find!(entry => entry.name == reserved);
 				enforce(cydo.length != 0, diagnostic ~ "missing from session.mcp.list");
 				string status = cydo[0].status;
-				Nullable!McpStatus reportedStatus;
-				foreach (candidate; EnumMembers!McpStatus)
-					if (status == cast(string) candidate)
-						reportedStatus = candidate;
-				enforce(!reportedStatus.isNull, diagnostic ~ "unknown status " ~ status);
-				final switch (reportedStatus.get)
+				switch (cydo[0].normalize().state)
 				{
-				case McpStatus.pending:
-				case McpStatus.connected:
-					break;
-				case McpStatus.failed:
-				case McpStatus.needsAuth:
-				case McpStatus.disabled:
-				case McpStatus.stopped:
-				case McpStatus.notConfigured:
-					throw new Exception(diagnostic ~ status);
+					case McpServerState.pending:
+					case McpServerState.connected:
+						break;
+					case McpServerState.unknown:
+						throw new Exception(diagnostic ~ (status == "not_configured" ? status : "unknown status " ~ status));
+					default:
+						throw new Exception(diagnostic ~ status);
 				}
 				if (!session.inputClosed)
 					session.onSessionStarted(model, workDir, resumed);
@@ -1348,7 +1365,7 @@ package(cydo) enum copilotHistoryCompactionRefusal = "Copilot history cannot be 
 // CopilotSession — one Copilot session, implementing AgentSession + SdkSessionHandler.
 // ---------------------------------------------------------------------------
 
-class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedToolCallCorrection
+class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessionHandler, AbortedToolCallCorrection
 {
 	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
@@ -1497,6 +1514,49 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		if (historyReady_ is null)
 			historyReady_ = new Promise!void;
 		return historyReady_;
+	}
+
+	private void delegate() mcpStatusChanged_;
+	@property void onMcpStatusChanged(void delegate() callback) { mcpStatusChanged_ = callback; }
+	@property string reservedMcpServerName() { return copilotReservedMcpServer; }
+	@property string mcpTogglePersistence() { return null; }
+
+	Promise!McpStatusReply mcpStatus()
+	{
+		return whenHistoryReady().then(() =>
+			server.sendRequest("session.mcp.list", toJson(SessionIdParams(sessionId))))
+			.then((JsonRpcResponse response) {
+				if (response.isError)
+					throw new Exception(response.error.get.message);
+				@JSONPartial static struct ListResponse { JSONFragment result; }
+				auto source = jsonParse!ListResponse(response.source).result;
+				auto list = jsonParse!CopilotMcpList(source.json);
+				McpServerStatus[] rows;
+				foreach (ref row; list.servers)
+					rows ~= row.normalize();
+				return McpStatusReply(rows, source);
+			});
+	}
+
+	Promise!void mcpReconnect(string name)
+	{
+		return mcpAction("session.mcp.restartServer", name);
+	}
+
+	Promise!void mcpToggle(string name, bool enabled)
+	{
+		return mcpAction(enabled ? "session.mcp.enable" : "session.mcp.disable", name);
+	}
+
+	private Promise!void mcpAction(string method, string name)
+	{
+		assert(name != reservedMcpServerName);
+		return whenHistoryReady().then(() =>
+			server.sendRequest(method, toJson(CopilotMcpActionParams(sessionId, name))))
+			.then((JsonRpcResponse response) {
+				if (response.isError)
+					throw new Exception(response.error.get.message);
+			});
 	}
 
 	private Exception historyStartupError()
@@ -2164,6 +2224,8 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	{
 		if (!alive_)
 			return;
+		if (isCopilotMcpStatusEvent(event) && mcpStatusChanged_)
+			mcpStatusChanged_();
 		if (replayMode)
 			return;
 
@@ -3540,6 +3602,91 @@ unittest
 			status == "future" ? "unknown status future" : status);
 	exerciseMcpSetup(true, `{"servers":[{"name":"other","status":"connected"}],"host":{}}`,
 		"missing from session.mcp.list");
+
+
+	{
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection);
+		auto session = new CopilotSession(server, "mcp-status", "test-model", "/test/workdir");
+		auto other = new CopilotSession(server, "other", "test-model", "/test/workdir");
+		server.registerSession("mcp-status", session);
+		server.registerSession("other", other);
+		session.onSessionStarted("test-model", "/test/workdir");
+		drainNextTicksAndDueTimers();
+
+		int changed, otherChanged;
+		session.onMcpStatusChanged = () { ++changed; };
+		other.onMcpStatusChanged = () { ++otherChanged; };
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"mcp-status","event":{"type":"session.mcp_server_status_changed","data":{"serverName":"healthy","status":"connected"},"ephemeral":true}}}`);
+		assert(changed == 1 && otherChanged == 0);
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"other","event":{"type":"session.mcp_servers_loaded","ephemeral":true,"data":{"servers":[]}}}}`);
+		assert(changed == 1 && otherChanged == 1);
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"mcp-status","event":{"type":"session.mcp_server_removed","data":{"serverName":"healthy"},"ephemeral":true}}}`);
+		assert(changed == 2 && otherChanged == 1);
+
+		McpServerStatus[] listRows(string resultText)
+		{
+			McpStatusReply reply;
+			session.mcpStatus().then((McpStatusReply result) { reply = result; }).ignoreResult();
+			drainNextTicksAndDueTimers();
+			auto request = connection.takeRequest("session.mcp.list");
+			assert(request.params.toJson() == `{"sessionId":"mcp-status"}`);
+			connection.receive(`{"jsonrpc":"2.0","id":` ~ toJson(request.id)
+				~ `,"result":` ~ resultText ~ "}");
+			drainNextTicksAndDueTimers();
+			assert(reply.source.json == resultText);
+			return reply.servers;
+		}
+
+		// Native session.mcp.list result captured by the Copilot 1.0.123 probe.
+		enum captured = `{"servers": [{"name": "healthy", "status": "disabled"}, {"name": "x", "status": "failed", "error": "failed to spawn MCP server process: /no-such-executable: No such file or directory (os error 2)"}], "host": {"clients": [], "disabledServers": ["healthy"], "filteredServers": [], "pendingConnections": [], "failedServers": {"x": {"message": "failed to spawn MCP server process: /no-such-executable: No such file or directory (os error 2)", "timestamp": 1797703808042}}, "needsAuthServers": {}, "mcp3pEnabled": true}}`;
+		assert(listRows(captured) == [
+			McpServerStatus("healthy", McpServerState.disabled, "disabled"),
+			McpServerStatus("x", McpServerState.failed, "failed",
+				"failed to spawn MCP server process: /no-such-executable: No such file or directory (os error 2)"),
+		]);
+		assert(listRows(`{
+			"servers": [
+				{"name": "cydo", "status": "connected"},
+				{"name": "waiting", "status": "pending"},
+				{"name": "auth", "status": "needs-auth"},
+				{"name": "stopped", "status": "\u0073topped"},
+				{"name": "unconfigured", "status": "not_configured"},
+				{"name": "other", "status": "future"}
+			]
+		}`) == [
+			McpServerStatus("cydo", McpServerState.connected, "connected", null, true),
+			McpServerStatus("waiting", McpServerState.pending, "pending"),
+			McpServerStatus("auth", McpServerState.needs_auth, "needs-auth"),
+			McpServerStatus("stopped", McpServerState.stopped, "stopped"),
+			McpServerStatus("unconfigured", McpServerState.unknown, "not_configured"),
+			McpServerStatus("other", McpServerState.unknown, "future"),
+		]);
+
+		string reconnectError;
+		session.mcpReconnect("healthy").then(() { assert(false); },
+			(Exception error) { reconnectError = error.msg; }).ignoreResult();
+		drainNextTicksAndDueTimers();
+		auto restartRequest = connection.takeRequest("session.mcp.restartServer");
+		enum actionParams = `{"sessionId":"mcp-status","serverName":"healthy"}`;
+		assert(restartRequest.params.toJson() == actionParams);
+		enum nativeError = "failed to spawn MCP server process: /no-such-executable: No such file or directory (os error 2)";
+		connection.respond(restartRequest, rejectedResponse(nativeError));
+		drainNextTicksAndDueTimers();
+		assert(reconnectError == nativeError);
+
+		foreach (enabled; [true, false])
+		{
+			bool toggled;
+			session.mcpToggle("healthy", enabled).then(() { toggled = true; }).ignoreResult();
+			drainNextTicksAndDueTimers();
+			auto request = connection.takeRequest(enabled ? "session.mcp.enable" : "session.mcp.disable");
+			assert(request.params.toJson() == actionParams);
+			connection.respond(request, acceptedResponse());
+			drainNextTicksAndDueTimers();
+			assert(toggled);
+		}
+	}
 
 
 	{
