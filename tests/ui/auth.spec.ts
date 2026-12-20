@@ -1,4 +1,4 @@
-import type { BrowserContext, Page } from "@playwright/test";
+import type { BrowserContext, Page, Response } from "@playwright/test";
 import { execFileSync } from "child_process";
 import { writeFileSync } from "fs";
 import { join } from "path";
@@ -194,19 +194,26 @@ passwordTest(
   "login displays an error when the peer's attempt budget is exhausted",
   async ({ page }) => {
     await page.goto("/");
-    for (let attempt = 0; attempt < 10; attempt++) {
+    const loginResponse = () =>
+      page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname === "/_/auth/login" &&
+          response.request().method() === "POST",
+      );
+    // The peer budget refills over time, so keep trying until it runs out.
+    let accepted = 0;
+    let response: Response;
+    for (;;) {
+      const responsePromise = loginResponse();
       await submitPassword(page, "wrong-password");
+      response = await responsePromise;
+      if (response.status() === 429) break;
+      expect(response.status()).toBe(401);
       await expect(page.getByRole("alert")).toHaveText("Incorrect password.");
+      accepted++;
     }
-
-    const responsePromise = page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === "/_/auth/login" &&
-        response.request().method() === "POST",
-    );
-    await submitPassword(page);
-    const response = await responsePromise;
-    expect(response.status()).toBe(429);
+    // Refill only adds attempts, so the burst is a lower bound.
+    expect(accepted).toBeGreaterThanOrEqual(10);
     expect(Number(response.headers()["retry-after"])).toBeGreaterThan(0);
     await expect(page.getByRole("alert")).toContainText("Too many attempts");
   },
