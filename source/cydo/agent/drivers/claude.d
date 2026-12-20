@@ -2682,6 +2682,13 @@ class ClaudeRewindUnconfirmed : Exception
 	}
 }
 
+enum SendNowOutcome : string
+{
+	nothing_waiting = "nothing_waiting",
+	delivering = "delivering",
+	stopped = "stopped",
+}
+
 /// Claude Code session using stream-json protocol.
 class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSession
 {
@@ -2776,6 +2783,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	/// capability probe answered.
 	private Nullable!bool rewindSupported_;
 	private Promise!bool rewindProbe_;
+	private bool sendNowAdvertised_;
 	private void delegate() idleOperationsChangedHandler_;
 	private void delegate(string uuid, string rawLine) submissionQueuedHandler_;
 	private void delegate(const(string)[]) transcriptRowsHandler_;
@@ -3766,6 +3774,19 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			.then((JSONFragment response) => jsonParse!Response(response.json).cancelled);
 	}
 
+	Promise!SendNowOutcome sendQueuedNow(string uuid)
+	{
+		assert(uuid.length);
+		if (!sendNowAdvertised_)
+			return reject!SendNowOutcome(new Exception("This Claude CLI does not support Send now"));
+
+		static struct Request { string subtype = "interrupt"; bool send_now = true; string message_uuid; }
+		@JSONPartial static struct Response { @JSONRequired SendNowOutcome send_now; }
+		// The reply only acknowledges the request. Turn end and consumption come from the stream.
+		return sendControlRequest(Request(message_uuid: uuid))
+			.then((JSONFragment response) => jsonParse!Response(response.json).send_now);
+	}
+
 	/// Move the foreground task the tool_use block `toolUseId` started (a Bash command or
 	/// sub-agent) to the background (`background_tasks`). The call returns at once with a
 	/// "running in the background" result and the turn continues. Resolves to whether a
@@ -4390,6 +4411,8 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 				notifyNativeSessionPersisted();
 			if (initializeRequestId_ is null)
 				settleStartupEnding();
+			import std.algorithm : canFind;
+			sendNowAdvertised_ = init.capabilities.canFind("interrupt_send_now_v1");
 			resolveRewindSupport(init.claude_code_version);
 			emitEvent(TranslatedEvent(translateSessionInit(rawLine, agentName_), rawLine));
 			if (mcpStatusChanged_ !is null)
@@ -7607,6 +7630,97 @@ unittest
 	foreach (i, requestId; requestIds)
 		assert(parseJSON(sent[i + 2]) == parseJSON(`{"type":"control_request","request_id":"`
 			~ requestId ~ `","request":{"subtype":"rewind_files","user_message_id":"` ~ anchor ~ `"}}`), sent[i + 2]);
+}
+
+@("Claude Send now follows the latest init capability and settles native replies")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.file : readText;
+	import std.path : buildPath;
+	import std.string : splitLines;
+	import std.typecons : tuple;
+
+	auto scratch = TestDir("cl");
+	auto transcript = buildPath(scratch.path, "stdin.jsonl");
+	auto session = new ClaudeCodeSession("cat",
+		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
+	scope(exit) killAndAwaitExit(session);
+	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
+
+	enum uuid = "6f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b";
+	enum init = `{"type":"system","subtype":"init","session_id":"s","model":"sonnet",`
+		~ `"cwd":"/work","claude_code_version":"send-now-unittest"`;
+
+	Exception observeRejection(Promise!SendNowOutcome request, string context)
+	{
+		Exception rejection;
+		request.then((SendNowOutcome) { assert(false, context); },
+			(Exception error) { rejection = error; }).ignoreResult();
+		drainNextTicks();
+		return rejection;
+	}
+
+	void expectUnsupported(string context)
+	{
+		auto rejection = observeRejection(session.sendQueuedNow(uuid), context);
+		assert(rejection !is null, context);
+		assert(rejection.msg == "This Claude CLI does not support Send now", rejection.msg);
+	}
+
+	expectUnsupported("Send now before system/init");
+	session.translateLiveLine(init ~ `,"capabilities":["interrupt_send_now_v1"]}`);
+	answerUsageTestRequest(session, `"subtype":"success","response":{}`); // Rewind probe.
+
+	string[] requestIds;
+	auto requestSendNow()
+	{
+		auto request = session.sendQueuedNow(uuid);
+		requestIds ~= pendingTestControlRequestId(session);
+		return request;
+	}
+
+	foreach (testCase; [
+		tuple("nothing_waiting", SendNowOutcome.nothing_waiting),
+		tuple("delivering", SendNowOutcome.delivering),
+		tuple("stopped", SendNowOutcome.stopped),
+	])
+	{
+		Nullable!SendNowOutcome received;
+		requestSendNow().then((SendNowOutcome value) { received = value; }).ignoreResult();
+		drainNextTicks();
+		assert(received.isNull, "Send now resolved before the native reply");
+		answerUsageTestRequest(session, `"subtype":"success","response":{"still_queued":[],"send_now":`
+			~ toJson(testCase[0]) ~ `}`);
+		assert(!received.isNull && received.get == testCase[1], testCase[0]);
+	}
+
+	foreach (body; [
+		`"subtype":"success","response":{"send_now":"later"}`,
+		`"subtype":"success","response":{}`,
+		`"subtype":"error","error":"Send now refused"`,
+	])
+	{
+		auto request = requestSendNow();
+		answerUsageTestRequest(session, body);
+		assert(observeRejection(request, body) !is null, body);
+	}
+
+	session.translateLiveLine(init ~ `}`);
+	expectUnsupported("Send now after system/init omits the capability");
+
+	session.end(EndMode.finishTurn);
+	socketManager.loop();
+	auto input = readText(transcript);
+	auto sent = input.splitLines();
+	assert(sent.length == 3 + requestIds.length, input);
+	assert(parseJSON(sent[0])["request"]["subtype"].str == "initialize");
+	assert(parseJSON(sent[1])["request"]["subtype"].str == "get_context_usage");
+	assert(parseJSON(sent[2])["request"]["subtype"].str == "rewind_conversation");
+	foreach (i, requestId; requestIds)
+		assert(parseJSON(sent[i + 3]) == parseJSON(`{"type":"control_request","request_id":`
+			~ toJson(requestId) ~ `,"request":{"subtype":"interrupt","send_now":true,"message_uuid":`
+			~ toJson(uuid) ~ `}}`), sent[i + 3]);
 }
 
 @("Claude stopped file rewind interprets only anchored aggregate skip warnings")
@@ -11137,6 +11251,7 @@ private McpStatusReply parseClaudeMcpStatus(JSONFragment response)
 	@JSONOptional string session_id;
 	@JSONOptional string cwd;
 	@JSONOptional string claude_code_version;
+	@JSONOptional string[] capabilities;
 	@JSONOptional ClaudeMcpServer[] mcp_servers;
 	@JSONOptional McpServerError[] mcp_server_errors;
 	@JSONOptional PluginDiagnostic[] plugin_errors, plugin_warnings;
