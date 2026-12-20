@@ -134,6 +134,14 @@ string outputPathForTaskDir(string taskDir)
 	return buildPath(taskDir, "output.md");
 }
 
+enum statusFileName = "STATUS.md";
+
+string statusFilePathForTaskDir(string taskDir)
+{
+	enforce(taskDir.length > 0, "taskDir must not be empty");
+	return buildPath(taskDir, statusFileName);
+}
+
 string worktreePathForTaskDir(string taskDir)
 {
 	enforce(taskDir.length > 0, "taskDir must not be empty");

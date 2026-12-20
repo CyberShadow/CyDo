@@ -1470,8 +1470,7 @@ version (unittest)
 				loadDriverHistory: (int, HistoryAccess) => read,
 				onHistoryQueueDrained: &app.historyLineage.schedule,
 			));
-			app.clientHub.onSubscriptionsEnded = &app.historyLineage.schedule;
-			app.clientHub.onSubscriptionStarted = &app.historyLineage.cancel;
+			app.installSubscriptionHooks();
 		}
 
 		void request(TestWebSocket requester, Nullable!ResumePoint resume = Nullable!ResumePoint.init)
@@ -1615,7 +1614,7 @@ unittest
 	auto test = new IdleHistoryTest(scratch.path);
 	test.loadFile();
 	enum message = "failed to generate title: test";
-	test.app.emitTitleGenerationFailure(test.tid, message);
+	test.app.historyPipeline.emitTitleGenerationFailure(test.tid, message);
 
 	test.disconnect(test.socket);
 	test.expireRelease();
@@ -1845,6 +1844,7 @@ version (unittest) private final class ResumeFixture
 	this(string root)
 	{
 		app = new App(root);
+		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
 		app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 			getTask: (int id) => id in app.tasks,
 		));
@@ -2554,4 +2554,59 @@ unittest
 		});
 		assert(lookedUp);
 	}
+}
+
+version (linux)
+@("request_history snapshots STATUS.md and keeps it live until disconnect")
+unittest
+{
+	import std.algorithm : filter;
+	import std.array : array;
+	import std.file : mkdirRecurse, write;
+	import cydo.domain.tasks.model : statusFilePathForTaskDir;
+	import cydo.protocol : TaskStatusFileMessage;
+	import cydo.server.task_status_files_test : afterStatusFileEvents;
+
+	auto scratch = TestDir("status-file-history");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	scope (exit) fixture.socket.disconnectIfConnected();
+	fixture.configureInitialSubmission(scratch.path);
+	app.clientHub.unsubscribeAll(tid);
+	app.installSubscriptionHooks();
+
+	auto taskDir = app.taskPathResolver.taskDir(tid in app.tasks);
+	mkdirRecurse(taskDir);
+	auto path = statusFilePathForTaskDir(taskDir);
+	write(path, "# Snapshot");
+
+	fixture.socket.sent = null;
+	app.handleWsMessage(fixture.socket.client, toJson(RequestHistory(tid: tid)));
+	drainNextTicks();
+	auto snapshots = fixture.socket.sent
+		.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "task_state").array;
+	assert(snapshots.length == 1);
+	auto snapshot = jsonParse!TaskStateMessage(snapshots[0]);
+	assert(snapshot.tid == tid);
+	assert(snapshot.status_file.get.path == path);
+	assert(snapshot.status_file.get.text.get == "# Snapshot");
+	assert(app.taskStatusFiles.watchCount() == 1);
+
+	fixture.socket.sent = null;
+	write(path, "# Updated");
+	bool completed;
+	afterStatusFileEvents(app.taskStatusFiles, {
+		assert(fixture.socket.sent.length == 1);
+		auto update = jsonParse!TaskStatusFileMessage(fixture.socket.sent[0]);
+		assert(update.type == "task_status_file" && update.tid == tid);
+		assert(update.status_file.get.text.get == "# Updated");
+
+		app.historyLineage.close();
+		app.clientHub.disconnectAll();
+		assert(app.taskStatusFiles.watchCount() == 0 && !app.taskStatusFiles.hasWatcher());
+		completed = true;
+	});
+	socketManager.loop();
+	assert(completed);
 }

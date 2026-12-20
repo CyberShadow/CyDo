@@ -3227,6 +3227,7 @@ describe("task event batches", () => {
         connection.onControlMessage({
           type: "task_state",
           tid,
+          status_file: null,
           history_operations: {
             ...operations,
             compact: { ...operations.compact, ready: false },

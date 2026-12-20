@@ -237,6 +237,7 @@ function emptySnapshotState(): HistoryFields<"snapshot"> {
     mcpStatus: null,
     turnWorking: false,
     historyOperations: null,
+    statusFile: null,
     pendingAgentDialog: undefined,
     pendingAskUser: undefined,
     pendingPermission: undefined,

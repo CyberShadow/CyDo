@@ -283,7 +283,7 @@ alias ServerControlMessages = AliasSeq!(
 	HistoryOperationsMessage,
 	ErrorMessage, UndoPreviewMessage, UndoResultMessage,
 	AgentDialogMessage,
-	TaskStateMessage, AskUserQuestionClearedMessage, PermissionPromptClearedMessage, AskUserQuestionMessage, AskUserDraftUpdatedMessage, PermissionPromptMessage,
+	TaskStateMessage, TaskStatusFileMessage, AskUserQuestionClearedMessage, PermissionPromptClearedMessage, AskUserQuestionMessage, AskUserDraftUpdatedMessage, PermissionPromptMessage,
 	PermissionPromptTimeoutCancelledMessage, PermissionDraftUpdatedMessage,
 	DraftUpdatedMessage, DraftImagesUpdatedMessage, TaskWriteResultMessage, TaskMcpStatusMessage,
 	ServerStatusMessage, TaskDeletedMessage, NoticesListMessage, AgentUsageMessage, ScanStatusMessage);

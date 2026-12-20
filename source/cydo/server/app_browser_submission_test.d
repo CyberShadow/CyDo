@@ -39,7 +39,6 @@ import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
-import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
 import cydo.workflow.sessions.disk_usage : DiskUsageHost, buildDiskScanInput, measureDiskUsageAsync;
 import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline;
 import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost,
@@ -1838,7 +1837,6 @@ unittest
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
 	auto app = new App(buildPath(dbPathScratch.path, "config"));
-	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost.init);
 	app.persistence = Persistence(dbPath, Durability.fast);
 	app.initializeDraftImageService();
 	auto tid = app.persistence.createTask();
@@ -3460,7 +3458,7 @@ unittest
 	auto before = fixture.socket.sent.length;
 	app.clientHub.beforeSend = {
 		app.clientHub.beforeSend = null;
-		app.broadcastTitleUpdate(fixture.tid, "During accept");
+		app.clientHub.broadcastTitleUpdate(fixture.tid, "During accept");
 	};
 	registerTestWebSocket(app, peer, "frontend-test", true);
 
@@ -3506,7 +3504,7 @@ unittest
 	assert(snapshot.tids.dup.sort().release == [tid, tid + 2]);
 
 	auto normalFrameCount = fixture.socket.sent.length;
-	app.broadcastTitleUpdate(tid, "Updated title");
+	app.clientHub.broadcastTitleUpdate(tid, "Updated title");
 	auto history = toJson(TaskHistoryEndMessage("task_history_end", tid));
 	app.clientHub.sendToSubscribed(tid, Data(history.representation));
 	assert(fixture.socket.sent.length == normalFrameCount + 2);

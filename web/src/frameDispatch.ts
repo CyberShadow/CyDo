@@ -24,6 +24,7 @@ const controlMessageTypes = {
   task_history_end: true,
   task_state: true,
   task_mcp_status: true,
+  task_status_file: true,
   workspaces_list: true,
   task_types_list: true,
   project_task_types_list: true,
@@ -154,6 +155,17 @@ function isMcpStatusSnapshot(value: unknown): boolean {
   );
 }
 
+function isTaskStatusFile(value: unknown): boolean {
+  if (value === null) return true;
+  if (typeof value !== "object") return false;
+  const { path, text, problem } = value as Record<string, unknown>;
+  return (
+    typeof path === "string" &&
+    ((typeof text === "string" && problem === null) ||
+      (text === null && typeof problem === "string"))
+  );
+}
+
 function isTaskStateMessage(raw: Record<string, unknown>): boolean {
   const {
     tid,
@@ -166,6 +178,7 @@ function isTaskStateMessage(raw: Record<string, unknown>): boolean {
     agent_dialog,
     history_operations,
     mcp_status,
+    status_file,
   } = raw;
   return (
     typeof tid === "number" &&
@@ -187,7 +200,8 @@ function isTaskStateMessage(raw: Record<string, unknown>): boolean {
         typeof (agent_dialog as Record<string, unknown>).dialog_id ===
           "string")) &&
     (history_operations === null || isHistoryOperations(history_operations)) &&
-    (mcp_status === null || isMcpStatusSnapshot(mcp_status))
+    (mcp_status === null || isMcpStatusSnapshot(mcp_status)) &&
+    isTaskStatusFile(status_file)
   );
 }
 
@@ -428,6 +442,10 @@ export function dispatchServerFrame(
   } else if (raw.type === "task_mcp_status") {
     if (typeof tid !== "number" || !isMcpStatusSnapshot(raw.snapshot))
       throw new Error("Invalid MCP status message");
+    if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
+  } else if (raw.type === "task_status_file") {
+    if (typeof tid !== "number" || !isTaskStatusFile(raw.status_file))
+      throw new Error("Invalid task status file message");
     if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if (raw.type === "task_state") {
     if (!isTaskStateMessage(raw)) throw new Error("Invalid task state message");

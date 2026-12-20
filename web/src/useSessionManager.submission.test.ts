@@ -7543,6 +7543,7 @@ describe("submission acknowledgement routing", () => {
     const state = {
       type: "task_state",
       tid,
+      status_file: null,
       mcp_status: {
         live: true,
         observed_at: 1,
@@ -8065,6 +8066,7 @@ describe("submission acknowledgement routing", () => {
           permission_prompt: null,
           agent_dialog: null,
           history_operations: null,
+          status_file: null,
           permission_mode: null,
         });
         connection.onControlMessage?.({ type: "task_history_end", tid });
@@ -8190,6 +8192,7 @@ describe("submission acknowledgement routing", () => {
             permission_prompt: null,
             agent_dialog: null,
             history_operations: null,
+            status_file: null,
             permission_mode: null,
           });
           connection.onControlMessage?.({ type: "task_history_end", tid });

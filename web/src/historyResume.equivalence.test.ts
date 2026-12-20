@@ -133,6 +133,7 @@ const snapshot = {
   permission_prompt: null,
   agent_dialog: null,
   history_operations: null,
+  status_file: null,
 } as const;
 const end = { type: "task_history_end", tid } as const;
 

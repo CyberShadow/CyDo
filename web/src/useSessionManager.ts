@@ -2914,6 +2914,14 @@ export function useTaskManager(
             );
           break;
         }
+        case "task_status_file": {
+          const { tid } = msg;
+          const t = findByTid(tid);
+          if (!t) break;
+          const updated = applyTaskControl(t, msg);
+          commitTask(t.uuid, updated, "if-present");
+          break;
+        }
         case "task_deleted": {
           const { tid } = msg;
           const task = findByTid(tid);

@@ -37,7 +37,38 @@ describe("task state snapshots", () => {
     permission_prompt: null,
     agent_dialog: null,
     history_operations: null,
+    status_file: null,
   };
+
+  const statusFile = {
+    path: "/task/STATUS.md",
+    text: "# In progress",
+    problem: null,
+  };
+
+  it.each([
+    { ...snapshot, status_file: statusFile },
+    { type: "task_status_file", tid: 1, status_file: statusFile },
+    { type: "task_status_file", tid: 1, status_file: null },
+  ])("dispatches $type with status_file $status_file", (frame) => {
+    const callbacks = handlers();
+    dispatchServerFrame(frame, callbacks);
+    expect(callbacks.onControlMessage).toHaveBeenCalledExactlyOnceWith(frame);
+  });
+
+  it.each([
+    [snapshot, "Invalid task state message"],
+    [{ type: "task_status_file", tid: 1 }, "Invalid task status file message"],
+  ] as const)("rejects an invalid status_file on %j", (frame, error) => {
+    const callbacks = handlers();
+    expect(() => {
+      dispatchServerFrame(
+        { ...frame, status_file: { ...statusFile, text: 42 } },
+        callbacks,
+      );
+    }).toThrow(error);
+    expect(callbacks.onControlMessage).not.toHaveBeenCalled();
+  });
 
   it("rejects missing history operations", () => {
     const callbacks = handlers();

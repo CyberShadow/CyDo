@@ -39,6 +39,7 @@ import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorksp
 import cydo.server.session_steering;
 import cydo.server.session_mcp : SessionMcp, SessionMcpHost;
 import cydo.server.history_lineage : HistoryLineage, HistoryLineageHost;
+import cydo.server.task_status_files : TaskStatusFiles, TaskStatusFilesHost;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
@@ -97,11 +98,9 @@ import cydo.workflow.usage.service : PlanUsageService;
 import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, TaskAgentCheck, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : CydoMeta, TaskStateMessage;
-import cydo.protocol : KillScope;
-import cydo.protocol : WsRequestType, WsMessage, GitCommitSubjectsRequest, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, ImportUnavailableReason;
+import cydo.protocol : WsRequestType, WsMessage, GitCommitSubjectsRequest, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, ImportUnavailableReason;
 import cydo.server.attention_feed : publishTaskAttention;
-import cydo.protocol : ProjectInfo, RawHistorySource, TaskReloadReason, WorkspaceInfo;
+import cydo.protocol : CydoMeta, KillScope, ProjectInfo, RawHistorySource, TaskReloadReason, TaskStateMessage, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
 	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
@@ -174,6 +173,7 @@ class App
 	package(cydo.server) TaskResources taskResources;
 	package(cydo.server) TaskTypeSubscriptions taskTypeSubscriptions;
 	package(cydo.server) HistoryOperationsPublisher historyOperationsPublisher;
+	package(cydo.server) TaskStatusFiles taskStatusFiles;
 	private RouteSubmissions routeSubmissions;
 	package(cydo.server) TaskTable tasks;
 	package(cydo.server) Persistence persistence;
@@ -307,7 +307,7 @@ class App
 			persistTaskOverrides: (tid, overrides) => persistence.setOverrides(tid, toJson(overrides)),
 			cancelTitleGeneration: tid => derivedTextJobs.cancelTitleGeneration(tid),
 			persistTitle: (tid, title) => persistence.setTitle(tid, title),
-			broadcastTitleUpdate: (tid, title) => broadcastTitleUpdate(tid, title),
+			broadcastTitleUpdate: &clientHub.broadcastTitleUpdate,
 			finishTaskWrite: (ws, json, error, field, notice) => clientHub.finishTaskWrite(ws, json, error, field, notice),
 			finishAsyncTaskWrite: (ws, json, error, field, notice) => clientHub.finishTaskWrite(ws, json, error, field, notice, true),
 			failFast: e => failFast(e),
@@ -370,6 +370,20 @@ class App
 			effectivelyPaused: &effectivelyPaused,
 			shuttingDown: () => shuttingDown,
 		));
+		taskDirTemplate = parsePromptTemplateText(defaultTaskDirTemplate);
+		taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
+			workspaces: () => config.workspaces,
+			taskDirTemplate: () => taskDirTemplate,
+			entryPointsForProject: (string projectPath) => taskTypeCatalog.getEntryPointsForProject(projectPath),
+		));
+		taskStatusFiles = new TaskStatusFiles(TaskStatusFilesHost(clientHub, (int tid) {
+			auto task = tid in tasks;
+			if (task is null || task.resource.isVirtual)
+				return null;
+			auto dir = taskPathResolver.tryResolveTaskDir(tid, task.workspace, task.projectPath);
+			return dir is null ? null : statusFilePathForTaskDir(dir);
+		}));
 		historyLineage = new HistoryLineage(HistoryLineageHost(
 			clientHub: clientHub,
 			jsonlTracker: &jsonlTracker,
@@ -450,6 +464,18 @@ class App
 			}, () => MonoTime.currTime, () => Clock.currTime.toUnixTime);
 	}
 
+	package(cydo.server) void installSubscriptionHooks()
+	{
+		clientHub.onSubscriptionStarted = (int tid) {
+			historyLineage.cancel(tid);
+			taskStatusFiles.subscriptionStarted(tid);
+		};
+		clientHub.onSubscriptionsEnded = (int tid) {
+			taskStatusFiles.subscriptionsEnded(tid);
+			historyLineage.schedule(tid);
+		};
+	}
+
 	void start(Durability durability, bool noResumeTasks, ShutdownController shutdown)
 	{
 		import std.process : environment;
@@ -477,8 +503,8 @@ class App
 			notices.reportAuthDisabled();
 
 		runtimeState.loadConfig();
-		// Parse the template at startup. read_file runs on every render.
-		taskDirTemplate = parsePromptTemplateText(config.task_dir.length > 0 ? config.task_dir : defaultTaskDirTemplate);
+		if (config.task_dir.length > 0)
+			taskDirTemplate = parsePromptTemplateText(config.task_dir);
 		auto pools = runtimeState.preparePools(runtimeState.config);
 		runtimeState.poolAllocator.commit(pools);
 		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
@@ -521,12 +547,6 @@ class App
 			lifetime: () => config.auth.lifetimeSeconds());
 		persistence.normalizeProjectPaths(&bestEffortProjectPathIdentity);
 		applyConfiguredLogLevel(config.log_level);
-		taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
-			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
-			workspaces: () => config.workspaces,
-			taskDirTemplate: () => taskDirTemplate,
-			entryPointsForProject: (string projectPath) => taskTypeCatalog.getEntryPointsForProject(projectPath),
-		));
 		runtimeState.createAgents();
 		initializeDraftImageService();
 		transport = new TransportAdapter(
@@ -833,15 +853,11 @@ class App
 			latchClaudeHistoryRejection: &jsonlTracker.latchClaudeHistoryRejection,
 			onHistoryQueueDrained: &historyLineage.schedule,
 			seedClaudePromptVerdict: &jsonlTracker.seedClaudePromptVerdict,
-			sendToSubscribed: (int tid, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
-				clientHub.sendToSubscribed(tid, data, generation, onEnqueued);
-			},
+			sendToSubscribed: &clientHub.sendToSubscribed,
 			isSubscribed: &clientHub.isSubscribed,
 			subscribers: &clientHub.subscribers,
 			sendBufferedHistory: &clientHub.sendToSubscribedExcept,
-			subscribe: (Client ws, int tid, Nullable!HistoryOperations operations, ulong generation) {
-				clientHub.subscribe(ws, tid, operations, generation);
-			},
+			subscribe: &clientHub.subscribe,
 			lastHistoryDelivery: &clientHub.lastHistoryDelivery,
 			recordHistoryDelivery: &clientHub.recordHistoryDelivery,
 			historyOperations: (int tid, Agent) => historyOperationsPublisher.forTask(tid),
@@ -968,6 +984,7 @@ class App
 			startClaudeFeed: &jsonlTracker.startClaudeFeed,
 			startJsonlWatch: (int tid) {
 				jsonlTracker.startJsonlWatch(tid);
+				taskStatusFiles.taskDirMayExist();
 				historyOperationsPublisher.schedule(tid);
 			},
 			ensureHistoryLoadedForExit: (int tid) => historyPipeline.ensureHistoryLoadedForExit(tid),
@@ -988,8 +1005,7 @@ class App
 			shuttingDown: () => shuttingDown,
 			taskTypeCatalog: taskTypeCatalog,
 		));
-		clientHub.onSubscriptionsEnded = &historyLineage.schedule;
-		clientHub.onSubscriptionStarted = &historyLineage.cancel;
+		installSubscriptionHooks();
 		taskMutationService = new TaskMutationService(TaskMutationServiceHost(
 			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
@@ -1887,7 +1903,7 @@ class App
 		auto td = tid in tasks;
 		assert(td !is null, format!"Task state requested for missing task %d"(tid));
 
-		auto state = TaskStateMessage(tid: tid, mcp_status: td.mcpStatus);
+		auto state = TaskStateMessage(tid: tid, mcp_status: td.mcpStatus, status_file: taskStatusFiles.snapshot(tid));
 		if (td.livePermissionMode.length)
 			state.permission_mode = td.livePermissionMode;
 		if (td.processing && td.hasLastSessionStatus)
@@ -2131,9 +2147,9 @@ class App
 				return taskPrompts.loadTemplateText(relativePath, td.projectPath);
 			},
 			persistTitle: (int tid, string title) => persistence.setTitle(tid, title),
-			broadcastTitleUpdate: &broadcastTitleUpdate,
+			broadcastTitleUpdate: &clientHub.broadcastTitleUpdate,
 			reportUnavailableAgent: &reportUnavailableTaskAgent,
-			emitTitleGenerationFailure: &emitTitleGenerationFailure,
+			emitTitleGenerationFailure: &historyPipeline.emitTitleGenerationFailure,
 		));
 	}
 
@@ -3232,22 +3248,6 @@ class App
 		event.subject = subject;
 		event.body = body;
 		return toJson(event);
-	}
-
-	package(cydo.server) void emitTitleGenerationFailure(int tid, string text)
-	{
-		import cydo.foundation.json : toJson;
-		import cydo.protocol : ProcessStderrEvent;
-
-		ProcessStderrEvent ev;
-		ev.text = text;
-		historyPipeline.appendTaskEvent(tid, TranslatedEvent(toJson(ev), null));
-	}
-
-	package(cydo.server) void broadcastTitleUpdate(int tid, string title)
-	{
-		import cydo.foundation.json : toJson;
-		clientHub.broadcast(toJson(TitleUpdateMessage("title_update", tid, title)));
 	}
 
 	private struct ImportPreparation

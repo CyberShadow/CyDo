@@ -9,6 +9,7 @@ import type {
   McpServerStatus,
   McpStatusSnapshot,
   TaskListEntry,
+  TaskStatusFile,
 } from "./generated/protocol";
 import type { StoredSubmissions } from "./storedSubmissions";
 // Shared display types for the UI.
@@ -516,6 +517,7 @@ export interface TaskState {
   /** Relation type to parent (e.g. "fork"). */
   relationType?: string;
   creatorTid?: number;
+  statusFile: TaskStatusFile | null;
   historyOperations: import("./protocol").HistoryOperations | null;
   /** Current task type (e.g. "conversation", "plan", "implement"). */
   taskType?: string;
@@ -629,6 +631,7 @@ export function makeTaskState(
     mcpRowWrites: new Map(),
     agent_session_id: "",
     sessionStatus: null,
+    statusFile: null,
     compactOutputChars: null,
     turnWorking: false,
     isProcessing,

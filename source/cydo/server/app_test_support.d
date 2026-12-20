@@ -648,12 +648,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		bool deliverHistoryToSocket = false)
 	{
 		app = new App(buildPath(root, "config"));
-		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
-			getTask: (int tid) => tid in app.tasks,
-			workspaces: () => app.config.workspaces,
-			taskDirTemplate: () => app.taskDirTemplate,
-			entryPointsForProject: (string path) => app.taskTypeCatalog.getEntryPointsForProject(path),
-		));
+		app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
 		app.persistence = Persistence(dbPath, Durability.fast);
@@ -818,7 +813,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			persistTitle: (int lookupTid, string title) {
 				app.persistence.setTitle(lookupTid, title);
 			},
-			broadcastTitleUpdate: &app.broadcastTitleUpdate,
+			broadcastTitleUpdate: &app.clientHub.broadcastTitleUpdate,
 			loadPromptTemplate: (int lookupTid, string relativePath) {
 				assert(relativePath == "prompts/generate-title.md");
 				titlePromptReads++;
@@ -834,7 +829,6 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 	void configureInitialSubmission(string workspaceRoot)
 	{
 		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot)];
-		app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
 		app.workflowTools = makeSubmissionWorkflowTools(true);
 	}
@@ -4167,7 +4161,6 @@ version (unittest) package(cydo.server) struct TaskTypeLoadNoticeFixture
 			~ "user_entry_points:\n  start:\n    task_type: worker\n    description: Start work\n"
 			~ "    prompt_template: prompts/blank.md\n");
 		app = new App(configDir);
-		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost.init);
 		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
 		app.runtimeState.testConfig.default_agent = "claude";
 		AgentConfig claudeConfig;

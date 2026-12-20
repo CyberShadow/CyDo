@@ -1079,6 +1079,7 @@ const emptyTaskSnapshot = {
   permission_prompt: null,
   agent_dialog: null,
   history_operations: null,
+  status_file: null,
 } satisfies Extract<ControlMessage, { type: "task_state" }>;
 
 const initialMcpSnapshot = {
@@ -1147,6 +1148,56 @@ it("replaces the full MCP snapshot on task_mcp_status", () => {
 
 it("classifies MCP status as snapshot state", () => {
   expect(taskStateFieldClasses.mcpStatus).toBe("snapshot");
+});
+
+const statusFile = {
+  path: "/task/STATUS.md",
+  text: "# In progress",
+  problem: null,
+};
+
+it("sets the status file from a task state snapshot", () => {
+  const task = applyTaskControl(makeTaskState(tid), {
+    ...emptyTaskSnapshot,
+    status_file: statusFile,
+  });
+  expect(task.statusFile).toEqual(statusFile);
+});
+
+it("replaces the status file on update and clears it on deletion", () => {
+  const previous = { ...makeTaskState(tid), statusFile };
+  const replacement = { ...statusFile, text: "# Complete" };
+  const updated = applyTaskControl(previous, {
+    type: "task_status_file",
+    tid,
+    status_file: replacement,
+  });
+  expect(updated.statusFile).toEqual(replacement);
+
+  const deleted = applyTaskControl(updated, {
+    type: "task_status_file",
+    tid,
+    status_file: null,
+  });
+  expect(deleted.statusFile).toBeNull();
+});
+
+it("clears the status file on reload and restores it from the next task state", () => {
+  const reloading = applyTaskControl(
+    { ...makeTaskState(tid), statusFile },
+    {
+      type: "task_reload",
+      tid,
+      reason: "exit",
+    },
+  );
+  expect(reloading.statusFile).toBeNull();
+  expect(
+    applyTaskControl(reloading, {
+      ...emptyTaskSnapshot,
+      status_file: statusFile,
+    }).statusFile,
+  ).toEqual(statusFile);
 });
 
 function startEmptyHistory(task: TaskState): TaskState {
@@ -1269,6 +1320,7 @@ it("clears every snapshot field when detaching and keeps the history by identity
   const subscribed = applyTaskControl(loaded, {
     ...emptyTaskSnapshot,
     mcp_status: initialMcpSnapshot,
+    status_file: statusFile,
     session_status: {
       type: "session/status",
       status: "compacting",

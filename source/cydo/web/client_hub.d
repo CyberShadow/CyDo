@@ -15,7 +15,7 @@ import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
 
 import cydo.domain.tasks.model : HistoryReplayDelivery;
-import cydo.protocol : HistoryOperations, HistoryOperationsMessage, TaskReloadMessage, TaskReloadReason, TaskWriteResultMessage, WsMessage;
+import cydo.protocol : HistoryOperations, HistoryOperationsMessage, TaskReloadMessage, TaskReloadReason, TaskWriteResultMessage, TitleUpdateMessage, WsMessage;
 
 class ClientHub
 {
@@ -290,6 +290,11 @@ class ClientHub
 		entry.active = false;
 		if (onSubscriptionsEnded !is null && !hasSubscribers(tid))
 			onSubscriptionsEnded(tid);
+	}
+
+	void broadcastTitleUpdate(int tid, string title)
+	{
+		broadcast(toJson(TitleUpdateMessage("title_update", tid, title)));
 	}
 
 	void sendToSubscribed(int tid, Data payload)

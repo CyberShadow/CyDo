@@ -1558,7 +1558,7 @@ unittest
 				app.tasks[21].draft = "Unlisted task changed";
 				app.taskList.broadcastTaskUpdate(21);
 				app.tasks[12].title = "Title changed after the upsert";
-				app.broadcastTitleUpdate(12, app.tasks[12].title);
+				app.clientHub.broadcastTitleUpdate(12, app.tasks[12].title);
 				deleteTask(40);
 				deleteTask(31);
 				addTask(22, 20);

@@ -1870,6 +1870,15 @@ class HistoryEventPipeline
 		}
 	}
 
+	void emitTitleGenerationFailure(int tid, string text)
+	{
+		import cydo.protocol : ProcessStderrEvent;
+
+		ProcessStderrEvent ev;
+		ev.text = text;
+		appendTaskEvent(tid, TranslatedEvent(toJson(ev), null));
+	}
+
 	/// An event CyDo emits about the task outside any session's output.
 	/// No durable source reproduces it, so it survives reloads.
 	void appendTaskEvent(int tid, TranslatedEvent ev)

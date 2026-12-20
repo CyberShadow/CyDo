@@ -3722,6 +3722,7 @@ unittest
 		assert(countDiagnostic("Claude subagent discovery failed") == 1);
 		assert(countDiagnostic("Claude subagent mirror rows dropped") == 1);
 	}
+	assert(app.historyLineage.pendingTimer(owner) is null);
 }
 
 @("A live Claude discovery with missing sidecars retains one diagnostic and its native row across reloads")

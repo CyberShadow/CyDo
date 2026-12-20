@@ -66,6 +66,7 @@ export const controlDisposition = {
   history_operations: "task",
   task_state: "task",
   task_mcp_status: "task",
+  task_status_file: "task",
   undo_preview: "task",
   undo_result: "task",
   agent_dialog: "task",
@@ -116,6 +117,7 @@ export const subscriberOnlyControl = {
   history_operations: true,
   task_state: true,
   task_mcp_status: true,
+  task_status_file: true,
   undo_preview: false,
   undo_result: false,
   agent_dialog: true,
@@ -467,6 +469,8 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       );
     case "task_mcp_status":
       return { ...task, ...mcpSnapshotFields(task, msg.snapshot) };
+    case "task_status_file":
+      return { ...task, statusFile: msg.status_file };
     case "task_state": {
       const withoutLiveStatus = {
         ...task,
@@ -495,6 +499,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         {
           ...working,
           ...mcpSnapshotFields(working, msg.mcp_status),
+          statusFile: msg.status_file,
           pendingAgentDialog: msg.agent_dialog
             ? { ...msg.agent_dialog, type: "agent_dialog", tid: msg.tid }
             : null,

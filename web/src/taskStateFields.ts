@@ -88,6 +88,7 @@ export const taskStateFieldClasses = {
   relationType: "catalog",
   creatorTid: "catalog",
   historyOperations: "snapshot",
+  statusFile: "snapshot",
   taskType: "catalog",
   entryPoint: "catalog",
   // Stored init values override these catalog defaults at a validated graft.

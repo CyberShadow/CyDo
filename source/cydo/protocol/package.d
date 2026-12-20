@@ -2601,8 +2601,25 @@ struct PermissionPromptClearedMessage
 	@TSType("null") JSONFragment tool_use_id = JSONFragment("null");
 }
 
+@WireSemantics("The task directory's STATUS.md as CyDo last read it. Exactly one of text and problem is set. problem explains why an existing file is not shown: a symbolic link, not a regular file, larger than the size limit, unreadable, or not UTF-8.")
+struct TaskStatusFile
+{
+	@WireSemantics("Absolute host path of the file.")
+	string path;
+	Nullable!string text;
+	Nullable!string problem;
+}
+
+@WireSemantics("Sent to the task's active history subscribers whenever its STATUS.md appears, changes, or disappears. Values replace the one from the preceding task_state or task_status_file. Virtual tasks never receive it.")
+struct TaskStatusFileMessage
+{
+	string type = "task_status_file";
+	int tid;
+	Nullable!TaskStatusFile status_file;
+}
+
 @WireSemantics(`After the sequenced history rows and before task_history_end, task_state
-sets the current prompts, session status, working status and history operations.
+sets the current prompts, session status, working status, history operations and the status file.
 Each field is present. Null clears the corresponding state.`)
 struct TaskStateMessage
 {
@@ -2621,6 +2638,8 @@ of transient session status. Null uses the permission mode from session/init.`)
 is empty. Standalone agent_dialog frames carry subsequent live changes.`)
 	Nullable!AgentDialogPayload agent_dialog;
 	Nullable!HistoryOperations history_operations;
+	@WireSemantics("null when there is no STATUS.md, the task is virtual, or its task directory cannot be resolved")
+	Nullable!TaskStatusFile status_file;
 }
 
 enum HistoryOperationMechanism
