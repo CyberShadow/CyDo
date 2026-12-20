@@ -189,8 +189,13 @@ for (const mode of ["reconnect", "reconnect-tail", "unsubscribe"] as const) {
             headers.map(({ type }) => type),
             ["task_history_resume"],
           );
-          assert.ok(frames.some(({ type }) => type === "task_history_end"));
-          reply = { header: headers[0]!, frames };
+          const header = headers[0]!;
+          const start = frames.indexOf(header);
+          const end = frames.findIndex(
+            ({ type }, index) => index > start && type === "task_history_end",
+          );
+          assert.ok(end > start);
+          reply = { header, frames: frames.slice(start + 1, end) };
         } else {
           reply = await resume(client, tid);
         }
