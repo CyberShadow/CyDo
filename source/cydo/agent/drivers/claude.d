@@ -13439,6 +13439,8 @@ unittest
 @("Claude replay keeps an unindexed message open across queue rows")
 unittest
 {
+	import std.algorithm : countUntil;
+
 	@JSONPartial static struct Event
 	{
 		string type;
@@ -13457,6 +13459,7 @@ unittest
 
 	auto agent = new ClaudeCodeAgent();
 	foreach (rows; [[text, enqueue, tool, remove, result, next],
+		[text, enqueue, remove, tool, result, next],
 		[text, progress, enqueue, toolAfterProgress, remove, result, next],
 		[text, enqueue, tool, popAll, result, next]])
 	{
@@ -13474,7 +13477,8 @@ unittest
 					stops ~= entry.sourceLine;
 				}
 			}
-			assert(stops == (row == next ? [line - 3] : null), row);
+			// The turn stops at `next`, attributed to the message's last block.
+			assert(stops == (row == next ? [cast(int) rows.countUntil!(r => r.startsWith(`{"type":"assistant","uuid":"tool"`)) + 1] : null), row);
 		}
 	}
 }

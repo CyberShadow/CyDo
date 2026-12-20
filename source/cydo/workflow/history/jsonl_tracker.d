@@ -3134,7 +3134,7 @@ unittest
 }
 
 version (unittest)
-private string[] trackLegacyClaudeQueueRows(bool interrupted)
+private string[] trackLegacyClaudeQueueRows(bool interrupted, bool removeBeforeTool = false)
 {
 	import std.array : join;
 	import std.file : write;
@@ -3146,7 +3146,9 @@ private string[] trackLegacyClaudeQueueRows(bool interrupted)
 	enum tool = `{"type":"assistant","uuid":"tool","parentUuid":"head","message":{"id":"X","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{}}]}}`;
 	enum remove = `{"type":"queue-operation","operation":"remove"}`;
 	enum result = `{"type":"user","uuid":"result","parentUuid":"tool","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":"ok"}]}}`;
-	auto rows = interrupted ? [first, enqueue, prompt, repeated] : [first, enqueue, tool, remove, result];
+	auto rows = interrupted ? [first, enqueue, prompt, repeated]
+		: removeBeforeTool ? [first, enqueue, remove, tool, result]
+		: [first, enqueue, tool, remove, result];
 	auto content = rows.join("\n") ~ "\n";
 	auto scratch = TestDir("jt");
 	auto path = buildPath(scratch.path, "history.jsonl");
@@ -3185,8 +3187,11 @@ unittest
 {
 	import std.array : join;
 
-	auto diagnostics = trackLegacyClaudeQueueRows(false);
-	assert(diagnostics.length == 0, diagnostics.join("\n"));
+	foreach (removeBeforeTool; [false, true])
+	{
+		auto diagnostics = trackLegacyClaudeQueueRows(false, removeBeforeTool);
+		assert(diagnostics.length == 0, diagnostics.join("\n"));
+	}
 }
 
 @("Claude tracker rejects a legacy message that reappears after a queue row and a prompt")
