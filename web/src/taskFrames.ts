@@ -524,6 +524,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
               files: msg.file_changes.files_changed ?? undefined,
               insertions: msg.file_changes.insertions,
               deletions: msg.file_changes.deletions,
+              failedBackup: msg.file_changes.failed_backup_files ?? 0,
             }
           : undefined,
       };
@@ -533,11 +534,23 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       const applying =
         task.undoPending?.kind === "applying" &&
         task.undoPending.requestId === msg.correlation_id;
-      if (!applying && !msg.output) return task;
+      const { output, files_skipped: skipped } = msg;
+      if (!applying && !output && !skipped) return task;
       return {
         ...task,
         undoPending: applying ? null : task.undoPending,
-        undoResult: msg.output || task.undoResult,
+        undoResult:
+          output || skipped
+            ? {
+                output,
+                skipped: skipped
+                  ? {
+                      total: skipped.total,
+                      failedBackup: skipped.failed_backup ?? undefined,
+                    }
+                  : undefined,
+              }
+            : task.undoResult,
       };
     }
     case "agent_dialog":

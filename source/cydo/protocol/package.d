@@ -2382,6 +2382,8 @@ struct UndoResultMessage
 	int tid;
 	string output;
 	@JSONOptional string correlation_id;
+	@WireSemantics(`Present when the file revert completed but left files untouched. The undo still succeeded. Show it as a warning, not as success.`)
+	@JSONOptional Nullable!FileRevertSkips files_skipped;
 }
 
 enum OutboxItemState : string
@@ -2631,6 +2633,15 @@ struct HistoryOperations
 	@JSONOptional CompactOperation compact;
 }
 
+@WireSemantics(`Files a completed file rewind left as they were, as the agent reports them. Each file is counted once.`)
+struct FileRevertSkips
+{
+	@WireSemantics(`Every file the rewind left untouched. At least 1.`)
+	uint total;
+	@WireSemantics(`How many of total were left because a backup failed. Absent when the agent reports only total. total minus this counts files refused for link safety or an unreadable backup.`)
+	@JSONOptional Nullable!uint failed_backup;
+}
+
 @WireSemantics(`What a file rewind would change, as the agent reports it.`)
 struct FileRevertPreview
 {
@@ -2638,6 +2649,9 @@ struct FileRevertPreview
 	@JSONOptional Nullable!(string[]) files_changed;
 	uint insertions;
 	uint deletions;
+
+	@WireSemantics(`Files the rewind would leave as they are because a backup failed. They are not in files_changed. Absent when there are none.`)
+	@JSONOptional uint failed_backup_files;
 
 	/// Whether the rewind would change anything.
 	bool changesFiles() const

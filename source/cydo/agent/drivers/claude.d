@@ -27,7 +27,7 @@ import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistor
 import cydo.agent.drivers.claude_branches : ClaudeRewindMarker;
 import cydo.agent.contract : ResourceDiscovery, ResourceRunState, TaskResource;
 import cydo.agent.contract : HistoryAccess, ShutdownToolResultRepair;
-import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair, PersistedHistoryBoundary, PersistedHistoryBoundaryKind, RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
+import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair, PersistedHistoryBoundary, PersistedHistoryBoundaryKind, FileRewind, RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
 import cydo.protocol;
 import cydo.domain.usage.claude_usage : ClaudePushWindows, parseClaudeUsageReport, toPlanUsageReport;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;
@@ -1943,18 +1943,44 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		auto command = renderCommand(launch, child, launcherUsesCwd: true);
 		auto result = executeDetached(command);
 
-		if (result.status != 0)
+		return interpretRewindFilesOutput(result.status, result.output);
+	}
+
+	private static RewindResult interpretRewindFilesOutput(int status, string output)
+	{
+		if (status != 0)
 		{
-			auto msg = result.output.length > 0 ? result.output
-				: "Process exited with status " ~ format!"%d"(result.status);
+			auto msg = output.length > 0 ? output : "Process exited with status " ~ format!"%d"(status);
 			return RewindResult(false, msg);
 		}
 
 		import std.algorithm : canFind;
-		if (result.output.canFind("Error:"))
-			return RewindResult(false, result.output);
+		import std.regex : ctRegex, matchFirst;
+		import std.string : chomp, lineSplitter;
+		import std.typecons : Yes;
 
-		return RewindResult(true, result.output);
+		if (output.canFind("Error:"))
+			return RewindResult(false, output);
+
+		size_t offset;
+		Nullable!FileRevertSkips skipped;
+		string remaining = output;
+		foreach (line; output.lineSplitter!(Yes.keepTerminator))
+		{
+			auto warning = line.chomp.matchFirst(ctRegex!(r"^Warning: ([0-9]+) (tracked path was skipped: |tracked paths were skipped: ).*$"));
+			if (!warning.empty)
+			{
+				auto count = warning[1].to!uint;
+				if (count > 0 && (count == 1) == (warning[2] == "tracked path was skipped: "))
+				{
+					enforce(skipped.isNull, "Claude reported multiple file rewind skip warnings");
+					skipped = FileRevertSkips(count);
+					remaining = output[0 .. offset] ~ output[offset + line.length .. $];
+				}
+			}
+			offset += line.length;
+		}
+		return RewindResult(true, remaining, skipped);
 	}
 
 	private static string[] oneShotArgv(string claudeBin, string prompt,
@@ -3709,11 +3735,27 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	/// Restore the files changed since the user message `userMessageId` was
 	/// sent, in-process (`rewind_files`). Resolves to a description of the
 	/// outcome.
-	Promise!string rewindFiles(string userMessageId)
+	Promise!FileRewind rewindFiles(string userMessageId)
 	{
 		static struct Request { string subtype; string user_message_id; }
+		@JSONPartial static struct Response
+		{
+			bool canRewind;
+			@JSONOptional string error;
+			@JSONOptional uint skippedLinks;
+			@JSONOptional uint skippedForFailedBackup;
+		}
 		return sendControlRequest(Request("rewind_files", userMessageId))
-			.then((JSONFragment) => "Files rewound to state at message " ~ userMessageId);
+			.then((JSONFragment fragment) {
+				auto response = jsonParse!Response(fragment.json);
+				enforce(response.canRewind, response.error.length ? response.error : "Claude could not rewind files");
+				enforce(response.skippedForFailedBackup <= response.skippedLinks,
+					"Claude reported more failed-backup skips than skipped files");
+				auto result = FileRewind("Files rewound to state at message " ~ userMessageId);
+				if (response.skippedLinks > 0)
+					result.skipped = FileRevertSkips(response.skippedLinks, Nullable!uint(response.skippedForFailedBackup));
+				return result;
+			});
 	}
 
 	/// Preview a file rewind. Claude answers this request even mid-turn.
@@ -3730,13 +3772,14 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			bool canRewind;
 			@JSONOptional Nullable!(string[]) filesChanged;
 			@JSONOptional uint insertions, deletions;
+			@JSONOptional uint skippedForFailedBackup;
 		}
 		return sendControlRequest(Request("rewind_files", userMessageId, true))
 			.then((JSONFragment fragment) {
 				auto response = jsonParse!Response(fragment.json);
 				return response.canRewind
 					? Nullable!FileRevertPreview(FileRevertPreview(
-						response.filesChanged, response.insertions, response.deletions))
+						response.filesChanged, response.insertions, response.deletions, response.skippedForFailedBackup))
 					: Nullable!FileRevertPreview.init;
 			});
 	}
@@ -7319,6 +7362,16 @@ unittest
 	assert(counts.insertions == 0 && counts.deletions == 1);
 	assert(counts.changesFiles());
 
+	assert(changed.failed_backup_files == 0 && empty.failed_backup_files == 0 && counts.failed_backup_files == 0);
+
+	auto mixed = readPreview("mixed",
+		`{"canRewind":true,"filesChanged":["/work/A"],"insertions":1,"deletions":1,"skippedForFailedBackup":1}`).get;
+	assert(mixed.files_changed.get == ["/work/A"] && mixed.failed_backup_files == 1 && mixed.changesFiles());
+
+	auto allSkipped = readPreview("all-skipped",
+		`{"canRewind":true,"filesChanged":[],"insertions":0,"deletions":0,"skippedForFailedBackup":1}`).get;
+	assert(allSkipped.failed_backup_files == 1 && !allSkipped.changesFiles());
+
 	string rejection;
 	requestPreview("error").then((Nullable!FileRevertPreview) {
 		assert(false, "File rewind preview should have rejected");
@@ -7335,6 +7388,137 @@ unittest
 	assert(parseJSON(sent[0])["request"]["subtype"].str == "initialize");
 	foreach (i, expected; expectedRequests)
 		assert(parseJSON(sent[i + 2]) == parseJSON(expected), sent[i + 2]);
+}
+
+@("Claude live file rewind reports distinct skips and propagates failures")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.agent.contract : FileRewind;
+	import std.file : readText;
+	import std.path : buildPath;
+	import std.string : splitLines;
+	import std.typecons : tuple;
+
+	auto scratch = TestDir("cl");
+	auto transcript = buildPath(scratch.path, "stdin.jsonl");
+	auto session = new ClaudeCodeSession("cat",
+		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
+	scope(exit) killAndAwaitExit(session);
+	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
+
+	enum anchor = "checkpoint";
+	string[] requestIds;
+	auto rewind()
+	{
+		auto promise = session.rewindFiles(anchor);
+		drainNextTicks();
+		requestIds ~= pendingTestControlRequestId(session);
+		return promise;
+	}
+
+	foreach (testCase; [
+		tuple(`{"canRewind":true,"skippedLinks":0}`, 0u, 0u),
+		tuple(`{"canRewind":true,"skippedLinks":1,"skippedForFailedBackup":1}`, 1u, 1u),
+		tuple(`{"canRewind":true,"skippedLinks":3,"skippedForFailedBackup":1}`, 3u, 1u),
+		tuple(`{"canRewind":true,"skippedLinks":2}`, 2u, 0u),
+	])
+	{
+		Nullable!FileRewind result;
+		rewind().then((FileRewind value) { result = value; }).ignoreResult();
+		answerUsageTestRequest(session, `"subtype":"success","response":` ~ testCase[0]);
+		assert(!result.isNull, testCase[0]);
+		assert(result.get.output == "Files rewound to state at message " ~ anchor);
+		assert(result.get.skipped.isNull == (testCase[1] == 0), testCase[0]);
+		if (testCase[1] != 0)
+		{
+			auto skipped = result.get.skipped.get;
+			assert(skipped.total == testCase[1] && skipped.failed_backup.get == testCase[2], testCase[0]);
+		}
+	}
+
+	foreach (testCase; [
+		tuple(`"subtype":"success","response":{"canRewind":false,"error":"No files were restored: backup missing"}`,
+			"No files were restored: backup missing"),
+		tuple(`"subtype":"success","response":{"canRewind":false}`, "Claude could not rewind files"),
+		tuple(`"subtype":"success","response":{"canRewind":true,"skippedLinks":0,"skippedForFailedBackup":1}`, ""),
+		tuple(`"subtype":"error","error":"No file checkpoint found for this message."`,
+			"Claude refused the control request: No file checkpoint found for this message."),
+	])
+	{
+		Exception rejection;
+		rewind().then((FileRewind) {
+			assert(false, "File rewind should have rejected");
+		}, (Exception error) {
+			rejection = error;
+		}).ignoreResult();
+		answerUsageTestRequest(session, testCase[0]);
+		assert(rejection !is null, testCase[0]);
+		if (testCase[1].length)
+			assert(rejection.msg == testCase[1], rejection.msg);
+	}
+
+	session.end(EndMode.finishTurn);
+	socketManager.loop();
+	auto sent = readText(transcript).splitLines();
+	assert(sent.length == 2 + requestIds.length);
+	foreach (i, requestId; requestIds)
+		assert(parseJSON(sent[i + 2]) == parseJSON(`{"type":"control_request","request_id":"`
+			~ requestId ~ `","request":{"subtype":"rewind_files","user_message_id":"` ~ anchor ~ `"}}`), sent[i + 2]);
+}
+
+@("Claude stopped file rewind interprets only anchored aggregate skip warnings")
+unittest
+{
+	import std.exception : assertThrown;
+	import std.typecons : tuple;
+
+	// Merged output captured from the pinned CLI in the stopped rewind probe.
+	enum clean = "Files rewound to state at message d7ec93cc-7ffe-417d-9ac4-acee6a8e31c8\n";
+	enum singular = "Warning: 1 tracked path was skipped: the tracked path is (or became) a link or "
+		~ "other non-regular file, its directory changed since the checkpoint, it is on another computer and "
+		~ "the session was resumed, it is behind a link in a folder that sandboxed commands "
+		~ "can write, its backup could not be safely read, or a file could not be "
+		~ "backed up (files created since may be kept too). Run with --debug for the paths.\n"
+		~ "Files rewound to state at message b25d5882-dce1-4ca0-8285-60d451e0518b\n";
+	enum afterSingular = "Files rewound to state at message b25d5882-dce1-4ca0-8285-60d451e0518b\n";
+	enum plural = "Warning: 2 tracked paths were skipped: the tracked path is (or became) a link or "
+		~ "other non-regular file, its directory changed since the checkpoint, it is on another computer and "
+		~ "the session was resumed, it is behind a link in a folder that sandboxed commands "
+		~ "can write, its backup could not be safely read, or a file could not be "
+		~ "backed up (files created since may be kept too). Run with --debug for the paths.\n"
+		~ "Files rewound to state at message 9a092741-474e-4c0d-957f-f370c4e119f5\n";
+	enum afterPlural = "Files rewound to state at message 9a092741-474e-4c0d-957f-f370c4e119f5\n";
+	enum allSkipped = "Error: Failed to rewind: No files were restored: 1 file left unchanged because a backup failed. Run with --debug for the paths.\n";
+	enum unknown = "Warning: something else\n" ~ clean;
+	enum zero = "Warning: 0 tracked paths were skipped: reason\n" ~ clean;
+	enum wrongPlural = "Warning: 1 tracked paths were skipped: reason\n" ~ clean;
+	enum wrongSingular = "Warning: 2 tracked path was skipped: reason\n" ~ clean;
+	enum unanchored = "note: Warning: 1 tracked path was skipped: reason\n" ~ clean;
+	enum surrounding = "notice before\n" ~ singular ~ "notice after";
+
+	foreach (testCase; [
+		tuple(0, clean, true, 0u, clean),
+		tuple(0, singular, true, 1u, afterSingular),
+		tuple(0, plural, true, 2u, afterPlural),
+		tuple(1, allSkipped, false, 0u, allSkipped),
+		tuple(1, "", false, 0u, "Process exited with status 1"),
+		tuple(0, unknown, true, 0u, unknown),
+		tuple(0, zero, true, 0u, zero),
+		tuple(0, wrongPlural, true, 0u, wrongPlural),
+		tuple(0, wrongSingular, true, 0u, wrongSingular),
+		tuple(0, unanchored, true, 0u, unanchored),
+		tuple(0, surrounding, true, 1u, "notice before\n" ~ afterSingular ~ "notice after"),
+	])
+	{
+		auto result = ClaudeCodeAgent.interpretRewindFilesOutput(testCase[0], testCase[1]);
+		assert(result.success == testCase[2] && result.output == testCase[4], testCase[1]);
+		assert(result.skipped.isNull == (testCase[3] == 0), testCase[1]);
+		if (testCase[3] != 0)
+			assert(result.skipped.get.total == testCase[3] && result.skipped.get.failed_backup.isNull, testCase[1]);
+	}
+
+	assertThrown(ClaudeCodeAgent.interpretRewindFilesOutput(0, singular ~ plural));
 }
 
 // A message replayed while another message's turn is running was absorbed

@@ -122,11 +122,12 @@ function makeRichState(): TaskState {
       retainsPrompt: false,
       fileChanges: {
         files: ["/tmp/project/a.txt"],
+        failedBackup: 0,
         insertions: 1,
         deletions: 0,
       },
     },
-    undoResult: "undo-ok",
+    undoResult: { output: "undo-ok" },
     suggestionTraceId: "t",
     serverDraft: "server draft",
     pendingAskUser: {

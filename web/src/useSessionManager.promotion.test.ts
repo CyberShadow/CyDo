@@ -367,7 +367,12 @@ describe("task promotion", () => {
         messagesRemoved: 4,
         scope: "scope-4",
         canRevertFiles: !revertFiles,
-        fileChanges: { files: ["/project/a.txt"], insertions: 5, deletions: 2 },
+        fileChanges: {
+          files: ["/project/a.txt"],
+          insertions: 5,
+          deletions: 2,
+          failedBackup: 0,
+        },
         retainsPrompt: false,
       });
 

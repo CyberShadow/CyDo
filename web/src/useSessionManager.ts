@@ -2992,12 +2992,12 @@ export function useTaskManager(
           break;
         }
         case "undo_result": {
-          const { tid, output } = msg;
+          const { tid, output, files_skipped } = msg;
           const t = findByTid(tid);
           if (!t) break;
           const updated = applyTaskControl(t, msg);
           if (updated !== t) commitTask(t.uuid, updated);
-          if (output) {
+          if (output || files_skipped) {
             const { uuid } = t;
             const epoch = openConnectionEpochRef.current;
             setTimeout(() => {

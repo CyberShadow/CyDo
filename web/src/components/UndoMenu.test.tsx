@@ -29,6 +29,7 @@ const filePreview = {
     files: [longPath, "/project/b.txt"],
     insertions: 5,
     deletions: 2,
+    failedBackup: 0,
   },
 } satisfies UndoPending;
 
@@ -306,6 +307,39 @@ describe("UndoMenu", () => {
     ).toEqual(["Undo conversation"]);
   });
 
+  it("explains an all-skipped preview without offering a file revert", () => {
+    const { items, menu } = renderMenu({
+      ...userPreview,
+      fileChanges: { files: [], insertions: 0, deletions: 0, failedBackup: 1 },
+    });
+
+    expect(menu.textContent).toContain(
+      "Leaves 1 file unchanged because a backup failed.",
+    );
+    expect(menu.textContent).not.toContain("Restores");
+    expect(menu.querySelector("ul")).toBeNull();
+    expect(
+      items.map((item) => item.getAttribute("aria-label") ?? item.textContent),
+    ).toEqual(["Undo conversation"]);
+  });
+
+  it("shows restorable paths and backup skips in a mixed preview", () => {
+    const { menu } = renderMenu({
+      ...filePreview,
+      fileChanges: {
+        ...filePreview.fileChanges,
+        files: [longPath],
+        failedBackup: 2,
+      },
+    });
+
+    expect(menu.textContent).toContain("Restores 1 file");
+    expect(menu.textContent).toContain(
+      "Leaves 2 files unchanged because a backup failed.",
+    );
+    expect(menu.querySelector("li")?.textContent.trim()).toBe(longPath);
+  });
+
   it("offers three choices without a file preview when only availability is known", () => {
     const { menu, items } = renderMenu({
       ...userPreview,
@@ -329,7 +363,7 @@ describe("UndoMenu", () => {
   it("shows the line counts without a path list when paths are unavailable", () => {
     const { menu } = renderMenu({
       ...filePreview,
-      fileChanges: { insertions: 5, deletions: 2 },
+      fileChanges: { insertions: 5, deletions: 2, failedBackup: 0 },
     });
 
     expect(menu.textContent).toContain("+5");

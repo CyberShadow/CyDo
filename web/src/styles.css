@@ -1362,6 +1362,10 @@ button.task-bar-title {
   font-size: 12px;
 }
 
+.undo-menu-files-skipped {
+  color: var(--warn);
+}
+
 .btn.undo-menu-item,
 .btn.account-menu-item {
   padding: 6px 10px;
@@ -3261,6 +3265,11 @@ dialog.modal::backdrop {
   word-break: break-word;
   z-index: 50;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+.undo-result-warning {
+  border-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, var(--bg-secondary));
 }
 
 .edit-textarea {

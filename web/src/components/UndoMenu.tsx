@@ -163,7 +163,7 @@ export function UndoMenu({
                 </button>
               </>
             )}
-            {shown.fileChanges && (
+            {shown.canRevertFiles && shown.fileChanges && (
               <div class="undo-menu-files">
                 <div>
                   {shown.fileChanges.files && (
@@ -188,6 +188,13 @@ export function UndoMenu({
                     ))}
                   </ul>
                 )}
+              </div>
+            )}
+            {shown.fileChanges && shown.fileChanges.failedBackup > 0 && (
+              <div class="undo-menu-files-skipped">
+                Leaves {shown.fileChanges.failedBackup} file
+                {shown.fileChanges.failedBackup === 1 ? "" : "s"} unchanged
+                because a backup failed.
               </div>
             )}
           </>

@@ -242,6 +242,22 @@ type Props = SessionViewProps &
     | { exportMode?: false; draftImageUploads: DraftImageUploads }
   );
 
+function fileRevertWarning({
+  total,
+  failedBackup,
+}: {
+  total: number;
+  failedBackup?: number;
+}): string {
+  const summary = `Files partly restored: ${total} file${total === 1 ? "" : "s"} left unchanged`;
+  if (failedBackup === undefined)
+    return `${summary} because a backup failed or for link safety.`;
+  if (failedBackup === total) return `${summary} because a backup failed.`;
+  if (failedBackup === 0)
+    return `${summary} for link safety or an unreadable backup.`;
+  return `${summary} — ${failedBackup} because a backup failed, ${total - failedBackup} for link safety or an unreadable backup.`;
+}
+
 function SessionViewInner({
   uuid,
   connectionStatus,
@@ -978,9 +994,15 @@ function SessionViewInner({
           Undoing…
         </div>
       ) : (
-        task.undoResult && (
-          <div class="undo-result-banner">{task.undoResult}</div>
-        )
+        task.undoResult &&
+        (task.undoResult.skipped ? (
+          <div class="undo-result-banner undo-result-warning" role="alert">
+            <div>{fileRevertWarning(task.undoResult.skipped)}</div>
+            {task.undoResult.output}
+          </div>
+        ) : (
+          <div class="undo-result-banner">{task.undoResult.output}</div>
+        ))
       )}
       <QuoteSelectionButton isActive={isActive} onQuote={quoteSelection} />
       <ComposerArea

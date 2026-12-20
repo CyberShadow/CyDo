@@ -158,6 +158,7 @@ harnessTest(
       ),
     );
     assert.match(result.output, /^Files rewound to state at message /);
+    assert.ok(!("files_skipped" in result));
 
     const readiness = () =>
       taskFrames(client, tid, cursor).flatMap((frame) =>

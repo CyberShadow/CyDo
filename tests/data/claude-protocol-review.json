@@ -584,13 +584,13 @@
       "note": "Requests file rewind or a dry-run preview",
       "direction": "host_to_cli",
       "response": {
-        "canRewind": {"class": "read", "sources": ["sdk", "observed"], "note": "Whether the target supports file rewind"},
+        "canRewind": {"class": "read", "sources": ["sdk", "observed"], "note": "Whether the target supports file rewind. On execution, false fails the undo."},
         "deletions": {"class": "read", "sources": ["sdk", "observed"], "note": "Lines removed by the original edits"},
-        "error": {"class": "ignored", "sources": ["sdk"], "note": "The driver uses canRewind to decide whether to offer a preview"},
+        "error": {"class": "read", "sources": ["sdk"], "note": "Failure text of an execution that reports canRewind false"},
         "filesChanged": {"class": "read", "sources": ["sdk", "observed"], "note": "Files the rewind would change"},
         "insertions": {"class": "read", "sources": ["sdk", "observed"], "note": "Lines inserted by the original edits"},
-        "skippedForFailedBackup": {"class": "ignored", "sources": ["sdk"], "note": "Count of files left untouched because a backup failed. The dry-run filesChanged list already excludes them. Reporting skipped files is deferred to a follow-up."},
-        "skippedLinks": {"class": "ignored", "sources": ["sdk"], "note": "Reports link-safety refusals for real rewinds, whose body is discarded"}
+        "skippedForFailedBackup": {"class": "read", "sources": ["sdk", "observed"], "note": "Files left untouched because a backup failed. Dry run: excluded from filesChanged and shown in the preview. Execution: a subset of skippedLinks, reported as FileRevertSkips.failed_backup."},
+        "skippedLinks": {"class": "read", "sources": ["sdk", "observed"], "note": "Execution only: every file the rewind left untouched, including the failed-backup subset. Reported as FileRevertSkips.total, never added to skippedForFailedBackup."}
       }
     },
     "seed_read_state": {"class": "unused", "sources": ["sdk"], "direction": "host_to_cli"},

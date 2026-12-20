@@ -425,7 +425,7 @@ it.each<{ frame: ControlMessage; expected: Partial<TaskState> }>([
   },
   {
     frame: { type: "undo_result", tid: 1, output: "Undo complete" },
-    expected: { undoResult: "Undo complete" },
+    expected: { undoResult: { output: "Undo complete" } },
   },
 ])("routes $frame.type to the addressed task", ({ frame, expected }) => {
   const model = new TaskModel();

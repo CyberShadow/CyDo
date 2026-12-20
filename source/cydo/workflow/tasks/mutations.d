@@ -27,7 +27,7 @@ import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse
 import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
-import cydo.agent.contract : Agent, SessionConfig;
+import cydo.agent.contract : Agent, FileRewind, SessionConfig;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, ClaudeRewindUnconfirmed;
 import cydo.agent.drivers.claude_branches : ClaudeAppendUndo, classifyClaudeUndo;
 import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession;
@@ -38,7 +38,7 @@ import cydo.domain.storage.persistence : Durability, Persistence, createForkTask
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.domain.tasks.model : HistoryStore, NativeUndoState, TaskEnvelope, parseTaskEnvelope, ProcessState, TaskData, TaskProcessQueue, TaskWakeWrite, Watermark, ownerTid, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
-import cydo.protocol : TaskReloadReason, ErrorMessage, FileRevertPreview, HistoryOperationMechanism, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, ErrorOperation, UndoCountUnit, WsMessage;
+import cydo.protocol : TaskReloadReason, ErrorMessage, FileRevertPreview, FileRevertSkips, HistoryOperationMechanism, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, ErrorOperation, UndoCountUnit, WsMessage;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText, TranslatedEvent;
 import cydo.foundation.text.jsonl : jsonlRows, readCompleteJsonl;
 import cydo.workflow.history.jsonl_edit : replaceClaudeQueueMessageContent, replaceUserMessageContent;
@@ -90,9 +90,9 @@ package(cydo) struct MutationReplySocket
 		reply(data);
 	}
 
-	void sendUndoResult(int tid, string output)
+	void sendUndoResult(int tid, string output, Nullable!FileRevertSkips skipped = Nullable!FileRevertSkips.init)
 	{
-		send(Data(toJson(UndoResultMessage("undo_result", tid, output, correlationId)).representation));
+		send(Data(toJson(UndoResultMessage("undo_result", tid, output, correlationId, skipped)).representation));
 	}
 
 	void sendError(int tid, string message)
@@ -595,7 +595,7 @@ public:
 					claudeSession.previewFileRewind(boundary.checkpoint_uuid)
 						.then((Nullable!FileRevertPreview preview) {
 							message.can_revert_files = !preview.isNull && preview.get.changesFiles();
-							if (message.can_revert_files)
+							if (!preview.isNull && (message.can_revert_files || preview.get.failed_backup_files > 0))
 								message.file_changes = preview;
 							ws.send(Data(toJson(message).representation));
 						}, (Exception e) {
@@ -2178,22 +2178,22 @@ private:
 		host_.getTask(tid).beginConfirmedNativeUndo(host_.historyOperationsChanged);
 		auto files = json.revert_files
 			? session.rewindFiles(boundary.checkpoint_uuid).then(
-				(string output) => output,
+				(FileRewind result) => result,
 				(Exception e) {
 					// Same tolerance as the JSONL mechanism's --rewind-files.
 					if (!e.msg.canFind("No file checkpoint found"))
 						throw new Exception("File revert failed: " ~ e.msg);
-					return string.init;
+					return FileRewind.init;
 				})
-			: resolve(string.init);
-		files.then((string rewindOutput) {
+			: resolve(FileRewind.init);
+		files.then((FileRewind rewind) {
 			auto td = host_.getTask(tid);
 			if (td is null)
 				return fail("Task not found");
 			if (!json.revert_conversation)
 			{
 				td.completeVerifiedNativeUndoCleanup(host_.historyOperationsChanged);
-				ws.sendUndoResult(tid, rewindOutput);
+				ws.sendUndoResult(tid, rewind.output, rewind.skipped);
 				return;
 			}
 			if (host_.writableSession(tid) !is session)
@@ -2246,7 +2246,7 @@ private:
 				if (task is null)
 					return fail("Task not found");
 				task.completeVerifiedNativeUndoCleanup(host_.historyOperationsChanged);
-				ws.sendUndoResult(tid, rewindOutput);
+				ws.sendUndoResult(tid, rewind.output, rewind.skipped);
 			}, (Exception e) {
 				auto task = host_.getTask(tid);
 				if (task is null)
@@ -2379,12 +2379,16 @@ private:
 				cleanup(rewindLaunch.sandbox);
 
 		string rewindOutput;
+		Nullable!FileRevertSkips skipped;
 		if (json.revert_files)
 		{
 			auto rewindResult = ta.rewindFiles(access.sessionId,
 				plan.entry.boundary.checkpoint_uuid, rewindLaunch);
 			if (rewindResult.success)
+			{
 				rewindOutput = rewindResult.output;
+				skipped = rewindResult.skipped;
+			}
 			else if (!rewindResult.output.canFind("No file checkpoint found"))
 			{
 				if (onFailure !is null)
@@ -2412,7 +2416,7 @@ private:
 		if (onSuccess !is null)
 		{
 			onSuccess();
-			ws.sendUndoResult(tid, rewindOutput);
+			ws.sendUndoResult(tid, rewindOutput, skipped);
 		}
 		else if (json.revert_conversation)
 		{
@@ -2428,7 +2432,7 @@ private:
 
 		host_.broadcastTaskUpdate(tid);
 		if (onSuccess is null)
-			ws.sendUndoResult(tid, rewindOutput);
+			ws.sendUndoResult(tid, rewindOutput, skipped);
 		if (backupFailure.length > 0)
 			reportUnavailableSourceAgent(tid, "Undo backup failed", backupFailure);
 	}
@@ -2582,10 +2586,10 @@ unittest
 	{
 		int calls;
 		this() { super("true"); }
-		override Promise!string rewindFiles(string)
+		override Promise!FileRewind rewindFiles(string)
 		{
 			calls++;
-			return resolve(string.init);
+			return resolve(FileRewind.init);
 		}
 	}
 
@@ -4872,6 +4876,153 @@ unittest
 	auto preview = jsonParse!UndoPreviewMessage(replies[0]);
 	assert(preview.type == "undo_preview" && preview.correlation_id == "preview"
 		&& preview.messages_removed == 2);
+}
+
+@("Claude undo reports file skips and refuses conversation rewind after file failure")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : reject;
+	import cydo.agent.contract : FileRewind, RewindResult;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : FileRevertSkips;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import std.algorithm : canFind;
+	import std.file : write;
+	import std.path : buildPath;
+
+	enum anchor = "second";
+	enum output = "Files rewound to state at message " ~ anchor;
+	enum failure = "No files were restored: backup missing";
+
+	class RewindAgent : ClaudeCodeAgent
+	{
+		override RewindResult rewindFiles(string, string target, ProcessLaunch)
+		{
+			assert(target == anchor);
+			return RewindResult(true, output, Nullable!FileRevertSkips(FileRevertSkips(1)));
+		}
+	}
+
+	class RewindSession : ClaudeCodeSession
+	{
+		FileRewind result;
+		FileRevertPreview preview;
+		bool failFiles;
+		this() { super("cat"); }
+
+		override Promise!(Nullable!FileRevertPreview) previewFileRewind(string target)
+		{
+			assert(target == anchor);
+			return resolve(Nullable!FileRevertPreview(preview));
+		}
+
+		override Promise!FileRewind rewindFiles(string target)
+		{
+			assert(target == anchor);
+			return failFiles ? reject!(FileRewind, Exception)(new Exception(failure)) : resolve(result);
+		}
+
+		override Promise!void rewindConversation(string, string, void delegate(string))
+		{
+			assert(false, "Conversation rewind must not be sent after a file rewind failure");
+		}
+	}
+
+	auto scratch = TestDir("mu");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	enum original = `{"type":"user","uuid":"first","message":{"content":"keep me"}}` ~ "\n"
+		~ `{"type":"user","uuid":"second","parentUuid":"first","message":{"content":"undo me"}}` ~ "\n";
+	write(path, original);
+
+	enum tid = 1;
+	auto task = TaskData(tid, "local", scratch.path);
+	task.agentName = "claude";
+	task.agentSessionId = "session";
+	auto agent = new RewindAgent;
+	auto session = new RewindSession;
+	scope (exit)
+	{
+		session.end(EndMode.finishTurn);
+		socketManager.loop();
+	}
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
+	auto access = HistoryAccess(agent, profile, task.agentSessionId, path);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string event, string) => event));
+	bool live = true;
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: (int) => &task,
+		historySourceAgent: (const TaskData* source) => testTaskAgent(source.agentName, agent),
+		historyOwner: (int) => HistoryOwner.none,
+		nativeSessionState: (int) => live ? NativeSessionState.liveReady : NativeSessionState.dead,
+		sessionForTask: (int) => live ? session : null,
+		writableSession: (int) => live ? session : null,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		readHistorySnapshot: &pipeline.readHistorySnapshot,
+		requestTaskDead: (int, void delegate() granted, EndMode) {
+			granted();
+			return resolve();
+		},
+		prepareHistoryOperationLaunch: (int, HistoryOperationLaunchContext) {
+			TaskSessionLaunch launch;
+			launch.processLaunch.nativeHistoryProfile = profile;
+			return launch;
+		},
+		broadcastTaskUpdate: (int) {},
+		emitTaskReload: (int, TaskReloadReason, string) {},
+	));
+
+	string run(WsMessage request)
+	{
+		string[] replies;
+		service.handleUndoTaskMsg((Data data) { replies ~= cast(string) data.toGC(); }, request);
+		drainNextTicks();
+		assert(replies.length == 1, toJson(replies));
+		return replies[0];
+	}
+
+	auto request = WsMessage(type: "undo_task", tid: tid, anchor: anchor,
+		dry_run: true, revert_files: true);
+	session.preview.files_changed = (string[]).init;
+	auto raw = run(request);
+	auto preview = jsonParse!UndoPreviewMessage(raw);
+	assert(preview.type == "undo_preview" && !preview.can_revert_files && preview.file_changes.isNull, raw);
+	assert(!raw.canFind(`"file_changes"`), raw);
+
+	session.preview.failed_backup_files = 1;
+	raw = run(request);
+	preview = jsonParse!UndoPreviewMessage(raw);
+	assert(preview.type == "undo_preview" && !preview.can_revert_files, raw);
+	assert(preview.file_changes.get.failed_backup_files == 1, raw);
+	request.expected_scope = preview.scope_;
+	request.dry_run = false;
+
+	session.result = FileRewind(output);
+	raw = run(request);
+	auto result = jsonParse!UndoResultMessage(raw);
+	assert(result.type == "undo_result" && result.output == output && !raw.canFind(`"files_skipped"`), raw);
+
+	session.result.skipped = FileRevertSkips(2, Nullable!uint(1));
+	raw = run(request);
+	result = jsonParse!UndoResultMessage(raw);
+	assert(result.type == "undo_result" && result.output == output, raw);
+	assert(result.files_skipped.get.total == 2 && result.files_skipped.get.failed_backup.get == 1, raw);
+
+	session.failFiles = true;
+	request.revert_conversation = true;
+	raw = run(request);
+	auto error = jsonParse!ErrorMessage(raw);
+	assert(error.type == "error" && error.message == "File revert failed: " ~ failure, raw);
+	assert(readText(path) == original);
+
+	live = false;
+	request.revert_conversation = false;
+	raw = run(request);
+	result = jsonParse!UndoResultMessage(raw);
+	assert(result.type == "undo_result" && result.output == output, raw);
+	assert(result.files_skipped.get.total == 1 && !raw.canFind(`"failed_backup"`), raw);
 }
 
 @("Claude fallback undo rejects contiguity violations in the post-stop file")

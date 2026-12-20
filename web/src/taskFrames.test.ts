@@ -428,10 +428,63 @@ it.each<{ frame: TaskFrame; expected: Partial<TaskState> }>([
   },
   {
     frame: { type: "undo_result", tid, output: "Reverted one turn" },
-    expected: { undoResult: "Reverted one turn" },
+    expected: { undoResult: { output: "Reverted one turn" } },
   },
 ])("applies $frame.type", ({ frame, expected }) => {
   expect(applyTaskControl(makeTaskState(tid), frame)).toMatchObject(expected);
+});
+
+it.each(["", "Files rewound"])(
+  "records partial file undo with output %j even when no undo is applying",
+  (output) => {
+    const task = applyTaskControl(makeTaskState(tid), {
+      type: "undo_result",
+      tid,
+      output,
+      files_skipped: { total: 2, failed_backup: 1 },
+    });
+    expect(task.undoResult).toEqual({
+      output,
+      skipped: { total: 2, failedBackup: 1 },
+    });
+  },
+);
+
+it.each([undefined, 2])("maps a failed-backup preview count of %s", (count) => {
+  const task = applyTaskControl(
+    {
+      ...makeTaskState(tid),
+      undoPending: {
+        anchor: "line:12",
+        kind: "requesting",
+        requestId: "undo-request",
+        retainsPrompt: true,
+      },
+    },
+    {
+      type: "undo_preview",
+      tid,
+      correlation_id: "undo-request",
+      can_revert_files: true,
+      messages_removed: 3,
+      scope: "scope-3",
+      count_unit: "history_entries",
+      file_changes: {
+        files_changed: ["/work/A"],
+        insertions: 1,
+        deletions: 1,
+        ...(count === undefined ? {} : { failed_backup_files: count }),
+      },
+    },
+  );
+  expect(task.undoPending).toMatchObject({
+    fileChanges: {
+      files: ["/work/A"],
+      insertions: 1,
+      deletions: 1,
+      failedBackup: count ?? 0,
+    },
+  });
 });
 
 it("sets and clears the server draft", () => {

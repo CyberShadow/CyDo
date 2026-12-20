@@ -350,6 +350,7 @@ export interface UndoFileChanges {
   files?: string[];
   insertions: number;
   deletions: number;
+  failedBackup: number;
 }
 
 interface UndoPendingBase {
@@ -533,7 +534,10 @@ export interface TaskState {
   /** Pending undo confirmation (set by dry_run preview, cleared on confirm/dismiss). */
   undoPending?: UndoPending | null;
   /** Undo result output to display as a transient banner (null when not showing). */
-  undoResult?: string | null;
+  undoResult?: {
+    output: string;
+    skipped?: { total: number; failedBackup?: number };
+  } | null;
   /** Auto-generated replies and the trace for the generation shown to the user. */
   suggestionTraceId?: string;
   /** Server-provided draft for initial hydration on page load. */

@@ -720,6 +720,45 @@ it("disables forking a browse-only task", () => {
   expect(button?.title).toBe(BROWSE_ONLY_REASON);
 });
 
+it.each([
+  [
+    { total: 3, failedBackup: 1 },
+    "Files partly restored: 3 files left unchanged — 1 because a backup failed, 2 for link safety or an unreadable backup.",
+  ],
+  [
+    { total: 1, failedBackup: 1 },
+    "Files partly restored: 1 file left unchanged because a backup failed.",
+  ],
+  [
+    { total: 2, failedBackup: 0 },
+    "Files partly restored: 2 files left unchanged for link safety or an unreadable backup.",
+  ],
+  [
+    { total: 2 },
+    "Files partly restored: 2 files left unchanged because a backup failed or for link safety.",
+  ],
+] as const)("shows a file undo warning for %j", (skipped, wording) => {
+  const output = "Files rewound to state at message checkpoint";
+  const root = roots.create();
+  roots.render(session({ undoResult: { output, skipped } }), root);
+
+  const banner = root.querySelector(
+    '.undo-result-banner.undo-result-warning[role="alert"]',
+  );
+  expect(banner?.textContent.replace(output, "").trim()).toBe(wording);
+  expect(banner?.textContent).toContain(output);
+});
+
+it("shows a clean file undo result without warning styling", () => {
+  const output = "Files rewound to state at message checkpoint";
+  const root = roots.create();
+  roots.render(session({ undoResult: { output } }), root);
+
+  const banner = root.querySelector(".undo-result-banner");
+  expect(banner?.textContent).toBe(output);
+  expect(banner?.classList.contains("undo-result-warning")).toBe(false);
+});
+
 it("allows only file undo in a browse-only task", () => {
   const scrollIntoView = Object.getOwnPropertyDescriptor(
     Element.prototype,

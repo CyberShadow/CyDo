@@ -11,7 +11,7 @@ import cydo.foundation.json : JSONFragment, JSONOptional;
 import ae.utils.time.types : AbsTime;
 import ae.utils.promise : Promise;
 
-import cydo.protocol : TaskCapabilities, TaskResourceKind, TranslatedEvent, FileRevertPreview;
+import cydo.protocol : TaskCapabilities, TaskResourceKind, TranslatedEvent, FileRevertPreview, FileRevertSkips;
 import cydo.domain.policy.permissions : PermissionSettings;
 import cydo.agent.session : AgentSession;
 
@@ -44,7 +44,14 @@ struct SessionConfig
 struct RewindResult
 {
 	bool success;
-	string output; /// stdout from --rewind-files; contains file list on success, error on failure
+	string output; /// Merged CLI output, with any recognized skip warning removed on success.
+	Nullable!FileRevertSkips skipped;
+}
+
+struct FileRewind
+{
+	string output;
+	Nullable!FileRevertSkips skipped;
 }
 
 unittest
