@@ -1400,6 +1400,7 @@
             ./tests/mock-api/copilot-stdio-gate.py
             ./tests/mock-api/loop-monitor.mjs
             ./tests/mock-api/patterns.mjs
+            ./tests/mock-api/agy-timeline.mjs
             ./tests/mock-api/server.mjs
             ./tests/sandbox-init.py
             ./tests/title-one-shot-env-wrapper.sh
@@ -1770,6 +1771,10 @@
               rm -f "$MOCK_OPENAI_CAPTURE"
               export MOCK_GEMINI_CAPTURE=/tmp/mock-gemini-requests.ndjson
               rm -f "$MOCK_GEMINI_CAPTURE"
+              ${lib.optionalString (agentType == "agy") ''
+              export CYDO_TEST_BACKEND_LOG=/tmp/backend.log
+              : > "$CYDO_TEST_BACKEND_LOG"
+              ''}
               ${pkgs.nodejs_22}/bin/node $src/mock-api/server.mjs >/tmp/mock-api.log 2>&1 &
               MOCK_PID=$!
               waitForHttpFixture() {
@@ -1911,8 +1916,26 @@
               chmod +x /tmp/tests/claude-capture-wrapper.sh
               chmod +x /tmp/tests/title-one-shot-env-wrapper.sh
               cd /tmp/tests
+              # Bash puts the runner in its own group before the parent can wait.
+              set -m
               ${pkgs.time}/bin/time -o /tmp/cell-time.txt -f '%M' \
-                ${testRunner.command}${lib.optionalString (agentType == "pi") " 2>/tmp/pi-process.log"} || TEST_RESULT=$?
+                ${testRunner.command}${lib.optionalString (agentType == "pi") " 2>/tmp/pi-process.log"} &
+              TEST_PID=$!
+              set +m
+              WAIT_RESULT=0
+              wait -n -p FINISHED_PID "$TEST_PID" "$MOCK_PID" || WAIT_RESULT=$?
+              if [ "''${FINISHED_PID:-}" = "$MOCK_PID" ]; then
+                echo "Mock API server exited with status $WAIT_RESULT while the test was running"
+                # Playwright workers can outlive TERM. Detached groups end with the sandbox.
+                kill -KILL -- "-$TEST_PID" 2>/dev/null || true
+                wait "$TEST_PID" || true
+                TEST_RESULT=1
+              elif [ "''${FINISHED_PID:-}" = "$TEST_PID" ]; then
+                TEST_RESULT=$WAIT_RESULT
+              else
+                echo "wait -n returned no child (status $WAIT_RESULT)"
+                exit 1
+              fi
 
               kill $MOCK_PID 2>/dev/null || true
               wait $MOCK_PID 2>/dev/null || true
@@ -1939,7 +1962,7 @@
               # reaped descendants, hence it must run after the wait calls above and in the
               # main shell (a pipeline subshell would report zero).
               CELL_END=$EPOCHREALTIME
-              CELL_MAXRSS_KB=$(tail -n 1 /tmp/cell-time.txt)
+              CELL_MAXRSS_KB=$(tail -n 1 /tmp/cell-time.txt 2>/dev/null || echo 0)
               times > /tmp/cell-times.txt
               ${pkgs.gawk}/bin/awk -v start="$CELL_START" -v end="$CELL_END" -v rss="$CELL_MAXRSS_KB" '
                 # "times" prints "<user> <sys>" as XmY.YYYs, first for the shell, then for its children
@@ -1955,6 +1978,11 @@
                 echo "Tests failed with exit code ''${TEST_RESULT}"
                 echo "=== Mock API server log ==="
                 cat /tmp/mock-api.log
+                ${lib.optionalString (agentType == "agy") ''
+                shopt -s nullglob
+                node mock-api/agy-timeline.mjs /tmp/mock-api.log "$CYDO_TEST_BACKEND_LOG" \
+                  "$ANTIGRAVITY_APP_DATA_DIR"/log/acp-server-*.log
+                ''}
                 ${lib.optionalString (agentType == "pi") ''
                 echo "=== Pi stderr ==="
                 if [ -f /tmp/pi-stderr.log ]; then cat /tmp/pi-stderr.log; fi

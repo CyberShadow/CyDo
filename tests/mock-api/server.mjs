@@ -2836,7 +2836,7 @@ function mapGeminiToolCall(name, args, workspaceDir, declaredTools) {
   if (name.startsWith("mcp__")) {
     if (!declaredTools.has("call_mcp_tool")) {
       throw new Error(
-        `MCP tool ${name} requested, but call_mcp_tool was not declared`,
+        `MCP tool ${name} requested, but call_mcp_tool was not declared (declared: ${JSON.stringify([...declaredTools])})`,
       );
     }
     const parts = name.split("__");
@@ -2860,9 +2860,10 @@ function handleGeminiGenerateContent(req, res) {
   let body = "";
   req.on("data", (chunk) => (body += chunk));
   req.on("end", () => {
-    let model, parsed;
+    let model, parsed, envelope;
     try {
-      ({ model, request: parsed } = JSON.parse(body));
+      envelope = JSON.parse(body);
+      ({ model, request: parsed } = envelope);
       if (!Array.isArray(parsed?.contents)) {
         throw new Error("Missing contents");
       }
@@ -2886,7 +2887,7 @@ function handleGeminiGenerateContent(req, res) {
     const userText = prompt?.text ?? null;
     const isToolOutput = response != null;
     log(
-      `[gemini] model=${model} stream=${stream} contents=${contents.length} toolOut=${isToolOutput} user=${JSON.stringify((userText ?? "").slice(0, 120))}`,
+      `[gemini] model=${model} stream=${stream} contents=${contents.length} toolOut=${isToolOutput} user=${JSON.stringify((userText ?? "").slice(0, 120))} rid=${envelope.requestId} tools=${JSON.stringify([...declaredTools])}`,
     );
 
     if (

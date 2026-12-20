@@ -212,7 +212,7 @@ export async function withBackend<T>(
     {
       cwd: workDir,
       env,
-      stdio: ["ignore", "inherit", logPath ? "pipe" : "inherit"],
+      stdio: ["ignore", "inherit", "inherit"],
     },
     (backend) => run({
       start: backend.start,
@@ -241,14 +241,8 @@ export async function withBackend<T>(
       requireCleanExit: true,
       shutdownHangTimeout,
       escalationWait,
-      onSpawn(proc) {
-        if (logPath)
-          proc.stderr!.on("data", (chunk: Buffer) => {
-            appendFileSync(logPath, chunk);
-            process.stderr.write(chunk);
-          });
-        onSpawn?.(proc);
-      },
+      logPath,
+      onSpawn,
     },
   );
 }
@@ -279,6 +273,7 @@ export async function withBackendProcess<T>(
     budget,
     readinessRequest,
     requireCleanExit = false,
+    logPath,
     onSpawn,
     shutdownHangTimeout,
     escalationWait,
@@ -287,12 +282,24 @@ export async function withBackendProcess<T>(
     budget?: AbortSignal;
     readinessRequest?: { path: "/_/ws"; connection: "close" };
     requireCleanExit?: boolean;
+    logPath?: string;
     onSpawn?: (proc: ChildProcess) => void;
     shutdownHangTimeout?: number;
     escalationWait?: number;
   } = {},
 ): Promise<T> {
   budget?.throwIfAborted();
+  const logPaths = [logPath, process.env.CYDO_TEST_BACKEND_LOG].filter(
+    (path) => path !== undefined,
+  );
+  if (logPaths.length) {
+    const { stdio } = spawnOptions;
+    if (!Array.isArray(stdio) || stdio[2] !== "inherit")
+      throw new Error("Backend log capture requires inherited stderr");
+    const capturedStdio = [...stdio];
+    capturedStdio[2] = "pipe";
+    spawnOptions = { ...spawnOptions, stdio: capturedStdio };
+  }
   let onDeadline: (() => void) | undefined;
   const deadline =
     budget &&
@@ -319,6 +326,11 @@ export async function withBackendProcess<T>(
     if (current) throw new Error("Backend is already running");
     const readyBy = performance.now() + hangTimeout;
     const proc = spawnTrackedBackend(spawnOptions, args);
+    if (logPaths.length)
+      proc.stderr!.on("data", (chunk: Buffer) => {
+        for (const path of logPaths) appendFileSync(path, chunk);
+        process.stderr.write(chunk);
+      });
     const exited = new Promise<{
       code: number | null;
       signal: NodeJS.Signals | null;
