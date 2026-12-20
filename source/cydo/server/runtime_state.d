@@ -20,6 +20,9 @@ import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.web.snapshots : buildServerStatus;
 import cydo.workflow.history.native_history : PreparedNativeHistoryEnv;
 
+version (linux) import cydo.runtime.launch.agent_scope :
+	AgentScopeProbeRequest, agentScopeProbeRequest, probeAgentScopeHost;
+
 package(cydo):
 
 struct RuntimeStateHost
@@ -103,16 +106,43 @@ final class RuntimeState
 
 	version (linux) void probeAgentScopes()
 	{
-		import cydo.runtime.launch.agent_scope : probeAgentScopeHost;
-
 		const requireHost = agentLimitsConfigured(config);
-		auto probe = probeAgentScopeHost(configDir, config, requireHost);
+		auto probe = probeScopes(config, requireHost);
 		agentScopeHost = probe.host;
 		pauseUnavailableReason_ = probe.reason;
 		if (probe.host.isNull)
 			infof("Agent scopes unavailable: %s", probe.reason);
-		else if (!requireHost)
+		else if (requireHost)
+			infof("Agent limits use %s (bound to %s)", probe.host.get.slice, probe.host.get.boundUnit);
+		else
 			infof("Agent scopes use %s (bound to %s)", probe.host.get.slice, probe.host.get.boundUnit);
+	}
+
+	version (linux) private immutable(AgentScopeProbeRequest) buildScopeProbeRequest(
+		const ref CydoConfig candidate, bool requireHost, out string unavailableReason)
+	{
+		try
+			return agentScopeProbeRequest(configDir, candidate, requireHost);
+		catch (Exception e)
+		{
+			if (requireHost)
+				throw e;
+			unavailableReason = e.msg;
+			return AgentScopeProbeRequest.init;
+		}
+	}
+
+	version (linux) private auto probeScopes(const ref CydoConfig candidate, bool requireHost)
+	{
+		string unavailableReason;
+		auto request = buildScopeProbeRequest(candidate, requireHost, unavailableReason);
+		if (unavailableReason.length)
+		{
+			typeof(probeAgentScopeHost(request)) result;
+			result.reason = unavailableReason;
+			return result;
+		}
+		return probeAgentScopeHost(request);
 	}
 
 	void createAgents()
@@ -184,11 +214,12 @@ final class RuntimeState
 			}
 			version (linux)
 			{
-				import cydo.runtime.launch.agent_scope : probeAgentScopeHost;
 				try
 				{
 					const requireHost = agentLimitsConfigured(candidate);
-					auto probe = probeAgentScopeHost(configDir, candidate, requireHost);
+					auto probe = probeScopes(candidate, requireHost);
+					if (requireHost && !probe.host.isNull)
+						infof("Agent limits use %s (bound to %s)", probe.host.get.slice, probe.host.get.boundUnit);
 					candidateHost = probe.host;
 					candidatePauseUnavailableReason = probe.reason;
 				}

@@ -15,7 +15,6 @@ import std.digest.sha : sha256Of;
 import std.digest : toHexString;
 import std.exception : enforce;
 import std.file : readText;
-import std.logger : infof;
 import std.path : absolutePath;
 import std.process : thisProcessID;
 import cydo.foundation.process : executeDetached;
@@ -196,38 +195,52 @@ private void requireSupportedSystemd()
 		"Agent scopes require systemd 254 or later (found " ~ fields[1] ~ ")" ~ serviceRemedy);
 }
 
-Tuple!(Nullable!AgentScopeHost, "host", string, "reason") probeAgentScopeHost(
-	string configDir, const ref CydoConfig config, bool requireHost,
-	lazy string procCgroup = readText("/proc/self/cgroup"))
+struct AgentScopeProbeRequest
 {
-	return probeAgentScopeHost(configDir, config, requireHost, procCgroup, "/sys/fs/cgroup");
+	string slice;
+	string[] setPropertyArgs;
+	bool requireHost;
+	string procCgroup;
+	string cgroupRoot;
 }
 
-private Tuple!(Nullable!AgentScopeHost, "host", string, "reason") probeAgentScopeHost(
-	string configDir, const ref CydoConfig config, bool requireHost, lazy string procCgroup,
-	string cgroupRoot)
+immutable(AgentScopeProbeRequest) agentScopeProbeRequest(string configDir,
+	const ref CydoConfig config, bool requireHost)
+{
+	auto slice = agentSliceName(configDir);
+	return immutable AgentScopeProbeRequest(slice, agentSliceSetPropertyArgs(config, slice).idup,
+		requireHost, readText("/proc/self/cgroup"), "/sys/fs/cgroup");
+}
+
+Tuple!(Nullable!AgentScopeHost, "host", string, "reason") probeAgentScopeHost(
+	immutable AgentScopeProbeRequest request)
 {
 	typeof(return) result;
 	try
 	{
-		auto unit = serviceUnitFromCgroup(procCgroup, getuid());
+		auto unit = serviceUnitFromCgroup(request.procCgroup, getuid());
 		findSystemdRun();
 		requireSupportedSystemd();
 		requireMainProcess(unit);
-		requireControllersDelegated(cgroupRoot);
-		auto slice = agentSliceName(configDir);
-		runSystemctl(agentSliceSetPropertyArgs(config, slice));
-		if (requireHost)
-			infof("Agent limits use %s (bound to %s)", slice, unit);
-		result.host = AgentScopeHost(slice, unit);
+		requireControllersDelegated(request.cgroupRoot);
+		runSystemctl(request.setPropertyArgs.dup);
+		result.host = AgentScopeHost(request.slice, unit);
 	}
 	catch (Exception e)
 	{
-		if (requireHost)
+		if (request.requireHost)
 			throw e;
 		result.reason = e.msg;
 	}
 	return result;
+}
+
+version (unittest) private immutable(AgentScopeProbeRequest) testProbeRequest(
+	const ref CydoConfig config, bool requireHost, string cgroup, string cgroupRoot = "/sys/fs/cgroup")
+{
+	auto slice = agentSliceName("/config");
+	return immutable AgentScopeProbeRequest(slice, agentSliceSetPropertyArgs(config, slice).idup,
+		requireHost, cgroup, cgroupRoot);
 }
 
 unittest // A session scope permits startup without limits and rejects configured limits.
@@ -238,13 +251,13 @@ unittest // A session scope permits startup without limits and rejects configure
 
 	auto cgroup = "0::/user.slice/user@" ~ getuid().to!string ~ ".service/run-test.scope";
 	CydoConfig config;
-	auto probe = probeAgentScopeHost("/config", config, false, cgroup);
+	auto probe = probeAgentScopeHost(testProbeRequest(config, false, cgroup));
 	assert(probe.host.isNull);
 	assert(probe.reason.canFind("scope, not a service"), probe.reason);
 	assert(probe.reason.canFind("systemctl --user start cydo"), probe.reason);
 
 	config.sandbox.limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("1G"), true);
-	auto error = collectException(probeAgentScopeHost("/config", config, true, cgroup));
+	auto error = collectException(probeAgentScopeHost(testProbeRequest(config, true, cgroup)));
 	assert(error !is null);
 	assert(error.msg.canFind(probe.reason), error.msg);
 }
@@ -290,7 +303,7 @@ unittest // The scope probe validates the first version line and reconciles the 
 	])
 	{
 		auto reportedVersion = ScopedEnv(["TEST_SYSTEMD_VERSION": output]);
-		auto probe = probeAgentScopeHost("/config", config, false, cgroup, scratch.path);
+		auto probe = probeAgentScopeHost(testProbeRequest(config, false, cgroup, scratch.path));
 		assert(probe.host.isNull);
 		assert(probe.reason.canFind(diagnostic), probe.reason);
 	}
@@ -298,7 +311,7 @@ unittest // The scope probe validates the first version line and reconciles the 
 	{
 		auto reportedVersion = ScopedEnv(["TEST_SYSTEMD_VERSION":
 			"systemd " ~ systemdVersion ~ " (test)\n+PAM +AUDIT"]);
-		auto probe = probeAgentScopeHost("/config", config, false, cgroup, scratch.path);
+		auto probe = probeAgentScopeHost(testProbeRequest(config, false, cgroup, scratch.path));
 		assert(!probe.host.isNull, probe.reason);
 		assert(probe.host.get == AgentScopeHost(slice, "cydo.service"));
 		assert(probe.reason is null);
@@ -306,12 +319,12 @@ unittest // The scope probe validates the first version line and reconciles the 
 
 	auto failingReconcile = ScopedEnv(["TEST_SYSTEMD_VERSION": "systemd 254 (test)",
 		"TEST_SYSTEMD_RECONCILE_ERROR": "Failed to set slice properties"]);
-	auto probe = probeAgentScopeHost("/config", config, false, cgroup, scratch.path);
+	auto probe = probeAgentScopeHost(testProbeRequest(config, false, cgroup, scratch.path));
 	assert(probe.host.isNull);
 	assert(probe.reason.canFind("Failed to set slice properties"), probe.reason);
 
 	config.total_agent_limits.memory.max = SetInfo!MemorySize(MemorySize.fromString("2G"), true);
-	auto error = collectException(probeAgentScopeHost("/config", config, true, cgroup, scratch.path));
+	auto error = collectException(probeAgentScopeHost(testProbeRequest(config, true, cgroup, scratch.path)));
 	assert(error !is null);
 	assert(error.msg == probe.reason, error.msg);
 
@@ -319,24 +332,24 @@ unittest // The scope probe validates the first version line and reconciles the 
 	write(buildPath(scratch.path, "user-manager", "cgroup.controllers"), "cpu memory\n");
 	auto okVersion = ScopedEnv(["TEST_SYSTEMD_VERSION": "systemd 254 (test)"]);
 	CydoConfig unconfigured;
-	auto missingPids = probeAgentScopeHost("/config", unconfigured, false, cgroup, scratch.path);
+	auto missingPids = probeAgentScopeHost(testProbeRequest(unconfigured, false, cgroup, scratch.path));
 	assert(missingPids.host.isNull);
 	assert(missingPids.reason.canFind("pids controller delegation"), missingPids.reason);
 
 	CydoConfig withProcLimit;
 	withProcLimit.sandbox.limits.processes.max = SetInfo!ProcessCount(ProcessCount.fromString("4096"), true);
-	auto pidsError = collectException(probeAgentScopeHost("/config", withProcLimit, true, cgroup, scratch.path));
+	auto pidsError = collectException(probeAgentScopeHost(testProbeRequest(withProcLimit, true, cgroup, scratch.path)));
 	assert(pidsError !is null);
 	assert(pidsError.msg.canFind("pids controller delegation"), pidsError.msg);
 
 	write(buildPath(scratch.path, "user-manager", "cgroup.controllers"), "memory pids\n");
-	auto missingCpu = probeAgentScopeHost("/config", unconfigured, false, cgroup, scratch.path);
+	auto missingCpu = probeAgentScopeHost(testProbeRequest(unconfigured, false, cgroup, scratch.path));
 	assert(missingCpu.host.isNull);
 	assert(missingCpu.reason.canFind("cpu controller delegation"), missingCpu.reason);
 
 	CydoConfig withCpuWeight;
 	withCpuWeight.sandbox.limits.cpu.weight = SetInfo!CpuWeight(CpuWeight.weight(200), true);
-	auto cpuError = collectException(probeAgentScopeHost("/config", withCpuWeight, true, cgroup, scratch.path));
+	auto cpuError = collectException(probeAgentScopeHost(testProbeRequest(withCpuWeight, true, cgroup, scratch.path)));
 	assert(cpuError !is null);
 	assert(cpuError.msg.canFind("cpu controller delegation"), cpuError.msg);
 }
