@@ -106,7 +106,7 @@ public:
 	}
 
 	package static ScopeHolder attachAt(string cgroupRoot, string path, string label,
-		scope void delegate() beforeJoin = null, scope void delegate(int) beforeWait = null)
+		scope void delegate() beforeJoin = null, scope void delegate(int pid, int lifetimeWriter) beforeWait = null)
 	{
 		auto holder = new ScopeHolder;
 		version (unittest) holder.fixtureCgroup = cgroupRoot != cgroupRootPath;
@@ -133,7 +133,7 @@ public:
 		holder.pid = unregisteredChild.processID;
 		version (unittest)
 			if (beforeWait !is null)
-				beforeWait(holder.pid);
+				beforeWait(holder.pid, holder.writer.fileno);
 		asyncWait(unregisteredChild, &holder.onHolderExit);
 		unregisteredChild = null;
 		io.closeChildStreams();
@@ -362,8 +362,8 @@ unittest
 			errnoEnforce(result == 0 || errno == ENOTSUP);
 		}
 		auto failure = collectException!ErrnoException(holder = ScopeHolder.attachAt(fixture.path, path, mode,
-			mode == "pre-join kill" ? &beforeJoin : null, beforeWait: (int pid) {
-				lifetimePipe = readLink(format("/proc/%d/fd/0", pid));
+			mode == "pre-join kill" ? &beforeJoin : null, beforeWait: (int pid, int lifetimeWriter) {
+				lifetimePipe = readLink(format("/proc/self/fd/%d", lifetimeWriter));
 			}));
 		if (mode == "missing events" || mode == "missing procs")
 			assert(failure && failure.errno == ENOENT, mode);
@@ -397,6 +397,7 @@ unittest
 				.map!(entry => entry.name.baseName).array;
 			assert(fds.length == 3 && fds.canFind("0") && fds.canFind("1") && fds.canFind("2"),
 				format("%s, fd 3: %s", fds, fds.canFind("3") ? readLink(proc ~ "/fd/3") : "absent"));
+			assert(readLink(proc ~ "/fd/0") == lifetimePipe);
 			assert(readLink(proc ~ "/fd/1") == "/dev/null" && readLink(proc ~ "/fd/2") == "/dev/null");
 			assert(getsid(childPid) == childPid);
 			if (mode == "holder killed")
@@ -451,9 +452,9 @@ unittest
 	string lifetimePipe;
 	int pid;
 	auto failure = collectException!ErrnoException(ScopeHolder.attachAt(fixture.path, path,
-		"wait failure", beforeWait: (int holderPid) {
+		"wait failure", beforeWait: (int holderPid, int lifetimeWriter) {
 			pid = holderPid;
-			lifetimePipe = readLink(format("/proc/%d/fd/0", pid));
+			lifetimePipe = readLink(format("/proc/self/fd/%d", lifetimeWriter));
 			auto targets = openDescriptorTargets();
 			assert(targets.count(dirTarget) == 1, "Wait setup must hold one scope directory descriptor");
 			// spawnProcess has already closed the parent copy of the child end.
