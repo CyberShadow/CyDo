@@ -13,7 +13,11 @@ import { messageListView, taskView } from "../../web/src/headless/render";
 import { readBackendLog } from "../lib/backend";
 import { readGeminiRequests } from "../lib/gemini-capture";
 import { writeTestConfig } from "../lib/config";
-import { expectSealedPromptReturn, harnessTest } from "../lib/harness";
+import {
+  expectSealedPromptReturn,
+  harnessTest,
+  waitForStartupDiscovery,
+} from "../lib/harness";
 
 function waitForAgy(client: HarnessClient, name: string) {
   return client.waitFor("Antigravity agent catalog entry", () => {
@@ -366,18 +370,16 @@ workspaces:
     await backend.stop();
     backend.resetState();
     await backend.start();
+    const cursor = client.frames.length;
     await client.reconnect();
-    await scanNativeSessions(client);
+    await waitForStartupDiscovery(client, cursor);
 
     const offers = [...client.tasks.values()].filter(
       (task) => task.status === "importable",
     );
     assert.deepEqual(
       offers.map((task) => task.title).sort(),
-      [
-        "Native: Another Native Conversation",
-        "Native: Antigravity Import Marker",
-      ],
+      replies.map((reply) => `Native: ${reply}`).sort(),
     );
     const outbound = "[agy-list] > ";
     const { listingLog, listRequests } = await client.waitFor(

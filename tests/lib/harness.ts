@@ -58,6 +58,21 @@ export function harnessTest(title: string, options: Options, body: Body) {
   tests.push({ title, options, body });
 }
 
+export async function waitForStartupDiscovery(
+  client: HarnessClient,
+  cursor = 0,
+) {
+  // The reply follows the bootstrap scan status, which is sent only if
+  // discovery was active when the socket connected.
+  await client.requestTaskTypes("local", "/tmp/cydo-test-workspace");
+  await client.waitFor("startup discovery scan to finish", () => {
+    const scanFrames = client.frames
+      .slice(cursor)
+      .filter((frame) => "type" in frame && frame.type === "scan_status");
+    return !scanFrames.at(-1)?.scanning;
+  });
+}
+
 export function sealTaskMessage(
   client: HarnessClient,
   tid: number,

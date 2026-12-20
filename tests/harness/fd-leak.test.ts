@@ -2,26 +2,9 @@ import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import type { HarnessClient } from "../../web/src/headless/client";
-import { harnessTest } from "../lib/harness";
+import { harnessTest, waitForStartupDiscovery } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
 import { killTask } from "../lib/session-lifecycle";
-
-async function waitForStartupDiscovery(client: HarnessClient): Promise<void> {
-  // Startup calls discoveryService.refresh(config) (source/cydo/server/app.d:1109),
-  // which runs workspace discovery and then native session enumeration, keeping
-  // scanInProgress_ true until both finish. onWebSocketAccepted (app.d:1236-1248)
-  // sends tasks_list, notices_list, and scan_status{scanning:true} if a scan is
-  // still active. Waiting for discovery to finish ensures no new startup FDs
-  // are opened after the baseline is captured.
-  await client.requestTaskTypes("local", "/tmp/cydo-test-workspace");
-  await client.waitFor("startup discovery scan to finish", () => {
-    const scanFrames = client.frames.filter(
-      (frame) => "type" in frame && frame.type === "scan_status",
-    );
-    const latest = scanFrames.at(-1);
-    return latest === undefined || !latest.scanning;
-  });
-}
 
 function getFdDetails(pid: number): string[] {
   const fdDir = `/proc/${pid}/fd`;
