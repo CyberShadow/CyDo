@@ -38,6 +38,7 @@ import cydo.domain.storage.persistence : Persistence;
 import cydo.protocol : DraftImage, DraftImageUploadResponse, WebSocketAttemptStatus;
 import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, validateGitReference, validateGitCommitFile,
 	buildSubjectsCommand, maxGitSubjectsBodyBytes;
+import cydo.workflow.show : showMaxBytes;
 import cydo.web.auth_http : AuthGate;
 import cydo.web.content;
 import cydo.web.endpoints : EndpointKind, classifyEndpoint, pwaPublicFiles, webSocketResource;
@@ -120,6 +121,19 @@ struct SandboxReadResult
 	string reason;
 	string etag;
 }
+
+enum SandboxWriteStatus { ok, taskNotFound, preconditionFailed, unavailable }
+
+struct SandboxWriteResult
+{
+	SandboxWriteStatus status;
+	string etag;
+	string reason;
+}
+
+alias SandboxWriteReady = void delegate(SandboxWriteResult);
+alias LiveFileWrite = void delegate(int tid, string path, string ifMatch,
+	immutable(ubyte)[] bytes, SandboxWriteReady ready);
 
 enum WebSocketFeed { app, attention }
 
@@ -204,6 +218,7 @@ class TransportAdapter
 	private RecentWebSocketAttempts webSocketAttempts_;
 	private void delegate(int tid, size_t seq, RawSourceReady ready) rawSourceLookup_;
 	private void delegate(int tid, string path, SandboxReadReady ready) liveFileLookup_;
+	private LiveFileWrite liveFileWrite_;
 	private McpCallbacks mcpCallbacks_;
 	private ContentRoutes content_;
 	private GitRoutes git_;
@@ -222,12 +237,14 @@ class TransportAdapter
 		GitRoutes git = GitRoutes.init,
 		Nullable!(Persistence.StoredDraftImage) delegate(int tid, string id) loadDraftImage = null,
 		void delegate(int, string, string, string, immutable(ubyte)[], DraftImageUploadReady) uploadDraftImage = null,
+		LiveFileWrite liveFileWrite = null,
 	)
 	{
 		webDistDir_ = webDistDir;
 		websocketCallbacks_ = websocketCallbacks;
 		rawSourceLookup_ = rawSourceLookup;
 		liveFileLookup_ = liveFileLookup;
+		liveFileWrite_ = liveFileWrite;
 		mcpCallbacks_ = mcpCallbacks;
 		auth_ = auth;
 		content_ = content;
@@ -858,7 +875,79 @@ class TransportAdapter
 			return;
 		}
 
-		liveFileLookup_(tid, path, serveSandboxRead(conn, response));
+		if (request.method == "PUT")
+			handleLiveFileWrite(request, conn, response, tid, path);
+		else
+			liveFileLookup_(tid, path, serveSandboxRead(conn, response));
+	}
+
+	private void handleLiveFileWrite(HttpRequest request, HttpServerConnection conn, HttpResponseEx response,
+		int tid, string path)
+	{
+		import std.ascii : isHexDigit;
+		import std.exception : enforce;
+		import std.utf : validate;
+
+		auto ifMatch = request.headers.getAll("If-Match");
+		auto ifNoneMatch = request.headers.getAll("If-None-Match");
+		if (!ifMatch.length && !ifNoneMatch.length)
+		{
+			response.setStatus(HttpStatusCode.PreconditionRequired);
+			conn.sendResponse(response.serveText("A file write requires If-Match or If-None-Match"));
+			return;
+		}
+
+		string tag;
+		immutable(ubyte)[] body;
+		try
+		{
+			enforce(ifMatch.length + ifNoneMatch.length == 1, "Expected exactly one file write precondition");
+			if (ifMatch.length)
+			{
+				tag = ifMatch[0];
+				enforce(tag.length == 73 && tag.startsWith(`"sha256-`) && tag[$ - 1] == '"'
+					&& !tag[8 .. $ - 1].any!(c => !isHexDigit(c) || (c >= 'A' && c <= 'F')),
+					"Expected a shown-file ETag in If-Match");
+			}
+			else
+				enforce(ifNoneMatch[0] == "*", "Expected If-None-Match: *");
+
+			enforce(request.data.bytes.length <= showMaxBytes, "The file exceeds the shown-file size limit");
+			body = cast(immutable) request.data[].joinData().toGC();
+			validate(cast(string) body);
+		}
+		catch (Exception e)
+		{
+			response.setStatus(HttpStatusCode.BadRequest);
+			conn.sendResponse(response.serveText(e.msg));
+			return;
+		}
+
+		conn.conn.handleReadData = null;
+		liveFileWrite_(tid, path, tag, body, (SandboxWriteResult result) {
+			if (!conn.connected)
+				return;
+			final switch (result.status)
+			{
+			case SandboxWriteStatus.ok:
+				response.setStatus(HttpStatusCode.NoContent);
+				response.headers["ETag"] = result.etag;
+				conn.sendResponse(response);
+				return;
+			case SandboxWriteStatus.taskNotFound:
+				response.setStatus(HttpStatusCode.NotFound);
+				conn.sendResponse(response.serveText("Task not found"));
+				return;
+			case SandboxWriteStatus.preconditionFailed:
+				response.setStatus(HttpStatusCode.PreconditionFailed);
+				conn.sendResponse(response.serveText("The file changed since you opened it"));
+				return;
+			case SandboxWriteStatus.unavailable:
+				response.setStatus(HttpStatusCode.UnprocessableContent);
+				conn.sendResponse(response.serveText(result.reason));
+				return;
+			}
+		});
 	}
 
 	private void handleGitRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response,
@@ -1654,7 +1743,8 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	bool webSocketUpgrade = false, string webSocketPayload = null,
 	PerMessageDeflate deflateMode = PerMessageDeflate.negotiate,
 	WebSocketTestObserver observer = WebSocketTestObserver.init, int* acceptedFocusTid = null,
-	RawSourceLookupStatus rawSourceStatus = RawSourceLookupStatus.ok, string clientMessage = null)
+	RawSourceLookupStatus rawSourceStatus = RawSourceLookupStatus.ok,
+	LiveFileWrite liveFileWrite = null, string ifMatch = null, string ifNoneMatch = null, string clientMessage = null)
 {
 	import std.file : mkdir, mkdirRecurse, rmdirRecurse, write;
 	import cydo.foundation.testing : TestDir;
@@ -1723,7 +1813,7 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 		(int tid, string path, SandboxReadReady ready) {
 			assert(tid == 17 && path == "/missing");
 			ready(SandboxReadResult(SandboxReadStatus.taskNotFound));
-		}, McpCallbacks.init, gate, ContentRoutes.init, git);
+		}, McpCallbacks.init, gate, ContentRoutes.init, git, liveFileWrite: liveFileWrite);
 	adapter.startHttpServer(null, null);
 	adapter.tls_ = tls;
 
@@ -1739,6 +1829,11 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 		request.headers["Host"] = host;
 	if (origin !is null)
 		request.headers["Origin"] = origin;
+
+	if (ifMatch !is null)
+		request.headers["If-Match"] = ifMatch;
+	if (ifNoneMatch !is null)
+		request.headers["If-None-Match"] = ifNoneMatch;
 
 	if (cookie !is null)
 		request.headers["Cookie"] = cookie;
@@ -2525,6 +2620,91 @@ unittest // Subject POSTs enforce Origin and body validation before dispatch.
 	assert(success.headers.get("Content-Security-Policy", "") == "sandbox; default-src 'none'");
 	assert(success.headers.get("Cache-Control", "") == "no-store");
 	assert(calls == 1);
+}
+
+unittest // Live-file PUTs enforce Origin, preconditions and body validation before dispatch.
+{
+	import std.array : replicate;
+	import cydo.web.request_policy : unsafeOriginText;
+
+	enum resource = "/_/api/live-file?tid=17&path=/config.yaml";
+	enum origin = "http://localhost";
+	enum tag = `"sha256-` ~ "a".replicate(64) ~ '"';
+
+	LiveFileWrite write = (int tid, string path, string tag, immutable(ubyte)[] bytes, SandboxWriteReady ready) {
+		assert(false, "Rejected writes must not be dispatched");
+	};
+	auto unsafe = requestOverUnixSocket(false, resource, "localhost", null,
+		"PUT", body: "content", liveFileWrite: write, ifMatch: tag);
+	assert(unsafe.status == HttpStatusCode.Forbidden && responseBody(unsafe) == unsafeOriginText);
+	auto unconditional = requestOverUnixSocket(false, resource, "localhost", origin,
+		"PUT", body: "content", liveFileWrite: write);
+	assert(unconditional.status == HttpStatusCode.PreconditionRequired);
+	foreach (body; ["x".replicate(showMaxBytes + 1), "\xFF"])
+	{
+		auto invalid = requestOverUnixSocket(false, resource, "localhost", origin,
+			"PUT", body: body, liveFileWrite: write, ifMatch: tag);
+		assert(invalid.status == HttpStatusCode.BadRequest);
+	}
+	foreach (query; ["tid=17", "tid=17&path=relative", "tid=17&path=/with%00nul", "tid=invalid&path=/file"])
+	{
+		auto invalid = requestOverUnixSocket(false, "/_/api/live-file?" ~ query, "localhost", origin,
+			"PUT", body: "content", liveFileWrite: write, ifMatch: tag);
+		assert(invalid.status == HttpStatusCode.BadRequest);
+	}
+	auto ambiguous = requestOverUnixSocket(false, resource, "localhost", origin,
+		"PUT", body: "content", liveFileWrite: write, ifMatch: tag, ifNoneMatch: "*");
+	assert(ambiguous.status == HttpStatusCode.BadRequest);
+}
+
+unittest // Live-file PUTs pass the precondition and bytes through and return the write outcome.
+{
+	import std.array : replicate;
+
+	enum resource = "/_/api/live-file?tid=17&path=/config.yaml";
+	enum origin = "http://localhost";
+	enum tag = `"sha256-` ~ "a".replicate(64) ~ '"';
+	enum newTag = `"sha256-` ~ "b".replicate(64) ~ '"';
+	enum body = "# café\n";
+	enum reason = "The task is archived";
+	int calls;
+
+	foreach (status, expected; [
+		SandboxWriteStatus.ok: HttpStatusCode.NoContent,
+		SandboxWriteStatus.taskNotFound: HttpStatusCode.NotFound,
+		SandboxWriteStatus.preconditionFailed: HttpStatusCode.PreconditionFailed,
+		SandboxWriteStatus.unavailable: HttpStatusCode.UnprocessableContent,
+	])
+	{
+		const creating = status == SandboxWriteStatus.taskNotFound;
+		auto response = requestOverUnixSocket(false, resource, "localhost", origin,
+			"PUT", body: body, liveFileWrite: (int tid, string path, string match, immutable(ubyte)[] bytes,
+				SandboxWriteReady ready) {
+				++calls;
+				assert(tid == 17 && path == "/config.yaml");
+				assert(match == (creating ? null : tag));
+				assert(cast(string) bytes == body);
+				ready(SandboxWriteResult(status, newTag, reason));
+			}, ifMatch: creating ? null : tag, ifNoneMatch: creating ? "*" : null);
+		assert(response.status == expected, responseBody(response));
+		switch (status)
+		{
+		case SandboxWriteStatus.ok:
+			assert(response.headers.get("ETag", "") == newTag);
+			assert(responseBody(response) == "");
+			break;
+		case SandboxWriteStatus.preconditionFailed:
+			assert(responseBody(response) == "The file changed since you opened it");
+			break;
+		case SandboxWriteStatus.unavailable:
+			assert(responseBody(response) == reason);
+			break;
+		default:
+			assert(responseBody(response) == "Task not found");
+			break;
+		}
+	}
+	assert(calls == 4);
 }
 
 unittest // Login redirects are restricted to safe local paths.

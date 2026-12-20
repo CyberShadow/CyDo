@@ -18,7 +18,7 @@ import {
 } from "../highlight";
 import { CopyButton } from "./CopyButton";
 import { MessageBox } from "./MessageBox";
-import editIcon from "../icons/edit-14.svg?raw";
+import { EditButton } from "./EditButton";
 
 export const ReplacementEventsContext = createContext<
   Map<number, AgnosticEvent>
@@ -85,8 +85,8 @@ function EditableRawJson({
         <>
           <CopyButton text={text} />
           {onEditRaw != null && (
-            <button
-              class="msg-action-btn edit-btn corner-button"
+            <EditButton
+              title="Edit raw event"
               onClick={() => {
                 if (preRef.current) {
                   setPreHeight(preRef.current.offsetHeight);
@@ -94,13 +94,7 @@ function EditableRawJson({
                 setEditText(text);
                 setEditing(true);
               }}
-              title="Edit raw event"
-            >
-              <span
-                class="action-icon"
-                dangerouslySetInnerHTML={{ __html: editIcon }}
-              />
-            </button>
+            />
           )}
           <pre class={highlightClass(pending)} ref={preRef}>
             {renderHighlightedSource(text, tokens)}

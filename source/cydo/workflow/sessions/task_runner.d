@@ -3260,13 +3260,13 @@ public:
 
 	/// Use the live session's launch while one runs, else a launch built from
 	/// the current configuration for this one command.
-	Promise!SandboxedCommandResult runInTaskSandbox(int tid, string[] command)
+	Promise!SandboxedCommandResult runInTaskSandbox(int tid, string[] command, immutable(ubyte)[] input = null)
 	{
-		return runSandboxedCommand(tid, command, tempDir());
+		return runSandboxedCommand(tid, command, tempDir(), input);
 	}
 
 	private Promise!SandboxedCommandResult runSandboxedCommand(int tid, string[] command,
-		lazy string prefixTempDir)
+		lazy string prefixTempDir, immutable(ubyte)[] input = null)
 	{
 		return acquireOperationLaunch(tid, prefixTempDir).then((OperationLaunch op) {
 			AgentProcess child;
@@ -3274,7 +3274,7 @@ public:
 			{
 				auto spec = launchSandbox.resolvedProcessSpec(op.launch, command);
 				child = new AgentProcess(launchSandbox.renderCommand(op.launch, spec, false),
-					noStdin: true, mode: FramingMode.raw);
+					noStdin: input is null, mode: FramingMode.raw);
 			}
 			catch (Exception e)
 			{
@@ -3296,6 +3296,11 @@ public:
 				op.release();
 				result.fulfill(SandboxedCommandResult(status, stdout.data, stderr.data));
 			};
+			if (input !is null)
+			{
+				child.sendMessage(cast(string) input);
+				child.closeInput();
+			}
 			return result;
 		});
 	}
@@ -6465,6 +6470,33 @@ unittest
 			assert(cast(string) result.stdout == "live");
 		},
 		delegate Agent(int) { assert(false, "A live launch must be reused without building a launch"); });
+}
+
+unittest // A sandboxed command reads the supplied bytes through EOF.
+{
+	auto gitEnv = testGitEnvironment();
+	withSandboxedCommandTestRunner(gitEnv, "input",
+		(TaskSessionRunner runner, TaskData*, GitMetadataLaunchFixture) {
+			immutable(ubyte)[] input = [0x41, 0, 0xFF, 0x0A];
+			auto result = waitForSandboxedCommand(runner.runInTaskSandbox(1,
+				["/bin/sh", "-c", "cat"], input));
+			assert(result.status == 0, result.stderr);
+			assert(result.stdout == input);
+		},
+		(int) => new SandboxedCommandTestAgent());
+}
+
+unittest // Readers without a payload still receive /dev/null.
+{
+	auto gitEnv = testGitEnvironment();
+	withSandboxedCommandTestRunner(gitEnv, "no-input",
+		(TaskSessionRunner runner, TaskData*, GitMetadataLaunchFixture) {
+			auto result = waitForSandboxedCommand(runner.runInTaskSandbox(1,
+				["/bin/sh", "-c", "test /proc/self/fd/0 -ef /dev/null && cat"]));
+			assert(result.status == 0, result.stderr);
+			assert(result.stdout.length == 0);
+		},
+		(int) => new SandboxedCommandTestAgent());
 }
 
 @("A one-shot sandbox command waits for Git grants and cleans up its owned launch")

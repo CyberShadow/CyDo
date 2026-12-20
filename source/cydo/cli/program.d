@@ -183,6 +183,75 @@ unittest
 	assert(openRoutePath(null, "/tmp/hash #") == "/-/:tmp:hash%20%23");
 }
 
+package(cydo) int runWriteShownFile(string path, string ifMatch, bool ifAbsent,
+	File input, File output, File diagnostics)
+{
+	import core.stdc.errno : EACCES, ENOENT, EPERM, EROFS;
+	import std.algorithm : canFind;
+	import std.array : appender;
+	import std.exception : enforce, ErrnoException;
+	import std.file : FileException;
+	import std.path : baseName, buildPath, dirName, isAbsolute;
+	import cydo.foundation.platform.directory : readFileOrDirectory;
+	import cydo.foundation.platform.fs : FileKind, fileKindNoFollow, realPath,
+		writeFileThroughLinksAtomically;
+	import cydo.workflow.show : showMaxBytes, shownFileTag;
+
+	string target = path;
+	try
+	{
+		enforce(isAbsolute(path) && !path.canFind('\0'), "Expected an absolute file path without NUL");
+		enforce((ifMatch !is null) != ifAbsent, "Specify exactly one of --if-match and --if-absent");
+
+		auto bytes = appender!(ubyte[])();
+		ubyte[8192] buffer;
+		for (;;)
+		{
+			auto chunk = input.rawRead(buffer[]);
+			if (!chunk.length)
+				break;
+			enforce(chunk.length <= showMaxBytes - bytes.data.length, "The file exceeds the shown-file size limit");
+			bytes.put(chunk);
+		}
+
+		bool exists = true;
+		try
+			fileKindNoFollow(path);
+		catch (FileException e)
+		{
+			if (e.errno != ENOENT)
+				throw e;
+			exists = false;
+		}
+		try
+			target = exists ? realPath(path) : buildPath(realPath(dirName(path)), baseName(path));
+		catch (ErrnoException e)
+			throw new FileException(path, e.errno);
+		if (exists)
+			enforce(fileKindNoFollow(target) == FileKind.file, "Expected a regular file: " ~ target);
+		if (exists == ifAbsent)
+			return 2;
+		if (exists && shownFileTag(readFileOrDirectory(target, showMaxBytes, 0).bytes) != '"' ~ ifMatch ~ '"')
+			return 2;
+
+		writeFileThroughLinksAtomically(target, cast(string) bytes.data, "shown");
+		output.writeln(shownFileTag(bytes.data));
+		return 0;
+	}
+	catch (Exception e)
+	{
+		auto filesystemError = cast(FileException) e;
+		auto systemError = cast(ErrnoException) e;
+		auto errorCode = filesystemError !is null ? filesystemError.errno
+			: systemError !is null ? systemError.errno : 0;
+		if (errorCode == EROFS || errorCode == EACCES || errorCode == EPERM)
+			diagnostics.writeln(target, " is read-only in this task's sandbox. If it is managed outside CyDo (for example by home-manager), edit its source instead.");
+		else
+			diagnostics.writeln(e.msg);
+		return 1;
+	}
+}
+
 @(`CyDo backend and tooling.`)
 struct Program
 {
@@ -208,6 +277,17 @@ static:
 			auto failure = cast(ErrnoException) e;
 			exit(failure !is null && failure.errno == ENOENT ? 2 : 1);
 		}
+	}
+
+	@(`Internal command that writes a shown file inside a task's sandbox.`)
+	void writeShownFile(Parameter!(string, "Absolute file path.") path,
+		Option!(string, "Expected current tag without quotes.") ifMatch = null,
+		Option!(bool, "Require the file to be absent.") ifAbsent = false)
+	{
+		import core.stdc.stdlib : exit;
+		import std.stdio : stdin, stdout;
+
+		exit(runWriteShownFile(path, ifMatch, ifAbsent, stdin, stdout, stderr));
 	}
 
 	@(`Internal command that reads a Git commit inside a task's sandbox.`)

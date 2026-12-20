@@ -75,7 +75,8 @@ Endpoint classifyEndpoint(string path, string method)
 			case "GET " ~ serverPathPrefix ~ "/api/raw-source":
 			case "HEAD " ~ serverPathPrefix ~ "/api/raw-source": return Endpoint(rawSource);
 			case "GET " ~ serverPathPrefix ~ "/api/live-file":
-			case "HEAD " ~ serverPathPrefix ~ "/api/live-file": return Endpoint(liveFile);
+			case "HEAD " ~ serverPathPrefix ~ "/api/live-file":
+			case "PUT " ~ serverPathPrefix ~ "/api/live-file": return Endpoint(liveFile);
 			case "GET " ~ serverPathPrefix ~ "/api/git-commit":
 			case "HEAD " ~ serverPathPrefix ~ "/api/git-commit": return Endpoint(gitCommit);
 			case "GET " ~ serverPathPrefix ~ "/api/git-commit-file":

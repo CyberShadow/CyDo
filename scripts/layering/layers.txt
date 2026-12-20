@@ -30,7 +30,7 @@ layer workflow-tasks
   tasks: cydo.workflow.tasks*
 
 layer workflow-views
-  git_view: cydo.workflow.git_view cydo.workflow.show
+  git_view: cydo.workflow.git_view cydo.workflow.show cydo.workflow.write_shown_file_test
 
 layer workflow-sessions
   sessions: cydo.workflow.sessions*

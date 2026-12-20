@@ -1467,6 +1467,7 @@
             testMatch = "${specFile}:${toString line}";
             codexFileAuth = kind == "harness" && stem == "codex-file-auth";
             codexDateRollover = kind == "harness" && stem == "codex-date-rollover";
+            realSandbox = stem == "agy-real-sandbox" || (kind == "backend" && stem == "agentic-config");
             testRunner = {
               playwright = {
                 inputs = [ (playwrightForE2e pkgs) ];
@@ -1532,7 +1533,7 @@
 
             # Real bwrap needs the build sandbox's user namespace. The inner
             # uid mapping used by the other cells prevents bwrap from spawning.
-            buildPhase = (if stem == "agy-real-sandbox" then lib.id else runInTmpfsNs pkgs {
+            buildPhase = (if realSandbox then lib.id else runInTmpfsNs pkgs {
               outerSetup = lib.optionalString codexDateRollover ''
                 cp -a --no-preserve=ownership /etc /tmp/cell-etc &&
                 ${pkgs.util-linux}/bin/mount --bind /tmp/cell-etc /etc &&
@@ -1844,7 +1845,7 @@
               ''}
 
               mkdir -p /tmp/fake-bin
-              ln -sf ${if stem == "agy-real-sandbox" then "${pkgs.bubblewrap}/bin/bwrap" else fake-bwrap} /tmp/fake-bin/bwrap
+              ln -sf ${if realSandbox then "${pkgs.bubblewrap}/bin/bwrap" else fake-bwrap} /tmp/fake-bin/bwrap
               ln -sf ${fail-claude} /tmp/fake-bin/fail-claude
               export PATH="/tmp/fake-bin:$PATH"
               ${if claudeBin != null then "export CYDO_CLAUDE_BIN=\"${claudeBin}\"" else ""}

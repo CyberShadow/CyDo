@@ -6769,6 +6769,7 @@ a.task-link:hover,
 }
 
 .settings-dialog pre {
+  padding: 8px 12px;
   max-height: 45vh;
   overflow: auto;
 }

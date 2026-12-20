@@ -90,12 +90,20 @@ struct ShownFile
 	string etag;
 }
 
+private string shownFileCommandError(string command, SandboxedCommandResult result)
+{
+	import std.format : format;
+	import std.string : strip;
+
+	auto reason = result.stderr.strip;
+	return reason.length ? reason : format("%s exited with status %s", command, result.status);
+}
+
 Promise!ShownFile readShownFile(Promise!SandboxedCommandResult delegate(int, string[]) run,
 	int tid, string path)
 {
 	import std.algorithm : canFind, countUntil;
 	import std.conv : to;
-	import std.string : strip;
 
 	enforce(isAbsolute(path), "The file path must be absolute");
 	enforce(!path.canFind('\0'), "The file path contains a NUL character");
@@ -103,7 +111,7 @@ Promise!ShownFile readShownFile(Promise!SandboxedCommandResult delegate(int, str
 		.then((SandboxedCommandResult result) {
 			if (result.status == 2)
 				throw new ShownFileNotFound;
-			enforce(result.status == 0, result.stderr.strip);
+			enforce(result.status == 0, shownFileCommandError("read-shown-file", result));
 			auto headerEnd = result.stdout.countUntil(cast(ubyte) '\n');
 			enforce(headerEnd >= 0, "Missing shown entry kind header");
 			auto kind = (cast(string) result.stdout[0 .. headerEnd]).to!ShownEntryKind;
@@ -115,6 +123,36 @@ Promise!ShownFile readShownFile(Promise!SandboxedCommandResult delegate(int, str
 			case ShownEntryKind.directory:
 				auto listing = jsonParse!DirectoryListing(cast(string) payload);
 				return ShownFile("application/json", cast(immutable(ubyte)[]) toJson(listing));
+			}
+		});
+}
+
+enum ShownFileWriteStatus { ok, error, preconditionFailed }
+
+struct ShownFileWriteResult
+{
+	ShownFileWriteStatus status;
+	string etag;
+	string reason;
+}
+
+Promise!ShownFileWriteResult writeShownFile(
+	Promise!SandboxedCommandResult delegate(int, string[], immutable(ubyte)[]) run,
+	int tid, string path, string ifMatch, immutable(ubyte)[] bytes)
+{
+	import std.algorithm : canFind;
+	import std.string : strip;
+
+	enforce(isAbsolute(path), "The file path must be absolute");
+	enforce(!path.canFind('\0'), "The file path contains a NUL character");
+	auto options = ifMatch.length ? ["--if-match", ifMatch[1 .. $ - 1]] : ["--if-absent"];
+	return run(tid, [cydoBinaryPath, "write-shown-file"] ~ options ~ ["--", path], bytes)
+		.then((SandboxedCommandResult result) {
+			switch (result.status)
+			{
+			case 0: return ShownFileWriteResult(ShownFileWriteStatus.ok, (cast(string) result.stdout).strip);
+			case 2: return ShownFileWriteResult(ShownFileWriteStatus.preconditionFailed);
+			default: return ShownFileWriteResult(ShownFileWriteStatus.error, reason: shownFileCommandError("write-shown-file", result));
 			}
 		});
 }
@@ -141,6 +179,22 @@ unittest
 			assert(0, "A path containing NUL must never reach the sandbox runner");
 		}, 1, "/tmp/first\0second"));
 	assert(failure !is null && failure.msg == "The file path contains a NUL character");
+}
+
+unittest // A read command that exits without stderr still describes the failure.
+{
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : resolve;
+
+	auto run = delegate Promise!SandboxedCommandResult(int, string[]) {
+		return resolve(SandboxedCommandResult(9));
+	};
+	Exception failure;
+	readShownFile(run, 1, "/tmp/config.yaml")
+		.then((ShownFile) { assert(false, "Expected the read to fail"); },
+			(Exception error) { failure = error; }).ignoreResult();
+	socketManager.loop();
+	assert(failure !is null && failure.msg == "read-shown-file exited with status 9");
 }
 
 ShownFile classifyShownFile(string path, immutable(ubyte)[] bytes)

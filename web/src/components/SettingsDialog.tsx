@@ -1,7 +1,8 @@
 import type { RefObject } from "preact";
 import type { DraftImageUploads } from "../draftImageUploads";
 import { TaskInputBox } from "./TaskInputBox";
-import { useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import type { StateUpdater } from "preact/hooks";
 import type { ServerAgenticConfigUi } from "../generated/protocol";
 import {
   highlightClass,
@@ -15,9 +16,27 @@ import { settingsTarget } from "../settingsTarget";
 import type { AgentInfoEntry, LiveTaskManager } from "../useSessionManager";
 import { useTaskIndex } from "../useTaskStore";
 import { AgentPicker } from "./AgentPicker";
-import { CodePre } from "./CopyButton";
+import { CopyButton } from "./CopyButton";
+import { EditButton } from "./EditButton";
 import { liveFileUrl } from "./file-preview/LiveFilePreview";
 import { NoticeBar } from "./NoticeBar";
+import { TaskLink } from "./TaskLink";
+
+interface SettingsEdit {
+  kind: "edit";
+  url: string;
+  file: string;
+  tid: number;
+  text: string;
+  etag: string | null;
+  height?: number;
+  saving?: boolean;
+  error?: string;
+}
+
+export type SettingsFileEdit =
+  | SettingsEdit
+  | { kind: "saved"; tid: number; file: string };
 
 interface Props {
   config: ServerAgenticConfigUi;
@@ -26,6 +45,8 @@ interface Props {
   onAgentChoice: (agent: string) => void;
   fileChoice: string | undefined;
   onFileChoice: (file: string) => void;
+  fileEdit?: SettingsFileEdit;
+  onEdit: (edit: StateUpdater<SettingsFileEdit | undefined>) => void;
   onClose: () => void;
   onNavigateToTask: (tid: number) => void;
   draftImageUploads: DraftImageUploads;
@@ -47,6 +68,13 @@ interface Props {
     | "heicConversion"
     | "getHeicConversion"
   >;
+}
+
+async function settingsHttpError(response: Response) {
+  const body = await response.text();
+  return body.trim()
+    ? body
+    : `Settings request failed (HTTP ${response.status}).`;
 }
 
 export function SettingsDialog(props: Props) {
@@ -88,6 +116,10 @@ export function SettingsDialog(props: Props) {
   );
 }
 
+function configNoticeKey(file: string | undefined) {
+  return file === "config.yaml" ? "config" : "task-types";
+}
+
 function SettingsContent({
   config,
   agentChoice,
@@ -95,6 +127,8 @@ function SettingsContent({
   onAgentChoice,
   fileChoice,
   onFileChoice,
+  fileEdit,
+  onEdit,
   agents,
   notices,
   onClose,
@@ -116,6 +150,13 @@ function SettingsContent({
     getHeicConversion,
   },
 }: Props) {
+  const edit = fileEdit?.kind === "edit" ? fileEdit : undefined;
+  const focusEditor = useCallback((element: HTMLTextAreaElement | null) => {
+    if (!element) return;
+    element.focus();
+    element.setSelectionRange(0, 0);
+    element.scrollTop = 0;
+  }, []);
   const tasks = useTaskIndex("settings");
   const allowedAgents = settingsEntryPoint?.allowed_agents;
   const agent =
@@ -151,6 +192,7 @@ function SettingsContent({
       ? settingsCreateError.message
       : undefined;
   useEffect(() => {
+    if (edit) return;
     if (!matchingAttempt || (!retargetPending && !retargetError))
       retargetAttempt.current = null;
     if (
@@ -167,6 +209,7 @@ function SettingsContent({
         retargetAttempt.current = { tid: retargetTid, agent, id };
     }
   }, [
+    edit,
     agent,
     matchingAttempt,
     needsCreate,
@@ -184,19 +227,70 @@ function SettingsContent({
   ]);
 
   const file =
-    fileChoice && config.files.includes(fileChoice)
+    edit?.file ??
+    (fileChoice && config.files.includes(fileChoice)
       ? fileChoice
-      : config.files[0];
-  const noticeKey = file === "config.yaml" ? "config" : "task-types";
+      : config.files[0]);
+  const url =
+    target && file
+      ? liveFileUrl(target.tid, `${config.project_path}/${file}`)
+      : undefined;
+  const noticeKey = configNoticeKey(file);
   const notice = notices[noticeKey];
   const error = createError ?? retargetError ?? settingsEntryPoint?.agent_error;
-  if (settingsEntryPoint === null)
-    return (
-      <p>
-        The configure entry point is unavailable for the CyDo configuration
-        workspace. Check <code class="inline-code">task-types.yaml</code>.
+  const saveConfirmation = fileEdit?.kind === "saved" &&
+    !notices[configNoticeKey(fileEdit.file)] && (
+      <p class="task-settings-note" role="status">
+        Saved. CyDo reloads it automatically; problems appear here.
+        {(fileEdit.tid !== target?.tid || fileEdit.file !== file) && (
+          <>
+            {" "}
+            <code>{fileEdit.file}</code>{" "}
+            <TaskLink
+              tid={fileEdit.tid}
+              layout="chip"
+              testId="settings-saved-task-link"
+            />
+          </>
+        )}
       </p>
     );
+  if (!edit && settingsEntryPoint === null)
+    return (
+      <>
+        {saveConfirmation}
+        <p>
+          The configure entry point is unavailable for the CyDo configuration
+          workspace. Check <code class="inline-code">task-types.yaml</code>.
+        </p>
+      </>
+    );
+
+  async function save() {
+    if (!edit || edit.saving) return;
+    const pending = { ...edit, saving: true, error: undefined };
+    onEdit(pending);
+    let outcome: SettingsFileEdit;
+    try {
+      const headers = new Headers();
+      if (edit.etag) headers.set("If-Match", edit.etag);
+      else headers.set("If-None-Match", "*");
+      const response = await fetch(edit.url, {
+        method: "PUT",
+        headers,
+        body: edit.text,
+      });
+      if (!response.ok) throw new Error(await settingsHttpError(response));
+      outcome = { kind: "saved", tid: edit.tid, file: edit.file };
+    } catch (error) {
+      outcome = {
+        ...edit,
+        saving: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    onEdit((current) => (current === pending ? outcome : current));
+  }
 
   return (
     <>
@@ -206,6 +300,7 @@ function SettingsContent({
             key={name}
             type="button"
             class={file === name ? "active" : ""}
+            disabled={Boolean(edit)}
             onClick={() => {
               onFileChoice(name);
             }}
@@ -215,56 +310,117 @@ function SettingsContent({
         ))}
       </div>
       {notice && <NoticeBar notices={{ [noticeKey]: notice }} />}
-      {target && file ? (
+      {edit ? (
+        <textarea
+          class="text-input edit-textarea raw-edit-textarea"
+          aria-label={`Edit ${edit.file}`}
+          style={
+            edit.height === undefined
+              ? undefined
+              : { height: `${edit.height}px` }
+          }
+          value={edit.text}
+          readOnly={edit.saving}
+          ref={focusEditor}
+          onInput={(event) => {
+            onEdit({ ...edit, text: event.currentTarget.value });
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && event.ctrlKey) {
+              event.preventDefault();
+              void save();
+            }
+          }}
+        />
+      ) : url && file && usable ? (
         <SettingsFile
-          key={JSON.stringify([target.tid, target.agentName, file])}
-          url={liveFileUrl(target.tid, `${config.project_path}/${file}`)}
+          key={JSON.stringify([url, usable.target.agentName])}
+          url={url}
           config={config}
           notice={notice}
+          onEdit={(text, etag, height) => {
+            onEdit({
+              kind: "edit",
+              url,
+              file,
+              text,
+              etag,
+              height,
+              tid: usable.target.tid,
+            });
+          }}
         />
       ) : (
         !error && <p role="status">Preparing…</p>
       )}
-      <p class="task-settings-note">
-        Ask an agent to change CyDo’s configuration.
-      </p>
-      <div class="task-panel-row task-settings-field">
-        <label class="task-settings-label" for="settings-agent">
-          Agent
-        </label>
-        <AgentPicker
-          id="settings-agent"
-          className="text-input"
-          agents={agents.filter(({ name }) => allowedAgents?.includes(name))}
-          selected={agent ?? ""}
-          onChange={(name) => {
-            retargetAttempt.current = null;
-            clearSettingsCreateError();
-            onAgentChoice(name);
-          }}
-        />
-      </div>
-      {target && (
-        <TaskInputBox
-          key={target.uuid}
-          uuid={target.uuid}
-          tid={target.tid}
-          heicConversion={heicConversion}
-          getHeicConversion={getHeicConversion}
-          ordinaryDraftStore={ordinaryDraftStore}
-          draftImageUploads={draftImageUploads}
-          onSaveDraft={saveDraft}
-          onSend={(uuid, text, images) => {
-            if (!send(uuid, text, images)) return false;
-            onClose();
-            onNavigateToTask(target.tid);
-            return true;
-          }}
-        />
+      {edit ? (
+        <div class="edit-actions">
+          <button
+            type="button"
+            class="btn"
+            disabled={edit.saving}
+            onClick={() => {
+              onEdit(undefined);
+            }}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn"
+            disabled={edit.saving}
+            onClick={() => void save()}
+          >
+            Save
+          </button>
+        </div>
+      ) : (
+        <>
+          {saveConfirmation}
+          <p class="task-settings-note">
+            Ask an agent to change CyDo’s configuration.
+          </p>
+          <div class="task-panel-row task-settings-field">
+            <label class="task-settings-label" for="settings-agent">
+              Agent
+            </label>
+            <AgentPicker
+              id="settings-agent"
+              className="text-input"
+              agents={agents.filter(({ name }) =>
+                allowedAgents?.includes(name),
+              )}
+              selected={agent ?? ""}
+              onChange={(name) => {
+                retargetAttempt.current = null;
+                clearSettingsCreateError();
+                onAgentChoice(name);
+              }}
+            />
+          </div>
+          {target && (
+            <TaskInputBox
+              key={target.uuid}
+              uuid={target.uuid}
+              tid={target.tid}
+              heicConversion={heicConversion}
+              getHeicConversion={getHeicConversion}
+              ordinaryDraftStore={ordinaryDraftStore}
+              draftImageUploads={draftImageUploads}
+              onSaveDraft={saveDraft}
+              onSend={(uuid, text, images) => {
+                if (!send(uuid, text, images)) return false;
+                onClose();
+                onNavigateToTask(target.tid);
+                return true;
+              }}
+            />
+          )}
+        </>
       )}
-      {error && (
+      {(edit ? edit.error : error) && (
         <p class="task-settings-note task-settings-error" role="alert">
-          {error}
+          {edit ? edit.error : error}
         </p>
       )}
     </>
@@ -275,12 +431,17 @@ function SettingsFile({
   url,
   config,
   notice,
+  onEdit,
 }: {
   url: string;
   config: ServerAgenticConfigUi;
   notice?: Notice;
+  onEdit: (text: string, etag: string | null, height?: number) => void;
 }) {
-  const [result, setResult] = useState<{ text: string } | { error: string }>();
+  const [result, setResult] = useState<
+    { text: string; etag: string } | { missing: true } | { error: string }
+  >();
+  const previewRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const controller = new AbortController();
     async function read() {
@@ -288,10 +449,13 @@ function SettingsFile({
         signal: controller.signal,
         cache: "no-store",
       });
+      if (response.status === 404) return { missing: true } as const;
+      if (!response.ok) return { error: await settingsHttpError(response) };
       const text = await response.text();
-      return response.ok
-        ? { text }
-        : { error: response.status === 404 ? "Not created yet" : text };
+      const etag = response.headers.get("ETag");
+      if (!etag)
+        return { error: "The configuration file could not be opened as text." };
+      return { text, etag };
     }
     void read().then(
       (value) => {
@@ -310,8 +474,25 @@ function SettingsFile({
   if (!result) return <p role="status">Preparing…</p>;
   if ("error" in result) return <p>{result.error}</p>;
   return (
-    <CodePre class={highlightClass(pending, "write-content")} copyText={text}>
-      <code>{renderHighlightedSource(text, tokens)}</code>
-    </CodePre>
+    <div class="code-pre-wrap" ref={previewRef}>
+      {"text" in result && <CopyButton text={text} />}
+      <EditButton
+        title="Edit configuration file"
+        onClick={() => {
+          onEdit(
+            text,
+            "etag" in result ? result.etag : null,
+            "text" in result ? previewRef.current?.offsetHeight : undefined,
+          );
+        }}
+      />
+      {"missing" in result ? (
+        <p>Not created yet</p>
+      ) : (
+        <pre class={highlightClass(pending, "write-content")}>
+          <code>{renderHighlightedSource(text, tokens)}</code>
+        </pre>
+      )}
+    </div>
   );
 }

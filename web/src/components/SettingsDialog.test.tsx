@@ -12,10 +12,15 @@ import {
   settleAgent,
   observeAgent,
 } from "../existingTaskSettings";
+import { HighlightGateContext } from "../highlight";
 import { OverlayProvider } from "../overlay";
 import { taskStateFromCreated } from "../taskFrames";
 import { TaskStore } from "../taskStore";
-import { taskCreatedMessage } from "../testFixtures/controlMessages";
+import {
+  agentInfoEntry,
+  taskCreatedMessage,
+} from "../testFixtures/controlMessages";
+import { heldResponse } from "../test-support/heldResponse";
 import { warmHighlighting } from "../test-support/highlightWarmup";
 import { actStep, actWaitFor, ownedRoots } from "../test-support/preactAct";
 import { TaskStoreContext } from "../useTaskStore";
@@ -28,16 +33,43 @@ warmHighlighting("yaml");
 
 type Props = ComponentProps<typeof SettingsDialog>;
 
+const configText = "default_agent: agent\n";
+const configTag = `"sha256-${"a".repeat(64)}"`;
+const saveConfirmation =
+  "Saved. CyDo reloads it automatically; problems appear here.";
+const fileNotices = {
+  config: {
+    level: "warning",
+    description: "Check config syntax",
+    impact: "",
+  },
+  "task-types": {
+    level: "warning",
+    description: "Check task types",
+    impact: "",
+  },
+} satisfies Props["notices"];
+
+function configResponse() {
+  return new Response(configText, { headers: { ETag: configTag } });
+}
+
 function openSettings({
   enabled = true,
   target,
   agentChoice,
   knownAgents = ["agent"],
+  alternateTarget = false,
+  highlight = true,
+  notices = {},
 }: {
   enabled?: boolean;
   target?: "started" | "draft";
   agentChoice?: string;
   knownAgents?: string[];
+  alternateTarget?: boolean;
+  highlight?: boolean;
+  notices?: Props["notices"];
 } = {}) {
   const root = roots.create();
   const fetchFile = vi.fn<typeof fetch>();
@@ -48,17 +80,22 @@ function openSettings({
   });
 
   const store = new TaskStore();
-  if (target) {
+  function publishTask(tid: number, agentName: string, started: boolean) {
     const task = {
       ...taskStateFromCreated(
-        taskCreatedMessage({ tid: 42, workspace: "cydo-config" }),
+        taskCreatedMessage({ tid, workspace: "cydo-config" }),
       ),
-      agentName: "agent",
+      agentName,
       entryPoint: "configure",
-      firstSubmissionAccepted: target === "started",
+      firstSubmissionAccepted: started,
     };
     store.publish([[task.uuid, task]], "always");
   }
+  if (target) publishTask(42, "agent", target === "started");
+  if (alternateTarget) publishTask(43, "alias", true);
+  const agents = knownAgents.map((name) =>
+    agentInfoEntry({ name, driver: "codex", availability: "available" }),
+  );
 
   const createSettingsDraft = vi.fn();
   const onExistingAgentChange = vi.fn(() => "retarget");
@@ -106,21 +143,9 @@ function openSettings({
     project_path: "/config",
     files: ["config.yaml", "task-types.yaml"],
   };
-  const notices: Props["notices"] = {
-    config: {
-      level: "warning",
-      description: "Check config syntax",
-      impact: "",
-    },
-    "task-types": {
-      level: "warning",
-      description: "Check task types",
-      impact: "",
-    },
-  };
-
   function Dialog({ open }: { open: boolean }) {
     const [fileChoice, setFileChoice] = useState<string>();
+    const [edit, setEdit] = useState<Props["fileEdit"]>();
     return (
       <OverlayProvider>
         <TaskStoreContext.Provider value={store}>
@@ -132,20 +157,24 @@ function openSettings({
             }}
           >
             {open && (
-              <SettingsDialog
-                config={config}
-                agentChoice={agentChoice}
-                retargetAttempt={retargetAttempt}
-                onAgentChoice={onAgentChoice}
-                fileChoice={fileChoice}
-                onFileChoice={setFileChoice}
-                onClose={onClose}
-                onNavigateToTask={onNavigateToTask}
-                draftImageUploads={draftImageUploads}
-                agents={[]}
-                notices={notices}
-                manager={manager}
-              />
+              <HighlightGateContext.Provider value={highlight}>
+                <SettingsDialog
+                  config={config}
+                  agentChoice={agentChoice}
+                  retargetAttempt={retargetAttempt}
+                  onAgentChoice={onAgentChoice}
+                  fileChoice={fileChoice}
+                  onFileChoice={setFileChoice}
+                  fileEdit={edit}
+                  onEdit={setEdit}
+                  onClose={onClose}
+                  onNavigateToTask={onNavigateToTask}
+                  draftImageUploads={draftImageUploads}
+                  agents={agents}
+                  notices={notices}
+                  manager={manager}
+                />
+              </HighlightGateContext.Provider>
             )}
           </TaskRoutesContext.Provider>
         </TaskStoreContext.Provider>
@@ -241,9 +270,9 @@ it("explains when the loaded catalog does not offer configure", () => {
 });
 
 it("highlights the selected file and replaces its notice when switching to a missing file", async () => {
-  const settings = openSettings({ target: "started" });
+  const settings = openSettings({ target: "started", notices: fileNotices });
   settings.fetchFile
-    .mockResolvedValueOnce(new Response("default_agent: agent\n"))
+    .mockResolvedValueOnce(configResponse())
     .mockResolvedValueOnce(
       new Response("File does not exist", { status: 404 }),
     );
@@ -283,6 +312,259 @@ it("highlights the selected file and replaces its notice when switching to a mis
     ["42", "/config/config.yaml"],
     ["42", "/config/task-types.yaml"],
   ]);
+});
+
+it("reports the status when the configuration read fails without a body", async () => {
+  const settings = openSettings({ target: "draft", highlight: false });
+  settings.fetchFile.mockResolvedValue(new Response(null, { status: 401 }));
+  settings.render();
+
+  await actWaitFor("read error", () => {
+    expect(settings.root.textContent).toContain(
+      "Settings request failed (HTTP 401).",
+    );
+  });
+  expect(settings.root.querySelector("pre")).toBeNull();
+  expect(settings.root.querySelector(".edit-btn")).toBeNull();
+});
+
+it.each([
+  {
+    status: 412,
+    body: "The file changed since you opened it",
+    message: "The file changed since you opened it",
+  },
+  { status: 401, body: null, message: "Settings request failed (HTTP 401)." },
+])("keeps edits on HTTP $status", async ({ status, body, message }) => {
+  const settings = openSettings({ target: "draft", highlight: false });
+  settings.fetchFile
+    .mockResolvedValueOnce(configResponse())
+    .mockResolvedValueOnce(new Response(body, { status }))
+    .mockResolvedValueOnce(configResponse());
+  settings.render();
+
+  const { root } = settings;
+  const viewer = () => root.querySelector("pre");
+  const editor = () =>
+    root.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Edit config.yaml"]',
+    );
+  const composer = () => root.querySelector("textarea.input-textarea");
+  const edit = () =>
+    root.querySelector<HTMLButtonElement>(
+      'button[aria-label="Edit configuration file"]',
+    );
+  const button = (label: string) =>
+    [...root.querySelectorAll("button")].find(
+      (candidate) => candidate.textContent === label,
+    );
+
+  await actWaitFor("configuration viewer", () => {
+    expect(viewer()?.textContent).toBe(configText);
+  });
+  expect(composer()).not.toBeNull();
+  await act(() => {
+    edit()!.click();
+  });
+
+  expect(viewer()).toBeNull();
+  expect(editor()?.value).toBe(configText);
+  expect(composer()).toBeNull();
+  expect(button("Cancel")).toBeTruthy();
+  expect(button("Save")).toBeTruthy();
+
+  const changedText = "default_agent: changed\n";
+  await act(() => {
+    editor()!.value = changedText;
+    editor()!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(() => {
+    button("Save")!.click();
+  });
+  await actWaitFor("save error", () => {
+    expect(root.querySelector('[role="alert"]')?.textContent).toBe(message);
+  });
+  const [readUrl] = settings.fetchFile.mock.calls[0]!;
+  const [writeUrl, writeOptions] = settings.fetchFile.mock.calls[1]!;
+  expect(writeUrl).toBe(readUrl);
+  expect(writeOptions?.method).toBe("PUT");
+  expect(new Headers(writeOptions?.headers).get("If-Match")).toBe(configTag);
+  expect(writeOptions?.body).toBe(changedText);
+  expect(editor()?.value).toBe(changedText);
+
+  await act(() => {
+    button("Cancel")!.click();
+  });
+  await actWaitFor("restored configuration viewer", () => {
+    expect(viewer()?.textContent).toBe(configText);
+  });
+  expect(editor()).toBeNull();
+  expect(composer()).not.toBeNull();
+  expect(root.textContent).not.toContain(message);
+});
+
+it("reports a completed save after remounting and selecting a different task", async () => {
+  const settings = openSettings({
+    target: "started",
+    knownAgents: ["agent", "alias"],
+    alternateTarget: true,
+    highlight: false,
+  });
+  const heldSave = heldResponse(new Response(null, { status: 204 }));
+  settings.fetchFile
+    .mockResolvedValueOnce(configResponse())
+    .mockReturnValueOnce(heldSave.pending)
+    .mockResolvedValue(configResponse());
+  settings.render();
+
+  const { root } = settings;
+  const edit = () => root.querySelector<HTMLButtonElement>(".edit-btn");
+  const save = () =>
+    [...root.querySelectorAll("button")].find(
+      (button) => button.textContent === "Save",
+    );
+  await actWaitFor("configuration viewer", () => {
+    expect(edit()).not.toBeNull();
+  });
+  await act(() => {
+    edit()!.click();
+  });
+  await act(() => {
+    save()!.click();
+  });
+  expect(save()?.disabled).toBe(true);
+  settings.render(false);
+  settings.manager.settingsEntryPoint = {
+    ...settings.manager.settingsEntryPoint!,
+    default_agent: "alias",
+  };
+  settings.render();
+  expect(save()?.disabled).toBe(true);
+
+  await heldSave.deliver();
+  await actWaitFor("post-save confirmation", () => {
+    expect(root.textContent).toContain(saveConfirmation);
+    const saved = root.querySelector(
+      '[data-testid="settings-saved-task-link"]',
+    );
+    expect(saved?.getAttribute("href")).toBe("/task/42");
+    expect(saved?.parentElement?.textContent).toContain("config.yaml");
+    expect(settings.fetchFile).toHaveBeenLastCalledWith(
+      liveFileUrl(43, "/config/config.yaml"),
+      expect.objectContaining({ cache: "no-store" }),
+    );
+    expect(root.querySelector("pre")?.textContent).toBe(configText);
+  });
+});
+
+it.each(["config", "task-types"] as const)(
+  "uses the saved file's notice to decide whether to confirm a save with a %s notice",
+  async (noticeKey) => {
+    const notice = fileNotices[noticeKey];
+    const { root, fetchFile, render } = openSettings({
+      target: "started",
+      highlight: false,
+      notices: { [noticeKey]: notice },
+    });
+    const heldSave = heldResponse(new Response(null, { status: 204 }));
+    const configuration = heldResponse(configResponse());
+    const reread = heldResponse(configResponse());
+    const taskTypes = heldResponse(configResponse());
+    fetchFile
+      .mockReturnValueOnce(configuration.pending)
+      .mockReturnValueOnce(heldSave.pending)
+      .mockReturnValueOnce(reread.pending)
+      .mockReturnValueOnce(taskTypes.pending);
+    const edit = () => root.querySelector<HTMLButtonElement>(".edit-btn");
+    const button = (label: string) =>
+      [...root.querySelectorAll("button")].find(
+        (candidate) => candidate.textContent === label,
+      );
+    const expectConfirmation = () => {
+      if (noticeKey === "config") {
+        expect(root.textContent).not.toContain(saveConfirmation);
+      } else {
+        expect(root.textContent).toContain(saveConfirmation);
+      }
+    };
+
+    render();
+    await configuration.deliver();
+    await actWaitFor("configuration viewer", () => {
+      expect(edit()).not.toBeNull();
+    });
+    await act(() => {
+      edit()!.click();
+    });
+    await act(() => {
+      button("Save")!.click();
+    });
+    expect(button("Save")?.disabled).toBe(true);
+
+    await heldSave.deliver();
+    await reread.deliver();
+    await actWaitFor("configuration viewer after saving", () => {
+      expect(edit()).not.toBeNull();
+    });
+    expectConfirmation();
+
+    await actStep(() => {
+      button("task-types.yaml")!.click();
+    });
+    await taskTypes.deliver();
+    expect(fetchFile).toHaveBeenLastCalledWith(
+      liveFileUrl(42, "/config/task-types.yaml"),
+      expect.objectContaining({ cache: "no-store" }),
+    );
+    expectConfirmation();
+  },
+);
+
+it("saves to the task where the edit began after the default agent changes", async () => {
+  const settings = openSettings({
+    target: "draft",
+    knownAgents: ["agent", "alias"],
+    alternateTarget: true,
+    highlight: false,
+  });
+  const heldSave = heldResponse(new Response(null, { status: 204 }));
+  settings.fetchFile
+    .mockResolvedValueOnce(configResponse())
+    .mockReturnValueOnce(heldSave.pending)
+    .mockResolvedValue(configResponse());
+  settings.render();
+
+  const { root } = settings;
+  const edit = () => root.querySelector<HTMLButtonElement>(".edit-btn");
+  await actWaitFor("configuration viewer", () => {
+    expect(edit()).not.toBeNull();
+  });
+  await act(() => {
+    edit()!.click();
+  });
+  settings.manager.settingsEntryPoint = {
+    ...settings.manager.settingsEntryPoint!,
+    default_agent: "alias",
+    allowed_agents: ["alias"],
+  };
+  settings.render();
+
+  expect(root.querySelector("label[for='settings-agent']")).toBeNull();
+  expect(root.querySelector("#settings-agent")).toBeNull();
+  expect(root.querySelector("textarea.input-textarea")).toBeNull();
+  expect(root.textContent).not.toContain("Ask an agent");
+  expect(settings.fetchFile).toHaveBeenCalledTimes(1);
+  const save = [...root.querySelectorAll("button")].find(
+    (button) => button.textContent === "Save",
+  )!;
+  await act(() => {
+    save.click();
+  });
+  expect(settings.fetchFile).toHaveBeenNthCalledWith(
+    2,
+    liveFileUrl(42, "/config/config.yaml"),
+    expect.objectContaining({ method: "PUT" }),
+  );
 });
 
 it.each(["started", "draft"] as const)(

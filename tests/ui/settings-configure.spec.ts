@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import type { ControlMessage, TaskListEntry } from "../../web/src/protocol";
 import { serverEndpoints } from "../../web/src/serverEndpoints";
 import { assistantText, expect, sendMessage, test } from "./fixtures";
@@ -100,6 +100,40 @@ ui: {agentic_config: true, sidebar: {order: oldest_first}}
           started: task.first_submission_accepted ?? false,
         })),
     ).toEqual([{ tid: fileRequestTaskId, status: "pending", started: false }]);
+  });
+
+  test("Settings saves a manual edit and shows the invalid-config notice", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+
+    const dialog = page.getByRole("dialog", { name: "Settings" });
+    const viewer = dialog.locator("pre");
+    const pencil = dialog.getByRole("button", {
+      name: "Edit configuration file",
+    });
+    const editor = dialog.getByRole("textbox", { name: "Edit config.yaml" });
+    const save = dialog.getByRole("button", { name: "Save", exact: true });
+    const configPath = "/tmp/playwright-home/.config/cydo/config.yaml";
+
+    await expect(viewer).toContainText("order: oldest_first");
+    await pencil.click();
+    const edited = (await editor.inputValue()).replace(
+      "order: oldest_first",
+      "order: newest_first",
+    );
+    await editor.fill(edited);
+    await save.click();
+    await expect(viewer).toContainText("order: newest_first");
+    expect(readFileSync(configPath, "utf8")).toBe(edited);
+
+    await pencil.click();
+    await editor.fill("ui: [\n");
+    await save.click();
+    await expect(dialog.locator(".notice-bar")).toContainText(
+      "config.yaml was not reloaded",
+    );
   });
 
   test("Settings sends a wrapped request and continues with the task's shared draft", async ({

@@ -582,7 +582,7 @@ class App
 			auth,
 			ContentRoutes(serverEnv.contentHost, &unavailableShownTaskReason, &sandboxFiles.lookupContentFile),
 			GitRoutes(&sandboxFiles.lookupGitCommit, &sandboxFiles.lookupGitCommitFile, &sandboxFiles.lookupGitCommitSubjects),
-			&draftImages.load, &uploadDraftImage,
+			&draftImages.load, &uploadDraftImage, &sandboxFiles.writeLiveFile,
 		);
 		archiveManager = new ArchiveManager(ArchiveManagerHost(
 			sharedTmpBase: sharedTmpBase,
@@ -1330,7 +1330,7 @@ class App
 
 	package(cydo.server) SandboxFiles makeSandboxFiles()
 	{
-		return new SandboxFiles((tid, command) => taskSessionRunner.runInTaskSandbox(tid, command),
+		return new SandboxFiles((tid, command, input) => taskSessionRunner.runInTaskSandbox(tid, command, input),
 			&unavailableShownTaskReason, &reportUnavailableTaskAgent, tid => (tid in tasks) !is null);
 	}
 

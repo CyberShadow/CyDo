@@ -1,4 +1,7 @@
-import { SettingsDialog } from "./components/SettingsDialog";
+import {
+  SettingsDialog,
+  type SettingsFileEdit,
+} from "./components/SettingsDialog";
 import settingsIcon from "./icons/settings.svg?raw";
 import type { KillScope } from "./generated/protocol";
 import { serverEndpoints } from "./serverEndpoints";
@@ -352,6 +355,7 @@ function AppContent() {
     id: string;
   } | null>(null);
   const [settingsFile, setSettingsFile] = useState<string>();
+  const [settingsEdit, setSettingsEdit] = useState<SettingsFileEdit>();
   const manager = useTaskManager(
     addToast,
     controlledImageStore,
@@ -925,6 +929,8 @@ function AppContent() {
                   onAgentChoice={setSettingsAgent}
                   fileChoice={settingsFile}
                   onFileChoice={setSettingsFile}
+                  fileEdit={settingsEdit}
+                  onEdit={setSettingsEdit}
                   onClose={() => {
                     setSettingsOpen(false);
                   }}
