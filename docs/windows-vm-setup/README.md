@@ -179,14 +179,29 @@ took 2.00–2.80 seconds as `vagrant`. These measurements point to the
 OpenSSH session's PowerShell startup as the main remaining cost, with
 session and profile overhead still included in the live measurement.
 
-The VM's OpenSSH 8.0 [runs external commands through its configured shell](https://github.com/PowerShell/openssh-portable/blob/1137942918204a72af0b5f1fc2a96a2cfdccc26c/contrib/win32/win32compat/w32-doexec.c#L285-L350).
-Its `DefaultShell` is PowerShell, so pointing `ForceCommand` at the
-executable would still start PowerShell. A separate VM test with
-`DefaultShell=cmd.exe` should verify interactive SSH and adapt the
-deployer's bare PowerShell release query to an explicit PowerShell
-invocation. Host-side SSH multiplexing could save transport and
-authentication time, while each channel would still start a shell and
-daemon.
+The VM's OpenSSH 8.0 [runs external commands through its configured shell](https://github.com/PowerShell/openssh-portable/blob/1137942918204a72af0b5f1fc2a96a2cfdccc26c/contrib/win32/win32compat/w32-doexec.c#L285-L350),
+so every command, including the `nixremote` `ForceCommand`, paid for a
+PowerShell start. `bootstrap-ssh.ps1` now sets
+`HKLM:\SOFTWARE\OpenSSH\DefaultShell` to `C:\Windows\System32\cmd.exe`,
+and `deploy.ps1` applies the same value to an existing VM. sshd reads it for
+each new session, so no restart is needed.
+
+On the shared VM, the time for `nix store info` through the trusted
+endpoint (connect to result) dropped from 1.29–1.35 seconds to
+0.37–0.41 seconds. A plain `ssh vagrant@… ver` takes 0.32 seconds, and an
+explicit `powershell.exe -NoProfile -Command …` takes 1.4–1.6 seconds
+(2.5–2.8 seconds before the change). Fresh trivial `x86_64-windows`
+derivations built through the host daemon in 3.7–5.7 seconds end to end,
+compared with 6.7–7.6 seconds in the earlier measurement above.
+
+Remote commands over SSH now run under cmd.exe. Run PowerShell
+explicitly: `ssh vagrant@$ip 'powershell.exe -NoProfile -Command
+$PSVersionTable.PSVersion'`. Interactive sessions also start in cmd.exe.
+Set `CYDO_WINDOWS_VM_SSH_OPTIONS` to pass extra options (such as
+`-o UserKnownHostsFile=…`) to the deployer's SSH commands.
+
+Host-side SSH multiplexing could save transport and authentication time,
+while each channel would still start a shell and daemon.
 
 ## Windows native startup regression probe
 

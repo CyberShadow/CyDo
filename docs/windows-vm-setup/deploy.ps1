@@ -180,3 +180,13 @@ if (-not (Test-Path -LiteralPath $current)) {
     Set-DeploymentFile "$current.new" $active
     [IO.File]::Replace("$current.new", $current, [System.Management.Automation.Language.NullString]::Value)
 }
+
+# Run SSH commands through cmd.exe instead of PowerShell, whose startup costs
+# about 2 s per connection. sshd reads the value for each new session, so no
+# restart is needed and running sessions are unaffected.
+$defaultShell = 'C:\Windows\System32\cmd.exe'
+$openSshKey = 'HKLM:\SOFTWARE\OpenSSH'
+if ((Get-ItemProperty -Path $openSshKey -Name DefaultShell -ErrorAction SilentlyContinue).DefaultShell -cne $defaultShell) {
+    New-ItemProperty -Path $openSshKey -Name DefaultShell -Value $defaultShell -PropertyType String -Force | Out-Null
+    Write-Output 'Set the OpenSSH default shell to cmd.exe'
+}

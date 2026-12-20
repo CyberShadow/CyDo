@@ -74,10 +74,13 @@ if (-not (Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction Silentl
         -Action Allow -LocalPort 22 | Out-Null
 }
 
-Write-Host "==> Setting default shell to PowerShell..."
+# cmd.exe starts much faster than PowerShell, which every SSH command
+# (including the Nix remote-build connections) otherwise pays for. Commands that
+# need PowerShell run it explicitly: powershell.exe -NoProfile -Command ...
+Write-Host "==> Setting default shell to cmd.exe..."
 New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" `
     -Name DefaultShell `
-    -Value "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" `
+    -Value "C:\Windows\System32\cmd.exe" `
     -PropertyType String -Force | Out-Null
 
 # Place every host-supplied public key.

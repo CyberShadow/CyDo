@@ -5,7 +5,9 @@ fi
 
 host=$1
 key=$(realpath -e -- "${CYDO_WINDOWS_VM_KEY:-docs/windows-vm-setup/agent_id_ed25519}")
-ssh_options=(-i "$key" -o BatchMode=yes -o IdentitiesOnly=yes)
+# Optional extra ssh options, e.g. "-o UserKnownHostsFile=/path/known_hosts".
+read -ra extra_ssh_options <<<"${CYDO_WINDOWS_VM_SSH_OPTIONS:-}"
+ssh_options=(-i "$key" -o BatchMode=yes -o IdentitiesOnly=yes "${extra_ssh_options[@]}")
 target=vagrant@"$host"
 package_ref=$CYDO_WINDOWS_NIX_FLAKE#legacyPackages.x86_64-linux.nix-windows
 package=$(nix build --no-link --print-out-paths "${package_ref}^out")
@@ -20,7 +22,7 @@ expected_banner="nix-daemon-windows (Nix) $version"
 
 # The release is the basename of a local Nix store path.
 # shellcheck disable=SC2029
-installed=$(ssh "${ssh_options[@]}" "$target" "Test-Path -LiteralPath C:/ProgramData/CyDo-Nix/$release" | tr -d '\r')
+installed=$(ssh "${ssh_options[@]}" "$target" "powershell.exe -NoProfile -Command Test-Path -LiteralPath C:/ProgramData/CyDo-Nix/$release" | tr -d '\r')
 case "$installed" in
     True) ;;
     False)
@@ -41,7 +43,7 @@ ssh "${ssh_options[@]}" "$target" "powershell.exe -NoProfile -ExecutionPolicy By
 ssh_key_uri=$(jq -rn --arg key "$key" '$key | @uri')
 remote="ssh-ng://nixremote@$host?ssh-key=$ssh_key_uri"
 actual_version=$(
-    NIX_SSHOPTS="-oBatchMode=yes -oIdentitiesOnly=yes ${NIX_SSHOPTS:-}" \
+    NIX_SSHOPTS="-oBatchMode=yes -oIdentitiesOnly=yes ${CYDO_WINDOWS_VM_SSH_OPTIONS:-} ${NIX_SSHOPTS:-}" \
         nix store info --json --store "$remote" | jq -er '.version | strings'
 )
 actual="nix-daemon-windows (Nix) $actual_version"

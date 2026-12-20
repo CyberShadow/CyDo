@@ -24,7 +24,7 @@
 #   vagrant plugin install vagrant-libvirt    # one-time
 #   vagrant up --provider=libvirt
 #   vagrant snapshot save baseline
-#   ssh -p 2222 vagrant@127.0.0.1 'powershell -c $PSVersionTable.PSVersion'
+#   ssh -p 2222 vagrant@127.0.0.1 'powershell.exe -NoProfile -Command $PSVersionTable.PSVersion'
 
 # Agent SSH keypair: a separate ed25519 key used by AI agents driving the VM,
 # kept distinct from the operator's personal key so that revoking agent
