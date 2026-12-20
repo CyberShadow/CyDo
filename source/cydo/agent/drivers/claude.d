@@ -3701,7 +3701,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			default:           escalation = PermissionEscalation.safetyCheck; break;
 		}
 		auto prompt = PermissionPrompt(envelope.request.tool_use_id,
-			envelope.request.tool_name, envelope.request.input,
+			envelope.request.tool_name, ownJson(envelope.request.input),
 			escalation == PermissionEscalation.policyAsk ? null : envelope.request.decision_reason,
 			allowForSession: false, denyReason: true);
 		permissionRequestHandler_(prompt, escalation).then((string decision) {
@@ -6428,6 +6428,37 @@ unittest
 				~ rowType ~ `"` ~ uuidField ~ `}]}`));
 			assert(failure && failure.msg == "Claude transcript mirror " ~ rowType ~ " row has no UUID");
 		}
+}
+
+@("Claude permission prompts retain detached tool input")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) killAndAwaitExit(session);
+	PermissionPrompt retained;
+	session.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation) {
+		retained = prompt;
+		return new Promise!string;
+	};
+
+	session.onToolPermissionRequestWithdrawn = (string toolUseId) { assert(toolUseId == "tool-id"); };
+
+	enum input = `{"command":"pwd"}`;
+	string frame = `{"type":"control_request","request_id":"permission","request":`
+		~ `{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-id","input":`
+		~ input ~ `},"padding":"` ~ 'x'.repeat(1024 * 1024).array.idup ~ `"}`;
+	auto frameBlock = GC.addrOf(frame.ptr);
+	assert(frameBlock !is null);
+	session.translateLiveLine(frame);
+
+	assert(retained.input.json == input);
+	auto retainedBlock = GC.addrOf(retained.input.json.ptr);
+	assert(retainedBlock is retained.input.json.ptr && retainedBlock !is frameBlock,
+		"Permission prompt input aliases the ingress frame");
 }
 
 // can_use_tool requests reach the permission handler; a cancel for a pending

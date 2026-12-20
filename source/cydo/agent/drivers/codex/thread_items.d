@@ -9,7 +9,7 @@ module cydo.agent.drivers.codex.thread_items;
 import std.conv : to;
 import std.exception : enforce;
 
-import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, OwnedJSONFragment, jsonParse, toJson;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.codex.app_server : extractCodexErrorMessage;
@@ -129,6 +129,12 @@ ChildSpawn[] childSpawn(ItemCompletedParams params)
 /// `compactionEvents`).
 ItemStartedEvent itemStartedEvent(ThreadItem item)
 {
+	OwnedJSONFragment patchInput;
+	return itemStartedEvent(item, patchInput);
+}
+
+package ItemStartedEvent itemStartedEvent(ThreadItem item, out OwnedJSONFragment patchInput)
+{
 	assert(item.type != "userMessage" && item.type != "contextCompaction",
 		"Codex " ~ item.type ~ " item is not a content item");
 
@@ -152,7 +158,10 @@ ItemStartedEvent itemStartedEvent(ThreadItem item)
 			// Include changes directly so the frontend can show the File Viewer button
 			// without relying on _raw (which is stripped before broadcast).
 			if (item.changes)
-				ev.input = JSONFragment(`{"changes":` ~ toJson(item.changes) ~ `}`);
+				{
+				patchInput = OwnedJSONFragment(`{"changes":` ~ toJson(item.changes) ~ `}`);
+				ev.input = JSONFragment(patchInput.json);
+			}
 			break;
 		case "mcpToolCall":
 			if (item.tool.length > 0)

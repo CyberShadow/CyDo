@@ -12,7 +12,7 @@ import std.typecons : Nullable, nullable;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.session : BackgroundWork;
-import cydo.foundation.json : JsonParser, JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired,
+import cydo.foundation.json : OwnedJSONFragment, isOwnedJson, ownJson, JsonParser, JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired,
 	SerializedObject, jsonParse, toJson;
 import cydo.protocol : AgentNoticeEvent, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
 	HistoryBoundary, HistoryBoundaryKind, ItemResultEvent, ItemStartedEvent, SessionCompactedEvent, SessionStatusEvent,
@@ -1321,9 +1321,40 @@ struct OpenToolState
 	string name;
 	string toolServer;
 	string toolSource;
-	JSONFragment input;
+	OwnedJSONFragment input;
 	string shellId;
 	string[] progressRaws;
+}
+
+static assert(isOwnedJson!OpenToolState);
+
+@("OpenCode open tools retain detached input")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	auto session = new OpencodeSessionFold("ses_test");
+	session.fold(`{"id":"evt_start","created":1797367358438,"type":"session.tool.input.started",`
+		~ `"durable":{"aggregateID":"ses_test","seq":1,"version":1},`
+		~ `"data":{"sessionID":"ses_test","assistantMessageID":"msg_test","id":"call","name":"shell"}}`);
+
+	enum input = `{"command":"pwd"}`;
+	string frame = `{"id":"evt_call","created":1797367358442,"type":"session.tool.called",`
+		~ `"durable":{"aggregateID":"ses_test","seq":2,"version":1},`
+		~ `"data":{"sessionID":"ses_test","assistantMessageID":"msg_test","id":"call","executed":false,"input":`
+		~ input ~ `},"metadata":{"padding":"` ~ 'x'.repeat(1024 * 1024).array.idup ~ `"}}`;
+	auto frameBlock = GC.addrOf(frame.ptr);
+	assert(frameBlock !is null);
+	session.fold(frame);
+
+	auto tool = session.openTool("call");
+	assert(tool !is null);
+	assert(tool.input.json == input);
+	auto retainedBlock = GC.addrOf(tool.input.json.ptr);
+	assert(retainedBlock is tool.input.json.ptr && retainedBlock !is frameBlock,
+		"Open tool input aliases the ingress frame");
 }
 
 /// One live event fold per native OpenCode session.
@@ -1957,7 +1988,7 @@ final class OpencodeSessionFold
 			name: item.name,
 			toolServer: item.tool_server,
 			toolSource: item.tool_source,
-			input: JSONFragment("{}"),
+			input: OwnedJSONFragment("{}"),
 		);
 		return [TranslatedEvent(toJson(item), raw, epochMillisToAbsTime(ev.created))];
 	}
@@ -1976,7 +2007,7 @@ final class OpencodeSessionFold
 	{
 		validateJsonObject(ev.data.input.json, "session.tool.called.input");
 		if (auto p = ev.data.id in openTools_)
-			p.input = ev.data.input;
+			p.input = ownJson(ev.data.input);
 		auto completed = ItemCompletedEvent(item_id: ev.data.id, input: ev.data.input);
 		return [TranslatedEvent(toJson(completed), raw, epochMillisToAbsTime(ev.created))];
 	}

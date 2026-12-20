@@ -21,7 +21,7 @@ import std.typecons : Nullable;
 import ae.net.asockets : onNextTick, socketManager;
 import ae.sys.timing : setTimeout;
 import ae.utils.array : nonNull;
-import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, SerializedObject, toJson;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, OwnedJSONFragment, JsonKind, JsonParser, isOwnedJson, jsonCustomDeserializer, jsonParse, jsonView, SerializedObject, toJson;
 import ae.utils.vec : Vec;
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
@@ -636,34 +636,51 @@ package(cydo.agent) final class AgyUpdateTranslator
 	}
 }
 
-private bool tryUnwrapAgyMcpToolCall(
-	JSONFragment rawInput,
+private bool tryUnwrapAgyMcpToolCall(Fragment)(
+	const Fragment rawInput,
 	out string name,
 	out string toolServer,
 	out string toolSource,
-	out JSONFragment input)
+	out Fragment input)
 {
 	@JSONPartial static struct CallMcpToolInput
 	{
 		string ServerName;
 		string ToolName;
-		JSONFragment Arguments;
+		Fragment Arguments;
 	}
 	CallMcpToolInput parsed;
 	try
-		parsed = jsonParse!CallMcpToolInput(rawInput.json);
-	catch (Exception)
-		return false;
-	if (parsed.ServerName.length == 0 || parsed.ToolName.length == 0 ||
-		parsed.Arguments.json is null || parsed.Arguments.json.length == 0)
-		return false;
-	alias SO = SerializedObject!();
-	try
 	{
-		if (jsonParse!SO(parsed.Arguments.json).type != SO.Type.object)
-			return false;
+		static if (is(Fragment == OwnedJSONFragment))
+		{
+			@JSONPartial static struct InputSpans
+			{
+				JSONFragment ServerName, ToolName, Arguments;
+			}
+			InputSpans spans;
+			auto parser = JsonParser(rawInput.json, 0);
+			parser.read(jsonCustomDeserializer(&spans));
+			if (!spans.ServerName || !spans.ToolName || !spans.Arguments
+				|| jsonView(spans.Arguments.json).type != JsonKind.object)
+				return false;
+			parsed.ServerName = jsonParse!string(spans.ServerName.json);
+			parsed.ToolName = jsonParse!string(spans.ToolName.json);
+			// The ACP input is immutable, including the captured argument span.
+			auto offset = cast(size_t)(spans.Arguments.json.ptr - rawInput.json.ptr);
+			parsed.Arguments = Fragment(rawInput.json[offset .. offset + spans.Arguments.json.length]);
+		}
+		else
+		{
+			parsed = jsonParse!CallMcpToolInput(rawInput.json);
+			alias BorrowedObject = SerializedObject!(const char);
+			if (!parsed.Arguments || jsonParse!BorrowedObject(parsed.Arguments.json).type != BorrowedObject.Type.object)
+				return false;
+		}
 	}
 	catch (Exception)
+		return false;
+	if (parsed.ServerName.length == 0 || parsed.ToolName.length == 0)
 		return false;
 	name = parsed.ToolName;
 	toolServer = parsed.ServerName;
@@ -797,27 +814,40 @@ package AgyPermissionTool agyPermissionPrompt(string toolUseId, AcpPermissionReq
 	auto rawToolName = params.toolCall.name.length > 0
 		? params.toolCall.name : params.toolName;
 	enforce(rawToolName.length > 0, "Antigravity ACP permission request omitted the tool name");
-	auto rawInput = params.toolCall.rawInput.json.length > 0
+	auto input = params.toolCall.rawInput.json.length > 0
 		? params.toolCall.rawInput
-		: (params.input.json.length > 0 ? params.input : JSONFragment(`{}`));
+		: (params.input.json.length > 0 ? params.input : OwnedJSONFragment(`{}`));
 	string toolName, toolServer, toolSource;
-	JSONFragment input;
 	if (rawToolName == "call_mcp_tool")
 	{
-		if (!tryUnwrapAgyMcpToolCall(rawInput, toolName, toolServer, toolSource, input))
-		{
+		OwnedJSONFragment arguments;
+		if (tryUnwrapAgyMcpToolCall(input, toolName, toolServer, toolSource, arguments))
+			input = arguments;
+		else
 			toolName = rawToolName;
-			input = rawInput;
-		}
 	}
 	else
-	{
 		decomposeToolName(rawToolName, toolName, toolServer, toolSource, "_");
-		input = rawInput;
-	}
 	auto policyName = toolSource == "mcp" ? "mcp__" ~ toolServer ~ "__" ~ toolName : rawToolName;
 	return AgyPermissionTool(PermissionPrompt(toolUseId, toolName, input,
 		params.toolCall.title, toolServer, toolSource, allowForSession: false, denyReason: false), policyName);
+}
+
+@("Agy MCP permissions share argument bytes with the ACP input")
+unittest
+{
+	import core.memory : GC;
+
+	alias SO = SerializedObject!();
+	auto params = jsonParse!SO(`{"toolCall":{"name":"call_mcp_tool","rawInput":
+		{"ServerName":"cydo","ToolName":"Task","Arguments":{"prompt":"hello"}}}}`)
+		.deserializeTo!AcpPermissionRequest();
+	auto permission = agyPermissionPrompt("call", params);
+	assert(permission.prompt.input.json == `{"prompt":"hello"}`);
+	auto block = GC.addrOf(params.toolCall.rawInput.json.ptr);
+	assert(block !is null && GC.addrOf(permission.prompt.input.json.ptr) is block);
+	assert(GC.addrOf(permission.prompt.toolName.ptr) !is block);
+	assert(GC.addrOf(permission.prompt.toolServer.ptr) !is block);
 }
 
 package bool agyPermissionAllowed(string decision)
@@ -1087,7 +1117,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private AgyWorkerLifecycle lifecycle_;
 	private LiveSwitchStateObserver inputStateObserver_;
 	private Vec!(void delegate()) opening_;
-	private JSONFragment[] openingSource_;
+	private OwnedJSONFragment[] openingSource_;
+	static assert(isOwnedJson!(typeof(openingSource_[0])));
 	private TranslatedEvent[] resumedHistoryEvents_;
 	private ReadinessQueue historyReady_;
 	private string startupFailure_;
@@ -1227,7 +1258,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				return;
 			}
 			auto result = reply.decodeResult!AcpSessionResult();
-			openingSource_ ~= JSONFragment(reply.raw);
+			openingSource_ ~= OwnedJSONFragment(reply.raw);
 			if (op == AgyOp.resumeLoad)
 				resumedHistoryEvents_ ~= replayTranslator_.flushOpenItems();
 			if (op != AgyOp.overlayLoad)
@@ -1274,7 +1305,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 					return;
 				}
 				applyConfigOptions(reply.decodeResult!AcpSetConfigOptionResult().configOptions);
-				openingSource_ ~= JSONFragment(reply.raw);
+				openingSource_ ~= OwnedJSONFragment(reply.raw);
 				advance();
 			});
 	}
@@ -1343,7 +1374,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		const previousModel = translator_.model;
 		const previousEffort = translator_.effort;
 		Exception switchFailure;
-		JSONFragment[] source;
+		OwnedJSONFragment[] source;
+		static assert(isOwnedJson!(typeof(source)));
 		AcpSetConfigOptionParams[] changes;
 		if (!change.model.isNull)
 			changes ~= AcpSetConfigOptionParams(server_.boundSessionId, "model", change.model.get);
@@ -1401,7 +1433,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 									AcpSetConfigOptionParams(server_.boundSessionId, "model", previousModel),
 									AcpSetConfigOptionParams(server_.boundSessionId, "thought_level", previousEffort),
 								];
-								source ~= JSONFragment(reply.raw);
+								source ~= OwnedJSONFragment(reply.raw);
 								applyNext();
 								return;
 							}
@@ -1417,7 +1449,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 						result.reject(switchFailure is null ? error : switchFailure);
 						throw error;
 					}
-					source ~= JSONFragment(reply.raw);
+					source ~= OwnedJSONFragment(reply.raw);
 					applyNext();
 				});
 				return;
@@ -2352,9 +2384,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		if (!admitAgyPermission(rawRequest))
 			return AcpPermissionResponse(AcpPermissionResult.cancelled);
 		auto tool = agyPermissionPrompt(toolUseId, params);
+		auto options = params.options;
 		AcpPermissionResult answer(bool allowed)
 		{
-			auto result = selectAgyPermissionOption(params.options, allowed);
+			auto result = selectAgyPermissionOption(options, allowed);
 			lifecycle_.awaitTurnConfirmation();
 			notifyInputState();
 			return result;
@@ -2365,7 +2398,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		{
 			// Antigravity ACP does not distinguish safety escalations from
 			// ordinary permission requests, so this is a normal pre-tool check.
-			auto ruling = preToolUseHandler_(ToolPermissionRequest(toolUseId, tool.policyName, tool.prompt.input));
+			auto ruling = preToolUseHandler_(ToolPermissionRequest(toolUseId, tool.policyName, JSONFragment(tool.prompt.input.json)));
 			final switch (ruling.decision)
 			{
 			case ToolCallDecision.allow, ToolCallDecision.deny:

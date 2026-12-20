@@ -744,7 +744,7 @@ package mixin template OpencodeRouteIo()
 		auto id = request.id;
 		auto tool = fold_.openTool(callId);
 		enforce(tool !is null, "OpenCode permission refers to an unknown tool " ~ callId);
-		auto ruling = preTool_(ToolPermissionRequest(callId, tool.name, tool.input));
+		auto ruling = preTool_(ToolPermissionRequest(callId, tool.name, JSONFragment(tool.input.json)));
 		void reply(bool allow)
 		{
 			resolve().then({

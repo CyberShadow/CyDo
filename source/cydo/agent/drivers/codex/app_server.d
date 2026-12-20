@@ -6,7 +6,7 @@ import std.typecons : Nullable;
 import std.logger : warningf;
 
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher, RPCName, RPCNamedParams;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, OwnedJSONFragment, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 
@@ -48,9 +48,9 @@ package struct CodexSessionRouteTarget
 	void delegate() mcpStatusChanged;
 
 	Promise!ApprovalDecision delegate(CodexApprovalRequest) requestApproval;
-	ApprovalDecision delegate(CodexApprovalRequest, JSONFragment) ruleUnattachedApproval;
+	ApprovalDecision delegate(CodexApprovalRequest, OwnedJSONFragment) ruleUnattachedApproval;
 	void delegate(string, string) approvalResolved;
-	JSONFragment delegate(string) startedPatchInput;
+	OwnedJSONFragment delegate(string) startedPatchInput;
 	bool delegate(string, string) rejectDuplicateApproval;
 
 	TurnSequencer sequencer;

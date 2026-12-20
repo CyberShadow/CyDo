@@ -11,7 +11,7 @@ import std.exception : enforce;
 import std.logger : tracef, warningf;
 import std.typecons : Nullable;
 
-import cydo.foundation.json : JSONFragment, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, OwnedJSONFragment, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcErrorCode, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 
@@ -596,7 +596,7 @@ class AppServerProcess : NativeRunHost
 			if (root.valid && root.ruleUnattachedApproval && (inputClosed || !root.ending()))
 			{
 				auto patch = request.kind == CodexApprovalRequest.Kind.fileChange && route.startedPatchInput
-					? route.startedPatchInput(request.itemId) : JSONFragment.init;
+					? route.startedPatchInput(request.itemId) : OwnedJSONFragment.init;
 				return resolve(root.ruleUnattachedApproval(request, patch));
 			}
 		}

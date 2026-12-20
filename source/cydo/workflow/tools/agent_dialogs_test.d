@@ -7,7 +7,7 @@ import cydo.agent.session : AgentDialog, AgentDialogOutcome, ExtensionDialogSess
 import core.time : Duration;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, PermissionSettings;
 import cydo.domain.tasks.model : PendingPermission, TaskData;
-import cydo.foundation.json : JSONFragment, jsonParse, toJson;
+import cydo.foundation.json : OwnedJSONFragment, JSONFragment, jsonParse, toJson;
 import cydo.protocol : TaskStatus, AgentDialogKind, AgentDialogMessage, AgentDialogResponseRequest,
 	AgentDialogResult;
 import cydo.workflow.tools.backend : makeTestWorkflowToolsBackend,
@@ -184,7 +184,7 @@ unittest
 	auto test = new DialogTest;
 	test.session.request(AgentDialog("confirm", AgentDialogKind.confirm, "Confirm"));
 	test.backend.decideToolPermission(test.tid,
-		PermissionPrompt("permission", "Bash", JSONFragment(`{"command":"echo hello"}`),
+		PermissionPrompt("permission", "Bash", OwnedJSONFragment(`{"command":"echo hello"}`),
 			allowForSession: false, denyReason: true),
 		PermissionEscalation.policyAsk).ignoreResult();
 	test.respond("confirm", AgentDialogResult.confirmed);

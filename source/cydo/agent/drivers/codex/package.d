@@ -24,7 +24,7 @@ import std.typecons : Nullable;
 import ae.sys.data : Data;
 import ae.sys.timing : setTimeout, TimerTask;
 import ae.utils.time.types : AbsTime;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial,
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, OwnedJSONFragment, isOwnedJson,
 	jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcResponse;
 import cydo.foundation.json : SerializedObject;
@@ -2121,8 +2121,9 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		string turnId;
 		string type;
 		string name;
-		JSONFragment input;
+		OwnedJSONFragment input;
 	}
+	static assert(isOwnedJson!ActiveItem);
 	private ActiveItem[string] activeItems_;
 
 	private CodexApprovalPolicy approvalPolicy_;
@@ -2360,35 +2361,35 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		permissionPromptQueued_ = callback;
 	}
 
-	private JSONFragment startedPatchInput(string itemId)
+	private OwnedJSONFragment startedPatchInput(string itemId)
 	{
 		auto item = itemId in activeItems_;
-		return item && item.name == "fileChange" ? item.input : JSONFragment.init;
+		return item && item.name == "fileChange" ? item.input : OwnedJSONFragment.init;
 	}
 
-	private ToolCallRuling ruleApproval(const CodexApprovalRequest request, JSONFragment patchInput,
-		out ToolPermissionRequest tool)
+	private ToolCallRuling ruleApproval(const CodexApprovalRequest request, OwnedJSONFragment patchInput,
+		out PermissionPrompt prompt)
 	{
 		string error;
-		tool.toolUseId = request.approvalId.length
+		prompt.toolUseId = request.approvalId.length
 			? request.itemId ~ ":" ~ request.approvalId : request.itemId;
-		if (permissionPromptQueued_(tool.toolUseId))
-			error = "Duplicate approval prompt ID: " ~ tool.toolUseId;
+		if (permissionPromptQueued_(prompt.toolUseId))
+			error = "Duplicate approval prompt ID: " ~ prompt.toolUseId;
 		else final switch (request.kind)
 		{
 		case CodexApprovalRequest.Kind.commandExecution:
-			tool.toolName = "commandExecution";
+			prompt.toolName = "commandExecution";
 			if (request.commandKind != "command")
 				error = "Unsupported command approval kind: " ~ request.commandKind;
 			else if (!request.command.length && !request.commandActions.json.length)
 				error = "Command approval has no command";
 			else
-				tool.input = JSONFragment(extractCommandExecutionInput(request.commandActions,
+				prompt.input = OwnedJSONFragment(extractCommandExecutionInput(request.commandActions,
 					JSONFragment.init, request.command));
 			break;
 		case CodexApprovalRequest.Kind.fileChange:
-			tool.toolName = "fileChange";
-			tool.input = patchInput;
+			prompt.toolName = "fileChange";
+			prompt.input = patchInput;
 			if (!patchInput.json.length)
 				error = "File approval refers to an unknown item: " ~ request.itemId;
 			break;
@@ -2398,21 +2399,23 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			output_.publish(codexApprovalDiagnostic(error, request.raw));
 			return ToolCallRuling(ToolCallDecision.deny);
 		}
-		tool.dangerous = approvalPolicy_ == CodexApprovalPolicy.on_request;
-		return preTool_(tool);
+		prompt.reason = request.reason;
+		prompt.allowForSession = true;
+		return preTool_(ToolPermissionRequest(prompt.toolUseId, prompt.toolName, JSONFragment(prompt.input.json),
+			approvalPolicy_ == CodexApprovalPolicy.on_request));
 	}
 
-	private ApprovalDecision ruleUnattachedApproval(CodexApprovalRequest request, JSONFragment patchInput)
+	private ApprovalDecision ruleUnattachedApproval(CodexApprovalRequest request, OwnedJSONFragment patchInput)
 	{
-		ToolPermissionRequest tool;
-		return ApprovalDecision(ruleApproval(request, patchInput, tool).decision == ToolCallDecision.allow
+		PermissionPrompt prompt;
+		return ApprovalDecision(ruleApproval(request, patchInput, prompt).decision == ToolCallDecision.allow
 			? "accept" : "decline");
 	}
 
 	private Promise!ApprovalDecision requestApproval(CodexApprovalRequest request)
 	{
-		ToolPermissionRequest tool;
-		final switch (ruleApproval(request, startedPatchInput(request.itemId), tool).decision)
+		PermissionPrompt prompt;
+		final switch (ruleApproval(request, startedPatchInput(request.itemId), prompt).decision)
 		{
 		case ToolCallDecision.allow:
 			return resolve(ApprovalDecision("accept"));
@@ -2424,12 +2427,13 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		}
 
 		auto reply = new Promise!ApprovalDecision;
-		pending_[request.key] = PendingApproval(request.itemId, tool.toolUseId, request.raw, reply);
-		emitApprovalStage(request.itemId, ItemPermissionStage.asked, request.raw);
-		auto prompt = PermissionPrompt(tool.toolUseId, tool.toolName, tool.input, request.reason,
-			allowForSession: true, denyReason: false);
+		auto key = request.key;
+		auto itemId = request.itemId;
+		auto raw = request.raw;
+		pending_[key] = PendingApproval(itemId, prompt.toolUseId, raw, reply);
+		emitApprovalStage(itemId, ItemPermissionStage.asked, raw);
 		requestPermission_(prompt, PermissionEscalation.policyAsk).then((string decision) {
-			auto pending = request.key in pending_;
+			auto pending = key in pending_;
 			if (!pending || pending.reply !is reply)
 				return;
 			@JSONPartial static struct Response
@@ -2439,7 +2443,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			}
 			auto response = jsonParse!Response(decision);
 			pending.reply = null;
-			emitApprovalStage(request.itemId, ItemPermissionStage.answered, request.raw);
+			emitApprovalStage(itemId, ItemPermissionStage.answered, raw);
 			reply.fulfill(ApprovalDecision(response.behavior == "allow"
 				? (response.forSession ? "acceptForSession" : "accept") : "decline"));
 		}).ignoreResult();
@@ -3957,10 +3961,11 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			return;
 		}
 
-		auto ev = itemStartedEvent(item);
+		OwnedJSONFragment patchInput;
+		auto ev = itemStartedEvent(item, patchInput);
 		auto translated = TranslatedEvent(toJson(ev), rawNotification);
 		translated.turnActivity = itemStartActivity(item, turnOutput !is null);
-		activeItems_[item.id] = ActiveItem(params.turnId, ev.item_type, ev.name, ev.input);
+		activeItems_[item.id] = ActiveItem(params.turnId, ev.item_type, ev.name, patchInput);
 		// Result text can arrive here or in subsequent deltas.
 		if (turnOutput && translated.turnActivity != TranslatedEvent.TurnActivity.notification
 			&& item.type == "agentMessage")
@@ -9751,6 +9756,7 @@ unittest
 	task.onPreToolUse = (ToolPermissionRequest tool) => ToolCallRuling(ToolCallDecision.ask);
 	task.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {
 		assert(prompt.toolUseId == "patch" && prompt.toolName == "fileChange");
+		assert(prompt.input.json is task.activeItems_["patch"].input.json);
 		assert(jsonParse!SO(prompt.input.json)["changes"] == jsonParse!SO(f.changes));
 		answer.fulfill(`{"behavior":"allow"}`);
 		return answer;

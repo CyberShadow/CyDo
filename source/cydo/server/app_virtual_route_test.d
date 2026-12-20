@@ -20,7 +20,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, 
 import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.domain.tasks.model : HistoryReplayDelivery, PendingPermission, ProcessState, TaskData, TaskProcessQueue,
 	permissionPromptMessage;
-import cydo.foundation.json : JSONFragment, jsonParse, toJson;
+import cydo.foundation.json : OwnedJSONFragment, JSONFragment, jsonParse, toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.protocol : ContentBlock, DraftUpdatedMessage, ErrorMessage, TaskWriteResultMessage,
 	HistoryOperations, ItemStartedEvent, PermissionAllow, PermissionDeny, PermissionPromptClearedMessage, PermissionPromptMessage, PoolStrategy, RequestHistory, SequencedUserReceipt,
@@ -157,7 +157,7 @@ private class FakeRouteSession : RouteOutputSession, PermissionPromptSession, Li
 
 	Promise!string raisePermission(string id)
 	{
-		return requestPermission(PermissionPrompt(id, "Bash", JSONFragment(`{"command":"pwd"}`),
+		return requestPermission(PermissionPrompt(id, "Bash", OwnedJSONFragment(`{"command":"pwd"}`),
 			allowForSession: false, denyReason: true),
 			PermissionEscalation.policyAsk);
 	}

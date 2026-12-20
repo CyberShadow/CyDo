@@ -3,7 +3,7 @@ module cydo.domain.policy.permissions;
 import core.time : Duration;
 import std.logger : warningf;
 
-import cydo.foundation.json : JSONFragment, toJson;
+import cydo.foundation.json : JSONFragment, OwnedJSONFragment, isOwnedJson, toJson;
 
 import cydo.protocol : PermissionAllow, PermissionDeny;
 import cydo.runtime.config : CodexApprovalPolicy;
@@ -84,7 +84,7 @@ struct PermissionPrompt
 {
 	string toolUseId;
 	string toolName;
-	JSONFragment input;
+	OwnedJSONFragment input;
 	/// Why the agent's safety checks or the tool put the call to a person.
 	/// Empty when the policy asks.
 	string reason;
@@ -93,6 +93,8 @@ struct PermissionPrompt
 	bool allowForSession;
 	bool denyReason;
 }
+
+static assert(isOwnedJson!PermissionPrompt);
 
 struct PermissionDecision
 {

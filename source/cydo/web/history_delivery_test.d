@@ -18,7 +18,7 @@ import std.uuid : randomUUID;
 import ae.net.asockets : DisconnectType;
 import cydo.foundation.client : Client;
 import ae.sys.data : Data;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : OwnedJSONFragment, JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve;
 import ae.utils.time.types : AbsTime;
 
@@ -100,7 +100,7 @@ unittest
 	auto question = AskUserQuestionPayload("ask", [AskQuestion(question: "Where?")],
 		AskUserQuestionDraft([AskUserQuestionDraftAnswer(["Here"])]));
 	auto permission = PendingPermission(
-		PermissionPrompt("permission", "Bash", JSONFragment(`{"command":"pwd"}`), null,
+		PermissionPrompt("permission", "Bash", OwnedJSONFragment(`{"command":"pwd"}`), null,
 			allowForSession: false, denyReason: true),
 		SysTime(unixTimeToStdTime(1_700_000_000), UTC()),
 		PermissionPromptDraft(true, ""));
@@ -174,7 +174,7 @@ unittest
 unittest
 {
 	import ae.net.asockets : DisconnectType;
-	import cydo.foundation.json : JSONFragment, jsonParse, toJson;
+	import cydo.foundation.json : OwnedJSONFragment, JSONFragment, jsonParse, toJson;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
 	import cydo.web.client_hub : ClientHub, addTestClient;

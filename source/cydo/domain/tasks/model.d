@@ -11,7 +11,7 @@ import std.datetime.systime : SysTime;
 
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
-import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, OwnedJSONFragment, jsonParse;
 import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue;
@@ -4124,7 +4124,7 @@ PermissionPromptPayload permissionPromptPayload(const PendingPermission pending)
 	if (server is null)
 		decomposeToolName(prompt.toolName, name, server, source);
 	return PermissionPromptPayload(prompt.allowForSession, prompt.denyReason, prompt.toolUseId,
-		prompt.toolName, name, server, source, prompt.input, prompt.reason,
+		prompt.toolName, name, server, source, JSONFragment(prompt.input.json), prompt.reason,
 		pending.deadline == SysTime.init ? 0
 			: (pending.deadline - SysTime(unixTimeToStdTime(0))).total!"msecs",
 		pending.draft);
@@ -4142,7 +4142,7 @@ unittest
 	import core.time : msecs;
 	import std.datetime.timezone : UTC;
 
-	auto prompt = PermissionPrompt("toolu_1", "Bash", JSONFragment("{}"), "",
+	auto prompt = PermissionPrompt("toolu_1", "Bash", OwnedJSONFragment("{}"), "",
 		allowForSession: false, denyReason: true);
 	assert(permissionPromptMessage(1, PendingPermission(prompt)).expires_at == 0);
 	auto deadline = SysTime(unixTimeToStdTime(1_700_000_000), UTC()) + 250.msecs;

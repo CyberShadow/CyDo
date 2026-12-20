@@ -8,7 +8,7 @@ import std.typecons : Nullable;
 import ae.net.asockets : DisconnectType, IConnection, LineBufferedAdapter;
 import ae.sys.data : Data;
 import ae.utils.array : asBytes;
-import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, OwnedJSONFragment, isOwnedJson, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcError, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.foundation.json : SerializedObject;
@@ -65,13 +65,15 @@ struct AcpPromptCapabilities
 @JSONPartial
 struct AcpSessionCapabilities
 {
-	@JSONOptional JSONFragment resume;
-	@JSONOptional JSONFragment close;
-	@JSONOptional JSONFragment load;
-	@JSONOptional JSONFragment list;
-	@JSONOptional JSONFragment fork;
-	@JSONOptional JSONFragment additionalDirectories;
+	@JSONOptional OwnedJSONFragment resume;
+	@JSONOptional OwnedJSONFragment close;
+	@JSONOptional OwnedJSONFragment load;
+	@JSONOptional OwnedJSONFragment list;
+	@JSONOptional OwnedJSONFragment fork;
+	@JSONOptional OwnedJSONFragment additionalDirectories;
 }
+
+static assert(isOwnedJson!AcpSessionCapabilities);
 
 @JSONPartial
 struct AcpAgentCapabilities
@@ -79,8 +81,10 @@ struct AcpAgentCapabilities
 	@JSONOptional bool loadSession;
 	@JSONOptional AcpPromptCapabilities promptCapabilities;
 	@JSONOptional AcpSessionCapabilities sessionCapabilities;
-	@JSONOptional JSONFragment _meta;
+	@JSONOptional OwnedJSONFragment _meta;
 }
+
+static assert(isOwnedJson!AcpAgentCapabilities);
 
 @JSONPartial
 struct AcpInitializeResult
@@ -90,6 +94,8 @@ struct AcpInitializeResult
 	@JSONOptional AcpAgentInfo agentInfo;
 	@JSONOptional AcpAuthMethod[] authMethods;
 }
+
+static assert(isOwnedJson!AcpInitializeResult);
 
 // ---- Authenticate ----
 
@@ -101,8 +107,10 @@ struct AcpAuthenticateParams
 @JSONPartial
 struct AcpAuthenticateResult
 {
-	@JSONOptional JSONFragment _meta;
+	@JSONOptional OwnedJSONFragment _meta;
 }
+
+static assert(isOwnedJson!AcpAuthenticateResult);
 
 // ---- Models, modes, and config options ----
 
@@ -417,7 +425,7 @@ struct AcpPermissionRequest
 		@JSONOptional string name;
 		@JSONOptional string title;
 		@JSONOptional string kind;
-		@JSONOptional JSONFragment rawInput;
+		@JSONOptional OwnedJSONFragment rawInput;
 	}
 
 	@JSONPartial static struct Option
@@ -431,9 +439,11 @@ struct AcpPermissionRequest
 	@JSONOptional string toolUseId;
 	@JSONOptional string toolName;
 	@JSONOptional ToolCall toolCall;
-	@JSONOptional JSONFragment input;
+	@JSONOptional OwnedJSONFragment input;
 	@JSONOptional Option[] options;
 }
+
+static assert(isOwnedJson!AcpPermissionRequest);
 
 struct AcpPermissionOutcome
 {
@@ -616,7 +626,8 @@ class AcpProcess
 	private Nullable!(OpeningFrame[]) openingFrames_;
 	private AcpStartOptions options_;
 	private AcpInitializeResult initializeResult_;
-	private JSONFragment initializeSource_;
+	private OwnedJSONFragment initializeSource_;
+	static assert(isOwnedJson!(typeof(initializeSource_)));
 	private AcpAuthenticateResult authenticateResult_;
 
 	// An ordinary shutdown waits for the driver's cooperative close. A broken
@@ -724,7 +735,7 @@ class AcpProcess
 	@property bool dead() const { return state_ >= State.retiring; }
 	@property bool inputClosed() { return dead || (process !is null && process.inputClosed); }
 	@property ref const(AcpInitializeResult) initializeResult() const { return initializeResult_; }
-	@property JSONFragment initializeSource() const { return initializeSource_; }
+	@property OwnedJSONFragment initializeSource() const { return initializeSource_; }
 	@property ref const(AcpAuthenticateResult) authenticateResult() const { return authenticateResult_; }
 
 	private bool sendResponse(JsonRpcResponse response)
@@ -1289,7 +1300,7 @@ class AcpProcess
 				"Unexpected ACP protocolVersion: " ~ toJson(initializeResult_.protocolVersion));
 			if ("agentInfo" in reply.result)
 				enforce(initializeResult_.agentInfo.version_.length > 0, "ACP agentInfo omitted version");
-			initializeSource_ = JSONFragment(reply.raw);
+			initializeSource_ = OwnedJSONFragment(reply.raw);
 			if (options_.authMethodId.length > 0)
 				sendAuthenticate();
 			else

@@ -17,7 +17,7 @@ import cydo.agent.process : ExecFailure, ReadinessQueue;
 import cydo.agent.session;
 import cydo.agent.session_output : SessionOutput;
 import cydo.domain.policy.permissions;
-import cydo.foundation.json : toJson;
+import cydo.foundation.json : JSONFragment, toJson;
 import cydo.protocol;
 import cydo.runtime.config : ModelSpec;
 import cydo.runtime.launch.types : MemoryKill;
@@ -46,10 +46,11 @@ private final class AgySubagentPermission
 			return AcpPermissionResponse(selectAgyPermissionOption(params.options, allowed.get));
 		if (pending is null)
 			return AcpPermissionResponse(AcpPermissionResult.cancelled);
+		auto options = params.options;
 		return AcpPermissionResponse(
 			pending: pending,
 			finalize: (string) => allowed.isNull
-				? AcpPermissionResult.cancelled : selectAgyPermissionOption(params.options, allowed.get),
+				? AcpPermissionResult.cancelled : selectAgyPermissionOption(options, allowed.get),
 			onSent: {
 				auto accept = onAccepted;
 				onAccepted = null;
@@ -422,7 +423,7 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 		auto tool = agyPermissionPrompt(call, params);
 		if (preToolUse !is null)
 		{
-			auto ruling = preToolUse(ToolPermissionRequest(call, tool.policyName, tool.prompt.input));
+			auto ruling = preToolUse(ToolPermissionRequest(call, tool.policyName, JSONFragment(tool.prompt.input.json)));
 			final switch (ruling.decision)
 			{
 			case ToolCallDecision.allow, ToolCallDecision.deny:
