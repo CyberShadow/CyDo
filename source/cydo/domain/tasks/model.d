@@ -39,7 +39,7 @@ import std.exception : enforce;
 import std.format : format;
 import std.path : buildPath, isAbsolute;
 import cydo.foundation.platform.path : expandTilde;
-import std.typecons : Nullable;
+import std.typecons : Nullable, Tuple;
 
 enum defaultTaskDirTemplate = "{{ workspace_root }}/.cydo/tasks/{{ tid }}";
 
@@ -1087,13 +1087,15 @@ public:
             onReset();
     }
 
-    /// The only exit from deferred state. The delegate receives the watermark
+    /// Load a deferred file-backed history synchronously, preempting an async load.
+    /// The delegate receives the watermark
     /// snapshotted at reset() time and returns the parsed loaded portion.
     /// HistoryStore splices the loaded portion with the pending buffer atomically
-    /// and flips to loaded state. Asserts state == deferred on entry.
+    /// and flips to loaded state.
     bool load(scope LoadedHistory delegate(ulong maxBytes) loader)
     {
-        assert(state_ == State.deferred, "HistoryStore.load requires deferred state");
+        assert(state_ == State.deferred || state_ == State.loading,
+            "HistoryStore.load requires deferred or loading state");
         assert(!isDriverServed);
         auto generation = generation_;
         auto loaded = loader(watermark_.maxBytes);
@@ -1156,6 +1158,25 @@ public:
         auto boundary = deferredTurnBoundary_;
         deferredTurnBoundary_ = HistoryBoundary.init;
         return boundary;
+    }
+
+    Tuple!(ulong, "generation", ulong, "maxBytes") beginFileLoad()
+    {
+        assert(state_ == State.deferred && !isDriverServed);
+        state_ = State.loading;
+        return typeof(return)(generation_, watermark_.maxBytes);
+    }
+
+    bool completeFileLoad(ulong generation, ref LoadedHistory loaded)
+    {
+        assert(generation != generation_ || (state_ == State.loading && !isDriverServed));
+        return installCurrent(generation, loaded);
+    }
+
+    void abandonFileLoad(ulong generation)
+    {
+        assert(generation == generation_ && state_ == State.loading && !isDriverServed);
+        state_ = State.deferred;
     }
 
     ulong beginDriverLoad()
@@ -1256,8 +1277,6 @@ private:
                        "loaded state must have empty pending buffer");
                 break;
             case State.loading:
-                assert(watermark_.isDriverServed);
-                break;
             case State.deferred:
             case State.resourceDeferred:
                 break;
@@ -4618,6 +4637,80 @@ unittest
         driver.completeDriverLoad(generation, LoadedHistory.init, 0, envelope => envelope == invalid);
         assert(driver.length == 0);
     }
+}
+
+@("File history completion splices live rows and rebases accepted receipt indices")
+unittest
+{
+    enum prefix = `{"event":{"type":"session/init"}}`;
+    enum live = `{"event":{"type":"turn/stop"}}`;
+    enum receipt = `{"unconfirmedUserEvent":{},"native_uuid":"accepted"}`;
+    HistoryStore history;
+    history.reset(Watermark.atBytes(42));
+    auto ticket = history.beginFileLoad();
+    assert(history.isLoading && !history.isLoaded);
+    assert(ticket.generation == history.generation && ticket.maxBytes == 42);
+    assert(history.appendLive(Data(live), null) == size_t.max);
+    assert(history.appendLive(Data(receipt), null, acceptedReceipt: true) == size_t.max);
+
+    LoadedHistory loaded;
+    loaded.history ~= Data(prefix);
+    assert(history.completeFileLoad(ticket.generation, loaded));
+    assert(history.isLoaded && !history.isLoading);
+    assert(history.length == 3);
+    assert(cast(string) history[0].unsafeContents == prefix);
+    assert(cast(string) history[1].unsafeContents == live);
+    assert(cast(string) history[2].unsafeContents == receipt);
+    assert(history.takeBufferedReceipts() == [2]);
+}
+
+@("File history completion rejects a stale generation after reload")
+unittest
+{
+    HistoryStore history;
+    history.reset(Watermark.atBytes(42));
+    auto stale = history.beginFileLoad();
+    history.reload(Watermark.atBytes(84));
+    assert(!history.isLoaded && !history.isLoading);
+    assert(history.generation != stale.generation);
+
+    LoadedHistory loaded;
+    loaded.history ~= Data(`{"event":{"type":"session/init"}}`);
+    assert(!history.completeFileLoad(stale.generation, loaded));
+    assert(!history.isLoaded && !history.isLoading);
+    assert(history.lastEventContents().length == 0);
+    auto retry = history.beginFileLoad();
+    assert(retry.generation == history.generation && retry.maxBytes == 84);
+}
+
+@("Abandoning a file history load allows retry at the same generation")
+unittest
+{
+    HistoryStore history;
+    history.reset(Watermark.atBytes(42));
+    auto ticket = history.beginFileLoad();
+    history.abandonFileLoad(ticket.generation);
+    assert(!history.isLoaded && !history.isLoading);
+    auto retry = history.beginFileLoad();
+    assert(retry == ticket);
+}
+
+@("Synchronous file history load installs while an async load is in flight")
+unittest
+{
+    enum prefix = `{"event":{"type":"session/init"}}`;
+    HistoryStore history;
+    history.reset(Watermark.atBytes(42));
+    history.beginFileLoad();
+    assert(history.load((ulong maxBytes) {
+        assert(maxBytes == 42);
+        LoadedHistory loaded;
+        loaded.history ~= Data(prefix);
+        return loaded;
+    }));
+    assert(history.isLoaded && !history.isLoading);
+    assert(history.length == 1);
+    assert(cast(string) history[0].unsafeContents == prefix);
 }
 
 @("History facts survive streaming delta coalescing")
