@@ -3,7 +3,11 @@ import { createContext, type ComponentChildren } from "preact";
 import { useContext } from "preact/hooks";
 import type { TaskHref } from "../routing";
 import type { TaskManager, TypeInfo } from "../useSessionManager";
-import { linkView, type TaskLinkStatus } from "../taskProjections";
+import {
+  lineageLookup,
+  linkView,
+  type TaskLinkStatus,
+} from "../taskProjections";
 import { useTidProjection } from "../useTaskStore";
 import { ensureIconStyles, taskIconName } from "./TaskTypeIcon";
 
@@ -57,6 +61,32 @@ export function findResourceTask<T extends ResourceLinkEntry>(
       resourceOwnerTid(task, directory.getTask) === ownerTid
     )
       return task;
+  }
+  return undefined;
+}
+
+export function findNativeChildTid(
+  tasks: Parameters<typeof lineageLookup>[0],
+  taskTid: number,
+  kind: NonNullable<TaskState["resourceKind"]>,
+  resourceId: string,
+): number | undefined {
+  const { byTid } = lineageLookup(tasks);
+  const getTask = (tid: number) => byTid.get(tid);
+  const directory = { tasks, getTask };
+  let task = getTask(taskTid);
+  while (task) {
+    const ownerTid = resourceOwnerTid(task, getTask);
+    if (ownerTid !== undefined) {
+      const child = findResourceTask(directory, ownerTid, kind, resourceId);
+      if (child) return child.tid ?? undefined;
+    }
+    if (
+      (task.relationType !== "fork" && task.relationType !== "undo-backup") ||
+      !task.parentTid
+    )
+      break;
+    task = getTask(task.parentTid);
   }
   return undefined;
 }

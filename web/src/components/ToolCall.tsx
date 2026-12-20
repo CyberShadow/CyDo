@@ -28,8 +28,7 @@ import { lineageLookup } from "../taskProjections";
 import { formatDuration } from "../time";
 import { Timestamp } from "./Timestamp";
 import {
-  findResourceTask,
-  resourceOwnerTid,
+  findNativeChildTid,
   TaskIdentity,
   TaskLink,
   TaskLinkCaption,
@@ -4185,16 +4184,12 @@ function useNativeChildTid(
   const store = useTaskStore();
   return useLayoutExternalStore(store.subscribeIndex("lineage"), () => {
     if (taskTid === undefined) return undefined;
-    const tasks = store.index("lineage");
-    const { byTid } = lineageLookup(tasks);
-    const viewedTask = byTid.get(taskTid);
-    if (!viewedTask) return undefined;
-    const getTask = (tid: number) => byTid.get(tid);
-    const ownerTid = resourceOwnerTid(viewedTask, getTask);
-    return ownerTid === undefined
-      ? undefined
-      : (findResourceTask({ tasks, getTask }, ownerTid, kind, resourceId)
-          ?.tid ?? undefined);
+    return findNativeChildTid(
+      store.index("lineage"),
+      taskTid,
+      kind,
+      resourceId,
+    );
   });
 }
 

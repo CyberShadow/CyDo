@@ -39,5 +39,35 @@ test(
     await expect(
       pane.getByText("OpenCode child composer worked", { exact: true }),
     ).toBeVisible({ timeout });
+
+    await test.step("opens the original child from copied fork history", async () => {
+      await page.locator(`.sidebar-item[data-tid="${owner}"]`).click();
+      await expect(page).toHaveURL(new RegExp(`/task/${owner}$`));
+      const ownerPane = taskPane(page, owner);
+      const reply = "OpenCode owner after child spawn";
+      await sendMessage(ownerPane, `reply with "${reply}"`);
+      const boundary = ownerPane.locator(".message-wrapper").filter({
+        has: page
+          .locator(".assistant-message")
+          .getByText(reply, { exact: true }),
+      });
+      await expect(boundary).toBeVisible({ timeout });
+      await boundary.hover();
+      await boundary
+        .getByRole("button", { name: "Fork session after this point" })
+        .click();
+
+      await expect
+        .poll(() => currentTaskTid(page), { timeout })
+        .not.toBe(owner);
+      const fork = currentTaskTid(page);
+      expect(fork).not.toBe(child);
+      const copiedChip = taskPane(page, fork).getByTestId(
+        "opencode-child-open",
+      );
+      await expect(copiedChip).toBeVisible({ timeout });
+      await copiedChip.click();
+      await expect(page).toHaveURL(new RegExp(`/task/${child}$`));
+    });
   },
 );

@@ -2,11 +2,16 @@
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
-import { taskLinkStatus } from "../taskProjections";
+import { taskIndexKeys, taskLinkStatus } from "../taskProjections";
 import { TaskStore } from "../taskStore";
 import { makeTaskState, type TaskState } from "../types";
 import { TaskStoreContext } from "../useTaskStore";
-import { findResourceTask, TaskLink, TaskRoutesContext } from "./TaskLink";
+import {
+  findNativeChildTid,
+  findResourceTask,
+  TaskLink,
+  TaskRoutesContext,
+} from "./TaskLink";
 import { ResourceTaskNotice } from "./ResourceTaskNotice";
 import { withTaskLinks } from "../test-support/taskLinks";
 
@@ -330,5 +335,56 @@ describe("resource task links", () => {
     const link = root.querySelector('[data-testid="resource-owner-link"]');
     expect(link?.getAttribute("href")).toBe("/task/1");
     expect(link?.textContent).toContain("Original session");
+  });
+});
+
+describe("native child links in copied history", () => {
+  const kind = "opencode_session";
+  const resourceId = "shared-session";
+
+  function lineageRow(tid: number, overrides: Partial<TaskState> = {}) {
+    const task = { ...makeTaskState(tid), ...overrides };
+    return [task.uuid, taskIndexKeys.lineage(task)] as const;
+  }
+
+  const tasks = new Map([
+    lineageRow(1),
+    lineageRow(2, {
+      parentTid: 1,
+      resourceKind: kind,
+      resourceId: "parent-session",
+    }),
+    lineageRow(3, { parentTid: 2, resourceKind: kind, resourceId }),
+    lineageRow(4, { parentTid: 1, relationType: "fork" }),
+    lineageRow(5, { parentTid: 1, relationType: "undo-backup" }),
+    lineageRow(6, { parentTid: 2, relationType: "fork" }),
+    lineageRow(7, { parentTid: 4, relationType: "fork" }),
+    lineageRow(8, { parentTid: 1, relationType: "subtask" }),
+    lineageRow(9, { parentTid: 8, relationType: "fork" }),
+  ]);
+
+  it.each([
+    ["a fork of the owner", 4],
+    ["an undo backup of the owner", 5],
+    ["a fork of a child row", 6],
+    ["a fork of a fork", 7],
+  ])("finds the original child from %s", (_description, tid) => {
+    expect(findNativeChildTid(tasks, tid, kind, resourceId)).toBe(3);
+  });
+
+  it("stops at a subtask relation", () => {
+    expect(findNativeChildTid(tasks, 9, kind, resourceId)).toBeUndefined();
+  });
+
+  it("returns no child for an unknown resource ID", () => {
+    expect(findNativeChildTid(tasks, 7, kind, "unknown")).toBeUndefined();
+  });
+
+  it("prefers a child owned by the viewed fork", () => {
+    const withDirectChild = new Map(tasks);
+    withDirectChild.set(
+      ...lineageRow(10, { parentTid: 4, resourceKind: kind, resourceId }),
+    );
+    expect(findNativeChildTid(withDirectChild, 4, kind, resourceId)).toBe(10);
   });
 });
