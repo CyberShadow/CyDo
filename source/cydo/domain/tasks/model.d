@@ -4551,18 +4551,13 @@ unittest
 	}
 }
 
-@("History timestamp lookup handles unconfirmed and rejects a missing event")
+@("History timestamp lookup handles unconfirmed events")
 unittest
 {
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-
 	HistoryStore history;
 	history.reset(Watermark.none());
 	history.appendLive(Data(`{"tid":7,"unconfirmedUserEvent":{}}`), null);
 	assert(history.lastEventTs() == 0);
-	history.appendLive(Data(`{"tid":7,"ts":0}`), null);
-	assertThrown!AssertError(history.lastEventTs());
 }
 
 @("An End request is per session and independent of yield")
@@ -4679,6 +4674,55 @@ unittest
         foreach_reverse (ref frame; history)
             frame = Data.init;
     }));
+}
+
+@("History indexing rejects eventless envelopes and misplaced populated boundaries")
+unittest
+{
+    import std.exception : assertThrown;
+    import std.string : representation;
+
+    foreach (invalid; [
+        `{"tid":7,"ts":0}`,
+        `{"event":{"type":"test","history_boundary":{"anchor":"misplaced"}}}`,
+    ])
+    {
+        auto row = Data(invalid.representation);
+        HistoryStore live;
+        live.reset(Watermark.none());
+        assertThrown(live.appendLive(row, null));
+        assert(live.length == 0);
+
+        enum valid = `{"event":{"type":"test","history_boundary":{"anchor":""}}}`;
+        live.appendLive(Data(valid.representation), null);
+        assertThrown(live.replaceAt(0, row));
+        assert(live.length == 1);
+        assert(cast(string) live[0].unsafeContents == valid);
+
+        HistoryStore file;
+        file.reset(Watermark.atBytes(1));
+        assertThrown(file.load((ulong) {
+            LoadedHistory loaded;
+            loaded.history ~= row;
+            return loaded;
+        }));
+        assert(!file.isLoaded);
+        assert(file.lastEventContents().length == 0);
+        // Length is only available after installation. Retry with no rows to expose any partial install.
+        file.load((ulong) => LoadedHistory.init);
+        assert(file.length == 0);
+
+        HistoryStore driver;
+        driver.reset(Watermark.driverServed());
+        assert(driver.appendLive(row, null) == size_t.max);
+        auto generation = driver.beginDriverLoad();
+        assertThrown(driver.completeDriverLoad(generation, LoadedHistory.init, 0));
+        assert(!driver.isLoaded);
+        assert(driver.lastEventContents() == invalid);
+        // Skip the rejected pending row so the retry exposes any previously installed rows.
+        driver.completeDriverLoad(generation, LoadedHistory.init, 0, envelope => envelope == invalid);
+        assert(driver.length == 0);
+    }
 }
 
 @("History facts survive streaming delta coalescing")

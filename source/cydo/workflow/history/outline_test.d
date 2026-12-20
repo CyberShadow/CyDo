@@ -13,7 +13,8 @@ import std.typecons : Nullable;
 import ae.sys.data : Data;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 import cydo.agent.contract : HistoryReplay;
-import cydo.protocol : TranslatedEvent;
+import cydo.protocol : Base, TranslatedEvent;
+import cydo.protocol.references : EventFacts;
 import cydo.protocol.user_event : UserEventInput;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.drivers.pi : PiAgent;
@@ -102,7 +103,10 @@ private HistoryStore fixtureHistory(ref OutlineFixture fixture, SystemMessageNor
 		// Some reference fixtures begin above zero or omit unrelated events.
 		assert(history.length <= frame.seq, fixture.name);
 		while (history.length < frame.seq)
-			history.appendLive(Data("{}".representation), null);
+		{
+			auto seq = history.appendLive(Data(`{"event":{}}`.representation), null);
+			assert(history.baseAt(seq) == Base.init && history.factsAt(seq) == EventFacts.init);
+		}
 		@JSONPartial static struct Envelope { JSONFragment event; }
 		auto stored = frame.stored.json is null ? frame.envelope : frame.stored;
 		auto event = jsonParse!Envelope(stored.json).event.json;

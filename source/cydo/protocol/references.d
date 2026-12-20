@@ -59,6 +59,11 @@ struct EventFacts
         return kind == EventKind.assistantStart || kind == EventKind.textStart || kind == EventKind.toolStart;
     }
 
+    bool mayCarryHistoryBoundary() const pure
+    {
+        return kind == EventKind.userStart || kind == EventKind.turnStop;
+    }
+
     bool isConversationUser() const
     {
         return kind == EventKind.userStart &&
@@ -100,7 +105,7 @@ private struct ProbeView
     const(char)[] uuid, native_uuid, native_submission_uuid, browser_nonce, correlation_id;
     const(char)[] consumed_as, agent, setup_anchor, name, tool_server, delta_type;
     JsonView input, content, tool_result;
-    bool hasInput, hasText;
+    bool hasInput, hasText, hasHistoryBoundary;
     bool is_error;
     OwnerView owner;
     NoticeView notice;
@@ -118,7 +123,7 @@ private struct ProbeView
 private struct EnvelopeView
 {
     ProbeView event;
-    bool hasUnconfirmedUserEvent;
+    bool hasEvent, hasUnconfirmedUserEvent;
     const(char)[] browser_nonce, native_uuid, correlation_id;
 }
 
@@ -174,6 +179,18 @@ private void readNotice(ref JsonReaderValue obj, ref NoticeView notice)
     }
 }
 
+private void readHistoryBoundaryAnchor(ref JsonReaderValue obj, ref bool populated)
+{
+    if (obj.type == JsonKind.null_)
+    {
+        populated = false;
+        return;
+    }
+    foreach (key, value; obj)
+        if (key.get!(const(char)[]) == "anchor")
+            populated = readStringSlice(value).length > 0;
+}
+
 private void readProbe(ref JsonReaderValue obj, ref ProbeView probe)
 {
     foreach (key, value; obj)
@@ -209,6 +226,7 @@ private void readProbe(ref JsonReaderValue obj, ref ProbeView probe)
         case "is_error": probe.is_error = value.get!bool; break;
         case "owner": readOwner(value, probe.owner); break;
         case "notice": readNotice(value, probe.notice); break;
+        case "history_boundary": readHistoryBoundaryAnchor(value, probe.hasHistoryBoundary); break;
         case "pending": probe.pending = value.get!bool; break;
         case "is_replay": probe.is_replay = value.get!bool; break;
         case "is_sidechain": probe.is_sidechain = value.get!bool; break;
@@ -230,7 +248,10 @@ private EnvelopeView readEnvelope(scope const(char)[] raw)
     {
         switch (key.get!(const(char)[]))
         {
-        case "event": readProbe(value, envelope.event); break;
+        case "event":
+            envelope.hasEvent = true;
+            readProbe(value, envelope.event);
+            break;
         case "unconfirmedUserEvent": envelope.hasUnconfirmedUserEvent = true; break;
         case "browser_nonce": envelope.browser_nonce = readStringSlice(value); break;
         case "native_uuid": envelope.native_uuid = readStringSlice(value); break;
@@ -238,10 +259,11 @@ private EnvelopeView readEnvelope(scope const(char)[] raw)
         default: break;
         }
     }
+    enforce(envelope.hasEvent || envelope.hasUnconfirmedUserEvent, "Task envelope has no event");
     return envelope;
 }
 
-private EventFacts eventFacts(ref const EnvelopeView envelope) pure
+private EventFacts eventFacts(ref const EnvelopeView envelope)
 {
     const event = &envelope.event;
     EventKind kind;
@@ -274,6 +296,8 @@ private EventFacts eventFacts(ref const EnvelopeView envelope) pure
     case "session/metadata": kind = EventKind.sessionMetadata; break;
     default: break;
     }
+    enforce(!event.hasHistoryBoundary || EventFacts(kind).mayCarryHistoryBoundary,
+        "History boundary requires a user start or turn stop");
     return EventFacts(kind, cast(ubyte)(
         (event.parentScope.length ? EventFlag.nested : 0)
         | (event.is_meta ? EventFlag.meta : 0)
@@ -945,11 +969,12 @@ unittest
         Case(`{"event":{"type":"item/started"}}`, EventKind.assistantStart),
         Case(`{"event":{"type":"turn/stop"}}`, EventKind.turnStop),
         Case(`{"event":{"type":"turn/result"}}`, EventKind.turnResult),
+        Case(`{"event":{"type":"turn/result","history_boundary":{"anchor":""}}}`, EventKind.turnResult),
+        Case(`{"event":{"type":"turn/result","history_boundary":null}}`, EventKind.turnResult),
         Case(`{"event":{"type":"session/init"}}`, EventKind.sessionInit),
         Case(`{"event":{"type":"session/metadata"}}`, EventKind.sessionMetadata),
         Case(`{"event":{"type":"session/init"},"unconfirmedUserEvent":{}}`, EventKind.sessionInit),
         Case(`{"unconfirmedUserEvent":{"type":"session/init","pending":true}}`, EventKind.receipt),
-        Case(`{"type":"session/init"}`, EventKind.other),
         Case("opaque", EventKind.other),
         Case(`{"event":{"type":"item/started","item_type":"text","text":"` ~ "\xFF" ~ `"}}`,
             EventKind.textStart, EventFlag.hasText),
@@ -1575,6 +1600,9 @@ unittest
         "{",
         `{"event":123}`,
         `{"event":null}`,
+        `{"type":"session/init"}`,
+        `{"event":{"type":"turn/result","history_boundary":{"anchor":"cut"}}}`,
+        `{"event":{"type":"turn/result","history_boundary":{"anchor":"cut"},"history_boundary":{}}}`,
         `{"event":{"type":"item/started","is_meta":"true"}}`,
         `{"event":{"type":"agent/context","owner":123}}`,
         `{"event":{"type":"turn/stop","owner":{"x":1}}}`,

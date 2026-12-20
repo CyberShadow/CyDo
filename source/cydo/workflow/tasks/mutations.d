@@ -4610,23 +4610,6 @@ version (unittest) package(cydo) final class MutationTestRunner : TaskSessionRun
 	}
 }
 
-@("Loaded boundary resolution rejects an envelope without either event key")
-unittest
-{
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-
-	HistoryStore history;
-	history.reset(Watermark.none());
-	history.appendLive(Data(`{"tid":1,"ts":0}`), null);
-
-	HistoryBoundary boundary;
-	bool opensConversation;
-	size_t matchedSeq;
-	assertThrown!AssertError(TaskMutationService.resolveLoadedBoundary(history, "before:t1",
-		boundary, opensConversation, matchedSeq));
-}
-
 @("JSONL undo of unbound history waits for the Dead transition")
 unittest
 {

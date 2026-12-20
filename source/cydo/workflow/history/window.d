@@ -120,7 +120,7 @@ version (unittest)
 	private enum nestedStop = `{"type":"turn/stop","parent_tool_use_id":"tool"}`;
 	private enum initEvent = `{"type":"session/init"}`;
 	private enum metadata = `{"type":"session/metadata"}`;
-	private enum rawFrame = `{"type":"notice"}`;
+	private enum notice = `{"type":"notice"}`;
 
 	private void assertReplayFactsMatchEvents(ref HistoryStore history)
 	{
@@ -158,7 +158,7 @@ version (unittest)
 		history.reset(Watermark.none());
 		foreach (event; events)
 		{
-			auto envelope = event == rawFrame ? event : `{"tid":1,"ts":42,"event":` ~ event ~ "}";
+			auto envelope = `{"tid":1,"ts":42,"event":` ~ event ~ "}";
 			history.appendLive(Data(envelope.representation), null);
 		}
 		assertReplayFactsMatchEvents(history);
@@ -202,9 +202,9 @@ unittest
 
 unittest
 {
-	auto history = windowTestHistory(user, stop, assistant, assistant, user, rawFrame);
+	auto history = windowTestHistory(user, stop, assistant, assistant, user, notice);
 	assert(selectReplayWindow(history, 2, 0).start == 2);
-	auto noStart = windowTestHistory(initEvent, nestedStart, rawFrame);
+	auto noStart = windowTestHistory(initEvent, nestedStart, notice);
 	assert(selectReplayWindow(noStart, 2, 0) == ReplayWindow.init);
 }
 

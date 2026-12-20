@@ -5073,36 +5073,6 @@ unittest
 	assert(!terminal && ws.sent.length == 0);
 }
 
-@("History replay rejects an envelope without either event key")
-unittest
-{
-	import ae.net.asockets : DisconnectType;
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-
-	auto fixture = loadedReplayFixture();
-	auto ws = new TestClient;
-	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
-	fixture.task.history.appendLive(Data(`{"tid":7,"ts":0}`), null);
-
-	bool terminal;
-	assertThrown!AssertError(fixture.pipeline.sendHistory(new HistoryEventPipeline.HistoryReply(ws, fixture.pipeline.host_.sendTo), fixture.tid, 0, 0, fixture.task.history.generation, false, terminal));
-}
-
-@("Merging a streaming delta rejects an envelope without either event key")
-unittest
-{
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-
-	enum delta = `{"type":"item/delta","item_id":"x","content":"live"}`;
-	auto fixture = new DriverHistoryPipelineFixture;
-	fixture.task.history.reset(Watermark.none());
-	fixture.task.history.appendLive(Data(`{"tid":7,"ts":0}`), null);
-
-	assertThrown!AssertError(fixture.pipeline.appendAndBroadcastTaskEvent(fixture.tid, TranslatedEvent(delta, null)));
-}
-
 // A delta inside unconfirmed user content cannot absorb the next live delta.
 unittest
 {
@@ -7067,22 +7037,6 @@ unittest
 		[TranslatedEvent(`{"type":"session/status"`, null)]));
 }
 
-@("Snapshot boundary collection rejects an envelope without either event key")
-unittest
-{
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-
-	import cydo.domain.tasks.model : HistoryStore;
-
-	HistoryStore history;
-	history.reset(Watermark.none());
-	history.appendLive(Data(`{"tid":1,"ts":0}`), null);
-
-	HistorySnapshot snapshot;
-	assertThrown!AssertError(HistoryEventPipeline.collectSnapshotBoundaries(snapshot, history));
-}
-
 @("Snapshot boundary collection skips unconfirmed user rows")
 unittest
 {
@@ -7099,23 +7053,6 @@ unittest
 	assert(snapshot.find("before:t1", entry));
 	assert(entry.boundary == HistoryBoundary("before:t1", HistoryBoundaryKind.user));
 	assert(entry.opensConversation);
-}
-
-@("Replaying a boundary rejects an envelope without either event key")
-unittest
-{
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-	import cydo.agent.contract : PersistedHistoryBoundary;
-
-	auto fixture = loadedReplayFixture();
-	fixture.task.history.appendLive(Data(`{"tid":1,"ts":0}`), null);
-	auto candidate = PersistedHistoryBoundary("before:t1", PersistedHistoryBoundaryKind.user);
-
-	assertThrown!AssertError(fixture.pipeline.replayHistoryBoundary(
-		&fixture.task, 0, candidate, AgentDriver.codex));
-	assertThrown!AssertError(fixture.pipeline.backfillHistoryBoundary(fixture.tid, 0,
-		HistoryBoundary("before:t1", HistoryBoundaryKind.user)));
 }
 
 @("Replaying a boundary leaves an unconfirmed user row intact")
@@ -7184,34 +7121,17 @@ unittest
 	assert(fixture.sent.length == 2 && task.history.length == 2);
 }
 
-@("Rebuilding visible turn anchors rejects an envelope without either event key")
+@("Attaching a turn boundary rejects a malformed buffered envelope before installation")
 unittest
 {
 	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
-	auto fixture = loadedReplayFixture();
-	fixture.task.history.appendLive(Data(`{"tid":1,"ts":0}`), null);
-
-	assertThrown!AssertError(fixture.pipeline.rebuildVisibleTurnAnchors(fixture.tid));
-}
-
-@("Attaching a turn boundary rejects an envelope without either event key")
-unittest
-{
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-
-	foreach (watermark; [Watermark.none(), Watermark.driverServed()])
-	{
-		auto fixture = new DriverHistoryPipelineFixture;
-		fixture.task.history.reset(watermark);
-		fixture.task.history.appendLive(Data(`{"tid":1,"ts":0}`), null);
-		fixture.task.history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"turn/result","subtype":"success"}}`), null);
-
-		assertThrown!AssertError(fixture.pipeline.attachTurnBoundary(fixture.tid, &fixture.task,
-			HistoryBoundary("through:turn", HistoryBoundaryKind.agent_turn)));
-	}
+	auto fixture = new DriverHistoryPipelineFixture;
+	assert(fixture.task.history.appendLive(Data(`{"tid":1,"ts":0}`), null) == size_t.max);
+	fixture.task.history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"turn/result","subtype":"success"}}`), null);
+	assertThrown!AssertError(fixture.pipeline.attachTurnBoundary(fixture.tid, &fixture.task,
+		HistoryBoundary("through:turn", HistoryBoundaryKind.agent_turn)));
 }
 
 @("A tool start with a large integer remains separate from its delta")
