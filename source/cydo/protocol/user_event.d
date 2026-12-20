@@ -1,7 +1,6 @@
 module cydo.protocol.user_event;
 
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
-import std.logger : tracef;
 
 /// Fields used to extract message text after the site's outer parse.
 package(cydo) mixin template MessageTextFields()
@@ -57,21 +56,11 @@ package(cydo) string messageText(P)(const ref P event)
 		}
 	}
 
-	if (event.content.json.length && event.content.json[0] == '[')
-	{
-		try
-		{
-			if ((text = blockText(event.content)).length)
-				return text;
-		}
-		catch (Exception) {}
-	}
+	if (event.content.json.length && event.content.json[0] == '['
+		&& (text = blockText(event.content)).length)
+		return text;
 	if (wrappedContent.json.length && wrappedContent.json[0] == '[')
-	{
-		try return blockText(wrappedContent);
-		catch (Exception e)
-			tracef("messageText: wrapped block parse error: %s", e.msg);
-	}
+		return blockText(wrappedContent);
 	return "";
 }
 
