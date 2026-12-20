@@ -11,7 +11,7 @@ import { TLSSocket } from "node:tls";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { holdHistoryResume, matchPattern, matchesContext, messageTextBlocks, stallBeforeHeaders } from "./patterns.mjs";
+import { conversationPrompt, holdHistoryResume, matchAuxiliaryPattern, matchCopilotSubagent, matchPattern, matchesContext, messageTextBlocks, stallBeforeHeaders } from "./patterns.mjs";
 import { monitorEventLoop } from "./loop-monitor.mjs";
 
 function log(message) {
@@ -182,10 +182,13 @@ function handleChatCompletions(socket, body) {
     .findLast((message) => message.role === "tool");
   if (toolResultMsg) {
     log(`tool-result follow-up: content=${JSON.stringify(toolResultMsg.content).slice(0, 200)}`);
+    const taskResult = messages[lastAssistantIdx].tool_calls?.some(
+      (call) => call.id === toolResultMsg.tool_call_id && call.function.name === "task",
+    );
     const chatId = nextChatId();
     sendSse(socket, [
       { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] },
-      { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: "Done." }, finish_reason: null }] },
+      { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: taskResult ? "spawn child done" : "Done." }, finish_reason: null }] },
       { id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
       "[DONE]",
     ]);
@@ -195,10 +198,25 @@ function handleChatCompletions(socket, body) {
   log(`chat completions userText=${JSON.stringify(userText)}`);
   log(`chat completions requestMessages=${JSON.stringify(messages)}`);
 
-  const gateName = userText?.match(/\bcopilot-response-gate=([a-z-]+)/)?.[1];
-  const isCompaction = userText?.startsWith("Please create a detailed summary of the conversation so far.");
+  const auxiliary = userText === null ? undefined : matchAuxiliaryPattern(userText);
+  if (auxiliary) {
+    respondToIntent(socket, auxiliary, parsed, userText);
+    return;
+  }
+
+  const subagent = userText === null ? undefined : matchCopilotSubagent(userText);
+  if (subagent) {
+    respondToIntent(socket, subagent, parsed, userText);
+    return;
+  }
+
+  const prompt = userText === null ? null : conversationPrompt(userText);
+  const isCompaction = prompt?.startsWith("Please create a detailed summary of the conversation so far.");
+  const focus = isCompaction
+    ? prompt.match(/<user_focus_instructions>([\s\S]*?)<\/user_focus_instructions>/)?.[1].trim() ?? null
+    : null;
+  const gateName = (isCompaction ? focus : prompt)?.match(/\bcopilot-response-gate=([a-z-]+)/)?.[1];
   if (isCompaction) {
-    const focus = userText.match(/<user_focus_instructions>([\s\S]*?)<\/user_focus_instructions>/)?.[1].trim() ?? null;
     log(`compaction summary request focus=${JSON.stringify(focus)}`);
     if (messages.some(({ content }) => messageTextBlocks(content).some((text) => text.includes("COMPACT_FAILURE_FIXTURE")))) {
       sendJson(socket, 400, "Bad Request", {

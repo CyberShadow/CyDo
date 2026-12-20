@@ -48,29 +48,47 @@ export const stallBeforeHeaders = "stall session before response headers";
 // question). Tests use it to hold a resumed turn open while they observe it.
 export const stallOnFollowupMarker = "stall-on-followup";
 
+const copilotDatetime = /^<current_datetime>[^<]*<\/current_datetime>\n\n/;
+const taskFraming =
+  /\[SYSTEM: (?:(?:Task prompt|Session start|Mode switch|Handoff)(?:: [^\]\n]+)?)\]\n\n([\s\S]*)\n{2,}\[\/SYSTEM\]/;
+const entryPointSeparator =
+  "The user's request follows.\n\n" + "-".repeat(80) + "\n\n";
+
 function stripTaskFraming(body) {
   const marker = "\n[END TASK DESCRIPTION]\n\n[TASK PROMPT]\n";
   const start = body.indexOf(marker);
   return start === -1 ? body : body.slice(start + marker.length);
 }
 
+export function conversationPrompt(userText) {
+  const text = userText.replace(copilotDatetime, "");
+  const framing = taskFraming.exec(text);
+  if (!framing || framing.index !== 0 || framing[0].length !== text.length)
+    return text;
+
+  const body = stripTaskFraming(framing[1]).replace(/\n+$/, "");
+  if (!/^\[SYSTEM: Session start: (agentic|direct|isolated)\]/.test(text))
+    return body;
+  const start = body.indexOf(entryPointSeparator);
+  return start === -1 ? body : body.slice(start + entryPointSeparator.length);
+}
+
+export function matchCopilotSubagent(userText) {
+  const match = /^copilot subagent (sync|background) ([\w-]+): ([\s\S]+)$/.exec(
+    conversationPrompt(userText),
+  );
+  if (!match) return;
+  const [, mode, agentType, prompt] = match;
+  return {
+    type: "builtin_tool",
+    name: "task",
+    input: { name: agentType, description: agentType, prompt, agent_type: agentType, mode },
+  };
+}
+
 export function matchUsageHeadersFixture(userText) {
-  const latest = userText?.trim() ?? "";
-  const sessionStart =
-    /^\[SYSTEM: Session start: (blank|agentic|direct|isolated)\]\n\n([\s\S]*)\n\n\[\/SYSTEM\]$/.exec(
-      latest,
-    );
-  // Strip the standard entry-point preface from the first user request.
-  let prompt = latest;
-  if (sessionStart) {
-    const [, entryPoint, framedBody] = sessionStart;
-    const body = stripTaskFraming(framedBody);
-    const separator = "The user's request follows.\n\n" + "-".repeat(80) + "\n\n";
-    const start = entryPoint === "blank" ? -1 : body.indexOf(separator);
-    prompt = start === -1 ? body.trim() : body.slice(start + separator.length).trim();
-  }
   return /^usage headers fixture (5h|7d|codex-week|codex-spark)$/i
-    .exec(prompt)?.[1].toLowerCase();
+    .exec(conversationPrompt(userText ?? "").trim())?.[1].toLowerCase();
 }
 
 function textParts(parts, readText) {
@@ -140,18 +158,26 @@ function parseContextChecks(text) {
   );
 }
 
-// CyDo wraps prompts in SYSTEM tags with an optional subject suffix.
-// Copilot can prepend a datetime, and templated bodies may end with extra newlines.
-const taskFraming =
-  /\[SYSTEM: (?:(?:Task prompt|Session start|Mode switch|Handoff)(?:: [^\]\n]+)?)\]\n\n([\s\S]*)\n{2,}\[\/SYSTEM\]/;
+// Title requests quote conversation text and take precedence over fixtures.
+export function matchAuxiliaryPattern(userText) {
+  const prompt = userText.replace(copilotDatetime, "");
+  const openCodeTitle = /^Here is the first message of the conversation:\n\n<message>\nGenerate a concise title[\s\S]*\n<\/message>\n\nReply with only the title\.$/.test(prompt);
+  if (prompt.startsWith("Generate a concise title") || openCodeTitle) {
+    if (userText.includes("title-switch-overlap-fixture")) {
+      return { type: "held_title", text: "Overlapping Title Survived" };
+    }
+    const innerMatch = userText.match(/reply with "([^"]*)"/i);
+    return { type: "text", text: innerMatch ? innerMatch[1] : "Test Task" };
+  }
+}
 
 export function matchPattern(userText, messageBlocks, usageFixture = matchUsageHeadersFixture(userText)) {
+  const auxiliary = matchAuxiliaryPattern(userText);
+  if (auxiliary) return auxiliary;
+
   const framing = taskFraming.exec(userText);
-  // Only leading framing supplies the outer spawn intent. Other fixtures
-  // may quote framed history.
-  const spawnText =
-    framing?.index === 0 ? stripTaskFraming(framing[1]) : userText;
-  const spawnThenWait = spawnText
+  const prompt = conversationPrompt(userText);
+  const spawnThenWait = prompt
     .trim()
     .match(/^spawn child then wait(?:\s+([\s\S]+))?$/);
   if (spawnThenWait)
@@ -159,16 +185,16 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
       type: "spawn_child_then_wait",
       message: spawnThenWait[1] ?? "SPIKE_CHILD",
     };
-  const spawn = spawnText.trim().match(/^spawn child(?:\s+([\s\S]+))?$/);
+  const spawn = prompt.trim().match(/^spawn child(?:\s+([\s\S]+))?$/);
   if (spawn) return { type: "spawn_child", message: spawn[1] ?? "SPIKE_CHILD" };
 
-  if (userText === "load send tool")
+  if (prompt === "load send tool")
     return {
       type: "tool_call",
       name: "ToolSearch",
       input: { query: "select:SendMessage" },
     };
-  const revive = /^send to ([a-f0-9]+)$/.exec(userText);
+  const revive = /^send to ([a-f0-9]+)$/.exec(prompt);
   if (revive)
     return {
       type: "tool_call",
@@ -198,16 +224,6 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
       narration: "Checking the fixture before answering.",
       text: "narration-fixture-done",
     };
-  }
-
-  // Title generation subprocess — extract a recognizable title from the prompt.
-  // Copilot can prepend a current_datetime tag before the prompt.
-  if (userText.includes("Generate a concise title")) {
-    if (userText.includes("title-switch-overlap-fixture")) {
-      return { type: "held_title", text: "Overlapping Title Survived" };
-    }
-    const innerMatch = userText.match(/reply with "([^"]*)"/i);
-    return { type: "text", text: innerMatch ? innerMatch[1] : "Test Task" };
   }
 
   if (usageFixture) {
