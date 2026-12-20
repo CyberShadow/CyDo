@@ -2544,6 +2544,7 @@ unittest
 
 	auto caller = &fixture.app.tasks[fixture.tid];
 	caller.workspace = "create";
+	fixture.app.projectRepos.admitBeforeLoop([unbornProject]);
 	caller.projectPath = unbornProject;
 	caller.taskType = "direct_test";
 	fixture.app.workflowTools = makeAppDispatchTestBackend(fixture.app, WorkflowToolsHost(
@@ -2614,6 +2615,7 @@ unittest
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, dirName(packagedPath), packagedPath,
 		(string name) => (name == "claude") ? [name] : null);
 	auto caller = fixture.tid;
+	app.projectRepos.admitBeforeLoop([project]);
 	app.tasks[caller] = TaskData(caller, "local", project);
 	app.tasks[caller].agentName = "claude";
 	app.tasks[caller].taskType = "oversee";

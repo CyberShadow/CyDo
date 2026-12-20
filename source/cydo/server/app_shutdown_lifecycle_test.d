@@ -1219,6 +1219,7 @@ unittest
 	void addTask(int tid, int parentTid, string workspace, string projectPath,
 		bool archived = false)
 	{
+		app.projectRepos.admitBeforeLoop([projectPath]);
 		app.tasks[tid] = TaskData(tid, workspace, projectPath);
 		app.tasks[tid].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 		app.tasks[tid].parentTid = parentTid;

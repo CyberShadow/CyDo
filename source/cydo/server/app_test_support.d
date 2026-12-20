@@ -668,7 +668,9 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			publishSnapshot: &app.taskList.broadcastTaskUpdate,
 		);
 		tid = app.persistence.createTask();
-		app.tasks[tid] = TaskData(tid, "local", buildPath(root, "project"));
+		auto projectPath = buildPath(root, "project");
+		app.projectRepos.admitBeforeLoop([projectPath]);
+		app.tasks[tid] = TaskData(tid, "local", projectPath);
 		app.tasks[tid].taskType = "test";
 		app.tasks[tid].description = "existing description";
 		app.tasks[tid].firstSubmissionAccepted = true;
@@ -4172,6 +4174,7 @@ version (unittest) package(cydo.server) struct TaskTypeLoadNoticeFixture
 			~ "user_entry_points:\n  start:\n    task_type: worker\n    description: Start work\n"
 			~ "    prompt_template: prompts/blank.md\n");
 		app = new App(configDir);
+		app.projectRepos.admitBeforeLoop([project]);
 		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
 		app.runtimeState.testConfig.default_agent = "claude";
 		AgentConfig claudeConfig;
@@ -4420,6 +4423,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			WorkspaceInfo("local", [ProjectInfo("project", projectPath, false, true)])
 		];
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			projectRepo: path => app.projectRepos.lookup(path),
 			runtimeBase: app.runtimeBase,
 			getTask: (int taskId) => taskId in app.tasks,
 			currentConfig: () => &app.runtimeState.testConfig(),
@@ -4460,6 +4464,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			app.tasks.remove(base.tid);
 			app.persistence = Persistence(dbPath, Durability.fast);
 			app.initializeDraftImageService();
+			app.projectRepos.admitBeforeLoop(app.persistence.loadTaskProjectPaths());
 			app.loadPersistedTasks();
 			return;
 		}
@@ -4486,6 +4491,10 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 
 	void reconcile(ulong generation, ImportableTaskSpec[] specs)
 	{
+		import std.algorithm : map;
+		import std.array : array;
+
+		app.projectRepos.admitBeforeLoop(specs.map!(spec => spec.projectPath).array);
 		ImportableReconciliationCommit publish;
 		app.withTaskMutationTransaction(() {
 			publish = app.reconcileImportableTasks(generation, specs);
@@ -4570,6 +4579,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => [name]);
 	auto child = fixture.tid;
 	auto parent = app.persistence.createTask();
+	app.projectRepos.admitBeforeLoop([root]);
 	app.tasks[parent] = TaskData(parent, "local", root);
 	app.tasks[parent].status = TaskStatus.active;
 	app.tasks[parent].firstSubmissionAccepted = true;
@@ -5155,6 +5165,7 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 	mkdirRecurse(dirName(path));
 	write(path, import("claude-virtual/rewind-repeat.jsonl"));
 	agent.registerHistoryPath(sessionId, path, profile);
+	app.projectRepos.admitBeforeLoop([root]);
 	app.tasks[owner].projectPath = root;
 	app.runtimeState.testAgentsByName["claude"] = agent;
 	app.tasks[owner].agentName = "claude";
@@ -5243,6 +5254,7 @@ version (unittest) package(cydo.server) final class AgentChangeFixture
 		app = base.app;
 		tid = base.tid;
 		task = tid in app.tasks;
+		app.projectRepos.admitBeforeLoop([root]);
 		task.projectPath = root;
 		task.taskType = "blank";
 		app.persistence.setTaskType(tid, task.taskType);
@@ -5332,6 +5344,7 @@ version (unittest) package(cydo.server) void configureUnavailableAgentTaskType(G
 	write(definitions, "task_types:\n  test:\n    model_class: large\n");
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir,
 		repositoryTestPath("defs"), definitions, (string name) => [name]);
+	fixture.app.projectRepos.admitBeforeLoop([root]);
 	fixture.app.tasks[fixture.tid].projectPath = root;
 	assert(fixture.app.taskTypeCatalog.getTaskTypesForProject(root).byName("test") !is null);
 	fixture.configureInitialSubmission(root);

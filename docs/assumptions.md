@@ -73,8 +73,10 @@ Cases listed under "Must be handled" are real and in scope.
   launch directory are derived on demand from its row, its worktree owner's
   row and the current configuration (workspace roots, `task_dir` and any file
   it reads, task types and entry points), plus the Git repository root CyDo
-  probed for the project. Changing any of these, or moving checkouts and
-  symlinks, while tasks have sessions may relocate a task when it next starts.
+  probed when the project path first entered CyDo (the first result is kept
+  for the rest of the server run). Changing any of these, or moving checkouts
+  and symlinks, while tasks have sessions may relocate a task when it next
+  starts.
   Disabling a checkout entry point or its target task type can move a task
   back to its project directory. Fixing up the affected agent sessions is
   the user's responsibility. CyDo does not record or restore earlier

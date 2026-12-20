@@ -634,7 +634,8 @@ static:
 		}
 
 		// Collect task tree
-		auto taskRows = collectTaskTree(persistence, tids);
+		auto allRows = persistence.loadTasks();
+		auto taskRows = collectTaskTree(allRows, tids);
 		if (taskRows.length == 0)
 		{
 			stderr.writeln("Error: no tasks found for the given IDs");
@@ -656,7 +657,6 @@ static:
 
 		// Export task data as JSON
 		auto config = loadRuntimeConfig(configDir);
-		auto allRows = persistence.loadTasks();
 		TaskTable allTasks;
 		foreach (ref row; allRows)
 		{
@@ -670,7 +670,15 @@ static:
 		auto projectRepos = new ProjectRepoRegistry();
 		string jsonData;
 		try
-			jsonData = exportTaskData(taskRows, config, &allTasks, runtimeBase, &projectRepos.lookup, typeInfo);
+		{
+			import std.algorithm : filter, map;
+			import std.array : array;
+
+			projectRepos.admitBeforeLoop(taskRows.filter!(row => row.agentSessionId.length > 0)
+				.map!(row => row.projectPath).array);
+			jsonData = exportTaskData(taskRows, config, &allTasks, runtimeBase,
+				path => projectRepos.lookup(path), typeInfo);
+		}
 		catch (Exception e)
 		{
 			stderr.writeln("Error: ", e.msg);

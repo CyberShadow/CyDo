@@ -1365,6 +1365,7 @@ unittest
 	auto app = new App(buildPath(scratch.path, "config"));
 	app.sharedTmpBase = scratch.path;
 	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
+	app.projectRepos.admitBeforeLoop([project]);
 	app.tasks[rootTid] = TaskData(rootTid, "local", project);
 	app.tasks[childTid] = TaskData(childTid, "local", project);
 	app.tasks[childTid].parentTid = rootTid;
@@ -1850,6 +1851,7 @@ version (unittest) private final class ResumeFixture
 			getTask: (int id) => id in app.tasks,
 		));
 		driver = new DriverHistoryPipelineFixture;
+		app.projectRepos.admitBeforeLoop([driver.task.projectPath]);
 		app.tasks[tid] = move(driver.task);
 		pipeline = driver.pipeline;
 		app.historyPipeline = pipeline;

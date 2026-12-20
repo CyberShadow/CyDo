@@ -67,10 +67,8 @@ private string[] driverServedEvents(DriverServedHistoryAgent driver,
 
 /// Recursively collect all tasks reachable from rootTids via parent_tid.
 /// Returns the deduplicated set (roots + all descendants).
-Persistence.TaskRow[] collectTaskTree(ref Persistence persistence, int[] rootTids)
+Persistence.TaskRow[] collectTaskTree(Persistence.TaskRow[] allTasks, int[] rootTids)
 {
-	auto allTasks = persistence.loadTasks();
-
 	// Build tid → TaskRow index
 	Persistence.TaskRow[int] byTid;
 	foreach (ref t; allTasks)
@@ -325,14 +323,16 @@ unittest // Export locates history in the profile inherited by a task's environm
 		`{"type":"user","uuid":"message","message":{"role":"user","content":"from inherited profile"}}` ~ "\n");
 
 	auto projectRepos = new ProjectRepoRegistry();
+	projectRepos.admitBeforeLoop([root]);
 	foreach (projectPath; [root, ""])
 	{
 		TaskTable tasks;
 		tasks[1] = TaskData(1, "", projectPath);
 		auto row = Persistence.TaskRow(tid: 1, projectPath: projectPath, agentName: "claude",
 			agentSessionId: sessionId, overrides: `{"isolate_environment":false}`);
-		auto events = parseJSON(exportTaskData([row], config, &tasks, RuntimeDirBase(root, "cydo"),
-			&projectRepos.lookup))["events"]["1"].array;
+		auto selected = collectTaskTree([row], [1]);
+		auto events = parseJSON(exportTaskData(selected, config, &tasks, RuntimeDirBase(root, "cydo"),
+			path => projectRepos.lookup(path)))["events"]["1"].array;
 		assert(events.length == 1);
 	}
 }

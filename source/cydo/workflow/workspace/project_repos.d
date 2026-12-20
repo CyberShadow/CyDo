@@ -6,6 +6,7 @@ import ae.utils.promise.concurrency : threadAsync;
 import cydo.foundation.process : executeDetached;
 version (unittest) import cydo.foundation.testing : checkedTestGit, initTestRepo, ScopedEnv, TestDir, testGitEnvironment;
 
+import std.format : format;
 import std.string : chomp;
 
 struct ProjectRepoResolution
@@ -53,7 +54,7 @@ public:
 		return runProbe_(unknown.idup).then(&publish);
 	}
 
-	/// Synchronous startup admission before the event loop starts.
+	/// Synchronous admission before the event loop starts or from a CLI command.
 	void admitBeforeLoop(const(string)[] paths)
 	{
 		publish(probeProjectRepos(unpublished(paths).idup));
@@ -80,14 +81,11 @@ public:
 			entries_.require(path, resolution);
 	}
 
-	ProjectRepoResolution lookup(string projectPath)
+	ProjectRepoResolution lookup(string projectPath) const
 	{
-		if (auto entry = projectPath in entries_)
-			return *entry;
-		// Transitional until every task path is admitted before use.
-		auto result = probeProjectRepo(projectPath);
-		entries_[projectPath] = result;
-		return result;
+		auto entry = projectPath in entries_;
+		assert(entry, format!"Project path '%s' used before its repository was resolved"(projectPath));
+		return *entry;
 	}
 }
 
@@ -133,37 +131,6 @@ unittest
 	auto linkedTask = probeProjectRepo(linkedCheckout);
 	assert(linkedTask.isGitCheckout);
 	assert(linkedTask.repoPath == linkedCheckout);
-}
-
-unittest
-{
-	import std.exception : assertThrown;
-	import std.file : exists, mkdirRecurse, rmdirRecurse;
-	import std.path : buildPath;
-	import std.process : ProcessException;
-
-	auto gitEnv = testGitEnvironment();
-
-	auto scratch = TestDir("dt");
-	auto root = buildPath(scratch.path, "cydo-project-repo-resolution-cache-after-probe-error");
-	scope (exit)
-		if (exists(root))
-			rmdirRecurse(root);
-
-	auto repoRoot = buildPath(root, "repository");
-	mkdirRecurse(repoRoot);
-	initTestRepo(gitEnv, repoRoot);
-
-	auto registry = new ProjectRepoRegistry();
-
-	// Make the first real Git probe fail, then allow the retry to resolve it.
-	{
-		auto env = ScopedEnv(["PATH": buildPath(root, "without-git")]);
-		assertThrown!ProcessException(registry.lookup(repoRoot));
-	}
-	auto resolution = registry.lookup(repoRoot);
-	assert(resolution.repoPath == repoRoot);
-	assert(resolution.isGitCheckout);
 }
 
 unittest
@@ -288,7 +255,9 @@ unittest
 @("A rejected admission can be retried")
 unittest
 {
+	import core.exception : AssertError;
 	import cydo.foundation.testing : drainNextTicks;
+	import std.exception : assertThrown;
 
 	Promise!(ProjectRepoResolution[string])[] probes;
 	auto registry = new ProjectRepoRegistry((immutable(string)[] paths) {
@@ -304,6 +273,7 @@ unittest
 	probes[0].reject(failure);
 	drainNextTicks();
 	assert(rejection is failure);
+	assertThrown!AssertError(registry.lookup("/a"));
 
 	registry.admit(["/a"]).ignoreResult();
 	assert(probes.length == 2);
@@ -367,4 +337,16 @@ unittest
 	drainNextTicks();
 	assert(probes == [[project]]);
 	assert(registry.lookup(project) == resolution);
+}
+
+@("An unadmitted path fails lookup and names the path")
+unittest
+{
+	import core.exception : AssertError;
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+
+	auto registry = new ProjectRepoRegistry();
+	auto failure = collectException!AssertError(registry.lookup("/unpublished-project"));
+	assert(failure !is null && failure.msg.canFind("/unpublished-project"));
 }

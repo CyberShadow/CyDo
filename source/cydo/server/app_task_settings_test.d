@@ -1708,6 +1708,7 @@ private GatedSubmissionFixture statusFileSettingsFixture(string root, string age
 		(string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
 	auto task = &app.tasks[fixture.tid];
+	app.projectRepos.admitBeforeLoop([root]);
 	task.projectPath = root;
 	task.taskType = "blank";
 	task.entryPoint = "blank";

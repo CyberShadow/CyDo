@@ -984,12 +984,17 @@ unittest
 @("A persisted importable offer keeps its task ID after restart")
 unittest
 {
-	import std.uuid : randomUUID;
+	import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
 
+	auto gitEnv = testGitEnvironment();
 	auto scratch = TestDir("a");
+	auto plain = TestDir("plain-outside-workspace");
 	auto root = scratch.path;
 	auto path = buildPath(root, "tasks.sqlite");
-	int tid;
+	auto repo = buildPath(root, "project");
+	mkdirRecurse(repo);
+	initTestRepo(gitEnv, repo);
+	int tid, plainTid;
 	ImportableTaskSpec spec;
 	{
 		auto first = new CodexOfferFixture(root, path);
@@ -1000,10 +1005,14 @@ unittest
 		}
 		tid = first.tid;
 		spec = first.specFor(1);
+		plainTid = first.app.persistence.createTask("local", plain.path, "test");
 	}
 	auto fixture = new CodexOfferFixture(root, path, true);
 	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
+	assert(app.tasks[plainTid].projectPath == plain.path);
+	assert(app.projectRepos.lookup(repo) == ProjectRepoResolution(repo, true));
+	assert(app.projectRepos.lookup(plain.path) == ProjectRepoResolution(plain.path, false));
 	assert(app.tasks[tid].status == TaskStatus.importable);
 	assert(app.resolveTaskHistory(tid).kind == TaskHistoryResolutionKind.unavailable);
 	assert(!app.tasks[tid].history.isLoaded && !app.tasks[tid].history.isLoading);

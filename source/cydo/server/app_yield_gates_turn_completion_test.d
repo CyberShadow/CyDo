@@ -255,6 +255,7 @@ unittest
 	app.runtimeState.testConfig.default_agent = "claude";
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, configPath, &isKnownPromptParityAgent);
 	auto caller = fixture.tid;
+	app.projectRepos.admitBeforeLoop([project]);
 	app.tasks[caller] = TaskData(caller, "local", project);
 	app.tasks[caller].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
@@ -434,6 +435,7 @@ unittest
 			auto td = &app.tasks[fixture.tid];
 			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => [name]);
 			td.entryPoint = "direct";
+			app.projectRepos.admitBeforeLoop([root]);
 			td.projectPath = root;
 			if (initial)
 			{
@@ -585,6 +587,7 @@ unittest
 			auto app = fixture.app;
 			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => [name]);
 			auto td = &app.tasks[fixture.tid];
+			app.projectRepos.admitBeforeLoop([root]);
 			td.projectPath = root;
 			td.agentName = "test";
 
@@ -813,6 +816,7 @@ unittest
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
+	app.projectRepos.admitBeforeLoop([root]);
 	app.tasks[tid].projectPath = root;
 	app.tasks[tid].taskType = "caller";
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, &isKnownPromptParityAgent);
@@ -890,6 +894,7 @@ unittest
 		auto app = fixture.app;
 		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => [name]);
 		write(roleFile, "Valid role");
+		app.projectRepos.admitBeforeLoop([project]);
 		assert(app.taskTypeCatalog.getTaskTypesForProject(project).byName("test") !is null);
 		write(roleFile, role);
 		if (unexpected)
@@ -1705,6 +1710,7 @@ unittest
 	enum sessionId = "a2da1062-38b2-432a-8b54-f39ce9259971";
 	enum parentId = "a1d9b13e52d65fce9";
 	enum childId = "a3663792fbd53334f";
+	app.projectRepos.admitBeforeLoop([root]);
 	app.tasks[owner].projectPath = root;
 	app.tasks[owner].agentName = "claude";
 	app.tasks[owner].agentSessionId = sessionId;
@@ -1794,6 +1800,7 @@ unittest
 	enum parentId = "a1d9b13e52d65fce9";
 	enum childId = "a3663792fbd53334f";
 	enum unknownId = "a0000000000000000";
+	app.projectRepos.admitBeforeLoop([root]);
 	app.tasks[owner].projectPath = root;
 	app.tasks[owner].agentName = "claude";
 	app.tasks[owner].agentSessionId = sessionId;
@@ -1894,6 +1901,7 @@ unittest
 	enum sessionId = "b2da1062-38b2-432a-8b54-f39ce9259971";
 	enum parentId = "b1d9b13e52d65fce9";
 	enum childId = "b3663792fbd53334f";
+	app.projectRepos.admitBeforeLoop([root]);
 	app.tasks[owner].projectPath = root;
 	app.tasks[owner].agentName = "claude";
 	app.tasks[owner].agentSessionId = sessionId;
@@ -1983,6 +1991,7 @@ unittest
 	fixture.configureInitialSubmission(root);
 	enum sessionId = "c2da1062-38b2-432a-8b54-f39ce9259971";
 	enum subId = "c1d9b13e52d65fce9";
+	app.projectRepos.admitBeforeLoop([root]);
 	app.tasks[owner].projectPath = root;
 	app.tasks[owner].agentName = "claude";
 	app.tasks[owner].agentSessionId = sessionId;
@@ -2082,6 +2091,7 @@ unittest
 		auto sidecars = buildPath(root, start.session_id ~ "-", "subagents");
 		mkdirRecurse(sidecars);
 		fixture.configureInitialSubmission(root);
+		app.projectRepos.admitBeforeLoop([root]);
 		app.tasks[owner].projectPath = root;
 		app.tasks[owner].agentName = "claude";
 		app.tasks[owner].agentSessionId = start.session_id;
@@ -2165,6 +2175,7 @@ unittest
 	auto owner = fixture.tid;
 	app.clientHub.unsubscribeAll(owner);
 	fixture.configureInitialSubmission(root);
+	app.projectRepos.admitBeforeLoop([root]);
 	app.tasks[owner].projectPath = root;
 	app.tasks[owner].agentName = "claude";
 	app.tasks[owner].taskType = "blank";
@@ -2330,6 +2341,7 @@ unittest
 		app.clientHub.unsubscribeAll(owner);
 		fixture.configureInitialSubmission(root);
 		auto agent = new ResourceReplayAgent;
+		app.projectRepos.admitBeforeLoop([root]);
 		app.tasks[owner].projectPath = root;
 		app.tasks[owner].agentName = scenario == "exit" ? "test" : "claude";
 		app.tasks[owner].taskType = "blank";
@@ -4106,6 +4118,7 @@ unittest
 	auto app = fixture.app;
 	auto owner = fixture.tid;
 	fixture.configureInitialSubmission(root);
+	app.projectRepos.admitBeforeLoop([root]);
 	app.tasks[owner].projectPath = root;
 	app.tasks[owner].agentName = "claude";
 	app.tasks[owner].agentSessionId = sessionId;

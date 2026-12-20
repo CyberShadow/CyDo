@@ -906,7 +906,6 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	auto message = WsMessage(type: "create_task", workspace: "local",
 		project_path: fixture.project, agent_name: "claude", entry_point: "start",
 		correlation_id: "create-with-broken-task-types");
-	app.projectRepos.admitBeforeLoop([canonicalProjectPath(fixture.project)]);
 	{
 		auto socket = new TestWebSocket;
 		scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
@@ -1154,6 +1153,7 @@ unittest
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, buildPath(tmp, "defs"),
 		buildPath(tmp, "defs", "task-types.yaml"),
 		&isKnownPromptParityAgent);
+	app.projectRepos.admitBeforeLoop([projectPath]);
 	app.tasks[41] = TaskData(41, "local", projectPath);
 	app.tasks[41].taskType = "parent";
 	app.tasks[41].agentName = "codex";

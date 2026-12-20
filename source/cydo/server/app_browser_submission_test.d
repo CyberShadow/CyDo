@@ -840,6 +840,7 @@ unittest
 			write(definitions, "task_types:\n  test:\n    model_class: large\n"
 				~ "    system_prompt_template: system_prompts/role.md\n");
 			fixture.configureInitialSubmission(root);
+			app.projectRepos.admitBeforeLoop([root]);
 			td.projectPath = root;
 			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => [name]);
 			auto typeDef = app.taskTypeCatalog.getTaskTypesForProject(root).byName("test");
@@ -2156,6 +2157,7 @@ unittest
 		auto app = fixture.app;
 		const tid = fixture.tid;
 		auto task = &app.tasks[tid];
+		app.projectRepos.admitBeforeLoop([git.primaryRepo]);
 		task.projectPath = git.primaryRepo;
 		task.agentName = "claude";
 		task.status = TaskStatus.pending;
@@ -3407,6 +3409,7 @@ unittest
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	enum tid = 1;
+	app.projectRepos.admitBeforeLoop([scratch.path]);
 	app.tasks[tid] = TaskData(tid, "local", scratch.path);
 	auto task = tid in app.tasks;
 	task.setLastSessionStatus(`{"type":"session/status","status":"compacting"}`, 1234);

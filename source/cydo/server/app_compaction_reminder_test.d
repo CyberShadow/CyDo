@@ -45,6 +45,7 @@ private final class ReminderFixture
 		base = new GatedSubmissionFixture(":memory:", root);
 		base.configureInitialSubmission(root);
 		task.agentName = "test";
+		app.projectRepos.admitBeforeLoop([root]);
 		task.projectPath = root;
 		app.runtimeState.testConfig.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 		app.runtimeState.testConfig.system_keyword = "SYSTEM";
