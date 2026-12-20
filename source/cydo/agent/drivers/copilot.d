@@ -368,7 +368,7 @@ class CopilotAgent : DriverServedHistoryAgent
 		const(bool[string]) delegate() liveTurnIds,
 		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
-		assert(target.isSession, "Copilot history requires a whole session");
+		assert(target.isSession || target.kind == TaskResourceKind.copilot_subagent);
 		try
 		{
 			auto current = currentOwner();
@@ -397,15 +397,17 @@ class CopilotAgent : DriverServedHistoryAgent
 					"Copilot history launch must use the captured source profile");
 				snapshot = withColdSdk(launch, ProcessPurpose.agent, &read);
 			}
-			return snapshot.then((SdkEvent[] events) => translatePersistedHistory(events, liveTurnIds()));
+			return snapshot.then((SdkEvent[] events) => translatePersistedHistory(events, liveTurnIds(), target));
 		}
 		catch (Exception error)
 			return reject!DriverHistory(error);
 	}
 
 	package(cydo) DriverHistory translatePersistedHistory(SdkEvent[] events,
-		const(bool[string]) liveTurnIds)
+		const(bool[string]) liveTurnIds, HistoryTarget target = HistoryTarget.init)
 	{
+		if (!target.isSession)
+			return translateSubagentHistory(events, liveTurnIds, target.id);
 		auto scopes = new CopilotAgentScopes;
 		auto core = CopilotHistoryCore(scopes);
 		core.systemKeyword = systemKeyword_;
@@ -430,8 +432,7 @@ class CopilotAgent : DriverServedHistoryAgent
 			}
 			if (liveTurn)
 			{
-				if (event.type == "subagent.started")
-					scopes.register(event);
+				scopes.observe(event);
 				continue;
 			}
 			auto rows = core.feed(event, true);
@@ -447,6 +448,39 @@ class CopilotAgent : DriverServedHistoryAgent
 		}
 		result.events ~= core.finish();
 		stampTurnBoundary(result.events);
+		result.resources = scopes.resources();
+		return result;
+	}
+
+	private DriverHistory translateSubagentHistory(SdkEvent[] events,
+		const(bool[string]) liveTurnIds, string agentId)
+	{
+		assert(agentId.length);
+		auto scopes = new CopilotAgentScopes;
+		auto core = CopilotHistoryCore(scopes, agentId);
+		DriverHistory result;
+		foreach (event; events)
+		{
+			const previous = core.runOpeningId;
+			auto rows = core.feed(event, true);
+			const opening = core.runOpeningId;
+			if (opening.length && opening != previous)
+			{
+				if (opening !in liveTurnIds)
+					result.nativeTurnIds ~= opening;
+				// Only the new prompt row belongs to the opening run.
+				if (previous.length && previous !in liveTurnIds)
+					result.events ~= rows[0 .. $ - 1];
+				if (opening !in liveTurnIds && event.type == "user.message")
+					result.events ~= rows[$ - 1];
+			}
+			else if (previous !in liveTurnIds)
+				result.events ~= rows;
+		}
+		if (core.runOpeningId !in liveTurnIds)
+			result.events ~= core.finish();
+		result.resources = scopes.resources();
+		result.missingResource = scopes.invocation(agentId) is null;
 		return result;
 	}
 
@@ -893,7 +927,7 @@ class CopilotAgent : DriverServedHistoryAgent
 
 	HistoryReplay createHistoryReplay(HistoryTarget target = HistoryTarget.init)
 	{
-		auto core = CopilotHistoryCore(new CopilotAgentScopes);
+		auto core = CopilotHistoryCore(new CopilotAgentScopes, target.isSession ? null : target.id);
 		core.systemKeyword = systemKeyword_;
 		CopilotPersistedRows rows;
 		return HistoryReplay((line, lineNum) {

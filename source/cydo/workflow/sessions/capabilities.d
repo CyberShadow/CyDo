@@ -169,3 +169,24 @@ unittest
 				assert(caps.mcp_reconnect == actions && caps.mcp_toggle == actions);
 			}
 }
+
+@("Copilot subagent history exposes management only")
+unittest
+{
+	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.protocol : TaskResourceKind;
+
+	auto copilot = new CopilotAgent;
+	TaskData task;
+	task.status = TaskStatus.completed;
+	task.resource = TaskResource(TaskResourceKind.copilot_subagent);
+	foreach (running; [false, true])
+	foreach (ownerAlive; [false, true])
+	foreach (routeAttached; [false, true])
+	foreach (routeInputOpen; [false, true])
+	{
+		task.resourceNativeRun = NativeRunView(running: running);
+		assert(taskCapabilities(task, copilot, ownerAlive, routeAttached, routeInputOpen)
+			== TaskCapabilities(manage: true));
+	}
+}

@@ -2763,11 +2763,11 @@ bool runStateFromOwnerHost(TaskResourceKind kind) pure
 	case TaskResourceKind.codex_thread:
 	case TaskResourceKind.agy_subagent:
 	case TaskResourceKind.opencode_session:
+	case TaskResourceKind.copilot_subagent:
 		return true;
 	case TaskResourceKind.whole_session:
 	case TaskResourceKind.claude_subagent:
 	case TaskResourceKind.claude_pre_undo:
-	case TaskResourceKind.copilot_subagent:
 		return false;
 	}
 }
@@ -4970,7 +4970,7 @@ unittest
 	assert(!runStateFromOwnerHost(TaskResourceKind.whole_session));
 	assert(!runStateFromOwnerHost(TaskResourceKind.claude_subagent));
 	assert(!runStateFromOwnerHost(TaskResourceKind.claude_pre_undo));
-	assert(!runStateFromOwnerHost(TaskResourceKind.copilot_subagent));
+	assert(runStateFromOwnerHost(TaskResourceKind.copilot_subagent));
 }
 
 @("History boundary patches reference an earlier row and pre-delivery folds stop at delivery")

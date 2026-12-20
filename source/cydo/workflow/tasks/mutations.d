@@ -7125,10 +7125,12 @@ unittest
 	import std.algorithm : find;
 	import ae.utils.array : as;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.agent.contract : ResourceDiscovery;
 	import cydo.agent.drivers.copilot : TestCopilotEchoOrder;
 	import cydo.agent.drivers.copilot_reasoning_test : copilotCapture;
 	import cydo.agent.sdk : SdkEvent;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : TaskResourceKind;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
 	enum tid = 1;
@@ -7141,6 +7143,7 @@ unittest
 	auto access = HistoryAccess.driverServed(agent, profile, "echo-order");
 	auto task = TaskData(tid, "local", "/tmp");
 	task.history.reset(Watermark.driverServed());
+	ResourceDiscovery[] discovered;
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int) => &task,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
@@ -7149,6 +7152,10 @@ unittest
 				() => cast(AgentSession) test.session, () => task.history.liveNativeTurnIds, null),
 		sendToSubscribed: (int, Data, Nullable!ulong, scope void delegate()) {},
 		broadcastHistoryOperations: (int) {},
+		discoverResources: (int owner, ResourceDiscovery[] resources) {
+			assert(owner == tid);
+			discovered = resources;
+		},
 	));
 	test.session.onLiveHistoryEvent = &task.history.noteLiveNativeTurn;
 	test.session.onOutput = (TranslatedEvent event) { pipeline.appendAndBroadcastTaskEvent(tid, event); };
@@ -7169,6 +7176,14 @@ unittest
 	test.connection.respond(read, page);
 	drainNextTicksAndDueTimers();
 	assert(loaded && task.history.isLoaded);
+	assert(discovered.length == 2);
+	foreach (resource; discovered)
+	{
+		auto invocation = journal.find!(event => event.type == "subagent.started"
+			&& event.agentId == resource.resource.id);
+		assert(invocation.length && resource.resource.kind == TaskResourceKind.copilot_subagent);
+		assert(resource.toolUseId == invocation[0].data["toolCallId"].deserializeTo!string);
+	}
 
 	size_t[string] starts, completions;
 	foreach (seq; 0 .. task.history.length)

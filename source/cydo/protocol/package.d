@@ -360,6 +360,7 @@ enum TaskResourceKind : string
 	claude_subagent = "claude_subagent",
 	claude_pre_undo = "claude_pre_undo",
 	codex_thread = "codex_thread",
+	@WireSemantics("A Copilot native subagent. The resource ID is its runtime agent ID; the tool-use ID is the invoking task call.")
 	copilot_subagent = "copilot_subagent",
 	agy_subagent = "agy_subagent",
 	@WireSemantics("A native OpenCode child session. The resource ID is its OpenCode session ID.")

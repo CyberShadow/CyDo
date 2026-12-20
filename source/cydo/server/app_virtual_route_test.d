@@ -221,6 +221,8 @@ private final class VirtualRouteHistoryFixture
 		child.parentTid = owner;
 		child.status = TaskStatus.completed;
 		child.resource = resource;
+		import cydo.agent.session : NativeRunOutcome, NativeRunView;
+		child.resourceNativeRun = NativeRunView(outcome: NativeRunOutcome.completed);
 		child.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state)));
 		app.tasks[tid] = move(child);
 		task = app.lookupTask(tid);

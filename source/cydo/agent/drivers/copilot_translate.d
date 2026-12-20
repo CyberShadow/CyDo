@@ -8,6 +8,7 @@ import std.typecons : Nullable;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.vec : Vec;
 import ae.utils.promise : Promise;
+import cydo.agent.contract : ResourceDiscovery, TaskResource;
 import cydo.agent.sdk : SdkEvent;
 import cydo.agent.session : AgentSubmissionReceipt;
 import cydo.agent.session_output : SessionOutput;
@@ -16,7 +17,8 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSyst
 	systemMessageSubject, tryKnownSystemMessageMatch;
 import cydo.protocol : AgentNoticeEvent, CompactMetadata, ContentBlock, CydoMeta, HistoryBoundary, HistoryBoundaryKind,
 	ItemCompletedEvent, ItemDeltaEvent, ItemResultEvent, ItemStartedEvent, ProcessStderrEvent,
-	SessionCompactedEvent, SessionContextUsageEvent, SessionInitEvent, SessionMetadataEvent, TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
+	SessionCompactedEvent, SessionContextUsageEvent, SessionInitEvent, SessionMetadataEvent, TaskDiagnosticSeverity, TaskResourceKind,
+	TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
 	UsageInfo, makeUnrecognizedEvent, markdownLiteral, parseIso8601Timestamp;
 
 package(cydo.agent):
@@ -95,27 +97,65 @@ final class CopilotAgentScopes
 	{
 		string toolCallId;
 		string parentAgentId;
+		string title;
+		long startedAt;
+		long lastActive;
 	}
 
 	private Invocation[string] invocations;
 
 	static string scopeOf(SdkEvent event) { return event.agentId; }
 
-	void register(SdkEvent event)
+	void observe(SdkEvent event)
 	{
 		const agent = scopeOf(event);
 		if (!agent.length)
 			return;
-		@JSONPartial static struct Start { string toolCallId; string parentId; }
+		const time = event.timestamp.length ? parseIso8601Timestamp(event.timestamp).stdTime : 0;
+		if (event.type != "subagent.started")
+		{
+			if (auto entry = agent in invocations)
+				entry.lastActive = time;
+			return;
+		}
+		@JSONPartial static struct Start
+		{
+			string toolCallId;
+			string parentId;
+			string agentDisplayName;
+			string agentDescription;
+			string agentName;
+		}
 		const start = jsonParse!Start(event.data.toJson());
 		enforce(start.toolCallId.length, "Copilot subagent has no invoking tool call: " ~ agent);
 		enforce(agent !in invocations, "Copilot repeated subagent start: " ~ agent);
 		enforce(!start.parentId.length || start.parentId in invocations,
 			"Copilot subagent has an unknown parent: " ~ start.parentId);
-		invocations[agent] = Invocation(start.toolCallId, start.parentId);
+		string title = start.agentDisplayName;
+		if (!title.length)
+			title = start.agentDescription;
+		if (!title.length)
+			title = start.agentName;
+		invocations[agent] = Invocation(start.toolCallId, start.parentId, title, time, time);
 	}
 
 	const(Invocation)* invocation(string agent) const { return agent in invocations; }
+
+	ResourceDiscovery resource(string agent) const
+	{
+		auto entry = invocation(agent);
+		return ResourceDiscovery(TaskResource(TaskResourceKind.copilot_subagent, agent),
+			parentId: entry.parentAgentId, title: entry.title, toolUseId: entry.toolCallId,
+			createdAt: entry.startedAt, lastActive: entry.lastActive);
+	}
+
+	ResourceDiscovery[] resources() const
+	{
+		ResourceDiscovery[] result;
+		foreach (agent, entry; invocations)
+			result ~= resource(agent);
+		return result;
+	}
 
 	bool isDescendant(string agent, string projectionAgent) const
 	{
@@ -186,9 +226,11 @@ struct CopilotHistoryCore
 	private bool lastRootStopAnchorable;
 	private CopilotDurableChain chain;
 	private string subTurnStart;
-	private enum RunOpening { closed, prompt, notification }
+	private enum RunOpening { closed, prompt, notification, agentTurn }
 	private RunOpening runOpening;
 	private bool aborted;
+	private bool agentTurnFinal;
+	private string openingId;
 	string systemKeyword;
 	string model;
 
@@ -219,31 +261,48 @@ struct CopilotHistoryCore
 	}
 
 	bool runOpen() const { return runOpening != RunOpening.closed; }
+	string runOpeningId() const { return openingId; }
 	string lastDurableId() const { return chain.tip.id; }
 
 	TranslatedEvent[] feed(SdkEvent event, bool replay = false)
 	{
 		assert(!event.ephemeral, "Copilot durable history contains an ephemeral event");
-		if (event.type == "subagent.started")
-			scopes.register(event);
-		const late = chain.advance(event);
+		scopes.observe(event);
+		bool late;
+		if (projectionAgent.length)
+			chain.tip = event;
+		else
+			late = chain.advance(event);
 		auto source = translatedSource(event);
 		TranslatedEvent[] rows;
+		const agent = CopilotAgentScopes.scopeOf(event);
+		const own = agent == projectionAgent;
 		switch (event.type)
 		{
 			case "subagent.started":
+				return null;
 			case "subagent.completed":
+				if (projectionAgent.length && own)
+				{
+					@JSONPartial static struct Completion { bool cancelled; }
+					aborted = aborted || event.data.deserializeTo!Completion().cancelled;
+					return endOpenRun(source);
+				}
+				return null;
 			case "subagent.failed":
+				if (projectionAgent.length && own)
+				{
+					@JSONPartial static struct Failure { string error; }
+					return endOpenRun(source, true, event.data.deserializeTo!Failure().error);
+				}
 				return null;
 			default:
 				break;
 		}
-		const agent = CopilotAgentScopes.scopeOf(event);
-		const own = agent == projectionAgent;
 		string parent = historicalParentToolCallId(event);
 		if (!own)
 		{
-			if (agent.length && !scopes.invocation(agent))
+			if (!projectionAgent.length && agent.length && !scopes.invocation(agent))
 				return unknownAgent(event, source);
 			parent = openWrapper(agent);
 			if (!parent.length)
@@ -284,7 +343,9 @@ struct CopilotHistoryCore
 			{
 				rows = endOpenRun(source);
 				runOpening = RunOpening.prompt;
-				if (!isSystemFramed(systemKeyword, message.content) || hasCorrectionSubject(message.content))
+				openingId = event.id;
+				if (!projectionAgent.length
+					&& (!isSystemFramed(systemKeyword, message.content) || hasCorrectionSubject(message.content)))
 					user.history_boundary = HistoryBoundary(event.id, HistoryBoundaryKind.user);
 			}
 			rows ~= withEvent(source, user);
@@ -302,6 +363,15 @@ struct CopilotHistoryCore
 					item_type: "user_message", content: [ContentBlock("text", notification.content)],
 					uuid: event.id, is_meta: true, is_synthetic: true))];
 			case "assistant.turn_start":
+				if (projectionAgent.length)
+				{
+					if (!runOpen)
+					{
+						runOpening = RunOpening.agentTurn;
+						openingId = event.id;
+					}
+					agentTurnFinal = false;
+				}
 				assert(runOpen, "Copilot turn started without a root user message");
 				subTurnStart = event.id;
 				aborted = false;
@@ -319,12 +389,14 @@ struct CopilotHistoryCore
 					return completeReasoning(event, message, parent);
 				if (!parent.length && !firstMessage.length)
 					firstMessage = event.id;
-				if (replay && message.reasoningText.length)
+				if ((replay || projectionAgent.length) && message.reasoningText.length)
 				{
 					enforce(message.messageId.length, "Copilot assistant reasoning text has no message ID");
 					rows ~= completeItem(source, "cp-think-msg-" ~ message.messageId,
 						"thinking", parent, message.reasoningText);
 				}
+				if (projectionAgent.length && own)
+					agentTurnFinal = !message.toolRequests.length;
 				if (message.content.length)
 				{
 					assert(message.messageId.length, "Copilot assistant item has no durable ID");
@@ -342,6 +414,8 @@ struct CopilotHistoryCore
 			case "assistant.turn_end":
 				if (parent.length)
 					return closeRow(source, parent, event.id);
+				if (projectionAgent.length && agentTurnFinal)
+					return endOpenRun(source);
 				lastRootEnd = event.id;
 				return closeSubTurn(source, event.id);
 			case "session.start":
@@ -401,6 +475,7 @@ struct CopilotHistoryCore
 		string reasoningId;
 		string content;
 		string reasoningText;
+		JSONFragment[] toolRequests;
 	}
 
 	TranslatedEvent[] completeReasoning(SdkEvent event)
@@ -499,7 +574,7 @@ struct CopilotHistoryCore
 		return runOpen ? endOpenRun(translatedSource(chain.tip), false) : null;
 	}
 
-	private TranslatedEvent[] endOpenRun(TranslatedEvent source, bool completed = true)
+	private TranslatedEvent[] endOpenRun(TranslatedEvent source, bool completed = true, string error = null)
 	{
 		if (!runOpen)
 			return null;
@@ -519,10 +594,11 @@ struct CopilotHistoryCore
 		items = null;
 		if (completed)
 		{
-			auto result = withEvent(source, TurnResultEvent(subtype: "success",
-				num_turns: 1, result: resultText, usage: UsageInfo(0, 0),
+			auto result = withEvent(source, TurnResultEvent(subtype: error.length ? "error" : "success",
+				is_error: error.length != 0, num_turns: 1, result: error.length ? error : resultText,
+				usage: UsageInfo(0, 0),
 				end_reason: aborted ? TurnEndReason.interrupted : TurnEndReason.unspecified));
-			if (lastRootStopAnchorable && runOpening == RunOpening.prompt)
+			if (!projectionAgent.length && lastRootStopAnchorable && runOpening == RunOpening.prompt)
 				result.turnBoundary = HistoryBoundary("through:" ~ lastRootEnd, HistoryBoundaryKind.agent_turn);
 			rows ~= result;
 		}
@@ -530,6 +606,8 @@ struct CopilotHistoryCore
 		lastRootStopAnchorable = false;
 		resultText = null;
 		runOpening = RunOpening.closed;
+		openingId = null;
+		agentTurnFinal = false;
 		aborted = false;
 		return rows;
 	}
@@ -893,6 +971,31 @@ final class Correction
 		this.content = content;
 		result = new Promise!void;
 	}
+}
+
+unittest // A completed child fold does not retain later owner events.
+{
+	import std.algorithm : find;
+	import cydo.agent.drivers.copilot_reasoning_test : copilotCapture;
+
+	auto journal = copilotCapture!"nest/owner"();
+	auto start = journal.find!(event => event.type == "subagent.started");
+	const child = start[0].agentId;
+	auto terminal = start.find!(event => event.type == "subagent.completed" && event.agentId == child);
+	auto core = CopilotHistoryCore(new CopilotAgentScopes, child);
+	foreach (event; journal[0 .. $ - terminal.length + 1])
+		core.feed(event, true);
+	assert(!core.runOpen);
+
+	size_t ownerEvents;
+	foreach (event; terminal[1 .. $])
+	{
+		core.feed(event, true);
+		if (isCopilotRootEvent(event))
+			++ownerEvents;
+		assert(!core.chain.parents.length && !core.chain.named.length, event.type);
+	}
+	assert(ownerEvents);
 }
 
 struct CopilotSendLedger

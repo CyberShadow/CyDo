@@ -5,6 +5,8 @@ version (unittest):
 import std.algorithm : canFind, count, filter, map, sort, startsWith;
 import std.array : array;
 
+import cydo.agent.contract : HistoryTarget;
+import cydo.agent.drivers.copilot_translate : CopilotAgentScopes, CopilotHistoryCore;
 import cydo.agent.drivers.copilot : CopilotAgent, TestCopilotEchoOrder;
 import cydo.agent.drivers.copilot_reasoning_test : copilotCapture, feedCopilotCapture;
 import cydo.agent.sdk : SdkEvent;
@@ -12,7 +14,7 @@ import cydo.agent.session : InputState, InputStateObserver;
 import cydo.foundation.json : JSONPartial, jsonParse, toJson;
 import cydo.foundation.testing : drainNextTicksAndDueTimers;
 import cydo.protocol : AgentNoticeEvent, HistoryBoundary, ItemCompletedEvent,
-	ItemResultEvent, ItemStartedEvent, TranslatedEvent, TurnEndReason, TurnResultEvent,
+	ItemResultEvent, ItemStartedEvent, TaskResourceKind, TranslatedEvent, TurnEndReason, TurnResultEvent,
 	TurnStopEvent, translatedEventHead;
 
 private TranslatedEvent[] replay(SdkEvent[] events)
@@ -300,4 +302,161 @@ unittest // Cancelling one sync child reports a wrapper error and the owner stil
 	assert(results.length == 1 && !results[0].is_error
 		&& results[0].end_reason != TurnEndReason.interrupted
 		&& results[0].result == "Owner first Owner last");
+}
+
+private HistoryTarget childTarget(SdkEvent[] journal, string name)
+{
+	auto starts = journal.filter!(event => event.type == "subagent.started"
+		&& event.data["toolCallId"].deserializeTo!string == "call_" ~ name).array;
+	assert(starts.length == 1 && starts[0].agentId.length, name);
+	return HistoryTarget(TaskResourceKind.copilot_subagent, starts[0].agentId);
+}
+
+unittest // Each child has its own prompt, tool result and final answer.
+{
+	auto journal = copilotCapture!"clean-history/owner"();
+	foreach (name; ["Alpha", "Beta"])
+	{
+		auto history = (new CopilotAgent).translatePersistedHistory(journal, null, childTarget(journal, name));
+		assert(!history.missingResource, name);
+		assertNoUnknown(history.events);
+		auto items = translated!ItemStartedEvent(history.events, "item/started").array;
+		auto prompts = items.filter!(item => item.item_type == "user_message").array;
+		assert(prompts.length == 1 && prompts[0].content[0].text == "SPIKE CHILD " ~ name, name);
+		const toolId = "view_" ~ name;
+		assert(items.count!(item => item.item_id == toolId) == 1, name);
+		assert(translated!ItemResultEvent(history.events, "item/result")
+			.count!(item => item.item_id == toolId && !item.is_error) == 1, name);
+		assert(!items.canFind!(item => item.parent_tool_use_id.length), name);
+		const answer = name ~ " first " ~ name ~ " last";
+		assert(translated!ItemCompletedEvent(history.events, "item/completed")
+			.count!(item => item.text == answer) == 1, name);
+		auto results = translated!TurnResultEvent(history.events, "turn/result").array;
+		assert(results.length == 1 && !results[0].is_error && results[0].result == answer, name);
+	}
+}
+
+unittest // Inference failure terminates Beta's run with the captured diagnostic.
+{
+	auto journal = copilotCapture!"model-fail/owner"();
+	auto history = (new CopilotAgent).translatePersistedHistory(journal, null, childTarget(journal, "Beta"));
+	auto results = translated!TurnResultEvent(history.events, "turn/result").array;
+	assert(results.length == 1 && results[0].is_error);
+	assert(toJson(results[0]).canFind("400 SPIKE child inference error"));
+}
+
+unittest // Owner abort and targeted cancellation both interrupt the affected child.
+{
+	void check(SdkEvent[] journal, string name)
+	{
+		auto history = (new CopilotAgent).translatePersistedHistory(journal, null, childTarget(journal, name));
+		auto results = translated!TurnResultEvent(history.events, "turn/result").array;
+		assert(results.length == 1 && results[0].end_reason == TurnEndReason.interrupted, name);
+	}
+	auto journal = copilotCapture!"abort/owner"();
+	check(journal, "Alpha");
+	check(journal, "Beta");
+	check(copilotCapture!"cancel/owner"(), "Beta");
+}
+
+unittest // Both kinds of follow-up form separate runs in the durable child transcript.
+{
+	// The earlier owner snapshot ends before the direct follow-up is sent.
+	auto journal = copilotCapture!"interaction-durable/after-restart.disk.events"();
+	auto history = (new CopilotAgent).translatePersistedHistory(journal, null, childTarget(journal, "Alpha"));
+	string[] runSequence;
+	foreach (row; history.events)
+	{
+		const type = translatedEventHead(row.translated).type;
+		if (type == "turn/result")
+			runSequence ~= type;
+		if (type == "item/started")
+		{
+			auto item = jsonParse!ItemStartedEvent(row.translated);
+			if (item.item_type == "user_message")
+				runSequence ~= item.content[0].text;
+		}
+	}
+	assert(runSequence == [
+		"SPIKE CHILD Alpha", "turn/result",
+		"SPIKE CHILD Alpha model-tool follow-up", "turn/result",
+		"SPIKE CHILD Alpha follow-up", "turn/result",
+	], toJson(runSequence));
+}
+
+unittest // A child history carries no fork or undo boundaries.
+{
+	auto journal = copilotCapture!"control-idle-bg/owner"();
+	auto history = (new CopilotAgent).translatePersistedHistory(journal, null, childTarget(journal, "Alpha"));
+	assert(translated!ItemStartedEvent(history.events, "item/started")
+		.count!(item => item.item_type == "user_message") == 2);
+	foreach (row; history.events)
+	{
+		assert(row.turnBoundary == HistoryBoundary.init, row.translated);
+		const type = translatedEventHead(row.translated).type;
+		if (type == "item/started")
+			assert(jsonParse!ItemStartedEvent(row.translated).history_boundary == HistoryBoundary.init, row.translated);
+		if (type == "turn/stop")
+			assert(jsonParse!TurnStopEvent(row.translated).history_boundary == HistoryBoundary.init, row.translated);
+	}
+}
+
+unittest // Durable live events and history replay agree on the child transcript.
+{
+	void check(SdkEvent[] journal, SdkEvent[] live)
+	{
+		foreach (name; ["Alpha", "Beta"])
+		{
+			auto target = childTarget(journal, name);
+			auto core = CopilotHistoryCore(new CopilotAgentScopes, target.id);
+			TranslatedEvent[] rows;
+			bool reachedSnapshotEnd;
+			foreach (event; live.filter!(event => !event.ephemeral))
+			{
+				rows ~= core.feed(event);
+				if (event.id == journal[$ - 1].id)
+				{
+					reachedSnapshotEnd = true;
+					break;
+				}
+			}
+			assert(reachedSnapshotEnd);
+			auto history = (new CopilotAgent).translatePersistedHistory(journal, null, target);
+			assert(rows.length && rows.map!(row => row.translated).array
+				== history.events.map!(row => row.translated).array, name);
+		}
+	}
+	check(copilotCapture!"clean-history/owner"(), copilotCapture!"clean-history/live"());
+	check(copilotCapture!"interaction-durable/owner"(), copilotCapture!"interaction-durable/live"());
+}
+
+unittest // History discovers nested resources by runtime agent ID and invoking tool ID.
+{
+	auto journal = copilotCapture!"nest/owner"();
+	auto agent = new CopilotAgent;
+	auto alpha = childTarget(journal, "Alpha");
+	foreach (target; [HistoryTarget.init, alpha])
+	{
+		auto resources = agent.translatePersistedHistory(journal, null, target).resources;
+		assert(resources.length == 3);
+		foreach (name; ["Alpha", "Beta", "Gamma"])
+		{
+			auto child = childTarget(journal, name);
+			auto matches = resources.filter!(resource => resource.resource.id == child.id).array;
+			assert(matches.length == 1, name);
+			auto resource = matches[0];
+			assert(resource.resource.kind == child.kind && resource.title == name
+				&& resource.toolUseId == "call_" ~ name
+				&& resource.parentId == (name == "Gamma" ? alpha.id : null), name);
+		}
+	}
+}
+
+unittest // Undo past the invocation leaves the former virtual target missing.
+{
+	auto journal = copilotCapture!"final-history/owner"();
+	auto target = childTarget(journal, "Alpha");
+	auto agent = new CopilotAgent;
+	assert(!agent.translatePersistedHistory(journal, null, target).missingResource);
+	assert(agent.translatePersistedHistory(copilotCapture!"final-history/undone"(), null, target).missingResource);
 }
