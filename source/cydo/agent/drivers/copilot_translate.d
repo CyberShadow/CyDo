@@ -129,6 +129,42 @@ final class CopilotAgentScopes
 	}
 }
 
+// Copilot can deliver a durable ancestor after its descendants.
+private struct CopilotDurableChain
+{
+	SdkEvent tip;
+	private string[string] parents;
+	private bool[string] named;
+
+	bool advance(SdkEvent event)
+	{
+		const late = (event.id in named) !is null;
+		parents[event.id] = event.parentId;
+		if (event.parentId.length)
+			named[event.parentId] = true;
+		if (!late)
+			tip = event;
+		return late;
+	}
+
+	bool precedes(string ancestor, string descendant) const
+	{
+		while (auto parent = descendant in parents)
+		{
+			if (*parent == ancestor)
+				return true;
+			descendant = *parent;
+		}
+		return false;
+	}
+
+	void retire()
+	{
+		parents = null;
+		named = null;
+	}
+}
+
 struct CopilotHistoryCore
 {
 	private struct Item
@@ -148,7 +184,8 @@ struct CopilotHistoryCore
 	private string resultText;
 	private string lastRootEnd;
 	private bool lastRootStopAnchorable;
-	private SdkEvent lastDurable;
+	private CopilotDurableChain chain;
+	private string subTurnStart;
 	private enum RunOpening { closed, prompt, notification }
 	private RunOpening runOpening;
 	private bool aborted;
@@ -182,14 +219,14 @@ struct CopilotHistoryCore
 	}
 
 	bool runOpen() const { return runOpening != RunOpening.closed; }
-	string lastDurableId() const { return lastDurable.id; }
+	string lastDurableId() const { return chain.tip.id; }
 
 	TranslatedEvent[] feed(SdkEvent event, bool replay = false)
 	{
 		assert(!event.ephemeral, "Copilot durable history contains an ephemeral event");
 		if (event.type == "subagent.started")
 			scopes.register(event);
-		lastDurable = event;
+		const late = chain.advance(event);
 		auto source = translatedSource(event);
 		TranslatedEvent[] rows;
 		switch (event.type)
@@ -266,10 +303,12 @@ struct CopilotHistoryCore
 					uuid: event.id, is_meta: true, is_synthetic: true))];
 			case "assistant.turn_start":
 				assert(runOpen, "Copilot turn started without a root user message");
+				subTurnStart = event.id;
 				aborted = false;
 				break;
 			case "abort":
-				aborted = runOpen;
+				if (!(late && chain.precedes(event.id, subTurnStart)))
+					aborted = runOpen;
 				break;
 			case "assistant.message":
 			case "assistant.reasoning":
@@ -439,26 +478,33 @@ struct CopilotHistoryCore
 			parent.length ? parent : historicalParentToolCallId(event));
 	}
 
-	TranslatedEvent[] endRun(SdkEvent idle)
+	bool ownsIdle(SdkEvent idle) const
 	{
 		assert(idle.ephemeral && idle.parentId.length, "Copilot idle has no durable parent");
-		return idle.parentId == lastDurable.id ? endOpenRun(translatedSource(idle)) : null;
+		return runOpen && idle.parentId == chain.tip.id;
+	}
+
+	TranslatedEvent[] endRun(SdkEvent idle)
+	{
+		return ownsIdle(idle) ? endOpenRun(translatedSource(idle)) : null;
 	}
 
 	TranslatedEvent[] finish()
 	{
-		return runOpen ? endOpenRun(translatedSource(lastDurable)) : null;
+		return runOpen ? endOpenRun(translatedSource(chain.tip)) : null;
 	}
 
 	TranslatedEvent[] interruptRun()
 	{
-		return runOpen ? endOpenRun(translatedSource(lastDurable), false) : null;
+		return runOpen ? endOpenRun(translatedSource(chain.tip), false) : null;
 	}
 
 	private TranslatedEvent[] endOpenRun(TranslatedEvent source, bool completed = true)
 	{
 		if (!runOpen)
 			return null;
+		subTurnStart = null;
+		chain.retire();
 		// A crash can leave a sub-turn without a native end event. Close its
 		// rows, but leave them unanchored because there is no native cut point.
 		TranslatedEvent[] rows;

@@ -2330,12 +2330,8 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 			return;
 		}
 
-		if (event.type == "session.idle")
-		{
-			assert(event.ephemeral && event.parentId.length, "Copilot idle has no durable parent");
-			if (!core.runOpen || event.parentId != core.lastDurableId)
-				return;
-		}
+		if (event.type == "session.idle" && !core.ownsIdle(event))
+			return;
 
 		apply(() {
 			if (messageId.length && event.type != "user.message")
@@ -5136,6 +5132,130 @@ unittest
 	assert(output[$ - 1].turnBoundary == HistoryBoundary("through:" ~ end.id, HistoryBoundaryKind.agent_turn));
 }
 
+@("Copilot completes a mode-switch interrupt when abort arrives late")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	// Copilot 1.0.123 can deliver the durable abort after assistant.idle,
+	// even though the native parent chain places it before assistant.turn_end.
+	foreach (lateAbort; [false, true])
+	{
+		auto connection = new TestCopilotConnection;
+		auto owner = makeTestSdkProcess(connection);
+		enum sessionId = "mode-switch";
+		auto session = new CopilotSession(owner, sessionId, "model", "/work");
+		owner.registerSession(sessionId, session);
+		session.onSessionStarted("model", "/work");
+
+		TurnEndReason[] reasons;
+		string[] cleanup;
+		size_t abandonments;
+		session.onToolCallsAbandoned = () { ++abandonments; };
+		session.onOutput = (row) {
+			const head = translatedEventHead(row.translated);
+			if (head.type == "turn/result")
+				reasons ~= jsonParse!TurnResultEvent(row.translated).end_reason;
+			if (head.type == "item/completed" || head.type == "item/result")
+			{
+				assert(reasons.length == 0, "Tool cleanup must precede the interrupted turn result");
+				assert(head.item_id == "switch");
+				if (head.type == "item/completed")
+					assert(jsonParse!ItemCompletedEvent(row.translated).is_error);
+				else
+					assert(jsonParse!ItemResultEvent(row.translated).is_error);
+				cleanup ~= head.type;
+			}
+		};
+		void event(string type, string id, string data, bool ephemeral, string parent)
+		{
+			connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":`
+				~ `{"sessionId":"mode-switch","event":`
+				~ toJson(historyTestEvent(type, id, data, ephemeral, parent)) ~ `}}`);
+			drainNextTicksAndDueTimers();
+		}
+		auto submitted = new TestCopilotSubmissionOutcome(
+			session.sendMessage([ContentBlock("text", "Switch to plan")]));
+		connection.respond(connection.takeRequest("session.send"),
+			TestCopilotImageSession.response(`{"messageId":"prompt-message"}`));
+		drainNextTicksAndDueTimers();
+		event("user.message", "prompt",
+			`{"content":"Switch to plan","messageId":"prompt-message"}`, false, null);
+		assert(submitted.acceptedCount == 1);
+		event("assistant.turn_start", "start", `{"turnId":"0"}`, false, "prompt");
+		event("tool.execution_start", "tool",
+			`{"toolCallId":"switch","toolName":"cydo-SwitchMode","arguments":{"continuation":"plan"}}`,
+			false, "start");
+		session.interrupt();
+		auto request = connection.takeRequest("session.abort");
+		JsonRpcResponse reply;
+		reply.result = jsonParse!(typeof(reply.result))(`{"success":true}`);
+
+		void deliverAbort()
+		{
+			event("abort", "abort", `{"reason":"user_initiated"}`, false, "tool");
+			event("session.info", "cancelled",
+				`{"infoType":"cancellation","message":"Operation cancelled by user"}`, true, "abort");
+			event("pending_messages.modified", "abort-pending", "{}", true, "abort");
+		}
+
+		if (!lateAbort)
+			deliverAbort();
+		event("agent.interrupted", "interrupted",
+			`{"activity":"tool_call","turn":0,"toolCallIds":["switch"],"toolNames":["cydo-SwitchMode"]}`,
+			true, "abort");
+		event("assistant.turn_end", "end", `{"turnId":"0"}`, false, "abort");
+		event("session.background_tasks_changed", "background", "{}", true, "end");
+		if (!lateAbort)
+			connection.respond(request, reply);
+		event("pending_messages.modified", "pending", "{}", true, "end");
+		event("session.usage_checkpoint", "checkpoint", "{}", false, "end");
+		event("assistant.idle", "assistant-idle", `{"aborted":true}`, true, "checkpoint");
+		if (lateAbort)
+		{
+			deliverAbort();
+			connection.respond(request, reply);
+		}
+		event("session.idle", "session-idle", `{"aborted":true,"mode":"interactive"}`,
+			true, "checkpoint");
+
+		assert(reasons == [TurnEndReason.interrupted],
+			(lateAbort ? "Late abort" : "In-order abort")
+			~ ": expected one interrupted turn result, got " ~ toJson(reasons));
+		assert(cleanup == ["item/completed", "item/result"]);
+		assert(abandonments == 1 && !session.core.runOpen);
+		auto contextRequest = connection.takeRequest("session.metadata.contextInfo");
+		connection.respond(contextRequest, TestCopilotImageSession.response(`{"contextInfo":null}`));
+		drainNextTicksAndDueTimers();
+
+		event("session.idle", "duplicate-while-closed", "{}", true, "checkpoint");
+		assert(reasons == [TurnEndReason.interrupted]);
+		assert(abandonments == 1 && !session.core.runOpen);
+		assert(connection.contextInfoRequests.length == 0);
+
+		auto following = new TestCopilotSubmissionOutcome(
+			session.sendMessage([ContentBlock("text", "Continue")]));
+		connection.respond(connection.takeRequest("session.send"),
+			TestCopilotImageSession.response(`{"messageId":"following-message"}`));
+		drainNextTicksAndDueTimers();
+		event("user.message", "following-prompt",
+			`{"content":"Continue","messageId":"following-message"}`, false, "checkpoint");
+		assert(following.acceptedCount == 1);
+		event("assistant.turn_start", "following-start", `{"turnId":"1"}`, false, "following-prompt");
+
+		foreach (parent; ["checkpoint", "abort"])
+		{
+			event("session.idle", "stale-idle-" ~ parent, "{}", true, parent);
+			assert(reasons == [TurnEndReason.interrupted], "Unexpected turn result for idle naming " ~ parent);
+			assert(abandonments == 1 && session.core.runOpen);
+			assert(connection.contextInfoRequests.length == 0);
+		}
+		event("session.idle", "following-idle", "{}", true, "following-start");
+		assert(reasons == [TurnEndReason.interrupted, TurnEndReason.unspecified]);
+		assert(!session.core.runOpen);
+	}
+}
+
 @("Copilot reports an interrupted idle result only for the aborted turn")
 unittest
 {
@@ -6654,6 +6774,95 @@ unittest
 	idle("following-idle", "following-turn");
 	assert(reasons == [TurnEndReason.unspecified, TurnEndReason.interrupted,
 		TurnEndReason.unspecified, TurnEndReason.unspecified]);
+}
+
+@("Copilot keeps the causal tip when a durable ancestor arrives late")
+unittest
+{
+	auto checkpoint = historyTestEvent("session.usage_checkpoint", "checkpoint", "{}", false, "end");
+	auto events = [
+		historyTestEvent("user.message", "prompt", `{"content":"Switch to plan"}`),
+		historyTestEvent("assistant.turn_start", "start", `{"turnId":"0"}`, false, "prompt"),
+		historyTestEvent("tool.execution_start", "tool",
+			`{"toolCallId":"switch","toolName":"cydo-SwitchMode","arguments":{"continuation":"plan"}}`,
+			false, "start"),
+		historyTestEvent("assistant.turn_end", "end", `{"turnId":"0"}`, false, "abort"),
+		checkpoint,
+		historyTestEvent("abort", "abort", "{}", false, "tool"),
+	];
+	foreach (finish; [false, true])
+	{
+		auto core = CopilotHistoryCore(new CopilotAgentScopes);
+		core.systemKeyword = "SYSTEM";
+		foreach (event; events)
+			core.feed(event);
+
+		assert(core.lastDurableId == "checkpoint");
+		assert(core.ownsIdle(historyTestEvent("session.idle", "idle", "{}", true, "checkpoint")));
+		foreach (parent; ["abort", "end"])
+			assert(!core.ownsIdle(historyTestEvent("session.idle", "stale-idle-" ~ parent, "{}", true, parent)));
+
+		auto rows = finish ? core.finish() : core.interruptRun();
+		assert(rows.length == (finish ? 3 : 2));
+		auto completion = jsonParse!ItemCompletedEvent(rows[0].translated);
+		assert(completion.type == "item/completed" && completion.item_id == "switch" && completion.is_error);
+		auto result = jsonParse!ItemResultEvent(rows[1].translated);
+		assert(result.type == "item/result" && result.item_id == "switch" && result.is_error);
+		foreach (row; rows)
+			assert(row.raw == toJson(checkpoint));
+	}
+}
+
+@("Copilot reports a late abort only if the latest sub-turn has not superseded it")
+unittest
+{
+	foreach (newSubTurn; [false, true])
+	{
+		auto core = CopilotHistoryCore(new CopilotAgentScopes);
+		core.systemKeyword = "SYSTEM";
+		core.feed(historyTestEvent("user.message", "prompt", `{"content":"Prompt"}`));
+		core.feed(historyTestEvent("assistant.turn_start", "start", `{"turnId":"0"}`, false, "prompt"));
+		if (newSubTurn)
+			core.feed(historyTestEvent("assistant.turn_start", "start2", `{"turnId":"1"}`, false, "abort"));
+		else
+			core.feed(historyTestEvent("assistant.turn_end", "end", `{"turnId":"0"}`, false, "abort"));
+		core.feed(historyTestEvent("abort", "abort", "{}", false, "start"));
+		auto rows = core.endRun(historyTestEvent("session.idle", "idle", "{}", true,
+			newSubTurn ? "start2" : "end"));
+		assert(rows.length == 1);
+		auto result = jsonParse!TurnResultEvent(rows[0].translated);
+		assert(result.type == "turn/result");
+		assert(result.end_reason == (newSubTurn ? TurnEndReason.unspecified : TurnEndReason.interrupted));
+	}
+}
+
+@("Copilot keeps a newer sub-turn interrupted when a superseded abort arrives late")
+unittest
+{
+	auto prompt = historyTestEvent("user.message", "prompt", `{"content":"Prompt"}`);
+	auto start1 = historyTestEvent("assistant.turn_start", "start1", `{"turnId":"0"}`, false, "prompt");
+	auto abort1 = historyTestEvent("abort", "abort1", "{}", false, "start1");
+	auto end1 = historyTestEvent("assistant.turn_end", "end1", `{"turnId":"0"}`, false, "abort1");
+	auto checkpoint1 = historyTestEvent("session.usage_checkpoint", "checkpoint1", "{}", false, "end1");
+	auto start2 = historyTestEvent("assistant.turn_start", "start2", `{"turnId":"1"}`, false, "checkpoint1");
+	auto abort2 = historyTestEvent("abort", "abort2", "{}", false, "start2");
+	auto end2 = historyTestEvent("assistant.turn_end", "end2", `{"turnId":"1"}`, false, "abort2");
+	auto checkpoint2 = historyTestEvent("session.usage_checkpoint", "checkpoint2", "{}", false, "end2");
+	foreach (events; [
+		[prompt, start1, abort1, end1, checkpoint1, start2, abort2, end2, checkpoint2],
+		[prompt, start1, end1, checkpoint1, start2, abort2, end2, checkpoint2, abort1],
+	])
+	{
+		auto core = CopilotHistoryCore(new CopilotAgentScopes);
+		core.systemKeyword = "SYSTEM";
+		foreach (event; events)
+			core.feed(event);
+
+		auto rows = core.endRun(historyTestEvent("session.idle", "idle", "{}", true, "checkpoint2"));
+		assert(rows.length == 1);
+		auto result = jsonParse!TurnResultEvent(rows[0].translated);
+		assert(result.type == "turn/result" && result.end_reason == TurnEndReason.interrupted);
+	}
 }
 
 version (unittest) private SdkEvent historyTestAgentEvent(string agentId, string type, string id, string data = "{}")
