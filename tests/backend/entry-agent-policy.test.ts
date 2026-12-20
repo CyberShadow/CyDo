@@ -10,7 +10,7 @@ const options = { cydoConfig: entryAgentPolicyConfig };
 
 function requestDraft(
   client: HarnessClient,
-  entryPoint: string,
+  entryPoint: string | undefined,
   agentName?: string,
 ) {
   const correlation_id = crypto.randomUUID();
@@ -79,6 +79,17 @@ harnessTest(
     assert.equal(result.tid, -1);
     assert.equal(result.error_field, "agent");
     assert.match(result.error ?? "", new RegExp(entryAgentPolicyAlternate));
+  },
+);
+
+harnessTest(
+  "top-level task creation rejects missing entry point",
+  options,
+  async ({ client }) => {
+    const rejection = await requestDraft(client, undefined);
+    assert.equal(rejection.type, "task_write_result");
+    assert.equal(rejection.tid, -1);
+    assert.equal(rejection.error, "Top-level task creation requires an entry point");
   },
 );
 

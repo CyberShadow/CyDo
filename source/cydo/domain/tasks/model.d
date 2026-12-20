@@ -28,7 +28,7 @@ import cydo.agent.contract : HistoryAccess, HistoryReplay, TaskResource, Resourc
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : PermissionPromptPayload;
-import cydo.protocol : AskUserQuestionDraftAnswer, Base, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
+import cydo.protocol : AskUserQuestionDraftAnswer, Base, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : UserConsumption, EventFacts, EventKind, ReferenceIndex;
@@ -3375,13 +3375,6 @@ struct TaskData
 	bool titleGenDone; // automatic titling settled (generated, adopted, or overridden)
 	bool nativeTitlePending; // awaiting native title from a NativeTitleAgent session
 	Promise!string titleGenHandle;   // prevent GC while running
-	Promise!string suggestGenHandle; // prevent GC while running
-	void delegate(TaskData*) pendingSuggestionRun;
-	uint suggestGeneration;  // incremented each time generateSuggestions is called
-	string suggestionTraceId;
-	// Without a resubscription after undo, this stays owed until the next
-	// invalidation. The next history subscription creates the trace.
-	bool postUndoSuggestionOwed;
 	VisibleTurnAnchors visibleTurnAnchors;
 	CompactionReminder compactionReminder;
 
@@ -3865,18 +3858,6 @@ ItemStartedEvent buildSyntheticUserEvent(string text,
 	return ev;
 }
 
-unittest
-{
-	import cydo.foundation.json : toJson;
-	import std.json : parseJSON;
-
-	auto message = SuggestionTraceMessage("suggestion_trace", 7, "2026-11-28T12:00:00-7-1234abcd");
-	auto json = parseJSON(toJson(message));
-	assert(json["type"].str == "suggestion_trace");
-	assert(json["tid"].integer == 7);
-	assert(json["trace_id"].str == message.trace_id);
-}
-
 /// A tool call put to a person, waiting on their decision.
 struct PendingPermission
 {
@@ -4058,8 +4039,8 @@ package(cydo) RawTaskEnvelope parseRawTaskEnvelope(C)(scope C[] envelope)
 	return RawTaskEnvelope(view.tid, view.ts, view.isUnconfirmed, view.eventValue.json.idup);
 }
 
-/// Read an optional event from replay input, which may come from outside CyDo.
-string extractEventFromEnvelope(string envelope)
+/// Read an optional event from a replay fixture.
+version (unittest) package(cydo) string extractEventFromEnvelope(string envelope)
 {
 	@JSONPartial static struct Envelope { JSONFragment event; }
 	return jsonParse!Envelope(envelope).event.json.idup;

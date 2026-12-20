@@ -1677,8 +1677,6 @@ enum WsRequestType : string
 	set_archived = "set_archived",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	set_task_title = "set_task_title",
-	@WireSemantics("Records an accepted send against a dev-mode suggestion trace. note is the sent text. chip_text is the exact Markdown body, required and nonblank for click, fill and drag, and absent for typed.")
-	suggestion_outcome = "suggestion_outcome",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	@WireSemantics("An effectively paused task gets a task_write_result with error Task is paused when correlation_id is nonempty.")
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
@@ -1728,14 +1726,6 @@ enum DraftSaveTrigger
 	recovery,
 }
 
-enum SuggestionOutcomeAction : string
-{
-	click = "click",
-	fill = "fill",
-	drag = "drag",
-	typed = "typed",
-}
-
 enum KillScope : string
 {
 	task = "task",
@@ -1777,10 +1767,6 @@ struct WsMessage
 	@JSONOptional Nullable!ResumePoint resume;
 	@JSONOptional string correlation_id;
 	string tool_use_id;
-	string trace_id;
-	@JSONOptional Nullable!string chip_text;
-	@JSONOptional Nullable!SuggestionOutcomeAction action;
-	string note;
 	@JSONOptional @TSType("DraftSaveTrigger") JSONFragment trigger;
 	@JSONOptional Nullable!TaskOverrides selection_overrides;
 	@JSONOptional string instructions;
@@ -2323,14 +2309,6 @@ struct TitleUpdateMessage
 	string title;
 }
 
-@WireSemantics("Dev-mode trace ID emitted when the input files are ready, before the one-shot starts. The current trace ID is included in task_state on history subscription.")
-struct SuggestionTraceMessage
-{
-	string type = "suggestion_trace";
-	int tid;
-	string trace_id;
-}
-
 struct HistoryOperationsMessage
 {
 	string type = "history_operations";
@@ -2564,8 +2542,7 @@ struct PermissionPromptClearedMessage
 }
 
 @WireSemantics(`After the sequenced history rows and before task_history_end, task_state
-sets the current prompts, session status, working status, history operations
-and suggestion trace ID.
+sets the current prompts, session status, working status and history operations.
 Each field is present. Null clears the corresponding state.`)
 struct TaskStateMessage
 {
@@ -2583,7 +2560,6 @@ of transient session status. Null uses the permission mode from session/init.`)
 is empty. Standalone agent_dialog frames carry subsequent live changes.`)
 	Nullable!AgentDialogPayload agent_dialog;
 	Nullable!HistoryOperations history_operations;
-	Nullable!string suggestion_trace_id;
 }
 
 enum HistoryOperationMechanism

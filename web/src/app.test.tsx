@@ -320,7 +320,6 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         getByTid: state.getByTid,
         refreshWorkspaces: vi.fn(),
         scanState: "idle",
-        sendSuggestionOutcome: vi.fn(),
         recallOutboxItem: vi.fn(),
       } satisfies ReturnType<typeof actual.useTaskManager>;
     },

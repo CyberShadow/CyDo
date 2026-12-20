@@ -393,7 +393,6 @@ function AppContent() {
     sendPermissionPromptResponse,
     sendPermissionPromptCancelTimeout,
     editMessage,
-    sendSuggestionOutcome,
     editRawEvent,
     draftRoute,
     draftComposer,
@@ -1041,7 +1040,6 @@ function AppContent() {
                             sendPermissionPromptCancelTimeout
                           }
                           onEditMessage={editMessage}
-                          onSuggestionOutcome={sendSuggestionOutcome}
                           onEditRawEvent={editRawEvent}
                         />
                       );

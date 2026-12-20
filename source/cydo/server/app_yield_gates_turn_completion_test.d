@@ -2397,7 +2397,6 @@ unittest
 				app.clientHub.subscribe(ws, tid, ops, generation),
 			historyOperations: (int, Agent) => HistoryOperations.init,
 			taskState: (int tid) => TaskStateMessage(tid: tid),
-			onHistorySubscribed: (int) {},
 			broadcastHistoryOperations: (int) {
 				assert(0, "Continuing resource requests skip the whole-session replay tail");
 			},
@@ -3064,7 +3063,6 @@ unittest
 		historyOperations: (int, Agent) => HistoryOperations.init,
 		taskState: (int tid) => TaskStateMessage(tid: tid),
 		subscribe: (Client, int, Nullable!HistoryOperations, ulong generation) {},
-		onHistorySubscribed: (int) {},
 	));
 	pipeline.handleRequestHistory(fixture.socket.client, tid,
 		resolvePreview: (ref TaskData) => Nullable!HistoryAccess(access));
@@ -3569,7 +3567,6 @@ unittest
 		injectAgentNameIntoSessionInit: &app.injectAgentNameIntoSessionInit,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		historyOperations: (int, Agent) => HistoryOperations.init,
-		onHistorySubscribed: (int) {},
 		broadcastHistoryOperations: (int) {},
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
@@ -4145,7 +4142,6 @@ unittest
 			app.clientHub.subscribe(ws, tid, ops, generation),
 		historyOperations: (int, Agent) => HistoryOperations.init,
 		taskState: (int tid) => TaskStateMessage(tid: tid),
-		onHistorySubscribed: (int) {},
 		broadcastHistoryOperations: (int) {},
 		resourceFeedActivity: &app.recordResourceFeedActivity,
 	));

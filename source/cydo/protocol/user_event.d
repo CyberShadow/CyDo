@@ -64,6 +64,44 @@ package(cydo) string messageText(P)(const ref P event)
 	return "";
 }
 
+@("Message text decodes fields in priority order and preserves legacy fallbacks")
+unittest
+{
+	import std.exception : assertThrown;
+
+	@JSONPartial static struct Probe
+	{
+		mixin MessageTextFields;
+	}
+	foreach (event, expected; [
+		`{"text":"top","result":"later"}`: "top",
+		`{"text":"","result":"result"}`: "result",
+		`{"content":"delta","delta_type":"text_delta"}`: "delta",
+		`{"message":{"content":"wrapped"}}`: "wrapped",
+		`{"params":{"item":{"text":"item"}}}`: "item",
+		`{"content":[{"type":"text","text":"flat"}]}`: "flat",
+		`{"message":{"content":[{"type":"text","text":"wrapped blocks"}]}}`: "wrapped blocks",
+		(`{"content":[{"type":"text","text":"first "},{"type":"image","source":{"type":"base64"}},`
+			~ `{"type":"text"},{"type":"text","text":null},{"type":"thinking","text":"ignore"},`
+			~ `{"type":"text","text":"second","metadata":{"key":"value"}}]}`): "first second",
+		`{}`: "",
+		`{"pending":true,"text":"ignore","content":[{"type":"text","text":"blocks"}]}`: "blocks",
+		`{"content":"thought","delta_type":"thinking_delta"}`: "",
+	])
+	{
+		auto probe = jsonParse!Probe(event);
+		assert(messageText(probe) == expected, event);
+	}
+	foreach (event; [
+		`{"content":[[],{"type":"text","text":"ignore"}],"message":{"content":[{"type":"text","text":"fallback"}]}}`,
+		`{"message":{"content":[{"type":"text","text":{}}]}}`,
+	])
+	{
+		auto probe = jsonParse!Probe(event);
+		assertThrown(messageText(probe), event);
+	}
+}
+
 @JSONPartial package(cydo) struct UserEventInput
 {
 	string type, item_type;

@@ -15,7 +15,6 @@ const because =
 
 const traceConfig = `default_agent: agy
 log_level: trace
-suggestions: false
 workspaces:
   local:
     root: /tmp/cydo-test-workspace

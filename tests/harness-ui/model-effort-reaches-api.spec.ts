@@ -15,15 +15,12 @@ import {
 // flag. `output_config.effort` defaults to "high" when `--effort` is absent,
 // so this spec configures claude's `large` alias to a non-default value
 // ("low") — asserting the default "high" would pass even if `--effort` were
-// never appended to argv. CyDo's title- and suggestion-generation one-shots
-// (both on the unconfigured `small` model class) also echo the probe text,
-// so a substring match alone would pick up whichever of the three requests
-// happens to land first. Both drivers prefix the session turn's own request
-// with CyDo's "Session start: agentic" system message (see
-// `known_messages.d`, `KnownSystemMessageKind.sessionStart`), which the
-// one-shots never carry — the record predicate below matches on that prefix
-// to positively identify the session turn instead of excluding confounders
-// one at a time.
+// never appended to argv. CyDo's title request on the unconfigured `small`
+// model class also quotes the probe text, so a substring match alone would
+// pick up whichever request lands first. Both drivers prefix the session
+// turn's request with CyDo's "Session start: agentic" system message (see
+// `known_messages.d`, `KnownSystemMessageKind.sessionStart`). The predicate
+// matches that prefix to identify the session turn.
 type AnthropicCaptureRecord = {
   path: string;
   model: string;

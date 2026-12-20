@@ -60,15 +60,13 @@ unittest
 	assert(jsonParse!TurnResultEvent(loaded.events[1].translated).type == "turn/result");
 }
 
-@("Copilot classifies correction provenance consistently in live output and replay")
+@("Copilot preserves correction metadata and history boundaries in live output and replay")
 unittest
 {
 	import cydo.foundation.json : JSONPartial;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind, systemMessageSubject, wrapKnownSystemMessage;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	import cydo.protocol : TranslatedEvent, translatedEventHead;
-	import cydo.workflow.history.user_message_origin :
-		UserMessageOrigin, UserMessageOriginHead, classifyUserMessageOrigin;
 	import cydo.workflow.system_message_normalizer :
 		SystemMessageNormalizer, SystemMessageNormalizerHost;
 
@@ -92,7 +90,7 @@ unittest
 				rows ~= event;
 		};
 
-		void check(string id, string data, UserMessageOrigin.Kind expected)
+		void check(string id, string data, bool human)
 		{
 			auto journal = `{"type":"user.message","id":` ~ toJson(id) ~ `,"data":` ~ data ~ "}";
 			auto recorded = replay.translateHistoryLine(journal, 1);
@@ -101,25 +99,18 @@ unittest
 				assert(jsonParse!TurnResultEvent(recorded[0].translated).type == "turn/result");
 			foreach (row; [rows[$ - 1], recorded[$ - 1]])
 			{
-				auto head = jsonParse!UserMessageOriginHead(row.translated);
+				auto head = translatedEventHead(row.translated);
 				assert(head.uuid == id);
-				auto origin = classifyUserMessageOrigin(head, keywords[1]);
-				assert(origin.kind == expected);
-				if (expected == UserMessageOrigin.Kind.cydoSystem)
-					assert(origin.systemKind == kind);
 				auto normalized = normalizer.normalizeKnownSystemMessageMeta(row.translated);
 				assert(normalized == row.translated);
-				auto wireHead = jsonParse!UserMessageOriginHead(normalized);
-				assert(classifyUserMessageOrigin(wireHead, keywords[1]).kind == expected);
-				if (expected == UserMessageOrigin.Kind.cydoSystem)
+				if (!human)
 				{
 					@JSONPartial static struct Meta { string label; }
-					assert(jsonParse!(Meta[])(wireHead.meta.json)[0].label == systemMessageSubject(kind));
+					assert(jsonParse!(Meta[])(head.meta.json)[0].label == systemMessageSubject(kind));
 				}
 				else
-					assert(wireHead.meta.json is null);
+					assert(head.meta.json is null);
 			}
-			auto human = expected == UserMessageOrigin.Kind.human;
 			foreach (row; [rows[$ - 1], recorded[$ - 1]])
 				assert((jsonParse!ItemStartedEvent(row.translated).history_boundary.anchor == id) == human);
 		}
@@ -127,7 +118,7 @@ unittest
 		test.echo("legacy");
 		test.connection.respond(test.request, test.success());
 		drainNextTicksAndDueTimers();
-		check("legacy", `{"content":"prompt"}`, UserMessageOrigin.Kind.human);
+		check("legacy", `{"content":"prompt"}`, true);
 		test.idle();
 		drainNextTicksAndDueTimers();
 
@@ -139,7 +130,7 @@ unittest
 		ordinaryReply.result = jsonParse!(typeof(ordinaryReply.result))(`{"messageId":"native-prompt"}`);
 		test.connection.respond(send, ordinaryReply);
 		drainNextTicksAndDueTimers();
-		check("ordinary", ordinary, UserMessageOrigin.Kind.human);
+		check("ordinary", ordinary, true);
 		test.idle();
 		drainNextTicksAndDueTimers();
 
@@ -151,7 +142,7 @@ unittest
 		reply.result = jsonParse!(typeof(reply.result))("null");
 		test.connection.respond(importRequest, reply);
 		drainNextTicksAndDueTimers();
-		check("correction", correction, UserMessageOrigin.Kind.cydoSystem);
+		check("correction", correction, false);
 		assert(rows.length == 3);
 	}
 }
@@ -161,12 +152,9 @@ unittest
 {
 	import cydo.foundation.json : toJson;
 	import cydo.foundation.system.framing : wrapSystemMessage;
-	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
-	import cydo.workflow.history.user_message_origin :
-		UserMessageOrigin, UserMessageOriginHead, classifyUserMessageOrigin;
 	import cydo.workflow.system_message_normalizer :
 		SystemMessageNormalizer, SystemMessageNormalizerHost;
-	import cydo.protocol : ContentBlock;
+	import cydo.protocol : ContentBlock, translatedEventHead;
 
 	enum keyword = "VERIFY";
 	auto user = toJson(ItemStartedEvent(item_id: "prompt", item_type: "user_message",
@@ -175,9 +163,5 @@ unittest
 		SystemMessageNormalizerHost(systemKeyword: () => keyword));
 	auto normalized = normalizer.normalizeKnownSystemMessageMeta(user);
 	assert(normalized == user);
-	auto head = jsonParse!UserMessageOriginHead(normalized);
-	assert(head.meta.json is null);
-	auto origin = classifyUserMessageOrigin(head, keyword);
-	assert(origin.kind == UserMessageOrigin.Kind.cydoSystem);
-	assert(origin.systemKind == KnownSystemMessageKind.approveRetry && !origin.hasEvidence);
+	assert(translatedEventHead(normalized).meta.json is null);
 }

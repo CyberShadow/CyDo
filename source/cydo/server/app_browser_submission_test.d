@@ -821,7 +821,6 @@ unittest
 		if (mode == 0)
 		{
 			fixture.configureInitialSubmission(projectScratch.path);
-			app.runtimeState.testConfig.suggestions = false;
 			app.workflowTools.onTaskTurnCompletedAlive(tid);
 			drainNextTicks();
 			assert(td.needsAttention && td.notificationBody == "Awaiting input");
@@ -1880,8 +1879,6 @@ unittest
 			auto task = lookupTid in app.tasks;
 			return task is null ? null : task;
 		},
-		suggestionsEnabled: () => app.config.suggestions,
-		devMode: () => app.config.dev_mode,
 	));
 	auto session = new GatedSubmissionSession;
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
@@ -2288,10 +2285,6 @@ unittest
 	td.draft = "saved retry draft";
 	td.draftRev = td.draftRev + 1;
 	fixture.app.persistence.writeDraft(fixture.tid, td.draft);
-	td.suggestionTraceId = "pending-trace";
-	auto suggestionHandle = new Promise!string;
-	td.suggestGenHandle = suggestionHandle;
-	td.suggestGeneration = 41;
 	Persistence.TaskRow readPersistedTask()
 	{
 		foreach (row; fixture.app.persistence.loadTasks())
@@ -2315,8 +2308,6 @@ unittest
 		&& td.pendingSubmissions.length == 0);
 	assert(fixture.submissionMessages.length == 0
 		&& fixture.titlePromptReads == 0);
-	assert(td.suggestionTraceId == "pending-trace"
-		&& td.suggestGenHandle is suggestionHandle && td.suggestGeneration == 41);
 	assert(readPersistedTask().draft == "saved retry draft");
 
 	fixture.publicationOrder = null;
@@ -2329,8 +2320,6 @@ unittest
 	assert(td.draft == "first browser message\n\nsaved retry draft" && readPersistedTask().draft == td.draft);
 	assert(td.sending.isNull && td.nativeSubmissionCount == 0 && !td.turns.busy);
 	assert(fixture.titlePromptReads == 0);
-	assert(td.suggestionTraceId == "pending-trace"
-		&& td.suggestGenHandle is suggestionHandle && td.suggestGeneration == 41);
 	auto returns = testOutboxReturns(fixture.socket.sent);
 	assert(returns.length == 1 && returns[0].reason == "first submission rejected");
 
@@ -2354,8 +2343,6 @@ unittest
 
 	assert(td.nativeSubmissionCount == 0);
 	assert(fixture.titlePromptReads == 1);
-	assert(td.suggestionTraceId.length == 0 && td.suggestGenHandle is suggestionHandle
-		&& td.suggestGeneration == 42);
 	assert(readPersistedTask().draft.length == 0);
 	assert(td.sending.isNull && fixture.submissionMessages.length == 1);
 

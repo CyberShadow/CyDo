@@ -126,7 +126,6 @@ const snapshot = {
   tid,
   session_status: null,
   session_status_ts: null,
-  suggestion_trace_id: null,
   permission_mode: null,
   turn_working_ts: null,
   ask_user_question: null,

@@ -563,7 +563,7 @@ function liveClaudePid(backendPid: number): number {
         .split("\0")
         .includes("--input-format");
     } catch (error) {
-      // A one-shot title or suggestion process can exit during the scan.
+      // A one-shot title process can exit during the scan.
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ESRCH") return false;
       throw error;

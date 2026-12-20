@@ -148,7 +148,6 @@ cydo.workflow.batch.registry
 cydo.workflow.discovery.scanner
 cydo.workflow.discovery.service
 cydo.workflow.exporter.html
-cydo.workflow.history.abbrev
 cydo.workflow.history.jsonl_edit
 cydo.workflow.history.jsonl_store
 cydo.workflow.history.jsonl_tracker
@@ -157,7 +156,6 @@ cydo.workflow.history.native_history
 cydo.workflow.history.operations
 cydo.workflow.history.outline
 cydo.workflow.history.pipeline
-cydo.workflow.history.user_message_origin
 cydo.workflow.history.window
 cydo.workflow.mailbox
 cydo.workflow.questions.router
@@ -167,7 +165,6 @@ cydo.workflow.sessions.disk_usage
 cydo.workflow.sessions.shared_tmp_runs
 cydo.workflow.system_message_normalizer
 cydo.workflow.tasks.derived_text
-cydo.workflow.tasks.suggestions
 cydo.workflow.tools.agent_dialogs
 cydo.workflow.tools.live_calls
 cydo.workflow.usage.service

@@ -16,7 +16,7 @@ import cydo.foundation.client : Client;
 import ae.sys.data : Data, setGCThreshold;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
@@ -42,7 +42,6 @@ import cydo.web.snapshots : buildAgentsList, buildNoticesList,
 	buildTaskTypesListForProject, buildWorkspacesList;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost;
-import cydo.workflow.tasks.suggestions : buildSuggestionPrompt, suggestionTemplatePath, suggestionModelClass;
 import cydo.workflow.history.jsonl_edit : replaceUserMessageContent;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.questions.router : makeQuestionMessage;
@@ -55,16 +54,16 @@ import cydo.web.transport : McpCallbacks, RawSourceLookupResult, RawSourceLookup
 import cydo.domain.usage.tracker : AgentUsageTracker;
 import cydo.mcp.tool_descriptions : checkConfiguredToolDescriptions, mcpToolDescriptionMaxChars;
 
-import cydo.agent.resolver : checkedAgentExecutable, createConfiguredAgent, agentMembers, viewAgentName;
+import cydo.agent.resolver : agentMembers;
 import cydo.agent.contract : Agent;
 import cydo.protocol : BatchResultEnvelope, ContentBlock,
 	ItemStartedEvent, SessionRateLimitEvent, TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
 	UnconfirmedUserEventEnvelope, extractContentText, AskQuestion, TypeInfoEntry;
 import cydo.agent.session : AgentSession;
 import cydo.agent.terminal : TerminalProcess;
-import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, SandboxConfig, WorkspaceConfig;
+import cydo.runtime.config : CydoConfig;
 import cydo.domain.storage.persistence : Durability, Persistence, openDatabase;
-import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, selectRuntimeDirBase;
+import cydo.runtime.launch.sandbox : selectRuntimeDirBase;
 import cydo.domain.task_types.definition : TaskTypeConfig, TaskTypeDef, ContinuationDef,
 	OutputType, WorktreeMode, byName, isInteractive, loadTaskTypes,
 	renderPrompt, renderContinuationPrompt, substituteVars,
@@ -78,7 +77,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSyst
 	taskPromptSubject, tryKnownSystemMessageMatch, wrapKnownSystemMessage;
 import cydo.domain.tasks.model;
 import cydo.workflow.workspace.worktree;
-import cydo.server.app : App, initLogger, applyConfiguredLogLevel;
+import cydo.server.app : App, initLogger;
 import cydo.server.config_resolution : loadRuntimeConfig;
 
 private Durability databaseDurability()
@@ -99,67 +98,6 @@ private string resolveTaskTypesPath()
 		return "defs/task-types.yaml";
 	}
 	return buildPath(dir, "defs/task-types.yaml");
-}
-
-@JSONPartial
-private struct ReplayMeta
-{
-	@JSONOptional string agentName;
-	@JSONOptional string agentType;
-	@JSONOptional string projectPath;
-}
-
-@("Suggestion replay splits CR-separated context and counts physical rows")
-unittest
-{
-	import std.algorithm : canFind;
-	import std.exception : collectException;
-
-	string render(string context)
-	{
-		import std.string : splitLines;
-		return buildSuggestionPrompt(context.splitLines(), "{{conversation}}", "context.jsonl").prompt;
-	}
-
-	enum first = `{"event":{"type":"item/started","item_type":"user_message","text":"First prompt"}}`;
-	enum second = `{"event":{"type":"item/started","item_type":"user_message","text":"Second prompt"}}`;
-	auto history = render(first ~ "\r" ~ second);
-	assert(history.canFind("First prompt") && history.canFind("Second prompt"), history);
-	auto error = collectException(render(first ~ "\r\r" ~ second ~ "\r{"));
-	assert(error && error.msg.canFind("context.jsonl:4:"), error ? error.msg : "expected a parse error");
-}
-
-private string replayConfiguredAgentName(ReplayMeta meta, ref CydoConfig config)
-{
-	if (meta.agentName.length > 0)
-		return meta.agentName;
-	if (meta.agentType.length > 0)
-		return meta.agentType;
-	return viewAgentName(config, config.default_agent);
-}
-
-unittest
-{
-	import configy.attributes : SetInfo;
-
-	CydoConfig config;
-	config.default_agent = "codex";
-	AgentConfig codex;
-	codex.driver = SetInfo!AgentDriver(AgentDriver.codex, true);
-	config.agents["codex"] = codex;
-	AgentConfig workClaude;
-	workClaude.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
-	config.agents["work-claude"] = workClaude;
-
-	assert(replayConfiguredAgentName(ReplayMeta(agentName: "work-claude"), config)
-		== "work-claude");
-	assert(replayConfiguredAgentName(ReplayMeta(agentType: "work-claude"), config)
-		== "work-claude");
-	assert(replayConfiguredAgentName(ReplayMeta.init, config) == "codex");
-
-	auto agent = createConfiguredAgent(config,
-		replayConfiguredAgentName(ReplayMeta(agentType: "work-claude"), config));
-	assert(agent.driver == AgentDriver.claude);
 }
 
 // Keep project route encoding in sync with web/src/routing.ts.
@@ -189,29 +127,6 @@ unittest
 	assert(openRoutePath("w", "plain/child") == "/w/plain:child");
 	assert(openRoutePath("w:/#", "a?/100% ") == "/w%3A%2F%23/a%3F:100%25%20");
 	assert(openRoutePath(null, "/tmp/hash #") == "/-/:tmp:hash%20%23");
-}
-
-@("Suggestion replay uses the first pool member only for the default fallback")
-unittest
-{
-	import configy.attributes : SetInfo;
-	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
-	import cydo.protocol : PoolStrategy;
-
-	CydoConfig config;
-	AgentConfig claude;
-	claude.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
-	config.agents["first"] = claude;
-	config.agents["second"] = claude;
-	config.agents.pools["shared"] = AgentPoolConfig(null,
-		PoolSpec(["first", "second"], PoolStrategy.round_robin));
-	config.default_agent = "shared";
-
-	auto fallback = replayConfiguredAgentName(ReplayMeta.init, config);
-	assert(fallback == "first");
-	assert(createConfiguredAgent(config, fallback).driver == AgentDriver.claude);
-	assert(replayConfiguredAgentName(ReplayMeta(agentName: "second"), config) == "second");
-	assert(replayConfiguredAgentName(ReplayMeta(agentType: "second"), config) == "second");
 }
 
 @(`CyDo backend and tooling.`)
@@ -649,122 +564,6 @@ static:
 		}
 		else
 			browse(url);
-	}
-
-	@(`Replay suggestion generation from a debug dump directory.`)
-	void replaySuggestions(
-		Parameter!(string, "Path to suggestion debug dump directory.") dumpDir,
-	)
-	{
-		initializeProcessSignals();
-
-		import std.file : exists, readText;
-		import std.path : buildPath;
-		import cydo.foundation.json : jsonParse;
-		import cydo.agent.contract : Agent;
-		import std.string : splitLines;
-		import cydo.runtime.launch.sandbox : prepareProcessLaunch;
-		import cydo.runtime.launch.types : AgentScopeHost, ProcessLaunch;
-		import cydo.runtime.config : agentLimitsConfigured;
-		import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, resolveNativeHistoryContext;
-
-		initLogger();
-		auto configDir = resolveConfigDir();
-		auto config = loadRuntimeConfig(configDir);
-		applyConfiguredLogLevel(config.log_level);
-
-		if (agentLimitsConfigured(config))
-			infof("Agent limits are not applied to agents launched by `cydo %s`", "replay-suggestions");
-
-		// Verify required files exist
-		auto metaPath = buildPath(dumpDir, "meta.json");
-		auto contextPath = buildPath(dumpDir, "context.jsonl");
-		if (!exists(metaPath))
-		{
-			stderr.writeln("Error: meta.json not found in ", dumpDir);
-			import core.stdc.stdlib : exit;
-			exit(1);
-		}
-		if (!exists(contextPath))
-		{
-			stderr.writeln("Error: context.jsonl not found in ", dumpDir);
-			import core.stdc.stdlib : exit;
-			exit(1);
-		}
-
-		// Parse meta.json
-		auto meta = jsonParse!ReplayMeta(readText(metaPath));
-
-		import std.path : dirName;
-		import cydo.domain.task_types.catalog : discoverTaskTypeLayers;
-		import cydo.domain.task_types.definition : promptTemplateSource;
-		auto taskTypesPath = resolveTaskTypesPath();
-		auto layers = discoverTaskTypeLayers(configDir, dirName(taskTypesPath), taskTypesPath, meta.projectPath);
-		auto templateText = promptTemplateSource(layers.promptDirs, suggestionTemplatePath);
-		if (templateText is null)
-		{
-			stderr.writeln("Error: prompt file not found: ", suggestionTemplatePath);
-			import core.stdc.stdlib : exit;
-			exit(1);
-		}
-		auto built = buildSuggestionPrompt(readText(contextPath).splitLines(), templateText, contextPath);
-		stderr.writeln("=== Abbreviated Context ===");
-		stderr.writeln(built.history);
-		stderr.writeln("===========================");
-
-		auto selectedAgentName = replayConfiguredAgentName(meta, config);
-		Agent agent;
-		ProcessLaunch launch;
-		try
-		{
-			agent = createConfiguredAgent(config, selectedAgentName);
-			auto context = ConfiguredNativeHistoryContext(selectedAgentName, "", "", false);
-			auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
-			auto resolved = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init, runtimeBase);
-			launch = prepareProcessLaunch(resolved.sandbox, resolved.rule,
-				resolved.profile, "", checkedAgentExecutable(agent, resolved.sandbox));
-		}
-		catch (Exception e)
-		{
-			stderr.writeln("Error: ", e.msg);
-			import core.stdc.stdlib : exit;
-			exit(1);
-		}
-
-		// Run the one-shot and print result to stdout
-		bool failed;
-		try
-		{
-			// A concurrently running daemon owns its own app-server.
-			// This is equivalent to running codex by hand.
-			auto handle = agent.completeOneShot(built.prompt, suggestionModelClass, launch, "");
-			handle.then((string result) {
-				import std.stdio : writeln;
-				if (result.length == 0)
-					stderr.writeln("Warning: got empty response from agent");
-				writeln(result);
-			}).except((Exception e) {
-				stderr.writeln("Error: ", e.msg);
-				failed = true;
-			}).finish({
-				cleanup(launch.sandbox);
-			}).ignoreResult();
-		}
-		catch (Exception e)
-		{
-			cleanup(launch.sandbox);
-			stderr.writeln("Error: ", e.msg);
-			import core.stdc.stdlib : exit;
-			exit(1);
-		}
-
-		socketManager.loop();
-
-		if (failed)
-		{
-			import core.stdc.stdlib : exit;
-			exit(1);
-		}
 	}
 
 	@(`Export tasks as a self-contained HTML file.`)

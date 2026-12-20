@@ -98,7 +98,6 @@ export const taskStateFieldClasses = {
   lastActive: "catalog",
   undoPending: "connection",
   undoResult: "connection",
-  suggestionTraceId: "snapshot",
   serverDraft: "catalog",
   draftRev: "catalog",
   outbox: "catalog",

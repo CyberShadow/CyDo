@@ -407,7 +407,7 @@ test.describe("Copilot busy undo", () => {
       .poll(() => /\[copilot\] > .*"method":"sessions\.fork"/.test(readBackendLog(backendLog)))
       .toBe(true);
     const lines = readBackendLog(backendLog).split("\n");
-    // This task launches the first Copilot process, before any title or suggestion session.
+    // This task launches the first Copilot process, before any title session.
     const sourcePid = lines
       .map((line) => /agent process spawned: copilot pid (\d+)$/.exec(line)?.[1])
       .find((pid) => pid !== undefined);

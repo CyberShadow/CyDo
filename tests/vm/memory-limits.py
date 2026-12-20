@@ -191,16 +191,13 @@ with subtest("session and one-shot scopes"):
     holder = scope_holder(members)
     assert members[holder]["exe"] == "cydo"
     assert members[holder]["ppid"] == int(service_pid())
-    one_shot_scopes = set()
-    for prompt in ("Generate a concise title", "[SUGGESTION MODE:"):
-        one_shot_scope = one_shot_scope_for_prompt(prompt, service_unit, after, slice_name)
-        assert re.fullmatch(r"run-[^/]+\.scope", one_shot_scope), one_shot_scope
-        assert one_shot_scope != scope and one_shot_scope not in one_shot_scopes, one_shot_scope
-        one_shot_scopes.add(one_shot_scope)
-        wait_scope_collected(one_shot_scope)
-        assert_scope_cgroup_released(f"{slice_group}/{one_shot_scope}")
-        holder_pattern = rf"scope holder pid .*/{re.escape(one_shot_scope)} "
-        assert not journal_has(holder_pattern, service_unit, after), one_shot_scope
+    one_shot_scope = one_shot_scope_for_prompt("Generate a concise title", service_unit, after, slice_name)
+    assert re.fullmatch(r"run-[^/]+\.scope", one_shot_scope), one_shot_scope
+    assert one_shot_scope != scope, one_shot_scope
+    wait_scope_collected(one_shot_scope)
+    assert_scope_cgroup_released(f"{slice_group}/{one_shot_scope}")
+    holder_pattern = rf"scope holder pid .*/{re.escape(one_shot_scope)} "
+    assert not journal_has(holder_pattern, service_unit, after), one_shot_scope
     populated = populated_scopes(slice_group)
     assert populated == [scope], populated
 

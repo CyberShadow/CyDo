@@ -273,14 +273,13 @@ harnessTest(
   },
 );
 
-// Codex suggestions can share the active app-server and quote prior fixture prompts.
+// Only Codex pushes usage from these response headers.
 harnessTest(
-  "Codex suggestions do not replay usage headers from earlier turns",
+  "Codex updates the weekly usage after a follow-up turn without polling",
   {
     ...chatgpt,
     because: "Checks account-wide rate-limit pushes from Codex's shared app-server",
-    cydoConfig: `log_level: trace\n${codexConfig("never")}`,
-    backendLogPath: backendLog,
+    cydoConfig: codexConfig("never"),
   },
   async ({ client, agentType, backend }) => {
     writeCodexChatgptProfile(backend.env.CODEX_HOME!);
@@ -297,26 +296,7 @@ harnessTest(
     const prompt = "usage headers fixture 5h";
     await sendTurn(client, tid, prompt);
 
-    await client.waitFor("suggestion one-shot completion", () => {
-      const trace = readBackendLog(backendLog);
-      for (const [, payload] of trace.matchAll(/\[codex\] > (\{[^\n]*\})$/gm)) {
-        const rpc = JSON.parse(payload!);
-        if (
-          rpc.method === "turn/start" &&
-          rpc.params.input.some(
-            ({ text }: { text?: string }) =>
-              text?.startsWith("[SUGGESTION MODE:") &&
-              text.includes("usage headers fixture codex-week") &&
-              text.includes(prompt),
-          )
-        ) {
-          return trace.includes(
-            `"method":"thread/closed","params":{"threadId":"${rpc.params.threadId}"`,
-          );
-        }
-      }
-      return false;
-    });
+    await usageUpdate(client, agent, since);
     const usage = client.frames.slice(since).flatMap((frame) =>
       "type" in frame && frame.type === "agent_usage" && frame.agent === agent
         ? rowValues(frame)

@@ -200,32 +200,8 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
     };
   }
 
-  // Suggestion generation — must be checked before other patterns
-  // because the prompt contains abbreviated history that may match them.
-  // Uses includes() because Copilot prepends <current_datetime>...</current_datetime>
-  // before the actual content, so startsWith() would fail.
-  if (userText.includes("[SUGGESTION MODE:")) {
-    if (process.env.MOCK_SUGGESTIONS) {
-      return { type: "text", text: process.env.MOCK_SUGGESTIONS };
-    }
-    // Extract the [Session: ...] header so tests can assert on its content.
-    const headerMatch = userText.match(/\[Session: [^\]]*\]/);
-    const header = headerMatch ? headerMatch[0] : "no session header";
-    // Extract the conversation body (everything after "Conversation:\n")
-    // so tests can assert on assistant entries (A: ...) too.
-    const convStart = userText.indexOf("Conversation:\n");
-    const convBody =
-      convStart >= 0
-        ? userText.slice(convStart + "Conversation:\n".length).trim()
-        : "";
-    return {
-      type: "text",
-      text: JSON.stringify(["run the tests", header, convBody]),
-    };
-  }
-
   // Title generation subprocess — extract a recognizable title from the prompt.
-  // Uses includes() for the same reason as SUGGESTION MODE above.
+  // Copilot can prepend a current_datetime tag before the prompt.
   if (userText.includes("Generate a concise title")) {
     if (userText.includes("title-switch-overlap-fixture")) {
       return { type: "held_title", text: "Overlapping Title Survived" };
@@ -355,7 +331,7 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
   }
 
   // Backend restart nudge and other system injections — acknowledge with Done.
-  // Uses includes() for the same reason as SUGGESTION MODE above.
+  // Copilot can prepend a current_datetime tag before the prompt.
   // When MOCK_STALL_SYSTEM is set, stall instead (for screenshot chain tasks).
   if (userText.includes("[SYSTEM:")) {
     if (process.env.MOCK_STALL_SYSTEM) return { type: "stall" };

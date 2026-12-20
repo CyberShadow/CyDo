@@ -98,7 +98,7 @@ import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, re
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : CydoMeta, TaskStateMessage;
 import cydo.protocol : KillScope;
-import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, GitCommitSubjectsRequest, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, ImportUnavailableReason;
+import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, GitCommitSubjectsRequest, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, ImportUnavailableReason;
 import cydo.server.attention_feed : publishTaskAttention;
 import cydo.protocol : ProjectInfo, RawHistorySource, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -130,7 +130,6 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity;
 import cydo.agent.queue_operation : isQueueOperationType;
-import cydo.domain.tasks.audience : TaskAudience, taskAudience;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange;
 import cydo.workflow.history.jsonl_store : HistoryForkDestination, findNextUserUuid;
@@ -411,7 +410,6 @@ class App
 			isArchiveTransitioning: &isArchiveTransitioning,
 			reopensForUser: &reopensForUser,
 			transitionTaskFrom: &transitionTask,
-			generateSuggestions: (tid) { derivedTextJobs.generateSuggestions(tid); },
 			pumpWorkflow: (tid) { workflowTools.pump(tid); },
 			taskCanStop: (ref TaskData task) => currentTaskCapabilities(task).stop,
 			finishTaskWrite: (ws, json, error) => clientHub.finishTaskWrite(ws, json, error, asynchronous: true),
@@ -643,7 +641,6 @@ class App
 			liveToolCalls: liveToolCalls,
 			taskAgent: tid => taskAgent(tid),
 			activateRunningTurn: tid => activateRunningTurn(tid, false),
-			derivedTextJobs: () => derivedTextJobs,
 			isSingletonTask: &taskCreation.isSingletonTask,
 			persistYieldGatesNagged: &persistence.setYieldGatesNagged,
 			validateContinuationLaunch: (t, d, o) => taskSettings.validateContinuationLaunch(t, d, o),
@@ -856,7 +853,6 @@ class App
 						localUserProvenance == LocalUserProvenance.registeredLocal);
 			},
 			taskState: &taskState,
-			onHistorySubscribed: &onHistorySubscribed,
 			planBroadcast: &planHistoryBroadcast,
 			loadDriverHistory: (int tid, HistoryAccess access) =>
 				taskSessionRunner.loadDriverHistory(tid, access),
@@ -948,7 +944,6 @@ class App
 			decidePreToolUse: &workflowTools.decidePreToolUse,
 			permissionPromptQueued: &workflowTools.permissionPromptQueued,
 			withdrawToolPermissionPrompt: &workflowTools.withdrawToolPermissionPrompt,
-			cancelExitBackgroundWork: &derivedTextJobs.discardInFlightSuggestions,
 			resetHistoryWatermarkOnly: &historyLineage.resetHistoryWatermarkOnly,
 			resetHistoryWatermarkAfterExit: &historyLineage.resetHistoryWatermarkAfterExit,
 			forgetClaudePromptVerdict: &jsonlTracker.forgetClaudePromptVerdict,
@@ -1079,9 +1074,6 @@ class App
 			resetSubmissionLineage: &historyLineage.resetSubmissionLineage,
 			stopJsonlWatch: (int tid) {
 				jsonlTracker.stopJsonlWatch(tid);
-			},
-			generatePostUndoSuggestions: (int tid) {
-				derivedTextJobs.requestPostUndoSuggestions(tid);
 			},
 			emitTaskReload: &emitTaskReload,
 			broadcastTaskCreated: &taskList.broadcastTaskCreated,
@@ -1671,7 +1663,6 @@ class App
 			case WsRequestType.edit_raw_event:    handleEditRawEvent(ws, json); break;
 			case WsRequestType.set_archived:      handleSetArchivedMsg(ws, json); break;
 			case WsRequestType.set_task_title:    taskSettings.setTaskTitle(ws, json); break;
-			case WsRequestType.suggestion_outcome: handleSuggestionOutcomeMsg(ws, json); break;
 			case WsRequestType.set_task_overrides: taskSettings.setTaskOverrides(ws, json); break;
 			case WsRequestType.request_task_settings: taskSettings.requestTaskSettings(ws, json); break;
 			case WsRequestType.request_task_prompts: taskPrompts.requestTaskPrompts(ws, json); break;
@@ -1955,19 +1946,7 @@ class App
 		state.ask_user_question = prompts.askUserQuestion;
 		state.permission_prompt = prompts.permissionPrompt;
 		state.agent_dialog = prompts.agentDialog;
-		if (config.dev_mode && td.suggestionTraceId.length)
-			state.suggestion_trace_id = td.suggestionTraceId;
 		return state;
-	}
-
-	package(cydo.server) void onHistorySubscribed(int tid)
-	{
-		if (tasks[tid].resource.isVirtual)
-			return;
-		try
-			derivedTextJobs.onHistorySubscribed(tid);
-		catch (Exception e)
-			warningf("Error generating suggestions on subscribe: %s", e.msg);
 	}
 
 	@JSONPartial package(cydo.server) static struct HistoryBroadcastProbe
@@ -2187,19 +2166,10 @@ class App
 	{
 		derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
-			suggestionsEnabled: () => config.suggestions,
 			nativeTitlesEnabled: (int tid) =>
 				config.agents[taskAgent(tid).name.require()].effectiveNativeTitles(config.native_titles),
-			isUserFacingTask: (int tid) {
-				auto td = tid in tasks;
-				return taskAudience(td, id => id in tasks, taskTypeCatalog.getTaskTypesForProject(td.projectPath),
-					taskTypeCatalog.getEntryPointsForProject(td.projectPath),
-					taskTypeCatalog.singletonsForProject(td.projectPath)) == TaskAudience.userFacing;
-			},
 			snapshotTaskIds: &snapshotTaskIdsForResume,
 			taskAgent: &agentForTask,
-			hasSubscribers: (int tid) => clientHub.hasSubscribers(tid),
-			whenHistoryLoaded: &historyPipeline.whenHistoryLoaded,
 			loadPromptTemplate: (int tid, string relativePath) {
 				auto td = tid in tasks;
 				assert(td !is null, format!"Prompt read requested for missing task %d"(tid));
@@ -2207,14 +2177,8 @@ class App
 			},
 			persistTitle: (int tid, string title) => persistence.setTitle(tid, title),
 			broadcastTitleUpdate: &broadcastTitleUpdate,
-			broadcastSuggestionTrace: &broadcastSuggestionTrace,
 			reportUnavailableAgent: &reportUnavailableTaskAgent,
 			emitTitleGenerationFailure: &emitTitleGenerationFailure,
-			devMode: () => config.dev_mode,
-			suggestionDebugRoot: () {
-				import cydo.foundation.platform.fs : userStateDir;
-				return buildPath(userStateDir(), "suggestion-debug");
-			},
 		));
 	}
 
@@ -2244,14 +2208,6 @@ class App
 
 		draftImages.remove(*task, json.ids);
 		clientHub.finishTaskWrite(ws, json);
-	}
-
-	private void handleSuggestionOutcomeMsg(Client ws, WsMessage json)
-	{
-		if (auto error = derivedTextJobs.recordSuggestionOutcome(
-			json.tid, json.trace_id, json.chip_text,
-			json.action.isNull ? "" : cast(string) json.action.get, json.note))
-			clientHub.reply(ws, Data(toJson(ErrorMessage("error", error, json.tid)).representation));
 	}
 
 	package(cydo.server) void handleDeleteTaskMsg(WsMessage json)
@@ -2479,7 +2435,6 @@ class App
 			touchAndPersistLastActive(tid);
 			if (accepted.clearTaskNotification())
 				persistence.setNeedsAttention(tid, false);
-			derivedTextJobs.invalidateSuggestions(tid);
 			taskList.broadcastTaskUpdate(tid);
 			return SubmissionOutcome();
 		}
@@ -3337,7 +3292,7 @@ class App
 		return path;
 	}
 
-	/// Broadcast a task reload boundary and invalidate in-flight derived work.
+	/// Broadcast a task reload boundary.
 	/// Unsubscribes clients from live delivery; a same-lineage replay still admits
 	/// in-flight submissions until the socket sends its next history request.
 	package(cydo.server) void emitTaskReload(int tid, TaskReloadReason reason = TaskReloadReason.exit, string undoAnchor = null)
@@ -3354,7 +3309,6 @@ class App
 		tasks[tid].history.invalidateCheckpoints();
 		tasks[tid].clearSubmissionCorrelationState();
 		clientHub.unsubscribeAll(tid);
-		derivedTextJobs.invalidateSuggestions(tid);
 		clientHub.broadcastTaskReload(tid, reason, undoAnchor, awaitingReply);
 		taskResources.invalidatePreUndoViews(tid);
 	}
@@ -3382,13 +3336,6 @@ class App
 	{
 		import cydo.foundation.json : toJson;
 		clientHub.broadcast(toJson(TitleUpdateMessage("title_update", tid, title)));
-	}
-
-	private void broadcastSuggestionTrace(int tid, string traceId)
-	{
-		import cydo.foundation.json : toJson;
-		clientHub.sendToSubscribed(tid, Data(toJson(
-			SuggestionTraceMessage("suggestion_trace", tid, traceId)).representation));
 	}
 
 	private struct ImportPreparation

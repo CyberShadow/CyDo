@@ -587,7 +587,6 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 	string[] publicationOrder;
 	LocalUserProvenance[] liveProvenances;
 	size_t titlePromptReads;
-	int suggestionChecks;
 	int[] titlePromptTids;
 	Exception submissionPublicationFailure;
 	int tid;
@@ -797,7 +796,6 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
 			historyOperations: (int tid, Agent) => app.historyOperationsPublisher.forTask(tid),
 			taskState: &app.taskState,
-			onHistorySubscribed: &app.onHistorySubscribed,
 			broadcastHistoryOperations: (int) {},
 			loadDriverHistory: loadDriverHistory,
 		));
@@ -809,10 +807,6 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 				return task is null ? null : task;
 			},
 			snapshotTaskIds: () => app.tasks.keys,
-			suggestionsEnabled: () => app.config.suggestions,
-			devMode: () => true,
-			isUserFacingTask: (int tid) => true,
-			hasSubscribers: (int tid) { ++suggestionChecks; return false; },
 			persistTitle: (int lookupTid, string title) {
 				app.persistence.setTitle(lookupTid, title);
 			},
@@ -844,7 +838,6 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 			taskSessionRunner: () => app.taskSessionRunner,
 			persistYieldGatesNagged: &app.persistence.setYieldGatesNagged,
-			derivedTextJobs: () => app.derivedTextJobs,
 			isSingletonTask: &app.taskCreation.isSingletonTask,
 			persistNeedsAttention: &app.persistence.setNeedsAttention,
 			transitionTaskFrom: (tid, from, to, notification) =>
@@ -1257,7 +1250,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		canWrite: (tid, session) => fixture.app.taskSessionRunner.canWrite(tid, session),
 		appendTaskDiagnostic: (tid, subject, body) =>
 			fixture.app.historyPipeline.appendTaskDiagnostic(tid, subject, body),
-		derivedTextJobs: () => fixture.app.derivedTextJobs,
 		isSingletonTask: &fixture.app.taskCreation.isSingletonTask,
 		persistNeedsAttention: &fixture.app.persistence.setNeedsAttention,
 		sendKnownSystemMessage: (tid, target, claim, kind, body) =>
@@ -1419,7 +1411,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		decidePreToolUse: delegate ToolCallRuling(int tid, string toolName,
 			JSONFragment input, bool dangerous) { assert(0, "unexpected call"); },
 		withdrawToolPermissionPrompt: (int tid, string toolUseId) {},
-		cancelExitBackgroundWork: (int tid) {},
 		spawnContinuation: (int tid) {},
 		spawnOnYieldContinuation: (int tid) {},
 		unparkMailbox: (int) {},
@@ -2210,7 +2201,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				{
 					withdrawQuestion();
 					assert(task.status == TaskStatus.waiting && task.turns.quiescent && !old.inputClosed);
-					assert(completedTurns == 1 && fixture.suggestionChecks == 1);
+					assert(completedTurns == 1);
 					break;
 				}
 
@@ -2237,11 +2228,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					withdrawQuestion();
 				}
 				assert(task.turns.quiescent && !old.inputClosed && task.turns.owed.isNull);
-				assert(task.status == TaskStatus.alive && completedTurns == 2 && fixture.suggestionChecks == 2);
+				assert(task.status == TaskStatus.alive && completedTurns == 2);
 				foreach (_; 0 .. 3)
 					app.taskSessionRunner.resettleIdle(createdTid);
 				drainNextTicks();
-				assert(task.status == TaskStatus.alive && completedTurns == 2 && fixture.suggestionChecks == 2);
+				assert(task.status == TaskStatus.alive && completedTurns == 2);
 				assert(old.sendCalls == 3 && !old.inputClosed);
 				break;
 			case "held End idle":
@@ -2620,8 +2611,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					old.accept(1, AgentSubmissionReceipt.appServerAccepted);
 					drainNextTicks();
 					assert(completedTurns == 0 && task.turns.turnOpen
-						&& !task.needsAttention && task.status == TaskStatus.active
-						&& fixture.suggestionChecks == 0);
+						&& !task.needsAttention && task.status == TaskStatus.active);
 					old.outputHandler_(TranslatedEvent(
 						`{"type":"turn/result","subtype":"success","result":"finished successor turn"}`, null));
 				}
@@ -2631,7 +2621,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			}
 			assert(completedTurns == 1, "the only completed turn lost its completion notification");
 			assert(task.turns.quiescent && task.status == TaskStatus.alive && task.needsAttention);
-			assert(fixture.suggestionChecks == 1);
 			assert(task.resultText == (accepted ? "finished successor turn" : "finished original turn"));
 			return;
 		}
@@ -3082,7 +3071,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		{
 			old.alive_ = false;
 			task.agentSessionId = "retired-owner-session";
-			fixture.app.runtimeState.testConfig.suggestions = false;
 			fixture.app.sessionSteering.resumeTask(fixture.socket.client, request);
 			assert(task.processQueue.alivePending);
 		}
@@ -3091,7 +3079,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		{
 			auto app = fixture.app;
 			assert(task.firstSubmissionAccepted && task.agentSessionId.length == 0);
-			app.runtimeState.testConfig.suggestions = false;
 			runner.endTask(createdTid);
 			drainNextTicks();
 			assert(runner.sessionForTask(createdTid) is old && task.processQueue.deadPending);
@@ -3129,7 +3116,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			|| scenario == "Kill cancels Resumes after reap")
 		{
 			auto app = fixture.app;
-			app.runtimeState.testConfig.suggestions = false;
 			runner.endTask(createdTid);
 			drainNextTicks();
 			assert(runner.sessionForTask(createdTid) is old && task.processQueue.deadPending);
@@ -3207,7 +3193,6 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			task.agentSessionId = "finished-child";
 			if (manual)
 			{
-				fixture.app.runtimeState.testConfig.suggestions = false;
 				fixture.app.sessionSteering.resumeTask(fixture.socket.client, request);
 				drainNextTicks();
 				assert(task.turns.userOwned, "Resume must take ownership of a finished child");
@@ -4329,7 +4314,6 @@ version (unittest) package(cydo.server) final class DriverHistoryTurnFixture
 		base = new GatedSubmissionFixture(":memory:", root);
 		scope (failure) base.socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		auto app = base.app;
-		app.runtimeState.testConfig.suggestions = false;
 		auto agent = new DriverHistoryTestAgent;
 		auto access = HistoryAccess.driverServed(agent,
 			NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
@@ -4424,7 +4408,6 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			sendBufferedHistory: &app.clientHub.sendToSubscribedExcept,
 			taskState: (int tid) => TaskStateMessage(tid: tid),
 			subscribe: (Client ws, int taskId, Nullable!HistoryOperations, ulong generation) {},
-			onHistorySubscribed: (int taskId) {},
 			injectAgentNameIntoSessionInit: (string event, string agentName) => event,
 			broadcastHistoryOperations: (int taskId) {},
 			loadDriverHistory: (int taskId, HistoryAccess access) {
@@ -4565,7 +4548,6 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	string[] results;
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		taskSessionRunner: () => app.taskSessionRunner,
-		derivedTextJobs: () => app.derivedTextJobs,
 		isSingletonTask: &app.taskCreation.isSingletonTask,
 		persistYieldGatesNagged: &app.persistence.setYieldGatesNagged,
 		readPromptFile: &app.taskPrompts.readPromptFile,
@@ -5162,7 +5144,6 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 		historyOperations: (int, Agent) => HistoryOperations.init,
 		taskState: (int tid) => TaskStateMessage(tid: tid),
 		subscribe: &app.clientHub.subscribe,
-		onHistorySubscribed: (int) {},
 		broadcastHistoryOperations: (int) {},
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 	));
@@ -5622,7 +5603,6 @@ version (unittest) private TaskSessionRunner reconfigureForResumeStart(GatedSubm
 	app.persistence.recordFirstSubmission(tid, task.description);
 	app.persistence.setAgentSessionId(tid, task.agentSessionId);
 	app.persistence.setStatus(tid, "completed");
-	app.runtimeState.testConfig.suggestions = false;
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		getTask: (int id) => id in app.tasks,
 		shuttingDown: () => false,

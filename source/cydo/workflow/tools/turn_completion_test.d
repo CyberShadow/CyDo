@@ -3,13 +3,13 @@ module cydo.workflow.tools.turn_completion_test;
 version (unittest):
 
 import std.algorithm.searching : canFind;
+
 import std.typecons : Tuple;
 
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.tasks.model : TaskData, TurnResult;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.protocol : TaskStatus;
-import cydo.workflow.tasks.derived_text : DerivedTextJobsHost, makeTestDerivedTextJobs;
 import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost, makeTestWorkflowToolsBackend;
 
 private final class TurnCompletionFixture
@@ -22,22 +22,12 @@ private final class TurnCompletionFixture
 	NaggedYieldGates[] gatesBeforePersistence;
 	Tuple!(bool, string)[] publishedNotifications;
 
-	this(void delegate() checkSuggestions = null)
+	this()
 	{
 		task = TaskData(5, "local", "/tmp");
 		task.status = TaskStatus.alive;
-		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
-			getTask: &getTask,
-			devMode: () => true,
-			suggestionsEnabled: () {
-				if (checkSuggestions !is null)
-					checkSuggestions();
-				return false;
-			},
-		));
 		backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			getTask: &getTask,
-			derivedTextJobs: () => jobs,
 			isSingletonTask: (const TaskData* current) {
 				assert(current is &task);
 				return singleton;
@@ -126,24 +116,6 @@ unittest
 	f.complete();
 
 	assert(f.task.status == TaskStatus.alive);
-}
-
-@("Turn completion logs a suggestion failure and returns normally")
-unittest
-{
-	import std.logger.core : LogLevel, stdThreadLocalLog;
-	import cydo.agent.process : DiagnosticTestLogger;
-
-	enum failure = "test suggestion failure";
-	auto log = new DiagnosticTestLogger(LogLevel.warning);
-	auto previousLog = stdThreadLocalLog;
-	scope (exit) stdThreadLocalLog = previousLog;
-	stdThreadLocalLog = log;
-
-	auto f = new TurnCompletionFixture(() { throw new Exception(failure); });
-	f.complete();
-
-	assert(log.messages.canFind!(message => message.canFind(failure)));
 }
 
 @("Marking a yield gate preserves prior nags in memory and persistence")

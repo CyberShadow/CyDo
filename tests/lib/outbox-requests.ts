@@ -53,8 +53,7 @@ export function requestPromptReader(prompts: readonly string[]) {
       request.stream === false ||
       request.isToolOutput ||
       request.isToolResult ||
-      request.userText?.includes("Initial request / task description:") ||
-      request.userText?.startsWith("[SUGGESTION MODE:")
+      request.userText?.includes("Initial request / task description:")
     )
       return [];
 

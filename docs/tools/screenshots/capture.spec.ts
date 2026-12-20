@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext } from '@playwright/test';
+import { test, type BrowserContext } from '@playwright/test';
 
 const OUTPUT_DIR = process.env.SCREENSHOT_OUTPUT || '/tmp/screenshots';
 
@@ -64,7 +64,6 @@ for (const theme of ['dark', 'light'] as const) {
         .getByText('review the updated plan');
       await chip.waitFor({ state: 'visible', timeout: 60_000 });
       await chip.scrollIntoViewIfNeeded();
-      await expect(page.locator('.btn-suggestion:visible')).toHaveCount(0);
 
       await page.screenshot({ path: `${OUTPUT_DIR}/conversation-${theme}.png` });
     });

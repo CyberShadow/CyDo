@@ -60,8 +60,8 @@ agents:
 ```
 
 By default, the `small`, `medium` and `large` model classes use the
-profile's default model. Set a low-cost `small` alias for titles and
-development-mode suggestion shadow runs. Pi can mark inline reply chips in
+profile's default model. Set a low-cost `small` alias for titles.
+Pi can mark inline reply chips in
 its regular responses. If Pi starts without a model, CyDo reports a startup error
 with instructions to configure a default model or set `model_aliases`.
 

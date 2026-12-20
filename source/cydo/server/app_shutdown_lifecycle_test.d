@@ -1074,7 +1074,6 @@ unittest
 		normalizeKnownSystemMessageMeta: (string event, int taskId) => event,
 		taskState: (int tid) => TaskStateMessage(tid: tid),
 		subscribe: (Client ws, int taskId, Nullable!HistoryOperations operations, ulong generation) {},
-		onHistorySubscribed: (int taskId) {},
 		lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
 		recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
 	));

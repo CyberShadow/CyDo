@@ -5,7 +5,7 @@ import std.meta : AliasSeq;
 import std.typecons : Nullable;
 import cydo.workflow.tasks.mutations : TaskMutationService;
 import std.array : join;
-import std.logger : errorf, warningf;
+import std.logger : errorf;
 import std.string : representation;
 
 import ae.net.asockets : onNextTick, socketManager;
@@ -143,7 +143,6 @@ struct SessionSteeringHost
 	bool delegate(int tid) isArchiveTransitioning;
 	bool delegate(const TaskData* td) reopensForUser;
 	void delegate(int tid, TaskStatus[] expectedFrom, TaskStatus to, TaskNotificationChange) transitionTaskFrom;
-	void delegate(int tid) generateSuggestions;
 	void delegate(int tid) pumpWorkflow;
 	bool delegate(ref TaskData task) taskCanStop;
 	void delegate(Client ws, WsMessage json, string error) finishTaskWrite;
@@ -216,10 +215,6 @@ final class SessionSteering
 				TaskStatus.alive, TaskNotificationChange.clearAttention);
 		if (reopensChild)
 			host.getTask(tid).reopenTurnForUser();
-		try
-			host.generateSuggestions(tid);
-		catch (Exception e)
-			warningf("Error generating suggestions: %s", e.msg);
 		host.pumpWorkflow(tid);
 	}
 

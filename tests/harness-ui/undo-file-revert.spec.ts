@@ -12,8 +12,7 @@ import {
   responseTimeout,
 } from "./fixtures";
 import type { Locator, Page } from "@playwright/test";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 
 async function undoMenuState(message: Locator) {
   return message.evaluate((wrapper) => {
@@ -80,7 +79,7 @@ async function wheelPastUndoRow(page: Page, message: Locator, step: 8 | -8) {
 test(
   "undo file revert uses the selected checkpoint",
   { tag: "@claude-only" },
-  async ({ page, backend, agentType, request }) => {
+  async ({ page, backend, agentType }) => {
     const testFile = `${backend.wsDir}/undo-revert-test.txt`;
     const firstContent = "first checkpoint state";
     const secondContent = "selected checkpoint state";
@@ -121,44 +120,9 @@ test(
       .last();
     const earlyUndo = earlyCheckpointUser.locator(".undo-btn");
     const earlyMenu = await openUndoMenu(earlyCheckpointUser);
-    const traceRoot = join(
-      backend.env.XDG_DATA_HOME!,
-      "cydo",
-      "suggestion-debug"
-    );
-    let heldTrace: string | undefined;
-    await expect
-      .poll(() => {
-        if (!existsSync(traceRoot)) return false;
-        heldTrace = readdirSync(traceRoot)
-          .map((id) => join(traceRoot, id))
-          .find((dir) => {
-            const input = join(dir, "input.txt");
-            return (
-              existsSync(input) &&
-              readFileSync(input, "utf8").includes(
-                "[Session: 2 user messages, 2 tool uses]"
-              )
-            );
-          });
-        return heldTrace !== undefined;
-      })
-      .toBe(true);
-    const shadowOutput = join(heldTrace!, "suggestions.json");
-    expect(existsSync(shadowOutput)).toBe(false);
     await expect(earlyMenu.locator(".undo-menu-files")).toContainText(
       "Restores 1 file",
     );
-    await expect
-      .poll(async () =>
-        (
-          await request.post(
-            "http://127.0.0.1:9000/api/release-undo-suggestion",
-          )
-        ).status(),
-      )
-      .toBe(204);
-    await expect.poll(() => existsSync(shadowOutput)).toBe(true);
     await expectMenuInvariant(earlyCheckpointUser, "Initial undo menu");
     await expect(earlyMenu).toHaveCount(1);
     await earlyMenu

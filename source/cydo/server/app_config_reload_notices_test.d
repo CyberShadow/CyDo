@@ -1575,8 +1575,6 @@ unittest
 				auto task = lookupTid in app.tasks;
 				return task is null ? null : task;
 			},
-			suggestionsEnabled: () => app.config.suggestions,
-			devMode: () => app.config.dev_mode,
 		));
 
 		reloadCount = new int;

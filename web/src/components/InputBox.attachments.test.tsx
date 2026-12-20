@@ -69,7 +69,7 @@ beforeEach(() => {
     (uuid) => drafts.get(uuid),
     (uuid, text) => {
       drafts.set(uuid, text);
-      ordinaryDraftStore.publish(uuid, false, true);
+      ordinaryDraftStore.publish(uuid, false);
     },
   );
   draftImageUploads = createDraftImageUploads(uploadPending);

@@ -104,7 +104,6 @@ import {
 import {
   createOrdinaryDraftStore,
   type OrdinaryDraftStore,
-  type SuggestionOutcome,
 } from "./ordinaryDraftStore";
 import type { HistoryRequestKind, TaskState, UndoPending } from "./types";
 import { makeTaskState } from "./types";
@@ -397,11 +396,6 @@ export interface TaskManager {
     content: string,
   ) => void;
   editMessage: (tid: number, uuid: string, content: string) => void;
-  sendSuggestionOutcome: (
-    tid: number,
-    outcome: SuggestionOutcome,
-    sentText: string,
-  ) => void;
   editRawEvent: (tid: number, seq: number, content: string) => void;
   draftRoute: DraftRoute | null;
   draftComposer: DraftComposer | null;
@@ -1729,11 +1723,7 @@ export function useTaskManager(
               title,
             });
           if (model.local !== previous.local)
-            ordinaryDraftStore.publish(
-              task.uuid,
-              prepended,
-              event.type === "edit",
-            );
+            ordinaryDraftStore.publish(task.uuid, prepended);
         }
       }
       if (model !== previous)
@@ -1837,14 +1827,10 @@ export function useTaskManager(
         type: "press",
         item: { id: crypto.randomUUID(), text: trimD(text), images: settled },
       });
-      const current = liveStates.get(task.uuid)!;
-      if (current.suggestionTraceId !== undefined)
-        commitTask(task.uuid, { ...current, suggestionTraceId: undefined });
       requestTaskHistory(task.tid);
       return true;
     },
     [
-      commitTask,
       composerSendBlocked,
       dispatchComposer,
       isCurrentOpenEpoch,
@@ -2230,7 +2216,6 @@ export function useTaskManager(
         ordinaryDraftStore.publish(
           task.uuid,
           msg.op === "return" || msg.op === "recall",
-          false,
         );
       if (
         msg.op === "return" &&
@@ -2916,14 +2901,6 @@ export function useTaskManager(
                 observation: { tid, title },
               }).effects,
             );
-          break;
-        }
-        case "suggestion_trace": {
-          const { tid } = msg;
-          const t = findByTid(tid);
-          if (!t) break;
-          const updated = applyTaskControl(t, msg);
-          commitTask(t.uuid, updated, "if-present");
           break;
         }
         case "task_deleted": {
@@ -4577,13 +4554,6 @@ export function useTaskManager(
     [],
   );
 
-  const sendSuggestionOutcome = useCallback(
-    (tid: number, outcome: SuggestionOutcome, sentText: string) => {
-      connRef.current?.sendSuggestionOutcome(tid, outcome, sentText);
-    },
-    [],
-  );
-
   const editRawEvent = useCallback(
     (tid: number, seq: number, content: string) => {
       connRef.current?.editRawEvent(tid, seq, content);
@@ -4914,7 +4884,6 @@ export function useTaskManager(
     savePermissionDraft,
     sendPermissionPromptCancelTimeout,
     editMessage,
-    sendSuggestionOutcome,
     editRawEvent,
     draftRoute,
     draftComposer,

@@ -345,7 +345,6 @@ test.describe("Antigravity shutdown", () => {
     backendLog: closeLog,
     cydoConfig: `default_agent: agy
 log_level: trace
-suggestions: false
 workspaces:
   local:
     root: /tmp/cydo-test-workspace

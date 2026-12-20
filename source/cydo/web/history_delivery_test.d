@@ -102,19 +102,16 @@ unittest
 		PermissionPromptDraft(true, ""));
 	host.taskState = (int t) => TaskStateMessage(tid: t,
 		ask_user_question: Nullable!AskUserQuestionPayload(question),
-		permission_prompt: Nullable!PermissionPromptPayload(permissionPromptPayload(permission)),
-		suggestion_trace_id: Nullable!string("trace-74"));
+		permission_prompt: Nullable!PermissionPromptPayload(permissionPromptPayload(permission)));
 	host.subscribe = (Client socket, int t, Nullable!HistoryOperations sentOperations, ulong generation) {
 		assert(ws.sent[$ - 1] == endFrame);
 		assert(sentOperations.get == operations);
 		++subscribeCalls;
 		hub.subscribe(socket, t, sentOperations, generation);
+		hub.sendToSubscribed(t, Data(live.representation));
 	};
 	host.lastHistoryDelivery = &hub.lastHistoryDelivery;
 	host.recordHistoryDelivery = &hub.recordHistoryDelivery;
-	host.onHistorySubscribed = (int t) {
-		hub.sendToSubscribed(t, Data(live.representation));
-	};
 
 	auto pipeline = new HistoryEventPipeline(host);
 	void assertBundle(int start, bool earlierUser, string[] expectedFrames)
@@ -128,7 +125,6 @@ unittest
 		assert(ws.sent[1 .. expectedFrames.length + 1] == expectedFrames);
 		auto snapshot = parseJSON(ws.sent[$ - 3]);
 		assert(snapshot["type"].str == "task_state" && snapshot["tid"].integer == tid);
-		assert(snapshot["suggestion_trace_id"].str == "trace-74");
 		assert(snapshot["history_operations"] == parseJSON(toJson(operations)));
 		assert(snapshot["ask_user_question"]["draft"]["answers"][0]["selectedOptions"][0].str == "Here");
 		auto prompt = snapshot["permission_prompt"];
@@ -213,7 +209,6 @@ unittest
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
 	host.taskState = (int tid) => TaskStateMessage(tid: tid);
-	host.onHistorySubscribed = (int t) {};
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
 	auto pipeline = new HistoryEventPipeline(host);
@@ -274,8 +269,7 @@ unittest
 		"ask_user_question":null,
 		"permission_prompt":null,
 		"agent_dialog":null,
-		"history_operations":null,
-		"suggestion_trace_id":null
+		"history_operations":null
 	}`));
 	assert(ws.sent[1 .. $ - 2] == live,
 		"live and replay must have the same stderr and intervening diagnostic");
@@ -318,7 +312,6 @@ unittest
 		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
-		pipeline.host_.onHistorySubscribed = (int) {};
 
 		auto recordUnavailable = pipeline.host_.reportUnavailableHistory;
 		pipeline.host_.makeTaskDiagnosticEventJson =
@@ -443,10 +436,6 @@ unittest
 	fixture.pipeline.host_.subscribe = (Client socket, int tid, Nullable!HistoryOperations operations, ulong generation) {
 		hub.subscribe(socket, tid, operations, generation);
 		subscriptions++;
-	};
-	fixture.pipeline.host_.lastHistoryDelivery = &hub.lastHistoryDelivery;
-	fixture.pipeline.host_.recordHistoryDelivery = &hub.recordHistoryDelivery;
-	fixture.pipeline.host_.onHistorySubscribed = (int) {
 		if (subscriptions != 1)
 			return;
 		assert(hub.isSubscribed(ws.client, fixture.tid));
@@ -506,7 +495,6 @@ unittest
 	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int tid) => event;
 	pipeline.host_.historyOperations = (int tid, Agent agent) => HistoryOperations.init;
 	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
-	pipeline.host_.onHistorySubscribed = (int tid) {};
 	pipeline.host_.subscribe = &hub.subscribe;
 	pipeline.host_.sendToSubscribed = &hub.sendToSubscribed;
 
@@ -572,7 +560,6 @@ version (unittest) private final class ResourceHistoryTabs
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 		pipeline.host_.subscribe = &hub.subscribe;
-		pipeline.host_.onHistorySubscribed = (int) {};
 		pipeline.host_.isSubscribed = &hub.isSubscribed;
 		pipeline.host_.subscribers = &hub.subscribers;
 		pipeline.host_.reloadResourceSubscriber = (Client ws, int tid) {
@@ -737,7 +724,6 @@ unittest
 		lastHistoryDelivery: &hub.lastHistoryDelivery,
 		recordHistoryDelivery: &hub.recordHistoryDelivery,
 		subscribe: &hub.subscribe,
-		onHistorySubscribed: (int) {},
 	));
 
 	void assertReplay(int start, bool earlierUser, string[] expected)

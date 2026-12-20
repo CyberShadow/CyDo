@@ -61,7 +61,6 @@ export const controlDisposition = {
   task_history_resume: "task",
   task_history_start: "task",
   task_history_end: "task",
-  suggestion_trace: "task",
   draft_updated: "task",
   draft_images_updated: "task",
   history_operations: "task",
@@ -111,7 +110,6 @@ export const subscriberOnlyControl = {
   task_history_resume: false,
   task_history_start: false,
   task_history_end: false,
-  suggestion_trace: true,
   draft_updated: false,
   draft_images_updated: false,
   history_operations: true,
@@ -299,10 +297,6 @@ export function taskStateFromEntry(
     configuredDriver: entry.driver ?? undefined,
     usageAgent,
     usageModel,
-    suggestionTraceId:
-      entry.isProcessing && !existing.isProcessing
-        ? undefined
-        : existing.suggestionTraceId,
     archived: entry.archived || false,
     archiving: entry.archiving || false,
     error: entry.error || undefined,
@@ -440,11 +434,6 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
   switch (msg.type) {
     case "title_update":
       return { ...task, title: msg.title };
-    case "suggestion_trace":
-      return {
-        ...task,
-        suggestionTraceId: msg.trace_id,
-      };
     case "draft_images_updated":
       if (msg.draft_images.seq < task.serverDraftImages.seq)
         throw new Error("Draft image sequence went backwards");
@@ -495,7 +484,6 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
           pendingAgentDialog: msg.agent_dialog
             ? { ...msg.agent_dialog, type: "agent_dialog", tid: msg.tid }
             : null,
-          suggestionTraceId: msg.suggestion_trace_id ?? undefined,
           livePermissionMode: msg.permission_mode ?? undefined,
           submittedPermission:
             msg.permission_prompt?.tool_use_id ===

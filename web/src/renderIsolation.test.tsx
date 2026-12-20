@@ -3108,7 +3108,6 @@ it("restores raw editing on the unchanged row after a same-socket resume", async
       permission_mode: null,
       session_status: null,
       session_status_ts: null,
-      suggestion_trace_id: null,
       turn_working_ts: null,
     });
   });
@@ -3252,7 +3251,7 @@ it("flushes a pending composer draft save on eviction", async () => {
 });
 
 it.each([false, true])(
-  "preserves suggestion attribution through eviction unless a remote edit changes the draft (%s)",
+  "preserves a suggestion draft through eviction and applies remote edits (%s)",
   async (remoteEdit) => {
     const {
       advance,
@@ -3263,7 +3262,6 @@ it.each([false, true])(
       revisitEvicted,
     } = await mountPaneCapApp();
     const text = "Suggested reply";
-    const traceId = "2026-11-28T12:00:00-7-1234abcd";
     await flushPublication(() => {
       publishServerStatus({}, true);
       deliver(
@@ -3277,11 +3275,6 @@ it.each([false, true])(
         1,
       );
       deliver(tid, { type: "item/completed", item_id: "suggested-reply" }, 2);
-      connection.onControlMessage({
-        type: "suggestion_trace",
-        tid,
-        trace_id: traceId,
-      });
     });
     await act(() => {
       pane(tid)!
@@ -3328,15 +3321,6 @@ it.each([false, true])(
     expect(connection.writeComposer).toHaveBeenLastCalledWith(
       expect.objectContaining({ type: "seal_draft", tid, text: sentText }),
     );
-    if (remoteEdit) {
-      expect(connection.sendSuggestionOutcome).not.toHaveBeenCalled();
-    } else {
-      expect(connection.sendSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
-        tid,
-        { traceId, action: "fill", chipText: text },
-        text,
-      );
-    }
   },
 );
 

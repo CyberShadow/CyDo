@@ -24,7 +24,7 @@ def forward_requests():
     with child.stdin:
         for message, frame in frames(sys.stdin.buffer):
             if message.get("method") == "session.send":
-                # Only a prompt suffix arms the gate. Suggestions quote old prompts.
+                # Only a prompt suffix arms the gate. Title generation quotes the prompt.
                 match = re.search(r"\bcopilot-ack-gate=([a-z-]+)\Z", message["params"]["prompt"])
                 if match:
                     gates[message["id"]] = match[1]

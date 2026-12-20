@@ -1,14 +1,6 @@
-import { hasDraftText, trimD, trimEndD } from "./composerModel";
+import { trimD, trimEndD } from "./composerModel";
 
 export type OrdinaryDraftListener = (text: string, prepended?: boolean) => void;
-export type DraftSuggestionOrigin =
-  | { traceId: string; action: "typed" }
-  | { traceId: string; action: "fill" | "drag"; chipText: string };
-
-export type SuggestionOutcome =
-  | DraftSuggestionOrigin
-  | { traceId: string; action: "click"; chipText: string };
-
 export function abbreviateDraft(draft: string): string {
   const text = trimD(draft);
   let end = 0;
@@ -39,11 +31,9 @@ export function createOrdinaryDraftStore(
   read: (uuid: string) => string | undefined = () => undefined,
   onEdit?: (uuid: string, text: string) => void,
 ) {
-  const origins = new Map<string, DraftSuggestionOrigin>();
   const subscriptions = new Map<string, Subscription>();
 
   const retire = (uuid: string) => {
-    origins.delete(uuid);
     const subscription = subscriptions.get(uuid);
     subscriptions.delete(uuid);
     subscription?.onRetire?.();
@@ -51,15 +41,10 @@ export function createOrdinaryDraftStore(
 
   return {
     read,
-    readSuggestionOrigin: (uuid: string) => origins.get(uuid),
-    edit(uuid: string, text: string, start?: DraftSuggestionOrigin) {
-      if (!hasDraftText(text)) origins.delete(uuid);
-      else if (!hasDraftText(read(uuid) ?? "") && start)
-        origins.set(uuid, start);
+    edit(uuid: string, text: string) {
       onEdit?.(uuid, text);
     },
-    publish(uuid: string, prepended: boolean, preserveOrigin: boolean) {
-      if (!preserveOrigin) origins.delete(uuid);
+    publish(uuid: string, prepended: boolean) {
       subscriptions.get(uuid)?.listener(read(uuid) ?? "", prepended);
     },
     register(
@@ -81,7 +66,6 @@ export function createOrdinaryDraftStore(
     retire,
     clear() {
       for (const uuid of subscriptions.keys()) retire(uuid);
-      origins.clear();
     },
   };
 }

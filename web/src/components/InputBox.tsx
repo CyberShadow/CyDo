@@ -13,7 +13,6 @@ import {
   useCallback,
 } from "preact/hooks";
 import type { DraftSaveTrigger } from "../connection";
-import { useDevMode } from "../devMode";
 import { draftImageUrl, type PendingImage } from "../draftImages";
 import type { DraftImageUploads } from "../draftImageUploads";
 import { useLayoutExternalStore } from "../useLayoutExternalStore";
@@ -31,11 +30,7 @@ import {
   publishControlledImageEntry,
   type ControlledImageStore,
 } from "../controlledImageStore";
-import {
-  type DraftSuggestionOrigin,
-  type SuggestionOutcome,
-  type OrdinaryDraftStore,
-} from "../ordinaryDraftStore";
+import { type OrdinaryDraftStore } from "../ordinaryDraftStore";
 import { normalizeTextareaValue, trimStartD } from "../composerModel";
 
 const supportsFieldSizing = CSS.supports("field-sizing", "content");
@@ -68,8 +63,6 @@ interface OrdinaryProps extends CommonProps {
   serverDraft?: string;
   ordinaryDraftStore: OrdinaryDraftStore;
   onSaveDraft?: (trigger: DraftSaveTrigger) => boolean;
-  readSuggestionTraceId?: () => string | undefined;
-  onSuggestionOutcome?: (outcome: SuggestionOutcome, sentText: string) => void;
 }
 
 interface ControlledProps extends CommonProps {
@@ -606,10 +599,7 @@ function OrdinaryInputBox({
   insertTextRef,
   pasteTextRef,
   onEscape,
-  readSuggestionTraceId,
-  onSuggestionOutcome,
 }: OrdinaryProps) {
-  const devMode = useDevMode();
   const [text, setText] = useState(
     () => ordinaryDraftStore.read(sessionId) ?? serverDraft ?? "",
   );
@@ -621,7 +611,6 @@ function OrdinaryInputBox({
     end: number;
     direction: HTMLTextAreaElement["selectionDirection"];
   } | null>(null);
-  const pendingChipDragText = useRef<string>();
   const draftActive = useRef(false);
 
   const saveDraftDebounced = useMemo(
@@ -728,28 +717,9 @@ function OrdinaryInputBox({
     // The snapshot seeds a new owner. Remote updates reach the registered listener.
   }, [applyText, ordinaryDraftStore, saveDraftDebounced, sessionId]);
 
-  useEffect(() => {
-    const clearPendingChipDrag = () => {
-      pendingChipDragText.current = undefined;
-    };
-    // The browser can retarget dragend after inserting text removes the chip.
-    window.addEventListener("dragend", clearPendingChipDrag, true);
-    window.addEventListener("dragstart", clearPendingChipDrag, true);
-    return () => {
-      window.removeEventListener("dragend", clearPendingChipDrag, true);
-      window.removeEventListener("dragstart", clearPendingChipDrag, true);
-    };
-  }, []);
-
-  type ChipEdit = { chipText: string; action: "fill" | "drag" };
-  const draftStart = (chip?: ChipEdit): DraftSuggestionOrigin | undefined => {
-    const traceId = devMode ? readSuggestionTraceId?.() : undefined;
-    if (!traceId) return undefined;
-    return chip ? { traceId, ...chip } : { traceId, action: "typed" };
-  };
-  const handleChange = (next: string, chip?: ChipEdit) => {
+  const handleChange = (next: string) => {
     if (!draftActive.current || next === textRef.current) return;
-    ordinaryDraftStore.edit(sessionId, next, draftStart(chip));
+    ordinaryDraftStore.edit(sessionId, next);
     saveDraftDebounced("edit");
   };
   const changeDraft = useRef(handleChange);
@@ -852,15 +822,10 @@ function OrdinaryInputBox({
     )
       return;
     if (fill) {
-      changeDraft.current(suggestion, { chipText: suggestion, action: "fill" });
+      changeDraft.current(suggestion);
       textareaRef.current?.focus();
     } else {
-      const traceId = devMode ? readSuggestionTraceId?.() : undefined;
-      if (sendMessage(suggestion) && traceId)
-        onSuggestionOutcome?.(
-          { traceId, chipText: suggestion, action: "click" },
-          suggestion,
-        );
+      sendMessage(suggestion);
     }
   };
   const inlineAction = useRef(activateInlineSuggestion);
@@ -870,9 +835,6 @@ function OrdinaryInputBox({
       enabled: inlineEnabled,
       activate: (suggestion, fill) => {
         inlineAction.current(suggestion, fill);
-      },
-      drag: (chipText) => {
-        pendingChipDragText.current = chipText;
       },
     });
   }, [inlineEnabled, inlineSuggestions]);
@@ -886,10 +848,8 @@ function OrdinaryInputBox({
     if (!draftActive.current || composerBlocked(pending)) return;
     const trimmed = trimD(textRef.current);
     if (!trimmed && images.length === 0) return;
-    const origin = ordinaryDraftStore.readSuggestionOrigin(sessionId);
     const accepted = sendMessage(trimmed, images);
     if (accepted) saveDraftDebounced.cancel();
-    if (accepted && devMode && origin) onSuggestionOutcome?.(origin, trimmed);
     textareaRef.current?.focus();
   };
 
@@ -937,12 +897,7 @@ function OrdinaryInputBox({
         class="text-input input-textarea"
         value={text}
         onInput={(event) => {
-          const chipText = pendingChipDragText.current;
-          const chip =
-            event.inputType === "insertFromDrop" && chipText !== undefined
-              ? { chipText, action: "drag" as const }
-              : undefined;
-          handleChange(event.currentTarget.value, chip);
+          handleChange(event.currentTarget.value);
         }}
         onBlur={() => {
           saveDraftDebounced.flush("blur");

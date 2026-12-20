@@ -21,7 +21,6 @@ import { blockedCommand } from "../lib/blocked-command";
 import { expectSealedPromptReturn, harnessTest, sealTaskMessage } from "../lib/harness";
 import { toolResult } from "../lib/rendered-fixtures";
 import { endTask } from "../lib/session-lifecycle";
-import { suggestionTracePath } from "../lib/suggestion-trace";
 
 const agent = "opencode";
 const workspace = "/tmp/cydo-test-workspace";
@@ -1426,13 +1425,6 @@ harnessTest(
       data,
       "The matrix must provide the OpenCode profile data directory",
     );
-    await client.waitFor("the one-shot suggestion finishes", () => {
-      const trace = client.tasks.get(tid)?.suggestionTraceId;
-      return (
-        trace &&
-        existsSync(join(suggestionTracePath(data, trace), "output.txt"))
-      );
-    });
     const sessionId = client.tasks.get(tid)?.sessionInfo?.sessionId;
     assert.ok(sessionId);
     const sessions = execFileSync(

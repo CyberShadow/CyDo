@@ -193,7 +193,6 @@ unittest
 			stopJsonlWatch: (int) {},
 			failSessionQuestionsOnExit: (int, bool) {},
 			failPendingPermissionPromptOnExit: (int) {},
-			cancelExitBackgroundWork: (int) {},
 			hasLiveBatchOwner: (int) => false,
 			persistFailureText: (int tid, string failureText) {},
 			persistResultText: (int, string) {},
@@ -216,7 +215,7 @@ unittest
 		import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: &getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
-		int reloads, resumes;
+		int reloads;
 		string[] replies;
 		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 			taskCreationRefusal: (const TaskData*) => cast(string) null,
@@ -234,7 +233,6 @@ unittest
 			setRelationType: &db.setRelationType,
 			setTitle: &db.setTitle,
 			transitionTaskFrom: (int, TaskStatus[], TaskStatus, TaskNotificationChange) {},
-			generatePostUndoSuggestions: (int) { ++resumes; },
 			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 			nativeSessionState: (int) => runner.writableSession(tid) is null
 				? NativeSessionState.dead : ordering == Ordering.endBeforeUndo
@@ -336,7 +334,7 @@ unittest
 			drainNextTicks();
 			assert(original.stops == 0 && task.undoStopInProgress);
 			assert(original.closes == 1 && original.endMode == EndMode.cancelTurn);
-			assert(agent.sessions.length == 1 && resumes == 0 && target is null);
+			assert(agent.sessions.length == 1 && target is null);
 			assert(deliveries.length == 0);
 			assert(replies.length == 0 && reloads == 0 && readText(path) == retained ~ removed);
 			if (ordering == Ordering.wakeBeforeUndo)
@@ -349,7 +347,7 @@ unittest
 		assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result",
 			ordering.to!string ~ ": " ~ toJson(replies));
 		assert(reloads == 1 && readText(path) == retained);
-		assert(resumes == 1 && agent.sessions.length == (cold ? 1 : 2));
+		assert(agent.sessions.length == (cold ? 1 : 2));
 		auto replacement = agent.sessions[$-1];
 		assert(agent.historyAtLaunch[$-1] == retained);
 		if (ordering == Ordering.wakeAfterUndo)

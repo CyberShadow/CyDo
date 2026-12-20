@@ -444,7 +444,6 @@ struct CydoConfig
 	@Optional string default_task_type;
 	@Optional AgentsConfig agents;
 	/// Teach user-facing agents to mark likely replies as inline suggestion chips.
-	/// Also enables the suggestion shadow run in development mode.
 	@Optional bool suggestions = true;
 	/// Adopt the conversation title reported by a capable driver instead of
 	/// generating one with a separate completion.

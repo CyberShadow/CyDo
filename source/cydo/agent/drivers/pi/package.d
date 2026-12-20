@@ -246,8 +246,7 @@ final class PiAgent : Agent
 	Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch, string workspace)
 	{
 		auto args = printArguments(launch, resolveModelSpec(modelClass));
-		// The shipped suggestion template adds a fixed prelude to a conversation
-		// whose entries are capped at 2,500 bytes. Large custom templates use stdin.
+		// Large custom templates use stdin.
 		// Pi trims the piped prompt at the input boundary.
 		if (prompt.length > 128 * 1024 - 1)
 			return collectOutput(launch, args, prompt);

@@ -128,7 +128,6 @@ function makeRichState(): TaskState {
       },
     },
     undoResult: { output: "undo-ok" },
-    suggestionTraceId: "t",
     serverDraft: "server draft",
     pendingAskUser: {
       toolUseId: "ask-1",

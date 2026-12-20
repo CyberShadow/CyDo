@@ -362,51 +362,6 @@ describe("Connection client behavior", () => {
     conn.disconnect();
   });
 
-  it("sends the original chip text and the edited reply in a suggestion outcome", () => {
-    const conn = new Connection();
-    conn.connect();
-    const socket = completeHandshake(MockWebSocket.instances[0]!);
-
-    conn.sendSuggestionOutcome(
-      42,
-      { traceId: "trace-1", action: "fill", chipText: "Run `tests`" },
-      "Run `tests` again",
-    );
-
-    expect(socket.send).toHaveBeenCalledOnce();
-    expect(JSON.parse(socket.send.mock.calls[0]![0] as string)).toEqual({
-      type: "suggestion_outcome",
-      tid: 42,
-      trace_id: "trace-1",
-      chip_text: "Run `tests`",
-      action: "fill",
-      note: "Run `tests` again",
-    });
-    conn.disconnect();
-  });
-
-  it("omits chip text from a typed suggestion outcome", () => {
-    const conn = new Connection();
-    conn.connect();
-    const socket = completeHandshake(MockWebSocket.instances[0]!);
-
-    conn.sendSuggestionOutcome(
-      42,
-      { traceId: "trace-1", action: "typed" },
-      "My reply",
-    );
-
-    expect(socket.send).toHaveBeenCalledOnce();
-    expect(JSON.parse(socket.send.mock.calls[0]![0] as string)).toEqual({
-      type: "suggestion_outcome",
-      tid: 42,
-      trace_id: "trace-1",
-      action: "typed",
-      note: "My reply",
-    });
-    conn.disconnect();
-  });
-
   it("reports a draft frame as unsent when the socket is closed", () => {
     const conn = new Connection();
     expect(

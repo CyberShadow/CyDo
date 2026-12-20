@@ -19,7 +19,6 @@ export class MockConnection {
   createTask = vi.fn<Connection["createTask"]>();
   writeComposer = vi.fn<Connection["writeComposer"]>(() => true);
   recallOutboxItem = vi.fn<Connection["recallOutboxItem"]>(() => true);
-  sendSuggestionOutcome = vi.fn<Connection["sendSuggestionOutcome"]>();
   requestTaskTypes = vi.fn<Connection["requestTaskTypes"]>();
   requestTaskPrompts = vi.fn<Connection["requestTaskPrompts"]>();
 

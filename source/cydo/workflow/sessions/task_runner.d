@@ -646,7 +646,6 @@ struct TaskSessionRunnerHost
 	bool delegate(int tid, string toolUseId) permissionPromptQueued;
 	/// The CLI cancelled a `can_use_tool` request it is no longer waiting on.
 	void delegate(int tid, string toolUseId) withdrawToolPermissionPrompt;
-	void delegate(int tid) cancelExitBackgroundWork;
 	/// Reset the watermark and reload task history on subscribed clients.
 	void delegate(int tid) resetHistoryWatermarkOnly;
 	void delegate(int tid) resetHistoryWatermarkAfterExit;
@@ -4182,7 +4181,6 @@ public:
 				host_.stopJsonlWatch(tid);
 				removeSession(tid, resourcesReleased: true, startupStderr: lastStderr);
 				releaseTaskLaunch(current);
-				host_.cancelExitBackgroundWork(tid);
 				host_.failSessionQuestionsOnExit(tid, false);
 				host_.resetHistoryWatermarkAfterExit(tid);
 				current.clearSubmissionCorrelationState();
@@ -4246,7 +4244,6 @@ public:
 			if (wasBound && !current.agentBound)
 				host_.publishTaskSnapshot(tid);
 
-			host_.cancelExitBackgroundWork(tid);
 
 			bool plannedContinuation = explicitExit && cleanExit && successor;
 			host_.failSessionQuestionsOnExit(tid, plannedContinuation || memoryRecovers);
@@ -6649,7 +6646,6 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 				decidePreToolUse: delegate ToolCallRuling(int tid, string toolName,
 					JSONFragment input, bool dangerous) { assert(0, "unexpected call"); },
 				withdrawToolPermissionPrompt: (int tid, string toolUseId) {},
-				cancelExitBackgroundWork: (int tid) {},
 				resetHistoryWatermarkAfterExit: (int tid) {},
 				recordChildTerminal: (int tid) => false,
 				persistFailureText: (int tid, string failureText) {},
@@ -9001,7 +8997,6 @@ version (unittest) package(cydo) void configureControllableSessionHost(
 	host.abandonToolCalls = (int tid) {};
 	host.closeToolCalls = (int tid) {};
 	host.openToolCalls = (int tid) {};
-	host.cancelExitBackgroundWork = (int tid) {};
 	host.resetHistoryWatermarkAfterExit = (int tid) {};
 	host.touchAndPersistLastActive = (int tid) {};
 	host.ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
@@ -9273,7 +9268,6 @@ unittest
 		stopJsonlWatch = (int tid) {};
 		failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
 		failPendingPermissionPromptOnExit = (int tid) {};
-		cancelExitBackgroundWork = (int tid) {};
 		resetHistoryWatermarkAfterExit = (int tid) {
 			task.history.reset(Watermark.init);
 		};
@@ -9347,7 +9341,6 @@ unittest
 		stopJsonlWatch = (int) {};
 		failSessionQuestionsOnExit = (int, bool) {};
 		failPendingPermissionPromptOnExit = (int) {};
-		cancelExitBackgroundWork = (int) {};
 		resetHistoryWatermarkAfterExit = (int) {};
 		recordChildTerminal = (int) => true;
 	}
@@ -9640,7 +9633,6 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			stopJsonlWatch = (int tid) {};
 			failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
 			failPendingPermissionPromptOnExit = (int tid) {};
-			cancelExitBackgroundWork = (int tid) {};
 			resetHistoryWatermarkOnly = (int tid) {
 				++startupResets;
 				tasks[tid].history.reset(Watermark.init);
@@ -10731,7 +10723,6 @@ version (unittest) package(cydo) final class MemoryExitFixture
 					pendingQuestion = false;
 			};
 			failPendingPermissionPromptOnExit = (int tid) {};
-			cancelExitBackgroundWork = (int tid) {};
 			resetHistoryWatermarkAfterExit = (int tid) {};
 			resetHistoryWatermarkOnly = (int tid) {};
 			persistResultText = (int tid, string result) {};
@@ -13460,11 +13451,8 @@ unittest
 			f.task.history.reset(Watermark.atBytes(10));
 			f.runner.host_.finalReconcileJsonlIfPresent = (id, resolution) { cleanup ~= "reconcile"; };
 			f.runner.host_.stopJsonlWatch = (id) { cleanup ~= "stop watch"; };
-			f.runner.host_.cancelExitBackgroundWork = (id) {
-				assert(f.runner.sessionForTask(id) is null && !f.waits.waking(id));
-				cleanup ~= "cancel work";
-			};
 			f.runner.host_.failSessionQuestionsOnExit = (id, planned) {
+				assert(f.runner.sessionForTask(id) is null && !f.waits.waking(id));
 				assert(!planned);
 				cleanup ~= "fail questions";
 			};
@@ -13509,7 +13497,7 @@ unittest
 				f.assertIntact();
 			if (!confirmed)
 			{
-				assert(cleanup == ["reconcile", "stop watch", "cancel work", "fail questions", "reset watermark"]);
+				assert(cleanup == ["reconcile", "stop watch", "fail questions", "reset watermark"]);
 				assert(f.task.history.watermark.maxBytes == 20);
 				assert(!f.task.nativeSubmission("wake-uuid").found);
 			}

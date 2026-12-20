@@ -76,7 +76,7 @@ test(
     ) => {
       const offset = readRequests(capturePath).length;
       await sendAndWait(prompt);
-      // Title and suggestion one-shots quote prompts inside their instructions.
+      // Title one-shots quote prompts inside their instructions.
       const request = readRequests(capturePath)
         .slice(offset)
         .find((record) => {

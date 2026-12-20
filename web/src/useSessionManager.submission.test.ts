@@ -98,9 +98,6 @@ const testState = vi.hoisted(() => {
       >;
       removeDraftImages: ReturnType<typeof vi.fn>;
       sendMessage: ReturnType<typeof vi.fn<() => never>>;
-      sendSuggestionOutcome: ReturnType<
-        typeof vi.fn<Connection["sendSuggestionOutcome"]>
-      >;
       requestTaskTypes: ReturnType<typeof vi.fn>;
       requestHistory: ReturnType<typeof vi.fn>;
       setTaskTitle: ReturnType<typeof vi.fn>;
@@ -217,8 +214,6 @@ vi.mock("./connection", () => {
     readonly sendMessage = vi.fn(() => {
       throw new Error("Legacy message transport used");
     });
-    readonly sendSuggestionOutcome =
-      vi.fn<Connection["sendSuggestionOutcome"]>();
     readonly requestTaskTypes = vi.fn();
     readonly requestHistory = vi.fn(() => true);
     readonly sendAgentDialogResponse = vi.fn();
@@ -7893,7 +7888,6 @@ describe("submission acknowledgement routing", () => {
           agent_dialog: null,
           history_operations: null,
           permission_mode: null,
-          suggestion_trace_id: null,
         });
         connection.onControlMessage?.({ type: "task_history_end", tid });
       });
@@ -8018,7 +8012,6 @@ describe("submission acknowledgement routing", () => {
             agent_dialog: null,
             history_operations: null,
             permission_mode: null,
-            suggestion_trace_id: null,
           });
           connection.onControlMessage?.({ type: "task_history_end", tid });
         });

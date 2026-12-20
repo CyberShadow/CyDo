@@ -1637,9 +1637,6 @@ unittest
 			getTask: (int tid) => tid in app.tasks,
 			shuttingDown: () => false,
 		));
-		auto previousSuggestions = app.runtimeState.testConfig.suggestions;
-		scope (exit) app.runtimeState.testConfig.suggestions = previousSuggestions;
-		app.runtimeState.testConfig.suggestions = false;
 		auto tid = app.createTask("create", projectPath, "claude");
 		auto task = &app.tasks[tid];
 		task.agentSessionId = "resumable-session";

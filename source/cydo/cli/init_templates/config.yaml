@@ -587,7 +587,7 @@ workspaces: {}
 ## applications and CyDo itself, weight 100) under contention while using full
 ## CPU when the machine is idle.
 ## Changes apply live to the slice and to agents launched afterwards.
-## Title generation, the suggestion shadow run, and server-run Bash use the
+## Title generation and server-run Bash use the
 ## session's launch settings until the task is relaunched. If scoping was off
 ## at launch, the agent and these subprocesses stay in the service cgroup.
 ## If the session started with per-task limits, its subprocesses keep those
@@ -1086,7 +1086,7 @@ workspaces: {}
 ## to this file. It rescans workspaces, refreshes
 ## agents, model aliases, task-type lists and status, and applies the log
 ## level. Workspace and global defaults update for new tasks. Development mode,
-## the system message keyword, and the suggestion shadow-run gate update live.
+## and the system message keyword update live.
 ## The inline suggestion instruction changes when CyDo renders a new agent
 ## prompt. Running agents keep their existing instruction, as do resumes
 ## that reuse the prompt, such as a bare Codex resume.
@@ -1127,10 +1127,8 @@ workspaces: {}
 ## Purpose: Adds the inline reply chip instruction to newly rendered prompts
 ##   for user-facing agents. Running agents and resumes that reuse the prompt,
 ##   such as a bare Codex resume, keep their existing instruction.
-##   In development mode, this setting also gates the suggestion shadow run.
-##   The shadow-run gate updates live.
 ## Type: Boolean.
-## Default: True. Title generation is separate.
+## Default: True.
 # suggestions: false
 
 ## native_titles
@@ -1148,8 +1146,6 @@ workspaces: {}
 
 ## dev_mode
 ## Purpose: Enables development behavior in the server and UI.
-## With suggestions enabled, shadow runs write traces to
-## `<data dir>/cydo/suggestion-debug/<id>/`.
 ## Type: Boolean.
 ## Default: False.
 # dev_mode: false

@@ -29,12 +29,12 @@ function draftModel() {
     (uuid) => text.get(uuid),
     (uuid, value) => {
       text.set(uuid, value);
-      store.publish(uuid, false, true);
+      store.publish(uuid, false);
     },
   );
   function publish(uuid: string, value: string, prepended = false) {
     text.set(uuid, value);
-    store.publish(uuid, prepended, false);
+    store.publish(uuid, prepended);
   }
   return {
     store,

@@ -281,7 +281,7 @@ alias ServerControlMessages = AliasSeq!(
 	TaskHistoryStartMessage, TaskHistoryResumeMessage, TaskHistoryEndMessage, WorkspacesListMessage,
 	TaskTypesListMessage, ProjectTaskTypesListMessage, AgentsListMessage,
 	HistoryOperationsMessage,
-	ErrorMessage, UndoPreviewMessage, UndoResultMessage, SuggestionTraceMessage,
+	ErrorMessage, UndoPreviewMessage, UndoResultMessage,
 	AgentDialogMessage,
 	TaskStateMessage, AskUserQuestionClearedMessage, PermissionPromptClearedMessage, AskUserQuestionMessage, AskUserDraftUpdatedMessage, PermissionPromptMessage,
 	PermissionPromptTimeoutCancelledMessage, PermissionDraftUpdatedMessage,

@@ -30,7 +30,6 @@ const controlMessageTypes = {
   error: true,
   undo_preview: true,
   undo_result: true,
-  suggestion_trace: true,
   agent_dialog: true,
   ask_user_question: true,
   ask_user_draft_updated: true,
@@ -145,7 +144,6 @@ function isTaskStateMessage(raw: Record<string, unknown>): boolean {
     tid,
     session_status,
     session_status_ts,
-    suggestion_trace_id,
     permission_mode,
     turn_working_ts,
     ask_user_question,
@@ -159,7 +157,6 @@ function isTaskStateMessage(raw: Record<string, unknown>): boolean {
       (typeof session_status === "object" &&
         (session_status as Record<string, unknown>).type ===
           "session/status")) &&
-    (suggestion_trace_id === null || typeof suggestion_trace_id === "string") &&
     (session_status_ts === null || typeof session_status_ts === "number") &&
     (permission_mode === null || typeof permission_mode === "string") &&
     (turn_working_ts === null || typeof turn_working_ts === "number") &&

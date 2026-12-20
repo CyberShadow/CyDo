@@ -213,8 +213,7 @@ optional.
 ## Residual gap
 
 The capture wrapper observes invocations with both input and output set to
-`stream-json`. Separately framed one-shot output, including titles and
-suggestions, stays outside the session capture.
+`stream-json`. Separately framed one-shot output, including titles, stays outside the session capture.
 
 The gate guarantees complete classification of three inputs: the SDK declarations, the kinds and keys the opted-in cells and the e2e unknown-data gates observe, and the pinned digest. It cannot see **CLI-private variants that the SDK does not declare and no test run produces**: new stdout kinds or subtypes, fields of partial kinds, control operations and journal row types. On the 2.1.330 control, 33 of 77 stdout groups were such variants. In production those surface only as `agent/unrecognized` (unknown kinds and full-translator extras) or as silently dropped keys (partial envelopes). Also lost from the old canary:
 

@@ -108,7 +108,6 @@ struct HistoryEventPipelineHost
 		LocalUserProvenance localUserProvenance)
 		noteLiveBoundaryCandidate;
 	TaskStateMessage delegate(int tid) taskState;
-	void delegate(int tid) onHistorySubscribed;
 	HistoryBroadcastPlan delegate(int tid, TranslatedEvent ev) planBroadcast;
 	Promise!DriverHistory delegate(int tid, HistoryAccess access) loadDriverHistory;
 	void delegate(int tid, string itemId, ulong generation) liveToolStarted;
@@ -1788,7 +1787,6 @@ class HistoryEventPipeline
 		if (host_.recordHistoryDelivery !is null)
 			host_.recordHistoryDelivery(ws, tid, HistoryReplayDelivery(generation, len));
 		host_.subscribe(ws, tid, state.history_operations, generation);
-		host_.onHistorySubscribed(tid);
 	}
 
 	void appendUnconfirmedUserMessage(int tid, const(ContentBlock)[] content,
@@ -2946,7 +2944,6 @@ unittest
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
 	host.taskState = (int tid) => TaskStateMessage(tid: tid);
-	host.onHistorySubscribed = (int t) {};
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
 	auto pipeline = new HistoryEventPipeline(host);
@@ -3151,7 +3148,6 @@ unittest
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
 	host.taskState = (int tid) => TaskStateMessage(tid: tid);
-	host.onHistorySubscribed = (int t) {};
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
 	auto pipeline = new HistoryEventPipeline(host);
@@ -3470,7 +3466,6 @@ unittest
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
 	host.taskState = (int tid) => TaskStateMessage(tid: tid);
-	host.onHistorySubscribed = (int t) {};
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
 	auto pipeline = new HistoryEventPipeline(host);
@@ -3580,7 +3575,6 @@ unittest
 	}
 	// 38725 was replayed as an enqueue and an in-place steering confirmation.
 	import std.string : replace;
-	import cydo.workflow.history.abbrev : buildSuggestionContext;
 
 	enum notificationUuid = "ec1f1aec-f9be-4802-bcb6-364e37ba79f9";
 	enum humanUuid = "00000000-0000-4000-8000-000000000002";
@@ -3634,13 +3628,6 @@ unittest
 		if (late)
 			assert(jsonParse!UserMessageOriginEvent(queueEvents[2]) == UserMessageOriginEvent(
 				uuid: "enqueue-1503", native_uuid: notificationUuid, native_origin: "task-notification"));
-
-		foreach (ref row; rows)
-			row = row.replace(`,"origin":{"kind":"task-notification","producer":"session-task"}`, "");
-		auto untyped = loadSteering(rows);
-		auto production = buildSuggestionContext(frames).conversation;
-		assert(production.canFind("SYSTEM (task-notification)") && production.canFind("USER: Human steer"), production);
-		assert(buildSuggestionContext(untyped).conversation.canFind("USER: " ~ notification));
 	}
 
 	auto conflictingAttachment = notifyAttachment.replace("notification-attachment", "peer-attachment")
@@ -3663,12 +3650,6 @@ unittest
 		}
 	}
 	assert(sawNotification);
-	auto conflictingProduction = buildSuggestionContext(conflictingFrames).conversation;
-	assert(conflictingProduction.canFind("USER: " ~ notification) && conflictingProduction.canFind("USER: Human steer"),
-		conflictingProduction);
-	conflictingRows[0] = conflictingRows[0].replace(`,"origin":{"kind":"task-notification","producer":"session-task"}`, "");
-	conflictingRows[$ - 1] = conflictingRows[$ - 1].replace(`,"origin":{"kind":"peer"}`, "");
-	assert(conflictingProduction == buildSuggestionContext(loadSteering(conflictingRows)).conversation, conflictingProduction);
 
 	// A withdrawn message has left the conversation: no undo boundary.
 	foreach (item; users)
@@ -3808,7 +3789,6 @@ unittest
 	host.broadcastHistoryOperations = (int) {};
 	host.taskState = (int tid) => TaskStateMessage(tid: tid);
 	host.subscribe = (Client, int, Nullable!HistoryOperations, ulong generation) {};
-	host.onHistorySubscribed = (int) {};
 	pipeline = new HistoryEventPipeline(host);
 
 	pipeline.handleRequestHistory(ws, tid);
@@ -4158,7 +4138,6 @@ unittest
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 		pipeline.host_.subscribe = (Client, int, Nullable!HistoryOperations, ulong generation) {};
-		pipeline.host_.onHistorySubscribed = (int) {};
 		pipeline.host_.isSubscribed = (Client socket, int) => socket is origin;
 		pipeline.host_.sendBufferedHistory = (int, Data data, scope Client[] excluded, ulong, scope void delegate()) {
 			assert(fixture.task.history.isLoaded && fixture.task.history.length == 1);
@@ -4223,7 +4202,6 @@ unittest
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 		pipeline.host_.subscribe = (Client, int, Nullable!HistoryOperations, ulong generation) {};
-		pipeline.host_.onHistorySubscribed = (int) {};
 		pipeline.host_.sendBufferedHistory = (int, Data data, scope Client[] excluded, ulong, scope void delegate()) {
 			if (subscribed && !excluded.canFind(origin))
 				origin.sendForTest(data);
@@ -4295,7 +4273,6 @@ unittest
 	pipeline.host_.resourceHistoryInvalidated = (int, Client[]) {};
 	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (Client, int, Nullable!HistoryOperations, ulong generation) {};
-	pipeline.host_.onHistorySubscribed = (int) {};
 	pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string body) {
 		TaskDiagnosticEvent diagnostic;
 		diagnostic.subject = subject;
@@ -4344,7 +4321,6 @@ unittest
 	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (Client, int, Nullable!HistoryOperations, ulong generation) {};
-	pipeline.host_.onHistorySubscribed = (int) {};
 
 	auto initial = new TestClient;
 	scope (exit) initial.disconnect("test complete", DisconnectType.requested);
@@ -4516,7 +4492,6 @@ unittest
 	fixture.pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 	fixture.pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	fixture.pipeline.host_.subscribe = (Client, int, Nullable!HistoryOperations, ulong generation) {};
-	fixture.pipeline.host_.onHistorySubscribed = (int) {};
 	fixture.pipeline.handleRequestHistory(ws, fixture.tid);
 
 	fixture.task.history.reset(Watermark.driverServed());
@@ -4533,35 +4508,6 @@ unittest
 		[TranslatedEvent(`{"type":"turn/stop"}`, "stale")], 1));
 	drainNextTicks();
 	assert(ws.sent.length == 4 && fixture.task.history.rawAt(0) == "fresh");
-}
-
-@("History replay subscribes before notifying the host of the subscription")
-unittest
-{
-	import ae.net.asockets : DisconnectType;
-
-	auto fixture = new DriverHistoryPipelineFixture;
-	auto ws = new TestClient;
-	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
-	fixture.pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
-	fixture.pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-	fixture.pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
-	string[] calls;
-	fixture.pipeline.host_.subscribe = (Client socket, int tid, Nullable!HistoryOperations, ulong generation) {
-		assert(socket is ws && tid == fixture.tid);
-		calls ~= "subscribe";
-	};
-	fixture.pipeline.host_.onHistorySubscribed = (int tid) {
-		assert(tid == fixture.tid);
-		calls ~= "onHistorySubscribed";
-	};
-
-	fixture.pipeline.handleRequestHistory(ws, fixture.tid);
-	assert(fixture.reads.length == 1);
-	fixture.reads[0].fulfill(DriverHistory(
-		[TranslatedEvent(`{"type":"turn/stop"}`, "replayed")], 1));
-	drainNextTicks();
-	assert(calls == ["subscribe", "onHistorySubscribed"]);
 }
 
 // A continuation that resets the store leaves the next one waiting for the
@@ -4886,7 +4832,6 @@ version (unittest) private DriverHistoryPipelineFixture loadedReplayFixture()
 	fixture.resolution = TaskHistoryResolution.noSession();
 	fixture.pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	fixture.pipeline.host_.subscribe = (Client ws, int tid, Nullable!HistoryOperations, ulong generation) {};
-	fixture.pipeline.host_.onHistorySubscribed = (int tid) {};
 	return fixture;
 }
 
@@ -5012,7 +4957,6 @@ version (unittest) private void assertHistoryTemplateReadRetry(bool windowed)
 	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (Client, int, Nullable!HistoryOperations, ulong) {};
-	pipeline.host_.onHistorySubscribed = (int) {};
 
 	auto ws = new TestClient;
 	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
@@ -6337,14 +6281,13 @@ version (unittest) package(cydo) final class ResourceFeedPipelineFixture
 			historyOperations: (int, Agent) => HistoryOperations.init,
 			taskState: (int tid) => TaskStateMessage(tid: tid),
 			subscribe: (Client, int, Nullable!HistoryOperations, ulong generation) {},
-			onHistorySubscribed: (int) {},
 			resourceFeedActivity: (int id) {
 				assert(id == tid);
 				activity++;
 			},
 			sendToSubscribed: (int, Data, Nullable!ulong generation, scope void delegate() onEnqueued) {},
 			planBroadcast: delegate HistoryBroadcastPlan(int, TranslatedEvent) {
-				assert(0, "Resource events must skip the owner attention and suggestion path");
+				assert(0, "Resource events must skip the owner attention path");
 			},
 			liveToolStarted: (int, string, ulong) {
 				assert(0, "Resource tool events must skip live tool handling");

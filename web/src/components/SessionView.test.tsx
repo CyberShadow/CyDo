@@ -2,8 +2,6 @@ import { agentInfoEntry } from "../testFixtures/controlMessages";
 import { canTaskActivateSuggestion } from "../taskProjections";
 // @vitest-environment jsdom
 
-import { DevModeContext } from "../devMode";
-
 import { serverEndpoints } from "../serverEndpoints";
 import { createDraftImageUploads } from "../draftImageUploads";
 import { BROWSE_ONLY_REASON } from "../browseOnly";
@@ -73,14 +71,14 @@ function modelDraftStore() {
     () => text,
     (uuid, next) => {
       text = next;
-      store.publish(uuid, false, true);
+      store.publish(uuid, false);
     },
   );
   return {
     ...store,
     prepend(uuid: string, prefix: string) {
       text = prepend(prefix, text ?? "");
-      store.publish(uuid, true, false);
+      store.publish(uuid, true);
     },
   };
 }
@@ -3401,72 +3399,56 @@ it.each([false, true])(
 describe("inline suggestions in the live transcript", () => {
   const payload = "do `x`";
 
-  async function mount(
-    isProcessing = false,
-    paused = false,
-    attribution?: { devMode: boolean; traceId?: string; accepted: boolean },
-  ) {
+  async function mount(isProcessing = false, paused = false) {
     const root = roots.create();
     const onSend = vi.fn<ComponentProps<typeof SessionView>["onSend"]>(
-      () => attribution?.accepted ?? true,
+      () => true,
     );
-    const onSuggestionOutcome = vi.fn();
     const ordinaryDraftStore = modelDraftStore();
     const store = new TaskStore();
     const uuid = crypto.randomUUID();
     await act(() => {
       roots.render(
-        <DevModeContext.Provider value={attribution?.devMode ?? false}>
-          {session(
-            {
-              uuid,
-              alive: true,
-              historyLoaded: true,
-              isProcessing,
-              paused,
-              capabilities: { ...testTaskCapabilities, send: !paused },
-              suggestionTraceId: attribution?.traceId,
-              messages: [
+        session(
+          {
+            uuid,
+            alive: true,
+            historyLoaded: true,
+            isProcessing,
+            paused,
+            capabilities: { ...testTaskCapabilities, send: !paused },
+            messages: [
+              {
+                id: "reply",
+                type: "assistant",
+                content: [],
+                blockIds: ["text"],
+              },
+            ],
+            blocks: new Map([
+              [
+                "text",
                 {
-                  id: "reply",
-                  type: "assistant",
-                  content: [],
-                  blockIds: ["text"],
+                  itemId: "text",
+                  type: "text",
+                  text: "Want me to <suggestion>do `x`</suggestion>?",
+                  completed: true,
+                  creationOrder: 0,
                 },
               ],
-              blocks: new Map([
-                [
-                  "text",
-                  {
-                    itemId: "text",
-                    type: "text",
-                    text: "Want me to <suggestion>do `x`</suggestion>?",
-                    completed: true,
-                    creationOrder: 0,
-                  },
-                ],
-              ]),
-            },
-            false,
-            undefined,
-            undefined,
-            undefined,
-            { onSend, onSuggestionOutcome, ordinaryDraftStore },
-            undefined,
-            store,
-          )}
-        </DevModeContext.Provider>,
+            ]),
+          },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          { onSend, ordinaryDraftStore },
+          undefined,
+          store,
+        ),
         root,
       );
     });
-    const publishTraceSync = (suggestionTraceId: string) => {
-      const task = store.getTask(uuid)!;
-      store.publish([[uuid, { ...task, suggestionTraceId }]], "always");
-    };
-    const publishTrace = (id: string) =>
-      act(() => {
-        publishTraceSync(id);
-      });
     const chip = root.querySelector<HTMLElement>(
       '.assistant-message .markdown [role="button"]',
     )!;
@@ -3478,9 +3460,6 @@ describe("inline suggestions in the live transcript", () => {
       chip,
       textarea,
       onSend,
-      onSuggestionOutcome,
-      publishTrace,
-      publishTraceSync,
     };
   }
 
@@ -3519,45 +3498,10 @@ describe("inline suggestions in the live transcript", () => {
     },
   );
 
-  const traceId = "2026-11-28T12:00:00-7-1234abcd";
-
-  it.each([
-    { devMode: true, traceId, accepted: true, reports: true },
-    { devMode: true, traceId, accepted: false, reports: false },
-    { devMode: true, traceId: undefined, accepted: true, reports: false },
-    { devMode: false, traceId, accepted: true, reports: false },
-  ])(
-    "attributes an inline click only with an accepted send and a dev trace ($devMode, $traceId, $accepted)",
-    async (options) => {
-      const { chip, onSend, onSuggestionOutcome } = await mount(
-        false,
-        false,
-        options,
-      );
-      await act(() => {
-        chip.click();
-      });
-      expect(onSend.mock.calls.map(([, text]) => text)).toEqual([payload]);
-      if (options.reports) {
-        expect(onSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
-          7,
-          { traceId, action: "click", chipText: payload },
-          payload,
-        );
-      } else {
-        expect(onSuggestionOutcome).not.toHaveBeenCalled();
-      }
-    },
-  );
-
-  it.each(["fill", "drag", "typed"] as const)(
-    "reports edited composer text as %s",
+  it.each(["fill", "drag"] as const)(
+    "sends edited composer text after %s",
     async (action) => {
-      const { root, chip, textarea, onSend, onSuggestionOutcome } = await mount(
-        false,
-        false,
-        { devMode: true, traceId, accepted: true },
-      );
+      const { root, chip, textarea, onSend } = await mount();
       const enterText = (text: string, inputType: string) => {
         textarea.value = text;
         textarea.dispatchEvent(
@@ -3574,7 +3518,7 @@ describe("inline suggestions in the live transcript", () => {
           );
         });
         expect(textarea.value).toBe(payload);
-      } else if (action === "drag") {
+      } else {
         const transfer = {
           setData: vi.fn(),
           effectAllowed: "uninitialized",
@@ -3598,23 +3542,15 @@ describe("inline suggestions in the live transcript", () => {
           payload,
         );
       }
-      const edited = action === "typed" ? "My reply" : payload + " again";
+      const edited = payload + " again";
       await act(() => {
         enterText("  " + edited + "  ", "insertText");
       });
-      expect(onSuggestionOutcome).not.toHaveBeenCalled();
       expect(onSend).not.toHaveBeenCalled();
       await act(() => {
         root.querySelector<HTMLButtonElement>(".btn-send")!.click();
       });
       expect(onSend.mock.calls.map(([, text]) => text)).toEqual([edited]);
-      expect(onSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
-        7,
-        action === "typed"
-          ? { traceId, action }
-          : { traceId, action, chipText: payload },
-        edited,
-      );
     },
   );
 
@@ -3650,44 +3586,22 @@ describe("inline suggestions in the live transcript", () => {
     }
   }
 
-  it.each([
-    { shortcut: "quote" as const, initialTrace: undefined },
-    { shortcut: "paste" as const, initialTrace: undefined },
-    { shortcut: "quote" as const, initialTrace: "older-trace" },
-    { shortcut: "paste" as const, initialTrace: "older-trace" },
-  ])(
-    "keeps the trace from when $shortcut starts a draft (mounted with $initialTrace)",
-    async ({ shortcut, initialTrace }) => {
-      const { root, textarea, onSend, onSuggestionOutcome, publishTrace } =
-        await mount(false, false, {
-          devMode: true,
-          traceId: initialTrace,
-          accepted: true,
-        });
-
-      await publishTrace(traceId);
-      expect(root.querySelector("textarea")).toBe(textarea);
-      expect(textarea.value).toBe("");
-
+  it.each(["quote", "paste"] as const)(
+    "sends a draft started with the %s shortcut",
+    async (shortcut) => {
+      const { root, textarea, onSend } = await mount();
       const draft = shortcut === "quote" ? quotedReply : pastedReply;
       await act(() => {
         shortcutDraft(root, shortcut);
       });
       expect(textarea.value).toBe(draft);
-      expect(onSuggestionOutcome).not.toHaveBeenCalled();
       expect(onSend).not.toHaveBeenCalled();
 
-      await publishTrace("trace-after-draft");
       expect(root.querySelector("textarea")).toBe(textarea);
       await act(() => {
         root.querySelector<HTMLButtonElement>(".btn-send")!.click();
       });
       expect(onSend.mock.calls.map(([, text]) => text)).toEqual([draft.trim()]);
-      expect(onSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
-        7,
-        { traceId, action: "typed" },
-        draft.trim(),
-      );
     },
   );
 
@@ -3723,180 +3637,40 @@ describe("inline suggestions in the live transcript", () => {
     );
   }
 
-  function fillChip(chip: HTMLElement) {
-    chip.dispatchEvent(
-      new MouseEvent("click", { bubbles: true, shiftKey: true }),
-    );
-  }
+  it("sends a draft after a chip is dropped into existing text", async () => {
+    const { root, chip, textarea, onSend } = await mount();
+    await act(() => {
+      inputDraft(textarea, "My reply");
+    });
+    const edited = "My reply " + payload;
+    await act(() => {
+      dropChip(chip, textarea, edited);
+    });
+    expect(textarea.value).toBe(edited);
+    await act(() => {
+      root.querySelector<HTMLButtonElement>(".btn-send")!.click();
+    });
+    expect(onSend.mock.calls.map(([, text]) => text)).toEqual([edited]);
+  });
 
-  const nextTrace = "next-trace";
-
-  it.each([
-    {
-      entry: "type",
-      interact: ({ textarea }) => {
-        inputDraft(textarea, "My reply");
-      },
-      action: "typed",
-      text: "My reply",
-    },
-    {
-      entry: "quote",
-      interact: ({ root }) => {
-        shortcutDraft(root, "quote");
-      },
-      action: "typed",
-      text: quotedReply.trim(),
-    },
-    {
-      entry: "paste",
-      interact: ({ root }) => {
-        shortcutDraft(root, "paste");
-      },
-      action: "typed",
-      text: pastedReply,
-    },
-    {
-      entry: "fill",
-      interact: ({ chip }) => {
-        fillChip(chip);
-      },
-      action: "fill",
-      text: payload,
-    },
-    {
-      entry: "drop",
-      interact: ({ chip, textarea }) => {
-        dropChip(chip, textarea, payload);
-      },
-      action: "drag",
-      text: payload,
-    },
-    {
-      entry: "click",
-      interact: ({ chip }) => {
-        chip.click();
-      },
-      action: "click",
-      text: payload,
-    },
-  ] satisfies {
-    entry: string;
-    interact: (mounted: Awaited<ReturnType<typeof mount>>) => void;
-    action: string;
-    text: string;
-  }[])(
-    "attributes $entry to the trace published before the interaction in the same render batch",
-    async ({ interact, action, text }) => {
-      const mounted = await mount(false, false, {
-        devMode: true,
-        traceId,
-        accepted: true,
-      });
-      await act(() => {
-        mounted.publishTraceSync(nextTrace);
-        interact(mounted);
-      });
-      if (action !== "click") {
-        await act(() => {
-          mounted.root.querySelector<HTMLButtonElement>(".btn-send")!.click();
-        });
-      }
-      expect(mounted.onSend.mock.calls.map(([, sent]) => sent)).toEqual([text]);
-      expect(mounted.onSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
-        7,
-        action === "typed"
-          ? { traceId: nextTrace, action }
-          : { traceId: nextTrace, action, chipText: payload },
-        text,
-      );
-    },
-  );
-
-  it.each([traceId, undefined])(
-    "keeps the origin of a draft started with trace %s when a chip is dropped into it",
-    async (initialTrace) => {
-      const {
-        root,
-        chip,
-        textarea,
-        publishTrace,
-        onSend,
-        onSuggestionOutcome,
-      } = await mount(false, false, {
-        devMode: true,
-        traceId: initialTrace,
-        accepted: true,
-      });
-      await act(() => {
-        inputDraft(textarea, "My reply");
-      });
-      await publishTrace(nextTrace);
-      const edited = "My reply " + payload;
-      await act(() => {
-        dropChip(chip, textarea, edited);
-      });
-      await act(() => {
-        root.querySelector<HTMLButtonElement>(".btn-send")!.click();
-      });
-      expect(onSend.mock.calls.map(([, text]) => text)).toEqual([edited]);
-      if (initialTrace) {
-        expect(onSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
-          7,
-          { traceId: initialTrace, action: "typed" },
-          edited,
-        );
-      } else {
-        expect(onSuggestionOutcome).not.toHaveBeenCalled();
-      }
-    },
-  );
-
-  it("attributes a fresh draft after clearing the previous draft", async () => {
-    const { root, textarea, publishTrace, onSuggestionOutcome } = await mount(
-      false,
-      false,
-      { devMode: true, traceId, accepted: true },
-    );
+  it("sends the new draft after clearing the previous draft", async () => {
+    const { root, textarea, onSend } = await mount();
     await act(() => {
       inputDraft(textarea, "My first reply");
     });
     await act(() => {
       inputDraft(textarea, "", "deleteContentBackward");
     });
-    await publishTrace(nextTrace);
+    expect(textarea.value).toBe("");
     await act(() => {
       inputDraft(textarea, "My second reply");
     });
     await act(() => {
       root.querySelector<HTMLButtonElement>(".btn-send")!.click();
     });
-    expect(onSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
-      7,
-      { traceId: nextTrace, action: "typed" },
+    expect(onSend.mock.calls.map(([, text]) => text)).toEqual([
       "My second reply",
-    );
-  });
-
-  it("keeps a filled draft's origin when it is edited under a later trace", async () => {
-    const { root, chip, textarea, publishTrace, onSuggestionOutcome } =
-      await mount(false, false, { devMode: true, traceId, accepted: true });
-    await act(() => {
-      fillChip(chip);
-    });
-    await publishTrace(nextTrace);
-    const edited = payload + " again";
-    await act(() => {
-      inputDraft(textarea, edited);
-    });
-    await act(() => {
-      root.querySelector<HTMLButtonElement>(".btn-send")!.click();
-    });
-    expect(onSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
-      7,
-      { traceId, action: "fill", chipText: payload },
-      edited,
-    );
+    ]);
   });
 
   it.each(["idle", "draft", "busy", "paused"])(

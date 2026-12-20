@@ -672,7 +672,6 @@ unittest
 	pipeline.host_.historyOperations = (int tid, Agent agent) => HistoryOperations.init;
 	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (Client ws, int tid, Nullable!HistoryOperations, ulong generation) {};
-	pipeline.host_.onHistorySubscribed = (int tid) {};
 
 	auto ws = new TestClient;
 	scope (exit) ws.disconnect("test complete", DisconnectType.requested);

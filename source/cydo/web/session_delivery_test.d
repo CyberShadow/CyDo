@@ -387,7 +387,6 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				sendToSubscribed: &hub.sendToSubscribed,
 				subscribe: &hub.subscribe,
 				taskState: (int tid) => TaskStateMessage(tid: tid),
-				onHistorySubscribed: (int tid) {},
 			));
 			addTestClient(hub, ws);
 			hub.subscribe(ws.client, 2, Nullable!HistoryOperations.init, child.history.generation);
@@ -1334,7 +1333,6 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		broadcastHistoryOperations: (int tid) {},
 		normalizeKnownSystemMessageMeta: (string event, int tid) => event,
 		taskState: (int tid) => TaskStateMessage(tid: tid),
-		onHistorySubscribed: (int tid) {},
 		makeTaskDiagnosticEventJson: (string subject, string body) =>
 			toJson(TaskDiagnosticEvent("cydo/task_diagnostic",
 				TaskDiagnosticSeverity.error, subject, body)),
@@ -1359,7 +1357,6 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		stopJsonlWatch = (int tid) {};
 		failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
 		failPendingPermissionPromptOnExit = (int tid) {};
-		cancelExitBackgroundWork = (int tid) {};
 		resetHistoryWatermarkOnly = (int tid) {
 			startupHistoryResets++;
 			task.history.reset(deferredReset ? Watermark.atBytes(42) : Watermark.none());
@@ -1787,7 +1784,6 @@ unittest
 			stopJsonlWatch = (int tid) {};
 			failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
 			failPendingPermissionPromptOnExit = (int tid) {};
-			cancelExitBackgroundWork = (int tid) {};
 			resetHistoryWatermarkOnly = (int tid) {
 				++watermarkOnlyResets;
 				task.history.reset(Watermark.init);

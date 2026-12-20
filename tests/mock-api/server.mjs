@@ -521,7 +521,6 @@ function createTitleSwitchOverlapFixture() {
 const titleSwitchOverlapFixture = createTitleSwitchOverlapFixture();
 let rejectedSteerCarrier;
 let rejectedSteerReleaseRequested = false;
-let undoSuggestionResponse;
 let codexChildTitleResponse;
 
 // Stream a message whose first block is a complete Ask tool_use while a
@@ -2559,19 +2558,6 @@ function handleMessages(req, res) {
           model,
         );
       });
-    } else if (
-      intent.type === "text" &&
-      userText?.includes("[SUGGESTION MODE:") &&
-      userText.includes("[Session: 2 user messages, 2 tool uses]") &&
-      userText.includes("live selected state")
-    ) {
-      if (undoSuggestionResponse)
-        throw new Error("The mock already holds an undo suggestion response");
-      undoSuggestionResponse = { res, text: intent.text, model };
-      res.once("close", () => {
-        if (undoSuggestionResponse?.res === res)
-          undoSuggestionResponse = undefined;
-      });
     } else if (intent.type === "text") {
       streamTextResponse(res, intent.text, model);
     } else if (intent.type === "text_then_tool") {
@@ -3469,17 +3455,6 @@ function handleRequest(req, res) {
   if (url.pathname === "/api/hello" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "text/plain" });
     res.end("ok");
-    return;
-  }
-
-  if (
-    url.pathname === "/api/release-undo-suggestion" &&
-    req.method === "POST"
-  ) {
-    const pending = undoSuggestionResponse;
-    undoSuggestionResponse = undefined;
-    res.writeHead(pending ? 204 : 409).end();
-    if (pending) streamTextResponse(pending.res, pending.text, pending.model);
     return;
   }
 

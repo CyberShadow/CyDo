@@ -2,7 +2,6 @@ import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import type { HarnessClient } from "../../web/src/headless/client";
-import { waitForShadowOutput } from "../lib/suggestion-trace";
 import { harnessTest } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
 import { killTask } from "../lib/session-lifecycle";
@@ -47,7 +46,6 @@ async function runSessionCycle(
   client: HarnessClient,
   agentType: string,
   backendPid: number,
-  dataHome: string,
   reply: string,
 ) {
   const previousChildren = new Set(backendChildren(backendPid));
@@ -59,7 +57,7 @@ async function runSessionCycle(
   // master fd-leak.spec.ts:74
   // master fd-leak.spec.ts:118
   await expect(assistantText(view, reply)).toBeVisible();
-  await waitForShadowOutput(client, tid, dataHome);
+  await client.waitForTurnIdle(tid);
   const beforeKill = client.frames.length;
   // master fd-leak.spec.ts:81
   // master fd-leak.spec.ts:124
@@ -88,13 +86,12 @@ harnessTest(
   async ({ client, backend, agentType }) => {
     await waitForStartupDiscovery(client);
     // The first AgentProcess initializes ae's process-lifetime reaper sockets.
-    const dataHome = backend.env.XDG_DATA_HOME!;
-    await runSessionCycle(client, agentType, backend.pid, dataHome, "reaper-warmup");
+    await runSessionCycle(client, agentType, backend.pid, "reaper-warmup");
 
     const fdDetailsBefore = getFdDetails(backend.pid);
     const beforeSet = new Set(fdDetailsBefore);
 
-    await runSessionCycle(client, agentType, backend.pid, dataHome, "fd-leak-test");
+    await runSessionCycle(client, agentType, backend.pid, "fd-leak-test");
 
     // Compare FD identity (fd number + readlink target, where socket/pipe
     // inodes are unique) rather than raw counts so a startup AnchorSocket
@@ -122,8 +119,7 @@ harnessTest(
   { backendReadiness: { path: "/_/ws", connection: "close" } },
   async ({ client, backend, agentType }) => {
     await waitForStartupDiscovery(client);
-    const dataHome = backend.env.XDG_DATA_HOME!;
-    await runSessionCycle(client, agentType, backend.pid, dataHome, "reaper-warmup");
+    await runSessionCycle(client, agentType, backend.pid, "reaper-warmup");
 
     const fdDetailsBaseline = getFdDetails(backend.pid);
     const baselineSet = new Set(fdDetailsBaseline);
@@ -131,7 +127,7 @@ harnessTest(
     const fdCounts: number[] = [fdDetailsBaseline.length];
 
     for (let i = 0; i < cycles; i++) {
-      await runSessionCycle(client, agentType, backend.pid, dataHome, `cycle-${i}`);
+      await runSessionCycle(client, agentType, backend.pid, `cycle-${i}`);
 
       // Allow at most 1 new FD entry outside the baseline so a startup FD
       // closing after the baseline cannot widen the tolerated slack.

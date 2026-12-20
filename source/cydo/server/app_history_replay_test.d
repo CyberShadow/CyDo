@@ -1476,7 +1476,6 @@ version (unittest)
 				broadcastHistoryOperations: (int) {},
 				sendToSubscribed: &app.clientHub.sendToSubscribed,
 				subscribe: &app.clientHub.subscribe,
-				onHistorySubscribed: (int) {},
 				isSubscribed: &app.clientHub.isSubscribed,
 				lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
 				recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
@@ -1871,12 +1870,10 @@ version (unittest) private final class ResumeFixture
 		ws = connect();
 		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid, turn_working_ts: Nullable!long(42),
-			suggestion_trace_id: Nullable!string("resume-trace"));
+		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid, turn_working_ts: Nullable!long(42));
 		pipeline.host_.sendTo = &hub.sendTo;
 		pipeline.host_.clientConnected = &hub.isConnected;
 		pipeline.host_.subscribe = &hub.subscribe;
-		pipeline.host_.onHistorySubscribed = (int) {};
 		pipeline.host_.sendToSubscribed = &hub.sendToSubscribed;
 		pipeline.host_.sendBufferedHistory = &hub.sendToSubscribedExcept;
 		pipeline.host_.isSubscribed = &hub.isSubscribed;
@@ -1963,7 +1960,6 @@ version (unittest) private final class ResumeFixture
 			assert(header.outline.length == 0);
 		auto state = jsonParse!TaskStateMessage(ws.sent[$ - 2]);
 		assert(state.type == "task_state" && state.tid == tid && state.turn_working_ts.get == 42);
-		assert(state.suggestion_trace_id.get == "resume-trace");
 		assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]) == TaskHistoryEndMessage("task_history_end", tid));
 		auto cut = hub.lastHistoryDelivery(ws.client, tid).get;
 		assert(cut.generation == point.generation && cut.length == length);

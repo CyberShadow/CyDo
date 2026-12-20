@@ -1190,7 +1190,6 @@
               cat ${./tests/lib/test-config-base.yaml} > /tmp/playwright-home/.config/cydo/config.yaml
               cat >> /tmp/playwright-home/.config/cydo/config.yaml <<'CYDO_CFG'
               default_agent: claude
-              suggestions: false
               workspaces:
                 personal:
                   root: /tmp/ws/personal
@@ -1400,7 +1399,6 @@
             ./tests/mock-api/patterns.mjs
             ./tests/mock-api/server.mjs
             ./tests/sandbox-init.py
-            ./tests/suggestion-one-shot-fail-wrapper.sh
             ./tests/title-one-shot-env-wrapper.sh
             ./tests/title-switch-overlap-signal-wrapper.sh
           ];
@@ -1908,7 +1906,6 @@
               chmod -R u+w /tmp/tests
               chmod +x /tmp/tests/extra-fields-wrapper.sh
               chmod +x /tmp/tests/claude-capture-wrapper.sh
-              chmod +x /tmp/tests/suggestion-one-shot-fail-wrapper.sh
               chmod +x /tmp/tests/title-one-shot-env-wrapper.sh
               cd /tmp/tests
               ${pkgs.time}/bin/time -o /tmp/cell-time.txt -f '%M' \
@@ -2480,7 +2477,6 @@
                 ./tests/data/codex-child
                 ./tests/data/copilot-subagents
                 ./tests/data/agy-subagents
-                ./tests/fixtures/suggestion-tags.json
                 ./web/public/manifest.json
                 ./web/src/components/TaskTypeIcon.tsx
                 ./web/src/testing/ask-user-question-vectors.json

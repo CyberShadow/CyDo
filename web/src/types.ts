@@ -538,8 +538,6 @@ export interface TaskState {
     output: string;
     skipped?: { total: number; failedBackup?: number };
   } | null;
-  /** Auto-generated replies and the trace for the generation shown to the user. */
-  suggestionTraceId?: string;
   /** Server-provided draft for initial hydration on page load. */
   // Last server draft observation. Controlled editor text lives in the reducer.
   serverDraft?: string;

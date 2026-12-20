@@ -52,7 +52,7 @@ function conversationRequests(
   fromOffset: number,
   toOffset?: number,
 ) {
-  // One-shot title and suggestion requests quote the prompt in their instructions.
+  // One-shot title requests quote the prompt in their instructions.
   return readGeminiRequests()
     .slice(fromOffset, toOffset)
     .filter((request) => belongsToGeminiConversation(request, original));

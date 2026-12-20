@@ -321,11 +321,10 @@ it("maps browse-only status on the first snapshot and on later updates", () => {
   expect(restricted.browseOnly).toBe(true);
 });
 
-it("invalidates empty loaded history when a task becomes resumable and clears the suggestion trace when processing starts", () => {
+it("invalidates empty loaded history when a task becomes resumable", () => {
   const previous = {
     ...makeTaskState(tid),
     historyLoaded: true,
-    suggestionTraceId: "trace-1",
   };
   expect(
     taskStateFromEntry(
@@ -339,7 +338,6 @@ it("invalidates empty loaded history when a task becomes resumable and clears th
     resumable: true,
     historyLoaded: false,
     isProcessing: true,
-    suggestionTraceId: undefined,
   });
 });
 
@@ -389,10 +387,6 @@ it.each<{ frame: TaskFrame; expected: Partial<TaskState> }>([
   {
     frame: { type: "title_update", tid, title: "New title" },
     expected: { title: "New title" },
-  },
-  {
-    frame: { type: "suggestion_trace", tid, trace_id: "trace-1" },
-    expected: { suggestionTraceId: "trace-1" },
   },
   {
     frame: {
@@ -1075,7 +1069,6 @@ const emptyTaskSnapshot = {
   tid,
   session_status: null,
   session_status_ts: null,
-  suggestion_trace_id: null,
   permission_mode: null,
   turn_working_ts: null,
   ask_user_question: null,
@@ -1211,7 +1204,6 @@ it("clears every snapshot field when detaching and keeps the history by identity
     session_status_ts: 1234,
     turn_working_ts: 1235,
     permission_mode: "default",
-    suggestion_trace_id: "trace",
     ask_user_question: snapshotQuestion,
     permission_prompt: snapshotPermission,
     agent_dialog: {

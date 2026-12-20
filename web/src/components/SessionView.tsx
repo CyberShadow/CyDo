@@ -62,10 +62,7 @@ import type {
   TaskOverrides,
   TaskPromptsMessage,
 } from "../protocol";
-import type {
-  OrdinaryDraftStore,
-  SuggestionOutcome,
-} from "../ordinaryDraftStore";
+import type { OrdinaryDraftStore } from "../ordinaryDraftStore";
 import { NoticeBar } from "./NoticeBar";
 import type { ConnectionStatus, DraftSaveTrigger } from "../connection";
 import { SystemBanner, normalizeSessionStatus } from "./SystemBanner";
@@ -191,11 +188,6 @@ interface SessionViewProps {
   ) => void;
   onSetArchived?: (tid: number, archived: boolean) => void;
   onEditMessage?: (tid: number, uuid: string, content: string) => void;
-  onSuggestionOutcome?: (
-    tid: number,
-    outcome: SuggestionOutcome,
-    sentText: string,
-  ) => void;
   onEditRawEvent?: (tid: number, seq: number, content: string) => void;
   initiallyOpenSettings?: boolean;
   agentDisplayName?: string;
@@ -319,7 +311,6 @@ function SessionViewInner({
   onSetTaskTitle,
   onSetArchived,
   onEditMessage,
-  onSuggestionOutcome,
   onEditRawEvent,
   agentDisplayName,
   initiallyOpenSettings = false,
@@ -1022,7 +1013,6 @@ function SessionViewInner({
         importWorkspaceLinks={importWorkspaceLinks}
         onInterrupt={onInterrupt}
         onSaveDraft={onSaveDraft}
-        onSuggestionOutcome={onSuggestionOutcome}
         onAskUserDraftEdit={onAskUserDraftEdit}
         onAskUserDraftSave={onAskUserDraftSave}
         onAgentDialogResponse={onAgentDialogResponse}
@@ -1322,7 +1312,6 @@ type ComposerAreaProps = Pick<
   | "importWorkspaceLinks"
   | "onInterrupt"
   | "onSaveDraft"
-  | "onSuggestionOutcome"
   | "onAskUserDraftEdit"
   | "onAskUserDraftSave"
   | "onAgentDialogResponse"
@@ -1354,7 +1343,6 @@ const ComposerArea = memo(function ComposerArea({
   importWorkspaceLinks,
   onInterrupt,
   onSaveDraft,
-  onSuggestionOutcome,
   onAskUserDraftEdit,
   onAskUserDraftSave,
   onAgentDialogResponse,
@@ -1374,11 +1362,6 @@ const ComposerArea = memo(function ComposerArea({
         task.pendingSeals.flatMap((seal) => seal.images.map(({ id }) => id)),
       ),
     [task.pendingSeals],
-  );
-  const store = useTaskStore();
-  const readSuggestionTraceId = useCallback(
-    () => store.getTask(uuid)?.suggestionTraceId,
-    [store, uuid],
   );
   const browseOnlyReason = task.browseOnly ? BROWSE_ONLY_REASON : undefined;
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -1600,13 +1583,6 @@ const ComposerArea = memo(function ComposerArea({
           inputRef={inputRef}
           insertTextRef={insertTextRef}
           pasteTextRef={pasteTextRef}
-          readSuggestionTraceId={readSuggestionTraceId}
-          onSuggestionOutcome={
-            onSuggestionOutcome &&
-            ((outcome, sentText) => {
-              onSuggestionOutcome(tid, outcome, sentText);
-            })
-          }
         />
       </>
     );

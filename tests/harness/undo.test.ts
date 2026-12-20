@@ -172,3 +172,60 @@ harnessTest(
     await expect(assistantText(view, prefix)).toBeVisible();
   },
 );
+
+// The offline wake requires file-backed conversation undo with auto-resume.
+harnessTest(
+  "offline undo wakes the task before the client replays history",
+  {
+    except: ["codex", "pi", "agy", "opencode"],
+    because: "Requires file-backed conversation undo with auto-resume.",
+  },
+  async ({ client, agentType }) => {
+    const retained = "OFFLINE_UNDO_RETAINED";
+    const reverted = "OFFLINE_UNDO_REVERTED";
+    const tid = await client.createTask(agentType, `Please reply with "${retained}"`);
+    await client.waitForTurnIdle(tid);
+    client.sendMessage(tid, `Please reply with "${reverted}"`);
+    await waitForUserHistoryAnchor(client, tid, reverted);
+    await client.waitForTurnIdle(tid);
+    await endTask(client, tid);
+    const anchor = await waitForUserHistoryAnchor(client, tid, reverted);
+    const preview = await previewUndo(client, tid, anchor);
+    const release = client.holdHistoryReloads(tid);
+    try {
+      const cursor = client.frames.length;
+      const outboundCursor = client.sentFrames.length;
+      client.undoTask(tid, preview.anchor, false, true, false, preview.scope);
+      await client.waitFor("offline undo reload and wake transition", () => {
+        const frames = client.frames.slice(cursor);
+        const reload = frames.findIndex(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "task_reload" &&
+            frame.tid === tid,
+        );
+        if (reload === -1) return false;
+        return frames
+          .slice(reload + 1)
+          .some(
+            (frame) =>
+              "type" in frame &&
+              frame.type === "task_updated" &&
+              frame.task.tid === tid &&
+              frame.task.alive &&
+              frame.task.status === "active",
+          );
+      });
+      assert.ok(
+        !client.sentFrames
+          .slice(outboundCursor)
+          .some(
+            (frame) => frame.type === "request_history" && frame.tid === tid,
+          ),
+        "history remained unsubscribed through the wake",
+      );
+    } finally {
+      release();
+    }
+  },
+);

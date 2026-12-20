@@ -391,10 +391,6 @@ it.each<{ frame: ControlMessage; expected: Partial<TaskState> }>([
     expected: { title: "Renamed" },
   },
   {
-    frame: { type: "suggestion_trace", tid: 1, trace_id: "trace-1" },
-    expected: { suggestionTraceId: "trace-1" },
-  },
-  {
     frame: {
       type: "history_operations",
       tid: 1,

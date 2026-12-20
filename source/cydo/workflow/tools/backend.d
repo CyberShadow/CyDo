@@ -66,7 +66,6 @@ import cydo.workflow.mailbox : Mailbox, MailboxEvent;
 import cydo.workflow.questions.router : makeQuestionMessage;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding;
-import cydo.workflow.tasks.derived_text : DerivedTextJobs;
 import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
 import cydo.workflow.tools.live_calls : LiveToolCall, LiveToolCalls;
@@ -97,7 +96,6 @@ struct WorkflowToolsHost
 	LiveToolCalls liveToolCalls;
 	TaskAgent delegate(int tid) taskAgent;
 	bool delegate(int tid) activateRunningTurn;
-	DerivedTextJobs delegate() derivedTextJobs;
 	bool delegate(const TaskData*) isSingletonTask;
 	void delegate(int tid, NaggedYieldGates) persistYieldGatesNagged;
 	string delegate(string workspace, string projectPath) taskCreationRefusal;
@@ -2319,10 +2317,6 @@ public:
 				TaskNotificationChange.preserve);
 		else
 			host_.broadcastTaskUpdate(tid);
-		try
-			host_.derivedTextJobs().generateSuggestions(tid);
-		catch (Exception e)
-			warningf("Error generating suggestions: %s", e.msg);
 	}
 
 	/// Ask an agent that ended its turn with background work running whether
@@ -15990,13 +15984,6 @@ unittest
 			lifecycle.applyTransition(tid, [from], to, notice);
 		};
 		b.host_.persistResultText = &f.persistence.setResultText;
-		import cydo.workflow.tasks.derived_text : DerivedTextJobsHost, makeTestDerivedTextJobs;
-		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
-			getTask: lifecycle.getTask,
-			devMode: () => true,
-			suggestionsEnabled: () => false,
-		));
-		b.host_.derivedTextJobs = () => jobs;
 		b.host_.isSingletonTask = (const TaskData*) => false;
 		bool[] persistedAttention;
 		b.host_.persistNeedsAttention = (int tid, bool value) {
@@ -16140,13 +16127,6 @@ unittest
 		b.host_.transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange notice) {
 			lifecycle.applyTransition(tid, [from], to, notice);
 		};
-		import cydo.workflow.tasks.derived_text : DerivedTextJobsHost, makeTestDerivedTextJobs;
-		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
-			getTask: lifecycle.getTask,
-			devMode: () => true,
-			suggestionsEnabled: () => false,
-		));
-		b.host_.derivedTextJobs = () => jobs;
 		b.host_.isSingletonTask = (const TaskData*) => false;
 		CydoTaskWaitingEvent[] waitingEvents;
 		b.host_.appendTaskWaiting = (int tid, CydoTaskWaitingEvent ev) {
@@ -16221,7 +16201,6 @@ unittest
 	import cydo.workflow.sessions.task_runner : FollowUpExitRunner, GitMetadataLaunchFixture,
 		YieldGateTestAgent, configureControllableSessionHost, gitMetadataTaskCatalog,
 		withGitMetadataLaunchFixture;
-	import cydo.workflow.tasks.derived_text : DerivedTextJobsHost, makeTestDerivedTextJobs;
 
 	enum root = 1, asker = 2, sibling = 3;
 	foreach (pressEnd; [true, false])
@@ -16267,12 +16246,6 @@ unittest
 				lifecycle.applyTransition(tid, [from], to, notice);
 			};
 			b.host_.persistNeedsAttention = lifecycle.persistNeedsAttention;
-			auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
-				getTask: lifecycle.getTask,
-				devMode: () => true,
-				suggestionsEnabled: () => false,
-			));
-			b.host_.derivedTextJobs = () => jobs;
 			b.host_.isSingletonTask = (const TaskData*) => false;
 			CydoTaskWaitingEvent[] waitingEvents;
 			b.host_.appendTaskWaiting = (int tid, CydoTaskWaitingEvent ev) {

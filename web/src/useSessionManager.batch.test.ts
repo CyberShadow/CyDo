@@ -2783,19 +2783,6 @@ describe("task event batches", () => {
     expect(currentTask()).toEqual(expected);
   });
 
-  it("replaces the trace ID when a new suggestion trace arrives", async () => {
-    for (const traceId of ["id-1", "id-2"]) {
-      await flush(() => {
-        connection.onControlMessage({
-          type: "suggestion_trace",
-          tid,
-          trace_id: traceId,
-        });
-      });
-      expect(currentTask().suggestionTraceId).toBe(traceId);
-    }
-  });
-
   it("publishes a mid-replay title update immediately and resumes replay", async () => {
     await requestInitialHistory(3);
     await flush(startHistory);
@@ -3250,7 +3237,6 @@ describe("task event batches", () => {
           permission_mode: null,
           session_status: null,
           session_status_ts: null,
-          suggestion_trace_id: null,
           turn_working_ts: null,
         });
       });

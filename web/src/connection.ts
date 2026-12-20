@@ -1,4 +1,3 @@
-import type { SuggestionOutcome } from "./ordinaryDraftStore";
 import { parseTaskId, readBrowserRoute } from "./routing";
 import { serverEndpoints } from "./serverEndpoints";
 import {
@@ -603,21 +602,6 @@ export class Connection {
 
   editMessage(tid: number, anchor: string, content: string) {
     this.send({ type: "edit_message", tid, anchor, content });
-  }
-
-  sendSuggestionOutcome(
-    tid: number,
-    outcome: SuggestionOutcome,
-    sentText: string,
-  ) {
-    this.send({
-      type: "suggestion_outcome",
-      tid,
-      trace_id: outcome.traceId,
-      ...(outcome.action === "typed" ? {} : { chip_text: outcome.chipText }),
-      action: outcome.action,
-      note: sentText,
-    });
   }
 
   editRawEvent(tid: number, seq: number, content: string) {

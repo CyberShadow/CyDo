@@ -103,38 +103,6 @@ string systemMessageLabelWithTid(string label, int tid)
 	return tid == 0 ? label : label ~ " " ~ tid.to!string;
 }
 
-Nullable!KnownSystemMessageKind knownSystemMessageLabelKind(string label)
-{
-	import std.algorithm : endsWith, startsWith;
-	import std.traits : EnumMembers;
-
-	foreach (kind; EnumMembers!KnownSystemMessageKind)
-	{
-		auto canonical = canonicalSystemMessageLabel(kind);
-		if (label == canonical)
-			return Nullable!KnownSystemMessageKind(kind);
-		switch (kind)
-		{
-		case KnownSystemMessageKind.taskPrompt:
-		case KnownSystemMessageKind.sessionStart:
-		case KnownSystemMessageKind.handoff:
-		case KnownSystemMessageKind.modeSwitch:
-			auto prefix = canonical ~ ": ";
-			if (label.length > prefix.length && label.startsWith(prefix))
-				return Nullable!KnownSystemMessageKind(kind);
-			break;
-		default:
-			break;
-		}
-	}
-	int qid;
-	if (label.length > answerLabelPrefix.length + answerLabelSuffix.length
-		&& label.startsWith(answerLabelPrefix) && label.endsWith(answerLabelSuffix)
-		&& tryParseStrictPositiveInt(label[answerLabelPrefix.length .. $ - answerLabelSuffix.length], qid) && qid > 0)
-		return Nullable!KnownSystemMessageKind(KnownSystemMessageKind.subTaskResults);
-	return Nullable!KnownSystemMessageKind.init;
-}
-
 /// Build the task-prompt subject line encoding the edge identity.
 /// When parentType and edgeName are both non-empty, encodes
 /// "Task prompt: <parentType> -> <edgeName>". Otherwise degrades to
@@ -570,7 +538,7 @@ unittest
 }
 
 version (unittest)
-package(cydo) string sampleKnownSystemMessageSubject(KnownSystemMessageKind kind)
+private string sampleKnownSystemMessageSubject(KnownSystemMessageKind kind)
 {
 	final switch (kind)
 	{

@@ -10,7 +10,6 @@ import cydo.domain.tasks.model : PendingPermission, TaskData;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import cydo.protocol : TaskStatus, AgentDialogKind, AgentDialogMessage, AgentDialogResponseRequest,
 	AgentDialogResult;
-import cydo.workflow.tasks.derived_text : DerivedTextJobsHost, makeTestDerivedTextJobs;
 import cydo.workflow.tools.backend : makeTestWorkflowToolsBackend,
 	WorkflowToolsBackend, WorkflowToolsHost;
 
@@ -55,9 +54,6 @@ private final class DialogTest
 		WorkflowToolsHost host;
 		host.isSingletonTask = (const TaskData*) => false;
 		host.getTask = (int id) => id == tid ? &task : null;
-		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
-			getTask: host.getTask, devMode: () => true, suggestionsEnabled: () => false));
-		host.derivedTextJobs = () => jobs;
 		host.sendAgentDialog = (AgentDialogMessage frame) { frames ~= frame; };
 		host.persistNeedsAttention = (int id, bool value) {
 			assert(id == tid);

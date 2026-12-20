@@ -163,7 +163,6 @@ struct TaskMutationServiceHost
 	void delegate(int tid, Watermark wm, TaskReloadReason reason, string undoAnchor) resetSubmissionLineage;
 	void delegate(int tid) stopJsonlWatch;
 
-	void delegate(int tid) generatePostUndoSuggestions;
 	void delegate(int tid, TaskReloadReason reason, string undoAnchor) emitTaskReload;
 	void delegate(TaskCreatedMessage message) broadcastTaskCreated;
 	void delegate(int tid) broadcastTaskUpdate;
@@ -977,7 +976,7 @@ private:
 					.then(completed, (Exception error) { failed(error.msg); }).ignoreResult();
 			},
 			true,
-			true, // Preserve Copilot's offline undo wake and post-undo suggestions.
+			true, // Preserve Copilot's offline undo wake.
 		),
 	];
 
@@ -1957,10 +1956,6 @@ private:
 					[TaskStatus.pending, TaskStatus.alive, TaskStatus.waiting,
 						TaskStatus.completed, TaskStatus.failed], TaskStatus.active,
 					TaskNotificationChange.preserve);
-			try
-				host_.generatePostUndoSuggestions(tid);
-			catch (Exception e)
-				warningf("Error generating suggestions: %s", e.msg);
 			return resolve();
 		}).then({}, (Exception error) {
 			// The runner records a launch failure if the process queue could not start.
@@ -2456,7 +2451,7 @@ unittest
 				(ProcessState goal) => startRefused
 					? reject!(ProcessState, Exception)(new TaskWakeFailed(new Exception("launch refused"))) : resolve(goal),
 				ProcessState.Dead));
-			int transitions, suggestions;
+			int transitions;
 			TaskMutationServiceHost host;
 			host.getTask = (int id) => &task;
 			host.wakeSession = (int id, TaskWakeWrite write) => task.processQueue.requestAlive(() => write(null));
@@ -2465,10 +2460,6 @@ unittest
 				transitions++;
 				throw failure;
 			};
-			host.generatePostUndoSuggestions = (int id) {
-				assert(id == tid);
-				suggestions++;
-			};
 
 			(makeTestTaskMutationService(host)).resumeAfterUndo(tid);
 			auto escaped = collectException(drainNextTicks());
@@ -2476,8 +2467,6 @@ unittest
 			bool transitionNeeded = !startRefused && initialStatus != TaskStatus.active;
 			assert(transitions == (transitionNeeded ? 1 : 0));
 			assert(escaped is (transitionNeeded ? failure : null));
-			assert(suggestions
-				== (!startRefused && initialStatus == TaskStatus.active ? 1 : 0));
 		}
 }
 
@@ -2726,7 +2715,6 @@ unittest
 	host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {
 		sideEffects++; assert(false);
 	};
-	host.generatePostUndoSuggestions = (int) { sideEffects++; assert(false); };
 
 	host.requestTaskDead = (int, void delegate(), EndMode) { sideEffects++; assert(false); return Promise!void.init; };
 	host.readHistorySnapshot = (int, HistoryAccess) {
@@ -2961,7 +2949,6 @@ unittest
 
 		host.invalidateJsonlLineage = (int) {};
 		host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {};
-		host.generatePostUndoSuggestions = (int) {};
 
 		string[] anchors;
 		host.emitTaskReload = (int id, TaskReloadReason reason, string anchor) {
@@ -3271,7 +3258,6 @@ unittest
 		effects ~= "update";
 	};
 	host.transitionTaskFrom = (int, TaskStatus[], TaskStatus, TaskNotificationChange) {};
-	host.generatePostUndoSuggestions = (int) {};
 
 	auto privateSession = makeSession();
 	auto owner = new CodexForkSourceOwner(privateSession, access.sessionId);
@@ -3893,7 +3879,6 @@ unittest
 		finalReconcileJsonlIfPresent: (int, Nullable!TaskHistoryResolution) {},
 		failSessionQuestionsOnExit: (int, bool) {},
 		failPendingPermissionPromptOnExit: (int) {},
-		cancelExitBackgroundWork: (int) {},
 		resetHistoryWatermarkAfterExit: (int) {},
 		persistFailureText: (int tid, string failureText) {},
 		persistResultText: (int, string) {},
@@ -3926,8 +3911,6 @@ unittest
 		privateOperation.attachOwner(new CodexForkSourceOwner(reverting, source.sessionId));
 		return privateOperation;
 	};
-	int resumes;
-	host.generatePostUndoSuggestions = (int) { ++resumes; };
 	host.broadcastTaskUpdate = (int) {};
 	service = makeTestTaskMutationService(host);
 
@@ -3962,7 +3945,7 @@ unittest
 	reverting.revert.fulfill();
 	drainNextTicks();
 	assert(replies.length == 1 && replies[0] == toJson(UndoResultMessage("undo_result", tid, "", null)).representation);
-	assert(resumes == 1 && revertAgent.sessions.length == 2);
+	assert(revertAgent.sessions.length == 2);
 	assert(effects == ["exit", "reload"]);
 	assert(task.history.generation > stoppedGeneration && !task.history.isLoaded && task.history.isDriverServed);
 	assert(task.nativeUndoState == NativeUndoState.idle && !task.undoStopInProgress
@@ -5734,7 +5717,6 @@ unittest
 			makeProcessQueueSF: (int) => delegate(ProcessState goal) { return resolve(goal); },
 			broadcastTaskCreated: (TaskCreatedMessage) {},
 			wakeSession: (int, TaskWakeWrite) => resolve(),
-			generatePostUndoSuggestions: (int) {},
 			broadcastTaskUpdate: (int) {},
 		));
 		auto access = HistoryAccess(agent, NativeHistoryProfile(AgentDriver.claude, dir), sessionId, path);

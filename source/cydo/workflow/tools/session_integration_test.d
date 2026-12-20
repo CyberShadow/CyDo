@@ -459,7 +459,6 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				closeToolCalls: (int tid) {},
 				openToolCalls: (int tid) {},
 				pump: (int tid) => backend !is null && backend.pump(tid),
-				cancelExitBackgroundWork: (int tid) {},
 				resetHistoryWatermarkAfterExit: (int tid) {},
 				touchAndPersistLastActive: (int tid) {},
 				transitionTask: (int tid, TaskStatus from, TaskStatus to,

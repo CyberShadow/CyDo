@@ -1,5 +1,3 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import {
   assistantText,
   enterSession,
@@ -7,83 +5,16 @@ import {
   responseTimeout,
   sendMessage,
   test,
-  type Page,
 } from "./fixtures";
 
 const reply =
   "Want me to <suggestion>run the tests</suggestion> or <suggestion>commit `main.d`</suggestion>?";
 const prompt = `reply with "${reply}"`;
 
-declare global {
-  interface Window {
-    suggestionBarMounted: boolean;
-  }
-}
-
-test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    window.suggestionBarMounted = false;
-    const containsBar = (node: Node) =>
-      node instanceof Element &&
-      (node.matches(".suggestions") || node.querySelector(".suggestions"));
-
-    new MutationObserver((records) => {
-      for (const record of records) {
-        if (
-          containsBar(record.target) ||
-          record.oldValue?.split(/\s+/).includes("suggestions") ||
-          [...record.addedNodes, ...record.removedNodes].some(containsBar)
-        ) {
-          window.suggestionBarMounted = true;
-        }
-      }
-    }).observe(document, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      attributeFilter: ["class"],
-      attributeOldValue: true,
-    });
-  });
-});
-
-function observeShadowRuns(page: Page, dataHome: string, timeout: number) {
-  const traces = new Set<string>();
-  const traceDirectory = join(dataHome, "cydo", "suggestion-debug");
-  page.on("websocket", (socket) => {
-    if (new URL(socket.url()).pathname !== "/_/ws") return;
-    socket.on("framereceived", ({ payload }) => {
-      const frame = JSON.parse(payload.toString());
-      if (frame.type === "suggestion_trace") traces.add(frame.trace_id);
-    });
-  });
-
-  return async (count: number) => {
-    await expect
-      .poll(
-        () =>
-          [...traces].filter((traceId) =>
-            existsSync(
-              join(traceDirectory, traceId, "suggestions.json"),
-            ),
-          ).length,
-        { timeout, message: "Completed suggestion shadow runs" },
-      )
-      .toBe(count);
-    expect(await page.evaluate(() => window.suggestionBarMounted)).toBe(false);
-  };
-}
-
 test("inline suggestion chips send on click and fill the draft on drop", async ({
   page,
   agentType,
-  backend,
 }) => {
-  const expectNoBar = observeShadowRuns(
-    page,
-    backend.env.XDG_DATA_HOME!,
-    responseTimeout(agentType),
-  );
   await enterSession(page);
   await sendMessage(page, prompt);
 
@@ -118,19 +49,12 @@ test("inline suggestion chips send on click and fill the draft on drop", async (
   await commit.dragTo(input);
   await expect(input).toHaveValue("commit `main.d`");
   await expect(userMessages).toHaveCount(messageCount);
-  await expectNoBar(2);
 });
 
 test("partially selected suggestion chip copies and quotes as Markdown", async ({
   page,
   agentType,
-  backend,
 }) => {
-  const expectNoBar = observeShadowRuns(
-    page,
-    backend.env.XDG_DATA_HOME!,
-    responseTimeout(agentType),
-  );
   await enterSession(page);
   await sendMessage(page, prompt);
 
@@ -168,5 +92,4 @@ test("partially selected suggestion chip copies and quotes as Markdown", async (
   await expect(page.locator(".input-textarea:visible")).toHaveValue(
     "> mmit `main.d`?\n\n",
   );
-  await expectNoBar(1);
 });
