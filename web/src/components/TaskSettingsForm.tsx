@@ -77,6 +77,7 @@ const fieldLabels = {
   model_class: "Model",
   effort: "Effort",
   read_only: "Read-only",
+  status_file: "Status file",
   allow_native_subagents: "Native subagents",
   unsandboxed_command_execution: "Unsandboxed commands",
   isolate_filesystem: "Filesystem",
@@ -337,6 +338,7 @@ export function TaskSettingsForm({
     model_class: modelReasonId,
     effort: effortReasonId,
     read_only: permissionsReasonId,
+    status_file: permissionsReasonId,
     allow_native_subagents: permissionsReasonId,
     unsandboxed_command_execution: permissionsReasonId,
     isolate_filesystem: isolationReasonId,
@@ -525,6 +527,7 @@ export function TaskSettingsForm({
     label = fieldLabels[key],
   ) =>
     overrides[key] != null &&
+    !(key === "status_file" && defaults?.status_file_refusal) &&
     marker(
       label,
       () => {
@@ -565,7 +568,7 @@ export function TaskSettingsForm({
     return renderErrors(errors.filter((item) => item.field === field));
   };
   const checkbox = (
-    key: "read_only" | "allow_native_subagents",
+    key: "read_only" | "status_file" | "allow_native_subagents",
     reason?: string,
     refused: boolean = false,
   ) => (
@@ -598,7 +601,11 @@ export function TaskSettingsForm({
             }
             class="checkbox"
             type="checkbox"
-            checked={overrides[key] ?? defaults?.[key] ?? false}
+            checked={
+              key === "status_file" && defaults?.status_file_refusal
+                ? false
+                : (overrides[key] ?? defaults?.[key] ?? false)
+            }
             indeterminate={defaultsLoading && overrides[key] === undefined}
             disabled={fieldLock(key) !== undefined || reason !== undefined}
             onChange={(event) => {
@@ -849,6 +856,7 @@ export function TaskSettingsForm({
             : undefined,
           blockedReadOnly,
         )}
+        {checkbox("status_file", defaults?.status_file_refusal)}
         {checkbox(
           "allow_native_subagents",
           defaults?.native_subagents_permitted === false

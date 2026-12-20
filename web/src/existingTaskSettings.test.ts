@@ -1,3 +1,10 @@
+/** @vitest-environment jsdom */
+import { h } from "preact";
+import { act } from "preact/test-utils";
+import { TaskSettingsForm } from "./components/TaskSettingsForm";
+import type { TaskSettingsDefaults } from "./protocol";
+import { agentInfoEntry } from "./testFixtures/controlMessages";
+import { ownedRoots } from "./test-support/preactAct";
 import { expect, it } from "vitest";
 import {
   change,
@@ -147,4 +154,84 @@ it("keeps a newer type selection when an earlier write is refused", () => {
   expect(settleTaskType(superseded, "second").desiredTaskType).toBe(
     "conversation",
   );
+});
+
+const roots = ownedRoots();
+
+it("shows the status file override and restores the inherited default on reset", async () => {
+  const root = roots.create();
+  const defaults: TaskSettingsDefaults = {
+    model_class: "large",
+    model: "test-model",
+    effort: "medium",
+    supports_effort: true,
+    read_only: false,
+    status_file: true,
+    allow_native_subagents: false,
+    native_subagents_permitted: false,
+    unsandboxed_command_execution: "ask",
+    isolate_filesystem: true,
+    isolate_processes: true,
+    isolate_environment: true,
+    allow_privileged_overrides: false,
+    prompt_template: "First template",
+    system_prompt_template: null,
+  };
+  const agent = agentInfoEntry({
+    name: "claude",
+    driver: "claude",
+    availability: "available",
+  });
+  let state = existingTaskSettings({ read_only: true }, "claude", "blank");
+  let write: ReturnType<typeof change>["write"];
+  const render = () => {
+    roots.render(
+      h(TaskSettingsForm, {
+        mode: "existing",
+        defaults,
+        agent,
+        overrides: state.desiredOverrides,
+        alive: false,
+        errors: [],
+        onOverridesChange(overrides) {
+          ({ state, write } = change(state, overrides, "status-file"));
+        },
+      }),
+      root,
+    );
+  };
+  const checkbox = () => {
+    const control = [...root.querySelectorAll("label")].find(
+      (label) => label.textContent.trim() === "Status file",
+    )?.control;
+    expect(control).toBeInstanceOf(HTMLInputElement);
+    const input = control as HTMLInputElement;
+    expect(input.type).toBe("checkbox");
+    return input;
+  };
+  const reset = () =>
+    root.querySelector<HTMLButtonElement>('[aria-label="Reset Status file"]');
+
+  render();
+  expect(checkbox().checked).toBe(true);
+  expect(reset()).toBeNull();
+
+  await act(() => {
+    checkbox().click();
+  });
+  expect(write).toEqual({
+    id: "status-file",
+    overrides: { read_only: true, status_file: false },
+  });
+  state = settle(state, "status-file");
+  render();
+  expect(checkbox().checked).toBe(false);
+
+  await act(() => {
+    reset()!.click();
+  });
+  expect(write).toEqual({ id: "status-file", overrides: { read_only: true } });
+  render();
+  expect(checkbox().checked).toBe(true);
+  expect(reset()).toBeNull();
 });

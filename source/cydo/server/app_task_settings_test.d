@@ -1697,3 +1697,200 @@ unittest
 	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
 }
+
+private GatedSubmissionFixture statusFileSettingsFixture(string root, string agentName)
+{
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	const defs = repositoryTestPath("defs");
+	auto app = fixture.app;
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
+		(string name) => [name]);
+	app.taskTypeCatalog.reloadGlobal();
+	auto task = &app.tasks[fixture.tid];
+	task.projectPath = root;
+	task.taskType = "blank";
+	task.entryPoint = "blank";
+	task.agentName = agentName;
+	task.status = TaskStatus.completed;
+	return fixture;
+}
+
+private TaskSettingsMessage requestStatusFileSettings(GatedSubmissionFixture fixture)
+{
+	fixture.socket.sent = null;
+	fixture.app.handleWsMessage(fixture.socket.client,
+		toJson(WsMessage(type: "request_task_settings", tid: fixture.tid)));
+	assert(fixture.socket.sent.length == 1);
+	auto settings = jsonParse!TaskSettingsMessage(fixture.socket.sent[0]);
+	assert(settings.type == "task_settings" && settings.tid == fixture.tid);
+	assert(settings.defaults.error is null, settings.defaults.error);
+	return settings;
+}
+
+private final class StatusFilePromptRecordingAgent : ClaudeCodeAgent
+{
+	string prompt;
+
+	override string executableName(string[string] env) { return "/bin/true"; }
+
+	override AgentSession createSession(int tid, string resumeId, ProcessLaunch launch,
+		SessionConfig config)
+	{
+		prompt = config.appendSystemPrompt;
+		return new GatedSubmissionSession;
+	}
+}
+
+@("Stopped Claude task status file settings persist, affect launch, and reset to inherit")
+unittest
+{
+	import cydo.workflow.sessions.task_runner : GitMetadataLaunchFixture, gitMetadataTestRunner,
+		unrestrictedLaunchTestSandbox;
+
+	auto scratch = TestDir("a");
+	auto fixture = statusFileSettingsFixture(scratch.path, "claude");
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	auto agent = new StatusFilePromptRecordingAgent;
+	app.runtimeState.testAgentsByName["claude"] = agent;
+	const taskDir = buildPath(scratch.path, "task");
+	auto runner = gitMetadataTestRunner(&app.tasks, app.taskTypeCatalog,
+		GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path),
+		unrestrictedLaunchTestSandbox(), "", scratch.path,
+		taskDirPath: taskDir, lookupAgent: (int) => agent);
+	runner.host_.publishTaskSnapshot = (int) {};
+	app.taskSessionRunner = runner;
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
+	scope (exit) runner.cleanupTaskLaunch(task);
+
+	void writeOverrides(string id, TaskOverrides overrides)
+	{
+		auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: id,
+			overrides: overrides);
+		app.handleWsMessage(fixture.socket.client, toJson(request));
+		assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+		assert(jsonParse!TaskOverrides(app.persistence.loadTasks()[0].overrides) == overrides);
+		auto settings = requestStatusFileSettings(fixture);
+		assert(!settings.defaults.status_file);
+		assert(settings.overrides == overrides);
+	}
+
+	auto inherited = requestStatusFileSettings(fixture);
+	assert(!inherited.defaults.status_file && inherited.overrides.status_file.isNull);
+	auto enabled = TaskOverrides(status_file: Nullable!bool(true));
+	writeOverrides("enable-status-file", enabled);
+	writeOverrides("inherit-status-file", TaskOverrides.init);
+	writeOverrides("enable-again-for-launch", enabled);
+
+	runner.spawnTaskSession(tid);
+	assert(runner.taskAlive(tid));
+	assert(agent.prompt.canFind("## Status File\n\nKeep a short Markdown status in `"),
+		agent.prompt);
+	assert(agent.prompt.canFind("`" ~ buildPath(taskDir, "STATUS.md") ~ "`"), agent.prompt);
+}
+
+@("A live Claude task and a stopped started Codex task refuse status file changes")
+unittest
+{
+	foreach (agentName; ["claude", "test"])
+	{
+		auto scratch = TestDir("a");
+		auto fixture = statusFileSettingsFixture(scratch.path, agentName);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		const tid = fixture.tid;
+		const live = agentName == "claude";
+		auto runner = new GatedSubmissionRunner(app, live ? fixture.session : null);
+		runner.binding.agent = app.runtimeState.registeredAgent(agentName);
+		app.taskSessionRunner = runner;
+		assert(runner.taskAlive(tid) == live);
+
+		auto before = app.persistence.loadTasks()[0].overrides;
+		auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "status-file",
+			overrides: TaskOverrides(status_file: Nullable!bool(true)));
+		app.handleWsMessage(fixture.socket.client, toJson(request));
+		auto response = fixture.socket.sent[$ - 1];
+		auto result = jsonParse!TaskWriteResultMessage(response);
+		assertTaskWriteResult(response, request, result.error);
+		assert(result.error_field == "status_file");
+		if (live)
+			assert(result.error == "End the task to change Status file", result.error);
+		else
+			assert(result.error.canFind("can't receive a new system prompt when its session resumes"), result.error);
+		assert(app.persistence.loadTasks()[0].overrides == before);
+		assert(requestStatusFileSettings(fixture).overrides.status_file.isNull);
+	}
+}
+
+@("A pending Codex task embeds the enabled status file guidance in its first message")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = statusFileSettingsFixture(scratch.path, "test");
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(scratch.path);
+	auto app = fixture.app;
+	const tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.status = TaskStatus.pending;
+	task.firstSubmissionAccepted = false;
+	task.description = "";
+	auto runner = new GatedSubmissionRunner(app, fixture.session, true);
+	app.taskSessionRunner = runner;
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead));
+
+	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "enable-status-file",
+		overrides: TaskOverrides(status_file: Nullable!bool(true)));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+
+	enum prompt = "First Codex request";
+	enum nonce = "10000000-0000-4000-8000-000000000214";
+	app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, tid, prompt, nonce)));
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1);
+	auto submitted = extractContentText(fixture.session.contents[0]);
+	assert(submitted.canFind(prompt), submitted);
+	assert(submitted.canFind("## Status File") && submitted.canFind("/STATUS.md`"), submitted);
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+}
+
+@("A stopped task with a disabled type refuses status file changes")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = statusFileSettingsFixture(scratch.path, "claude");
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	app.taskSessionRunner = new GatedSubmissionRunner(app, null);
+	assert(!app.taskSessionRunner.taskAlive(fixture.tid));
+	auto task = &app.tasks[fixture.tid];
+	task.taskType = "status_probe";
+
+	auto projectConfig = buildPath(scratch.path, ".cydo");
+	mkdirRecurse(projectConfig);
+	auto definitions = buildPath(projectConfig, "task-types.yaml");
+	write(definitions, "task_types: {status_probe: {status_file: 'yes'}}");
+	app.taskTypeCatalog.reloadProject(scratch.path);
+	auto enabled = requestStatusFileSettings(fixture);
+	assert(enabled.defaults.status_file && !enabled.defaults.status_file_refusal.length);
+
+	write(definitions, "task_types: {status_probe: {enabled: false}}");
+	app.taskTypeCatalog.reloadProject(scratch.path);
+	assert(app.taskTypeCatalog.getTaskTypesForProject(scratch.path).byName(task.taskType) is null);
+	auto disabled = requestStatusFileSettings(fixture);
+	assert(!disabled.defaults.status_file);
+	assert(disabled.defaults.status_file_refusal.canFind("This task has no system prompt"));
+
+	auto request = WsMessage(type: "set_task_overrides", tid: fixture.tid,
+		correlation_id: "disabled-type-status-file", overrides: TaskOverrides(status_file: Nullable!bool(true)));
+	app.handleWsMessage(fixture.socket.client, toJson(request));
+	auto response = fixture.socket.sent[$ - 1];
+	assertTaskWriteResult(response, request, disabled.defaults.status_file_refusal);
+	assert(jsonParse!TaskWriteResultMessage(response).error_field == "status_file");
+	assert(task.overrides.status_file.isNull);
+	assert(jsonParse!TaskOverrides(app.persistence.loadTasks()[0].overrides).status_file.isNull);
+}

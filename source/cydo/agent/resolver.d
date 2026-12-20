@@ -255,6 +255,7 @@ string taskOverrideLabel(string field) pure
 		case "model_class": return "Model";
 		case "effort": return "Effort";
 		case "read_only": return "Read-only";
+		case "status_file": return "Status file";
 		case "allow_native_subagents": return "Native subagents";
 		case "unsandboxed_command_execution": return "Unsandboxed commands";
 		case "isolate_filesystem": return "Filesystem isolation";

@@ -241,7 +241,7 @@ function sweep(config: Configuration) {
         for (const box of await form.getByRole("checkbox").all()) {
           await box.setChecked(!(await box.isChecked()));
         }
-        await expect(form.locator(".task-settings-modified")).toHaveCount(9);
+        await expect(form.locator(".task-settings-modified")).toHaveCount(10);
         await form
           .getByRole("button", { name: "Edit template", exact: true })
           .click();

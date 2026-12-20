@@ -21,8 +21,9 @@ import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, isPoolNam
 import cydo.agent.session : AgentSession, ModelChange, betweenTurnsRejection;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, SingletonDef, byName,
 	isInteractive, loadTaskTypeSystemPrompt, renderPromptSource, resolvePromptSource,
-	resolveSystemPromptSource, singletonsOfferedTo, resolveModelClass, taskTypeChangeDestinations,
+	resolveSystemPromptSource, applyTaskOverrides, copyTaskTypeDefinition, hasTaskSystemPrompt, singletonsOfferedTo, resolveModelClass, taskTypeChangeDestinations,
 	taskTypeChangeDestinationRefusal, taskTypeChangeInteractiveSet, TaskOverrideCarry, TaskOverrideDrop;
+import cydo.domain.task_types.status_file : evaluateStatusFile;
 import cydo.domain.tasks.lifecycle : TaskTypeChange;
 import cydo.domain.tasks.audience : TaskAudience, singletonOf, taskAudience;
 import cydo.domain.tasks.model : TaskData, TaskTable, statusFilePromptVar;
@@ -92,6 +93,8 @@ struct TaskSettingsHost
 		TaskOverrides overrides) commitTaskSelection;
 }
 
+private enum noStatusFileSystemPrompt = "Status file guidance requires a system prompt. This task has no system prompt.";
+
 final class TaskSettings
 {
 	private TaskSettingsHost host;
@@ -153,14 +156,17 @@ final class TaskSettings
 					auto projectSingletons = host.singletonsForProject(td.projectPath);
 					auto singletons = singletonsOfferedTo(types, entryPoints, projectSingletons, td.taskType);
 					const audience = taskAudience(td, id => host.getTask(id), types, entryPoints, projectSingletons);
-					auto statusFile = statusFilePromptVar(def, audience == TaskAudience.userFacing,
+					auto patched = applyTaskOverrides(copyTaskTypeDefinition(def), replacement);
+					auto statusFile = statusFilePromptVar(patched, audience == TaskAudience.userFacing,
 						audience == TaskAudience.singleton, output);
 					loadTaskTypeSystemPrompt(def, types, td.taskType, dirs,
 						audience == TaskAudience.userFacing, config.suggestions, output,
 						singletons: singletons, sourceOverride: replacement.system_prompt_template,
 						statusFile: statusFile);
 				}
-			}, errorField);
+			}, errorField, !hasTaskSystemPrompt(typeDef, replacement.system_prompt_template)
+				? noStatusFileSystemPrompt
+				: td.firstSubmissionAccepted ? taskTypeChangeAgentRefusal(td, "Status file") : null);
 		if (error.length)
 			return error;
 		auto effortChanged = td.overrides.effort != replacement.effort;
@@ -198,17 +204,19 @@ final class TaskSettings
 		return (const(TaskTypeDef) def, string edgeTemplate, bool interactive, string workspace,
 			string agentName, string modelClass) {
 			return resolveTaskSettingsDefaults(def, edgeTemplate, interactive, workspace,
-				agentName, host.runtimeState.tryAgentByName(agentName), modelClass, dirs);
+				agentName, host.runtimeState.tryAgentByName(agentName), modelClass, dirs,
+				interactive ? TaskAudience.userFacing : TaskAudience.agentic);
 		};
 	}
 
 	TaskSettingsDefaults resolveTaskSettingsDefaults(const(TaskTypeDef) def, string edgeTemplate,
-		bool interactive, string workspace, string agentName, Agent agent, string modelClass, string[] dirs)
+		bool interactive, string workspace, string agentName, Agent agent, string modelClass, string[] dirs,
+		TaskAudience audience)
 	{
 		auto prompt = resolvePromptSource(def, dirs, edgeTemplate).text;
 		auto role = resolveSystemPromptSource(def, dirs).text;
 		return taskSettingsDefaults(config, workspace, agentName, def, interactive, modelClass,
-			host.runtimeState.describeModelClass(agentName, agent, modelClass), prompt, role);
+			host.runtimeState.describeModelClass(agentName, agent, modelClass), prompt, role, audience);
 	}
 
 	void validateContinuationLaunch(const TaskData* task, const TaskTypeDef destination,
@@ -371,9 +379,16 @@ final class TaskSettings
 			auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
 			auto ep = entryPoints.byName(td.entryPoint);
 			auto modelClass = resolveModelClass(def.model_class, td.workspace, td.agentName);
+			auto audience = taskAudience(td, id => host.getTask(id), types, entryPoints,
+				host.singletonsForProject(td.projectPath));
 			auto defaults = resolveTaskSettingsDefaults(def, ep is null ? null : ep.prompt_template,
 				types.isInteractive(entryPoints, td.taskType), td.workspace, td.agentName, agent, modelClass,
-				host.promptSearchPath(td.projectPath));
+				host.promptSearchPath(td.projectPath), audience);
+			if (!hasTaskSystemPrompt(typeDef, td.overrides.system_prompt_template))
+			{
+				defaults.status_file = false;
+				defaults.status_file_refusal = noStatusFileSystemPrompt;
+			}
 			host.reply(ws, Data(toJson(TaskSettingsMessage(tid: json.tid, agent_name: td.agentName, task_type: td.taskType,
 				task_types: taskTypeChangeChoice(td), defaults: defaults, overrides: td.overrides)).representation));
 		}
@@ -678,7 +693,7 @@ final class TaskSettings
 		return choice;
 	}
 
-	private string taskTypeChangeAgentRefusal(const TaskData* td)
+	private string taskTypeChangeAgentRefusal(const TaskData* td, string setting = "this task's type")
 	{
 		auto selected = host.taskAgent(td);
 		if (selected.name.state == TaskAgentState.unconfigured)
@@ -688,7 +703,7 @@ final class TaskSettings
 			return selected.name.unavailable;
 		if (!selected.agent.supportsDeveloperPrompt)
 			return "Agent '" ~ td.agentName
-					~ "' can't receive a new system prompt when its session resumes, so this task's type can't change.";
+					~ "' can't receive a new system prompt when its session resumes, so " ~ setting ~ " can't change.";
 		return null;
 	}
 
@@ -729,7 +744,8 @@ string validateLiveOverrideChange(string[] changed, bool supportsLive, bool subm
 
 string validateTaskOverrides(const ref CydoConfig config, const TaskData* td, TaskAgentName selected,
 	const TaskTypeDef inherited, const TaskOverrides replacement, bool interactive,
-	AgentDriver driver, void delegate(string field) validateTemplate, string* errorField = null)
+	AgentDriver driver, void delegate(string field) validateTemplate, string* errorField = null,
+	lazy string statusFileRefusal = null)
 {
 	import std.traits : FieldNameTuple;
 
@@ -752,6 +768,11 @@ string validateTaskOverrides(const ref CydoConfig config, const TaskData* td, Ta
 				if (td.firstSubmissionAccepted)
 					return reject(field, "The first message template cannot change after the first message");
 			__traits(getMember, privilegedChanges, field) = __traits(getMember, replacement, field);
+		}
+		else static if (field == "status_file")
+		{
+			if (auto refusal = statusFileRefusal)
+				return reject(field, refusal);
 		}
 		else static if (field == "allow_native_subagents")
 		{
@@ -823,7 +844,7 @@ string validateUserTitle(string title, bool isDraft, out string trimmed) pure
 
 private TaskSettingsDefaults taskSettingsDefaults(const ref CydoConfig config, string workspace,
 	string agentName, const TaskTypeDef def, bool interactive, string modelClass, ModelSpec spec,
-	string prompt, string role)
+	string prompt, string role, TaskAudience audience)
 {
 	import std.conv : to;
 
@@ -836,6 +857,8 @@ private TaskSettingsDefaults taskSettingsDefaults(const ref CydoConfig config, s
 	auto policy = resolveTaskSandboxPolicy(config, agentName, workspace, def,
 		TaskOverrides.init, interactive);
 	result.read_only = policy.readOnly;
+	result.status_file = evaluateStatusFile(def.status_file, "task type '" ~ def.name ~ "'",
+		def.name, audience == TaskAudience.userFacing, audience == TaskAudience.singleton);
 	result.allow_native_subagents = def.allow_native_subagents;
 	result.native_subagents_permitted = def.creatable_tasks.length == 0;
 	result.unsandboxed_command_execution = to!string(policy.verdict);

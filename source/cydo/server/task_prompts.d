@@ -14,7 +14,7 @@ import cydo.agent.contract : Agent;
 import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, TaskAgent, TaskAgentUnavailable;
 import cydo.agent.session : SubmissionOutcome;
 import cydo.domain.task_types.definition : SingletonDef, TaskTemplateSource, TaskTypeDef, UserEntryPointDef,
-	byName, loadProjectMemory, loadTaskTypeSystemPrompt, promptTemplateSource,
+	applyTaskOverrides, byName, copyTaskTypeDefinition, hasTaskSystemPrompt, loadProjectMemory, loadTaskTypeSystemPrompt, promptTemplateSource,
 	readProjectMemory, renderPromptSource, resolvePromptSource, singletonsOfferedTo, substituteVars;
 import cydo.domain.tasks.audience : TaskAudience, singletonOf, taskAudience;
 import cydo.domain.tasks.model : TaskData, statusFilePromptVar;
@@ -208,7 +208,7 @@ final class TaskPrompts
 	string taskSystemPromptForMessage(const TaskData* td, const(TaskTypeDef)* typeDef,
 		Nullable!string sourceOverride)
 	{
-		if (typeDef is null && sourceOverride.isNull)
+		if (!hasTaskSystemPrompt(typeDef, sourceOverride))
 			return null;
 		auto selected = host.taskAgent(td);
 		auto configured = selected.require();
@@ -223,7 +223,7 @@ final class TaskPrompts
 		Nullable!string sourceOverride, TaskTemplateSource* sourceUsed = null,
 		const(LiveHistoryBinding)* live = null)
 	{
-		if (typeDef is null && sourceOverride.isNull)
+		if (!hasTaskSystemPrompt(typeDef, sourceOverride))
 			return null;
 
 		auto overrides = TaskOverrides(system_prompt_template: sourceOverride);
@@ -239,7 +239,8 @@ final class TaskPrompts
 		auto singletons = singletonsOfferedTo(taskTypes, entryPoints, projectSingletons, def.name);
 		const audience = taskAudience(td, id => host.getTask(id), taskTypes, entryPoints, projectSingletons);
 		auto outputFile = host.outputPath(td);
-		auto statusFile = statusFilePromptVar(def, audience == TaskAudience.userFacing,
+		auto patched = applyTaskOverrides(copyTaskTypeDefinition(def), td.overrides);
+		auto statusFile = statusFilePromptVar(patched, audience == TaskAudience.userFacing,
 			audience == TaskAudience.singleton, outputFile);
 		return loadTaskTypeSystemPrompt(def, taskTypes, def.name,
 			host.promptSearchPath(td.projectPath), audience == TaskAudience.userFacing,

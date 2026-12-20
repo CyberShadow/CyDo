@@ -13,6 +13,7 @@ const taskDefaults = (gate = false) => ({
   effort: "medium",
   supports_effort: true,
   read_only: false,
+  status_file: false,
   allow_native_subagents: false,
   native_subagents_permitted: false,
   unsandboxed_command_execution: "ask",
@@ -876,7 +877,7 @@ it("links every lock-disabled control to the shared description", async () => {
   expect(
     root.querySelector('textarea[aria-label="Prompt template"]'),
   ).toBeNull();
-  expect(controls).toHaveLength(18);
+  expect(controls).toHaveLength(19);
   for (const control of controls) {
     const ids = control.getAttribute("aria-describedby")?.split(" ") ?? [];
     expect(
@@ -1906,4 +1907,27 @@ it("shows a live effort reset refusal under Effort", () => {
     input("Effort").parentElement?.querySelector('[role="alert"]')?.textContent,
   ).toContain(message);
   expect(button("Reset Effort")?.disabled).toBe(false);
+});
+
+it("shows status file guidance as off while the task has no system prompt", () => {
+  const refusal = "Status file guidance requires a system prompt.";
+  const overrides = { status_file: true };
+  const { root, input, button, onOverridesChange, render } = mount({
+    defaults: { ...defaults, status_file_refusal: refusal },
+    overrides,
+  });
+  const control = input("Status file");
+  expect(control.checked).toBe(false);
+  expect(control.disabled).toBe(true);
+  expect(button("Reset Status file")).toBeUndefined();
+  const reasonId = control.getAttribute("aria-describedby");
+  expect(reasonId).not.toBeNull();
+  expect(root.querySelector(`[id="${reasonId}"]`)?.textContent).toBe(refusal);
+  control.click();
+  expect(onOverridesChange).not.toHaveBeenCalled();
+
+  render({ defaults, overrides });
+  expect(input("Status file").checked).toBe(true);
+  expect(input("Status file").disabled).toBe(false);
+  expect(button("Reset Status file")?.disabled).toBe(false);
 });

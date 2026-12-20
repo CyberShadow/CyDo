@@ -42,6 +42,7 @@ const promptDefaults = {
   supports_effort: true,
   read_only: false,
   allow_native_subagents: false,
+  status_file: false,
   native_subagents_permitted: false,
   unsandboxed_command_execution: "ask",
   isolate_filesystem: true,

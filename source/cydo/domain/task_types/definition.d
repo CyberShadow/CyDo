@@ -156,6 +156,8 @@ TaskTypeDef applyTaskOverrides(TaskTypeDef def, const TaskOverrides overrides) p
 		def.model_class = DjinjaTemplate(overrides.model_class.get);
 	if (!overrides.read_only.isNull)
 		def.read_only = overrides.read_only.get;
+	if (!overrides.status_file.isNull)
+		def.status_file = overrides.status_file.get ? "yes" : "no";
 	if (!overrides.allow_native_subagents.isNull)
 		def.allow_native_subagents = overrides.allow_native_subagents.get;
 	if (!overrides.unsandboxed_command_execution.isNull)
@@ -2624,6 +2626,11 @@ TaskTemplateSource resolvePromptSource(ref const TaskTypeDef def, string[] types
 	string edgeTemplate = "", Nullable!string sourceOverride = Nullable!string.init)
 {
 	return resolveTemplateSource(typesDirs, edgeTemplate, sourceOverride, "First message template for task type '" ~ def.name ~ "'");
+}
+
+bool hasTaskSystemPrompt(const(TaskTypeDef)* typeDef, Nullable!string sourceOverride) pure
+{
+	return typeDef !is null || !sourceOverride.isNull;
 }
 
 TaskTemplateSource resolveSystemPromptSource(ref const TaskTypeDef def, string[] typesDirs,

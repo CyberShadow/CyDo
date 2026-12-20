@@ -52,6 +52,8 @@ struct TaskOverrides
 	@JSONOptional Nullable!string model_class;
 	@JSONOptional Nullable!string effort;
 	@JSONOptional Nullable!bool read_only;
+	@WireSemantics("Editable only while the task is not running; applies when the session next starts or resumes.")
+	@JSONOptional Nullable!bool status_file;
 	@JSONOptional Nullable!bool allow_native_subagents;
 	@JSONOptional Nullable!string unsandboxed_command_execution;
 	@JSONOptional Nullable!bool isolate_filesystem;
@@ -68,6 +70,9 @@ struct TaskSettingsDefaults
 	string effort = "";
 	bool supports_effort;
 	bool read_only;
+	bool status_file;
+	@WireSemantics("When present, the task has no system prompt and cannot change its status file override.")
+	@JSONOptional string status_file_refusal;
 	bool allow_native_subagents;
 	bool native_subagents_permitted;
 	string unsandboxed_command_execution = "";

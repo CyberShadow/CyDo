@@ -77,7 +77,7 @@ import cydo.domain.tasks.audience : TaskAudience, taskAudience;
 import cydo.workflow.workspace.worktree : linkCheckoutFiles, worktreeHeadStatus;
 import cydo.workflow.workspace.worktree_allocator : createWorktreeUnavailableReason;
 import cydo.domain.task_types.definition : OutputType, TaskTypeDef, formatCompactSingletonToolSummary, singletonsOfferedTo,
-	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, copyTaskTypeDefinition, resolveModelClass, waitUntilAllowed, promptTemplateSource;
+	isInteractive, loadTaskTypeSystemPrompt, byName, applyTaskOverrides, hasTaskSystemPrompt, copyTaskTypeDefinition, resolveModelClass, waitUntilAllowed, promptTemplateSource;
 import cydo.foundation.process : executeDetached;
 import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
 import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
@@ -3255,7 +3255,7 @@ public:
 			const audience = taskAudience(td, id => host_.getTask(id), taskTypes, entryPoints, projectSingletons);
 			if (taskAgent.driver == AgentDriver.codex)
 				sessionConfig.agenticWaitGuidance = agenticWaitGuidance(td.projectPath, audience);
-			if (rendersDeveloperPrompt && (typeDef !is null || !td.overrides.system_prompt_template.isNull))
+			if (rendersDeveloperPrompt && hasTaskSystemPrompt(typeDef, td.overrides.system_prompt_template))
 			{
 				auto outputFile = host_.outputPath(td);
 				auto statusFile = statusFilePromptVar(patched, audience == TaskAudience.userFacing,

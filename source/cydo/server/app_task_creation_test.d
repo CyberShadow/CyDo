@@ -1203,10 +1203,14 @@ unittest
 	auto dirs = fixture.app.taskTypeCatalog.promptSearchPath(projectPath);
 	TaskSettingsDefaults defaultsFor(string agentName)
 	{
+		import cydo.domain.tasks.audience : TaskAudience;
+
+		const interactive = taskTypes.isInteractive(entryPoints, settingsType.name);
 		auto modelClass = resolveModelClass(settingsType.model_class, "create", agentName);
 		return fixture.app.taskSettings.resolveTaskSettingsDefaults(settingsType, entryPoints.byName("isolated").prompt_template,
-			taskTypes.isInteractive(entryPoints, settingsType.name), "create", agentName,
-			fixture.app.runtimeState.testAgentsByName.get(agentName, fixture.app.runtimeState.tryCreateConfiguredAppAgent(agentName)), modelClass, dirs);
+			interactive, "create", agentName,
+			fixture.app.runtimeState.testAgentsByName.get(agentName, fixture.app.runtimeState.tryCreateConfiguredAppAgent(agentName)), modelClass, dirs,
+			interactive ? TaskAudience.userFacing : TaskAudience.agentic);
 	}
 	auto baseline = defaultsFor("claude");
 	assert(baseline.isolate_filesystem && baseline.isolate_processes && baseline.isolate_environment);
