@@ -86,12 +86,16 @@ export class HistoryRequests {
     if (!this.channel.covers(tid, "")) this.sendRequest(tid, allowResume);
   }
 
+  registerRequest(tid: number) {
+    this.channel.sent(tid, "");
+  }
+
   private sendRequest(
     tid: number,
     allowResume: boolean,
     options?: HistoryWindowOptions,
   ) {
     this.send(tid, allowResume, options);
-    this.channel.sent(tid, "");
+    this.registerRequest(tid);
   }
 }

@@ -158,7 +158,7 @@ describe("TaskModel", () => {
       { rowBase: 0 },
     );
 
-    model.requestHistory(2, "replace");
+    model.registerRequest(2, "replace");
     model.applyControl({
       type: "task_history_start",
       outline: [],
@@ -235,7 +235,7 @@ describe("TaskModel", () => {
       { rowBase: null },
     );
 
-    model.requestHistory(1, "replace");
+    model.registerRequest(1, "replace");
     model.applyControl({
       type: "task_history_start",
       outline: [],
@@ -264,7 +264,7 @@ describe("TaskModel", () => {
       extras: { vendorReplay: "same metadata" },
     };
     model.applyEvent(1, message, 1, undefined, { base: null });
-    model.requestHistory(1, "replace");
+    model.registerRequest(1, "replace");
     model.applyControl({
       type: "task_history_start",
       outline: [],
@@ -295,7 +295,7 @@ describe("TaskModel", () => {
         tid: 1,
       }),
     );
-    model.requestHistory(1, "replace");
+    model.registerRequest(1, "replace");
     model.applyControl({
       type: "task_history_start",
       outline: [],
@@ -487,7 +487,7 @@ it.each([
     model.applyControl({ type: "task_reload", tid: 1, reason: "exit" });
     expect(model.tasks.get(1)?.messages).toEqual([]);
 
-    model.requestHistory(1, "replace");
+    model.registerRequest(1, "replace");
     model.applyControl({ type: "task_reload", tid: 1, reason: "exit" });
     model.applyControl({
       type: "task_history_start",
@@ -677,7 +677,7 @@ it("routes a creating receipt and updates its row on acknowledgement", () => {
 it("rejects history bookkeeping for an unknown task without creating it", () => {
   const model = new TaskModel();
   expect(() => {
-    model.requestHistory(5, "replace");
+    model.registerRequest(5, "replace");
   }).toThrow("Cannot request history for unknown task 5");
   expect(model.tasks.has(5)).toBe(false);
 });
@@ -765,7 +765,7 @@ it("bounds receipt copies in headless live delivery and history replay", () => {
 
   for (const phase of ["live", "replay"] as const) {
     if (phase === "replay") {
-      model.requestHistory(tid, "replace");
+      model.registerRequest(tid, "replace");
       model.applyControl({
         type: "task_history_start",
         outline: [],
@@ -815,7 +815,7 @@ describe("TaskModel stashed history for an adopted task", () => {
         true,
       ),
     );
-    initial.requestHistory(tid, "replace");
+    initial.registerRequest(tid, "replace");
     initial.applyControl({
       type: "task_history_start",
       outline: [],
@@ -871,7 +871,7 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
         true,
       ),
     );
-    model.requestHistory(tid, "replace");
+    model.registerRequest(tid, "replace");
     model.applyControl({
       type: "task_history_start",
       outline: [],
@@ -905,7 +905,7 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
     expect(reconnected.tasks.get(2)?.resume?.phase).toBe("awaiting");
     expect(reconnected.tasks.get(2)?.title).toBe("Live update");
 
-    reconnected.requestHistory(2, "resume");
+    reconnected.registerRequest(2, "resume");
     expect(reconnected.tasks.get(2)?.historyRequests).toEqual(["resume"]);
 
     reconnected.applyControl(

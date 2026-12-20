@@ -127,7 +127,7 @@ export class HarnessClient {
         start_before: options?.startBefore,
         ...(resume && { resume }),
       });
-      this.model.requestHistory(tid, resume ? "resume" : "replace");
+      this.model.registerRequest(tid, resume ? "resume" : "replace");
     });
   }
 

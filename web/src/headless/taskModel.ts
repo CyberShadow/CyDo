@@ -137,7 +137,7 @@ export class TaskModel {
       );
   }
 
-  requestHistory(tid: number, kind: HistoryRequestKind) {
+  registerRequest(tid: number, kind: HistoryRequestKind) {
     const task = this.tasks.get(tid);
     if (!task)
       throw new Error(`Cannot request history for unknown task ${tid}`);

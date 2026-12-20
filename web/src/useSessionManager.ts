@@ -1507,6 +1507,12 @@ export function useTaskManager(
     [commitTask],
   );
 
+  const registerHistoryRequest = useCallback(
+    (task: TaskState, kind: HistoryRequestKind, budget: number): TaskState =>
+      enqueueHistoryRequest({ ...task, historyWindowRequest: budget }, kind),
+    [],
+  );
+
   const requestHistory = useCallback(
     (
       task: TaskState,
@@ -1532,9 +1538,10 @@ export function useTaskManager(
           candidate ? { ...task, ...candidate.history } : task,
         ) ??
         config.initial_events;
-      const requested = enqueueHistoryRequest(
-        { ...task, historyWindowRequest: budget },
+      const requested = registerHistoryRequest(
+        task,
         resume ? "resume" : kind,
+        budget,
       );
       if (
         !connRef.current?.requestHistory(
@@ -1549,7 +1556,7 @@ export function useTaskManager(
       historyChannelRef.current.sent(task.tid!, workspace);
       return requested;
     },
-    [],
+    [registerHistoryRequest],
   );
 
   const ensureHistory = useCallback(
