@@ -2088,25 +2088,25 @@ class App
 		auto tid = json.tid;
 		if (tid !in tasks)
 			return;
-		void refuse(string message)
-		{
+		auto refuse = (string message) =>
 			clientHub.sendTo(ws, Data(toJson(ErrorMessage("error", message, tid)).representation));
-		}
 		if (auto call = liveToolCalls.admittedCall(tid, json.tool_use_id))
 		{
 			if (auto reason = workflowTools.backgroundCarrier(tid, call))
 				refuse(reason);
 			return;
 		}
-		auto claude = cast(ClaudeCodeSession) sessionForTask(tid);
-		if (claude is null)
+		auto session = sessionForTask(tid);
+		auto claude = cast(ClaudeCodeSession) session;
+		auto copilot = cast(CopilotSession) session;
+		auto moved = claude ? claude.backgroundToolCall(json.tool_use_id)
+			: copilot ? copilot.backgroundToolCall(json.tool_use_id) : null;
+		if (moved is null)
 			return refuse("This tool call cannot be moved to the background");
-		claude.backgroundToolCall(json.tool_use_id).then((bool backgrounded) {
+		moved.then((bool backgrounded) {
 			if (!backgrounded)
 				refuse("The tool call is no longer running in the foreground");
-		}, (Exception e) {
-			refuse("Could not move the tool call to the background: " ~ e.msg);
-		}).ignoreResult();
+		}, (Exception e) => refuse("Could not move the tool call to the background: " ~ e.msg)).ignoreResult();
 	}
 
 	private void handleDismissAttention(WsMessage json)

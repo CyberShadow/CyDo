@@ -5146,8 +5146,12 @@ export const ToolCall = memo(
     enrichment,
   }: Props) {
     const localFileAccess = useLocalFileAccess();
-    const nativeTask = taskRun?.foreground ? undefined : taskRun;
     const qKey = qualifiedToolKey(name, toolServer, driver);
+    const copilotChildFailed =
+      qKey === "copilot/task" &&
+      (taskRun?.status === "failed" || taskRun?.status === "killed");
+    const nativeTask =
+      taskRun?.foreground && !copilotChildFailed ? undefined : taskRun;
     const target = callTarget(name, driver, toolServer, input, enrichment);
     const subagentLinkTestId =
       qKey === "agy/invoke_subagent"

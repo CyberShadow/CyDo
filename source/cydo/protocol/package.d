@@ -982,6 +982,7 @@ struct SessionRateLimitEvent
 }
 
 /// task/started
+@WireSemantics("A Copilot native spawn records the executing agent on the invoking tool row. Background spawns are marked as already backgrounded.")
 struct TaskStartedEvent
 {
 	string type = "task/started";
@@ -1003,12 +1004,13 @@ struct TaskUpdatedEvent
 	@WireSemantics(`Status values include pending, running, completed, failed, killed, and paused.`)
 	@JSONOptional string status;
 	@JSONOptional string error;
-	@WireSemantics(`Set when the CLI moved the task to the background.`)
+	@WireSemantics(`Set when the CLI moved the task to the background. Copilot projects explicit promotion from the durable invoking tool result before the result rows.`)
 	@JSONOptional bool is_backgrounded;
 	@JSONOptional JSONFragment extras;
 }
 
 /// task/notification
+@WireSemantics("Copilot native subagent completion, failure and cancellation settle the invoking tool card in live and replayed history.")
 struct TaskNotificationEvent
 {
 	string type = "task/notification";
@@ -1766,7 +1768,7 @@ enum WsRequestType : string
 	interrupt = "interrupt",
 	@WireSemantics("A successful withdrawal sends user_message/consumed with consumed_as cancelled and the submission correlation_id. A refusal sends a directed error with operation unsend_message and the same correlation_id. Task reload or deletion cancels a withdrawal tied to the previous history.")
 	unsend_message = "unsend_message",
-	@WireSemantics("Uses tool_use_id to target a blocked correlated CyDo call or a native foreground tool call. A matching live CyDo call takes precedence.")
+	@WireSemantics("Uses tool_use_id to target a blocked correlated CyDo call or a native foreground tool call. A matching live CyDo call takes precedence. For a Copilot task call, the running sync subagent moves to the background and the owner can continue.")
 	background_tool_call = "background_tool_call",
 	@WireSemantics("For Codex, Compact leaves any task-mode reminder pending for steering into the next turn started by another submission.")
 	@WireSemantics("A Copilot owner cannot compact while a native subagent may be running.")

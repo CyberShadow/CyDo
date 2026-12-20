@@ -29,3 +29,10 @@ workspace path rewritten to `/workspace`. Child rows carry
 `assistant.idle` while the child is active. The first `session.idle` comes
 after the first notification and its answer. The second notification opens
 the next live run. The durable snapshot has neither `session.idle`.
+
+`crash-promoted` and `crash-background` come from the crash-recovery verifier
+(CyDo task 70503), using Copilot CLI 1.0.123 with the mock API. The owner
+snapshots are the `sessions.readPersistedEvents` results in
+`card-owner-recovery.log` at lines 824 and 793, respectively. The live
+captures are the corresponding owner pushes starting at `session.resume`.
+The background cancellation is present in the shutdown journal snapshot.

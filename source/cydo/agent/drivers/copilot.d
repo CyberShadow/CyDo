@@ -1318,7 +1318,7 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 	}
 
 	auto mcpServers = buildCopilotMcpServers(tid, config);
-	Promise!void finishSetup(bool resumed)
+	Promise!void finishMcpSetup(bool resumed)
 	{
 		if (session.inputClosed)
 			return resolve();
@@ -1380,7 +1380,10 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 					visionModels[entry.id] = true;
 			session.currentModel_ = modelId;
 			session.visionModels_ = Nullable!(bool[string])(visionModels);
-			return finishSetup(resumed);
+			if (session.inputClosed)
+				return resolve();
+			return (resumed ? session.seedResumedProjection() : resolve())
+				.then(() => finishMcpSetup(resumed));
 		});
 	}
 
@@ -1686,6 +1689,7 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 	private Observed!bool alive_;
 	private string startupFailure_;
 	private bool replayMode; // true during session.resume replay
+	private string resumeMarker_;
 	private bool closing_;
 	private ulong contextUsageEpoch_;
 
@@ -2206,6 +2210,12 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 	}
 
 
+	Promise!bool backgroundToolCall(string toolUseId)
+	{
+		const agent = scopes.agentForToolCall(toolUseId);
+		return agent.length ? subagentRuns.promoteToBackground(agent) : null;
+	}
+
 	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
@@ -2356,6 +2366,17 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 
 	// ----- SdkSessionHandler interface -----
 
+	package(cydo) Promise!void seedResumedProjection()
+	{
+		enforce(resumeMarker_.length, "Copilot resumed without a session.resume event");
+		return readPersistedEvents(server, sessionId).then((SdkEvent[] journal) {
+			size_t end;
+			while (end < journal.length && journal[end].id != resumeMarker_)
+				++end;
+			core.adoptLaunches(copilotOpenLaunches(journal[0 .. end], systemKeyword_));
+		});
+	}
+
 	void handleEvent(SdkEvent event)
 	{
 		if (!alive_)
@@ -2363,7 +2384,11 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 		if (isCopilotMcpStatusEvent(event) && mcpStatusChanged_)
 			mcpStatusChanged_();
 		if (replayMode)
+		{
+			if (!event.ephemeral && event.type == "session.resume")
+				resumeMarker_ = event.id;
 			return;
+		}
 
 		if (event.type == "user.message" && isCopilotRootEvent(event))
 			assert(event.id !in matchedUserEchoIds, "Copilot repeated a native user echo");
@@ -2482,7 +2507,11 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 		if (scopes.scopeOf(event).length)
 		{
 			apply(() {
-				publish(event.ephemeral ? core.feedDescendantEphemeral(event) : feedLiveDurable(event));
+				auto rows = event.ephemeral ? core.feedDescendantEphemeral(event) : feedLiveDurable(event);
+				if (!event.ephemeral && rows.length && onLiveHistoryEvent
+					&& (event.type == "subagent.completed" || event.type == "subagent.failed"))
+					onLiveHistoryEvent(event.id);
+				publish(rows);
 			});
 			return;
 		}
@@ -3063,6 +3092,14 @@ version (unittest) private final class TestCopilotConnection : IConnection
 		}
 		response.id = request.id;
 		readDataHandler(Data(toJson(response).asBytes));
+	}
+
+	void respondPersistedEvents(JsonRpcRequest request, SdkEvent[] journal = null)
+	{
+		JsonRpcResponse response;
+		response.result = jsonParse!(typeof(response.result))(toJson(PersistedEventsPage!SdkEvent(
+			events: journal, cursorStatus: "ok")));
+		respond(request, response);
 	}
 
 	void receive(string message)
@@ -3710,9 +3747,16 @@ unittest
 		]);
 
 		connection.respond(setup, acceptedResponse());
+		if (resume)
+			session.handleEvent(historyTestEvent("session.resume", "mcp-resume"));
 		drainNextTicksAndDueTimers();
 		connection.respond(connection.takeRequest("models.list"), acceptedResponse(`{"models":[]}`));
 		drainNextTicksAndDueTimers();
+		if (resume)
+		{
+			connection.respondPersistedEvents(connection.takeRequest("sessions.readPersistedEvents"));
+			drainNextTicksAndDueTimers();
+		}
 		auto list = connection.takeRequest("session.mcp.list");
 		assert(jsonParse!SessionIdParams(list.params.toJson()).sessionId == sessionId);
 		assert(!session.sessionReady_ && connection.sentMessages.length == 0);
@@ -4082,7 +4126,8 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 	string[] rejections;
 	private string prompt_;
 
-	this(bool registerOutput = true, string systemKeyword = "SYSTEM", bool resume = false, string prompt = "prompt")
+	this(bool registerOutput = true, string systemKeyword = "SYSTEM", bool resume = false,
+		string prompt = "prompt", SdkEvent[] resumeJournal = null)
 	{
 		prompt_ = prompt;
 		connection = new TestCopilotConnection;
@@ -4095,8 +4140,12 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 			drainNextTicks();
 			connection.acceptAuthentication();
 			connection.respond(connection.takeRequest("session.resume"), success());
+			auto marker = resumeJournal.find!(event => event.type == "session.resume");
+			session.handleEvent(marker.length ? marker[0] : historyTestEvent("session.resume", "echo-order-resume"));
 			drainNextTicks();
 			connection.respond(connection.takeRequest("models.list"), success());
+			drainNextTicks();
+			connection.respondPersistedEvents(connection.takeRequest("sessions.readPersistedEvents"), resumeJournal);
 			drainNextTicks();
 			assert(session.sessionReady_);
 		}
@@ -4343,9 +4392,11 @@ version (unittest) private struct TestCopilotImageSession
 	TestCopilotConnection connection;
 	CopilotSession session;
 	JsonRpcRequest models;
+	bool resumed;
 
 	this(string model, bool resume)
 	{
+		resumed = resume;
 		connection = new TestCopilotConnection;
 		auto server = makeTestSdkProcess(connection, false, false);
 		session = attachSession(server, 1, "image-session", resume ? "image-session" : null,
@@ -4354,6 +4405,8 @@ version (unittest) private struct TestCopilotImageSession
 		auto setup = connection.takeRequest(resume ? "session.resume" : "session.create");
 		connection.respond(setup, response(model.length
 			? `{"modelState":{"modelId":` ~ toJson(model) ~ "}}" : "{}"));
+		if (resumed)
+			session.handleEvent(historyTestEvent("session.resume", "image-session-resume"));
 		drainNextTicks();
 		models = connection.takeRequest("models.list");
 		assert(models.params.toJson() == "{}");
@@ -4372,6 +4425,11 @@ version (unittest) private struct TestCopilotImageSession
 	{
 		connection.respond(models, response(catalog));
 		drainNextTicks();
+		if (resumed)
+		{
+			connection.respondPersistedEvents(connection.takeRequest("sessions.readPersistedEvents"));
+			drainNextTicks();
+		}
 	}
 
 	void event(string type, string id, string data, string parent, bool ephemeral = false)
@@ -6775,9 +6833,13 @@ unittest
 		read_frame
 		case "$request" in *'"method":"session.resume"'*) ;; *) exit 12 ;; esac
 		send_frame '{"jsonrpc":"2.0","id":3,"result":{}}'
+		send_frame '{"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"persisted-session","event":{"type":"session.resume","id":"resume","data":{}}}}'
 		read_frame
 		case "$request" in *'"method":"models.list"'*) ;; *) exit 13 ;; esac
 		send_frame '{"jsonrpc":"2.0","id":4,"result":{"models":[]}}'
+		read_frame
+		case "$request" in *'"method":"sessions.readPersistedEvents"'*) ;; *) exit 14 ;; esac
+		send_frame '{"jsonrpc":"2.0","id":5,"result":{"cursorStatus":"ok","events":[]}}'
 		while IFS= read -r line; do :; done
 SH", "copilot-peer"]), null, null, "copilot");
 	auto session = attachSession(server, 1, "persisted-session", "persisted-session",
@@ -8545,7 +8607,7 @@ const methods = mode === "fork"
   ? ["ping", "sessions.fork"]
   : mode === "read"
   ? ["ping", "sessions.readPersistedEvents"]
-  : ["ping", "auth.getStatus", "session.resume", "models.list", "session.history.truncate"];
+  : ["ping", "auth.getStatus", "session.resume", "models.list", "sessions.readPersistedEvents", "session.history.truncate"];
 const results = {
   ping: { message: "ready", protocolVersion: 4 },
   "sessions.readPersistedEvents": {
@@ -8622,6 +8684,14 @@ process.stdin.on("data", chunk => {
       }, 10);
     } else {
       send();
+    }
+    if (method === "session.resume" && response.result) {
+      const marker = JSON.stringify({
+        jsonrpc: "2.0", method: "session.event", params: {
+          sessionId: "source", event: { type: "session.resume", id: "resume", data: {} },
+        },
+      });
+      fs.writeSync(1, `Content-Length: ${Buffer.byteLength(marker)}\r\n\r\n${marker}`);
     }
     if (fault === "replyRace" && method !== "ping")
       process.kill(process.pid, "SIGKILL");
@@ -9866,6 +9936,63 @@ version (unittest) private void checkCopilotFirstPromptPersistence(string persis
 	assert(confirmations == (confirmed ? ["echo-order"] : null));
 }
 
+@("Copilot resume waits for the launch seed and rejects a missing marker")
+unittest
+{
+	import std.algorithm : filter;
+	import std.array : array;
+	import cydo.agent.contract : TaskResource;
+	import cydo.agent.drivers.copilot_reasoning_test : copilotCapture;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : TaskNotificationEvent;
+
+	auto journal = copilotCapture!"crash-promoted/owner"();
+	auto marker = journal.find!(event => event.type == "session.resume");
+	auto terminal = marker.find!(event => event.type == "subagent.completed")[0];
+
+	foreach (withMarker; [false, true])
+	{
+		auto connection = new TestCopilotConnection;
+		auto server = makeTestSdkProcess(connection, false, false);
+		auto session = attachSession(server, 1, "source", "source", "model", "/work", SessionConfig.init);
+		TranslatedEvent[] rows;
+		string[] marked;
+		session.onOutput = (row) { rows ~= row; };
+		session.onLiveHistoryEvent = (id) { marked ~= id; };
+		connection.acceptAuthentication();
+		connection.respond(connection.takeRequest("session.resume"), TestCopilotEchoOrder.success());
+		if (withMarker)
+			session.handleEvent(marker[0]);
+		drainNextTicksAndDueTimers();
+		connection.respond(connection.takeRequest("models.list"), TestCopilotEchoOrder.success());
+		drainNextTicksAndDueTimers();
+		assert(!session.sessionReady_ && !rows.length && !marked.length);
+		if (!withMarker)
+		{
+			assert(session.startupFailure == "Copilot resumed without a session.resume event");
+			assert(!connection.sentMessages.length);
+			continue;
+		}
+
+		auto read = connection.takeRequest("sessions.readPersistedEvents");
+		assert(jsonParse!PersistedEventsRequest(read.params.toJson()).sessionId == "source");
+		session.handleEvent(terminal);
+		assert(!session.sessionReady_ && !rows.length && !marked.length);
+		connection.respondPersistedEvents(read, journal[0 .. $ - marker.length]);
+		drainNextTicksAndDueTimers();
+		assert(session.sessionReady_);
+		session.handleEvent(terminal);
+		auto terminals = rows.filter!(row => translatedEventHead(row.translated).type == "task/notification").array;
+		assert(terminals.length == 1 && marked == [terminal.id]);
+		auto notice = jsonParse!TaskNotificationEvent(terminals[0].translated);
+		assert(notice.status == "killed" && notice.tool_use_id == "call_mock_001");
+		assert(!session.knowsSubagent(terminal.agentId));
+		assert(session.attachResource(ResourceDiscovery(
+			TaskResource(TaskResourceKind.copilot_subagent, terminal.agentId))) is null);
+		assert(session.backgroundToolCall("call_mock_001") is null);
+	}
+}
+
 @("A resumed Copilot session is ready to pause after init")
 unittest
 {
@@ -10255,4 +10382,32 @@ unittest
 	drainNextTicksAndDueTimers();
 	historyTestPage(test.connection, [kept], null, null, "ok", "echo-order");
 	assert(missing);
+}
+
+unittest // An invocation's tool ID selects its child and exposes a declined promotion.
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", true);
+	test.reject();
+	drainNextTicksAndDueTimers();
+	test.session.handleEvent(historyTestAgentEvent("child", "subagent.started", "start",
+		`{"toolCallId":"call","agentName":"explore"}`));
+	auto response = test.success();
+	response.result = jsonParse!(typeof(response.result))(`{"tasks":[]}`);
+	test.connection.respond(test.connection.takeRequest("session.tasks.list"), response);
+	drainNextTicksAndDueTimers();
+
+	assert(test.session.backgroundToolCall("other-tool") is null);
+	Nullable!bool promoted;
+	test.session.backgroundToolCall("call").then((bool value) { promoted = value; }).ignoreResult();
+	auto request = test.connection.takeRequest("session.tasks.promoteToBackground");
+	assert(request.params["id"].deserializeTo!string == "child");
+	response.result = jsonParse!(typeof(response.result))(`{"promoted":false}`);
+	test.connection.respond(request, response);
+	drainNextTicksAndDueTimers();
+	assert(!promoted.isNull && !promoted.get);
+	response.result = jsonParse!(typeof(response.result))(`{"tasks":[]}`);
+	test.connection.respond(test.connection.takeRequest("session.tasks.list"), response);
+	drainNextTicksAndDueTimers();
 }

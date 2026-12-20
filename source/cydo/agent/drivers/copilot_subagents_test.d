@@ -2,11 +2,11 @@ module cydo.agent.drivers.copilot_subagents_test;
 
 version (unittest):
 
-import std.algorithm : canFind, count, filter, map, sort, startsWith;
+import std.algorithm : canFind, count, filter, find, map, sort, startsWith;
 import std.array : array;
 
 import cydo.agent.contract : HistoryTarget;
-import cydo.agent.drivers.copilot_translate : CopilotAgentScopes, CopilotHistoryCore;
+import cydo.agent.drivers.copilot_translate : CopilotAgentScopes, CopilotHistoryCore, copilotOpenLaunches;
 import cydo.agent.drivers.copilot : CopilotAgent, TestCopilotEchoOrder;
 import cydo.agent.drivers.copilot_reasoning_test : copilotCapture, feedCopilotCapture;
 import cydo.agent.sdk : SdkEvent;
@@ -14,7 +14,7 @@ import cydo.agent.session : InputState, InputStateObserver;
 import cydo.foundation.json : JSONPartial, jsonParse, toJson;
 import cydo.foundation.testing : drainNextTicksAndDueTimers;
 import cydo.protocol : AgentNoticeEvent, HistoryBoundary, ItemCompletedEvent,
-	ItemResultEvent, ItemStartedEvent, TaskResourceKind, TranslatedEvent, TurnEndReason, TurnResultEvent,
+	ItemResultEvent, ItemStartedEvent, TaskResourceKind, TaskStartedEvent, TaskNotificationEvent, TaskUpdatedEvent, TranslatedEvent, TurnEndReason, TurnResultEvent,
 	TurnStopEvent, translatedEventHead;
 
 private TranslatedEvent[] replay(SdkEvent[] events)
@@ -99,6 +99,17 @@ unittest // Interleaved sync responses keep their own invocation in both project
 	}
 	assertChildAttribution(live, published);
 	assert(nestedItems(published) == nested, toJson(nestedItems(published)));
+	auto launches = translated!TaskStartedEvent(history, "task/started").array;
+	assert(launches.length == 2);
+	foreach (launch; launches)
+		assert(launch.task_id.length && !launch.is_backgrounded);
+	assert(launches == translated!TaskStartedEvent(published, "task/started").array);
+	auto terminals = translated!TaskNotificationEvent(history, "task/notification").array;
+	assert(terminals.length == launches.length);
+	assert(terminals == translated!TaskNotificationEvent(published, "task/notification").array);
+	foreach (terminal; terminals)
+		assert(terminal.status == "completed" &&
+			launches.canFind!(launch => launch.task_id == terminal.task_id && launch.tool_use_id == terminal.tool_use_id));
 
 	foreach (answer; translated!ItemCompletedEvent(history, "item/completed"))
 		if (answer.text == "Alpha first Alpha last")
@@ -285,7 +296,12 @@ unittest // A late failure for an agent from before restart adds no owner row.
 	foreach (row; replay(journal))
 	{
 		auto source = jsonParse!SdkEvent(row.raw);
-		assert(!source.type.startsWith("subagent."));
+		if (source.type.startsWith("subagent."))
+		{
+			const type = translatedEventHead(row.translated).type;
+			assert(type == "task/started" || type == "task/notification");
+			assert(source.id != failures[0].id);
+		}
 		if (source.agentId.length)
 			assert(translatedEventHead(row.translated).type != "agent/unrecognized");
 	}
@@ -471,4 +487,200 @@ unittest // The live owner cannot attach an agent from a previous process.
 	assert(!test.session.inputClosed);
 	auto identity = ResourceDiscovery(TaskResource(TaskResourceKind.copilot_subagent, "old-agent"));
 	assert(test.session.attachResource(identity) is null);
+}
+
+unittest // The owner card has the same launch, promotion and terminal lifecycle live and in history.
+{
+	struct CardEvent
+	{
+		string type;
+		string taskId;
+		bool backgrounded;
+		string status;
+		string sourceId;
+	}
+
+	struct Case
+	{
+		string name;
+		SdkEvent[] live;
+		SdkEvent[] journal;
+		string toolId;
+		bool backgrounded;
+		bool promoted;
+		string terminal;
+		bool wrapperFailed;
+	}
+
+	auto cancelled = copilotCapture!"cancel/owner"();
+	auto failed = copilotCapture!"model-fail/owner"();
+	auto cases = [
+		Case("promoted sync", copilotCapture!"control-promote/live"(),
+			copilotCapture!"control-promote/owner"(), "call_Alpha", false, true, "completed"),
+		Case("background launch", copilotCapture!"control-idle-bg/live"(),
+			copilotCapture!"control-idle-bg/owner"(), "call_Alpha", true, false, "completed"),
+		Case("unpromoted sync", copilotCapture!"clean-history/live"(),
+			copilotCapture!"clean-history/owner"(), "call_Alpha", false, false, "completed"),
+		// These probes retained only the durable SDK events. Feed the original
+		// events through the live driver as well as replay.
+		Case("failed sync", failed, failed, "call_Beta", false, false, "failed", true),
+		Case("cancelled sync", cancelled, cancelled, "call_Beta", false, false, "killed", true),
+	];
+
+	foreach (scenario; cases)
+	{
+		auto test = new TestCopilotEchoOrder(false, "SYSTEM", false, "SPIKE OWNER run Alpha and Beta");
+		TranslatedEvent[] live;
+		test.session.onOutput = (row) { live ~= row; };
+		foreach (event; scenario.live)
+		{
+			test.feedCopilotCapture(event);
+			if (event.id == scenario.journal[$ - 1].id)
+				break;
+		}
+
+		auto target = childTarget(scenario.journal, scenario.toolId["call_".length .. $]);
+		foreach (rows; [live, replay(scenario.journal)])
+		{
+			CardEvent[] lifecycle;
+			string[] wrapperResultSources;
+			foreach (row; rows)
+			{
+				auto head = translatedEventHead(row.translated);
+				if (head.type == "task/started")
+				{
+					auto launch = jsonParse!TaskStartedEvent(row.translated);
+					if (launch.tool_use_id == scenario.toolId)
+						lifecycle ~= CardEvent(head.type, launch.task_id, launch.is_backgrounded);
+				}
+				else if (head.type == "task/updated")
+				{
+					auto update = jsonParse!TaskUpdatedEvent(row.translated);
+					lifecycle ~= CardEvent(head.type, update.task_id, update.is_backgrounded,
+						update.status, jsonParse!SdkEvent(row.raw).id);
+				}
+				else if (head.type == "task/notification")
+				{
+					auto terminal = jsonParse!TaskNotificationEvent(row.translated);
+					if (terminal.tool_use_id == scenario.toolId)
+						lifecycle ~= CardEvent(head.type, terminal.task_id, false, terminal.status);
+				}
+				else if (head.type == "item/result" && head.item_id == scenario.toolId)
+				{
+					auto result = jsonParse!ItemResultEvent(row.translated);
+					assert(result.is_error == scenario.wrapperFailed, scenario.name);
+					wrapperResultSources ~= jsonParse!SdkEvent(row.raw).id;
+				}
+			}
+			assert(wrapperResultSources.length == 1, scenario.name);
+			auto expected = [CardEvent("task/started", target.id, scenario.backgrounded)];
+			if (scenario.promoted)
+				expected ~= CardEvent("task/updated", target.id, true, null, wrapperResultSources[0]);
+			expected ~= CardEvent("task/notification", target.id, false, scenario.terminal);
+			assert(lifecycle == expected, scenario.name ~ ": " ~ toJson(lifecycle));
+		}
+	}
+}
+
+unittest // The launch seed includes only invocations still open in replay.
+{
+	auto promoted = copilotCapture!"crash-promoted/owner"();
+	auto resume = promoted.find!(event => event.type == "session.resume");
+	auto running = resume.find!(event => event.type == "subagent.completed")[0];
+	assert(copilotOpenLaunches(promoted[0 .. $ - resume.length], "SYSTEM")
+		== [running.agentId: "call_mock_001"]);
+
+	auto restarted = copilotCapture!"interaction-durable/after-restart.disk.events"();
+	resume = restarted.find!(event => event.type == "session.resume");
+	assert(resume[0].id.startsWith("d047e39f"));
+	assert(!copilotOpenLaunches(restarted[0 .. $ - resume.length], "SYSTEM").length);
+
+	auto background = copilotCapture!"control-idle-bg/owner"();
+	auto completed = background.find!(event => event.type == "subagent.completed");
+	auto tool = completed[0].data["toolCallId"].deserializeTo!string;
+	assert(copilotOpenLaunches(background[0 .. $ - completed.length], "SYSTEM")
+		== [completed[0].agentId: tool]);
+}
+
+unittest // Native prefix and resumed live rows compose like cold lifecycle replay at every cut.
+{
+	string[] lifecycle(TranslatedEvent[] rows)
+	{
+		return rows
+			.filter!(row => ["task/started", "task/updated", "task/notification"]
+				.canFind(translatedEventHead(row.translated).type))
+			.map!(row => row.translated).array;
+	}
+
+	void checkCuts(SdkEvent[] journal, size_t start, TranslatedEvent[] live, bool[string] marks)
+	{
+		auto driver = new CopilotAgent;
+		auto cold = lifecycle(replay(journal));
+		bool[string] visibleMarks;
+		foreach (cut; start .. journal.length + 1)
+		{
+			if (cut > start && journal[cut - 1].id in marks)
+				visibleMarks[journal[cut - 1].id] = true;
+			auto prefix = driver.translatePersistedHistory(journal[0 .. cut], visibleMarks).events;
+			assert(lifecycle(prefix) ~ lifecycle(live) == cold,
+				toJson([cut, journal.length]));
+		}
+	}
+
+	struct Capture
+	{
+		SdkEvent[] journal;
+		SdkEvent[] live;
+	}
+	foreach (i, capture; [
+		Capture(copilotCapture!"crash-promoted/owner"(), copilotCapture!"crash-promoted/live"()),
+		Capture(copilotCapture!"crash-background/owner"(), copilotCapture!"crash-background/live"()),
+		Capture(copilotCapture!"interaction-durable/after-restart.disk.events"(), copilotCapture!"interaction-durable/live"()),
+	])
+	{
+		auto journal = capture.journal;
+		auto suffix = journal.find!(event => event.type == "session.resume");
+		auto start = journal.length - suffix.length;
+		auto scopes = new CopilotAgentScopes;
+		auto core = CopilotHistoryCore(scopes);
+		core.systemKeyword = "SYSTEM";
+		core.adoptLaunches(copilotOpenLaunches(journal[0 .. start], "SYSTEM"));
+		assert(!scopes.resources().length && scopes.agentForToolCall("call_mock_001") is null);
+
+		TranslatedEvent[] rows;
+		bool[string] marks;
+		foreach (event; suffix)
+		{
+			auto emitted = core.feed(event);
+			if (emitted.length && (event.type == "subagent.completed" || event.type == "subagent.failed"))
+				marks[event.id] = true;
+			rows ~= emitted;
+		}
+		checkCuts(journal, start, rows, marks);
+
+		auto pushes = capture.live.find!(event => event.type == "session.resume");
+		auto prompt = pushes.find!(event => event.type == "user.message" && !event.agentId.length);
+		auto test = new TestCopilotEchoOrder(false, "SYSTEM", true,
+			prompt.length ? prompt[0].data["content"].deserializeTo!string : "unused", journal);
+		if (!prompt.length)
+			test.reject();
+		rows = null;
+		marks = null;
+		test.session.onOutput = (row) { rows ~= row; };
+		test.session.onLiveHistoryEvent = (id) { marks[id] = true; };
+		foreach (event; pushes[1 .. $])
+			test.feedCopilotCapture(event);
+		drainNextTicksAndDueTimers();
+
+		// Copilot writes the background cancellation at shutdown without a push.
+		if (i == 1)
+			journal = journal[0 .. $ - 2];
+		checkCuts(journal, start, rows, marks);
+		auto terminals = translated!TaskNotificationEvent(rows, "task/notification").array;
+		if (i == 0)
+			assert(terminals.length == 1 && terminals[0].status == "killed"
+				&& terminals[0].tool_use_id == "call_mock_001");
+		else
+			assert(!lifecycle(rows).length);
+	}
 }

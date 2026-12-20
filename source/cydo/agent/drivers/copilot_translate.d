@@ -17,7 +17,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSyst
 	systemMessageSubject, tryKnownSystemMessageMatch;
 import cydo.protocol : AgentNoticeEvent, CompactMetadata, ContentBlock, CydoMeta, HistoryBoundary, HistoryBoundaryKind,
 	ItemCompletedEvent, ItemDeltaEvent, ItemResultEvent, ItemStartedEvent, ProcessStderrEvent,
-	SessionCompactedEvent, SessionContextUsageEvent, SessionInitEvent, SessionMetadataEvent, TaskDiagnosticSeverity, TaskResourceKind,
+	SessionCompactedEvent, SessionContextUsageEvent, SessionInitEvent, SessionMetadataEvent, TaskDiagnosticSeverity, TaskResourceKind, TaskStartedEvent, TaskNotificationEvent, TaskUpdatedEvent,
 	TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
 	UsageInfo, makeUnrecognizedEvent, markdownLiteral, parseIso8601Timestamp;
 
@@ -100,6 +100,7 @@ final class CopilotAgentScopes
 		string toolCallId;
 		string parentAgentId;
 		string title;
+		string executionMode;
 		long startedAt;
 		long lastActive;
 	}
@@ -127,6 +128,7 @@ final class CopilotAgentScopes
 			string agentDisplayName;
 			string agentDescription;
 			string agentName;
+			string executionMode;
 		}
 		const start = jsonParse!Start(event.data.toJson());
 		enforce(start.toolCallId.length, "Copilot subagent has no invoking tool call: " ~ agent);
@@ -138,7 +140,7 @@ final class CopilotAgentScopes
 			title = start.agentDescription;
 		if (!title.length)
 			title = start.agentName;
-		invocations[agent] = Invocation(start.toolCallId, start.parentId, title, time, time);
+		invocations[agent] = Invocation(start.toolCallId, start.parentId, title, start.executionMode, time, time);
 	}
 
 	const(Invocation)* invocation(string agent) const { return agent in invocations; }
@@ -173,6 +175,14 @@ final class CopilotAgentScopes
 			result ~= discovery;
 		}
 		return result;
+	}
+
+	string agentForToolCall(string toolUseId) const
+	{
+		foreach (agent, entry; invocations)
+			if (entry.toolCallId == toolUseId)
+				return agent;
+		return null;
 	}
 
 	bool isDescendant(string agent, string projectionAgent) const
@@ -223,6 +233,15 @@ private struct CopilotDurableChain
 	}
 }
 
+string[string] copilotOpenLaunches(SdkEvent[] journal, string systemKeyword)
+{
+	auto core = CopilotHistoryCore(new CopilotAgentScopes);
+	core.systemKeyword = systemKeyword;
+	foreach (event; journal)
+		core.feed(event, true);
+	return core.projectedLaunches;
+}
+
 struct CopilotHistoryCore
 {
 	private struct Item
@@ -244,6 +263,7 @@ struct CopilotHistoryCore
 	private bool lastRootStopAnchorable;
 	private CopilotDurableChain chain;
 	private string subTurnStart;
+	private string[string] projectedLaunches;
 	private enum RunOpening { closed, prompt, notification, agentTurn }
 	private RunOpening runOpening;
 	private bool aborted;
@@ -256,6 +276,12 @@ struct CopilotHistoryCore
 	{
 		this.scopes = scopes;
 		this.projectionAgent = projectionAgent;
+	}
+
+	void adoptLaunches(string[string] launches)
+	{
+		assert(!chain.tip.id.length && !projectedLaunches.length);
+		projectedLaunches = launches.dup;
 	}
 
 	private string openWrapper(string agent)
@@ -303,21 +329,30 @@ struct CopilotHistoryCore
 		switch (event.type)
 		{
 			case "subagent.started":
-				return null;
+				const wrapper = openWrapper(agent);
+				if (!wrapper.length)
+					return null;
+				auto invocation = scopes.invocation(agent);
+				if (!invocation.executionMode.length)
+					return null;
+				projectedLaunches[agent] = wrapper;
+				return [withEvent(source, TaskStartedEvent(task_id: agent, tool_use_id: wrapper,
+					is_backgrounded: invocation.executionMode != "sync"))];
 			case "subagent.completed":
+				const cancelled = event.data.deserializeTo!CpSubagentCompletion().cancelled;
 				if (projectionAgent.length && own)
 				{
-					aborted = aborted || event.data.deserializeTo!CpSubagentCompletion().cancelled;
+					aborted = aborted || cancelled;
 					return endOpenRun(source);
 				}
-				return null;
+				return finishLaunch(source, agent, cancelled ? "killed" : "completed");
 			case "subagent.failed":
 				if (projectionAgent.length && own)
 				{
 					@JSONPartial static struct Failure { string error; }
 					return endOpenRun(source, true, event.data.deserializeTo!Failure().error);
 				}
-				return null;
+				return finishLaunch(source, agent, "failed");
 			default:
 				break;
 		}
@@ -490,6 +525,16 @@ struct CopilotHistoryCore
 				break;
 		}
 		return rows;
+	}
+
+	private TranslatedEvent[] finishLaunch(TranslatedEvent source, string agent, string status)
+	{
+		auto wrapper = agent in projectedLaunches;
+		if (wrapper is null)
+			return null;
+		auto row = withEvent(source, TaskNotificationEvent(task_id: agent, tool_use_id: *wrapper, status: status));
+		projectedLaunches.remove(agent);
+		return [row];
 	}
 
 	@JSONPartial private static struct Message
@@ -734,12 +779,21 @@ struct CopilotHistoryCore
 			@JSONOptional string code;
 			@JSONOptional JSONFragment remediation;
 		}
+		@JSONPartial static struct ToolProperties
+		{
+			@JSONOptional string promotion_trigger;
+		}
+		@JSONPartial static struct ToolTelemetry
+		{
+			@JSONOptional ToolProperties properties;
+		}
 		@JSONPartial static struct Completion
 		{
 			string toolCallId;
 			@JSONOptional Nullable!bool success;
 			JSONFragment result;
 			@JSONOptional Nullable!ToolError error;
+			@JSONOptional ToolTelemetry toolTelemetry;
 		}
 		const completion = jsonParse!Completion(event.data.toJson());
 		auto item = findItem(completion.toolCallId);
@@ -749,7 +803,14 @@ struct CopilotHistoryCore
 		const failed = !completion.success.isNull && !completion.success.get;
 		const content = failed && !completion.error.isNull
 			? completion.error.get.message : extractResultText(completion.result);
-		return [
+		TranslatedEvent[] rows;
+		if (completion.toolTelemetry.properties.promotion_trigger == "explicit")
+		{
+			const agent = scopes.agentForToolCall(item.id);
+			if (agent in projectedLaunches)
+				rows ~= withEvent(source, TaskUpdatedEvent(task_id: agent, is_backgrounded: true));
+		}
+		return rows ~ [
 			finishTool(source, *item, failed),
 			withEvent(source, ItemResultEvent(item_id: item.id,
 				content: JSONFragment(toJson(content)),

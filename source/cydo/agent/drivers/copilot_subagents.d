@@ -196,6 +196,21 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 		}
 	}
 
+	private static struct AgentParams { string sessionId; string id; }
+
+	private Promise!JsonRpcResponse control(string method, string params)
+	{
+		return request(method, params).then((JsonRpcResponse response) {
+			refresh();
+			if (response.isError)
+				throw new JsonRpcException(response.error.get);
+			return response;
+		}, delegate JsonRpcResponse(Exception error) {
+			refresh();
+			throw error;
+		});
+	}
+
 	Promise!void sendMessage(string id, string message)
 	{
 		static struct Params { string sessionId; string id; string message; }
@@ -203,16 +218,10 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 		const wasBusy = mayBeRunning;
 		++pendingSends;
 		notifyHistoryBusy(wasBusy);
-		return request("session.tasks.sendMessage", toJson(Params(ownerId, id, message)))
+		return control("session.tasks.sendMessage", toJson(Params(ownerId, id, message)))
 			.then((JsonRpcResponse response) {
-				refresh();
-				if (response.isError)
-					throw new JsonRpcException(response.error.get);
 				const result = response.result.deserializeTo!Result();
 				enforce(result.sent, result.error);
-			}, (Exception error) {
-				refresh();
-				throw error;
 			}).then(&settleSend, (Exception error) {
 				settleSend();
 				throw error;
@@ -234,19 +243,19 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 
 	private Promise!void cancel(string id)
 	{
-		static struct Params { string sessionId; string id; }
 		@JSONPartial static struct Result { bool cancelled; string error; }
-		return request("session.tasks.cancel", toJson(Params(ownerId, id)))
+		return control("session.tasks.cancel", toJson(AgentParams(ownerId, id)))
 			.then((JsonRpcResponse response) {
-				refresh();
-				if (response.isError)
-					throw new JsonRpcException(response.error.get);
 				const result = response.result.deserializeTo!Result();
 				enforce(result.cancelled, result.error.length ? result.error : "Copilot declined to cancel the subagent");
-			}, (Exception error) {
-				refresh();
-				throw error;
 			});
+	}
+
+	Promise!bool promoteToBackground(string id)
+	{
+		@JSONPartial static struct Result { bool promoted; }
+		return control("session.tasks.promoteToBackground", toJson(AgentParams(ownerId, id)))
+			.then((JsonRpcResponse response) => response.result.deserializeTo!Result().promoted);
 	}
 }
 

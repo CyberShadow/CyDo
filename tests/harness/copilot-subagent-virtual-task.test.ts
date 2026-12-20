@@ -4,6 +4,7 @@ import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import { readBackendLog } from "../lib/backend";
 import { harnessTest } from "../lib/harness";
+import { historyRecordsIfPresent } from "../lib/history";
 import { assistantText } from "../lib/rendered-fixtures";
 import { endTask } from "../lib/session-lifecycle";
 
@@ -207,6 +208,13 @@ for (const mode of ["sync", "background"]) {
             task.capabilities.interrupt
           );
         });
+        if (mode === "background") {
+          await expect(
+            taskView(client, owner).locator(".btn-background", {
+              hasText: "Background",
+            }),
+          ).toHaveCount(0);
+        }
         const prompt = 'reply with "queued-before-interrupt"';
         const view = taskView(client, child);
         const pending = view.locator(".user-message.pending", {
@@ -524,6 +532,212 @@ harnessTest(
     assert.equal(await subagentTask(client, owner), child);
   },
 );
+
+// A running Copilot sync subagent can move to the background from the owner.
+harnessTest(
+  "moves a running sync subagent to the background",
+  copilotOnly,
+  async ({ client, agentType }) => {
+    const gate = "subagent-promote";
+    const owner = await client.createTask(
+      agentType,
+      `copilot subagent sync explore: reply with "promoted-child-ok" copilot-response-gate=${gate}`,
+      "blank",
+    );
+    await responseGate(gate, "GET");
+    function card(viewClient: HarnessClient, itemId: string) {
+      return taskView(viewClient, owner).locator(
+        `.tool-call[id=${JSON.stringify(`tool-${itemId}`)}]`,
+      );
+    }
+
+    async function expectCompleted(itemId: string) {
+      const completed = await client.waitFor(
+        "owner card reports completion",
+        () =>
+          client
+            .toolBlocks(owner, "copilot/task")
+            .find(
+              (block) =>
+                block.itemId === itemId &&
+                block.nativeTask?.status === "completed",
+            ),
+      );
+      assert.equal(completed.nativeTask?.foreground, false);
+      const icon = card(client, itemId).locator(
+        ".tool-header .tool-icon > .action-icon",
+      );
+      await expect(icon).toHaveAttribute("title", "Task completed");
+    }
+
+    let child: number;
+    let itemId: string;
+    try {
+      child = await subagentTask(client, owner);
+      await client.waitFor(
+        "foreground child is running",
+        () => client.tasks.get(child)?.isProcessing,
+      );
+      const call = await client.waitForOne("owner's task call", () =>
+        client.toolBlocks(owner, "copilot/task"),
+      );
+      itemId = call.itemId;
+      assert.equal(call.result, undefined);
+      const ownerCard = card(client, itemId);
+      const button = ownerCard.locator(".btn-background", {
+        hasText: "Background",
+      });
+      await expect(button).toBeVisible();
+
+      client.backgroundToolCall(owner, itemId);
+      await client.waitFor("owner wrapper completes", () =>
+        client
+          .toolBlocks(owner, "copilot/task")
+          .find((block) => block.itemId === itemId && block.result),
+      );
+      await expectReply(client, owner, "spawn child done");
+      assert.equal(client.tasks.get(child)?.isProcessing, true);
+      const backgrounded = client
+        .toolBlocks(owner, "copilot/task")
+        .find((block) => block.itemId === itemId);
+      assert.equal(backgrounded?.nativeTask?.foreground, false);
+      assert.equal(backgrounded?.nativeTask?.status, "running");
+      await expect(button).toHaveCount(0);
+      // The card's sole status icon is the background clock while the child is gated.
+      const icon = ownerCard.locator(".tool-header .tool-icon > .action-icon");
+      await expect(icon).toHaveCount(1);
+      await expect(icon).toHaveAttribute("title", "Running in background");
+    } finally {
+      await responseGate(gate, "POST");
+    }
+    await expectReply(client, child, "promoted-child-ok");
+    await expectCompleted(itemId);
+    await waitForChildInput(client, child);
+    const prompt = 'reply with "promoted-followup-ok"';
+    const correlation = client.sendMessage(child, prompt);
+    await expectChildEcho(client, child, prompt, correlation);
+    await expectReply(client, child, "promoted-followup-ok");
+
+    await endTask(client, owner);
+    await client.waitForTurnIdle(owner, (task) => !task.alive);
+    await client.reloadHistory(owner);
+    await expectCompleted(itemId);
+  },
+);
+
+for (const mode of ["promoted", "background"]) {
+  // Copilot journals cancellation at different points for promoted and
+  // directly backgrounded native children after their owner crashes.
+  harnessTest(
+    `keeps the owner card in step with the journal across a crash (${mode})`,
+    copilotOnly,
+    async ({ client, agentType, backend }) => {
+      const gate = `subagent-crash-${mode}`;
+      const execution = mode === "promoted" ? "sync" : mode;
+      const owner = await client.createTask(
+        agentType,
+        `copilot subagent ${execution} explore: reply with "held-crash-child" copilot-response-gate=${gate}`,
+        "blank",
+      );
+      try {
+        await responseGate(gate, "GET");
+        const child = await subagentTask(client, owner);
+        await client.waitFor(
+          "running child is interruptible",
+          () => client.tasks.get(child)?.capabilities?.interrupt,
+        );
+        const { itemId } = await client.waitForOne("owner's task call", () =>
+          client.toolBlocks(owner, "copilot/task"),
+        );
+        const nativeTask = () =>
+          client
+            .toolBlocks(owner, "copilot/task")
+            .find((block) => block.itemId === itemId)?.nativeTask;
+        const clock = taskView(client, owner).locator(
+          '[title="Running in background"]',
+        );
+
+        if (mode === "promoted") {
+          await expect(
+            taskView(client, owner).locator(".btn-background", {
+              hasText: "Background",
+            }),
+          ).toBeVisible();
+          client.backgroundToolCall(owner, itemId);
+        }
+        await client.waitFor(
+          "owner card shows the running background child",
+          () =>
+            nativeTask()?.foreground === false &&
+            nativeTask()?.status === "running",
+        );
+        await expectReply(client, owner, "spawn child done");
+
+        client.disconnect();
+        await backend.crash();
+        await backend.start();
+        await client.reconnect();
+        const childHistory = await client.reloadHistory(child);
+        assert.equal(childHistory.capabilities?.interrupt, false);
+        assert.equal(childHistory.capabilities?.send, false);
+        await client.reloadHistory(owner);
+        await client.waitForTurnIdle(
+          owner,
+          (task) => task.alive && task.historyOperations?.compact?.ready === true,
+        );
+
+        if (mode === "promoted") {
+          assert.equal(nativeTask()?.status, "killed", "mounted owner card");
+          await expect(clock).toHaveCount(0);
+
+          const cursor = client.frames.length;
+          await client.reloadHistory(owner);
+          assert.equal(nativeTask()?.status, "killed", "reloaded live owner card");
+          const terminals = client.frames.slice(cursor).flatMap((frame) =>
+            "event" in frame &&
+            frame.tid === owner &&
+            frame.event.type === "task/notification" &&
+            frame.event.tool_use_id === itemId
+              ? [frame.event.status]
+              : [],
+          );
+          assert.deepEqual(terminals, ["killed"]);
+        } else {
+          const journal = historyRecordsIfPresent(owner);
+          assert.ok(journal);
+          const launch = journal.find(
+            (event) =>
+              event.type === "subagent.started" &&
+              event.data.toolCallId === itemId,
+          );
+          assert.ok(launch?.agentId);
+          const cancelled = journal.some(
+            (event) =>
+              event.agentId === launch.agentId &&
+              event.type === "subagent.completed" &&
+              event.data.cancelled === true,
+          );
+          const expected = cancelled ? "killed" : "running";
+          console.log(`Direct background child before owner End: ${expected}`);
+          assert.equal(nativeTask()?.status, expected, "mounted owner card");
+          assert.equal(nativeTask()?.foreground, false);
+          await expect(clock).toHaveCount(cancelled ? 0 : 1);
+          await client.reloadHistory(owner);
+          assert.equal(nativeTask()?.status, expected, "reloaded owner card");
+          assert.equal(nativeTask()?.foreground, false);
+          await expect(clock).toHaveCount(cancelled ? 0 : 1);
+        }
+
+        await endTask(client, owner);
+        await client.waitForTurnIdle(owner, (task) => !task.alive);
+        await client.reloadHistory(owner);
+        assert.equal(nativeTask()?.status, "killed", "cold owner card");
+      } finally {
+        await responseGate(gate, "POST");
+      }
+    },
+  );
+}
 
 async function ownerUndoPreview(
   client: HarnessClient,
