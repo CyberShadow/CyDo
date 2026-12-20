@@ -27,7 +27,7 @@ import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse
 import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
-import cydo.agent.contract : Agent, FileRewind, SessionConfig;
+import cydo.agent.contract : Agent, FileRewind, RewindResult, SessionConfig;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, ClaudeRewindUnconfirmed;
 import cydo.agent.drivers.claude_branches : ClaudeAppendUndo, classifyClaudeUndo;
 import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession, CopilotSubagentHistoryRefused;
@@ -656,11 +656,11 @@ public:
 		final switch (host_.historyOwner(tid))
 		{
 			case HistoryOwner.none:
+				void reportFailure(Exception error) { ws.sendError(tid, "Undo failed: " ~ error.msg); }
 				host_.holdTaskDead(tid, () =>
 					undoJsonlWhenDead(ws, tid, json, boundary, access, ProcessLaunch.init, destination,
-						(string reason) => ws.sendError(tid, reason)), EndMode.cancelTurn).except((Exception e) {
-					ws.sendError(tid, "Undo failed: " ~ e.msg);
-				}).ignoreResult();
+						(string reason) => ws.sendError(tid, reason), &reportFailure), EndMode.cancelTurn)
+					.except(&reportFailure).ignoreResult();
 				break;
 			case HistoryOwner.unbound:
 				fallbackUndoAfterStop(ws, tid, json, boundary, access,
@@ -2232,7 +2232,7 @@ private:
 			{
 				if (failure is null && !task.wasKilledByUser && !task.treeKilled
 					&& (privateOwner_ is null || !privateOwner_.closedByUser)
-					&& (stopClaimed_ || wakesAfterStoppedUndo_))
+					&& (stopClaimed_ || wakesAfterStoppedUndo_) && !task.processQueue.deadPending)
 					resumeAfterUndo(tid);
 				if (phase_ == Phase.reverting && !publishedStopStatus)
 					host_.broadcastTaskUpdate(tid);
@@ -2459,7 +2459,8 @@ private:
 		try
 		{
 			host_.holdTaskDead(tid, () =>
-				undoJsonlWhenDead(ws, tid, json, boundary, access, liveLaunch, destination, failUndo, () {
+				undoJsonlWhenDead(ws, tid, json, boundary, access, liveLaunch, destination, failUndo,
+					(Exception error) => failUndo(error.msg), () {
 					try transaction.finalize();
 					catch (Exception e)
 					{
@@ -2477,7 +2478,7 @@ private:
 	private Promise!void undoJsonlWhenDead(MutationReplySocket ws, int tid, WsMessage json,
 		HistoryBoundary boundary, HistoryAccess access, ProcessLaunch liveLaunch,
 		HistoryOperationLaunchContext destination, void delegate(string) fail,
-		void delegate() onSuccess = null)
+		void delegate(Exception) reportFailure, void delegate() onSuccess = null)
 	{
 		Promise!void applyUndo()
 		{
@@ -2496,18 +2497,26 @@ private:
 				fail(plan.refusal);
 				return resolve();
 			}
-			performUndoExecution(ws, tid, json, plan, access, liveLaunch, snapshot,
+			return performUndoExecution(ws, tid, json, plan, access, liveLaunch, snapshot,
 				destination, onSuccess is null ? null : fail, onSuccess);
-			return resolve();
 		}
 
-		if (!json.revert_files || liveLaunch.nativeHistoryProfile.root.length)
-			return applyUndo();
-
-		return host_.probeLaunchGitMetadata(tid).then((LaunchGitProbes probes) {
-			host_.captureHistoryOperationLaunch(tid, access, destination, false, &probes.grant);
-			return applyUndo();
-		});
+		try
+		{
+			auto execution = !json.revert_files || liveLaunch.nativeHistoryProfile.root.length
+				? applyUndo()
+				: host_.probeLaunchGitMetadata(tid).then((LaunchGitProbes probes) {
+					host_.captureHistoryOperationLaunch(tid, access, destination, false, &probes.grant);
+					return applyUndo();
+				});
+			// Reply before settling the grant and releasing its Dead lock.
+			return execution.except(reportFailure);
+		}
+		catch (Exception error)
+		{
+			reportFailure(error);
+			return resolve();
+		}
 	}
 
 	void finalizeFallbackUndo(int tid, HistoryAccess access, string undoAnchor)
@@ -2695,7 +2704,7 @@ private:
 		return null;
 	}
 
-	void performUndoExecution(MutationReplySocket ws, int tid, WsMessage json,
+	Promise!void performUndoExecution(MutationReplySocket ws, int tid, WsMessage json,
 		const JsonlUndoPlan plan, HistoryAccess access, ProcessLaunch capturedLiveLaunch,
 		const HistorySnapshot snapshot, HistoryOperationLaunchContext destination,
 		void delegate(string) onFailure = null, void delegate() onSuccess = null)
@@ -2710,7 +2719,7 @@ private:
 				onFailure("Task not found");
 			else
 				ws.sendError(tid, "Task not found");
-			return;
+			return resolve();
 		}
 
 		try
@@ -2721,7 +2730,7 @@ private:
 				onFailure(e.msg);
 			else
 				ws.sendError(tid, "Undo failed: " ~ e.msg);
-			return;
+			return resolve();
 		}
 		auto ta = access.agent;
 		assert(plan.mechanism == HistoryOperationMechanism.jsonl,
@@ -2734,67 +2743,80 @@ private:
 			rewindLaunch = fresh.processLaunch;
 			ownsFreshLaunch = true;
 		}
-		scope(exit)
+		void applyUndo(string rewindOutput, Nullable!FileRevertSkips skipped = Nullable!FileRevertSkips.init)
+		{
+			string backupFailure;
+			if (json.revert_conversation)
+			{
+				// The lease excludes edits and other undos. The Dead hold
+				// excludes agent writes, so the pre-rewind snapshot is current.
+				if (plan.appendUndo.append)
+					append(access.path, plan.appendUndo.marker(access.sessionId) ~ "\n");
+				else
+				{
+					if (plan.backupLine > 0)
+						backupFailure = createUndoBackup(tid, access, snapshot.content, plan.backupLine, destination);
+					truncateJsonl(access.path, snapshot.content, plan.entry.firstLine, &ta.historyLinesDependentOn);
+				}
+				trimPendingSteeringTexts(tid, snapshot, plan.entry.firstLine);
+			}
+
+			if (onSuccess !is null)
+			{
+				onSuccess();
+				ws.sendUndoResult(tid, rewindOutput, skipped);
+			}
+			else if (json.revert_conversation)
+			{
+				host_.invalidateJsonlLineage(tid);
+				td.history.reset(watermarkFromPath(access.path));
+			}
+
+			if (onFailure is null)
+				host_.emitTaskReload(tid, TaskReloadReason.undo, json.revert_conversation ? json.anchor : null);
+
+			if (json.revert_conversation && td.agentSessionId.length > 0 && !td.processQueue.deadPending)
+				resumeAfterUndo(tid);
+
+			host_.broadcastTaskUpdate(tid);
+			if (onSuccess is null)
+				ws.sendUndoResult(tid, rewindOutput, skipped);
+			if (backupFailure.length > 0)
+				reportUnavailableSourceAgent(tid, "Undo backup failed", backupFailure);
+		}
+
+		if (!json.revert_files)
+		{
+			applyUndo(null);
+			return resolve();
+		}
+
+		void releaseLaunch()
+		{
 			if (ownsFreshLaunch)
 				cleanup(rewindLaunch.sandbox);
-
-		string rewindOutput;
-		Nullable!FileRevertSkips skipped;
-		if (json.revert_files)
-		{
-			auto rewindResult = ta.rewindFiles(access.sessionId,
-				plan.entry.boundary.checkpoint_uuid, rewindLaunch);
-			if (rewindResult.success)
-			{
-				rewindOutput = rewindResult.output;
-				skipped = rewindResult.skipped;
-			}
-			else if (!rewindResult.output.canFind("No file checkpoint found"))
-			{
-				if (onFailure !is null)
+		}
+		scope (failure) releaseLaunch();
+		return ta.rewindFiles(access.sessionId, plan.entry.boundary.checkpoint_uuid, rewindLaunch)
+			.then((RewindResult rewindResult) {
+				releaseLaunch();
+				if (rewindResult.success)
+					applyUndo(rewindResult.output, rewindResult.skipped);
+				else if (rewindResult.output.canFind("No file checkpoint found"))
+					applyUndo(null);
+				else if (onFailure !is null)
 					onFailure("File revert failed: " ~ rewindResult.output);
 				else
 					ws.sendError(tid, "File revert failed: " ~ rewindResult.output);
-				return;
-			}
-		}
-
-		string backupFailure;
-		if (json.revert_conversation)
-		{
-			if (plan.appendUndo.append)
-				append(access.path, plan.appendUndo.marker(access.sessionId) ~ "\n");
-			else
-			{
-				if (plan.backupLine > 0)
-					backupFailure = createUndoBackup(tid, access, snapshot.content, plan.backupLine, destination);
-				truncateJsonl(access.path, snapshot.content, plan.entry.firstLine, &ta.historyLinesDependentOn);
-			}
-			trimPendingSteeringTexts(tid, snapshot, plan.entry.firstLine);
-		}
-
-		if (onSuccess !is null)
-		{
-			onSuccess();
-			ws.sendUndoResult(tid, rewindOutput, skipped);
-		}
-		else if (json.revert_conversation)
-		{
-			host_.invalidateJsonlLineage(tid);
-			td.history.reset(watermarkFromPath(access.path));
-		}
-
-		if (onFailure is null)
-			host_.emitTaskReload(tid, TaskReloadReason.undo, json.revert_conversation ? json.anchor : null);
-
-		if (json.revert_conversation && td.agentSessionId.length > 0)
-			resumeAfterUndo(tid);
-
-		host_.broadcastTaskUpdate(tid);
-		if (onSuccess is null)
-			ws.sendUndoResult(tid, rewindOutput, skipped);
-		if (backupFailure.length > 0)
-			reportUnavailableSourceAgent(tid, "Undo backup failed", backupFailure);
+			}, (Exception error) {
+				releaseLaunch();
+				throw error;
+			}).except((Exception error) {
+				if (onFailure !is null)
+					onFailure(error.msg);
+				else
+					ws.sendError(tid, "Undo failed: " ~ error.msg);
+			});
 	}
 }
 
@@ -2928,10 +2950,10 @@ unittest
 	class RewindAgent : ClaudeCodeAgent
 	{
 		string file;
-		override RewindResult rewindFiles(string, string, ProcessLaunch)
+		override Promise!RewindResult rewindFiles(string, string, ProcessLaunch)
 		{
 			write(file, "rewound");
-			return RewindResult(true);
+			return resolve(RewindResult(true));
 		}
 	}
 
@@ -5333,10 +5355,10 @@ unittest
 
 	class RewindAgent : ClaudeCodeAgent
 	{
-		override RewindResult rewindFiles(string, string target, ProcessLaunch)
+		override Promise!RewindResult rewindFiles(string, string target, ProcessLaunch)
 		{
 			assert(target == anchor);
-			return RewindResult(true, output, Nullable!FileRevertSkips(FileRevertSkips(1)));
+			return resolve(RewindResult(true, output, Nullable!FileRevertSkips(FileRevertSkips(1))));
 		}
 	}
 
@@ -5474,10 +5496,10 @@ unittest
 	class RewindAgent : ClaudeCodeAgent
 	{
 		int calls;
-		override RewindResult rewindFiles(string, string, ProcessLaunch)
+		override Promise!RewindResult rewindFiles(string, string, ProcessLaunch)
 		{
 			calls++;
-			return RewindResult(false, "unexpected file rewind");
+			return resolve(RewindResult(false, "unexpected file rewind"));
 		}
 	}
 	enum tid = 57;
@@ -5539,10 +5561,10 @@ unittest
 	class RewindAgent : ClaudeCodeAgent
 	{
 		int calls;
-		override RewindResult rewindFiles(string, string, ProcessLaunch)
+		override Promise!RewindResult rewindFiles(string, string, ProcessLaunch)
 		{
 			calls++;
-			return RewindResult(false, "unexpected file rewind");
+			return resolve(RewindResult(false, "unexpected file rewind"));
 		}
 	}
 
@@ -6186,7 +6208,7 @@ unittest
 			WsMessage(tid: tid, revert_conversation: true), plan, access, ProcessLaunch.init, snapshot,
 			HistoryOperationLaunchContext.init,
 			onFailure: (string reason) { assert(false, reason); },
-			onSuccess: () { succeeded = true; });
+			onSuccess: () { succeeded = true; }).ignoreResult();
 		drainNextTicks();
 
 		assert(succeeded);
@@ -6304,10 +6326,86 @@ unittest
 	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, HistoryOwner.bound, "rewind failed");
 }
 
+@("A held JSONL rewind refuses edits until the compaction cut is applied")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.compacted, HistoryOwner.none, holdRewind: true);
+}
+
+@("A JSONL fork during a held rewind copies the pre-undo prefix")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.compacted, HistoryOwner.none,
+		holdRewind: true, forkDuringRewind: true);
+}
+
+@("JSONL file undo replies with updated history before waking after a held rewind")
+unittest
+{
+	foreach (owner; [HistoryOwner.none, HistoryOwner.unbound])
+		checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, owner, holdRewind: true);
+}
+
+@("Failed JSONL rewind preserves history and releases the wake, sandbox and history lease")
+unittest
+{
+	foreach (owner; [HistoryOwner.none, HistoryOwner.unbound])
+		checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, owner, "rewind failed", holdRewind: true);
+}
+
+@("A rejected JSONL rewind reporting no checkpoint leaves history intact")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, HistoryOwner.none,
+		"File rewind terminated (status -9): No file checkpoint found", holdRewind: true, rejectRewind: true);
+}
+
+@("Kill during a held JSONL undo probe cancels the queued user wake")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, HistoryOwner.none, killAt: ClaudeUndoKill.probe);
+}
+
+@("Kill settling a disk exit during a held JSONL undo suppresses auto-resume")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, HistoryOwner.none, killAt: ClaudeUndoKill.diskExit);
+}
+
+@("Rejected Git probe during a sessionless JSONL undo replies before the Alive transition")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, HistoryOwner.none, rejectProbe: true);
+}
+
+@("Rejected Git probe during fallback JSONL undo replies before the Alive transition")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, HistoryOwner.unbound, rejectProbe: true);
+}
+
+@("Kill during a held JSONL rewind lets undo finish and suppresses auto-resume")
+unittest
+{
+	foreach (owner; [HistoryOwner.none, HistoryOwner.unbound])
+		checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, owner,
+			holdRewind: true, killAt: ClaudeUndoKill.rewind);
+}
+
+@("Kill during fallback stop suppresses auto-resume for conversation-only undo")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.unchanged, HistoryOwner.bound, killAt: ClaudeUndoKill.stop);
+}
+
 version (unittest) private enum ClaudeStopTail { unchanged, complete, partial, compacted }
 
+version (unittest) private enum ClaudeUndoKill { never, stop, probe, rewind, diskExit }
+
 version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeStopTail stopTail,
-	HistoryOwner owner = HistoryOwner.bound, string rewindFailure = null, bool holdDead = false)
+	HistoryOwner owner = HistoryOwner.bound, string rewindFailure = null, bool holdDead = false,
+	bool holdRewind = false, bool rejectRewind = false, ClaudeUndoKill killAt = ClaudeUndoKill.never,
+	bool forkDuringRewind = false, bool rejectProbe = false)
 {
 	import ae.utils.promise : resolve;
 	import cydo.agent.contract : RewindResult;
@@ -6327,11 +6425,12 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	{
 		int calls;
 		string failure;
-		override RewindResult rewindFiles(string, string, ProcessLaunch)
+		Promise!RewindResult pending;
+		override Promise!RewindResult rewindFiles(string, string, ProcessLaunch)
 		{
 			order ~= "rewind";
 			++calls;
-			return RewindResult(failure is null, failure);
+			return pending is null ? resolve(RewindResult(failure is null, failure)) : pending;
 		}
 	}
 
@@ -6358,6 +6457,8 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	const revertFiles = stopTail != ClaudeStopTail.unchanged;
 	auto scratch = TestDir("mu");
 	auto path = buildPath(scratch.path, "history.jsonl");
+	auto ownedFile = buildPath(scratch.path, "rewind-owned");
+	auto forkPath = buildPath(scratch.path, "fork.jsonl");
 	auto backupPath = buildPath(scratch.path, "backup.jsonl");
 	write(path, transcript);
 
@@ -6369,15 +6470,35 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	auto session = new YieldGateTestSession;
 	auto agent = new RewindAgent;
 	agent.failure = rewindFailure;
+	if (holdRewind)
+		agent.pending = new Promise!RewindResult;
 	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
 	auto access = HistoryAccess(agent, profile, task.agentSessionId, path);
 	auto configuredProfile = profile;
 	ProcessLaunch launch;
 	launch.nativeHistoryProfile = profile;
 	auto dead = new Promise!ProcessState;
+	string historyAtWake, historyAtReply;
+	string[] replies;
+	enum probeFailure = "Git metadata probe rejected";
+	int autoResumes;
+	int diskExitCompletions;
+	task.status = killAt == ClaudeUndoKill.rewind ? TaskStatus.failed : TaskStatus.active;
+	bool ownerStopped;
+	TaskSessionRunner runner;
 	task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
+		if (killAt != ClaudeUndoKill.never && (goal == ProcessState.Alive || !waitForOwner || ownerStopped))
+			return runner.makeProcessQueueSF(tid)(goal);
 		if (goal == ProcessState.Alive)
 		{
+			if (rejectProbe)
+			{
+				assert(replies.length == 1, toJson(owner) ~ " started the Alive transition with replies " ~ toJson(replies));
+				auto reply = jsonParse!ErrorMessage(replies[0]);
+				auto message = waitForOwner ? probeFailure : "Undo failed: " ~ probeFailure;
+				assert(reply.type == "error" && reply.tid == tid && reply.message == message, replies[0]);
+			}
+			historyAtWake = readText(path);
 			order ~= "wake";
 			return resolve(goal);
 		}
@@ -6385,13 +6506,41 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		return dead;
 	}, waitForOwner ? ProcessState.Alive : ProcessState.Dead));
 
-	TaskData backup;
-	TaskData* getTask(int id) { return id == tid ? &task : id == backup.tid ? &backup : null; }
+	TaskData backup, fork;
+	TaskData* getTask(int id)
+	{
+		if (id == tid)
+			return &task;
+		if (id == backup.tid)
+			return &backup;
+		return id == fork.tid ? &fork : null;
+	}
+	runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &getTask,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+		closeToolCalls: (int) {},
+		publishTaskSnapshot: (int) {},
+		persistResultText: (int, string) {},
+		transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus to, TaskNotificationChange) {
+			assert(id == tid && to == TaskStatus.failed);
+			task.status = to;
+		},
+		recordChildTerminal: (int) => false,
+		hasLiveBatchOwner: (int id) => id == tid && killAt == ClaudeUndoKill.diskExit,
+		finalizeCompletedSubTask: (int id) {
+			assert(id == tid && killAt == ClaudeUndoKill.diskExit);
+			++diskExitCompletions;
+			task.status = TaskStatus.completed;
+			return true;
+		},
+		shuttingDown: () => false,
+	));
+	if (killAt == ClaudeUndoKill.stop)
+		runner.mapTestSession(tid, session, agent, profile);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: &getTask));
 	auto probe = new Promise!LaunchGitProbes;
 	int probes;
-	bool ownerStopped;
 	bool observeGrant;
 	void delegate() unlock;
 	if (holdDead)
@@ -6401,6 +6550,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		drainNextTicks();
 		assert(unlock !is null);
 	}
+	bool makingFork;
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		probeLaunchGitMetadata: (int id) {
 			assert(id == tid);
@@ -6409,13 +6559,19 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 			return probe;
 		},
 		getTask: &getTask,
-		putTask: (int, TaskData data) { move(data, backup); },
+		putTask: (int, TaskData data) {
+			if (data.relationType == "fork")
+				move(data, fork);
+			else
+				move(data, backup);
+		},
 		persistence: () => &persistence,
 		admitTaskAction: (int value, TaskAction action) {
 			HistoryOperationLaunchContext captured;
 			captured.history.agent = agent;
-			captured.history.profile = configuredProfile;
-			return TaskActionDecision(action, launchTid: value, sourceProfile: profile,
+			captured.history.profile = action == TaskAction.fork ? profile : configuredProfile;
+			return TaskActionDecision(action, agentName: testTaskAgent(task.agentName, agent).name,
+				launchTid: value, sourceProfile: profile,
 				destination: captured, fileRevert: true);
 		},
 		historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
@@ -6436,6 +6592,11 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		},
 		prepareHistoryOperationLaunch: (int id, HistoryOperationLaunchContext captured) {
 			assert(probeInsideDead && id == tid && captured.history.profile == profile);
+			if (holdRewind)
+			{
+				write(ownedFile, "fresh rewind launch");
+				launch.sandbox.tempFiles = [ownedFile];
+			}
 			return TaskSessionLaunch(launch, SessionConfig.init);
 		},
 		holdTaskDead: (int, Promise!void delegate() granted, EndMode) {
@@ -6451,6 +6612,8 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		prepareHistoryForkDestination: (int, const ref HistoryAccess source, const ref HistoryOperationLaunchContext captured) {
 			assert(source.path == path && source.profile == profile);
 			assert(captured.history.profile == profile);
+			if (makingFork)
+				return HistoryForkDestination("fork", forkPath);
 			return HistoryForkDestination("backup", backupPath);
 		},
 		setRelationType: &persistence.setRelationType,
@@ -6459,15 +6622,24 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		broadcastTaskCreated: (TaskCreatedMessage) {},
 		broadcastTaskUpdate: (int) {},
 		emitTaskReload: (int, TaskReloadReason, string) {},
-		wakeSession: (int, TaskWakeWrite) => resolve(),
+		broadcastFocusHint: (int, int) {},
+		wakeSession: (int, TaskWakeWrite) {
+			++autoResumes;
+			return task.processQueue.requestAlive(() {
+				assert(order[$ - 1] == "wake" && replies.length == 1);
+				assert(historyAtWake == historyAtReply);
+				order ~= "auto-resume";
+				return resolve();
+			});
+		},
 	));
 
-	string[] replies;
 	void captureReply(Data data)
 	{
 		if (observeGrant)
 			order ~= "reply";
 		replies ~= cast(string) data.toGC();
+		historyAtReply = readText(path);
 	}
 	auto request = WsMessage(type: "undo_task", tid: tid, anchor: anchor,
 		dry_run: true, revert_conversation: true, revert_files: revertFiles);
@@ -6518,75 +6690,177 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		if (tail.length)
 			append(path, tail);
 		configuredProfile.root = buildPath(scratch.path, "new-profile");
+		if (killAt == ClaudeUndoKill.stop)
+		{
+			assert(runner.killTask(tid, true) is null && task.wasKilledByUser);
+			// Complete the killed owner's exit in the controllable stop fixture.
+			runner.unmapTestSession(tid);
+			task.status = TaskStatus.failed;
+		}
 		ownerStopped = true;
 		dead.fulfill(ProcessState.Dead);
 		drainNextTicks();
 	}
 
+	void refuseEdits(string before)
+	{
+		auto edit = WsMessage(tid: tid, anchor: earlierId, content: JSONFragment(toJson("edited")));
+		string[] edits;
+		auto editReply = (Data data) { edits ~= cast(string) data.toGC(); };
+		service.handleEditMessage(editReply, edit);
+		assert(edits.length == 1 && jsonParse!ErrorMessage(edits[0]).message == "Fork or undo is in progress");
+		assert(readText(path) == before);
+		task.history.reset(Watermark.atBytes(before.length));
+		task.history.load((ulong) {
+			LoadedHistory loaded;
+			loaded.history ~= Data(toJson(TaskEventEnvelope(tid, 0,
+				JSONFragment(`{"type":"item/started","item_type":"user_message"}`))).representation);
+			loaded.rawSource = [earlier];
+			loaded.sourceLine = [1];
+			return loaded;
+		});
+		auto raw = WsMessage(tid: tid, seq: 0,
+			content: JSONFragment(toJson(`{"type":"user","uuid":"` ~ earlierId
+				~ `","parentUuid":null,"message":{"role":"user","content":"raw edit"}}`)));
+		service.handleEditRawEvent(editReply, raw);
+		assert(edits.length == 2 && jsonParse!ErrorMessage(edits[1]).message == "Fork or undo is in progress");
+		assert(readText(path) == before);
+	}
+
+	bool sent;
+	Exception wakeRejection;
+	void queueUserWake()
+	{
+		task.processQueue.requestAlive(() {
+			assert(replies.length == 1 && historyAtWake == historyAtReply);
+			sent = true;
+			return resolve();
+		}, (Exception error) { wakeRejection = error; },
+			reopenGeneration: Nullable!ulong(task.treeKillGeneration)).ignoreResult();
+		drainNextTicks();
+		assert(task.processQueue.alivePending && !sent && wakeRejection is null);
+	}
+
+	string[] expected;
 	if (probeInsideDead)
 	{
-		auto beforeProbeRelease = waitForOwner ? ["stop", "grant", "probe"] : ["grant", "probe"];
-		assert(order == beforeProbeRelease, toJson(order));
+		expected = waitForOwner ? ["stop", "grant", "probe"] : ["grant", "probe"];
+		assert(order == expected, toJson(order));
 		assert(probes == 1 && replies.length == 0 && task.historyOperations == 1);
 		const before = readText(path);
 		assert(before == transcript ~ (waitForOwner || holdDead ? tail : ""));
 		assert(agent.calls == 0 && !exists(backupPath));
 
-		bool sent;
-		if (stopTail == ClaudeStopTail.complete)
+		if (stopTail == ClaudeStopTail.complete && !holdRewind && killAt != ClaudeUndoKill.diskExit)
 		{
-			task.processQueue.requestAlive(() {
-				assert(replies.length == 1);
-				sent = true;
-				return resolve();
-			}).ignoreResult();
-			drainNextTicks();
-			assert(task.processQueue.alivePending && !sent && order == beforeProbeRelease);
+			queueUserWake();
+			assert(order == expected);
 		}
-		if (stopTail == ClaudeStopTail.compacted && !holdDead)
+		if (stopTail == ClaudeStopTail.compacted && !holdDead && !holdRewind)
+			refuseEdits(before);
+		if (killAt == ClaudeUndoKill.probe)
 		{
-			auto edit = WsMessage(tid: tid, anchor: earlierId, content: JSONFragment(toJson("edited")));
-			string[] edits;
-			auto editReply = (Data data) { edits ~= cast(string) data.toGC(); };
-			service.handleEditMessage(editReply, edit);
-			assert(edits.length == 1 && jsonParse!ErrorMessage(edits[0]).message == "Fork or undo is in progress");
-			assert(readText(path) == before);
-			task.history.reset(Watermark.atBytes(before.length));
-			task.history.load((ulong) {
-				LoadedHistory loaded;
-				loaded.history ~= Data(toJson(TaskEventEnvelope(tid, 0,
-					JSONFragment(`{"type":"item/started","item_type":"user_message"}`))).representation);
-				loaded.rawSource = [earlier];
-				loaded.sourceLine = [1];
-				return loaded;
-			});
-			auto raw = WsMessage(tid: tid, seq: 0,
-				content: JSONFragment(toJson(`{"type":"user","uuid":"` ~ earlierId
-					~ `","parentUuid":null,"message":{"role":"user","content":"raw edit"}}`)));
-			service.handleEditRawEvent(editReply, raw);
-			assert(edits.length == 2 && jsonParse!ErrorMessage(edits[1]).message == "Fork or undo is in progress");
-			assert(readText(path) == before);
+			assert(runner.killTask(tid, true) is null && task.processQueue.deadPending);
+			assert(order == expected && readText(path) == before);
+		}
+		if (killAt == ClaudeUndoKill.diskExit)
+		{
+			assert(!task.processQueue.deadPending && !task.processQueue.alivePending);
+			runner.seedCleanPendingDiskExitForTest(tid, scratch.path);
+			assert(runner.killPlan(tid, true).action == TaskSessionRunner.KillAction.settleDiskExit);
+			assert(runner.killTask(tid, true) is null);
+			drainNextTicks();
+			assert(task.processQueue.deadPending, "Kill must queue a separate Dead request behind undo");
+			assert(!runner.hasPendingDiskExit(tid) && diskExitCompletions == 1);
+			assert(task.status == TaskStatus.completed && replies.length == 0 && readText(path) == before);
+		}
+		if (rejectProbe)
+		{
+			const lineage = task.history.lineage;
+			probe.reject(new Exception(probeFailure));
+			drainNextTicks();
+			assert(replies.length == 1, toJson(replies));
+			assert(sent && wakeRejection is null && autoResumes == 0);
+			assert(!task.processQueue.deadPending && !task.processQueue.alivePending && task.historyOperations == 0);
+			// Fallback cleanup reloads the history after the owner stops.
+			if (!waitForOwner)
+				assert(task.history.lineage == lineage);
+			assert(readText(path) == before && historyAtWake == before);
+			assert(agent.calls == 0 && !exists(backupPath));
+			return;
 		}
 		probe.fulfill(LaunchGitProbes.init);
 		drainNextTicks();
-		auto expected = beforeProbeRelease ~ ["capture", "snapshot", "rewind", "reply"];
-		if (stopTail == ClaudeStopTail.complete)
-		{
-			assert(sent);
-			expected ~= "wake";
-		}
-		assert(order == expected, toJson(order));
+		expected ~= ["capture", "snapshot", "rewind"];
 	}
 	else
 		assert(probes == 0);
+
+	if (holdRewind)
+	{
+		const before = transcript ~ (waitForOwner ? tail : "");
+		assert(order == expected && agent.calls == 1 && exists(ownedFile), toJson(order));
+		assert(task.historyOperations == 1 && replies.length == 0 && readText(path) == before);
+		if (stopTail == ClaudeStopTail.complete)
+			queueUserWake();
+		if (forkDuringRewind)
+		{
+			string[] forkReplies;
+			makingFork = true;
+			service.handleForkTaskMsg((Data data) { forkReplies ~= cast(string) data.toGC(); },
+				WsMessage(type: "fork_task", tid: tid, anchor: anchor));
+			makingFork = false;
+			expected ~= "snapshot";
+			assert(forkReplies.length == 0, toJson(forkReplies));
+			assert(fork.parentTid == tid && fork.relationType == "fork");
+			assert(readText(forkPath) == before && readText(path) == before);
+		}
+		else if (stopTail == ClaudeStopTail.compacted)
+			refuseEdits(before);
+		if (killAt == ClaudeUndoKill.rewind)
+			assert(runner.killTask(tid, true) is null && task.processQueue.deadPending);
+		assert(order == expected && replies.length == 0 && readText(path) == before);
+		if (rejectRewind)
+			agent.pending.reject(new Exception(rewindFailure));
+		else
+			agent.pending.fulfill(RewindResult(rewindFailure is null, rewindFailure));
+		drainNextTicks();
+		assert(!exists(ownedFile));
+	}
+	if (probeInsideDead)
+	{
+		expected ~= "reply";
+		if (killAt == ClaudeUndoKill.never)
+		{
+			assert(sent == (stopTail == ClaudeStopTail.complete) && wakeRejection is null);
+			if (sent || rewindFailure is null)
+				expected ~= "wake";
+			if (rewindFailure is null)
+				expected ~= "auto-resume";
+		}
+		else if (killAt == ClaudeUndoKill.diskExit)
+			assert(!sent && wakeRejection is null && diskExitCompletions == 1 && task.status == TaskStatus.completed);
+		else
+			assert(!sent && wakeRejection !is null);
+		assert(order == expected, toJson(order));
+	}
+	assert(autoResumes == cast(int)(killAt == ClaudeUndoKill.never && rewindFailure is null && !opening));
+	if (killAt != ClaudeUndoKill.never)
+	{
+		assert(runner.sessionForTask(tid) is null);
+		assert(!task.processQueue.deadPending && !task.processQueue.alivePending);
+	}
+	if (killAt == ClaudeUndoKill.stop)
+		assert(task.status == TaskStatus.failed);
 
 	assert(replies.length == 1, toJson(replies));
 	assert(task.historyOperations == 0);
 	auto after = readText(path);
 	if (rewindFailure !is null)
 	{
-		assert(jsonParse!ErrorMessage(replies[0]).message == "File revert failed: " ~ rewindFailure);
-		assert(after == transcript ~ tail && agent.calls == 1 && !exists(backupPath));
+		auto prefix = rejectRewind ? "Undo failed: " : "File revert failed: ";
+		assert(jsonParse!ErrorMessage(replies[0]).message == prefix ~ rewindFailure, replies[0]);
+		assert(after == transcript ~ (waitForOwner ? tail : "") && agent.calls == 1 && !exists(backupPath));
 		return;
 	}
 	if (opening)
@@ -6603,9 +6877,11 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	if (stopTail == ClaudeStopTail.partial || stopTail == ClaudeStopTail.compacted)
 	{
 		assert(after == kept && markers.length == 0);
+		if (forkDuringRewind)
+			assert(readText(forkPath) == transcript);
 		assert(backup.parentTid == tid && backup.relationType == "undo-backup");
 		assert(readText(backupPath) == transcript ~ (holdDead ? tail : ""));
-		if (stopTail == ClaudeStopTail.compacted && !holdDead)
+		if (stopTail == ClaudeStopTail.compacted && !holdDead && !forkDuringRewind)
 		{
 			import std.algorithm : endsWith;
 			import std.json : parseJSON;
@@ -6886,6 +7162,7 @@ unittest
 		foreach (closeError; [null, new Exception("private owner exited unsuccessfully")])
 		{
 			TaskData task = TaskData(1, "", "");
+			task.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Dead));
 			task.history.reset(Watermark.driverServed());
 			auto generationBeforeUndo = task.history.generation;
 			string[] effects, replies, diagnostics;

@@ -2668,9 +2668,9 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	@property const(string)[] effortLevels() { return null; }
 	@property bool supportsDeveloperPrompt() { return true; }
 
-	RewindResult rewindFiles(string, string, ProcessLaunch)
+	Promise!RewindResult rewindFiles(string, string, ProcessLaunch)
 	{
-		return RewindResult(false, "Antigravity does not support file revert");
+		return resolve(RewindResult(false, "Antigravity does not support file revert"));
 	}
 
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile)

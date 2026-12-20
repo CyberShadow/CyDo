@@ -158,7 +158,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 	bool isForkableLine(string) { return false; }
 	bool isHistoryPrompt(string) { return false; }
 	Nullable!AbsTime workRecordTime(string) { return Nullable!AbsTime.init; }
-	RewindResult rewindFiles(string, string, ProcessLaunch) { assert(0, "OpenCode reverts files through native history operations"); }
+	Promise!RewindResult rewindFiles(string, string, ProcessLaunch) { assert(0, "OpenCode reverts files through native history operations"); }
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile) { return null; }
 	string[string] readSessionNames(const ref NativeHistoryProfile profile) { return null; }
 	SessionMeta readSessionMeta(const ref DiscoveredSession session) { return SessionMeta.init; }

@@ -972,6 +972,16 @@ class TaskSessionRunner
 		return (tid in pendingDiskExits_) !is null;
 	}
 
+	version (unittest) package(cydo) void seedCleanPendingDiskExitForTest(int tid, string sharedTmpPath)
+	{
+		auto task = requireTask(tid, "Disk exit task must exist");
+		assert(sessionForTask(tid) is null && host_.hasLiveBatchOwner(tid));
+		auto run = sharedTmpRuns_.start(sharedTmpPath, tid, (int) => 0);
+		sharedTmpRuns_.markExited(run);
+		beginDiskExit(tid, PendingDiskExit(++nextDiskGateToken_,
+			task.history.lineage, task.status, 0, run));
+	}
+
 	private void beginDiskExit(int tid, PendingDiskExit exit)
 	{
 		assert(tid !in pendingDiskExits_);
@@ -3111,8 +3121,7 @@ public:
 				endSessionToolCalls(tid, session);
 			break;
 		case KillAction.settleDiskExit:
-			if (task.processQueue.alivePending)
-				requestDead(tid).ignoreResult();
+			requestDead(tid).ignoreResult();
 			settlePendingExit(tid);
 			break;
 		case KillAction.closeForkSource:

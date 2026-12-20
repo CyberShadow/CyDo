@@ -381,7 +381,7 @@ final class PiAgent : Agent
 	{
 		assert(false, "Pi history mutation is unsupported");
 	}
-	RewindResult rewindFiles(string id, string afterUuid, ProcessLaunch launch)
+	Promise!RewindResult rewindFiles(string id, string afterUuid, ProcessLaunch launch)
 	{
 		assert(false, "Pi file revert is unsupported");
 	}

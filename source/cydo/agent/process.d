@@ -751,6 +751,19 @@ class AgentProcess
 	version (Posix) private @property bool childHandleLive() const { return pid.processID >= 0; }
 	else version (Windows) private @property bool childHandleLive() const { return nativeChild.job !is null; }
 	private int exitStatus;
+	private bool terminationSignalSent_;
+
+	/// True after reap if CyDo signalled the launch or POSIX wait reported a signal.
+	@property bool terminatedBySignal() const
+	{
+		version (Posix)
+			if (exitStatus < 0)
+				return true;
+		version (linux)
+			if (scopeKilled)
+				return true;
+		return terminationSignalSent_;
+	}
 	private bool stdoutEOF;
 	private bool stderrEOF;
 
@@ -944,7 +957,8 @@ class AgentProcess
 	{
 		launch.stdin = noStdin ? ProcessStream.discard : ProcessStream.pipe;
 		launch.stdout = ProcessStream.pipe;
-		launch.stderr = ProcessStream.pipe;
+		if (launch.stderr != ProcessStream.otherOutput)
+			launch.stderr = ProcessStream.pipe;
 	}
 
 	private void initialize(ProcessSpec launch, Config config,
@@ -964,6 +978,7 @@ class AgentProcess
 			enforce(!registry.forcedShutdown, "Copilot persistence reader spawn during forced shutdown");
 			persistenceReader = true;
 		}
+		const mergeOutput = launch.stderr == ProcessStream.otherOutput;
 		AgentInputPipe stdinConn;
 		AgentReadPipe stdoutConn, stderrConn;
 		scope (failure)
@@ -1007,21 +1022,23 @@ class AgentProcess
 			if (!noStdin)
 				stdinFd = dupPipe(io.parentStdin.fileno, "stdin");
 			stdoutFd = dupPipe(io.parentStdout.fileno, "stdout");
-			stderrFd = dupPipe(io.parentStderr.fileno, "stderr");
+			if (!mergeOutput)
+				stderrFd = dupPipe(io.parentStderr.fileno, "stderr");
 			advanceSetupPhase(phase, SetupPhase.pipesDuplicated);
 
 			if (!noStdin)
 				io.parentStdin.close();
 			io.parentStdout.close();
-			io.parentStderr.close();
+			if (!mergeOutput)
+				io.parentStderr.close();
 			advanceSetupPhase(phase, SetupPhase.parentEndsClosed);
 
 			if (!noStdin)
 				stdinConn = new AgentInputPipe(takeFd(stdinFd));
 			stdoutConn = new AgentReadPipe(takeFd(stdoutFd));
 
-			auto stderrFdOwned = takeFd(stderrFd);
-			stderrConn = new AgentReadPipe(stderrFdOwned);
+			if (!mergeOutput)
+				stderrConn = new AgentReadPipe(takeFd(stderrFd));
 		}
 		else version (Windows)
 		{
@@ -1029,7 +1046,8 @@ class AgentProcess
 			if (!noStdin)
 				stdinConn = new AgentInputPipe(io.takeParent(0));
 			stdoutConn = new AgentReadPipe(io.takeParent(1));
-			stderrConn = new AgentReadPipe(io.takeParent(2));
+			if (!mergeOutput)
+				stderrConn = new AgentReadPipe(io.takeParent(2));
 		}
 
 		stdoutGate = new AgentReadGate(stdoutConn);
@@ -1049,8 +1067,6 @@ class AgentProcess
 			framedConn = new LineBufferedAdapter(output, "\n");
 		stdoutLines = logName.length && traceMessages ? new LoggingAdapter(framedConn, logName) : framedConn;
 
-		stderrGate = new AgentReadGate(stderrConn);
-
 		stdoutLines.handleReadData = (Data data) {
 			if (onStdoutLine)
 			{
@@ -1061,21 +1077,26 @@ class AgentProcess
 
 		stdoutLines.handleDisconnect = &onStdoutDisconnect;
 
-		if (rawStderr)
-			stderrLines = new ConnectionAdapter(stderrGate);
-		else
-			stderrLines = new LineBufferedAdapter(stderrGate, "\n");
-		stderrLines.handleReadData = (Data data) {
-			if (onStderrLine)
-			{
-				auto text = cast(string) data.toGC();
-				contained("stderr", { onStderrLine(text); });
-			}
-		};
-		stderrLines.handleDisconnect = (string, DisconnectType) {
-			stderrEOF = true;
-			tryFireExit();
-		};
+		stderrEOF = mergeOutput;
+		if (!mergeOutput)
+		{
+			stderrGate = new AgentReadGate(stderrConn);
+			if (rawStderr)
+				stderrLines = new ConnectionAdapter(stderrGate);
+			else
+				stderrLines = new LineBufferedAdapter(stderrGate, "\n");
+			stderrLines.handleReadData = (Data data) {
+				if (onStderrLine)
+				{
+					auto text = cast(string) data.toGC();
+					contained("stderr", { onStderrLine(text); });
+				}
+			};
+			stderrLines.handleDisconnect = (string, DisconnectType) {
+				stderrEOF = true;
+				tryFireExit();
+			};
+		}
 
 		advanceSetupPhase(phase, SetupPhase.transportBuilt);
 		version (Posix)
@@ -1476,7 +1497,8 @@ class AgentProcess
 		assert(reads == Reads.live && !reaped && !stdoutEOF);
 		reads = Reads.held;
 		stdoutGate.setHeld(true);
-		stderrGate.setHeld(true);
+		if (stderrGate !is null)
+			stderrGate.setHeld(true);
 	}
 
 	version (unittest) package(cydo.agent) void delegate() beforeReadRelease;
@@ -1503,7 +1525,8 @@ class AgentProcess
 		else
 			reads = Reads.live;
 		stdoutGate.setHeld(false);
-		stderrGate.setHeld(false);
+		if (stderrGate !is null)
+			stderrGate.setHeld(false);
 		tryFireExit();
 	}
 
@@ -1512,7 +1535,8 @@ class AgentProcess
 		if (reads != Reads.drainingLoss)
 			return; // Reap took ownership of the drain.
 		stdoutGate.drainAvailable();
-		stderrGate.drainAvailable();
+		if (stderrGate !is null)
+			stderrGate.drainAvailable();
 		reads = Reads.live;
 		auto reason = heldStdinLoss;
 		heldStdinLoss = null;
@@ -1573,12 +1597,15 @@ class AgentProcess
 			return false;
 		version (Posix)
 		{
-			signalTree(ProcessSignal.kill);
+			terminationSignalSent_ |= signalTree(ProcessSignal.kill);
 			infof("signal SIGKILL to %s pid %s",
 				registry is null ? "image filter" : registration.label, pid.processID);
 		}
 		else version (Windows)
+		{
 			nativeChild.kill();
+			terminationSignalSent_ = true;
+		}
 		return true;
 	}
 
@@ -1683,7 +1710,9 @@ class AgentProcess
 			version (linux)
 				if (bwrapReportState == BwrapReportState.settled)
 					bwrapTarget = bwrapChild;
-			if (signalTree(ProcessSignal.terminate, bwrapTarget) && !bwrapTarget.isNull)
+			const sent = signalTree(ProcessSignal.terminate, bwrapTarget);
+			terminationSignalSent_ |= sent;
+			if (sent && !bwrapTarget.isNull)
 				infof("signal SIGTERM to %s pid %s", registration.label, bwrapTarget.get);
 		}
 		else version (Windows)

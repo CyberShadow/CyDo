@@ -1030,9 +1030,9 @@ class CopilotAgent : DriverServedHistoryAgent
 
 	@property bool supportsDeveloperPrompt() { return true; }
 
-	RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
+	Promise!RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
 	{
-		return RewindResult(false, "File revert is not supported for Copilot sessions");
+		return resolve(RewindResult(false, "File revert is not supported for Copilot sessions"));
 	}
 
 	Promise!string completeOneShot(string prompt, string modelClass,

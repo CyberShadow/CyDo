@@ -313,7 +313,7 @@ interface Agent
 	/// Revert files to the state after a given message UUID.
 	/// Only called when the task supports file revert.
 	/// The rewind subprocess runs in launch.workDir.
-	RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch);
+	Promise!RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch);
 
 	/// Enumerate all persisted sessions for this agent type.
 	/// Each session ID appears at most once per profile. Drivers whose storage

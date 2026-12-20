@@ -1944,9 +1944,9 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 
 	@property bool supportsDeveloperPrompt() { return true; }
 
-	RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
+	Promise!RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
 	{
-		import cydo.foundation.process : executeDetached;
+		import cydo.foundation.platform.process : ProcessStream;
 		import cydo.runtime.launch.sandbox_renderer : prepareLinuxRecipe, renderCommand, resolvedProcessSpec, usesLinuxWrapper;
 
 		enforce(launch.nativeHistoryProfile.driver == driver,
@@ -1969,27 +1969,42 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 			"--", sessionId, afterUuid, claudeBin,
 		];
 
-		ResolvedSandbox freshSandbox;
-		scope (exit) cleanup(freshSandbox);
-		version (linux)
+		auto sandbox = launch.sandbox;
+		sandbox.env = sandbox.env.dup;
+		sandbox.tempFiles = null;
+		AgentProcess proc;
+		try
 		{
-			if (usesLinuxWrapper(launch))
-			{
-				// The original mount resources were cleaned up after session exit.
-				freshSandbox = launch.sandbox;
-				freshSandbox.tempFiles = null;
-				launch.recipe = prepareLinuxRecipe(freshSandbox);
-			}
+			version (linux)
+				if (usesLinuxWrapper(launch))
+					launch.recipe = prepareLinuxRecipe(sandbox);
+			auto child = resolvedProcessSpec(launch, shArgs);
+			child.stderr = ProcessStream.otherOutput;
+			proc = new AgentProcess(renderCommand(launch, child, launcherUsesCwd: true),
+				noStdin: true, mode: FramingMode.raw, logName: "claude-rewind");
 		}
-		auto child = resolvedProcessSpec(launch, shArgs);
-		import cydo.foundation.platform.process : ProcessStream;
+		catch (Exception error)
+		{
+			cleanup(sandbox);
+			return reject!RewindResult(error);
+		}
 
-		child.stdout = ProcessStream.pipe;
-		child.stderr = ProcessStream.otherOutput;
-		auto command = renderCommand(launch, child, launcherUsesCwd: true);
-		auto result = executeDetached(command);
-
-		return interpretRewindFilesOutput(result.status, result.output);
+		auto result = new Promise!RewindResult;
+		string output;
+		proc.onStdoutLine = (string chunk) { output ~= chunk; };
+		proc.onExit = (int status) {
+			cleanup(sandbox);
+			if (proc.terminatedBySignal)
+			{
+				result.reject(new Exception(format!"File rewind terminated (status %d): %s"(status, output)));
+				return;
+			}
+			try
+				result.fulfill(interpretRewindFilesOutput(status, output));
+			catch (Exception error)
+				result.reject(error);
+		};
+		return result;
 	}
 
 	private static RewindResult interpretRewindFilesOutput(int status, string output)
@@ -7848,6 +7863,7 @@ unittest
 	import std.file : setAttributes, write;
 	import std.path : buildPath;
 	import std.string : split;
+	import ae.net.asockets : socketManager;
 
 	auto scratch = TestDir("claude-rewind-session");
 	auto executable = buildPath(scratch.path, "claude");
@@ -7868,7 +7884,11 @@ SH");
 
 	launch.core = prepareCommandLaunch(launch.sandbox, launch.workDir).core;
 	launch.prepared = true;
-	auto result = agent.rewindFiles("test-session", "test-message", launch);
+	RewindResult result;
+	agent.rewindFiles("test-session", "test-message", launch).then((RewindResult rewound) {
+		result = rewound;
+	}, (Exception error) { assert(false, error.msg); }).ignoreResult();
+	socketManager.loop();
 	assert(result.success, result.output);
 
 	auto ids = result.output.split;
@@ -7926,6 +7946,7 @@ unittest
 	import std.conv : octal;
 	import std.file : setAttributes, write;
 	import std.path : buildPath;
+	import ae.net.asockets : socketManager;
 
 	auto scratch = TestDir("claude-direct-rewind");
 	auto env = ScopedEnv(["AMBIENT": "inherited"]);
@@ -7946,11 +7967,155 @@ SH");
 	launch.core.cwd = scratch.sub("workspace");
 	launch.core.replaceEnvironment = true;
 
-	auto result = agent.rewindFiles("test-session", "test-message", launch);
+	RewindResult result;
+	agent.rewindFiles("test-session", "test-message", launch).then((RewindResult rewound) {
+		result = rewound;
+	}, (Exception error) { assert(false, error.msg); }).ignoreResult();
+	socketManager.loop();
 	assert(result.success, result.output);
 	auto expected = launch.core.cwd ~ "|" ~ config ~ "|1|unset\n";
 	assert(result.output == expected,
 		format("Expected rewind output %sObserved: %s", expected, result.output));
+}
+
+version (linux)
+@("Direct Claude rewind preserves a normal exit of 255 and its checkpoint diagnostic")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.conv : octal;
+	import std.file : setAttributes, write;
+	import std.path : buildPath;
+
+	auto dir = TestDir("claude-rewind-255");
+	auto executable = buildPath(dir.path, "claude");
+	enum output = "No file checkpoint found";
+	write(executable, "#!/bin/sh\nprintf '%s' '" ~ output ~ "' >&2\nexit 255\n");
+	setAttributes(executable, octal!700);
+
+	auto agent = new ClaudeCodeAgent;
+	ProcessLaunch launch;
+	launch.executablePath = executable;
+	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, dir.path);
+	bool fulfilled;
+	agent.rewindFiles("test-session", "test-message", launch).then((RewindResult result) {
+		assert(!result.success && result.output == output, result.output);
+		fulfilled = true;
+	}, (Exception error) { assert(false, error.msg); }).ignoreResult();
+	socketManager.loop();
+	assert(fulfilled);
+}
+
+version (linux)
+@("Claude file rewind preserves failure output and removes its owned recipe")
+unittest
+{
+	checkClaudeRewindRecipe(7, false);
+}
+
+version (linux)
+@("Claude file rewind removes its owned recipe on success")
+unittest
+{
+	checkClaudeRewindRecipe(0, false);
+}
+
+version (linux)
+@("Claude file rewind rejects a failed spawn and removes its owned recipe")
+unittest
+{
+	checkClaudeRewindRecipe(0, true);
+}
+
+version (linux)
+@("Claude file rewind rejects a killed process that reports no checkpoint")
+unittest
+{
+	checkClaudeRewindRecipe(0, false, true);
+}
+
+version (linux) version (unittest)
+private void checkClaudeRewindRecipe(int exitStatus, bool failSpawn, bool killed = false)
+{
+	import ae.net.asockets : socketManager;
+	import cydo.runtime.launch.types : RuntimeDirBase;
+	import std.conv : octal;
+	import std.file : SpanMode, dirEntries, exists, setAttributes, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("claude-rewind-recipe");
+	auto wrapper = buildPath(scratch.path, "bwrap");
+	auto executable = buildPath(scratch.path, "claude");
+	auto borrowed = buildPath(scratch.path, "caller-owned");
+	write(borrowed, "");
+	// Exercise recipe rendering without requiring a namespace. Verify the
+	// rewind overlay exists before dispatching the real rewind shell command.
+	write(wrapper, "#!/bin/sh\n" ~ q"SH
+while [ "$#" -gt 0 ]; do
+	if [ "$1" = --setenv ] && [ "$2" = GIT_CONFIG_GLOBAL ]; then
+		[ -f "$3" ] || exit 99
+		overlay=$3
+	fi
+	[ "$1" = -- ] && break
+	shift
+done
+[ -n "$overlay" ] || exit 98
+shift
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+printf 'wrapper stdout\n'
+printf 'wrapper stderr' >&2
+printf ' wrapper stdout\n'
+exec "$@"
+SH");
+	write(executable, "#!/bin/sh\n" ~ (killed
+		? "printf 'No file checkpoint found' >&2\nkill -KILL $$\n"
+		: "printf 'stdout\\n'\nprintf 'stderr' >&2\nexit " ~ exitStatus.to!string ~ "\n"));
+	setAttributes(wrapper, octal!700);
+	setAttributes(executable, octal!700);
+
+	auto agent = new ClaudeCodeAgent;
+	ProcessLaunch launch;
+	launch.prepared = true;
+	launch.executablePath = executable;
+	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, scratch.path);
+	launch.sandbox.isolate_filesystem = true;
+	launch.sandbox.bwrapCandidates = [wrapper];
+	launch.sandbox.runtimeBase = RuntimeDirBase(scratch.path, "runtime");
+	launch.sandbox.accountDir = scratch.sub("accounts");
+	launch.sandbox.tempFiles = [borrowed];
+	if (failSpawn)
+		launch.core.cwd = buildPath(scratch.path, "missing-workspace");
+
+	bool fulfilled;
+	RewindResult result;
+	Exception failure;
+	agent.rewindFiles("test-session", "test-message", launch).then((RewindResult rewound) {
+		fulfilled = true;
+		result = rewound;
+	}, (Exception error) { failure = error; }).ignoreResult();
+	socketManager.loop();
+
+	enum wrapperOutput = "wrapper stdout\nwrapper stderr wrapper stdout\n";
+	if (failSpawn)
+		assert(!fulfilled && failure !is null);
+	else if (killed)
+	{
+		import std.algorithm : endsWith, startsWith;
+
+		assert(!fulfilled && failure !is null);
+		assert(failure.msg.startsWith("File rewind terminated (status ")
+			&& failure.msg.endsWith(wrapperOutput ~ "No file checkpoint found"), failure.msg);
+	}
+	else
+	{
+		assert(fulfilled && failure is null);
+		assert(result.success == (exitStatus == 0)
+			&& result.output == wrapperOutput ~ "stdout\nstderr", result.output);
+	}
+	assert(exists(borrowed));
+	foreach (entry; dirEntries(buildPath(scratch.path, "runtime"), "cydo-gitconfig-*", SpanMode.shallow))
+		assert(false, "Leaked rewind Git overlay: " ~ entry.name);
 }
 
 @("Claude native rewind rejects non-string queue bookkeeping fields")
