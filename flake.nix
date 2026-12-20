@@ -2736,6 +2736,13 @@
           '';
         } // testChecks)
       ) // {
+        x86_64-windows.windows-toolchain-smoke =
+          let pkgs = pkgsFor "x86_64-linux";
+          in import ./nix/windows/toolchain-smoke.nix {
+            inherit pkgs;
+            seeds = self.legacyPackages.x86_64-linux.windowsToolchainSeeds;
+            dubCache = (nativeDubCache pkgs "release-checked").passthru.dubCache;
+          };
         x86_64-windows.daemon-version = import ./docs/windows-vm-setup/daemon-version.nix {
           inherit (self.legacyPackages.x86_64-linux.nix-windows) version;
         };
@@ -2745,6 +2752,7 @@
         inherit e2eSpecInputs;
       } // lib.optionalAttrs (system == "x86_64-linux") {
         # flake check validates packages recursively, but leaves legacyPackages lazy.
+        windowsToolchainSeeds = import ./nix/windows/seeds.nix { pkgs = pkgsFor system; };
         nix-windows = nix-windows.packages.x86_64-linux.nix-everything-x86_64-w64-mingw32;
       } // {
         backendLayerSeeds = {
