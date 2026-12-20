@@ -229,7 +229,7 @@ unittest
 			writableSession: &runner.writableSession,
 			historyOwner: &runner.historyOwner,
 
-			requestTaskDead: (int id, void delegate() granted, EndMode mode) => runner.requestDead(id, granted, mode),
+			holdTaskDead: (int id, Promise!void delegate() granted, EndMode mode) => runner.requestDead(id, granted, mode),
 			wakeSession: (int id, TaskWakeWrite write) => runner.wakeSession(id, write),
 			makeProcessQueueSF: &runner.makeProcessQueueSF,
 			persistence: () => &db,

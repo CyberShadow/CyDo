@@ -7,7 +7,7 @@ import cydo.server.task_creation : outsideWorkspaceReason;
 
 import cydo.foundation.testing.websocket : TestWebSocket;
 
-version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
+version (unittest) import cydo.workflow.sessions.task_runner : GitMetadataSource, makeTestTaskSessionRunner, withTestAdmissionDefaults;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
@@ -2274,6 +2274,8 @@ unittest
 @("Codex child forks validate the bound owner profile and inherit owner overrides")
 unittest
 {
+	import ae.utils.promise : Promise;
+	import cydo.workflow.sessions.task_runner : LaunchGitProbes;
 	import ae.utils.jsonrpc : JsonRpcResponse;
 	import cydo.foundation.json : SerializedObject;
 	import cydo.agent.drivers.codex : CodexChildRouteFixture;
@@ -2345,17 +2347,26 @@ unittest
 		~ "WHEN NEW.parent_tid = " ~ to!string(tid) ~ " AND NEW.relation_type = 'fork' "
 		~ "AND NEW.overrides IS NOT (SELECT overrides FROM tasks WHERE tid = " ~ to!string(owner) ~ ") "
 		~ "BEGIN SELECT RAISE(ABORT, 'Codex child fork inserted without owner overrides'); END;");
-	int forkTid;
+	int forkTid, historyResolutions;
 	void delegate() historyReady;
 	Nullable!(TaskRefusal.Kind) refusal;
+	auto probe = new Promise!LaunchGitProbes;
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		taskCreationRefusal: (const TaskData*) => cast(string) null,
 		getTask: &app.lookupTask,
 		putTask: (int id, TaskData data) { app.tasks[id] = move(data); },
 		deleteTask: &app.deleteWorkflowTask,
 		persistence: () => &app.persistence,
-		resolveTaskHistory: (int) => TaskHistoryResolution.access(source),
+		resolveTaskHistory: (int id) {
+			assert(id == tid);
+			++historyResolutions;
+			return TaskHistoryResolution.access(source);
+		},
 		whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { historyReady = ready; },
+		probeLaunchGitMetadata: (int id) {
+			assert(id == owner);
+			return probe;
+		},
 		nativeSessionState: &app.historyOperationsPublisher.nativeSessionState,
 		servedHistoryMode: &app.historyOperationsPublisher.servedHistoryMode,
 		admitTaskAction: &app.admitTaskAction,
@@ -2370,7 +2381,7 @@ unittest
 		setTitle: (int id, string title) { app.persistence.setTitle(id, title); },
 		taskTypeForProject: (string projectPath, string name) =>
 			app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName(name),
-		captureHistoryOperationLaunch: (int, const ref HistoryAccess, ref HistoryOperationLaunchContext, bool) {},
+		captureHistoryOperationLaunch: (int, const ref HistoryAccess, ref HistoryOperationLaunchContext, bool, GitMetadataSource) {},
 		prepareHistoryOperationLaunch: (int id, HistoryOperationLaunchContext destination) {
 			auto fork = app.lookupTask(id);
 			assert(fork.parentTid == tid && fork.relationType == "fork");
@@ -2391,21 +2402,30 @@ unittest
 	));
 	auto before = fixture.socket.sent.length;
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(tid: tid, anchor: "through:first"));
-	assert(historyReady !is null && fixture.socket.sent.length == before);
+	drainNextTicks();
+	assert(historyReady is null && fixture.socket.sent.length == before && task.historyOperations == 1);
+	assert(historyResolutions == 1);
 	app.runtimeState.testConfig.agents["test"].sandbox.env["CODEX_HOME"] = root ~ "-reconfigured";
 	assert(!app.currentTaskCapabilities(*task).fork);
+	probe.fulfill(LaunchGitProbes.init);
+	drainNextTicks();
+	assert(historyReady !is null);
 	historyReady();
 	assert(fixture.socket.sent.length == before + 1);
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(error.tid == tid && error.message == "Fork failed: History children cannot move between native history profiles",
 		error.message);
 	assert(!refusal.isNull && refusal.get == TaskRefusal.Kind.destination);
-	assert(forkTid == 0 && f.connection.sentMessages.length == 0);
+	assert(forkTid == 0 && f.connection.sentMessages.length == 0 && task.historyOperations == 0);
+	assert(historyResolutions == 1);
 
 	app.runtimeState.testConfig.agents["test"].sandbox.env["CODEX_HOME"] = root;
 	historyReady = null;
+	probe = new Promise!LaunchGitProbes;
 	before = fixture.socket.sent.length;
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(tid: tid, anchor: "through:first"));
+	probe.fulfill(LaunchGitProbes.init);
+	drainNextTicks();
 	assert(historyReady !is null);
 	historyReady();
 	assert(forkTid != 0 && fixture.socket.sent.length == before, toJson(fixture.socket.sent));
@@ -3264,7 +3284,7 @@ unittest
 				return decision;
 			},
 			captureHistoryOperationLaunch: (int, const ref HistoryAccess,
-				ref HistoryOperationLaunchContext, bool) {
+				ref HistoryOperationLaunchContext, bool, GitMetadataSource) {
 				throw new Exception("Stop after Codex fork admission");
 			},
 		));
@@ -3287,6 +3307,8 @@ unittest
 				? format!`{"type":"seal_draft","tid":%d,"base_rev":0,"item_id":"00000000-0000-4000-8000-000000000002","text":"matrix message","image_ids":[],"composer":"","correlation_id":"%s"}`(
 					tid, request.correlation_id)
 				: toJson(request));
+			if (action == A.fork)
+				drainNextTicks();
 			if (!decision.admitted)
 			{
 				assert(!entries.length && !handlerDecisions.length, context);

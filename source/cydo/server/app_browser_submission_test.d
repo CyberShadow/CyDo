@@ -254,6 +254,7 @@ unittest
 		{
 			auto before = fixture.socket.sent.length;
 			app.handleUndoTaskMsg(fixture.socket.client, undo);
+			drainNextTicks();
 			assert(fixture.socket.sent.length == before + 1);
 			auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 			assert(error.type == "error" && error.tid == tid
@@ -302,10 +303,15 @@ unittest
 			assertUndoRefused();
 			connection.respond(start, JsonRpcResponse(result: jsonParse!SO(`{"turn":{"id":"internal"}}`)));
 			UndoPreviewMessage running;
+			auto before = fixture.socket.sent.length;
+			auto pendingUndo = undo;
+			pendingUndo.correlation_id = "running-undo";
+			auto completedUndo = undo;
+			completedUndo.correlation_id = "completed-undo";
 			onNextTick(socketManager, {
 				running = preview();
 				assert(running.messages_removed == 2 && running.scope_ != original.scope_);
-				assertUndoRefused();
+				app.handleUndoTaskMsg(fixture.socket.client, pendingUndo);
 
 				connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"submission-thread",`
 					~ `"turn":{"id":"internal","rootTurnId":"internal"}}}`);
@@ -317,9 +323,25 @@ unittest
 					~ `"turn":{"id":"internal","status":"completed"}}}`);
 				assert(!session.openNativeTurn(openTurn));
 				assert(preview().scope_.length == 0);
-				assertUndoRefused();
+				app.handleUndoTaskMsg(fixture.socket.client, completedUndo);
 			});
 			drainNextTicksAndDueTimers();
+			string[] refused;
+			foreach (frame; fixture.socket.sent[before .. $])
+			{
+				if (jsonParse!TestPublicationProbe(frame).type != "error")
+					continue;
+				auto error = jsonParse!ErrorMessage(frame);
+				assert(error.tid == tid);
+				if (error.correlation_id == completedUndo.correlation_id)
+					assert(error.message == "Fork or undo is in progress", error.message);
+				else
+					assert(error.message.canFind("The conversation changed since Undo was opened"), error.message);
+				refused ~= error.correlation_id;
+			}
+			assert(refused.length == 2 && refused.canFind(pendingUndo.correlation_id)
+				&& refused.canFind(completedUndo.correlation_id));
+			assert(task.nativeUndoState == NativeUndoState.idle && connection.sentMessages.length == 0);
 			assert(committed);
 
 			bool completedBoundary;
@@ -340,6 +362,7 @@ unittest
 			undo.expected_scope = fresh.scope_;
 		}
 		app.handleUndoTaskMsg(fixture.socket.client, undo);
+		drainNextTicks();
 		auto revert = connection.takeRequest("thread/revert");
 		assert(jsonParse!ThreadRevertParams(toJson(revert.params)).beforeTurnId == "earlier");
 		connection.respond(revert, JsonRpcResponse(result: jsonParse!SO(`{"thread":{"id":"submission-thread"}}`)));

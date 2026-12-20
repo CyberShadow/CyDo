@@ -2222,7 +2222,7 @@ class TaskSessionRunner
 	}
 
 	NativeHistorySource captureNativeHistorySource(int tid,
-		const ref HistoryAccess source, HistoryOperationLaunchContext destination)
+		const ref HistoryAccess source, HistoryOperationLaunchContext destination, GitMetadataSource gitMetadata)
 	{
 		auto sourceAgent = cast(Agent) source.agent;
 		destination.history.agent = sourceAgent;
@@ -2239,7 +2239,7 @@ class TaskSessionRunner
 		auto td = requireTask(tid, "Codex history source requires an existing task");
 		UnsandboxedCommandExecution verdict;
 		auto plan = planTaskSessionLaunch(td, TaskAgent(destination.agentName, sourceAgent), inheritedTaskTypeDef(td),
-			inlineGitMetadataSource(),
+			gitMetadata,
 			LaunchOwnership.operation, Nullable!string.init, &destination, verdict);
 		return NativeHistorySource(cold: plan);
 	}
@@ -2897,11 +2897,11 @@ public:
 			return "Undo is in progress";
 		if (task.historyOperations > 0)
 			return "Fork or undo is in progress";
-		// Codex virtual forks lease their own history and use the owner's transport.
+		// Virtual history mutations lease the resource and use the owner's transport.
 		foreach (resourceTid; host_.resourceTids(tid))
 		{
 			auto resource = requireTask(resourceTid, "Indexed resource requires a task");
-			if (resource.resource.kind == TaskResourceKind.codex_thread && resource.historyOperations > 0)
+			if (resource.historyOperations > 0)
 				return "Fork or undo is in progress";
 		}
 		if (nativeHistorySourceOperationInProgress(tid))
@@ -3190,7 +3190,7 @@ public:
 	}
 
 	void captureHistoryOperationLaunch(int tid, const ref HistoryAccess source,
-		ref HistoryOperationLaunchContext destination, bool child)
+		ref HistoryOperationLaunchContext destination, bool child, GitMetadataSource gitMetadata)
 	{
 		auto td = requireTask(tid, "History operation requires an existing task");
 		UnsandboxedCommandExecution verdict;
@@ -3199,7 +3199,7 @@ public:
 			context.history.agent = cast(Agent) source.agent;
 		destination.launch = planTaskSessionLaunch(td,
 			TaskAgent(context.agentName, context.history.agent), inheritedTaskTypeDef(td),
-			inlineGitMetadataSource(),
+			gitMetadata,
 			LaunchOwnership.operation, Nullable!string.init, &context, verdict, child);
 	}
 
@@ -6214,6 +6214,7 @@ version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
 		effectiveCwd: (const TaskData* td) => taskCwd,
 		worktreePath: (const TaskData* td) => worktreePath,
 		currentConfig: () => config,
+		shuttingDown: () => false,
 		currentAgentScopeHost: () => scopeHost,
 		permissionSettings: (const TaskData*) => PermissionSettings.init,
 		reportMcpToolDescriptionLimit: (string projectPath, string taskType,
@@ -12413,33 +12414,37 @@ unittest
 	}
 }
 
-@("An owning task cannot pause while its virtual Codex fork holds a history lease")
+@("An owning task cannot pause while its virtual Codex or OpenCode resource holds a fork or undo lease")
 unittest
 {
-	auto owner = TaskData(1, "local", "");
-	owner.status = TaskStatus.active;
-	auto resource = TaskData(2, "local", "");
-	resource.parentTid = owner.tid;
-	resource.resource = TaskResource(TaskResourceKind.codex_thread, "child-thread");
-	int[] pauseUpdates;
-	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
-		getTask: (int tid) => tid == owner.tid ? &owner : &resource,
-		resourceTids: (int tid) => tid == owner.tid ? [resource.tid] : null,
-		pauseUnavailableReason: () => cast(string) null,
-		persistTaskPaused: (int tid, bool paused) {
-			assert(tid == owner.tid && paused);
-		},
-		publishTaskSnapshot: (int) {},
-		pauseAvailabilityChanged: (int tid) { pauseUpdates ~= tid; },
-	));
+	// Fork and undo both acquire a lease through beginHistoryOperation.
+	foreach (kind; [TaskResourceKind.codex_thread, TaskResourceKind.opencode_session])
+	{
+		auto owner = TaskData(1, "local", "");
+		owner.status = TaskStatus.active;
+		auto resource = TaskData(2, "local", "");
+		resource.parentTid = owner.tid;
+		resource.resource = TaskResource(kind, "child-session");
+		int[] pauseUpdates;
+		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int tid) => tid == owner.tid ? &owner : &resource,
+			resourceTids: (int tid) => tid == owner.tid ? [resource.tid] : null,
+			pauseUnavailableReason: () => cast(string) null,
+			persistTaskPaused: (int tid, bool paused) {
+				assert(tid == owner.tid && paused);
+			},
+			publishTaskSnapshot: (int) {},
+			pauseAvailabilityChanged: (int tid) { pauseUpdates ~= tid; },
+		));
 
-	auto release = runner.beginHistoryOperation(resource.tid);
-	assert(resource.historyOperations == 1 && owner.historyOperations == 0);
-	assert(runner.pauseTask(owner.tid) == "Fork or undo is in progress");
-	assert(!owner.paused && pauseUpdates == [owner.tid]);
-	release();
-	assert(resource.historyOperations == 0 && pauseUpdates == [owner.tid, owner.tid]);
-	assert(runner.pauseTask(owner.tid) is null && owner.paused);
+		auto release = runner.beginHistoryOperation(resource.tid);
+		assert(resource.historyOperations == 1 && owner.historyOperations == 0);
+		assert(runner.pauseTask(owner.tid) == "Fork or undo is in progress");
+		assert(!owner.paused && pauseUpdates == [owner.tid]);
+		release();
+		assert(resource.historyOperations == 0 && pauseUpdates == [owner.tid, owner.tid]);
+		assert(runner.pauseTask(owner.tid) is null && owner.paused);
+	}
 }
 
 version (unittest) private void assertKillOffer(TaskSessionRunner runner, int tid,
@@ -14560,7 +14565,7 @@ unittest
 		destination.history.agent = codex;
 		destination.agentName = testTaskAgent("codex", codex).name;
 		HistoryAccess source;
-		runner.captureHistoryOperationLaunch(1, source, destination, true);
+		runner.captureHistoryOperationLaunch(1, source, destination, true, inlineGitMetadataSource());
 		auto nativeFork = runner.prepareHistoryOperationLaunch(8, destination);
 		scope (exit) launchSandbox.cleanup(nativeFork.processLaunch.sandbox);
 		assert(nativeFork.sessionConfig.agenticWaitGuidance == shippedGuidance

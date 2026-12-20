@@ -3193,7 +3193,7 @@ private void testIdleWaitLifecycle(IdleWaitScenario scenario)
 			nativeSessionState: (int tid) => NativeSessionState.liveBusy,
 			resolveTaskHistory: (int tid) => TaskHistoryResolution.access(access),
 			invalidateJsonlLineage: (int tid) {},
-			requestTaskDead: (int tid, void delegate() granted, EndMode mode) =>
+			holdTaskDead: (int tid, Promise!void delegate() granted, EndMode mode) =>
 				runner.requestDead(tid, granted, mode),
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
 			emitTaskReload: (int tid, TaskReloadReason reason, string anchor) {

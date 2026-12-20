@@ -1083,6 +1083,7 @@ class App
 				reportTaskRefusal(reply, tid, decision, command);
 			},
 			captureHistoryOperationLaunch: &taskSessionRunner.captureHistoryOperationLaunch,
+			probeLaunchGitMetadata: &taskSessionRunner.probeLaunchGitMetadata,
 			prepareHistoryOperationLaunch: &taskSessionRunner.prepareHistoryOperationLaunch,
 			invalidateJsonlLineage: (int tid) {
 				auto td = tid in tasks;

@@ -3411,11 +3411,13 @@ unittest
 	));
 	auto before = fixture.socket.sent.length;
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(tid: view, anchor: cut));
+	drainNextTicks();
 	assert(child == 0 && fixture.socket.sent.length == before + 1);
 	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
 	assert(error.tid == view && error.message == "Fork failed: Test destination rejection");
 	rejectDestination = false;
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket.client, data), WsMessage(tid: view, anchor: cut));
+	drainNextTicks();
 
 	assert(child != 0, toJson(fixture.socket.sent));
 	auto fork = &app.tasks[child];

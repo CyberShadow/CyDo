@@ -2,7 +2,7 @@ module cydo.workflow.tasks.mutations;
 
 import cydo.domain.tasks.model : TaskTable;
 
-version (unittest) import cydo.workflow.sessions.task_runner : GitMetadataSource, makeTestTaskSessionRunner, withTestAdmissionDefaults;
+version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
 
 version (unittest) import cydo.foundation.client : TestClient;
 
@@ -10,7 +10,7 @@ import cydo.runtime.launch.types : MemoryKill;
 
 import cydo.agent.resolver : TaskAgent, TaskAgentUnavailable;
 version (unittest) import cydo.agent.resolver : testTaskAgent;
-version (unittest) import cydo.foundation.testing : TestDir;
+version (unittest) import cydo.foundation.testing : drainNextTicks, TestDir;
 
 import core.lifetime : move;
 
@@ -54,7 +54,7 @@ import cydo.workflow.history.jsonl_store : countedHistoryRowsAfter, historyRowAt
 	AmbiguousClaudePromptUuid, editClaudeJsonlMessage, editJsonlMessage, forkTask, HistoryForkDestination, HistorySnapshot, HistorySnapshotBoundary, spliceJsonlByLine,
 	truncateJsonl;
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution, TaskHistoryResolutionKind;
-import cydo.workflow.sessions.task_runner : CodexForkSourceOperation, HistoryOwner, NativeHistorySourceOperation,
+import cydo.workflow.sessions.task_runner : CodexForkSourceOperation, GitMetadataSource, HistoryOwner, LaunchGitProbes, NativeHistorySourceOperation,
 	HistoryOperationLaunchContext, HistorySourceLaunch, NativeHistorySource, TaskAction, TaskRefusal, TaskActionDecision, TaskSessionLaunch, undoRequiresHistoryChild;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.runtime.launch.sandbox : cleanup;
@@ -122,6 +122,7 @@ struct TaskMutationServiceHost
 	HistoryOwner delegate(int tid) historyOwner;
 	AgentSession delegate(ref TaskData task) resourceSessionForTask;
 	void delegate() delegate(int tid) beginHistoryOperation;
+	Promise!LaunchGitProbes delegate(int tid) probeLaunchGitMetadata;
 
 	const(TaskTypeDef)* delegate(string projectPath, string taskTypeName) taskTypeForProject;
 	Promise!ProcessState delegate(ProcessState) delegate(int tid) makeProcessQueueSF;
@@ -151,7 +152,7 @@ struct TaskMutationServiceHost
 	ProcessLaunch delegate(int tid, const ref HistoryAccess access)
 		requireLiveHistoryLaunch;
 	NativeHistorySource delegate(int tid, const ref HistoryAccess access,
-		HistoryOperationLaunchContext destination) captureNativeHistorySource;
+		HistoryOperationLaunchContext destination, GitMetadataSource gitMetadata) captureNativeHistorySource;
 	NativeHistorySourceOperation delegate(int tid, const ref HistoryAccess source,
 		NativeHistorySource captured, string driverName, bool matchesDriver,
 		NativeHistorySourceOperation function(ProcessLaunch) create,
@@ -165,7 +166,7 @@ struct TaskMutationServiceHost
 	HistorySnapshot delegate(int tid, HistoryAccess access, string bytes) validateHistorySnapshot;
 	void delegate(int tid, string prefix) attachClaudeRewindPrefix;
 	HistoryForkDestination delegate(int sourceTid, const ref HistoryAccess, const ref HistoryOperationLaunchContext) prepareHistoryForkDestination;
-	void delegate(int tid, const ref HistoryAccess source, ref HistoryOperationLaunchContext destination, bool child) captureHistoryOperationLaunch;
+	void delegate(int tid, const ref HistoryAccess source, ref HistoryOperationLaunchContext destination, bool child, GitMetadataSource gitMetadata) captureHistoryOperationLaunch;
 	TaskSessionLaunch delegate(int tid, HistoryOperationLaunchContext destination) prepareHistoryOperationLaunch;
 	void delegate(int tid) invalidateJsonlLineage;
 	void delegate(int tid, Watermark wm, TaskReloadReason reason, string undoAnchor) resetSubmissionLineage;
@@ -259,8 +260,10 @@ version (unittest) package(cydo) TaskMutationService makeTestTaskMutationService
 		host.normalizeHistoryUserMessage = (string translated, int) => translated;
 	if (host.taskCreationRefusal is null)
 		host.taskCreationRefusal = (const TaskData*) => null;
+	if (host.probeLaunchGitMetadata is null)
+		host.probeLaunchGitMetadata = (int) => resolve(LaunchGitProbes.init);
 	if (host.captureHistoryOperationLaunch is null)
-		host.captureHistoryOperationLaunch = (int, const ref HistoryAccess, ref HistoryOperationLaunchContext, bool) {};
+		host.captureHistoryOperationLaunch = (int, const ref HistoryAccess, ref HistoryOperationLaunchContext, bool, GitMetadataSource) {};
 	if (host.admitTaskAction is null)
 		host.admitTaskAction = (int tid, TaskAction action) {
 			import cydo.workflow.history.operations : supportsMessageEditing, supportsRawEventEditing;
@@ -563,7 +566,6 @@ public:
 			HistoryAccess access;
 			if (!requireHistoryAccess(ws, tid, "UUID not found in task history", access))
 				return;
-			auto ta = access.agent;
 			if (auto mutation = access.agent.driver in nativeHistoryMutations)
 			{
 				undoNativeHistory(ws, tid, json, access, mutation);
@@ -571,99 +573,103 @@ public:
 			}
 			if (!json.dry_run)
 				ws = ws.leased(host_.beginHistoryOperation(tid));
-			auto decision = host_.admitTaskAction(tid, TaskAction.undo);
-			if (!decision.admitted)
-				return host_.reportTaskRefusal(ws, tid, decision);
-			auto snapshot = host_.readHistorySnapshot(tid, access);
-			auto plan = planJsonlUndo(snapshot, json.anchor, ta, host_.nativeSessionState(tid),
-				json.revert_files, decision.fileRevert);
-			if (plan.refusal.length)
-			{
-				ws.sendError(tid, plan.refusal);
-				return;
-			}
-			auto entry = plan.entry;
-			auto boundary = entry.boundary;
-			if (plan.mechanism == HistoryOperationMechanism.claude_native
-				&& json.revert_conversation && snapshot.lastUserAnchorAmbiguous)
-			{
-				ws.sendError(tid, "Native undo is unavailable because the latest Claude prompt UUID is ambiguous");
-				return;
-			}
-			auto destination = decision.destination;
-			auto canRevertFiles = plan.canRevertFiles;
-			int count;
-			auto undoScope = historyUndoScope(snapshot, entry, ta, count);
-			// A running Claude or Copilot turn can write more of its already counted
-			// response while the process stops. Undo also removes that continuation.
-			if (!json.dry_run && json.expected_scope != undoScope)
-			{
-				ws.sendError(tid, undoScopeChanged);
-				return;
-			}
-			if (json.dry_run)
-			{
-				auto message = UndoPreviewMessage("undo_preview", tid, ws.correlationId,
-					count, UndoCountUnit.history_entries, canRevertFiles, undoScope);
-				auto claudeSession = cast(ClaudeCodeSession) host_.sessionForTask(tid);
-				if (canRevertFiles && claudeSession !is null && claudeSession.alive)
-				{
-					claudeSession.previewFileRewind(boundary.checkpoint_uuid)
-						.then((Nullable!FileRevertPreview preview) {
-							message.can_revert_files = !preview.isNull && preview.get.changesFiles();
-							if (!preview.isNull && (message.can_revert_files || preview.get.failed_backup_files > 0))
-								message.file_changes = preview;
-							ws.send(Data(toJson(message).representation));
-						}, (Exception e) {
-							ws.sendError(tid, "File revert preview failed: " ~ e.msg);
-						}).ignoreResult();
-					return;
-				}
-				ws.send(Data(toJson(message).representation));
-				return;
-			}
-
-
-			if (plan.mechanism == HistoryOperationMechanism.claude_native)
-			{
-				if (td.nativeUndoState == NativeUndoState.unverified)
-				{
-					ws.sendError(tid, "Claude may already have changed history; native undo is blocked in this running CyDo process");
-					return;
-				}
-				auto claudeSession = cast(ClaudeCodeSession) host_.writableSession(tid);
-				assert(claudeSession !is null,
-					"Claude-native undo policy requires a live Claude session");
-				executeClaudeNativeUndo(ws, tid, json, boundary, access, snapshot, claudeSession);
-				return;
-			}
-
-			auto owner = host_.historyOwner(tid);
-			if (json.revert_files && owner != HistoryOwner.bound)
-				host_.captureHistoryOperationLaunch(tid, access, destination, false);
-			final switch (owner)
-			{
-				case HistoryOwner.none:
-					host_.requestTaskDead(tid, {
-						performUndoExecution(ws, tid, json, plan, access,
-							ProcessLaunch.init, snapshot, destination);
-					}, EndMode.cancelTurn).except((Exception e) {
-						ws.sendError(tid, "Undo failed: " ~ e.msg);
-					}).ignoreResult();
-					break;
-				case HistoryOwner.unbound:
-					fallbackUndoAfterStop(ws, tid, json, boundary, access,
-						ProcessLaunch.init, destination);
-					break;
-				case HistoryOwner.bound:
-					fallbackUndoAfterStop(ws, tid, json, boundary, access,
-						host_.requireLiveHistoryLaunch(tid, access), destination);
-					break;
-			}
+			undoJsonl(ws, tid, json, access);
 		}
 		catch (Exception error)
 		{
 			ws.sendError(tid, "Undo failed: " ~ error.msg);
+		}
+	}
+
+	private void undoJsonl(MutationReplySocket ws, int tid, WsMessage json, HistoryAccess access)
+	{
+		auto td = host_.getTask(tid);
+		auto ta = access.agent;
+
+		auto decision = host_.admitTaskAction(tid, TaskAction.undo);
+		if (!decision.admitted)
+			return host_.reportTaskRefusal(ws, tid, decision);
+		auto snapshot = host_.readHistorySnapshot(tid, access);
+		auto plan = planJsonlUndo(snapshot, json.anchor, ta, host_.nativeSessionState(tid),
+			json.revert_files, decision.fileRevert);
+		if (plan.refusal.length)
+		{
+			ws.sendError(tid, plan.refusal);
+			return;
+		}
+		auto entry = plan.entry;
+		auto boundary = entry.boundary;
+		if (plan.mechanism == HistoryOperationMechanism.claude_native
+			&& json.revert_conversation && snapshot.lastUserAnchorAmbiguous)
+		{
+			ws.sendError(tid, "Native undo is unavailable because the latest Claude prompt UUID is ambiguous");
+			return;
+		}
+		auto destination = decision.destination;
+		auto canRevertFiles = plan.canRevertFiles;
+		int count;
+		auto undoScope = historyUndoScope(snapshot, entry, ta, count);
+		// A running Claude or Copilot turn can write more of its already counted
+		// response while the process stops. Undo also removes that continuation.
+		if (!json.dry_run && json.expected_scope != undoScope)
+		{
+			ws.sendError(tid, undoScopeChanged);
+			return;
+		}
+		if (json.dry_run)
+		{
+			auto message = UndoPreviewMessage("undo_preview", tid, ws.correlationId,
+				count, UndoCountUnit.history_entries, canRevertFiles, undoScope);
+			auto claudeSession = cast(ClaudeCodeSession) host_.sessionForTask(tid);
+			if (canRevertFiles && claudeSession !is null && claudeSession.alive)
+			{
+				claudeSession.previewFileRewind(boundary.checkpoint_uuid)
+					.then((Nullable!FileRevertPreview preview) {
+						message.can_revert_files = !preview.isNull && preview.get.changesFiles();
+						if (!preview.isNull && (message.can_revert_files || preview.get.failed_backup_files > 0))
+							message.file_changes = preview;
+						ws.send(Data(toJson(message).representation));
+					}, (Exception e) {
+						ws.sendError(tid, "File revert preview failed: " ~ e.msg);
+					}).ignoreResult();
+				return;
+			}
+			ws.send(Data(toJson(message).representation));
+			return;
+		}
+
+
+		if (plan.mechanism == HistoryOperationMechanism.claude_native)
+		{
+			if (td.nativeUndoState == NativeUndoState.unverified)
+			{
+				ws.sendError(tid, "Claude may already have changed history; native undo is blocked in this running CyDo process");
+				return;
+			}
+			auto claudeSession = cast(ClaudeCodeSession) host_.writableSession(tid);
+			assert(claudeSession !is null,
+				"Claude-native undo policy requires a live Claude session");
+			executeClaudeNativeUndo(ws, tid, json, boundary, access, snapshot, claudeSession);
+			return;
+		}
+
+		final switch (host_.historyOwner(tid))
+		{
+			case HistoryOwner.none:
+				host_.holdTaskDead(tid, () =>
+					undoJsonlWhenDead(ws, tid, json, boundary, access, ProcessLaunch.init, destination,
+						(string reason) => ws.sendError(tid, reason)), EndMode.cancelTurn).except((Exception e) {
+					ws.sendError(tid, "Undo failed: " ~ e.msg);
+				}).ignoreResult();
+				break;
+			case HistoryOwner.unbound:
+				fallbackUndoAfterStop(ws, tid, json, boundary, access,
+					ProcessLaunch.init, destination);
+				break;
+			case HistoryOwner.bound:
+				fallbackUndoAfterStop(ws, tid, json, boundary, access,
+					host_.requireLiveHistoryLaunch(tid, access), destination);
+				break;
 		}
 	}
 
@@ -685,6 +691,8 @@ public:
 			reply(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
 			return;
 		}
+		if (td.historyOperations > 0)
+			return MutationReplySocket(reply).sendError(tid, "Fork or undo is in progress");
 		if (host_.historyOwner(tid) != HistoryOwner.none)
 		{
 			reply(Data(toJson(ErrorMessage("error", "Stop the session before editing messages", tid)).representation));
@@ -787,6 +795,8 @@ public:
 			reply(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
 			return;
 		}
+		if (td.historyOperations > 0)
+			return MutationReplySocket(reply).sendError(tid, "Fork or undo is in progress");
 		if (host_.historyOwner(tid) != HistoryOwner.none)
 		{
 			reply(Data(toJson(ErrorMessage("error", "Stop the session before editing events", tid)).representation));
@@ -1686,134 +1696,149 @@ private:
 			ws.send(Data(toJson(ErrorMessage("error",
 				"Fork failed: message UUID not found in task history", tid)).representation));
 		}
-		host_.whenHistoryLoaded(tid, () {
-			auto td = host_.getTask(tid);
-			if (td is null)
-				return;
-			if (td.nativeUndoBlocksDelivery)
-			{
-				ws.send(Data(toJson(ErrorMessage("error",
-					"An undo is already in progress", tid)).representation));
-				return;
-			}
-			HistoryBoundary boundary;
-			bool opensConversation;
-			size_t matchedSeq;
-			if (!resolveLoadedBoundary(td.history, anchor, boundary, opensConversation,
-				matchedSeq))
-				return refuse();
-			auto operations = selectHistoryOperations(source.agent.driver,
-				host_.nativeSessionState(tid), host_.servedHistoryMode(tid));
-			if (operationMechanism(boundary, opensConversation, operations, HistoryOperation.fork) != mutation.mechanism)
-				return refuse();
-			auto decision = host_.admitTaskAction(tid, TaskAction.fork);
-			if (!decision.admitted)
-				return host_.reportTaskRefusal(ws, tid, decision);
-			if (source.profile != decision.sourceProfile)
-				return ws.sendError(tid, "Task history changed while loading; open Fork again");
-			auto launchTid = decision.launchTid;
-			auto destination = decision.destination;
-			try
-				host_.captureHistoryOperationLaunch(launchTid, source, destination, true);
-			catch (Exception e)
-			{
-				ws.sendError(tid, "Fork failed: " ~ e.msg);
-				return;
-			}
-			string prompt;
-			if (boundary.kind == HistoryBoundaryKind.user)
-			{
-				import cydo.protocol : CydoMeta;
-
-				@JSONPartial static struct UserPrompt
+		Promise!LaunchGitProbes probe;
+		try
+		{
+			auto task = host_.getTask(tid);
+			auto probeTid = task.resource.isVirtual ? ownerTid(*task, host_.getTask) : tid;
+			probe = host_.probeLaunchGitMetadata(probeTid);
+		}
+		catch (Exception error)
+			return ws.sendError(tid, "Fork failed: " ~ error.msg);
+		probe.then((LaunchGitProbes probes) {
+			host_.whenHistoryLoaded(tid, () {
+				auto td = host_.getTask(tid);
+				if (td is null)
+					return ws.sendError(tid, "Fork failed: Task not found");
+				if (td.nativeUndoBlocksDelivery)
 				{
-					@JSONOptional ContentBlock[] content;
-					@JSONOptional string text;
-					@JSONOptional CydoMeta[] meta;
+					ws.send(Data(toJson(ErrorMessage("error",
+						"An undo is already in progress", tid)).representation));
+					return;
 				}
-				import ae.utils.array : as;
-				td.history[matchedSeq].enter((scope const(ubyte)[] bytes) {
-					auto event = parseTaskEnvelope!JSONFragment(bytes.as!(const(char)[])).event;
-					auto item = translatedEventAs!UserPrompt(host_.normalizeHistoryUserMessage(event.json.idup, tid));
-					prompt = item.content.length > 0 ? extractContentText(item.content) : item.text;
-					if (item.meta.length)
+				HistoryBoundary boundary;
+				bool opensConversation;
+				size_t matchedSeq;
+				if (!resolveLoadedBoundary(td.history, anchor, boundary, opensConversation,
+					matchedSeq))
+					return refuse();
+				auto operations = selectHistoryOperations(source.agent.driver,
+					host_.nativeSessionState(tid), host_.servedHistoryMode(tid));
+				if (operationMechanism(boundary, opensConversation, operations, HistoryOperation.fork) != mutation.mechanism)
+					return refuse();
+				auto decision = host_.admitTaskAction(tid, TaskAction.fork);
+				if (!decision.admitted)
+					return host_.reportTaskRefusal(ws, tid, decision);
+				if (source.profile != decision.sourceProfile)
+					return ws.sendError(tid, "Task history changed while loading; open Fork again");
+				auto launchTid = decision.launchTid;
+				auto destination = decision.destination;
+				// Before capture, re-admit after each wait. After capture, the
+				// transaction owns the captured launch.
+				try
+					host_.captureHistoryOperationLaunch(launchTid, source, destination, true, &probes.grant);
+				catch (Exception e)
+				{
+					ws.sendError(tid, "Fork failed: " ~ e.msg);
+					return;
+				}
+				string prompt;
+				if (boundary.kind == HistoryBoundaryKind.user)
+				{
+					import cydo.protocol : CydoMeta;
+
+					@JSONPartial static struct UserPrompt
 					{
-						const meta = item.meta[0];
-						if (auto body = meta.bodyVar in meta.vars)
-							if (body.length)
-								prompt = *body;
+						@JSONOptional ContentBlock[] content;
+						@JSONOptional string text;
+						@JSONOptional CydoMeta[] meta;
 					}
-				});
-			}
-			auto owner = mutation.ownerSession(td.resource.isVirtual
-				? host_.resourceSessionForTask(*td) : host_.writableSession(tid));
-			if (owner !is null)
-			{
-				beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, owner, null, destination, release);
-				return;
-			}
-			assert(!td.resource.isVirtual, mutation.ownerName ~ " child fork requires the attached source route");
-			NativeHistorySource sourceLaunch;
-			try
-			{
-				if (mutation.coldFork is null)
-					sourceLaunch = host_.captureNativeHistorySource(tid, source, destination);
-			}
-			catch (Exception e)
-			{
-				ws.send(Data(toJson(ErrorMessage("error", "Fork failed: " ~ e.msg, tid)).representation));
-				return;
-			}
-			void forkStopped()
-			{
-				if (mutation.coldFork !is null)
-					return beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, null, null, destination, release);
-				withNativeHistoryOperation(ws, tid, source, sourceLaunch, mutation,
-					"Fork failed", (AgentSession owner, void delegate() closeOwner, Promise!void closeSettled) {
-						beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, owner, closeOwner,
-							destination, release, closeSettled);
-					});
-			}
-			if (host_.sessionForTask(tid) is null)
-				forkStopped();
-			else
-			{
-				Promise!void ordering;
-				if (td.processQueue.alivePending)
-					ordering = host_.wakeSession(tid, (AgentSession target) {
-						void refuseSource(string reason)
+					import ae.utils.array : as;
+					td.history[matchedSeq].enter((scope const(ubyte)[] bytes) {
+						auto event = parseTaskEnvelope!JSONFragment(bytes.as!(const(char)[])).event;
+						auto item = translatedEventAs!UserPrompt(host_.normalizeHistoryUserMessage(event.json.idup, tid));
+						prompt = item.content.length > 0 ? extractContentText(item.content) : item.text;
+						if (item.meta.length)
 						{
-							TaskActionDecision refusal = TaskActionDecision(TaskAction.fork);
-							refusal.refusal = TaskRefusal(TaskRefusal.Kind.destination, "Fork failed: " ~ reason);
-							host_.reportTaskRefusal(ws, tid, refusal);
+							const meta = item.meta[0];
+							if (auto body = meta.bodyVar in meta.vars)
+								if (body.length)
+									prompt = *body;
 						}
-						auto replacement = mutation.ownerSession(target);
-						if (replacement is null)
-						{
-							refuseSource(mutation.ownerName ~ " fork source changed drivers before the queued wake");
-							return resolve();
-						}
-						return mutation.whenReady(replacement).then(() {
-							enforce(host_.writableSession(tid) is replacement,
-								mutation.ownerName ~ " fork source ended before its route was ready");
-							try
-							{
-								enforce(td.agentSessionId == source.sessionId,
-									mutation.ownerName ~ " fork source no longer owns the saved " ~ mutation.sessionNoun);
-								host_.requireLiveHistoryLaunch(tid, source);
-							}
-							catch (Exception e)
-								return refuseSource(e.msg);
-							beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, replacement, null, destination, release);
-						});
 					});
-				else
-					ordering = host_.waitForTaskExit(tid, &forkStopped);
-				ordering.except((Exception e) {
+				}
+				auto owner = mutation.ownerSession(td.resource.isVirtual
+					? host_.resourceSessionForTask(*td) : host_.writableSession(tid));
+				if (owner !is null)
+				{
+					beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, owner, null, destination, release);
+					return;
+				}
+				assert(!td.resource.isVirtual, mutation.ownerName ~ " child fork requires the attached source route");
+				NativeHistorySource sourceLaunch;
+				try
+				{
+					if (mutation.coldFork is null)
+						sourceLaunch = host_.captureNativeHistorySource(tid, source, destination, &probes.grant);
+				}
+				catch (Exception e)
+				{
 					ws.send(Data(toJson(ErrorMessage("error", "Fork failed: " ~ e.msg, tid)).representation));
-				}).ignoreResult();
-			}
-		}, (string reason) => ws.sendError(tid, "Fork failed: " ~ reason));
+					return;
+				}
+				void forkStopped()
+				{
+					if (mutation.coldFork !is null)
+						return beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, null, null, destination, release);
+					withNativeHistoryOperation(ws, tid, source, sourceLaunch, mutation,
+						"Fork failed", (AgentSession owner, void delegate() closeOwner, Promise!void closeSettled) {
+							beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, owner, closeOwner,
+								destination, release, closeSettled);
+						});
+				}
+				if (host_.sessionForTask(tid) is null)
+					forkStopped();
+				else
+				{
+					Promise!void ordering;
+					if (td.processQueue.alivePending)
+						ordering = host_.wakeSession(tid, (AgentSession target) {
+							void refuseSource(string reason)
+							{
+								TaskActionDecision refusal = TaskActionDecision(TaskAction.fork);
+								refusal.refusal = TaskRefusal(TaskRefusal.Kind.destination, "Fork failed: " ~ reason);
+								host_.reportTaskRefusal(ws, tid, refusal);
+							}
+							auto replacement = mutation.ownerSession(target);
+							if (replacement is null)
+							{
+								refuseSource(mutation.ownerName ~ " fork source changed drivers before the queued wake");
+								return resolve();
+							}
+							return mutation.whenReady(replacement).then(() {
+								enforce(host_.writableSession(tid) is replacement,
+									mutation.ownerName ~ " fork source ended before its route was ready");
+								try
+								{
+									enforce(td.agentSessionId == source.sessionId,
+										mutation.ownerName ~ " fork source no longer owns the saved " ~ mutation.sessionNoun);
+									host_.requireLiveHistoryLaunch(tid, source);
+								}
+								catch (Exception e)
+									return refuseSource(e.msg);
+								beginNativeHistoryFork(ws, tid, source, boundary, prompt, mutation, replacement, null, destination, release);
+							});
+						});
+					else
+						ordering = host_.waitForTaskExit(tid, &forkStopped);
+					ordering.except((Exception e) {
+						ws.send(Data(toJson(ErrorMessage("error", "Fork failed: " ~ e.msg, tid)).representation));
+					}).ignoreResult();
+				}
+			}, (string reason) => ws.sendError(tid, "Fork failed: " ~ reason));
+		}).except((Exception error) {
+			ws.sendError(tid, "Fork failed: " ~ error.msg);
+		}).ignoreResult();
 	}
 
 	/// Undo a Codex thread back to before the user message the client names:
@@ -1826,143 +1851,185 @@ private:
 		{
 			ws.sendError(tid, message);
 		}
-		host_.whenHistoryLoaded(tid, () {
-			auto td = host_.getTask(tid);
-			if (td is null)
-				return fail("Task not found");
-			HistoryBoundary boundary;
-			bool opensConversation;
-			size_t matchedSeq;
-			if (!resolveLoadedBoundary(td.history, json.anchor, boundary, opensConversation,
-				matchedSeq))
-				return fail("UUID not found in task history");
-			auto route = td.resource.isVirtual ? host_.resourceSessionForTask(*td) : null;
-			if (td.resource.isVirtual && route is null)
-				return fail(mutation.ownerName ~ " child undo requires the attached source route");
-			auto operations = selectHistoryOperations(access.agent.driver,
-				host_.nativeSessionState(tid), host_.servedHistoryMode(tid));
-			if (operationMechanism(boundary, opensConversation, operations, HistoryOperation.undo) != mutation.mechanism)
-				return fail("UUID not found in task history");
-			auto decision = host_.admitTaskAction(tid, TaskAction.undo);
-			if (!decision.admitted)
-				return host_.reportTaskRefusal(ws, tid, decision);
-			if (access.profile != decision.sourceProfile)
-				return fail("Task history changed while loading; open Undo again");
-			auto session = mutation.ownerSession(td.resource.isVirtual ? route : host_.writableSession(tid));
-			bool needsBackup = mutation.backsUpEveryUndo || !decision.inPlace;
-			auto destination = decision.destination;
-			auto mapped = td.resource.isVirtual ? route : host_.sessionForTask(tid);
-			void continueUndo(int count, bool bound, string undoScope, NativeFileRevertPlan filePlan)
+		void loadHistory(bool probed, LaunchGitProbes probes)
+		{
+			void prepare(Nullable!(JSONFragment[]) records = Nullable!(JSONFragment[]).init,
+				AgentSession recordOwner = null)
 			{
-				if (!json.dry_run && json.revert_files)
+				auto td = host_.getTask(tid);
+				if (td is null)
+					return fail("Task not found");
+				HistoryBoundary boundary;
+				bool opensConversation;
+				size_t matchedSeq;
+				if (!resolveLoadedBoundary(td.history, json.anchor, boundary, opensConversation,
+					matchedSeq))
+					return fail("UUID not found in task history");
+				auto route = td.resource.isVirtual ? host_.resourceSessionForTask(*td) : null;
+				if (td.resource.isVirtual && route is null)
+					return fail(mutation.ownerName ~ " child undo requires the attached source route");
+				auto operations = selectHistoryOperations(access.agent.driver,
+					host_.nativeSessionState(tid), host_.servedHistoryMode(tid));
+				if (operationMechanism(boundary, opensConversation, operations, HistoryOperation.undo) != mutation.mechanism)
+					return fail("UUID not found in task history");
+				auto decision = host_.admitTaskAction(tid, TaskAction.undo);
+				if (!decision.admitted)
+					return host_.reportTaskRefusal(ws, tid, decision);
+				if (access.profile != decision.sourceProfile)
+					return fail("Task history changed while loading; open Undo again");
+				auto session = mutation.ownerSession(td.resource.isVirtual ? route : host_.writableSession(tid));
+				bool needsBackup = mutation.backsUpEveryUndo || !decision.inPlace;
+				auto destination = decision.destination;
+				auto mapped = td.resource.isVirtual ? route : host_.sessionForTask(tid);
+				if (mutation.mechanism == HistoryOperationMechanism.opencode_native)
 				{
-					if (!filePlan.available)
-						return fail(filePlan.refusal);
-					if (!json.revert_conversation)
-						return fail(mutation.ownerName ~ " reverts files only together with the conversation");
-				}
-				if (json.dry_run)
-				{
-					auto preview = UndoPreviewMessage("undo_preview", tid, ws.correlationId,
-						count, mutation.previewUnit, filePlan.available, bound ? undoScope : "");
-					if (filePlan.available)
-						preview.file_changes = FileRevertPreview(Nullable!(string[])(filePlan.files));
-					preview.files_require_conversation = mutation.filesRequireConversation;
-					ws.send(Data(toJson(preview).representation));
-					return;
-				}
-				if (!json.revert_conversation)
-				{
-					ws.sendUndoResult(tid, "");
-					return;
-				}
-				if (td.nativeUndoState != NativeUndoState.idle)
-					return fail("An undo is already in progress");
-				if (!bound || json.expected_scope != undoScope)
-					return fail(undoScopeChanged);
-
-
-				Promise!void request(AgentSession owner, void delegate() dispatched)
-				{
-					return mutation.undo(owner, boundary, json.revert_files,
-						mutation.mechanism == HistoryOperationMechanism.opencode_native ? undoScope : null, dispatched);
-				}
-				if (!needsBackup)
-					(new NativeHistoryRevert(ws, tid, boundary.anchor, session)).dispatch(session, &request);
-				else
-				{
-					NativeHistorySource sourceLaunch;
-					try
+					if (records.isNull)
 					{
-						auto launchTid = td.resource.isVirtual ? ownerTid(*td, host_.getTask) : tid;
-						host_.captureHistoryOperationLaunch(launchTid, access, destination, true);
-						// Capture the mapped owner's launch context before waiting for its exit.
-						if (!mutation.backsUpEveryUndo || session is null)
-							sourceLaunch = host_.captureNativeHistorySource(launchTid, access, destination);
+						host_.loadOpencodeUndoRecords(tid, access, mapped).then((JSONFragment[] loaded) {
+							prepare(Nullable!(JSONFragment[])(loaded), mapped);
+						}).except((Exception error) { fail(error.msg); }).ignoreResult();
+						return;
 					}
-					catch (Exception e)
-						return fail(e.msg);
-					auto undo = new NativeHistoryRevert(ws, tid, boundary.anchor, mutation.wakesAfterStoppedUndo);
-					const tookStop = mapped !is null && (session is null || mutation.stopsBeforeBackup);
-					void revert()
-					{
-						revertStoppedNativeHistory(undo, access, mutation, sourceLaunch, &request);
-					}
-					void backUp()
-					{
-						backUpNativeHistory(ws, tid, access, mutation, tookStop ? null : session, destination, sourceLaunch, () {
-							undo.backedUp();
-							if (mutation.backsUpEveryUndo)
-							{
-								if (session !is null)
-									undo.dispatch(session, &request);
-								else
-									revert();
-							}
-							else if (!tookStop && session !is null && host_.sessionForTask(tid) is session)
-								undo.stop(&revert);
-							else
-								host_.requestTaskDead(tid, &revert, EndMode.cancelTurn)
-									.except(&undo.settle).except(&failFastNativeUndo).ignoreResult();
-						}, &undo.settle);
-					}
-					try
-					{
-						if (!tookStop)
-							backUp();
-						else if (mutation.backsUpEveryUndo)
-							host_.waitForTaskExit(tid, &backUp)
-								.except(&undo.settle).except(&failFastNativeUndo).ignoreResult();
-						else
-							undo.stop(&backUp);
-					}
-					catch (Exception e)
-						undo.settle(e);
-				}
-			}
-
-			int count;
-			if (mutation.mechanism == HistoryOperationMechanism.opencode_native)
-			{
-				host_.loadOpencodeUndoRecords(tid, access, mapped).then((JSONFragment[] records) {
+					if (mapped !is recordOwner)
+						return fail("Task state changed while preparing undo; try again");
 					auto live = cast(NativeHistoryMutationSession) mapped;
 					if (live !is null && !live.nativeHistoryTreeIdle)
 						return fail("Undo needs the OpenCode session and its subagents idle");
-					auto cut = selectOpencodeUndoCut(records, boundary);
+				}
+				void continueUndo(int count, bool bound, string undoScope, NativeFileRevertPlan filePlan)
+				{
+					if (!json.dry_run && json.revert_files)
+					{
+						if (!filePlan.available)
+							return fail(filePlan.refusal);
+						if (!json.revert_conversation)
+							return fail(mutation.ownerName ~ " reverts files only together with the conversation");
+					}
+					if (json.dry_run)
+					{
+						auto preview = UndoPreviewMessage("undo_preview", tid, ws.correlationId,
+							count, mutation.previewUnit, filePlan.available, bound ? undoScope : "");
+						if (filePlan.available)
+							preview.file_changes = FileRevertPreview(Nullable!(string[])(filePlan.files));
+						preview.files_require_conversation = mutation.filesRequireConversation;
+						ws.send(Data(toJson(preview).representation));
+						return;
+					}
+					if (!json.revert_conversation)
+					{
+						ws.sendUndoResult(tid, "");
+						return;
+					}
+					if (td.nativeUndoState != NativeUndoState.idle)
+						return fail("An undo is already in progress");
+					if (!bound || json.expected_scope != undoScope)
+						return fail(undoScopeChanged);
+
+
+					Promise!void request(AgentSession owner, void delegate() dispatched)
+					{
+						return mutation.undo(owner, boundary, json.revert_files,
+							mutation.mechanism == HistoryOperationMechanism.opencode_native ? undoScope : null, dispatched);
+					}
+					if (!needsBackup)
+						(new NativeHistoryRevert(ws, tid, boundary.anchor, session)).dispatch(session, &request);
+					else
+					{
+						if (!probed)
+							return fail("Task state changed while preparing undo; try again");
+						// Before capture, re-admit after each wait. After capture,
+						// the transaction owns the captured launch.
+						NativeHistorySource sourceLaunch;
+						try
+						{
+							auto launchTid = td.resource.isVirtual ? ownerTid(*td, host_.getTask) : tid;
+							host_.captureHistoryOperationLaunch(launchTid, access, destination, true, &probes.grant);
+							// Capture the mapped owner's launch context before waiting for its exit.
+							if (!mutation.backsUpEveryUndo || session is null)
+								sourceLaunch = host_.captureNativeHistorySource(launchTid, access, destination, &probes.grant);
+						}
+						catch (Exception e)
+							return fail(e.msg);
+						auto undo = new NativeHistoryRevert(ws, tid, boundary.anchor, mutation.wakesAfterStoppedUndo);
+						const tookStop = mapped !is null && (session is null || mutation.stopsBeforeBackup);
+						void revert()
+						{
+							revertStoppedNativeHistory(undo, access, mutation, sourceLaunch, &request);
+						}
+						void backUp()
+						{
+							backUpNativeHistory(ws, tid, access, mutation, tookStop ? null : session, destination, sourceLaunch, () {
+								undo.backedUp();
+								if (mutation.backsUpEveryUndo)
+								{
+									if (session !is null)
+										undo.dispatch(session, &request);
+									else
+										revert();
+								}
+								else if (!tookStop && session !is null && host_.sessionForTask(tid) is session)
+									undo.stop(&revert);
+								else
+									host_.requestTaskDead(tid, &revert, EndMode.cancelTurn)
+										.except(&undo.settle).except(&failFastNativeUndo).ignoreResult();
+							}, &undo.settle);
+						}
+						try
+						{
+							if (!tookStop)
+								backUp();
+							else if (mutation.backsUpEveryUndo)
+								host_.waitForTaskExit(tid, &backUp)
+									.except(&undo.settle).except(&failFastNativeUndo).ignoreResult();
+							else
+								undo.stop(&backUp);
+						}
+						catch (Exception e)
+							undo.settle(e);
+					}
+				}
+
+				int count;
+				if (!records.isNull)
+				{
+					auto cut = selectOpencodeUndoCut(records.get, boundary);
 					auto scope_ = opencodeUndoScope(td.history, cut, count);
 					continueUndo(count, true, scope_, opencodeFilePlan(cut, boundary));
-				}).except((Exception error) { fail(error.msg); }).ignoreResult();
+				}
+				else
+				{
+					bool bound;
+					auto scope_ = mutation.undoScope(td.history, matchedSeq, mutation.ownerSession(mapped), count, bound);
+					auto filePlan = mutation.filePlan is null
+						? NativeFileRevertPlan(false, "File revert is unavailable for this history boundary")
+						: mutation.filePlan(td.history, matchedSeq, boundary);
+					continueUndo(count, bound, scope_, filePlan);
+				}
 			}
-			else
+			host_.whenHistoryLoaded(tid, () => prepare(), (string reason) => fail("Undo failed: " ~ reason));
+		}
+		try
+		{
+			if (!json.dry_run && json.revert_conversation
+				&& (!json.revert_files || mutation.filesRequireConversation))
 			{
-				bool bound;
-				auto scope_ = mutation.undoScope(td.history, matchedSeq, mutation.ownerSession(mapped), count, bound);
-				auto filePlan = mutation.filePlan is null
-					? NativeFileRevertPlan(false, "File revert is unavailable for this history boundary")
-					: mutation.filePlan(td.history, matchedSeq, boundary);
-				continueUndo(count, bound, scope_, filePlan);
+				auto decision = host_.admitTaskAction(tid, TaskAction.undo);
+				if (decision.admitted && (mutation.backsUpEveryUndo || !decision.inPlace))
+				{
+					auto td = host_.getTask(tid);
+					auto launchTid = td.resource.isVirtual ? ownerTid(*td, host_.getTask) : tid;
+					host_.probeLaunchGitMetadata(launchTid).then((LaunchGitProbes probes) {
+						loadHistory(true, probes);
+					}).except((Exception error) {
+						fail("Undo failed: " ~ error.msg);
+					}).ignoreResult();
+					return;
+				}
 			}
-		}, (string reason) => fail("Undo failed: " ~ reason));
+			loadHistory(false, LaunchGitProbes.init);
+		}
+		catch (Exception error)
+			fail("Undo failed: " ~ error.msg);
 	}
 
 	alias RevertRequest = Promise!void delegate(AgentSession, void delegate());
@@ -2391,44 +2458,56 @@ private:
 		host_.invalidateJsonlLineage(tid);
 		try
 		{
-			host_.requestTaskDead(tid, {
-			try
-			{
-				auto snapshot = host_.readHistorySnapshot(tid, access);
-				auto plan = planJsonlUndo(snapshot, boundary.anchor, access.agent, NativeSessionState.dead,
-					json.revert_files, json.revert_files);
-				auto validatedBoundary = plan.entry.boundary;
-				if (validatedBoundary.anchor.length && validatedBoundary.kind != boundary.kind)
-					throw new ClaudeHistoryError("The undo target changed while stopping the session",
-						0, validatedBoundary.kind == HistoryBoundaryKind.agent_turn ? "message.id" : "uuid");
-				if (validatedBoundary.anchor.length && json.revert_files
-					&& validatedBoundary.checkpoint_uuid != boundary.checkpoint_uuid)
-					throw new ClaudeHistoryError("The undo target changed while stopping the session", 0, "checkpoint_uuid");
-				if (plan.refusal.length)
-				{
-					failUndo(plan.refusal);
-					return;
-				}
-				performUndoExecution(ws, tid, json, plan, access, liveLaunch, snapshot,
-					destination, failUndo, () {
-						try transaction.finalize();
-						catch (Exception e)
-						{
-							ws.sendError(tid, "Undo failed: " ~ e.msg);
-							throw e;
-						}
-					});
-			}
-			catch (Exception e)
-			{
+			host_.holdTaskDead(tid, () =>
+				undoJsonlWhenDead(ws, tid, json, boundary, access, liveLaunch, destination, failUndo, () {
+					try transaction.finalize();
+					catch (Exception e)
+					{
+						ws.sendError(tid, "Undo failed: " ~ e.msg);
+						throw e;
+					}
+				}), EndMode.cancelTurn).except((Exception e) {
 				failUndo(e.msg);
-			}
-		}, EndMode.cancelTurn).except((Exception e) {
-			failUndo(e.msg);
-		}).ignoreResult();
+			}).ignoreResult();
 		}
 		catch (Exception e)
 			failUndo(e.msg);
+	}
+
+	private Promise!void undoJsonlWhenDead(MutationReplySocket ws, int tid, WsMessage json,
+		HistoryBoundary boundary, HistoryAccess access, ProcessLaunch liveLaunch,
+		HistoryOperationLaunchContext destination, void delegate(string) fail,
+		void delegate() onSuccess = null)
+	{
+		Promise!void applyUndo()
+		{
+			auto snapshot = host_.readHistorySnapshot(tid, access);
+			auto plan = planJsonlUndo(snapshot, boundary.anchor, access.agent, NativeSessionState.dead,
+				json.revert_files, json.revert_files);
+			auto validatedBoundary = plan.entry.boundary;
+			if (validatedBoundary.anchor.length && validatedBoundary.kind != boundary.kind)
+				throw new ClaudeHistoryError("The undo target changed while preparing undo",
+					0, validatedBoundary.kind == HistoryBoundaryKind.agent_turn ? "message.id" : "uuid");
+			if (validatedBoundary.anchor.length && json.revert_files
+				&& validatedBoundary.checkpoint_uuid != boundary.checkpoint_uuid)
+				throw new ClaudeHistoryError("The undo target changed while preparing undo", 0, "checkpoint_uuid");
+			if (plan.refusal.length)
+			{
+				fail(plan.refusal);
+				return resolve();
+			}
+			performUndoExecution(ws, tid, json, plan, access, liveLaunch, snapshot,
+				destination, onSuccess is null ? null : fail, onSuccess);
+			return resolve();
+		}
+
+		if (!json.revert_files || liveLaunch.nativeHistoryProfile.root.length)
+			return applyUndo();
+
+		return host_.probeLaunchGitMetadata(tid).then((LaunchGitProbes probes) {
+			host_.captureHistoryOperationLaunch(tid, access, destination, false, &probes.grant);
+			return applyUndo();
+		});
 	}
 
 	void finalizeFallbackUndo(int tid, HistoryAccess access, string undoAnchor)
@@ -2897,6 +2976,7 @@ unittest
 	}
 	NativeSessionState state;
 	host.nativeSessionState = (int) => state;
+	host.historyOwner = (int) => HistoryOwner.none;
 	host.sessionForTask = (int) => state == NativeSessionState.liveReady ? live : null;
 	auto service = makeTestTaskMutationService(host);
 
@@ -2913,6 +2993,7 @@ unittest
 	{
 		state = sourceState;
 		service.handleUndoTaskMsg((Data data) { replies ~= cast(string) data.toGC(); }, request);
+		drainNextTicks();
 	}
 	assert(replies.length == 2);
 	foreach (reply; replies)
@@ -3001,7 +3082,7 @@ unittest
 		sideEffects++; assert(false);
 	};
 
-	host.requestTaskDead = (int, void delegate(), EndMode) { sideEffects++; assert(false); return Promise!void.init; };
+	host.holdTaskDead = (int, Promise!void delegate(), EndMode) { sideEffects++; assert(false); return Promise!void.init; };
 	host.readHistorySnapshot = (int, HistoryAccess) {
 		switch (resolution)
 		{
@@ -3137,6 +3218,7 @@ unittest
 				revert_conversation: true, revert_files: true,
 				expected_scope: hasCheckpoint ? previewScope : assistantScope,
 				correlation_id: dryRun ? "refused-preview" : "refused-confirmation"));
+			drainNextTicks();
 		}
 		assert(replies.length == 2);
 		foreach (i, refusal; replies)
@@ -3228,7 +3310,7 @@ unittest
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: host.getTask));
 		host.readHistorySnapshot = &pipeline.readHistorySnapshot;
-		host.requestTaskDead = (int, void delegate() granted, EndMode) =>
+		host.holdTaskDead = (int, Promise!void delegate() granted, EndMode) =>
 			failed ? reject!void(new Exception("test stop failure")) : task.processQueue.requestDead(granted);
 		host.wakeSession = (int, TaskWakeWrite write) => write(null);
 
@@ -3552,7 +3634,7 @@ unittest
 	auto owner = new CodexForkSourceOwner(privateSession, access.sessionId);
 	auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
 	operation.attachOwner(owner);
-	host.captureNativeHistorySource = (int, const ref HistoryAccess, HistoryOperationLaunchContext) =>
+	host.captureNativeHistorySource = (int, const ref HistoryAccess, HistoryOperationLaunchContext, GitMetadataSource) =>
 		NativeHistorySource.init;
 	bool openFails, backupDestinationFails;
 	host.admitTaskAction = (int value, TaskAction action) {
@@ -3587,6 +3669,7 @@ unittest
 	}
 	mode = CodexHistoryMode.legacy;
 	service.handleUndoTaskMsg(reply, undo("before:t2"));
+	drainNextTicks();
 	mode = CodexHistoryMode.paginated;
 	assert(replies.length == 7);
 	foreach (i, refusal; replies)
@@ -3655,6 +3738,7 @@ unittest
 		auto request = undo("before:t2", false, originalPreview.scope_);
 		request.correlation_id = "confirm-codex";
 		makeTestTaskMutationService(backupHost).handleUndoTaskMsg(reply, request);
+		drainNextTicks();
 		backupDestinationFails = false;
 		assert(task.nativeUndoState == NativeUndoState.idle && !task.undoStopInProgress
 			&& task.applyCodexUndoStopStatus is null && task.status == TaskStatus.completed);
@@ -3926,11 +4010,14 @@ unittest
 
 	// Complete the backup after a config reload, then let the private revert
 	// route become ready. Both undo paths must reopen with the admitted launch.
-	foreach (busy; [true, false])
+	enum NativeProbeExit { live, stopped, settles }
+	foreach (scenario; [NativeProbeExit.live, NativeProbeExit.stopped, NativeProbeExit.settles])
 	{
+		const busy = scenario == NativeProbeExit.live;
+		const settles = scenario == NativeProbeExit.settles;
 		loadHistory();
-		alive = busy;
-		task.status = busy ? TaskStatus.active : TaskStatus.completed;
+		alive = busy || settles;
+		task.status = alive ? TaskStatus.active : TaskStatus.completed;
 		session = makeSession();
 		session.idle = false;
 		expectResume = busy;
@@ -3943,7 +4030,7 @@ unittest
 				return stopGate;
 			assert(busy);
 			return resolve(ProcessState.Alive);
-		}, busy ? ProcessState.Alive : ProcessState.Dead));
+		}, alive ? ProcessState.Alive : ProcessState.Dead));
 
 		auto backupSession = busy ? session : makeSession();
 		privateSession = makeSession();
@@ -3990,16 +4077,21 @@ unittest
 		};
 		current.sessionConfig.model = "admitted-model";
 		current.history.sandbox.env["CAPTURED_MOUNT_POLICY"] = "admitted";
-		size_t destinationChecks;
+		int childCaptures, sourceCaptures;
+		auto probe = new Promise!LaunchGitProbes;
+		reloadHost.probeLaunchGitMetadata = (int id) {
+			assert(id == tid);
+			return probe;
+		};
 		reloadHost.admitTaskAction = (int value, TaskAction action) {
 			assert(value == tid && current.history.profile == access.profile);
-			++destinationChecks;
 			return TaskActionDecision(action, launchTid: tid, sourceProfile: access.profile,
 				destination: HistoryOperationLaunchContext(admitted.history));
 		};
 		reloadHost.captureHistoryOperationLaunch = (int sourceTid, const ref HistoryAccess,
-			ref HistoryOperationLaunchContext destination, bool childLaunch) {
+			ref HistoryOperationLaunchContext destination, bool childLaunch, GitMetadataSource) {
 			assert(sourceTid == tid && childLaunch);
+			++childCaptures;
 			destination.launch.source = current;
 			destination.launch.source.history.sandbox.env = current.history.sandbox.env.dup;
 		};
@@ -4024,7 +4116,11 @@ unittest
 			effects ~= "reload";
 		};
 		reloadHost.captureNativeHistorySource = (int value, const ref HistoryAccess source,
-			HistoryOperationLaunchContext destination) => NativeHistorySource(Nullable!HistorySourceLaunch(current));
+			HistoryOperationLaunchContext destination, GitMetadataSource) {
+			assert(value == tid);
+			++sourceCaptures;
+			return NativeHistorySource(Nullable!HistorySourceLaunch(current));
+		};
 		reloadHost.openCodexForkSourceOperation = (int value, const ref HistoryAccess source,
 			NativeHistorySource captured) {
 			auto launch = captured.live.get;
@@ -4043,7 +4139,34 @@ unittest
 		assert(scope_.length > 0);
 		replies = null;
 		reloadService.handleUndoTaskMsg(reply, undo("before:t2", false, scope_));
-		assert(destinationChecks == 2);
+		drainNextTicks();
+		assert(childCaptures == 0 && sourceCaptures == 0 && agent.backup is null);
+		assert(replies.length == 0 && task.historyOperations == 1 && child.tid == 0);
+		if (scenario == NativeProbeExit.stopped)
+		{
+			string[] competing;
+			auto competingReply = (Data data) { competing ~= cast(string) data.toGC(); };
+			reloadService.handleUndoTaskMsg(competingReply, undo("before:t2", false, scope_));
+			assert(competing.length == 1, toJson(competing));
+			assert(jsonParse!ErrorMessage(competing[0]).message == "Fork or undo is in progress");
+			reloadService.handleUndoTaskMsg(competingReply, undo("before:t2", true));
+			assert(competing.length == 2, toJson(competing));
+			auto preview = jsonParse!UndoPreviewMessage(competing[1]);
+			assert(preview.type == "undo_preview" && preview.scope_ == scope_);
+			assert(task.historyOperations == 1 && child.tid == 0 && replies.length == 0);
+		}
+		if (settles)
+		{
+			alive = false;
+			task.status = TaskStatus.completed;
+			task.processQueue.requestDead(() {}).ignoreResult();
+			stopGate.fulfill(ProcessState.Dead);
+			drainNextTicks();
+			assert(replies.length == 0 && agent.backup is null);
+		}
+		probe.fulfill(LaunchGitProbes.init);
+		drainNextTicks();
+		assert(childCaptures == 1 && sourceCaptures == 1, toJson(replies));
 		current.sessionConfig.model = "reloaded-model";
 		current.history.sandbox.env["CAPTURED_MOUNT_POLICY"] = "reloaded";
 		current.history.profile.root = "/reloaded-profile";
@@ -4081,6 +4204,7 @@ unittest
 		privateSession.revert.fulfill();
 		drainNextTicks();
 		assert(replies.length == 1 && jsonParse!ReplyType(replies[0]).type == "undo_result");
+		assert(task.historyOperations == 0);
 	}
 
 	// A competing wake cannot spawn a normal task session while the busy
@@ -4191,7 +4315,7 @@ unittest
 	host.wakeSession = (int id, TaskWakeWrite write) => runner.wakeSession(id, write);
 	StubCodexSession reverting;
 	host.requireLiveHistoryLaunch = &runner.requireLiveHistoryLaunch;
-	host.captureNativeHistorySource = (int, const ref HistoryAccess, HistoryOperationLaunchContext) =>
+	host.captureNativeHistorySource = (int, const ref HistoryAccess, HistoryOperationLaunchContext, GitMetadataSource) =>
 		NativeHistorySource.init;
 	host.openCodexForkSourceOperation = (int id, const ref HistoryAccess source,
 		NativeHistorySource context) {
@@ -4313,18 +4437,67 @@ unittest
 	};
 	service = makeTestTaskMutationService(host);
 
-	// A live fork owns the pause lease through either RPC outcome.
-	foreach (success; [true, false])
+	// Both fork launch captures wait for Git when the source is cold.
+	enum ForkProbe { liveSuccess, liveFailure, coldSuccess }
+	foreach (scenario; [ForkProbe.liveSuccess, ForkProbe.liveFailure, ForkProbe.coldSuccess])
 	{
+		const cold = scenario == ForkProbe.coldSuccess;
+		const success = scenario != ForkProbe.liveFailure;
 		loadHistory();
 		auto rows = forkDatabase.loadTasks().length;
 		auto live = runner.writableSession(tid);
 		assert(live !is null);
 		replies = null;
 		revertAgent.heldFork = new Promise!ThreadForkOutcome;
-		service.forkCodexTask(MutationReplySocket(reply), tid, "before:t2", access);
+		auto gatedHost = host;
+		auto probe = new Promise!LaunchGitProbes;
+		int childCaptures, sourceCaptures;
+		StubCodexSession privateSource;
+		if (cold)
+		{
+			gatedHost.sessionForTask = (int) => null;
+			gatedHost.writableSession = gatedHost.sessionForTask;
+			gatedHost.nativeSessionState = (int) => NativeSessionState.dead;
+			gatedHost.openCodexForkSourceOperation = (int, const ref HistoryAccess source, NativeHistorySource) {
+				privateSource = makeSession();
+				auto op = new CodexForkSourceOperation(ProcessLaunch.init);
+				op.activate(() {}, () {});
+				op.attachOwner(new CodexForkSourceOwner(privateSource, source.sessionId));
+				return op;
+			};
+		}
+		gatedHost.captureNativeHistorySource = (int id, const ref HistoryAccess,
+			HistoryOperationLaunchContext, GitMetadataSource) {
+			assert(id == tid && cold);
+			++sourceCaptures;
+			return NativeHistorySource.init;
+		};
+		gatedHost.probeLaunchGitMetadata = (int id) {
+			assert(id == tid);
+			return probe;
+		};
+		gatedHost.captureHistoryOperationLaunch = (int id, const ref HistoryAccess,
+			ref HistoryOperationLaunchContext, bool child, GitMetadataSource) {
+			assert(id == tid && child);
+			++childCaptures;
+		};
+		const forks = revertAgent.forkCalls;
+		makeTestTaskMutationService(gatedHost).forkCodexTask(MutationReplySocket(reply), tid, "before:t2", access);
 		drainNextTicks();
-		assert(revertAgent.forkOwner is live && replies.length == 0);
+		assert(childCaptures == 0 && sourceCaptures == 0 && revertAgent.forkCalls == forks && replies.length == 0);
+		assert(task.historyOperations == 1 && forkDatabase.loadTasks().length == rows);
+		probe.fulfill(LaunchGitProbes.init);
+		drainNextTicks();
+		assert(childCaptures == 1 && sourceCaptures == (cold ? 1 : 0));
+		if (cold)
+		{
+			assert(privateSource !is null && revertAgent.forkCalls == forks);
+			__traits(getMember, privateSource, "threadId") = access.sessionId;
+			privateSource.notifyRouteReady();
+			drainNextTicks();
+		}
+		assert(revertAgent.forkCalls == forks + 1);
+		assert(revertAgent.forkOwner is (cold ? privateSource : live) && replies.length == 0);
 		assert(runner.pauseTask(tid) == "Fork or undo is in progress" && !task.paused,
 			"Pause must refuse during a live Codex fork RPC");
 		if (success)
@@ -4381,6 +4554,7 @@ unittest
 				AgentDriver.codex in TaskMutationService.nativeHistoryMutations);
 		else
 			heldService.forkCodexTask(MutationReplySocket(reply), tid, "before:t2", access);
+		drainNextTicks();
 		assert(completeHistory !is null && sourceSession is null);
 		assert(dormant.pauseTask(tid) == "Fork or undo is in progress" && !task.paused,
 			"Pause must refuse while a Codex mutation waits for history");
@@ -4691,6 +4865,8 @@ unittest
 		auto ending = revertAgent.sessions[$-1];
 		task.status = TaskStatus.active;
 		assert(ending.threadIdle);
+		// Leave time for undo admission while End waits for the owner to exit.
+		__traits(getMember, ending, "startupOutstanding_") = true;
 		runner.endTask(tid);
 		assert(!ending.closed && runner.writableSession(tid) is null);
 		const initialGeneration = task.history.generation;
@@ -4759,12 +4935,14 @@ unittest
 		service = makeTestTaskMutationService(host);
 		replies = null;
 		service.handleUndoTaskMsg(reply, undo("before:t2", false, endingPreview.scope_));
+		drainNextTicks();
 		assert(ending.reverts.length == 0 && replies.length == 0);
 		assert(task.nativeUndoState == NativeUndoState.backingUp && task.undoStopInProgress);
-		assert(task.processQueue.deadIntentFor(task.sessionIncarnation).mode == EndMode.cancelTurn && !ending.inputClosed);
+		assert(task.processQueue.deadIntentFor(task.sessionIncarnation).mode == EndMode.cancelTurn);
+		assert(ending.inputClosed && runner.sessionForTask(tid) is ending);
 		sourceAvailable = failure != BackupFailure.refusal;
+		revertAgent.confirmedExit(0);
 		drainNextTicksAndDueTimers();
-		assert(ending.inputClosed);
 
 		if (nativeFork)
 		{
@@ -4954,7 +5132,7 @@ unittest
 		requireLiveHistoryLaunch: delegate ProcessLaunch(int, const ref HistoryAccess) {
 			assert(false, "An unbound owner has no live history launch");
 		},
-		requestTaskDead: (int id, void delegate() granted, EndMode mode) {
+		holdTaskDead: (int id, Promise!void delegate() granted, EndMode mode) {
 			assert(id == tid && mode == EndMode.cancelTurn && task.undoStopInProgress);
 			++stopRequests;
 			return task.processQueue.requestDead(granted);
@@ -5076,6 +5254,7 @@ unittest
 		dry_run: true, revert_conversation: true));
 	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt",
 		revert_conversation: true, revert_files: true));
+	drainNextTicks();
 	service.handleEditMessage(&socket.sendForTest, WsMessage(type: "edit_message", tid: tid, anchor: "prompt"));
 	service.handleEditRawEvent(&socket.sendForTest, WsMessage(type: "edit_raw_event", tid: tid, seq: 0));
 	assert(socket.sent.length == 5);
@@ -5194,6 +5373,7 @@ unittest
 
 	enum tid = 1;
 	auto task = TaskData(tid, "local", scratch.path);
+	task.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Dead));
 	task.agentName = "claude";
 	task.agentSessionId = "session";
 	auto agent = new RewindAgent;
@@ -5217,10 +5397,7 @@ unittest
 		writableSession: (int) => live ? session : null,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 		readHistorySnapshot: &pipeline.readHistorySnapshot,
-		requestTaskDead: (int, void delegate() granted, EndMode) {
-			granted();
-			return resolve();
-		},
+		holdTaskDead: (int, Promise!void delegate() granted, EndMode) => task.processQueue.requestDead(granted),
 		prepareHistoryOperationLaunch: (int, HistoryOperationLaunchContext) {
 			TaskSessionLaunch launch;
 			launch.processLaunch.nativeHistoryProfile = profile;
@@ -5327,7 +5504,7 @@ unittest
 	host.historySourceAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 	host.sessionForTask = (int) => null;
 	host.invalidateJsonlLineage = (int) {};
-	host.requestTaskDead = (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
+	host.holdTaskDead = (int, Promise!void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
 	host.emitTaskReload = (int, TaskReloadReason, string) {};
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: host.getTask));
@@ -5398,7 +5575,7 @@ unittest
 		host.historySourceAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		host.sessionForTask = (int) => null;
 		host.invalidateJsonlLineage = (int) {};
-		host.requestTaskDead = (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
+		host.holdTaskDead = (int, Promise!void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
 		host.emitTaskReload = (int, TaskReloadReason, string) {};
 		host.prepareHistoryForkDestination = delegate HistoryForkDestination(int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
 			assert(false, "Undo attempted to back up history after the target changed");
@@ -5419,7 +5596,7 @@ unittest
 		drainNextTicks();
 		assert(replies.length == 1, toJson(replies));
 		assert(jsonParse!ErrorMessage(replies[0]).message
-			== "The undo target changed while stopping the session [field "
+			== "The undo target changed while preparing undo [field "
 				~ (revertFiles ? "checkpoint_uuid" : "message.id") ~ "]", replies[0]);
 		assert(readText(path) == changed, "Undo changed the transcript after the target changed");
 		assert(agent.calls == 0, "Undo rewound files after the checkpoint changed");
@@ -5467,7 +5644,7 @@ unittest
 		persistence: () => &persistence,
 		sessionForTask: (int) => null,
 		invalidateJsonlLineage: (int) {},
-		requestTaskDead: (int id, void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
+		holdTaskDead: (int id, Promise!void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
 		emitTaskReload: (int, TaskReloadReason, string) {},
 		readHistorySnapshot: &pipeline.readHistorySnapshot,
 		prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
@@ -5541,7 +5718,7 @@ unittest
 			persistence: () => &persistence,
 			sessionForTask: (int) => null,
 			invalidateJsonlLineage: (int) {},
-			requestTaskDead: (int id, void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
+			holdTaskDead: (int id, Promise!void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
 			emitTaskReload: (int, TaskReloadReason, string) {},
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
 			prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) => destination,
@@ -5639,7 +5816,7 @@ unittest
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
 			sessionForTask: (int) => null,
 			invalidateJsonlLineage: (int) {},
-			requestTaskDead: (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted),
+			holdTaskDead: (int, Promise!void delegate() granted, EndMode) => task.processQueue.requestDead(granted),
 			emitTaskReload: (int, TaskReloadReason, string) {},
 			prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) {
 				assert(readText(path) == content ~ partial);
@@ -5791,7 +5968,7 @@ unittest
 			persistence: () => &persistence,
 			sessionForTask: (int) => null,
 			invalidateJsonlLineage: (int) {},
-			requestTaskDead: (int id, void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
+			holdTaskDead: (int id, Promise!void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
 			emitTaskReload: (int, TaskReloadReason, string) {},
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
 			prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) => destination,
@@ -6054,6 +6231,7 @@ unittest
 		historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 		nativeSessionState: (int) => NativeSessionState.dead,
+		historyOwner: (int) => HistoryOwner.none,
 		readHistorySnapshot: (int, HistoryAccess) {
 			HistorySnapshot snapshot;
 			snapshot.content = transcript;
@@ -6068,6 +6246,7 @@ unittest
 		service.handleUndoTaskMsg((Data data) { replies ~= cast(string) data.toGC(); },
 			WsMessage(tid: tid, anchor: "line:1", correlation_id: "legacy-undo",
 				dry_run: preview, revert_conversation: true, revert_files: revertFiles));
+		drainNextTicks();
 		assert(replies.length == 1);
 		auto refused = jsonParse!ErrorMessage(replies[0]);
 		assert(refused.type == "error" && refused.tid == tid);
@@ -6096,24 +6275,45 @@ unittest
 @("Claude fallback uses the same cut at admission and after an unchanged stop snapshot")
 unittest
 {
-	foreach (waitForOwner; [false, true])
-		checkClaudeUndoAfterStop(false, ClaudeStopTail.unchanged, waitForOwner);
+	foreach (owner; [HistoryOwner.none, HistoryOwner.bound])
+		checkClaudeUndoAfterStop(false, ClaudeStopTail.unchanged, owner);
+}
+
+@("JSONL file undo probes inside Dead and releases the queued wake after replying")
+unittest
+{
+	foreach (owner; [HistoryOwner.none, HistoryOwner.unbound])
+		checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, owner);
+}
+
+@("A held JSONL undo probe refuses edits until the compaction cut is applied")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.compacted, HistoryOwner.none);
+}
+
+@("Stopped JSONL undo backs up rows written while waiting for the Dead grant")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.compacted, HistoryOwner.none, null, true);
 }
 
 @("Claude fallback undo releases its history lease when file rewind fails")
 unittest
 {
-	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, true, "rewind failed");
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, HistoryOwner.bound, "rewind failed");
 }
 
-version (unittest) private enum ClaudeStopTail { unchanged, complete, partial }
+version (unittest) private enum ClaudeStopTail { unchanged, complete, partial, compacted }
 
 version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeStopTail stopTail,
-	bool waitForOwner = true, string rewindFailure = null)
+	HistoryOwner owner = HistoryOwner.bound, string rewindFailure = null, bool holdDead = false)
 {
 	import ae.utils.promise : resolve;
 	import cydo.agent.contract : RewindResult;
+	import cydo.domain.storage.persistence : LoadedHistory;
 	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : TaskEventEnvelope;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 	import cydo.workflow.sessions.task_runner : YieldGateTestSession;
@@ -6122,12 +6322,14 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
 	import std.file : exists;
 
+	string[] order;
 	class RewindAgent : ClaudeCodeAgent
 	{
 		int calls;
 		string failure;
 		override RewindResult rewindFiles(string, string, ProcessLaunch)
 		{
+			order ~= "rewind";
 			++calls;
 			return RewindResult(failure is null, failure);
 		}
@@ -6140,12 +6342,19 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	enum partial = `{"type":"assistant","uuid":`;
 	enum complete = partial ~ `"10000000-0000-4000-8000-000000000003","parentUuid":"` ~ anchor
 		~ `","message":{"id":"msg_tail","role":"assistant","content":[{"type":"text","text":"late answer"}]}}` ~ "\n";
+	const waitForOwner = owner != HistoryOwner.none;
+	const probeInsideDead = owner != HistoryOwner.bound && stopTail != ClaudeStopTail.unchanged;
+	enum compactId = "10000000-0000-4000-8000-000000000004";
+	enum compact = `{"type":"system","subtype":"compact_boundary","uuid":"` ~ compactId
+		~ `","parentUuid":null,"logicalParentUuid":"` ~ earlierId ~ `"}` ~ "\n";
 	auto kept = opening ? "" : earlier;
+	if (stopTail == ClaudeStopTail.compacted)
+		kept ~= compact;
 	auto transcript = kept ~ `{"type":"user","uuid":"` ~ anchor
-		~ `","parentUuid":` ~ (opening ? "null" : toJson(earlierId))
+		~ `","parentUuid":` ~ (opening ? "null" : toJson(stopTail == ClaudeStopTail.compacted ? compactId : earlierId))
 		~ `,"message":{"role":"user","content":"prompt"}}` ~ "\n";
 	auto tail = stopTail == ClaudeStopTail.partial ? partial
-		: stopTail == ClaudeStopTail.complete ? complete : "";
+		: stopTail == ClaudeStopTail.complete || holdDead ? complete : "";
 	const revertFiles = stopTail != ClaudeStopTail.unchanged;
 	auto scratch = TestDir("mu");
 	auto path = buildPath(scratch.path, "history.jsonl");
@@ -6167,7 +6376,12 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	launch.nativeHistoryProfile = profile;
 	auto dead = new Promise!ProcessState;
 	task.installProcessQueue(new TaskProcessQueue((ProcessState goal) {
-		assert(goal == ProcessState.Dead);
+		if (goal == ProcessState.Alive)
+		{
+			order ~= "wake";
+			return resolve(goal);
+		}
+		order ~= "stop";
 		return dead;
 	}, waitForOwner ? ProcessState.Alive : ProcessState.Dead));
 
@@ -6175,7 +6389,25 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	TaskData* getTask(int id) { return id == tid ? &task : id == backup.tid ? &backup : null; }
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: &getTask));
+	auto probe = new Promise!LaunchGitProbes;
+	int probes;
+	bool ownerStopped;
+	bool observeGrant;
+	void delegate() unlock;
+	if (holdDead)
+	{
+		task.processQueue.holdLockForTest(ProcessState.Dead)
+			.then((void delegate() release) { unlock = release; }).ignoreResult();
+		drainNextTicks();
+		assert(unlock !is null);
+	}
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		probeLaunchGitMetadata: (int id) {
+			assert(id == tid);
+			++probes;
+			order ~= "probe";
+			return probe;
+		},
 		getTask: &getTask,
 		putTask: (int, TaskData data) { move(data, backup); },
 		persistence: () => &persistence,
@@ -6187,19 +6419,38 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 				destination: captured, fileRevert: true);
 		},
 		historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
-		historyOwner: (int) => waitForOwner ? HistoryOwner.bound : HistoryOwner.none,
-		sessionForTask: (int) => session,
+		historyOwner: (int) => ownerStopped ? HistoryOwner.none : owner,
+		sessionForTask: (int) => waitForOwner && !ownerStopped ? session : null,
 		nativeSessionState: (int) => NativeSessionState.dead,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
-		readHistorySnapshot: &pipeline.readHistorySnapshot,
+		readHistorySnapshot: (int id, HistoryAccess source) {
+			if (observeGrant)
+				order ~= "snapshot";
+			return pipeline.readHistorySnapshot(id, source);
+		},
 		requireLiveHistoryLaunch: (int, const ref HistoryAccess) => launch,
-		requestTaskDead: (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted),
+		captureHistoryOperationLaunch: (int id, const ref HistoryAccess,
+			ref HistoryOperationLaunchContext captured, bool child, GitMetadataSource) {
+			assert(id == tid && !child && captured.history.profile == profile);
+			order ~= "capture";
+		},
+		prepareHistoryOperationLaunch: (int id, HistoryOperationLaunchContext captured) {
+			assert(probeInsideDead && id == tid && captured.history.profile == profile);
+			return TaskSessionLaunch(launch, SessionConfig.init);
+		},
+		holdTaskDead: (int, Promise!void delegate() granted, EndMode) {
+			return task.processQueue.requestDead(() {
+				order ~= "grant";
+				observeGrant = true;
+				return granted();
+			});
+		},
 		invalidateJsonlLineage: (int) {},
-
+		ensureHistoryLoaded: (int) {},
 
 		prepareHistoryForkDestination: (int, const ref HistoryAccess source, const ref HistoryOperationLaunchContext captured) {
 			assert(source.path == path && source.profile == profile);
-			assert(configuredProfile != profile && captured.history.profile == profile);
+			assert(captured.history.profile == profile);
 			return HistoryForkDestination("backup", backupPath);
 		},
 		setRelationType: &persistence.setRelationType,
@@ -6212,12 +6463,17 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	));
 
 	string[] replies;
-	void captureReply(Data data) { replies ~= cast(string) data.toGC(); }
+	void captureReply(Data data)
+	{
+		if (observeGrant)
+			order ~= "reply";
+		replies ~= cast(string) data.toGC();
+	}
 	auto request = WsMessage(type: "undo_task", tid: tid, anchor: anchor,
 		dry_run: true, revert_conversation: true, revert_files: revertFiles);
 	auto previewRequest = request;
 	service.handleUndoTaskMsg(&captureReply, request);
-	assert(replies.length == 1);
+	assert(replies.length == 1 && probes == 0);
 	request.expected_scope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
 	request.dry_run = false;
 	replies = null;
@@ -6234,6 +6490,13 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	}
 	service.handleUndoTaskMsg(&captureReply, request);
 	drainNextTicks();
+	if (holdDead)
+	{
+		assert(order.length == 0 && task.processQueue.deadPending && replies.length == 0);
+		append(path, tail);
+		unlock();
+		drainNextTicks();
+	}
 	if (waitForOwner)
 	{
 		assert(task.processQueue.deadPending && replies.length == 0,
@@ -6255,9 +6518,67 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 		if (tail.length)
 			append(path, tail);
 		configuredProfile.root = buildPath(scratch.path, "new-profile");
+		ownerStopped = true;
 		dead.fulfill(ProcessState.Dead);
 		drainNextTicks();
 	}
+
+	if (probeInsideDead)
+	{
+		auto beforeProbeRelease = waitForOwner ? ["stop", "grant", "probe"] : ["grant", "probe"];
+		assert(order == beforeProbeRelease, toJson(order));
+		assert(probes == 1 && replies.length == 0 && task.historyOperations == 1);
+		const before = readText(path);
+		assert(before == transcript ~ (waitForOwner || holdDead ? tail : ""));
+		assert(agent.calls == 0 && !exists(backupPath));
+
+		bool sent;
+		if (stopTail == ClaudeStopTail.complete)
+		{
+			task.processQueue.requestAlive(() {
+				assert(replies.length == 1);
+				sent = true;
+				return resolve();
+			}).ignoreResult();
+			drainNextTicks();
+			assert(task.processQueue.alivePending && !sent && order == beforeProbeRelease);
+		}
+		if (stopTail == ClaudeStopTail.compacted && !holdDead)
+		{
+			auto edit = WsMessage(tid: tid, anchor: earlierId, content: JSONFragment(toJson("edited")));
+			string[] edits;
+			auto editReply = (Data data) { edits ~= cast(string) data.toGC(); };
+			service.handleEditMessage(editReply, edit);
+			assert(edits.length == 1 && jsonParse!ErrorMessage(edits[0]).message == "Fork or undo is in progress");
+			assert(readText(path) == before);
+			task.history.reset(Watermark.atBytes(before.length));
+			task.history.load((ulong) {
+				LoadedHistory loaded;
+				loaded.history ~= Data(toJson(TaskEventEnvelope(tid, 0,
+					JSONFragment(`{"type":"item/started","item_type":"user_message"}`))).representation);
+				loaded.rawSource = [earlier];
+				loaded.sourceLine = [1];
+				return loaded;
+			});
+			auto raw = WsMessage(tid: tid, seq: 0,
+				content: JSONFragment(toJson(`{"type":"user","uuid":"` ~ earlierId
+					~ `","parentUuid":null,"message":{"role":"user","content":"raw edit"}}`)));
+			service.handleEditRawEvent(editReply, raw);
+			assert(edits.length == 2 && jsonParse!ErrorMessage(edits[1]).message == "Fork or undo is in progress");
+			assert(readText(path) == before);
+		}
+		probe.fulfill(LaunchGitProbes.init);
+		drainNextTicks();
+		auto expected = beforeProbeRelease ~ ["capture", "snapshot", "rewind", "reply"];
+		if (stopTail == ClaudeStopTail.complete)
+		{
+			assert(sent);
+			expected ~= "wake";
+		}
+		assert(order == expected, toJson(order));
+	}
+	else
+		assert(probes == 0);
 
 	assert(replies.length == 1, toJson(replies));
 	assert(task.historyOperations == 0);
@@ -6279,15 +6600,28 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	auto reply = jsonParse!UndoResultMessage(replies[0]);
 	assert(reply.type == "undo_result" && reply.tid == tid && agent.calls == (revertFiles ? 1 : 0), replies[0]);
 	auto markers = claudeRewindMarkers(after);
-	if (stopTail == ClaudeStopTail.partial)
+	if (stopTail == ClaudeStopTail.partial || stopTail == ClaudeStopTail.compacted)
 	{
 		assert(after == kept && markers.length == 0);
 		assert(backup.parentTid == tid && backup.relationType == "undo-backup");
-		assert(readText(backupPath) == transcript);
+		assert(readText(backupPath) == transcript ~ (holdDead ? tail : ""));
+		if (stopTail == ClaudeStopTail.compacted && !holdDead)
+		{
+			import std.algorithm : endsWith;
+			import std.json : parseJSON;
+			import std.string : indexOf;
+			replies = null;
+			service.handleEditMessage(&captureReply, WsMessage(tid: tid, anchor: earlierId,
+				content: JSONFragment(toJson("edited"))));
+			assert(replies.length == 0, toJson(replies));
+			auto edited = readText(path);
+			assert(edited.endsWith(compact));
+			assert(parseJSON(edited[0 .. edited.indexOf('\n')])["message"]["content"].str == "edited");
+		}
 	}
 	else
 	{
-		auto completeTranscript = transcript ~ tail;
+		auto completeTranscript = waitForOwner ? transcript ~ tail : transcript;
 		assert(markers.length == 1 && markers[0].cutUuid == anchor);
 		assert(markers[0].offset == completeTranscript.length && after[0 .. markers[0].offset] == completeTranscript);
 		assert(!exists(backupPath));
@@ -6411,7 +6745,102 @@ unittest
 		auto decision = runner.admitTask(*task).decide(TaskAction.fork);
 		assert(decision.admitted, decision.refusal.isNull ? "" : decision.refusal.get.reason);
 		auto access = HistoryAccess.driverServed(agent, decision.sourceProfile, task.agentSessionId);
-		auto captured = runner.captureNativeHistorySource(tid, access, decision.destination);
+		// Moving the worktree while a fork waits invalidates the probe's grants.
+		{
+			import cydo.agent.drivers.codex.history : CodexHistoryMode;
+			import cydo.domain.storage.persistence : LoadedHistory;
+			import cydo.protocol : TaskEventEnvelope;
+			import std.file : mkdir;
+			task.history.reset(Watermark.driverServed());
+			auto generation = task.history.beginDriverLoad();
+			task.history.completeDriverLoad(generation, LoadedHistory.init, CodexHistoryMode.paginated);
+			task.history.appendLive(Data(toJson(TaskEventEnvelope(tid, 0, JSONFragment(
+				`{"type":"turn/stop","history_boundary":{"anchor":"through:first","kind":"agent_turn"}}`))).representation), null);
+			auto probe = new Promise!LaunchGitProbes;
+			auto worktreePath = runner.host_.worktreePath;
+			{
+				scope (exit) runner.host_.worktreePath = worktreePath;
+				runner.host_.worktreePath = (const TaskData*) {
+					throw new Exception("Test worktree path failed");
+				};
+				auto failureService = makeTestTaskMutationService(TaskMutationServiceHost(
+					getTask: (int id) => id in tasks,
+					probeLaunchGitMetadata: &runner.probeLaunchGitMetadata,
+					whenHistoryLoaded: (int, void delegate(), void delegate(string)) {
+						assert(false, "Failed checkout probe reached history loading");
+					},
+					admitTaskAction: (int id, TaskAction action) {
+						assert(id == tid && action == TaskAction.undo);
+						return TaskActionDecision(action, launchTid: id, inPlace: false);
+					},
+				));
+				foreach (action; [TaskAction.fork, TaskAction.undo])
+				{
+					string[] replies;
+					auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
+					if (action == TaskAction.fork)
+						failureService.forkCodexTask(ws, tid, "through:first", access);
+					else
+						failureService.undoNativeHistory(ws, tid, WsMessage(type: "undo_task",
+							tid: tid, anchor: "through:first", revert_conversation: true),
+							access, AgentDriver.codex in TaskMutationService.nativeHistoryMutations);
+					drainNextTicks();
+					assert(replies.length == 1, toJson(replies));
+					auto reply = jsonParse!ErrorMessage(replies[0]);
+					auto expected = action == TaskAction.fork ? "Fork failed: " : "Undo failed: ";
+					assert(reply.type == "error" && reply.tid == tid
+						&& reply.message == expected ~ "Test worktree path failed", replies[0]);
+					assert(task.historyOperations == 0 && opens == 0 && !exists(taskDir));
+				}
+			}
+			LaunchGitProbes delegate() job;
+			auto runProbe = runner.host_.runLaunchProbe;
+			scope (exit)
+			{
+				runner.host_.runLaunchProbe = runProbe;
+				runner.host_.worktreePath = worktreePath;
+			}
+			runner.host_.runLaunchProbe = (LaunchGitProbes delegate() run) {
+				assert(job is null);
+				job = run;
+				return probe;
+			};
+			auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+				getTask: (int id) => id in tasks,
+				probeLaunchGitMetadata: &runner.probeLaunchGitMetadata,
+				whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { ready(); },
+				nativeSessionState: (int) => NativeSessionState.dead,
+				servedHistoryMode: (int) => CodexHistoryMode.paginated,
+				admitTaskAction: (int id, TaskAction action) => runner.admitTask(tasks[id]).decide(action),
+				captureHistoryOperationLaunch: &runner.captureHistoryOperationLaunch,
+				writableSession: &runner.writableSession,
+				sessionForTask: &runner.sessionForTask,
+				captureNativeHistorySource: &runner.captureNativeHistorySource,
+				openCodexForkSourceOperation: &runner.openCodexForkSourceOperation,
+			));
+			string[] replies;
+			service.forkCodexTask(MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); }),
+				tid, "through:first", access);
+			drainNextTicks();
+			assert(job !is null && replies.length == 0 && task.historyOperations == 1);
+			auto replacement = buildPath(fixture.workspaceRoot, "replacement");
+			mkdir(replacement);
+			runner.host_.worktreePath = (const TaskData*) => replacement;
+			probe.fulfill(job());
+			drainNextTicks();
+
+			assert(replies.length == 1, toJson(replies));
+			assert(jsonParse!ErrorMessage(replies[0]).message
+				== "Fork failed: Task checkout changed while its launch was being prepared: " ~ replacement,
+				replies[0]);
+			assert(task.historyOperations == 0 && opens == 0 && !exists(taskDir));
+		}
+
+		NativeHistorySource captured;
+		runner.probeLaunchGitMetadata(tid).then((LaunchGitProbes probes) {
+			captured = runner.captureNativeHistorySource(tid, access, decision.destination, &probes.grant);
+		}, (Exception error) { assert(false, error.msg); }).ignoreResult();
+		drainNextTicksAndDueTimers();
 		assert(captured.live.isNull && !exists(taskDir) && !exists(taskTmp) && !exists(link));
 
 		string[] replies;
@@ -6714,7 +7143,7 @@ unittest
 	};
 	host.getTask = (int) => &task;
 	host.resolveTaskHistory = (int) => TaskHistoryResolution.access(access);
-	host.captureNativeHistorySource = (int, const ref HistoryAccess, HistoryOperationLaunchContext) => NativeHistorySource.init;
+	host.captureNativeHistorySource = (int, const ref HistoryAccess, HistoryOperationLaunchContext, GitMetadataSource) => NativeHistorySource.init;
 	host.whenHistoryLoaded = (int, void delegate() ready, void delegate(string)) { ready(); };
 	host.nativeSessionState = (int) => NativeSessionState.liveReady;
 	host.servedHistoryMode = (int) => ubyte(0);
@@ -6751,6 +7180,7 @@ unittest
 	request.dry_run = false;
 	request.expected_scope = original.scope_;
 	service.undoNativeHistory(socket, 1, request, access, mutation);
+	drainNextTicks();
 	assert(jsonParse!ErrorMessage(result).message == TaskMutationService.undoScopeChanged);
 	assert(pending.connection.sentMessages.length == 0);
 
@@ -6769,10 +7199,12 @@ unittest
 	request.dry_run = false;
 	request.expected_scope = stale.scope_;
 	service.undoNativeHistory(socket, 1, request, access, mutation);
+	drainNextTicks();
 	assert(jsonParse!ErrorMessage(result).message == TaskMutationService.undoScopeChanged);
 
 	request.expected_scope = fresh.scope_;
 	service.undoNativeHistory(socket, 1, request, access, mutation);
+	drainNextTicks();
 	assert(waitingForExit && task.nativeUndoState == NativeUndoState.backingUp);
 	assert(pending.connection.sentMessages.length == 0);
 	pending.confirmedExit(0);
@@ -6972,6 +7404,7 @@ unittest
 	request.dry_run = false;
 	request.expected_scope = preview.scope_;
 	service.undoNativeHistory(socket, 1, request, access, mutation);
+	drainNextTicks();
 	assert(jsonParse!ErrorMessage(result).message == TaskMutationService.undoScopeChanged);
 	assert(pending.connection.sentMessages.length == 0);
 	pending.confirmedExit(0);
@@ -7134,7 +7567,7 @@ unittest
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int) => &task,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
-		captureNativeHistorySource: (int, const ref HistoryAccess, HistoryOperationLaunchContext) => NativeHistorySource.init,
+		captureNativeHistorySource: (int, const ref HistoryAccess, HistoryOperationLaunchContext, SandboxPathMetadataGrant) => NativeHistorySource.init,
 		writableSession: (int) => test.session,
 		sessionForTask: (int) => test.session,
 		nativeSessionState: (int) => NativeSessionState.liveBusy,
@@ -7162,6 +7595,7 @@ unittest
 	request.expected_scope = preview.scope_;
 	result = null;
 	service.undoNativeHistory(socket, tid, request, access, mutation);
+	drainNextTicksAndDueTimers();
 	// A busy owner must stop before making the backup. Reaching that stop
 	// proves the preview survived confirmation and Undo was admitted.
 	assert(accepted && task.nativeUndoState == NativeUndoState.backingUp, result);
@@ -7435,10 +7869,10 @@ unittest
 		nativeSessionState: (int) => NativeSessionState.dead,
 		servedHistoryMode: (int) => ubyte(0),
 		admitTaskAction: (int, TaskAction action) => TaskActionDecision(action, launchTid: tid, sourceProfile: profile),
-		captureHistoryOperationLaunch: (int, const ref HistoryAccess, ref HistoryOperationLaunchContext, bool) {},
+		captureHistoryOperationLaunch: (int, const ref HistoryAccess, ref HistoryOperationLaunchContext, bool, GitMetadataSource) {},
 		writableSession: (int) => null,
 		sessionForTask: (int) => null,
-		captureNativeHistorySource: delegate NativeHistorySource(int, const ref HistoryAccess, HistoryOperationLaunchContext) {
+		captureNativeHistorySource: delegate NativeHistorySource(int, const ref HistoryAccess, HistoryOperationLaunchContext, GitMetadataSource) {
 			assert(0, "A cold Copilot fork must not capture the source");
 		},
 		taskCreationRefusal: (const TaskData*) => "Test child admission refusal",
@@ -7446,6 +7880,7 @@ unittest
 	string reply;
 	service.forkNativeHistory(MutationReplySocket((Data data) { reply = cast(string) data.toGC(); }),
 		tid, "before:prompt", access, AgentDriver.copilot in TaskMutationService.nativeHistoryMutations);
+	drainNextTicks();
 	assert(jsonParse!ErrorMessage(reply).message == "Fork failed: Test child admission refusal");
 }
 
@@ -7646,7 +8081,7 @@ version (unittest) private void checkAlwaysBackupNativeUndo(bool revertFailure, 
 			stops++;
 			return new Promise!void;
 		},
-		captureNativeHistorySource: (int, const ref HistoryAccess, HistoryOperationLaunchContext)
+		captureNativeHistorySource: (int, const ref HistoryAccess, HistoryOperationLaunchContext, SandboxPathMetadataGrant)
 			=> NativeHistorySource.init,
 		prepareHistoryOperationLaunch: (int, HistoryOperationLaunchContext destination) {
 			TaskSessionLaunch launch;
@@ -7891,6 +8326,7 @@ unittest
 	auto request = WsMessage(type: "undo_task", tid: f.tid, anchor: "before:turn", revert_conversation: true);
 
 	service.handleUndoTaskMsg(send, request);
+	drainNextTicks();
 	assert(jsonParse!ErrorMessage(reply).message == "Copilot child undo requires the attached source route", reply);
 	assert(reloads == 0 && f.task.history.deliveryGeneration == generation);
 
@@ -7994,4 +8430,209 @@ unittest
 		plan = TaskMutationService.opencodeFilePlan(cut, boundary);
 		assert(!plan.available && plan.refusal == "File revert is only available when undoing a message");
 	}}
+}
+
+version (unittest) private final class OpenCodeUndoHandoffFixture
+{
+	import cydo.agent.drivers.opencode.history : MessagePage;
+	import cydo.protocol : TaskEventEnvelope;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum tid = 1;
+	enum anchor = "msg_fixture_git_1";
+	TaskData task;
+	TaskMutationService service;
+	AgentSession owner;
+	JSONFragment[] records;
+	Promise!(JSONFragment[]) heldRecords;
+	string[] replies;
+	int probes, launchCaptures, sourceCaptures, backupAttempts;
+	HistoryAccess access;
+
+	this(string projectPath)
+	{
+		auto profile = NativeHistoryProfile(AgentDriver.opencode, projectPath);
+		access = HistoryAccess.driverServed(new OpencodeAgent, profile, "original");
+		task = TaskData(tid, "local", projectPath);
+		task.agentSessionId = access.sessionId;
+		task.history.reset(Watermark.none());
+		records = jsonParse!MessagePage(import("opencode/git-write.history.json")).data;
+		foreach (row; translateHistoryRecords(records))
+			task.history.appendLive(Data(toJson(TaskEventEnvelope(tid, 0,
+				JSONFragment(row.translated))).representation), row.raw);
+
+		service = makeTestTaskMutationService(TaskMutationServiceHost(
+			getTask: (int id) => id == tid ? &task : null,
+			beginHistoryOperation: (int id) {
+				assert(id == tid);
+				task.acquireHistoryOperation((int) {});
+				return () { task.releaseHistoryOperation((int) {}); };
+			},
+			sessionForTask: (int) => owner,
+			writableSession: (int) => owner,
+			nativeSessionState: (int) => owner is null ? NativeSessionState.dead : NativeSessionState.liveReady,
+			servedHistoryMode: (int) => ubyte(0),
+			admitTaskAction: (int id, TaskAction action) {
+				assert(id == tid && action == TaskAction.undo);
+				auto decision = TaskActionDecision(action, launchTid: tid, sourceProfile: profile,
+					inPlace: owner !is null);
+				decision.destination.history.profile = profile;
+				return decision;
+			},
+			whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { ready(); },
+			loadOpencodeUndoRecords: (int id, HistoryAccess resolved, AgentSession recordOwner) {
+				assert(id == tid && resolved.sessionId == access.sessionId && recordOwner is owner);
+				return heldRecords is null ? resolve(records) : heldRecords;
+			},
+			probeLaunchGitMetadata: (int) {
+				++probes;
+				return resolve(LaunchGitProbes.init);
+			},
+			captureHistoryOperationLaunch: (int, const ref HistoryAccess,
+				ref HistoryOperationLaunchContext, bool, GitMetadataSource) {
+				// Launch capture in a non-Git directory does not consult the metadata grant.
+				++launchCaptures;
+			},
+			captureNativeHistorySource: delegate NativeHistorySource(int, const ref HistoryAccess,
+				HistoryOperationLaunchContext, GitMetadataSource) {
+				++sourceCaptures;
+				throw new Exception("Unexpected native history source capture");
+			},
+			historySourceAgent: (const TaskData*) => testTaskAgent("opencode", access.agent),
+			persistence: delegate Persistence*() {
+				++backupAttempts;
+				throw new Exception("Unexpected native undo backup");
+			},
+		));
+	}
+
+	void undo(WsMessage request)
+	{
+		MutationReply reply = (Data data) { replies ~= cast(string) data.toGC(); };
+		service.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, request, access,
+			AgentDriver.opencode in TaskMutationService.nativeHistoryMutations);
+	}
+
+	WsMessage previewAndConfirm()
+	{
+		auto request = WsMessage(type: "undo_task", tid: tid, anchor: anchor,
+			dry_run: true, revert_conversation: true, correlation_id: "preview");
+		undo(request);
+		drainNextTicks();
+		assert(replies.length == 1 && task.historyOperations == 0);
+		request.expected_scope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
+		assert(request.expected_scope.length, replies[0]);
+		request.dry_run = false;
+		request.correlation_id = "confirm";
+		replies = null;
+		return request;
+	}
+
+	void assertRefused()
+	{
+		assert(replies.length == 1);
+		auto error = jsonParse!ErrorMessage(replies[0]);
+		assert(error.type == "error" && error.tid == tid && error.correlation_id == "confirm", replies[0]);
+		assert(error.message == "Task state changed while preparing undo; try again", replies[0]);
+		assert(launchCaptures == 0 && sourceCaptures == 0 && backupAttempts == 0);
+		assert(task.historyOperations == 0 && task.nativeUndoState == NativeUndoState.idle);
+	}
+}
+
+@("OpenCode native undo refuses when an owner attaches during the native record load")
+unittest
+{
+	auto scratch = TestDir("opencode-undo-owner-handoff");
+	auto fixture = new OpenCodeUndoHandoffFixture(scratch.path);
+	auto request = fixture.previewAndConfirm();
+	fixture.heldRecords = new Promise!(JSONFragment[]);
+	fixture.undo(request);
+	drainNextTicks();
+	assert(fixture.probes == 1 && fixture.replies.length == 0 && fixture.task.historyOperations == 1);
+	fixture.owner = new AlwaysBackupTestSession;
+	fixture.heldRecords.fulfill(fixture.records);
+	drainNextTicks();
+	fixture.assertRefused();
+}
+
+@("Native undo refuses before launch capture when history loading changes in-place admission")
+unittest
+{
+	import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest;
+	import cydo.protocol : TaskEventEnvelope;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum tid = 1;
+	auto scratch = TestDir("non-git-undo-backup-handoff");
+	auto task = TaskData(tid, "local", scratch.path);
+	task.agentSessionId = "thread";
+	auto profile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+	auto access = HistoryAccess.driverServed(new CodexAgent, profile, task.agentSessionId);
+	task.history.reset(Watermark.none());
+	foreach (event; [
+		`{"type":"item/started","item_type":"user_message","history_boundary":{"anchor":"before:t1","kind":"user"}}`,
+		`{"type":"turn/stop","history_boundary":{"anchor":"through:t1","kind":"agent_turn"}}`,
+	])
+		task.history.appendLive(Data(toJson(TaskEventEnvelope(tid, 0, JSONFragment(event))).representation), null);
+
+	void delegate(int) confirmedExit;
+	auto owner = makeUnattachedCodexSessionForTest!CodexSession(tid, SessionConfig.init, confirmedExit);
+	void delegate() completeHistory;
+	bool holdHistory;
+	int probes, launchCaptures;
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: (int id) => id == tid ? &task : null,
+		beginHistoryOperation: (int id) {
+			assert(id == tid);
+			task.acquireHistoryOperation((int) {});
+			return () { task.releaseHistoryOperation((int) {}); };
+		},
+		sessionForTask: (int) => owner,
+		writableSession: (int) => owner,
+		nativeSessionState: (int) => owner is null ? NativeSessionState.dead : NativeSessionState.liveReady,
+		servedHistoryMode: (int) => ubyte(0),
+		admitTaskAction: (int id, TaskAction action) {
+			assert(id == tid && action == TaskAction.undo);
+			return TaskActionDecision(action, launchTid: tid, sourceProfile: profile, inPlace: owner !is null);
+		},
+		whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) {
+			if (holdHistory)
+				completeHistory = ready;
+			else
+				ready();
+		},
+		probeLaunchGitMetadata: (int) {
+			++probes;
+			return resolve(LaunchGitProbes.init);
+		},
+		captureHistoryOperationLaunch: (int, const ref HistoryAccess,
+			ref HistoryOperationLaunchContext, bool, GitMetadataSource) {
+			// Non-Git capture does not consult the metadata grant.
+			++launchCaptures;
+			throw new Exception("Unexpected undo launch capture");
+		},
+	));
+
+	string[] replies;
+	MutationReply reply = (Data data) { replies ~= cast(string) data.toGC(); };
+	auto mutation = AgentDriver.codex in TaskMutationService.nativeHistoryMutations;
+	auto request = WsMessage(type: "undo_task", tid: tid, anchor: "before:t1", dry_run: true,
+		revert_conversation: true, correlation_id: "preview");
+	service.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, request, access, mutation);
+	assert(replies.length == 1 && task.historyOperations == 0);
+	request.expected_scope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
+	assert(request.expected_scope.length, replies[0]);
+
+	holdHistory = true;
+	request.dry_run = false;
+	request.correlation_id = "confirm";
+	replies = null;
+	service.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, request, access, mutation);
+	assert(completeHistory !is null && probes == 0);
+	assert(replies.length == 0 && task.historyOperations == 1);
+	owner = null;
+	completeHistory();
+	assert(replies.length == 1);
+	assert(jsonParse!ErrorMessage(replies[0]).message == "Task state changed while preparing undo; try again", replies[0]);
+	assert(probes == 0 && launchCaptures == 0 && task.historyOperations == 0);
 }
