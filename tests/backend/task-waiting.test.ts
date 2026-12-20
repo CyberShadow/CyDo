@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
-import { harnessTest } from "../lib/harness";
+import { harnessTest, waitForTurnAfterSystemMessage } from "../lib/harness";
 import { currentMessageList } from "../lib/rendered-fixtures";
 
 const waitingRow = '[data-testid="task-waiting"]';
@@ -54,6 +54,8 @@ harnessTest(
     const qid = (await question.textContent())?.match(/Question (\d+)/)?.[1];
     assert.ok(qid);
 
+    // The restored question and its reply anchor the parent's recovery turn.
+    await waitForTurnAfterSystemMessage(client, parent, "Question from task");
     client.sendMessage(parent, `call answer ${qid} restart-reply`);
     await client.waitFor(
       "restored question is answered and child completes",

@@ -92,6 +92,25 @@ export async function expectSealedPromptReturn(
   return returned;
 }
 
+/** Wait until the turn fed by the unique matching system message has replied and ended. */
+export function waitForTurnAfterSystemMessage(
+  client: HarnessClient,
+  tid: number,
+  text: string,
+) {
+  return client.waitForTurnIdle(tid, (task) => {
+    const matches = client.systemMessages(task, text);
+    assert.ok(
+      matches.length <= 1,
+      `expected one "${text}" system message in task ${tid}, found ${matches.length}`,
+    );
+    if (matches.length === 0) return false;
+    return task.messages
+      .slice(task.messages.indexOf(matches[0]!) + 1)
+      .some((message) => message.type === "assistant");
+  });
+}
+
 export function commandResults(
   client: HarnessClient,
   tid: number,

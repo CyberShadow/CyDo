@@ -37,7 +37,7 @@ import {
   originalGeminiPrompt,
   readGeminiRequests,
 } from "../lib/gemini-capture";
-import { harnessTest } from "../lib/harness";
+import { harnessTest, waitForTurnAfterSystemMessage } from "../lib/harness";
 import {
   assistantText,
   currentMessageList,
@@ -313,7 +313,7 @@ function waitForReplyAfter(
   });
 }
 
-function hasResultField(item: unknown, field: string, value: string) {
+function hasResultField(item: unknown, field: string, value: string | number) {
   return (
     typeof item === "object" &&
     item !== null &&
@@ -443,6 +443,8 @@ harnessTest(
     await expect(
       assistantText(taskView(client, tid), "mcp-ready"),
     ).toBeVisible();
+    // The mcp-ready reply anchors the turn that must finish before restart.
+    await client.waitForTurnIdle(tid);
     const beforeRestart = backend.pid;
     await restart(client, backend, tid);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
@@ -471,6 +473,7 @@ harnessTest(
         .locator("[data-testid='tool-result']")
         .getByText("sub-task-done", { exact: true }),
     ).toBeVisible();
+    assert.equal(client.systemMessages(tid, "Restart nudge").length, 0);
   },
 );
 
@@ -509,6 +512,9 @@ harnessTest(
         .getByText("restart-interrupted-question", { exact: true })
         .last(),
     ).toBeVisible();
+    // The question arrived in the parent's Task result. Let that turn finish
+    // so the parent restores alive and runs only the restored question turn.
+    await client.waitForTurnIdle(parent);
     const beforeRestart = backend.pid;
     await restart(client, backend, parent, child);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
@@ -519,6 +525,14 @@ harnessTest(
     // master resume.spec.ts:466
     // strengthen: S3 master resume.spec.ts:466
     view = await follow(view.locator('.sidebar-item[data-tid="1"]'), parent);
+
+    // The restored question and its reply anchor the recovery turn.
+    await waitForTurnAfterSystemMessage(client, parent, "Question from task");
+    assert.equal(
+      client.systemMessages(parent, "Restart nudge").length,
+      0,
+      "parent must restore alive, without a nudge",
+    );
 
     const start = client.frames.length;
     client.sendMessage(parent, `call ask ${child} restart-follow-up`);
@@ -547,6 +561,15 @@ harnessTest(
     // master resume.spec.ts:477
     // strengthen: S3 master resume.spec.ts:477
     view = await follow(view.locator('.sidebar-item[data-tid="1"]'), parent);
+    // The Answer result anchors the parent's turn with the child's outcome.
+    await client.waitFor("parent receives the child's successful outcome", () =>
+      client.toolBlocks(parent, "cydo:Answer").some((block) =>
+        getCydoTaskResultItems(block.result)?.some((item) =>
+          hasResultField(item, "status", "success") &&
+          hasResultField(item, "tid", child),
+        ),
+      ),
+    );
     await client.waitForTurnIdle(parent);
 
     const updateStart = client.frames.length;
