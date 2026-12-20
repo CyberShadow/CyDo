@@ -324,6 +324,8 @@ struct ProjectDiscoveryConfig
 	@Optional string recurse_when;
 }
 
+enum configWorkspaceName = "cydo-config";
+
 struct WorkspaceConfig
 {
 	string name;
@@ -403,6 +405,7 @@ struct UiConfig
 	@Optional CustomStylesheet custom_css;
 	@Optional PerformanceUiConfig performance;
 	@Optional HistoryUiConfig history;
+	@Optional bool agentic_config;
 }
 
 struct AuthConfig

@@ -202,6 +202,13 @@ function publishServerStatus(initialEvents: number) {
       dev_mode: false,
       build_id: "",
       ui: {
+        agentic_config: {
+          enabled: false,
+          config_path: "/config/config.yaml",
+          workspace: "",
+          project_path: "",
+          files: [],
+        },
         performance: {
           rendered_tasks: {
             target: 4,
@@ -432,6 +439,13 @@ describe("task event batches", () => {
           dev_mode: false,
           build_id: "",
           ui: {
+            agentic_config: {
+              enabled: false,
+              config_path: "/config/config.yaml",
+              workspace: "",
+              project_path: "",
+              files: [],
+            },
             performance: {
               rendered_tasks: {
                 target: 4,

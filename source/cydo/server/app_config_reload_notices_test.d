@@ -302,6 +302,70 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 	assertReload(fullConfig ~ "ui: { sidebar: { sort: activity } }\n", []);
 }
 
+@("Config reload broadcasts the addition and removal of the config workspace")
+unittest
+{
+	import cydo.protocol : ServerStatusMessage, WorkspacesListMessage;
+	import cydo.workflow.discovery.service : WorkspaceDiscoveryJob, WorkspaceDiscoveryOutcome;
+	import std.algorithm : find, map;
+	import std.array : array;
+
+	auto scratch = TestDir("agentic-config-reload");
+	auto home = ScopedEnv(["HOME": scratch.sub("home")]);
+	auto configDir = scratch.sub("config");
+	auto configFile = configPath(configDir);
+	auto definitions = buildPath(scratch.path, "task-types.yaml");
+	write(definitions, "task_types: {}\n");
+	mkdirRecurse(buildPath(scratch.path, "prompts"));
+	write(buildPath(scratch.path, "prompts", "blank.md"), "{{ task_description }}\n");
+	enum baseConfig = "workspaces: {}\ndefault_agent: claude\n";
+	write(configFile, baseConfig ~ "ui: {agentic_config: false}\n");
+
+	auto app = setupProjectConfigReloadTest(configDir, scratch.path, definitions);
+	scope (exit) app.configWatcher.stop();
+	// Complete scans in-process so the test observes the reload broadcast
+	// without launching the discovery subprocess.
+	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: paths => resolve(),
+		snapshotTasks: &app.snapshotDiscoveryTasks,
+		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
+		broadcastScanStatus: (bool) {},
+		broadcastWorkspaces: (WorkspaceInfo[]) {},
+		workspacesDiscovered: () {},
+		reportDiscoveryFailures: (string[string]) {},
+		reportImportFailures: (ImportFailure[]) {},
+	), null, (WorkspaceDiscoveryJob[] jobs) =>
+		resolve(jobs.map!(job => WorkspaceDiscoveryOutcome(job.workspace, true)).array));
+	auto socket = new TestWebSocket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	registerTestWebSocket(app, socket);
+
+	void checkReload(string flag, bool enabled)
+	{
+		socket.sent = null;
+		write(configFile, baseConfig ~ "ui: {agentic_config: " ~ flag ~ "}\n");
+		reloadConfigAndWaitForCommit(app);
+
+		auto workspaceFrames = socket.sent.find!(frame =>
+			jsonParse!TestPublicationProbe(frame).type == "workspaces_list");
+		assert(workspaceFrames.length, "Reload should broadcast workspaces");
+		auto workspaces = jsonParse!WorkspacesListMessage(workspaceFrames[0]).workspaces;
+		assert(workspaces.canFind!(workspace => workspace.name == "local"));
+		assert(workspaces.canFind!(workspace => workspace.name == "cydo-config") == enabled);
+
+		auto statusFrames = socket.sent.find!(frame =>
+			jsonParse!TestPublicationProbe(frame).type == "server_status");
+		assert(statusFrames.length, "Reload should broadcast server status");
+		auto status = jsonParse!ServerStatusMessage(statusFrames[0]).ui.agentic_config;
+		assert(status.enabled == enabled);
+		assert(status.config_path == configFile);
+		drainNextTicks();
+	}
+
+	checkReload("true", true);
+	checkReload("false", false);
+}
+
 unittest // Config reload publishes agent changes only after validation.
 {
 	import std.array : replace;

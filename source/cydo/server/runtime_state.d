@@ -204,9 +204,9 @@ final class RuntimeState
 	{
 		return buildServerStatus(
 			host.authEnabled(),
-			config.dev_mode,
 			host.webDistDir(),
-			config.ui,
+			configDir,
+			config,
 			heicConverter.status,
 		);
 	}

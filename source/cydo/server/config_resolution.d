@@ -1,6 +1,7 @@
 module cydo.server.config_resolution;
 
 import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireDriverSupport, requireFeature;
+import cydo.foundation.platform.path : bestEffortProjectPathIdentity;
 
 import cydo.protocol : PoolStrategy;
 
@@ -32,7 +33,8 @@ import cydo.domain.usage.plan_usage : driverSupportsPlanUsage;
 import cydo.domain.agents.pool_selection : PoolAllocator;
 import cydo.domain.task_types.definition : PromptTemplate, parsePromptTemplateText;
 import cydo.domain.tasks.model : defaultTaskDirTemplate;
-import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, SandboxConfig, configPath, effectiveDriver, loadConfig;
+import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ProjectDiscoveryConfig, SandboxConfig,
+	WorkspaceConfig, configPath, configWorkspaceName, effectiveDriver, loadConfig;
 import cydo.runtime.launch.sandbox_resolver : validateSandboxIsolation;
 import cydo.runtime.launch.types : TaskIsolationOverrides;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
@@ -268,10 +270,91 @@ CydoConfig loadRuntimeConfig(string configDir, scope void delegate(string) onCus
 {
 	auto config = loadConfig(configDir, onCustomCssPath);
 	try
+	{
+		// With the flag off, a user workspace with this name can still offer
+		// entry points scoped to it.
+		if (config.ui.agentic_config)
+		{
+			enforce(!config.workspaces.canFind!(workspace => workspace.name == configWorkspaceName),
+				"workspaces." ~ configWorkspaceName ~ " is reserved when ui.agentic_config is enabled");
+			config.workspaces ~= WorkspaceConfig(
+				name: configWorkspaceName,
+				root: bestEffortProjectPathIdentity(configDir),
+				project_discovery: ProjectDiscoveryConfig("{{ depth == 0 }}", "{{ false }}"),
+			);
+		}
 		resolveConfig(config, platform);
+	}
 	catch (Exception e)
 		throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
 	return config;
+}
+
+@("Agentic config discovers only the canonical config directory")
+unittest
+{
+	import cydo.foundation.platform.fs : realPath;
+	import cydo.workflow.discovery.scanner : discoverProjects;
+	import std.algorithm : filter;
+	import std.array : array;
+	import std.file : symlink, write;
+
+	auto scratch = TestDir("agentic-config-discovery");
+	auto home = ScopedEnv(["HOME": scratch.sub("home")]);
+	auto dir = scratch.sub("config");
+	scratch.sub("config/child/nested");
+	auto link = buildPath(scratch.path, "config-link");
+	symlink(dir, link);
+	auto path = configPath(dir);
+	auto expectedRoot = realPath(dir);
+
+	write(path, "workspaces: {}\n");
+	auto disabled = loadRuntimeConfig(dir);
+	assert(!disabled.ui.agentic_config);
+	assert(!disabled.workspaces.canFind!(workspace => workspace.name == "cydo-config"));
+
+	write(path, "workspaces: {}\nui: {agentic_config: true}\n");
+	foreach (configDir; [dir, link])
+	{
+		auto enabled = loadRuntimeConfig(configDir);
+		auto workspaces = enabled.workspaces.filter!(workspace => workspace.name == "cydo-config").array;
+		assert(workspaces.length == 1);
+		auto workspace = workspaces[0];
+		assert(workspace.root == expectedRoot);
+		auto projects = discoverProjects(workspace.root, workspace.name, workspace.exclude,
+			workspace.project_discovery);
+		assert(projects.length == 1);
+		assert(projects[0].path == expectedRoot);
+	}
+}
+
+@("Agentic config reserves its workspace name only while enabled")
+unittest
+{
+	import cydo.foundation.platform.fs : realPath;
+	import cydo.foundation.json : toJson;
+	import std.exception : collectException;
+	import std.file : write;
+
+	auto scratch = TestDir("agentic-config-clash");
+	auto home = ScopedEnv(["HOME": scratch.sub("home")]);
+	auto dir = scratch.sub("config");
+	auto workspaceRoot = scratch.sub("workspace");
+	auto path = configPath(dir);
+	auto yaml = "workspaces: {cydo-config: {root: " ~ toJson(workspaceRoot) ~ "}}\n";
+
+	write(path, yaml ~ "ui: {agentic_config: false}\n");
+	auto disabled = loadRuntimeConfig(dir);
+	assert(disabled.workspaces.length == 1);
+	assert(disabled.workspaces[0].name == "cydo-config");
+	assert(disabled.workspaces[0].root == realPath(workspaceRoot));
+
+	write(path, yaml ~ "ui: {agentic_config: true}\n");
+	auto error = collectException!ConfigFileException(loadRuntimeConfig(dir));
+	assert(error !is null);
+	assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
+	assert(error.msg.canFind("workspaces.cydo-config") && error.msg.canFind("ui.agentic_config"),
+		error.msg);
 }
 
 unittest

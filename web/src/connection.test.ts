@@ -130,6 +130,13 @@ const matchingServerStatus = {
   dev_mode: false,
   auth_enabled: false,
   ui: {
+    agentic_config: {
+      enabled: false,
+      config_path: "/config/config.yaml",
+      workspace: "",
+      project_path: "",
+      files: [],
+    },
     performance: {
       rendered_tasks: {
         target: 4,

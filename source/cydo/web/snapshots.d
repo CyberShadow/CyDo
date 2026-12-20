@@ -1,6 +1,6 @@
 module cydo.web.snapshots;
 
-import std.algorithm : sort;
+import std.algorithm : find, sort;
 import std.conv : to;
 import std.exception : enforce;
 import std.file : exists, readText;
@@ -18,11 +18,11 @@ import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byNam
 	resolveModelClass, isInteractive;
 
 import cydo.protocol : ConditionWaitView, TaskResourceKind, DraftImageList, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage, AgentInfoEntry, AgentsListMessage, Notice, NoticesListMessage, ProjectTaskTypesListMessage, TaskListEntry, TaskTypesListMessage, TasksListMessage, ImportUnavailableReason, TaskInputState, TaskStatus;
-import cydo.runtime.config : CydoConfig, UiConfig;
+import cydo.runtime.config : CydoConfig, configPath, configWorkspaceName;
 import cydo.agent.session : InputState;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
 import cydo.protocol.fingerprint : serverProtocolFingerprint;
-import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, TaskCapabilities, serverPathPrefix;
+import cydo.protocol : HeicConversionStatus, ServerAgenticConfigUi, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, TaskCapabilities, serverPathPrefix;
 
 TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 	bool canKill, string effectiveCwd, Agent agent, string usageAgent, bool nonOfferBrowseOnly, long draftImagesSeq, TaskCapabilities capabilities, string imageInputUnavailable,
@@ -335,14 +335,22 @@ string readBuildId(string webDistDir)
 	return m[1].idup;
 }
 
-string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiConfig ui,
+string buildServerStatus(bool authEnabled, string webDistDir, string configDir, const ref CydoConfig config,
 	HeicConversionStatus heicConversion)
 {
+	const ui = config.ui;
 	const renderedTasks = ui.performance.rendered_tasks;
+	auto agenticConfig = ServerAgenticConfigUi(config_path: configPath(configDir), workspace: "", project_path: "");
+	if (ui.agentic_config)
+	{
+		auto workspace = config.workspaces.find!(candidate => candidate.name == configWorkspaceName);
+		agenticConfig = ServerAgenticConfigUi(true, agenticConfig.config_path,
+			configWorkspaceName, workspace[0].root, ["config.yaml", "task-types.yaml"]);
+	}
 	return toJson(ServerStatusMessage(
 		"server_status",
 		authEnabled,
-		devMode,
+		config.dev_mode,
 		readBuildId(webDistDir),
 		serverProtocolFingerprint(),
 		ServerUi(ServerUsageUi(ui.usage.coloring, ui.usage.remaining),
@@ -350,7 +358,8 @@ string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiCo
 			ServerHistoryUi(ui.history.initial_events),
 			ServerPerformanceUi(ServerRenderedTasksUi(renderedTasks.target,
 				renderedTasks.unrenderAfter().total!"hnsecs" / 10_000.0,
-				renderedTasks.idleDelay().total!"hnsecs" / 10_000.0))),
+				renderedTasks.idleDelay().total!"hnsecs" / 10_000.0)),
+			agenticConfig),
 		heicConversion,
 		ui.custom_css.contents,
 	));
@@ -378,6 +387,7 @@ unittest
 		SidebarProbe sidebar;
 		ServerHistoryUi history;
 		ServerPerformanceUi performance;
+		ServerAgenticConfigUi agentic_config;
 	}
 	@JSONPartial struct StatusProbe
 	{
@@ -392,7 +402,8 @@ unittest
 
 	auto scratch = TestDir("ws");
 	auto dist = scratch.path ~ "/";
-	auto status = buildServerStatus(false, false, dist, UiConfig.init,
+	CydoConfig config;
+	auto status = buildServerStatus(false, dist, scratch.path, config,
 		HeicConversionStatus(false, "not configured")).jsonParse!StatusProbe;
 	assert(status.protocol_fingerprint == serverProtocolFingerprint());
 	assert(status.ui.usage == UsageProbe("pace", false));
@@ -405,14 +416,14 @@ unittest
 	assert(status.custom_css is null);
 
 	write(dist ~ "index.html", `<script src="/_/assets/index-fixture.js"></script>`);
-	UiConfig ui;
+	auto ui = &config.ui;
 	auto renderedTasks = &ui.performance.rendered_tasks;
 	renderedTasks.target = 1;
 	renderedTasks.unrender_after = typeof(renderedTasks.unrender_after)(125.msecs);
 	renderedTasks.idle_delay = typeof(renderedTasks.idle_delay)(75.msecs);
 	ui.custom_css.path = "/private/custom.css";
 	ui.custom_css.contents = "body { color: red; }";
-	auto wireStatus = buildServerStatus(false, false, dist, ui,
+	auto wireStatus = buildServerStatus(false, dist, scratch.path, config,
 		HeicConversionStatus(true));
 	status = wireStatus.jsonParse!StatusProbe;
 	assert(!wireStatus.canFind(ui.custom_css.path), wireStatus);
@@ -422,6 +433,40 @@ unittest
 	assert(status.ui.performance.rendered_tasks.unrender_after_ms == 125);
 	assert(status.ui.performance.rendered_tasks.idle_delay_ms == 75);
 	assert(readBuildId(dist) == "fixture");
+}
+
+@("Server status describes the config workspace only while enabled")
+unittest
+{
+	import cydo.foundation.testing : TestDir;
+	import cydo.runtime.config : WorkspaceConfig;
+	import std.json : parseJSON;
+
+	auto scratch = TestDir("agentic-config-status");
+	auto configDir = scratch.sub("config");
+	auto projectPath = scratch.sub("canonical-config");
+	auto dist = scratch.path ~ "/";
+	CydoConfig config;
+
+	auto disabled = parseJSON(buildServerStatus(false, dist, configDir, config,
+		HeicConversionStatus.init))["ui"]["agentic_config"];
+	assert(!disabled["enabled"].boolean);
+	assert(disabled["config_path"].str == configPath(configDir));
+	assert(disabled["workspace"].str == "");
+	assert(disabled["project_path"].str == "");
+	assert(disabled["files"].array.length == 0);
+
+	config.ui.agentic_config = true;
+	config.workspaces = [WorkspaceConfig(name: "cydo-config", root: projectPath)];
+	auto enabled = parseJSON(buildServerStatus(false, dist, configDir, config,
+		HeicConversionStatus.init))["ui"]["agentic_config"];
+	assert(enabled["enabled"].boolean);
+	assert(enabled["config_path"].str == configPath(configDir));
+	assert(enabled["workspace"].str == "cydo-config");
+	assert(enabled["project_path"].str == projectPath);
+	assert(enabled["files"].array.length == 2);
+	assert(enabled["files"][0].str == "config.yaml");
+	assert(enabled["files"][1].str == "task-types.yaml");
 }
 
 string buildNoticesList(Notice[string] activeNotices)

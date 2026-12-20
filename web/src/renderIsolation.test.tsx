@@ -306,6 +306,13 @@ function publishServerStatus(
     dev_mode: devMode,
     build_id: "",
     ui: {
+      agentic_config: {
+        enabled: false,
+        config_path: "/config/config.yaml",
+        workspace: "",
+        project_path: "",
+        files: [],
+      },
       performance: {
         rendered_tasks: {
           target: 4,

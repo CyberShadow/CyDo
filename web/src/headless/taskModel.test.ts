@@ -567,6 +567,13 @@ it("learns dev mode from server status", () => {
     build_id: "test",
     protocol_fingerprint: PROTOCOL_FINGERPRINT,
     ui: {
+      agentic_config: {
+        enabled: false,
+        config_path: "/config/config.yaml",
+        workspace: "",
+        project_path: "",
+        files: [],
+      },
       performance: {
         rendered_tasks: {
           target: 4,
@@ -588,6 +595,13 @@ it("learns dev mode from server status", () => {
     build_id: "test",
     protocol_fingerprint: PROTOCOL_FINGERPRINT,
     ui: {
+      agentic_config: {
+        enabled: false,
+        config_path: "/config/config.yaml",
+        workspace: "",
+        project_path: "",
+        files: [],
+      },
       performance: {
         rendered_tasks: {
           target: 4,

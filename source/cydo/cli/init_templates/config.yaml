@@ -1204,6 +1204,20 @@ workspaces: {}
 ## Default: SYSTEM.
 # system_keyword: SYSTEM
 
+## ui.agentic_config
+## Purpose: Enables Settings to view and change CyDo's configuration.
+## Type: Boolean. Default: false.
+## Adds the cydo-config workspace at the configuration directory. Enable
+## this only for agents you trust with live write access to sandbox policy.
+## Disabling it leaves configure tasks browse-only when their workspace is
+## removed. The global task_dir still applies, with the default placing
+## task directories under .cydo/tasks in the configuration directory.
+## Files linked into /nix/store by home-manager are readable when the task
+## sandbox exposes the target. Add a read-only sandbox path for the target
+## if it is hidden.
+# ui:
+#   agentic_config: false
+
 ## ui.usage
 ## Purpose: Controls how the account usage bars appear. Changes apply to
 ##   open pages when CyDo reloads the config.
@@ -1326,6 +1340,7 @@ workspaces: {}
 # log_level: info
 # system_keyword: SYSTEM
 # ui:
+#   agentic_config: false
 #   custom_css: ~/.config/cydo/custom.css
 #   performance:
 #     rendered_tasks:
