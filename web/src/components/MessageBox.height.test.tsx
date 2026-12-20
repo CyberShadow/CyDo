@@ -403,8 +403,7 @@ it.each(["content", "viewport"] as const)(
     const content = viewport.querySelector(".message-list-inner")!;
     const observer = TestResizeObserver.instance;
     expect(reportScroll).toHaveBeenLastCalledWith(false);
-    expect(observer.observed.has(viewport)).toBe(true);
-    expect(observer.observed.has(content)).toBe(true);
+    expect(observer.observed).toEqual(new Set([viewport, content]));
 
     viewport.scrollTop = -100;
     await actStep(() => {
@@ -459,7 +458,7 @@ it("leaves a click-expanded turn result without an inline size at an observed li
     root,
   );
 
-  const list = root.querySelector(".message-list-inner")!;
+  const list = root.querySelector(".message-list")!;
   expect(TestResizeObserver.instance.observed.has(list)).toBe(true);
   await TestResizeObserver.instance.deliver(resize(list, wide));
   expect(
@@ -533,6 +532,7 @@ it.each([
         <MessageList
           taskTid={1}
           taskUuid={`cold-${kind}`}
+          onScrollStateChange={vi.fn()}
           containerRef={createRef()}
           messages={[message("short", "one line"), message("wrapped", wrapped)]}
           replacementEvents={new Map()}
@@ -544,7 +544,7 @@ it.each([
     root,
   );
 
-  const list = root.querySelector(".message-list-inner")!;
+  const list = root.querySelector(".message-list")!;
   function hint(id: string) {
     const row = root.querySelector<HTMLElement>(`#msg-${id} .message`)!;
     const hint = row.style.containIntrinsicSize;
@@ -553,7 +553,12 @@ it.each([
   }
 
   await TestResizeObserver.instance.deliver(resize(list, wide));
-  const wideGrowth = hint("wrapped") - hint("short");
+  const wideHints = [hint("short"), hint("wrapped")];
+  const wideGrowth = wideHints[1]! - wideHints[0]!;
+  const content = list.querySelector(".message-list-inner")!;
+  expect(TestResizeObserver.instance.observed.has(content)).toBe(true);
+  await TestResizeObserver.instance.deliver(resize(content, narrow));
+  expect([hint("short"), hint("wrapped")]).toEqual(wideHints);
   await TestResizeObserver.instance.deliver(resize(list, narrow));
   const narrowGrowth = hint("wrapped") - hint("short");
 
@@ -596,7 +601,7 @@ it("gives standalone stderr the same cold hint for the same printed text", async
     root,
   );
 
-  const list = root.querySelector(".message-list-inner")!;
+  const list = root.querySelector(".message-list")!;
   await TestResizeObserver.instance.deliver(resize(list, 368));
   const rows = [...root.querySelectorAll<HTMLElement>(".stderr-message")];
   expect(rows.map((row) => row.querySelector("pre")?.textContent)).toEqual([

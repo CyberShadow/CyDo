@@ -116,11 +116,15 @@ function sharedObserver(): ResizeObserver {
   }));
 }
 
+// Observe the viewport, whose size is independent of the transcript rows.
+// Width updates can resize the content through intrinsic-size hints during
+// delivery. ResizeObserver can deliver that resize in the same cycle because
+// the content is deeper than the viewport that triggered the update.
 export function useListWidth(
   ref: RefObject<HTMLDivElement>,
-  scroll?: { viewportRef: RefObject<HTMLDivElement>; onResize: () => void },
+  scroll?: { contentRef: RefObject<HTMLDivElement>; onResize: () => void },
 ) {
-  const viewportRef = scroll?.viewportRef;
+  const contentRef = scroll?.contentRef;
   const onResize = scroll?.onResize;
   const [width, setWidth] = useState(0);
   const list = useMemo<ObservedList>(
@@ -132,22 +136,22 @@ export function useListWidth(
     lists.set(element, list);
     const resizeObserver = sharedObserver();
     resizeObserver.observe(element);
-    const viewport = viewportRef?.current;
-    if (viewport && onResize) {
+    const content = contentRef?.current;
+    if (content && onResize) {
       listResizeCallbacks.set(element, onResize);
-      listResizeCallbacks.set(viewport, onResize);
-      resizeObserver.observe(viewport);
+      listResizeCallbacks.set(content, onResize);
+      resizeObserver.observe(content);
     }
     return () => {
       resizeObserver.unobserve(element);
       lists.delete(element);
-      if (viewport) {
-        resizeObserver.unobserve(viewport);
+      if (content) {
+        resizeObserver.unobserve(content);
         listResizeCallbacks.delete(element);
-        listResizeCallbacks.delete(viewport);
+        listResizeCallbacks.delete(content);
       }
     };
-  }, [ref, list, viewportRef, onResize]);
+  }, [ref, list, contentRef, onResize]);
   return { list, width };
 }
 

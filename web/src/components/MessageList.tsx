@@ -1394,9 +1394,9 @@ export function MessageList({
     reportScroll.current?.(up);
   }, [containerRef]);
   const { list, width } = useListWidth(
-    innerRef,
+    containerRef,
     onScrollStateChange && {
-      viewportRef: containerRef,
+      contentRef: innerRef,
       onResize: sampleScroll,
     },
   );
