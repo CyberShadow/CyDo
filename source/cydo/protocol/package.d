@@ -301,11 +301,11 @@ struct TaskPromptsMessage
 
 /// Convert a JSONExtras map to a JSONFragment wrapping it as a JSON object.
 /// Returns JSONFragment.init (null) if the extras map is empty.
-JSONFragment extrasToFragment(JSONExtras extras)
+Fragment extrasToFragment(Fragment = JSONFragment)(JSONExtras extras)
 {
 	if (extras._data is null || extras._data.length == 0)
-		return JSONFragment.init;
-	return JSONFragment(toJson(extras._data));
+		return Fragment.init;
+	return Fragment(toJson(extras._data));
 }
 
 // ── Agnostic protocol struct definitions ───────────────────────────────────

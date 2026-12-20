@@ -19,6 +19,8 @@ private struct OwnedJsonTypes
 
 	alias Fragment = JSONFragmentOf!(const char);
 	alias Extras = JSONExtrasOf!(const char);
+	alias OwnedFragment = JSONFragmentOf!(immutable char);
+	alias OwnedExtras = JSONExtrasOf!(immutable char);
 	alias Parser = AeJsonParser!(const char);
 	alias View = AeJsonSlice!(const char);
 	alias Reader = AeJsonSliceReader!(const char);
@@ -26,7 +28,47 @@ private struct OwnedJsonTypes
 
 alias JSONFragment = OwnedJsonTypes.Fragment;
 alias JSONExtras = OwnedJsonTypes.Extras;
+alias OwnedJSONFragment = OwnedJsonTypes.OwnedFragment;
+alias OwnedJSONExtras = OwnedJsonTypes.OwnedExtras;
+
+/// Whether the type can structurally rule out retained borrowed character slices.
+enum isOwnedJson(T) = ownedJsonImpl!T;
+
+private template ownedJsonImpl(T, Seen...)
+{
+	import std.meta : allSatisfy, staticIndexOf;
+	import std.traits : OriginalType, Unqual, isBasicType, isSomeChar;
+	import std.typecons : Nullable;
+
+	alias U = Unqual!T;
+	static if (is(U == Nullable!Element, Element))
+		enum ownedJsonImpl = ownedJsonImpl!(Element, Seen);
+	else static if (is(U Element == Element[]) || is(U Element == Element[N], size_t N))
+		enum ownedJsonImpl = isSomeChar!Element ? is(Element == immutable) : ownedJsonImpl!(Element, Seen);
+	else static if (is(U Value == Value[Key], Key))
+		enum ownedJsonImpl = ownedJsonImpl!(Key, Seen) && ownedJsonImpl!(Value, Seen);
+	else static if (is(U == struct))
+	{
+		static if (staticIndexOf!(U, Seen) >= 0)
+			enum ownedJsonImpl = true;
+		else
+		{
+			enum fieldIsOwned(Field) = ownedJsonImpl!(Field, Seen, U);
+			enum ownedJsonImpl = allSatisfy!(fieldIsOwned, typeof(U.tupleof));
+		}
+	}
+	else static if (is(U == enum))
+		enum ownedJsonImpl = ownedJsonImpl!(OriginalType!U, Seen);
+	else
+		enum ownedJsonImpl = isBasicType!U;
+}
 alias JsonParser = OwnedJsonTypes.Parser;
+
+/// Copy raw JSON at a storage boundary.
+OwnedJSONFragment ownJson(JSONFragment fragment)
+{
+	return OwnedJSONFragment(fragment.json.idup);
+}
 
 /// Single-pass reader over const input. Walked objects require a matching
 /// closer. Iteration scans keys for termination, and key getters validate
@@ -171,4 +213,68 @@ unittest
 	auto lazyView = jsonView(escapedDoc);
 	assert(lazyView["a"].type == JsonKind.string);
 	assert(GC.stats().allocatedInCurrentThread == beforeAlloc);
+}
+
+@("Explicitly owned JSON copies at const ingress and preserves raw JSON")
+unittest
+{
+	import core.memory : GC;
+	import std.typecons : Nullable;
+	import ae.utils.serialization.serialization : deserializer;
+
+	struct OwnedPayload
+	{
+		string label;
+		OwnedJSONFragment raw;
+		OwnedJSONExtras extras;
+	}
+
+	class Reference {}
+	struct NestedBorrowed { Nullable!(JSONFragment[2])[] fragments; }
+	struct NestedOwned { Nullable!(OwnedJSONFragment[2])[] fragments; }
+	struct RecursiveOwned { RecursiveOwned[] children; string label; }
+	struct RecursiveBorrowed { RecursiveBorrowed[] children; JSONFragment raw; }
+	static assert(isOwnedJson!OwnedPayload && isOwnedJson!NestedOwned);
+	static assert(isOwnedJson!RecursiveOwned && !isOwnedJson!RecursiveBorrowed);
+	static assert(isOwnedJson!(OwnedJSONFragment[string]));
+	static assert(!isOwnedJson!NestedBorrowed && !isOwnedJson!JSONExtras);
+	static assert(!isOwnedJson!(string[const(char)[]]) && !isOwnedJson!(JSONFragment[string]));
+	static assert(!isOwnedJson!(const(char)[2]) && !isOwnedJson!(char[]));
+	static assert(!isOwnedJson!Reference && !isOwnedJson!(void delegate()));
+
+	const(char)[] input = `{"label":"small","raw":{ "value" : "inner" },"extra":[ true, false ]}`.dup;
+	auto sourceBlock = GC.addrOf(input.ptr);
+	auto owned = jsonParse!OwnedPayload(input);
+	assert(sourceBlock !is null);
+	assert(owned.label == "small" && GC.addrOf(owned.label.ptr) is owned.label.ptr
+		&& owned.label.ptr !is sourceBlock);
+	assert(owned.raw.json == `{ "value" : "inner" }` && GC.addrOf(owned.raw.json.ptr) is owned.raw.json.ptr
+		&& owned.raw.json.ptr !is sourceBlock);
+	assert(owned.extras["extra"].json == `[ true, false ]`);
+	auto extra = owned.extras["extra"].json;
+	assert(GC.addrOf(extra.ptr) is extra.ptr && extra.ptr !is sourceBlock);
+	auto key = owned.extras.keys[0];
+	assert(GC.addrOf(key.ptr) is key.ptr && key.ptr !is sourceBlock);
+	assert(toJson(owned) == input);
+	assert(toJson(owned.raw) == owned.raw.json);
+	auto copiedFragment = ownJson(JSONFragment(input));
+	assert(copiedFragment.json == input && GC.addrOf(copiedFragment.json.ptr) is copiedFragment.json.ptr
+		&& copiedFragment.json.ptr !is sourceBlock);
+	assert(ownJson(JSONFragment.init).json is null);
+	assert(toJson(jsonParse!OwnedJSONFragment("null")) == "null");
+	assert(toJson(jsonParse!OwnedJSONFragment(`""`)) == `""`);
+
+	struct Inner { string value; }
+	auto copied = jsonParse!Inner(owned.raw.json);
+	Inner borrowed;
+	owned.raw.read(deserializer(&borrowed));
+	assert(copied.value == "inner" && copied == borrowed);
+	assert(GC.addrOf(copied.value.ptr) is copied.value.ptr && copied.value.ptr !is owned.raw.json.ptr);
+	assert(GC.addrOf(borrowed.value.ptr) is GC.addrOf(owned.raw.json.ptr));
+
+	struct Optional { @JSONOptional OwnedJSONFragment raw; }
+	assert(jsonParse!Optional("{}").raw.json is null);
+	assert(jsonParse!Optional(`{"raw":null}`).raw.json == "null");
+	assert(jsonParse!Optional(`{"raw":""}`).raw.json == `""`);
+	assert(jsonParse!string(`""`) !is null);
 }

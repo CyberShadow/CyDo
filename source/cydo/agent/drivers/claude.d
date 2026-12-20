@@ -21,8 +21,9 @@ import std.math : isNaN;
 import std.typecons : Nullable;
 
 import cydo.foundation.platform.fs : realPath;
-import cydo.foundation.json : JSONExtras, JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired, jsonParse, toJson;
-import ae.utils.promise : Promise, reject, resolve;
+import cydo.foundation.json : JSONExtras, JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired,
+	OwnedJSONFragment, isOwnedJson, jsonParse, ownJson, toJson;
+import ae.utils.promise : Promise, PromiseValue, reject, resolve;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistoryUser, claudeHistoryError;
@@ -2759,9 +2760,12 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 
 	private alias ControlResponseHandler = void delegate(string rawLine, string subtype, JSONFragment response, string error);
 
+	private alias ControlResponsePromise = Promise!OwnedJSONFragment;
+	static assert(isOwnedJson!(PromiseValue!ControlResponsePromise));
+
 	private struct PendingControlRequest
 	{
-		Promise!JSONFragment promise;
+		ControlResponsePromise promise;
 		string refusal;
 		ControlResponseHandler handle;
 		void delegate(string) onReply;
@@ -2773,7 +2777,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		string requestId;
 		string target;
 		void delegate(string) atMarker;
-		Promise!JSONFragment promise;
+		ControlResponsePromise promise;
 		bool answered;
 	}
 
@@ -2813,14 +2817,17 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	private string currentMessageId_;
 	private string[] activeItemTypes_; // index → "text", "thinking", "tool_use"
 	private string[] activeToolInputDeltas_;
-	private JSONFragment[] activeInitialToolInputs_;
+	private OwnedJSONFragment[] activeInitialToolInputs_;
+	static assert(isOwnedJson!(typeof(activeInitialToolInputs_[0])));
 	/// What an assistant frame says about a streamed block, held until the
 	/// block's content_block_stop (the frame arrives just before it).
 	private static struct BlockCompletion
 	{
-		JSONFragment extras;
+		OwnedJSONFragment extras;
 		bool isNarration;
 	}
+	static assert(isOwnedJson!BlockCompletion);
+
 	private struct CompleteMessage
 	{
 		string id;
@@ -3140,7 +3147,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		initializeRequestId_ = randomUUID().toString();
 		initialized_ = sendControlRequest(Request("initialize",
 			Hooks([Matcher([preToolUseCallbackId], "block")])), requestId: initializeRequestId_)
-			.then((JSONFragment response) {
+			.then((OwnedJSONFragment response) {
 				if (ending_.begun || inputClosed)
 					return resolve();
 				InitializeResponse catalog;
@@ -3210,10 +3217,10 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 
 		return initialized_.then(() {
 			if (!alive || inputClosed)
-				return reject!(JSONFragment, Exception)(new PlanUsageSourceClosed(closedMessage));
+				return reject!(OwnedJSONFragment, Exception)(new PlanUsageSourceClosed(closedMessage));
 			return sendControlRequest(Request("get_usage", true, true));
 		})
-			.then((JSONFragment fragment) => toPlanUsageReport(parseClaudeUsageReport(fragment.json)),
+			.then((OwnedJSONFragment fragment) => toPlanUsageReport(parseClaudeUsageReport(fragment.json)),
 				delegate PlanUsageReport(Exception error) {
 					if (cast(ClaudeControlClosed) error !is null)
 						throw new PlanUsageSourceClosed(error.msg);
@@ -3229,7 +3236,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	{
 		static struct Request { string subtype; }
 		return initialized_.then(() => sendControlRequest(Request("mcp_status"), null))
-			.then((JSONFragment response) => parseClaudeMcpStatus(response));
+			.then((OwnedJSONFragment response) => parseClaudeMcpStatus(JSONFragment(response.json)));
 	}
 
 	Promise!void mcpReconnect(string name)
@@ -3237,7 +3244,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		assert(name != reservedMcpServerName);
 		static struct Request { string subtype, serverName; }
 		return initialized_.then(() => sendControlRequest(Request("mcp_reconnect", name), null))
-			.then((JSONFragment) {});
+			.then((OwnedJSONFragment) {});
 	}
 
 	Promise!void mcpToggle(string name, bool enabled)
@@ -3245,7 +3252,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		assert(name != reservedMcpServerName);
 		static struct Request { string subtype, serverName; bool enabled; }
 		return initialized_.then(() => sendControlRequest(Request("mcp_toggle", name, enabled), null))
-			.then((JSONFragment) {});
+			.then((OwnedJSONFragment) {});
 	}
 
 	private enum preToolUseCallbackId = "cydo-permission-policy";
@@ -3842,7 +3849,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		static struct Request { string subtype; string message_uuid; }
 		@JSONPartial static struct Response { bool cancelled; }
 		return sendControlRequest(Request("cancel_async_message", uuid))
-			.then((JSONFragment response) => jsonParse!Response(response.json).cancelled);
+			.then((OwnedJSONFragment response) => jsonParse!Response(response.json).cancelled);
 	}
 
 	Promise!SendNowOutcome sendQueuedNow(string uuid)
@@ -3855,7 +3862,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		@JSONPartial static struct Response { @JSONRequired SendNowOutcome send_now; }
 		// The reply only acknowledges the request. Turn end and consumption come from the stream.
 		return sendControlRequest(Request(message_uuid: uuid))
-			.then((JSONFragment response) => jsonParse!Response(response.json).send_now);
+			.then((OwnedJSONFragment response) => jsonParse!Response(response.json).send_now);
 	}
 
 	/// Move the foreground task the tool_use block `toolUseId` started (a Bash command or
@@ -3867,13 +3874,13 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		static struct Request { string subtype; string tool_use_id; }
 		@JSONPartial static struct Response { bool backgrounded; }
 		return sendControlRequest(Request("background_tasks", toolUseId))
-			.then((JSONFragment r) => jsonParse!Response(r.json).backgrounded);
+			.then((OwnedJSONFragment r) => jsonParse!Response(r.json).backgrounded);
 	}
 
 	Promise!void stopSubagent(string agentId)
 	{
 		static struct Request { string subtype; string task_id; }
-		return sendControlRequest(Request("stop_task", agentId)).then((JSONFragment) {});
+		return sendControlRequest(Request("stop_task", agentId)).then((OwnedJSONFragment) {});
 	}
 
 	/// Callback: `idle` or `canRewindConversation` changed.
@@ -3961,7 +3968,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			@JSONOptional uint skippedForFailedBackup;
 		}
 		return sendControlRequest(Request("rewind_files", userMessageId))
-			.then((JSONFragment fragment) {
+			.then((OwnedJSONFragment fragment) {
 				auto response = jsonParse!Response(fragment.json);
 				enforce(response.canRewind, response.error.length ? response.error : "Claude could not rewind files");
 				enforce(response.skippedForFailedBackup <= response.skippedLinks,
@@ -3990,7 +3997,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			@JSONOptional uint skippedForFailedBackup;
 		}
 		return sendControlRequest(Request("rewind_files", userMessageId, true))
-			.then((JSONFragment fragment) {
+			.then((OwnedJSONFragment fragment) {
 				auto response = jsonParse!Response(fragment.json);
 				return response.canRewind
 					? Nullable!FileRevertPreview(FileRevertPreview(
@@ -4016,7 +4023,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			return reject!void(new Exception("Claude session is ending"));
 		return sendControlRequest(Request("rewind_conversation", targetUuid, lastSeenUuid),
 			"Claude refused the control request", PendingRewind(target: targetUuid, atMarker: atMarker))
-			.then((JSONFragment) {});
+			.then((OwnedJSONFragment) {});
 	}
 
 	private void finishRewind(Exception error = null)
@@ -4028,7 +4035,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		if (error !is null)
 			completed.promise.reject(error);
 		else
-			completed.promise.fulfill(JSONFragment.init);
+			completed.promise.fulfill(OwnedJSONFragment.init);
 	}
 
 	private void acceptRewindAnswer(JSONFragment body)
@@ -4068,7 +4075,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		}
 		static struct Request { string subtype; string target_message_uuid; }
 		rewindProbe_ = sendControlRequest(Request("rewind_conversation", randomUUID().toString()))
-			.then((JSONFragment) => true, (Exception e) {
+			.then((OwnedJSONFragment) => true, (Exception e) {
 				enum unsupported = "Unsupported control request subtype";
 				if (!e.msg.canFind(unsupported))
 					throw e;
@@ -4125,7 +4132,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 				onReply: (raw) {
 					rawReply = raw;
 					received = lineReceiptTs_;
-				}).then((JSONFragment response) {
+				}).then((OwnedJSONFragment response) {
 					resolvedDefaultModel_ = jsonParse!Response(response.json).model;
 					if (!modelFallbackDuringSwitch_)
 						publishSelection(resolvedDefaultModel_, rawReply, received);
@@ -4153,7 +4160,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			settingsReply = raw;
 			settingsReceived = lineReceiptTs_;
 		})
-			.then((JSONFragment response) {
+			.then((OwnedJSONFragment response) {
 				auto settings = jsonParse!Settings(response.json);
 				// The pinned CLI takes the settings environment before the child
 				// environment, then the settings model, then its built-in default.
@@ -4204,7 +4211,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			static struct Request { string subtype; Settings settings; }
 			auto setting = JSONFragment(effort.length ? toJson(effort) : "null");
 			return sendControlRequest(Request("apply_flag_settings", Settings(setting)), "Claude couldn't change effort")
-				.then((JSONFragment _) {
+				.then((OwnedJSONFragment _) {
 					lastRequestedEffort_ = normalizeClaudeEffort(effort);
 					change.effort = lastRequestedEffort_;
 				});
@@ -4225,7 +4232,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 				"Claude couldn't switch model", onReply: (raw) {
 					rawReply = raw;
 					received = lineReceiptTs_;
-				}).then((JSONFragment response) {
+				}).then((OwnedJSONFragment response) {
 					SessionMetadataEvent metadata;
 					metadata.model = jsonParse!Response(response.json).model;
 					if (metadata.model.length)
@@ -4308,12 +4315,12 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			}).ignoreResult();
 	}
 
-	private Promise!JSONFragment sendControlRequest(Request)(Request request,
+	private ControlResponsePromise sendControlRequest(Request)(Request request,
 		string refusal = "Claude refused the control request", PendingRewind rewind = PendingRewind.init,
 		string requestId = null, ControlResponseHandler handle = null, void delegate(string) onReply = null)
 	{
 		if (inputClosed)
-			return reject!JSONFragment(new Exception("agent input is closed"));
+			return reject!OwnedJSONFragment(new Exception("agent input is closed"));
 		import std.uuid : randomUUID;
 
 		static struct Envelope { string type; string request_id; Request request; }
@@ -4321,9 +4328,9 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 			requestId = randomUUID().toString();
 		string line;
 		try line = toJson(Envelope("control_request", requestId, request));
-		catch (Exception e) return reject!JSONFragment(e);
+		catch (Exception e) return reject!OwnedJSONFragment(e);
 
-		auto promise = new Promise!JSONFragment;
+		auto promise = new ControlResponsePromise;
 		pendingControlRequests_[requestId] = PendingControlRequest(handle is null ? promise : null, refusal, handle, onReply);
 		if (rewind.atMarker !is null)
 		{
@@ -4336,7 +4343,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		{
 			process.sendMessage(line);
 			if (handle !is null)
-				promise.fulfill(JSONFragment.init);
+				promise.fulfill(OwnedJSONFragment.init);
 		}
 		catch (Exception e)
 		{
@@ -4421,7 +4428,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		{
 			if (initializes && nativeStartupComplete)
 				settleStartupEnding();
-			awaiting.promise.fulfill(answer.response);
+			awaiting.promise.fulfill(ownJson(answer.response));
 		}
 		else
 		{
@@ -5207,12 +5214,12 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 					activeItemIds_ ~= null;
 					activeItemTypes_ ~= null;
 					activeToolInputDeltas_ ~= null;
-					activeInitialToolInputs_ ~= JSONFragment.init;
+					activeInitialToolInputs_ ~= OwnedJSONFragment.init;
 				}
 				activeItemIds_[idx] = itemId;
 				activeItemTypes_[idx] = blockType;
 				activeToolInputDeltas_[idx] = null;
-				activeInitialToolInputs_[idx] = block.input;
+				activeInitialToolInputs_[idx] = ownJson(block.input);
 
 				import cydo.protocol : ItemStartedEvent, decomposeToolName;
 				ItemStartedEvent ev;
@@ -5289,13 +5296,13 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 					if (activeItemTypes_[idx] == "tool_use")
 					{
 						auto input = activeToolInputDeltas_[idx];
-						ev.input = input.length ? jsonParse!JSONFragment(input) : activeInitialToolInputs_[idx];
+						ev.input = input.length ? jsonParse!JSONFragment(input) : JSONFragment(activeInitialToolInputs_[idx].json);
 						activeToolInputDeltas_[idx] = null;
-						activeInitialToolInputs_[idx] = JSONFragment.init;
+						activeInitialToolInputs_[idx] = OwnedJSONFragment.init;
 					}
 					if (auto completion = activeItemIds_[idx] in blockCompletions_)
 					{
-						ev.extras = completion.extras;
+						ev.extras = JSONFragment(completion.extras.json);
 						ev.is_narration = completion.isNarration;
 					}
 					emitEvent(TranslatedEvent(toJson(ev), rawLine));
@@ -5591,7 +5598,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 				foreach (idx, ref b; raw.message.content)
 				{
 					BlockCompletion completion;
-					completion.extras = extrasToFragment(b._extras);
+					completion.extras = extrasToFragment!OwnedJSONFragment(b._extras);
 					completion.isNarration = isNarration(idx);
 					auto itemId = activeItemIds_[firstStreamIdx + idx];
 					enforce(itemId !is null, "assistant frame block has no started stream block");
@@ -5942,6 +5949,38 @@ unittest
 		~ id ~ `","subtype":"error","error":"Task a2 cannot be stopped"}}`);
 	drainNextTicks();
 	assert(error == "Claude refused the control request: Task a2 cannot be stopped");
+}
+
+@("Claude control-response promises retain detached payloads")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto session = new ClaudeCodeSession(SessionConfig.init, null);
+	auto promise = new Promise!OwnedJSONFragment;
+	session.pendingControlRequests_["usage"] = ClaudeCodeSession.PendingControlRequest(promise);
+
+	enum payload = `{"used":42}`;
+	immutable(void)* frameBlock;
+	{
+		string frame = `{"type":"control_response","response":{"request_id":"usage",`
+			~ `"subtype":"success","response":` ~ payload ~ `},"padding":"`
+			~ 'x'.repeat(1024 * 1024).array.idup ~ `"}`;
+		frameBlock = GC.addrOf(frame.ptr);
+		assert(frameBlock !is null);
+		session.translateLiveLine(frame);
+	}
+
+	string retained;
+	promise.then((OwnedJSONFragment response) { retained = response.json; }).ignoreResult();
+	drainNextTicks();
+	assert(retained == payload);
+	auto retainedBlock = GC.addrOf(retained.ptr);
+	assert(retainedBlock is retained.ptr && retainedBlock !is frameBlock,
+		"Control-response payload aliases the ingress frame");
 }
 
 @("Claude nested mirror frames route after their subagents are discovered")
@@ -13235,9 +13274,9 @@ unittest // A malformed live fallback is dropped and surfaces its parse error du
 	assert(events.length == 0);
 
 	Exception rewindFailure;
-	session.rewind_.promise = new Promise!JSONFragment;
+	session.rewind_.promise = new Promise!OwnedJSONFragment;
 	session.rewind_.promise.then(
-		(JSONFragment) { assert(false, "Malformed fallback fulfilled the rewind"); },
+		(OwnedJSONFragment) { assert(false, "Malformed fallback fulfilled the rewind"); },
 		(Exception e) { rewindFailure = e; }).ignoreResult();
 
 	auto error = collectException(session.translateLiveLine(missingModel));
@@ -16446,6 +16485,35 @@ unittest
 	assertThrown!ClaudeHistoryError(session.translateLiveLine(
 		stop ~ `,"abandoned_blocks":{"api_message_id":"A","from_block_index":-1}}`));
 	assertThrown!ClaudeHistoryError(session.translateLiveLine(stop ~ `,"abandoned_blocks":{}}`));
+}
+
+@("Claude retains detached initial tool input after the stream line is dropped")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	auto session = new ClaudeCodeSession(SessionConfig.init, null);
+	session.translateLiveLine(`{"type":"stream_event","event":{"type":"message_start","message":{"id":"A"}}}`);
+
+	enum input = `{"command":"pwd"}`;
+	immutable(void)* frameBlock;
+	{
+		string frame = `{"type":"stream_event","event":{"type":"content_block_start","index":0,`
+			~ `"content_block":{"type":"tool_use","id":"tool-id","name":"Bash","input":`
+			~ input ~ `}},"padding":"` ~ 'x'.repeat(1024 * 1024).array.idup ~ `"}`;
+		frameBlock = GC.addrOf(frame.ptr);
+		assert(frameBlock !is null);
+		session.translateLiveLine(frame);
+	}
+
+	assert(session.activeInitialToolInputs_.length == 1);
+	auto retained = session.activeInitialToolInputs_[0].json;
+	assert(retained == input);
+	auto retainedBlock = GC.addrOf(retained.ptr);
+	assert(retainedBlock is retained.ptr && retainedBlock !is frameBlock,
+		"Initial tool input aliases the ingress frame");
 }
 
 unittest // A rejected rate-limit push reports its conversion error once.
