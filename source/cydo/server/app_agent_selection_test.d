@@ -1356,6 +1356,34 @@ unittest // Pool LRU uses the newest task touch per member, including directly s
 	}
 }
 
+@("An outer round-robin persists the least recently used leaf of an inner pool")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto state = app.runtimeState;
+	state.testConfig.agents.pools["inner"] = AgentPoolConfig(null,
+		PoolSpec(["claude", "target"], PoolStrategy.least_recently_used));
+	state.testConfig.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["inner"], PoolStrategy.round_robin));
+	auto prepared = state.preparePools(state.testConfig);
+	state.poolAllocator.commit(prepared);
+
+	// The older member is second in the inner list so a tie would pick the wrong agent.
+	auto newer = app.createTask("local", scratch.path, "claude");
+	auto older = app.createTask("local", scratch.path, "target");
+	app.tasks[newer].lastActive = 20;
+	app.tasks[older].lastActive = 10;
+	auto draft = app.createTask("local", scratch.path, "pool");
+
+	app.bindTaskAgent(draft);
+
+	assert(app.tasks[draft].agentName == "target");
+	auto row = app.persistence.loadTasks()[$ - 1];
+	assert(row.tid == draft && row.agentName == "target");
+}
+
 private class DeveloperPromptTestAgent : CodexAgent
 {
 	override @property bool supportsDeveloperPrompt() { return true; }

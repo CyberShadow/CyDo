@@ -21,7 +21,7 @@ version (unittest)
 import configy.attributes : SetInfo;
 
 import std.conv : to;
-import std.algorithm : canFind;
+import std.algorithm : canFind, sort;
 import std.array : join;
 import std.format : format;
 import std.exception : enforce;
@@ -194,14 +194,46 @@ private void validatePools(ref CydoConfig config, Platform platform)
 			auto memberPath = format!"%s.members: member '%s'"(path, member);
 			enforce(member !in seen, memberPath ~ " is duplicated");
 			seen[member] = true;
-			enforce(member !in config.agents.pools, memberPath ~ " is a nested pool");
-			auto agent = member in config.agents;
-			if (agent is null)
+			if (member !in config.agents.pools && member !in config.agents)
 			{
 				requireDriverSupport(member, memberPath, platform);
 				throw new Exception(memberPath ~ " is an unknown agent");
 			}
-			auto first = config.agents[spec.members[0]];
+		}
+	}
+
+	string[] path;
+	size_t[string] active;
+	bool[string] visited;
+	void visit(string name)
+	{
+		if (auto depth = name in active)
+			throw new Exception(format!"agents[%s].pool.members: cycle %s"(name,
+				(path[*depth .. $] ~ name).join(" → ")));
+		if (name in visited)
+			return;
+
+		active[name] = path.length;
+		path ~= name;
+		foreach (member; config.agents.pools[name].pool.members)
+			if (member in config.agents.pools)
+				visit(member);
+		path.length--;
+		active.remove(name);
+		visited[name] = true;
+	}
+
+	foreach (name; config.agents.pools.keys.sort)
+		visit(name);
+
+	foreach (name, ref pool; config.agents.pools)
+	{
+		auto leaves = config.agents.leaves(name);
+		auto first = config.agents[leaves[0]];
+		foreach (member; leaves)
+		{
+			auto memberPath = format!"agents[%s].pool.members: member '%s'"(name, member);
+			auto agent = &config.agents[member];
 			enforce(agent.driver.value == first.driver.value, memberPath ~ " uses a different driver");
 			enforce(agent.permissions == first.permissions, memberPath ~ " has different permissions");
 			auto sandbox = agent.sandbox;
@@ -209,7 +241,7 @@ private void validatePools(ref CydoConfig config, Platform platform)
 			sandbox.env = null;
 			firstSandbox.env = null;
 			enforce(sandbox == firstSandbox, memberPath ~ " has a different sandbox outside env");
-			if (spec.strategy == PoolStrategy.score)
+			if (pool.pool.strategy == PoolStrategy.score)
 			{
 				enforce(driverSupportsPlanUsage(agent.driver.value), memberPath ~ " does not support plan usage");
 				enforce(agent.driver.value != AgentDriver.agy,
@@ -933,9 +965,21 @@ unittest // Invalid pool definitions identify the offending pool field or member
 		tuple("shared", "[]", roundRobin, "", poolPath ~ ".members: must not be empty"),
 		tuple("shared", "[claude, claude]", roundRobin, "", poolPath ~ ".members: member 'claude' is duplicated"),
 		tuple("shared", "[codex]", roundRobin, "", poolPath ~ ".members: member 'codex' is an unknown agent"),
+		tuple("a", "[a]", roundRobin, "", "agents[a].pool.members: cycle a → a"),
+		tuple("a", "[b]", roundRobin, "  b: {pool: {members: [a], strategy: round_robin}}\n",
+			"agents[a].pool.members: cycle a → b → a"),
+		tuple("a", "[b]", roundRobin, "  b: {pool: {members: [c], strategy: round_robin}}\n"
+			~ "  c: {pool: {members: [a], strategy: round_robin}}\n",
+			"agents[a].pool.members: cycle a → b → c → a"),
 		tuple("shared", "[other]", roundRobin,
-			"  other: {pool: {members: [claude], strategy: round_robin}}\n",
-			poolPath ~ ".members: member 'other' is a nested pool"),
+			"  other: {pool: {members: [missing], strategy: round_robin}}\n",
+			"agents[other].pool.members: member 'missing' is an unknown agent"),
+		tuple("shared", "[other]", score, "  copilot: {}\n"
+			~ "  other: {pool: {members: [copilot], strategy: round_robin}}\n",
+			poolPath ~ ".members: member 'copilot' does not support plan usage"),
+		tuple("shared", "[claude, other]", roundRobin, "  codex: {}\n"
+			~ "  other: {pool: {members: [codex], strategy: round_robin}}\n",
+			poolPath ~ ".members: member 'codex' uses a different driver"),
 		tuple("shared", "[claude, codex]", roundRobin, "  codex: {}\n",
 			poolPath ~ ".members: member 'codex' uses a different driver"),
 		tuple("shared", "[claude, other]", roundRobin,
@@ -978,4 +1022,23 @@ YAML", "config.yaml");
 
 	auto pool = config.agents.pools["shared"].pool;
 	assert(pool.members == ["codex", "home"] && pool.strategy == PoolStrategy.score);
+}
+
+
+unittest // Nested pools can share a leaf through multiple paths.
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(q"YAML
+workspaces: {}
+agents:
+  claude: {}
+  inner: {pool: {members: [claude], strategy: round_robin}}
+  nested: {pool: {members: [inner], strategy: round_robin}}
+  diamond: {pool: {members: [inner, nested], strategy: round_robin}}
+YAML", "config.yaml");
+	resolveConfig(config);
+
+	assert(config.agents.pools["nested"].pool.members == ["inner"]);
+	assert(config.agents.pools["diamond"].pool.members == ["inner", "nested"]);
 }

@@ -790,16 +790,27 @@ workspaces: {}
 ##   claude-home:
 ##     driver: claude
 ##     sandbox: {env: {CLAUDE_CONFIG_DIR: ~/.claude-home}}
-##   claude-rotate:
+##   claude-main:
+##     driver: claude
+##   claude-accounts:
 ##     pool:
 ##       members: [claude-work, claude-home]
 ##       strategy: round_robin
-## default_agent: claude-rotate
+##   implementer:
+##     pool:
+##       members: [claude-main, claude-accounts]
+##       strategy: round_robin
+## default_agent: implementer
 ## ```
 ##
-## Members need the same driver, permissions, and sandbox settings apart from
-## `env`. A pool can have its own `display_name`, and its members must be
-## runnable agent names.
+## Pool members can be configured agents or other pools. All runnable agents
+## reached through a pool need the same driver, permissions, and sandbox
+## settings apart from `env`. A pool can have its own `display_name`.
+##
+## Each inner pool proposes an agent using its own strategy when considered
+## by its parent. Only round-robin pools on the chosen path advance. An agent
+## can appear on multiple paths, so it can get more turns in a rotation.
+## Direct members must be unique, and cycles are errors.
 ##
 ## A pool can use a built-in driver name such as `claude`, replacing the
 ## synthesized agent. To include that account in the pool for new tasks,
@@ -812,9 +823,9 @@ workspaces: {}
 ## - `least_recently_used` chooses an unused member first, then the member whose
 ##   most recent task activity is oldest. Activity within the same second is
 ##   compared at full precision. Member order breaks ties.
-## - `score` renders a required `score_formula` template for each member and
-##   chooses the highest finite number. Member order breaks ties. Every member
-##   must use Claude or Codex and have polling enabled.
+## - `score` renders a required `score_formula` template for each candidate
+##   agent and chooses the highest finite number. Member order breaks ties.
+##   Every reachable agent must use Claude or Codex and have polling enabled.
 ##
 ## This example uses the lowest headroom across the limits that apply to the
 ## task's model. When exhausted, it prefers the member whose blocking limits reset
@@ -834,7 +845,7 @@ workspaces: {}
 ##
 ## | Variable | Value |
 ## | --- | --- |
-## | `member`, `driver` | Member agent name and driver name |
+## | `member`, `driver` | Candidate agent name and driver name |
 ## | `model_class`, `model` | The class and resolved model for this member |
 ## | `now`, `last_used` | Unix seconds. `last_used` is none for an unused member |
 ## | `rows` | Applicable limits in provider report order |

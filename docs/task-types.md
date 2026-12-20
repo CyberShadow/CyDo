@@ -132,6 +132,14 @@ synthesized agent. To use that account in the pool for new tasks, configure it
 as `claude-main` and list it as a member. Tasks with native history can resume
 only while their original name identifies a runnable agent.
 
+Pools can contain other pools. For example, the `implementer` pool can list
+`members: [claude-main, claude-accounts]`, where `claude-accounts` is a pool of
+Claude profiles. Each inner pool proposes a candidate agent using its own
+strategy when considered by its parent. In a `score` formula, `member` is
+that candidate agent. Round-robin cursors advance only along the chosen path.
+An agent reachable through multiple paths can get more turns in a rotation.
+Direct members must be unique, and cycles are errors.
+
 List a pool by name in `allowed_agents` to allow selecting it. Direct member
 choices require their own entries. A stopped type change or keep-context
 continuation can retain an allocated member when the destination allows the

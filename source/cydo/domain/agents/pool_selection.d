@@ -66,7 +66,7 @@ final class PoolAllocator
 				auto formula = loadTemplate(spec.score_formula.value);
 				auto parsed = parseTemplateOverride(formula);
 				parsed.validateNames(knownNames, TemplateHelpers.common);
-				foreach (member; spec.members)
+				foreach (member; agents.leaves(name))
 				{
 					const driver = agents.runnable[member].driver.value;
 					foreach (rows; trialRows(nowUnix))
@@ -97,27 +97,81 @@ final class PoolAllocator
 		formulas_ = prepared.formulas;
 	}
 
-	string allocate(string pool, scope MemberFacts delegate(string member) facts, long nowUnix)
+	string allocate(string pool, scope MemberFacts delegate(string member) facts, long nowUnix,
+		scope void delegate(ref MemberFacts) populateScoreFacts = null)
+	{
+		struct CachedFacts
+		{
+			MemberFacts value;
+			bool scored;
+		}
+		CachedFacts[string] cache;
+		MemberFacts factsFor(string leaf, bool scoring)
+		{
+			auto cached = &cache.require(leaf, CachedFacts(facts(leaf)));
+			if (scoring && populateScoreFacts !is null && !cached.scored)
+			{
+				populateScoreFacts(cached.value);
+				cached.scored = true;
+			}
+			return cached.value;
+		}
+
+		Candidate[string] previews;
+		auto chosen = candidate(pool, previews, &factsFor, nowUnix);
+		foreach (name; chosen.advance)
+			cursors_[name]++;
+		return chosen.leaf;
+	}
+
+	private struct Candidate
+	{
+		string leaf;
+		string[] advance;
+	}
+
+	private Candidate candidate(string pool, ref Candidate[string] previews,
+		scope MemberFacts delegate(string, bool) facts, long nowUnix)
+	{
+		if (auto cached = pool in previews)
+			return *cached;
+		auto chosen = preview(pool, previews, facts, nowUnix);
+		previews[pool] = chosen;
+		return chosen;
+	}
+
+	private Candidate preview(string pool, ref Candidate[string] previews,
+		scope MemberFacts delegate(string, bool) facts, long nowUnix)
 	{
 		auto members = members_[pool];
-		if (auto cursor = pool in cursors_)
-			return members[(*cursor)++ % members.length];
+		Candidate of(string member)
+		{
+			return member in members_ ? candidate(member, previews, facts, nowUnix) : Candidate(member);
+		}
 
-		string winner;
+		if (auto cursor = pool in cursors_)
+		{
+			auto chosen = of(members[*cursor % members.length]);
+			chosen.advance ~= pool;
+			return chosen;
+		}
+
+		Candidate winner;
 		if (auto formula = pool in formulas_)
 		{
 			double best = -double.infinity;
 			foreach (member; members)
 			{
-				auto context = facts(member);
+				auto preview = of(member);
+				auto context = facts(preview.leaf, true);
 				double score;
 				try
 					score = evaluate(*formula, context, nowUnix);
 				catch (Exception e)
-					throw new PoolScoreError(format!"Pool %s: score_formula failed for member %s: %s"(pool, member, e.msg));
+					throw new PoolScoreError(format!"Pool %s: score_formula failed for member %s: %s"(pool, preview.leaf, e.msg));
 				if (score > best)
 				{
-					winner = member;
+					winner = preview;
 					best = score;
 				}
 			}
@@ -127,12 +181,13 @@ final class PoolAllocator
 			long oldest = long.max;
 			foreach (member; members)
 			{
-				auto lastUsedStdTime = facts(member).lastUsedStdTime;
+				auto preview = of(member);
+				auto lastUsedStdTime = facts(preview.leaf, false).lastUsedStdTime;
 				if (lastUsedStdTime.isNull)
-					return member;
-				if (winner is null || lastUsedStdTime.get < oldest)
+					return preview;
+				if (winner.leaf is null || lastUsedStdTime.get < oldest)
 				{
-					winner = member;
+					winner = preview;
 					oldest = lastUsedStdTime.get;
 				}
 			}
@@ -449,4 +504,143 @@ unittest // A missing model row fails allocation with the pool and member in the
 		return facts;
 	}, 1000));
 	assert(error !is null && error.msg.canFind("Pool pool") && error.msg.canFind("member b"));
+}
+
+version (unittest) private AgentsConfig nestedAllocatorTestConfig(PoolStrategy outerStrategy,
+	PoolStrategy innerStrategy = PoolStrategy.round_robin, string secondMember = "c",
+	string outerFormula = null, string innerFormula = null)
+{
+	auto agents = allocatorTestConfig(outerStrategy, ["inner", secondMember], outerFormula);
+	agents.pools["inner"] = allocatorTestConfig(innerStrategy, ["a", "b"], innerFormula).pools["pool"];
+	return agents;
+}
+
+unittest // Round-robin follows the chosen path, including both routes to a shared leaf.
+{
+	foreach (second, expected; ["c": ["a", "c", "b", "c", "a"], "a": ["a", "a", "b", "a"]])
+	{
+		auto agents = nestedAllocatorTestConfig(PoolStrategy.round_robin, PoolStrategy.round_robin, second);
+		auto allocator = new PoolAllocator;
+		allocator.commit(allocator.prepare(agents, 1000));
+		foreach (leaf; expected)
+			assert(allocator.allocate("pool", null, 1000) == leaf);
+	}
+}
+
+unittest // A round-robin preview advances only when it wins the outer LRU comparison.
+{
+	auto agents = nestedAllocatorTestConfig(PoolStrategy.least_recently_used);
+	auto allocator = new PoolAllocator;
+	allocator.commit(allocator.prepare(agents, 1000));
+	Nullable!long[string] lastUsed;
+	MemberFacts facts(string member)
+	{
+		return MemberFacts(member: member, lastUsedStdTime: lastUsed.get(member, Nullable!long.init));
+	}
+
+	lastUsed["a"] = 20;
+	lastUsed["b"] = 10;
+	assert(allocator.allocate("pool", &facts, 1000) == "c");
+	lastUsed.remove("a");
+	lastUsed["c"] = 30;
+	assert(allocator.allocate("pool", &facts, 1000) == "a");
+	assert(allocator.allocate("pool", &facts, 1000) == "b");
+}
+
+unittest // Score compares the inner LRU winner with the other candidate and reuses their facts.
+{
+	auto agents = nestedAllocatorTestConfig(PoolStrategy.score, PoolStrategy.least_recently_used, "c",
+		"{{ 1 if member == 'b' and driver == 'claude' else 0 }}");
+	auto allocator = new PoolAllocator;
+	allocator.commit(allocator.prepare(agents, 1000));
+
+	string[] readFacts, scored;
+	MemberFacts facts(string member)
+	{
+		readFacts ~= member;
+		return MemberFacts(member: member, lastUsedStdTime: Nullable!long(member == "b" ? 10 : 20));
+	}
+	void scoreFacts(ref MemberFacts facts)
+	{
+		scored ~= facts.member;
+		facts.driver = "claude";
+	}
+
+	assert(allocator.allocate("pool", &facts, 1000, &scoreFacts) == "b");
+	assert(readFacts == ["a", "b", "c"]);
+	assert(scored == ["b", "c"]);
+}
+
+unittest // Shared score pools evaluate each member reference once per selection.
+{
+	enum levels = 8;
+	auto agents = allocatorTestConfig(PoolStrategy.score, ["a", "b"], "{{ 1 if member == 'b' else 0 }}");
+	auto scorePool = agents.pools["pool"];
+	auto members = scorePool.pool.members;
+	foreach (level; 0 .. levels)
+	{
+		// Both pools at this level refer to the same pair below them.
+		auto names = [format!"left-%s"(level), format!"right-%s"(level)];
+		scorePool.pool.members = members;
+		foreach (name; names)
+			agents.pools[name] = scorePool;
+		members = names;
+	}
+	agents.pools["pool"].pool.members = members;
+
+	auto allocator = new PoolAllocator;
+	allocator.commit(allocator.prepare(agents, 1000));
+	size_t evaluations;
+	MemberFacts facts(string member, bool scoring)
+	{
+		assert(scoring);
+		evaluations++;
+		return MemberFacts(member: member);
+	}
+
+	// Candidate selection requests facts once per formula evaluation.
+	PoolAllocator.Candidate[string] previews;
+	assert(allocator.candidate("pool", previews, &facts, 1000).leaf == "b");
+	enum expectedEvaluations = 2 * (1 + 2 * levels);
+	assert(evaluations == expectedEvaluations,
+		format!"Expected %s score evaluations, got %s"(expectedEvaluations, evaluations));
+}
+
+unittest // Preparing a score pool evaluates its formula for nested leaves beyond the first candidate.
+{
+	import std.exception : collectException;
+
+	auto agents = nestedAllocatorTestConfig(PoolStrategy.score, PoolStrategy.round_robin, "c",
+		"{{ 'nan' if member == 'b' else 0 }}");
+	auto allocator = new PoolAllocator;
+	auto error = collectException(allocator.prepare(agents, 1000));
+	assert(error !is null);
+	assert(error.msg == "agents[pool].pool.score_formula: score must be finite", error.msg);
+}
+
+unittest // Reloading an inner member list resets its cursor and keeps the outer pool's turn.
+{
+	auto agents = nestedAllocatorTestConfig(PoolStrategy.round_robin);
+	auto allocator = new PoolAllocator;
+	allocator.commit(allocator.prepare(agents, 1000));
+	assert(allocator.allocate("pool", null, 1000) == "a");
+
+	agents.pools["inner"].pool.members = ["b", "a"];
+	allocator.commit(allocator.prepare(agents, 1000));
+	assert(allocator.allocate("pool", null, 1000) == "c");
+	assert(allocator.allocate("pool", null, 1000) == "b");
+}
+
+unittest // A nested score failure identifies the scoring pool and the candidate leaf.
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+
+	auto agents = nestedAllocatorTestConfig(PoolStrategy.round_robin, PoolStrategy.score, "c",
+		null, "{{ rows[0].utilization if model == 'opus' else 0 }}");
+	auto allocator = new PoolAllocator;
+	allocator.commit(allocator.prepare(agents, 1000));
+	auto error = collectException!PoolScoreError(allocator.allocate("pool", name => MemberFacts(name), 1000,
+		(ref MemberFacts facts) { facts.model = facts.member == "b" ? "opus" : "sonnet"; }));
+	assert(error !is null && error.msg.canFind("Pool inner: score_formula failed for member b:"));
 }

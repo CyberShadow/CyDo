@@ -2266,6 +2266,7 @@ struct AgentInfoEntry
 	bool supports_steering;
 	@WireSemantics("Empty for a pool. The selected agent’s models apply once a task is bound.")
 	ModelChoice[] models;
+	@WireSemantics("Direct members in order; a member may itself be a pool.")
 	string[] pool_members;
 	@JSONOptional Nullable!PoolStrategy pool_strategy;
 	@WireSemantics("Excluded from agent pickers. A hidden agent or pool remains valid as a task's current agent, a pool member, a task type's agent and in allowed_agents.")

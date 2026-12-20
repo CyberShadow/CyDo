@@ -4450,6 +4450,9 @@ unittest // A higher-priority list replaces the lower layer and is validated as 
 
 unittest // Keep-context literals must resolve to the same set of concrete agents.
 {
+	import cydo.protocol : PoolStrategy;
+	import cydo.runtime.config : AgentConfig, AgentPoolConfig, AgentsConfig, PoolSpec;
+
 	TaskTypeDef a;
 	a.name = "source";
 	a.agent = "first-pool";
@@ -4461,26 +4464,23 @@ unittest // Keep-context literals must resolve to the same set of concrete agent
 
 	TaskTypeDef b;
 	b.name = "destination";
-	const(string)[] members(string name)
-	{
-		switch (name)
-		{
-			case "first-pool": return ["a", "b"];
-			case "second-pool": return ["b", "a"];
-			case "a": return ["a"];
-			default: return null;
-		}
-	}
+	AgentsConfig agents;
+	agents.runnable["a"] = AgentConfig.init;
+	agents.runnable["b"] = AgentConfig.init;
+	agents.pools["inner"] = AgentPoolConfig(null, PoolSpec(["a", "b"], PoolStrategy.round_robin));
+	agents.pools["first-pool"] = AgentPoolConfig(null, PoolSpec(["inner"], PoolStrategy.round_robin));
+	agents.pools["second-pool"] = AgentPoolConfig(null, PoolSpec(["b", "a"], PoolStrategy.round_robin));
+	agents.pools["unequal-pool"] = AgentPoolConfig(null, PoolSpec(["a"], PoolStrategy.round_robin));
 
 	a.on_yield = typeof(a.on_yield).init;
-	assert(validateTaskTypes([a], [], [], &members).length == 0);
+	assert(validateTaskTypes([a], [], [], &agents.leaves).length == 0);
 	a.on_yield = edge;
 	b.agent = "first-pool";
-	assert(validateTaskTypes([a, b], [], [], &members).length == 0);
+	assert(validateTaskTypes([a, b], [], [], &agents.leaves).length == 0);
 	b.agent = "second-pool";
-	assert(validateTaskTypes([a, b], [], [], &members).length == 0);
-	b.agent = "a";
-	assert(validateTaskTypes([a, b], [], [], &members).canFind!q{a.canFind("keep_context cluster")});
+	assert(validateTaskTypes([a, b], [], [], &agents.leaves).length == 0);
+	b.agent = "unequal-pool";
+	assert(validateTaskTypes([a, b], [], [], &agents.leaves).canFind!q{a.canFind("keep_context cluster")});
 	b.agent = "missing";
-	assert(validateTaskTypes([a, b], [], [], &members).canFind!q{a.canFind("agent 'missing' is not a configured agent")});
+	assert(validateTaskTypes([a, b], [], [], &agents.leaves).canFind!q{a.canFind("agent 'missing' is not a configured agent")});
 }

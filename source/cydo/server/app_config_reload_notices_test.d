@@ -587,6 +587,37 @@ unittest
 	assert(catalog.getTaskTypesForProject(fixture.project) is originalTypes);
 }
 
+@("Config reload rejects shrinking an inner pool in a project keep-context cluster")
+unittest
+{
+	import std.array : replace;
+
+	alias Fixture = KeepContextConfigReloadFixture;
+	auto scratch = TestDir("shrink-inner-pool-reload");
+	enum inner = "  inner: {pool: {members: [b, c], strategy: least_recently_used}}\n";
+	auto config = Fixture.matchingPools.replace("p: {pool: {members: [b, c]",
+		"p: {pool: {members: [inner]") ~ inner;
+	auto fixture = Fixture(scratch.path, config, Fixture.cluster);
+	auto app = fixture.app;
+	scope (exit) app.configWatcher.stop();
+
+	auto catalog = app.taskTypeCatalog;
+	auto originalTypes = catalog.getTaskTypesForProject(fixture.project);
+	assert(catalog.loadError(fixture.project) is null);
+	assert(originalTypes.byName("successor") !is null);
+	auto originalConfig = app.config;
+
+	fixture.reload(config.replace(inner, inner.replace("[b, c]", "[b]")));
+
+	auto notice = "config" in app.notices;
+	assert(notice !is null && notice.level == NoticeLevel.alert);
+	assert(notice.description == "config.yaml was not reloaded");
+	assert(notice.action.canFind(fixture.project) && notice.action.canFind("keep_context cluster"), notice.action);
+	assert(app.config == originalConfig);
+	assert(catalog.loadError(fixture.project) is null);
+	assert(catalog.getTaskTypesForProject(fixture.project) is originalTypes);
+}
+
 @("Config reload accepts coordinated pool changes in a project keep-context cluster")
 unittest
 {

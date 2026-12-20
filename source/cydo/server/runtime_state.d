@@ -485,8 +485,7 @@ final class RuntimeState
 		}
 		foreach (name, ref pool; config.agents.pools)
 		{
-			auto members = pool.pool.members;
-			auto unavailable = members.find!(member =>
+			auto unavailable = agentLeaves(config, name).find!(member =>
 				entries[memberIndices[member]].availability != AgentAvailability.available);
 			auto availability = AgentAvailability.available;
 			string reason;
@@ -506,7 +505,7 @@ final class RuntimeState
 				false,
 				false,
 				[],
-				members,
+				pool.pool.members,
 				Nullable!PoolStrategy(pool.pool.strategy),
 				pool.hidden,
 			);
@@ -580,6 +579,8 @@ unittest
 	state.agentsByName["blocked"] = new AvailabilityTestAgent;
 	state.config.agents.pools["rotation"] = AgentPoolConfig(null,
 		PoolSpec(["blocked", "claude"], PoolStrategy.round_robin));
+	state.config.agents.pools["nested"] = AgentPoolConfig(null,
+		PoolSpec(["rotation", "claude"], PoolStrategy.round_robin));
 	auto env = ScopedEnv([
 		"CYDO_TEST_AVAILABILITY_MESSAGE": reason,
 		"CYDO_CLAUDE_BIN": buildPath(scratch.path, "missing-claude"),
@@ -598,6 +599,10 @@ unittest
 	assert(pool.pool_members == ["blocked", "claude"]);
 	assert(pool.pool_strategy.get == PoolStrategy.round_robin);
 	assert(pool.unavailable_reason == "blocked: " ~ reason);
+	auto nested = entries.find!(entry => entry.name == "nested").front;
+	assert(nested.pool_members == ["rotation", "claude"]);
+	assert(nested.availability == AgentAvailability.unavailable);
+	assert(nested.unavailable_reason == "blocked: " ~ reason);
 }
 
 @("Agent snapshots preserve hidden flags on agents and pools")

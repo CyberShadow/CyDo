@@ -282,9 +282,27 @@ struct AgentsConfig
 
 	const(string)[] leaves(string name) const
 	{
-		if (auto pool = name in pools)
-			return pool.pool.members;
-		return name in runnable ? [name] : null;
+		if (name !in pools)
+			return name in runnable ? [name] : null;
+
+		string[] result;
+		bool[string] seen;
+		void visit(string member)
+		{
+			if (member in seen)
+				return;
+			seen[member] = true;
+			if (auto pool = member in pools)
+			{
+				foreach (child; pool.pool.members)
+					visit(child);
+			}
+			else
+				result ~= member;
+		}
+
+		visit(name);
+		return result;
 	}
 
 	static AgentsConfig fromYAML(scope ConfigParser!AgentsConfig parser)
@@ -670,6 +688,20 @@ private void normalizeWorkspacePaths(ref CydoConfig config)
 			"workspace root must be a directory");
 		ws.root = root;
 	}
+}
+
+unittest // Leaves are returned in depth-first order without repeated agents.
+{
+	AgentsConfig agents;
+	foreach (name; ["a", "b", "c", "d"])
+		agents.runnable[name] = AgentConfig.init;
+	agents.pools["outer"] = AgentPoolConfig(null, PoolSpec(["left", "d", "right"], PoolStrategy.round_robin));
+	agents.pools["left"] = AgentPoolConfig(null, PoolSpec(["b", "a"], PoolStrategy.round_robin));
+	agents.pools["right"] = AgentPoolConfig(null, PoolSpec(["a", "c", "left"], PoolStrategy.round_robin));
+
+	assert(agents.leaves("outer") == ["b", "a", "d", "c"]);
+	assert(agents.leaves("a") == ["a"]);
+	assert(agents.leaves("unknown") is null);
 }
 
 version (unittest)

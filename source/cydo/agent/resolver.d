@@ -768,3 +768,23 @@ unittest
 	config.workspaces[0].permissions.approval_policy = SetInfo!CodexApprovalPolicy(CodexApprovalPolicy.on_request);
 	assert(resolvePermissionSettings(config, "claude", "work").codexApprovalPolicy == CodexApprovalPolicy.never);
 }
+
+unittest // Keeping context allows a concrete leaf of an allowed nested pool.
+{
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+	import cydo.protocol : PoolStrategy;
+
+	CydoConfig config;
+	config.agents["member"] = AgentConfig.init;
+	config.agents["unrelated"] = AgentConfig.init;
+	config.agents.pools["inner"] = AgentPoolConfig(null, PoolSpec(["member"], PoolStrategy.round_robin));
+	config.agents.pools["outer"] = AgentPoolConfig(null, PoolSpec(["inner"], PoolStrategy.round_robin));
+	TaskTypeDef type;
+	type.name = "review";
+	type.allowed_agents = SetInfo!(string[])(["outer"], true);
+
+	auto policy = resolveTaskAgentPolicy(config, &type, "local");
+	assert(policy.allows("member", TaskAgentCheck.keep));
+	assert(!policy.allows("member", TaskAgentCheck.choice));
+	assert(!policy.allows("unrelated", TaskAgentCheck.keep));
+}
