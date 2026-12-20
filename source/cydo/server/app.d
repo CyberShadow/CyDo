@@ -1455,14 +1455,18 @@ class App
 	package(cydo.server) void reportTaskRefusal(MutationReplySocket reply, int tid,
 		const ref TaskActionDecision decision, string command)
 	{
-		auto reason = taskRefusalReason(decision, command);
-		reply.sendError(tid, reason);
+		reply.sendError(tid, taskRefusalReason(decision, command));
+		recordUnavailableAgentRefusal(tid, decision, command);
+	}
+
+	private void recordUnavailableAgentRefusal(int tid, const ref TaskActionDecision decision, string command)
+	{
 		if (decision.refusal.get.kind != TaskRefusal.Kind.unavailableAgent)
 			return;
 		auto subject = taskRefusalSubject(command);
 		if (!subject.length)
 			return;
-		reportUnavailableTaskAgent(tid, subject, reason);
+		reportUnavailableTaskAgent(tid, subject, decision.refusal.get.reason);
 		taskList.broadcastTaskUpdate(tid);
 	}
 
@@ -1523,10 +1527,8 @@ class App
 			return;
 		}
 
-		const settingWrite = json.type == WsRequestType.set_entry_point || json.type == WsRequestType.set_agent_name
-			|| json.type == WsRequestType.set_task_title || json.type == WsRequestType.set_task_overrides
-			|| json.type == WsRequestType.set_task_type || json.type == WsRequestType.set_draft_selection;
-		if (settingWrite && json.correlation_id.length == 0)
+		const correlatedWrite = requiresCorrelation(json.type);
+		if (correlatedWrite && json.correlation_id.length == 0)
 		{
 			clientHub.reply(ws, Data(toJson(ErrorMessage("error", json.type ~ " requires correlation_id", json.tid)).representation));
 			return;
@@ -1574,11 +1576,7 @@ class App
 				{
 					if (json.type == WsRequestType.unsend_message)
 						return clientHub.reply(ws, SessionSteering.unsendError(json, taskRefusalReason(decision, json.type)));
-					if (json.correlation_id.length &&
-						(json.type == WsRequestType.set_draft || json.type == WsRequestType.remove_draft_images
-							|| json.type == WsRequestType.set_ask_user_draft || json.type == WsRequestType.set_permission_draft
-							|| json.type == WsRequestType.resume || settingWrite || json.type == WsRequestType.request_mcp_status
-							|| json.type == WsRequestType.mcp_reconnect || json.type == WsRequestType.mcp_toggle))
+					if (json.correlation_id.length && (correlatedWrite || hasOptionalWriteResult(json.type)))
 						return clientHub.finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
 					auto reply = json.type == WsRequestType.undo_task
 						? MutationReplySocket.forUndo((Data data) => clientHub.reply(ws, data), json)

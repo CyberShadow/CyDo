@@ -95,6 +95,21 @@ Nullable!TaskAction commandAction(string command)
 	}
 }
 
+bool requiresCorrelation(string command)
+{
+	return command == WsRequestType.set_entry_point || command == WsRequestType.set_agent_name
+		|| command == WsRequestType.set_task_title || command == WsRequestType.set_task_overrides
+		|| command == WsRequestType.set_task_type || command == WsRequestType.set_draft_selection;
+}
+
+bool hasOptionalWriteResult(string command)
+{
+	return command == WsRequestType.set_draft || command == WsRequestType.remove_draft_images
+		|| command == WsRequestType.set_ask_user_draft || command == WsRequestType.set_permission_draft
+		|| command == WsRequestType.resume || command == WsRequestType.request_mcp_status
+		|| command == WsRequestType.mcp_reconnect || command == WsRequestType.mcp_toggle;
+}
+
 string taskRefusalSubject(string command)
 {
 	switch (command)
