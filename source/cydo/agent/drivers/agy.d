@@ -798,8 +798,8 @@ private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	opts.initializeParams.clientCapabilities = JSONFragment(clientCapabilities);
 	opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
 
-	// Keep the memory-limit wrapper in the launch prefix. ACP memory-kill attribution
-	// is deferred until the session can report it for OOM recovery.
+	// Keep the memory-limit wrapper in the launch prefix so the ACP worker
+	// can attribute memory kills for session recovery.
 	return new AcpProcess(
 		agyInteractiveLaunch(launch, cmd, memoryScopeSlice, requireNonInitParent: true, driverEnv: driverEnv),
 		processLabel, handler, opts, release);
@@ -999,6 +999,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private ReadinessQueue historyReady_;
 	private string startupFailure_;
 	private Nullable!ExecFailure execFailure_;
+	private Nullable!MemoryKill memoryKill_;
 	private Vec!QueuedPrompt pendingPrompts_;
 
 	private void delegate() onWorkerSpawned_;
@@ -1643,7 +1644,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				onNativeTitle_(title);
 		});
 	}
-	@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
+	@property Nullable!MemoryKill memoryKill() { return memoryKill_; }
 	@property void onExit(void delegate(int status) dg) { onExit_ = dg; }
 	@property void onToolCallsClosed(void delegate() callback) { onToolCallsClosed_ = callback; }
 
@@ -2108,7 +2109,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		if (!subagentsReady_.isOpen)
 			subagentsReady_.close(new Exception("Antigravity ACP server exited before subagent routes opened"));
 		if (server_ !is null)
+		{
 			execFailure_ = server_.execFailure;
+			memoryKill_ = server_.memoryKill;
+		}
 		if (startupFailure_.length == 0)
 		{
 			if (startupError !is null)
@@ -3810,6 +3814,60 @@ SH", "agy-peer"]), null, launch.workDir, "agy-peer", handler, options);
 	socketManager.loop();
 	guard.assertNotFired();
 	assert(heldReaped && exits == [-9]);
+}
+
+version (linux)
+@("Antigravity reports kernel task memory kill attribution during exit")
+unittest
+{
+	import core.sys.posix.signal : SIGKILL;
+	import cydo.agent.process : FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
+	import std.file : mkdir, write;
+
+	auto scratch = TestDir("agy-memory-kill");
+	enum scopePath = "/run-agy.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	auto events = dir ~ "/memory.events.local";
+	write(events, "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+
+	ProcessLaunch launch;
+	launch.workDir = scratch.path;
+	launch.nativeHistoryProfile.root = buildPath(scratch.path, "profile");
+	mkdirRecurse(launch.nativeHistoryProfile.root);
+	auto fixture = new FixtureProcessCleanup;
+	auto agent = new AgyAgent;
+	agent.spawnWorkerForTest_ = (AcpWorkerHandler handler) {
+		auto worker = new AcpProcess(SandboxInitLaunch([], ["sh", "-ec",
+			"while read request; do :; done"]), null, launch.workDir, "agy-peer", handler);
+		fixture.capture(__traits(getMember, worker, "process"), false);
+		return worker;
+	};
+	auto session = cast(AgySession) agent.createSession(1, null, launch);
+	auto guard = HangGuard("Antigravity attributed process exit", &fixture.kill);
+	scope (exit) guard.cancel();
+	session.onWorkerSpawned = {
+		attachAgyUsageScopeFixture(session, scratch.path, scopePath, {
+			write(events, "oom 1\noom_kill 1\n");
+			fixture.kill();
+		});
+	};
+
+	int[] exits;
+	session.onExit = (int status) {
+		guard.cancel();
+		exits ~= status;
+		assert(status == -SIGKILL);
+		const attribution = session.memoryKill;
+		assert(!attribution.isNull, "Expected kernel task memory kill attribution in onExit");
+		assert(attribution.get == MemoryKill(MemoryKiller.kernelTaskLimit, 1));
+	};
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(exits == [-SIGKILL]);
 }
 
 @("Ready Antigravity writes the prompt before End can close input")

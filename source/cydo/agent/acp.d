@@ -16,6 +16,7 @@ import cydo.foundation.json : SerializedObject;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode,
 	InteractiveLaunch, ProcessEnding, ReadinessQueue, SandboxInitLaunch, scheduleOwnerExit;
 import cydo.agent.session : EndingCause;
+import cydo.runtime.launch.types : MemoryKill;
 
 private alias SO = SerializedObject!(immutable char);
 
@@ -685,6 +686,14 @@ class AcpProcess
 			if (process is null)
 				return Nullable!ExecFailure.init;
 		return process.execFailure;
+	}
+
+	@property Nullable!MemoryKill memoryKill()
+	{
+		version (unittest)
+			if (process is null)
+				return Nullable!MemoryKill.init;
+		return process.memoryKill;
 	}
 
 	@property State state() const { return state_; }
