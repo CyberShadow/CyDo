@@ -1279,7 +1279,24 @@
           default = cydo;
         } // lib.optionalAttrs (system == "x86_64-linux") {
           inherit backendStaticMusl releaseTarball;
-        });
+        }) // {
+        x86_64-windows.cydo-core-smoke =
+          let pkgs = pkgsFor "x86_64-linux";
+          in import ./nix/windows/core-smoke.nix {
+            inherit pkgs releaseVersion;
+            backendSrc = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.difference backendFiles (lib.fileset.unions [
+                ./tests/data/pi
+                ./tests/data/opencode
+              ]);
+            };
+            patchedConfigy = patchedConfigy pkgs;
+            seeds = self.legacyPackages.x86_64-linux.windowsToolchainSeeds;
+            dubCache = (nativeDubCache pkgs "release-checked").passthru.dubCache;
+            protocolTypes = "${self.packages.x86_64-linux.frontendSrc}/src/generated/protocol.ts";
+          };
+      };
 
       checks = forAllSystems (system:
         let
