@@ -258,7 +258,7 @@ static:
 	void passwd()
 	{
 		import cydo.auth.credential : hashPassword, saveCredential;
-		import cydo.foundation.platform.terminal : readSecretInput, stdinIsTerminal;
+		import cydo.foundation.platform.terminal : readSecretInput, readSecretLine, stdinIsTerminal;
 		import cydo.web.control : CredentialReload, requestCredentialReload;
 		import std.exception : enforce;
 		import std.stdio : stdin, writeln;
@@ -266,16 +266,8 @@ static:
 		char[] password;
 		if (stdinIsTerminal())
 			readSecretInput({
-				stderr.write("New password: ");
-				stderr.flush();
-				stdin.readln(password, '\n');
-				stderr.writeln();
-
-				stderr.write("Confirm password: ");
-				stderr.flush();
-				char[] confirmation;
-				stdin.readln(confirmation, '\n');
-				stderr.writeln();
+				password = readSecretLine("New password: ");
+				auto confirmation = readSecretLine("Confirm password: ");
 				enforce(password == confirmation, "Passwords do not match.");
 			});
 		else

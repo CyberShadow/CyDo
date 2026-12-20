@@ -2812,6 +2812,12 @@
             seeds = self.legacyPackages.x86_64-linux.windowsToolchainSeeds;
             inherit (self.packages.x86_64-windows.cydo-core-smoke) sources;
           };
+        x86_64-windows.terminal-smoke =
+          import ./nix/windows/terminal-smoke.nix {
+            pkgs = pkgsFor "x86_64-linux";
+            seeds = self.legacyPackages.x86_64-linux.windowsToolchainSeeds;
+            inherit (self.packages.x86_64-windows.cydo-core-smoke) sources;
+          };
         x86_64-windows.windows-toolchain-smoke =
           let pkgs = pkgsFor "x86_64-linux";
           in import ./nix/windows/toolchain-smoke.nix {

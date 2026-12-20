@@ -77,6 +77,18 @@ version (Posix)
 		readInput();
 	}
 
+	char[] readSecretLine(string prompt)
+	{
+		import std.stdio : stdin, stderr;
+
+		stderr.write(prompt);
+		stderr.flush();
+		char[] line;
+		stdin.readln(line, '\n');
+		stderr.writeln();
+		return line;
+	}
+
 	void writeStderr(scope const(ubyte)[] msg) @trusted
 	{
 		writeAllIgnoringErrors(STDERR_FILENO, msg,
@@ -175,7 +187,112 @@ version (Posix)
 }
 else version (Windows)
 {
-	bool stdinIsTerminal();
-	void readSecretInput(scope void delegate() readInput);
-	void writeStderr(scope const(ubyte)[] msg) @trusted;
+	import core.sys.windows.windows : DWORD, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+		ENABLE_PROCESSED_INPUT, ERROR_INVALID_FUNCTION, FILE_TYPE_CHAR, GetConsoleMode, GetFileType,
+		GetLastError, GetStdHandle, ReadConsoleW, SetConsoleMode, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+		WriteConsoleW, WriteFile;
+
+	bool stdinIsTerminal()
+	{
+		DWORD mode;
+		return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+	}
+
+	void readSecretInput(scope void delegate() readInput)
+	{
+		import std.exception : enforce;
+
+		auto input = GetStdHandle(STD_INPUT_HANDLE);
+		DWORD mode;
+		enforce(GetConsoleMode(input, &mode) != 0, "Secret input requires a Windows console");
+		auto secretMode = (mode | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & ~ENABLE_ECHO_INPUT;
+		// Ctrl+C or Ctrl+Break can terminate the process before scope cleanup restores echo.
+		enforce(SetConsoleMode(input, secretMode) != 0, "Set Windows console mode for password input");
+		scope (exit)
+			enforce(SetConsoleMode(input, mode) != 0, "Restore console echo");
+
+		readInput();
+	}
+
+	char[] readSecretLine(string prompt)
+	{
+		import std.array : appender;
+		import std.exception : enforce;
+		import std.utf : toUTF8;
+
+		enforce(writeStderrBytes(cast(const(ubyte)[]) prompt), "Write password prompt to stderr");
+		auto input = GetStdHandle(STD_INPUT_HANDLE);
+		wchar[256] buffer;
+		auto line = appender!(wchar[])();
+		do
+		{
+			DWORD count;
+			enforce(ReadConsoleW(input, buffer.ptr, buffer.length, &count, null) != 0 && count != 0,
+				"Read password from Windows console");
+			line.put(buffer[0 .. count]);
+		}
+		while (line.data[$ - 1] != '\n');
+
+		enforce(writeStderrBytes(cast(const(ubyte)[]) "\r\n"), "Write password prompt newline to stderr");
+		auto text = line.data;
+		enforce(text[0] != '\x1a', "End of input at Windows password prompt");
+		if (text.length >= 2 && text[$ - 2] == '\r')
+		{
+			text[$ - 2] = '\n';
+			text = text[0 .. $ - 1];
+		}
+		return toUTF8(text).dup;
+	}
+
+	void writeStderr(scope const(ubyte)[] msg) @trusted
+	{
+		import std.utf : UTFException;
+
+		try
+			writeStderrBytes(msg);
+		catch (UTFException)
+		{
+			// Console logging is best effort, including when a record contains invalid UTF-8.
+		}
+	}
+
+	private bool writeStderrBytes(scope const(ubyte)[] msg) @trusted
+	{
+		import std.algorithm.comparison : min;
+		import std.utf : toUTF16;
+
+		auto handle = GetStdHandle(STD_ERROR_HANDLE);
+		if (GetFileType(handle) == FILE_TYPE_CHAR)
+		{
+			const wide = toUTF16(cast(const(char)[]) msg);
+			const(wchar)[] text = wide;
+			while (text.length)
+			{
+				DWORD written;
+				auto length = cast(DWORD) min(text.length, DWORD.max);
+				if (!WriteConsoleW(handle, text.ptr, length, &written, null))
+				{
+					// NUL is FILE_TYPE_CHAR but does not support the console write operation.
+					if (GetLastError() == ERROR_INVALID_FUNCTION && text.length == wide.length)
+						break;
+					return false;
+				}
+				if (!written)
+					return false;
+				text = text[written .. $];
+			}
+			if (!text.length)
+				return true;
+		}
+
+		while (msg.length)
+		{
+			DWORD written;
+			auto length = cast(DWORD) min(msg.length, DWORD.max);
+			if (!WriteFile(handle, msg.ptr, length, &written, null) || written == 0)
+				return false;
+			msg = msg[written .. $];
+		}
+		return true;
+	}
 }
