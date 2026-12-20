@@ -4,6 +4,7 @@ import cydo.runtime.launch.types : MemoryKill;
 
 import std.algorithm : any;
 import std.datetime.systime : Clock, SysTime;
+import std.exception : basicExceptionCtors;
 import std.typecons : Nullable;
 
 import cydo.foundation.json : JSONFragment;
@@ -263,6 +264,10 @@ struct ModelChange
 	Nullable!string effort;
 }
 
+/// setModel rejection: the new model in a change that includes a model does not
+/// offer the requested effort. The driver restored the previous model and effort.
+class UnsupportedModelEffort : Exception { mixin basicExceptionCtors; }
+
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
 
 mixin template ResourceSessionCallbacks()
@@ -396,6 +401,8 @@ interface AgentSession
 	/// Codex supplies its stored model and effort on every new turn.
 	/// Rejects with a user-facing message when a dimension can't be applied
 	/// live, and with betweenTurnsRejection when the fold shows an open turn.
+	/// UnsupportedModelEffort reports a refused effort after the driver
+	/// restores the previous model and effort.
 	/// OpenCode also waits for native idle before writing if a CyDo admission
 	/// is still undelivered. Sends arriving during a switch are submitted in
 	/// order after it settles.

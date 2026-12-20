@@ -38,7 +38,7 @@ import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, Discovered
 	NativeTitleAgent, PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
 import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, FramingMode, InteractiveLaunch, ReadinessQueue, SandboxInitLaunch, interactiveLaunch;
-import cydo.agent.session : InputState, InputStateObserver, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : UnsupportedModelEffort, InputState, InputStateObserver, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	betweenTurnsRejection, DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
 	NativeRunHost, NativeTitleSource, PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
 	ToolPermissionRequest;
@@ -1274,7 +1274,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				if (switchFailure is null)
 					result.fulfill();
 				else
-					result.reject(switchFailure);
+					result.reject(new UnsupportedModelEffort(switchFailure.msg));
 			}
 			else
 			{
@@ -5360,6 +5360,43 @@ unittest
 	}
 }
 
+@("Antigravity reports effort-only and initial model refusals as ordinary rejections")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcRequest;
+	import cydo.foundation.json : SerializedObject;
+
+	foreach (withModel; [false, true])
+	{
+		auto dir = TestDir("agy-live-config-refusal");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		f.start();
+		socketManager.loop();
+		f.reply(`{"sessionId":"X","configOptions":[{"id":"model","currentValue":"gemini-4-neon"},{"id":"thought_level","currentValue":"high"}]}`);
+
+		ModelChange change;
+		if (withModel)
+			change.model = "gemini-3.1-pro";
+		change.effort = "xhigh";
+		Exception rejection;
+		f.session.setModel(change).then({ assert(false, "Unexpected switch success"); },
+			(Exception e) { rejection = e; }).ignoreResult();
+		socketManager.loop();
+		assert(rejection is null && f.methods == ["session/new", "session/set_config_option"]);
+		auto request = jsonParse!(SerializedObject!(immutable char))(f.conn.sent[$ - 1])
+			.deserializeTo!JsonRpcRequest();
+		auto config = request.params.deserializeTo!AcpSetConfigOptionParams();
+		assert(config.configId == (withModel ? "model" : "thought_level"));
+		f.reply(`{"code":-32602,"message":"Requested configuration refused"}`, error: true);
+		assert(f.methods == ["session/new", "session/set_config_option"]);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+		assert(rejection !is null && rejection.msg.indexOf("Requested configuration refused") >= 0);
+		assert(cast(UnsupportedModelEffort) rejection is null);
+	}
+}
+
 version (unittest) private void testAgyLiveConfigRestore(bool refuseRestore)
 {
 	import ae.utils.jsonrpc : JsonRpcRequest;
@@ -5418,6 +5455,7 @@ version (unittest) private void testAgyLiveConfigRestore(bool refuseRestore)
 		socketManager.loop();
 		assert(f.exits.length == 1 && f.methods[5 .. $] == ["session/cancel", "session/close"]);
 		f.assertLeaseFree();
+		assert(cast(UnsupportedModelEffort) switchError is null);
 		return;
 	}
 
@@ -5432,9 +5470,10 @@ version (unittest) private void testAgyLiveConfigRestore(bool refuseRestore)
 	assert(stops.length == 1 && translatedEventAs!TurnStopEvent(stops[0].translated).model == "gemini-4-neon");
 	f.session.end(EndMode.finishTurn);
 	f.finish();
+	assert(cast(UnsupportedModelEffort) switchError !is null);
 }
 
-@("Antigravity restores the previous model before its effort and then dispatches the queued prompt")
+@("Antigravity restores the previous pair before reporting unsupported effort and dispatching the queued prompt")
 unittest
 {
 	testAgyLiveConfigRestore(false);
