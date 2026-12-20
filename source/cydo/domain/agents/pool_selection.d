@@ -50,7 +50,7 @@ final class PoolAllocator
 		private TemplateNode[string] formulas;
 	}
 
-	PreparedConfig prepare(const ref AgentsConfig agents, long nowUnix)
+	static PreparedConfig prepare(const ref AgentsConfig agents, long nowUnix)
 	{
 		PreparedConfig prepared;
 		auto knownNames = scoreNames();

@@ -31,7 +31,7 @@ import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
 import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	DiscoveryTaskSnapshot, ImportableTaskSpec;
 import cydo.cli.open_matching : findOpenProjectName, pathIsUnderRoot;
-import cydo.cli.initialize : initializeUserConfiguration;
+import cydo.cli.initialize : configTemplate, initializeUserConfiguration, taskTypesTemplate;
 import cydo.cli.tasktype_config : loadCliTaskTypes;
 import cydo.foundation.platform.signals : initializeProcessSignals, onShutdownRequested, ShutdownController;
 import cydo.foundation.process : raiseOpenFileLimit;
@@ -78,7 +78,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSyst
 import cydo.domain.tasks.model;
 import cydo.workflow.workspace.worktree;
 import cydo.server.app : App, initLogger;
-import cydo.server.config_resolution : loadRuntimeConfig;
+import cydo.server.config_resolution : loadRuntimeConfig, parseRuntimeTaskDir, prepareRuntimePools;
 
 private Durability databaseDurability()
 {
@@ -98,6 +98,46 @@ private string resolveTaskTypesPath()
 		return "defs/task-types.yaml";
 	}
 	return buildPath(dir, "defs/task-types.yaml");
+}
+
+package(cydo) int checkConfigCommand(string configDir, string taskTypesPath, File output, File errors)
+{
+	import std.path : dirName;
+	import cydo.runtime.config.yaml : ConfigFileException;
+
+	try
+	{
+		auto config = loadRuntimeConfig(configDir);
+		parseRuntimeTaskDir(configDir, config);
+		prepareRuntimePools(configDir, config);
+		auto members = (string name) => agentLeaves(config, name);
+		auto catalog = new TaskTypeCatalog(configDir, dirName(taskTypesPath), taskTypesPath, members);
+		catalog.reloadGlobal();
+		catalog.checkAgents(members, (string name) => true);
+	}
+	catch (ConfigFileException e)
+	{
+		errors.writeln(yamlConfigDiagnostic(e));
+		return 1;
+	}
+	output.writeln("Configuration is valid.");
+	return 0;
+}
+
+package(cydo) int showTemplateCommand(string name, File output, File errors)
+{
+	switch (name)
+	{
+		case "config.yaml":
+			output.write(configTemplate);
+			return 0;
+		case "task-types.yaml":
+			output.write(taskTypesTemplate);
+			return 0;
+		default:
+			errors.writeln("Unknown template '", name, "'. Available templates: config.yaml, task-types.yaml.");
+			return 1;
+	}
 }
 
 // Keep project route encoding in sync with web/src/routing.ts.
@@ -252,6 +292,30 @@ static:
 
 		initializeUserConfiguration(resolveConfigDir());
 		writeln("Run cydo passwd to set a password for signing in.");
+	}
+
+	@(`Check the server configuration and global task types. This does not run host-only probes such as the systemd agent-scope probe.`)
+	void checkConfig(Option!(string, "Configuration directory.") configDir = null)
+	{
+		import core.stdc.stdlib : exit;
+		import std.stdio : stdout;
+
+		if (configDir is null)
+			configDir = resolveConfigDir();
+		auto status = checkConfigCommand(configDir, resolveTaskTypesPath(), stdout, stderr);
+		if (status != 0)
+			exit(status);
+	}
+
+	@(`Print a shipped configuration template.`)
+	void showTemplate(Parameter!(string, "Template name: config.yaml or task-types.yaml.") name)
+	{
+		import core.stdc.stdlib : exit;
+		import std.stdio : stdout;
+
+		auto status = showTemplateCommand(name, stdout, stderr);
+		if (status != 0)
+			exit(status);
 	}
 
 	@(`Set the password for signing in to CyDo and apply it to the running server.`)

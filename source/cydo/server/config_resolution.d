@@ -29,6 +29,9 @@ import std.exception : enforce;
 import cydo.agent.resolver : agentLeaves, effectiveDefaultAgentName, isSelectableAgentName;
 import cydo.agent.drivers.registry : availableAgentDrivers;
 import cydo.domain.usage.plan_usage : driverSupportsPlanUsage;
+import cydo.domain.agents.pool_selection : PoolAllocator;
+import cydo.domain.task_types.definition : PromptTemplate, parsePromptTemplateText;
+import cydo.domain.tasks.model : defaultTaskDirTemplate;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, SandboxConfig, configPath, effectiveDriver, loadConfig;
 import cydo.runtime.launch.sandbox_resolver : validateSandboxIsolation;
 import cydo.runtime.launch.types : TaskIsolationOverrides;
@@ -241,6 +244,23 @@ private void validatePools(ref CydoConfig config, Platform platform)
 			enforce(!agent.effectiveUsagePollingPeriod(agent.driver.value).disabled, memberPath ~ " sets usage_polling_period to never");
 		}
 	}
+}
+
+PromptTemplate parseRuntimeTaskDir(string configDir, const ref CydoConfig config)
+{
+	try
+		return parsePromptTemplateText(config.task_dir.length > 0 ? config.task_dir : defaultTaskDirTemplate);
+	catch (Exception e)
+		throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), "task_dir: " ~ e.msg);
+}
+
+PoolAllocator.PreparedConfig prepareRuntimePools(string configDir, const ref CydoConfig config)
+{
+	import std.datetime : Clock;
+	try
+		return PoolAllocator.prepare(config.agents, Clock.currTime.toUnixTime);
+	catch (Exception e)
+		throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
 }
 
 CydoConfig loadRuntimeConfig(string configDir, scope void delegate(string) onCustomCssPath = null,

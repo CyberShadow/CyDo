@@ -14,6 +14,10 @@
 ## Changes take effect live if ~/.config/cydo existed at server startup.
 ## If init creates that directory while CyDo is running, restart CyDo.
 ## See "Task placement and server defaults" for setting-specific behavior.
+##
+## Run cydo check-config to check your configuration and global task types.
+## Use cydo show-template config.yaml or cydo show-template task-types.yaml
+## to print the shipped reference templates.
 
 ## How to use the examples
 ##

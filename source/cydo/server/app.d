@@ -512,8 +512,8 @@ class App
 		else
 			notices.reportAuthDisabled();
 		runtimeState.loadConfig();
-		if (config.task_dir.length > 0)
-			taskDirTemplate = parsePromptTemplateText(config.task_dir);
+		import cydo.server.config_resolution : parseRuntimeTaskDir;
+		taskDirTemplate = parseRuntimeTaskDir(configDir, config);
 		auto pools = runtimeState.preparePools(runtimeState.config);
 		runtimeState.poolAllocator.commit(pools);
 		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));

@@ -20,7 +20,7 @@ import cydo.runtime.launch.sandbox : resolveExecutablePath;
 import cydo.foundation.platform.process : mergeProcessEnvironment;
 import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv, resolveIsolationFlags;
 import cydo.runtime.launch.types : AgentScopeHost, ResolvedSandbox, RuntimeDirBase, TaskIsolationOverrides;
-import cydo.server.config_resolution : loadRuntimeConfig;
+import cydo.server.config_resolution : loadRuntimeConfig, prepareRuntimePools;
 import cydo.web.snapshots : buildServerStatus;
 import cydo.workflow.history.native_history : HistoryIndexScans, PreparedNativeHistoryEnv, historyIndexTargets, prepareHistoryIndexesNow;
 
@@ -134,14 +134,9 @@ final class RuntimeState
 
 	PoolAllocator.PreparedConfig preparePools(ref CydoConfig candidate)
 	{
-		import std.datetime : Clock;
-
 		if (poolAllocator is null)
 			poolAllocator = new PoolAllocator;
-		try
-			return poolAllocator.prepare(candidate.agents, Clock.currTime.toUnixTime);
-		catch (Exception e)
-			throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
+		return prepareRuntimePools(configDir, candidate);
 	}
 
 	version (linux) void probeAgentScopes()
