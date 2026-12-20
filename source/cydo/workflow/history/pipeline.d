@@ -32,6 +32,7 @@ import cydo.agent.contract : Agent, DriverHistory, HistoryTarget, PersistedHisto
 import cydo.agent.drivers.claude_branches : ClaudeRewindMarker, claudeRewindMarkers;
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
+import cydo.protocol.references : EventKind;
 import cydo.protocol : CydoMeta, HistoryOutlineEntry, ResumePoint, TaskHistoryResumeMessage, TaskStateMessage;
 import cydo.foundation.server_epoch : serverEpoch;
 import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskEventEnvelope, TaskResourceKind,
@@ -2620,11 +2621,29 @@ private:
 		publishReadyHistoryContext(td);
 	}
 
+	private static bool mayAffectHistoryIndexes(EventKind kind)
+	{
+		switch (kind)
+		{
+		case EventKind.userStart:
+		case EventKind.toolStart:
+		case EventKind.turnStop:
+		case EventKind.turnDelta:
+		// Includes agent/context, session/compacted, agent/notice and agent/command_output.
+		case EventKind.other:
+			return true;
+		default:
+			return false;
+		}
+	}
+
 	private void rebuildHistoryIndexes(TaskData* td)
 	{
 		td.visibleTurnAnchors.reset();
 		foreach (i, ref const(Data) entry; td.history)
 		{
+			if (!mayAffectHistoryIndexes(td.history.factsAt(i).kind))
+				continue;
 			entry.enter((scope const(ubyte)[] bytes) {
 				auto view = parseTaskEnvelope!AnchorProbe(bytes.as!(const(char)[]));
 				if (view.isUnconfirmed)
@@ -7374,6 +7393,13 @@ package(cydo) HistoryScanCandidateCounts assertHistoryScanCandidatesMatchParse(r
 				format!"seq %s: a populated boundary must be eligible for a boundary scan"(seq));
 			counts.boundaries++;
 		}
+		auto probe = translatedEventAs!(HistoryEventPipeline.AnchorProbe)(view.event);
+		auto userStart = probe.type == "item/started" && probe.item_type == "user_message";
+		auto turnAnchor = (probe.type == "turn/stop" || probe.type == "turn/delta") && probe.uuid.length > 0;
+		auto target = ContextOrder.target(probe.type, probe.item_type, probe.item_id, probe.uuid);
+		if (userStart || turnAnchor || target.id.length > 0 || probe.type == "agent/context")
+			assert(HistoryEventPipeline.mayAffectHistoryIndexes(facts.kind),
+				format!"seq %s: an event that affects history indexes must be eligible for a rebuild"(seq));
 	}
 	return counts;
 }
