@@ -2045,6 +2045,7 @@ class HistoryEventPipeline
 
 	private void appendResourceFeedEvent(int tid, TranslatedEvent event, bool recordActivity = false)
 	{
+		normalizeIngress(tid, event);
 		auto probe = translatedEventAs!LiveEventProbe(event.translated);
 		const canonicalEcho = probe.type == "item/started" && probe.item_type == "user_message"
 			&& !probe.is_meta && !probe.pending && !probe.is_replay && probe.correlation_id.length;
@@ -2298,6 +2299,11 @@ class HistoryEventPipeline
 			`,"history_boundary":` ~ toJson(boundary) ~ `}`));
 	}
 
+	private void normalizeIngress(int tid, ref TranslatedEvent event)
+	{
+		event.translated = host_.normalizeKnownSystemMessageMeta(event.translated, tid);
+	}
+
 	void broadcastTask(int tid, TranslatedEvent ev)
 	{
 		import std.datetime : Clock;
@@ -2305,7 +2311,7 @@ class HistoryEventPipeline
 		if (ev.ts == AbsTime.init)
 			ev.ts = AbsTime(Clock.currStdTime);
 
-		ev.translated = host_.normalizeKnownSystemMessageMeta(ev.translated, tid);
+		normalizeIngress(tid, ev);
 
 		auto plan = host_.planBroadcast(tid, ev);
 		foreach (synthetic; plan.prependedEvents)
@@ -3921,6 +3927,7 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 		};
 		host.injectAgentNameIntoSessionInit = (string translated, string agentName) => translated;
 		host.broadcastHistoryOperations = (int t) {};
+		host.normalizeKnownSystemMessageMeta = (string event, int) => event;
 		host.reportUnavailableHistory = (int t, const ref TaskHistoryResolution resolution) {
 			assert(t == tid);
 			auto unavailable = resolution.requireUnavailable();
@@ -6352,6 +6359,45 @@ unittest
 	assert(replay.lineNum == 1, "The routing row must reach live subagent replay");
 	assert(!published.canFind!(frame => frame.canFind(credential)), "Routing credential reached the browser");
 	assert(published.length == 0 && task.history.length == 0, "Routing metadata emitted a browser event");
+}
+
+@("Live resource history publishes the same system message metadata as replay")
+unittest
+{
+	import std.file : write;
+	import std.path : buildPath;
+
+	enum original = `{"type":"item/started","item_type":"user_message","item_id":"system","text":"System notice"}`;
+	enum normalized = original[0 .. $ - 1] ~ `,"meta":{"label":"System notice"}}`;
+	enum ordinary = `{"type": "item/started", "item_type":"user_message","item_id":"ordinary","text":"Ordinary prompt"}`;
+
+	auto scratch = TestDir("hp");
+	auto path = buildPath(scratch.path, "agent-child.jsonl");
+	write(path, "");
+	auto fixture = new ResourceFeedPipelineFixture(path);
+	auto pipeline = fixture.pipeline;
+	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int tid) {
+		assert(tid == fixture.tid);
+		return event == original ? normalized : event;
+	};
+
+	TaskEventSeqEnvelope[] published;
+	pipeline.host_.sendToSubscribed = (int, Data frame, Nullable!ulong, scope void delegate()) {
+		published ~= jsonParse!TaskEventSeqEnvelope(cast(string) frame.toGC());
+	};
+	fixture.observe();
+	fixture.load();
+
+	pipeline.appendLive(fixture.tid, TranslatedEvent(original, null));
+	pipeline.appendLive(fixture.tid, TranslatedEvent(ordinary, null));
+
+	assert(published.length == 2);
+	assert(published[0].event.json == normalized, "Live resource user message is missing system metadata");
+	auto replay = pipeline.sequencedFrame(&fixture.task, published[0].seq, true);
+	auto replayed = jsonParse!TaskEventSeqEnvelope(cast(string) replay.data.toGC());
+	assert(replayed.event.json == published[0].event.json, "Live and replayed resource payloads differ");
+	fixture.assertEvents([normalized, ordinary]);
+	assert(published[1].event.json == ordinary, "Live publication changed a non-matching resource event");
 }
 
 @("Resource replay drain follows the run lifecycle")

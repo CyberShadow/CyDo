@@ -2555,6 +2555,7 @@ unittest
 			app.historyPipeline.whenHistoryLoaded(tid, () {});
 		},
 		sendToSubscribed: (int, Data, Nullable!ulong generation, scope void delegate() onEnqueued) {},
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		resourceFeedActivity: (int) {},
 	));
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
@@ -2619,6 +2620,7 @@ unittest
 			app.historyPipeline.whenHistoryLoaded(tid, () {});
 		},
 		sendToSubscribed: (int, Data, Nullable!ulong generation, scope void delegate() onEnqueued) {},
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		resourceFeedActivity: (int) {},
 	));
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(

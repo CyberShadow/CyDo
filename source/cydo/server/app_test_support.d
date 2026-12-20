@@ -5055,6 +5055,7 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 		subscribers: (int) => cast(Client[]) null,
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 	));
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init, new TreeTurns);

@@ -11594,6 +11594,7 @@ unittest
 			++reads;
 			return runner.loadDriverHistory(id, access);
 		},
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		resourceFeedActivity: (int) {},
 		publishTaskSnapshot: (int) {},
 		sendToSubscribed: (int, Data, Nullable!ulong generation, scope void delegate() onEnqueued) {},
