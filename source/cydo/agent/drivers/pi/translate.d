@@ -123,16 +123,16 @@ TranslatedEvent[] translateMessage(AgentMessage message, string messageId, strin
 	return events;
 }
 
-TurnResultEvent turnResult(AgentMessage assistant, bool aborted = false)
+TurnResultEvent turnResult(string stopReason, string errorMessage, bool aborted = false)
 {
-	auto result = TurnResultEvent(subtype: "success", stop_reason: assistant.stopReason);
-	if (aborted || assistant.stopReason == "aborted")
+	auto result = TurnResultEvent(subtype: "success", stop_reason: stopReason);
+	if (aborted || stopReason == "aborted")
 	{
 		result.subtype = "interrupted";
 		result.end_reason = TurnEndReason.interrupted;
 		return result;
 	}
-	switch (assistant.stopReason)
+	switch (stopReason)
 	{
 	case "stop":
 	case "deferred":
@@ -145,11 +145,11 @@ TurnResultEvent turnResult(AgentMessage assistant, bool aborted = false)
 	case "error":
 		result.subtype = "error";
 		result.is_error = true;
-		if (assistant.errorMessage.length > 0)
-			result.errors = [assistant.errorMessage];
+		if (errorMessage.length > 0)
+			result.errors = [errorMessage];
 		break;
 	default:
-		throw new Exception("Unexpected Pi turn stop reason: " ~ assistant.stopReason);
+		throw new Exception("Unexpected Pi turn stop reason: " ~ stopReason);
 	}
 	return result;
 }
@@ -217,7 +217,7 @@ HistoryReplay createHistoryReplay()
 				if (entry.message.stopReason != "toolUse")
 					pendingResult = [
 						event(TurnStopEvent(model: entry.message.model)),
-						event(turnResult(entry.message)),
+						event(turnResult(entry.message.stopReason, entry.message.errorMessage)),
 					];
 			}
 			return diagnostics ~ events;
@@ -392,7 +392,8 @@ unittest
 unittest
 {
 	enum assistant = `{"role":"assistant","content":[],"stopReason":"deferred","deferred":{"provider":"faux","api":"faux","modelId":"faux-1","id":"request"}}`;
-	auto live = turnResult(jsonParse!AgentMessage(assistant));
+	auto message = jsonParse!AgentMessage(assistant);
+	auto live = turnResult(message.stopReason, message.errorMessage);
 	assert(!live.is_error && live.end_reason == TurnEndReason.completed && live.stop_reason == "deferred");
 
 	auto replay = createHistoryReplay();

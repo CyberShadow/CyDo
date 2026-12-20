@@ -1,5 +1,6 @@
 module cydo.workflow.sessions.task_runner;
 
+import std.traits : FieldNameTuple;
 import cydo.workflow.workspace.project_repos : ProjectRepoResolution, probeProjectRepo;
 
 import cydo.domain.tasks.model : TaskTable, TurnLedger;
@@ -23,7 +24,7 @@ import std.typecons : Nullable, Rebindable, rebindable;
 
 import ae.net.asockets : onNextTick, socketManager;
 import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : isOwnedJson, OwnedJSONFragment, JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
@@ -481,6 +482,11 @@ struct HistoryOperationLaunchContext
 	HistoryLaunchPlan launch;
 }
 
+// The history and launch members contain handles and guard their data below.
+static foreach (field; FieldNameTuple!HistoryOperationLaunchContext)
+	static if (field != "history" && field != "launch")
+		static assert(isOwnedJson!(typeof(__traits(getMember, HistoryOperationLaunchContext, field))));
+
 struct HistorySourceLaunch
 {
 	ResolvedNativeHistoryContext history;
@@ -495,6 +501,10 @@ struct HistorySourceLaunch
 	}
 }
 
+static foreach (field; FieldNameTuple!HistorySourceLaunch)
+	static if (field != "history")
+		static assert(isOwnedJson!(typeof(__traits(getMember, HistorySourceLaunch, field))));
+
 /// Configuration is fixed at admission. Only the operation's own paths are
 /// supplied later when its task row exists.
 struct HistoryLaunchPlan
@@ -507,6 +517,10 @@ struct HistoryLaunchPlan
 	string delegate(int) taskDir;
 	bool allowPrivilegedTaskOverrides;
 }
+
+static foreach (field; FieldNameTuple!HistoryLaunchPlan)
+	static if (field != "source" && field != "taskDir")
+		static assert(isOwnedJson!(typeof(__traits(getMember, HistoryLaunchPlan, field))));
 
 struct NativeHistorySource
 {
@@ -562,6 +576,11 @@ struct LaunchGitProbes
 		throw new Exception("Task checkout changed while its launch was being prepared: " ~ path);
 	}
 }
+
+static foreach (field; FieldNameTuple!LaunchGitProbes)
+	static if (field != "metadata")
+		static assert(isOwnedJson!(typeof(__traits(getMember, LaunchGitProbes, field))));
+// The metadata array is guarded by GitMetadata and its owned probes.
 
 struct TaskSessionRunnerHost
 {
@@ -933,6 +952,8 @@ class TaskSessionRunner
 		NativeModelRefusal nativeRefusal;
 		Nullable!ModelSpec settledFor;
 	}
+
+	static assert(isOwnedJson!LiveModelState);
 
 	package(cydo) struct SessionBinding
 	{
@@ -2816,13 +2837,13 @@ public:
 			});
 	}
 
-	Promise!(JSONFragment[]) loadOpencodeUndoRecords(int tid, HistoryAccess access, AgentSession owner)
+	Promise!(OwnedJSONFragment[]) loadOpencodeUndoRecords(int tid, HistoryAccess access, AgentSession owner)
 	{
 		import cydo.agent.drivers.opencode : OpencodeAgent;
 
 		auto agent = cast(OpencodeAgent) access.agent;
 		assert(agent !is null);
-		return withHistoryReadLaunch!(JSONFragment[])(tid, access,
+		return withHistoryReadLaunch!(OwnedJSONFragment[])(tid, access,
 			(int, Promise!DriverHistoryLaunch delegate() obtainLaunch) =>
 				agent.readUndoRecords(access.sessionId, access.target, access.profile, owner, obtainLaunch));
 	}
@@ -5630,7 +5651,7 @@ private:
 
 		repairInterruptedToolCallFile(
 			binding.agent.historyPath(binding.sessionId, binding.profile),
-			lines => binding.agent.repairInterruptedToolCall(lines, toolName, pc.resultText, pc.resultStructuredContent),
+			lines => binding.agent.repairInterruptedToolCall(lines, toolName, pc.resultText, JSONFragment(pc.resultStructuredContent.json)),
 			() {
 				if (binding.agent.driver == AgentDriver.claude)
 					host_.forgetClaudePromptVerdict(tid);

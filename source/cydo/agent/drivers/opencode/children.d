@@ -1,5 +1,6 @@
 module cydo.agent.drivers.opencode.children;
 
+import std.traits : FieldNameTuple;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : DriverHistory;
 import cydo.agent.drivers.opencode.events;
@@ -11,7 +12,7 @@ import cydo.agent.process : ExecFailure, ReadinessQueue;
 import cydo.agent.session;
 import cydo.agent.session_output : SessionOutput;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallDecision, ToolCallRuling;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, OwnedJSONFragment, isOwnedJson, jsonParse, toJson;
 import cydo.protocol;
 import cydo.runtime.config : ModelSpec;
 import cydo.runtime.launch.types : MemoryKill;
@@ -25,11 +26,15 @@ package struct OpencodeChild
 	OpencodeSessionFold fold;
 	OpencodeChildRoute route;
 	bool ignored;
-	JSONFragment[] inbox;
+	OwnedJSONFragment[] inbox;
 	string compactionId;
 	Nullable!string windowStart;
 	bool stepSinceIdle;
 }
+
+static foreach (field; FieldNameTuple!OpencodeChild)
+	static if (field != "fold" && field != "route")
+		static assert(isOwnedJson!(typeof(__traits(getMember, OpencodeChild, field))));
 
 package string childRecordId(const EventScopeEnvelope event, ref string compactionId)
 {
@@ -158,7 +163,7 @@ package Promise!DriverHistory loadOpencodeChildHistory(OpencodeHttpClient client
 			if (!windowStart.length && !before.length)
 				return resolve(DriverHistory.init);
 			auto published = reported.dup;
-			return fetchSessionRecords(client, id).then((JSONFragment[] records) {
+			return fetchSessionRecords(client, id).then((OwnedJSONFragment[] records) {
 				auto translator = new OpencodeHistoryTranslator(true);
 				TranslatedEvent[] rows;
 				size_t prefix;
@@ -169,7 +174,7 @@ package Promise!DriverHistory loadOpencodeChildHistory(OpencodeHttpClient client
 						const recordId = readJsonDiscriminator(record.json, "id");
 						enforce(recordId !in published,
 							"OpenCode pre-window record was published live: " ~ recordId);
-						rows ~= translator.translateRecord(record.json.idup);
+						rows ~= translator.translateRecord(record.json);
 						stampTurnBoundary(rows);
 						++prefix;
 						if (recordId == windowStart)
@@ -182,7 +187,7 @@ package Promise!DriverHistory loadOpencodeChildHistory(OpencodeHttpClient client
 				foreach (record; records[prefix .. $])
 				{
 					auto recordId = readJsonDiscriminator(record.json, "id");
-					auto translated = translator.translateRecord(record.json.idup);
+					auto translated = translator.translateRecord(record.json);
 					if (recordId !in before && translated.length)
 						break;
 					before.remove(recordId);
@@ -322,7 +327,7 @@ package(cydo) final class OpencodeChildRoute : NativeHistoryMutationSession, Per
 		}
 	}
 
-	Promise!(JSONFragment[]) readNativeRecords(string id)
+	Promise!(OwnedJSONFragment[]) readNativeRecords(string id)
 	{
 		assert(id == id_);
 		return owner_.readNativeRecords(id_);

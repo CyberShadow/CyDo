@@ -1,5 +1,6 @@
 module cydo.server.task_resources;
 
+import cydo.foundation.json : isOwnedJson;
 import std.algorithm.mutation : move;
 import std.exception : enforce;
 
@@ -156,6 +157,8 @@ final class TaskResources
 			Nullable!ResourceDiscovery discovery;
 			string error;
 		}
+
+		static assert(isOwnedJson!SidecarLookup);
 
 		SidecarLookup[TaskResource] sidecars;
 		ResourceDiscovery[] sidecarDiscoveries;

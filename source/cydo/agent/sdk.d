@@ -13,7 +13,7 @@ import ae.net.asockets : DisconnectType, socketManager;
 version (unittest) import ae.net.asockets : IConnection, onNextTick;
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher,
 	RPCFlatten, RPCName, RPCNamedParams;
-import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, isOwnedJson, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import cydo.foundation.json : SerializedObject;
 
@@ -60,6 +60,8 @@ struct SdkEvent
 	@JSONOptional string occurredAt;
 	SO data;
 }
+
+static assert(isOwnedJson!SdkEvent);
 
 @RPCFlatten @JSONPartial
 struct SdkSessionEventParams

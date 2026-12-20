@@ -6,7 +6,7 @@ import std.typecons : Nullable;
 import std.logger : warningf;
 
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher, RPCName, RPCNamedParams;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, OwnedJSONFragment, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, OwnedJSONFragment, isOwnedJson, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 
@@ -305,6 +305,7 @@ package class CodexServerRouter : ICodexServer
 	private CodexServerOwner owner;
 	private JsonRpcDispatcher!ICodexServer dispatcher;
 	private JsonRpcRequest dispatchRequest;
+	static assert(isOwnedJson!JsonRpcRequest);
 	private string dispatchRequestKey;
 
 	this(CodexServerOwner owner)

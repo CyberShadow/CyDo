@@ -5,7 +5,7 @@ import core.lifetime : move;
 import std.algorithm : any, canFind, startsWith;
 import std.exception : enforce;
 import std.typecons : Nullable;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : isOwnedJson, JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.vec : Vec;
 import ae.utils.promise : Promise;
 import cydo.agent.contract : ResourceDiscovery, TaskResource;
@@ -104,6 +104,8 @@ final class CopilotAgentScopes
 		long startedAt;
 		long lastActive;
 	}
+
+	static assert(isOwnedJson!Invocation);
 
 	private Invocation[string] invocations;
 

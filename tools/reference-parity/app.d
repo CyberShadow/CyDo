@@ -65,7 +65,7 @@ int main(string[] args)
             compare("anchor_base", frame.anchor_base, Base.wire(actual.anchor));
             compare("launcher_base", frame.launcher_base, Base.wire(actual.launcher));
             compare("row_base", frame.row_base, Base.wire(actual.row));
-            compare("ask", frame.ask, actual.ask);
+            compare("ask", frame.ask, JSONFragment(actual.ask.json));
         }
     }
 

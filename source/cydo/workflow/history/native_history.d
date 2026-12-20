@@ -3,6 +3,8 @@
 /// reconstruction and native ROLLBACK admission are deliberately separate.
 module cydo.workflow.history.native_history;
 
+import std.traits : FieldNameTuple;
+import cydo.foundation.json : isOwnedJson;
 import cydo.foundation.platform.process : EnvironmentEntry;
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
@@ -35,6 +37,10 @@ struct HistoryIndexTarget
 	AgentDriver driver;
 	string root;
 }
+
+static foreach (field; FieldNameTuple!HistoryIndexTarget)
+	static if (field != "index")
+		static assert(isOwnedJson!(typeof(__traits(getMember, HistoryIndexTarget, field))));
 
 private HistoryLocatorIndex[][string][AgentDriver] groupMissingHistoryIndexes(HistoryIndexTarget[] targets)
 {
@@ -165,6 +171,10 @@ struct ResolvedNativeHistoryContext
 	NativeHistoryRule rule;
 	NativeHistoryProfile profile;
 }
+
+static foreach (field; FieldNameTuple!ResolvedNativeHistoryContext)
+	static if (field != "agent")
+		static assert(isOwnedJson!(typeof(__traits(getMember, ResolvedNativeHistoryContext, field))));
 
 string unavailableHistoryBody(const ref UnavailableHistory unavailable)
 {

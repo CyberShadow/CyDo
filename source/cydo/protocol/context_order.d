@@ -1,6 +1,6 @@
 module cydo.protocol.context_order;
 
-import cydo.foundation.json : JSONOptional, JSONPartial;
+import cydo.foundation.json : JSONOptional, JSONPartial, isOwnedJson;
 
 import cydo.protocol : TranslatedEvent, translatedEventAs;
 
@@ -11,6 +11,8 @@ struct ContextTarget
 	string kind;
 	string id;
 }
+
+static assert(isOwnedJson!ContextTarget);
 
 /// Holds translated context until both destinations have been emitted.
 struct ContextOrder

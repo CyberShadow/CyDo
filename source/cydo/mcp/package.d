@@ -19,7 +19,7 @@ struct McpResult
 {
 	string text;
 	bool isError;
-	JSONFragment structuredContent; /// Optional structured JSON; must equal text when present.
+	OwnedJSONFragment structuredContent; /// Optional structured JSON; must equal text when present.
 
 	package(cydo) void delegate(bool delivered) settleDelivery;
 
@@ -27,11 +27,16 @@ struct McpResult
 	/// so that content[0].text and structuredContent are identical per MCP spec.
 	static McpResult structured(string json, bool isError = false)
 	{
-		return McpResult(json, isError, JSONFragment(json));
+		return McpResult(json, isError, OwnedJSONFragment(json));
 	}
 }
 
-import cydo.foundation.json : JSONFragment;
+import cydo.foundation.json : OwnedJSONFragment, isOwnedJson;
+
+private import std.traits : FieldNameTuple;
+static foreach (field; FieldNameTuple!McpResult)
+	static if (field != "settleDelivery")
+		static assert(isOwnedJson!(typeof(__traits(getMember, McpResult, field))));
 
 /// Cancellation signal for a single dispatched tool call.
 /// A disconnect can cancel the token after the handler has produced its result.

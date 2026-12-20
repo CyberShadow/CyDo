@@ -466,10 +466,16 @@ struct InboxInfo
 	@JSONRequired JSONFragment payload;
 }
 
-struct InboxResponse
+struct InboxResponseOf(Fragment)
 {
-	@JSONRequired JSONFragment[] data;
+	@JSONRequired Fragment[] data;
 }
+
+alias InboxResponse = InboxResponseOf!OwnedJSONFragment;
+// Inbox scan rows borrow from the owned HTTP responseBody in the caller.
+alias InboxScanResponse = InboxResponseOf!JSONFragment;
+
+static assert(isOwnedJson!InboxResponse);
 
 struct InboxAdmission
 {
@@ -1389,10 +1395,13 @@ final class OpencodeSessionFold
 	private struct PendingInbox
 	{
 		string type;
-		ItemStartedEvent message;
+		string correlation;
+		bool hasMessage, synthetic;
 		TranslatedEvent snapshotEcho;
 		bool fromSnapshot;
 	}
+	static assert(isOwnedJson!PendingInbox);
+
 	private PendingInbox[string] pendingInbox_;
 	private string[string] expectedEchoes_;
 	private bool[string] forbiddenEchoes_;
@@ -1441,7 +1450,7 @@ final class OpencodeSessionFold
 
 	void seedStepSinceIdle(bool stepSinceIdle) { stepSinceIdle_ = stepSinceIdle; }
 
-	void seedInbox(const JSONFragment[] rows)
+	void seedInbox(const OwnedJSONFragment[] rows)
 	{
 		foreach (ref raw; rows)
 		{
@@ -1455,10 +1464,11 @@ final class OpencodeSessionFold
 				if (!marker.isNull)
 					correlation = marker.get.correlation_id;
 			}
-			auto entry = inboxEntry(row.id, InboxItemDto(row.type, row.delivery, row.payload), correlation);
+			ItemStartedEvent message;
+			auto entry = inboxEntry(row.id, InboxItemDto(row.type, row.delivery, row.payload), message, correlation);
 			entry.fromSnapshot = true;
-			if (entry.message.uuid.length)
-				entry.snapshotEcho = TranslatedEvent(toJson(entry.message), raw.json.idup,
+			if (entry.hasMessage)
+				entry.snapshotEcho = TranslatedEvent(toJson(message), raw.json,
 					epochMillisToAbsTime(row.time.created));
 			pendingInbox_[row.id] = entry;
 		}
@@ -1678,10 +1688,9 @@ final class OpencodeSessionFold
 		}
 	}
 
-	private PendingInbox inboxEntry(string id, const InboxItemDto item, string correlation = null)
+	private PendingInbox inboxEntry(string id, const InboxItemDto item, out ItemStartedEvent message, string correlation)
 	{
 		validateInboxDelivery(item.delivery);
-		ItemStartedEvent message;
 		switch (item.type)
 		{
 		case "user":
@@ -1705,7 +1714,7 @@ final class OpencodeSessionFold
 		default:
 			throw new InboxProtocolFailure("Unknown OpenCode inbox item type: " ~ item.type);
 		}
-		return PendingInbox(item.type, message);
+		return PendingInbox(item.type, message.correlation_id, message.uuid.length != 0, message.is_synthetic);
 	}
 
 	private TranslatedEvent[] handleInboxEnqueued(DurableEventEnvelope!InboxEnqueuedData ev, string raw)
@@ -1717,7 +1726,8 @@ final class OpencodeSessionFold
 		if (expected && ev.data.item.type != "user")
 			throw new InboxProtocolFailure("OpenCode echoed a user submission as " ~ ev.data.item.type ~ ": " ~ id);
 
-		auto entry = inboxEntry(id, ev.data.item, expected ? *expected : null);
+		ItemStartedEvent message;
+		auto entry = inboxEntry(id, ev.data.item, message, expected ? *expected : null);
 		if (auto existing = id in pendingInbox_)
 		{
 			if (existing.fromSnapshot && existing.type == entry.type)
@@ -1728,8 +1738,8 @@ final class OpencodeSessionFold
 			outstandingAdmissions_[id] = ev.data.item.delivery == "steer" ? Admission.steer : Admission.queue;
 		expectedEchoes_.remove(id);
 		pendingInbox_[id] = entry;
-		return entry.message.uuid.length
-			? [TranslatedEvent(toJson(entry.message), raw, epochMillisToAbsTime(ev.created))] : null;
+		return entry.hasMessage
+			? [TranslatedEvent(toJson(message), raw, epochMillisToAbsTime(ev.created))] : null;
 	}
 
 	private TranslatedEvent[] handleInboxDelivered(DurableEventEnvelope!InboxRefData ev, string raw)
@@ -1742,29 +1752,30 @@ final class OpencodeSessionFold
 		auto entry = *pending;
 		pendingInbox_.remove(id);
 		outstandingAdmissions_.remove(id);
-		if (!entry.message.uuid.length)
+		if (!entry.hasMessage)
 			return null;
 
 		const opensTurn = inExecution_ && !executionHadStep_ && !executionHadOpener_;
 		if (opensTurn)
 			executionHadOpener_ = true;
 		HistoryBoundary boundary;
-		if (!stepSinceIdle_ && !entry.message.is_synthetic)
+		if (!stepSinceIdle_ && !entry.synthetic)
 			boundary = HistoryBoundary(id, HistoryBoundaryKind.user);
 		TranslatedEvent[] rows;
 		if (entry.fromSnapshot)
 		{
 			if (boundary.anchor.length)
 			{
-				entry.message.history_boundary = boundary;
-				entry.snapshotEcho.translated = toJson(entry.message);
+				auto message = jsonParse!ItemStartedEvent(entry.snapshotEcho.translated);
+				message.history_boundary = boundary;
+				entry.snapshotEcho.translated = toJson(message);
 			}
 			rows ~= entry.snapshotEcho;
 		}
-		if (entry.fromSnapshot || !entry.message.is_synthetic)
+		if (entry.fromSnapshot || !entry.synthetic)
 		{
 			auto consumed = TranslatedEvent(toJson(UserMessageConsumedEvent(uuid: id,
-				consumed_as: opensTurn ? "turn_start" : "steering", correlation_id: entry.message.correlation_id)), raw, ts);
+				consumed_as: opensTurn ? "turn_start" : "steering", correlation_id: entry.correlation)), raw, ts);
 			if (!entry.fromSnapshot)
 				consumed.userBoundary = boundary;
 			rows ~= consumed;
@@ -1781,10 +1792,10 @@ final class OpencodeSessionFold
 		auto entry = *pending;
 		pendingInbox_.remove(id);
 		outstandingAdmissions_.remove(id);
-		if (entry.fromSnapshot || !entry.message.uuid.length)
+		if (entry.fromSnapshot || !entry.hasMessage)
 			return null;
 		return [TranslatedEvent(toJson(UserMessageConsumedEvent(uuid: id, consumed_as: "cancelled",
-			correlation_id: entry.message.correlation_id)), raw, epochMillisToAbsTime(ev.created))];
+			correlation_id: entry.correlation)), raw, epochMillisToAbsTime(ev.created))];
 	}
 
 	private TranslatedEvent[] handleExecutionStarted(DurableEventEnvelope!SessionBaseData ev, string raw)

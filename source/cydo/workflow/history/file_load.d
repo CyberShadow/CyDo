@@ -1,5 +1,6 @@
 module cydo.workflow.history.file_load;
 
+import std.traits : FieldNameTuple;
 import core.time : Duration, MonoTime;
 import std.algorithm : min;
 import std.file : FileException, read;
@@ -18,7 +19,7 @@ import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistor
 	ClaudeQueueOutcomeKind, classifyClaudeQueueRecords, replayHistoryRowEligible;
 import cydo.domain.tasks.model : ResourceHistoryReplay, buildSyntheticUserEvent, parseRawTaskEnvelope,
 	parseTaskEnvelope;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, OwnedJSONFragment, isOwnedJson, jsonParse, toJson;
 import cydo.foundation.platform.fs : exists = pathExists, getSize = pathSize, isMissingPathError;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
 import cydo.protocol : RawHistorySource, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskEventEnvelope,
@@ -44,6 +45,10 @@ struct FileHistoryJob
 	string agentName;
 }
 
+static foreach (field; FieldNameTuple!FileHistoryJob)
+	static if (field != "agent" && field != "owner")
+		static assert(isOwnedJson!(typeof(__traits(getMember, FileHistoryJob, field))));
+
 final class FileHistoryRead
 {
 	Duration elapsed;
@@ -68,6 +73,16 @@ final class FileHistoryRead
 	bool lastUserAnchorAmbiguous;
 	ResourceHistoryReplay replay;
 }
+
+static foreach (field; FieldNameTuple!FileHistoryRead)
+	static if (field != "replay")
+		static assert(isOwnedJson!(typeof(__traits(getMember, FileHistoryRead, field))));
+
+// These aggregates own their contents when the worker hands them back.
+static assert(isOwnedJson!ResourceDiscovery);
+static assert(isOwnedJson!ClaudeRewindMarker);
+static assert(isOwnedJson!PersistedHistoryBoundary);
+static assert(isOwnedJson!(ClaudeCodeAgent.HistoryPromptUuids));
 
 FileHistoryRead runFileHistoryJob(FileHistoryJob job)
 {
@@ -445,7 +460,7 @@ private void replayFileHistory(FileHistoryJob job, FileHistoryRead result, strin
 				{
 					auto rawView = parseRawTaskEnvelope(loaded.envelopes[i]);
 					auto event = markAmbiguousClaudePrompt(rawView.event, probe);
-					loaded.envelopes[i] = toJson(TaskEventEnvelope(tid, rawView.ts, event));
+					loaded.envelopes[i] = toJson(TaskEventEnvelope(tid, rawView.ts, JSONFragment(event.json)));
 					continue;
 				}
 			}
@@ -479,15 +494,15 @@ void validateReplayNativeIdentity(AgentDriver driver, string identity,
 			boundary.sourceLine, claudeBoundaryField(boundary.kind));
 }
 
-JSONFragment markAmbiguousClaudePrompt(string event, const ref HistoryBoundaryEvent probe)
+OwnedJSONFragment markAmbiguousClaudePrompt(string event, const ref HistoryBoundaryEvent probe)
 {
 	assert(probe.isConversationUser, "An ambiguous Claude prompt must be a conversation user event");
 	if (probe.native_uuid_ambiguous && probe.history_boundary.anchor.length == 0)
-		return JSONFragment.init;
+		return OwnedJSONFragment.init;
 	auto fields = jsonParse!(JSONFragment[string])(event);
 	fields.remove("history_boundary");
 	fields["native_uuid_ambiguous"] = JSONFragment("true");
-	return JSONFragment(toJson(fields));
+	return OwnedJSONFragment(toJson(fields));
 }
 
 TranslatedEvent[] filterTransientStatusEvents(TranslatedEvent[] events)

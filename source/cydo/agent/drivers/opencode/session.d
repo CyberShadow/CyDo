@@ -11,7 +11,7 @@ import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, SpawnIn
 import cydo.agent.session;
 import cydo.agent.session_output : SessionOutput;
 import cydo.domain.policy.permissions;
-import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired, OwnedJSONFragment, isOwnedJson, jsonParse, toJson;
 import cydo.protocol;
 import cydo.runtime.config : ModelSpec, ModelSpecFields, opencodeModelSeparator, validateOpenCodeModelEffort;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
@@ -304,6 +304,8 @@ private struct NativeSessionResponse
 	@JSONRequired NativeSession data;
 }
 
+static assert(isOwnedJson!NativeSession && isOwnedJson!NativeSessionResponse);
+
 package struct PromptFile { string uri; }
 package struct CydoSource { string source; @JSONOptional string correlation_id; }
 package struct CydoMetadata { CydoSource cydo; }
@@ -473,7 +475,7 @@ private Promise!string forkOpencodeHistory(OpencodeHttpClient client, string id,
 	return resolve().then(() {
 		if (boundary.kind == HistoryBoundaryKind.user || !boundary.anchor.length)
 			return fork(boundary.anchor);
-		return fetchSessionRecords(client, id).then((JSONFragment[] records) {
+		return fetchSessionRecords(client, id).then((OwnedJSONFragment[] records) {
 			enforce(boundary.anchor.startsWith("through:"), "Invalid OpenCode turn boundary");
 			foreach (index, record; records)
 				if (idleMessageId(record.json) == boundary.anchor["through:".length .. $])
@@ -523,9 +525,9 @@ package Promise!string coldForkOpencodeHistory(ProcessLaunch launch, string id, 
 	return runPassiveOpencodeOperation!string(launch, "fork", client => forkOpencodeHistory(client, id, boundary));
 }
 
-package Promise!(JSONFragment[]) coldReadOpencodeRecords(ProcessLaunch launch, string id)
+package Promise!(OwnedJSONFragment[]) coldReadOpencodeRecords(ProcessLaunch launch, string id)
 {
-	return runPassiveOpencodeOperation!(JSONFragment[])(launch, "history", client => fetchSessionRecords(client, id));
+	return runPassiveOpencodeOperation!(OwnedJSONFragment[])(launch, "history", client => fetchSessionRecords(client, id));
 }
 
 package Promise!string opencodeOneShot(ProcessLaunch launch, ModelSpec spec, string text)
@@ -837,7 +839,7 @@ private McpStatusReply parseMcpStatus(string raw)
 		@JSONRequired Row[] data;
 	}
 	McpStatusReply reply;
-	reply.source = JSONFragment(raw);
+	reply.source = OwnedJSONFragment(raw);
 	foreach (row; jsonParse!Response(raw).data)
 	{
 		McpServerState state;
@@ -874,12 +876,16 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	private struct OpencodeRevert
 	{
 		string messageID;
-		JSONFragment[] kept;
+		OwnedJSONFragment[] kept;
 		bool committed;
 		Promise!void folded;
 		void delegate() transcriptChanged;
 		Promise!void delegate() refreshInbox;
 	}
+	private import std.traits : FieldNameTuple;
+	static foreach (field; FieldNameTuple!OpencodeRevert)
+		static if (field != "folded" && field != "transcriptChanged" && field != "refreshInbox")
+			static assert(isOwnedJson!(typeof(__traits(getMember, OpencodeRevert, field))));
 	private OpencodeRevert[string] revertInFlight_;
 	private void delegate() nativeIdleChanged_;
 	private bool lastNativeIdle_, lastNativeTreeIdle_;
@@ -1031,7 +1037,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 					auto resources = resumeId.length
 						? fetchChildResources(server_.client, data.id) : resolve(cast(ResourceDiscovery[]) null);
 					return resources.then((ResourceDiscovery[] children) {
-						JSONFragment[][string] childInboxes;
+						OwnedJSONFragment[][string] childInboxes;
 						string[string] childWindows;
 						bool[string] childSteps;
 						auto seeded = resolve();
@@ -1061,7 +1067,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 
 	private Promise!void finishOpening(NativeSession data, string raw, string directory, SessionConfig config,
 		OpencodeReplay replay, string inboxRaw, ResourceDiscovery[] children,
-		JSONFragment[][string] childInboxes, string[string] childWindows, bool[string] childSteps = null, bool resumed = false)
+		OwnedJSONFragment[][string] childInboxes, string[string] childWindows, bool[string] childSteps = null, bool resumed = false)
 	{
 		// CyDo owns the session (docs/assumptions.md). The stdio server
 		// does not resume executions at boot, so opening is quiescent.
@@ -1223,7 +1229,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		return forkOpencodeHistory(client, sessionId, boundary);
 	}
 
-	Promise!(JSONFragment[]) readNativeRecords(string sessionId)
+	Promise!(OwnedJSONFragment[]) readNativeRecords(string sessionId)
 	{
 		return resolve().then(() => fetchSessionRecords(client, sessionId));
 	}
@@ -1244,7 +1250,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 				onNextTick(socketManager, { output_.whenIdle(&onOutputIdle); });
 		}
 
-		return readNativeRecords(sessionId).then((JSONFragment[] records) {
+		return readNativeRecords(sessionId).then((OwnedJSONFragment[] records) {
 			auto cut = selectOpencodeUndoCut(records, boundary);
 			enforce(nativeHistoryTreeIdle, "Undo needs the OpenCode session and its subagents idle");
 			enforce(opencodeCutDigest(cut) == confirmedCut, opencodeUndoScopeChanged);
@@ -1312,7 +1318,8 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 			// the inbox at the cut. Check only entries pending at the committed fold.
 			if (parked.length)
 				entry.refreshInbox = () => client.request("GET", "/api/session/" ~ id ~ "/inbox").then((response) {
-					targetFold.dropRevertedInboxEntries(parked, jsonParse!InboxResponse(response.responseBody).data);
+					// The owned HTTP responseBody backs this synchronous inbox scan.
+					targetFold.dropRevertedInboxEntries(parked, jsonParse!InboxScanResponse(response.responseBody).data);
 				});
 			entry.committed = true;
 			if (entry.transcriptChanged)
@@ -1574,7 +1581,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		state_.update(inputState, modelChangeAdmissible());
 	}
 
-	private void discoverChild(ref ResourceDiscovery discovery, string parentId, string windowStart, JSONFragment[] inbox = null, bool stepSinceIdle = false)
+	private void discoverChild(ref ResourceDiscovery discovery, string parentId, string windowStart, OwnedJSONFragment[] inbox = null, bool stepSinceIdle = false)
 	{
 		auto parent = parentId in children_;
 		enforce(parentId == id_ || parent !is null, "OpenCode child has unknown parent " ~ parentId);
@@ -4398,7 +4405,7 @@ version (unittest)
 		session.receiveEvent(raw);
 	}
 
-	private TranslatedEvent[] translateChildRecords(JSONFragment[] records)
+	private TranslatedEvent[] translateChildRecords(OwnedJSONFragment[] records)
 	{
 		return new OpencodeHistoryTranslator(true).translateRecords(records);
 	}
@@ -5143,7 +5150,7 @@ unittest
 		if (hasParkedNotice)
 		{
 			session.openingHistory_ = [TranslatedEvent(toJson(SessionInitEvent(session_id: session.id_)), null)];
-			session.fold_.seedInbox([JSONFragment(inboxRecord("msg_fork_notice", "synthetic", "<fork-notice>"))]);
+			session.fold_.seedInbox([OwnedJSONFragment(inboxRecord("msg_fork_notice", "synthetic", "<fork-notice>"))]);
 			assert(session.fold_.hasPendingInbox && session.nativeHistoryTreeIdle);
 		}
 		LoopbackFixture fixture;

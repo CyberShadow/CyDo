@@ -15,7 +15,7 @@ import std.format : format;
 import std.logger : tracef, warningf;
 import std.path : buildPath, dirName, expandTilde;
 import std.typecons : Nullable;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, OwnedJSONFragment, isOwnedJson, jsonParse, toJson;
 import ae.utils.vec : Vec;
 import ae.utils.time.types : AbsTime;
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcResponse;
@@ -110,7 +110,7 @@ private struct PersistedEventsPage(Event)
 
 private struct CopilotPersistedRows
 {
-	private const(char)[][string] seen;
+	private string[string] seen;
 
 	bool accept(string id, const(char)[] raw)
 	{
@@ -121,9 +121,28 @@ private struct CopilotPersistedRows
 			enforce(*previous == raw, "Conflicting Copilot history rows for event: " ~ id);
 			return false;
 		}
-		seen[id] = raw;
+		seen[id] = raw.idup;
 		return true;
 	}
+}
+
+static assert(isOwnedJson!CopilotPersistedRows);
+
+@("Copilot deduplication retains independent row bytes")
+unittest
+{
+	import core.memory : GC;
+
+	enum prefix = `{"events":[`;
+	enum row = `{"id":"event","type":"session.start"}`;
+	auto page = (prefix ~ row ~ "]}").idup;
+	auto raw = page[prefix.length .. prefix.length + row.length];
+	CopilotPersistedRows rows;
+	assert(rows.accept("event", raw));
+	assert(!rows.accept("event", raw));
+	auto retained = rows.seen["event"];
+	assert(retained == row && retained.ptr !is raw.ptr);
+	assert(GC.addrOf(retained.ptr) is retained.ptr && retained.ptr !is GC.addrOf(page.ptr));
 }
 
 private Promise!(SdkEvent[]) readPersistedEvents(SdkProcess server, string sessionId)
@@ -1651,7 +1670,7 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 			.then((JsonRpcResponse response) {
 				if (response.isError)
 					throw new Exception(response.error.get.message);
-				@JSONPartial static struct ListResponse { JSONFragment result; }
+				@JSONPartial static struct ListResponse { OwnedJSONFragment result; }
 				auto source = jsonParse!ListResponse(response.source).result;
 				auto list = jsonParse!CopilotMcpList(source.json);
 				McpServerStatus[] rows;

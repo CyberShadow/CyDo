@@ -1,7 +1,7 @@
 module cydo.domain.tasks.outline_text;
 
 import cydo.foundation.system.known_messages : systemMessageLabelWithTid;
-import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONFragment, JSONPartial, isOwnedJson, jsonParse;
 import cydo.protocol.user_event : UserEventInput;
 import ae.utils.array : nonNull;
 import std.typecons : Nullable;
@@ -69,6 +69,8 @@ struct OutlineUserBody
 	string text, label;
 	bool hasMeta, labelIsPreview, markdown;
 }
+
+static assert(isOwnedJson!OutlineUserBody);
 
 OutlineUserBody selectOutlineUser(ref const UserEventInput event, JSONFragment meta, bool receipt = false)
 {

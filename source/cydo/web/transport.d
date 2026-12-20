@@ -25,7 +25,7 @@ import ae.sys.dataset : bytes, joinData;
 import ae.utils.compression.zlib;
 import cydo.foundation.client : Client;
 import cydo.web.client_hub : ClientHub;
-import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : isOwnedJson, OwnedJSONFragment, JSONFragment, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
 import cydo.foundation.platform.local_endpoint : listenLocalEndpoint, localEndpointConnector;
@@ -131,6 +131,9 @@ struct SandboxWriteResult
 	string reason;
 }
 
+static assert(isOwnedJson!SandboxReadResult);
+static assert(isOwnedJson!SandboxWriteResult);
+
 alias SandboxWriteReady = void delegate(SandboxWriteResult);
 alias LiveFileWrite = void delegate(int tid, string path, string ifMatch,
 	immutable(ubyte)[] bytes, SandboxWriteReady ready);
@@ -161,6 +164,8 @@ struct ContentFileResult
 	immutable(ubyte)[] bytes;
 	string reason;
 }
+
+static assert(isOwnedJson!ContentFileResult);
 
 alias ContentFileReady = void delegate(ContentFileResult);
 
@@ -1146,6 +1151,7 @@ class TransportAdapter
 			return;
 		}
 
+		auto tid = call.tid;
 		auto observed = cast(McpConnection) conn.timer.next;
 		auto cancellation = new ToolCallCancellation;
 		observed.onPendingCallDisconnect = () {
@@ -1159,9 +1165,9 @@ class TransportAdapter
 			deliveryFinalized = true;
 			onNextTick(socketManager, () {
 				if (delivered)
-					mcpCallbacks_.onDelivered(call.tid, result);
+					mcpCallbacks_.onDelivered(tid, result);
 				else
-					mcpCallbacks_.onDeliveryFailed(call.tid, result);
+					mcpCallbacks_.onDeliveryFailed(tid, result);
 			});
 		}
 
@@ -1170,7 +1176,7 @@ class TransportAdapter
 			auto resultJson = toJson(McpContentResult(
 				[McpContentItem("text", result.text)],
 				result.isError,
-				result.structuredContent,
+				JSONFragment(result.structuredContent.json),
 			));
 			observed.onPendingCallDisconnect = null;
 			conn.sendResponse(response.serveData(resultJson));
@@ -1182,14 +1188,14 @@ class TransportAdapter
 				onNextTick(socketManager, () { result.settleDelivery(false); });
 		}
 
-		mcpCallbacks_.dispatchTool(call.tool, call.tid, call.item_id, call.args, cancellation).then((McpResult result) {
+		mcpCallbacks_.dispatchTool(call.tool, tid, call.item_id, call.args, cancellation).then((McpResult result) {
 			if (!conn.connected)
 			{
 				finishDelivery(result, false);
 				return;
 			}
 			observed.onPendingCallDisconnect = null;
-			if (mcpCallbacks_.withholdToolResult(call.tid))
+			if (mcpCallbacks_.withholdToolResult(tid))
 			{
 				discardResult(result);
 				return;
@@ -1421,7 +1427,7 @@ version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool with
 				dispatchedItemId = itemId;
 				dispatchCancellation = cancellation;
 				auto promise = new Promise!McpResult;
-				promise.fulfill(McpResult("tool output", false, JSONFragment.init, (bool delivered) {
+				promise.fulfill(McpResult("tool output", false, OwnedJSONFragment.init, (bool delivered) {
 					assert(!delivered);
 					failedSettlements++;
 				}));

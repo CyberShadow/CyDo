@@ -6,6 +6,7 @@ version (unittest) import cydo.foundation.testing : initTestRepo, requireUnprivi
 
 import ae.utils.promise : Promise;
 import std.datetime.systime : Clock;
+import cydo.foundation.json : isOwnedJson;
 import cydo.domain.tasks.model : stdTimeToUnixMillis;
 import ae.utils.promise.concurrency : threadAsync;
 import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath, taskTmpHostPath;
@@ -21,6 +22,8 @@ struct DiskEvaluation
 	string taskDir, temporaryDir, sharedTmpDir;
 	long measuredAt;
 }
+
+static assert(isOwnedJson!DiskEvaluation);
 
 struct DiskUsageHost
 {

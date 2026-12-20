@@ -1,5 +1,7 @@
 module cydo.runtime.launch.invocation;
 
+import cydo.foundation.json : isOwnedJson;
+import std.traits : FieldNameTuple;
 import cydo.foundation.platform.process : ProcessSpec, ProcessStream, EnvironmentEntry;
 import cydo.runtime.launch.sandbox_renderer : ProcessResourceLimits, renderWrapper,
 	resolvedProcessSpec, usesLinuxWrapper;
@@ -52,6 +54,10 @@ final class SpawnInvocation
 	private string memoryScopeSlice;
 	private bool requireNonInitParent;
 	private ProcessResourceLimits resourceLimits;
+
+	static foreach (field; FieldNameTuple!SpawnInvocation)
+		static if (field != "processLaunch")
+			static assert(isOwnedJson!(typeof(__traits(getMember, SpawnInvocation, field))));
 
 	private this(ProcessSpec core)
 	{

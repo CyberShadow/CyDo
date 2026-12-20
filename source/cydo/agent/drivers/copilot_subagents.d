@@ -8,10 +8,11 @@ import cydo.agent.process : ExecFailure;
 import cydo.agent.sdk : SdkEvent;
 import cydo.agent.session;
 import cydo.agent.session_output : SessionOutput;
-import cydo.foundation.json : JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONPartial, isOwnedJson, jsonParse, toJson;
 import cydo.protocol : ContentBlock, extractContentText, ItemStartedEvent, TranslatedEvent, UserMessageConsumedEvent;
 import cydo.runtime.config : ModelSpec;
 import cydo.runtime.launch.types : MemoryKill;
+import std.traits : FieldNameTuple;
 import std.algorithm : any, filter, find;
 import std.array : array;
 import std.exception : enforce;
@@ -309,6 +310,10 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 		bool accepted;
 		bool resolved;
 	}
+
+	static foreach (field; FieldNameTuple!Submission)
+		static if (field != "receipt" && field != "barrier")
+			static assert(isOwnedJson!(typeof(__traits(getMember, Submission, field))));
 
 	private bool delegate() ownerInputClosed;
 	private Promise!void delegate(string) send;

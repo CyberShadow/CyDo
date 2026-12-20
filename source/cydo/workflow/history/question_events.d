@@ -120,11 +120,14 @@ Nullable!int locateQuestionEvent(ref HistoryStore history, QuestionEventRef targ
 			if (user.pending || user.hidden) continue;
 			auto meta = selectVisibleUser!(meta => !meta.isNull)(history, origin, (size_t seq) {
 				const receipt = history.factsAt(seq).kind == EventKind.receipt;
-				auto event = receipt ? readPayload!(UserEventInput, "unconfirmedUserEvent")(history, seq)
-					: readPayload!UserEventInput(history, seq);
-				auto fragment = receipt ? event.meta : replayedMeta(event, replayUserMeta(event));
-				return fragment.json.length ? jsonParse!(Nullable!(CydoMeta[]))(fragment.json)
-					: Nullable!(CydoMeta[]).init;
+				auto readMeta(UserEventInput event)
+				{
+					auto fragment = receipt ? event.meta : replayedMeta(event, replayUserMeta(event));
+					return fragment.json.length ? jsonParse!(Nullable!(CydoMeta[]))(fragment.json)
+						: Nullable!(CydoMeta[]).init;
+				}
+				return receipt ? readPayload!(UserEventInput, "unconfirmedUserEvent", readMeta)(history, seq)
+					: readPayload!(UserEventInput, "event", readMeta)(history, seq);
 			});
 			if (meta.isNull) continue;
 			foreach (part; meta.get)
@@ -167,27 +170,32 @@ Nullable!int locateQuestionEvent(ref HistoryStore history, QuestionEventRef targ
 		if (facts.kind == EventKind.toolStart && base < 0 &&
 			!hidden.hides(cast(int) seq, history.rowBaseAt(seq), facts.flags))
 		{
-			const start = readPayload!Start(history, seq);
-			if (start.tool_server != "cydo" || !isCarrierTool(start.name)) continue;
-			const answerQid = start.name == CarrierTool.answer ? answerInputQid(start.input) : 0;
-			calls[cast(int) seq] = Call(name: start.name, answerQid: answerQid);
+			auto call = readPayload!(Start, "event", (Start start) {
+				if (start.tool_server != "cydo" || !isCarrierTool(start.name)) return Call.init;
+				const answerQid = start.name == CarrierTool.answer ? answerInputQid(start.input) : 0;
+				return Call(name: start.name, answerQid: answerQid);
+			})(history, seq);
+			if (call.name.length)
+				calls[cast(int) seq] = call;
 		}
 		else if (auto call = base in calls)
 		{
 			if (call.name == CarrierTool.answer && target.event == QuestionEvent.answer_sent &&
 				(facts.kind == EventKind.itemCompleted || facts.kind == EventKind.toolStart) &&
 				(facts.flags & EventFlag.hasInput))
-				call.answerQid = answerInputQid(readPayload!Completed(history, seq).input);
+				call.answerQid = readPayload!(Completed, "event", (Completed done) => answerInputQid(done.input))(history, seq);
 			else if (facts.kind == EventKind.itemResult)
 			{
 				call.settled = true;
-				call.payload = resultPayload(readPayload!ToolResult(history, seq));
+				call.payload = readPayload!(ToolResult, "event", resultPayload)(history, seq);
 			}
 			else if (facts.kind == EventKind.other && target.event == QuestionEvent.question_sent)
 			{
-				const enrichment = readPayload!Enrichment(history, seq);
-				if (enrichment.type == "cydo/item_enriched" && enrichment.qid.json.length)
-					call.enrichedQid = questionId(parseRecordedJson(enrichment.qid.json));
+				const qid = readPayload!(Enrichment, "event", (Enrichment event) =>
+					event.type == "cydo/item_enriched" && event.qid.json.length
+						? nullable(questionId(parseRecordedJson(event.qid.json))) : Nullable!int.init)(history, seq);
+				if (!qid.isNull)
+					call.enrichedQid = qid.get;
 			}
 		}
 	}

@@ -7,7 +7,7 @@ import std.datetime.systime : Clock, SysTime;
 import std.exception : basicExceptionCtors;
 import std.typecons : Nullable;
 
-import cydo.foundation.json : JSONFragment;
+import cydo.foundation.json : JSONFragment, OwnedJSONFragment, isOwnedJson;
 import ae.utils.promise : Promise;
 
 import cydo.agent.process : ExecFailure;
@@ -21,6 +21,8 @@ struct NativeModelRefusal
 	ModelSpec selection;
 	string reason;
 }
+
+static assert(isOwnedJson!NativeModelRefusal);
 
 interface LiveSwitchSession
 {
@@ -384,8 +386,10 @@ mixin template ResourceSessionCallbacks()
 struct McpStatusReply
 {
 	McpServerStatus[] servers;
-	JSONFragment source;
+	OwnedJSONFragment source;
 }
+
+static assert(isOwnedJson!McpStatusReply);
 
 interface McpStatusSession : AgentSession
 {
@@ -812,6 +816,8 @@ struct NativeRunView
 	bool hostGone;
 	bool acceptsInput;
 }
+
+static assert(isOwnedJson!NativeRunView);
 
 interface NativeRunWatch
 {

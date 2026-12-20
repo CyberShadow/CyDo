@@ -7,10 +7,10 @@ import ae.sys.data : Data;
 import ae.utils.promise : Promise;
 
 import cydo.agent.session : AgentSession, McpStatusReply, McpStatusSession;
-import cydo.domain.tasks.model : TaskData, stdTimeToUnixMillis;
+import cydo.domain.tasks.model : OwnedMcpStatusSnapshot, TaskData, stdTimeToUnixMillis;
 import cydo.foundation.client : Client;
 import cydo.foundation.json : toJson;
-import cydo.protocol : McpStatusSnapshot, TaskMcpStatusMessage, WsMessage, WsRequestType;
+import cydo.protocol : TaskMcpStatusMessage, WsMessage, WsRequestType;
 
 package(cydo.server):
 
@@ -44,8 +44,12 @@ final class SessionMcp
 
 	void handle(Client ws, WsMessage request, bool enabled)
 	{
-		void respond(string error) { host.finishTaskWrite(ws, request, error); }
 		const tid = request.tid;
+		auto correlationId = request.correlation_id;
+		void respond(string error)
+		{
+			host.finishTaskWrite(ws, WsMessage(tid: tid, correlation_id: correlationId), error);
+		}
 		auto session = cast(McpStatusSession) host.writableSession(tid);
 		if (session is null || !session.alive)
 			return respond("Task has no writable MCP session");
@@ -127,7 +131,7 @@ final class SessionMcp
 				if (generation > flight.published)
 				{
 					flight.published = generation;
-					McpStatusSnapshot snapshot;
+					OwnedMcpStatusSnapshot snapshot;
 					if (error.length)
 					{
 						if (!task.mcpStatus.isNull)
@@ -157,10 +161,10 @@ final class SessionMcp
 			(Exception error) => settled(McpStatusReply.init, error.msg));
 	}
 
-	private void publish(TaskData* task, McpStatusSnapshot snapshot)
+	private void publish(TaskData* task, OwnedMcpStatusSnapshot snapshot)
 	{
 		task.mcpStatus = snapshot;
 		host.sendToSubscribed(task.tid, Data(toJson(TaskMcpStatusMessage(tid: task.tid,
-			snapshot: snapshot)).representation));
+			snapshot: snapshot.wire())).representation));
 	}
 }

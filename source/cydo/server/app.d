@@ -100,7 +100,7 @@ import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, re
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : WsRequestType, WsMessage, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, ImportUnavailableReason;
-import cydo.protocol : CatalogBase, CydoMeta, KillScope, ProjectInfo, RawHistorySource, TaskReloadReason, TaskStateMessage, WorkspaceInfo;
+import cydo.protocol : CatalogBase, CydoMeta, KillScope, McpStatusSnapshot, ProjectInfo, RawHistorySource, TaskReloadReason, TaskStateMessage, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	ContentBlock,
 	HistoryBoundary, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
@@ -1470,7 +1470,7 @@ class App
 				else if (!decision.admitted)
 				{
 					if (json.type == WsRequestType.unsend_message)
-						return clientHub.reply(ws, SessionSteering.unsendError(json, taskRefusalReason(decision, json.type)));
+						return clientHub.reply(ws, SessionSteering.unsendError(json.tid, json.correlation_id, taskRefusalReason(decision, json.type)));
 					if (json.correlation_id.length && (correlatedWrite || hasOptionalWriteResult(json.type)))
 						return finishCorrelatedTaskRefusal(ws, json, decision, (socket, request, reason) => clientHub.finishTaskWrite(socket, request, reason), &recordUnavailableAgentRefusal);
 					auto reply = json.type == WsRequestType.undo_task
@@ -1787,11 +1787,11 @@ class App
 			&& json.resume.get.window_start <= json.resume.get.length), "Invalid history request");
 		enforce(json.max_events >= 0, "History max_events must be non-negative");
 		enforce(startBefore >= 0, "History start_before must be non-negative");
-
+		auto workspace = json.workspace;
 		historyPipeline.handleRequestHistory(ws, json.tid, cast(size_t) json.max_events, cast(size_t) startBefore,
 			(ref TaskData td) {
 			if (td.history.isDriverServed)
-				return Nullable!HistoryAccess(resolveImportPreview(td, json.workspace));
+				return Nullable!HistoryAccess(resolveImportPreview(td, workspace));
 			requireUnownedImportPreview(td);
 			return Nullable!HistoryAccess.init;
 		}, json.resume);
@@ -1802,7 +1802,7 @@ class App
 		auto td = tid in tasks;
 		assert(td !is null, format!"Task state requested for missing task %d"(tid));
 
-		auto state = TaskStateMessage(tid: tid, mcp_status: td.mcpStatus, status_file: taskStatusFiles.snapshot(tid));
+		auto state = TaskStateMessage(tid: tid, mcp_status: td.mcpStatus.isNull ? Nullable!McpStatusSnapshot.init : Nullable!McpStatusSnapshot(td.mcpStatus.get.wire()), status_file: taskStatusFiles.snapshot(tid));
 		if (td.livePermissionMode.length)
 			state.permission_mode = td.livePermissionMode;
 		if (td.processing && td.hasLastSessionStatus)

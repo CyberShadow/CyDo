@@ -20,6 +20,7 @@ module cydo.workflow.history.jsonl_tracker;
 version (unittest) import std.path : buildPath;
 
 version (unittest) import cydo.foundation.testing : TestDir;
+import cydo.foundation.json : isOwnedJson;
 import cydo.foundation.owned_string_set : OwnedStringSet, ownedString;
 
 version (unittest) import std.path : buildPath;
@@ -173,6 +174,7 @@ struct JsonlTracker
 		private ClaudeHistoryRowEligibility mirrorContextEligibility;
 		private ClaudeCodeAgent.HistoryPromptUuids promptUuids;
 		private ulong promptRevision;
+		static assert(isOwnedJson!(typeof(promptUuids)));
 
 		private bool recordNew(JsonlRowDigest digest)
 		{
@@ -217,6 +219,8 @@ struct JsonlTracker
 		size_t observedBytes; // Includes an unfinished row at EOF.
 		ClaudeCodeAgent.HistoryPromptUuids uuids;
 	}
+
+	static assert(isOwnedJson!ClaudePromptVerdict);
 
 	private ClaudePromptVerdict[int] claudePromptVerdicts;
 	private ulong claudePromptRevision;

@@ -1,6 +1,6 @@
 module cydo.workflow.history.outline;
 
-import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONFragment, JSONPartial, isOwnedJson, jsonParse;
 import cydo.domain.tasks.model : HistoryStore;
 import cydo.domain.tasks.outline_text : OutlineUserBody, TextPrefix, selectOutlineUser;
 package(cydo) import cydo.domain.tasks.outline_text : isOutlineWhitespaceOnly, outlineTextPrefix;
@@ -12,18 +12,20 @@ import std.typecons : Nullable, nullable;
 
 package(cydo):
 
-Payload readPayload(Payload, string field = "event")(ref HistoryStore history, size_t seq)
+auto readPayload(Payload, string field, alias project)
+	(ref HistoryStore history, size_t seq)
 {
 	@JSONPartial static struct Envelope
 	{
 		mixin("Payload " ~ field ~ ";");
 	}
-
-	Payload payload;
+	typeof(project(Payload.init)) result;
+	static assert(isOwnedJson!(typeof(result)));
 	history[seq].enter((scope const(ubyte)[] bytes) {
-		payload = __traits(getMember, jsonParse!Envelope(cast(const(char)[]) bytes), field);
+		auto envelope = jsonParse!Envelope(cast(const(char)[]) bytes);
+		result = project(__traits(getMember, envelope, field));
 	});
-	return payload;
+	return result;
 }
 
 @JSONPartial private struct TextEvent
@@ -137,8 +139,13 @@ private OutlineUserBody selectUserOrigin(ref HistoryStore history, size_t origin
 {
 	if (history.factsAt(origin).kind == EventKind.receipt)
 	{
-		auto event = readPayload!(UserEventInput, "unconfirmedUserEvent")(history, origin);
-		return selectOutlineUser(event, event.meta, true);
+		@JSONPartial static struct Receipt { UserEventInput unconfirmedUserEvent; }
+		OutlineUserBody body;
+		history[origin].enter((scope const(ubyte)[] bytes) {
+			auto event = jsonParse!Receipt(cast(const(char)[]) bytes).unconfirmedUserEvent;
+			body = selectOutlineUser(event, event.meta, true);
+		});
+		return body;
 	}
 	return history.memoizedOutlineUser(origin, replayUserMeta);
 }
@@ -307,7 +314,7 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 				if (hidden.hidesRow(base.row)) break;
 				if (auto block = base.primary in blocks)
 					if (block.ask && (facts.flags & EventFlag.hasInput))
-						block.replaceQuestions(base.ask);
+						block.replaceQuestions(JSONFragment(base.ask.json));
 				break;
 			}
 			// Block entries use the start sequence, independently of
@@ -317,13 +324,13 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 			{
 				Block block = Block(row: base.row);
 				if (facts.flags & EventFlag.hasText)
-					block.appendText(readPayload!TextEvent(history, seq).text.get);
+					block.appendText(readPayload!(TextEvent, "event", (TextEvent event) => event.text.get)(history, seq));
 				blocks[origin] = block;
 			}
 			else if (facts.flags & EventFlag.ask)
 			{
 				Block block = Block(row: base.row, ask: true);
-				block.replaceQuestions(base.ask);
+				block.replaceQuestions(JSONFragment(base.ask.json));
 				blocks[origin] = block;
 			}
 			break;
@@ -332,7 +339,7 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 			if (auto block = base.primary in blocks)
 				if (!block.ask && (block.text.points < TextPrefix.limit || !block.hasText))
 				{
-					block.appendText(readPayload!Delta(history, seq).content);
+					block.appendText(readPayload!(Delta, "event", (Delta event) => event.content)(history, seq));
 				}
 			break;
 
@@ -342,13 +349,13 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 				if (block.ask)
 				{
 					if (facts.flags & EventFlag.hasInput)
-						block.replaceQuestions(base.ask);
+						block.replaceQuestions(JSONFragment(base.ask.json));
 				}
 				else if (facts.flags & EventFlag.hasText)
 				{
 					block.text = TextPrefix.init;
 					block.hasText = false;
-					block.appendText(readPayload!TextEvent(history, seq).text.get);
+					block.appendText(readPayload!(TextEvent, "event", (TextEvent event) => event.text.get)(history, seq));
 				}
 			}
 			break;
@@ -356,7 +363,7 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 		case EventKind.itemResult:
 			if (auto block = base.primary in blocks)
 				if (block.ask && block.questionCount)
-					block.replaceAnswer(base.ask);
+					block.replaceAnswer(JSONFragment(base.ask.json));
 			break;
 
 		case EventKind.itemDenied:

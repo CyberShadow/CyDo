@@ -177,7 +177,7 @@ bool rejectPausedTaskRequest(Client ws, WsMessage json, Nullable!TaskAction acti
 	switch (json.type)
 	{
 		case WsRequestType.unsend_message:
-			reply(ws, SessionSteering.unsendError(json, reason));
+			reply(ws, SessionSteering.unsendError(json.tid, json.correlation_id, reason));
 			return true;
 		case WsRequestType.undo_task:
 			TaskMutationService.rejectUndoTask((Data data) => reply(ws, data), json, reason);
@@ -293,10 +293,12 @@ final class SessionSteering
 	void resumeTask(Client ws, WsMessage json)
 	{
 		auto tid = json.tid;
+		auto correlationId = json.correlation_id;
+		auto type = json.type;
 		void reply(string reason = null)
 		{
-			if (json.correlation_id.length)
-				host.finishTaskWrite(ws, json, reason, null);
+			if (correlationId.length)
+				host.finishTaskWrite(ws, WsMessage(type: type, tid: tid, correlation_id: correlationId), reason, null);
 			else if (reason.length)
 				host.sendTo(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
 		}
@@ -355,11 +357,11 @@ final class SessionSteering
 			host.reply(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
 	}
 
-	static Data unsendError(const ref WsMessage request, string reason)
+	static Data unsendError(int tid, string correlationId, string reason)
 	{
-		auto operation = request.correlation_id.length ? ErrorOperation.unsend_message : ErrorOperation.none;
-		return Data(toJson(ErrorMessage("error", reason, request.tid,
-			operation, request.correlation_id)).representation);
+		auto operation = correlationId.length ? ErrorOperation.unsend_message : ErrorOperation.none;
+		return Data(toJson(ErrorMessage("error", reason, tid,
+			operation, correlationId)).representation);
 	}
 
 	/// Withdraw a user message the agent has queued but not yet consumed.
@@ -371,17 +373,17 @@ final class SessionSteering
 		auto td = host.getTask(tid);
 		if (td is null)
 			return;
+		auto nonce = json.correlation_id;
 		void refuse(string message)
 		{
-			host.sendTo(ws, unsendError(json, message));
+			host.sendTo(ws, unsendError(tid, nonce, message));
 		}
 		auto claude = cast(ClaudeCodeSession) host.taskSessionRunner().writableSession(tid);
 		if (claude is null)
-			return host.reply(ws, unsendError(json, "Only messages queued in a running Claude session can be un-sent"));
-		auto nonce = json.correlation_id;
+			return host.reply(ws, unsendError(tid, nonce, "Only messages queued in a running Claude session can be un-sent"));
 		auto uuid = td.unconsumedBrowserNativeSubmission(nonce);
 		if (uuid.length == 0)
-			return host.reply(ws, unsendError(json, "The message was already delivered"));
+			return host.reply(ws, unsendError(tid, nonce, "The message was already delivered"));
 		auto generation = td.history.generation;
 		claude.withdrawQueuedMessage(uuid).then((bool withdrawn) {
 			import std.datetime : Clock;
@@ -420,10 +422,14 @@ final class SessionSteering
 		if (!uuid.length)
 			return host.finishTaskWrite(ws, json, null, deliveredNotice);
 
+		const tid = json.tid;
+		auto correlationId = json.correlation_id;
 		claude.sendQueuedNow(uuid).then((SendNowOutcome outcome) {
-			host.finishTaskWrite(ws, json, null, outcome == SendNowOutcome.nothing_waiting ? deliveredNotice : null);
+			host.finishTaskWrite(ws, WsMessage(tid: tid, correlation_id: correlationId),
+				null, outcome == SendNowOutcome.nothing_waiting ? deliveredNotice : null);
 		}, (Exception e) {
-			host.finishTaskWrite(ws, json, "Send now failed: " ~ e.msg, null);
+			host.finishTaskWrite(ws, WsMessage(tid: tid, correlation_id: correlationId),
+				"Send now failed: " ~ e.msg, null);
 		}).ignoreResult();
 	}
 

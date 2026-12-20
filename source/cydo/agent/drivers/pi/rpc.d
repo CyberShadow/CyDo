@@ -2,7 +2,7 @@ module cydo.agent.drivers.pi.rpc;
 
 import std.algorithm : any;
 
-import cydo.foundation.json : JSONExtras, JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
+import cydo.foundation.json : JSONExtras, JSONFragment, JSONName, JSONOptional, JSONPartial, OwnedJSONExtras, OwnedJSONFragment, isOwnedJson, jsonParse;
 import std.algorithm.searching : all, canFind;
 import std.json : JSONType, parseJSON;
 import std.traits : EnumMembers;
@@ -73,7 +73,7 @@ alias SetModel = Request!(CommandType.set_model);
 alias SetThinkingLevel = Request!(CommandType.set_thinking_level);
 alias GetEntries = Request!(CommandType.get_entries);
 
-@JSONPartial struct Model
+@JSONPartial struct ModelOf(Fragment, Extras)
 {
 	@JSONOptional string type;
 	string provider;
@@ -83,20 +83,24 @@ alias GetEntries = Request!(CommandType.get_entries);
 	string baseUrl;
 	bool reasoning;
 	string[] input;
-	JSONFragment cost;
+	Fragment cost;
 	int contextWindow;
 	int maxTokens;
-	JSONFragment compat;
-	JSONFragment headers;
-	JSONFragment inputLimits;
-	JSONFragment thinkingLevelMap;
-	JSONFragment promptCache;
-	JSONFragment samplingParams;
-	JSONFragment samplingParamsByThinkingLevel;
-	JSONExtras extras;
+	Fragment compat;
+	Fragment headers;
+	Fragment inputLimits;
+	Fragment thinkingLevelMap;
+	Fragment promptCache;
+	Fragment samplingParams;
+	Fragment samplingParamsByThinkingLevel;
+	Extras extras;
 }
 
-@JSONPartial struct SessionState
+alias Model = ModelOf!(OwnedJSONFragment, OwnedJSONExtras);
+package alias ModelView = ModelOf!(JSONFragment, JSONExtras);
+static assert(isOwnedJson!Model);
+
+@JSONPartial struct SessionStateOf(Model, Extras)
 {
 	@JSONOptional Model model;
 	string thinkingLevel;
@@ -110,8 +114,12 @@ alias GetEntries = Request!(CommandType.get_entries);
 	bool autoCompactionEnabled;
 	int messageCount;
 	int pendingMessageCount;
-	JSONExtras extras;
+	Extras extras;
 }
+
+alias SessionState = SessionStateOf!(Model, OwnedJSONExtras);
+package alias SessionStateView = SessionStateOf!(ModelView, JSONExtras);
+static assert(isOwnedJson!SessionState);
 
 @JSONPartial struct SessionStats
 {
@@ -139,8 +147,10 @@ alias GetEntries = Request!(CommandType.get_entries);
 @JSONPartial struct AvailableModels
 {
 	Model[] models;
-	JSONExtras extras;
+	OwnedJSONExtras extras;
 }
+
+static assert(isOwnedJson!AvailableModels);
 
 @JSONPartial struct PromptReply
 {
@@ -303,7 +313,7 @@ enum RecordType : string
 	@JSONOptional string id;
 	@JSONOptional string command;
 	@JSONOptional bool success;
-	@JSONOptional JSONFragment data;
+	@JSONOptional OwnedJSONFragment data;
 	@JSONOptional string error;
 	@JSONOptional string errorMessage;
 	@JSONOptional string finalError;
@@ -758,6 +768,28 @@ version (unittest)
 			assertBlockExtras(replacement.content);
 		}
 	}
+}
+
+@("Pi response data owns its bytes after classification")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	enum payload = `{"disposition":"started"}`;
+	string frame = `{"type":"response","command":"prompt","success":true,"data":`
+		~ payload ~ `,"padding":"` ~ 'x'.repeat(1024 * 1024).array.idup ~ `"}`;
+	auto frameBlock = GC.addrOf(frame.ptr);
+	assert(frameBlock !is null);
+
+	auto reply = classify(frame);
+	assert(reply.known && reply.record.type == RecordType.response && reply.record.success);
+	auto data = reply.record.data.json;
+	assert(data == payload);
+	auto dataBlock = GC.addrOf(data.ptr);
+	// A borrowed field could still point into jsonParse's private frame copy.
+	assert(dataBlock !is null && dataBlock !is frameBlock && dataBlock is data.ptr);
 }
 
 @("Pi decodes captured RPC records without extras")

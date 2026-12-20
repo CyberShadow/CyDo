@@ -320,6 +320,33 @@ unittest
 		assert(toJson(entry).canFind(`"text":""`), toJson(entry));
 }
 
+@("Outline preserves the selected receipt text after history disposal")
+unittest
+{
+	import core.memory : GC;
+	import std.range : repeat;
+
+	enum body = "Original receipt body";
+	string receipt = `{"browser_nonce":"client","unconfirmedUserEvent":`
+		~ `{"type":"item/started","item_type":"user_message","pending":true,`
+		~ `"meta":[{"label":"Receipt label","bodyVar":"body","vars":{"body":"`
+		~ body ~ `"}}]},"padding":"` ~ 'x'.repeat(1024 * 1024).array.idup ~ `"}`;
+	enum echo = `{"event":{"type":"item/started","item_type":"user_message",`
+		~ `"uuid":"client","text":"Echo body"}}`;
+	string text;
+	{
+		auto history = emptyHistory("claude");
+		history.appendLive(Data(receipt.representation), null);
+		history.appendLive(Data(echo.representation), null);
+		auto entries = historyOutline(history, history.length, (ref const UserEventInput) => cast(string) null);
+		assert(entries.length == 1);
+		text = entries[0].text;
+	}
+
+	assert(text == body);
+	assert(GC.addrOf(text.ptr) is text.ptr);
+}
+
 @("A replay window can include every outline origin in recorded histories")
 unittest
 {

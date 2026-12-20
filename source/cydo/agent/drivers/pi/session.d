@@ -4,7 +4,7 @@ import core.lifetime : move;
 
 import cydo.foundation.observed : Observed;
 
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, OwnedJSONFragment, isOwnedJson, jsonParse, ownJson, toJson;
 import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : SessionConfig;
@@ -131,10 +131,18 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private void delegate(int) exitHandler;
 	private void delegate() abandonedHandler;
 
+	private struct ReplyRecord
+	{
+		RecordType type;
+		string command;
+		OwnedJSONFragment data;
+	}
+	static assert(isOwnedJson!ReplyRecord);
+
 	private struct Command
 	{
 		string type;
-		void delegate(Record, Exception, string) complete;
+		void delegate(ReplyRecord, Exception, string) complete;
 	}
 	private Command[string] pending;
 	private ulong serial;
@@ -168,7 +176,13 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		bool identified() const { return id.length && name.length; }
 	}
 	private StreamedTool[int] streamedTools;
-	private AgentMessage lastAssistant;
+	private struct AssistantSettlement
+	{
+		string model, stopReason, errorMessage;
+		OwnedJSONFragment content;
+	}
+	static assert(isOwnedJson!AssistantSettlement);
+	private AssistantSettlement lastAssistant;
 	private bool producedItems;
 
 	this(AgentProcess process, SessionConfig config, string resumeId, string sessionDir, string resumePath,
@@ -236,7 +250,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		if (failure is null)
 			failure = new Exception(startupError.length ? startupError : "Pi exited before replying");
 		foreach (command; unanswered)
-			command.complete(Record.init, failure, null);
+			command.complete(ReplyRecord.init, failure, null);
 		if (manualCompaction !is null)
 			finishCompaction(failure);
 		void finish()
@@ -331,8 +345,9 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 					effort = profile.thinkingLevel;
 				return applySelection!(Phase.starting)(model, effort);
 			});
-		}).then(() => selectionRequest!(Phase.starting, EntriesReply)(GetEntries()))
-			.then((EntriesReply entries) {
+		}).then(() => selectionRequest!(Phase.starting, ReplyRecord)(GetEntries()))
+			.then((ReplyRecord reply) {
+				auto entries = parseReply!EntriesReply(reply);
 				leaf = compactionsThrough = entries.leafId;
 				return selectionRequest!(Phase.starting, SessionState)(GetState(), (string raw) { openingSource = raw; });
 			}).then((SessionState state) {
@@ -437,7 +452,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		registerJournal(journalId, path);
 	}
 
-	private static string modelKey(Model model) { return model.provider ~ "/" ~ model.id; }
+	private static string modelKey(T)(T model) { return model.provider ~ "/" ~ model.id; }
 
 	private Promise!SessionState resolveProfileDefault(string model)
 	{
@@ -535,7 +550,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private ModelSpec nativeSelection;
 	private ModelSpec profileSelection;
 
-	private static ModelSpec selectionIn(ref SessionState state)
+	private static ModelSpec selectionIn(State)(ref State state)
+	if (is(State == SessionState) || is(State == SessionStateView))
 	{
 		return ModelSpec(ModelSpecFields(modelKey(state.model), state.thinkingLevel));
 	}
@@ -578,11 +594,11 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	}
 
 	// Journal reads used to verify or publish a boundary must bypass the write gate.
-	private void writeRpc(bool waitForHistory = true, T)(T command, void delegate(Record, Exception, string) complete)
+	private void writeRpc(bool waitForHistory = true, T)(T command, void delegate(ReplyRecord, Exception, string) complete)
 	{
 		if (!canWrite())
 		{
-			complete(Record.init, userSetupFailure is null ? new Exception("Pi session is closing") : userSetupFailure, null);
+			complete(ReplyRecord.init, userSetupFailure is null ? new Exception("Pi session is closing") : userSetupFailure, null);
 			return;
 		}
 		static if (waitForHistory)
@@ -600,7 +616,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		catch (Exception error)
 		{
 			pending.remove(command.id);
-			complete(Record.init, error, null);
+			complete(ReplyRecord.init, error, null);
 		}
 	}
 
@@ -635,9 +651,9 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		});
 	}
 
-	private Promise!Record rpc(bool waitForHistory = true, T)(T command, void delegate(string) onReply = null)
+	private Promise!ReplyRecord rpc(bool waitForHistory = true, T)(T command, void delegate(string) onReply = null)
 	{
-		auto reply = new Promise!Record;
+		auto reply = new Promise!ReplyRecord;
 		writeRpc!waitForHistory(command, (record, failure, raw) {
 			if (failure)
 				reply.reject(failure);
@@ -658,31 +674,28 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			return reject!Reply(new Exception(retired));
 		return rpc!false(command, onReply).then((record) {
 			enforce(phase == expected, retired);
-			static if (!is(Reply == void))
+			static if (is(Reply == ReplyRecord))
+				return record;
+			else static if (!is(Reply == void))
 				return parseReply!Reply(record);
 		});
 	}
 
-	private auto request(Reply, T)(T command)
-	{
-		return rpc!false(command).then((record) => parseReply!Reply(record));
-	}
-
-	private Reply parseReply(Reply)(Record record)
+	private Reply parseReply(Reply)(ReplyRecord record)
 	{
 		auto reply = jsonParse!Reply(record.data.json);
 		if (reply.extras.length)
-			unknown("Unknown fields in Pi " ~ record.command ~ " reply", record.data.json.idup);
-		static if (is(Reply == SessionState))
+			unknown("Unknown fields in Pi " ~ record.command ~ " reply", record.data.json);
+		static if (is(Reply == SessionState) || is(Reply == SessionStateView))
 			if (reply.model.extras.length)
-				unknown("Unknown fields in Pi model descriptor", record.data.json.idup);
+				unknown("Unknown fields in Pi model descriptor", record.data.json);
 		static if (is(Reply == AvailableModels))
 			foreach (model; reply.models)
 				if (model.extras.length)
-					unknown("Unknown fields in Pi model descriptor", record.data.json.idup);
+					unknown("Unknown fields in Pi model descriptor", record.data.json);
 		static if (is(Reply == EntriesReply))
 			if (reply.entries.any!entryHasExtras)
-				unknown("Unknown fields in Pi history entries", record.data.json.idup);
+				unknown("Unknown fields in Pi history entries", record.data.json);
 		return reply;
 	}
 
@@ -948,7 +961,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		++checksPending;
 		historyCheck = historyCheck.then(() {
 			auto done = new Promise!void;
-			Record entries, state;
+			ReplyRecord entries, state;
 			string stateSource;
 			Exception entriesFailure, stateFailure;
 			int replies;
@@ -983,8 +996,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		});
 	}
 
-	private void classifyHistory(Record entries, Exception entriesFailure,
-		Record stateRecord, Exception stateFailure, string raw, string stateSource)
+	private void classifyHistory(ReplyRecord entries, Exception entriesFailure,
+		ReplyRecord stateRecord, Exception stateFailure, string raw, string stateSource)
 	{
 		if (userSetupFailure || entries.type != RecordType.response || stateRecord.type != RecordType.response)
 			return;
@@ -993,11 +1006,11 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			failProtocol(stateFailure.msg);
 			return;
 		}
-		SessionState state;
+		SessionStateView state;
 		EntriesReply batch;
 		try
 		{
-			state = parseReply!SessionState(stateRecord);
+			state = parseReply!SessionStateView(stateRecord);
 			if (!entriesFailure)
 				batch = parseReply!EntriesReply(entries);
 		}
@@ -1062,7 +1075,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 					{
 						auto command = *ptr;
 						pending.remove(reply.id);
-						command.complete(Record.init, userSetupFailure, null);
+						command.complete(ReplyRecord.init, userSetupFailure, null);
 					}
 			return;
 		}
@@ -1086,7 +1099,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			pending.remove(record.id);
 			if (record.success && record.command == CommandType.set_model && phase == Phase.running && !runActive)
 				requestSessionStats();
-			command.complete(record, record.success ? null : new Exception(record.error), raw);
+			command.complete(ReplyRecord(record.type, record.command, record.data), record.success ? null : new Exception(record.error), raw);
 			closeWhenIdle();
 			break;
 		case RecordType.agent_start:
@@ -1109,14 +1122,14 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			requestHistoryCheck(raw);
 			if (producedItems)
 				emit(TurnStopEvent(model: lastAssistant.model), raw);
-			auto result = turnResult(lastAssistant, record.aborted);
+			auto result = turnResult(lastAssistant.stopReason, lastAssistant.errorMessage, record.aborted);
 			if (lastAssistant.content)
-				result.result = messageBlocks(lastAssistant.content).filter!(block => block.type == "text")
+				result.result = messageBlocks(JSONFragment(lastAssistant.content.json)).filter!(block => block.type == "text")
 					.map!(block => block.text).join("\n");
 			emit(result, raw);
 			requestSessionStats();
 			producedItems = false;
-			lastAssistant = AgentMessage.init;
+			lastAssistant = AssistantSettlement.init;
 			if (record.aborted)
 				output.afterHeld(&abandonTools);
 			closeWhenIdle();
@@ -1187,7 +1200,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 					if (block.type == "toolCall")
 						if (auto tool = cast(int) index in streamedTools)
 							identifyTool(*tool, block, raw);
-				lastAssistant = record.message;
+				lastAssistant = AssistantSettlement(record.message.model, record.message.stopReason,
+					record.message.errorMessage, ownJson(record.message.content));
 				confirmFirstJournal();
 			}
 			auto events = translateMessage(record.message,
@@ -1365,7 +1379,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 				assistant.stopReason = "aborted";
 			else if (failure)
 				assistant = AgentMessage(stopReason: "error", errorMessage: failure.msg);
-			emit(turnResult(assistant));
+			emit(turnResult(assistant.stopReason, assistant.errorMessage));
 		}
 		else
 		{
@@ -1390,14 +1404,18 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		// next user echo before answering the query that supplies them.
 		// Settlement checks can see newer entries before their live events are
 		// dispatched. Advance this cursor only through a published compaction.
-		historyCheck = historyCheck.then(() => request!EntriesReply(GetEntries(since: compactionsThrough)))
-			.then((batch) {
+		auto firstKeptEntryId = result.firstKeptEntryId;
+		auto tokensBefore = result.tokensBefore;
+		auto summary = result.summary;
+		historyCheck = historyCheck.then(() => rpc!false(GetEntries(since: compactionsThrough)))
+			.then((ReplyRecord reply) {
+				auto batch = parseReply!EntriesReply(reply);
 				if (userSetupFailure)
 					return;
 				enforce(extendsLeaf(compactionsThrough, batch), "Pi entries no longer extend the compaction cursor");
 				auto matches = batch.entries.find!(entry => entry.type == "compaction"
-					&& entry.firstKeptEntryId == result.firstKeptEntryId
-					&& entry.tokensBefore == result.tokensBefore && entry.summary == result.summary);
+					&& entry.firstKeptEntryId == firstKeptEntryId
+					&& entry.tokensBefore == tokensBefore && entry.summary == summary);
 				enforce(matches.length > 0, "Pi completed compaction without a corresponding journal entry");
 				auto entry = matches[0];
 				compactionsThrough = entry.id;

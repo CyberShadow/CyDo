@@ -1,5 +1,6 @@
 module cydo.agent.process;
 
+import cydo.foundation.json : isOwnedJson;
 import cydo.foundation.observed : Observed;
 
 version (unittest) import cydo.foundation.testing : FixtureExitHandshake, HangGuard, TestDir;
@@ -169,6 +170,8 @@ struct SandboxedCommandResult
 	immutable(ubyte)[] stdout;
 	string stderr;
 }
+
+static assert(isOwnedJson!SandboxedCommandResult);
 
 Promise!SandboxedCommandResult collectCommandOutput(SpawnInvocation launch, immutable(ubyte)[] input = null)
 {

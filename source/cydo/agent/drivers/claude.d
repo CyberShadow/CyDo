@@ -10,6 +10,7 @@ import cydo.foundation.owned_string_set : OwnedStringSet;
 
 import core.time : seconds;
 
+import std.traits : FieldNameTuple;
 import std.algorithm : startsWith;
 import std.conv : to;
 import std.exception : enforce;
@@ -694,6 +695,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	package(cydo) enum HistoryRowKind { inside, assistant, prompt, enqueue, queue, end, detachedSidechain, attachment }
 
 
+	// Fragment fields borrow from the transcript row being classified.
 	package(cydo) struct HistoryRow
 	{
 		// Keep wire fields as fragments so an invalid field cannot hide the row type.
@@ -846,6 +848,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 				line = line[0 .. $ - 1];
 			if (!line.length)
 				continue;
+			// The copied line backs probe and user beyond the mutable byLine buffer.
 			auto row = parseHistoryStructure(line.idup, probe, user);
 			auto ts = workTimestamp(row);
 			if (!ts.isNull)
@@ -889,6 +892,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		return result;
 	}
 
+	// The transcript buffer backing row outlives the classified batch.
 	package(cydo) struct ClassifiedRow
 	{
 		string row;
@@ -1714,6 +1718,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 			JSONFragment content;
 		}
 
+		// The content buffer in inactiveHistoryLines outlives originals.
 		private Original[][Key] originals;
 
 		bool observe(const ref HistoryRow.Wire wire)
@@ -2771,6 +2776,10 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		void delegate(string) onReply;
 	}
 
+	static foreach (field; FieldNameTuple!PendingControlRequest)
+		static if (field != "promise" && field != "handle" && field != "onReply")
+			static assert(isOwnedJson!(typeof(__traits(getMember, PendingControlRequest.init, field))));
+
 	private PendingControlRequest[string] pendingControlRequests_;
 	private struct PendingRewind
 	{
@@ -2782,6 +2791,10 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	}
 
 	private bool nativeUndoHeld_;
+	static foreach (field; FieldNameTuple!PendingRewind)
+		static if (field != "promise" && field != "atMarker")
+			static assert(isOwnedJson!(typeof(__traits(getMember, PendingRewind.init, field))));
+
 	private PendingRewind rewind_;
 	private Promise!void initialized_;
 	private string initializeRequestId_;
@@ -3236,7 +3249,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	{
 		static struct Request { string subtype; }
 		return initialized_.then(() => sendControlRequest(Request("mcp_status"), null))
-			.then((OwnedJSONFragment response) => parseClaudeMcpStatus(JSONFragment(response.json)));
+			.then((OwnedJSONFragment response) => parseClaudeMcpStatus(response));
 	}
 
 	Promise!void mcpReconnect(string name)
@@ -4443,6 +4456,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	private void observeCommandLifecycle(string rawLine)
 	{
 		@JSONPartial static struct Lifecycle { string command_uuid; string state; }
+		static assert(isOwnedJson!Lifecycle);
 		auto lifecycle = jsonParse!Lifecycle(rawLine);
 		updateTurnState(() {
 			switch (lifecycle.state)
@@ -11729,7 +11743,7 @@ private McpServerStatus normalizeClaudeMcpServer(ClaudeMcpServer server)
 		scope_: server.source.length ? server.source : server.scope_);
 }
 
-private McpStatusReply parseClaudeMcpStatus(JSONFragment response)
+private McpStatusReply parseClaudeMcpStatus(OwnedJSONFragment response)
 {
 	import std.algorithm.iteration : map;
 	import std.array : array;
@@ -16998,7 +17012,7 @@ unittest
 @("Claude MCP status maps captured inventories and preserves the native response")
 unittest
 {
-	@JSONPartial static struct Response { JSONFragment response; }
+	@JSONPartial static struct Response { OwnedJSONFragment response; }
 	@JSONPartial static struct Frame { Response response; }
 
 	// The startup-0 control_response from each spike log, excluding the timing wrapper.
@@ -17030,7 +17044,7 @@ unittest
 @("Claude MCP status preserves an unrecognized native state")
 unittest
 {
-	auto reply = parseClaudeMcpStatus(JSONFragment(
+	auto reply = parseClaudeMcpStatus(OwnedJSONFragment(
 		`{"mcpServers":[{"name":"fixture","status":"unrecognized"}]}`));
 	assert(reply.servers.length == 1);
 	assert(reply.servers[0].state == McpServerState.unknown);

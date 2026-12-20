@@ -3,6 +3,7 @@ module cydo.web.catalog_store;
 import std.algorithm : reverse;
 import std.typecons : Nullable;
 
+import cydo.foundation.json : isOwnedJson;
 import cydo.protocol : AttentionProject, ImportUnavailableReason, TaskCatalogRow, TaskDetails;
 
 debug enum catalogPublicationChecking = true;
@@ -54,6 +55,9 @@ final class CatalogStore
 		int tid;
 		long rev;
 	}
+
+	static assert(isOwnedJson!Entry && isOwnedJson!TaskDetails
+		&& isOwnedJson!Changes && isOwnedJson!Tombstone);
 
 	private struct StoredEntry
 	{

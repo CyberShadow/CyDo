@@ -25,7 +25,7 @@ import std.string : strip;
 import std.typecons : Nullable, nullable;
 
 import ae.sys.timing : TimerTask, setTimeout;
-import cydo.foundation.json : JSONFragment, OwnedJSONFragment, jsonParse, ownJson, toJson;
+import cydo.foundation.json : JSONFragment, OwnedJSONFragment, isOwnedJson, jsonParse, ownJson, toJson;
 import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
@@ -2435,6 +2435,15 @@ public:
 		return true;
 	}
 
+	private struct McpDispatch
+	{
+		string tool, tid;
+		OwnedJSONFragment args;
+	}
+	static assert(isOwnedJson!McpDispatch);
+
+	version (unittest) private void delegate(OwnedJSONFragment) observeMcpDispatchArgsForTest;
+
 	/// Dispatch an MCP tool call. Returns a promise that resolves when the
 	/// tool completes — immediately for sync tools, later for async tools
 	/// (e.g. Task, which awaits the child task's completion in a fiber).
@@ -2479,13 +2488,18 @@ public:
 			host_.persistLastActive(parsedTid, task.lastActive);
 			host_.activateRunningTurn(parsedTid);
 		}
+		// Dispatch runs asynchronously beyond the lifetime of the request body.
+		auto dispatch = McpDispatch(tool, tid, ownJson(args));
 		return async({
 			scope (exit)
 				if (call)
 					host_.liveToolCalls.settle(call);
-			auto impl = new CydoToolsImpl(this, tid, call, cancellation);
+			version (unittest)
+				if (observeMcpDispatchArgsForTest)
+					observeMcpDispatchArgsForTest(dispatch.args);
+			auto impl = new CydoToolsImpl(this, dispatch.tid, call, cancellation);
 			auto dispatcher = mcpToolDispatcher!CydoTools(impl);
-			return dispatcher.dispatch(tool, args);
+			return dispatcher.dispatch(dispatch.tool, JSONFragment(dispatch.args.json));
 		});
 	}
 
@@ -3108,7 +3122,7 @@ private:
 		foreach (ref childResult; batchRegistry_.envelope(handle))
 		{
 			items ~= childResult.structuredContent
-				? childResult.structuredContent
+				? JSONFragment(childResult.structuredContent.json)
 				: JSONFragment(toJson(childResult.text));
 			anyError = anyError || childResult.isError;
 		}
@@ -3942,7 +3956,7 @@ private:
 						"failed", ev.answererTid, ev.qid, ev.error)), true);
 					break;
 			}
-			auto wrapped = CarrierResult(result: outcome, incoming_event: result.structuredContent);
+			auto wrapped = CarrierResult(result: outcome, incoming_event: JSONFragment(result.structuredContent.json));
 			auto response = McpResult.structured(toJson(wrapped), result.isError);
 			if (!ended)
 			{
@@ -5818,6 +5832,32 @@ version (unittest) private McpResult awaitCreateTaskResult(Promise!McpResult pen
 	drainNextTicks();
 	assert(results.length == 1);
 	return results[0];
+}
+
+@("MCP dispatch owns the arguments captured by its async handler")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost.init);
+	enum payload = `{"message":"original"}`;
+	enum prefix = `{"args":`;
+	const(char)[] frame = prefix ~ payload ~ `,"padding":"`
+		~ 'x'.repeat(1024 * 1024).array.idup ~ `"}`;
+	auto args = JSONFragment(frame[prefix.length .. prefix.length + payload.length]);
+	auto frameBlock = GC.addrOf(frame.ptr);
+	assert(frameBlock !is null && GC.addrOf(args.json.ptr) is frameBlock);
+
+	OwnedJSONFragment captured;
+	backend.observeMcpDispatchArgsForTest = (OwnedJSONFragment value) { captured = value; };
+	auto result = awaitCreateTaskResult(backend.dispatchTool("Unknown", "test", null,
+		args, new ToolCallCancellation));
+	assert(result.isError && result.text == "Unknown tool: Unknown");
+	assert(captured.json == payload);
+	auto capturedBlock = GC.addrOf(captured.json.ptr);
+	assert(capturedBlock is captured.json.ptr && capturedBlock !is frameBlock);
 }
 
 @("The mailbox pump will not deliver already-queued work to an unaccepted task")
@@ -11447,11 +11487,11 @@ unittest // Only CyDo's exact MCP tool skips Claude's policy-ask control prompt.
 	auto t = new PermissionQueueTest(Duration.zero, false);
 	t.task.unsandboxedCommandExecution = UnsandboxedCommandExecution.ask;
 	enum tool = "mcp__cydo__UnsandboxedCommand";
-	auto input = JSONFragment(`{"command":"pwd","cwd":"/tmp","timeout":1}`);
-	assert(t.backend.decidePreToolUse(t.tid, tool, input).decision == ToolCallDecision.ask);
+	auto input = OwnedJSONFragment(`{"command":"pwd","cwd":"/tmp","timeout":1}`);
+	assert(t.backend.decidePreToolUse(t.tid, tool, JSONFragment(input.json)).decision == ToolCallDecision.ask);
 
 	string decision;
-	t.backend.decideToolPermission(t.tid, PermissionPrompt("exact", tool, ownJson(input), "",
+	t.backend.decideToolPermission(t.tid, PermissionPrompt("exact", tool, input, "",
 		allowForSession: false, denyReason: true),
 		PermissionEscalation.policyAsk).then((string answer) { decision = answer; });
 	socketManager.loop();
@@ -11462,7 +11502,7 @@ unittest // Only CyDo's exact MCP tool skips Claude's policy-ask control prompt.
 		"mcp__cydo__UnsandboxedCommandExtra"])
 	{
 		decision = null;
-		t.backend.decideToolPermission(t.tid, PermissionPrompt(name, name, ownJson(input), "",
+		t.backend.decideToolPermission(t.tid, PermissionPrompt(name, name, input, "",
 			allowForSession: false, denyReason: true),
 			PermissionEscalation.policyAsk).then((string answer) { decision = answer; });
 		socketManager.loop();
@@ -11481,9 +11521,9 @@ unittest // Under `yes`, CyDo does not prompt, so Claude's policy-ask prompt sta
 	auto t = new PermissionQueueTest(Duration.zero, false);
 	t.task.unsandboxedCommandExecution = UnsandboxedCommandExecution.yes;
 	enum tool = "mcp__cydo__UnsandboxedCommand";
-	auto input = JSONFragment(`{"command":"pwd","cwd":"/tmp","timeout":1}`);
+	auto input = OwnedJSONFragment(`{"command":"pwd","cwd":"/tmp","timeout":1}`);
 	string decision;
-	t.backend.decideToolPermission(t.tid, PermissionPrompt("trusted", tool, ownJson(input), "",
+	t.backend.decideToolPermission(t.tid, PermissionPrompt("trusted", tool, input, "",
 		allowForSession: false, denyReason: true),
 		PermissionEscalation.policyAsk).then((string answer) { decision = answer; });
 	socketManager.loop();

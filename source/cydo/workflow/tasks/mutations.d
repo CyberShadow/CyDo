@@ -23,7 +23,7 @@ import std.typecons : Nullable;
 import ae.net.asockets : onNextTick, socketManager;
 import cydo.foundation.client : Client;
 import ae.sys.data : Data;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : OwnedJSONFragment, JSONFragment, JSONOptional, JSONPartial, isOwnedJson, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve;
 
 import cydo.agent.drivers.agy : AgyAgent, AgySession;
@@ -143,7 +143,7 @@ struct TaskMutationServiceHost
 		TaskNotificationChange notification) transitionTaskFrom;
 
 	string delegate(string translated, int tid) normalizeHistoryUserMessage;
-	Promise!(JSONFragment[]) delegate(int tid, HistoryAccess access, AgentSession owner) loadOpencodeUndoRecords;
+	Promise!(OwnedJSONFragment[]) delegate(int tid, HistoryAccess access, AgentSession owner) loadOpencodeUndoRecords;
 	void delegate(int tid) ensureHistoryLoaded;
 	void delegate(int tid, void delegate() ready, void delegate(string) fail) whenHistoryLoaded;
 	ubyte delegate(int tid) servedHistoryMode;
@@ -318,6 +318,23 @@ version (unittest) package(cydo) TaskMutationService makeTestTaskMutationService
 	return new TaskMutationService(host);
 }
 
+private struct UndoRequest
+{
+	string anchor, expected_scope;
+	bool dry_run, revert_conversation, revert_files;
+
+	this(const WsMessage json)
+	{
+		anchor = json.anchor;
+		expected_scope = json.expected_scope;
+		dry_run = json.dry_run;
+		revert_conversation = json.revert_conversation;
+		revert_files = json.revert_files;
+	}
+}
+
+static assert(isOwnedJson!UndoRequest);
+
 class TaskMutationService
 {
 private:
@@ -487,6 +504,8 @@ public:
 		bool canRevertFiles;
 	}
 
+	static assert(isOwnedJson!JsonlUndoPlan);
+
 	private static JsonlUndoPlan planJsonlUndo(const HistorySnapshot snapshot, string anchor,
 		Agent agent, NativeSessionState state, bool revertFiles, bool fileRevertCapability)
 	{
@@ -571,12 +590,12 @@ public:
 				return;
 			if (auto mutation = access.agent.driver in nativeHistoryMutations)
 			{
-				undoNativeHistory(ws, tid, json, access, mutation);
+				undoNativeHistory(ws, tid, UndoRequest(json), access, mutation);
 				return;
 			}
 			if (!json.dry_run)
 				ws = ws.leased(host_.beginHistoryOperation(tid));
-			undoJsonl(ws, tid, json, access);
+			undoJsonl(ws, tid, UndoRequest(json), access);
 		}
 		catch (Exception error)
 		{
@@ -584,7 +603,7 @@ public:
 		}
 	}
 
-	private void undoJsonl(MutationReplySocket ws, int tid, WsMessage json, HistoryAccess access)
+	private void undoJsonl(MutationReplySocket ws, int tid, UndoRequest json, HistoryAccess access)
 	{
 		auto td = host_.getTask(tid);
 		auto ta = access.agent;
@@ -1723,6 +1742,7 @@ private:
 		for (auto seq = fromSeq; seq < history.length; seq++)
 		{
 			TaskEnvelope!HistoryBoundaryEvent view;
+			static assert(isOwnedJson!(typeof(view)));
 			history[seq].enter((scope const(ubyte)[] bytes) {
 				view = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
 			});
@@ -1929,7 +1949,7 @@ private:
 
 	/// Undo a Codex thread back to before the user message the client names:
 	/// `thread/revert` at that message's turn.
-	void undoNativeHistory(MutationReplySocket ws, int tid, WsMessage json, HistoryAccess access,
+	void undoNativeHistory(MutationReplySocket ws, int tid, UndoRequest json, HistoryAccess access,
 		const(NativeHistoryMutation)* mutation)
 	{
 		ws = ws.leased(host_.beginHistoryOperation(tid));
@@ -1939,7 +1959,7 @@ private:
 		}
 		void loadHistory(bool probed, LaunchGitProbes probes)
 		{
-			void prepare(Nullable!(JSONFragment[]) records = Nullable!(JSONFragment[]).init,
+			void prepare(Nullable!(OwnedJSONFragment[]) records = Nullable!(OwnedJSONFragment[]).init,
 				AgentSession recordOwner = null)
 			{
 				auto td = host_.getTask(tid);
@@ -1971,8 +1991,8 @@ private:
 				{
 					if (records.isNull)
 					{
-						host_.loadOpencodeUndoRecords(tid, access, mapped).then((JSONFragment[] loaded) {
-							prepare(Nullable!(JSONFragment[])(loaded), mapped);
+						host_.loadOpencodeUndoRecords(tid, access, mapped).then((OwnedJSONFragment[] loaded) {
+							prepare(Nullable!(OwnedJSONFragment[])(loaded), mapped);
 						}).except((Exception error) { fail(error.msg); }).ignoreResult();
 						return;
 					}
@@ -2517,7 +2537,7 @@ private:
 				"Invalid JSON in edited event", input);
 	}
 
-	void fallbackUndoAfterStop(MutationReplySocket ws, int tid, WsMessage json,
+	void fallbackUndoAfterStop(MutationReplySocket ws, int tid, UndoRequest json,
 		HistoryBoundary boundary, HistoryAccess access, ProcessLaunch liveLaunch,
 		HistoryOperationLaunchContext destination = HistoryOperationLaunchContext.init)
 	{
@@ -2567,7 +2587,7 @@ private:
 			failUndo(e.msg);
 	}
 
-	private Promise!void undoJsonlWhenDead(MutationReplySocket ws, int tid, WsMessage json,
+	private Promise!void undoJsonlWhenDead(MutationReplySocket ws, int tid, UndoRequest json,
 		HistoryBoundary boundary, HistoryAccess access, ProcessLaunch liveLaunch,
 		HistoryOperationLaunchContext destination, void delegate(string) fail,
 		void delegate(Exception) reportFailure, void delegate() onSuccess = null)
@@ -2625,7 +2645,7 @@ private:
 	/// `rewind_conversation`) instead of stopping and resuming it. Switch
 	/// lineage at the mirrored rewind marker, using the on-disk transcript
 	/// prefix through that marker.
-	void executeClaudeNativeUndo(MutationReplySocket ws, int tid, WsMessage json,
+	void executeClaudeNativeUndo(MutationReplySocket ws, int tid, UndoRequest json,
 		HistoryBoundary boundary, HistoryAccess access, const HistorySnapshot snapshot, ClaudeCodeSession session)
 	{
 		import std.algorithm : canFind, splitter, startsWith;
@@ -2801,7 +2821,7 @@ private:
 		return null;
 	}
 
-	Promise!void performUndoExecution(MutationReplySocket ws, int tid, WsMessage json,
+	Promise!void performUndoExecution(MutationReplySocket ws, int tid, UndoRequest json,
 		const JsonlUndoPlan plan, HistoryAccess access, ProcessLaunch capturedLiveLaunch,
 		const HistorySnapshot snapshot, HistoryOperationLaunchContext destination,
 		void delegate(string) onFailure = null, void delegate() onSuccess = null)
@@ -4715,7 +4735,7 @@ unittest
 		auto previewService = makeTestTaskMutationService(heldHost);
 		replies = null;
 		auto request = undo("before:t2", true);
-		previewService.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, request, access,
+		previewService.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, UndoRequest(request), access,
 			AgentDriver.codex in TaskMutationService.nativeHistoryMutations);
 		assert(replies.length == 1 && task.historyOperations == 0);
 		auto scope_ = jsonParse!UndoPreviewMessage(replies[0]).scope_;
@@ -4724,7 +4744,7 @@ unittest
 		auto heldService = makeTestTaskMutationService(heldHost);
 		replies = null;
 		if (undoing)
-			heldService.undoNativeHistory(MutationReplySocket(reply), tid, undo("before:t2", false, scope_), access,
+			heldService.undoNativeHistory(MutationReplySocket(reply), tid, UndoRequest(undo("before:t2", false, scope_)), access,
 				AgentDriver.codex in TaskMutationService.nativeHistoryMutations);
 		else
 			heldService.forkCodexTask(MutationReplySocket(reply), tid, "before:t2", access);
@@ -5693,7 +5713,7 @@ unittest
 	auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "undo",
 		revert_conversation: true, revert_files: true);
 	auto boundary = HistoryBoundary("undo", HistoryBoundaryKind.user, "undo");
-	(makeTestTaskMutationService(host)).fallbackUndoAfterStop(ws, tid, request, boundary,
+	(makeTestTaskMutationService(host)).fallbackUndoAfterStop(ws, tid, UndoRequest(request), boundary,
 		access, launch);
 	drainNextTicks();
 	assert(!exists(gitConfig));
@@ -5771,7 +5791,7 @@ unittest
 		launch.nativeHistoryProfile = profile;
 		auto lease = launch.ownArtifacts();
 		scope (exit) lease.release();
-		(makeTestTaskMutationService(host)).fallbackUndoAfterStop(ws, tid, request, boundary,
+		(makeTestTaskMutationService(host)).fallbackUndoAfterStop(ws, tid, UndoRequest(request), boundary,
 			access, launch);
 		drainNextTicks();
 		assert(replies.length == 1, toJson(replies));
@@ -5840,7 +5860,7 @@ unittest
 	string[] replies;
 	auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
 	auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "undo", revert_conversation: true);
-	service.fallbackUndoAfterStop(ws, tid, request, HistoryBoundary("undo", HistoryBoundaryKind.user),
+	service.fallbackUndoAfterStop(ws, tid, UndoRequest(request), HistoryBoundary("undo", HistoryBoundaryKind.user),
 		access, ProcessLaunch.init);
 	drainNextTicks();
 	assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
@@ -5912,7 +5932,7 @@ unittest
 		ProcessLaunch launch;
 		if (bound)
 			launch.nativeHistoryProfile = profile;
-		service.fallbackUndoAfterStop(ws, tid, request, HistoryBoundary("undo", HistoryBoundaryKind.user),
+		service.fallbackUndoAfterStop(ws, tid, UndoRequest(request), HistoryBoundary("undo", HistoryBoundaryKind.user),
 			access, launch);
 		drainNextTicks();
 		assert(replies.length == 1, toJson(replies));
@@ -6018,7 +6038,7 @@ unittest
 		write(path, content ~ partial);
 		replies = null;
 		request.dry_run = false;
-		service.fallbackUndoAfterStop(MutationReplySocket(&reply), tid, request, entry.boundary,
+		service.fallbackUndoAfterStop(MutationReplySocket(&reply), tid, UndoRequest(request), entry.boundary,
 			access, ProcessLaunch.init);
 		drainNextTicks();
 		assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
@@ -6157,7 +6177,7 @@ unittest
 		string[] replies;
 		auto socket = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
 		auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "M", revert_conversation: true);
-		service.fallbackUndoAfterStop(socket, tid, request, HistoryBoundary("M", HistoryBoundaryKind.agent_turn),
+		service.fallbackUndoAfterStop(socket, tid, UndoRequest(request), HistoryBoundary("M", HistoryBoundaryKind.agent_turn),
 			access, ProcessLaunch.init);
 		drainNextTicks();
 		assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
@@ -6356,7 +6376,7 @@ unittest
 		assert(!plan.refusal.length);
 		bool succeeded;
 		service.performUndoExecution(MutationReplySocket((Data) {}), tid,
-			WsMessage(tid: tid, revert_conversation: true), plan, access, ProcessLaunch.init, snapshot,
+			UndoRequest(WsMessage(tid: tid, revert_conversation: true)), plan, access, ProcessLaunch.init, snapshot,
 			HistoryOperationLaunchContext.init,
 			onFailure: (string reason) { assert(false, reason); },
 			onSuccess: () { succeeded = true; }).ignoreResult();
@@ -7241,8 +7261,8 @@ unittest
 					if (action == TaskAction.fork)
 						failureService.forkCodexTask(ws, tid, "through:first", access);
 					else
-						failureService.undoNativeHistory(ws, tid, WsMessage(type: WsRequestType.undo_task,
-							tid: tid, anchor: "through:first", revert_conversation: true),
+						failureService.undoNativeHistory(ws, tid, UndoRequest(WsMessage(type: WsRequestType.undo_task,
+							tid: tid, anchor: "through:first", revert_conversation: true)),
 							access, AgentDriver.codex in TaskMutationService.nativeHistoryMutations);
 					drainNextTicks();
 					assert(replies.length == 1, toJson(replies));
@@ -7618,7 +7638,7 @@ unittest
 	request.anchor = "through:end";
 	request.revert_conversation = true;
 	request.dry_run = true;
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	assert(result ==
 		`{"type":"undo_preview","tid":1,"correlation_id":"preview-copilot","messages_removed":1,"count_unit":"history_entries","can_revert_files":false,"scope":"1 8575b2c9683596d519df1c89545df6f65d4ddd2fe3387b9a6b3cadd0b4ba2c36"}`, result);
 	const original = jsonParse!UndoPreviewMessage(result);
@@ -7626,19 +7646,19 @@ unittest
 	auto pending = new TestCopilotEchoOrder(false);
 	pending.session.onOutput = (TranslatedEvent event) { publish(event.translated); };
 	mapped = pending.session;
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	assert(jsonParse!UndoPreviewMessage(result).scope_.length == 0);
 	pending.connection.respond(pending.request, pending.success());
 	drainNextTicksAndDueTimers();
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	assert(jsonParse!UndoPreviewMessage(result).scope_.length == 0);
 	pending.idle("previous-end");
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	assert(jsonParse!UndoPreviewMessage(result).scope_.length == 0);
 
 	request.dry_run = false;
 	request.expected_scope = original.scope_;
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	drainNextTicks();
 	assert(jsonParse!ErrorMessage(result).message == TaskMutationService.undoScopeChanged);
 	assert(pending.connection.sentMessages.length == 0);
@@ -7647,22 +7667,22 @@ unittest
 	drainNextTicksAndDueTimers();
 	assert(pending.session.nativeUndoScopeBound && !pending.session.nativeHistoryIdle);
 	request.dry_run = true;
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	auto stale = jsonParse!UndoPreviewMessage(result);
 	assert(stale.messages_removed == 2 && stale.scope_.length > 0 && stale.scope_ != original.scope_);
 	publish(`{"type":"turn/stop","uuid":"later-assistant","history_boundary":{"anchor":"through:later-end","kind":"agent_turn"}}`);
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	auto fresh = jsonParse!UndoPreviewMessage(result);
 	assert(fresh.messages_removed == 3 && fresh.scope_ != stale.scope_);
 
 	request.dry_run = false;
 	request.expected_scope = stale.scope_;
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	drainNextTicks();
 	assert(jsonParse!ErrorMessage(result).message == TaskMutationService.undoScopeChanged);
 
 	request.expected_scope = fresh.scope_;
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	drainNextTicks();
 	assert(waitingForExit && task.nativeUndoState == NativeUndoState.backingUp);
 	assert(pending.connection.sentMessages.length == 0);
@@ -7851,18 +7871,18 @@ unittest
 	request.anchor = "through:end";
 	request.revert_conversation = true;
 	request.dry_run = true;
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	const preview = jsonParse!UndoPreviewMessage(result);
 	assert(preview.messages_removed == 2 && preview.scope_.length);
 
 	pending.idle("later-end");
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	const stamped = jsonParse!UndoPreviewMessage(result);
 	assert(stamped.messages_removed == 3 && stamped.scope_ != preview.scope_);
 
 	request.dry_run = false;
 	request.expected_scope = preview.scope_;
-	service.undoNativeHistory(socket, 1, request, access, mutation);
+	service.undoNativeHistory(socket, 1, UndoRequest(request), access, mutation);
 	drainNextTicks();
 	assert(jsonParse!ErrorMessage(result).message == TaskMutationService.undoScopeChanged);
 	assert(pending.connection.sentMessages.length == 0);
@@ -8045,7 +8065,7 @@ unittest
 	request.anchor = promptId;
 	request.revert_conversation = true;
 	request.dry_run = true;
-	service.undoNativeHistory(socket, tid, request, access, mutation);
+	service.undoNativeHistory(socket, tid, UndoRequest(request), access, mutation);
 	auto preview = jsonParse!UndoPreviewMessage(result);
 	assert(preview.messages_removed == 1 && preview.scope_.length);
 
@@ -8053,7 +8073,7 @@ unittest
 	request.dry_run = false;
 	request.expected_scope = preview.scope_;
 	result = null;
-	service.undoNativeHistory(socket, tid, request, access, mutation);
+	service.undoNativeHistory(socket, tid, UndoRequest(request), access, mutation);
 	drainNextTicksAndDueTimers();
 	// A busy owner must stop before making the backup. Reaching that stop
 	// proves the preview survived confirmation and Undo was admitted.
@@ -8610,10 +8630,10 @@ version (unittest) private void checkAlwaysBackupNativeUndo(bool revertFailure, 
 	string result;
 	auto socket = MutationReplySocket((Data data) { result = cast(string) data.toGC(); });
 	auto request = WsMessage(anchor: "before:prompt", dry_run: true, revert_conversation: true);
-	service.undoNativeHistory(socket, tid, request, access, &mutation);
+	service.undoNativeHistory(socket, tid, UndoRequest(request), access, &mutation);
 	request.expected_scope = jsonParse!UndoPreviewMessage(result).scope_;
 	request.dry_run = false;
-	service.undoNativeHistory(socket, tid, request, access, &mutation);
+	service.undoNativeHistory(socket, tid, UndoRequest(request), access, &mutation);
 	drainNextTicks();
 
 	if (closing)
@@ -8684,7 +8704,7 @@ unittest
 
 	mutation.filePlan = (ref HistoryStore, size_t, HistoryBoundary) =>
 		TaskMutationService.NativeFileRevertPlan(true, null, ["project/a.txt", "project/b.txt"]);
-	service.undoNativeHistory(socket, tid, request, access, &mutation);
+	service.undoNativeHistory(socket, tid, UndoRequest(request), access, &mutation);
 	auto preview = jsonParse!UndoPreviewMessage(result);
 	assert(preview.can_revert_files && preview.files_require_conversation);
 	assert(preview.file_changes.get.files_changed.get == ["project/a.txt", "project/b.txt"]);
@@ -8695,17 +8715,17 @@ unittest
 	request.expected_scope = preview.scope_;
 	request.revert_files = true;
 	request.revert_conversation = false;
-	service.undoNativeHistory(socket, tid, request, access, &mutation);
+	service.undoNativeHistory(socket, tid, UndoRequest(request), access, &mutation);
 	assert(jsonParse!ErrorMessage(result).message.canFind("reverts files only together with the conversation"), result);
 
 	mutation.filesRequireConversation = false;
-	service.undoNativeHistory(socket, tid, request, access, &mutation);
+	service.undoNativeHistory(socket, tid, UndoRequest(request), access, &mutation);
 	assert(jsonParse!ErrorMessage(result).message.canFind("reverts files only together with the conversation"), result);
 
 	mutation.filePlan = (ref HistoryStore, size_t, HistoryBoundary) =>
 		TaskMutationService.NativeFileRevertPlan(false, "The selected file state is unavailable");
 	request.revert_conversation = true;
-	service.undoNativeHistory(socket, tid, request, access, &mutation);
+	service.undoNativeHistory(socket, tid, UndoRequest(request), access, &mutation);
 	assert(jsonParse!ErrorMessage(result).message == "The selected file state is unavailable", result);
 }
 
@@ -8804,11 +8824,11 @@ unittest
 		return resolve();
 	};
 	request.dry_run = true;
-	service.undoNativeHistory(MutationReplySocket.forUndo(send, request), f.tid, request, access, &mutation);
+	service.undoNativeHistory(MutationReplySocket.forUndo(send, request), f.tid, UndoRequest(request), access, &mutation);
 	request.expected_scope = jsonParse!UndoPreviewMessage(reply).scope_;
 	assert(request.expected_scope.length, reply);
 	request.dry_run = false;
-	service.undoNativeHistory(MutationReplySocket.forUndo(send, request), f.tid, request, access, &mutation);
+	service.undoNativeHistory(MutationReplySocket.forUndo(send, request), f.tid, UndoRequest(request), access, &mutation);
 	drainNextTicks();
 	assert(jsonParse!UndoResultMessage(reply).tid == f.tid);
 	assert(route.calls == ["revert"]);
@@ -8901,8 +8921,8 @@ version (unittest) private final class OpenCodeUndoHandoffFixture
 	TaskData task;
 	TaskMutationService service;
 	AgentSession owner;
-	JSONFragment[] records;
-	Promise!(JSONFragment[]) heldRecords;
+	OwnedJSONFragment[] records;
+	Promise!(OwnedJSONFragment[]) heldRecords;
 	string[] replies;
 	int probes, launchCaptures, sourceCaptures, backupAttempts;
 	HistoryAccess access;
@@ -8967,7 +8987,7 @@ version (unittest) private final class OpenCodeUndoHandoffFixture
 	void undo(WsMessage request)
 	{
 		MutationReply reply = (Data data) { replies ~= cast(string) data.toGC(); };
-		service.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, request, access,
+		service.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, UndoRequest(request), access,
 			AgentDriver.opencode in TaskMutationService.nativeHistoryMutations);
 	}
 
@@ -9003,7 +9023,7 @@ unittest
 	auto scratch = TestDir("opencode-undo-owner-handoff");
 	auto fixture = new OpenCodeUndoHandoffFixture(scratch.path);
 	auto request = fixture.previewAndConfirm();
-	fixture.heldRecords = new Promise!(JSONFragment[]);
+	fixture.heldRecords = new Promise!(OwnedJSONFragment[]);
 	fixture.undo(request);
 	drainNextTicks();
 	assert(fixture.probes == 1 && fixture.replies.length == 0 && fixture.task.historyOperations == 1);
@@ -9076,7 +9096,7 @@ unittest
 	auto mutation = AgentDriver.codex in TaskMutationService.nativeHistoryMutations;
 	auto request = WsMessage(type: WsRequestType.undo_task, tid: tid, anchor: "before:t1", dry_run: true,
 		revert_conversation: true, correlation_id: "preview");
-	service.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, request, access, mutation);
+	service.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, UndoRequest(request), access, mutation);
 	assert(replies.length == 1 && task.historyOperations == 0);
 	request.expected_scope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
 	assert(request.expected_scope.length, replies[0]);
@@ -9085,7 +9105,7 @@ unittest
 	request.dry_run = false;
 	request.correlation_id = "confirm";
 	replies = null;
-	service.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, request, access, mutation);
+	service.undoNativeHistory(MutationReplySocket.forUndo(reply, request), tid, UndoRequest(request), access, mutation);
 	assert(completeHistory !is null && probes == 0);
 	assert(replies.length == 0 && task.historyOperations == 1);
 	owner = null;

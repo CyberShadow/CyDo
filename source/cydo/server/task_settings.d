@@ -10,7 +10,7 @@ import std.string : representation, strip;
 
 import cydo.foundation.client : Client;
 import ae.sys.data : Data;
-import cydo.foundation.json : toJson;
+import cydo.foundation.json : isOwnedJson, toJson;
 
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : normalizeClaudeEffort;
@@ -253,6 +253,8 @@ final class TaskSettings
 		validateTemplateOverrides(overrides, usesPromptTemplate, candidate, td.workspace,
 			resolveAllowPrivilegedTaskOverrides(config, candidate, td.workspace), errorField);
 	}
+
+	static assert(isOwnedJson!TaskOverrides);
 
 	void setTaskOverrides(Client ws, WsMessage json)
 	{

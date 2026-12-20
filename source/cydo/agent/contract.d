@@ -1,4 +1,5 @@
 module cydo.agent.contract;
+import std.traits : FieldNameTuple;
 import cydo.agent.history_index : HistoryLocatorIndex;
 
 import cydo.foundation.platform.process : EnvironmentEntry;
@@ -8,7 +9,7 @@ import std.path : isAbsolute;
 import std.stdio : File;
 import std.typecons : Nullable;
 
-import cydo.foundation.json : JSONFragment, JSONOptional;
+import cydo.foundation.json : isOwnedJson, JSONFragment, JSONOptional;
 import ae.utils.time.types : AbsTime;
 import ae.utils.promise : Promise;
 
@@ -49,11 +50,15 @@ struct RewindResult
 	Nullable!FileRevertSkips skipped;
 }
 
+static assert(isOwnedJson!RewindResult);
+
 struct FileRewind
 {
 	string output;
 	Nullable!FileRevertSkips skipped;
 }
+static assert(isOwnedJson!FileRewind);
+
 
 unittest
 {
@@ -122,6 +127,8 @@ struct HistoryTarget
 
 	@property bool isSession() const { return kind == TaskResourceKind.whole_session; }
 }
+
+static assert(isOwnedJson!HistoryTarget);
 
 struct HistoryReplay
 {
@@ -440,6 +447,10 @@ final class DriverHistoryLaunch
 	}
 }
 
+static foreach (field; FieldNameTuple!DriverHistoryLaunch)
+	static if (field != "processLaunch")
+		static assert(isOwnedJson!(typeof(__traits(getMember, DriverHistoryLaunch, field))));
+
 struct DriverHistory
 {
 	/// Boundaries are embedded in the translated event JSON.
@@ -453,6 +464,8 @@ struct DriverHistory
 	/// Valid only for virtual targets.
 	bool missingResource;
 }
+
+static assert(isOwnedJson!DriverHistory);
 
 interface NativeSessionMetadataAgent : Agent
 {
@@ -586,6 +599,10 @@ struct HistoryAccess
 		return path_;
 	}
 }
+
+static foreach (field; FieldNameTuple!HistoryAccess)
+	static if (field != "agent" && field != "historyDriver_")
+		static assert(isOwnedJson!(typeof(__traits(getMember, HistoryAccess, field))));
 
 enum UnavailableHistoryKind
 {

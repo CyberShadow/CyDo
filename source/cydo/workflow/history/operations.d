@@ -2,7 +2,7 @@ module cydo.workflow.history.operations;
 
 import std.typecons : Nullable;
 
-import cydo.foundation.json : JSONOptional, JSONPartial;
+import cydo.foundation.json : JSONOptional, JSONPartial, isOwnedJson;
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.codex.history : CodexHistoryMode;
 import cydo.domain.tasks.history_operations : HistoryOperation, NativeSessionState;
@@ -186,6 +186,8 @@ package(cydo) struct HistoryBoundaryEvent
 			&& !is_meta && !is_synthetic && !is_sidechain && !pending && parent_tool_use_id.length == 0;
 	}
 }
+
+static assert(isOwnedJson!HistoryBoundaryEvent);
 
 /// `opensConversation`: no user message precedes `boundary`.
 bool allowsOperation(const HistoryBoundary boundary, bool opensConversation,

@@ -11,7 +11,7 @@ import std.datetime.systime : SysTime;
 
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
-import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, OwnedJSONFragment, jsonParse;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONPartial, OwnedJSONFragment, isOwnedJson, jsonParse;
 import ae.utils.vec : Vec;
 import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue;
@@ -21,7 +21,7 @@ import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSu
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, PermissionPromptPayload;
-import cydo.protocol : AskUserQuestionDraftAnswer, Base, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, McpStatusSnapshot, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
+import cydo.protocol : AskUserQuestionDraftAnswer, Base, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, McpStatusSnapshot, McpServerStatus, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch, LaunchLease;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.references : UserConsumption, EventFacts, EventKind, ReferenceIndex;
@@ -387,6 +387,10 @@ class ResourceHistoryReplay
 	}
 }
 
+static foreach (field; FieldNameTuple!ResourceHistoryReplay)
+	static if (field != "replay")
+		static assert(isOwnedJson!(typeof(__traits(getMember, ResourceHistoryReplay, field))));
+
 struct ResourceRunTail
 {
 	private enum Phase { settled, open, ended }
@@ -541,7 +545,8 @@ private:
     bool hasSessionInit_;
     int[size_t] anchorBases_;
     int[size_t] launcherBases_;
-    JSONFragment[size_t] ask_;
+    OwnedJSONFragment[size_t] ask_;
+    static assert(isOwnedJson!(typeof(ask_[size_t.init])));
     UserConsumption[size_t] userConsumption_;
     ulong[size_t] deltaLength_;
     ulong[][size_t] issued_;
@@ -576,7 +581,7 @@ public:
     {
         return Base(base_[seq], anchorBases_.get(seq, Base.absent),
             launcherBases_.get(seq, Base.absent), rowBases_[seq],
-            ask_.get(seq, JSONFragment.init));
+            ask_.get(seq, OwnedJSONFragment.init));
     }
 
     package(cydo) UserConsumption userConsumptionAt(size_t seq) const
@@ -592,11 +597,11 @@ public:
         assert(facts_[seq].kind == EventKind.userStart);
         if (outlineUsers_[seq] is null)
         {
-            UserEventInput input;
+            OutlineUserBody body;
             this[seq].enter((scope const(ubyte)[] bytes) {
-                input = readReplayUser(cast(const(char)[]) bytes);
+                auto input = readReplayUser(cast(const(char)[]) bytes);
+                body = selectOutlineUser(input, replayedMeta(input, replayUserMeta(input)));
             });
-            auto body = selectOutlineUser(input, replayedMeta(input, replayUserMeta(input)));
             auto selection = new OutlineUserBody;
             *selection = body;
             outlineUsers_[seq] = selection;
@@ -1364,6 +1369,8 @@ struct VisibleTurnAnchor
 	string anchor;
 	string checkpointUuid;
 }
+
+static assert(isOwnedJson!VisibleTurnAnchor);
 
 struct VisibleTurnAnchors
 {
@@ -2312,6 +2319,8 @@ struct ConditionWaitSpec
 	Nullable!long timeoutSeconds;
 }
 
+static assert(isOwnedJson!ConditionWaitSpec);
+
 struct ConditionWaitState
 {
 	ConditionWaitSpec spec;
@@ -2323,6 +2332,8 @@ struct ConditionWaitState
 	long consecutiveErrors;
 	Nullable!ConditionCheck lastCheck;
 }
+
+static assert(isOwnedJson!ConditionWaitState);
 
 /// Pending terminal turn action (SwitchMode, Handoff, WaitUntil), set by the
 /// tool handler and consumed by onExit. Null when no continuation is pending.
@@ -2338,10 +2349,12 @@ struct PendingContinuation
 	/// Validated and clamped WaitUntil request; only set for Kind.waitUntil.
 	ConditionWaitSpec wait;
 	string waitCancelNotice;
-	JSONFragment resultStructuredContent;
+	OwnedJSONFragment resultStructuredContent;
 	/// Native UUID of the structurally linked Claude interruption record removed
 	/// by the persisted repair, set only after the JSONL rewrite succeeds.
 }
+
+static assert(isOwnedJson!PendingContinuation);
 
 enum SubmissionTailState { pending, canonical, absorbed }
 
@@ -2400,6 +2413,8 @@ struct UnadmittedSubmission
 	string nonce;
 	string text;
 }
+
+static assert(isOwnedJson!UnadmittedSubmission);
 
 struct PendingSubmission
 {
@@ -3207,6 +3222,23 @@ struct TaskTable
 	}
 }
 
+struct OwnedMcpStatusSnapshot
+{
+	bool live;
+	long observed_at;
+	McpServerStatus[] servers;
+	string error, toggle_persistence;
+	OwnedJSONFragment source = OwnedJSONFragment("null");
+
+	McpStatusSnapshot wire()
+	{
+		return McpStatusSnapshot(live, observed_at, servers, error,
+			toggle_persistence, JSONFragment(source.json));
+	}
+}
+
+static assert(isOwnedJson!OwnedMcpStatusSnapshot);
+
 struct TaskData
 {
 	@disable this(this);
@@ -3632,7 +3664,7 @@ struct TaskData
 		return true;
 	}
 
-	Nullable!McpStatusSnapshot mcpStatus;
+	Nullable!OwnedMcpStatusSnapshot mcpStatus;
 	string lastSessionStatus;
 	string livePermissionMode;
 	long lastSessionStatusTs; // StdTime, 0 when unset
@@ -4113,6 +4145,12 @@ struct PendingPermission
 	PermissionPromptDraft draft;
 }
 
+
+private import std.traits : FieldNameTuple;
+static foreach (field; FieldNameTuple!PendingPermission)
+	static if (field != "deadline")
+		static assert(isOwnedJson!(typeof(__traits(getMember, PendingPermission, field))));
+
 PermissionPromptPayload permissionPromptPayload(const PendingPermission pending)
 {
 	import std.datetime.systime : unixTimeToStdTime;
@@ -4268,6 +4306,8 @@ package(cydo) struct RawTaskEnvelope
 	bool isUnconfirmed;
 	string event;
 }
+
+static assert(isOwnedJson!RawTaskEnvelope);
 
 package(cydo) RawTaskEnvelope parseRawTaskEnvelope(C)(scope C[] envelope)
 {

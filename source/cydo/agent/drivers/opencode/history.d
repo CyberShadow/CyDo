@@ -14,7 +14,7 @@ import cydo.agent.drivers.opencode.events : AgentAttachmentInfo, CydoPromptMetad
 	userContentBlocks, validateCompactionReason, validateFinishReason,
 	validateJsonObject, validateOptionalJsonObject, validateShellStatus;
 import cydo.agent.drivers.opencode.server : OpencodeHttpClient;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, JSONRequired, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, JSONRequired, OwnedJSONFragment, isOwnedJson, jsonParse, toJson;
 import cydo.protocol : AgentNoticeEvent, ContentBlock, ItemCompletedEvent, ItemResultEvent,
 	ItemStartedEvent, SessionCompactedEvent, SessionMetadataEvent, SessionStatusEvent,
 	TaskDiagnosticSeverity, TaskResourceKind, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent, UsageInfo,
@@ -29,11 +29,17 @@ struct MessagePageCursor
 	@JSONOptional string next;
 }
 
-struct MessagePage
+struct MessagePageOf(Fragment)
 {
-	@JSONRequired JSONFragment[] data;
+	@JSONRequired Fragment[] data;
 	@JSONRequired MessagePageCursor cursor;
 }
+
+alias MessagePage = MessagePageOf!OwnedJSONFragment;
+static assert(isOwnedJson!MessagePage);
+
+// Record fragments in an ID scan borrow from the current HTTP response body.
+private alias MessageScanPage = MessagePageOf!JSONFragment;
 
 struct RecordTime
 {
@@ -347,7 +353,7 @@ final class OpencodeHistoryTranslator
 
 	@property bool stepSinceIdle() const { return stepSinceIdle_; }
 
-	TranslatedEvent[] translateRecords(const JSONFragment[] records, string modelCut = null)
+	TranslatedEvent[] translateRecords(const OwnedJSONFragment[] records, string modelCut = null)
 	{
 		TranslatedEvent[] rows;
 		bool kept = true;
@@ -356,7 +362,7 @@ final class OpencodeHistoryTranslator
 			// A staged native cut leaves its suffix readable until commit.
 			if (kept && modelCut.length && readJsonDiscriminator(record.json, "id") == modelCut)
 				kept = false;
-			rows ~= translateRecord(record.json.idup, kept);
+			rows ~= translateRecord(record.json, kept);
 			stampTurnBoundary(rows);
 		}
 		foreach (ref row; rows)
@@ -664,7 +670,7 @@ TranslatedEvent[] translateHistoryPage(string pageJson)
 }
 
 /// Translate a sequence of projected message records from one or more pages.
-TranslatedEvent[] translateHistoryRecords(const JSONFragment[] records)
+TranslatedEvent[] translateHistoryRecords(const OwnedJSONFragment[] records)
 {
 	return new OpencodeHistoryTranslator().translateRecords(records);
 }
@@ -697,7 +703,7 @@ struct OpencodeUndoFiles
 	bool startedSubagents;
 }
 
-OpencodeUndoFiles opencodeUndoFiles(const JSONFragment[] removed)
+OpencodeUndoFiles opencodeUndoFiles(const OwnedJSONFragment[] removed)
 {
 	OpencodeUndoFiles result;
 	bool[string] seen;
@@ -734,7 +740,9 @@ Promise!string fetchLatestIdleMessage(OpencodeHttpClient client, string sessionI
 	Promise!string fetchPage(string query)
 	{
 		auto path = "/api/session/" ~ sessionId ~ "/message?limit=200&" ~ query;
-		return client.requestJson!MessagePage("GET", path).then((MessagePage page) {
+		return client.request("GET", path).then((response) {
+			// The promise holds the owned HTTP responseBody for this scan.
+			auto page = jsonParse!MessageScanPage(response.responseBody);
 			foreach (ref record; page.data)
 				if (auto id = idleMessageId(record.json))
 					return resolve(id);
@@ -749,8 +757,12 @@ Promise!string fetchLatestIdleMessage(OpencodeHttpClient client, string sessionI
 
 Promise!string fetchLastRecordId(OpencodeHttpClient client, string sessionId)
 {
-	return client.requestJson!MessagePage("GET", "/api/session/" ~ sessionId ~ "/message?order=desc&limit=1")
-		.then((MessagePage page) => page.data.length ? readJsonDiscriminator(page.data[0].json, "id") : "");
+	return client.request("GET", "/api/session/" ~ sessionId ~ "/message?order=desc&limit=1")
+		.then((response) {
+			// The promise holds the owned HTTP responseBody for this scan.
+			auto page = jsonParse!MessageScanPage(response.responseBody);
+			return page.data.length ? readJsonDiscriminator(page.data[0].json, "id") : "";
+		});
 }
 
 Promise!bool fetchStepSinceIdle(OpencodeHttpClient client, string sessionId)
@@ -760,7 +772,9 @@ Promise!bool fetchStepSinceIdle(OpencodeHttpClient client, string sessionId)
 	Promise!bool fetchPage(string query)
 	{
 		auto path = "/api/session/" ~ sessionId ~ "/message?limit=200&" ~ query;
-		return client.requestJson!MessagePage("GET", path).then((MessagePage page) {
+		return client.request("GET", path).then((response) {
+			// The promise holds the owned HTTP responseBody for this scan.
+			auto page = jsonParse!MessageScanPage(response.responseBody);
 			foreach (ref record; page.data)
 			{
 				auto type = readJsonDiscriminator(record.json, "type");
@@ -779,9 +793,11 @@ Promise!bool fetchStepSinceIdle(OpencodeHttpClient client, string sessionId)
 struct OpencodeUndoCut
 {
 	string messageId;
-	JSONFragment[] kept;
-	JSONFragment[] removed;
+	OwnedJSONFragment[] kept;
+	OwnedJSONFragment[] removed;
 }
+
+static assert(isOwnedJson!OpencodeUndoCut);
 
 enum opencodeUndoScopeChanged =
 	"The conversation changed since Undo was opened. Open Undo again to review what will be removed.";
@@ -805,7 +821,7 @@ string opencodeCutDigest(const ref OpencodeUndoCut cut)
 }
 
 /// Select the same native suffix for undo scope and the revert request.
-OpencodeUndoCut selectOpencodeUndoCut(JSONFragment[] records, HistoryBoundary boundary)
+OpencodeUndoCut selectOpencodeUndoCut(OwnedJSONFragment[] records, HistoryBoundary boundary)
 {
 	import std.exception : enforce;
 
@@ -833,12 +849,12 @@ OpencodeUndoCut selectOpencodeUndoCut(JSONFragment[] records, HistoryBoundary bo
 }
 
 /// Fetch the message listing in ascending order, following the native cursor.
-Promise!(JSONFragment[]) fetchSessionRecords(OpencodeHttpClient client, string sessionId, int pageLimit = 200)
+Promise!(OwnedJSONFragment[]) fetchSessionRecords(OpencodeHttpClient client, string sessionId, int pageLimit = 200)
 {
 	import std.uri : encodeComponent;
 
-	auto result = new Promise!(JSONFragment[]);
-	JSONFragment[] records;
+	auto result = new Promise!(OwnedJSONFragment[]);
+	OwnedJSONFragment[] records;
 
 	void fetchPage(string cursor)
 	{
@@ -876,10 +892,12 @@ struct OpencodeReplay
 	string lastModelSource;
 }
 
+static assert(isOwnedJson!OpencodeReplay);
+
 Promise!OpencodeReplay fetchSessionHistory(OpencodeHttpClient client, string sessionId,
 	int pageLimit = 200, bool child = false, string modelCut = null)
 {
-	return fetchSessionRecords(client, sessionId, pageLimit).then((JSONFragment[] records) {
+	return fetchSessionRecords(client, sessionId, pageLimit).then((OwnedJSONFragment[] records) {
 		auto translator = new OpencodeHistoryTranslator(child);
 		auto rows = translator.translateRecords(records, modelCut);
 		return OpencodeReplay(rows, translator.stepSinceIdle, translator.lastModel_, translator.lastModelSource_);
@@ -1157,7 +1175,7 @@ version (unittest)
 		return result;
 	}
 
-	private void assertReplayStops(const JSONFragment[] records, const TranslatedEvent[] rows)
+	private void assertReplayStops(const OwnedJSONFragment[] records, const TranslatedEvent[] rows)
 	{
 		ProjectedBoundary[] expected;
 		size_t turnStart;
@@ -2454,10 +2472,10 @@ unittest
 
 version (unittest)
 {
-	private string recordId(JSONFragment record) { return readJsonDiscriminator(record.json, "id"); }
-	private string recordType(JSONFragment record) { return readJsonDiscriminator(record.json, "type"); }
+	private string recordId(Fragment)(Fragment record) { return readJsonDiscriminator(record.json, "id"); }
+	private string recordType(Fragment)(Fragment record) { return readJsonDiscriminator(record.json, "type"); }
 
-	private string[] rawRecords(const JSONFragment[] records)
+	private string[] rawRecords(const OwnedJSONFragment[] records)
 	{
 		string[] raw;
 		foreach (ref record; records)
@@ -2465,7 +2483,7 @@ version (unittest)
 		return raw;
 	}
 
-	private TranslatedEvent[] replaySuffix(const TranslatedEvent[] rows, const JSONFragment[] prefix,
+	private TranslatedEvent[] replaySuffix(const TranslatedEvent[] rows, const OwnedJSONFragment[] prefix,
 		const TranslatedEvent[] opening)
 	{
 		auto prefixRaw = rawRecords(prefix);

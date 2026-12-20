@@ -14,6 +14,7 @@ version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 import core.exception : AssertError;
 import core.time : seconds;
 
+import std.traits : FieldNameTuple;
 import std.conv : to;
 import std.exception : enforce;
 import std.format : format;
@@ -2140,6 +2141,9 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		// Null once a reply has been determined. Keep the item until Codex acknowledges it.
 		Promise!ApprovalDecision reply;
 	}
+	static foreach (field; FieldNameTuple!PendingApproval)
+		static if (field != "reply")
+			static assert(isOwnedJson!(typeof(__traits(getMember, PendingApproval.init, field))));
 	private PendingApproval[string] pending_;
 
 	private string sessionId;
@@ -2605,18 +2609,19 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		}
 
 		McpServerStatus[] servers;
-		JSONFragment[] pages;
+		OwnedJSONFragment[] pages;
+		static assert(isOwnedJson!(typeof(pages)));
 		Promise!McpStatusReply fetchPage(string cursor)
 		{
 			return sendCodexRequest("mcpServerStatus/list", toJson(Request(threadId, cursor: cursor)))
 				.then((JsonRpcResponse response) {
 					auto page = response.rpcResult!(Sourced!CodexMcpStatusPage);
-					pages ~= JSONFragment(page.source);
+					pages ~= OwnedJSONFragment(page.source);
 					foreach (row; page.value.data)
 						servers ~= row.normalize(reservedMcpServerName);
 					if (page.value.nextCursor !is null)
 						return fetchPage(page.value.nextCursor);
-					return resolve(McpStatusReply(servers, JSONFragment(toJson(pages))));
+					return resolve(McpStatusReply(servers, OwnedJSONFragment(toJson(pages))));
 				});
 		}
 		return whenRouteReady().then(() => fetchPage(null));

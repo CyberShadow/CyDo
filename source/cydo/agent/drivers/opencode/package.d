@@ -10,7 +10,7 @@ import cydo.agent.session : AgentSession;
 import cydo.agent.drivers.opencode.children : OpencodeChildRoute;
 import cydo.agent.drivers.opencode.server : OpencodeHttpClosed;
 import cydo.agent.drivers.opencode.session;
-import cydo.foundation.json : JSONFragment;
+import cydo.foundation.json : OwnedJSONFragment, JSONFragment;
 import cydo.protocol;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths;
@@ -163,7 +163,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 	string[string] readSessionNames(const ref NativeHistoryProfile profile) { return null; }
 	SessionMeta readSessionMeta(const ref DiscoveredSession session) { return SessionMeta.init; }
 
-	Promise!(JSONFragment[]) readUndoRecords(string sessionId, HistoryTarget target, const ref NativeHistoryProfile profile,
+	Promise!(OwnedJSONFragment[]) readUndoRecords(string sessionId, HistoryTarget target, const ref NativeHistoryProfile profile,
 		AgentSession owner, Promise!DriverHistoryLaunch delegate() obtainLaunch)
 	{
 		if (auto route = cast(OpencodeChildRoute) owner)

@@ -8,7 +8,7 @@ import std.string : representation;
 
 import cydo.foundation.client : Client;
 import ae.sys.data : Data;
-import cydo.foundation.json : jsonParse, toJson;
+import cydo.foundation.json : isOwnedJson, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.resolver : entryPointAllowed, isSelectableAgentName, resolveTaskAgentPolicy;
@@ -74,10 +74,20 @@ final class TaskCreation
 				error: reason, error_field: errorField)).representation));
 	}
 
+	private struct BrowserTaskRequest
+	{
+		string workspace, entry_point, correlation_id, title, agent_name;
+		TaskOverrides overrides;
+		string draft;
+		bool draftProvided;
+	}
+	static assert(isOwnedJson!BrowserTaskRequest);
+
 	void createTask(Client ws, WsMessage json)
 	{
 		enforce(json.entry_point.length, "Top-level task creation requires an entry point");
-		auto draft = json.draft.json is null ? "" : jsonParse!string(json.draft.json);
+		auto draftProvided = json.draft.json !is null;
+		auto draft = draftProvided ? jsonParse!string(json.draft.json) : "";
 		string projectPath;
 		if (json.project_path.length > 0)
 		{
@@ -90,19 +100,21 @@ final class TaskCreation
 				return;
 			}
 		}
+		auto request = BrowserTaskRequest(json.workspace, json.entry_point, json.correlation_id,
+			json.title, json.agent_name, json.overrides, draft, draftProvided);
 		host.admitProjects([projectPath]).then({
-			if (auto refusal = taskCreationRefusal(config, json.workspace, projectPath))
+			if (auto refusal = taskCreationRefusal(config, request.workspace, projectPath))
 			{
-				rejectBrowserTaskCreation(ws, json.correlation_id, refusal);
+				rejectBrowserTaskCreation(ws, request.correlation_id, refusal);
 				return;
 			}
 
-			auto ep = validateBrowserEntryPoint(ws, json.workspace, projectPath, json.entry_point, json.correlation_id);
+			auto ep = validateBrowserEntryPoint(ws, request.workspace, projectPath, request.entry_point, request.correlation_id);
 			if (ep is null)
 				return;
 
-			createBrowserTask(ws, json, projectPath, ep, draft);
-		}, (Exception e) => rejectBrowserTaskCreation(ws, json.correlation_id, e.msg))
+			createBrowserTask(ws, request, projectPath, ep);
+		}, (Exception e) => rejectBrowserTaskCreation(ws, request.correlation_id, e.msg))
 			.except(host.failFast).ignoreResult();
 	}
 
@@ -123,40 +135,40 @@ final class TaskCreation
 		return null;
 	}
 
-	private void createBrowserTask(Client ws, WsMessage json, string projectPath,
-		const UserEntryPointDef* ep, string draft)
+	private void createBrowserTask(Client ws, BrowserTaskRequest request, string projectPath,
+		const UserEntryPointDef* ep)
 	{
 		string agentName;
 		string title;
-		auto error = validateUserTitle(json.title, true, title);
+		auto error = validateUserTitle(request.title, true, title);
 		string errorField = error.length ? "title" : null;
 		if (error.length == 0)
 		{
 			try
 			{
-				host.taskSettings.validateSettingsWorkspace(json.workspace);
+				host.taskSettings.validateSettingsWorkspace(request.workspace);
 				errorField = "agent";
 				auto type = host.taskTypesForProject(projectPath).byName(ep.resolvedType);
 				assert(type !is null);
-				auto policy = resolveTaskAgentPolicy(config, type, json.workspace);
-				if (json.agent_name !is null)
+				auto policy = resolveTaskAgentPolicy(config, type, request.workspace);
+				if (request.agent_name !is null)
 				{
-					agentName = json.agent_name;
+					agentName = request.agent_name;
 					enforce(isSelectableAgentName(config, agentName), "Unknown configured agent: " ~ agentName);
 					policy.requireAllowed(agentName);
 				}
 				else
 					agentName = policy.entryDefault(config, ep.name);
 				errorField = null;
-				if (json.overrides != TaskOverrides.init)
+				if (request.overrides != TaskOverrides.init)
 				{
 					enum validationOnlyTid = 1;
-					auto proposed = TaskData(validationOnlyTid, json.workspace, projectPath);
+					auto proposed = TaskData(validationOnlyTid, request.workspace, projectPath);
 					proposed.agentName = agentName;
 					proposed.entryPoint = ep.name;
 					proposed.taskType = ep.resolvedType;
-					error = host.taskSettings.validateOverridesForTask(&proposed, json.overrides,
-						null, &errorField, renderFirstPrompt: json.draft.json is null);
+					error = host.taskSettings.validateOverridesForTask(&proposed, request.overrides,
+						null, &errorField, renderFirstPrompt: !request.draftProvided);
 				}
 			}
 			catch (Exception e)
@@ -164,22 +176,22 @@ final class TaskCreation
 		}
 		if (error.length > 0)
 		{
-			rejectBrowserTaskCreation(ws, json.correlation_id, error, errorField);
+			rejectBrowserTaskCreation(ws, request.correlation_id, error, errorField);
 			return;
 		}
 
-		auto tid = createEntryPointTask(json.workspace, projectPath, agentName, ep, draft, "create-seed");
+		auto tid = createEntryPointTask(request.workspace, projectPath, agentName, ep, request.draft, "create-seed");
 		auto td = host.getTask(tid);
 		td.title = title;
-		td.overrides = json.overrides;
+		td.overrides = request.overrides;
 		if (title.length > 0)
 			host.persistence().setTitle(tid, title);
-		if (json.overrides != TaskOverrides.init)
-			host.persistence().setOverrides(tid, toJson(json.overrides));
+		if (request.overrides != TaskOverrides.init)
+			host.persistence().setOverrides(tid, toJson(request.overrides));
 		// Send task_created only to the requesting client (unicast) so that
 		// parallel test workers don't steal each other's task IDs.
 		host.sendTo(ws, Data(host.taskList.encodeTaskCreated(TaskCreatedMessage("task_created", tid,
-			json.workspace, projectPath, 0, "", json.correlation_id, td.agentName)).representation));
+			request.workspace, projectPath, 0, "", request.correlation_id, td.agentName)).representation));
 		host.unicastFocusHint(ws, 0, tid);
 		td.catalogPending = false;
 	}
@@ -526,6 +538,7 @@ unittest
 version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 {
 	import cydo.agent.contract : Agent;
+	import cydo.foundation.json : JSONFragment;
 	import cydo.foundation.client : TestClient;
 	import cydo.foundation.testing : drainNextTicks, TestDir;
 	import cydo.protocol : TaskCapabilities;
@@ -570,6 +583,7 @@ version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 		createTask: (string workspace, string path, string agent, string entryPoint,
 			string draft, string draftSite, bool catalogPending) {
 			assert(path == project && registry.lookup(path) == resolution);
+			assert(draft == "deferred draft");
 			auto tid = persistence.createTask(workspace, path, agent, entryPoint, draft);
 			tasks[tid] = TaskData(tid, workspace, path, catalogPending);
 			tasks[tid].agentName = agent;
@@ -585,8 +599,10 @@ version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
 		unicastFocusHint: (Client, int, int) {},
 	));
 
+	auto draftBuffer = `"deferred draft"`.dup;
 	creation.createTask(socket, WsMessage(type: WsRequestType.create_task, workspace: "main",
-		project_path: project, entry_point: "start", correlation_id: "admission"));
+		project_path: project, entry_point: "start", correlation_id: "admission", draft: JSONFragment(draftBuffer)));
+	draftBuffer[] = 'x';
 	drainNextTicks();
 	assert(admitted == [[project]]);
 	assert(persistence.loadTasks().length == 0 && socket.sent.length == 0);

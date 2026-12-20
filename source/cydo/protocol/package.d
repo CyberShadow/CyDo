@@ -1,7 +1,7 @@
 module cydo.protocol;
 
 import std.typecons : Nullable;
-import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONRequired, JSONExtras, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONName, JSONOptional, JSONRequired, JSONExtras, JSONPartial, OwnedJSONFragment, isOwnedJson, jsonParse, toJson;
 import cydo.foundation.json : SerializedObject;
 import ae.utils.time.types : AbsTime;
 
@@ -301,7 +301,7 @@ struct TaskPromptsMessage
 
 /// Convert a JSONExtras map to a JSONFragment wrapping it as a JSON object.
 /// Returns JSONFragment.init (null) if the extras map is empty.
-Fragment extrasToFragment(Fragment = JSONFragment)(JSONExtras extras)
+Fragment extrasToFragment(Fragment = JSONFragment, Extras = JSONExtras)(Extras extras)
 {
 	if (extras._data is null || extras._data.length == 0)
 		return Fragment.init;
@@ -1295,6 +1295,8 @@ struct CydoMeta
 	@JSONOptional Nullable!QuestionEventRef source_event;
 }
 
+static assert(isOwnedJson!CydoMeta);
+
 @WireSemantics("Introduces a content item.")
 @WireSemantics("Copilot MCP tool starts identify the server from mcpServerName and the tool from mcpToolName when supplied.")
 @WireSemantics("Antigravity unwraps valid call_mcp_tool calls into the target MCP tool's name, tool_server, tool_source, and Arguments input; malformed calls remain raw call_mcp_tool.")
@@ -1597,6 +1599,9 @@ struct ConditionCheck
 	@JSONOptional bool truncated;
 }
 
+static assert(isOwnedJson!ConditionCheck);
+
+
 @WireSemantics(`A sleeping task's condition wait. Present only while status is sleeping.`)
 struct ConditionWaitView
 {
@@ -1719,6 +1724,8 @@ struct TranslatedEvent
 	}
 }
 
+
+static assert(isOwnedJson!TranslatedEvent);
 
 /// Replay counterpart of the pipeline's attachTurnBoundary: moves a turn/result's
 /// turnBoundary onto the turn's last main-chain turn/stop, or drops it when the
@@ -2353,6 +2360,8 @@ struct CatalogBase
 	long rev;
 }
 
+static assert(isOwnedJson!CatalogBase);
+
 @WireSemantics("Replaces the tasks_list sequence when the server accepts the offered catalog_epoch and catalog_rev. Carries the current row of every task changed after base_rev and every tid deleted after it, plus the focus closure whether or not it changed. Applying it to the catalog at base_rev gives the catalog at catalog_rev. Updates pending before server_status are published before the new socket joins and reach it through its bootstrap. Deltas with revisions up to catalog_rev can precede the resume after the socket joins; later ones follow it. A refused offer gets the ordinary tasks_list sequence, which is authoritative for membership.")
 @WireSemantics("child_count is 0. draft_images_seq applies to every task's draft image list, including tasks without a row here. history_tid has the meaning documented on tasks_list. Import availability is observed after this frame, and changes follow as task_updated.")
 struct TasksResumeMessage
@@ -2899,6 +2908,8 @@ struct TaskStatusFile
 	Nullable!string problem;
 }
 
+static assert(isOwnedJson!TaskStatusFile);
+
 @WireSemantics("Sent to the task's active history subscribers whenever its STATUS.md appears, changes, or disappears. Values replace the one from the preceding task_state or task_status_file. Virtual tasks never receive it.")
 struct TaskStatusFileMessage
 {
@@ -3011,6 +3022,9 @@ struct FileRevertPreview
 	}
 }
 
+static assert(isOwnedJson!FileRevertPreview);
+
+
 @WireSemantics(`A single option for an AskUserQuestion question.`)
 struct AskOption
 {
@@ -3118,7 +3132,7 @@ struct Base
     int anchor = absent;
     int launcher = absent;
     int row = absent;
-    JSONFragment ask;
+    OwnedJSONFragment ask;
 
     static JSONFragment wire(int seq)
     {
@@ -3129,6 +3143,8 @@ struct Base
         return JSONFragment(seq.to!string);
     }
 }
+
+static assert(isOwnedJson!Base);
 
 @WireSemantics(`A history reference names the current origin of its target entity in this
 generation. User rows are tracked by entity id and re-originated by echoes.
@@ -3188,7 +3204,7 @@ TaskEventSeqEnvelope historyFrame(int tid, size_t seq, long ts, JSONFragment eve
 {
 	return TaskEventSeqEnvelope(tid, cast(int) seq, ts, event,
 		Base.wire(base.primary), Base.wire(base.anchor), Base.wire(base.launcher),
-		Base.wire(base.row), base.ask, cursor);
+		Base.wire(base.row), JSONFragment(base.ask.json), cursor);
 }
 
 package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)

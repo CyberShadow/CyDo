@@ -9,7 +9,7 @@ import ae.utils.promise : Promise;
 import cydo.agent.session : AgentSession, McpStatusReply, McpStatusSession;
 import cydo.domain.tasks.model : TaskData;
 import cydo.foundation.client : Client;
-import cydo.foundation.json : JSONFragment, jsonParse;
+import cydo.foundation.json : OwnedJSONFragment, jsonParse;
 import cydo.foundation.testing : drainNextTicks;
 import cydo.protocol : McpServerState, McpServerStatus, McpStatusSnapshot, TaskMcpStatusMessage,
 	WsMessage, WsRequestType;
@@ -54,7 +54,7 @@ private final class Fixture
 	FakeMcpSession session;
 	bool ending;
 	SessionMcp service;
-	TaskMcpStatusMessage[] pushes;
+	string[] pushes;
 	string[] errors;
 
 	this()
@@ -77,9 +77,10 @@ private final class Fixture
 			sendToSubscribed: (int requested, Data frame) {
 				assert(requested == tid);
 				frame.enter((scope const(ubyte)[] bytes) {
-					auto push = jsonParse!TaskMcpStatusMessage(cast(const(char)[]) bytes);
+					auto text = (cast(const(char)[]) bytes).idup;
+					auto push = jsonParse!TaskMcpStatusMessage(text);
 					assert(push.type == "task_mcp_status" && push.tid == tid);
-					pushes ~= push;
+					pushes ~= text;
 				});
 			},
 			finishTaskWrite: (Client, WsMessage request, string error) {
@@ -96,13 +97,13 @@ private final class Fixture
 	}
 
 	void invalidate() { service.statusChanged(tid); }
-	McpStatusSnapshot snapshot() { return task.mcpStatus.get; }
+	McpStatusSnapshot snapshot() { return task.mcpStatus.get.wire(); }
 }
 
 private McpStatusReply inventory(string name)
 {
 	return McpStatusReply([McpServerStatus(name: name, state: McpServerState.connected, native_status: "connected")],
-		JSONFragment(`{"native":true}`));
+		OwnedJSONFragment(`{"native":true}`));
 }
 
 @("MCP actions refuse the reserved server before dispatch")
@@ -205,7 +206,7 @@ unittest
 	f.invalidate();
 	f.invalidate();
 	assert(f.pushes.length == 2);
-	assert(f.snapshot == expected && f.pushes[1].snapshot == expected);
+	assert(f.snapshot == expected && jsonParse!TaskMcpStatusMessage(f.pushes[1]).snapshot == expected);
 }
 
 @("Ending an MCP session preserves the last snapshot despite late refresh settlements")
@@ -241,7 +242,7 @@ unittest
 		f.session = null;
 		f.invalidate();
 		expected.live = false;
-		assert(f.pushes.length == 2 && f.pushes[1].snapshot == expected);
+		assert(f.pushes.length == 2 && jsonParse!TaskMcpStatusMessage(f.pushes[1]).snapshot == expected);
 		assert(f.snapshot == expected && f.snapshot.error is null);
 	}
 }
@@ -261,7 +262,7 @@ unittest
 	drainNextTicks();
 	expected.error = "Status unavailable";
 	assert(f.errors == [expected.error] && f.pushes.length == 2);
-	assert(f.snapshot == expected && f.pushes[1].snapshot == expected);
+	assert(f.snapshot == expected && jsonParse!TaskMcpStatusMessage(f.pushes[1]).snapshot == expected);
 }
 
 @("A failed query from a replacement MCP session retains the ended observation")
@@ -283,6 +284,6 @@ unittest
 	drainNextTicks();
 
 	expected.error = "Status unavailable";
-	assert(f.pushes.length == 3 && f.pushes[2].snapshot == expected);
+	assert(f.pushes.length == 3 && jsonParse!TaskMcpStatusMessage(f.pushes[2]).snapshot == expected);
 	assert(f.snapshot == expected && f.snapshot.servers[0].name == "previous");
 }

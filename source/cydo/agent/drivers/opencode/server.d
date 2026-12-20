@@ -20,7 +20,7 @@ import ae.utils.array : asBytes;
 import ae.utils.promise : Promise;
 
 import cydo.agent.process : AgentProcess, FramingMode, SpawnInvocation, ProcessPurpose, ProcessSpec;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONRequired, jsonParse, toJson;
+import cydo.foundation.json : isOwnedJson, JSONFragment, JSONOptional, JSONRequired, jsonParse, toJson;
 
 /// Explicit event-type subscription list for `GET /api/event?types=...`.
 /// `server.connected` is always emitted first by OpenCode regardless of `types`.
@@ -164,6 +164,8 @@ struct HttpJsonResponse
 	ushort status;
 	string responseBody;
 }
+
+static assert(isOwnedJson!HttpJsonResponse);
 
 /// Subclass of ae's `HttpClient` exposing hard abort: clears ae's internal
 /// `requestQueue` and disconnects with `DisconnectType.error` so neither

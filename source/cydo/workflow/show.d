@@ -15,7 +15,7 @@ import std.typecons : Nullable;
 import std.uni : toLower;
 import std.utf : validate, UTFException;
 
-import cydo.foundation.json : jsonParse, toJson;
+import cydo.foundation.json : isOwnedJson, jsonParse, toJson;
 import cydo.foundation.platform.directory : DirectoryChildKind, readFileOrDirectory,
 	validateContentReadPaths;
 import ae.utils.promise : Promise;
@@ -90,6 +90,8 @@ struct ShownFile
 	string etag;
 }
 
+static assert(isOwnedJson!ShownFile);
+
 private string shownFileCommandError(string command, SandboxedCommandResult result)
 {
 	import std.format : format;
@@ -135,6 +137,8 @@ struct ShownFileWriteResult
 	string etag;
 	string reason;
 }
+
+static assert(isOwnedJson!ShownFileWriteResult);
 
 Promise!ShownFileWriteResult writeShownFile(
 	Promise!SandboxedCommandResult delegate(int, string[], immutable(ubyte)[]) run,

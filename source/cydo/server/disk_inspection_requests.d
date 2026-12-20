@@ -74,18 +74,20 @@ final class DiskInspectionRequests
 
 	private void requestDiskUsage(Client ws, WsMessage request)
 	{
+		const tid = request.tid;
+		auto correlationId = request.correlation_id;
 		void reply(Nullable!DiskUsageView usage, Nullable!string error)
 		{
-			auto message = TaskDiskUsageMessage(tid: request.tid, correlation_id: request.correlation_id,
+			auto message = TaskDiskUsageMessage(tid: tid, correlation_id: correlationId,
 				usage: usage, error: error);
 			host_.clients.sendTo(ws, Data(toJson(message).representation));
 		}
-		auto task = host_.lookupTask(request.tid);
+		auto task = host_.lookupTask(tid);
 		if (task is null)
 			return reply(Nullable!DiskUsageView.init, Nullable!string("Task does not exist"));
 		if (task.resource.isVirtual || !task.firstSubmissionAccepted)
 			return reply(Nullable!DiskUsageView.init, Nullable!string("This task does not support disk usage"));
-		inspections_.fresh(request.tid).then(
+		inspections_.fresh(tid).then(
 			(DiskEvaluation evaluation) => reply(Nullable!DiskUsageView(toView(evaluation)), Nullable!string.init),
 			(Exception error) => reply(Nullable!DiskUsageView.init, Nullable!string(error.msg))
 		).except(host_.failFast).ignoreResult();
@@ -94,20 +96,27 @@ final class DiskInspectionRequests
 	private void requestDiskCleanup(Client ws, WsMessage request)
 	{
 		const tid = request.tid;
+		auto correlationId = request.correlation_id;
 		void finish(Client client, WsMessage json, string error)
 		{
 			host_.clients.finishTaskWrite(client, json, error, asynchronous: true);
+		}
+		void finishRequest(string error)
+		{
+			finish(ws, WsMessage(type: WsRequestType.request_disk_cleanup, tid: tid, correlation_id: correlationId), error);
 		}
 		bool admitted(TaskData* task)
 		{
 			if (task is null)
 			{
-				finish(ws, request, "Task does not exist");
+				finishRequest("Task does not exist");
 				return false;
 			}
 			auto decision = host_.runner.admitTask(*task).decide(TaskAction.disk_cleanup);
 			if (!decision.admitted)
-				finishCorrelatedTaskRefusal(ws, request, decision, &finish, host_.recordUnavailableAgentRefusal);
+				finishCorrelatedTaskRefusal(ws,
+					WsMessage(type: WsRequestType.request_disk_cleanup, tid: tid, correlation_id: correlationId),
+					decision, &finish, host_.recordUnavailableAgentRefusal);
 			return decision.admitted;
 		}
 		auto task = host_.lookupTask(tid);
@@ -122,7 +131,7 @@ final class DiskInspectionRequests
 			auto current = host_.lookupTask(tid);
 			if (turnStarted(current))
 			{
-				finish(ws, request, "Task is busy");
+				finishRequest("Task is busy");
 				return resolve();
 			}
 			if (!admitted(current))
@@ -135,10 +144,10 @@ final class DiskInspectionRequests
 				return diskCleanupVars(evaluation, DiskCleanupTrigger.manual, paths.taskDir,
 					paths.temporaryDir, paths.sharedTmpDir, paths.hostTemporaryDir, exclusivity);
 			}).then((SubmissionOutcome outcome) {
-				finish(ws, request, outcome.rejection is null ? null : outcome.rejection.msg);
+				finishRequest(outcome.rejection is null ? null : outcome.rejection.msg);
 			});
 		}, (Exception error) {
-			finish(ws, request, turnStarted(host_.lookupTask(tid)) ? "Task is busy" : error.msg);
+			finishRequest(turnStarted(host_.lookupTask(tid)) ? "Task is busy" : error.msg);
 			return resolve();
 		}).except(host_.failFast).ignoreResult();
 	}

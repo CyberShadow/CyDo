@@ -331,6 +331,7 @@ ClaudeAppendUndo classifyClaudeUndo(string content, int cutLine, HistoryBoundary
 		string prompt;
 	}
 
+	// The transcript content buffer outlives links and cut.
 	Link[string] links;
 	Link cut;
 	string tip;

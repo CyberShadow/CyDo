@@ -12,7 +12,7 @@ import std.format : format;
 import std.string : representation;
 
 import ae.sys.data : Data;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, isOwnedJson, jsonParse, toJson;
 
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TaskEventEnvelope, TranslatedEvent, translatedEventAs;
@@ -70,6 +70,8 @@ struct HistorySnapshot
 	}
 }
 
+static assert(isOwnedJson!HistorySnapshot);
+
 package(cydo)
 /// Inject agent_name into session/init events whose translation pipeline
 /// didn't have per-task agent name (history replay paths).
@@ -114,6 +116,8 @@ package(cydo) struct StagedHistory
 	string[] rawSource;
 	int[] sourceLine;
 }
+
+static assert(isOwnedJson!StagedHistory);
 
 package(cydo) LoadedHistory toLoadedHistory(StagedHistory staged)
 {

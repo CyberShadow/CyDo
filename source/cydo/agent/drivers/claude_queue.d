@@ -251,6 +251,7 @@ struct Entry
 }
 
 enum PromptKind { text, blocks }
+// The transcript buffer backing extractClaims rows outlives these attachment prompts.
 struct AttachmentPrompt { int line; JSONFragment value, origin; }
 struct Dequeue
 {

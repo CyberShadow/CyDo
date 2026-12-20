@@ -5,7 +5,7 @@ module cydo.agent.drivers.codex.history;
 import std.exception : enforce;
 
 import ae.utils.jsonrpc : JsonRpcErrorCode, JsonRpcResponse;
-import cydo.foundation.json : JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONPartial, isOwnedJson, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
 import cydo.agent.contract : DriverHistory;
@@ -43,6 +43,9 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 	Sourced!ThreadMetadata thread;
 	Sourced!Turn[] turns;
 	Sourced!ThreadItemEntry[] items;
+	static assert(isOwnedJson!(typeof(thread)));
+	static assert(isOwnedJson!(typeof(turns)));
+	static assert(isOwnedJson!(typeof(items)));
 
 	void fail(Exception e)
 	{

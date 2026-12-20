@@ -7,6 +7,7 @@ import cydo.runtime.launch.types : MemoryKill;
 
 import core.time : Duration, msecs, seconds;
 
+import std.traits : FieldNameTuple;
 import std.algorithm : map, startsWith;
 import std.array : array, join;
 import std.conv : to;
@@ -905,7 +906,7 @@ private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	opts.serverLabel = serverLabel;
 	opts.authMethodId = "oauth-personal";
 	opts.initializeParams.protocolVersion = 1;
-	opts.initializeParams.clientCapabilities = JSONFragment(clientCapabilities);
+	opts.initializeParams.clientCapabilities = OwnedJSONFragment(clientCapabilities);
 	opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
 
 	// Keep the memory-limit wrapper in the launch prefix so the ACP worker
@@ -1082,10 +1083,14 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	mixin ResourceSessionCallbacks;
 	private struct QueuedPrompt
 	{
-		const(ContentBlock)[] content;
+		OwnedJSONFragment content;
 		string correlationId;
 		Promise!AgentSubmissionReceipt receipt;
 	}
+
+	static foreach (field; FieldNameTuple!QueuedPrompt)
+		static if (field != "receipt")
+			static assert(isOwnedJson!(typeof(__traits(getMember, QueuedPrompt.init, field))));
 
 	private final class PromptRequest
 	{
@@ -1093,6 +1098,12 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		AcpSentRequest sent;
 		bool steered;
 	}
+
+	static foreach (field; FieldNameTuple!PromptRequest)
+		static if (field == "prompt")
+			static assert(is(typeof(PromptRequest.prompt) == QueuedPrompt));
+		else
+			static assert(isOwnedJson!(typeof(__traits(getMember, PromptRequest, field))));
 
 	private PromptRequest owner_, steer_;
 	private Exception turnFailure_;
@@ -1468,7 +1479,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			return reject!AgentSubmissionReceipt(new Exception("Antigravity session input is closed"));
 
 		auto receipt = new Promise!AgentSubmissionReceipt;
-		auto prompt = QueuedPrompt(content.dup, correlationId, receipt);
+		auto prompt = QueuedPrompt(OwnedJSONFragment(toJson(content)), correlationId, receipt);
 		if (inputState == InputState.ready)
 		{
 			if (lifecycle_.next(true, true, true) == AgyStep.dispatchPrompt)
@@ -1599,7 +1610,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		auto request = new PromptRequest;
 		request.prompt = prompt;
 		request.sent = server_.request("session/prompt",
-			toJson(AcpSessionPromptParams(server_.boundSessionId, promptBlocks(prompt.content))),
+			toJson(AcpSessionPromptParams(server_.boundSessionId, promptBlocks(jsonParse!(ContentBlock[])(prompt.content.json)))),
 			(reply) { onPromptReply(request, reply); });
 		return request;
 	}
@@ -1657,8 +1668,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		ItemStartedEvent userEv;
 		userEv.item_id = format("user-%s", prompt.correlationId.length ? prompt.correlationId : "msg");
 		userEv.item_type = "user_message";
-		userEv.text = extractContentText(prompt.content);
-		userEv.content = cast(ContentBlock[]) prompt.content;
+		userEv.content = jsonParse!(ContentBlock[])(prompt.content.json);
+		userEv.text = extractContentText(userEv.content);
 		userEv.correlation_id = prompt.correlationId;
 		userEv.is_steering = steering;
 		userEv.history_boundary = cuts_.takeUserBoundary(userEv.text, steering);
@@ -3897,6 +3908,8 @@ unittest
 {
 	AgyUsageCommand command;
 }
+
+static assert(isOwnedJson!PlanUsageReport);
 
 /// Parse a successful `agy usage --json` response. A signed-out CLI exits
 /// unsuccessfully, so the subprocess handler rejects before parsing.

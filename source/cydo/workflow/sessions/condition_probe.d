@@ -1,5 +1,6 @@
 module cydo.workflow.sessions.condition_probe;
 
+import cydo.foundation.json : isOwnedJson;
 import core.time : Duration, MonoTime;
 import std.algorithm : min;
 import std.datetime : Clock;
@@ -21,6 +22,8 @@ struct ProbeResult
 {
 	ConditionCheck check;
 }
+
+static assert(isOwnedJson!ProbeResult);
 
 ConditionCheckOutcome classify(int exitCode, string signal, bool timedOut, bool launchFailed)
 {

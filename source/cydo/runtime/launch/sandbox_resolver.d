@@ -1,5 +1,7 @@
 module cydo.runtime.launch.sandbox_resolver;
 
+import std.traits : FieldNameTuple;
+import cydo.foundation.json : isOwnedJson;
 import cydo.foundation.platform.process : EnvironmentEntry, mergeProcessEnvironment,
 	processEnvironmentKey, processEnvironmentSnapshot;
 version (Windows) import cydo.foundation.platform.process : validateProcessEnvironment;
@@ -163,10 +165,18 @@ struct GitMetadata
 	private MetadataProbe!bool worktreeConfig;
 }
 
+static foreach (field; FieldNameTuple!GitMetadata)
+	static if (field != "gitDir" && field != "commonDir" && field != "worktreeConfig")
+		static assert(isOwnedJson!(typeof(__traits(getMember, GitMetadata, field))));
+// Each excluded field is a MetadataProbe, guarded at its declaration.
+
 private struct MetadataProbe(T)
 {
 	T value;
 	Exception failure;
+	static foreach (field; FieldNameTuple!(MetadataProbe!T))
+		static if (field != "failure")
+			static assert(isOwnedJson!(typeof(__traits(getMember, MetadataProbe!T, field))));
 
 	T require()
 	{

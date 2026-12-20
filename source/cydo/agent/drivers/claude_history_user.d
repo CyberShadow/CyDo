@@ -56,6 +56,7 @@ private string legacyCommandInvocation(string text)
 	return args.length ? command[1] ~ " " ~ args : command[1];
 }
 
+// The transcript row and its split message buffer outlive the borrowed fragments.
 @JSONPartial struct ClaudeHistoryUser
 {
 	@JSONPartial static struct Message { JSONFragment content; }

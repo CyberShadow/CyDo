@@ -1,5 +1,8 @@
 module cydo.runtime.storage.disk_usage;
 
+import std.traits : FieldNameTuple;
+import cydo.foundation.json : isOwnedJson;
+
 import cydo.runtime.launch.sandbox_materialization : isTaskTmpDirName;
 version (linux) import cydo.runtime.launch.sandbox_materialization : tmpRuntimeDirName;
 import core.stdc.errno : EACCES, ENOENT, EPERM, errno;
@@ -41,6 +44,8 @@ final class SharedTmpBaseline
 	}
 }
 
+static assert(isOwnedJson!(typeof(SharedTmpBaseline.ids)));
+
 struct DiskScanInput
 {
 	string taskDir;
@@ -52,6 +57,10 @@ struct DiskScanInput
 	immutable(SharedTmpBaseline) sharedBaseline;
 	bool optionalRoots;
 }
+
+static foreach (field; FieldNameTuple!DiskScanInput)
+	static if (field != "sharedBaseline")
+		static assert(isOwnedJson!(typeof(__traits(getMember, DiskScanInput.init, field))));
 
 struct DiskEntry
 {

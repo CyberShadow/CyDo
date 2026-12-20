@@ -1,6 +1,7 @@
 module cydo.agent.history_index;
 
 import std.exception : enforce;
+import cydo.foundation.json : isOwnedJson;
 
 struct HistoryIndex
 {
@@ -8,6 +9,8 @@ struct HistoryIndex
 	bool[string] ambiguous;
 	string failure;
 }
+
+static assert(isOwnedJson!HistoryIndex);
 
 alias HistoryIndexScan = HistoryIndex function(string root);
 

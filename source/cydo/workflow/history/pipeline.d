@@ -23,7 +23,7 @@ import ae.net.asockets : ConnectionState, onNextTick, socketManager;
 import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import ae.utils.array : as;
-import cydo.foundation.json : JsonParser, JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JsonParser, JSONFragment, JSONOptional, JSONPartial, OwnedJSONFragment, isOwnedJson, jsonParse, toJson;
 import ae.utils.vec : Vec;
 import ae.utils.promise : Promise;
 import ae.utils.promise.concurrency : threadAsync;
@@ -1186,14 +1186,14 @@ class HistoryEventPipeline
 		};
 		void finishBoundaries(TaskData* anchorSource,
 			scope const(Data)* delegate(size_t) entryAt,
-			scope void delegate(size_t, long, JSONFragment) replace)
+			scope void delegate(size_t, long, OwnedJSONFragment) replace)
 		{
 			if (result is null)
 				return;
 			foreach (i, candidate; result.persistedBoundaries)
 				if (!candidate.isNull)
 					replayHistoryBoundary(*entryAt(i), anchorSource, candidate.get, ta.driver,
-						(long ts, JSONFragment event) { replace(i, ts, event); });
+						(long ts, OwnedJSONFragment event) { replace(i, ts, event); });
 		}
 		void finishReplay()
 		{
@@ -1213,8 +1213,8 @@ class HistoryEventPipeline
 
 			rebuildHistoryIndexes(td);
 			finishBoundaries(td, i => &td.history[i],
-				(size_t i, long ts, JSONFragment event) {
-					td.history.foldBoundaryBeforeDelivery(i, Data(toJson(TaskEventEnvelope(tid, ts, event)).representation));
+				(size_t i, long ts, OwnedJSONFragment event) {
+					td.history.foldBoundaryBeforeDelivery(i, Data(toJson(TaskEventEnvelope(tid, ts, JSONFragment(event.json))).representation));
 				});
 
 			if (result !is null && result.readClaudeFile && seedClaudePromptVerdict.newerVerdict !is null)
@@ -1232,7 +1232,7 @@ class HistoryEventPipeline
 							auto event = markAmbiguousClaudePrompt(view.event, probe);
 							if (event.json !is null)
 								td.history.foldBoundaryBeforeDelivery(seq,
-									Data(toJson(TaskEventEnvelope(tid, view.ts, event)).representation));
+									Data(toJson(TaskEventEnvelope(tid, view.ts, JSONFragment(event.json))).representation));
 						}
 					}
 			}
@@ -1310,8 +1310,8 @@ class HistoryEventPipeline
 										? RawHistorySource.primary(staged.rawSource[i]) : staged.rawSource[i]);
 							});
 						finishBoundaries(&anchors, i => &staged.history[i],
-							(size_t i, long ts, JSONFragment event) {
-								staged.history[i] = Data(toJson(TaskEventEnvelope(tid, ts, event)).representation);
+							(size_t i, long ts, OwnedJSONFragment event) {
+								staged.history[i] = Data(toJson(TaskEventEnvelope(tid, ts, JSONFragment(event.json))).representation);
 							});
 						outcome.anchors = move(anchors.visibleTurnAnchors);
 					}
@@ -1345,16 +1345,16 @@ class HistoryEventPipeline
 		const ref PersistedHistoryBoundary candidate, AgentDriver driver)
 	{
 		replayHistoryBoundary(td.history[seq], td, candidate, driver,
-			(long ts, JSONFragment event) {
-				td.history.foldBoundaryBeforeDelivery(seq, Data(toJson(TaskEventEnvelope(td.tid, ts, event)).representation));
+			(long ts, OwnedJSONFragment event) {
+				td.history.foldBoundaryBeforeDelivery(seq, Data(toJson(TaskEventEnvelope(td.tid, ts, JSONFragment(event.json))).representation));
 			});
 	}
 
 	private static void replayHistoryBoundary(ref const(Data) entry, TaskData* anchorSource,
 		const ref PersistedHistoryBoundary candidate, AgentDriver driver,
-		scope void delegate(long ts, JSONFragment event) replace)
+		scope void delegate(long ts, OwnedJSONFragment event) replace)
 	{
-		JSONFragment event;
+		OwnedJSONFragment event;
 		long ts;
 		entry.enter((scope const(ubyte)[] bytes) {
 			auto envelope = bytes.as!(const(char)[]);
@@ -2275,7 +2275,7 @@ class HistoryEventPipeline
 				{
 					auto replacement = validatedHistoryBoundary(view.event, probe, boundary);
 					if (replacement.json !is null)
-						event = Data(toJson(TaskEventEnvelope(tid, view.ts, replacement)).representation);
+						event = Data(toJson(TaskEventEnvelope(tid, view.ts, JSONFragment(replacement.json))).representation);
 				}
 				return matched != TurnEvent.other;
 			});
@@ -2286,7 +2286,7 @@ class HistoryEventPipeline
 		foreach_reverse (seq; 0 .. td.history.length - 1)
 		{
 			TurnEvent kind;
-			JSONFragment event;
+			OwnedJSONFragment event;
 			long ts;
 			td.history[seq].enter((scope const(ubyte)[] bytes) {
 				auto envelope = bytes.as!(const(char)[]);
@@ -2302,7 +2302,7 @@ class HistoryEventPipeline
 				}
 			});
 			if (event.json !is null)
-				patchBoundary(td, seq, ts, event);
+				patchBoundary(td, seq, ts, JSONFragment(event.json));
 			if (kind != TurnEvent.other)
 				return;
 		}
@@ -2326,7 +2326,7 @@ class HistoryEventPipeline
 			{
 				auto replacement = validatedHistoryBoundary(view.event, probe, boundary);
 				if (replacement.json !is null)
-					row = Data(toJson(TaskEventEnvelope(task.tid, view.ts, replacement)).representation);
+					row = Data(toJson(TaskEventEnvelope(task.tid, view.ts, JSONFragment(replacement.json))).representation);
 			}
 			return;
 		}
@@ -2336,7 +2336,7 @@ class HistoryEventPipeline
 	private void attachUserBoundary(int tid, TaskData* td, HistoryBoundary boundary)
 	{
 		assert(boundary.kind == HistoryBoundaryKind.user);
-		bool matchTarget(RawTaskEnvelope view, out JSONFragment replacement)
+		bool matchTarget(RawTaskEnvelope view, out OwnedJSONFragment replacement)
 		{
 			if (view.isUnconfirmed)
 				return false;
@@ -2351,11 +2351,11 @@ class HistoryEventPipeline
 		{
 			td.history.amendPending((ref Data entry) {
 				auto view = readHistoryEnvelope(entry);
-				JSONFragment event;
+				OwnedJSONFragment event;
 				if (!matchTarget(view, event))
 					return false;
 				if (event.json !is null)
-					entry = Data(toJson(TaskEventEnvelope(tid, view.ts, event)).representation);
+					entry = Data(toJson(TaskEventEnvelope(tid, view.ts, JSONFragment(event.json))).representation);
 				return true;
 			});
 			return;
@@ -2364,11 +2364,11 @@ class HistoryEventPipeline
 		foreach_reverse (seq; 0 .. td.history.length - 1)
 		{
 			auto view = readHistoryEnvelope(td.history[seq]);
-			JSONFragment event;
+			OwnedJSONFragment event;
 			if (!matchTarget(view, event))
 				continue;
 			if (event.json !is null)
-				patchBoundary(td, seq, view.ts, event);
+				patchBoundary(td, seq, view.ts, JSONFragment(event.json));
 			return;
 		}
 	}
@@ -2382,11 +2382,11 @@ class HistoryEventPipeline
 		return view;
 	}
 
-	private static JSONFragment withHistoryBoundary(scope const(char)[] event,
+	private static OwnedJSONFragment withHistoryBoundary(scope const(char)[] event,
 		HistoryBoundary boundary)
 	{
 		import std.exception : assumeUnique;
-		return JSONFragment(assumeUnique(event[0 .. $ - 1] ~
+		return OwnedJSONFragment(assumeUnique(event[0 .. $ - 1] ~
 			`,"history_boundary":` ~ toJson(boundary) ~ `}`));
 	}
 
@@ -2453,7 +2453,7 @@ class HistoryEventPipeline
 		auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
 		auto event = validatedHistoryBoundary(view.event, probe, boundary);
 		if (event.json !is null)
-			patchBoundary(td, seq, view.ts, event);
+			patchBoundary(td, seq, view.ts, JSONFragment(event.json));
 	}
 
 	void withholdClaudePromptBoundary(int tid, size_t seq)
@@ -2463,7 +2463,7 @@ class HistoryEventPipeline
 		auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
 		auto event = markAmbiguousClaudePrompt(view.event, probe);
 		if (event.json !is null)
-			patchBoundary(td, seq, view.ts, event);
+			patchBoundary(td, seq, view.ts, JSONFragment(event.json));
 	}
 
 	void withholdAmbiguousClaudePrompts(int tid, const(string)[] newlyAmbiguous)
@@ -2481,11 +2481,11 @@ class HistoryEventPipeline
 				continue;
 			auto event = markAmbiguousClaudePrompt(view.event, probe);
 			if (event.json !is null)
-				patchBoundary(td, seq, view.ts, event);
+				patchBoundary(td, seq, view.ts, JSONFragment(event.json));
 		}
 	}
 
-	private static JSONFragment validatedHistoryBoundary(scope const(char)[] event,
+	private static OwnedJSONFragment validatedHistoryBoundary(scope const(char)[] event,
 		const ref HistoryBoundaryEvent probe, HistoryBoundary boundary)
 	{
 		assert(boundary.anchor.length > 0, "history boundary anchor must be non-empty");
@@ -2504,14 +2504,14 @@ class HistoryEventPipeline
 			assert(toJson(probe.history_boundary) == toJson(boundary),
 				"history boundary resolution conflicts with canonical event");
 			if (!probe.native_uuid_ambiguous)
-				return JSONFragment.init;
+				return OwnedJSONFragment.init;
 		}
 		if (probe.native_uuid_ambiguous)
 		{
 			auto fields = jsonParse!(JSONFragment[string])(event);
 			fields.remove("native_uuid_ambiguous");
 			fields["history_boundary"] = JSONFragment(toJson(boundary));
-			return JSONFragment(toJson(fields));
+			return OwnedJSONFragment(toJson(fields));
 		}
 		return withHistoryBoundary(event, boundary);
 	}
@@ -2563,6 +2563,9 @@ private:
 		@JSONOptional string uuid;
 		@JSONOptional string item_id;
 	}
+
+	static assert(isOwnedJson!AnchorProbe);
+	static assert(isOwnedJson!(TaskEnvelope!HistoryBoundaryEvent));
 
 	private static void registerVisibleTurnAnchor(P)(TaskData* td, size_t seq,
 		const ref P probe, scope const(char)[] delegate() readRawLine)
@@ -8527,14 +8530,14 @@ unittest
 	{
 		auto target = task.history.baseAt(seq).primary;
 		auto patch = jsonParse!EventPatchEvent(HistoryEventPipeline.readHistoryEnvelope(task.history[seq]).event);
-		JSONFragment apply(string event)
+		OwnedJSONFragment apply(string event)
 		{
 			auto probe = translatedEventAs!HistoryBoundaryEvent(event);
 			return patch.native_uuid_ambiguous
 				? markAmbiguousClaudePrompt(event, probe)
 				: HistoryEventPipeline.validatedHistoryBoundary(event, probe, patch.boundary.get);
 		}
-		prefix[target] = apply(prefix[target]).json.idup;
+		prefix[target] = apply(prefix[target]).json;
 		assert(apply(prefix[target]).json is null);
 	}
 	foreach (seq, event; prefix)

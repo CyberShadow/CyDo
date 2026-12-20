@@ -1,5 +1,6 @@
 module cydo.agent.acp;
 
+import std.traits : FieldNameTuple;
 import std.algorithm : startsWith;
 import std.exception : enforce;
 import std.logger : warningf;
@@ -35,7 +36,7 @@ struct AcpClientInfo
 struct AcpInitializeParams
 {
 	long protocolVersion = 1;
-	JSONFragment clientCapabilities;
+	OwnedJSONFragment clientCapabilities;
 	AcpClientInfo clientInfo;
 }
 
@@ -222,6 +223,8 @@ struct AcpSessionForkParams
 	AcpSessionForkMeta _meta;
 }
 
+static assert(isOwnedJson!AcpSessionForkParams);
+
 struct AcpSessionCloseParams
 {
 	string sessionId;
@@ -264,8 +267,10 @@ struct AcpSessionResult
 	@JSONOptional AcpModelsState models;
 	@JSONOptional AcpModesState modes;
 	@JSONOptional AcpConfigOption[] configOptions;
-	@JSONOptional JSONFragment _meta;
+	@JSONOptional OwnedJSONFragment _meta;
 }
+
+static assert(isOwnedJson!AcpSessionResult);
 
 // ---- Session list ----
 
@@ -282,8 +287,10 @@ struct AcpSessionSummary
 	@JSONOptional string cwd;
 	@JSONOptional string title;
 	@JSONOptional string updatedAt;
-	@JSONOptional JSONFragment _meta;
+	@JSONOptional OwnedJSONFragment _meta;
 }
+
+static assert(isOwnedJson!AcpSessionSummary);
 
 @JSONPartial
 struct AcpSessionListResult
@@ -291,6 +298,8 @@ struct AcpSessionListResult
 	@JSONOptional AcpSessionSummary[] sessions;
 	@JSONOptional string nextCursor;
 }
+
+static assert(isOwnedJson!AcpSessionListResult);
 
 // ---- Prompt & usage ----
 
@@ -533,6 +542,10 @@ struct AcpReply
 	}
 }
 
+static foreach (field; FieldNameTuple!AcpReply)
+	static if (field != "protocolError")
+		static assert(isOwnedJson!(typeof(__traits(getMember, AcpReply.init, field))));
+
 package(cydo.agent) final class AcpProtocolFailure : Exception
 {
 	this(string message, Exception cause = null)
@@ -587,6 +600,8 @@ struct AcpStartOptions
 	string serverLabel = "ACP server";
 }
 
+static assert(isOwnedJson!AcpStartOptions);
+
 class AcpProcess
 {
 	private AgentProcess process;
@@ -603,6 +618,8 @@ class AcpProcess
 		JsonRpcRequest request;
 		string raw;
 	}
+
+	static assert(isOwnedJson!OpeningFrame);
 
 	private struct Pending
 	{
@@ -1352,7 +1369,7 @@ class AcpProcess
 			options.initializeParams.protocolVersion = 1;
 		if (options.initializeParams.clientCapabilities.json is null
 			|| options.initializeParams.clientCapabilities.json.length == 0)
-			options.initializeParams.clientCapabilities = JSONFragment("{}");
+			options.initializeParams.clientCapabilities = OwnedJSONFragment("{}");
 		if (options.initializeParams.clientInfo.name.length == 0)
 			options.initializeParams.clientInfo.name = "cydo";
 		if (options.initializeParams.clientInfo.version_.length == 0)

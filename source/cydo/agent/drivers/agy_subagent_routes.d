@@ -17,7 +17,7 @@ import cydo.agent.process : ExecFailure, ReadinessQueue;
 import cydo.agent.session;
 import cydo.agent.session_output : SessionOutput;
 import cydo.domain.policy.permissions;
-import cydo.foundation.json : JSONFragment, toJson;
+import cydo.foundation.json : JSONFragment, OwnedJSONFragment, isOwnedJson, jsonParse, toJson;
 import cydo.protocol;
 import cydo.runtime.config : ModelSpec;
 import cydo.runtime.launch.types : MemoryKill;
@@ -73,8 +73,9 @@ package final class AgySubagentHub
 		bool discovered;
 		// Once a run starts, it owes one result. Retain the settled outcome here
 		// so it can reach the stream even if a route has yet to open.
-		Nullable!TurnResultEvent owed;
+		OwnedJSONFragment owed;
 	}
+	static assert(isOwnedJson!Edge);
 	private Edge[string] edges;
 	private AgySubagentPermission[string][string] permissions;
 	private AgySubagentRoute[] queued;
@@ -218,14 +219,14 @@ package final class AgySubagentHub
 
 	private bool owes(string id)
 	{
-		return runs.running(id) || !edges[id].owed.isNull;
+		return runs.running(id) || cast(bool) edges[id].owed;
 	}
 
-	private Nullable!TurnResultEvent takeOwed(string id)
+	private OwnedJSONFragment takeOwed(string id)
 	{
 		auto edge = id in edges;
 		auto owed = edge.owed;
-		edge.owed.nullify();
+		edge.owed = OwnedJSONFragment.init;
 		return owed;
 	}
 
@@ -239,8 +240,8 @@ package final class AgySubagentHub
 		else
 		{
 			auto edge = id in edges;
-			assert(edge !is null && edge.owed.isNull);
-			edge.owed = result;
+			assert(edge !is null && !edge.owed);
+			edge.owed = OwnedJSONFragment(toJson(result));
 		}
 	}
 
@@ -346,8 +347,8 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 			break;
 		}
 		auto owed = hub.takeOwed(id);
-		if (!owed.isNull)
-			prefix ~= translator.closeTurn(owed.get);
+		if (owed)
+			prefix ~= translator.closeTurn(jsonParse!TurnResultEvent(owed.json));
 		else if (hub.runs.running(id))
 			prefix ~= translator.closeOpenRow();
 		else

@@ -1,6 +1,6 @@
 module cydo.protocol.references;
 
-import cydo.foundation.json : JSONFragment, JsonKind, JsonReader, JsonReaderValue, JsonView, storable, toJson;
+import cydo.foundation.json : JSONFragment, JsonKind, JsonReader, JsonReaderValue, JsonView, OwnedJSONFragment, isOwnedJson, storable, toJson;
 version (unittest) import cydo.foundation.json : JSONPartial, jsonParse;
 import cydo.protocol : AskData, AskString, AskQuestionData, Base;
 import cydo.protocol.ask_user_question : AskTool, askTool, decodeAskAnswers, decodeAskQuestions;
@@ -394,6 +394,8 @@ struct ReferenceIndex
         Nullable!(AskQuestionData[]) questions;
     }
 
+    static assert(isOwnedJson!Item);
+
     private struct AssistantRow
     {
         Item[string] blocks;
@@ -683,6 +685,8 @@ struct ReferenceIndex
         Nullable!string nativeOrigin;
     }
 
+    static assert(isOwnedJson!CommitResult);
+
     static EventFacts classify(scope const(char)[] raw)
     {
         if (raw.length == 0 || raw[0] != '{') return EventFacts.init;
@@ -755,7 +759,7 @@ struct ReferenceIndex
     {
         item.questions = decodeAskQuestions(input);
         if (!item.questions.isNull)
-            base.ask = JSONFragment(toJson(AskData(questions: item.questions)));
+            base.ask = OwnedJSONFragment(toJson(AskData(questions: item.questions)));
     }
 
     private int commitEvent(size_t seq, ref ProbeView e, ref Base base, ref UserConsumption consumption)
@@ -884,7 +888,7 @@ struct ReferenceIndex
                         Nullable!AskString comment;
                         auto answers = decodeAskAnswers(item.ask, item.questions.get,
                             readFragment(e.content), readFragment(e.tool_result), comment);
-                        base.ask = JSONFragment(toJson(AskData(answers: nullable(answers), comment: comment)));
+                        base.ask = OwnedJSONFragment(toJson(AskData(answers: nullable(answers), comment: comment)));
                     }
                     return cast(int) item.seq;
                 }

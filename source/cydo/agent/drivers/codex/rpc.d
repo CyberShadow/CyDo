@@ -7,7 +7,7 @@ import std.exception : enforce;
 import std.typecons : Nullable;
 
 import ae.net.jsonrpc.binding : RPCFlatten;
-import cydo.foundation.json : JSONExtras, JSONFragment, JSONOptional, JSONPartial, JSONRequired,
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, JSONRequired, OwnedJSONExtras, isOwnedJson,
 	jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import cydo.foundation.json : JSONName;
@@ -333,8 +333,10 @@ struct ThreadItem
 	@JSONOptional SO results;
 	// internal Codex metadata:
 	@JSONName("_creationOrder") @JSONOptional int _creationOrder;
-	JSONExtras extras;
+	OwnedJSONExtras extras;
 }
+
+static assert(isOwnedJson!ThreadItem);
 
 @RPCFlatten @JSONPartial
 struct ItemStartedParams
@@ -344,6 +346,8 @@ struct ItemStartedParams
 	ThreadItem item;
 }
 
+static assert(isOwnedJson!ItemStartedParams);
+
 @RPCFlatten @JSONPartial
 struct DeltaParams
 {
@@ -352,6 +356,8 @@ struct DeltaParams
 	@JSONOptional string turnId;
 	string delta;
 }
+
+static assert(isOwnedJson!DeltaParams);
 
 @RPCFlatten @JSONPartial
 struct ReasoningSummaryPartAddedParams
@@ -371,6 +377,8 @@ struct TerminalInteractionParams
 	string stdin;
 	string turnId;
 }
+
+static assert(isOwnedJson!TerminalInteractionParams);
 
 @RPCFlatten @JSONPartial
 struct ThreadIdParams
@@ -410,6 +418,8 @@ struct TurnCompletedParams
 	Turn turn;
 }
 
+static assert(isOwnedJson!TurnCompletedParams);
+
 @RPCFlatten @JSONPartial
 struct ModelReroutedParams
 {
@@ -419,6 +429,8 @@ struct ModelReroutedParams
 	string toModel;
 	string reason;
 }
+
+static assert(isOwnedJson!ModelReroutedParams);
 
 @RPCFlatten @JSONPartial
 struct TurnStartedParams
@@ -438,6 +450,8 @@ struct TurnStartedParams
 		this.turn = StartedTurn(turn.id, turn.id);
 	}
 }
+
+static assert(isOwnedJson!TurnStartedParams);
 
 @RPCFlatten @JSONPartial
 struct TurnDiffUpdatedParams
@@ -490,6 +504,8 @@ struct TokenUsageUpdatedParams
 	@JSONOptional TokenUsagePayload tokenUsage;
 }
 
+static assert(isOwnedJson!TokenUsageUpdatedParams);
+
 @JSONPartial
 struct TokenUsagePayload
 {
@@ -512,6 +528,8 @@ struct ItemCompletedParams
 	ThreadItem item;
 	@JSONOptional string turnId;
 }
+
+static assert(isOwnedJson!ItemCompletedParams);
 
 // ---- Response result types ----
 

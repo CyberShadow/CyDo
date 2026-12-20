@@ -4,6 +4,8 @@ public import cydo.foundation.platform.process : MemoryEventCounts, MemoryKill, 
 import cydo.foundation.platform.process : EnvironmentEntry, ProcessSpec;
 version (Posix) public import cydo.foundation.platform.process : classifyMemoryKill;
 
+import cydo.foundation.json : isOwnedJson;
+import std.traits : FieldNameTuple;
 import std.typecons : Nullable;
 
 import cydo.protocol : TaskOverrides;
@@ -149,6 +151,7 @@ final class LaunchArtifacts
 {
 	private string[] files_;
 	private size_t holders_;
+	static assert(isOwnedJson!(typeof(files_)) && isOwnedJson!(typeof(holders_)));
 
 	version (unittest) @property const(string)[] files() const { return files_; }
 
@@ -201,6 +204,10 @@ final class LaunchLease
 		launch_ = ProcessLaunch.init;
 	}
 }
+
+static foreach (field; FieldNameTuple!ProcessLaunch)
+	static if (field != "artifacts")
+		static assert(isOwnedJson!(typeof(__traits(getMember, ProcessLaunch.init, field))));
 
 struct ProcessLaunch
 {
