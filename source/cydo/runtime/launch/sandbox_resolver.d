@@ -215,7 +215,7 @@ void grantGitMetadata(ref SandboxPaths paths, GitMetadata metadata, PathAccess a
 		metadata.gitDir.require(), metadata.commonDir.require(), metadata.worktreeConfig.require());
 }
 
-void grantGitMetadata(ref SandboxPaths paths, string checkoutPath, PathAccess access,
+version (unittest) void grantGitMetadata(ref SandboxPaths paths, string checkoutPath, PathAccess access,
 	SandboxPathOrigin baseOrigin)
 {
 	applyGitMetadata(paths, checkoutPath, access, baseOrigin,

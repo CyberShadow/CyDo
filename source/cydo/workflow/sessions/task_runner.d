@@ -97,7 +97,7 @@ package(cydo):
 alias GitMetadataSource = void delegate(ref SandboxPaths paths, string checkoutPath,
 	PathAccess access, SandboxPathOrigin origin);
 
-private GitMetadataSource inlineGitMetadataSource()
+version (unittest) private GitMetadataSource inlineGitMetadataSource()
 {
 	return (ref SandboxPaths paths, string checkoutPath, PathAccess access, SandboxPathOrigin origin) {
 		launchSandbox.grantGitMetadata(paths, checkoutPath, access, origin);
@@ -3190,7 +3190,7 @@ public:
 
 	/// Build a current-config launch for a one-shot operation without assigning
 	/// it to TaskData.launch. The operation caller owns sandbox cleanup.
-	TaskSessionLaunch prepareOperationSessionLaunch(int tid, TaskAgent taskAgent,
+	version (unittest) TaskSessionLaunch prepareOperationSessionLaunch(int tid, TaskAgent taskAgent,
 		const(TaskTypeDef)* typeDef)
 	{
 		return buildTaskSessionLaunch(tid, taskAgent, typeDef,
