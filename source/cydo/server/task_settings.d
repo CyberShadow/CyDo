@@ -14,8 +14,8 @@ import ae.utils.promise : Promise;
 
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : normalizeClaudeEffort;
-import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, agentMembers, isPoolName,
-	viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
+import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, isPoolName, resolveTaskAgentName,
+	PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, displayNameForDriver,
 	TaskAgentCheck, isSelectableAgentName, renderEntryDefaultAgent, resolveTaskAgentPolicy;
 import cydo.agent.session : AgentSession, ModelChange, betweenTurnsRejection;
@@ -163,10 +163,10 @@ final class TaskSettings
 			return error;
 		auto effortChanged = td.overrides.effort != replacement.effort;
 		auto modelChanged = td.overrides.model_class != replacement.model_class;
-		if (!effortChanged && !modelChanged && selected.name.state != TaskAgentState.unallocatedPool)
+		if (!effortChanged && !modelChanged)
 			return null;
 
-		return validateModelOverrides(td.workspace, selected.name.stored, def, replacement,
+		return validateModelOverrides(td.workspace, selected.name.require(), def, replacement,
 			effortChanged, errorField, resolvedModel);
 	}
 
@@ -176,42 +176,18 @@ final class TaskSettings
 	{
 		import std.algorithm : canFind;
 
-		const pool = isPoolName(config, agentName);
-		ModelSpec agreed;
-		foreach (index, member; agentMembers(config, agentName))
+		auto agent = host.runtimeState.tryAgentByName(agentName);
+		assert(agent !is null);
+		auto spec = TaskSessionRunner.resolveTaskModel(workspace, agentName, agent, def, overrides);
+		auto levels = agent.effortLevels;
+		auto validationEffort = agent.driver == AgentDriver.claude ? normalizeClaudeEffort(spec.effort) : spec.effort;
+		if (spec.effort.length && levels.length && !levels.canFind(validationEffort))
 		{
-			auto agent = host.runtimeState.tryAgentByName(member);
-			assert(agent !is null);
-			ModelSpec spec;
-			try
-				spec = TaskSessionRunner.resolveTaskModel(workspace, member, agent, def, overrides);
-			catch (Exception e)
-			{
-				if (!pool)
-					throw e;
-				*errorField = "model_class";
-				return "Pool member '" ~ member ~ "': " ~ e.msg;
-			}
-			auto levels = agent.effortLevels;
-			auto validationEffort = agent.driver == AgentDriver.claude ? normalizeClaudeEffort(spec.effort) : spec.effort;
-			if (spec.effort.length && levels.length && !levels.canFind(validationEffort))
-			{
-				auto invalidEffort = "Invalid effort '" ~ spec.effort ~ "'. Choose " ~ levels.join(", ") ~ ".";
-				if (pool)
-				{
-					*errorField = "model_class";
-					return "Pool member '" ~ member ~ "': " ~ invalidEffort;
-				}
-				*errorField = effortChanged ? "effort" : "model_class";
-				return invalidEffort;
-			}
-			if (index == 0)
-				agreed = spec;
-			else if (agreed != spec)
-				agreed = ModelSpec.init;
+			*errorField = effortChanged ? "effort" : "model_class";
+			return "Invalid effort '" ~ spec.effort ~ "'. Choose " ~ levels.join(", ") ~ ".";
 		}
 		if (resolvedModel !is null)
-			*resolvedModel = agreed;
+			*resolvedModel = spec;
 		return null;
 	}
 
@@ -220,7 +196,7 @@ final class TaskSettings
 		return (const(TaskTypeDef) def, string edgeTemplate, bool interactive, string workspace,
 			string agentName, string modelClass) {
 			return resolveTaskSettingsDefaults(def, edgeTemplate, interactive, workspace,
-				agentName, host.runtimeState.tryAgentByName(viewAgentName(config, agentName)), modelClass, dirs);
+				agentName, host.runtimeState.tryAgentByName(agentName), modelClass, dirs);
 		};
 	}
 
@@ -231,16 +207,6 @@ final class TaskSettings
 		auto role = resolveSystemPromptSource(def, dirs).text;
 		return taskSettingsDefaults(config, workspace, agentName, def, interactive, modelClass,
 			host.runtimeState.describeModelClass(agentName, agent, modelClass), prompt, role);
-	}
-
-	void validateNewTaskPoolModel(string workspace, string agentName, const TaskTypeDef destination)
-	{
-		if (isPoolName(config, agentName))
-		{
-			string errorField;
-			auto error = validateModelOverrides(workspace, agentName, destination, TaskOverrides.init, false, &errorField);
-			enforce(!error.length, error);
-		}
 	}
 
 	void validateContinuationLaunch(const TaskData* task, const TaskTypeDef destination,
@@ -254,12 +220,6 @@ final class TaskSettings
 			resolveCheckedTaskSandboxPolicy(config, task, host.taskAgent(task).name, destination, overrides,
 				types.isInteractive(entries, destination.name), false);
 		}
-		if (isPoolName(config, task.agentName))
-		{
-			string errorField;
-			auto error = validateModelOverrides(task.workspace, task.agentName, destination, overrides, false, &errorField);
-			enforce(!error.length, error);
-		}
 	}
 
 	void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides, bool usesPromptTemplate)
@@ -271,7 +231,7 @@ final class TaskSettings
 		bool usesPromptTemplate, string candidate, string* errorField = null)
 	{
 		validateTemplateOverrides(overrides, usesPromptTemplate, candidate, td.workspace,
-			resolveAllowPrivilegedTaskOverrides(config, viewAgentName(config, candidate), td.workspace), errorField);
+			resolveAllowPrivilegedTaskOverrides(config, candidate, td.workspace), errorField);
 	}
 
 	void setTaskOverrides(Client ws, WsMessage json)
@@ -556,7 +516,7 @@ final class TaskSettings
 	private void reconcileDraftAgentOverrides(string agentName, ref TaskOverrideCarry carry)
 	{
 		if (!carry.kept.effort.isNull
-			&& !driverSupportsEffort(resolveConfiguredAgent(config, viewAgentName(config, agentName)).driver))
+			&& !driverSupportsEffort(resolveConfiguredAgent(config, agentName).driver))
 		{
 			carry.kept.effort.nullify();
 			carry.dropped ~= TaskOverrideDrop("effort", "agent '" ~ agentName ~ "' does not support effort");
@@ -650,22 +610,26 @@ final class TaskSettings
 					previousEntry is null ? null : previousEntry.prompt_template,
 					entry is null ? null : entry.prompt_template, usesPromptTemplate).carry;
 			}
-			reconcileDraftAgentOverrides(nextAgent, carry);
-
-			validateStoredTemplateOverrides(task, carry.kept, usesPromptTemplate, nextAgent, &errorField);
-			resolveCheckedTaskSandboxPolicy(config, &proposed, host.taskAgent(&proposed).name, *type, carry.kept,
-				types.isInteractive(entries, typeName), false, &errorField);
-			if (overrides.isNull && isPoolName(config, nextAgent))
+			if (isPoolName(config, nextAgent))
 			{
-				auto error = validateModelOverrides(proposed.workspace, nextAgent, *type, carry.kept, false, &errorField);
-				if (error.length)
-					return DraftSelectionResult(error, errorField);
+				if (!overrides.isNull)
+					resolveTaskAgentName(config, task.tid, nextAgent, false).require();
+				foreach (field; changedTaskOverrides(TaskOverrides.init, carry.kept))
+					carry.dropped ~= TaskOverrideDrop(field, "pool " ~ nextAgent ~ " assigns an agent when the draft is sent");
+				carry.kept = TaskOverrides.init;
 			}
-			if (!overrides.isNull)
+			else
 			{
-				auto error = validateOverridesForTask(&proposed, carry.kept, task.draft, &errorField);
-				if (error.length)
-					return DraftSelectionResult(error, errorField);
+				reconcileDraftAgentOverrides(nextAgent, carry);
+				validateStoredTemplateOverrides(task, carry.kept, usesPromptTemplate, nextAgent, &errorField);
+				resolveCheckedTaskSandboxPolicy(config, &proposed, host.taskAgent(&proposed).name, *type, carry.kept,
+					types.isInteractive(entries, typeName), false, &errorField);
+				if (!overrides.isNull)
+				{
+					auto error = validateOverridesForTask(&proposed, carry.kept, task.draft, &errorField);
+					if (error.length)
+						return DraftSelectionResult(error, errorField);
+				}
 			}
 
 			auto notice = taskSelectionNotice(task.agentName != nextAgent ? switchNotice : null, carry.dropped);
@@ -682,7 +646,8 @@ final class TaskSettings
 	{
 		auto selected = host.taskAgent(td);
 		if (!td.agentBound && (td.status == TaskStatus.pending
-			|| selected.name.state == TaskAgentState.unconfigured))
+			|| selected.name.state == TaskAgentState.unconfigured
+			|| selected.name.state == TaskAgentState.unallocatedPool))
 			return null;
 		if (selected.agent is null)
 			return "Agent '" ~ td.agentName
@@ -713,16 +678,14 @@ final class TaskSettings
 
 	private string taskTypeChangeAgentRefusal(const TaskData* td)
 	{
-		auto members = agentMembers(config, td.agentName);
-		if (members is null)
+		auto selected = host.taskAgent(td);
+		if (selected.name.state == TaskAgentState.unconfigured)
 			return "Agent '" ~ td.agentName
 				~ "' is no longer configured; CyDo can't tell whether it can take a new system prompt";
-		auto selected = host.taskAgent(td);
-		if (selected.name.state == TaskAgentState.boundPool)
+		if (selected.name.state == TaskAgentState.boundPool || selected.name.state == TaskAgentState.unallocatedPool)
 			return selected.name.unavailable;
-		foreach (member; members)
-			if (!host.runtimeState.tryAgentByName(member).supportsDeveloperPrompt)
-				return "Agent '" ~ member
+		if (!selected.agent.supportsDeveloperPrompt)
+			return "Agent '" ~ td.agentName
 					~ "' can't receive a new system prompt when its session resumes, so this task's type can't change.";
 		return null;
 	}
@@ -863,7 +826,6 @@ private TaskSettingsDefaults taskSettingsDefaults(const ref CydoConfig config, s
 	import std.conv : to;
 
 	TaskSettingsDefaults result;
-	agentName = viewAgentName(config, agentName);
 	auto configured = resolveConfiguredAgent(config, agentName);
 	result.model_class = modelClass is null ? "" : modelClass;
 	result.model = spec.model is null ? "" : spec.model;

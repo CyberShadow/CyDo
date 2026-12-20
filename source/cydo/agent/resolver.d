@@ -56,14 +56,6 @@ bool isPoolName(const ref CydoConfig config, string name)
 	return (name in config.agents.pools) !is null;
 }
 
-string viewAgentName(const ref CydoConfig config, string name)
-{
-	if (auto pool = name in config.agents.pools)
-		return pool.pool.members[0];
-	enforce(isConfiguredAgentName(config, name), "Unknown configured agent: " ~ name);
-	return name;
-}
-
 enum TaskAgentState { configured, unallocatedPool, boundPool, unconfigured, driverUnavailable }
 
 final class TaskAgentUnavailable : Exception
@@ -108,7 +100,9 @@ TaskAgentName resolveTaskAgentName(const ref CydoConfig config, int tid, string 
 	if (isPoolName(config, stored))
 	{
 		if (!bound)
-			return TaskAgentName(TaskAgentState.unallocatedPool, stored, viewAgentName(config, stored));
+			return TaskAgentName(TaskAgentState.unallocatedPool, stored, null, format!(
+				"Task %s names pool %s. CyDo assigns one of its agents when the first message is sent. Pick a concrete agent to use agent-specific settings.")
+				(tid, stored));
 		return TaskAgentName(TaskAgentState.boundPool, stored, null, format!(
 			"Task %s has native history but names pool %s. Restore the original agent under this name in the config to resume its history.")
 			(tid, stored));
@@ -698,7 +692,7 @@ unittest // Entry point defaults and runtime choices use the same workspace inte
 unittest
 {
 	import std.algorithm : canFind;
-	import std.exception : assertThrown, collectException;
+	import std.exception : collectException;
 	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
 	import cydo.protocol : PoolStrategy;
 
@@ -716,13 +710,16 @@ unittest
 		assert(missingError.msg == "Unknown configured agent: missing");
 	}
 	auto draft = resolveTaskAgentName(config, 7, "claude", false);
-	assert(draft.state == TaskAgentState.unallocatedPool && draft.require() == "member");
+	assert(draft.state == TaskAgentState.unallocatedPool && draft.configured is null);
+	auto unallocated = collectException!TaskAgentUnavailable(draft.require());
+	assert(unallocated !is null && unallocated.state == TaskAgentState.unallocatedPool);
+	assert(unallocated.msg.canFind("Task 7 names pool claude")
+		&& unallocated.msg.canFind("when the first message is sent"));
 	auto bound = resolveTaskAgentName(config, 7, "claude", true);
 	assert(bound.state == TaskAgentState.boundPool && bound.configured is null);
 	auto conflict = collectException!TaskAgentUnavailable(bound.require());
 	assert(conflict.state == TaskAgentState.boundPool);
 	assert(conflict.msg.canFind("Restore the original agent under this name in the config"));
-	assertThrown(viewAgentName(config, "missing"));
 }
 
 unittest // A pool and its members are distinct choices in a task type's allowlist.

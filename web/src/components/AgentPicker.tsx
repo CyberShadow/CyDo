@@ -20,7 +20,7 @@ export function canReplaceUnavailableAgent(
   agent: AgentInfoEntry | undefined,
   agentBound: boolean,
 ) {
-  return agent === undefined && !agentBound;
+  return !agentBound && (agent === undefined || agent.pool_members.length > 0);
 }
 
 export function taskAgentChoices(

@@ -645,7 +645,6 @@ class App
 			isSingletonTask: &taskCreation.isSingletonTask,
 			persistYieldGatesNagged: &persistence.setYieldGatesNagged,
 			validateContinuationLaunch: (t, d, o) => taskSettings.validateContinuationLaunch(t, d, o),
-			validateNewTaskPoolModel: (w, a, d) => taskSettings.validateNewTaskPoolModel(w, a, d),
 			validateStoredTemplateOverrides: (t, o, p) => taskSettings.validateStoredTemplateOverrides(t, o, p),
 			getTask: (int tid) => (tid in tasks) ? &tasks[tid] : null,
 			taskCreationRefusal: (w, p) => taskCreationRefusal(config, w, p),

@@ -6,6 +6,7 @@ interface Props {
   entryPoints: EntryPointInfo[];
   selected: string;
   selectedAgent?: string;
+  selectedAgentIsPool?: boolean;
   onEntryPointChange: (entryPoint: string) => void;
   disabled?: boolean;
   pickerRef?: RefObject<HTMLDivElement>;
@@ -17,6 +18,7 @@ export function SessionConfig({
   entryPoints,
   selected,
   selectedAgent = "",
+  selectedAgentIsPool = false,
   onEntryPointChange,
   disabled = false,
   pickerRef,
@@ -78,9 +80,11 @@ export function SessionConfig({
             )}
             <span class="task-type-name">{t.name}</span>
             <span class="task-type-badges">
-              <span class="config-badge">
-                {t.model_classes?.[selectedAgent] ?? t.model_class}
-              </span>
+              {!selectedAgentIsPool && (
+                <span class="config-badge">
+                  {t.model_classes?.[selectedAgent] ?? t.model_class}
+                </span>
+              )}
               {t.read_only && <span class="config-badge">ro</span>}
             </span>
           </div>

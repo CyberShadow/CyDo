@@ -770,6 +770,9 @@ workspaces: {}
 ## for a new task. CyDo chooses a member when the first message is sent,
 ## or when a sub-task or successor is created.
 ## The task keeps that member for subsequent sessions.
+## A draft that names a pool has no model, effort or sandbox settings. Pick a
+## concrete agent to set them. CyDo evaluates `model_class` with the assigned
+## agent.
 ## Set hidden: true alongside pool: to hide the pool from agent pickers.
 ## A hidden pool can still be selected by a task type's agent field.
 ##

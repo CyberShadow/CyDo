@@ -497,6 +497,13 @@ export function usesDraftSelection(remote: Remote): boolean {
   return remote.kind !== "present" || remote.status === "pending";
 }
 
+function namesPool(state: DraftState, name: string | null): boolean {
+  return Boolean(
+    state.metadata.agents?.find((agent) => agent.name === name)?.pool_members
+      .length,
+  );
+}
+
 export function selectionView(state: DraftState, editor: EditorState) {
   const { desired, remote, observed, choice, selectionWrite } = editor;
   const entryPoint =
@@ -579,7 +586,10 @@ function updateDraftMetadata(
   let next = { ...state, metadata };
   const effects: DraftEffect[] = [];
   for (const id of (Object.keys(state.editors) as EditorId[]).sort()) {
-    const project = getEditor(next, id).project;
+    const current = getEditor(next, id);
+    const editor = clearPoolOverrideEdit(next, current);
+    if (editor !== current) next = replaceEditor(next, id, editor);
+    const { project } = editor;
     const resolved = resolveEditorDefaults(
       next,
       id,
@@ -764,6 +774,11 @@ function changeSettings(
       : current.desired;
   let overrideEdit = current.overrideEdit;
   if (event.type === "change-overrides") {
+    if (
+      namesPool(state, current.observed.agent) ||
+      namesPool(state, selectionView(state, current).agent)
+    )
+      return { state, effects: [] };
     const visible = editorOverrides(current);
     const changedKeys = overrideKeys(event.changes).filter(
       (key) => visible[key] !== event.changes[key],
@@ -1247,7 +1262,10 @@ function taskObserved(
     throw new Error("Observation must retain the bound editing draft");
   const next = replaceEditor(state, editorId, nextEditor);
   const effects: DraftEffect[] = [
-    projectEffect(editorId, observation.tid, nextEditor),
+    projectEffect(editorId, observation.tid, {
+      ...getEditor(next, editorId),
+      desired: nextEditor.desired,
+    }),
   ];
   const flushed = flushFields(next, editorId);
   return { state: flushed.state, effects: [...effects, ...flushed.effects] };
@@ -1315,17 +1333,19 @@ function flushFields(state: DraftState, editorId: EditorId): DraftResult {
     });
   }
 
+  const { overrideEdit } = current;
   let next = replaceEditor(state, editorId, {
     ...current,
     sync,
   });
   if (
     current.selectionWrite === null &&
-    current.overrideEdit?.kind === "unsent"
+    overrideEdit?.kind === "unsent" &&
+    !selectionView(state, current).agentResolving
   ) {
     const write = startSelectionWrite(next, editorId, {
       field: "overrides",
-      changes: current.overrideEdit.changes,
+      changes: overrideEdit.changes,
     });
     next = write.state;
     effects.push(...write.effects);
@@ -1361,12 +1381,7 @@ function startSelectionWrite(
         id,
         entryPoint: resolvedEntryPoint(current.desired.entryPoint),
         change,
-        selectsPool:
-          field === "agent" &&
-          Boolean(
-            state.metadata.agents?.find(({ name }) => name === change.agent)
-              ?.pool_members.length,
-          ),
+        selectsPool: field === "agent" && namesPool(state, change.agent),
       },
       overrideEdit:
         field === "overrides"
@@ -1537,10 +1552,14 @@ function rejectedWrite(
     formVersion,
     settingsErrorVersion: current.settingsErrorVersion + 1,
   };
+  const updated = replaceEditor(state, editorId, next);
   effects.push(
-    projectEffect(editorId, current.remote.tid, { ...next, desired }),
+    projectEffect(editorId, current.remote.tid, {
+      ...getEditor(updated, editorId),
+      desired,
+    }),
   );
-  return { state: replaceEditor(state, editorId, next), effects };
+  return { state: updated, effects };
 }
 
 function afterLocalFormChange(
@@ -1932,12 +1951,32 @@ function insertEditor(
   return { ...state, editors: { ...state.editors, [editorId]: value } };
 }
 
+function clearPoolOverrideEdit(
+  state: DraftState,
+  editor: EditorState,
+): EditorState {
+  if (!editor.overrideEdit) return editor;
+  const agent =
+    editor.remote.kind === "absent"
+      ? selectionView(state, editor).agent
+      : editor.observed.agent;
+  return namesPool(state, agent)
+    ? { ...editor, overrideEdit: undefined }
+    : editor;
+}
+
 function replaceEditor(
   state: DraftState,
   editorId: EditorId,
   value: EditorState,
 ): DraftState {
-  return { ...state, editors: { ...state.editors, [editorId]: value } };
+  return {
+    ...state,
+    editors: {
+      ...state.editors,
+      [editorId]: clearPoolOverrideEdit(state, value),
+    },
+  };
 }
 
 function removeEditor(state: DraftState, editorId: EditorId): DraftState {

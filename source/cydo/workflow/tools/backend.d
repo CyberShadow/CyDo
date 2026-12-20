@@ -102,7 +102,6 @@ struct WorkflowToolsHost
 	string delegate(string workspace, string projectPath) taskCreationRefusal;
 	string delegate(string projectPath) unresolvedProjectRefusal;
 	void delegate(const TaskData* task, const TaskTypeDef destination, const TaskOverrides overrides) validateContinuationLaunch;
-	void delegate(string workspace, string agentName, const TaskTypeDef destination) validateNewTaskPoolModel;
 	void delegate(const TaskData* task, const TaskOverrides overrides, bool usesPromptTemplate) validateStoredTemplateOverrides;
 	TaskData* delegate(int tid) getTask;
 	int delegate(string workspace, string projectPath, string agentName) createTask;
@@ -467,7 +466,6 @@ public:
 	{
 		auto agent = host_.resolveTaskAgentChoice(type, workspace,
 			host_.resolveTaskAgent(type.agent, parentAgent, workspace), TaskAgentCheck.choice);
-		host_.validateNewTaskPoolModel(workspace, agent, *type);
 		return agent;
 	}
 
@@ -4473,8 +4471,6 @@ version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToo
 		host.activateRunningTurn = (int) => false;
 	if (host.bindTaskAgent is null)
 		host.bindTaskAgent = (int) {};
-	if (host.validateNewTaskPoolModel is null)
-		host.validateNewTaskPoolModel = (string workspace, string agentName, const TaskTypeDef destination) {};
 	if (host.validateContinuationLaunch is null)
 		host.validateContinuationLaunch = (const TaskData*, const TaskTypeDef, const TaskOverrides) {};
 	if (host.resolveTaskAgentChoice is null)

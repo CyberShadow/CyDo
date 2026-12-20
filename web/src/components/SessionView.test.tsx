@@ -2415,13 +2415,14 @@ describe("existing task details", () => {
       const pool = kind === "hidden pool";
       const unavailable = kind === "hidden unavailable";
       const reason = "claude was not found";
-      const label =
-        "Current Claude (claude)" +
-        (pool ? " — pool of 2" : unavailable ? " (not installed)" : "");
+      const label = pool
+        ? "Current Claude — pool of 2"
+        : "Current Claude (claude)" + (unavailable ? " (not installed)" : "");
       const root = roots.create();
       const current: typeof settingsAgent = {
         ...settingsAgent,
         hidden: currentHidden,
+        driver: pool ? "" : settingsAgent.driver,
         pool_members: pool ? ["visible", "private"] : [],
         availability: unavailable ? "not_installed" : "available",
         unavailable_reason: unavailable ? reason : undefined,
@@ -2434,7 +2435,7 @@ describe("existing task details", () => {
           {
             status: pool ? "pending" : "completed",
             agentName: current.name,
-            configuredDriver: "claude",
+            configuredDriver: pool ? undefined : "claude",
             agentBound: !pool,
             firstSubmissionAccepted: !pool,
           },
@@ -2457,7 +2458,7 @@ describe("existing task details", () => {
       );
 
       const picker = root.querySelector<HTMLSelectElement>(
-        ".task-settings-field select[id$='-agent']",
+        ".task-settings-field select",
       )!;
       expect([...picker.options].map(({ value }) => value)).toEqual([
         current.name,
@@ -2632,6 +2633,67 @@ describe("existing task details", () => {
       );
     },
   );
+
+  it("offers concrete replacements for a failed task on an unallocated pool without requesting settings", async () => {
+    const root = roots.create();
+    const pool = agentInfoEntry({
+      name: "rotation",
+      driver: "",
+      availability: "available",
+      pool_members: ["claude", "work"],
+    });
+    const replacement = agentInfoEntry({
+      name: "replacement",
+      driver: "codex",
+      availability: "available",
+    });
+    const requestTaskSettings = vi.fn();
+    const onExistingAgentChange = vi.fn();
+    roots.render(
+      session(
+        {
+          status: "failed",
+          agentName: pool.name,
+          firstSubmissionAccepted: true,
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        {
+          initiallyOpenSettings: true,
+          requestTaskSettings,
+          settingsAgent: pool,
+          settingsAgents: [pool, replacement],
+          settingsAllowedAgents: [pool.name, replacement.name],
+          settings: { edit: existingTaskSettings({}, pool.name, "") },
+          onExistingAgentChange,
+          onExistingOverridesChange: vi.fn(),
+        },
+      ),
+      root,
+    );
+
+    const picker = root.querySelector<HTMLSelectElement>(
+      ".task-settings-field select",
+    )!;
+    expect(picker).toMatchObject({ value: pool.name, disabled: false });
+    expect(
+      [...picker.options].map(({ value, disabled }) => [value, disabled]),
+    ).toEqual([
+      [pool.name, true],
+      [replacement.name, false],
+    ]);
+    await act(() => {
+      picker.value = replacement.name;
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onExistingAgentChange).toHaveBeenCalledExactlyOnceWith(
+      7,
+      replacement.name,
+    );
+    expect(requestTaskSettings).not.toHaveBeenCalled();
+  });
 
   it.each([false, true])(
     "restores a removed unbound pool after its replacement is refused (accepted: %s)",

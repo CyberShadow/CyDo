@@ -91,7 +91,7 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 import cydo.workflow.usage.service : PlanUsageService;
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
-	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
+	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : ErrorOperation, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, PoolStrategy, WsMessage;
@@ -1184,346 +1184,135 @@ unittest // A native session cannot switch to a pool. A draft can, without selec
 	fixture.task.agentSessionId = null;
 	fixture.task.status = TaskStatus.pending;
 	fixture.task.firstSubmissionAccepted = false;
+	TaskOverrides updatedOverrides = fixture.task.overrides;
+	updatedOverrides.effort = "high";
+	updatedOverrides.isolate_filesystem = true;
+	fixture.task.overrides = updatedOverrides;
+	fixture.app.persistence.setOverrides(fixture.tid, toJson(fixture.task.overrides));
 	fixture.send(request);
 	assert(fixture.base.socket.sent.length == 2);
+	auto reply = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[1]);
 	assertTaskWriteResult(fixture.base.socket.sent[1], request);
+	enum reason = " (pool pool assigns an agent when the draft is sent)";
+	assert(reply.notice.canFind("Effort" ~ reason) && reply.notice.canFind("Filesystem isolation" ~ reason),
+		reply.notice);
 	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]).task;
-	assert(snapshot.agent_name == "pool" && snapshot.driver.get == "claude" && snapshot.usage_agent.isNull);
-	fixture.task.history.reset(Watermark.none());
-	auto ask = Data(`{"event":{"type":"item/started","item_type":"tool_use","item_id":"ask","name":"AskUserQuestion","input":{"questions":[]}}}`.representation);
-	auto askSeq = fixture.task.history.appendLive(ask, null);
-	assert(fixture.task.history.baseAt(askSeq).ask.json == `{"questions":[]}`, snapshot.driver.get);
-	assert(fixture.app.driverForTask(fixture.tid) == "claude");
-	assert(fixture.app.persistence.loadTasks()[0].agentName == "pool");
-	import core.exception : AssertError;
-	assertThrown!AssertError(fixture.app.agentForTask(fixture.tid));
+	assert(snapshot.agent_name == "pool" && snapshot.driver.isNull);
+	assert(snapshot.usage_agent.isNull && snapshot.usage_model is null);
+	assert(snapshot.capabilities.send && snapshot.capabilities.draft && snapshot.capabilities.configure);
+	assert(fixture.task.overrides == TaskOverrides.init);
+	auto row = fixture.app.persistence.loadTasks()[0];
+	assert(row.agentName == "pool" && jsonParse!TaskOverrides(row.overrides) == TaskOverrides.init);
 	drainNextTicks();
 }
 
-@("Pool draft writes validate the effective model on every member")
-unittest
+private string poolDraftDiagnostic(int tid)
 {
-	import std.algorithm : find;
-
-	auto scratch = TestDir("a");
-	auto fixture = new AgentChangeFixture(scratch.path);
-	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto app = fixture.app;
-	configureTestPool(fixture, PoolStrategy.round_robin);
-	auto defs = buildPath(scratch.path, "task-types.yaml");
-	write(defs, q"EOS
-task_types:
-  worker: {}
-  pool_only: {agent: pool, allowed_agents: [pool]}
-  destination:
-    model_class: "{{ 'large' if agent == 'claude' else missing_model() }}"
-user_entry_points:
-  start:
-    task_type: worker
-    description: Start a worker
-    prompt_template: prompts/blank.md
-  pool_only:
-    task_type: pool_only
-    description: Start with a pool
-    prompt_template: prompts/blank.md
-  other:
-    task_type: destination
-    description: Start another worker
-    prompt_template: prompts/blank.md
-EOS");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
-		name => agentMembers(app.config, name));
-	app.taskTypeCatalog.reloadGlobal();
-	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
-		validateContinuationLaunch: &app.taskSettings.validateContinuationLaunch,
-		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
-	));
-
-	auto task = fixture.task;
-	task.firstSubmissionAccepted = false;
-	task.agentSessionId = null;
-	task.status = TaskStatus.pending;
-	task.agentName = "pool";
-	task.workspace = "local";
-	task.taskType = "worker";
-	task.entryPoint = "start";
-	{
-		TaskOverrides updatedOverrides = task.overrides;
-		updatedOverrides.effort = "high";
-		task.overrides = updatedOverrides;
-	}
-	app.persistence.setAgentName(fixture.tid, task.agentName);
-	app.persistence.setTaskType(fixture.tid, task.taskType);
-	app.persistence.setEntryPoint(fixture.tid, task.entryPoint);
-	app.persistence.setOverrides(fixture.tid, toJson(task.overrides));
-
-	void expectRejection(WsMessage request, string field, string[] errors)
-	{
-		request.tid = fixture.tid;
-		request.correlation_id = request.type;
-		fixture.base.socket.sent = null;
-		const before = app.persistence.loadTasks().find!(row => row.tid == fixture.tid)[0];
-		fixture.send(request);
-		assert(fixture.base.socket.sent.length == 1);
-		auto reply = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
-		assertTaskWriteResult(fixture.base.socket.sent[0], request, reply.error);
-		assert(reply.error_field == field, reply.error);
-		foreach (error; errors)
-			assert(reply.error.canFind(error), reply.error);
-		auto rows = app.persistence.loadTasks().find!(row => row.tid == fixture.tid);
-		assert(rows.length && rows[0] == before);
-		assert(task.taskType == before.taskType && task.entryPoint == before.entryPoint);
-		assert(task.agentName == before.agentName);
-		assert(task.overrides == jsonParse!TaskOverrides(before.overrides));
-	}
-	void expectModelRejection(WsMessage request)
-	{
-		expectRejection(request, "model_class", ["Pool member 'target':", "missing_model"]);
-	}
-	expectRejection(WsMessage(type: "set_task_type", task_type: "destination"), "task_type",
-		["Choose an entry point to change a draft's type"]);
-	expectModelRejection(WsMessage(type: "set_entry_point", entry_point: "other"));
-	assert(task.taskType == "worker" && task.entryPoint == "start");
-
-	// An existing draft can carry settings that a newer task type no longer accepts.
-	task.taskType = "destination";
-	task.entryPoint = "other";
-	app.persistence.setTaskType(fixture.tid, task.taskType);
-	app.persistence.setEntryPoint(fixture.tid, task.entryPoint);
-	TaskOverrides replacement = task.overrides;
-	replacement.read_only = true;
-	expectModelRejection(WsMessage(type: "set_task_overrides", overrides: replacement));
-	assert(task.overrides.read_only.isNull);
-
-	app.commitTaskSelection(task, "worker", "start", "target", TaskOverrides.init);
-	fixture.base.socket.sent = null;
-	auto choosePool = WsMessage(type: "set_draft_selection", tid: fixture.tid,
-		correlation_id: "pool-only-entry", entry_point: "pool_only");
-	fixture.send(choosePool);
-	assertTaskWriteResult(fixture.base.socket.sent[$ - 1], choosePool);
-	assert(task.agentName == "pool" && task.taskType == "pool_only" && !task.agentBound);
-	assert(app.persistence.loadTasks()[0].agentName == "pool");
-
-	app.commitTaskSelection(task, "worker", "start", "pool", TaskOverrides(effort: Nullable!string("high")));
-	task.firstSubmissionAccepted = true;
-	task.status = TaskStatus.completed;
-	expectRejection(WsMessage(type: "set_task_type", task_type: "destination"), "task_type",
-		["Pool member 'target':", "missing_model"]);
+	return format("Task %s names pool pool. CyDo assigns one of its agents when the first message is sent. Pick a concrete agent to use agent-specific settings.", tid);
 }
 
-@("Browser draft creation rejects a pool with an invalid member model default")
+@("Pool drafts reject override writes and settings requests")
 unittest
 {
 	auto scratch = TestDir("a");
 	auto fixture = new AgentChangeFixture(scratch.path);
 	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto app = fixture.app;
 	configureTestPool(fixture, PoolStrategy.round_robin);
-	auto defs = buildPath(scratch.path, "task-types.yaml");
-	write(defs, q"EOS
-task_types:
-  worker:
-    agent: claude
-    model_class: "{{ missing_model() if agent == 'target' else 'large' }}"
-user_entry_points:
-  start:
-    task_type: worker
-    description: Start a worker
-    prompt_template: prompts/blank.md
-EOS");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
-		name => agentMembers(app.config, name));
-	app.taskTypeCatalog.reloadGlobal();
-
+	auto app = fixture.app;
+	auto tid = app.createTask("local", scratch.path, "pool");
 	auto before = app.persistence.loadTasks();
-	auto request = WsMessage(type: "create_task", workspace: "local", project_path: scratch.path,
-		entry_point: "start", agent_name: "pool", correlation_id: "pool-default");
+	auto request = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "pool-override",
+		overrides: TaskOverrides(effort: Nullable!string("high")));
 	fixture.base.socket.sent = null;
 	fixture.send(request);
-
-	assert(fixture.base.socket.sent.length == 1, toJson(fixture.base.socket.sent));
-	auto rejection = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
-	assert(rejection.type == "task_write_result" && rejection.tid == -1, fixture.base.socket.sent[0]);
-	assert(rejection.correlation_id == request.correlation_id);
-	assert(rejection.error_field == "model_class");
-	assert(rejection.error.canFind("Pool member 'target':") && rejection.error.canFind("missing_model"),
-		rejection.error);
-	assert(app.persistence.loadTasks() == before);
-}
-
-@("Entry and saved pool settings resolve one pool-name model class through every member")
-unittest
-{
-	import cydo.runtime.config : ModelSpecFields;
-	import std.algorithm : find;
-
-	auto scratch = TestDir("a");
-	auto fixture = new AgentChangeFixture(scratch.path);
-	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto app = fixture.app;
-	configureTestPool(fixture, PoolStrategy.round_robin);
-	app.runtimeState.registeredAgent("claude").setModelAliases([
-		"small": ModelSpec(ModelSpecFields("haiku", "low")),
-		"pool-preview": ModelSpec(ModelSpecFields("opus", "high")),
-	]);
-	auto defs = buildPath(scratch.path, "task-types.yaml");
-	write(defs, q"EOS
-task_types:
-  worker:
-    agent: pool
-    model_class: "{{ 'pool-preview' if agent == 'pool' else 'small' }}"
-user_entry_points:
-  start:
-    task_type: worker
-    description: Start a worker
-    prompt_template: prompts/blank.md
-EOS");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
-		name => agentMembers(app.config, name));
-	app.taskTypeCatalog.reloadGlobal();
-
-	auto task = fixture.task;
-	task.agentSessionId = null;
-	task.status = TaskStatus.pending;
-	task.agentName = "pool";
-	task.taskType = "worker";
-	task.entryPoint = "start";
-
-	foreach (agree; [false, true])
-	{
-		// Both members agree on small, independently of their pool-preview mappings.
-		fixture.target.setModelAliases([
-			"small": ModelSpec(ModelSpecFields("haiku", "low")),
-			"pool-preview": ModelSpec(agree ? ModelSpecFields("opus", "high") : ModelSpecFields("haiku", "low")),
-		]);
-		auto snapshot = jsonParse!TaskTypesListMessage(app.taskTypeSubscriptions.snapshot("local", null));
-		auto entry = snapshot.entry_points.find!(ep => ep.name == "start");
-		assert(entry.length > 0);
-		auto preview = entry[0].settings_defaults["pool"];
-
-		fixture.base.socket.sent = null;
-		fixture.send(WsMessage(type: "request_task_settings", tid: fixture.tid));
-		assert(fixture.base.socket.sent.length == 1);
-		auto settings = jsonParse!TaskSettingsMessage(fixture.base.socket.sent[0]);
-		assert(settings.agent_name == "pool");
-		foreach (defaults; [preview, settings.defaults])
-		{
-			assert(defaults.model_class == "pool-preview", toJson(defaults));
-			assert(defaults.model == (agree ? "opus" : ""), toJson(defaults));
-			assert(defaults.effort == (agree ? "high" : ""), toJson(defaults));
-		}
-	}
-}
-
-unittest // Pool model defaults and browser creation validate every member without advancing rotation.
-{
-	import cydo.runtime.config : ModelSpecFields;
-	import cydo.protocol : PoolStrategy;
-
-	auto scratch = TestDir("a");
-	auto fixture = new AgentChangeFixture(scratch.path);
-	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto app = fixture.app;
-	configureTestPool(fixture, PoolStrategy.round_robin);
-	app.runtimeState.registeredAgent("claude").setModelAliases([
-		"large": ModelSpec(ModelSpecFields("opus")),
-		"invalid-for-target": ModelSpec(ModelSpecFields("sonnet", "high")),
-	]);
-	fixture.target.setModelAliases([
-		"large": ModelSpec(ModelSpecFields("sonnet")),
-		"invalid-for-target": ModelSpec(ModelSpecFields("sonnet", "invalid-effort")),
-	]);
-	auto defs = buildPath(scratch.path, "task-types.yaml");
-	write(defs, q"EOS
-task_types:
-  worker: {}
-  pooled-child:
-    agent: pool
-user_entry_points:
-  start:
-    task_type: worker
-    description: Start a worker
-    prompt_template: prompts/blank.md
-EOS");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
-		name => agentMembers(app.config, name));
-	app.taskTypeCatalog.reloadGlobal();
-	auto snapshot = jsonParse!TaskTypesListMessage(app.taskTypeSubscriptions.snapshot("local", null));
-	import std.algorithm : find;
-	auto entry = snapshot.entry_points.find!(ep => ep.name == "start");
-	assert(entry.length > 0);
-	assert(entry[0].settings_defaults["pool"].model_class == "large");
-	assert(entry[0].settings_defaults["pool"].model.length == 0);
-
-	auto request = WsMessage(type: "create_task", workspace: "local", project_path: scratch.path,
-		entry_point: "start", agent_name: "pool", correlation_id: "pool-draft");
-	request.overrides.model_class = "invalid-for-target";
-	fixture.base.socket.sent = null;
-	fixture.send(request);
-	assert(app.persistence.loadTasks().length == 1);
 	assert(fixture.base.socket.sent.length == 1);
-	auto rejection = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
-	assert(rejection.correlation_id == request.correlation_id);
-	assert(rejection.error_field == "model_class");
-	assert(rejection.error.canFind("Pool member 'target': Invalid effort 'invalid-effort'"), rejection.error);
+	assertTaskWriteResult(fixture.base.socket.sent[0], request, poolDraftDiagnostic(tid));
+	assert(app.tasks[tid].overrides == TaskOverrides.init && app.persistence.loadTasks() == before);
 
-	fixture.task.agentSessionId = null;
-	fixture.task.status = TaskStatus.pending;
-	fixture.task.firstSubmissionAccepted = false;
-	{
-		TaskOverrides updatedOverrides = fixture.task.overrides;
-		updatedOverrides.model_class = "invalid-for-target";
-		fixture.task.overrides = updatedOverrides;
-	}
-	app.persistence.setOverrides(fixture.tid, toJson(fixture.task.overrides));
-	fixture.base.socket.sent = null;
-	auto agentChange = fixture.changeAgent("pool");
-	fixture.send(agentChange);
-	fixture.assertRejected(agentChange, ["Pool member 'target'", "Invalid effort 'invalid-effort'"], "model_class");
-
-	// Validate the real workflow request against this App's config before launch.
-	import std.conv : to;
-	auto workflow = makeTestWorkflowToolsBackend(WorkflowToolsHost(
-		validateNewTaskPoolModel: &app.taskSettings.validateNewTaskPoolModel,
-		getTask: (int tid) => tid in app.tasks,
-		taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
-		resolveTaskAgent: (DjinjaTemplate template_, string parent, string workspace) =>
-			resolveAgent(template_, parent, workspace),
-		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) =>
-			resolveTaskAgentPolicy(app.config, type, workspace).typeAgent(agent, check),
-	));
-	auto child = workflow.handleCreateTask(fixture.tid.to!string, null, 0,
-		"Pooled child", "pooled-child", "Run the child");
-	assert(child.prepare !is null && !child.error.isError);
-
-	request.overrides.model_class = "large";
-	fixture.send(request);
-	auto rows = app.persistence.loadTasks();
-	assert(rows.length == 2 && rows[1].agentName == "pool");
-	auto tid = rows[1].tid;
-	assert(app.driverForTask(tid) == "claude");
-	auto catalog = app.runtimeState.snapshotAgentEntries();
-	auto poolCatalog = catalog.find!(agent => agent.name == "pool");
-	assert(poolCatalog.length && poolCatalog[0].driver == "claude");
-	assert(poolCatalog[0].pool_members == ["claude", "target"]);
-	assert(poolCatalog[0].pool_strategy.get == PoolStrategy.round_robin);
-	foreach (member; poolCatalog[0].pool_members)
-	{
-		auto runnable = catalog.find!(agent => agent.name == member);
-		assert(runnable.length);
-		assert(runnable[0].pool_members.length == 0);
-		assert(runnable[0].pool_strategy.isNull);
-	}
 	fixture.base.socket.sent = null;
 	fixture.send(WsMessage(type: "request_task_settings", tid: tid));
 	assert(fixture.base.socket.sent.length == 1);
-	auto settings = jsonParse!TaskSettingsMessage(fixture.base.socket.sent[0]);
-	assert(settings.agent_name == "pool" && settings.defaults.model.length == 0);
-	app.bindTaskAgent(tid);
-	assert(app.persistence.loadTasks()[1].agentName == "claude");
-	assert(fixture.base.socket.sent.length == 2);
-	auto allocated = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[1]).task;
-	assert(allocated.tid == tid && allocated.agent_name == "claude");
+	assert(jsonParse!ErrorMessage(fixture.base.socket.sent[0]).message == poolDraftDiagnostic(tid));
+}
+
+@("Pool draft prompt requests return diagnostics for both previews")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	auto tid = fixture.app.createTask("local", scratch.path, "pool");
+	fixture.base.socket.sent = null;
+	fixture.send(WsMessage(type: "request_task_prompts", tid: tid, content: JSONFragment(toJson("hello"))));
+	assert(fixture.base.socket.sent.length == 1);
+	auto reply = jsonParse!TaskPromptsMessage(fixture.base.socket.sent[0]);
+	assert(reply.tid == tid);
+	foreach (preview; [reply.system_prompt, reply.first_message])
+		assert(preview.outcome == TaskPromptOutcome.diagnostic && preview.message == poolDraftDiagnostic(tid));
+}
+
+@("Pool draft creation defers model resolution and rejects explicit overrides")
+unittest
+{
+	import std.algorithm : find;
+
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	auto defs = buildPath(scratch.path, "task-types.yaml");
+	write(defs, q"EOS
+task_types:
+  worker:
+    agent: pool
+    model_class: "{{ missing_model() if agent == 'claude' else 'large' }}"
+user_entry_points:
+  start:
+    task_type: worker
+    description: Start a worker
+    prompt_template: prompts/blank.md
+EOS");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
+		name => agentMembers(app.config, name));
+	app.taskTypeCatalog.reloadGlobal();
+
+	auto snapshot = jsonParse!TaskTypesListMessage(app.taskTypeSubscriptions.snapshot("local", null));
+	auto entries = snapshot.entry_points.find!(ep => ep.name == "start");
+	assert(entries.length);
+	auto entry = entries[0];
+	assert("pool" !in entry.settings_defaults && "pool" !in entry.model_classes);
+	assert("target" in entry.settings_defaults && entry.model_classes["target"] == "large");
+
+	auto before = app.persistence.loadTasks();
+	auto request = WsMessage(type: "create_task", workspace: "local", project_path: scratch.path,
+		entry_point: "start", agent_name: "pool", correlation_id: "pool-draft");
+	request.overrides.effort = "high";
+	fixture.base.socket.sent = null;
+	fixture.send(request);
+	assert(fixture.base.socket.sent.length == 1);
+	auto rejection = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
+	assert(rejection.type == "task_write_result" && rejection.tid == -1);
+	assert(rejection.correlation_id == request.correlation_id);
+	assert(rejection.error.canFind("names pool pool") && rejection.error.canFind("first message"), rejection.error);
+	assert(app.persistence.loadTasks() == before);
+
+	request.overrides = TaskOverrides.init;
+	fixture.send(request);
+	auto rows = app.persistence.loadTasks();
+	assert(rows.length == before.length + 1 && rows[$ - 1].agentName == "pool");
+	auto browserTid = rows[$ - 1].tid;
+	auto toolTid = app.taskCreation.createUserTask(UserTaskSpec("local", scratch.path, "start", "Worker"));
+	assert(app.persistence.loadTasks()[$ - 1].agentName == "pool" && app.tasks[toolTid].agentName == "pool");
+
+	app.bindTaskAgent(browserTid);
+	auto task = browserTid in app.tasks;
+	assert(task.agentName == "claude");
+	auto type = app.taskTypeCatalog.getTaskTypesForProject(scratch.path).byName("worker");
+	auto failure = collectException(app.taskSessionRunner.prepareTaskSessionLaunch(browserTid,
+		app.taskAgent(task).require(), type));
+	assert(failure !is null && failure.msg.canFind("missing_model"));
 	drainNextTicks();
 }
 
@@ -1637,6 +1426,79 @@ unittest
 	assert(app.runtimeState.poolAllocator.allocate("pool", null, 0) == "test");
 }
 
+@("Singleton creation reaches submission before resolving the selected member's model")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	configurePoolSubmission(fixture, scratch.path, PoolSpec(["developer-prompt", "test"], PoolStrategy.round_robin));
+	auto app = fixture.app;
+	app.tasks[fixture.tid].projectPath = scratch.path;
+	auto definitions = buildPath(scratch.path, "singleton-types.yaml");
+	write(definitions, q"EOS
+task_types:
+  test:
+    agent: pool
+    model_class: "{{ missing_model() }}"
+singletons:
+  service:
+    task_type: test
+    prompt_template: prompts/blank.md
+    title: Service
+    description: Test service
+    offered_to: interactive
+EOS");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), definitions,
+		name => agentMembers(app.config, name));
+	app.taskTypeCatalog.reloadGlobal();
+	auto runner = new GatedSubmissionRunner(app, fixture.session, true);
+	app.taskSessionRunner = runner;
+
+	int started;
+	Exception failure;
+	app.taskCreation.singletonForTask(fixture.tid, "service")
+		.then((int tid) { started = tid; }, (Exception e) { failure = e; }).ignoreResult();
+	drainNextTicks();
+	assert(failure is null, failure is null ? "" : failure.msg);
+	assert(fixture.session.sendCalls == 1);
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+
+	assert(started > fixture.tid);
+	auto row = app.persistence.loadTasks()[$ - 1];
+	assert(row.tid == started && row.entryPoint == "service" && row.agentName == "developer-prompt");
+}
+
+@("A pool draft returns text and images when its selected session refuses images")
+unittest
+{
+	import cydo.agent.session : unsupportedImageInput;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	configurePoolSubmission(fixture, scratch.path, PoolSpec(["developer-prompt", "test"], PoolStrategy.round_robin));
+	auto app = fixture.app;
+	auto task = fixture.tid in app.tasks;
+	fixture.session.acceptsImages = false;
+	assert(app.taskSessionRunner.imageInputRefusal(*task, null) is null);
+
+	enum prompt = "Look at this image";
+	auto image = fixture.uploadTestDraftPng(task.tid, "00000000-0000-4000-8000-000000000201");
+	auto seal = testSealDraft(app, task.tid, prompt,
+		"00000000-0000-4000-8000-000000000089", [image.id]);
+	app.handleWsMessage(fixture.socket.client, toJson(seal));
+	drainNextTicks();
+
+	auto returns = testOutboxReturns(fixture.socket.sent);
+	assert(returns.length == 1 && returns[0].reason == unsupportedImageInput);
+	assert(task.agentName == "developer-prompt" && fixture.session.sendCalls == 0);
+	assert(task.draft == prompt && task.draftImages == [image] && task.outbox.length == 0);
+	assert(app.persistence.loadTasks()[0].draft == prompt);
+	assert(!app.persistence.loadDraftImage(task.tid, image.id).isNull);
+}
+
 @("A score formula failure returns the sealed message and keeps the pool draft")
 unittest
 {
@@ -1692,27 +1554,15 @@ unittest
 	drainNextTicks();
 }
 
-@("A pool draft uses the first member for settings and description, and requires allocation to run")
+@("Usage attribution requires a concrete agent that supports usage")
 unittest
 {
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-
 	auto scratch = TestDir("a");
 	auto fixture = new AgentChangeFixture(scratch.path);
-	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	configureTestPool(fixture, PoolStrategy.round_robin);
 	fixture.task.agentName = "pool";
 	fixture.task.agentSessionId = null;
-	fixture.app.runtimeState.testConfig.agents["claude"].permissions.policy = SetInfo!string("deny");
-	fixture.app.runtimeState.testConfig.agents["target"].permissions.policy = SetInfo!string("allow");
-
-	auto selected = fixture.app.taskAgent(fixture.task);
-	assert(selected.name.state == TaskAgentState.unallocatedPool && selected.name.configured == "claude");
-	auto caps = fixture.app.currentTaskCapabilities(*fixture.task);
-	assert(caps.send && caps.draft && caps.configure && caps.manage);
-	assert(fixture.app.permissionSettings(fixture.task).policy == "deny");
-	assert(fixture.app.driverForTask(fixture.tid) == "claude");
 	auto app = fixture.app;
 	auto usageRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		taskTypeCatalog: app.taskTypeCatalog,
@@ -1739,8 +1589,24 @@ unittest
 		fixture.task.agentName = name;
 		assert(usageRunner.usageAgentForTask(fixture.tid) is null);
 	}
-	fixture.task.agentName = "pool";
-	assertThrown!AssertError(fixture.app.agentForTask(fixture.tid));
+}
+
+@("Live-file lookup reports an unallocated pool as unavailable")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	auto app = fixture.app;
+	auto tid = app.createTask("local", scratch.path, "pool");
+	auto path = buildPath(scratch.path, "file.md");
+	write(path, "File contents");
+	Nullable!SandboxReadResult result;
+	app.lookupLiveFile(tid, path, (SandboxReadResult value) { result = value; });
+	drainNextTicks();
+	assert(!result.isNull && result.get.status == SandboxReadStatus.unavailable);
+	assert(app.tasks[tid].agentName == "pool" && app.persistence.loadTasks()[$ - 1].agentName == "pool");
 }
 
 @("A task with native history or a running launch cannot use a pool under its stored name")
@@ -1761,7 +1627,7 @@ unittest
 	assertUnavailableTaskAgent(fixture, TaskAgentState.boundPool, boundTestPoolReason);
 }
 
-@("A failed workflow child can replace a removed pool only with a concrete agent")
+@("A failed workflow child can replace an unallocated pool only with a concrete agent")
 unittest
 {
 	auto scratch = TestDir("a");
@@ -1775,7 +1641,7 @@ unittest
 	fixture.task.status = TaskStatus.failed;
 	fixture.app.runtimeState.testConfig.agents.pools["other-pool"] =
 		fixture.app.runtimeState.testConfig.agents.pools["pool"];
-	fixture.app.runtimeState.testConfig.agents.pools.remove("pool");
+	assert(fixture.app.taskAgent(fixture.task).name.state == TaskAgentState.unallocatedPool);
 
 	auto poolRequest = fixture.changeAgent("other-pool");
 	fixture.base.socket.sent = null;
@@ -1785,12 +1651,17 @@ unittest
 		"Pick a concrete agent; a pool assigns an agent when a draft's first message is sent.");
 	assert(fixture.task.agentName == "pool" && fixture.app.persistence.loadTasks()[0].agentName == "pool");
 
-	auto request = fixture.changeAgent("target");
+	auto app = fixture.app;
+	app.runtimeState.testConfig.agents["codex"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.codex, true));
+	app.runtimeState.testAgentsByName["codex"] = new CodexAgent;
+	assert(app.runtimeState.tryAgentByName("claude").driver == AgentDriver.claude);
+	auto request = fixture.changeAgent("codex");
 	fixture.base.socket.sent = null;
 	fixture.send(request);
 	assertTaskWriteResult(fixture.base.socket.sent[$ - 1], request);
-	assert(fixture.task.agentName == "target" && !fixture.task.agentBound);
-	assert(fixture.app.persistence.loadTasks()[0].agentName == "target");
+	assert(fixture.task.agentName == "codex" && !fixture.task.agentBound);
+	assert(fixture.app.persistence.loadTasks()[0].agentName == "codex");
+	assert(app.taskAgent(fixture.task).require().driver == AgentDriver.codex);
 }
 
 @("A removed concrete agent is unavailable to both settings and execution")

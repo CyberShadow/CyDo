@@ -495,7 +495,7 @@ private EntryPointEntry[] buildEntryPointEntries(
 				entry.agent_error = e.msg;
 				agentErrors ~= e.msg;
 			}
-			foreach (agent; config.agents.keys ~ config.agents.pools.keys)
+			foreach (agent; config.agents.keys)
 			{
 				try
 				{

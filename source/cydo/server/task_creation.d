@@ -9,7 +9,7 @@ import ae.sys.data : Data;
 import cydo.foundation.json : jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
-import cydo.agent.resolver : isPoolName, isSelectableAgentName, resolveTaskAgentPolicy;
+import cydo.agent.resolver : isSelectableAgentName, resolveTaskAgentPolicy;
 import cydo.agent.session : SubmissionOutcome;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.task_types.definition : SingletonDef, TaskTypeDef, UserEntryPointDef, byName;
@@ -147,7 +147,7 @@ final class TaskCreation
 				else
 					agentName = policy.entryDefault(config, ep.name);
 				errorField = null;
-				if (json.overrides != TaskOverrides.init || isPoolName(config, agentName))
+				if (json.overrides != TaskOverrides.init)
 				{
 					enum validationOnlyTid = 1;
 					auto proposed = TaskData(validationOnlyTid, json.workspace, projectPath);
@@ -208,7 +208,6 @@ final class TaskCreation
 		auto type = host.taskTypesForProject(spec.projectPath).byName(ep.resolvedType);
 		assert(type !is null);
 		auto agent = resolveTaskAgentPolicy(config, type, spec.workspace).entryDefault(config, ep.name);
-		host.taskSettings.validateNewTaskPoolModel(spec.workspace, agent, *type);
 		auto tid = createEntryPointTask(spec.workspace, spec.projectPath, agent, ep, spec.draft, "create-task-seed");
 		auto task = host.getTask(tid);
 		task.title = spec.title;
@@ -261,7 +260,6 @@ final class TaskCreation
 		try
 		{
 			agentName = resolveTaskAgentPolicy(config, typeDef, workspace).entryDefault(config, ep.name);
-			host.taskSettings.validateNewTaskPoolModel(workspace, agentName, *typeDef);
 			prompt = host.taskPrompts.readPromptFile("prompts/singleton_started_by_request.md", projectPath, null);
 		}
 		catch (Exception e)

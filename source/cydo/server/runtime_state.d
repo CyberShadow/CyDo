@@ -405,24 +405,7 @@ final class RuntimeState
 	ModelSpec describeModelClass(string agentName, Agent view, string modelClass)
 	{
 		enforce(view !is null, "Unknown configured agent: " ~ agentName);
-		if (!isPoolName(config, agentName))
-			return view.resolveModelSpec(modelClass);
-
-		ModelSpec agreed;
-		try
-		{
-			foreach (index, member; agentMembers(config, agentName))
-			{
-				auto spec = tryAgentByName(member).resolveModelSpec(modelClass);
-				if (index == 0)
-					agreed = spec;
-				else if (agreed != spec)
-					return ModelSpec.init;
-			}
-		}
-		catch (Exception)
-			return ModelSpec.init;
-		return agreed;
+		return view.resolveModelSpec(modelClass);
 	}
 
 	AgentInfoEntry[] snapshotAgentEntries()
@@ -513,27 +496,16 @@ final class RuntimeState
 				availability = member.availability;
 				reason = member.name ~ ": " ~ member.unavailable_reason;
 			}
-			auto agent = tryAgentByName(members[0]);
-			string[] classes = ["small", "medium", "large"];
-			foreach (member; members)
-				classes ~= config.agents[member].model_aliases.keys;
-			ModelChoice[] models;
-			foreach (modelClass; classes.sort.uniq)
-			{
-				auto spec = describeModelClass(name, agent, modelClass);
-				models ~= ModelChoice(modelClass, spec.model is null ? "" : spec.model,
-					spec.effort is null ? "" : spec.effort);
-			}
 			entries ~= AgentInfoEntry(
 				name,
-				agent.driver.to!string,
+				"",
 				pool.display_name.length ? pool.display_name : name,
 				availability,
 				reason,
-				driverSupportsEffort(agent.driver),
-				agent.supportsLiveModelChange,
-				agent.supportsSteering,
-				models,
+				false,
+				false,
+				false,
+				[],
 				members,
 				Nullable!PoolStrategy(pool.pool.strategy),
 				pool.hidden,
@@ -621,6 +593,10 @@ unittest
 	assert(missing.availability == AgentAvailability.not_installed);
 	auto pool = entries.find!(entry => entry.name == "rotation").front;
 	assert(pool.availability == AgentAvailability.unavailable);
+	assert(pool.driver == "" && pool.models.length == 0);
+	assert(!pool.supports_effort && !pool.supports_live_model_change && !pool.supports_steering);
+	assert(pool.pool_members == ["blocked", "claude"]);
+	assert(pool.pool_strategy.get == PoolStrategy.round_robin);
 	assert(pool.unavailable_reason == "blocked: " ~ reason);
 }
 

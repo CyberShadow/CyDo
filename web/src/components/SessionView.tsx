@@ -355,6 +355,9 @@ function SessionViewInner({
 
   const { items: pendingOutbox } = usePendingOutbox(tid);
   const canConfigure = task.canConfigure;
+  const agentBound = task.agentBound;
+  const agentIsPool = Boolean(settingsAgent?.pool_members.length);
+  const unallocatedPool = agentIsPool && !agentBound;
   const [settingsOpen, setSettingsOpen] = useState(initiallyOpenSettings);
   const orphan =
     canConfigure && requestTaskSettings !== undefined && !settingsAgent;
@@ -364,6 +367,7 @@ function SessionViewInner({
       isActive &&
       canConfigure &&
       settingsAgent &&
+      !unallocatedPool &&
       task.tid !== null
     )
       requestTaskSettings?.(task.tid);
@@ -373,6 +377,7 @@ function SessionViewInner({
     canConfigure,
     requestTaskSettings,
     settingsAgent,
+    unallocatedPool,
     settings?.catalogRevision,
     task.tid,
     task.overrides,
@@ -519,9 +524,7 @@ function SessionViewInner({
     [tid, baseDir, agentCwd, openLinkedFile],
   );
 
-  const agentBound = task.agentBound;
   const allowPool = canSelectTaskPool(task);
-  const agentIsPool = Boolean(settingsAgent?.pool_members.length);
   const boundPoolName = agentIsPool && agentBound;
   const recoverAgent = canReplaceUnavailableAgent(settingsAgent, agentBound);
   const agentPolicyReady = agentPickerReady(
@@ -554,6 +557,7 @@ function SessionViewInner({
   const showSettings =
     canConfigure &&
     task.canEditOverrides &&
+    !unallocatedPool &&
     settingsAgent &&
     settings &&
     onExistingOverridesChange;
@@ -2040,9 +2044,17 @@ export function DraftSessionView({
   const settingsAgent = agents.find(
     ({ name }) => name === settingsSelection.agent,
   );
-  const settingsDefaults = entryPoints.find(
-    ({ name }) => name === settingsSelection.entryPoint,
-  )?.settings_defaults?.[settingsSelection.agent ?? ""];
+  const settingsPool = agentIsPool
+    ? agent
+    : settingsAgent?.pool_members.length
+      ? settingsAgent
+      : undefined;
+  const agentSettingsPending =
+    draftView.agentResolving || settingsSelection.agent !== agentName;
+  const settingsDefaults = settingsPool
+    ? undefined
+    : entryPoints.find(({ name }) => name === settingsSelection.entryPoint)
+        ?.settings_defaults?.[settingsSelection.agent ?? ""];
   const entryWriteError = settings?.errors.find(
     ({ field }) => field === "entry_point",
   );
@@ -2057,9 +2069,17 @@ export function DraftSessionView({
   const requestPrompts = useRef(settings?.requestPrompts);
   requestPrompts.current = settings?.requestPrompts;
   useEffect(() => {
-    if (settingsOpen && settings?.remoteTid != null) requestPrompts.current?.();
+    if (
+      settingsOpen &&
+      settings?.remoteTid != null &&
+      !settingsPool &&
+      !agentSettingsPending
+    )
+      requestPrompts.current?.();
   }, [
     settingsOpen,
+    settingsPool,
+    agentSettingsPending,
     settings?.remoteTid,
     settingsDefaults,
     draftView.text,
@@ -2095,12 +2115,19 @@ export function DraftSessionView({
           mode="draft"
           alive={false}
           defaults={settingsDefaults}
+          defaultsLoadingReason={
+            settingsPool
+              ? `Pool ${settingsPool.name} assigns an agent when this draft is sent. Pick an agent to change its settings.`
+              : undefined
+          }
           agent={settingsAgent}
           title={settings.title}
           createdByTid={createdByTid}
           overrides={settings.overrides}
           awaitingDraft={settings.remoteTid === null}
-          prompts={settings.prompts}
+          prompts={
+            settingsPool || agentSettingsPending ? undefined : settings.prompts
+          }
           errors={settings.errors.filter(
             (error) => error !== entryWriteError && error !== agentWriteError,
           )}
@@ -2122,6 +2149,8 @@ export function DraftSessionView({
       settingsOpen,
       settings,
       settingsDefaults,
+      settingsPool,
+      agentSettingsPending,
       settingsAgent,
       createdByTid,
       entryWriteError,
@@ -2178,6 +2207,7 @@ export function DraftSessionView({
           <SessionConfig
             entryPoints={entryPoints}
             selected={draftView.entryPoint}
+            selectedAgentIsPool={agentIsPool}
             selectedAgent={agentName}
             onEntryPointChange={changeEntryPoint}
             disabled={configurationDisabled || draftView.usesStoppedSelection}

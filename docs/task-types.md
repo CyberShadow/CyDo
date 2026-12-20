@@ -125,10 +125,7 @@ different wording for different model families.
 `agent:` can name a configured agent or pool. A task that requests a pool
 gets a concrete member when its first message is sent, or when it is created
 as a sub-task or successor. When a running parent creates a child, `parent_agent_type` is the parent's concrete agent name.
-Before allocation, settings evaluate `model_class` with the pool name as
-`agent`. CyDo maps that class through each member's model aliases and displays
-the resolved model and effort when all members agree. Write validation evaluates
-the expression for each member. At launch, `agent` is the allocated member.
+A draft that names a pool has no model, effort or sandbox settings. Pick a concrete agent to set them. CyDo evaluates `model_class` with the assigned agent.
 
 A pool can use a built-in driver name such as `claude`, replacing the
 synthesized agent. To use that account in the pool for new tasks, configure it

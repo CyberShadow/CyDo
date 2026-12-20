@@ -8,7 +8,7 @@ import std.format : format;
 import std.stdio : stderr, write, writefln, writeln;
 import std.string : lineSplitter, strip;
 
-import cydo.agent.resolver : agentMembers, effectiveDefaultAgentName, resolveConfiguredAgent, resolveTaskAgentPolicy, viewAgentName;
+import cydo.agent.resolver : agentMembers, effectiveDefaultAgentName, resolveConfiguredAgent, resolveTaskAgentPolicy;
 import cydo.cli.open_matching : pathIsUnderRoot;
 import cydo.domain.task_types.definition : waitUntilAllowed;
 import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, TaskTypeConfig, TaskTypeDef,
@@ -63,7 +63,7 @@ private string renderDumpContextToolsSection(
 			agentName = effectiveDefaultAgentName(runtimeConfig, workspaceName);
 		policyAgent.requireAllowed(agentName);
 	}
-	auto member = viewAgentName(runtimeConfig, agentName);
+	auto member = agentMembers(runtimeConfig, agentName)[0];
 	if (member != agentName)
 		rendered ~= format("Pool '%s' rendered using member '%s'.\n\n", agentName, member);
 	auto agent = resolveConfiguredAgent(runtimeConfig, member);

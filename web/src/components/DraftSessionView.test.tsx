@@ -704,6 +704,81 @@ describe("DraftSessionView draft availability", () => {
     expect(view.onTitleChange).toHaveBeenCalledWith("Preset title");
   });
 
+  const mountPoolDraft = (pending = false) => {
+    const view = settingsDraft();
+    mount(
+      {
+        ...view,
+        agent: "rotation",
+        selectionLocked: pending,
+        serverSettings: {
+          ...view.serverSettings,
+          agent: pending ? "codex" : "rotation",
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      ["rotation", "codex"],
+      undefined,
+      false,
+      "rotation",
+      [
+        ...agents,
+        agentInfoEntry({
+          name: "rotation",
+          driver: "",
+          availability: "available",
+          pool_members: ["codex", "codex-alternate"],
+          pool_strategy: "round_robin",
+        }),
+      ],
+    );
+    return view;
+  };
+
+  it.each([false, true])(
+    "hides pool settings and skips prompt previews (pending: %s)",
+    async (pending) => {
+      const { requestPrompts } = mountPoolDraft(pending);
+      await toggleDetails();
+
+      const settings = form()!;
+      expect(settings.textContent).toContain(
+        "Pool rotation assigns an agent when this draft is sent. Pick an agent to change its settings.",
+      );
+      const fields = [
+        ...settings.querySelectorAll("input, select, button, textarea"),
+      ];
+      const title = [...settings.querySelectorAll("label")].find(
+        (label) => label.textContent.trim() === "Title",
+      )?.control;
+      expect(title).toMatchObject({ disabled: false });
+      expect(fields).toEqual([title]);
+
+      const { agentPicker, taskTypeButtons, textarea } = controls();
+      expect(agentPicker).toMatchObject({ value: "rotation" });
+      if (!pending) expect(agentPicker).toMatchObject({ disabled: false });
+      expect(taskTypeButtons).toHaveLength(2);
+      expect(
+        taskTypeButtons.every((button) => button.disabled === pending),
+      ).toBe(true);
+      expect(textarea.disabled).toBe(false);
+      expect(requestPrompts).not.toHaveBeenCalled();
+    },
+  );
+
+  it("omits model-class badges while a pool is selected", () => {
+    mountPoolDraft();
+    const { taskTypeButtons } = controls();
+    expect(taskTypeButtons).toHaveLength(2);
+    for (const button of taskTypeButtons) {
+      expect(button.textContent).not.toContain("general");
+    }
+  });
+
   it.each([undefined, 12])(
     "shows the draft creator only in task details when supplied (%j)",
     async (creator) => {
@@ -1141,6 +1216,35 @@ describe("DraftSessionView draft availability", () => {
       );
       expect(document.activeElement).toBe(control);
     }
+  });
+
+  it("does not request prompts when typing during an unresolved entry-point change", async () => {
+    const view = settingsDraft();
+    mount(view);
+    await toggleDetails();
+    expect(view.requestPrompts).toHaveBeenCalledTimes(1);
+
+    const pending = {
+      ...view,
+      entryPoint: "agentic",
+      agent: "",
+      agentResolving: true,
+      selectionLocked: true,
+    };
+    mount(pending);
+    await act(() => {
+      const { textarea } = controls();
+      textarea.value = "Typed while the entry-point write was pending";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(view.onTextChange).toHaveBeenCalledExactlyOnceWith(
+      "Typed while the entry-point write was pending",
+    );
+    mount({
+      ...pending,
+      text: "Typed while the entry-point write was pending",
+    });
+    expect(view.requestPrompts).toHaveBeenCalledTimes(1);
   });
 
   it("refreshes preview when server settings change with the local edit held constant", async () => {

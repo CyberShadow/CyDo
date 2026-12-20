@@ -1854,6 +1854,7 @@ describe("per-task settings", () => {
   function catalog(
     draft: ReturnType<typeof settingsTrace>,
     defaultAgent = "agent",
+    otherDefaultAgent = "copilot",
   ) {
     return draft.dispatch({
       type: "project-catalog",
@@ -1866,8 +1867,8 @@ describe("per-task settings", () => {
         },
         {
           name: "other",
-          default_agent: "copilot",
-          allowed_agents: ["copilot", "alternate"],
+          default_agent: otherDefaultAgent,
+          allowed_agents: [otherDefaultAgent, "alternate"],
         },
       ].map((entry) => ({
         ...entry,
@@ -2502,7 +2503,7 @@ describe("per-task settings", () => {
     });
   });
 
-  function pendingPoolSelection() {
+  function draftWithPool() {
     const draft = settingsTrace();
     draft.dispatch({
       type: "agents-list",
@@ -2535,11 +2536,69 @@ describe("per-task settings", () => {
         }),
       ],
     });
+    return draft;
+  }
+
+  function pendingPoolSelection() {
+    const draft = draftWithPool();
     const [pick] = writes(selectAgent(draft, id, "pool"));
     expect(pick).toMatchObject({ type: "write-selection", agent: "pool" });
     expect(draft.form()).toMatchObject({ kind: "editing", agent: "pool" });
     return { draft, writeId: pick!.id };
   }
+
+  it("ignores an override edit while a pool selection is pending", () => {
+    const { draft, writeId } = pendingPoolSelection();
+
+    expect(writes(draft.overrides(model))).toEqual([]);
+    expect(draft.form()).toMatchObject({ agent: "pool", overrides: {} });
+    expect(writes(draft.observe({ agent: "pool", overrides: {} }))).toEqual([]);
+    expect(writes(draft.result(writeId))).toEqual([]);
+    expect(writes(draft.overrides(model))).toEqual([]);
+    expect(draft.form()).toMatchObject({ agent: "pool", overrides: {} });
+  });
+
+  it("drops queued overrides when an entry-point change selects a pool", () => {
+    const draft = draftWithPool();
+    catalog(draft, "agent", "pool");
+
+    const [write] = writes(draft.pick("other"));
+    expect(writes(draft.overrides(model))).toEqual([]);
+    expect(draft.form()).toMatchObject({ overrides: model });
+    expect(
+      writes(
+        draft.observe({ entryPoint: "other", agent: "pool", overrides: {} }),
+      ),
+    ).toEqual([]);
+    expect(writes(draft.result(write!.id))).toEqual([]);
+    expect(draft.form()).toMatchObject({ agent: "pool", overrides: {} });
+  });
+
+  it("clears a rejected override when an entry-point change selects a pool", () => {
+    const draft = draftWithPool();
+    catalog(draft, "agent", "pool");
+    const [rejected] = writes(
+      draft.overrides({ prompt_template: "{{ read_only }}" }),
+    );
+    draft.result(rejected!.id, "Unknown variable", "prompt_template");
+    expect(editorSettingsView(draft.editor()).errors).toEqual([
+      { field: "prompt_template", message: "Unknown variable" },
+    ]);
+
+    const [toPool] = writes(draft.pick("other"));
+    draft.observe({ entryPoint: "other", agent: "pool", overrides: {} });
+    expect(editorSettingsView(draft.editor()).errors).toEqual([]);
+    expect(draft.form()).toMatchObject({ overrides: {} });
+    expect(writes(draft.result(toPool!.id))).toEqual([]);
+
+    const [toConcrete] = writes(draft.pick("entry"));
+    draft.observe({ entryPoint: "entry", agent: "agent", overrides: {} });
+    expect(writes(draft.result(toConcrete!.id))).toEqual([]);
+    expect(editorSettingsView(draft.editor()).errors).toEqual([]);
+    expect(writes(draft.overrides(model))).toEqual([
+      expect.objectContaining({ type: "write-selection", overrides: model }),
+    ]);
+  });
 
   const poolMemberTimings = ["before", "after"] as const;
 

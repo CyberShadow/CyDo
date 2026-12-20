@@ -97,14 +97,15 @@ struct EntryPointEntry
 	string default_agent;
 	string[] allowed_agents;
 	@JSONOptional string agent_error;
-	@WireSemantics(`rendered for the effective default agent`)
+	@WireSemantics(`rendered for the effective default agent, or empty when the default is a pool`)
 	string model_class;
-	@WireSemantics(`Rendered model classes keyed by configured agent or pool name. allowed_agents determines eligibility.`)
+	@WireSemantics(`Rendered model classes keyed by concrete agent name only. allowed_agents determines eligibility.`)
 	@JSONOptional string[string] model_classes;
 	@WireSemantics(`from task type`)
 	bool read_only;
 	@WireSemantics(`from task type`)
 	@JSONOptional string icon;
+	@WireSemantics("Settings defaults keyed by concrete agent name only.")
 	@JSONOptional TaskSettingsDefaults[string] settings_defaults;
 }
 
@@ -1706,7 +1707,7 @@ enum WsRequestType : string
 	set_entry_point = "set_entry_point",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
-	@WireSemantics("A pool may be selected only on an unstarted draft. An accepted task requires a concrete agent even when it has no native session history.")
+	@WireSemantics("A pool may be selected only on an unstarted draft. An accepted task may only select a concrete agent. A history-free task whose agent is missing or is an unallocated pool may select a concrete agent of any driver.")
 	set_agent_name = "set_agent_name",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
@@ -2187,6 +2188,7 @@ struct TaskListEntry
 	string entry_point;
 	@WireSemantics("The stored agent name. A draft can name a pool until its first message binds a member. A sub-task or successor binds its member before framing its first prompt.")
 	string agent_name;
+	@WireSemantics("Null while the task names a pool.")
 	Nullable!string driver;
 	Nullable!string runtime_driver;
 	Nullable!string usage_agent;
@@ -2250,16 +2252,19 @@ struct AgentInfoEntry
 {
 	@WireSemantics(`user-chosen agent name (or driver name when no agents{} block)`)
 	string name;
-	@WireSemantics(`"claude", "codex", "copilot", "pi", "agy", or "opencode".`)
+	@WireSemantics(`"claude", "codex", "copilot", "pi", "agy", or "opencode", or empty for a pool.`)
 	string driver;
 	@WireSemantics("The configured display name, the driver display name for an individual agent, or the pool name for a pool.")
 	string display_name;
 	AgentAvailability availability;
 	@JSONOptional string unavailable_reason;
+	@WireSemantics("False for a pool. The selected agent’s value applies once a task is bound.")
 	bool supports_effort;
+	@WireSemantics("False for a pool. The selected agent’s value applies once a task is bound.")
 	bool supports_live_model_change;
-	@WireSemantics("Whether this agent or pool supports steering an active turn.")
+	@WireSemantics("False for a pool. The selected agent’s value applies once a task is bound.")
 	bool supports_steering;
+	@WireSemantics("Empty for a pool. The selected agent’s models apply once a task is bound.")
 	ModelChoice[] models;
 	string[] pool_members;
 	@JSONOptional Nullable!PoolStrategy pool_strategy;

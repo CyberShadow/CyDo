@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "../../web/src/headless/locator";
@@ -217,7 +216,12 @@ harnessTest(
     assert.ok("type" in snapshot && snapshot.type === "task_updated");
     assert.equal(snapshot.task.agent_name, "rr");
     assert.equal(snapshot.task.agent_bound, false);
-    assert.equal(snapshot.task.driver, agentType);
+    assert.equal(snapshot.task.driver, null);
+    const types = await client.requestTaskTypes("local", workspace);
+    assert.ok("type" in types && types.type === "project_task_types_list");
+    const entry = types.entry_points.find(({ name }) => name === "agentic");
+    assert.ok(entry?.settings_defaults);
+    assert.equal(Object.hasOwn(entry.settings_defaults, "rr"), false);
     assert.equal(snapshot.task.usage_agent, null);
     await restart(client, backend);
     assert.equal(client.tasks.get(tid)?.agentName, "rr");
@@ -381,52 +385,6 @@ harnessTest(
     await runPooled(client, "rr", "a");
     await sendTurn(client, pending);
     assert.equal(client.tasks.get(pending)?.agentName, "a");
-  },
-);
-
-harnessTest(
-  "a pool draft serves pre-session file and Git reads through its first member",
-  { cydoConfig: poolConfig() },
-  async ({ client, agentType, backend }) => {
-    setupProfiles(agentType, backend);
-    const path = join(workspace, "pool-read.md");
-    const text = "pre-session read marker";
-    writeFileSync(path, text);
-    const git = (...args: string[]) =>
-      execFileSync("git", ["-C", workspace, ...args], {
-        encoding: "utf8",
-      }).trim();
-    git("init", "-q");
-    git("add", "pool-read.md");
-    git(
-      "-c",
-      "user.name=Pool test",
-      "-c",
-      "user.email=pool@example.invalid",
-      "commit",
-      "-qm",
-      "Pool draft commit",
-    );
-    const hash = git("rev-parse", "HEAD");
-    const tid = await draft(client, "rr");
-    const file = await fetch(
-      `${backend.baseURL}/_/api/live-file?` +
-        new URLSearchParams({ tid: String(tid), path }),
-    );
-    assert.equal(file.status, 200);
-    assert.equal(await file.text(), text);
-    const commit = await fetch(
-      `${backend.baseURL}/_/api/git-commit?` +
-        new URLSearchParams({
-          tid: String(tid),
-          hash,
-          repository: workspace,
-        }),
-    );
-    assert.equal(commit.status, 200);
-    assert.match(JSON.stringify(await commit.json()), /Pool draft commit/);
-    assert.equal(client.tasks.get(tid)?.agentName, "rr");
-    await runPooled(client, "rr", "a");
   },
 );
 
