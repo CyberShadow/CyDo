@@ -408,6 +408,7 @@ function AppContent() {
     workspaces,
     entryPoints,
     typeInfo,
+    taskTypesFor,
     taskTypeInfo,
     agents,
     activeWorkspace,
@@ -449,8 +450,8 @@ function AppContent() {
   }, [customCss]);
 
   const taskRoutes = useMemo(
-    () => ({ getTaskHref, taskTypes: typeInfo }),
-    [getTaskHref, typeInfo],
+    () => ({ getTaskHref, taskTypes: typeInfo, taskTypesFor }),
+    [getTaskHref, typeInfo, taskTypesFor],
   );
   const browserTaskId = getActiveTaskId();
   const tasksLoading = connected && !tasksLoaded;
@@ -608,7 +609,6 @@ function AppContent() {
       readInputDraft={readInputDraft}
       scopeContext={searchScopeContext}
       tasksLoaded={tasksLoaded}
-      taskTypes={typeInfo}
       onSelect={handleSearchSelect}
       onClose={handleSearchClose}
       getTaskHref={getTaskHref}
@@ -871,7 +871,6 @@ function AppContent() {
                     readInputDraft={readInputDraft}
                     workspaces={workspaces}
                     tasksLoaded={tasksLoaded}
-                    taskTypes={typeInfo}
                     notices={mergedNotices}
                     onNavigateToProject={navigateToProject}
                     getProjectHref={getProjectHref}

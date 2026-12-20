@@ -36,7 +36,7 @@ import {
   taskUsageAgent,
   type AttentionKey,
 } from "../taskProjections";
-import { ensureIconStyles } from "./TaskTypeIcon";
+import { ensureIconStyles, taskIconName } from "./TaskTypeIcon";
 import { isPlainLeftClick } from "../utils";
 import relSubtaskIcon from "../icons/rel-subtask.svg?raw";
 import relForkIcon from "../icons/rel-fork.svg?raw";
@@ -265,7 +265,7 @@ const SidebarItem = memo(function SidebarItem({
     sidebarRow,
   );
   const draftTid = row?.hasOrdinaryDraft ? tid : summaryDraftTid;
-  const { taskTypes } = useTaskRoutes();
+  const { taskTypesFor } = useTaskRoutes();
   const title = summaryTitle ?? (row?.title || `Task ${tid}`);
   const statusClass = summaryStatusClass ?? row?.statusClass;
   const hasPendingQuestion =
@@ -275,8 +275,7 @@ const SidebarItem = memo(function SidebarItem({
   const iconName = row?.resourceKind
     ? resourceIcons[row.resourceKind]
     : row
-      ? (taskTypes.find((type) => type.name === row.taskType)?.icon ??
-        row.taskType)
+      ? taskIconName(taskTypesFor(row), row.taskType)
       : summaryIconName;
   const treeConnectors = (
     <TreeConnectors

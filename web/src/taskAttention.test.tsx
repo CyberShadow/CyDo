@@ -7,6 +7,7 @@ import {
   type TaskWithTid,
 } from "./taskAttention";
 import { computeStatusClass } from "./taskStatus";
+import { withTaskLinks } from "./test-support/taskLinks";
 import { ownedRoots } from "./test-support/preactAct";
 import { makeTaskState } from "./types";
 
@@ -48,7 +49,7 @@ it.each([
 ])("renders the attention icon $selector", ({ state, selector }) => {
   const root = roots.create();
   roots.render(
-    <TaskAttentionIcon task={task(1, state)} taskTypes={[]} />,
+    withTaskLinks(<TaskAttentionIcon task={task(1, state)} />),
     root,
   );
 
@@ -58,7 +59,7 @@ it.each([
 it("uses the standard status class for a failed, resumable task", () => {
   const failed = task(1, { status: "failed", resumable: true });
   const root = roots.create();
-  roots.render(<TaskAttentionIcon task={failed} taskTypes={[]} />, root);
+  roots.render(withTaskLinks(<TaskAttentionIcon task={failed} />), root);
 
   expect(root.querySelector(".task-type-icon")?.classList).toContain(
     computeStatusClass(failed),

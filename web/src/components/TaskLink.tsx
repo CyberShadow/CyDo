@@ -2,14 +2,16 @@ import type { TaskState } from "../types";
 import { createContext, type ComponentChildren } from "preact";
 import { useContext } from "preact/hooks";
 import type { TaskHref } from "../routing";
-import type { TypeInfo } from "../useSessionManager";
+import type { TaskManager, TypeInfo } from "../useSessionManager";
 import { linkView, type TaskLinkStatus } from "../taskProjections";
 import { useTidProjection } from "../useTaskStore";
-import { TaskIcon } from "./TaskTypeIcon";
+import { ensureIconStyles, taskIconName } from "./TaskTypeIcon";
 
 interface TaskRoutes {
   getTaskHref: TaskHref;
+  // Route catalog for pending task specs and links without a task row.
   taskTypes: TypeInfo[];
+  taskTypesFor: TaskManager["taskTypesFor"];
 }
 
 export const TaskRoutesContext = createContext<TaskRoutes | null>(null);
@@ -72,13 +74,14 @@ export function TaskIdentity({
   status?: TaskLinkStatus;
   chevron: boolean;
 }) {
+  const iconName = taskIconName(taskTypes, taskType);
+  ensureIconStyles();
   return (
     <>
       <span class="task-link-icon">
-        <TaskIcon
-          taskType={taskType}
-          taskTypes={taskTypes}
-          class={status?.tone}
+        <span
+          title={taskType}
+          class={`task-type-icon task-type-icon-${iconName}${status ? ` ${status.tone}` : ""}`}
         />
       </span>
       <span class="task-link-title">{title}</span>
@@ -112,7 +115,7 @@ export function TaskLink({
   title?: string;
   taskType?: string;
 }) {
-  const { getTaskHref, taskTypes } = useTaskRoutes();
+  const { getTaskHref, taskTypes, taskTypesFor } = useTaskRoutes();
   const task = useTidProjection(tid, linkView);
   const title = titleOverride || task?.title || `Task #${tid}`;
   return (
@@ -125,7 +128,7 @@ export function TaskLink({
     >
       <TaskIdentity
         taskType={typeOverride ?? task?.taskType}
-        taskTypes={taskTypes}
+        taskTypes={task ? taskTypesFor(task) : taskTypes}
         title={title}
         status={task?.tone ? { tone: task.tone, label: task.label } : undefined}
         chevron={true}

@@ -3,6 +3,7 @@ import { TaskStoreContext } from "../useTaskStore";
 import { taskPath } from "../routing";
 import type { ComponentChild } from "preact";
 import { TaskRoutesContext } from "../components/TaskLink";
+import type { TaskManager } from "../useSessionManager";
 import type { TaskState } from "../types";
 
 export function withTaskLinks(
@@ -10,8 +11,15 @@ export function withTaskLinks(
   {
     getTaskHref = (id: string) => taskPath(null, null, id),
     tasks = new Map<string, TaskState>(),
-    taskTypes = [] as import("../useSessionManager").TypeInfo[],
+    taskTypes = [],
+    taskTypesFor = () => taskTypes,
     store = new TaskStore(),
+  }: {
+    getTaskHref?: TaskManager["getTaskHref"];
+    tasks?: Map<string, TaskState>;
+    taskTypes?: TaskManager["typeInfo"];
+    taskTypesFor?: TaskManager["taskTypesFor"];
+    store?: TaskStore;
   } = {},
 ) {
   store.publish(
@@ -24,6 +32,7 @@ export function withTaskLinks(
         value={{
           getTaskHref,
           taskTypes,
+          taskTypesFor,
         }}
       >
         {children}

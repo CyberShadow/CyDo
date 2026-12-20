@@ -9,7 +9,7 @@ import { act } from "preact/test-utils";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 import { makeTaskState, type TaskState } from "../types";
-import type { WorkspaceInfo } from "../useSessionManager";
+import type { TaskManager, WorkspaceInfo } from "../useSessionManager";
 import { sortFilteredWorkspaceGroups, WelcomePage } from "./WelcomePage";
 
 type FilteredWorkspaceGroups = Parameters<
@@ -154,6 +154,9 @@ describe("WelcomePage", () => {
     attention = new Set<number>(),
     workspaces = [workspace],
     inputDraftTids = new Set<number>(),
+    taskTypesFor: TaskManager["taskTypesFor"] = () => [
+      { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
+    ],
   ) => {
     roots.render(
       withTaskLinks(
@@ -165,15 +168,13 @@ describe("WelcomePage", () => {
             onNavigateToProject: navigateToProject,
             getProjectHref: () => "/workspace/project",
             getTaskHref: (id: string) => `/task/${id}`,
-            taskTypes: [
-              { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
-            ],
             notices: {},
             onRefreshWorkspaces: () => {},
             scanState: "idle",
           }),
         }),
         {
+          taskTypesFor,
           tasks: new Map(
             [...tasks].map(([uuid, task]) => [
               uuid,
@@ -870,6 +871,59 @@ describe("WelcomePage", () => {
         .querySelector(".project-card-sessions .task-type-icon-plan-mode")
         ?.getAttribute("title"),
     ).toBe("plan");
+  });
+
+  it("uses each task's project catalog on the welcome page", () => {
+    workspace.projects = [
+      { name: "Project", path: "/proj", virtual: false, exists: true },
+      { name: "Other", path: "/other", virtual: false, exists: true },
+    ];
+    const tasks = [
+      {
+        ...makeTaskState(1, true),
+        taskType: "flaky_investigator",
+        projectPath: "/proj",
+      },
+      {
+        ...makeTaskState(2, true),
+        taskType: "flaky_investigator",
+        projectPath: "/other",
+      },
+      { ...makeTaskState(3, true), taskType: "plan", projectPath: "/other" },
+    ].map((task) => ({ ...task, workspace: workspace.name }));
+    const globalTypes = [
+      { name: "plan", icon: "plan", allowed_agents: ["agent"] },
+    ];
+    const projectTypes = [
+      ...globalTypes,
+      { name: "flaky_investigator", icon: "bug", allowed_agents: ["agent"] },
+    ];
+
+    mount(
+      new Map(tasks.map((task) => [task.uuid, task])),
+      true,
+      new Set(),
+      [workspace],
+      new Set(),
+      ({ workspace: name, projectPath }) =>
+        name === workspace.name && projectPath === "/proj"
+          ? projectTypes
+          : globalTypes,
+    );
+
+    for (const [tid, icon] of [
+      [1, "bug"],
+      [2, "dot"],
+      [3, "plan"],
+    ]) {
+      const linkWithIcon = `a[href$="/task/${tid}"] .task-type-icon-${icon}`;
+      expect(
+        container.querySelector(`.active-sessions-table ${linkWithIcon}`),
+      ).not.toBeNull();
+      expect(
+        container.querySelector(`.project-card-sessions ${linkWithIcon}`),
+      ).not.toBeNull();
+    }
   });
 
   it("links active session rows to their tasks", () => {

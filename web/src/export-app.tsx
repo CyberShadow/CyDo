@@ -19,6 +19,7 @@ export function ExportApp() {
     activeTaskId,
     setActiveTaskId,
     typeInfo,
+    taskTypesFor,
     getTaskHref,
     exportLoadError,
     ordinaryDraftStore,
@@ -28,8 +29,8 @@ export function ExportApp() {
   } = useExportedTaskManager();
 
   const taskRoutes = useMemo(
-    () => ({ getTaskHref, taskTypes: typeInfo }),
-    [getTaskHref, typeInfo],
+    () => ({ getTaskHref, taskTypes: typeInfo, taskTypesFor }),
+    [getTaskHref, typeInfo, taskTypesFor],
   );
   const { theme, toggleTheme } = useTheme();
   const [sidebarOpen, setSidebarOpen] = useState(false);

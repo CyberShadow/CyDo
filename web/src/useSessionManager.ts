@@ -412,6 +412,10 @@ export interface TaskManager {
   workspaces: WorkspaceInfo[];
   entryPoints: EntryPointInfo[];
   typeInfo: TypeInfo[];
+  taskTypesFor: (project: {
+    workspace?: string;
+    projectPath?: string;
+  }) => TypeInfo[];
   taskTypeInfo: (
     task: Pick<TaskState, "workspace" | "projectPath" | "taskType">,
   ) => TypeInfo | undefined;
@@ -4591,6 +4595,16 @@ export function useTaskManager(
     [globalCatalogKey, projectTypeInfo, routeCatalogKey],
   );
 
+  const taskTypesFor = useCallback<TaskManager["taskTypesFor"]>(
+    ({ workspace, projectPath }) =>
+      projectTypeInfo.get(
+        createProjectKey(workspace ?? "", projectPath ?? ""),
+      ) ??
+      projectTypeInfo.get(globalCatalogKey) ??
+      [],
+    [globalCatalogKey, projectTypeInfo],
+  );
+
   const policyAgents = draftMetadata.agents;
   const taskTypeInfo = useCallback<TaskManager["taskTypeInfo"]>(
     (task) => {
@@ -4893,6 +4907,7 @@ export function useTaskManager(
     workspaces,
     entryPoints: resolvedEntryPoints,
     typeInfo: resolvedTypeInfo,
+    taskTypesFor,
     taskTypeInfo,
     agents: policyAgents ?? emptyAgents,
     defaultTaskType: draftMetadata.entryPoint ?? "",

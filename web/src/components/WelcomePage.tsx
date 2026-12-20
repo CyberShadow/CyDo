@@ -6,7 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { catalogStatusClass, type TaskSummary } from "../taskProjections";
 import { useTaskIndex } from "../useTaskStore";
 import { taskPath } from "../routing";
-import type { WorkspaceInfo, TypeInfo } from "../useSessionManager";
+import type { WorkspaceInfo } from "../useSessionManager";
 import type { Notice } from "../protocol";
 import { DraftIndicator, TaskIcon, ensureIconStyles } from "./TaskTypeIcon";
 import {
@@ -26,7 +26,6 @@ interface Props {
   onNavigateToProject: (workspace: string, projectName: string) => void;
   getProjectHref: (workspace: string, projectName: string) => string;
   getTaskHref: TaskHref;
-  taskTypes: TypeInfo[];
   notices: Record<string, Notice>;
   onRefreshWorkspaces: () => void;
   scanState: "idle" | "requested" | "scanning";
@@ -135,7 +134,6 @@ function ActiveSessionsSection({
   collapsed,
   onToggleCollapsed,
   readInputDraft,
-  taskTypes,
   workspaces,
   getTaskHref,
 }: {
@@ -144,7 +142,6 @@ function ActiveSessionsSection({
   collapsed: boolean;
   onToggleCollapsed: () => void;
   readInputDraft: (tid: number) => string;
-  taskTypes: TypeInfo[];
   workspaces: WorkspaceInfo[];
   getTaskHref: TaskHref;
 }) {
@@ -172,7 +169,7 @@ function ActiveSessionsSection({
                 class={`active-sessions-row${tier ? ` ${tier}` : ""}`}
               >
                 <span class="active-sessions-icon">
-                  <TaskAttentionIcon task={t} taskTypes={taskTypes} />
+                  <TaskAttentionIcon task={t} />
                 </span>
                 <span class="active-sessions-title" title={taskTitle}>
                   {taskTitle}
@@ -204,7 +201,6 @@ function ActiveSessions({
   readInputDraft,
   tasks,
   filter,
-  taskTypes,
   workspaces,
   getTaskHref,
   collapsed,
@@ -214,7 +210,6 @@ function ActiveSessions({
   filter: string;
   readInputDraft: (tid: number) => string;
 
-  taskTypes: TypeInfo[];
   workspaces: WorkspaceInfo[];
   getTaskHref: TaskHref;
   collapsed: ReadonlySet<string | symbol>;
@@ -279,7 +274,6 @@ function ActiveSessions({
                 onToggleCollapsed(key);
               }}
               readInputDraft={readInputDraft}
-              taskTypes={taskTypes}
               workspaces={workspaces}
               getTaskHref={getTaskHref}
             />
@@ -306,7 +300,6 @@ export function WelcomePage({
   onNavigateToProject,
   getProjectHref,
   getTaskHref,
-  taskTypes,
   notices,
   onRefreshWorkspaces,
   scanState,
@@ -481,8 +474,9 @@ export function WelcomePage({
     const statusClass = catalogStatusClass(t);
     return (
       <TaskIcon
+        workspace={t.workspace}
+        projectPath={t.projectPath}
         taskType={t.taskType}
-        taskTypes={taskTypes}
         class={statusClass || undefined}
       />
     );
@@ -538,7 +532,6 @@ export function WelcomePage({
         tasks={tasks}
         filter={filter}
         readInputDraft={readInputDraft}
-        taskTypes={taskTypes}
         workspaces={workspaces}
         getTaskHref={getTaskHref}
         collapsed={collapsed}

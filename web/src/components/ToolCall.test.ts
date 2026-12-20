@@ -52,6 +52,7 @@ import {
 } from "../toolResultFields";
 import type { AskData, AskQuestionData } from "../generated/protocol";
 import type { AskUserQuestionAnswer } from "../protocol";
+import type { TypeInfo } from "../useSessionManager";
 import {
   makeTaskState,
   type Block,
@@ -4002,6 +4003,7 @@ describe("codex/commandExecution command fidelity", () => {
 function renderCydoTaskInput(
   tasks: Array<Record<string, unknown>>,
   enrichment?: ItemEnrichment,
+  taskTypes: TypeInfo[] = [],
 ): string {
   return renderToString(
     withTaskLinks(
@@ -4014,6 +4016,7 @@ function renderCydoTaskInput(
         result: undefined,
         enrichment,
       }),
+      { taskTypes, taskTypesFor: () => [] },
     ),
   );
 }
@@ -4123,17 +4126,22 @@ describe("CyDo task spec headers", () => {
 
   it("shows a pending spec's description without navigation or status", () => {
     const container = document.createElement("div");
-    container.innerHTML = renderCydoTaskInput([
-      {
-        task_type: "research",
-        description: "Investigate the widget",
-        prompt: "Review the issue",
-      },
-    ]);
+    container.innerHTML = renderCydoTaskInput(
+      [
+        {
+          task_type: "flaky_investigator",
+          description: "Investigate the widget",
+          prompt: "Review the issue",
+        },
+      ],
+      undefined,
+      [{ name: "flaky_investigator", icon: "bug", allowed_agents: ["agent"] }],
+    );
 
     const card = container.querySelector(".cydo-task-spec")!;
     const row = card.querySelector(".task-link-pending")!;
     expect(card.querySelector("a")).toBeNull();
+    expect(row.querySelector(".task-type-icon-bug")).not.toBeNull();
     expect(row.querySelector(".task-link-title")?.textContent).toBe(
       "Investigate the widget",
     );

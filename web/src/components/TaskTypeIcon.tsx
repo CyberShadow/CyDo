@@ -1,5 +1,6 @@
 import { abbreviateDraft } from "../ordinaryDraftStore";
 import type { TypeInfo } from "../useSessionManager";
+import { useTaskRoutes } from "./TaskLink";
 
 import blankIcon from "../icons/blank.svg?raw";
 import conversationIcon from "../icons/conversation.svg?raw";
@@ -93,64 +94,35 @@ export function ensureIconStyles() {
   document.head.appendChild(style);
 }
 
-/** Check whether a task type has a known icon (matches TaskTypeIcon's fallback logic). */
-export function hasTaskTypeIcon(
-  taskType: string | undefined,
-  taskTypes: TypeInfo[],
-): boolean {
-  if (!taskType) return false;
-  const typeInfo = taskTypes.find((tt) => tt.name === taskType);
-  const iconName = typeInfo?.icon ?? taskType;
-  return iconName in rawIcons;
-}
-
-interface TaskTypeIconProps {
-  taskType?: string;
-  taskTypes: TypeInfo[];
-  class?: string;
-  title?: string;
-}
-
-export function TaskTypeIcon({
-  taskType,
-  taskTypes,
-  class: className,
-  title = taskType,
-}: TaskTypeIconProps) {
-  const typeInfo = taskTypes.find((tt) => tt.name === taskType);
-  const iconName = typeInfo?.icon ?? taskType;
-
-  if (!iconName || !rawIcons[iconName]) return null;
-
-  ensureIconStyles();
-
-  return (
-    <span
-      title={title}
-      class={`task-type-icon task-type-icon-${iconName}${
-        className ? ` ${className}` : ""
-      }`}
-    />
-  );
+export function taskIconName(types: TypeInfo[], taskType?: string): string {
+  const iconName =
+    types.find((type) => type.name === taskType)?.icon ?? taskType;
+  return iconName && Object.hasOwn(rawIcons, iconName) ? iconName : "dot";
 }
 
 export function TaskIcon({
+  workspace,
+  projectPath,
   taskType,
-  taskTypes,
   class: className,
   title = taskType,
-}: TaskTypeIconProps) {
-  return hasTaskTypeIcon(taskType, taskTypes) ? (
-    <TaskTypeIcon
-      taskType={taskType}
-      taskTypes={taskTypes}
-      class={className}
-      title={title}
-    />
-  ) : (
+}: {
+  workspace?: string;
+  projectPath?: string;
+  taskType?: string;
+  class?: string;
+  title?: string;
+}) {
+  const { taskTypesFor } = useTaskRoutes();
+  const iconName = taskIconName(
+    taskTypesFor({ workspace, projectPath }),
+    taskType,
+  );
+  ensureIconStyles();
+  return (
     <span
       title={title}
-      class={`task-type-icon task-type-icon-dot${className ? ` ${className}` : ""}`}
+      class={`task-type-icon task-type-icon-${iconName}${className ? ` ${className}` : ""}`}
     />
   );
 }

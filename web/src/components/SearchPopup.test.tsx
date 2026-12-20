@@ -139,15 +139,24 @@ describe("SearchPopup", () => {
             readInputDraft={() => ""}
             tasksLoaded={tasksLoaded}
             scopeContext={scopeContext}
-            taskTypes={[
-              { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
-            ]}
             onSelect={onSelect}
             onClose={onClose}
             getTaskHref={(tid) => `/task/${tid}`}
           />
         </OverlayProvider>,
         {
+          taskTypesFor: ({ workspace, projectPath }) => [
+            { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
+            ...(workspace === "work" && projectPath === "/proj"
+              ? [
+                  {
+                    name: "flaky_investigator",
+                    icon: "bug",
+                    allowed_agents: ["agent"],
+                  },
+                ]
+              : []),
+          ],
           tasks: new Map(
             [...tasks].map(([uuid, task]) => [
               uuid,
@@ -977,6 +986,22 @@ describe("SearchPopup", () => {
     expect(row(1).querySelector(".task-type-icon-draft-pencil")).toBeNull();
   });
 
+  it("uses the search result's project catalog for its icon", () => {
+    mount(
+      taskMap(
+        scopedTask(1, { taskType: "flaky_investigator", projectPath: "/proj" }),
+        scopedTask(2, {
+          taskType: "flaky_investigator",
+          projectPath: "/other",
+        }),
+      ),
+      true,
+    );
+
+    expect(row(1).querySelector(".task-type-icon-bug")).not.toBeNull();
+    expect(row(2).querySelector(".task-type-icon-dot")).not.toBeNull();
+  });
+
   it("names the task type on a search result", () => {
     mount(taskMap(scopedTask(1, { taskType: "plan" })), true);
 
@@ -999,7 +1024,6 @@ describe("SearchPopup", () => {
               readInputDraft={() => ""}
               tasksLoaded
               scopeContext={null}
-              taskTypes={[]}
               onSelect={vi.fn()}
               onClose={vi.fn()}
               getTaskHref={(tid) => `/task/${tid}`}

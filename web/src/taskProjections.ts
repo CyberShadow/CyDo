@@ -167,6 +167,8 @@ export function sidebarRow(task: TaskState) {
     }),
     statusClass: taskStatusClass(task, startingDraft(task)),
     taskType: task.taskType,
+    workspace: task.workspace,
+    projectPath: task.projectPath,
     resourceKind: task.resourceKind,
     hasPendingQuestion: task.hasPendingQuestion,
     archiving: task.archiving,

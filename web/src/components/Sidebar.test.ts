@@ -1534,8 +1534,17 @@ describe("Sidebar draft indicators and tooltips", () => {
               },
             ]),
           ),
-          taskTypes: [
+          taskTypesFor: ({ workspace, projectPath }) => [
             { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
+            ...(workspace === "source" && projectPath === "/proj"
+              ? [
+                  {
+                    name: "flaky_investigator",
+                    icon: "bug",
+                    allowed_agents: ["agent"],
+                  },
+                ]
+              : []),
           ],
         },
       ),
@@ -1623,6 +1632,31 @@ describe("Sidebar draft indicators and tooltips", () => {
     expect(paused.querySelector(".task-type-icon-plan-mode")).toBeNull();
     const icon = paused.querySelector(".task-type-icon-pause.paused")!;
     expect(getComputedStyle(icon).maskImage).toContain("data:image/svg+xml");
+  });
+
+  it("uses the sidebar row's project catalog for its icon", () => {
+    const root = mount(
+      [
+        task(1, {
+          taskType: "flaky_investigator",
+          workspace: "source",
+          projectPath: "/proj",
+        }),
+        task(2, {
+          taskType: "flaky_investigator",
+          workspace: "source",
+          projectPath: "/other",
+        }),
+      ],
+      new Set(),
+    );
+
+    expect(
+      root.querySelector('[data-tid="1"] .task-type-icon-bug'),
+    ).not.toBeNull();
+    expect(
+      root.querySelector('[data-tid="2"] .task-type-icon-dot'),
+    ).not.toBeNull();
   });
 
   it("names the task type on ordinary and status icons", () => {

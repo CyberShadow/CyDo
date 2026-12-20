@@ -340,6 +340,45 @@ describe("task event batches", () => {
     });
   });
 
+  it("uses the global icon catalog until the task's project catalog arrives", async () => {
+    const project = { workspace: "source", projectPath: "/other" };
+    const globalTypes = [
+      { name: "plan", icon: "plan", allowed_agents: ["agent"] },
+    ];
+    const projectTypes = [
+      ...globalTypes,
+      { name: "flaky_investigator", icon: "bug", allowed_agents: ["agent"] },
+    ];
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_types_list",
+        workspace: "",
+        project_path: "",
+        entry_points: [],
+        type_info: globalTypes,
+        default_task_type: "",
+      });
+    });
+
+    expect(manager.taskTypesFor(project)).toEqual(globalTypes);
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "project_task_types_list",
+        workspace: project.workspace,
+        project_path: project.projectPath,
+        entry_points: [],
+        type_info: projectTypes,
+      });
+    });
+
+    expect(manager.taskTypesFor(project)).toEqual(projectTypes);
+    expect(manager.taskTypesFor({ ...project, workspace: "another" })).toEqual(
+      globalTypes,
+    );
+  });
+
   describe("sidebar projection", () => {
     beforeEach(async () => {
       await flush(() => {

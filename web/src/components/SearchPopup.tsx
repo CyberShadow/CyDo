@@ -5,7 +5,6 @@ import { useState, useRef, useEffect, useMemo } from "preact/hooks";
 import type { TaskState } from "../types";
 import { taskDisplayTitle, type TaskSummary } from "../taskProjections";
 import { useTaskIndex } from "../useTaskStore";
-import type { TypeInfo } from "../useSessionManager";
 import {
   compareTasksByAttention,
   taskAttentionTier,
@@ -36,7 +35,6 @@ interface Props {
   scopeContext: ScopeContext | null;
   onSelect: (tid: number) => void;
   onClose: () => void;
-  taskTypes: TypeInfo[];
   getTaskHref: TaskHref;
 }
 
@@ -134,7 +132,6 @@ export function SearchPopup({
   scopeContext,
   onSelect,
   onClose,
-  taskTypes,
   readInputDraft,
   getTaskHref,
 }: Props) {
@@ -339,7 +336,7 @@ export function SearchPopup({
                 setSelectedIdx(i);
               }}
             >
-              <TaskAttentionIcon task={t} taskTypes={taskTypes} />
+              <TaskAttentionIcon task={t} />
               <span class="search-result-title">
                 {taskDisplayTitle(t) || `Task ${t.tid}`}
               </span>

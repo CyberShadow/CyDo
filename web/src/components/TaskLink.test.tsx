@@ -82,7 +82,7 @@ describe("TaskLink", () => {
     vi.unstubAllGlobals();
   });
 
-  function mountChip(initialTask?: TaskState) {
+  function mountChip(initialTask?: TaskState, taskType?: string) {
     const root = roots.create();
     const store = new TaskStore();
     const getTaskHref = (id: string) => `/workspace/task/${id}`;
@@ -96,8 +96,34 @@ describe("TaskLink", () => {
     if (initialTask) store.publish([[initialTask.uuid, initialTask]], "always");
     roots.render(
       <TaskStoreContext.Provider value={store}>
-        <TaskRoutesContext.Provider value={{ getTaskHref, taskTypes: [] }}>
-          <TaskLink tid={7} layout="chip" testId="target-task" />
+        <TaskRoutesContext.Provider
+          value={{
+            getTaskHref,
+            taskTypes: [
+              {
+                name: "flaky_investigator",
+                icon: "research",
+                allowed_agents: ["agent"],
+              },
+            ],
+            taskTypesFor: ({ workspace, projectPath }) =>
+              workspace === "source" && projectPath === "/proj"
+                ? [
+                    {
+                      name: "flaky_investigator",
+                      icon: "bug",
+                      allowed_agents: ["agent"],
+                    },
+                  ]
+                : [],
+          }}
+        >
+          <TaskLink
+            tid={7}
+            layout="chip"
+            testId="target-task"
+            taskType={taskType}
+          />
         </TaskRoutesContext.Provider>
       </TaskStoreContext.Provider>,
       root,
@@ -128,6 +154,43 @@ describe("TaskLink", () => {
       "Running",
     );
     expect(anchor.querySelector(".task-link-chevron")?.textContent).toBe("›");
+  });
+
+  it.each([undefined, "flaky_investigator"])(
+    "uses the linked task's project catalog with type override %s",
+    (override) => {
+      const { root } = mountChip(
+        {
+          ...runningTask,
+          workspace: "source",
+          projectPath: "/proj",
+          taskType: override === undefined ? "flaky_investigator" : "plan",
+        },
+        override,
+      );
+
+      expect(
+        root.querySelector(".task-link-icon .task-type-icon-bug"),
+      ).not.toBeNull();
+    },
+  );
+
+  it("uses the route catalog for a type override while the linked task is missing", async () => {
+    const { root, publish } = mountChip(undefined, "flaky_investigator");
+
+    expect(
+      root.querySelector(".task-link-icon .task-type-icon-research"),
+    ).not.toBeNull();
+
+    await publish({
+      ...runningTask,
+      workspace: "source",
+      projectPath: "/other",
+    });
+
+    expect(
+      root.querySelector(".task-link-icon .task-type-icon-dot"),
+    ).not.toBeNull();
   });
 
   it("renders a fallback title and dot icon for an unknown task", () => {

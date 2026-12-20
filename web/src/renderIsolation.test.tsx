@@ -1217,7 +1217,9 @@ it("shares the target projection across transcript and banner links", async () =
   const { root, takeCounts } = await mountAppForRenderCounts(
     "/",
     <TaskStoreContext.Provider value={store}>
-      <TaskRoutesContext.Provider value={{ getTaskHref, taskTypes: [] }}>
+      <TaskRoutesContext.Provider
+        value={{ getTaskHref, taskTypes: [], taskTypesFor: () => [] }}
+      >
         <Markdown
           text="[7](/task/7) and [8](/task/8)"
           enableSourceToggle={false}

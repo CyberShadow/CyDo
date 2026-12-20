@@ -9,7 +9,12 @@ import { TaskStoreContext, useTidProjection } from "../useTaskStore";
 import renderToString from "preact-render-to-string";
 import { OverlayProvider } from "../overlay";
 import { DevModeContext } from "../devMode";
-import { buildProjectHref, taskPath, type TaskRouteFields } from "../routing";
+import {
+  buildProjectHref,
+  taskPath,
+  type TaskHref,
+  type TaskRouteFields,
+} from "../routing";
 import { existingTaskSettings } from "../existingTaskSettings";
 import {
   locatorView,
@@ -180,6 +185,7 @@ function taskMarkup(
             value={{
               getTaskHref,
               taskTypes: [],
+              taskTypesFor: () => [],
             }}
           >
             <div class="app has-sidebar">
@@ -373,26 +379,33 @@ function welcomeMarkup(
     }),
     "always",
   );
+  const welcomeTaskHref: TaskHref = (id, task) =>
+    projectTaskHref(workspaces, task, id) ?? getTaskHref(id);
   return renderToString(
     <TaskStoreContext.Provider value={store}>
-      <OverlayProvider>
-        <div class="app welcome-page-container">
-          <WelcomePage
-            readInputDraft={(tid) => readInputDraft(client, tid)}
-            workspaces={workspaces}
-            tasksLoaded
-            onNavigateToProject={unexpectedInteraction}
-            getProjectHref={buildProjectHref}
-            getTaskHref={(id, task) =>
-              projectTaskHref(workspaces, task, id) ?? getTaskHref(id)
-            }
-            taskTypes={[]}
-            notices={{}}
-            onRefreshWorkspaces={unexpectedInteraction}
-            scanState="idle"
-          />
-        </div>
-      </OverlayProvider>
+      <TaskRoutesContext.Provider
+        value={{
+          getTaskHref: welcomeTaskHref,
+          taskTypes: [],
+          taskTypesFor: () => [],
+        }}
+      >
+        <OverlayProvider>
+          <div class="app welcome-page-container">
+            <WelcomePage
+              readInputDraft={(tid) => readInputDraft(client, tid)}
+              workspaces={workspaces}
+              tasksLoaded
+              onNavigateToProject={unexpectedInteraction}
+              getProjectHref={buildProjectHref}
+              getTaskHref={welcomeTaskHref}
+              notices={{}}
+              onRefreshWorkspaces={unexpectedInteraction}
+              scanState="idle"
+            />
+          </div>
+        </OverlayProvider>
+      </TaskRoutesContext.Provider>
     </TaskStoreContext.Provider>,
   );
 }

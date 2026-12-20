@@ -233,6 +233,7 @@ export function useExportedTaskManager(): TaskManager {
     window.location.hash = `task/${id}`;
   }, []);
 
+  const taskTypesFor = useCallback(() => typeInfo, [typeInfo]);
   const getTaskHref = useCallback((id: string) => `#task/${id}`, []);
 
   const getByTid = useCallback((tid: number) => store.getByTid(tid), [store]);
@@ -303,6 +304,7 @@ export function useExportedTaskManager(): TaskManager {
     workspaces: [],
     entryPoints: [],
     typeInfo,
+    taskTypesFor,
     taskTypeInfo: () => undefined,
     agents: [],
     defaultTaskType: "",
