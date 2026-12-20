@@ -546,6 +546,11 @@ public:
 			ws.sendError(tid, "Task has no agent session ID");
 			return;
 		}
+		if (!json.dry_run && td.historyOperations > 0)
+		{
+			ws.sendError(tid, "Fork or undo is in progress");
+			return;
+		}
 		if (!json.dry_run && (td.nativeUndoState == NativeUndoState.backingUp
 			|| td.nativeUndoState == NativeUndoState.inFlight))
 		{
@@ -564,6 +569,8 @@ public:
 				undoNativeHistory(ws, tid, json, access, mutation);
 				return;
 			}
+			if (!json.dry_run)
+				ws = ws.leased(host_.beginHistoryOperation(tid));
 			auto decision = host_.admitTaskAction(tid, TaskAction.undo);
 			if (!decision.admitted)
 				return host_.reportTaskRefusal(ws, tid, decision);
@@ -6069,6 +6076,7 @@ unittest
 		assert(refused.message == expected, replies[0]);
 		assert(refused.correlation_id == "legacy-undo");
 		assert(readText(file) == transcript);
+		assert(task.historyOperations == 0);
 	}
 }
 
@@ -6092,10 +6100,16 @@ unittest
 		checkClaudeUndoAfterStop(false, ClaudeStopTail.unchanged, waitForOwner);
 }
 
+@("Claude fallback undo releases its history lease when file rewind fails")
+unittest
+{
+	checkClaudeUndoAfterStop(false, ClaudeStopTail.complete, true, "rewind failed");
+}
+
 version (unittest) private enum ClaudeStopTail { unchanged, complete, partial }
 
 version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeStopTail stopTail,
-	bool waitForOwner = true)
+	bool waitForOwner = true, string rewindFailure = null)
 {
 	import ae.utils.promise : resolve;
 	import cydo.agent.contract : RewindResult;
@@ -6111,10 +6125,11 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	class RewindAgent : ClaudeCodeAgent
 	{
 		int calls;
+		string failure;
 		override RewindResult rewindFiles(string, string, ProcessLaunch)
 		{
 			++calls;
-			return RewindResult(true, "");
+			return RewindResult(failure is null, failure);
 		}
 	}
 
@@ -6144,6 +6159,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	task.agentSessionId = "session";
 	auto session = new YieldGateTestSession;
 	auto agent = new RewindAgent;
+	agent.failure = rewindFailure;
 	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
 	auto access = HistoryAccess(agent, profile, task.agentSessionId, path);
 	auto configuredProfile = profile;
@@ -6199,17 +6215,43 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	void captureReply(Data data) { replies ~= cast(string) data.toGC(); }
 	auto request = WsMessage(type: "undo_task", tid: tid, anchor: anchor,
 		dry_run: true, revert_conversation: true, revert_files: revertFiles);
+	auto previewRequest = request;
 	service.handleUndoTaskMsg(&captureReply, request);
 	assert(replies.length == 1);
 	request.expected_scope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
 	request.dry_run = false;
 	replies = null;
+	if (waitForOwner && stopTail == ClaudeStopTail.unchanged)
+	{
+		auto stale = request;
+		stale.expected_scope = "stale scope";
+		service.handleUndoTaskMsg(&captureReply, stale);
+		assert(replies.length == 1);
+		assert(jsonParse!ErrorMessage(replies[0]).message == TaskMutationService.undoScopeChanged);
+		assert(task.historyOperations == 0 && !task.processQueue.deadPending);
+		assert(readText(path) == transcript);
+		replies = null;
+	}
 	service.handleUndoTaskMsg(&captureReply, request);
 	drainNextTicks();
 	if (waitForOwner)
 	{
 		assert(task.processQueue.deadPending && replies.length == 0,
 			"Undo of the complete transcript must be admitted and wait for the owner: " ~ toJson(replies));
+		if (stopTail == ClaudeStopTail.unchanged)
+		{
+			string[] competingReplies;
+			void captureCompetingReply(Data data) { competingReplies ~= cast(string) data.toGC(); }
+			service.handleUndoTaskMsg(&captureCompetingReply, request);
+			assert(competingReplies.length == 1);
+			assert(jsonParse!ErrorMessage(competingReplies[0]).message == "Fork or undo is in progress");
+			service.handleUndoTaskMsg(&captureCompetingReply, previewRequest);
+			assert(competingReplies.length == 2);
+			auto preview = jsonParse!UndoPreviewMessage(competingReplies[1]);
+			assert(preview.type == "undo_preview" && preview.scope_ == request.expected_scope);
+			assert(task.historyOperations == 1 && replies.length == 0);
+			assert(readText(path) == transcript && agent.calls == 0 && !exists(backupPath));
+		}
 		if (tail.length)
 			append(path, tail);
 		configuredProfile.root = buildPath(scratch.path, "new-profile");
@@ -6218,7 +6260,14 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	}
 
 	assert(replies.length == 1, toJson(replies));
+	assert(task.historyOperations == 0);
 	auto after = readText(path);
+	if (rewindFailure !is null)
+	{
+		assert(jsonParse!ErrorMessage(replies[0]).message == "File revert failed: " ~ rewindFailure);
+		assert(after == transcript ~ tail && agent.calls == 1 && !exists(backupPath));
+		return;
+	}
 	if (opening)
 	{
 		auto reply = jsonParse!ErrorMessage(replies[0]);

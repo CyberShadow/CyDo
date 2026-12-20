@@ -39,6 +39,7 @@ struct ArchiveTaskSnapshot
 ArchiveTaskSnapshot archiveTaskSnapshot(ref const TaskData td, bool sessionRunning)
 {
 	auto running = sessionRunning || td.hasPendingWait || td.status == TaskStatus.sleeping
+		|| td.historyOperations > 0
 		|| (td.processQueue !is null && td.processQueue.alivePending);
 	return ArchiveTaskSnapshot(td.tid, td.parentTid, td.archived, td.archiving, running,
 		td.workspace, td.projectPath, td.resource.isVirtual, td.worktreeTid);
@@ -1385,6 +1386,44 @@ unittest
 	assert(fixture.plans == [tuple(sibling, ArchiveState.Archived)]);
 	assert(readText(sentinel) == "keep");
 	assert(fixture.registeredWorktree(root));
+}
+
+@("A descendant history lease blocks archiving the task and its ancestor")
+unittest
+{
+	import std.typecons : tuple;
+
+	enum root = 1, child = 2;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-history-lease");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(child, root);
+	auto task = TaskData(child, "ws", fixture.repoDir);
+	task.parentTid = root;
+	task.worktreeTid = child;
+	void changed(int tid) { fixture.tasks[tid] = archiveTaskSnapshot(task, false); }
+
+	task.acquireHistoryOperation(&changed);
+	fixture.request(child, true);
+	socketManager.loop();
+	fixture.request(root, true);
+	socketManager.loop();
+	assert(fixture.errors == [
+		tuple(child, "Cannot archive: task 2 is still running"),
+		tuple(root, "Cannot archive: task 2 is still running"),
+	]);
+	assert(fixture.writes.length == 0);
+	assert(fixture.registeredWorktree(root) && fixture.registeredWorktree(child));
+
+	task.releaseHistoryOperation(&changed);
+	fixture.request(child, true);
+	socketManager.loop();
+	fixture.request(root, true);
+	socketManager.loop();
+	assert(fixture.errors.length == 2);
+	assert(fixture.writes == [tuple(child, true), tuple(root, true)]);
+	assert(!fixture.registeredWorktree(root) && !fixture.registeredWorktree(child));
 }
 
 @("A running sibling sharing the target worktree blocks archive")

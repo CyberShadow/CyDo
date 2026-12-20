@@ -228,10 +228,10 @@ async function confirmUndoTwice(page: Page, state: "busy" | "stopped") {
     .toEqual(["error", "undo_result"]);
 
   const [refused, completed] = replies;
-  expect(refused.message).toContain("undo is already in progress");
+  expect(refused.message).toContain("Fork or undo is in progress");
   expect(refused.tab).not.toBe(completed.tab);
   await expect(tabs[refused.tab].locator(".command-error-dialog")).toContainText(
-    "undo is already in progress",
+    "Fork or undo is in progress",
   );
   const successfulView = tabs[completed.tab];
   await expect(assistantText(successfulView, "remove-by-undo")).toHaveCount(0);
