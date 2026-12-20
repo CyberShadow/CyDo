@@ -4,6 +4,7 @@ import cydo.foundation.json : JSONFragment, JsonKind, JsonReader, JsonReaderValu
 version (unittest) import cydo.foundation.json : JSONPartial, jsonParse;
 import cydo.protocol : AskData, AskString, AskQuestionData, Base;
 import cydo.protocol.ask_user_question : AskTool, askTool, decodeAskAnswers, decodeAskQuestions;
+import ae.utils.aa : HashSet;
 import std.algorithm : canFind, startsWith;
 import std.container.rbtree : RedBlackTree;
 import std.exception : enforce;
@@ -373,7 +374,9 @@ struct ReferenceIndex
     {
         Item[string] blocks;
         size_t embeddedBlocks;
-        bool[string] contextIds;
+        // A set has no value bytes, so its AA entries have no uninitialized
+        // padding for the conservative GC to read as a stale pointer.
+        HashSet!string contextIds;
         string scopeId;
         bool streaming = true;
     }
@@ -716,7 +719,7 @@ struct ReferenceIndex
             if (uuid.length)
             {
                 addMessageIdentity(uuid, DisplayOrder(row), seq);
-                assistantRows[row].contextIds[uuid] = true;
+                assistantRows[row].contextIds.add(uuid);
             }
             return cast(int) row;
         }
@@ -755,7 +758,7 @@ struct ReferenceIndex
                         // Revisit nested row cuts when virtual subagents
                         // (cydo/54822) can each have their own task stream.
                         addMessageIdentity(uuid, DisplayOrder(*row), *row);
-                        assistantRows[*row].contextIds[uuid] = true;
+                        assistantRows[*row].contextIds.add(uuid);
                     }
                     closeStream(parent);
                 }
@@ -794,7 +797,7 @@ struct ReferenceIndex
                 {
                     auto uuid = ownString(e.uuid);
                     addMessageIdentity(uuid, DisplayOrder(row), row);
-                    assistantRows[row].contextIds[uuid] = true;
+                    assistantRows[row].contextIds.add(uuid);
                 }
                 auto blocks = &assistantRows[row].blocks;
                 auto prior = e.item_id in *blocks;
@@ -832,7 +835,7 @@ struct ReferenceIndex
                     if (!row.blocks.length && !row.embeddedBlocks)
                     {
                         if (row.streaming) streams.remove(row.scopeId);
-                        foreach (id, _; row.contextIds) removeMessageIdentity(id, DisplayOrder(item.row));
+                        foreach (id; row.contextIds) removeMessageIdentity(id, DisplayOrder(item.row));
                         assistantRows.remove(item.row);
                     }
                     return cast(int) item.seq;
