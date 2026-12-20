@@ -263,6 +263,7 @@ function TaskPaneHost({
   retainHistory,
   draftTid,
   ui,
+  retention,
   renderPane,
 }: {
   panes: PaneIndex;
@@ -271,11 +272,11 @@ function TaskPaneHost({
   retainHistory: TaskManager["retainHistory"];
   draftTid: number | null;
   ui: TaskManager["ui"];
+  retention: PaneRetention;
   renderPane: (
     pane: PaneEntry,
     isActive: boolean,
     loadingRemount: boolean,
-    retention: PaneRetention,
     finishRemount: (uuid: string) => void,
   ) => ComponentChildren;
 }) {
@@ -299,11 +300,12 @@ function TaskPaneHost({
     if (String(pane.tid) === activeTaskId) activeUuid = pane.uuid;
     else if (String(pane.tid) === browserTaskId) browserUuid = pane.uuid;
   }
-  const { mountedSet, evicted, retention, finishRemount } = useMountedPanes(
+  const { mountedSet, evicted, finishRemount } = useMountedPanes(
     activeUuid,
     browserUuid,
     isEligible,
     ui,
+    retention,
   );
   useLayoutEffect(() => {
     const tids = new Set<number>();
@@ -322,13 +324,7 @@ function TaskPaneHost({
       {Array.from(panes.values(), (pane) => {
         const isActive = pane.uuid === activeUuid || pane.uuid === browserUuid;
         return isEligible(pane.uuid) && (isActive || mountedSet.has(pane.uuid))
-          ? renderPane(
-              pane,
-              isActive,
-              evicted.has(pane.uuid),
-              retention,
-              finishRemount,
-            )
+          ? renderPane(pane, isActive, evicted.has(pane.uuid), finishRemount)
           : null;
       })}
     </>
@@ -343,6 +339,7 @@ function AppContent() {
   const { toasts, addToast, dismissToast, clearToasts } = useToast();
   const {
     store,
+    paneRetention,
     activeTaskId,
     automaticSelection,
     getActiveTaskId,
@@ -958,11 +955,11 @@ function AppContent() {
                     retainHistory={retainHistory}
                     draftTid={draftTid}
                     ui={ui}
+                    retention={paneRetention}
                     renderPane={(
                       pane,
                       isActive,
                       loadingRemount,
-                      retention,
                       finishRemount,
                     ) => {
                       if (pane.tid === null) {
@@ -974,7 +971,7 @@ function AppContent() {
                           uuid={pane.uuid}
                           tasksLoaded={tasksLoaded}
                           isActive={isActive}
-                          retention={retention}
+                          retention={paneRetention}
                           loadingRemount={loadingRemount}
                           onFinishRemount={finishRemount}
                           importWorkspace={

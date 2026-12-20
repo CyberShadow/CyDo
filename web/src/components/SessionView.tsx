@@ -1209,7 +1209,8 @@ const TranscriptHost = memo(function TranscriptHost({
   return (
     <MessageList
       containerRef={containerRef}
-      onScrollStateChange={isActive ? pane.reportScroll : undefined}
+      onScrollStateChange={pane.reportScroll}
+      isActive={isActive}
       taskUuid={uuid}
       taskTid={tid}
       messages={task.messages}

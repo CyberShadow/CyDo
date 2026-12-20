@@ -2849,6 +2849,131 @@ it("allows eviction after scrolling back to the bottom threshold", async () => {
   expectMounted(backgroundTid, 44, 45, 46);
 });
 
+it("focus follows a fresh hint after scroll release, eviction and remount", async () => {
+  const {
+    advance,
+    flushPublication,
+    list,
+    pane,
+    runIdle,
+    scroll,
+    visitOtherTasks,
+    revisitEvicted,
+  } = await mountPaneCapApp();
+  const originalList = list(tid);
+  const hint = () => {
+    connection.onControlMessage({
+      type: "focus_hint",
+      from_tid: tid,
+      to_tid: backgroundTid,
+    });
+  };
+  const sourcePath = location.pathname;
+  await scroll(tid, -2);
+  await flushPublication(hint);
+  expect(location.pathname).toBe(sourcePath);
+  await scroll(tid, -1);
+  expect(location.pathname).toBe(sourcePath);
+  await visitOtherTasks();
+  await advance(defaultUnrenderAfter);
+  await runIdle();
+  expect(pane(tid)).toBeNull();
+  await revisitEvicted(tid);
+  expect(list(tid)).not.toBe(originalList);
+  expect(list(tid)?.scrollTop).toBe(0);
+  expect(location.pathname).toBe(sourcePath);
+  await flushPublication(hint);
+  expect(location.pathname).toBe(`/source/project/task/${backgroundTid}`);
+});
+
+it("follows a fresh focus hint after a retained transcript reaches the bottom while hidden", async () => {
+  const { flushPublication, list, openTask, pane, scroll, visitLoadedTask } =
+    await mountPaneCapApp();
+  const originalList = list(tid)!;
+  await scroll(tid, -100);
+  await visitLoadedTask(backgroundTid);
+  expect(pane(tid)?.style.display).toBe("none");
+  originalList.scrollTop = 0;
+  await openTask(tid);
+  expect(list(tid)).toBe(originalList);
+  expect(pane(tid)?.style.display).toBe("contents");
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "focus_hint",
+      from_tid: tid,
+      to_tid: backgroundTid,
+    });
+  });
+  expect(location.pathname).toBe(`/source/project/task/${backgroundTid}`);
+});
+
+it("welcome focus ignores a hidden scrolled-up task", async () => {
+  const { flushPublication, pane, scroll } = await mountPaneCapApp();
+  await scroll(tid, -2);
+  await act(() => {
+    history.pushState(null, "", "/");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  expect(pane(tid)?.style.display).toBe("none");
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "focus_hint",
+      from_tid: 0,
+      to_tid: backgroundTid,
+    });
+  });
+  expect(location.pathname).toBe(`/source/project/task/${backgroundTid}`);
+});
+
+it("focus follows a fresh hint after the active transcript remounts at the bottom", async () => {
+  const { flushPublication, list, pane, scroll } = await mountPaneCapApp();
+  const originalPane = pane(tid);
+  const originalList = list(tid);
+  await scroll(tid, -2);
+  await flushPublication(() => {
+    connection.onControlMessage({ type: "task_reload", tid, reason: "edit" });
+  });
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_history_start",
+      outline: [],
+      tid,
+      total: 1,
+      window_start: 0,
+      history_length: 1,
+      user_before_window: false,
+      epoch: "test-epoch",
+      generation: 2,
+    });
+  });
+  expect(pane(tid)).toBe(originalPane);
+  expect(list(tid)).toBeNull();
+  await flushPublication(() => {
+    deliver(
+      tid,
+      {
+        type: "item/started",
+        item_type: "text",
+        item_id: "answer",
+        text: "Replayed answer",
+      },
+      0,
+    );
+    connection.onControlMessage({ type: "task_history_end", tid });
+  });
+  expect(list(tid)).not.toBe(originalList);
+  expect(list(tid)?.textContent).toContain("Replayed answer");
+  expect(list(tid)?.scrollTop).toBe(0);
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "focus_hint",
+      from_tid: tid,
+      to_tid: backgroundTid,
+    });
+  });
+  expect(location.pathname).toBe(`/source/project/task/${backgroundTid}`);
+});
+
 it("keeps an inline message edit until the user cancels it", async () => {
   const {
     advance,

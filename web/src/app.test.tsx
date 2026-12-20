@@ -164,6 +164,8 @@ vi.mock("./connection", () => ({
 vi.mock("./useSessionManager", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./useSessionManager")>();
   const { useLocation } = await import("preact-iso");
+  const { useState } = await import("preact/hooks");
+  const { PaneRetention } = await import("./mountedPanes");
   const undoDismiss = (tid: number) => {
     const task = Array.from(state.tasks.values()).find(
       (task) => task.tid === tid,
@@ -183,6 +185,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         return liveManager.manager;
       }
       const { path, route } = useLocation();
+      const [paneRetention] = useState(() => new PaneRetention());
       const store = new TaskStore();
       store.publish(
         [...state.tasks].map(([uuid, task]) => [
@@ -198,6 +201,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
       );
       return {
         store,
+        paneRetention,
         agentUsage: state.agentUsage,
         readInputDraft: state.readInputDraft,
         ordinaryDraftStore: (state.ordinaryDraftStore ??=
@@ -318,7 +322,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         scanState: "idle",
         sendSuggestionOutcome: vi.fn(),
         recallOutboxItem: vi.fn(),
-      } satisfies TaskManager;
+      } satisfies ReturnType<typeof actual.useTaskManager>;
     },
   };
 });

@@ -52,6 +52,7 @@ export const MessageRowContext = createContext<string | null>(null);
 
 const heights = new HeightCache();
 const lists = new Map<Element, ObservedList>();
+const listResizeCallbacks = new Map<Element, () => void>();
 const rows = new Map<Element, RowRegistration>();
 let observer: ResizeObserver | undefined;
 
@@ -77,7 +78,10 @@ function key(
 function sharedObserver(): ResizeObserver {
   return (observer ??= new ResizeObserver((entries) => {
     const hidden = new Set<ListWidth>();
+    const resized = new Set<() => void>();
     for (const entry of entries) {
+      const onResize = listResizeCallbacks.get(entry.target);
+      if (onResize) resized.add(onResize);
       const list = lists.get(entry.target);
       if (!list) continue;
       const width = Math.round(entry.contentBoxSize[0]!.inlineSize);
@@ -108,10 +112,16 @@ function sharedObserver(): ResizeObserver {
             : estimateHeight(model, list.width, measuredViewport),
       });
     }
+    for (const onResize of resized) onResize();
   }));
 }
 
-export function useListWidth(ref: RefObject<HTMLDivElement>) {
+export function useListWidth(
+  ref: RefObject<HTMLDivElement>,
+  scroll?: { viewportRef: RefObject<HTMLDivElement>; onResize: () => void },
+) {
+  const viewportRef = scroll?.viewportRef;
+  const onResize = scroll?.onResize;
   const [width, setWidth] = useState(0);
   const list = useMemo<ObservedList>(
     () => ({ width: 0, notify: setWidth }),
@@ -120,12 +130,24 @@ export function useListWidth(ref: RefObject<HTMLDivElement>) {
   useLayoutEffect(() => {
     const element = ref.current!;
     lists.set(element, list);
-    sharedObserver().observe(element);
+    const resizeObserver = sharedObserver();
+    resizeObserver.observe(element);
+    const viewport = viewportRef?.current;
+    if (viewport && onResize) {
+      listResizeCallbacks.set(element, onResize);
+      listResizeCallbacks.set(viewport, onResize);
+      resizeObserver.observe(viewport);
+    }
     return () => {
-      observer!.unobserve(element);
+      resizeObserver.unobserve(element);
       lists.delete(element);
+      if (viewport) {
+        resizeObserver.unobserve(viewport);
+        listResizeCallbacks.delete(element);
+        listResizeCallbacks.delete(viewport);
+      }
     };
-  }, [ref, list]);
+  }, [ref, list, viewportRef, onResize]);
   return { list, width };
 }
 

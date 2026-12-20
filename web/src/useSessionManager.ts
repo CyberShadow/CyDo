@@ -33,6 +33,7 @@ import { workspaceAcceptsTasks } from "./browseOnly";
 import type { DraftImageUploads } from "./draftImageUploads";
 import type { HistoryReferences } from "./frameDispatch";
 import { HistoryChannel } from "./historyChannel";
+import { PaneRetention } from "./mountedPanes";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
   TaskOverrides,
@@ -912,7 +913,8 @@ export function useTaskManager(
   ) => void,
   controlledImageStore?: ControlledImageStore,
   draftImageUploads?: DraftImageUploads,
-): TaskManager {
+): TaskManager & { paneRetention: PaneRetention } {
+  const [paneRetention] = useState(() => new PaneRetention());
   const [workspacesReceived, setWorkspacesReceived] = useState(false);
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("connecting");
@@ -2703,6 +2705,13 @@ export function useTaskManager(
           const t = taskStateFromCreated(msg);
           bindTaskUuid(tid, t.uuid);
           commitTask(t.uuid, { ...t, composerSendBlocked: true });
+          if (
+            relationType === "fork" &&
+            parentTid !== undefined &&
+            expectedFocusRef.current.delete(`fork:${parentTid}`)
+          ) {
+            expectedFocusRef.current.add(`${parentTid}:${tid}`);
+          }
           break;
         }
         case "tasks_list": {
@@ -2809,20 +2818,26 @@ export function useTaskManager(
           const fromTid = msg.from_tid;
           const toTid = msg.to_tid;
           const expectedKey = `${fromTid}:${toTid}`;
-          if (expectedFocusRef.current.delete(expectedKey)) break;
+          const expected = expectedFocusRef.current.delete(expectedKey);
+          if (fromTid === 0 && expected) break;
           if (
             tombstoneTidToEditorRef.current.has(fromTid) ||
             tombstoneTidToEditorRef.current.has(toTid)
           )
             break;
+          const target = findByTid(toTid);
           const currentId = getActiveTaskId();
           const currentTid = currentId !== null ? parseInt(currentId, 10) : NaN;
           const matches =
             fromTid === 0
               ? currentId === null || isNaN(currentTid)
               : currentId === String(fromTid);
-          const knownSource = fromTid === 0 || tidToUuid.has(fromTid);
-          if (matches && knownSource && tidToUuid.has(toTid)) {
+          const sourceUuid = tidToUuid.get(fromTid);
+          const mayLeaveSource =
+            fromTid === 0 ||
+            (sourceUuid !== undefined &&
+              (expected || !paneRetention.isScrolledUp(sourceUuid)));
+          if (matches && mayLeaveSource && target) {
             focusHintTargetRef.current = String(toTid);
             navigate(taskRoute(String(toTid), findByTid));
           }
@@ -3128,6 +3143,7 @@ export function useTaskManager(
       applyDraftEvent,
       observeTaskMessage,
       bindTaskUuid,
+      paneRetention,
       currentDraftRouteProjectName,
       navigate,
       rememberRouteProject,
@@ -4168,7 +4184,10 @@ export function useTaskManager(
   );
 
   const fork = useCallback((tid: number, anchor: string) => {
-    connRef.current?.forkTask(tid, anchor);
+    const conn = connRef.current;
+    if (!conn) return;
+    expectedFocusRef.current.add(`fork:${tid}`);
+    conn.forkTask(tid, anchor);
   }, []);
 
   const undo = useCallback(
@@ -4843,6 +4862,7 @@ export function useTaskManager(
       import.meta.env.MODE === "test" ? dispatchDraftIntent : undefined,
     store,
     ordinaryDraftStore,
+    paneRetention,
     activeTaskId,
     automaticSelection,
     getActiveTaskId,

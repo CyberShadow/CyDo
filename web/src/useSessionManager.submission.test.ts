@@ -89,6 +89,7 @@ const testState = vi.hoisted(() => {
       onStatusChange: Connection["onStatusChange"];
       onProtocolMismatch: Connection["onProtocolMismatch"];
       createTask: ReturnType<typeof vi.fn>;
+      forkTask: ReturnType<typeof vi.fn<Connection["forkTask"]>>;
       deleteTask: ReturnType<typeof vi.fn>;
       sendKill: ReturnType<typeof vi.fn<Connection["sendKill"]>>;
       writeComposer: ReturnType<typeof vi.fn<Connection["writeComposer"]>>;
@@ -197,6 +198,7 @@ vi.mock("./connection", () => {
       this.onStatusChange?.("disconnected");
     });
     readonly createTask = vi.fn<Connection["createTask"]>();
+    readonly forkTask = vi.fn<Connection["forkTask"]>();
     readonly deleteTask = vi.fn();
     readonly sendKill = vi.fn<Connection["sendKill"]>();
     readonly setTaskTitle = vi.fn();
@@ -236,7 +238,9 @@ import {
   useTaskManager,
 } from "./useSessionManager";
 
-type ManagerUnderTest = TaskManager & { draftView: DraftView | null };
+type ManagerUnderTest = ReturnType<typeof useTaskManager> & {
+  draftView: DraftView | null;
+};
 let manager: ManagerUnderTest | null = null;
 let root: HTMLDivElement;
 let showDraftComposer: boolean;
@@ -3560,6 +3564,84 @@ describe("submission acknowledgement routing", () => {
     expect((await renderManager()).automaticSelection).toBe(false);
   });
 
+  it("drops focus hints while scrolled up and accepts fresh hints at the bottom", async () => {
+    await bootstrapProject();
+    const connection = testState.connection!;
+    await act(() => {
+      for (const tid of [71, 72]) {
+        connection.onControlMessage?.({
+          type: "task_updated",
+          task: activeSnapshot(tid),
+        });
+      }
+    });
+    testState.route.tid = "71";
+    await renderManager();
+
+    const sourceUuid = manager!.getByTid(71)!.uuid;
+    const hint = { type: "focus_hint", from_tid: 71, to_tid: 72 } as const;
+    manager!.paneRetention.setScrolledUp(sourceUuid, true);
+    testState.hidden = false;
+    connection.onControlMessage?.(hint);
+    await flushAnimationFrames();
+    expect(testState.navigate).not.toHaveBeenCalled();
+
+    manager!.paneRetention.setScrolledUp(sourceUuid, false);
+    await renderManager();
+    await flushAnimationFrames();
+    expect(testState.navigate).not.toHaveBeenCalled();
+
+    connection.onControlMessage?.(hint);
+    await flushAnimationFrames();
+    expect(testState.navigate).toHaveBeenCalledExactlyOnceWith(
+      "/source/project/task/72",
+    );
+  });
+
+  it("follows a focus hint for a fork initiated while scrolled up", async () => {
+    await bootstrapProject();
+    const connection = testState.connection!;
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: activeSnapshot(71),
+      });
+    });
+    testState.route.tid = "71";
+    await renderManager();
+
+    manager!.paneRetention.setScrolledUp(manager!.getByTid(71)!.uuid, true);
+    manager!.fork(71, "anchor");
+    expect(connection.forkTask).toHaveBeenCalledExactlyOnceWith(71, "anchor");
+
+    testState.hidden = false;
+    connection.onControlMessage?.(
+      taskCreatedMessage({
+        tid: 72,
+        workspace: "source",
+        project_path: "/source-project",
+        parent_tid: 71,
+        relation_type: "fork",
+      }),
+    );
+    connection.onControlMessage?.({
+      type: "task_updated",
+      task: activeSnapshot(72),
+    });
+    await flushAnimationFrames();
+    expect(testState.navigate).not.toHaveBeenCalled();
+
+    connection.onControlMessage?.({
+      type: "focus_hint",
+      from_tid: 71,
+      to_tid: 72,
+    });
+    await flushAnimationFrames();
+    expect(testState.navigate).toHaveBeenCalledExactlyOnceWith(
+      "/source/project/task/72",
+    );
+  });
+
   it("routes an attached promotion while the workspace omits its project", async () => {
     await prepareCreatingDraft();
     const attached = (await renderManager()).draftView;
@@ -3597,6 +3679,135 @@ describe("submission acknowledgement routing", () => {
       text: attached?.text,
       remoteTid: 95,
     });
+  });
+
+  it("keeps an Ask to an existing fork from stealing a new fork's focus", async () => {
+    await bootstrapProject();
+    const connection = testState.connection!;
+    const receive = connection.onControlMessage!;
+    const oldFork = {
+      ...activeSnapshot(72),
+      parent_tid: 71,
+      relation_type: "fork",
+    };
+    await act(() => {
+      receive(tasksList([activeSnapshot(71), oldFork]));
+    });
+    testState.route.tid = "71";
+    await renderManager();
+    const source = manager!.getByTid(71)!;
+    expect(manager!.getByTid(72)).toMatchObject({
+      parentTid: 71,
+      relationType: "fork",
+    });
+    manager!.paneRetention.setScrolledUp(source.uuid, true);
+
+    testState.hidden = false;
+    receive({ type: "focus_hint", from_tid: 71, to_tid: 72 });
+    manager!.fork(71, "anchor");
+    expect(connection.forkTask).toHaveBeenCalledExactlyOnceWith(71, "anchor");
+
+    receive(
+      taskCreatedMessage({
+        tid: 73,
+        workspace: "source",
+        project_path: "/source-project",
+        parent_tid: 71,
+        relation_type: "fork",
+      }),
+    );
+    receive({
+      type: "task_updated",
+      task: {
+        ...oldFork,
+        tid: 73,
+        status: "completed",
+        alive: false,
+        isProcessing: false,
+      },
+    });
+    receive({ type: "focus_hint", from_tid: 71, to_tid: 73 });
+    await flushAnimationFrames();
+
+    expect(testState.navigate.mock.calls).toEqual([
+      ["/source/project/task/73"],
+    ]);
+  });
+
+  it("keeps an Ask to an existing fork suppressed after a refused fork", async () => {
+    await bootstrapProject();
+    const connection = testState.connection!;
+    const receive = connection.onControlMessage!;
+    await act(() => {
+      receive(
+        tasksList([
+          activeSnapshot(71),
+          { ...activeSnapshot(72), parent_tid: 71, relation_type: "fork" },
+        ]),
+      );
+    });
+    testState.route.tid = "71";
+    await renderManager();
+    manager!.paneRetention.setScrolledUp(manager!.getByTid(71)!.uuid, true);
+    manager!.fork(71, "anchor");
+
+    await act(() => {
+      receive({
+        type: "error",
+        tid: 71,
+        message: "Fork failed: message UUID not found in task history",
+      });
+    });
+    expect((await renderManager()).serverError).toEqual({
+      tid: 71,
+      message: "Fork failed: message UUID not found in task history",
+    });
+    await act(() => {
+      manager!.dismissServerError();
+    });
+    expect(testState.navigate).not.toHaveBeenCalled();
+
+    testState.hidden = false;
+    receive({ type: "focus_hint", from_tid: 71, to_tid: 72 });
+    await flushAnimationFrames();
+    expect(testState.navigate).not.toHaveBeenCalled();
+  });
+
+  it("a queued tool hint cannot steal a successful fork's focus", async () => {
+    await bootstrapProject();
+    const connection = testState.connection!;
+    const receive = connection.onControlMessage!;
+    await act(() => {
+      for (const tid of [71, 72]) {
+        receive({ type: "task_updated", task: activeSnapshot(tid) });
+      }
+    });
+    testState.route.tid = "71";
+    await renderManager();
+    manager!.paneRetention.setScrolledUp(manager!.getByTid(71)!.uuid, true);
+
+    testState.hidden = false;
+    receive({ type: "focus_hint", from_tid: 71, to_tid: 72 });
+    expect(testState.navigate).not.toHaveBeenCalled();
+    manager!.fork(71, "anchor");
+    expect(connection.forkTask).toHaveBeenCalledExactlyOnceWith(71, "anchor");
+    await flushAnimationFrames();
+
+    receive(
+      taskCreatedMessage({
+        tid: 73,
+        workspace: "source",
+        project_path: "/source-project",
+        parent_tid: 71,
+        relation_type: "fork",
+      }),
+    );
+    receive({ type: "task_updated", task: activeSnapshot(73) });
+    receive({ type: "focus_hint", from_tid: 71, to_tid: 73 });
+    await flushAnimationFrames();
+    expect(testState.navigate.mock.calls).toEqual([
+      ["/source/project/task/73"],
+    ]);
   });
 
   it.each(["clear", "peer deletion"])(

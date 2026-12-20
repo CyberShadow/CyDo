@@ -377,6 +377,51 @@ it("stops recording after summary activation, even after the row reenters the ne
   expectHint(render(1), measured);
 });
 
+it.each(["content", "viewport"] as const)(
+  "reports a visible scroll position clamped by a %s resize",
+  async (resized) => {
+    const root = roots.create();
+    const reportScroll = vi.fn<(up: boolean) => void>();
+    const containerRef = createRef<HTMLDivElement>();
+    roots.render(
+      withTaskLinks(
+        <MessageList
+          taskTid={1}
+          taskUuid="resize-scroll"
+          containerRef={containerRef}
+          messages={[]}
+          replacementEvents={new Map()}
+          onScrollStateChange={reportScroll}
+          isProcessing={false}
+          bandStatus=""
+        />,
+      ),
+      root,
+    );
+
+    const viewport = containerRef.current!;
+    const content = viewport.querySelector(".message-list-inner")!;
+    const observer = TestResizeObserver.instance;
+    expect(reportScroll).toHaveBeenLastCalledWith(false);
+    expect(observer.observed.has(viewport)).toBe(true);
+    expect(observer.observed.has(content)).toBe(true);
+
+    viewport.scrollTop = -100;
+    await actStep(() => {
+      viewport.dispatchEvent(new Event("scroll"));
+    });
+    expect(reportScroll).toHaveBeenLastCalledWith(true);
+
+    viewport.scrollTop = 0;
+    await observer.deliver(
+      resized === "content"
+        ? resize(content, wide, 100)
+        : resize(viewport, wide, 900),
+    );
+    expect(reportScroll).toHaveBeenLastCalledWith(false);
+  },
+);
+
 it("leaves a click-expanded turn result without an inline size at an observed list width", async () => {
   const root = roots.create();
   const resultData = {

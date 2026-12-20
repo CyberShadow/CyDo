@@ -69,8 +69,12 @@ export class PaneRetention {
     this.holds.delete(uuid);
   }
 
+  isScrolledUp(uuid: string) {
+    return this.scrolledUp.has(uuid);
+  }
+
   retained(uuid: string) {
-    return this.scrolledUp.has(uuid) || (this.holds.get(uuid)?.count ?? 0) > 0;
+    return this.isScrolledUp(uuid) || (this.holds.get(uuid)?.count ?? 0) > 0;
   }
 }
 
@@ -107,6 +111,7 @@ export function useMountedPanes(
   browserUuid: string | null,
   isEligible: (uuid: string) => boolean,
   { performance: performanceConfig }: UiConfig,
+  retention: PaneRetention,
 ) {
   const {
     target,
@@ -115,7 +120,6 @@ export function useMountedPanes(
   } = performanceConfig?.rendered_tasks ?? {};
   const [mounted, setMounted] = useState<readonly string[]>([]);
   const [evicted, setEvicted] = useState<ReadonlySet<string>>(() => new Set());
-  const [retention] = useState(() => new PaneRetention());
   const [lastVisits] = useState(() => new Map<string, number>());
   const previousActive = useRef<readonly string[]>([]);
   const eligibility = useRef(isEligible);
@@ -267,5 +271,5 @@ export function useMountedPanes(
     unrenderAfter,
   ]);
 
-  return { mountedSet, evicted, retention, finishRemount };
+  return { mountedSet, evicted, finishRemount };
 }

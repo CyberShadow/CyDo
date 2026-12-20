@@ -49,6 +49,7 @@ describe("PaneRetention", () => {
     const releaseMessage = retention.hold("a");
     const releaseRaw = retention.hold("a");
 
+    expect(retention.isScrolledUp("a")).toBe(false);
     expect(retention.retained("a")).toBe(true);
     expect(retention.retained("b")).toBe(false);
     releaseMessage();
@@ -72,7 +73,9 @@ describe("PaneRetention", () => {
     retention.setScrolledUp("a", true);
     retention.hold("a");
 
+    expect(retention.isScrolledUp("a")).toBe(true);
     retention.forget("a");
+    expect(retention.isScrolledUp("a")).toBe(false);
     expect(retention.retained("a")).toBe(false);
   });
 });
@@ -87,16 +90,23 @@ async function withPaneHost(
 ) {
   vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
   const root = document.createElement("div");
+  const retention = new PaneRetention();
   function Host({ active }: { active: string | null }) {
-    const { mountedSet } = useMountedPanes(active, null, () => true, {
-      performance: {
-        rendered_tasks: {
-          target,
-          unrender_after_ms: 300_000,
-          idle_delay_ms: 2_000,
+    const { mountedSet } = useMountedPanes(
+      active,
+      null,
+      () => true,
+      {
+        performance: {
+          rendered_tasks: {
+            target,
+            unrender_after_ms: 300_000,
+            idle_delay_ms: 2_000,
+          },
         },
       },
-    });
+      retention,
+    );
     return h("div", null, [...mountedSet].join(""));
   }
   const advance = (ms: number) =>

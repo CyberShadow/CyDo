@@ -98,6 +98,7 @@ import { HistoryWindowRow } from "./HistoryWindowRow";
 
 interface Props {
   onScrollStateChange?: (scrolledUp: boolean) => void;
+  isActive?: boolean;
   containerRef: RefObject<HTMLDivElement>;
   historyWindow?: Parameters<typeof HistoryWindowRow>[0] & { start: number };
   userBeforeWindow?: boolean;
@@ -1334,6 +1335,7 @@ function outboxPlaceholder(
 export function MessageList({
   containerRef,
   onScrollStateChange,
+  isActive = true,
   taskTid,
   messages,
   replacementEvents,
@@ -1366,7 +1368,24 @@ export function MessageList({
   subtaskEnd,
 }: Props) {
   const innerRef = useRef<HTMLDivElement>(null);
-  const { list, width } = useListWidth(innerRef);
+  const anchoringSuspended = useRef(false);
+  const reportScroll = useRef(onScrollStateChange);
+  // A hidden pane can report zero without losing its scroll position.
+  reportScroll.current = isActive ? onScrollStateChange : undefined;
+  const sampleScroll = useCallback(() => {
+    const el = containerRef.current!;
+    const up = isScrolledUp(el);
+    el.style.overflowAnchor =
+      !anchoringSuspended.current && up ? "auto" : "none";
+    reportScroll.current?.(up);
+  }, [containerRef]);
+  const { list, width } = useListWidth(
+    innerRef,
+    onScrollStateChange && {
+      viewportRef: containerRef,
+      onResize: sampleScroll,
+    },
+  );
   const activation = useRowActivation(containerRef);
   const heightContext = useMemo(
     () => (width === 0 ? null : { taskUuid, list, width }),
@@ -1474,12 +1493,9 @@ export function MessageList({
   );
 
   const historyExpanding = historyWindow?.expanding === true;
-  const anchoringSuspended = useRef(false);
 
   // On session switch, scroll to bottom (scrollTop 0 = bottom in column-reverse).
   const prevTaskTid = useRef(taskTid);
-  const reportScroll = useRef(onScrollStateChange);
-  reportScroll.current = onScrollStateChange;
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -1493,27 +1509,29 @@ export function MessageList({
     }
   });
 
+  useLayoutEffect(() => {
+    if (isActive) sampleScroll();
+  }, [isActive, sampleScroll, onScrollStateChange, taskTid]);
+
+  useLayoutEffect(
+    () => () => {
+      onScrollStateChange?.(false);
+    },
+    [onScrollStateChange, taskTid],
+  );
+
   // Publishing expanded history remounts the message rows. Keep anchoring
   // off in the publishing commit and restore the policy in this effect.
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     anchoringSuspended.current = historyExpanding;
-    const updateAnchoring = (up: boolean) => {
-      el.style.overflowAnchor =
-        !anchoringSuspended.current && up ? "auto" : "none";
-    };
-    updateAnchoring(isScrolledUp(el));
-    const onScroll = () => {
-      const up = isScrolledUp(el);
-      updateAnchoring(up);
-      reportScroll.current?.(up);
-    };
-    el.addEventListener("scroll", onScroll, { passive: true });
+    sampleScroll();
+    el.addEventListener("scroll", sampleScroll, { passive: true });
     return () => {
-      el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("scroll", sampleScroll);
     };
-  }, [containerRef, historyExpanding]);
+  }, [containerRef, historyExpanding, sampleScroll]);
 
   const rows = useMemo(() => {
     const topLevelMessages = composedMessages.filter((m) => !m.parentToolUseId);
