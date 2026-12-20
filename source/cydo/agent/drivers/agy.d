@@ -2817,7 +2817,8 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	{
 		auto isChild = target.kind == TaskResourceKind.agy_subagent;
 		assert(target.isSession || isChild, "Unsupported Antigravity history target");
-		auto profileRoot = profile.root;
+		auto capturedProfile = profile;
+		auto profileRoot = capturedProfile.root;
 		return async({
 			ResourceDiscovery[] discoveries()
 			{
@@ -2844,6 +2845,8 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 				return readLive(owner);
 
 			auto historyLaunch = obtainLaunch().await;
+			enforce(historyLaunch.processLaunch.nativeHistoryProfile.sameHistory(capturedProfile),
+				"Antigravity history launch must use the captured source profile");
 			AgyLease lease;
 			for (;;)
 			{
@@ -4268,6 +4271,36 @@ version (unittest) package(cydo) void withAgyResumeForTest(
 	run(fixture.session, () { fixture.reply(); });
 	fixture.session.end(EndMode.finishTurn);
 	fixture.finish();
+}
+
+@("Antigravity rejects a mismatched cold history profile before spawning a worker")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto dir = TestDir("agy-history-profile");
+	auto agent = new AgyAgent;
+	agent.spawnWorkerForTest_ = (AcpWorkerHandler) {
+		assert(false, "Mismatched profile reached the Antigravity worker");
+	};
+	auto profile = NativeHistoryProfile(agent.driver, dir.sub("source"));
+	ProcessLaunch launch;
+	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, dir.sub("different"));
+	auto pending = new Promise!DriverHistoryLaunch;
+	size_t requests;
+	string error;
+	const(bool[string]) turnIds() { return null; }
+	agent.loadHistory("session", profile, () => null, &turnIds, () {
+		++requests;
+		return pending;
+	}).then((DriverHistory) { assert(false, "Mismatched history launch fulfilled"); },
+		(Exception failure) { error = failure.msg; }).ignoreResult();
+
+	drainNextTicks();
+	assert(requests == 1 && error is null);
+	pending.fulfill(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy, launch, SessionConfig.init));
+	drainNextTicks();
+	assert(error == "Antigravity history launch must use the captured source profile", error);
 }
 
 @("Antigravity reports quota only for its effective HOME profile")

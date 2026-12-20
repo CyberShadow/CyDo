@@ -2649,7 +2649,7 @@ public:
 		assert(agent !is null);
 		return withHistoryReadLaunch!(JSONFragment[])(tid, access,
 			(int, Promise!DriverHistoryLaunch delegate() obtainLaunch) =>
-				agent.readUndoRecords(access.sessionId, access.target, owner, obtainLaunch));
+				agent.readUndoRecords(access.sessionId, access.target, access.profile, owner, obtainLaunch));
 	}
 
 	private Promise!T withHistoryReadLaunch(T)(int tid, HistoryAccess access,
@@ -2658,22 +2658,38 @@ public:
 		// A passive read owns its launch until the worker has exited.
 		const owner = access.target.isSession ? tid
 			: ownerTid(*requireTask(tid, "Virtual history requires an existing task"), host_.getTask);
-		ProcessLaunch readLaunch;
-		bool launched;
+		DriverHistoryLaunch ownedLaunch;
+		bool obtaining;
 		auto history = read(owner, () {
-			assert(!launched, "A history read obtains one launch");
-			auto td = requireTask(owner, "History launch requires an existing task");
-			auto launch = buildTaskSessionLaunch(owner, TaskAgent(host_.taskAgent(td).name, access.agent), inheritedTaskTypeDef(td),
-				inlineGitMetadataSource(),
-				LaunchOwnership.operation, access.previewWorkspace, usesModel: false);
-			readLaunch = launch.processLaunch;
-			launched = true;
-			return resolve(new DriverHistoryLaunch(owner, DriverHistoryLockPolicy.wait, launch.processLaunch, launch.sessionConfig));
+			// A driver may ask again after a live owner exits. Only an
+			// owned launch survives for the duration of the entire read.
+			assert(!obtaining, "A history read cannot obtain launches concurrently");
+			if (ownedLaunch !is null)
+				return resolve(ownedLaunch);
+			obtaining = true;
+			return probeLaunchGitMetadata(owner).then((LaunchGitProbes probes) {
+				obtaining = false;
+				auto td = host_.getTask(owner);
+				enforce(td !is null, "Task not found");
+				if (td.launch.nativeHistoryProfile.root.length)
+					return new DriverHistoryLaunch(owner, DriverHistoryLockPolicy.wait,
+						td.copyLaunch(), sessions_[owner].sessionConfig);
+
+				auto launch = buildTaskSessionLaunch(owner, TaskAgent(host_.taskAgent(td).name, access.agent),
+					inheritedTaskTypeDef(td), &probes.grant,
+					LaunchOwnership.operation, access.previewWorkspace, usesModel: false);
+				ownedLaunch = new DriverHistoryLaunch(owner, DriverHistoryLockPolicy.wait,
+					launch.processLaunch, launch.sessionConfig);
+				return ownedLaunch;
+			}, delegate DriverHistoryLaunch(Exception error) {
+				obtaining = false;
+				throw error;
+			});
 		});
 		void release()
 		{
-			if (launched)
-				launchSandbox.cleanup(readLaunch.sandbox);
+			if (ownedLaunch !is null)
+				launchSandbox.cleanup(ownedLaunch.processLaunch.sandbox);
 		}
 		history.then((T) { release(); }, (Exception) { release(); }).ignoreResult();
 		return history;
@@ -6623,6 +6639,7 @@ unittest
 			auto agent = new PassiveHistoryTestAgent;
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				sandbox, "", fixture.linkedCheckout, driver: AgentDriver.copilot, lookupAgent: (int) => agent);
+			runner.host_.shuttingDown = () => false;
 			auto profile = NativeHistoryProfile(AgentDriver.copilot, profileRoot);
 			auto access = HistoryAccess.driverServed(agent, profile, task.agentSessionId);
 			TranslatedEvent[] rows;
@@ -6677,6 +6694,7 @@ unittest
 			auto agent = new ColdImportPreviewTestAgent;
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				workspaceSandbox, "", fixture.linkedCheckout, driver: AgentDriver.codex, lookupAgent: (int) => agent);
+			runner.host_.shuttingDown = () => false;
 			auto config = runner.host_.currentConfig();
 			auto otherWorkspace = config.workspaces[0];
 			otherWorkspace.name = "other";
@@ -12610,6 +12628,173 @@ version (unittest) private final class LaunchProbeFixture
 		assert(lifecycle.diagnostics[0].canFind("Failed to resume session")
 			&& lifecycle.diagnostics[0].canFind(reason));
 	}
+}
+
+version (unittest) private class HistoryProbeCodexAgent : CodexAgent
+{
+	override string executableName(string[string] env) { return "/bin/true"; }
+}
+
+version (unittest) private final class HeldHistoryProbeAgent : HistoryProbeCodexAgent
+{
+	DriverHistoryLaunch launch;
+	Promise!DriverHistory result;
+	Promise!DriverHistoryLaunch delegate() requestLaunch;
+
+	override Promise!DriverHistory loadHistory(string sessionId,
+		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
+		const(bool[string]) delegate() liveTurnIds,
+		Promise!DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+	{
+		assert(currentOwner() is null);
+		result = new Promise!DriverHistory;
+		requestLaunch = obtainLaunch;
+		return requestLaunch().then((obtained) {
+			launch = obtained;
+			return result;
+		});
+	}
+}
+
+version (unittest) private NativeHistoryProfile configureHistoryProbe(
+	LaunchProbeFixture fixture, GitMetadataLaunchFixture git, HistoryProbeCodexAgent agent)
+{
+	import configy.attributes : SetInfo;
+	import std.file : write;
+
+	auto runner = fixture.runner;
+	auto config = runner.host_.currentConfig();
+	auto codex = config.agents.runnable["claude"];
+	codex.driver = SetInfo!AgentDriver(AgentDriver.codex, true);
+	codex.sandbox.isolate_filesystem = SetInfo!bool(true);
+	config.agents.runnable["codex"] = codex;
+	config.workspaces[0].sandbox.isolate_filesystem = SetInfo!bool(true);
+	auto bwrap = buildPath(git.root, "bwrap");
+	write(bwrap, "");
+	runner.host_.bwrapCandidates = Nullable!(string[])([bwrap]);
+	runner.host_.taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
+	fixture.task.agentName = "codex";
+	fixture.task.agentSessionId = "history-thread";
+	return NativeHistoryProfile(AgentDriver.codex, codex.sandbox.env["CODEX_HOME"]);
+}
+
+@("Cold driver history waits for Git grants and cleans up its launch when the read settles")
+unittest
+{
+	import std.file : exists;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "history-probe-cold", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		auto agent = new HeldHistoryProbeAgent;
+		auto profile = configureHistoryProbe(fixture, git, agent);
+		auto task = fixture.task;
+		bool loaded;
+		fixture.runner.loadDriverHistory(task.tid, HistoryAccess.driverServed(agent, profile, task.agentSessionId))
+			.then((DriverHistory) { loaded = true; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
+		drainNextTicks();
+		assert(fixture.job !is null && agent.launch is null && !loaded);
+
+		fixture.release();
+		assert(agent.launch !is null && !loaded);
+		auto sandbox = agent.launch.processLaunch.sandbox;
+		assert(!sandbox.paths.exact(git.commonGitDir).isNull);
+		assert(!sandbox.paths.exact(git.linkedGitDir).isNull);
+		assert(sandbox.tempFiles.length > 0);
+		foreach (path; sandbox.tempFiles)
+			assert(exists(path));
+
+		DriverHistoryLaunch repeated;
+		agent.requestLaunch().then((launch) { repeated = launch; },
+			(Exception error) { assert(false, error.msg); }).ignoreResult();
+		drainNextTicks();
+		assert(repeated is agent.launch && fixture.probeCalls == 1);
+
+		agent.result.fulfill(DriverHistory.init);
+		drainNextTicks();
+		assert(loaded);
+		foreach (path; sandbox.tempFiles)
+			assert(!exists(path));
+	});
+}
+
+@("Driver history borrows a newly mapped launch and obtains an owned launch after exit")
+unittest
+{
+	import std.file : exists, write;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "history-probe-live", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		auto agent = new HeldHistoryProbeAgent;
+		auto profile = configureHistoryProbe(fixture, git, agent);
+		auto task = fixture.task;
+		auto runner = fixture.runner;
+		bool loaded;
+		runner.loadDriverHistory(task.tid, HistoryAccess.driverServed(agent, profile, task.agentSessionId))
+			.then((DriverHistory) { loaded = true; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
+		drainNextTicks();
+		assert(fixture.job !is null && agent.launch is null && !loaded);
+
+		auto liveTemp = buildPath(git.root, "live-history-temp");
+		write(liveTemp, "");
+		auto launch = ProcessLaunch(nativeHistoryProfile: profile);
+		launch.sandbox.tempFiles = [liveTemp];
+		task.installLaunch(launch);
+		auto session = new DeferredExitTestSession;
+		auto config = SessionConfig(workspace: "local", model: "live-model");
+		runner.mapSession(task.tid, TaskSessionRunner.SessionBinding(session, agent, profile, config));
+
+		fixture.release();
+		assert(agent.launch !is null && !loaded);
+		assert(agent.launch.processLaunch.sandbox.tempFiles == [liveTemp]);
+		assert(agent.launch.sessionConfig == config);
+
+		runner.unmapSession(task.tid);
+		task.clearLaunch();
+		DriverHistoryLaunch replacement;
+		agent.requestLaunch().then((launch) { replacement = launch; },
+			(Exception error) { assert(false, error.msg); }).ignoreResult();
+		drainNextTicks();
+		assert(fixture.probeCalls == 2 && replacement is null);
+		fixture.release();
+		assert(replacement !is null && replacement !is agent.launch);
+		auto ownedPaths = replacement.processLaunch.sandbox.tempFiles;
+		assert(ownedPaths.length > 0);
+		foreach (path; ownedPaths)
+			assert(exists(path));
+
+		agent.result.fulfill(DriverHistory.init);
+		drainNextTicks();
+		assert(loaded && exists(liveTemp));
+		foreach (path; ownedPaths)
+			assert(!exists(path));
+	});
+}
+
+@("Codex rejects driver history when its configured profile changes during Git probing")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "history-probe-profile", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		auto agent = new HistoryProbeCodexAgent;
+		auto profile = configureHistoryProbe(fixture, git, agent);
+		auto task = fixture.task;
+		Exception failure;
+		fixture.runner.loadDriverHistory(task.tid, HistoryAccess.driverServed(agent, profile, task.agentSessionId))
+			.then((DriverHistory) { assert(false, "History resolved with a different profile"); },
+				(Exception e) { failure = e; }).ignoreResult();
+		drainNextTicks();
+		assert(fixture.job !is null && failure is null);
+
+		auto newRoot = buildPath(git.root, "new-codex-profile");
+		fixture.runner.host_.currentConfig().agents.runnable["codex"].sandbox.env["CODEX_HOME"] = newRoot;
+		fixture.release();
+		assert(failure !is null);
+		assert(failure.msg == "Codex history for session " ~ task.agentSessionId ~ " belongs to " ~ profile.root
+			~ " but the launch resolves to " ~ newRoot, failure.msg);
+	});
 }
 
 @("A sandbox command reuses a live launch installed while Git probing is pending")

@@ -2952,6 +2952,144 @@ unittest
 	}
 }
 
+version (Posix) version (unittest)
+private ProcessLaunch loopbackHistoryLaunch(string directory, string url)
+{
+	import cydo.foundation.platform.process : resolveSpawnExecutable;
+	import std.conv : octal;
+	import std.file : setAttributes, write;
+
+	ProcessLaunch launch;
+	launch.core.cwd = directory;
+	launch.executablePath = buildPath(directory, "reader");
+	write(launch.executablePath, "#!" ~ resolveSpawnExecutable("sh") ~ "\n"
+		~ "printf '%s\\n' '" ~ toJson(["url": url]) ~ "'\n"
+		~ "while IFS= read -r line; do :; done\n");
+	setAttributes(launch.executablePath, octal!700);
+	return launch;
+}
+
+version (Posix)
+@("OpenCode history includes a turn resumed during launch lookup exactly once")
+unittest
+{
+	import cydo.agent.drivers.opencode : OpencodeAgent;
+	import cydo.agent.drivers.opencode.history : MessagePage;
+	import cydo.foundation.testing : TestDir;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.algorithm.searching : count;
+	import std.string : replace, splitLines;
+	import std.uri : encodeComponent;
+
+	enum persistedPage = import("opencode/text.history.json");
+	enum recordedPromptId = "msg_fixture_text_1";
+	enum promptText = `reply with "hello-opencode"`;
+	auto frames = import("opencode/text.sse.ndjson").splitLines;
+	auto root = decodeSessionCreatedEvent(frames[1]).data.sessionID;
+	auto sessionPath = "/api/session/" ~ root;
+	auto messagePath = sessionPath ~ "/message?limit=200";
+	auto nextCursor = jsonParse!MessagePage(persistedPage).cursor.next;
+	auto dir = TestDir("opencode-history-resume");
+	auto agent = new OpencodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, dir.sub("profile"));
+	auto pending = new Promise!DriverHistoryLaunch;
+	OpencodeSession owner;
+	TranslatedEvent[] buffered;
+	string promptId;
+	bool[string] reported;
+	DriverServedHistoryAgent driver = agent;
+	DriverHistory history;
+	Exception failure;
+	bool loaded;
+	size_t launchRequests;
+	LoopbackFixture fixture;
+	auto guard = HangGuard("OpenCode history launch lookup", { owner.server_.close(); fixture.stop(); });
+	scope (exit) guard.cancel();
+
+	driver.loadHistory(root, profile, () => owner, () => cast(const(bool[string])) reported, () {
+		++launchRequests;
+		return pending;
+	}).then((DriverHistory result) {
+		history = result;
+		loaded = true;
+		fixture.stop();
+		guard.cancel();
+	}, (Exception error) {
+		failure = error;
+		fixture.stop();
+		guard.cancel();
+	}).ignoreResult();
+	drainNextTicks();
+	assert(launchRequests == 1 && !loaded && failure is null);
+
+	fixture = LoopbackFixture.start((request, conn) {
+		auto response = new HttpResponse;
+		if (request.method == "POST")
+		{
+			assert(request.resource == sessionPath ~ "/prompt");
+			auto prompt = jsonParse!Prompt(cast(string) request.data[].joinData().toGC());
+			assert(prompt.text == promptText);
+			promptId = prompt.id;
+			foreach (raw; frames[2 .. $])
+				owner.receiveEvent(raw.replace(recordedPromptId, promptId));
+			jsonResponse(response, `{"data":{"id":` ~ toJson(promptId) ~ `,"sessionID":` ~ toJson(root)
+				~ `,"type":"user","delivery":"steer","time":{"created":1},"payload":{"text":`
+				~ toJson(prompt.text) ~ "}}}");
+		}
+		else
+		{
+			assert(request.method == "GET");
+			if (request.resource == sessionPath)
+				jsonResponse(response, `{"data":{"id":` ~ toJson(root) ~ "}}");
+			else if (request.resource == sessionPath ~ "/inbox")
+				jsonResponse(response, `{"data":[]}`);
+			else if (request.resource == "/api/session?parentID=" ~ root
+				|| request.resource == messagePath ~ "&cursor=" ~ encodeComponent(nextCursor))
+				jsonResponse(response, emptyMessagePage);
+			else
+			{
+				assert(request.resource == messagePath ~ "&order=asc", request.resource);
+				jsonResponse(response, promptId.length
+					? persistedPage.replace(recordedPromptId, promptId)
+					: emptyMessagePage);
+			}
+		}
+		conn.sendResponse(response);
+	});
+	scope (exit) fixture.stop();
+
+	auto launch = loopbackHistoryLaunch(dir.path, fixture.baseUrl);
+	launch.nativeHistoryProfile = profile;
+
+	owner = new OpencodeSession;
+	scope (exit) owner.server_.close();
+	owner.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+	owner.onOutput = (row) {
+		buffered ~= row;
+		if (translatedEventHead(row.translated).type == "turn/result")
+		{
+			reported[promptId] = true;
+			assert(!loaded && failure is null);
+			pending.fulfill(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy, launch, SessionConfig.init));
+		}
+	};
+	owner.openSession(root, dir.path, SessionConfig.init);
+	owner.sendMessage([ContentBlock("text", promptText)], "resume-nonce").ignoreResult();
+
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(failure is null, failure ? failure.msg : null);
+	assert(loaded);
+	bool isResumedPrompt(TranslatedEvent row)
+	{
+		return translatedEventHead(row.translated).type == "item/started"
+			&& translatedEventAs!ItemStartedEvent(row.translated).uuid == promptId;
+	}
+	assert(buffered.count!isResumedPrompt == 1, "The resumed prompt must have been buffered live");
+	auto replayed = history.events.count!isResumedPrompt;
+	assert(replayed == 0, "The resumed prompt was buffered live and also replayed " ~ replayed.to!string ~ " time(s)");
+}
+
 @("OpenCode EOF waits for delayed SSE until the native idle message has been folded")
 unittest
 {
@@ -3864,6 +4002,105 @@ unittest
 	session.output_.commit(hold);
 	drainNextTicks();
 	assert(rejected == 3);
+}
+
+version (Posix)
+@("OpenCode child history requests a fresh cold launch after its attached owner exits")
+unittest
+{
+	import cydo.agent.drivers.opencode : OpencodeAgent;
+	import cydo.agent.drivers.opencode.history : MessagePage;
+	import cydo.foundation.testing : TestDir;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.uri : encodeComponent;
+
+	enum childId = "attached";
+	enum persistedPage = import("opencode/child-approve.child-0.history.json");
+	auto dir = TestDir("opencode-child-history-retry");
+	auto agent = new OpencodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, dir.sub("profile"));
+	auto session = testSession();
+	auto messagePath = "/api/session/" ~ childId ~ "/message?limit=200";
+	auto nextCursor = jsonParse!MessagePage(persistedPage).cursor.next;
+	size_t passiveReads;
+	auto fixture = LoopbackFixture.start((request, conn) {
+		assert(request.method == "GET");
+		auto response = new HttpResponse;
+		if (request.resource == messagePath ~ "&order=asc")
+		{
+			++passiveReads;
+			jsonResponse(response, persistedPage);
+		}
+		else
+		{
+			assert(request.resource == messagePath ~ "&cursor=" ~ encodeComponent(nextCursor), request.resource);
+			jsonResponse(response, emptyMessagePage);
+		}
+		conn.sendResponse(response);
+	});
+	scope (exit) fixture.stop();
+	auto guard = HangGuard("OpenCode child history retry", { fixture.stop(); });
+	scope (exit) guard.cancel();
+
+	auto borrowed = new Promise!DriverHistoryLaunch;
+	auto replacement = new Promise!DriverHistoryLaunch;
+	OpencodeChildRoute route;
+	size_t launchRequests;
+	bool settled;
+	Exception failure;
+	DriverHistory history;
+	const(bool[string]) turnIds() { return null; }
+	agent.loadHistory("root", profile, () => route, &turnIds, () {
+		return ++launchRequests == 1 ? borrowed : replacement;
+	}, HistoryTarget(TaskResourceKind.opencode_session, childId)).then((DriverHistory result) {
+		history = result;
+		settled = true;
+		fixture.stop();
+		guard.cancel();
+	}, (Exception error) {
+		failure = error;
+		settled = true;
+		fixture.stop();
+		guard.cancel();
+	}).ignoreResult();
+	drainNextTicks();
+	assert(launchRequests == 1 && !settled);
+
+	// Hold live history behind queued output until the owner's HTTP client closes.
+	session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+	auto identity = ResourceDiscovery(TaskResource(TaskResourceKind.opencode_session, childId), null, "Attached");
+	session.onResourceDiscovered = (ref ResourceDiscovery discovered) => true;
+	session.discoverChild(identity, "root", "");
+	route = cast(OpencodeChildRoute) session.attachResource(identity);
+	session.onExit = (int) { route = null; };
+	auto hold = new SessionOutput.Barrier;
+	session.output_.hold(hold);
+
+	ProcessLaunch ownerLaunch;
+	ownerLaunch.nativeHistoryProfile = profile;
+	borrowed.fulfill(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy, ownerLaunch, SessionConfig.init));
+	drainNextTicks();
+	assert(launchRequests == 1 && !settled);
+
+	session.server_.client.close();
+	session.output_.commit(hold);
+	drainNextTicks();
+	assert(launchRequests == 1 && !settled && !passiveReads,
+		"Child history must wait for the owner exit callback before retrying");
+
+	session.processExited(0);
+	drainNextTicks();
+	assert(route is null && launchRequests == 2 && !settled,
+		"Child history must request another launch after the owner exits");
+
+	auto launch = loopbackHistoryLaunch(dir.path, fixture.baseUrl);
+	launch.nativeHistoryProfile = profile;
+	replacement.fulfill(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy, launch, SessionConfig.init));
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(failure is null, failure ? failure.msg : null);
+	assert(settled && passiveReads == 1 && !history.missingResource);
+	assertChildHistory(history.events, translateChildRecords(jsonParse!MessagePage(persistedPage).data));
 }
 
 @("A born-in-window OpenCode child waits for queued output without reading the listing")

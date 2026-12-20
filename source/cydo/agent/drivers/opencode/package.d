@@ -16,6 +16,7 @@ import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths;
 import cydo.runtime.launch.sandbox_renderer : effectiveEnvValue, executableMountPaths, resolveExecutablePath;
 import cydo.runtime.launch.types;
+import std.exception : enforce;
 import std.typecons : Nullable;
 
 final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
@@ -162,7 +163,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 	string[string] readSessionNames(const ref NativeHistoryProfile profile) { return null; }
 	SessionMeta readSessionMeta(const ref DiscoveredSession session) { return SessionMeta.init; }
 
-	Promise!(JSONFragment[]) readUndoRecords(string sessionId, HistoryTarget target,
+	Promise!(JSONFragment[]) readUndoRecords(string sessionId, HistoryTarget target, const ref NativeHistoryProfile profile,
 		AgentSession owner, Promise!DriverHistoryLaunch delegate() obtainLaunch)
 	{
 		if (auto route = cast(OpencodeChildRoute) owner)
@@ -170,7 +171,12 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 		if (auto session = cast(OpencodeSession) owner)
 			return session.readNativeRecords(sessionId);
 		assert(target.isSession);
-		return obtainLaunch().then((launch) => coldReadOpencodeRecords(launch.processLaunch, sessionId));
+		auto capturedProfile = profile;
+		return obtainLaunch().then((launch) {
+			enforce(launch.processLaunch.nativeHistoryProfile.sameHistory(capturedProfile),
+				"OpenCode history launch must use the captured source profile");
+			return coldReadOpencodeRecords(launch.processLaunch, sessionId);
+		});
 	}
 
 	Promise!DriverHistory loadHistory(string sessionId, const ref NativeHistoryProfile profile,
@@ -178,7 +184,8 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 		Promise!DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
 		assert(target.isSession || target.kind == TaskResourceKind.opencode_session);
-		Promise!DriverHistory dispatch()
+		auto capturedProfile = profile;
+		Promise!DriverHistory dispatch(DriverHistoryLaunch resolvedLaunch = null)
 		{
 			Promise!DriverHistory live;
 			Promise!void leaseExited;
@@ -193,25 +200,69 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 				live = owner.readHistory(sessionId, target, liveTurnIds);
 				leaseExited = owner.leaseExited;
 			}
+			else if (resolvedLaunch !is null)
+				return readPassiveOpencodeHistory(resolvedLaunch, sessionId, target);
 			else
-				return obtainLaunch().then((launch) => readPassiveOpencodeHistory(launch, sessionId, target));
+				return obtainLaunch().then((launch) {
+					enforce(launch.processLaunch.nativeHistoryProfile.sameHistory(capturedProfile),
+						"OpenCode history launch must use the captured source profile");
+					return dispatch(launch);
+				});
 
 			if (target.isSession)
 				return live;
 			return live.then(null, (Exception error) {
 				if (cast(OpencodeHttpClosed) error)
-					return leaseExited.then(&dispatch);
+					return leaseExited.then(() => dispatch());
 				return reject!DriverHistory(error);
 			});
 		}
 
-		return resolve().then(&dispatch);
+		return resolve().then(() => dispatch());
 	}
 
 	Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch, string workspace)
 	{
 		return opencodeOneShot(launch, resolveModelSpec(modelClass), prompt);
 	}
+}
+
+version (Posix)
+@("OpenCode rejects a mismatched cold history profile before spawning a reader")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : TestDir, drainNextTicks;
+	import std.conv : octal;
+	import std.file : exists, setAttributes, write;
+	import std.path : buildPath;
+
+	auto dir = TestDir("opencode-history-profile");
+	auto agent = new OpencodeAgent;
+	auto profile = NativeHistoryProfile(agent.driver, dir.sub("source"));
+	ProcessLaunch launch;
+	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, dir.sub("different"));
+	launch.core.cwd = dir.path;
+	launch.executablePath = buildPath(dir.path, "reader");
+	write(launch.executablePath, "#!/bin/sh\n: > reader-started\n");
+	setAttributes(launch.executablePath, octal!700);
+
+	auto pending = new Promise!DriverHistoryLaunch;
+	size_t requests;
+	string error;
+	const(bool[string]) turnIds() { return null; }
+	agent.loadHistory("session", profile, () => null, &turnIds, () {
+		++requests;
+		return pending;
+	}).then((DriverHistory) { assert(false, "Mismatched history launch fulfilled"); },
+		(Exception failure) { error = failure.msg; }).ignoreResult();
+
+	drainNextTicks();
+	assert(requests == 1 && error is null);
+	pending.fulfill(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy, launch, SessionConfig.init));
+	socketManager.loop();
+	assert(!exists(buildPath(dir.path, "reader-started")));
+	assert(error == "OpenCode history launch must use the captured source profile", error);
 }
 
 @("OpenCode model classes default to the profile and aliases keep the effort")
