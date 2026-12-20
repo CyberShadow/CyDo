@@ -18,7 +18,7 @@ import cydo.agent.session_output : SessionOutput;
 import cydo.protocol;
 import cydo.runtime.launch.types : MemoryKill;
 import std.algorithm : any, canFind, count, countUntil, filter, find, findSplit, map, startsWith;
-import std.array : array, join;
+import std.array : array, join, replace;
 import std.conv : to;
 import std.exception : enforce;
 import std.file : exists;
@@ -348,6 +348,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 					phase = Phase.running;
 					if (unregisteredJournalPath.length && exists(unregisteredJournalPath))
 						registerFreshJournal();
+					if (!runActive)
+						requestSessionStats();
 					notifyIdleChanged(false);
 					notifyInputState();
 					emit(SessionInitEvent(session_id: state.sessionId, model: model,
@@ -538,6 +540,37 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			pending.remove(command.id);
 			complete(Record.init, error, null);
 		}
+	}
+
+	private void requestSessionStats()
+	{
+		if (!canWrite() || ending.begun)
+			return;
+
+		writeRpc!false(GetSessionStats(), (record, failure, raw) {
+			if (!canWrite() || ending.begun)
+				return;
+			try
+			{
+				if (failure)
+					throw failure;
+				auto stats = parseReply!SessionStats(record);
+				SessionContextUsageEvent event;
+				if (!stats.contextUsage.isNull)
+				{
+					const usage = stats.contextUsage.get;
+					if (usage.tokens.get(0) > 0)
+						event.used_tokens = usage.tokens;
+					if (usage.contextWindow > 0)
+						event.context_window = usage.contextWindow;
+				}
+				emit(event, raw);
+			}
+			catch (Exception error)
+			{
+				emit(ProcessStderrEvent(text: "Pi get_session_stats failed: " ~ error.msg), raw);
+			}
+		});
 	}
 
 	private Promise!Record rpc(bool waitForHistory = true, T)(T command)
@@ -967,6 +1000,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			enforce(ptr !is null && ptr.type == record.command, "Unmatched Pi RPC reply: " ~ raw);
 			auto command = *ptr;
 			pending.remove(record.id);
+			if (record.success && record.command == CommandType.set_model && phase == Phase.running && !runActive)
+				requestSessionStats();
 			command.complete(record, record.success ? null : new Exception(record.error), raw);
 			closeWhenIdle();
 			break;
@@ -995,6 +1030,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 				result.result = messageBlocks(lastAssistant.content).filter!(block => block.type == "text")
 					.map!(block => block.text).join("\n");
 			emit(result, raw);
+			requestSessionStats();
 			producedItems = false;
 			lastAssistant = AgentMessage.init;
 			if (record.aborted)
@@ -1147,7 +1183,12 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 				}
 			}
 			if (!record.aborted && record.result && phase == Phase.running)
+			{
+				// Automatic compaction belongs to a run, including during preparation.
+				if (record.reason == "manual" && !runActive)
+					requestSessionStats();
 				publishCompaction(record.result, raw, operation);
+			}
 			if (endedForeign)
 			{
 				closeWhenIdle();
@@ -2011,12 +2052,18 @@ version (unittest)
 			string entriesError = null, string stateError = null)
 		{
 			auto all = commands();
-			assert(all.length >= 2);
-			auto entriesCmd = all[$ - 2];
-			auto stateCmd = all[$ - 1];
+			auto end = all.length;
+			if (all[$ - 1].type == "get_session_stats")
+				--end;
+			assert(end >= 2);
+			auto entriesCmd = all[end - 2];
+			auto stateCmd = all[end - 1];
 			assert(entriesCmd.type == "get_entries" && stateCmd.type == "get_state");
 			replyTo(entriesCmd, entriesData, entriesError);
 			replyTo(stateCmd, stateData, stateError);
+			foreach (command; all)
+				if (command.type == "get_session_stats" && command.id in session.pending)
+					replyTo(command, unknownStatsReply);
 		}
 
 		void verifyHistory(const(char)[] entries = emptyEntries, string thinkingLevel = "off", string modelId = "fixture")
@@ -2061,12 +2108,15 @@ version (unittest)
 				for (size_t i; i < automaticWrites.length;)
 				{
 					auto cmd = jsonParse!Input(automaticWrites[i]);
-					if (cmd.type == "get_entries" || cmd.type == "get_state")
+					if (cmd.type == "get_entries" || cmd.type == "get_state" || cmd.type == "get_session_stats")
 					{
 						automaticWrites = automaticWrites[0 .. i] ~ automaticWrites[i + 1 .. $];
-						replyTo(cmd, cmd.type == "get_entries"
-							? `{"entries":[],"leafId":` ~ (replayLeaf.length ? toJson(replayLeaf) : "null") ~ "}"
-							: defaultStateJson());
+						if (cmd.type == "get_entries")
+							replyTo(cmd, `{"entries":[],"leafId":` ~ (replayLeaf.length ? toJson(replayLeaf) : "null") ~ "}");
+						else if (cmd.type == "get_state")
+							replyTo(cmd, defaultStateJson());
+						else
+							replyTo(cmd, unknownStatsReply);
 						automaticWrites ~= writes[checkedWrites .. $];
 						checkedWrites = writes.length;
 					}
@@ -2213,6 +2263,8 @@ version (unittest)
 			state();
 			reply("get_entries", entries);
 			state();
+			if (!session.ending.begun)
+				reply("get_session_stats", unknownStatsReply);
 		}
 
 		void event(string raw)
@@ -3257,6 +3309,7 @@ version (unittest)
 		auto test = new FakePi;
 		test.finishStartup();
 		test.start("trigger context pressure");
+		auto writes = test.writes.length;
 		string nativeRow, assistantEnd;
 		foreach (line; jsonlRows(import("pi/rpc-auto-compaction.ndjson")))
 		{
@@ -3274,6 +3327,7 @@ version (unittest)
 					nativeRow = entry.toString();
 		}
 		assert(nativeRow.length > 0 && test.countEvents("session/compacted") == 1);
+		assert(test.commands[writes .. $].map!(c => c.type).array == ["get_entries"]);
 		assert(test.countEvents("turn/result") == 0 && test.countEvents("agent/unrecognized") == 0);
 		auto live = test.events[$ - 1];
 		auto replay = createHistoryReplay().translateHistoryLine(nativeRow, 2);
@@ -3284,12 +3338,36 @@ version (unittest)
 
 		test.event(assistantEnd);
 		test.event(`{"type":"agent_settled","aborted":false}`);
+		assert(test.commands[writes .. $].map!(c => c.type).array ==
+			["get_entries", "get_session_stats", "get_entries", "get_state"]);
 		auto stop = test.events.find!(event => translatedEventHead(event.translated).type == "turn/stop");
 		auto model = classify(assistantEnd).record.message.model;
 		assert(model.length > 0 && stop.length > 0 && jsonParse!TurnStopEvent(stop[0].translated).model == model);
 		test.verifyHistory();
 		assert(test.countEvents("session/compacted") == 1);
 	}
+
+	@("Pi requests one context measurement after settlement and preserves the reply")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		assert(test.command.type == "get_session_stats");
+		test.start("measure the context");
+		auto before = test.writes.length;
+		test.settle(false);
+		auto commands = test.commands[before .. $];
+		assert(commands.map!(c => c.type).array == ["get_session_stats", "get_entries", "get_state"]);
+		auto raw = test.replyLine(commands[0], statsReply);
+		test.event(raw);
+		auto event = translatedEventAs!SessionContextUsageEvent(test.events[$ - 1].translated);
+		assert(event.used_tokens.get == 24 && event.context_window.get == 1_000_000);
+		assert(event.auto_compact_tokens.isNull && test.events[$ - 1].raw == raw);
+		test.verifyHistory();
+	}
+
+	package(cydo) enum unknownStatsReply = `{"sessionId":"session","userMessages":0,"assistantMessages":0,"toolCalls":0,"toolResults":0,"totalMessages":0,"tokens":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0},"cost":0}`;
+	private enum statsReply = `{"sessionFile":"/tmp/session.jsonl","sessionId":"session","userMessages":1,"assistantMessages":1,"toolCalls":0,"toolResults":0,"totalMessages":3,"tokens":{"input":10,"output":14,"cacheRead":0,"cacheWrite":0,"total":24},"cost":0.00024,"contextUsage":{"tokens":24,"contextWindow":1000000,"percent":0.0024}}`;
 
 	@("Pi sends manual compaction instructions only when supplied")
 	unittest
@@ -3346,7 +3424,8 @@ version (unittest)
 		test.event(`{"type":"compaction_start","reason":"manual"}`);
 		assert(accepted && test.writes.length == writes);
 		test.event((`{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":` ~ result ~ "}").idup);
-		assert(test.command.type == "get_entries");
+		assert(test.commands[writes .. $].map!(c => c.type).array == ["get_session_stats", "get_entries"]);
+		auto stats = test.commands[writes];
 		test.replyTo(compact, result);
 		assert(test.command.type == "get_entries" && !sent && !test.session.idle);
 		assert(test.countEvents("session/compacted") == 0 && test.countEvents("turn/result") == 0);
@@ -3356,6 +3435,13 @@ version (unittest)
 		assert(translatedEventHead(test.events[$ - 2].translated).type == "session/compacted");
 		assert(translatedEventHead(test.events[$ - 1].translated).type == "turn/result");
 		assert(test.command.type == "prompt" && test.command.message == "after compact");
+		auto raw = test.replyLine(stats, statsReply.replace(
+			`"tokens":24,"contextWindow":1000000,"percent":0.0024`,
+			`"tokens":null,"contextWindow":1000000,"percent":null`));
+		test.event(raw);
+		auto measurement = translatedEventAs!SessionContextUsageEvent(test.events[$ - 1].translated);
+		assert(measurement.used_tokens.isNull && measurement.context_window.get == 1_000_000);
+		assert(test.events[$ - 1].raw == raw);
 		test.reply("prompt", started);
 		test.event(agentStart);
 		test.echo("after compact");
@@ -3797,11 +3883,11 @@ version (unittest)
 			assert(test.writes.length == written + 1);
 			test.settle();
 			test.verifyHistory();
-			assert(test.writes.length == written + 3);
+			assert(test.writes.length == written + 4);
 			test.replyTo(abort);
 			if (failure is null)
 			{
-				assert(test.writes.length == written + 4 && test.command.type == "clear_queue");
+				assert(test.writes.length == written + 5 && test.command.type == "clear_queue");
 				test.event(`{"type":"queue_update","steering":[],"followUp":[]}`);
 				test.reply("clear_queue", `{"steering":["b"],"followUp":[]}`);
 				assert(test.command.type == "prompt" && test.command.message == "b");
@@ -3837,11 +3923,11 @@ version (unittest)
 			assert(test.writes.length == written);
 			test.settle(false);
 			test.verifyHistory();
-			assert(test.writes.length == written + 2);
+			assert(test.writes.length == written + 3);
 			auto result = test.events.filter!(e => translatedEventHead(e.translated).type == "turn/result").array;
 			assert(result.length == 1 && jsonParse!TurnResultEvent(result[0].translated).end_reason == TurnEndReason.completed);
 			test.replyTo(abort, error: failure);
-			assert(test.writes.length == written + 3 && test.command.message == "b");
+			assert(test.writes.length == written + 4 && test.command.message == "b");
 			auto notices = test.events.filter!(e => translatedEventHead(e.translated).type == "agent/notice").array;
 			assert(notices.length == (failure is null ? 0 : 1));
 			if (failure)
@@ -4123,13 +4209,16 @@ printf '%s\n' '{"type":"response","id":"2","command":"get_entries","success":tru
 IFS= read -r command
 printf '{"type":"response","id":"3","command":"get_state","success":true,"data":%s}\n' "$2"
 IFS= read -r command
+case "$command" in *get_session_stats*) ;; *) exit 1 ;; esac
+printf '{"type":"response","id":"4","command":"get_session_stats","success":true,"data":%s}\n' "$3"
+IFS= read -r command
 printf '%s\n' 'prompt received' >&2
 while ! test -f "$1"; do sleep 0.01; done
 printf '%s\n' '{"type":"agent_settled","aborted":true}'
 if IFS= read -r command; then exit 1; fi
 printf '%s\n' 'stdin closed' >&2
-printf '%s\n' '{"type":"response","id":"4","command":"prompt","success":true,"data":{"disposition":"started"}}'
-PEER", "pi-peer", gate, state]);
+printf '%s\n' '{"type":"response","id":"5","command":"prompt","success":true,"data":{"disposition":"started"}}'
+PEER", "pi-peer", gate, state, unknownStatsReply]);
 		auto guard = HangGuard("Pi malformed process record", () { child.kill(); });
 		auto session = new PiSession(child, SessionConfig.init, "", "/sessions", "", "cydo-correct-nonce",
 			() => resolve(piTestedVersion), (id, path) {}, {});
@@ -4152,7 +4241,7 @@ PEER", "pi-peer", gate, state]);
 			if (line == "prompt received")
 			{
 				session.interrupt();
-				assert(session.abort == PiSession.AbortState.deferred && session.serial == 4);
+				assert(session.abort == PiSession.AbortState.deferred && session.serial == 5);
 				write(gate, "");
 			}
 			else
@@ -4167,7 +4256,7 @@ PEER", "pi-peer", gate, state]);
 		guard.assertNotFired();
 		assert(diagnostics == [makeUnrecognizedEvent("Pi settled without an active run")], diagnostics.join("\n"));
 		assert(exitStatus == 0 && peerSawEOF && accepted);
-		assert(session.serial == 4 && session.abort == PiSession.AbortState.none);
+		assert(session.serial == 5 && session.abort == PiSession.AbortState.none);
 	}
 
 	@("Pi exit rejects the outstanding abort and follows held output")
@@ -4760,8 +4849,10 @@ PEER", "pi-peer", gate, state]);
 		assert(test.command.type == "set_model");
 		auto model = jsonParse!SetModel(test.writes[$ - 1]);
 		assert(model.provider == "anthropic" && model.modelId == "replacement");
+		auto writes = test.writes.length;
 		test.reply("set_model", `{"provider":"anthropic","id":"replacement"}`);
-		assert(test.command.type == "set_thinking_level");
+		auto commands = test.commands[writes .. $];
+		assert(commands.map!(c => c.type).array == ["get_session_stats", "set_thinking_level"]);
 		assert(jsonParse!SetThinkingLevel(test.writes[$ - 1]).level == "low");
 		test.reply("set_thinking_level");
 		assert(!switched && test.countEvents("session/metadata") == 0);
@@ -4769,6 +4860,8 @@ PEER", "pi-peer", gate, state]);
 		assert(test.session.inputState == InputState.ready && changes == [InputState.busy, InputState.ready]);
 		assert(switched && test.countEvents("session/metadata") == 1);
 		assert(jsonParse!SessionMetadataEvent(test.events[$ - 1].translated).model == "anthropic/replacement");
+		test.replyTo(commands[0], statsReply);
+		assert(test.countEvents("session/context_usage") == 3);
 	}
 
 	@("Pi rejects a model change during an active run")
@@ -4898,7 +4991,10 @@ printf '%s\n' '{"type":"response","id":"2","command":"get_entries","success":tru
 IFS= read -r command
 printf '{"type":"response","id":"3","command":"get_state","success":true,"data":%s}\n' "$1"
 IFS= read -r command
-printf '{"type":"response","id":"4","command":"get_state","success":true,"data":%s}\n' "$1"
+case "$command" in *get_session_stats*) ;; *) exit 1 ;; esac
+printf '{"type":"response","id":"4","command":"get_session_stats","success":true,"data":%s}\n' "$4"
+IFS= read -r command
+printf '{"type":"response","id":"5","command":"get_state","success":true,"data":%s}\n' "$1"
 if test "$3" = finish; then
 	while IFS= read -r command; do :; done
 	exit 0
@@ -4906,7 +5002,7 @@ fi
 IFS= read -r release <&3
 test "$release" = go
 exit 23
-PEER", "pi-owner", state, ownerGate, finishTurn ? "finish" : "pending"]);
+PEER", "pi-owner", state, ownerGate, finishTurn ? "finish" : "pending", unknownStatsReply]);
 		AgentProcess probe;
 		auto guard = HangGuard("Pi owner and defaults probe exit", {
 			owner.kill();
@@ -5604,22 +5700,23 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 			assert(test.writes.length == writes && !corrected && rejected is null);
 			foreach (line; lines[2 .. $])
 				test.event(line);
-			assert(test.writes.length == writes && !corrected && rejected is null);
+			assert(test.writes.length == writes + 1 && !corrected && rejected is null);
+			test.reply("get_session_stats", unknownStatsReply);
 
 			test.replyTo(first[0], emptyEntries);
-			assert(test.writes.length == writes && !corrected && rejected is null);
+			assert(test.writes.length == writes + 1 && !corrected && rejected is null);
 			test.replyTo(first[1], test.defaultStateJson());
-			assert(test.writes.length == writes + 2 && !corrected && rejected is null);
+			assert(test.writes.length == writes + 3 && !corrected && rejected is null);
 			auto second = test.commands[$ - 2 .. $];
 			assert(second[0].type == "get_entries" && second[1].type == "get_state");
 			test.replyTo(second[0], outcome == Settlement.navigated ? `{"entries":[],"leafId":"other-leaf"}` : emptyEntries);
-			assert(test.writes.length == writes + 2 && !corrected && rejected is null);
+			assert(test.writes.length == writes + 3 && !corrected && rejected is null);
 
 			final switch (outcome)
 			{
 			case Settlement.verified:
 				test.replyTo(second[1], test.defaultStateJson());
-				assert(test.writes.length == writes + 3);
+				assert(test.writes.length == writes + 4);
 				assert(test.command.type == "prompt" && test.command.message == "/cydo-correct-nonce fix-tool");
 				assert(!corrected && rejected is null);
 				test.reply("prompt", handled);
@@ -5628,13 +5725,13 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 			case Settlement.navigated:
 				test.replyTo(second[1], test.defaultStateJson());
 				assertPiSetupFailure(test, navigatedSubject, navigatedBody);
-				assert(test.writes.length == writes + 2 && !corrected && rejected !is null);
+				assert(test.writes.length == writes + 3 && !corrected && rejected !is null);
 				break;
 			case Settlement.invalid:
 				test.replyTo(second[1], null, "Internal state failure");
 				assert(test.closed && test.countEvents("agent/unrecognized") == 1
 					&& test.countEvents("cydo/task_diagnostic") == 0);
-				assert(test.writes.length == writes + 2 && !corrected && rejected !is null);
+				assert(test.writes.length == writes + 3 && !corrected && rejected !is null);
 				break;
 			}
 		}
@@ -5676,8 +5773,10 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 		test.event(`{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop","model":"fixture"}}`);
 		test.event(`{"type":"agent_end","messages":[]}`);
 		test.settle();
-		// No verification RPC is written during Phase.starting; first prompt stays gated.
-		assert(test.writes.length == 1 && startedId.length == 0 && persistedId.length == 0);
+		// No identity verification runs during Phase.starting; first prompt stays gated.
+		assert(test.commands.map!(c => c.type).array == ["get_state", "get_session_stats"]);
+		assert(startedId.length == 0 && persistedId.length == 0);
+		test.reply("get_session_stats", unknownStatsReply);
 
 		// Startup replies arrive and validate identity.
 		test.replyTo(initialGetState, testState);
@@ -6058,7 +6157,12 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 	{
 		auto compact = foreignCompactions()[0];
 		auto test = new FakePi;
-		test.finishStartup();
+		test.state();
+		test.reply("get_entries", emptyEntries);
+		test.state();
+		test.reply("get_session_stats", statsReply);
+		auto before = translatedEventAs!SessionContextUsageEvent(test.events[$ - 1].translated);
+		assert(before.used_tokens.get == 24);
 		receiveWithLineHandler(test, compact.start);
 		assert(!test.closed && !test.session.idle);
 		auto writes = test.writes.length;
@@ -6066,13 +6170,43 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 		assert(test.writes.length == writes);
 		receiveWithLineHandler(test, compact.end);
 		assert(test.countEvents("session/compacted") == 0);
-		auto lookup = test.commands[writes .. $].find!(command => command.type == "get_entries");
+		auto commands = test.commands[writes .. $];
+		assert(commands[0].type == "get_session_stats");
+		auto lookup = commands.find!(command => command.type == "get_entries");
 		assert(lookup.length);
 		test.replyTo(lookup[0], compact.entries);
 		assert(test.countEvents("session/compacted") == 1 && test.countEvents("turn/result") == 0);
 		assert(test.countEvents("turn/working") == 0 && test.countEvents("agent/unrecognized") == 0);
 		assert(test.commands.count!(command => command.type == "prompt" && command.message == "after compaction") == 1);
+		auto stats = test.commands[writes .. $].filter!(command => command.type == "get_session_stats").array;
+		assert(stats.length == 1);
+		auto raw = test.replyLine(stats[0], statsReply.replace(
+			`"tokens":24,"contextWindow":1000000,"percent":0.0024`,
+			`"tokens":null,"contextWindow":1000000,"percent":null`));
+		test.event(raw);
+		auto after = translatedEventAs!SessionContextUsageEvent(test.events[$ - 1].translated);
+		assert(after.used_tokens.isNull && after.context_window.get == 1_000_000);
+		assert(test.events[$ - 1].raw == raw && test.countEvents("session/context_usage") == 2);
 		assert(!test.closed);
+	}
+
+	@("Pi requests context usage before the next extension run starts")
+	unittest
+	{
+		auto compact = foreignCompactions()[0];
+		auto test = new FakePi;
+		test.finishStartup();
+		test.event(compact.start);
+		auto writes = test.writes.length;
+		test.receiveBatch([compact.end, agentStart], (index) {
+			auto commands = test.commands[writes .. $];
+			assert(commands.map!(c => c.type).array == ["get_session_stats"]);
+			assert(test.session.runActive == (index == 1));
+		});
+		drainNextTicks();
+		test.reply("get_entries", compact.entries);
+		test.replyTo(test.commands[writes], unknownStatsReply);
+		assert(test.countEvents("session/compacted") == 1 && test.countEvents("agent/unrecognized") == 0);
 	}
 
 	private enum FinishCompaction { succeeded, aborted, missingEntry }
@@ -6084,17 +6218,18 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 		test.finishStartup();
 		test.start("finish this turn");
 		test.settle(false);
-		auto replies = test.commands[$ - 2 .. $];
-		assert(replies[0].type == "get_entries" && replies[1].type == "get_state");
+		auto replies = test.commands[$ - 3 .. $];
+		assert(replies.map!(c => c.type).array == ["get_session_stats", "get_entries", "get_state"]);
 		auto writes = test.writes.length;
 		test.session.end(EndMode.finishTurn);
 		drainNextTicks();
 		assert(!test.closed);
 
 		receiveWithLineHandler(test, compact.start);
-		test.replyTo(replies[0], emptyEntries);
+		test.replyTo(replies[0], unknownStatsReply);
+		test.replyTo(replies[1], emptyEntries);
 		assert(!test.closed);
-		test.replyTo(replies[1], test.defaultStateJson());
+		test.replyTo(replies[2], test.defaultStateJson());
 		assert(!test.closed && test.writes.length == writes);
 
 		// Check stdin in the output callback to verify publication precedes EOF.
@@ -6145,6 +6280,9 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 		auto lookup = test.commands[writesBeforeEnd .. $].find!(command => command.type == "get_entries");
 		assert(lookup.length);
 		test.replyTo(lookup[0], compact.entries);
+		auto stats = test.commands[writesBeforeEnd];
+		assert(stats.type == "get_session_stats");
+		test.replyTo(stats, unknownStatsReply);
 		auto clear = test.commands.find!(command => command.type == "clear_queue");
 		assert(clear.length);
 		test.event(queueCleared);
@@ -6164,7 +6302,10 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 		foreach (i, compact; foreignCompactions())
 		{
 			test.event(compact.start);
+			auto writes = test.writes.length;
 			test.event(compact.end);
+			auto stats = test.commands[writes];
+			assert(stats.type == "get_session_stats");
 			auto data = parseJSON(compact.entries);
 			if (i)
 			{
@@ -6175,6 +6316,7 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 			}
 			test.reply("get_entries", data.toString());
 			assert(test.countEvents("session/compacted") == i + 1);
+			test.replyTo(stats, unknownStatsReply);
 		}
 		assert(test.countEvents("turn/result") == 0 && test.countEvents("turn/working") == 0);
 		assert(test.countEvents("agent/unrecognized") == 0 && test.session.idle);
@@ -6201,6 +6343,9 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 			test.event(extensionFirst ? manualAborted : compact.end);
 			if (!extensionFirst)
 				test.reply("get_entries", compact.entries);
+			auto stats = test.commands.filter!(c => c.type == "get_session_stats").array;
+			assert(stats.length == 2);
+			test.replyTo(stats[1], unknownStatsReply);
 			auto results = test.events.filter!(event => translatedEventHead(event.translated).type == "turn/result").array;
 			assert(results.length == 1 && test.countEvents("session/compacted") == 1);
 			auto result = jsonParse!TurnResultEvent(results[0].translated);

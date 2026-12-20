@@ -433,6 +433,7 @@ unittest
 	import ae.net.asockets : socketManager;
 	import cydo.foundation.json : jsonParse;
 	import cydo.agent.session : EndMode;
+	import cydo.agent.drivers.pi.session : unknownStatsReply;
 	import cydo.foundation.testing : HangGuard, TestDir;
 	import cydo.protocol : SessionInitEvent;
 	import std.algorithm.searching : countUntil;
@@ -459,7 +460,8 @@ unittest
 			q"SH
 output="$1"
 state="$2"
-shift 2
+stats="$3"
+shift 3
 test "$2" = sandbox-init
 test "$3" = --exec-status-fd
 status_fd="$4"
@@ -480,9 +482,12 @@ if IFS= read -r request; then
   IFS= read -r request
   test "$request" = '{"type":"get_state","id":"3"}'
   printf '{"type":"response","id":"3","command":"get_state","success":true,"data":%s}\n' "$state"
+  IFS= read -r request
+  test "$request" = '{"type":"get_session_stats","id":"4"}'
+  printf '{"type":"response","id":"4","command":"get_session_stats","success":true,"data":%s}\n' "$stats"
 fi
 cat >/dev/null
-SH", "pi-launch", argvFile, state]);
+SH", "pi-launch", argvFile, state, unknownStatsReply]);
 		auto agent = new PiAgent;
 		auto session = agent.createSession(12, "resume", launch);
 		auto extension = agent.lastMcpConfigPath;

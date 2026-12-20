@@ -22,6 +22,7 @@ enum CommandType : string
 	compact = "compact",
 	clear_queue = "clear_queue",
 	get_state = "get_state",
+	get_session_stats = "get_session_stats",
 	get_available_models = "get_available_models",
 	set_model = "set_model",
 	set_thinking_level = "set_thinking_level",
@@ -66,6 +67,7 @@ alias Compact = Request!(CommandType.compact);
 alias Abort = Request!(CommandType.abort);
 alias ClearQueue = Request!(CommandType.clear_queue);
 alias GetState = Request!(CommandType.get_state);
+alias GetSessionStats = Request!(CommandType.get_session_stats);
 alias GetAvailableModels = Request!(CommandType.get_available_models);
 alias SetModel = Request!(CommandType.set_model);
 alias SetThinkingLevel = Request!(CommandType.set_thinking_level);
@@ -108,6 +110,29 @@ alias GetEntries = Request!(CommandType.get_entries);
 	bool autoCompactionEnabled;
 	int messageCount;
 	int pendingMessageCount;
+	JSONExtras extras;
+}
+
+@JSONPartial struct SessionStats
+{
+	struct Tokens
+	{
+		long input, output, cacheRead, cacheWrite, total;
+	}
+
+	struct ContextUsage
+	{
+		@JSONOptional Nullable!int tokens;
+		int contextWindow;
+		@JSONOptional Nullable!double percent;
+	}
+
+	@JSONOptional string sessionFile;
+	string sessionId;
+	int userMessages, assistantMessages, toolCalls, toolResults, totalMessages;
+	Tokens tokens;
+	double cost;
+	@JSONOptional Nullable!ContextUsage contextUsage;
 	JSONExtras extras;
 }
 
@@ -581,7 +606,7 @@ private bool knownReply(string command, JSONFragment data)
 			|| isThinkingLevel(jsonParse!LevelProbe(data.json).level);
 	case "clear_queue":
 		return jsonParse!ClearQueueReply(data.json).extras.length == 0;
-	case "compact", "abort", "set_thinking_level":
+	case "compact", "abort", "set_thinking_level", "get_session_stats":
 		return true;
 	default:
 		return false;

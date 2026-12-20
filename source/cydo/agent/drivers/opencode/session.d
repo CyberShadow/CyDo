@@ -724,6 +724,23 @@ package mixin template OpencodeRouteIo()
 	@property void onPreToolUse(ToolCallRuling delegate(ToolPermissionRequest) callback) { preTool_ = callback; }
 }
 
+@JSONPartial private struct ContextUsageResponse
+{
+	@JSONPartial struct Window
+	{
+		@JSONRequired int measured, limit;
+		@JSONOptional int compactionTrigger;
+	}
+
+	@JSONPartial struct Usage
+	{
+		@JSONRequired long throughSeq;
+		@JSONRequired Window window;
+	}
+
+	@JSONRequired Usage data;
+}
+
 final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession
 {
 	mixin OpencodeRouteIo;
@@ -760,6 +777,8 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 	private bool[string] foldedIdleIds_;
 	private string[] openingFrames_;
 	private bool terminated_;
+	private ulong contextUsageEpoch_;
+	private long contextUsageThroughSeq_;
 
 	private Promise!void leaseExited_;
 
@@ -961,6 +980,42 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 		return resolve();
 	}
 
+	private void requestContextUsage()
+	{
+		if (closing_ || ending_.begun || server_.client is null || server_.client.closed)
+			return;
+
+		const epoch = ++contextUsageEpoch_;
+		server_.client.contextUsage(id_).then((response) {
+			acceptContextUsage(epoch, response.responseBody);
+		}).except((Exception error) {
+			if (closing_ || ending_.begun)
+				return;
+			auto httpError = cast(OpencodeHttpException) error;
+			output_.publish(TranslatedEvent(toJson(ProcessStderrEvent(
+				text: "OpenCode context usage failed: " ~ error.msg)),
+				httpError is null ? null : httpError.responseBody));
+		}).ignoreResult();
+	}
+
+	private void acceptContextUsage(ulong epoch, string raw)
+	{
+		if (closing_ || ending_.begun || contextUsageEpoch_ != epoch)
+			return;
+		auto usage = jsonParse!ContextUsageResponse(raw).data;
+		if (usage.throughSeq < contextUsageThroughSeq_)
+			return;
+		contextUsageThroughSeq_ = usage.throughSeq;
+		SessionContextUsageEvent event;
+		if (usage.window.measured > 0)
+			event.used_tokens = usage.window.measured;
+		if (usage.window.limit > 0)
+			event.context_window = usage.window.limit;
+		if (usage.window.compactionTrigger > 0)
+			event.auto_compact_tokens = usage.window.compactionTrigger;
+		output_.publish(TranslatedEvent(toJson(event), raw));
+	}
+
 	private void receiveEvent(string raw)
 	{
 		EventScopeEnvelope event;
@@ -1118,6 +1173,9 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 				terminal.fulfill();
 			}
 		}
+		if (rows.length && (executionTerminal(event.type)
+			|| (event.type == "session.compaction.ended" && !wasExecuting)))
+			requestContextUsage();
 		state_.update(inputState);
 	}
 
@@ -1632,6 +1690,34 @@ unittest
 }
 
 
+@("OpenCode maps recorded context usage and drops stale replies")
+unittest
+{
+	import cydo.foundation.text.jsonl : jsonlRows;
+	import std.array : array;
+
+	// Response bodies from the pinned 2.5.1 probe, before a turn, after a
+	// turn, and after manual compaction.
+	auto bodies = jsonlRows(import("opencode/context-usage.ndjson")).array;
+	auto session = new OpencodeSession;
+	TranslatedEvent[] rows;
+	session.onOutput = (row) { rows ~= row; };
+
+	foreach (index, body; bodies)
+	{
+		session.acceptContextUsage(++session.contextUsageEpoch_, body);
+		assert(rows.length == index + 1 && rows[$ - 1].raw == body);
+		auto event = translatedEventAs!SessionContextUsageEvent(rows[$ - 1].translated);
+		assert(index == 1 ? event.used_tokens.get == 10 : event.used_tokens.isNull);
+		assert(index == 0 ? event.context_window.isNull : event.context_window.get == 200_000);
+		assert(index == 0 ? event.auto_compact_tokens.isNull : event.auto_compact_tokens.get == 170_000);
+	}
+
+	session.acceptContextUsage(session.contextUsageEpoch_ - 1, bodies[2]);
+	session.acceptContextUsage(session.contextUsageEpoch_, bodies[1]);
+	assert(rows.length == 3);
+}
+
 @("OpenCode model refs split provider and model and reject malformed selections")
 unittest
 {
@@ -1818,6 +1904,13 @@ version (unittest)
 	private enum interruptedMessagePage = `{"data":[{"id":"msg_284cd85cf001njIEUq5HZv9xIj","time":{"created":1797524391375},"type":"idle","outcome":"interrupted"},{"id":"msg_284cd83c3001fdHzgLo4Npgfyv","time":{"created":1797524391341},"text":"reply with \"verification-eof-fence\"","type":"user"}],"cursor":{"previous":"eyJpZCI6Im1zZ18yODRjZDg1Y2YwMDFuaklFVXE1SFp2OXhJaiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0","next":"eyJpZCI6Im1zZ18yODRjZDgzYzMwMDFmZEh6Z0xvNE5wZ2Z5diIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"}}`;
 	private enum completedEventId = "evt_284cc2887001vksLRPfenWolkH";
 	private enum interruptedEventId = "evt_284cd85cf001njIEUq5HZv9xIj";
+
+	private enum emptyContextUsage = `{"data":{"throughSeq":0,"window":{"measured":0,"limit":0}}}`;
+
+	private bool isTestContextUsage(HttpRequest request, string id = "root")
+	{
+		return request.method == "GET" && request.resource == "/api/experimental/session/" ~ id ~ "/context/usage";
+	}
 
 	private bool isTestIdleLookup(HttpRequest request)
 	{
@@ -2584,6 +2677,8 @@ unittest
 				});
 				return;
 			}
+			else if (isTestContextUsage(request))
+				jsonResponse(response, emptyContextUsage);
 			else if (request.resource == testSessionPath ~ "/prompt")
 			{
 				assert(stale && ++prompts == 1 && settlements == 1 && !session.closing_);
@@ -2709,6 +2804,12 @@ unittest
 
 		fixture = LoopbackFixture.start((request, conn) {
 			auto response = new HttpResponse;
+			if (isTestContextUsage(request))
+			{
+				jsonResponse(response, emptyContextUsage);
+				conn.sendResponse(response);
+				return;
+			}
 			assert(request.method == "POST");
 			if (request.resource == testSessionPath ~ "/prompt")
 			{
@@ -2910,6 +3011,11 @@ unittest
 			auto response = new HttpResponse;
 			if (isTestIdleLookup(request))
 				jsonResponse(response, parked ? interruptedMessagePage : emptyMessagePage);
+			else if (isTestContextUsage(request))
+			{
+				assert(parked);
+				jsonResponse(response, emptyContextUsage);
+			}
 			else
 			{
 				assert(request.method == "POST" && request.resource == testWaitPath && ++waits == 1);
@@ -3461,7 +3567,9 @@ unittest
 		fixture = LoopbackFixture.start((request, conn) {
 			auto response = new HttpResponse;
 			const path = request.resource;
-			if (path == rootPath)
+			if (isTestContextUsage(request, root))
+				jsonResponse(response, emptyContextUsage);
+			else if (path == rootPath)
 				jsonResponse(response, `{"data":{"id":` ~ toJson(root) ~ "}}");
 			else if (path == rootPath ~ listSuffix || path == "/api/session?parentID=" ~ child
 				|| path.startsWith("/api/session?cursor="))

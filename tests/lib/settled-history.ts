@@ -4,6 +4,8 @@ import type { AgentType } from "./agent";
 const trailingContextUsage: ReadonlySet<AgentType> = new Set([
   "claude",
   "copilot",
+  "pi",
+  "opencode",
 ]);
 
 // Wait before capturing root-task history after a completed turn. Use the

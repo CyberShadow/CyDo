@@ -249,6 +249,11 @@ final class OpencodeHttpClient
 		return promise;
 	}
 
+	Promise!HttpJsonResponse contextUsage(string sessionId)
+	{
+		return request("GET", "/api/experimental/session/" ~ sessionId ~ "/context/usage");
+	}
+
 	private void schedulePump()
 	{
 		if (inFlight_ || pumpScheduled_ || queue_.length == 0)

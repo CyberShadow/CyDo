@@ -7,11 +7,6 @@ import { rawSource } from "../lib/raw-source";
 import { endTask } from "../lib/session-lifecycle";
 import { replayPayload, taskFrames } from "./history-actions";
 
-const claudeOnly = {
-  only: ["claude"] as ["claude"],
-  because: "Units 2–4 add the other agents",
-};
-
 const firstPrompt = 'Please reply with "first-context-turn"';
 const followUpPrompt = 'Please reply with "next-context-turn"';
 
@@ -27,9 +22,12 @@ function turnResults(client: HarnessClient, tid: number, cursor = 0) {
 
 function latestUsageFrame(client: HarnessClient, tid: number, cursor: number) {
   return taskFrames(client, tid, cursor)
-    .filter(
-      (frame) =>
-        "event" in frame && frame.event.type === "session/context_usage",
+    .flatMap((frame) =>
+      "event" in frame &&
+      frame.event.type === "session/context_usage" &&
+      frame.seq !== undefined
+        ? [{ event: frame.event, seq: frame.seq }]
+        : [],
     )
     .at(-1);
 }
@@ -86,6 +84,19 @@ async function assertCopilotContextReply(
   assert.equal(info.compactionThreshold, usage.autoCompactTokens);
 }
 
+async function piContextReply(backend: TestBackend, tid: number, seq: number) {
+  const native = (await rawSource(backend, tid, seq)) as {
+    type: string;
+    command: string;
+    success: boolean;
+    data: { contextUsage: { tokens: number | null; contextWindow: number } };
+  };
+  assert.equal(native.type, "response");
+  assert.equal(native.command, "get_session_stats");
+  assert.equal(native.success, true);
+  return native.data.contextUsage;
+}
+
 async function assertNativePush(
   backend: TestBackend,
   agentType: "codex" | "agy",
@@ -119,13 +130,9 @@ async function assertNativePush(
   }
 }
 
-// These agents publish native context usage. Pi and OpenCode are covered by Unit 4.
 harnessTest(
   "reports native context usage after the first turn",
-  {
-    only: ["claude", "codex", "agy", "copilot"],
-    because: "These are the agents with context-usage producers in this unit",
-  },
+  {},
   async ({ client, agentType, backend }) => {
     const tid = await startIdleTask(client, agentType);
     const result = await client.waitForOne("first turn result", () =>
@@ -134,12 +141,16 @@ harnessTest(
     const usage = await waitForUsage(
       client,
       tid,
-      agentType === "claude" || agentType === "copilot" ? result.seq : 0,
+      agentType === "codex" || agentType === "agy" ? 0 : result.seq,
     );
     const { usedTokens, contextWindow, autoCompactTokens, seq } = usage;
     assert.ok(usedTokens > 0);
     assert.ok(contextWindow > 0);
-    if (agentType === "claude" || agentType === "copilot") {
+    if (
+      agentType === "claude" ||
+      agentType === "copilot" ||
+      agentType === "opencode"
+    ) {
       assert.ok(
         autoCompactTokens !== undefined &&
           autoCompactTokens > 0 &&
@@ -147,31 +158,46 @@ harnessTest(
       );
       if (agentType === "copilot") {
         await assertCopilotContextReply(backend, tid, usage);
-      } else {
+      } else if (agentType === "claude") {
         await assertNativeUsage(backend, tid, seq, usedTokens);
+      } else {
+        const native = (await rawSource(backend, tid, seq)) as {
+          data: {
+            window: {
+              measured: number;
+              limit: number;
+              compactionTrigger: number;
+            };
+          };
+        };
+        const window = native.data.window;
+        assert.equal(window.measured, usedTokens);
+        assert.equal(window.limit, contextWindow);
+        assert.equal(window.compactionTrigger, autoCompactTokens);
       }
     } else {
       assert.equal(autoCompactTokens, undefined);
-      assert.ok(agentType === "codex" || agentType === "agy");
-      await assertNativePush(
-        backend,
-        agentType,
-        tid,
-        seq,
-        usedTokens,
-        contextWindow,
-      );
+      if (agentType === "pi") {
+        const info = await piContextReply(backend, tid, seq);
+        assert.equal(info.tokens, usedTokens);
+        assert.equal(info.contextWindow, contextWindow);
+      } else {
+        await assertNativePush(
+          backend,
+          agentType,
+          tid,
+          seq,
+          usedTokens,
+          contextWindow,
+        );
+      }
     }
   },
 );
 
-// Claude and Copilot query after a turn. Codex and Antigravity push during it.
 harnessTest(
   "refreshes context usage after an immediate follow-up",
-  {
-    only: ["claude", "codex", "agy", "copilot"],
-    because: "These are the agents with context-usage producers in this unit",
-  },
+  {},
   async ({ client, agentType, backend }) => {
     let cursor: number | undefined;
     client.onTaskEvent = (tid, event) => {
@@ -190,39 +216,38 @@ harnessTest(
     );
     assert.equal(result.event.is_error, false);
     await client.waitForTurnIdle(tid);
-    if (agentType === "copilot") {
-      const usage = await waitForUsage(client, tid, result.seq);
-      await assertCopilotContextReply(backend, tid, usage);
-    } else if (agentType === "claude") {
-      await waitForUsage(client, tid, result.seq);
-    } else {
+    if (agentType === "codex" || agentType === "agy") {
       const latest = latestUsageFrame(client, tid, followUpCursor);
-      assert.ok(latest && "event" in latest && latest.seq !== undefined);
+      assert.ok(latest);
       const usage = client.tasks.get(tid)?.contextUsage;
       assert.ok(usage);
       assert.equal(usage.seq, latest.seq);
       assert.deepEqual(usage.event, latest.event);
+    } else {
+      const usage = await waitForUsage(client, tid, result.seq);
+      if (agentType === "copilot")
+        await assertCopilotContextReply(backend, tid, usage);
     }
   },
 );
 
-// Claude queries after Compact, and Codex pushes during its native compaction turn.
+// Claude, Codex and Pi support manual compaction and refresh context usage.
 harnessTest(
   "refreshes native context usage after manual compaction",
   {
-    only: ["claude", "codex"],
+    only: ["claude", "codex", "pi"],
     because:
-      "Claude and Codex support manual compaction and report its context usage",
+      "Claude, Codex and Pi support manual compaction and report its context usage",
   },
   async ({ client, agentType, backend }) => {
-    const tid = await startIdleTask(client, agentType);
-    const result = await client.waitForOne("turn before compaction", () =>
-      turnResults(client, tid),
+    const tid = await startIdleTask(client, agentType, true);
+    const result = await client.waitFor("latest turn before compaction", () =>
+      turnResults(client, tid).at(-1),
     );
     const before = await waitForUsage(
       client,
       tid,
-      agentType === "claude" ? result.seq : 0,
+      agentType === "codex" ? 0 : result.seq,
     );
     await waitForCompactReady(client, tid, true);
 
@@ -245,6 +270,14 @@ harnessTest(
         compactResult.seq,
       );
       await assertNativeUsage(backend, tid, seq, usedTokens);
+    } else if (agentType === "pi") {
+      const { event, seq } = await client.waitFor(
+        "Pi context usage after compaction",
+        () => latestUsageFrame(client, tid, cursor),
+      );
+      assert.equal(event.used_tokens, undefined);
+      assert.equal(client.tasks.get(tid)?.contextUsage, undefined);
+      assert.equal((await piContextReply(backend, tid, seq)).tokens, null);
     } else {
       const usage = client.tasks.get(tid)?.contextUsage;
       assert.ok(usage);
@@ -253,13 +286,14 @@ harnessTest(
   },
 );
 
-// Codex and Antigravity wait for a push. Copilot returns null context info until a turn.
+// Codex and Antigravity wait for a push. Copilot returns null context info
+// until a turn. OpenCode reports no limit after a server restart.
 harnessTest(
   "repopulates context usage on resume after a session file replay",
   {
-    only: ["claude"],
+    except: ["codex", "agy", "copilot", "opencode"],
     because:
-      "Codex and Antigravity wait for their next push, and Copilot returns null context info after resume until the next turn",
+      "Codex and Antigravity wait for their next push, and Copilot returns null context info after resume until the next turn, while OpenCode reports no limit after a server restart",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
@@ -293,10 +327,13 @@ harnessTest(
   },
 );
 
-// Units 2–4 add the other agents.
+// Claude supplies the live measurement for this shared history replay path.
 harnessTest(
   "replays live context usage to a second client",
-  claudeOnly,
+  {
+    only: ["claude"],
+    because: "Claude is representative of the shared live history replay path",
+  },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
     const result = await client.waitForOne("turn before reconnecting", () =>
