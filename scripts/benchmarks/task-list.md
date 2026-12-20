@@ -92,9 +92,13 @@ nix develop -ic env BENCH_SESSION_SELECTOR="$selector" BENCH_SERVER_LOG="$server
   http://127.0.0.1:13940 "/task/$TID" 5
 ```
 
-Set `TID` to the printed transcript focus. Prime that task once before the warm
-runs. For cold runs, start a fresh fixture server before each navigation so
-CyDo reads the transcript anew. `BENCH_HISTORY_LOG=1` includes the server's
+Set `TID` to the printed transcript focus. Pass `BENCH_WARM_FOCUS=1` to prime
+the backend before measuring. A throwaway Chromium context opens the focused
+task directly on the fixture server and waits for both history replay and
+catalog loading to finish. It closes before the fresh measured contexts
+open through the proxy.
+For cold runs, start a fresh fixture server before each navigation so CyDo
+reads the transcript anew. `BENCH_HISTORY_LOG=1` includes the server's
 `Replayed history for task` entries as `serverHistory`, with frames, bytes and
 selection time. Each connection's `historyEnds` records replay completion times
 relative to navigation and the number of catalog packets that preceded each end.

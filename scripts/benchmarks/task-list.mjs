@@ -682,6 +682,48 @@ async function main() {
   const log = await open(serverLog);
   const lines = [];
   try {
+    if (process.env.BENCH_WARM_FOCUS === "1") {
+      const tid = /^\/task\/([1-9]\d*)$/.exec(route)?.[1];
+      assert(tid, "BENCH_WARM_FOCUS requires /task/TID");
+      const context = await browser.newContext({ serviceWorkers: "block" });
+      try {
+        const page = await context.newPage();
+        const historyEnd = page
+          .waitForEvent("websocket", {
+            predicate: (socket) =>
+              new URL(socket.url()).searchParams.get("focus") === tid,
+            timeout: 90_000,
+          })
+          .then((socket) =>
+            socket.waitForEvent("framereceived", {
+              predicate: ({ payload }) => {
+                const message = JSON.parse(payload.toString());
+                return (
+                  message.type === "task_history_end" &&
+                  String(message.tid) === tid
+                );
+              },
+              timeout: 90_000,
+            }),
+          );
+        const catalogComplete = page
+          .goto(new URL(route, upstream).href, {
+            waitUntil: "commit",
+            timeout: 90_000,
+          })
+          .then(() =>
+            page.waitForFunction(
+              () =>
+                performance.getEntriesByName("cydo:tasks-list:complete").length,
+              null,
+              { timeout: 90_000 },
+            ),
+          );
+        await Promise.all([historyEnd, catalogComplete]);
+      } finally {
+        await context.close();
+      }
+    }
     for (let run = 1; run <= Number(iterations); run++) {
       captures.connections.length = 0;
       const { size: logStart } = await log.stat();
