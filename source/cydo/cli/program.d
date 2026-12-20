@@ -124,7 +124,7 @@ package(cydo) int checkConfigCommand(string configDir, string taskTypesPath, Fil
 	return 0;
 }
 
-package(cydo) int showTemplateCommand(string name, File output, File errors)
+package(cydo) int showTemplateCommand(string name, File output, File errors, string configDir = null)
 {
 	switch (name)
 	{
@@ -134,8 +134,22 @@ package(cydo) int showTemplateCommand(string name, File output, File errors)
 		case "task-types.yaml":
 			output.write(taskTypesTemplate);
 			return 0;
+		case "AGENTS.md":
+			import cydo.foundation.platform.path : bestEffortProjectPathIdentity;
+			import cydo.server.agentic_config : renderAgenticConfigTemplate;
+			try
+			{
+				auto root = bestEffortProjectPathIdentity(configDir is null ? resolveConfigDir() : configDir);
+				output.write(renderAgenticConfigTemplate(root, name));
+				return 0;
+			}
+			catch (Exception e)
+			{
+				errors.writeln(yamlConfigDiagnostic(e));
+				return 1;
+			}
 		default:
-			errors.writeln("Unknown template '", name, "'. Available templates: config.yaml, task-types.yaml.");
+			errors.writeln("Unknown template '", name, "'. Available templates: config.yaml, task-types.yaml, AGENTS.md.");
 			return 1;
 	}
 }
@@ -308,12 +322,15 @@ static:
 	}
 
 	@(`Print a shipped configuration template.`)
-	void showTemplate(Parameter!(string, "Template name: config.yaml or task-types.yaml.") name)
+	void showTemplate(
+		Parameter!(string, "Template name: config.yaml, task-types.yaml, or AGENTS.md.") name,
+		Option!(string, "Configuration directory for AGENTS.md overrides.") configDir = null,
+	)
 	{
 		import core.stdc.stdlib : exit;
 		import std.stdio : stdout;
 
-		auto status = showTemplateCommand(name, stdout, stderr);
+		auto status = showTemplateCommand(name, stdout, stderr, configDir);
 		if (status != 0)
 			exit(status);
 	}

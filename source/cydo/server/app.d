@@ -28,7 +28,6 @@ import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
-
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult;
 import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
@@ -218,6 +217,7 @@ class App
 	package(cydo.server) TimerTask shutdownLogTimer;
 	this(string configDir)
 	{
+		import cydo.server.agentic_config : syncAgenticConfig;
 		this.configDir = configDir;
 		treeTurns = new TreeTurns;
 		worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
@@ -240,6 +240,7 @@ class App
 			runtimeBase: () => runtimeBase,
 			broadcast: payload => clientHub.broadcast(payload),
 			applyReload: &applyConfigReload,
+			syncAgenticConfig: () => syncAgenticConfig(config, notices),
 		));
 		taskList = new TaskList(TaskListHost(
 			getTask: tid => tid in tasks,
@@ -3427,7 +3428,6 @@ class App
 			taskTypeSubscriptions.broadcastAll();
 		}
 	}
-
 	private bool tryReloadGlobalTaskTypes()
 	{
 		try
@@ -3438,6 +3438,7 @@ class App
 			return false;
 		}
 		notices.set("task-types", Nullable!Notice.init);
+		runtimeState.syncAgentInstructions();
 		return true;
 	}
 

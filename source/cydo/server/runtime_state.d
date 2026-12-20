@@ -41,6 +41,7 @@ struct RuntimeStateHost
 	RuntimeDirBase delegate() runtimeBase;
 	void delegate(string payload) broadcast;
 	void delegate(ConfigReload delegate() commit) applyReload;
+	void delegate() syncAgenticConfig;
 }
 
 struct ConfigReload
@@ -130,6 +131,13 @@ final class RuntimeState
 	void loadConfig()
 	{
 		config = loadRuntimeConfig(configDir);
+		syncAgentInstructions();
+	}
+
+	void syncAgentInstructions()
+	{
+		if (host.syncAgenticConfig !is null)
+			host.syncAgenticConfig();
 	}
 
 	PoolAllocator.PreparedConfig preparePools(ref CydoConfig candidate)
@@ -403,6 +411,7 @@ final class RuntimeState
 			selected.planned[name].setSystemKeyword(config.system_keyword);
 		}
 		agentsByName = selected.planned;
+		syncAgentInstructions();
 		return result;
 	}
 

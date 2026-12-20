@@ -460,8 +460,13 @@ private void writePrivateFile(string path, string content, string description)
 {
 	PrivateSecurity security;
 	security.initialize(false);
+	writeNewFile(path, content, description, &security.attributes);
+}
+
+private void writeNewFile(string path, string content, string description, SECURITY_ATTRIBUTES* security)
+{
 	auto name = path.toUTF16z;
-	auto handle = CreateFileW(name, GENERIC_WRITE, 0, &security.attributes, CREATE_NEW,
+	auto handle = CreateFileW(name, GENERIC_WRITE, 0, security, CREATE_NEW,
 		FILE_ATTRIBUTE_NORMAL, null);
 	if (handle == INVALID_HANDLE_VALUE)
 		throw new FileException("Create " ~ description ~ " " ~ path, GetLastError());
@@ -502,6 +507,59 @@ package(cydo) void replacePrivateFileAtomically(string path, string contents, st
 	scope (failure) DeleteFileW(temporaryName);
 	check(MoveFileExW(temporaryName, path.toUTF16z, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH),
 		"Replace " ~ description ~ " " ~ path);
+}
+
+void writeFileThroughLinksAtomically(string path, string contents, string description)
+{
+	import core.sys.windows.accctrl : SE_OBJECT_TYPE;
+	import core.sys.windows.aclapi : GetSecurityInfo;
+	import std.path : baseName, dirName;
+	import std.uuid : randomUUID;
+
+	PathMetadata metadata;
+	ulong creation;
+	auto error = inspect(path, metadata, creation);
+	auto exists = error == ERROR_SUCCESS;
+	string target;
+	PSECURITY_DESCRIPTOR descriptor;
+	scope (exit) if (descriptor !is null) LocalFree(descriptor);
+	SECURITY_ATTRIBUTES security;
+	if (exists)
+	{
+		target = realPath(path);
+		error = inspect(target, metadata, creation);
+		if (error != ERROR_SUCCESS)
+			throw new FileException(target, error);
+		enforce(metadata.kind == FileKind.file, "Expected a regular file: " ~ target);
+
+		auto handle = openPath(target, READ_CONTROL);
+		if (handle == INVALID_HANDLE_VALUE)
+			throw new FileException(target, GetLastError());
+		scope (exit) CloseHandle(handle);
+		error = GetSecurityInfo(handle, SE_OBJECT_TYPE.SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+			null, null, null, null, &descriptor);
+		if (error != ERROR_SUCCESS)
+			throw new FileException(target, error);
+		// Freeze the copied DACL so the staging file cannot inherit broader access.
+		if (!SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED))
+			throw new FileException(target, GetLastError());
+		security = SECURITY_ATTRIBUTES(SECURITY_ATTRIBUTES.sizeof, descriptor, FALSE);
+	}
+	else
+	{
+		if (!isMissingPathError(error))
+			throw new FileException(path, error);
+		target = buildPath(realPath(dirName(path)), baseName(path));
+	}
+
+	auto temporary = target ~ "." ~ randomUUID().toString;
+	writeNewFile(temporary, contents, description, exists ? &security : null);
+	auto temporaryName = temporary.toUTF16z;
+	auto targetName = target.toUTF16z;
+	scope (failure) DeleteFileW(temporaryName);
+	auto flags = MOVEFILE_WRITE_THROUGH | (exists ? MOVEFILE_REPLACE_EXISTING : 0);
+	if (!MoveFileExW(temporaryName, targetName, flags))
+		throw new FileException(target, GetLastError());
 }
 
 string readLink(string path)

@@ -49,6 +49,8 @@ struct BoundedFileRead
 
 version (Posix)
 {
+	import std.typecons : Nullable;
+
 	public import ae.sys.file : realPath;
 	public import core.sys.posix.unistd : currentGroupId = getgid, currentUserId = getuid;
 	public import std.file : pathExists = exists, pathIsDirectory = isDir, pathIsFile = isFile,
@@ -243,43 +245,100 @@ version (Posix)
 
 	void writePrivateFileAtomically(string path, string contents, string description)
 	{
-		import core.sys.posix.stdlib : mkstemp;
+		import std.conv : octal;
+		import std.file : mkdirRecurse;
+		import std.path : dirName;
+
+		mkdirRecurse(dirName(path));
+		writeFileAtomically(path, contents, description, Nullable!uint(octal!600));
+	}
+
+	void writeFileThroughLinksAtomically(string path, string contents, string description)
+	{
+		import core.stdc.errno : ENOENT, errno;
+		import std.conv : octal;
+		import std.exception : ErrnoException, enforce;
+		import std.file : FileException, getAttributes;
+		import std.path : baseName, buildPath, dirName;
+
+		PathMetadata metadata;
+		if (inspectPathNoFollow(path, metadata) == 0)
+		{
+			string target;
+			try
+				target = realPath(path);
+			catch (ErrnoException e)
+				throw new FileException(path, e.errno);
+			auto attributes = getAttributes(target);
+			enforce(kindFromMode(attributes) == FileKind.file, "Expected a regular file: " ~ target);
+			writeFileAtomically(target, contents, description, Nullable!uint(attributes & octal!7777));
+		}
+		else
+		{
+			auto error = errno;
+			if (error != ENOENT)
+				throw new FileException(path, error);
+			auto target = buildPath(realPath(dirName(path)), baseName(path));
+			writeFileAtomically(target, contents, description, Nullable!uint.init);
+		}
+	}
+
+	private void writeFileAtomically(string path, string contents, string description, Nullable!uint mode)
+	{
+		import core.stdc.errno : EEXIST, errno;
+		import core.sys.posix.fcntl : O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_WRONLY, open;
 		import core.sys.posix.sys.stat : fchmod;
-		import core.sys.posix.unistd : fsync;
+		import core.sys.posix.unistd : close, fsync;
 		import core.stdc.stdio : fclose, fflush, fwrite;
 		import core.sys.posix.stdio : fdopen;
 		import std.conv : octal;
 		import std.exception : errnoEnforce;
-		import std.file : mkdirRecurse, remove, rename;
-		import std.path : dirName;
+		import std.file : FileException, remove, rename;
+		import std.path : buildPath, dirName;
+		import std.string : toStringz;
+		import std.uuid : randomUUID;
 
-		mkdirRecurse(dirName(path));
-		auto temporary = (path ~ ".XXXXXX\0").dup;
-		auto fd = mkstemp(temporary.ptr);
-		errnoEnforce(fd >= 0, "Create temporary " ~ description ~ " file");
-		auto temporaryPath = temporary[0 .. $ - 1].idup;
-		scope (failure) remove(temporaryPath);
+		auto parent = dirName(path);
+		auto directoryFd = open(parent.toStringz, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (directoryFd < 0)
+			throw new FileException(path, errno);
+		scope (exit) close(directoryFd);
+		int fd;
+		string temporaryPath;
+		while (true)
+		{
+			temporaryPath = buildPath(parent, ".cydo-write-" ~ randomUUID().toString());
+			fd = open(temporaryPath.toStringz, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+				mode.isNull ? octal!666 : octal!600);
+			if (fd >= 0)
+				break;
+			auto error = errno;
+			if (error != EEXIST)
+				throw new FileException(path, error);
+		}
+		scope (failure) if (temporaryPath !is null) remove(temporaryPath);
 
 		auto stream = fdopen(fd, "wb");
 		if (stream is null)
 		{
-			import core.stdc.errno : errno;
-			import core.sys.posix.unistd : close;
 			auto error = errno;
 			close(fd);
-			errno = error;
-			errnoEnforce(false, "Open temporary " ~ description ~ " file");
+			throw new FileException(path, error);
 		}
 		scope (exit) if (stream !is null) fclose(stream);
-		errnoEnforce(fchmod(fd, octal!600) == 0, "Set " ~ description ~ " file permissions");
+		auto label = description ~ " file " ~ path;
 		errnoEnforce(fwrite(contents.ptr, 1, contents.length, stream) == contents.length,
-			"Write " ~ description ~ " file");
-		errnoEnforce(fflush(stream) == 0, "Flush " ~ description ~ " file");
-		errnoEnforce(fsync(fd) == 0, "Sync " ~ description ~ " file");
+			"Write " ~ label);
+		errnoEnforce(fflush(stream) == 0, "Flush " ~ label);
+		if (!mode.isNull)
+			errnoEnforce(fchmod(fd, mode.get) == 0, "Set permissions for " ~ label);
+		errnoEnforce(fsync(fd) == 0, "Sync " ~ label);
 		auto closeResult = fclose(stream);
 		stream = null;
-		errnoEnforce(closeResult == 0, "Close " ~ description ~ " file");
+		errnoEnforce(closeResult == 0, "Close " ~ label);
 		rename(temporaryPath, path);
+		temporaryPath = null;
+		errnoEnforce(fsync(directoryFd) == 0, "Sync directory for " ~ label);
 	}
 
 	void writeNewPrivateFile(string path, string content, string description)
@@ -327,7 +386,7 @@ else version (Windows)
 	public import cydo.foundation.platform.windows_fs : realPath, userConfigDir, userStateDir,
 		attributesAreDirectory, fileKindNoFollow, inspectPathNoFollow, canSearchDirectory,
 		inspectPathWithBirthTime, makePrivateDirectory, readLink, symlink, fileIdentity,
-		readRegularFile, writePrivateFileAtomically, writeNewPrivateFile,
+		readRegularFile, writePrivateFileAtomically, writeFileThroughLinksAtomically, writeNewPrivateFile,
 		pathExists, pathIsDirectory, pathIsFile, pathSize;
 }
 

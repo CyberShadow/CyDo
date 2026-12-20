@@ -1212,6 +1212,8 @@ workspaces: {}
 ## Disabling it leaves configure tasks browse-only when their workspace is
 ## removed. The global task_dir still applies, with the default placing
 ## task directories under .cydo/tasks in the configuration directory.
+## CyDo writes AGENTS.md and CLAUDE.md there on startup and rewrites them
+## as needed after successful reloads. Put personal notes in AGENTS.local.md.
 ## Files linked into /nix/store by home-manager are readable when the task
 ## sandbox exposes the target. Add a read-only sandbox path for the target
 ## if it is hidden.

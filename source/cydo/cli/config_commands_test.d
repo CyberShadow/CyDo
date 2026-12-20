@@ -160,3 +160,44 @@ unittest
 	captureCommand(scratch.path, (output, errors) => showTemplateCommand("missing.yaml", output, errors))
 		.assertFailure("missing.yaml", "config.yaml", "task-types.yaml");
 }
+
+version (Posix)
+@("show-template uses an explicit config directory and matches a synced override")
+unittest
+{
+	import cydo.domain.task_types.definition : packagedTaskTypesPath;
+	import cydo.foundation.platform.fs : realPath, symlink;
+	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
+	import cydo.runtime.config : configPath;
+	import cydo.runtime.config.paths : resolveConfigDir;
+	import cydo.server.agentic_config : syncAgenticConfig;
+	import cydo.server.config_resolution : loadRuntimeConfig;
+	import cydo.server.notices : NoticeBoard, NoticeBoardHost;
+	import std.file : mkdirRecurse;
+	import std.path : dirName;
+	import std.process : Config, execute;
+
+	if (!externalTestsEnabled("show-template uses an explicit config directory and matches a synced override"))
+		return;
+	auto scratch = TestDir("show-agentic-template");
+	auto home = ScopedEnv(["HOME": scratch.sub("home")]);
+	auto configDir = realPath(scratch.sub("config"));
+	auto aliasDir = resolveConfigDir();
+	mkdirRecurse(dirName(aliasDir));
+	symlink(configDir, aliasDir);
+	auto overridePath = buildPath(configDir, "defs", "agentic_config", "AGENTS.md");
+	mkdirRecurse(dirName(overridePath));
+	write(overridePath, "Local instructions for {{ config_dir }}\n");
+	write(configPath(aliasDir), "workspaces: {}\nui: {agentic_config: true}\n");
+	auto config = loadRuntimeConfig(aliasDir);
+	auto notices = new NoticeBoard(NoticeBoardHost((string) {}));
+	syncAgenticConfig(config, notices);
+
+	auto expected = cast(string) read(buildPath(configDir, "AGENTS.md"));
+	assert(expected == "Local instructions for " ~ configDir ~ "\n");
+	// A configure sandbox sees the physical directory even when the HOME alias is absent.
+	auto sandboxHome = ScopedEnv(["HOME": scratch.sub("sandbox-home")]);
+	auto result = execute([requiredPin("CYDO_TEST_CYDO_BIN"), "show-template", "AGENTS.md",
+		"--config-dir", configDir], null, Config.none, size_t.max, dirName(dirName(packagedTaskTypesPath())));
+	assert(result.status == 0 && result.output == expected, result.output);
+}
