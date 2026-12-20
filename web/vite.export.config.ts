@@ -54,6 +54,10 @@ export default defineConfig({
   ],
   resolve: {
     alias: {
+      "./highlightBackend": path.resolve(
+        __dirname,
+        "src/highlightBackend.inProcess.ts",
+      ),
       shiki: path.resolve(__dirname, "src/export/shiki.ts"),
       mermaid: path.resolve(__dirname, "src/export/mermaid.ts"),
     },

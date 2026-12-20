@@ -1,3 +1,4 @@
+import path from "node:path";
 import { defineConfig } from "vitest/config";
 import { hangTimeout } from "./src/test-support/hangTimeout";
 
@@ -6,7 +7,13 @@ if (!playwrightCore) throw new Error("CYDO_PLAYWRIGHT_CORE is required");
 
 export default defineConfig({
   resolve: {
-    alias: { "cydo-playwright-core": playwrightCore },
+    alias: {
+      "cydo-playwright-core": playwrightCore,
+      "./highlightBackend": path.resolve(
+        __dirname,
+        "src/highlightBackend.inProcess.ts",
+      ),
+    },
   },
   test: {
     testTimeout: hangTimeout,

@@ -1,74 +1,18 @@
-import {
-  createHighlighter,
-  type ThemedToken,
-  type BundledLanguage,
-} from "shiki";
-import type { Highlighter } from "shiki";
+import type { ThemedToken } from "shiki";
 import { getTokenStyleObject } from "@shikijs/core";
 import { createContext, h, Fragment } from "preact";
 import { useContext, useState, useEffect } from "preact/hooks";
-import jqGrammar from "./vendor/jq-grammar/jq.tmLanguage.json";
 import { langFromPath } from "./highlightLanguages.mjs";
 import { useCurrentTheme } from "./useTheme";
 import { splitOutputRows } from "./lib/outputPlan";
 
+import { tokenize } from "./highlightBackend";
+import type { ShikiTheme } from "./highlightEngine";
+
 export type { ThemedToken };
+export { tokenize, langFromPath };
 
 export const HighlightGateContext = createContext(true);
-
-let highlighterPromise: Promise<Highlighter> | null = null;
-
-export { langFromPath };
-
-export type ShikiTheme = "github-dark" | "github-light";
-
-function getHighlighter(): Promise<Highlighter> {
-  if (!highlighterPromise) {
-    highlighterPromise = createHighlighter({
-      themes: ["github-dark", "github-light"],
-      langs: [],
-    });
-  }
-  return highlighterPromise;
-}
-
-const customLanguages: Readonly<Record<string, typeof jqGrammar>> = {
-  jq: jqGrammar,
-};
-
-const loadedLangs = new Set<string>();
-
-export async function tokenize(
-  code: string,
-  lang: string,
-  theme: ShikiTheme = "github-dark",
-): Promise<ThemedToken[][] | null> {
-  let hl: Highlighter;
-  try {
-    hl = await getHighlighter();
-  } catch (error) {
-    console.warn("Shiki: failed to create highlighter", error);
-    return null;
-  }
-  if (!loadedLangs.has(lang)) {
-    try {
-      await hl.loadLanguage(
-        (Object.hasOwn(customLanguages, lang)
-          ? customLanguages[lang]
-          : lang) as Parameters<Highlighter["loadLanguage"]>[0],
-      );
-      loadedLangs.add(lang);
-    } catch (e) {
-      console.warn(`Shiki: failed to load language "${lang}"`, e);
-      return null;
-    }
-  }
-  const result = hl.codeToTokens(code, {
-    lang: lang as BundledLanguage,
-    theme,
-  });
-  return result.tokens;
-}
 
 export interface Highlight {
   tokens: ThemedToken[][] | null;
@@ -102,12 +46,19 @@ export function useHighlight(
 
   useEffect(() => {
     if (!gate || !code || !lang || matches) return;
-    let cancelled = false;
-    void tokenize(code, lang, shikiTheme).then((tokens) => {
-      if (!cancelled) setHighlighted({ code, lang, theme: shikiTheme, tokens });
-    });
+    const controller = new AbortController();
+    const { signal } = controller;
+    void tokenize(code, lang, shikiTheme, signal).then(
+      (tokens) => {
+        if (!signal.aborted)
+          setHighlighted({ code, lang, theme: shikiTheme, tokens });
+      },
+      (error: unknown) => {
+        if (!signal.aborted) throw error;
+      },
+    );
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [code, lang, shikiTheme, gate, matches]);
 

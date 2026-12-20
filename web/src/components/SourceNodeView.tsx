@@ -77,20 +77,33 @@ function useInlineHighlights(
 
   useEffect(() => {
     if (!gate || matches) return;
-    let active = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     void Promise.all(
       Array.from(sources, async ([key, source]) => {
         const exact = previous?.get(key);
         if (exact) return [key, exact] as const;
-        const rows = await tokenize(source.text, source.language, theme);
+        const rows = await tokenize(
+          source.text,
+          source.language,
+          theme,
+          signal,
+        );
+        signal.throwIfAborted();
         if (rows !== null) highlightedSourceRows(source.text, rows);
         return [key, { source, rows }] as const;
       }),
-    ).then((entries) => {
-      if (active) setHighlighted({ sources, theme, entries: new Map(entries) });
-    });
+    ).then(
+      (entries) => {
+        if (!signal.aborted)
+          setHighlighted({ sources, theme, entries: new Map(entries) });
+      },
+      (error: unknown) => {
+        if (!signal.aborted) throw error;
+      },
+    );
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [sources, theme, gate, matches, previous]);
 
