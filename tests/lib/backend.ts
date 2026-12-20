@@ -25,6 +25,12 @@ export interface TestBackend {
 
 const trackedBackends = new WeakMap<ChildProcess, string>();
 
+export function backendMarker(proc: ChildProcess): string {
+  const marker = trackedBackends.get(proc);
+  if (marker === undefined) throw new Error("Untracked backend process");
+  return marker;
+}
+
 function spawnTrackedBackend(
   options: SpawnOptions,
   args: string[],
@@ -159,10 +165,22 @@ export type BackendAuth =
 export async function withBackend<T>(
   backendEnv: Record<string, string>,
   run: (backend: TestBackend) => Promise<T>,
-  { auth = { mode: "disabled" }, cydoConfig, budget, readinessRequest, logPath }: {
+  {
+    auth = { mode: "disabled" },
+    cydoConfig,
+    budget,
+    readinessRequest,
+    logPath,
+    shutdownHangTimeout,
+    escalationWait,
+    onSpawn,
+  }: {
     auth?: BackendAuth;
     cydoConfig?: string;
     logPath?: string;
+    shutdownHangTimeout?: number;
+    escalationWait?: number;
+    onSpawn?: (proc: ChildProcess) => void;
     budget?: AbortSignal;
     readinessRequest?: { path: "/_/ws"; connection: "close" };
   } = {},
@@ -221,12 +239,15 @@ export async function withBackend<T>(
       budget,
       readinessRequest,
       requireCleanExit: true,
+      shutdownHangTimeout,
+      escalationWait,
       onSpawn(proc) {
         if (logPath)
           proc.stderr!.on("data", (chunk: Buffer) => {
             appendFileSync(logPath, chunk);
             process.stderr.write(chunk);
           });
+        onSpawn?.(proc);
       },
     },
   );
