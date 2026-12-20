@@ -460,3 +460,15 @@ unittest // Undo past the invocation leaves the former virtual target missing.
 	assert(!agent.translatePersistedHistory(journal, null, target).missingResource);
 	assert(agent.translatePersistedHistory(copilotCapture!"final-history/undone"(), null, target).missingResource);
 }
+
+unittest // The live owner cannot attach an agent from a previous process.
+{
+	import cydo.agent.contract : ResourceDiscovery, TaskResource;
+
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", true);
+	test.reject();
+	drainNextTicksAndDueTimers();
+	assert(!test.session.inputClosed);
+	auto identity = ResourceDiscovery(TaskResource(TaskResourceKind.copilot_subagent, "old-agent"));
+	assert(test.session.attachResource(identity) is null);
+}

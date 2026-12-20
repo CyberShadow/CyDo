@@ -140,6 +140,7 @@ struct ResourceLiveState
 	/// send and draft on this bit. Drivers choose whether to gate respond.
 	/// Virtual kinds cannot stop, resume, configure or ask a target.
 	bool routeInputOpen;
+	bool resourceAcceptsInput;
 }
 
 enum wholeSessionCapabilities = TaskCapabilities(

@@ -145,15 +145,19 @@ final class CopilotAgentScopes
 	{
 		auto entry = invocation(agent);
 		return ResourceDiscovery(TaskResource(TaskResourceKind.copilot_subagent, agent),
-			parentId: entry.parentAgentId, title: entry.title, toolUseId: entry.toolCallId,
-			createdAt: entry.startedAt, lastActive: entry.lastActive);
+			parentId: entry.parentAgentId, title: entry.title, toolUseId: entry.toolCallId);
 	}
 
 	ResourceDiscovery[] resources() const
 	{
 		ResourceDiscovery[] result;
 		foreach (agent, entry; invocations)
-			result ~= resource(agent);
+		{
+			auto discovery = resource(agent);
+			discovery.createdAt = entry.startedAt;
+			discovery.lastActive = entry.lastActive;
+			result ~= discovery;
+		}
 		return result;
 	}
 
@@ -268,6 +272,11 @@ struct CopilotHistoryCore
 	{
 		assert(!event.ephemeral, "Copilot durable history contains an ephemeral event");
 		scopes.observe(event);
+		return project(event, replay);
+	}
+
+	TranslatedEvent[] project(SdkEvent event, bool replay = false)
+	{
 		bool late;
 		if (projectionAgent.length)
 			chain.tip = event;
@@ -503,6 +512,7 @@ struct CopilotHistoryCore
 			case "assistant.reasoning":
 				const message = jsonParse!Message(event.data.toJson());
 				return completeReasoning(event, message, parent);
+			case "session.usage_info":
 			case "session.warning":
 			case "session.error":
 				return null;

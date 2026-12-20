@@ -42,7 +42,7 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverSe
 import cydo.protocol : stampTurnBoundary, translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionContextUsageEvent, SessionStatusEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind,
 	McpServerState, McpServerStatus;
-import cydo.agent.session : ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, NativeRunHost, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver, McpStatusSession, McpStatusReply;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -54,6 +54,7 @@ import cydo.runtime.launch.sandbox : cydoBinaryDir, cydoBinaryPath, effectiveEnv
 import cydo.foundation.text.title : truncateTitle;
 
 import cydo.agent.drivers.copilot_translate;
+import cydo.agent.drivers.copilot_subagents : CopilotSubagentProjection, CopilotSubagentRuns;
 version (unittest) import cydo.protocol : AgentNoticeEvent, ItemCompletedEvent,
 	ItemDeltaEvent, ItemResultEvent, TaskDiagnosticSeverity, TurnStopEvent;
 
@@ -397,7 +398,13 @@ class CopilotAgent : DriverServedHistoryAgent
 					"Copilot history launch must use the captured source profile");
 				snapshot = withColdSdk(launch, ProcessPurpose.agent, &read);
 			}
-			return snapshot.then((SdkEvent[] events) => translatePersistedHistory(events, liveTurnIds(), target));
+			return snapshot.then((SdkEvent[] events) {
+				auto history = translatePersistedHistory(events, liveTurnIds(), target);
+				// The SDK can emit a launch before its journal reaches that event.
+				if (history.missingResource && owner !is null && owner.knowsSubagent(target.id))
+					history.missingResource = false;
+				return history;
+			});
 		}
 		catch (Exception error)
 			return reject!DriverHistory(error);
@@ -1620,6 +1627,8 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 	private ulong contextUsageEpoch_;
 
 	private CopilotAgentScopes scopes;
+	private CopilotSubagentRuns subagentRuns;
+	private CopilotSubagentProjection[string] subagents;
 	private CopilotHistoryCore core;
 	private CopilotSendLedger ledger;
 
@@ -1671,6 +1680,7 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 		this.agentName_ = agentName;
 		this.systemKeyword_ = systemKeyword;
 		scopes = new CopilotAgentScopes;
+		subagentRuns = new CopilotSubagentRuns(sessionId, (string method, string params) => server.sendRequest(method, params));
 		core = CopilotHistoryCore(scopes);
 		core.systemKeyword = systemKeyword;
 		core.model = model;
@@ -2110,6 +2120,21 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 	}
 
 	mixin ResourceSessionCallbacks;
+	@property NativeRunHost resourceRunHost() { return subagentRuns; }
+
+	package bool knowsSubagent(string id) const
+	{
+		return scopes.invocation(id) !is null;
+	}
+
+	AgentSession attachResource(ResourceDiscovery identity)
+	{
+		if (identity.resource.kind != TaskResourceKind.copilot_subagent || inputClosed)
+			return null;
+		auto child = identity.resource.id in subagents;
+		return child ? (*child).attach(() => inputClosed) : null;
+	}
+
 
 	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
 	@property string startupFailure() { return startupFailure_; }
@@ -2358,12 +2383,34 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 			}).ignoreResult();
 	}
 
+	private TranslatedEvent[] feedLiveDurable(SdkEvent event)
+	{
+		auto rows = core.feed(event);
+		if (event.type == "subagent.started" && event.agentId.length)
+		{
+			subagents[event.agentId] = new CopilotSubagentProjection(scopes, event.agentId);
+			if (resourceDiscovered)
+			{
+				auto identity = scopes.resource(event.agentId);
+				resourceDiscovered(identity);
+			}
+		}
+		foreach (child; subagents)
+			child.feed(event);
+		return rows;
+	}
+
 	private void handleReadyEvent(SdkEvent event, string messageId)
 	{
+		import std.algorithm : startsWith;
+		scope (success)
+			if (event.type == "session.background_tasks_changed" || event.type.startsWith("subagent.")
+				|| (event.agentId.length && (event.type == "user.message" || event.type == "assistant.turn_end")))
+				subagentRuns.refresh();
 		if (scopes.scopeOf(event).length)
 		{
 			apply(() {
-				publish(event.ephemeral ? core.feedDescendantEphemeral(event) : core.feed(event));
+				publish(event.ephemeral ? core.feedDescendantEphemeral(event) : feedLiveDurable(event));
 			});
 			return;
 		}
@@ -2432,7 +2479,7 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 				return;
 			}
 			const notificationOpensRun = event.type == "system.notification" && !core.runOpen;
-			auto rows = core.feed(event);
+			auto rows = feedLiveDurable(event);
 			if (historicalParentToolCallId(event).length)
 			{
 				publish(rows);
@@ -2560,6 +2607,7 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 		stopFirstPromptWatch();
 		apply(() {
 			alive_ = false;
+			subagentRuns.hostGone();
 			if (manualCompactionInProgress)
 				finishCompaction(new Exception("Copilot session exited during compaction"));
 			pendingSdkEvents = null;
@@ -5244,6 +5292,8 @@ unittest
 			true, "abort");
 		event("assistant.turn_end", "end", `{"turnId":"0"}`, false, "abort");
 		event("session.background_tasks_changed", "background", "{}", true, "end");
+		connection.respond(connection.takeRequest("session.tasks.list"),
+			TestCopilotImageSession.response(`{"tasks":[]}`));
 		if (!lateAbort)
 			connection.respond(request, reply);
 		event("pending_messages.modified", "pending", "{}", true, "end");
@@ -7358,12 +7408,12 @@ unittest
 }
 
 version (unittest) private void historyTestPage(TestCopilotConnection connection, SdkEvent[] events,
-	string expectedCursor = null, string nextCursor = null, string status = "ok")
+	string expectedCursor = null, string nextCursor = null, string status = "ok", string sessionId = "source")
 {
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	auto request = connection.takeRequest("sessions.readPersistedEvents");
 	auto params = jsonParse!PersistedEventsRequest(request.params.toJson());
-	assert(params.sessionId == "source");
+	assert(params.sessionId == sessionId);
 	assert(params.cursor.isNull == (expectedCursor is null));
 	if (expectedCursor !is null)
 		assert(params.cursor.get == expectedCursor);
@@ -7448,6 +7498,34 @@ unittest
 	assert(failure == "Copilot repeated subagent start: agent");
 }
 
+@("A live Copilot subagent is present before its launch reaches the journal")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", true);
+	test.reject();
+	drainNextTicksAndDueTimers();
+	test.session.handleEvent(historyTestAgentEvent("child", "subagent.started", "launch",
+		`{"toolCallId":"call","agentName":"explore"}`));
+	auto response = test.success();
+	response.result = jsonParse!(typeof(response.result))(`{"tasks":[]}`);
+	test.connection.respond(test.connection.takeRequest("session.tasks.list"), response);
+	drainNextTicksAndDueTimers();
+
+	auto profile = NativeHistoryProfile(AgentDriver.copilot, "/profile");
+	bool completed;
+	(new CopilotAgent).loadHistory("echo-order", profile, () => cast(AgentSession) test.session,
+		delegate const(bool[string])() => null, null, HistoryTarget(TaskResourceKind.copilot_subagent, "child"))
+		.then((DriverHistory history) {
+			assert(!history.missingResource && !history.events.length);
+			completed = true;
+		}).ignoreResult();
+	drainNextTicksAndDueTimers();
+	historyTestPage(test.connection, [], null, null, "ok", "echo-order");
+	assert(completed);
+}
+
 @("A duplicate live Copilot subagent start is rejected by SDK dispatch")
 unittest
 {
@@ -7458,6 +7536,10 @@ unittest
 	drainNextTicksAndDueTimers();
 	auto start = historyTestAgentEvent("agent", "subagent.started", "start", `{"toolCallId":"call"}`);
 	test.session.handleEvent(start);
+	auto listResponse = test.success();
+	listResponse.result = jsonParse!(typeof(listResponse.result))(`{"tasks":[]}`);
+	test.connection.respond(test.connection.takeRequest("session.tasks.list"), listResponse);
+	drainNextTicksAndDueTimers();
 	start.id = "duplicate";
 	// The dispatcher maps exceptions to an RPC error, which the codec drops for notifications.
 	test.connection.receive(`{"jsonrpc":"2.0","id":97,"method":"session.event","params":{"sessionId":"echo-order","event":`
@@ -8330,8 +8412,9 @@ unittest
 		[userRow(), assistant("message-m", null, [text()]), assistant(null, null, [toolBlock("tool", "")]), result()]
 			~ secondRows, null, null, false, false, true);
 	check("nested last stop leaves the stamp on the root",
-		[user(), start(), tool(), agentStart, end(), tool("child", "agent"),
-			nestedEnd, completed(), idle("tool-end-tool")],
+		[user(), start(), tool(), agentStart, end(),
+			historyTestAgentEvent("agent", "assistant.turn_start", "nested"),
+			tool("child", "agent"), nestedEnd, completed(), idle("tool-end-tool")],
 		[userRow(), assistant("end", "end", [toolBlock()], [assistant(null, null, [toolBlock("child", "")])]), result("")]);
 	check("abort without turn start", [user(), abort(), idle("abort")], [userRow(), result("")]);
 

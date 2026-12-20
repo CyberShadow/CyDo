@@ -2573,9 +2573,10 @@ public:
 			(int owner, DriverHistoryLaunch delegate() obtainLaunch) {
 				return access.historyDriver.loadHistory(access.sessionId, access.profile,
 					() {
-						if (auto routes = owner in resourceSessions_)
-							if (auto route = tid in *routes)
-								return *route;
+						if (access.target.kind != TaskResourceKind.copilot_subagent)
+							if (auto routes = owner in resourceSessions_)
+								if (auto route = tid in *routes)
+									return *route;
 						return sessionForTask(owner);
 					}, () {
 						auto td = host_.getTask(tid);

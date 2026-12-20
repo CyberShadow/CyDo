@@ -14,7 +14,7 @@ TaskCapabilities taskCapabilities(ref TaskData td, Agent agent, bool ownerAlive 
 		return TaskCapabilities(manage: true, configure: !td.resource.isVirtual);
 	return agent.capabilities(td.resource.kind,
 		ResourceLiveState(ownerAlive, td.resourceDirectInput,
-			td.isRunning(false), routeAttached, routeInputOpen));
+			td.isRunning(false), routeAttached, routeInputOpen, td.resourceNativeRun.acceptsInput));
 }
 
 unittest
@@ -181,11 +181,12 @@ unittest
 	task.status = TaskStatus.completed;
 	task.resource = TaskResource(TaskResourceKind.copilot_subagent);
 	foreach (running; [false, true])
+	foreach (acceptsInput; [false, true])
 	foreach (ownerAlive; [false, true])
 	foreach (routeAttached; [false, true])
 	foreach (routeInputOpen; [false, true])
 	{
-		task.resourceNativeRun = NativeRunView(running: running);
+		task.resourceNativeRun = NativeRunView(running: running, acceptsInput: acceptsInput);
 		assert(taskCapabilities(task, copilot, ownerAlive, routeAttached, routeInputOpen)
 			== TaskCapabilities(manage: true));
 	}

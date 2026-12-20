@@ -619,6 +619,7 @@ struct NativeRunView
 	bool running;
 	NativeRunOutcome outcome;
 	bool hostGone;
+	bool acceptsInput;
 }
 
 interface NativeRunWatch
