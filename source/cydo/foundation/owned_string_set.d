@@ -1,5 +1,7 @@
 module cydo.foundation.owned_string_set;
 
+import ae.utils.aa : HashSet;
+
 /// Copy a string without changing the distinction between empty and null.
 string ownedString(string value)
 {
@@ -9,26 +11,26 @@ string ownedString(string value)
 /// A set that owns the backing allocation of every key.
 struct OwnedStringSet
 {
-	// Word-sized values avoid stale pointers in scanned AA entry padding.
-	// See the Claude prompt UUID verdict fix (359314020).
-	private size_t[string] keys;
+	// A set has no value bytes, so its AA entries have no uninitialized
+	// padding for the conservative GC to read as a stale pointer.
+	private HashSet!string keys;
 
 	bool opBinaryRight(string op : "in")(string key) const
 	{
-		return (key in keys) !is null;
+		return key in keys;
 	}
 
 	void insert(string key)
 	{
 		if (key !in keys)
-			keys[ownedString(key)] = 0;
+			keys.add(ownedString(key));
 	}
 
 	string insertNew(string key)
 	{
 		assert(key !in keys);
 		auto owned = ownedString(key);
-		keys[owned] = 0;
+		keys.add(owned);
 		return owned;
 	}
 
