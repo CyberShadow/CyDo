@@ -1689,3 +1689,38 @@ unittest
 	app.notices.reportImportFailures([]);
 	assert(secondId !in app.notices && unrelated in app.notices);
 }
+
+@("Config reload retries global task types rejected for a missing agent")
+unittest
+{
+	import cydo.runtime.config : configPath;
+
+	enum initialConfig = "workspaces: {}\ndefault_agent: claude\nagents:\n  claude: {driver: claude}\n";
+	auto scratch = TestDir("global-task-types-reload");
+	auto configDir = buildPath(scratch.path, "config");
+	mkdirRecurse(configDir);
+	auto configFile = configPath(configDir);
+	write(configFile, initialConfig);
+
+	mkdirRecurse(buildPath(scratch.path, "prompts"));
+	write(buildPath(scratch.path, "prompts", "blank.md"), "Blank prompt\n");
+	auto definitions = buildPath(scratch.path, "task-types.yaml");
+	write(definitions, "task_types: {worker: {agent: claude}}\n");
+
+	auto app = setupProjectConfigReloadTest(configDir, scratch.path, definitions);
+	scope (exit) app.configWatcher.stop();
+	auto catalog = app.taskTypeCatalog;
+	assert(catalog.getTaskTypesForProject("").byName("worker") !is null);
+
+	write(definitions, "task_types: {worker: {agent: claude}, reviewer: {agent: review-claude}}\n");
+	app.onUserTaskTypesChanged();
+	assert(catalog.getTaskTypesForProject("").byName("reviewer") is null);
+	auto notice = "task-types" in app.notices;
+	assert(notice !is null && notice.description == "Global task types were not reloaded");
+	assert(notice.action.canFind("review-claude"));
+
+	write(configFile, initialConfig ~ "  review-claude: {driver: claude}\n");
+	app.onConfigChanged();
+	assert(catalog.getTaskTypesForProject("").byName("reviewer") !is null);
+	assert("task-types" !in app.notices);
+}

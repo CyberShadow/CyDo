@@ -184,6 +184,12 @@ final class NoticeBoard
 				keptPrevious);
 	}
 
+	void reportGlobalTaskTypeLoadFailure(string error)
+	{
+		warningf("Global task types rejected; keeping the previous version: %s", error);
+		reportLoadFailure("task-types", "Global task types were not reloaded", error, true);
+	}
+
 	void reportLoadFailure(string id, string description, string error, bool keptPrevious)
 	{
 		auto impact = keptPrevious

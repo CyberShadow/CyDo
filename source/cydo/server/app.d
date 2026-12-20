@@ -3603,6 +3603,7 @@ class App
 		if (!tryApplyRuntimeConfig())
 			return;
 
+		tryReloadGlobalTaskTypes();
 		taskTypeCatalog.reloadProjects();
 		auto snapshots = taskList.collectTaskUpdates(&refreshConfiguredTaskHistory);
 		discoveryService.discoverWorkspaces(config);
@@ -3651,8 +3652,7 @@ class App
 			taskTypeCatalog.reloadGlobal();
 		catch (ConfigFileException e)
 		{
-			warningf("Global task types rejected; keeping the previous version: %s", e.msg);
-			notices.reportLoadFailure("task-types", "Global task types were not reloaded", e.msg, true);
+			notices.reportGlobalTaskTypeLoadFailure(e.msg);
 			return false;
 		}
 		notices.set("task-types", Nullable!Notice.init);
