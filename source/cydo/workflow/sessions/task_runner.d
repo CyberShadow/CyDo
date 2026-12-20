@@ -944,6 +944,7 @@ class TaskSessionRunner
 	private LiveHistoryBinding[int] liveHistoryBindings_;
 	private NativeHistorySourceOperation[int] forkSourceOperations_;
 	private Promise!void sessionDrain_;
+	private Promise!LaunchGitProbes[string] probesInFlight_;
 	private ulong nextDiskGateToken_;
 	private PendingDiskExit[int] pendingDiskExits_;
 	private struct EndScan { ulong token; void delegate() ready; }
@@ -4677,7 +4678,7 @@ public:
 		return null;
 	}
 
-	private LaunchGitProbes delegate() launchProbeJob(const TaskData* td)
+	private immutable(string)[] launchProbeTargets(const TaskData* td)
 	{
 		auto repo = repoOf(td);
 		auto workDir = repo.repoPath;
@@ -4687,7 +4688,49 @@ public:
 		string[] checkouts = [workDir];
 		if (td.hasWorktree)
 			checkouts ~= host_.worktreePath(td);
-		return makeLaunchProbeJob(checkouts.idup);
+		return checkouts.idup;
+	}
+
+	private Promise!LaunchGitProbes probeCheckouts(immutable(string)[] targets)
+	{
+		import std.array : join;
+
+		if (!targets.length)
+			return null;
+		auto key = targets.join("\0");
+		if (auto pending = key in probesInFlight_)
+			return *pending;
+
+		Promise!LaunchGitProbes pendingProbe;
+		try
+			pendingProbe = host_.runLaunchProbe(makeLaunchProbeJob(targets));
+		catch (Exception error)
+			return reject!LaunchGitProbes(error);
+		auto probe = pendingProbe.then((LaunchGitProbes probes) {
+			probesInFlight_.remove(key);
+			return probes;
+		}, delegate LaunchGitProbes(Exception error) {
+			probesInFlight_.remove(key);
+			throw error;
+		});
+		probesInFlight_[key] = probe;
+		return probe;
+	}
+
+	Promise!LaunchGitProbes probeLaunchGitMetadata(int tid)
+	{
+		auto td = requireTask(tid, "Task must exist when probing Git metadata");
+		Promise!LaunchGitProbes probe;
+		try
+			probe = probeCheckouts(launchProbeTargets(td));
+		catch (Exception error)
+			return reject!LaunchGitProbes(error);
+		if (probe is null)
+			return resolve(LaunchGitProbes.init);
+		return probe.then((LaunchGitProbes probes) {
+			enforce(!host_.shuttingDown(), "Shutting down");
+			return probes;
+		});
 	}
 
 	private static LaunchGitProbes delegate() makeLaunchProbeJob(immutable(string)[] checkouts)
@@ -4714,16 +4757,16 @@ public:
 		if (auto refused = aliveRefusal(tid))
 			return refused;
 
-		LaunchGitProbes delegate() job;
+		immutable(string)[] targets;
 		try
 		{
 			auto td = requireTaskForStart(tid);
-			job = launchProbeJob(td);
+			targets = launchProbeTargets(td);
 		}
 		catch (Exception e)
 			return failStart(tid, e);
 
-		auto probed = job is null ? null : host_.runLaunchProbe(job);
+		auto probed = probeCheckouts(targets);
 
 		Promise!ProcessState finish(LaunchGitProbes probes, Exception probeFailure = null)
 		{
@@ -12454,7 +12497,8 @@ version (unittest) private final class LaunchProbeFixture
 			host.runLaunchProbe = null;
 		else
 			host.runLaunchProbe = (LaunchGitProbes delegate() probe) {
-				assert(++probeCalls == 1 && job is null);
+				++probeCalls;
+				assert(job is null, "A second Git probe was scheduled while one was held");
 				job = probe;
 				pendingProbe = new Promise!LaunchGitProbes;
 				return pendingProbe;
@@ -12539,6 +12583,101 @@ unittest
 		assert(paths.snapshot() == inlineLaunch.processLaunch.sandbox.paths.snapshot());
 		assert(!paths.exact(git.commonGitDir).isNull && !paths.exact(git.linkedGitDir).isNull);
 	});
+}
+
+@("Tasks with the same checkouts share a pending Git metadata probe")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-shared", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		auto runner = fixture.runner;
+		fixture.lifecycle.addTask(2, TaskStatus.active, "", false);
+		auto second = 2 in fixture.lifecycle.tasks;
+		second.projectPath = fixture.task.projectPath;
+		second.worktreeTid = fixture.task.worktreeTid;
+
+		SandboxPaths inlineGrants;
+		foreach (checkout; [git.primaryRepo, git.linkedCheckout])
+			launchSandbox.grantGitMetadata(inlineGrants, checkout, PathAccess.rw,
+				SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, checkout, "checkout"));
+		assert(!inlineGrants.exact(git.commonGitDir).isNull && !inlineGrants.exact(git.linkedGitDir).isNull);
+
+		int completed;
+		void checkGrants(LaunchGitProbes probes)
+		{
+			SandboxPaths grants;
+			foreach (checkout; [git.primaryRepo, git.linkedCheckout])
+				probes.grant(grants, checkout, PathAccess.rw,
+					SandboxPathOrigin(SandboxPathOriginKind.launchRequirement, checkout, "checkout"));
+			assert(grants.snapshot() == inlineGrants.snapshot());
+			++completed;
+		}
+
+		runner.probeLaunchGitMetadata(fixture.task.tid).then(&checkGrants).ignoreResult();
+		runner.probeLaunchGitMetadata(second.tid).then(&checkGrants).ignoreResult();
+		drainNextTicks();
+		assert(fixture.probeCalls == 1 && completed == 0);
+
+		fixture.release();
+		assert(completed == 2);
+
+		runner.probeLaunchGitMetadata(second.tid).then(&checkGrants).ignoreResult();
+		drainNextTicks();
+		assert(fixture.probeCalls == 2 && completed == 2);
+		fixture.release();
+		assert(completed == 3);
+	});
+}
+
+@("A rejected shared Git probe allows the next request to schedule fresh work")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "launch-probe-shared-rejection", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		auto runner = fixture.runner;
+		auto tid = fixture.task.tid;
+		auto failure = new Exception("Git probe failed");
+		Exception[] rejections;
+		foreach (i; 0 .. 2)
+			runner.probeLaunchGitMetadata(tid).then(
+				(LaunchGitProbes) { assert(false, "Failed probe fulfilled"); },
+				(Exception error) { rejections ~= error; }).ignoreResult();
+		drainNextTicks();
+		assert(fixture.probeCalls == 1 && rejections.length == 0);
+
+		fixture.job = null;
+		fixture.pendingProbe.reject(failure);
+		drainNextTicks();
+		assert(rejections == [failure, failure]);
+
+		string[] checkouts;
+		runner.probeLaunchGitMetadata(tid).then((LaunchGitProbes probes) {
+			checkouts = probes.checkouts.dup;
+		}, (Exception error) { assert(false, error.msg); }).ignoreResult();
+		drainNextTicks();
+		assert(fixture.probeCalls == 2 && checkouts.length == 0);
+		fixture.release();
+		assert(checkouts == [git.primaryRepo, git.linkedCheckout]);
+	});
+}
+
+@("Probing launch metadata for a task without a checkout schedules no Git work")
+unittest
+{
+	auto scratch = TestDir("launch-metadata-without-git");
+	auto fixture = new LaunchProbeFixture(GitMetadataLaunchFixture(
+		root: scratch.path, workspaceRoot: scratch.path));
+	fixture.task.worktreeTid = 0;
+	fixture.task.projectPath = scratch.path;
+	bool completed;
+	fixture.runner.probeLaunchGitMetadata(fixture.task.tid).then((LaunchGitProbes probes) {
+		assert(probes.checkouts.length == 0 && probes.metadata.length == 0);
+		completed = true;
+	}).ignoreResult();
+	drainNextTicks();
+	assert(completed && fixture.probeCalls == 0);
 }
 
 @("Unpause records a recovery wake before the Git probe installs a session")
