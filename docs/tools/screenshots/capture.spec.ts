@@ -1,4 +1,4 @@
-import { test, type BrowserContext } from '@playwright/test';
+import { expect, test, type BrowserContext } from '@playwright/test';
 
 const OUTPUT_DIR = process.env.SCREENSHOT_OUTPUT || '/tmp/screenshots';
 
@@ -83,20 +83,10 @@ for (const theme of ['dark', 'light'] as const) {
       await page.locator('.message.assistant-message').first()
         .waitFor({ state: 'visible', timeout: 30_000 });
 
-      // Find the first Edit tool call that has an eye icon
-      const editToolCall = page.locator('.tool-call:has(.tool-view-file)', { hasText: 'Edit' }).first();
-      await editToolCall.locator('.tool-header').hover();
-      await editToolCall.locator('.tool-view-file').click({ force: true });
-
-      // Wait for file viewer to open
-      await page.locator('.file-viewer').waitFor({ state: 'visible', timeout: 10_000 });
-
-      // Switch to Diff tab for more visually interesting view
-      const diffTab = page.locator('.file-viewer').getByText('Diff', { exact: true });
-      if (await diffTab.count() > 0) {
-        await diffTab.click();
-        await page.waitForTimeout(500);
-      }
+      await page.getByRole('button', { name: /^Files \d+$/ }).click();
+      const viewer = page.locator('.file-viewer');
+      await expect(viewer).toBeVisible();
+      await viewer.getByText('Diff', { exact: true }).click();
 
       await page.screenshot({ path: `${OUTPUT_DIR}/file-viewer-${theme}.png` });
     });

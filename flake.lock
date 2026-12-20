@@ -159,11 +159,11 @@
     "screenshot-fixtures": {
       "flake": false,
       "locked": {
-        "lastModified": 1776065684,
-        "narHash": "sha256-D/7jDQywaqXI+lvSsZAblOrBwbVzH0do86QnuIuPJHI=",
+        "lastModified": 1797756409,
+        "narHash": "sha256-R4eoR0cDjoWg+WITi8cx66Y5Lp3vaOvaRqv7TsblgPg=",
         "ref": "refs/heads/master",
-        "rev": "de6c22da200e6711b24727e5914a16ea9cb99035",
-        "revCount": 1,
+        "rev": "6be6923e6831554f769e1fdc60a33c4bd5c4ff69",
+        "revCount": 2,
         "type": "git",
         "url": "file:docs/tools/screenshots/fixtures"
       },

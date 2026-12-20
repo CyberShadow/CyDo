@@ -88,7 +88,7 @@ tid_list = ','.join(str(t) for t in sorted(all_tids))
 cur.execute(f'''
     SELECT tid, agent_session_id, description, task_type, parent_tid,
            relation_type, workspace, project_path, title, status,
-           agent_type, draft, result_text
+           agent_type, draft, result_text, first_submission_accepted
     FROM tasks WHERE tid IN ({tid_list})
     ORDER BY tid
 ''')
@@ -121,6 +121,7 @@ for row in rows:
     archived = 0
     draft = row['draft'] or ''
     result_text = row['result_text'] or ''
+    first_submission_accepted = 1 if tid in status_overrides else row['first_submission_accepted']
 
     # Mangle project_path
     for src, tgt in source_to_target.items():
@@ -136,10 +137,11 @@ for row in rows:
     line = (
         f'INSERT INTO tasks (tid, agent_session_id, description, task_type, parent_tid, '
         f'relation_type, workspace, project_path, title, status, worktree_path, has_worktree, '
-        f'agent_type, archived, draft, result_text) VALUES ('
+        f'agent_type, archived, draft, result_text, first_submission_accepted) VALUES ('
         f'{tid}, {q(agent_session_id)}, {q(description)}, {q(task_type)}, {parent_val}, '
         f'{q(relation_type)}, {q(workspace)}, {q(project_path)}, {q(title)}, {q(status)}, '
-        f'{q("")}, {has_worktree}, {q(agent_type)}, {archived}, {q(draft)}, {q(result_text)});'
+        f'{q("")}, {has_worktree}, {q(agent_type)}, {archived}, {q(draft)}, '
+        f'{q(result_text)}, {first_submission_accepted});'
     )
     output_lines.append(line)
 
