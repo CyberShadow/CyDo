@@ -77,7 +77,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, evaluateWorktreeBranchGate;
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, YieldProbeInput, YieldGitProbes;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
@@ -1198,7 +1198,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		workspaces: () => fixture.app.config.workspaces,
 		taskDirTemplate: () => fixture.app.taskDirTemplate,
 	));
-	int branchProbes, diskScans;
+	int yieldProbes, diskScans;
 	int terminalWakes, yieldWakes, restartNudges;
 	int completedTurns;
 	bool historyReset;
@@ -1366,22 +1366,22 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		hasLiveBatchOwner: (int tid) => ((gatePurpose || liveSubtaskSteering) && fixture.app.workflowTools.hasLiveBatchOwner(tid))
 			|| scenario == "yield retry wake" || consumerAutoEnd || answerReminder
 			|| emptyMailboxAtGrant || awaitedDeliveryRefusal,
-		checkOutputGate: (int tid) =>
-			YieldGateFinding(YieldGate.outputs, missingOutputs ? "missing output" : null),
+		runYieldProbe: (YieldProbeInput input, YieldGitProbes delegate() job) {
+			++yieldProbes;
+			auto probes = job();
+			probes.missingOutputs = missingOutputs ? "missing output" : null;
+			return resolve(probes);
+		},
 		taskDir: (const TaskData* task) => fixture.app.taskPathResolver.taskDir(task),
 		worktreePath: &fixture.app.taskPathResolver.worktreePath,
 		resolveSharedTmpPath: (int tid) => buildPath(root, "shared-tmp"),
-		evaluateDiskUsage: (int tid) {
+		evaluateDiskUsage: (tid, baseline) {
 			++diskScans;
 			if (endDiskProbe)
 				return diskScans == 1 ? firstDiskScan : secondDiskScan;
 			return mootGateRefusal
 				? reject!DiskEvaluation(new Exception("Unexpected disk scan after moot End gate refusal"))
 				: resolve(DiskEvaluation.init);
-		},
-		checkWorktreeBranchGate: (int tid) {
-			++branchProbes;
-			return fixture.app.taskSessionRunner.checkWorktreeBranchGate(tid);
 		},
 		markYieldGateNagged: (tid, gate) => fixture.app.workflowTools.markYieldGateNagged(tid, gate),
 		requestYieldGateRetry: (int tid, YieldGateFinding finding) {
@@ -1684,7 +1684,13 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			auto app = fixture.app;
 			auto request = WsMessage(type: "close_stdin", tid: createdTid);
 			auto wire = cast(string) toJson(request);
-			void end() { app.handleWsMessage(fixture.socket.client, wire); }
+			void end()
+			{
+				auto before = yieldProbes;
+				app.handleWsMessage(fixture.socket.client, wire);
+				if (yieldProbes != before)
+					drainSubmissionTick();
+			}
 			void assertHeld()
 			{
 				assert(task.turns.endRequested);
@@ -1959,7 +1965,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				result();
 				end();
 				assertHeld();
-				assert(yieldWakes == 1 && branchProbes == 0 && diskScans == 0);
+				assert(yieldWakes == 1 && yieldProbes == 1 && diskScans == 0);
 				assert(task.naggedYieldGates.contains(YieldGate.outputs)
 					&& !task.naggedYieldGates.contains(YieldGate.worktreeBranch)
 					&& !task.naggedYieldGates.contains(YieldGate.diskCleanup));
@@ -1983,8 +1989,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 					task.clearNativeUndoRefusalBeforeDispatch((int) {});
 				}
 				assertClose();
-				assert(branchProbes == 0 && diskScans == 0,
-					"Moot End gate refusal must close without rechecking branch or disk usage");
+				assert(yieldProbes == 1 && diskScans == 0,
+					"Moot End gate refusal must close without probing again or checking disk usage");
 				assert(yieldWakes == 1 && old.sendCalls == (historyCancelledGate ? 2 : 1));
 				assert(task.status != TaskStatus.failed && task.failureText.length == 0);
 				assert(launchDiagnostics.length == 0 && task.history.length == historyLength
@@ -3366,7 +3372,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 
 		if (scenario == "manual resume first")
 			resume();
-		if (!queuedBeforeStop && !mailboxRetry && scenario != "restart nudge")
+		const yieldRetryWake = scenario == "yield retry wake";
+		if (!queuedBeforeStop && !mailboxRetry && scenario != "restart nudge" && !yieldRetryWake)
 			submit();
 		if (lateSeal)
 			seal("second queued prompt", "00000000-0000-4000-8000-000000000108");
@@ -3433,6 +3440,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		if (scenario == "mailbox rejected after exit" || inFlightAtLoss)
 			old.reject(1, "transport closed at exit");
 		drainNextTicks();
+		if (yieldRetryWake)
+		{
+			assert(yieldWakes == 1 && latestSession !is old);
+			submit();
+			drainNextTicks();
+		}
 
 		if (healthy)
 		{
@@ -3456,7 +3469,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		if (scenario.startsWith("manual resume"))
 			assert(task.status == TaskStatus.alive, scenario ~ ": " ~ cast(string) task.status);
 		assert(terminalWakes == (terminalMailbox || mailboxRetry ? 1 : 0));
-		assert(yieldWakes == (scenario == "yield retry wake" ? 1 : 0));
+		assert(yieldWakes == (yieldRetryWake ? 1 : 0));
 		assert(restartNudges == (scenario == "restart nudge" ? 1 : 0));
 		auto replacement = latestSession;
 		if (lateSeal || scenario == "two stale sends")

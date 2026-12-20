@@ -66,7 +66,8 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 import cydo.domain.policy.unsandboxed_command : effectiveUnsandboxedCommandExecution,
 	evaluateUnsandboxedCommandExecution, restrictivenessRank;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, checkYieldGates,
-	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate, evaluateWorktreeBranchGate;
+	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate, evaluateOutputGate,
+	YieldProbeInput, YieldGitProbes;
 import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline, snapshotSharedTmp;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation, DiskUsageHost, buildDiskScanInput;
 import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity, SharedTmpRuns;
@@ -626,9 +627,8 @@ struct TaskSessionRunnerHost
 	void delegate(int tid, string reason) failPresentedChildQuestions;
 	bool delegate(int tid, AgentSession target) sendPendingChildAnswerReminder;
 	void delegate(int tid, AgentSession target, const(BackgroundWork)[] running) sendBackgroundWorkReminder;
-	YieldGateFinding delegate(int tid) checkOutputGate;
-	YieldGateFinding delegate(int tid) checkWorktreeBranchGate;
-	Promise!DiskEvaluation delegate(int tid) evaluateDiskUsage;
+	Promise!YieldGitProbes delegate(YieldProbeInput, YieldGitProbes delegate()) runYieldProbe;
+	Promise!DiskEvaluation delegate(int tid, immutable(SharedTmpBaseline) baseline) evaluateDiskUsage;
 	bool delegate(int tid) finalizeCompletedSubTask;
 	bool delegate(int tid) recordChildTerminal;
 	void delegate(int tid, bool plannedContinuation) failSessionQuestionsOnExit;
@@ -845,6 +845,8 @@ version (unittest) private immutable emptyNativeHistoryEnv = PreparedNativeHisto
 
 version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults(TaskSessionRunnerHost host)
 {
+	if (host.runYieldProbe is null)
+		host.runYieldProbe = (YieldProbeInput, YieldGitProbes delegate() job) => resolve(job());
 	if (host.runLaunchProbe is null)
 		host.runLaunchProbe = (LaunchGitProbes delegate() job) => resolve(job());
 	if (host.currentNativeHistoryEnv is null)
@@ -936,7 +938,7 @@ class TaskSessionRunner
 	private Promise!void allocationTail_;
 	private ulong nextDiskGateToken_;
 	private PendingDiskExit[int] pendingDiskExits_;
-	private struct EndScan { ulong token; void delegate(SharedTmpExclusivity) finish; }
+	private struct EndScan { ulong token; void delegate() ready; }
 	package(cydo) EndScan[int] endScans_;
 
 	private void pauseAvailabilityChanged(int tid)
@@ -1001,6 +1003,8 @@ class TaskSessionRunner
 		assert(host.permissionSettings !is null, "Task session runner requires permissionSettings");
 		assert(host.resourceTids !is null, "Task session runner requires resourceTids");
 		host_ = host;
+		if (host_.runYieldProbe is null)
+			host_.runYieldProbe = (YieldProbeInput, YieldGitProbes delegate() job) => threadAsync(job);
 		if (host_.runLaunchProbe is null)
 			host_.runLaunchProbe = (LaunchGitProbes delegate() job) => threadAsync(job);
 		version (unittest)
@@ -1032,6 +1036,7 @@ class TaskSessionRunner
 		return task !is null
 			&& task.history.lineage == pending.lineage
 			&& task.status == pending.status
+			&& !task.archived && !task.sessionKilled && !task.treeKilled
 			&& sessionForTask(tid) is null && !task.processQueue.alivePending
 			&& host_.hasLiveBatchOwner(tid);
 	}
@@ -1109,54 +1114,107 @@ class TaskSessionRunner
 			return endTask(tid);
 		if (auto scan = tid in endScans_)
 		{
-			if (auto finish = scan.finish)
+			if (auto ready = scan.ready)
 			{
-				endScans_.remove(tid);
-				finish(sharedTmpRuns_.exclusivity(task.launch.sandbox.sharedTmpPath, tid));
+				scan.ready = null;
+				ready();
 			}
 			return;
 		}
-		ulong token;
-		runYieldGates(task, task.launch.sandbox.isolate_filesystem, {
-			endScans_[tid] = EndScan(token = ++nextDiskGateToken_);
-		}, (void delegate(SharedTmpExclusivity) finish) {
+		const token = ++nextDiskGateToken_;
+		const incarnation = task.sessionIncarnation;
+		endScans_[tid] = EndScan(token);
+		bool stillCurrent()
+		{
 			auto scan = tid in endScans_;
-			if (scan is null || scan.token != token)
+			auto current = host_.getTask(tid);
+			if (scan !is null && scan.token == token)
+			{
+				if (current !is null && current.sessionIncarnation == incarnation
+					&& !current.archived && !current.sessionKilled
+					&& !current.treeKilled && !current.turns.turnOpen && !sessionEnding(tid))
+					return true;
+				endScans_.remove(tid);
+			}
+			tracef("Discarding stale End gate evaluation for tid=%d token=%s", tid, token);
+			return false;
+		}
+		void acceptResult(void delegate() ready)
+		{
+			if (!stillCurrent())
 				return;
-			scan.finish = finish;
+			endScans_[tid].ready = {
+				if (stillCurrent())
+					ready();
+			};
 			resettleIdle(tid);
-		}, () => endTask(tid), (Exception e, string subject) {
+		}
+		auto sharedTmpPath = task.launch.sandbox.sharedTmpPath;
+		runYieldGates(task, task.launch.sandbox.isolate_filesystem, sharedTmpBaseline(tid), &acceptResult,
+			{
+				endScans_.remove(tid);
+				return sharedTmpRuns_.exclusivity(sharedTmpPath, tid);
+			}, () => endTask(tid), (Exception e, string subject) {
 			failDiskGateEvaluation(tid, e, subject);
 			endTask(tid);
 		});
 	}
 
-	private void runYieldGates(TaskData* task, bool isolateFilesystem,
-		void delegate() beginScan, void delegate(void delegate(SharedTmpExclusivity) finish) scanDone,
+	private void runYieldGates(TaskData* task, bool isolateFilesystem, immutable(SharedTmpBaseline) baseline,
+		void delegate(void delegate() ready) acceptResult,
+		SharedTmpExclusivity delegate() finishChecks,
 		void delegate() pass, void delegate(Exception, string) fail)
 	{
 		auto tid = task.tid;
 		assert(!task.paused, "Paused task must not run yield gates");
-		YieldGateFinding finding;
+		void probeFailed(Exception e)
+		{
+			acceptResult({
+				finishChecks();
+				fail(e, "Pre-yield check failed");
+			});
+		}
+		YieldProbeInput input;
+		Promise!YieldGitProbes pendingProbe;
 		try
-			finding = checkYieldGates(task.naggedYieldGates,
-				tid, host_.checkOutputGate, host_.checkWorktreeBranchGate);
+		{
+			input = yieldProbeInput(tid);
+			pendingProbe = host_.runYieldProbe(input, makeYieldProbeJob(input));
+		}
 		catch (Exception e)
 		{
-			fail(e, "Pre-yield check failed");
+			probeFailed(e);
 			return;
 		}
-		if (shouldRetryYieldGate(task.naggedYieldGates, finding))
-		{
-			refuseYield(tid, finding);
-			return;
-		}
-		if (!shouldEvaluateDiskCleanup(task.naggedYieldGates))
-		{
-			pass();
-			return;
-		}
+		pendingProbe.then((YieldGitProbes probes) {
+			acceptResult({
+				auto current = host_.getTask(tid);
+				auto nagged = current.naggedYieldGates;
+				auto finding = checkYieldGates(input, probes);
+				if (shouldRetryYieldGate(nagged, finding))
+				{
+					finishChecks();
+					refuseYield(tid, finding);
+					return;
+				}
+				if (!shouldEvaluateDiskCleanup(nagged))
+				{
+					finishChecks();
+					pass();
+					return;
+				}
+				runDiskCleanupGate(current, isolateFilesystem, baseline,
+					acceptResult, finishChecks, pass, fail);
+			});
+		}, &probeFailed).except(&failFast).ignoreResult();
+	}
 
+	private void runDiskCleanupGate(TaskData* task, bool isolateFilesystem, immutable(SharedTmpBaseline) baseline,
+		void delegate(void delegate() ready) acceptResult,
+		SharedTmpExclusivity delegate() finishChecks,
+		void delegate() pass, void delegate(Exception, string) fail)
+	{
+		auto tid = task.tid;
 		long threshold;
 		string taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir;
 		Promise!DiskEvaluation evaluationPromise;
@@ -1168,16 +1226,17 @@ class TaskSessionRunner
 			temporaryDir = taskTmpAgentPath(sharedTmpPath, tid, isolateFilesystem);
 			sharedTmpDir = isolateFilesystem ? "/tmp" : sharedTmpPath;
 			hostTemporaryDir = taskTmpHostPath(sharedTmpPath, tid);
-			evaluationPromise = host_.evaluateDiskUsage(tid);
+			evaluationPromise = host_.evaluateDiskUsage(tid, baseline);
 		}
 		catch (Exception e)
 		{
+			finishChecks();
 			fail(e, "Disk usage evaluation failed");
 			return;
 		}
-		beginScan();
 		evaluationPromise.then((DiskEvaluation evaluation) {
-			scanDone((SharedTmpExclusivity exclusivity) {
+			acceptResult({
+				auto exclusivity = finishChecks();
 				auto diskFinding = checkDiskCleanupGate(evaluation, threshold,
 					taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir, exclusivity);
 				if (shouldRetryYieldGate(host_.getTask(tid).naggedYieldGates, diskFinding))
@@ -1186,7 +1245,10 @@ class TaskSessionRunner
 					pass();
 			});
 		}, (Exception e) {
-			scanDone((SharedTmpExclusivity) => fail(e, "Disk usage evaluation failed"));
+			acceptResult({
+				finishChecks();
+				fail(e, "Disk usage evaluation failed");
+			});
 		}).except(&failFast).ignoreResult();
 	}
 
@@ -3375,14 +3437,10 @@ public:
 		return launch;
 	}
 
-	/// Returns the HEAD SHA of the worktree (or main checkout) that the
-	/// caller's worktree was forked from, by walking up `td`'s parent chain
-	/// past any ancestors that share the same `worktreeTid`. Returns "" if
-	/// no suitable ancestor is found or git fails.
-	private string worktreeForkBaseHead(const TaskData* td)
+	/// Find the checkout the worktree was forked from, skipping ancestors
+	/// that share the same worktree.
+	private string worktreeForkBasePath(const TaskData* td)
 	{
-		import std.string : strip;
-
 		string forkPath;
 		int current = td.parentTid;
 		while (current > 0)
@@ -3401,18 +3459,7 @@ public:
 				forkPath = ancestor.projectPath;
 			break;
 		}
-		if (forkPath.length == 0)
-			forkPath = td.projectPath;
-		if (forkPath.length == 0)
-			return "";
-
-		auto result = executeDetached(["git", "-C", forkPath, "rev-parse", "HEAD"]);
-		if (result.status != 0)
-		{
-			warningf("worktreeForkBaseHead: git rev-parse HEAD failed in %s: %s", forkPath, result.output);
-			return "";
-		}
-		return result.output.strip;
+		return forkPath.length == 0 ? td.projectPath : forkPath;
 	}
 
 	DiskScanInput diskScanInput(int tid, immutable(SharedTmpBaseline) baseline)
@@ -3432,114 +3479,93 @@ public:
 			sharedTmpBaseline: (int taskTid) => baseline,
 			hostsWorktree: (int taskTid) => hostsWorktree,
 			worktreePath: (int taskTid) => worktreePath,
-			forkBaseSha: (int taskTid) => worktreeForkBaseHead(td),
+			forkBasePath: (int taskTid) => worktreeForkBasePath(td),
 			forkRepository: (int taskTid) => td.repoPath,
 		));
 	}
 
-	YieldGateFinding checkOutputGate(int tid)
+	package(cydo) YieldProbeInput yieldProbeInput(int tid)
 	{
-		return YieldGateFinding(YieldGate.outputs, missingDeclaredOutputs(requireTask(tid, "Output gate requires an existing task")));
-	}
+		import std.algorithm : canFind;
 
-	YieldGateFinding checkWorktreeBranchGate(int tid)
-	{
-		auto td = requireTask(tid, "Worktree branch gate requires an existing task");
-		if (!td.hasWorktree)
-			return YieldGateFinding(YieldGate.worktreeBranch);
-		if (taskReadOnly(td))
-			return YieldGateFinding(YieldGate.worktreeBranch);
-
-		auto wtPath = host_.worktreePath(td);
-		return evaluateWorktreeBranchGate(worktreeHeadStatus(wtPath, td.worktreeTid),
-			wtPath, td.worktreeTid);
-	}
-
-	/// Check whether a completing task has produced all declared outputs.
-	/// Returns null if all outputs are present, or a message describing what's missing.
-	private string missingDeclaredOutputs(TaskData* td)
-	{
-		import std.algorithm : min;
-		import std.string : strip;
-
-		auto typeDef = inheritedTaskTypeDef(td);
-		if (typeDef is null || typeDef.output_type.length == 0)
-			return null;
-
-		string[] missing;
-
-		foreach (ot; typeDef.output_type)
+		auto task = requireTask(tid, "Yield gates require an existing task");
+		auto input = YieldProbeInput(nagged: task.naggedYieldGates, worktreeTid: task.worktreeTid,
+			hasWorktree: task.hasWorktree);
+		if (!input.nagged.contains(YieldGate.outputs))
 		{
-			final switch (ot)
+			if (auto typeDef = inheritedTaskTypeDef(task))
+				input.outputs = typeDef.output_type.idup;
+			if (input.outputs.canFind(OutputType.report))
+				input.reportPath = host_.outputPath(task);
+			if (input.hasWorktree && (input.outputs.canFind(OutputType.worktree)
+				|| input.outputs.canFind(OutputType.commit)))
 			{
-			case OutputType.report:
-				auto tdOut = host_.outputPath(td);
-				if (tdOut.length == 0 || !exists(tdOut))
-					missing ~= "report (expected at " ~ tdOut ~ ")";
-				break;
-
-			case OutputType.worktree:
-				if (!td.hasWorktree)
-				{
-					missing ~= "worktree (no worktree)";
-					break;
-				}
-				{
-					auto wtPath = host_.worktreePath(td);
-					auto parentHead = worktreeForkBaseHead(td);
-					bool hasCommits;
-					if (parentHead.length > 0)
-					{
-						auto logResult = executeDetached(["git", "-C", wtPath, "log",
-							"--oneline", parentHead ~ "..HEAD"]);
-						hasCommits = logResult.status == 0 && logResult.output.strip.length > 0;
-					}
-					auto statusResult = executeDetached(["git", "-C", wtPath, "status", "--porcelain"]);
-					bool hasDirtyChanges = statusResult.status != 0
-						|| statusResult.output.strip.length > 0;
-					if (!hasCommits && !hasDirtyChanges)
-						missing ~= "worktree (no changes — commit or leave uncommitted changes)";
-				}
-				break;
-
-			case OutputType.commit:
-				if (!td.hasWorktree)
-				{
-					missing ~= "commit (no worktree)";
-					break;
-				}
-				{
-					auto wtPath = host_.worktreePath(td);
-					auto statusResult = executeDetached(["git", "-C", wtPath, "status", "--porcelain"]);
-					if (statusResult.status == 0 && statusResult.output.strip.length > 0)
-					{
-						missing ~= "commit (worktree has uncommitted changes"
-							~ " — commit all changes before finishing)\n"
-							~ "git status:\n" ~ statusResult.output.strip;
-						break;
-					}
-					auto parentHead = worktreeForkBaseHead(td);
-					if (parentHead.length == 0)
-					{
-						missing ~= "commit (could not determine parent HEAD)";
-						break;
-					}
-					auto logResult = executeDetached(["git", "-C", wtPath, "log",
-						"--oneline", parentHead ~ "..HEAD"]);
-					if (logResult.status != 0 || logResult.output.strip.length == 0)
-						missing ~= "commit (no commits in this worktree that aren't already in "
-							~ "the parent worktree at " ~ parentHead[0 .. min(8, $)]
-							~ " — make at least one commit)";
-				}
-				break;
+				input.worktreePath = host_.worktreePath(task);
+				input.forkBasePath = worktreeForkBasePath(task);
 			}
 		}
+		if (input.hasWorktree && !input.nagged.contains(YieldGate.worktreeBranch))
+		{
+			input.readOnly = taskReadOnly(task);
+			if (!input.readOnly && input.worktreePath.length == 0)
+				input.worktreePath = host_.worktreePath(task);
+		}
+		return input;
+	}
 
-		if (missing.length == 0)
-			return null;
+	package(cydo) static YieldGitProbes delegate() makeYieldProbeJob(YieldProbeInput input)
+	{
+		return () {
+			import std.string : strip;
 
-		import std.array : join;
-		return "Missing declared outputs: " ~ missing.join(", ");
+			YieldGitProbes probes;
+			probes.outputs = new typeof(probes.outputs[0])[input.outputs.length];
+			foreach (i, output; input.outputs)
+			{
+				if (output == OutputType.report)
+				{
+					probes.reportExists = input.reportPath.length > 0 && exists(input.reportPath);
+					continue;
+				}
+				if (!input.hasWorktree)
+					continue;
+
+				void readStatus()
+				{
+					auto status = executeDetached(["git", "-C", input.worktreePath, "status", "--porcelain"]);
+					probes.outputs[i].dirtyStatus = status.output.strip;
+					probes.outputs[i].statusFailed = status.status != 0;
+				}
+				if (output == OutputType.commit)
+				{
+					readStatus();
+					if (!probes.outputs[i].statusFailed && probes.outputs[i].dirtyStatus.length > 0)
+						continue;
+				}
+				if (input.forkBasePath.length > 0)
+				{
+					auto head = executeDetached(["git", "-C", input.forkBasePath, "rev-parse", "HEAD"]);
+					if (head.status == 0)
+						probes.outputs[i].parentHead = head.output.strip;
+					else
+						warningf("worktreeForkBaseHead: git rev-parse HEAD failed in %s: %s",
+							input.forkBasePath, head.output);
+				}
+				auto head = probes.outputs[i].parentHead;
+				if (head.length > 0)
+				{
+					auto logResult = executeDetached(["git", "-C", input.worktreePath, "log",
+						"--oneline", head ~ "..HEAD"]);
+					probes.outputs[i].hasCommits = logResult.status == 0 && logResult.output.strip.length > 0;
+				}
+				if (output == OutputType.worktree)
+					readStatus();
+			}
+			if (input.hasWorktree && !input.readOnly && !input.nagged.contains(YieldGate.worktreeBranch)
+				&& !evaluateOutputGate(input, probes).found)
+				probes.branch = worktreeHeadStatus(input.worktreePath, input.worktreeTid);
+			return probes;
+		};
 	}
 
 	immutable(SharedTmpBaseline) sharedTmpBaseline(int tid)
@@ -4372,24 +4398,33 @@ public:
 			if (cleanExit && !current.treeKilled && consumerWaiting && !current.turns.failed)
 			{
 				beginYieldWindow(current);
-				ulong token;
-				runYieldGates(current, launch.processLaunch.sandbox.isolate_filesystem, {
-					token = ++nextDiskGateToken_;
-					diskExitPending = true;
-					beginDiskExit(tid, PendingDiskExit(token,
-						current.history.lineage, current.status, exitCode, sharedTmpRun));
-				}, (void delegate(SharedTmpExclusivity) finish) {
+				const token = ++nextDiskGateToken_;
+				const incarnation = current.sessionIncarnation;
+				diskExitPending = true;
+				beginDiskExit(tid, PendingDiskExit(token,
+					current.history.lineage, current.status, exitCode, sharedTmpRun));
+				bool stillCurrent()
+				{
 					auto pending = tid in pendingDiskExits_;
-					if (pending is null || pending.token != token)
-						return;
-					auto exit = *pending;
-					auto exclusivity = sharedTmpRuns_.finish(exit.sharedTmpRun);
-					removeDiskExit(tid);
-					if (exitStillAwaited(tid, exit))
-						finish(exclusivity);
-					else
-						tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
-				}, () => finishTaskExit(tid, exitCode, stderr),
+					if (pending !is null && pending.token == token)
+					{
+						if (exitStillAwaited(tid, *pending)
+							&& host_.getTask(tid).sessionIncarnation == incarnation)
+							return true;
+						discardPendingExit(tid);
+					}
+					tracef("Discarding stale exit gate evaluation for tid=%d token=%s", tid, token);
+					return false;
+				}
+				runYieldGates(current, launch.processLaunch.sandbox.isolate_filesystem,
+					started.sharedBaseline.get, (void delegate() ready) {
+						if (stillCurrent())
+							ready();
+					}, {
+						auto exclusivity = sharedTmpRuns_.finish(sharedTmpRun);
+						removeDiskExit(tid);
+						return exclusivity;
+					}, () => finishTaskExit(tid, exitCode, stderr),
 					(Exception e, string subject) => failDiskGateEvaluation(tid, e, subject));
 				return;
 			}
@@ -7307,6 +7342,18 @@ version (unittest) private TaskSessionRunner yieldGateTestRunner(
 		unrestrictedLaunchTestSandbox(), fixture.linkedCheckout, fixture.linkedCheckout);
 }
 
+version (unittest) private YieldGateFinding checkTestOutputGate(TaskSessionRunner runner, int tid)
+{
+	auto input = runner.yieldProbeInput(tid);
+	return evaluateOutputGate(input, runner.makeYieldProbeJob(input)());
+}
+
+version (unittest) private YieldGateFinding checkTestYieldGates(TaskSessionRunner runner, int tid)
+{
+	auto input = runner.yieldProbeInput(tid);
+	return checkYieldGates(input, runner.makeYieldProbeJob(input)());
+}
+
 @("Report output gate names the missing report and passes when it exists")
 unittest
 {
@@ -7322,15 +7369,75 @@ unittest
 			auto runner = yieldGateTestRunner(&tasks, fixture);
 			auto path = runner.host_.outputPath(&tasks[1]);
 
-			auto missing = runner.checkOutputGate(1);
+			auto missing = checkTestOutputGate(runner, 1);
 			assert(missing.gate == YieldGate.outputs && missing.found
 				&& missing.detail == "Missing declared outputs: report (expected at " ~ path ~ ")",
 				"A missing report must name its expected path");
 
 			mkdirRecurse(path.dirName);
 			write(path, "Report contents\n");
-			assert(!runner.checkOutputGate(1).found, "An existing report satisfies the output gate");
+			assert(!checkTestOutputGate(runner, 1).found, "An existing report satisfies the output gate");
 		});
+}
+
+@("Missing output skips a branch probe that would fail")
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto fixture = TestDir("yt");
+	auto input = YieldProbeInput(worktreeTid: 1, hasWorktree: true,
+		outputs: [OutputType.report], worktreePath: buildPath(fixture.path, "absent"));
+	auto job = TaskSessionRunner.makeYieldProbeJob(input);
+	assert(checkYieldGates(input, job()).detail == "Missing declared outputs: report (expected at )");
+	input.nagged.mark(YieldGate.outputs);
+	assertThrown!Exception(TaskSessionRunner.makeYieldProbeJob(input)());
+}
+
+@("End discards a pending Git result after task or session invalidation")
+unittest
+{
+	enum Change { end, resume, userTurn, kill, archive, removal }
+	foreach (change; [Change.end, Change.resume, Change.userTurn, Change.kill, Change.archive, Change.removal])
+	{
+		auto task = TaskData(1, "local", "");
+		task.firstSubmissionAccepted = true;
+		task.status = TaskStatus.alive;
+		task.naggedYieldGates.mark(YieldGate.outputs);
+		bool removed;
+		auto pending = new Promise!YieldGitProbes;
+		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int tid) => removed ? null : &task,
+			runYieldProbe: (YieldProbeInput input, YieldGitProbes delegate() job) => pending,
+		));
+		runner.sharedTmpBaselines_[1] = Rebindable!(immutable(SharedTmpBaseline)).init;
+		runner.runEndGates(1);
+		assert(1 in runner.endScans_);
+		final switch (change)
+		{
+		case Change.end:
+			runner.endScans_.remove(1);
+			break;
+		case Change.resume:
+			++task.sessionIncarnation;
+			break;
+		case Change.userTurn:
+			task.observeTurn();
+			break;
+		case Change.kill:
+			task.sessionKilled = true;
+			break;
+		case Change.archive:
+			task.archived = true;
+			break;
+		case Change.removal:
+			removed = true;
+			break;
+		}
+		pending.reject(new Exception("stale Git failure"));
+		drainNextTicks();
+		assert(1 !in runner.endScans_ && task.failureText.length == 0);
+	}
 }
 
 @("Commit output gate requires a clean checkout with a commit beyond the fork base")
@@ -7351,14 +7458,14 @@ unittest
 			auto runner = yieldGateTestRunner(&tasks, fixture);
 			auto base = checkedTestGit(["-C", fixture.primaryRepo, "rev-parse", "HEAD"]).strip;
 
-			auto unchanged = runner.checkOutputGate(2);
+			auto unchanged = checkTestOutputGate(runner, 2);
 			assert(unchanged.gate == YieldGate.outputs && unchanged.found
 				&& unchanged.detail.canFind("no commits in this worktree")
 				&& unchanged.detail.canFind("at " ~ base[0 .. 8] ~ " —"),
 				"A clean checkout at the fork base must report the base SHA8");
 
 			write(buildPath(fixture.linkedCheckout, "change.txt"), "Task output\n");
-			auto dirty = runner.checkOutputGate(2);
+			auto dirty = checkTestOutputGate(runner, 2);
 			assert(dirty.gate == YieldGate.outputs && dirty.found
 				&& dirty.detail.canFind("worktree has uncommitted changes")
 				&& dirty.detail.canFind("git status:\n?? change.txt"),
@@ -7366,7 +7473,7 @@ unittest
 
 			checkedTestGit(["-C", fixture.linkedCheckout, "add", "change.txt"]);
 			checkedTestGit(["-C", fixture.linkedCheckout, "commit", "-qm", "Task output"]);
-			assert(!runner.checkOutputGate(2).found, "A clean checkout with a new commit satisfies the gate");
+			assert(!checkTestOutputGate(runner, 2).found, "A clean checkout with a new commit satisfies the gate");
 		});
 }
 
@@ -7385,12 +7492,12 @@ unittest
 			tasks[1].worktreeTid = 1;
 			auto runner = yieldGateTestRunner(&tasks, fixture);
 
-			auto unchanged = runner.checkOutputGate(1);
+			auto unchanged = checkTestOutputGate(runner, 1);
 			assert(unchanged.gate == YieldGate.outputs && unchanged.found
 				&& unchanged.detail.canFind("worktree (no changes"));
 
 			write(buildPath(fixture.linkedCheckout, "change.txt"), "Uncommitted task output\n");
-			assert(!runner.checkOutputGate(1).found, "Uncommitted changes satisfy the worktree output gate");
+			assert(!checkTestOutputGate(runner, 1).found, "Uncommitted changes satisfy the worktree output gate");
 		});
 }
 
@@ -7420,12 +7527,12 @@ unittest
 				task.worktreeTid == 1 ? grandparentCheckout : fixture.linkedCheckout;
 
 			import std.algorithm : canFind;
-			auto unchanged = runner.checkOutputGate(3);
+			auto unchanged = checkTestOutputGate(runner, 3);
 			assert(unchanged.found && unchanged.detail.canFind("at " ~ base[0 .. 8] ~ " —"),
 				"Commits already in the grandparent checkout do not satisfy the gate");
 
 			checkedTestGit(["-C", fixture.linkedCheckout, "commit", "--allow-empty", "-qm", "Task output"]);
-			assert(!runner.checkOutputGate(3).found,
+			assert(!checkTestOutputGate(runner, 3).found,
 				"A commit beyond the grandparent checkout satisfies the gate even if the parent shares it");
 		});
 }
@@ -7443,19 +7550,19 @@ unittest
 			auto runner = yieldGateTestRunner(&tasks, fixture);
 			checkedTestGit(["-C", fixture.primaryRepo, "branch", "cydo/1"]);
 
-			auto offBranch = runner.checkWorktreeBranchGate(1);
+			auto offBranch = checkTestYieldGates(runner, 1);
 			assert(offBranch.gate == YieldGate.worktreeBranch && offBranch.found,
 				"A writable task on this detached checkout must get a branch finding");
 
 			tasks[1].taskType = "reader";
-			assert(!runner.checkWorktreeBranchGate(1).found, "Read-only tasks are exempt");
+			assert(!checkTestYieldGates(runner, 1).found, "Read-only tasks are exempt");
 
 			tasks[1].taskType = "writer";
 			tasks[1].worktreeTid = 0;
 			runner.host_.worktreePath = (const TaskData*) {
 				assert(0, "A worktree-less task has no checkout to inspect");
 			};
-			assert(!runner.checkWorktreeBranchGate(1).found, "Worktree-less tasks are exempt");
+			assert(!checkTestYieldGates(runner, 1).found, "Worktree-less tasks are exempt");
 		});
 }
 
@@ -8820,8 +8927,6 @@ unittest
 			runner.host_.pump = (int tid) => false;
 			runner.host_.onTaskTurnCompletedAlive = (int tid) {};
 			runner.host_.sendPendingChildAnswerReminder = (int tid, AgentSession) => false;
-			runner.host_.checkOutputGate = (int tid) => YieldGateFinding(YieldGate.outputs);
-			runner.host_.checkWorktreeBranchGate = (int tid) => YieldGateFinding(YieldGate.worktreeBranch);
 			task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(1)));
 			runner.resumeTask(1).ignoreResult();
 			drainNextTicks();
@@ -9212,6 +9317,7 @@ unittest
 	assert(execErrnoName(12345) == "errno 12345");
 }
 
+@("A queued resume invalidates the retiring session’s yield probe")
 unittest
 {
 	import std.conv : to;
@@ -9253,8 +9359,6 @@ unittest
 			return true;
 		};
 		persistYieldedOutcome = (int tid, string result) {};
-		checkOutputGate = (int tid) => YieldGateFinding(YieldGate.outputs, null);
-		checkWorktreeBranchGate = (int tid) => YieldGateFinding(YieldGate.worktreeBranch);
 		hasPendingChildQuestion = (int tid) => false;
 		sendPendingChildAnswerReminder = (int tid, AgentSession target) => false;
 		pump = (int tid) => false;
@@ -9298,7 +9402,7 @@ unittest
 	retiring.exit(0);
 	drainNextTicks();
 	assert(task.history.generation > submissionGeneration);
-	assert(task.status == TaskStatus.completed);
+	assert(task.status != TaskStatus.completed);
 	assert(resumed && agent.sessions.length == 2);
 	assert(runner.sessionForTask(1) is agent.sessions[1] && runner.taskAlive(1));
 }

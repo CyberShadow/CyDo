@@ -1,5 +1,6 @@
 module cydo.workflow.sessions.yield_gates;
 
+import cydo.domain.task_types.definition : OutputType;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
 import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity;
@@ -19,7 +20,7 @@ struct YieldGateFinding
 	string detail;
 	string[string] vars;
 
-	bool found() const
+	bool found() const pure
 	{
 		return detail !is null;
 	}
@@ -43,23 +44,91 @@ unittest
 		== "main report\n\nNote added after a pre-yield check: first\nsecond");
 }
 
-YieldGateFinding checkYieldGates(NaggedYieldGates nagged, int tid,
-	YieldGateFinding delegate(int tid) checkOutputs,
-	YieldGateFinding delegate(int tid) checkWorktreeBranch)
+struct YieldProbeInput
 {
-	if (!nagged.contains(YieldGate.outputs))
+	NaggedYieldGates nagged;
+	int worktreeTid;
+	string worktreePath, forkBasePath, reportPath;
+	immutable(OutputType)[] outputs;
+	bool hasWorktree, readOnly;
+}
+
+struct YieldOutputProbe
+{
+	string parentHead, dirtyStatus;
+	bool hasCommits, statusFailed;
+}
+
+struct YieldGitProbes
+{
+	YieldOutputProbe[] outputs;
+	WorktreeHeadStatus branch;
+	bool reportExists;
+	version (unittest) string missingOutputs;
+}
+
+YieldGateFinding evaluateOutputGate(YieldProbeInput input, YieldGitProbes probes) pure
+{
+	import std.algorithm : min;
+
+	if (input.nagged.contains(YieldGate.outputs))
+		return YieldGateFinding(YieldGate.outputs);
+	version (unittest)
+		if (probes.missingOutputs !is null)
+			return YieldGateFinding(YieldGate.outputs, probes.missingOutputs);
+
+	string[] missing;
+	foreach (i, output; input.outputs)
 	{
-		auto finding = checkOutputs(tid);
-		if (finding.found)
-			return finding;
+		final switch (output)
+		{
+		case OutputType.report:
+			if (!probes.reportExists)
+				missing ~= "report (expected at " ~ input.reportPath ~ ")";
+			break;
+		case OutputType.worktree:
+			if (!input.hasWorktree)
+				missing ~= "worktree (no worktree)";
+			else if (!probes.outputs[i].hasCommits && !probes.outputs[i].statusFailed
+				&& probes.outputs[i].dirtyStatus.length == 0)
+				missing ~= "worktree (no changes — commit or leave uncommitted changes)";
+			break;
+		case OutputType.commit:
+			if (!input.hasWorktree)
+			{
+				missing ~= "commit (no worktree)";
+				break;
+			}
+			auto probe = probes.outputs[i];
+			if (!probe.statusFailed && probe.dirtyStatus.length > 0)
+				missing ~= "commit (worktree has uncommitted changes"
+					~ " — commit all changes before finishing)\n"
+					~ "git status:\n" ~ probe.dirtyStatus;
+			else if (probe.parentHead.length == 0)
+				missing ~= "commit (could not determine parent HEAD)";
+			else if (!probe.hasCommits)
+				missing ~= "commit (no commits in this worktree that aren't already in "
+					~ "the parent worktree at " ~ probe.parentHead[0 .. min(8, $)]
+					~ " — make at least one commit)";
+			break;
+		}
 	}
-	if (nagged.contains(YieldGate.worktreeBranch))
+	return YieldGateFinding(YieldGate.outputs,
+		missing.length == 0 ? null : "Missing declared outputs: " ~ missing.join(", "));
+}
+
+YieldGateFinding checkYieldGates(YieldProbeInput input, YieldGitProbes probes) pure
+{
+	auto outputs = evaluateOutputGate(input, probes);
+	if (outputs.found)
+		return outputs;
+	if (input.nagged.contains(YieldGate.worktreeBranch))
 		return YieldGateFinding(YieldGate.worktreeBranch);
-	return checkWorktreeBranch(tid);
+	return evaluateWorktreeBranchGate(probes.branch, input.worktreePath, input.worktreeTid);
 }
 
 YieldGateFinding evaluateWorktreeBranchGate(WorktreeHeadStatus status,
-	string worktreePath, int worktreeTid)
+	string worktreePath, int worktreeTid) pure
 {
 	auto branch = worktreeBranchName(worktreeTid);
 	if (status.branchTip is null || status.currentBranch == branch)
@@ -324,23 +393,31 @@ unittest
 	assert(finding.vars["head"] == "branch `feature`");
 }
 
+@("Yield findings preserve output messages and respect gate priority")
 unittest
 {
-	auto outputs = YieldGateFinding(YieldGate.outputs, "missing report");
-	auto branch = YieldGateFinding(YieldGate.worktreeBranch, "worktree off its branch");
-	YieldGateFinding unexpected(int tid)
-	{
-		assert(false, "yield gate delegate should have been skipped");
-	}
-
-	auto nagged = NaggedYieldGates.init;
-	assert(checkYieldGates(nagged, 7, (int tid) => outputs, &unexpected) == outputs);
-	assert(checkYieldGates(nagged, 7, (int tid) => YieldGateFinding(YieldGate.outputs),
-		(int tid) => branch) == branch);
-	nagged.mark(YieldGate.outputs);
-	assert(checkYieldGates(nagged, 7, &unexpected, (int tid) => branch) == branch);
-	nagged.mark(YieldGate.worktreeBranch);
-	assert(!checkYieldGates(nagged, 7, &unexpected, &unexpected).found);
+	auto input = YieldProbeInput(worktreeTid: 7, worktreePath: "/checkout", reportPath: "/report",
+		outputs: [OutputType.report, OutputType.worktree, OutputType.commit]);
+	auto probes = YieldGitProbes(branch: WorktreeHeadStatus("abc", "", "abc"));
+	assert(checkYieldGates(input, probes).detail
+		== "Missing declared outputs: report (expected at /report), worktree (no worktree), commit (no worktree)");
+	input.hasWorktree = true;
+	probes.reportExists = true;
+	probes.outputs = new YieldOutputProbe[3];
+	assert(checkYieldGates(input, probes).detail == "Missing declared outputs: "
+		~ "worktree (no changes — commit or leave uncommitted changes), commit (could not determine parent HEAD)");
+	probes.outputs[1].statusFailed = true;
+	probes.outputs[2].dirtyStatus = "?? file";
+	assert(checkYieldGates(input, probes).detail == "Missing declared outputs: "
+		~ "commit (worktree has uncommitted changes — commit all changes before finishing)\ngit status:\n?? file");
+	probes.outputs[2] = YieldOutputProbe(parentHead: "0123456789");
+	assert(checkYieldGates(input, probes).detail == "Missing declared outputs: "
+		~ "commit (no commits in this worktree that aren't already in the parent worktree at 01234567 — make at least one commit)");
+	input.nagged.mark(YieldGate.outputs);
+	assert(checkYieldGates(input, probes).gate == YieldGate.worktreeBranch);
+	assert(checkYieldGates(input, probes).vars["head"] == "a detached HEAD at abc");
+	input.nagged.mark(YieldGate.worktreeBranch);
+	assert(!checkYieldGates(input, probes).found);
 }
 
 @("disk cleanup gate bounds the rendered cleanup summary") unittest

@@ -11675,7 +11675,7 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 	import cydo.domain.tasks.model : parseTaskStatus;
 	import cydo.domain.tasks.yield_gate : YieldGate;
 	import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost, finishFollowUpSession;
-	import cydo.workflow.sessions.yield_gates : YieldGateFinding;
+	import cydo.workflow.sessions.yield_gates : YieldProbeInput, YieldGitProbes;
 
 	auto batchScratch = TestDir("bi");
 	auto f = new BatchInvariantFixture(batchScratch.path);
@@ -11736,9 +11736,9 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 			hasPendingChildQuestion: &b.hasPendingChildQuestion,
 			failPresentedChildQuestions: &b.failPresentedChildQuestions,
 			sendPendingChildAnswerReminder: &b.sendPendingChildAnswerReminder,
-			checkOutputGate: (int tid) {
+			runYieldProbe: (YieldProbeInput input, YieldGitProbes delegate() job) {
 				gateChecks++;
-				return YieldGateFinding(YieldGate.outputs, "missing report");
+				return resolve(YieldGitProbes(missingOutputs: "missing report"));
 			},
 			recordChildTerminal: &b.recordChildTerminal,
 			persistFailureText: &f.persistence.setFailureText,
@@ -13922,7 +13922,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 	bool settleStaleAfterDelivery = false, bool withdrawDuringClaim = false,
 	bool scanDuringTurn = false, bool rejectBeforeWithdrawal = false,
 	bool withdrawBeforeScan = false, LateSettlement late = LateSettlement.alive,
-	AnswererChange answererChange = AnswererChange.none)
+	AnswererChange answererChange = AnswererChange.none, bool deferEndProbe = false)
 {
 	import ae.net.asockets : socketManager;
 	import cydo.agent.session : BackgroundWork;
@@ -13933,7 +13933,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 	import cydo.workflow.sessions.task_runner : FollowUpExitRunner, GitMetadataLaunchFixture,
 		YieldGateTestAgent, configureControllableSessionHost, gitMetadataTaskCatalog,
 		withGitMetadataLaunchFixture;
-	import cydo.workflow.sessions.yield_gates : YieldGateFinding;
+	import cydo.workflow.sessions.yield_gates : YieldProbeInput, YieldGitProbes;
 	import cydo.domain.tasks.yield_gate : YieldGate;
 
 	enum t = 2, parent = 1, child = 3, answerer = 4, interrupter = 5, secondInterrupter = 6, predecessor = 7;
@@ -14017,6 +14017,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		b.host_.persistResultText = &f.persistence.setResultText;
 
 		int aliveTurns, outputChecks, backgroundReminders, diskScans, gateRetries, diagnostics;
+		auto pendingProbe = deferEndProbe ? new Promise!YieldGitProbes : null;
 		auto pendingScan = new Promise!DiskEvaluation;
 		auto nextScan = new Promise!DiskEvaluation;
 		string[] deliveries, reminders;
@@ -14047,9 +14048,12 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			persistFailureText: &f.persistence.setFailureText,
 			persistResultText: &f.persistence.setResultText,
 			transitionTaskFrom: &transition,
-			checkOutputGate: (int tid) { outputChecks++; return YieldGateFinding.init; },
-			checkWorktreeBranchGate: (int tid) => YieldGateFinding.init,
-			evaluateDiskUsage: (int tid) {
+			runYieldProbe: (YieldProbeInput input, YieldGitProbes delegate() job) {
+				if (!input.nagged.contains(YieldGate.outputs))
+					outputChecks++;
+				return deferEndProbe ? pendingProbe : resolve(YieldGitProbes.init);
+			},
+			evaluateDiskUsage: (tid, baseline) {
 				++diskScans;
 				if (diskScans == 1 && (staleEnd || stoppedEnd))
 					return pendingScan;
@@ -14357,6 +14361,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			if (scenario == Case.parkedEnd)
 			{
 				runner.requestTaskEnd(t);
+				drainNextTicks();
 				assert(diskScans == 1);
 				assertRepeatSettlement();
 			}
@@ -14441,7 +14446,25 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		{
 			runner.requestTaskEnd(t);
 			drainNextTicks();
-			assert(diskScans == 1 && task.turns.endRequested && task.turns.quiescent);
+			assert(diskScans == (deferEndProbe ? 0 : 1)
+				&& task.turns.endRequested && task.turns.quiescent);
+			if (deferEndProbe)
+			{
+				auto claim = runner.claimTurn(t, TurnPurpose.aside);
+				assert(task.turns.busy && !task.turns.turnOpen);
+				pendingProbe.fulfill(YieldGitProbes(missingOutputs: "missing report"));
+				drainNextTicks();
+				assert(gateRetries == 0 && runner.writableSession(t) is originalSession);
+				runner.settleClaim(t, claim, SubmissionOutcome(new Exception("submission rejected")));
+				drainNextTicks();
+				assert(gateRetries == 1 && diskScans == 0 && diagnostics == 0);
+				assert(runner.writableSession(t) is originalSession);
+				runner.requestTaskEnd(t);
+				drainNextTicks();
+				originalSession.exit(0);
+				socketManager.loop();
+				return;
+			}
 			if (scenario == Case.unacceptedEndClaim)
 			{
 				auto claim = runner.claimTurn(t, TurnPurpose.aside);
@@ -15071,6 +15094,9 @@ unittest
 
 @("A pending End scan cannot settle while an unaccepted claim owns processing")
 unittest { testCarrierlessTurn(OutstandingTurnCase.unacceptedEndClaim); }
+
+@("End holds a Git finding until an unaccepted claim is rejected")
+unittest { testCarrierlessTurn(OutstandingTurnCase.unacceptedEndClaim, deferEndProbe: true); }
 
 @("End scan cannot close while an undelivered question is parked, and withdrawal re-settles End")
 unittest
@@ -16017,7 +16043,7 @@ unittest
 			persistFailureText: &f.persistence.setFailureText,
 			persistResultText: &f.persistence.setResultText,
 			transitionTaskFrom: &lifecycle.applyTransition,
-			evaluateDiskUsage: (int tid) => resolve(DiskEvaluation.init),
+			evaluateDiskUsage: (tid, baseline) => resolve(DiskEvaluation.init),
 			taskDir: (const TaskData*) => git.root,
 			resolveSharedTmpPath: (int tid) => git.root ~ "/shared-tmp",
 			finalizeCompletedSubTask: &b.finalizeCompletedSubTask,
@@ -16154,7 +16180,7 @@ unittest
 			persistFailureText: &f.persistence.setFailureText,
 			persistResultText: &f.persistence.setResultText,
 			transitionTaskFrom: &lifecycle.applyTransition,
-			evaluateDiskUsage: (int tid) { diskScans++; return resolve(DiskEvaluation.init); },
+			evaluateDiskUsage: (tid, baseline) { diskScans++; return resolve(DiskEvaluation.init); },
 			taskDir: (const TaskData*) => git.root,
 			resolveSharedTmpPath: (int tid) => git.root ~ "/shared-tmp",
 			finalizeCompletedSubTask: &b.finalizeCompletedSubTask,
@@ -16273,7 +16299,7 @@ unittest
 				persistFailureText: &f.persistence.setFailureText,
 				persistResultText: &f.persistence.setResultText,
 				transitionTaskFrom: &lifecycle.applyTransition,
-				evaluateDiskUsage: (int tid) { diskScans++; return resolve(DiskEvaluation.init); },
+				evaluateDiskUsage: (tid, baseline) { diskScans++; return resolve(DiskEvaluation.init); },
 				taskDir: (const TaskData*) => git.root,
 				resolveSharedTmpPath: (int tid) => git.root ~ "/shared-tmp",
 				finalizeCompletedSubTask: &b.finalizeCompletedSubTask,

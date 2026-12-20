@@ -36,7 +36,8 @@ import cydo.agent.contract : TaskHistoryResolution;
 import cydo.domain.tasks.model : PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TaskData;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.protocol : HistoryOperations;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding;
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, YieldProbeInput, YieldGitProbes;
+import cydo.workflow.workspace.worktree : WorktreeHeadStatus;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
 import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.domain.task_types.definition : TaskTypeDef;
@@ -331,13 +332,14 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			persistFailureText: &persistence.setFailureText,
 			persistResultText: (int tid, string text) { persistence.setResultText(tid, text); },
 			persistYieldedOutcome: (int tid, string text) { persistence.setYieldedOutcome(tid, text); },
-			checkOutputGate: (int tid) {
-				gateChecks++;
-				return YieldGateFinding(YieldGate.outputs, outputMissing ? "missing report" : null);
+			runYieldProbe: (YieldProbeInput input, YieldGitProbes delegate() job) {
+				if (!input.nagged.contains(YieldGate.outputs))
+					gateChecks++;
+				return resolve(YieldGitProbes(
+					branch: WorktreeHeadStatus(branchOff ? "abc" : null, "", "abc"),
+					missingOutputs: outputMissing ? "missing report" : null));
 			},
-			checkWorktreeBranchGate: (int tid) => YieldGateFinding(YieldGate.worktreeBranch,
-				branchOff ? "detached HEAD" : null),
-			evaluateDiskUsage: (int tid) {
+			evaluateDiskUsage: (tid, baseline) {
 				scanCount++;
 				return highDisk || deferScan || ending == RecordedYieldEnd.diskError
 					? scan : resolve(DiskEvaluation.init);
@@ -578,6 +580,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			assert(gateChecks == 0 && scanCount == 0);
 		if (highDisk || deferScan || ending == RecordedYieldEnd.diskError)
 		{
+			drainNextTicks();
 			assert(refused.length == 0 && delivered.length == 0);
 			if (deferScan)
 			{
@@ -604,6 +607,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				resumeWithNudge();
 				agent.session.result(false, continuedReport);
 				agent.session.exit(0);
+				drainNextTicks();
 				assert(scanCount == 2 && restoredDeliveries.length == 0);
 				assert(persistence.loadTaskDeps()[0].results == [""]);
 			}

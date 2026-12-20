@@ -148,7 +148,7 @@ private noreturn throwGitFailure(string context, int tid, string[] cmd, string o
         context, tid, cmd.join(" "), details.length > 0 ? details : "<empty>"));
 }
 
-string worktreeBranchName(int tid)
+string worktreeBranchName(int tid) pure
 {
     return format!"cydo/%d"(tid);
 }

@@ -1362,8 +1362,6 @@ unittest
 @("The disk scan uses fork accounting for a root hosting its child's worktree")
 unittest
 {
-	import std.string : strip;
-
 	auto gitEnv = testGitEnvironment();
 	auto scratch = TestDir("hosted-worktree");
 	auto project = buildPath(scratch.path, "project");
@@ -1372,7 +1370,6 @@ unittest
 	write(buildPath(project, "tracked"), "base");
 	checkedTestGit(["-C", project, "add", "tracked"]);
 	checkedTestGit(["-C", project, "commit", "-qm", "base"]);
-	auto base = checkedTestGit(["-C", project, "rev-parse", "HEAD"]).strip;
 
 	enum rootTid = 1;
 	enum childTid = 2;
@@ -1407,12 +1404,12 @@ unittest
 	app.tasks[childTid].worktreeTid = rootTid;
 	auto rootScan = app.taskSessionRunner.diskScanInput(rootTid, null);
 	assert(rootScan.forkWorktree == fork);
-	assert(rootScan.forkBaseSha == base);
+	assert(rootScan.forkBasePath == project);
 	assert(rootScan.forkRepository == project);
 
 	auto childScan = app.taskSessionRunner.diskScanInput(childTid, null);
 	assert(childScan.forkWorktree.length == 0);
-	assert(childScan.forkBaseSha.length == 0);
+	assert(childScan.forkBasePath.length == 0);
 	assert(childScan.forkRepository.length == 0);
 }
 

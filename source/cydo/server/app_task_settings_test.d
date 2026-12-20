@@ -76,7 +76,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
-import cydo.workflow.sessions.yield_gates : YieldGateFinding, evaluateWorktreeBranchGate;
+import cydo.workflow.sessions.yield_gates : YieldGateFinding, checkYieldGates;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
@@ -569,8 +569,9 @@ unittest // A read-only task can yield after its workspace is removed.
 
 	auto inherited = app.taskTypeCatalog.getTaskTypesForProject(root).byName("reader");
 	assert(inherited && inherited.read_only);
-	auto finding = app.taskSessionRunner.checkWorktreeBranchGate(tid);
-	assert(finding.gate == YieldGate.worktreeBranch && !finding.found);
+	auto input = app.taskSessionRunner.yieldProbeInput(tid);
+	auto job = app.taskSessionRunner.makeYieldProbeJob(input);
+	assert(!checkYieldGates(input, job()).found);
 }
 
 unittest // Subject batches cross the real CLI and report sandbox availability failures.

@@ -12,7 +12,7 @@ import std.exception : enforce;
 import std.file : FileException;
 import std.path : baseName, buildNormalizedPath, buildPath, isAbsolute;
 import cydo.foundation.process : executeDetachedSeparateStderr;
-import std.string : indexOf, lastIndexOf, split;
+import std.string : indexOf, lastIndexOf, split, strip;
 import std.traits : EnumMembers;
 
 enum maxDiskTopPaths = 10;
@@ -46,7 +46,7 @@ struct DiskScanInput
 	string taskDir;
 	string temporaryDir;
 	string forkWorktree;
-	string forkBaseSha;
+	string forkBasePath;
 	string forkRepository;
 	string sharedTmpDir;
 	immutable(SharedTmpBaseline) sharedBaseline;
@@ -460,12 +460,16 @@ DiskUsageResult measureDiskUsage(DiskScanInput input,
 	long[string] baseline;
 	if (input.forkWorktree.length > 0)
 	{
-		enforce(input.forkBaseSha.length > 0,
+		enforce(input.forkBasePath.length > 0,
+			"Cannot resolve fork base for " ~ input.forkWorktree);
+		auto head = executeDetachedSeparateStderr(["git", "-C", input.forkBasePath, "rev-parse", "HEAD"]);
+		auto forkBaseSha = head.output.strip;
+		enforce(head.status == 0 && forkBaseSha.length > 0,
 			"Cannot resolve fork base for " ~ input.forkWorktree);
 		enforce(input.forkRepository.length > 0,
 			"Cannot resolve fork repository for " ~ input.forkWorktree);
 		auto listing = executeDetachedSeparateStderr(["git", "-C", input.forkRepository, "ls-tree",
-			"--full-tree", "-r", "-l", "-z", input.forkBaseSha]);
+			"--full-tree", "-r", "-l", "-z", forkBaseSha]);
 		enforce(listing.status == 0, "Cannot list fork base for " ~ input.forkWorktree
 			~ " in " ~ input.forkRepository ~ ": " ~ listing.errors);
 		baseline = parseLsTreeBlobs(listing.output);

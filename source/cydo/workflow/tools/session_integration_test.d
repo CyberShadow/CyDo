@@ -16,7 +16,7 @@ import std.algorithm : canFind;
 import std.file : exists, mkdirRecurse;
 import std.path : buildPath;
 import std.json : parseJSON;
-import std.typecons : Nullable;
+import std.typecons : Nullable, Rebindable;
 import ae.net.asockets : onNextTick, socketManager;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
@@ -229,13 +229,14 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	bool failDiskSetup = false, bool failBranchProbe = false, HeldEndProbe endProbe = HeldEndProbe.none,
 	FollowUpProbe followUp = FollowUpProbe.none, bool probePause = false,
 	bool bufferedWhilePaused = false, FailedDiskRetryProbe failedDiskRetry = FailedDiskRetryProbe.none,
-	FirstFailureProbe firstFailure = FirstFailureProbe.none, string[]* observations = null)
+	FirstFailureProbe firstFailure = FirstFailureProbe.none, string[]* observations = null,
+	bool deferGitProbe = false)
 {
 	import ae.net.asockets : onNextTick, socketManager;
 	import std.algorithm.searching : canFind;
 	import std.conv : to;
 	import std.file : readText, write;
-	import cydo.runtime.storage.disk_usage : DiskScanInput, DiskSymlink, measureDiskUsage;
+	import cydo.runtime.storage.disk_usage : DiskScanInput, DiskSymlink, SharedTmpBaseline, measureDiskUsage;
 	import cydo.runtime.storage.nix_roots : NixClosureEntry;
 	import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity, SharedTmpRuns;
 	import std.process : environment;
@@ -248,7 +249,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 	import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
 	import cydo.runtime.config : AgentConfig, WorkspaceConfig;
-	import cydo.workflow.sessions.yield_gates : evaluateWorktreeBranchGate;
+	import cydo.workflow.sessions.yield_gates : YieldProbeInput, YieldGitProbes;
 	import cydo.workflow.workspace.worktree : worktreeHeadStatus, WorktreeHeadStatus;
 
 	withGitMetadataLaunchFixture(gitEnv, "cydo-yield-gate-" ~ caseName,
@@ -317,6 +318,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				continuations,
 				onYieldContinuations;
 			auto pendingScan = deferredScan ? new Promise!DiskEvaluation : null;
+			auto pendingProbe = deferGitProbe ? new Promise!YieldGitProbes : null;
+			Rebindable!(immutable(SharedTmpBaseline)) expectedBaseline;
 			auto diskRetryError = new Exception("simulated disk retry failure");
 			enum diskSetupError = "simulated disk setup failure";
 			bool diskSetupFailureArmed;
@@ -364,7 +367,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					if (diskSetupFailureArmed)
 					{
 						assert(tid == 1);
-						assert(!runner.hasPendingDiskExit(tid));
+						assert(runner.hasPendingDiskExit(tid) == (exitingSharedTmpPath !is null));
 						if (exitingSharedTmpPath !is null)
 							exitedRun = runner.sharedTmpRuns_.trackedRunForTest(exitingSharedTmpPath, tid);
 						diskSetupFailureArmed = false;
@@ -422,19 +425,24 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				},
 				sendPendingChildAnswerReminder: (int tid, AgentSession target) =>
 					backend !is null && backend.sendPendingChildAnswerReminder(tid, target),
-				checkOutputGate: (int tid) {
-					checks++;
-					return YieldGateFinding(YieldGate.outputs,
-						outputsPresent ? null : "missing report");
-				},
-				checkWorktreeBranchGate: (int tid) {
-					assert(tid == 1);
+				runYieldProbe: (YieldProbeInput input, YieldGitProbes delegate() job) {
+					if (!input.nagged.contains(YieldGate.outputs))
+						checks++;
+					if (deferGitProbe)
+						return pendingProbe;
 					if (failBranchProbe)
-						worktreeHeadStatus(buildPath(fixture.root, "removed-worktree"), 7);
-					auto status = WorktreeHeadStatus(branchOff ? "abc" : null, "", "abc");
-					return evaluateWorktreeBranchGate(status, fixture.linkedCheckout, 7);
+					{
+						try worktreeHeadStatus(buildPath(fixture.root, "removed-worktree"), 7);
+						catch (Exception e) return reject!YieldGitProbes(e);
+						assert(0, "Expected Git to reject the removed checkout");
+					}
+					return resolve(YieldGitProbes(
+						branch: WorktreeHeadStatus(branchOff ? "abc" : null, "", "abc"),
+						missingOutputs: outputsPresent ? null : "missing report"));
 				},
-				evaluateDiskUsage: (int tid) {
+				evaluateDiskUsage: (tid, baseline) {
+					if (deferGitProbe)
+						assert(baseline is expectedBaseline.get);
 					scans++;
 					if (staleMode == "relaunch" && scans > 1)
 						return resolve(DiskEvaluation.init);
@@ -489,16 +497,15 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						assert(finding.detail == "missing report");
 					else if (finding.gate == YieldGate.worktreeBranch)
 					{
-						assert(finding.vars["worktree_path"] == fixture.linkedCheckout);
-						assert(finding.vars["branch"] == "cydo/7");
+						assert(finding.vars["worktree_path"] == "");
+						assert(finding.vars["branch"] == "cydo/0");
 						assert(finding.vars["head"] == "a detached HEAD at abc");
 						auto templatePath = buildPath(repositoryTestPath("defs"),
 							"gates", "worktree_branch.md");
 						auto body = substituteVars(readText(templatePath), finding.vars);
-						assert(body.canFind("Your worktree " ~ fixture.linkedCheckout
-							~ " is assigned the branch `cydo/7`"));
+						assert(body.canFind("Your worktree  is assigned the branch `cydo/0`"));
 						assert(body.canFind("on a detached HEAD at abc."));
-						assert(body.canFind("`git switch -C cydo/7`"));
+						assert(body.canFind("`git switch -C cydo/0`"));
 						assert(storedMask.bits == (outputsPresent ? 4 : 5));
 					}
 					else
@@ -976,6 +983,12 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				shuttingDown = endProbe == HeldEndProbe.shutdownBefore;
 				runner.requestTaskEnd(1);
 
+				// Process the Git result while leaving the follow-up disk or agent operation pending.
+				void drainProbe()
+				{
+					__traits(getMember, socketManager, "nextTickHandlers").drain();
+				}
+
 				final switch (endProbe)
 				{
 				case HeldEndProbe.none:
@@ -988,12 +1001,14 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed();
 					break;
 				case HeldEndProbe.branchProbeThrows:
+					drainProbe();
 					assert(task.status == TaskStatus.failed && task.failureText.canFind("rev-parse"));
 					assert(diagnostics == ["Pre-yield check failed"]);
 					assert(scans == 0 && retries == 0 && 1 !in runner.endScans_);
 					closed();
 					break;
 				case HeldEndProbe.scanSetupThrows:
+					drainProbe();
 					expect(1, 0, [], 0);
 					assert(task.status == TaskStatus.failed && task.failureText == diskSetupError);
 					assert(diagnostics == ["Disk usage evaluation failed"]);
@@ -1001,6 +1016,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed();
 					break;
 				case HeldEndProbe.sharedTmpOverlap:
+					drainProbe();
 					held();
 					assert(1 in runner.endScans_);
 					auto path = task.launch.sandbox.sharedTmpPath;
@@ -1023,6 +1039,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed();
 					break;
 				case HeldEndProbe.branch:
+					drainProbe();
 					held();
 					expect(1, 0, [YieldGate.worktreeBranch], 4);
 					gateResult("branch restored");
@@ -1030,6 +1047,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed();
 					break;
 				case HeldEndProbe.outputsThenDisk:
+					drainProbe();
 					held();
 					expect(1, 0, [YieldGate.outputs], 1);
 					gateResult("report saved");
@@ -1050,6 +1068,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed();
 					break;
 				case HeldEndProbe.endNowScan:
+					drainProbe();
 					held();
 					expect(1, 1, [], 0);
 					runner.requestTaskEnd(1);
@@ -1071,6 +1090,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					assert(agent.session !is session);
 					session = agent.session;
 					runner.requestTaskEnd(1);
+					drainProbe();
 					held();
 					assert(scans == 2);
 					pendingScan.fulfill(DiskEvaluation.init);
@@ -1079,6 +1099,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed();
 					break;
 				case HeldEndProbe.endNowPending:
+					drainProbe();
 					held();
 					runner.requestTaskEnd(1);
 					runner.settleClaim(1, gateClaim,
@@ -1088,6 +1109,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					assert(diagnostics.length == 0 && task.status != TaskStatus.failed);
 					break;
 				case HeldEndProbe.endNowAccepted:
+					drainProbe();
 					held();
 					acceptGate();
 					runner.requestTaskEnd(1);
@@ -1097,6 +1119,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed();
 					break;
 				case HeldEndProbe.userDuringScan:
+					drainProbe();
 					held();
 					acceptUser(runner.claimTurn(1, TurnPurpose.mainWork));
 					session.outputCallback(TranslatedEvent(`{"type":"turn/working"}`, null));
@@ -1106,6 +1129,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					expect(1, 1, [], 0);
 					pendingScan = new Promise!DiskEvaluation;
 					session.result(false, "follow-up");
+					drainProbe();
 					held();
 					expect(2, 2, [], 0, "follow-up");
 					pendingScan.fulfill(DiskEvaluation.init);
@@ -1114,6 +1138,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed();
 					break;
 				case HeldEndProbe.userDuringGate:
+					drainProbe();
 					expect(1, 0, [YieldGate.worktreeBranch], 4);
 					acceptGate();
 					auto userClaim = runner.claimTurn(1, TurnPurpose.mainWork);
@@ -1122,6 +1147,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					expect(1, 0, [YieldGate.worktreeBranch], 4, prior ~ note ~ "first gate");
 					acceptUser(userClaim);
 					session.result(false, "follow-up");
+					drainProbe();
 					held();
 					expect(2, 0, [YieldGate.worktreeBranch, YieldGate.worktreeBranch], 4, "follow-up");
 					gateResult("second gate");
@@ -1131,6 +1157,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					break;
 				case HeldEndProbe.noReset:
 				case HeldEndProbe.reset:
+					drainProbe();
 					gateResult("branch restored");
 					expect(2, 1, [YieldGate.worktreeBranch], 4, prior ~ note ~ "branch restored");
 					closed();
@@ -1151,6 +1178,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					runner.requestTaskEnd(1);
 					if (endProbe == HeldEndProbe.reset)
 					{
+						drainProbe();
 						held();
 						expect(3, 1, [YieldGate.worktreeBranch, YieldGate.worktreeBranch], 4);
 						gateResult("branch restored again");
@@ -1170,6 +1198,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed();
 					break;
 				case HeldEndProbe.shutdownScan:
+					drainProbe();
 					held();
 					shuttingDown = true;
 					pendingScan.fulfill(diskEvaluation);
@@ -1181,6 +1210,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					closed(EndMode.cancelTurn, false);
 					break;
 				case HeldEndProbe.scanFailure:
+					drainProbe();
 					held();
 					pendingScan.reject(new Exception("simulated disk scan failure"));
 					drainNextTicks();
@@ -1390,17 +1420,26 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				exitingSharedTmpPath = tasks[1].launch.sandbox.sharedTmpPath;
 				diskSetupFailureArmed = true;
 			}
+			if (deferGitProbe)
+			{
+				expectedBaseline = runner.sharedTmpBaseline(1);
+				assert(expectedBaseline.get !is null);
+			}
+			agent.session.exit(exitCode);
+			if (deferGitProbe)
+			{
+				assert(runner.hasPendingDiskExit(1) && scans == 0);
+				pendingProbe.fulfill(YieldGitProbes.init);
+			}
 			if (retryFails)
 			{
-				bool failureObserved;
-				try
-					agent.session.exit(exitCode);
-				catch (Exception e)
-					failureObserved = e.msg == "simulated retry submission failure";
-				assert(failureObserved);
+				import std.exception : collectException;
+
+				auto failure = collectException(drainNextTicks());
+				assert(failure && failure.msg == "simulated retry submission failure");
 			}
-			else
-				agent.session.exit(exitCode);
+			else if (runner.hasPendingDiskExit(1))
+				__traits(getMember, socketManager, "nextTickHandlers").drain();
 			if (failBranchProbe)
 			{
 				drainNextTicks();
@@ -2392,6 +2431,14 @@ unittest
 	auto gitEnv = testGitEnvironment();
 	assertYieldGateRunnerCase(gitEnv, "disk-cache-reload", true, true, false, 0,
 		false, false, false, deferredScan: true, staleMode: "cache-reload");
+}
+
+@("A deferred Git probe keeps the clean exit's shared temporary baseline")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "exit-deferred-git-baseline", true, true, false, 0,
+		false, false, false, deferGitProbe: true);
 }
 
 @("a clean child exit fails and releases its shared temporary run when scan setup throws")

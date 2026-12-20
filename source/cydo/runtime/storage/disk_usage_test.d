@@ -44,7 +44,7 @@ unittest
     input.taskDir = "/task";
     input.temporaryDir = "/tmp/task";
     input.forkWorktree = "/task/fork";
-    input.forkBaseSha = "base";
+    input.forkBasePath = "/base";
 
     long[string] baseline;
     baseline["old"] = 20;
@@ -103,7 +103,7 @@ unittest
 // Cleanup lists the largest paths and summarizes uncovered files across roots.
 unittest
 {
-    auto input = DiskScanInput("/task", "/tmp/task", "/task/fork", "base",
+    auto input = DiskScanInput("/task", "/tmp/task", "/task/fork", "/base",
         sharedTmpDir: "/shared");
     long[string] baseline;
     const(string)[] tracked;
@@ -143,7 +143,7 @@ unittest
     DiskScanInput input;
     input.taskDir = "/task";
     input.forkWorktree = "/task/fork";
-    input.forkBaseSha = "base";
+    input.forkBasePath = "/base";
     auto entries = [
         diskEntry(DiskCategory.task, "fork/dir/new", 20, 1, 1),
         diskEntry(DiskCategory.task, "sibling", 15, 1, 2),
@@ -386,9 +386,7 @@ unittest
 // A supplied fork base remains authoritative after the child commits again.
 unittest
 {
-    import std.process : execute;
     import std.file : getSize, remove, symlink;
-    import std.string : strip;
 
     auto gitEnv = testGitEnvironment();
 
@@ -396,18 +394,19 @@ unittest
     auto task = buildPath(fixture.path, "task");
     auto repo = buildPath(task, "repo");
     auto temporary = buildPath(fixture.path, "tmp");
-    mkdirRecurse(repo);
+    mkdirRecurse(task);
     mkdirRecurse(temporary);
-    initTestRepo(gitEnv, repo, ["--separate-git-dir", buildPath(fixture.path, "git-metadata")]);
-    write(buildPath(repo, "same"), "abc");
-    write(buildPath(repo, "grow"), "abc");
-    write(buildPath(repo, "delete"), "abcdef");
-    symlink("same", buildPath(repo, "link"));
-    checkedTestGit(["-C", repo, "add", "."]);
-    checkedTestGit(["-C", repo, "commit", "-qm", "base"]);
-    auto base = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
-    auto input = DiskScanInput(task, temporary, repo, base,
-        buildPath(fixture.path, "git-metadata"));
+    auto base = buildPath(fixture.path, "project");
+    mkdirRecurse(base);
+    initTestRepo(gitEnv, base);
+    write(buildPath(base, "same"), "abc");
+    write(buildPath(base, "grow"), "abc");
+    write(buildPath(base, "delete"), "abcdef");
+    symlink("same", buildPath(base, "link"));
+    checkedTestGit(["-C", base, "add", "."]);
+    checkedTestGit(["-C", base, "commit", "-qm", "base"]);
+    checkedTestGit(["-C", base, "worktree", "add", "-q", "--detach", repo]);
+    auto input = DiskScanInput(task, temporary, repo, base, base);
     auto pointerBytes = cast(long) getSize(buildPath(repo, ".git"));
     // Base checkout: unchanged blobs and the tracked link net to zero.
     auto unchanged = measureDiskUsage(input);
@@ -431,14 +430,15 @@ unittest
     assert(beforeCommit.topPaths == [DiskTopPath(DiskCategory.task, "repo/new", 5)]);
     checkedTestGit(["-C", repo, "add", "."]);
     checkedTestGit(["-C", repo, "commit", "-qm", "child"]);
-    // Moving child HEAD does not replace the supplied fork-base SHA.
+    // Moving child HEAD does not replace the fork-base checkout.
     auto afterCommit = measureDiskUsage(input);
     assert(afterCommit.taskBytes == pointerBytes + 3);
     assert(afterCommit.topPaths.length == 0);
     assert(afterCommit.symlinks.length == 1);
     assert(afterCommit.symlinks[0].rawTarget == "same");
-    // Supplying child HEAD explicitly makes the edited tree the baseline.
-    input.forkBaseSha = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
+    // Changing the base checkout HEAD changes the baseline on the next scan.
+    checkedTestGit(["-C", repo, "branch", "child"]);
+    checkedTestGit(["-C", base, "merge", "--ff-only", "child"]);
     assert(measureDiskUsage(input).taskBytes == pointerBytes);
 
     // Staging a new file also removes it from the candidate list.
@@ -456,7 +456,7 @@ unittest
 {
     import core.sys.posix.sys.stat : chmod;
     import std.file : exists;
-    import std.string : strip, toStringz;
+    import std.string : toStringz;
 
     auto gitEnv = testGitEnvironment();
     auto fixture = TestDir("du");
@@ -468,7 +468,6 @@ unittest
     mkdirRecurse(temporary);
     initTestRepo(gitEnv, fork, ["--separate-git-dir", repository]);
     checkedTestGit(["-C", fork, "commit", "--allow-empty", "-qm", "base"]);
-    auto base = checkedTestGit(["-C", fork, "rev-parse", "HEAD"]).strip;
     write(buildPath(fork, "first"), "123456");
     write(buildPath(fork, "second"), "12345");
     checkedTestGit(["-C", fork, "add", "first", "second"]);
@@ -484,7 +483,7 @@ printf 'test-token\000'
     checkedTestGit(["-C", fork, "config", "core.fsmonitor", hook]);
     checkedTestGit(["-C", fork, "config", "core.fsmonitorHookVersion", "2"]);
 
-    auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, base, repository));
+    auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, fork, repository));
     assert(!exists(marker), "disk scan ran the configured fsmonitor hook");
     assert(result.topPaths == [DiskTopPath(DiskCategory.task, "fork/untracked", 4)]);
 
@@ -496,7 +495,6 @@ printf 'test-token\000'
 unittest
 {
     import std.file : getSize, remove;
-    import std.string : strip;
 
     auto gitEnv = testGitEnvironment();
     auto fixture = TestDir("du");
@@ -512,7 +510,8 @@ unittest
     write(buildPath(fork, "tracked"), "abc");
     checkedTestGit(["-C", fork, "add", "tracked"]);
     checkedTestGit(["-C", fork, "commit", "-qm", "base"]);
-    auto base = checkedTestGit(["-C", fork, "rev-parse", "HEAD"]).strip;
+    auto base = buildPath(fixture.path, "base");
+    checkedTestGit(["-C", fork, "worktree", "add", "-q", "--detach", base]);
     write(buildPath(fork, "tracked"), "abcde");
     write(buildPath(fork, "untracked"), "123456");
     write(buildPath(temporary, "scratch"), "123");
@@ -593,7 +592,7 @@ unittest
 
 unittest
 {
-    auto input = DiskScanInput("/task", "/tmp/task", "/elsewhere/fork", "base");
+    auto input = DiskScanInput("/task", "/tmp/task", "/elsewhere/fork", "/base");
     long[string] baseline;
     baseline["file"] = 2;
     bool threw;
@@ -648,7 +647,7 @@ unittest
         task ~ "/../" ~ baseName(task), "relative/task"])
     {
         auto input = badRoot == fork ~ "/"
-            ? DiskScanInput(task, temporary, badRoot, "base")
+            ? DiskScanInput(task, temporary, badRoot, "/base")
             : DiskScanInput(badRoot, temporary);
         bool threw;
         try measureDiskUsage(input);
@@ -719,7 +718,7 @@ unittest
 // Tracked hardlinks charge the first inode once but subtract both blobs.
 unittest
 {
-    auto input = DiskScanInput("/task", "/tmp/task", "/task/fork", "base");
+    auto input = DiskScanInput("/task", "/tmp/task", "/task/fork", "/base");
     long[string] baseline;
     baseline["a"] = 10;
     baseline["b"] = 10;
@@ -736,7 +735,6 @@ unittest
 {
     import std.file : getSize;
     import std.process : execute;
-    import std.string : strip;
 
     auto gitEnv = testGitEnvironment();
 
@@ -755,10 +753,9 @@ unittest
     write(buildPath(repo, ".gitignore"), "/build/\n");
     checkedTestGit(["-C", repo, "add", "."]);
     checkedTestGit(["-C", repo, "commit", "-qm", "base"]);
-    auto base = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
     checkedTestGit(["-C", repo, "worktree", "add", "-q", fork, "HEAD"]);
     write(buildPath(repo, "large-untracked"), new char[1_000_000]);
-    auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, base, repo));
+    auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, repo, repo));
     assert(result.taskBytes == getSize(buildPath(fork, ".git")));
     assert(result.temporaryBytes == 0);
     assert(result.topPaths.length == 0);
@@ -767,7 +764,7 @@ unittest
     mkdirRecurse(modules);
     write(buildPath(modules, "package.js"), "123456");
     write(buildPath(modules, "package.json"), "12345");
-    auto withModules = measureDiskUsage(DiskScanInput(task, temporary, fork, base, repo));
+    auto withModules = measureDiskUsage(DiskScanInput(task, temporary, fork, repo, repo));
     assert(withModules.taskBytes == result.taskBytes + 11);
     assert(withModules.topPaths == [
         DiskTopPath(DiskCategory.task, "fork/web/node_modules", 11),
@@ -777,7 +774,7 @@ unittest
     mkdirRecurse(buildDir);
     enum artifact = "ignored build output";
     write(buildPath(buildDir, "artifact"), artifact);
-    auto withBuild = measureDiskUsage(DiskScanInput(task, temporary, fork, base, repo));
+    auto withBuild = measureDiskUsage(DiskScanInput(task, temporary, fork, repo, repo));
     assert(withBuild.taskBytes == withModules.taskBytes + artifact.length);
     assert(withBuild.topPaths == [
         DiskTopPath(DiskCategory.task, "fork/build", artifact.length),
@@ -788,7 +785,7 @@ unittest
 // C: gitlinks have no blob baseline; live submodule files count fully.
 unittest
 {
-    auto input = DiskScanInput("/task", "/tmp/task", "/task/fork", "base");
+    auto input = DiskScanInput("/task", "/tmp/task", "/task/fork", "/base");
     auto baseline = parseLsTreeBlobs(
         "160000 commit 0123456789abcdef -\tsub\0" ~
         "100644 blob 0123456789abcdef 3\tunchanged\0" ~
@@ -803,7 +800,7 @@ unittest
 // E: a deleted ancestor carries its negative baseline into the total.
 unittest
 {
-    auto input = DiskScanInput("/task", "/tmp/task", "/task/fork", "base");
+    auto input = DiskScanInput("/task", "/tmp/task", "/task/fork", "/base");
     long[string] baseline;
     baseline["gone/a"] = 5;
     baseline["gone/b"] = 7;
@@ -821,7 +818,6 @@ unittest
 {
     import std.file : dirEntries, getSize, remove, SpanMode;
     import std.process : execute;
-    import std.string : strip;
 
     auto gitEnv = testGitEnvironment();
 
@@ -835,7 +831,6 @@ unittest
     write(buildPath(fork, "vanished"), "12345");
     checkedTestGit(["-C", fork, "add", "."]);
     checkedTestGit(["-C", fork, "commit", "-qm", "base"]);
-    auto base = checkedTestGit(["-C", fork, "rev-parse", "HEAD"]).strip;
     remove(buildPath(fork, "vanished"));
     write(buildPath(fork, "real"), "abc");
     string[] delegate(string) list = (string dir) {
@@ -844,7 +839,7 @@ unittest
         if (dir == fork) paths ~= buildPath(fork, "vanished");
         return paths;
     };
-    auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, base,
+    auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, fork,
         buildPath(fixture.path, "git-metadata")), list);
     assert(result.taskBytes == getSize(buildPath(fork, ".git")) - 2);
 }
@@ -919,7 +914,6 @@ unittest
     import core.stdc.errno : EACCES;
     import std.file : FileException, remove;
     import std.process : execute;
-    import std.string : strip;
 
     auto gitEnv = testGitEnvironment();
 
@@ -936,8 +930,7 @@ unittest
     write(deleted, "12345");
     checkedTestGit(["-C", fork, "add", "."]);
     checkedTestGit(["-C", fork, "commit", "-qm", "base"]);
-    auto base = checkedTestGit(["-C", fork, "rev-parse", "HEAD"]).strip;
-    auto input = DiskScanInput(task, temporary, fork, base,
+    auto input = DiskScanInput(task, temporary, fork, fork,
         buildPath(fixture.path, "git-metadata"));
     auto readable = measureDiskUsage(input);
     string[] delegate(string) list = (string dir) {
@@ -963,7 +956,7 @@ unittest
     import std.exception : assertThrown, collectException;
     import std.file : remove;
     import std.process : execute;
-    import std.string : strip, toStringz;
+    import std.string : toStringz;
 
     auto gitEnv = testGitEnvironment();
 
@@ -980,17 +973,18 @@ unittest
     write(buildPath(project, "deleted"), new ubyte[500]);
     checkedTestGit(["-C", project, "add", "."]);
     checkedTestGit(["-C", project, "commit", "-qm", "base"]);
-    auto base = checkedTestGit(["-C", project, "rev-parse", "HEAD"]).strip;
     checkedTestGit(["-C", project, "worktree", "add", "-q", "--detach", fork]);
     remove(buildPath(fork, "deleted"));
     write(buildPath(fork, "untracked"), "123456");
     write(buildPath(task, "sibling"), "12345");
 
-    auto input = DiskScanInput(task, temporary, fork, base, project);
+    auto input = DiskScanInput(task, temporary, fork, project, project);
     auto invalid = input;
-    invalid.forkBaseSha = "invalid-revision";
+    invalid.forkBasePath = buildPath(fixture.path, "unborn");
+    mkdirRecurse(invalid.forkBasePath);
+    initTestRepo(gitEnv, invalid.forkBasePath);
     auto badRevision = collectException(measureDiskUsage(invalid));
-    assert(badRevision && badRevision.msg.canFind(fork));
+    assert(badRevision && badRevision.msg.canFind("Cannot resolve fork base for " ~ fork));
     auto invalidRepository = input;
     invalidRepository.forkRepository = buildPath(fixture.path, "no-such-repo");
     assertThrown(measureDiskUsage(invalidRepository));
@@ -1037,7 +1031,7 @@ unittest
     import core.sys.posix.sys.stat : chmod;
 
     import std.process : execute;
-    import std.string : strip, toStringz;
+    import std.string : toStringz;
 
     auto gitEnv = testGitEnvironment();
 
@@ -1053,14 +1047,13 @@ unittest
     write(buildPath(primary, "tracked"), "base");
     checkedTestGit(["-C", primary, "add", "."]);
     checkedTestGit(["-C", primary, "commit", "-qm", "base"]);
-    auto base = checkedTestGit(["-C", primary, "rev-parse", "HEAD"]).strip;
     checkedTestGit(["-C", primary, "worktree", "add", "-q", "--detach", fork]);
     write(buildPath(temporary, "sibling"), "abc");
 
     auto metadata = buildPath(primary, ".git", "worktrees", "fork");
     assert(chmod(metadata.toStringz, 0) == 0);
     scope (exit) assert(chmod(metadata.toStringz, 448) == 0);
-    auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, base, primary));
+    auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, primary, primary));
     assert(result.temporaryBytes == 3);
     assert(result.unmeasured.length == 1);
     assert(result.unmeasured[0].category == DiskCategory.task);

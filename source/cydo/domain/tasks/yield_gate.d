@@ -23,7 +23,7 @@ struct NaggedYieldGates
 		return NaggedYieldGates(cast(uint) value);
 	}
 
-	bool contains(YieldGate gate) const
+	bool contains(YieldGate gate) const pure
 	{
 		return (bits & gate) != 0;
 	}

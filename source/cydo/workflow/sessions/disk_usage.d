@@ -25,7 +25,7 @@ struct DiskUsageHost
 	immutable(SharedTmpBaseline) delegate(int tid) sharedTmpBaseline;
 	bool delegate(int tid) hostsWorktree;
 	string delegate(int tid) worktreePath;
-	string delegate(int tid) forkBaseSha;
+	string delegate(int tid) forkBasePath;
 	string delegate(int tid) forkRepository;
 }
 
@@ -37,7 +37,7 @@ DiskScanInput buildDiskScanInput(int tid, DiskUsageHost host)
 	if (host.hostsWorktree(tid))
 	{
 		input.forkWorktree = host.worktreePath(tid);
-		input.forkBaseSha = host.forkBaseSha(tid);
+		input.forkBasePath = host.forkBasePath(tid);
 		input.forkRepository = host.forkRepository(tid);
 	}
 	return input;
@@ -93,7 +93,7 @@ unittest
 		sharedTmpBaseline: (int tid) => sharedBaseline,
 		hostsWorktree: (int tid) => false,
 		worktreePath: (int tid) => "",
-		forkBaseSha: (int tid) => "",
+		forkBasePath: (int tid) => "",
 		forkRepository: (int tid) => repo,
 	);
 	auto input = buildDiskScanInput(12, host);
@@ -109,13 +109,13 @@ unittest
 		sharedTmpBaseline: (int tid) => sharedBaseline,
 		hostsWorktree: (int tid) => false,
 		worktreePath: (int tid) => "/elsewhere/parent-fork",
-		forkBaseSha: (int tid) { baseCalled = true; return "base"; },
+		forkBasePath: (int tid) { baseCalled = true; return repo; },
 		forkRepository: (int tid) { repositoryCalled = true; return repo; },
 	);
 	auto inherited = buildDiskScanInput(12, inheritedHost);
 	assert(inherited.taskDir == task);
 	assert(inherited.forkWorktree.length == 0);
-	assert(inherited.forkBaseSha.length == 0);
+	assert(inherited.forkBasePath.length == 0);
 	assert(inherited.forkRepository.length == 0);
 	assert(!baseCalled);
 	assert(!repositoryCalled);
@@ -156,12 +156,12 @@ unittest
 	mkdirRecurse(fork);
 	input.forkWorktree = fork;
 	input.forkRepository = repo;
-	input.forkBaseSha = "bad-sha";
+	input.forkBasePath = repo;
 	bool rejected;
 	measureDiskUsageAsync(input).then((DiskEvaluation result) {
 		assert(false, "expected Git failure");
 	}, (Exception e) {
-		assert(e.msg.canFind("Cannot list fork base for " ~ fork));
+		assert(e.msg.canFind("Cannot resolve fork base for " ~ fork));
 		rejected = true;
 	}).ignoreResult();
 	socketManager.loop();
@@ -174,7 +174,7 @@ unittest
 		sharedTmpBaseline: (int tid) => sharedBaseline,
 		hostsWorktree: (int tid) => true,
 		worktreePath: (int tid) => fork,
-		forkBaseSha: (int tid) => "",
+		forkBasePath: (int tid) => "",
 		forkRepository: (int tid) => repo,
 	);
 	auto missingBase = buildDiskScanInput(12, ownedHost);
@@ -183,7 +183,7 @@ unittest
 	measureDiskUsageAsync(missingBase).then((DiskEvaluation result) {
 		assert(false, "expected missing-base failure");
 	}, (Exception e) {
-		assert(e.msg.canFind(fork));
+		assert(e.msg.canFind("Cannot resolve fork base for " ~ fork));
 		rejected = true;
 	}).ignoreResult();
 	socketManager.loop();
@@ -194,7 +194,7 @@ unittest
 	import std.string : toStringz;
 	requireUnprivilegedTestRunner();
 	input.forkWorktree = "";
-	input.forkBaseSha = "";
+	input.forkBasePath = "";
 	input.forkRepository = "";
 	assert(chmod(task.toStringz, 0) == 0);
 	scope (exit) assert(chmod(task.toStringz, 448) == 0);

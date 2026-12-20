@@ -928,10 +928,8 @@ class App
 			hasPendingChildQuestion: &workflowTools.hasPendingChildQuestion,
 			sendPendingChildAnswerReminder: &workflowTools.sendPendingChildAnswerReminder,
 			failPresentedChildQuestions: &workflowTools.failPresentedChildQuestions,
-			checkOutputGate: tid => taskSessionRunner.checkOutputGate(tid),
-			checkWorktreeBranchGate: tid => taskSessionRunner.checkWorktreeBranchGate(tid),
-			evaluateDiskUsage: (int tid) =>
-				measureDiskUsageAsync(taskSessionRunner.diskScanInput(tid, taskSessionRunner.sharedTmpBaseline(tid))),
+			evaluateDiskUsage: (tid, baseline) =>
+				measureDiskUsageAsync(taskSessionRunner.diskScanInput(tid, baseline)),
 			finalizeCompletedSubTask: &workflowTools.finalizeCompletedSubTask,
 			recordChildTerminal: &workflowTools.recordChildTerminal,
 			failSessionQuestionsOnExit: &workflowTools.failSessionQuestionsOnExit,
