@@ -42,6 +42,7 @@ package struct CodexSessionRouteTarget
 	bool delegate() turnInFlight;
 	void delegate() onServerRetiring;
 	void delegate() onPublishedStateChanged;
+	void delegate() mcpStatusChanged;
 
 	Promise!ApprovalDecision delegate(CodexApprovalRequest) requestApproval;
 	ApprovalDecision delegate(CodexApprovalRequest, JSONFragment) ruleUnattachedApproval;
@@ -125,6 +126,9 @@ package interface ICodexServer
 
 	@RPCName("model/rerouted")
 	Promise!void modelRerouted(ModelReroutedParams params);
+
+	@RPCName("mcpServer/startupStatus/updated")
+	Promise!void mcpStartupStatusUpdated(ThreadIdParams params);
 
 	@RPCName("account/rateLimits/updated")
 	Promise!void accountRateLimitsUpdated(AccountRateLimitsUpdatedParams params);
@@ -468,6 +472,21 @@ package class CodexServerRouter : ICodexServer
 		return resolve();
 	}
 
+	Promise!void mcpStartupStatusUpdated(ThreadIdParams params)
+	{
+		void invalidate(CodexSessionRouteTarget session)
+		{
+			if (session.mcpStatusChanged)
+				session.mcpStatusChanged();
+		}
+		if (params.threadId !is null)
+			routeToSession(params.threadId, &invalidate);
+		else
+			foreach (session; owner.allSessions())
+				invalidate(session);
+		return resolve();
+	}
+
 	Promise!void accountRateLimitsUpdated(AccountRateLimitsUpdatedParams params)
 	{
 		PlanUsageReport report;
@@ -643,4 +662,39 @@ unittest
 		}, (Exception e) { assert(false, e.msg); }).ignoreResult();
 	drainNextTicks();
 	assert(dispatched && closedThreads == ["t-1"] && emitted.length == 0);
+}
+
+@("Codex MCP startup notifications invalidate one thread or all sessions")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	uint first, second;
+	CodexSessionRouteTarget a, b, oneShot;
+	a.emitTranslatedEvent = b.emitTranslatedEvent = oneShot.emitTranslatedEvent = (TranslatedEvent) {};
+	a.mcpStatusChanged = () { ++first; };
+	b.mcpStatusChanged = () { ++second; };
+	CodexServerOwner owner;
+	owner.sessionForThread = (string id) => id == "first" ? a : oneShot;
+	owner.allSessions = () => [a, b, oneShot];
+	auto router = new CodexServerRouter(owner);
+
+	void deliver(string frame)
+	{
+		bool handled;
+		router.dispatch(codexWireRequest(frame))
+			.then((JsonRpcResponse response) {
+				assert(!response.isError, response.isError ? response.error.get.message : null);
+				handled = true;
+			}, (Exception e) { assert(false, e.msg); }).ignoreResult();
+		drainNextTicks();
+		assert(handled);
+	}
+
+	deliver(`{"method":"mcpServer/startupStatus/updated","params":{"threadId":"first","name":"cydo","status":"connected"}}`);
+	assert(first == 1 && second == 0);
+	deliver(`{"method":"mcpServer/startupStatus/updated","params":{"threadId":"one-shot","name":"cydo","status":"connected"}}`);
+	assert(first == 1 && second == 0);
+	deliver(`{"method":"mcpServer/startupStatus/updated","params":{"threadId":null,"name":"cydo","status":"connected"}}`);
+	assert(first == 2 && second == 1);
 }

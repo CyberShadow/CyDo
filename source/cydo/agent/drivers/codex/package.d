@@ -63,9 +63,10 @@ public import cydo.agent.drivers.codex.rollout;
 public import cydo.agent.drivers.codex.rpc;
 public import cydo.agent.drivers.codex.thread_items;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, HistoryBoundary, HistoryBoundaryKind,
-	ItemPermissionEvent, ItemPermissionStage, ProcessStderrEvent, SessionContextUsageEvent, TaskCapabilities,
+	ItemPermissionEvent, ItemPermissionStage, McpServerState, McpServerStatus, ProcessStderrEvent,
+	SessionContextUsageEvent, TaskCapabilities,
 	TaskResourceKind, TranslatedEvent, UsageInfo;
-import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, ActiveTurnInput, NoActiveTurn, AgentSession, EndingCause, SessionEnding, EndMode,
+import cydo.agent.session : ResourceSessionCallbacks, McpStatusSession, McpStatusReply, AbortedToolCallCorrection, ActiveTurnInput, NoActiveTurn, AgentSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection, NativeHistoryMutationSession, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, CodexApprovalPolicy, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -279,7 +280,9 @@ class CodexAgent : DriverServedHistoryAgent
 				interrupt: state.resourceRunning,
 				respond: state.ownerAlive && state.routeAttached);
 		assert(kind == TaskResourceKind.whole_session);
-		return wholeSessionCapabilities;
+		auto caps = wholeSessionCapabilities;
+		caps.mcp_status = state.ownerAlive;
+		return caps;
 	}
 	override @property NativeHistoryRule nativeHistoryRule()
 	{
@@ -1885,12 +1888,156 @@ package Promise!string defaultModel(Promise!JsonRpcResponse delegate(string, str
 }
 
 
+@JSONPartial
+private struct CodexMcpStatusRow
+{
+	string name;
+	string runtimeStatus;
+	string toolsError;
+
+	McpServerStatus normalize(string reservedName)
+	{
+		McpServerStatus row;
+		row.name = name;
+		row.native_status = runtimeStatus;
+		row.reserved = name == reservedName;
+		switch (runtimeStatus)
+		{
+		case "connected": row.state = McpServerState.connected; break;
+		case "notStarted", "starting": row.state = McpServerState.pending; break;
+		case "failed": row.state = McpServerState.failed; break;
+		case "authenticationRequired": row.state = McpServerState.needs_auth; break;
+		case "disabled": row.state = McpServerState.disabled; break;
+		case "cancelled": row.state = McpServerState.stopped; break;
+		default: row.state = McpServerState.unknown; break;
+		}
+		if (row.state == McpServerState.failed || row.state == McpServerState.needs_auth)
+			row.error = toolsError;
+		return row;
+	}
+}
+
+@JSONPartial
+private struct CodexMcpStatusPage
+{
+	CodexMcpStatusRow[] data;
+	string nextCursor;
+}
+
+
+@("Codex MCP inventory maps captured runtime states and retains native status")
+unittest
+{
+	enum captured = `{"id":3,"result":{"data":[{"name":"auth","environmentId":null,"runtimeStatus":"authenticationRequired","pluginId":null,"httpOrigin":"http://127.0.0.1:40841","serverInfo":null,"serverCapabilities":null,"toolListMeta":null,"tools":{},"toolsError":"MCP startup failed: handshaking with MCP server failed: Send message error Transport [codex_rmcp_client::tool_list_changes::ToolListChanges<codex_rmcp_client::event_notification_transport::EventNotificationTransport<rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<codex_rmcp_client::http_client_adapter::StreamableHttpClientAdapter>>>>] error: Auth required, when send initialize request: Send message error Transport [codex_rmcp_client::tool_list_changes::ToolListChanges<codex_rmcp_client::event_notification_transport::EventNotificationTransport<rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<codex_rmcp_client::http_client_adapter::StreamableHttpClientAdapter>>>>] error: Auth required, when send initialize request","resources":[],"resourceTemplates":[],"authStatus":"unsupported"},{"name":"dies","environmentId":null,"runtimeStatus":"connected","pluginId":null,"httpOrigin":null,"serverInfo":{"name":"dies","title":null,"version":"1","description":null,"icons":null,"websiteUrl":null},"serverCapabilities":{"tools":{}},"toolListMeta":null,"tools":{"note":{"name":"note","inputSchema":{"type":"object"}}},"toolsError":null,"resources":[],"resourceTemplates":[],"authStatus":"unsupported"},{"name":"disabled","environmentId":null,"runtimeStatus":"disabled","pluginId":null,"httpOrigin":null,"serverInfo":null,"serverCapabilities":null,"toolListMeta":null,"tools":{},"toolsError":null,"resources":[],"resourceTemplates":[],"authStatus":"unsupported"},{"name":"flaky","environmentId":null,"runtimeStatus":"failed","pluginId":null,"httpOrigin":null,"serverInfo":null,"serverCapabilities":null,"toolListMeta":null,"tools":{},"toolsError":"MCP startup failed: handshaking with MCP server failed: connection closed: initialize response: connection closed: initialize response","resources":[],"resourceTemplates":[],"authStatus":"unsupported"},{"name":"healthy","environmentId":null,"runtimeStatus":"connected","pluginId":null,"httpOrigin":null,"serverInfo":{"name":"healthy","title":null,"version":"1","description":null,"icons":null,"websiteUrl":null},"serverCapabilities":{"tools":{}},"toolListMeta":null,"tools":{"note":{"name":"note","inputSchema":{"type":"object"}}},"toolsError":null,"resources":[],"resourceTemplates":[],"authStatus":"unsupported"}],"nextCursor":null}}`;
+	auto page = codexWireResponse(captured).rpcResult!CodexMcpStatusPage;
+	assert(page.nextCursor is null && page.data.length == 5);
+	assert(page.data[0].normalize("cydo").state == McpServerState.needs_auth);
+	assert(page.data[0].normalize("cydo").error ==
+		`MCP startup failed: handshaking with MCP server failed: Send message error Transport [codex_rmcp_client::tool_list_changes::ToolListChanges<codex_rmcp_client::event_notification_transport::EventNotificationTransport<rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<codex_rmcp_client::http_client_adapter::StreamableHttpClientAdapter>>>>] error: Auth required, when send initialize request: Send message error Transport [codex_rmcp_client::tool_list_changes::ToolListChanges<codex_rmcp_client::event_notification_transport::EventNotificationTransport<rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<codex_rmcp_client::http_client_adapter::StreamableHttpClientAdapter>>>>] error: Auth required, when send initialize request`);
+	assert(page.data[1].normalize("cydo").state == McpServerState.connected);
+	assert(page.data[2].normalize("cydo").state == McpServerState.disabled);
+	assert(page.data[3].normalize("cydo").state == McpServerState.failed);
+	assert(page.data[3].normalize("cydo").error ==
+		`MCP startup failed: handshaking with MCP server failed: connection closed: initialize response: connection closed: initialize response`);
+	assert(page.data[4].normalize("cydo").state == McpServerState.connected);
+
+	auto reserved = jsonParse!CodexMcpStatusRow(
+		`{"name":"cydo","runtimeStatus":null,"toolsError":null}`).normalize("cydo");
+	assert(reserved.reserved && reserved.state == McpServerState.unknown);
+	assert(reserved.native_status is null);
+	assert(toJson(reserved) == `{"name":"cydo","state":"unknown","reserved":true}`);
+	auto future = CodexMcpStatusRow("future", "futureStatus", "ignored").normalize("cydo");
+	assert(!future.reserved && future.state == McpServerState.unknown);
+	assert(future.native_status == "futureStatus" && future.error is null);
+	foreach (state; ["notStarted", "starting"])
+		assert(CodexMcpStatusRow("server", state).normalize("cydo").state == McpServerState.pending);
+	assert(CodexMcpStatusRow("server", "cancelled").normalize("cydo").state == McpServerState.stopped);
+}
+
+@("Codex route attachment invalidates MCP status after early startup traffic")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (resumeId; [null, "thread"])
+	{
+		auto server = makeTestAppServerProcess(new TestCodexConnection);
+		auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
+		session.onOutput = (TranslatedEvent event) {};
+		uint invalidations;
+		session.onMcpStatusChanged = () { ++invalidations; };
+		auto router = server.makeRouter();
+		void notify()
+		{
+			router.dispatch(codexWireRequest(
+				`{"method":"mcpServer/startupStatus/updated","params":{"threadId":"thread"}}`))
+				.then((JsonRpcResponse response) { assert(!response.isError); }).ignoreResult();
+			drainNextTicks();
+		}
+		notify();
+		assert(invalidations == 0);
+
+		SessionThreadStartResult started;
+		started.thread.id = "thread";
+		started.model = "model";
+		session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), resumeId, "/work");
+		assert(invalidations == 1);
+		notify();
+		assert(invalidations == 2);
+	}
+}
+
+@("Codex MCP status requests every page and retains the native results")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	enum first = `{"data":[{"name":"one","runtimeStatus":"connected","toolsError":null}],"nextCursor":"page2"}`;
+	enum second = `{"data":[{"name":"two","runtimeStatus":"disabled","toolsError":null}],"nextCursor":null}`;
+	class PagedSession : CodexSession
+	{
+		string[] requests;
+
+		this()
+		{
+			super(new AppServerProcess(SandboxInitLaunch.init), 1, SessionConfig.init, "SYSTEM");
+			threadId = "thread";
+			notifyRouteReady();
+		}
+
+		override protected Promise!JsonRpcResponse sendCodexRequest(string method,
+			string params, void delegate() onDispatched = null)
+		{
+			assert(method == "mcpServerStatus/list");
+			requests ~= params;
+			return resolve(codexWireResponse(`{"id":1,"result":` ~ [first, second][requests.length - 1] ~ "}"));
+		}
+	}
+
+	auto session = new PagedSession;
+	bool received;
+	session.mcpStatus().then((McpStatusReply reply) {
+		assert(reply.servers.length == 2);
+		assert(reply.servers[0].name == "one" && reply.servers[1].name == "two");
+		auto pages = jsonParse!(JSONFragment[])(reply.source.json);
+		assert(pages.length == 2 && pages[0].json == first && pages[1].json == second);
+		received = true;
+	}, (Exception e) { assert(false, e.msg); }).ignoreResult();
+	drainNextTicks();
+	assert(received);
+	assert(session.requests == [
+		`{"threadId":"thread","detail":"toolsAndAuthOnly"}`,
+		`{"threadId":"thread","detail":"toolsAndAuthOnly","cursor":"page2"}`,
+	]);
+}
+
 // ---------------------------------------------------------------------------
 // CodexSession — one Codex thread, implementing AgentSession.
 // ---------------------------------------------------------------------------
 
 
-class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, ActiveTurnInput, PlanUsageSource, LiveTurnSession, PermissionPromptSession
+class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, ActiveTurnInput, PlanUsageSource, LiveTurnSession, PermissionPromptSession, McpStatusSession
 {
 	private AppServerProcess server;
 	private ResourceDiscovery childIdentity_;
@@ -2174,6 +2321,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 		}
 		if (routeReadyHandler_)
 			routeReadyHandler_();
+		// Codex can send its startup notifications before the route is attached.
+		invalidateMcpStatus();
 	}
 
 	private void delegate() onServerRetiringForFork_;
@@ -2387,6 +2536,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 			&routeTurnInFlight,
 			() { if (onServerRetiringForFork_) onServerRetiringForFork_(); },
 			&notifyPublishedStateChanged,
+			&invalidateMcpStatus,
 			ownerKind_ != RouteOwnerKind.forkOperation ? &requestApproval : null,
 			ownerKind_ == RouteOwnerKind.task ? &ruleUnattachedApproval : null,
 			&approvalResolved,
@@ -2408,6 +2558,48 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 	{
 		return server.sendRequest(method, params, onDispatched);
 	}
+
+	private void delegate() mcpStatusChanged_;
+
+	private void invalidateMcpStatus()
+	{
+		if (mcpStatusChanged_)
+			mcpStatusChanged_();
+	}
+
+	@property string reservedMcpServerName() { return "cydo"; }
+	@property string mcpTogglePersistence() { return null; }
+	@property void onMcpStatusChanged(void delegate() callback) { mcpStatusChanged_ = callback; }
+
+	Promise!McpStatusReply mcpStatus()
+	{
+		static struct Request
+		{
+			string threadId;
+			string detail = "toolsAndAuthOnly";
+			@JSONOptional string cursor;
+		}
+
+		McpServerStatus[] servers;
+		JSONFragment[] pages;
+		Promise!McpStatusReply fetchPage(string cursor)
+		{
+			return sendCodexRequest("mcpServerStatus/list", toJson(Request(threadId, cursor: cursor)))
+				.then((JsonRpcResponse response) {
+					auto page = response.rpcResult!(Sourced!CodexMcpStatusPage);
+					pages ~= JSONFragment(page.source);
+					foreach (row; page.value.data)
+						servers ~= row.normalize(reservedMcpServerName);
+					if (page.value.nextCursor !is null)
+						return fetchPage(page.value.nextCursor);
+					return resolve(McpStatusReply(servers, JSONFragment(toJson(pages))));
+				});
+		}
+		return whenRouteReady().then(() => fetchPage(null));
+	}
+
+	Promise!void mcpReconnect(string name) { assert(false); }
+	Promise!void mcpToggle(string name, bool enabled) { assert(false); }
 
 	package void startThread(string method, string params, string resumeId, string workDir)
 	{

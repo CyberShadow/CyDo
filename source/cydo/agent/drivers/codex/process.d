@@ -1061,7 +1061,6 @@ private InitializeParams makeInitializeParams()
 		string[] optOutNotificationMethods;
 	}
 	auto capabilities = Capabilities(true, [
-		"mcpServer/startupStatus/updated",
 		"remoteControl/status/changed",
 		// Codex sends this only when a request applies thread settings
 		// (thread/settings/update, or turn/start overrides such as the
@@ -1114,8 +1113,8 @@ unittest
 	auto params = jsonParse!SO(toJson(makeInitializeParams()));
 	auto methods = jsonParse!(string[])(
 		params["capabilities"]["optOutNotificationMethods"].toJson());
+	assert(!methods.canFind("mcpServer/startupStatus/updated"));
 	foreach (method; [
-		"mcpServer/startupStatus/updated",
 		"remoteControl/status/changed",
 		"thread/settings/updated",
 		"thread/readState/changed",

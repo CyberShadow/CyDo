@@ -81,7 +81,7 @@ final class SessionMcp
 		void settled(string error)
 		{
 			respond(error);
-			if (host.currentSession(tid) is session && session.alive)
+			if (cast(McpStatusSession) host.currentSession(tid) is session && session.alive)
 				invalidate(tid, session);
 		}
 		action.then(() => settled(null), (Exception error) => settled(error.msg));
@@ -130,7 +130,7 @@ final class SessionMcp
 		{
 			--flight.inFlight;
 			auto session = flight.session;
-			if (host.currentSession(tid) is session && session.alive
+			if (cast(McpStatusSession) host.currentSession(tid) is session && session.alive
 				&& !host.sessionEnding(tid))
 			{
 				auto task = host.getTask(tid);

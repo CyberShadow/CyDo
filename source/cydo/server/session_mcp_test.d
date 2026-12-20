@@ -62,10 +62,18 @@ private final class Fixture
 	{
 		task = TaskData(tid, "local", "/workspace");
 		session = new FakeMcpSession;
+		// The driver can expose AgentSession through a different interface than MCP.
+		AgentSession mapped(int requested)
+		{
+			assert(requested == tid);
+			GatedSubmissionSession base = session;
+			return base;
+		}
+		assert(mapped(tid) !is cast(McpStatusSession) session);
 		service = new SessionMcp(SessionMcpHost(
 			getTask: (int requested) { assert(requested == tid); return &task; },
-			writableSession: (int requested) { assert(requested == tid); return cast(AgentSession) session; },
-			currentSession: (int requested) { assert(requested == tid); return cast(AgentSession) session; },
+			writableSession: &mapped,
+			currentSession: &mapped,
 			sessionEnding: (int requested) { assert(requested == tid); return ending; },
 			sendToSubscribed: (int requested, Data frame) {
 				assert(requested == tid);

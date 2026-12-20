@@ -145,13 +145,14 @@ unittest
 	{
 		Agent agent;
 		Kind[] children;
-		bool supportsMcp;
+		bool supportsMcpStatus;
+		bool supportsMcpActions;
 	}
 	TaskData task;
 	task.status = TaskStatus.completed;
 	foreach (driver; [
-		Driver(new ClaudeCodeAgent, [Kind.claude_subagent, Kind.claude_pre_undo], true),
-		Driver(new CodexAgent, [Kind.codex_thread]),
+		Driver(new ClaudeCodeAgent, [Kind.claude_subagent, Kind.claude_pre_undo], true, true),
+		Driver(new CodexAgent, [Kind.codex_thread], true),
 		Driver(new CopilotAgent, [Kind.copilot_subagent]),
 		Driver(new OpencodeAgent, [Kind.opencode_session]),
 		Driver(new AgyAgent, [Kind.agy_subagent]),
@@ -162,8 +163,9 @@ unittest
 			{
 				task.resource = typeof(task.resource)(kind, task.resource.id);
 				const caps = taskCapabilities(task, driver.agent, alive);
-				const expected = driver.supportsMcp && kind == Kind.whole_session && alive;
-				assert(caps.mcp_status == expected && caps.mcp_reconnect == expected
-					&& caps.mcp_toggle == expected);
+				const liveWhole = kind == Kind.whole_session && alive;
+				assert(caps.mcp_status == (driver.supportsMcpStatus && liveWhole));
+				const actions = driver.supportsMcpActions && liveWhole;
+				assert(caps.mcp_reconnect == actions && caps.mcp_toggle == actions);
 			}
 }

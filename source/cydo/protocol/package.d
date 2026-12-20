@@ -760,9 +760,10 @@ enum McpServerState : string { connected = "connected", pending = "pending", fai
 struct McpServerStatus
 {
 	string name;
-	@WireSemantics("Normalized state. unknown when the agent reported no runtime state or a status CyDo does not recognize; native_status keeps the agent's word.")
+	@WireSemantics("Normalized state. unknown when the agent reported no runtime state or a status CyDo does not recognize.")
 	McpServerState state;
-	string native_status;
+	@WireSemantics("The agent’s original status value. Absent when the agent reported no runtime status.")
+	@JSONOptional string native_status;
 	@JSONOptional string error;
 	@WireSemantics("CyDo's own task-tool server. The backend refuses mcp_reconnect and mcp_toggle for it.")
 	@JSONOptional bool reserved;

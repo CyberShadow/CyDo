@@ -3141,7 +3141,9 @@ unittest
 			auto supported = effective is null ? fallback.canFind(action)
 				: common.canFind(action) || (effectiveDriver == AgentDriver.claude
 					&& (claudeExtra.canFind(action)
-						|| (mapped && session.alive && claudeLive.canFind(action))));
+						|| (mapped && session.alive && claudeLive.canFind(action))))
+					|| (effectiveDriver == AgentDriver.codex && mapped && session.alive
+						&& action == A.mcp_status);
 			Nullable!K refusal;
 			string reason;
 			if (!supported && (effective !is null || !family.canFind(action)))

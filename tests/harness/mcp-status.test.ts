@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect, ProbeView } from "../../web/src/headless/locator";
@@ -12,6 +18,7 @@ import type {
   TaskWriteResultMessage,
 } from "../../web/src/generated/protocol";
 import type { WsRequest } from "../../web/src/protocol";
+import type { AgentType } from "../lib/agent";
 import { harnessTest } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
 import { endTask } from "../lib/session-lifecycle";
@@ -29,7 +36,30 @@ function installFixture() {
   );
 }
 
-function configure(servers: Record<string, object>) {
+type Registration =
+  | { command: string; args: string[] }
+  | { type: "http"; url: string };
+
+function configure(agentType: AgentType, servers: Record<string, Registration>) {
+  if (agentType === "codex") {
+    const sections = Object.entries(servers).map(([name, registration]) =>
+      [
+        `[mcp_servers.${name}]`,
+        ...("url" in registration
+          ? [`url = ${JSON.stringify(registration.url)}`]
+          : [
+              `command = ${JSON.stringify(registration.command)}`,
+              `args = ${JSON.stringify(registration.args)}`,
+            ]),
+      ].join("\n"),
+    );
+    appendFileSync(
+      join(process.env.CODEX_HOME!, "config.toml"),
+      `\n${sections.join("\n\n")}\n`,
+    );
+    return;
+  }
+  assert.equal(agentType, "claude");
   writeFileSync(
     join(repo, ".mcp.json"),
     JSON.stringify({ mcpServers: servers }),
@@ -98,9 +128,13 @@ function mcpPanel(view: ProbeView) {
   });
 }
 
-async function start(client: HarnessClient, taskType = "blank") {
+async function start(
+  client: HarnessClient,
+  agentType: AgentType,
+  taskType = "blank",
+) {
   const tid = await client.createTask(
-    "claude",
+    agentType,
     'Please reply with "mcp-ready"',
     taskType,
   );
@@ -109,27 +143,39 @@ async function start(client: HarnessClient, taskType = "blank") {
   return tid;
 }
 
-// Claude publishes a live inventory in response to its native session init.
+// Claude refreshes on session init and Codex refreshes on MCP startup notifications.
 harnessTest(
   "publishes live MCP status without a request",
   {
-    only: ["claude"],
-    because: "Claude is the first driver to publish live MCP status",
+    only: ["claude", "codex"],
+    because: "Claude and Codex publish live status on native startup signals",
   },
-  async ({ client }) => {
+  async ({ client, agentType }) => {
     installFixture();
-    configure({
+    configure(agentType, {
       [healthy]: stdio(healthy, "ok").registration,
       [failing]: stdio(failing, "fail").registration,
     });
-    const tid = await start(client);
-    const current = await snapshot(client, tid, healthy, "connected");
-    const failed = current.servers.find((server) => server.name === failing);
-    assert.equal(failed?.state, "failed");
-    assert.ok(failed.error);
-    const reserved = current.servers.find((server) => server.name === "cydo");
-    assert.equal(reserved?.state, "connected");
-    assert.equal(reserved.reserved, true);
+    const tid = await start(client, agentType);
+    await client.waitFor("live MCP startup inventory", () => {
+      const current = client.tasks.get(tid)?.mcpStatus;
+      return (
+        current?.live &&
+        current.servers.some(
+          (server) => server.name === healthy && server.state === "connected",
+        ) &&
+        current.servers.some(
+          (server) =>
+            server.name === failing && server.state === "failed" && server.error,
+        ) &&
+        current.servers.some(
+          (server) =>
+            server.name === "cydo" &&
+            server.state === "connected" &&
+            server.reserved,
+        )
+      );
+    });
     assert.ok(
       client.frames.some(
         (frame) =>
@@ -156,14 +202,14 @@ harnessTest(
   },
 );
 
-// Claude maps the HTTP authentication challenge to needs_auth.
+// Claude and Codex map the HTTP authentication challenge to needs_auth.
 harnessTest(
   "reports MCP authentication status",
   {
-    only: ["claude"],
-    because: "Claude is the first driver to expose MCP authentication status",
+    only: ["claude", "codex"],
+    because: "Claude and Codex expose MCP authentication status for HTTP 401",
   },
-  async ({ client }) => {
+  async ({ client, agentType }) => {
     installFixture();
     const urlFile = join(repo, "mcp-auth.url");
     const fixture = spawn(process.execPath, [script, "http", urlFile], {
@@ -182,21 +228,34 @@ harnessTest(
           );
         }),
       ]);
-      configure({ mcpauth: { type: "http", url } });
-      const tid = await start(client);
-      // The OAuth discovery can still be pending at turn start.
-      await client.waitFor("MCP authentication discovery", async () => {
+      configure(agentType, { mcpauth: { type: "http", url } });
+      const tid = await start(client, agentType);
+      if (agentType === "codex") {
+        const current = await snapshot(client, tid, "mcpauth", "needs_auth");
+        assert.ok(
+          current.servers.some(
+            (server) =>
+              server.name === "mcpauth" &&
+              server.native_status === "authenticationRequired",
+          ),
+        );
+        return;
+      }
+
+      // Claude's OAuth discovery can still be pending at turn start.
+      const server = await client.waitFor("MCP authentication discovery", async () => {
         assert.equal(
           await write(client, tid, { type: "request_mcp_status" }),
           undefined,
         );
         return client.tasks
           .get(tid)
-          ?.mcpStatus?.servers.some(
+          ?.mcpStatus?.servers.find(
             (server) =>
               server.name === "mcpauth" && server.state === "needs_auth",
           );
       });
+      assert.equal(server.native_status, "needs-auth");
     } finally {
       fixture.kill();
       await exited;
@@ -211,11 +270,11 @@ harnessTest(
     only: ["claude"],
     because: "Claude is the first driver to expose MCP reconnect",
   },
-  async ({ client }) => {
+  async ({ client, agentType }) => {
     installFixture();
     const fixture = stdio(failing, "fail");
-    configure({ [failing]: fixture.registration });
-    const tid = await start(client);
+    configure(agentType, { [failing]: fixture.registration });
+    const tid = await start(client, agentType);
     const initial = await snapshot(client, tid, failing, "failed");
     const reconnect = { type: "mcp_reconnect", mcp_server: failing } as const;
 
@@ -242,10 +301,10 @@ harnessTest(
     only: ["claude"],
     because: "Claude persists MCP toggles in its profile across resume",
   },
-  async ({ client, backend }) => {
+  async ({ client, agentType, backend }) => {
     installFixture();
-    configure({ [healthy]: stdio(healthy, "ok").registration });
-    const tid = await start(client);
+    configure(agentType, { [healthy]: stdio(healthy, "ok").registration });
+    const tid = await start(client, agentType);
     const initial = await snapshot(client, tid, healthy, "connected");
     const profile = join(backend.env.CLAUDE_CONFIG_DIR!, ".claude.json");
     assert.ok(initial.toggle_persistence?.includes(profile));
@@ -316,8 +375,8 @@ harnessTest(
     only: ["claude"],
     because: "Claude is the first driver to expose both MCP mutations",
   },
-  async ({ client }) => {
-    const tid = await start(client, "test_create_worktree");
+  async ({ client, agentType }) => {
+    const tid = await start(client, agentType, "test_create_worktree");
     const initial = await snapshot(client, tid, "cydo", "connected");
     const refusal = "CyDo's own MCP server cannot be reconnected or toggled";
     assert.equal(
@@ -351,28 +410,72 @@ harnessTest(
   },
 );
 
-// A Claude session publishes its final live snapshot before it is ended.
+// Codex exposes live status without native per-thread MCP mutations.
+harnessTest(
+  "refuses unsupported MCP actions with correlated errors",
+  {
+    only: ["codex"],
+    because:
+      "Codex supports MCP status on a live thread but has no per-thread mutations",
+  },
+  async ({ client, agentType }) => {
+    installFixture();
+    configure(agentType, { [healthy]: stdio(healthy, "ok").registration });
+    const tid = await start(client, agentType);
+    await snapshot(client, tid, healthy, "connected");
+
+    assert.equal(
+      await write(client, tid, {
+        type: "mcp_toggle",
+        mcp_server: healthy,
+        enabled: false,
+      }),
+      "This task does not support mcp_toggle",
+    );
+    assert.equal(
+      await write(client, tid, { type: "mcp_reconnect", mcp_server: healthy }),
+      "This task does not support mcp_reconnect",
+    );
+  },
+);
+
+// Claude and Codex publish a live snapshot that remains visible after End.
 harnessTest(
   "keeps the last MCP status after the session ends",
   {
-    only: ["claude"],
-    because: "Claude is the first driver to publish a live MCP snapshot",
+    only: ["claude", "codex"],
+    because: "Claude and Codex publish MCP snapshots during a live session",
   },
-  async ({ client }) => {
+  async ({ client, agentType }) => {
     installFixture();
-    configure({ [healthy]: stdio(healthy, "ok").registration });
-    const tid = await start(client);
-    const before = await snapshot(client, tid, healthy, "connected");
+    configure(agentType, { [healthy]: stdio(healthy, "ok").registration });
+    const tid = await start(client, agentType);
+    await snapshot(client, tid, healthy, "connected");
     await endTask(client, tid);
     const after = await client.waitFor("last known MCP snapshot", () => {
       const current = client.tasks.get(tid)?.mcpStatus;
       return current?.live === false ? current : undefined;
     });
-    assert.deepEqual(after, { ...before, live: false });
+    const lastLiveFrame = client.frames
+      .filter(
+        (frame): frame is TaskMcpStatusMessage =>
+          "type" in frame &&
+          frame.type === "task_mcp_status" &&
+          frame.tid === tid &&
+          frame.snapshot.live,
+      )
+      .at(-1);
+    assert.ok(lastLiveFrame);
+    assert.deepEqual(after, { ...lastLiveFrame.snapshot, live: false });
     const panel = mcpPanel(taskView(client, tid, { openInfo: true }));
     await expect(panel.getByText(/^Not live · last checked/)).toHaveCount(1);
     await expect(panel.locator("button")).toHaveCount(0);
     assert.ok(await write(client, tid, { type: "request_mcp_status" }));
+
+    if (agentType === "codex") {
+      client.resumeTask(tid);
+      await snapshot(client, tid, healthy, "connected", after.observed_at);
+    }
   },
 );
 
@@ -383,9 +486,9 @@ harnessTest(
     only: ["claude"],
     because: "Claude sends native MCP rows with the session init event",
   },
-  async ({ client }) => {
+  async ({ client, agentType }) => {
     installFixture();
-    configure({ [healthy]: stdio(healthy, "ok").registration });
+    configure(agentType, { [healthy]: stdio(healthy, "ok").registration });
     let initial: { tid: number; markup: string } | undefined;
     client.onTaskEvent = (tid, event) => {
       if (event.type !== "session/init") return;
@@ -396,7 +499,7 @@ harnessTest(
         markup: taskView(client, tid, { openInfo: true }).render(),
       };
     };
-    const tid = await start(client);
+    const tid = await start(client, agentType);
     const rendered = await client.waitFor(
       "markup at Claude init",
       () => initial,
