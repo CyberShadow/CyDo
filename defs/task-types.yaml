@@ -84,6 +84,11 @@ user_entry_points:
     task_type: write_mode
     description: "Hands-on session — read-write access, edit and iterate directly"
     prompt_template: prompts/write_mode.md
+  configure:
+    task_type: configure
+    description: "Change how CyDo behaves by editing its configuration"
+    prompt_template: prompts/configure.md
+    workspaces: [cydo-config]
   isolated:
     task_type: isolated
     worktree: require
@@ -337,6 +342,13 @@ task_types:
         task_type: conversation
         keep_context: true
         prompt_template: prompts/return_from_write.md
+
+  configure:
+    icon: configure
+    system_prompt_template: system_prompts/configure.md
+    model_class: large
+    output_type: []
+    # The interactive default asks before unsandboxed command execution.
 
   isolated:
     icon: crate

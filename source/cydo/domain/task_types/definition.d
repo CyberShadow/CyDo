@@ -441,6 +441,34 @@ unittest // Shipped destinations follow YAML order and the task's worktree avail
 		assert(taskTypeChangeDestinations(config.types, config.entryPoints, source, true).length == 0);
 }
 
+@("The shipped Configure entry point is public and scoped to cydo-config")
+unittest
+{
+	auto path = packagedTaskTypesPath();
+	foreach (platform; [Platform.linux, Platform.windows])
+	{
+		auto catalog = composeTaskTypeLayers(readTaskTypeLayers([path]), platform);
+		auto entry = catalog.entryPoints.byName("configure");
+		assert(entry !is null && !entry.system && entry.resolvedType == "configure");
+		assert(entry.workspaces == ["cydo-config"]);
+	}
+}
+
+@("The shipped Configure system prompt directs the agent to AGENTS.md")
+unittest
+{
+	import std.path : dirName;
+
+	auto path = packagedTaskTypesPath();
+	auto catalog = loadTaskTypes(path);
+	auto type = catalog.types.byName("configure");
+	assert(type !is null);
+	auto prompt = loadTaskTypeSystemPrompt(*type, catalog.types, "configure", [dirName(path)],
+		true, false);
+	assert(prompt.canFind("AGENTS.md"), prompt);
+	assert(!prompt.canFind("{{"), prompt);
+}
+
 unittest // Public entry points and their keep-context destinations can talk to the user.
 {
 	auto config = loadTaskTypes(packagedTaskTypesPath());

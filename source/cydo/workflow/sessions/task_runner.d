@@ -10429,6 +10429,31 @@ unittest
 	assert(access.target == HistoryTarget(TaskResourceKind.claude_subagent, "child"));
 }
 
+@("The shipped Configure task asks before running unsandboxed commands by default")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.domain.task_types.definition : loadTaskTypes, packagedTaskTypesPath;
+	import cydo.runtime.config : AgentConfig, WorkspaceConfig;
+
+	auto catalog = loadTaskTypes(packagedTaskTypesPath());
+	auto type = catalog.types.byName("configure");
+	assert(type !is null);
+	auto interactive = isInteractive(catalog.types, catalog.entryPoints, type.name);
+	CydoConfig config;
+	config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+	config.workspaces = [WorkspaceConfig(name: "cydo-config")];
+
+	auto policy = resolveTaskSandboxPolicy(config, "claude", "cydo-config", *type,
+		TaskOverrides.init, interactive);
+	assert(policy.verdict == UnsandboxedCommandExecution.ask);
+
+	config.sandbox.unsandboxed_command_execution = SetInfo!string("no");
+	policy = resolveTaskSandboxPolicy(config, "claude", "cydo-config", *type,
+		TaskOverrides.init, interactive);
+	assert(policy.verdict == UnsandboxedCommandExecution.no);
+}
+
 unittest
 {
 	import cydo.foundation.json : jsonParse;

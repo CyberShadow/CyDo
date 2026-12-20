@@ -280,6 +280,7 @@ CydoConfig loadRuntimeConfig(string configDir, scope void delegate(string) onCus
 			config.workspaces ~= WorkspaceConfig(
 				name: configWorkspaceName,
 				root: bestEffortProjectPathIdentity(configDir),
+				default_task_type: "configure",
 				project_discovery: ProjectDiscoveryConfig("{{ depth == 0 }}", "{{ false }}"),
 			);
 		}

@@ -342,6 +342,58 @@ EOS";
 	assert(task.taskType == "blank" && task.entryPoint == "general");
 }
 
+@("The shipped Configure entry point creates a user-facing task in the injected workspace")
+unittest
+{
+	import cydo.domain.tasks.audience : TaskAudience, taskAudience;
+
+	auto scratch = TestDir("configure-task");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto configRoot = canonicalProjectPath(scratch.sub("config"));
+	auto ordinaryRoot = canonicalProjectPath(scratch.sub("ordinary"));
+	write(configPath(app.configDir), "ui: {agentic_config: true}\n"
+		~ "workspaces: {ordinary: {root: " ~ toJson(ordinaryRoot) ~ "}}\n");
+	app.runtimeState.testConfig = loadRuntimeConfig(app.configDir);
+	assert(app.config.workspaces.canFind!(workspace => workspace.name == "cydo-config"
+		&& workspace.default_task_type == "configure"));
+
+	auto defs = repositoryTestPath("defs");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
+		name => agentLeaves(app.config, name));
+	app.taskTypeCatalog.reloadGlobal();
+
+	app.projectRepos.admitBeforeLoop([configRoot, ordinaryRoot]);
+	fixture.base.socket.sent = null;
+	fixture.send(WsMessage(type: WsRequestType.create_task, workspace: "cydo-config", project_path: configRoot,
+		entry_point: "configure", agent_name: "claude", correlation_id: "configure-settings"));
+	drainNextTicks();
+	assert(fixture.base.socket.sent.length > 0);
+	auto created = jsonParse!TaskCreatedMessage(fixture.base.socket.sent[0]);
+	assert(created.type == "task_created" && created.correlation_id == "configure-settings"
+		&& created.workspace == "cydo-config" && created.project_path == configRoot,
+		fixture.base.socket.sent[0]);
+	auto task = created.tid in app.tasks;
+	assert(task !is null && task.entryPoint == "configure" && task.taskType == "configure");
+	assert(taskAudience(task, id => id in app.tasks,
+		app.taskTypeCatalog.getTaskTypesForProject(configRoot),
+		app.taskTypeCatalog.getEntryPointsForProject(configRoot),
+		app.taskTypeCatalog.singletonsForProject(configRoot)) == TaskAudience.userFacing);
+
+	const before = app.persistence.loadTasks();
+	fixture.base.socket.sent = null;
+	fixture.send(WsMessage(type: WsRequestType.create_task, workspace: "ordinary", project_path: ordinaryRoot,
+		entry_point: "configure", agent_name: "claude", correlation_id: "configure-ordinary"));
+	drainNextTicks();
+	assert(fixture.base.socket.sent.length == 1, toJson(fixture.base.socket.sent));
+	auto refused = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
+	assert(refused.type == "task_write_result" && refused.tid == -1
+		&& refused.correlation_id == "configure-ordinary" && refused.error == "Unknown entry point: configure",
+		fixture.base.socket.sent[0]);
+	assert(app.persistence.loadTasks() == before);
+}
+
 @("Archive errors can complete after the requesting WebSocket disconnects")
 unittest
 {
