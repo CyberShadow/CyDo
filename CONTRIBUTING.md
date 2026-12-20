@@ -228,8 +228,8 @@ Single-threaded async event loop (`ae.net.asockets.socketManager`). Serves HTTP 
 Key ae modules used: `ae.net.http.*`, `ae.net.asockets`, `ae.sys.process`, `ae.sys.database`, `ae.utils.json`.
 
 **Backend layering.** The rules live in `scripts/layering/layers.txt`.
-Import ae JSON parsing only through `cydo.foundation.json`, whose const input
-makes retained strings own their bytes.
+Import ae JSON parsing only through `cydo.foundation.json`. Its `jsonParse`
+parses a private copy of the input so retained strings own their bytes.
 Use unrenamed selective imports for `ae.utils.jsonrpc`, `ae.net.jsonrpc`
 and its submodules, and `ae.net.http.responseex`. Use the wrapper to parse
 JSON-RPC instead of ae's borrowing request and response helpers.

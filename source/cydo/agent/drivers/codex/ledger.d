@@ -43,12 +43,13 @@ private struct RolloutValueSink
 		else static if (isProtocolNumeric!V)
 		{
 			output.type = RolloutValueType.numeric;
-			output.text = value.text.to!string;
+			output.text = value.text[].to!string;
 		}
 		else static if (isProtocolString!V)
 		{
 			output.type = RolloutValueType.string_;
-			auto text = value.text;
+			auto storage = value.text;
+			auto text = storage[];
 			output.text = text.length ? text.idup : "";
 		}
 		else static if (isProtocolArray!V)
@@ -107,7 +108,8 @@ private struct RolloutKeySink
 	{
 		static if (isProtocolString!V)
 		{
-			auto text = value.text;
+			auto storage = value.text;
+			auto text = storage[];
 			*output = text.length ? text.idup : "";
 		}
 		else

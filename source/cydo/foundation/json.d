@@ -1,4 +1,4 @@
-/// Strings and fragments retained by a parse own their bytes.
+/// Strings and fragments retained by jsonParse own their bytes.
 /// Import ae JSON parsing only here, as specified by layers.txt.
 module cydo.foundation.json;
 
@@ -96,6 +96,7 @@ template jsonParse(T)
 	T jsonParse(const(char)[] input)
 	{
 		import ae.utils.json : parse = jsonParse;
+		input = input.idup;
 		return parse!T(input);
 	}
 }
@@ -103,6 +104,7 @@ template jsonParse(T)
 void jsonParse(T)(const(char)[] input, ref T result)
 {
 	import ae.utils.json : parse = jsonParse;
+	input = input.idup;
 	parse(input, result);
 }
 

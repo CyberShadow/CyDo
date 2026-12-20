@@ -148,6 +148,7 @@ private string legacyCommandInvocation(string text)
 				if (name == "type")
 				{
 					value.valueReader(jsonCustomDeserializer(&header.type));
+					header.type = JSONFragment(header.type.json.idup);
 					promptType = null;
 					try promptType = jsonParse!string(header.type.json);
 					catch (Exception error)
@@ -158,7 +159,10 @@ private string legacyCommandInvocation(string text)
 					}
 				}
 				else if (name == "tool_use_id")
+				{
 					value.valueReader(jsonCustomDeserializer(&header.tool_use_id));
+					header.tool_use_id = JSONFragment(header.tool_use_id.json.idup);
+				}
 			}
 		}
 	}
