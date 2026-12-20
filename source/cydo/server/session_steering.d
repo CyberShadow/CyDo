@@ -19,7 +19,7 @@ import ae.utils.promise : Promise;
 import cydo.agent.contract : Agent, TaskHistoryResolution, TaskHistoryResolutionKind;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
-import cydo.agent.drivers.copilot : CopilotSession;
+import cydo.agent.drivers.copilot : CopilotSession, CopilotSubagentHistoryRefused;
 import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.session : AgentSession, NoActiveTurn, MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome;
 import cydo.domain.task_types.definition : TaskTypeDef, byName;
@@ -457,6 +457,9 @@ final class SessionSteering
 		if (host.getTask(tid) is null)
 			return refuse("Task is no longer available");
 		auto target = host.taskSessionRunner().sessionForTask(tid);
+		if (auto copilot = cast(CopilotSession) target)
+			if (copilot.subagentHistoryBusy)
+				return refuse(CopilotSubagentHistoryRefused.reason);
 		auto binding = host.taskSessionRunner().liveHistoryBinding(tid, target);
 		// Compact resolves only the live session's history. A startup or stopped
 		// task can still have history resolved through its configured agent.

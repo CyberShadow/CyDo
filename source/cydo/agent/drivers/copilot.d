@@ -42,7 +42,7 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverSe
 import cydo.protocol : stampTurnBoundary, translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionContextUsageEvent, SessionStatusEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind,
 	McpServerState, McpServerStatus;
-import cydo.agent.session : ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, NativeRunHost, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : unsupportedImageInput, ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, NativeRunHost, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver, McpStatusSession, McpStatusReply;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -177,35 +177,42 @@ private enum CopilotCut { forkPrefix, undoResponse }
 private Promise!string resolveHistoryCut(SdkProcess server, string sessionId,
 	HistoryBoundary boundary, CopilotCut operation)
 {
-	import std.algorithm : startsWith;
-
 	if (boundary.kind == HistoryBoundaryKind.user || boundary.anchor.length == 0)
 		return resolve(boundary.anchor);
+	import std.algorithm : startsWith;
 	enforce(boundary.kind == HistoryBoundaryKind.agent_turn && boundary.anchor.startsWith("through:"),
 		"Invalid Copilot history boundary: " ~ boundary.anchor);
-	return readPersistedEvents(server, sessionId).then((SdkEvent[] events) {
-		Nullable!size_t rootUser;
-		foreach (index, event; events)
-		{
-			if (event.type != "user.message" && event.type != "assistant.turn_end")
-				continue;
-			if (!isCopilotRootEvent(event))
-				continue;
-			if (event.type == "user.message"
-				&& !isImportedCorrection(jsonParse!CpUserMsgData(event.data.toJson())))
-				rootUser = index;
-			if (event.type != "assistant.turn_end" || event.id != boundary.anchor["through:".length .. $])
-				continue;
-			if (operation == CopilotCut.forkPrefix)
-				return index + 1 == events.length ? null : events[index + 1].id;
-			enforce(!rootUser.isNull, "Copilot response has no originating user event: " ~ boundary.anchor);
-			return events[rootUser.get + 1].id;
-		}
-		throw new Exception("Copilot history boundary not found: " ~ boundary.anchor);
-	});
+	return readPersistedEvents(server, sessionId)
+		.then((SdkEvent[] events) => historyCutFromEvents(events, boundary, operation));
 }
 
-private Promise!string forkHistoryOn(SdkProcess server, string sessionId, HistoryBoundary boundary)
+private string historyCutFromEvents(SdkEvent[] events, HistoryBoundary boundary, CopilotCut operation)
+{
+	import std.algorithm : startsWith;
+	enforce(boundary.kind == HistoryBoundaryKind.agent_turn && boundary.anchor.startsWith("through:"),
+		"Invalid Copilot history boundary: " ~ boundary.anchor);
+	Nullable!size_t rootUser;
+	foreach (index, event; events)
+	{
+		if (event.type != "user.message" && event.type != "assistant.turn_end")
+			continue;
+		if (!isCopilotRootEvent(event))
+			continue;
+		if (event.type == "user.message"
+			&& !isImportedCorrection(jsonParse!CpUserMsgData(event.data.toJson())))
+			rootUser = index;
+		if (event.type != "assistant.turn_end" || event.id != boundary.anchor["through:".length .. $])
+			continue;
+		if (operation == CopilotCut.forkPrefix)
+			return index + 1 == events.length ? null : events[index + 1].id;
+		enforce(!rootUser.isNull, "Copilot response has no originating user event: " ~ boundary.anchor);
+		return events[rootUser.get + 1].id;
+	}
+	throw new Exception("Copilot history boundary not found: " ~ boundary.anchor);
+}
+
+private Promise!string forkHistoryOn(SdkProcess server, string sessionId, HistoryBoundary boundary,
+	bool delegate() subagentBusy = null)
 {
 	struct ForkRequest
 	{
@@ -214,6 +221,8 @@ private Promise!string forkHistoryOn(SdkProcess server, string sessionId, Histor
 	}
 	@JSONPartial static struct ForkResult { string sessionId; }
 	return resolveHistoryCut(server, sessionId, boundary, CopilotCut.forkPrefix).then((string cut) {
+		if (subagentBusy && subagentBusy())
+			throw new CopilotSubagentHistoryRefused;
 		return server.sendRequest("sessions.fork", toJson(ForkRequest(sessionId, cut)));
 	}).then((JsonRpcResponse response) {
 		if (response.isError)
@@ -268,13 +277,18 @@ class CopilotAgent : DriverServedHistoryAgent
 	@property string gitName() { return "GitHub Copilot"; }
 	@property string gitEmail() { return "noreply@github.com"; }
 	override @property AgentDriver driver() { return AgentDriver.copilot; }
-	override string imageInputRefusal(TaskResourceKind kind) pure { return null; }
+	override string imageInputRefusal(TaskResourceKind kind) pure
+	{
+		return kind == TaskResourceKind.copilot_subagent ? unsupportedImageInput : null;
+	}
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.copilot_subagent)
 			return TaskCapabilities(manage: true,
 				interrupt: state.ownerAlive && state.routeAttached && state.resourceRunning,
-				stop: state.ownerAlive && state.routeAttached && state.resourceAcceptsInput && !state.resourceRunning);
+				stop: state.ownerAlive && state.routeAttached && state.resourceAcceptsInput && !state.resourceRunning,
+				send: state.routeInputOpen && state.resourceAcceptsInput,
+				draft: state.routeInputOpen && state.resourceAcceptsInput);
 		assert(kind == TaskResourceKind.whole_session);
 		auto caps = wholeSessionCapabilities;
 		caps.mcp_status = state.ownerAlive;
@@ -1406,6 +1420,13 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 	return session;
 }
 
+package(cydo) final class CopilotSubagentHistoryRefused : Exception
+{
+	enum reason = "Copilot history cannot be changed while a subagent may be running";
+
+	this() { super(reason); }
+}
+
 package(cydo) enum copilotHistoryCompactionRefusal = "Copilot history cannot be changed during compaction";
 
 // ---------------------------------------------------------------------------
@@ -1441,6 +1462,13 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 	@property bool preservesPreUndoHistory() { return false; }
 
 	@property bool nativeHistoryIdle()
+	{
+		return nativeHistoryReady && !subagentHistoryBusy;
+	}
+
+	@property bool subagentHistoryBusy() const { return subagentRuns.mayBeRunning; }
+
+	private bool nativeHistoryReady()
 	{
 		return sessionReady_ && !inputClosed && nativeUndoScopeBound && !busy;
 	}
@@ -1513,25 +1541,58 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 	{
 		if (manualCompactionInProgress)
 			return reject!string(new Exception(copilotHistoryCompactionRefusal));
+		if (subagentHistoryBusy)
+			return reject!string(cast(Exception) new CopilotSubagentHistoryRefused);
 		assert(sourceId == sessionId);
-		return forkHistoryOn(server, sessionId, boundary);
+		return forkHistoryOn(server, sessionId, boundary, () => subagentHistoryBusy);
 	}
 
-	package(cydo) Promise!void truncateHistory(HistoryBoundary boundary)
+	package(cydo) Promise!void truncateHistory(HistoryBoundary boundary, void delegate() dispatched = null)
 	{
 		if (manualCompactionInProgress)
 			return reject!void(new Exception(copilotHistoryCompactionRefusal));
+		if (subagentHistoryBusy)
+			return reject!void(cast(Exception) new CopilotSubagentHistoryRefused);
 		struct TruncateRequest
 		{
 			string sessionId;
 			string eventId;
 		}
-		return resolveHistoryCut(server, sessionId, boundary, CopilotCut.undoResponse).then((string cut) {
+		Promise!void truncate(string cut, bool[string] retained = null)
+		{
+			if (subagentHistoryBusy)
+				throw new CopilotSubagentHistoryRefused;
+			if (dispatched)
+				dispatched();
 			return server.sendRequest("session.history.truncate",
 				toJson(TruncateRequest(sessionId, cut))).then((JsonRpcResponse response) {
 				if (response.isError)
 					throw new JsonRpcException(response.error.get);
+				foreach (id; scopes.pruneInvocations(retained))
+				{
+					subagents[id].close();
+					subagents.remove(id);
+				}
 			});
+		}
+		if (!subagents.length)
+			return resolveHistoryCut(server, sessionId, boundary, CopilotCut.undoResponse)
+				.then((string cut) => truncate(cut));
+
+		return readPersistedEvents(server, sessionId).then((SdkEvent[] events) {
+			const cut = boundary.kind == HistoryBoundaryKind.user || !boundary.anchor.length
+				? boundary.anchor : historyCutFromEvents(events, boundary, CopilotCut.undoResponse);
+			if (!cut.length)
+				return truncate(cut);
+			bool[string] retained;
+			foreach (event; events)
+			{
+				if (event.id == cut)
+					return truncate(cut, retained);
+				if (event.type == "subagent.started" && event.agentId.length)
+					retained[event.agentId] = true;
+			}
+			throw new Exception("Copilot history cut not found: " ~ cut);
 		});
 	}
 
@@ -1683,6 +1744,10 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 		this.systemKeyword_ = systemKeyword;
 		scopes = new CopilotAgentScopes;
 		subagentRuns = new CopilotSubagentRuns(sessionId, (string method, string params) => server.sendRequest(method, params));
+		subagentRuns.onHistoryBusyChanged = () {
+			if (nativeIdleChanged)
+				output_.afterHeld(nativeIdleChanged);
+		};
 		core = CopilotHistoryCore(scopes);
 		core.systemKeyword = systemKeyword;
 		core.model = model;
@@ -1690,7 +1755,7 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 			if (nativeStateDepth == 0)
 			{
 				const beforeBound = undoScopeBound(!output_.hasHeldOutput);
-				notifyNativeState(beforeBound, sessionReady_ && !inputClosed && beforeBound && !busy);
+				notifyNativeState(beforeBound, sessionReady_ && !inputClosed && beforeBound && !busy && !subagentHistoryBusy);
 			}
 		};
 	}
@@ -1928,6 +1993,8 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 
 	Promise!void compact(string instructions)
 	{
+		if (subagentHistoryBusy)
+			throw new CopilotSubagentHistoryRefused;
 		enforce(nativeHistoryIdle, "Copilot compact requires a live, idle session");
 		auto operation = manualCompaction = new ManualCompaction;
 		operation.acceptance = new Promise!void;
@@ -2133,8 +2200,9 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 	{
 		if (identity.resource.kind != TaskResourceKind.copilot_subagent || inputClosed)
 			return null;
-		auto child = identity.resource.id in subagents;
-		return child ? (*child).attach(() => inputClosed) : null;
+		const id = identity.resource.id;
+		auto child = id in subagents;
+		return child ? (*child).attach(() => inputClosed, text => subagentRuns.sendMessage(id, text)) : null;
 	}
 
 
@@ -2397,8 +2465,10 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 				resourceDiscovered(identity);
 			}
 		}
-		foreach (child; subagents)
-			child.feed(event);
+		const discardsSubmissions = event.type == "subagent.failed"
+			|| (event.type == "subagent.completed" && event.data.deserializeTo!CpSubagentCompletion().cancelled);
+		foreach (id, child; subagents)
+			child.feed(event, discardsSubmissions && id == event.agentId);
 		return rows;
 	}
 
@@ -10081,4 +10151,108 @@ unittest
 	assert(params["sessionId"].str == test.sessionId && params["trigger"].str == "manual");
 	assert("customInstructions" !in params, test.request.params.toJson());
 	test.reply(test.failure);
+}
+
+unittest // A listed running child blocks the idle owner's history mutation.
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", true);
+	test.reject();
+	drainNextTicksAndDueTimers();
+	assert(test.session.nativeHistoryIdle);
+	test.session.handleEvent(historyTestAgentEvent("child", "subagent.started", "start",
+		`{"toolCallId":"call","agentName":"explore"}`));
+	void list(string status)
+	{
+		auto response = test.success();
+		response.result = jsonParse!(typeof(response.result))(
+			`{"tasks":[{"type":"agent","id":"child","status":"` ~ status ~ `"}]}`);
+		test.connection.respond(test.connection.takeRequest("session.tasks.list"), response);
+		drainNextTicksAndDueTimers();
+	}
+	list("running");
+	assert(!test.session.nativeHistoryIdle);
+	auto boundary = HistoryBoundary("prompt", HistoryBoundaryKind.user);
+	string refusal, forked;
+	test.session.forkHistory("echo-order", boundary)
+		.then((string child) { forked = child; }, (Exception error) { refusal = error.msg; })
+		.ignoreResult();
+	drainNextTicksAndDueTimers();
+	assert(!forked.length && refusal == CopilotSubagentHistoryRefused.reason);
+	assert(!test.connection.sentMessages.length);
+	test.session.subagentRuns.refresh();
+	list("idle");
+	assert(test.session.nativeHistoryIdle);
+
+	bool accepted;
+	test.session.subagentRuns.sendMessage("child", "follow-up")
+		.then(() { accepted = true; }).ignoreResult();
+	auto send = test.connection.takeRequest("session.tasks.sendMessage");
+	assert(test.session.subagentHistoryBusy && !test.session.nativeHistoryIdle);
+	auto sent = test.success();
+	sent.result = jsonParse!(typeof(sent.result))(`{"sent":true}`);
+	test.connection.respond(send, sent);
+	drainNextTicksAndDueTimers();
+	assert(accepted && test.session.subagentHistoryBusy && !test.session.nativeHistoryIdle);
+	bool typedRefusal;
+	test.session.truncateHistory(boundary).except((Exception error) {
+		typedRefusal = cast(CopilotSubagentHistoryRefused) error !is null;
+	}).ignoreResult();
+	drainNextTicksAndDueTimers();
+	assert(typedRefusal);
+	list("idle");
+	assert(test.session.nativeHistoryIdle);
+
+	test.session.forkHistory("echo-order", boundary)
+		.then((string child) { forked = child; }).ignoreResult();
+	drainNextTicksAndDueTimers();
+	auto response = test.success();
+	response.result = jsonParse!(typeof(response.result))(`{"sessionId":"fork-child"}`);
+	test.connection.respond(test.connection.takeRequest("sessions.fork"), response);
+	drainNextTicksAndDueTimers();
+	assert(forked == "fork-child");
+}
+
+@("Live Copilot truncate removes subagent registrations beyond the retained prefix")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto test = new TestCopilotEchoOrder(false, "SYSTEM", true);
+	test.reject();
+	drainNextTicksAndDueTimers();
+	auto kept = historyTestAgentEvent("kept", "subagent.started", "kept-start",
+		`{"toolCallId":"kept-call"}`);
+	auto cut = historyTestEvent("user.message", "cut", `{"content":"prompt"}`);
+	auto removed = historyTestAgentEvent("removed", "subagent.started", "removed-start",
+		`{"toolCallId":"removed-call"}`);
+	test.session.handleEvent(kept);
+	test.session.handleEvent(removed);
+	auto response = test.success();
+	response.result = jsonParse!(typeof(response.result))(`{"tasks":[]}`);
+	test.connection.respond(test.connection.takeRequest("session.tasks.list"), response);
+	drainNextTicksAndDueTimers();
+	test.connection.respond(test.connection.takeRequest("session.tasks.list"), response);
+	drainNextTicksAndDueTimers();
+
+	bool truncated;
+	test.session.truncateHistory(HistoryBoundary(cut.id, HistoryBoundaryKind.user))
+		.then(() { truncated = true; }).ignoreResult();
+	drainNextTicksAndDueTimers();
+	historyTestPage(test.connection, [kept, cut, removed], null, null, "ok", "echo-order");
+	auto request = test.connection.takeRequest("session.history.truncate");
+	assert(request.params["eventId"].deserializeTo!string == cut.id);
+	test.connection.respond(request, test.success());
+	drainNextTicksAndDueTimers();
+	assert(truncated && test.session.knowsSubagent("kept") && !test.session.knowsSubagent("removed"));
+
+	bool missing;
+	auto profile = NativeHistoryProfile(AgentDriver.copilot, "/profile");
+	(new CopilotAgent).loadHistory("echo-order", profile, () => cast(AgentSession) test.session,
+		delegate const(bool[string])() => null, null, HistoryTarget(TaskResourceKind.copilot_subagent, "removed"))
+		.then((DriverHistory history) { missing = history.missingResource; }).ignoreResult();
+	drainNextTicksAndDueTimers();
+	historyTestPage(test.connection, [kept], null, null, "ok", "echo-order");
+	assert(missing);
 }

@@ -58,7 +58,7 @@ version (unittest) import cydo.workflow.history.native_history : prepareHistoryI
 import cydo.agent.contract : HistoryAccess, LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.pi.session : PiSession;
-import cydo.agent.drivers.copilot : CopilotSession, copilotHistoryCompactionRefusal;
+import cydo.agent.drivers.copilot : CopilotSession, CopilotSubagentHistoryRefused, copilotHistoryCompactionRefusal;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : failureNote, ConditionWaitSpec, NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, statusFilePromptVar, worktreePathForTaskDir;
 import cydo.agent.contract : InterruptedToolCallRepair, ResourceDiscovery, ShutdownToolResultRepair, TaskResource;
@@ -1400,9 +1400,13 @@ class TaskSessionRunner
 		if (session !is null && sessionForTask(tid) is session &&
 			host_.broadcastHistoryOperations !is null && !host_.shuttingDown())
 		{
-			if (cast(NativeHistoryMutationSession) session !is null && !admitTask(*requireTask(tid, "History operations require a mapped task")).decide(TaskAction.fork).admitted)
+			const copilot = cast(CopilotSession) session !is null;
+			if (copilot || (cast(NativeHistoryMutationSession) session !is null
+				&& !admitTask(*requireTask(tid, "History operations require a mapped task")).decide(TaskAction.fork).admitted))
 				host_.publishTaskSnapshot(tid);
 			host_.broadcastHistoryOperations(tid);
+			if (copilot)
+				publishCopilotChildInput(tid);
 		}
 	}
 
@@ -1599,6 +1603,8 @@ class TaskSessionRunner
 		auto mappedSession = binding is null ? null : cast(AgentSession) binding.session;
 		const alive = mappedSession !is null && mappedSession.alive;
 		auto route = task.resource.isVirtual ? resourceSessionForTask(task) : null;
+		const childDeliveryBlocked = task.resource.kind == TaskResourceKind.copilot_subagent
+			&& copilotOwnerBlocksChildDelivery(*launchTask, mappedSession);
 		auto base = taskCapabilities(task, agent, alive, route !is null,
 			route !is null && routeInputOpen(launchTask.tid, task.tid, route));
 		if (!task.resource.isVirtual && selected.name.state == TaskAgentState.unallocatedPool && task.status != TaskStatus.importable)
@@ -1607,7 +1613,8 @@ class TaskSessionRunner
 
 		auto copilot = cast(CopilotSession) mappedSession;
 		const compacting = copilot !is null && copilot.manualCompactionInProgress;
-		if (compacting)
+		const subagentHistoryBusy = !task.resource.isVirtual && copilot !is null && copilot.subagentHistoryBusy;
+		if (compacting || subagentHistoryBusy)
 		{
 			base.fork = false;
 			base.undo = false;
@@ -1663,6 +1670,12 @@ class TaskSessionRunner
 
 			if (task.status == TaskStatus.importable && action != TaskAction.promote)
 				return refuse(TaskRefusal.Kind.importable, "Import this session before using task commands");
+
+			if (childDeliveryBlocked && action == TaskAction.send)
+				return refuse(TaskRefusal.Kind.destination, "Wait for the owner history operation before sending a message");
+
+			if (subagentHistoryBusy && (action == TaskAction.undo || action == TaskAction.fork))
+				return refuse(TaskRefusal.Kind.destination, CopilotSubagentHistoryRefused.reason);
 
 			if (compacting && (action == TaskAction.undo || action == TaskAction.fork))
 				return refuse(TaskRefusal.Kind.destination, copilotHistoryCompactionRefusal);
@@ -2023,13 +2036,33 @@ class TaskSessionRunner
 		return routes is null ? null : (*routes).get(task.tid, null);
 	}
 
+	private bool copilotOwnerBlocksChildDelivery(const ref TaskData owner, AgentSession ownerSession)
+	{
+		auto copilot = cast(CopilotSession) ownerSession;
+		return owner.historyOperations > 0 || owner.nativeUndoBlocksDelivery
+			|| (copilot !is null && copilot.manualCompactionInProgress);
+	}
+
+	private void publishCopilotChildInput(int owner)
+	{
+		foreach (tid; host_.resourceTids(owner))
+		{
+			auto task = requireTask(tid, "Indexed resource requires a task");
+			if (task.resource.kind == TaskResourceKind.copilot_subagent)
+				host_.publishTaskSnapshot(tid);
+		}
+	}
+
 	private bool routeInputOpen(int owner, int tid, const AgentSession route)
 	{
 		auto session = sessionForTask(owner);
 		auto task = requireTask(owner, "Resource route requires an owner");
 		auto routes = owner in resourceSessions_;
+		auto child = requireTask(tid, "Resource route requires a child task");
 		return session !is null && session.alive && !session.inputClosed
 			&& !task.ending && !task.turns.endRequested
+			&& (child.resource.kind != TaskResourceKind.copilot_subagent
+				|| !copilotOwnerBlocksChildDelivery(*task, session))
 			&& routes !is null && (*routes).get(tid, null) is route
 			&& !(*routes)[tid].inputClosed;
 	}
@@ -2863,6 +2896,8 @@ public:
 			host_.publishTaskSnapshot(changedTid);
 			if (changedTid != owner)
 				pauseAvailabilityChanged(owner);
+			else if (cast(CopilotSession) sessionForTask(owner) !is null)
+				publishCopilotChildInput(owner);
 		}
 		task.acquireHistoryOperation(&onChanged);
 

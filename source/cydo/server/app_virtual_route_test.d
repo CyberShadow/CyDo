@@ -479,6 +479,79 @@ unittest
 	assert(f.returns.length == 0);
 }
 
+@("A Copilot child keeps its draft while an owner Fork awaits history")
+unittest
+{
+	import cydo.agent.contract : TaskHistoryResolution;
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.protocol : ErrorMessage;
+	import cydo.workflow.tasks.mutations : TaskMutationServiceHost, makeTestTaskMutationService;
+
+	auto scratch = TestDir("vr");
+	auto f = new VirtualRouteHistoryFixture(scratch.path);
+	scope (exit) f.close();
+	f.loadForSend();
+	auto app = f.base.app;
+	auto owner = f.base.tid;
+	auto runner = app.taskSessionRunner;
+	auto agent = cast(RouteTestAgent) app.runtimeState.testAgentsByName["test"];
+	auto access = HistoryAccess.driverServed(agent,
+		NativeHistoryProfile(agent.driver, scratch.path), "owner");
+
+	auto resolveChild = f.pipeline.host_.resolveTaskHistory;
+	f.pipeline.host_.resolveTaskHistory = (int tid) =>
+		tid == owner ? TaskHistoryResolution.access(access) : resolveChild(tid);
+	Promise!DriverHistory read;
+	auto loadChild = f.pipeline.host_.loadDriverHistory;
+	f.pipeline.host_.loadDriverHistory = (int tid, HistoryAccess source) {
+		if (tid != owner)
+			return loadChild(tid, source);
+		assert(source.sessionId == "owner" && source.target.isSession && read is null);
+		return read = new Promise!DriverHistory;
+	};
+	auto mutations = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: &app.lookupTask,
+		resolveTaskHistory: f.pipeline.host_.resolveTaskHistory,
+		beginHistoryOperation: &runner.beginHistoryOperation,
+		whenHistoryLoaded: &f.pipeline.whenHistoryLoaded,
+	));
+	app.handleWsMessage(f.base.socket.client, toJson(WsMessage(
+		type: "set_draft", tid: f.task.tid, base_rev: Nullable!long(f.task.draftRev),
+		content: JSONFragment(toJson(f.prompt)))));
+	assert(f.task.draft == f.prompt);
+	const revision = f.task.draftRev;
+
+	// Use a stale anchor so the real Fork handler exits after reading history.
+	app.tasks[owner].history.reset(Watermark.driverServed());
+	mutations.handleForkTaskMsg((Data reply) => app.clientHub.sendTo(f.base.socket.client, reply),
+		WsMessage(type: "fork_task", tid: owner, anchor: "stale-anchor"));
+	drainNextTicks();
+	assert(read !is null && f.publications("error").length == 0);
+
+	f.submit();
+	auto writes = f.publications("task_write_result");
+	assert(writes.length == 1);
+	auto refusal = jsonParse!TaskWriteResultMessage(writes[0]);
+	assert(refusal.tid == f.task.tid && refusal.correlation_id == f.nonce);
+	assert(refusal.error == "Wait for the owner history operation before sending a message");
+	assert(f.task.draft == f.prompt && f.task.draftRev == revision);
+	assert(f.route.sendCalls == 0);
+
+	read.fulfill(DriverHistory.init);
+	drainNextTicks();
+	auto errors = f.publications("error");
+	assert(errors.length == 1);
+	assert(jsonParse!ErrorMessage(errors[0]).message ==
+		"Fork failed: message UUID not found in task history");
+
+	f.submit();
+	assert(f.route.sendCalls == 1);
+	f.route.acceptAndEcho(0);
+	assert(f.historyFrames.length == 2);
+	f.assertReceipt(f.historyFrames[0], 0);
+	f.assertEcho(f.historyFrames[1], 1, 0);
+}
+
 @("A route echo excludes its durable turn after a reset between report and delivery")
 unittest
 {

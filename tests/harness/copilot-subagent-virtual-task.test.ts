@@ -19,8 +19,8 @@ async function subagentTask(client: HarnessClient, parentTid: number) {
       [...client.tasks.values()].filter(
         (task) =>
           task.parentTid === parentTid &&
-          task.resourceKind === "copilot_subagent"
-      )
+          task.resourceKind === "copilot_subagent",
+      ),
   );
   assert.ok(child.tid);
   return child.tid;
@@ -29,14 +29,14 @@ async function subagentTask(client: HarnessClient, parentTid: number) {
 async function responseGate(name: string, method: "GET" | "POST") {
   const response = await fetch(
     new URL(`/response-gate/${name}`, process.env.HTTPS_PROXY!),
-    { method, signal: AbortSignal.timeout(30_000) }
+    { method, signal: AbortSignal.timeout(30_000) },
   );
   assert.equal(response.status, 204);
 }
 
 function expectPrompt(client: HarnessClient, tid: number, prompt: string) {
   return expect(
-    taskView(client, tid).locator(".user-message", { hasText: prompt })
+    taskView(client, tid).locator(".user-message", { hasText: prompt }),
   ).toBeVisible();
 }
 
@@ -88,7 +88,7 @@ workspaces:
       child = await subagentTask(client, owner);
       await client.waitFor(
         "sync child is running",
-        () => client.tasks.get(child)?.isProcessing
+        () => client.tasks.get(child)?.isProcessing,
       );
       await expectPrompt(client, child, prompt);
     } finally {
@@ -100,7 +100,7 @@ workspaces:
     await client.waitForTurnIdle(owner);
     const ownerView = taskView(client, owner);
     await expect(
-      ownerView.locator(".user-message", { hasText: ownerPrompt })
+      ownerView.locator(".user-message", { hasText: ownerPrompt }),
     ).toHaveCount(1);
     const nested = ownerView.locator(".tool-call .sub-agent-messages");
     await expect(ownerView.locator(".user-message")).toHaveCount(1);
@@ -154,7 +154,7 @@ workspaces:
     assert.equal(await subagentTask(client, owner), child);
     await expectPrompt(client, child, prompt);
     await expectReply(client, child, reply);
-  }
+  },
 );
 
 async function expectSendRefused(client: HarnessClient, tid: number) {
@@ -177,16 +177,15 @@ async function expectSendRefused(client: HarnessClient, tid: number) {
         "type" in frame &&
         frame.type === "task_write_result" &&
         frame.tid === tid &&
-        frame.correlation_id === correlation_id
-    )
+        frame.correlation_id === correlation_id,
+    ),
   );
   assert.ok("type" in result && result.type === "task_write_result");
   assert.equal(result.error, "This task does not support seal_draft");
 }
 
-// Running Copilot subagents can be cancelled from their virtual tasks.
 for (const mode of ["sync", "background"]) {
-  // Copilot exposes the same interrupt for both native execution modes.
+  // Both native Copilot execution modes can accept a steer before Interrupt.
   harnessTest(
     `interrupts a running ${mode} subagent`,
     copilotOnly,
@@ -195,21 +194,47 @@ for (const mode of ["sync", "background"]) {
       const owner = await client.createTask(
         agentType,
         `copilot subagent ${mode} explore: reply with "held-child" copilot-response-gate=${gate}`,
-        "blank"
+        "blank",
       );
       await responseGate(gate, "GET");
       try {
         const child = await subagentTask(client, owner);
-        await client.waitFor("running child is interruptible", () => {
+        await client.waitFor("running child accepts input and Interrupt", () => {
           const task = client.tasks.get(child);
-          return task?.isProcessing && task.capabilities?.interrupt;
+          return (
+            task?.isProcessing &&
+            task.capabilities?.send &&
+            task.capabilities.interrupt
+          );
         });
+        const prompt = 'reply with "queued-before-interrupt"';
+        const view = taskView(client, child);
+        const pending = view.locator(".user-message.pending", {
+          hasText: prompt,
+        });
+        const promptRows = view.locator(".user-message", { hasText: prompt });
+        const cursor = client.frames.length;
+        const correlation = client.sendMessage(child, prompt);
+        await client.waitFor("native steer accepted", () =>
+          client.frames
+            .slice(cursor)
+            .some(
+              (frame) =>
+                "type" in frame &&
+                frame.type === "draft_updated" &&
+                frame.tid === child &&
+                frame.op === "sent",
+            ),
+        );
+        await expect(pending).toHaveCount(1);
+        assert.deepEqual(childEchoes(client, child, prompt), []);
+
         client.interrupt(child);
         await client.waitForTurnIdle(
           child,
           (task) =>
             task.capabilities?.interrupt === false &&
-            task.capabilities.send === false
+            task.capabilities.send === false,
         );
         await client.waitFor("interrupted subagent result", () =>
           client.frames.some(
@@ -220,7 +245,23 @@ for (const mode of ["sync", "background"]) {
               frame.event.end_reason === "interrupted",
           ),
         );
+        await expectReply(client, owner, "spawn child done");
+        await client.waitForTurnIdle(owner, (task) => task.alive);
+
+        const outcomes = client.frames.slice(cursor).flatMap((frame) =>
+          "event" in frame &&
+          frame.tid === child &&
+          frame.event.type === "user_message/consumed" &&
+          frame.event.correlation_id === correlation
+            ? [frame.event.consumed_as]
+            : [],
+        );
+        assert.deepEqual(outcomes, ["cancelled"], "accepted steer settlement");
+        await expect(promptRows).toHaveCount(0);
+
         const history = await client.reloadHistory(child);
+        await expect(promptRows).toHaveCount(0);
+        assert.equal(client.tasks.get(owner)?.alive, true);
         const result = history.messages
           .filter((row) => row.type === "result")
           .at(-1);
@@ -228,9 +269,7 @@ for (const mode of ["sync", "background"]) {
       } finally {
         await responseGate(gate, "POST");
       }
-      await expectReply(client, owner, "spawn child done");
-      await client.waitForTurnIdle(owner, (task) => task.alive);
-    }
+    },
   );
 }
 
@@ -242,7 +281,7 @@ harnessTest(
     const owner = await client.createTask(
       agentType,
       'copilot subagent background explore: reply with "idle-child-ok"',
-      "blank"
+      "blank",
     );
     const child = await subagentTask(client, owner);
     await expectReply(client, child, "idle-child-ok");
@@ -250,19 +289,464 @@ harnessTest(
       child,
       (task) =>
         task.capabilities?.stop === true &&
-        task.capabilities.interrupt === false
+        task.capabilities.interrupt === false,
     );
     await expect(
-      taskView(client, child).locator(".btn-banner-end")
+      taskView(client, child).locator(".btn-banner-end"),
     ).toBeVisible();
     client.closeStdin(child);
     await client.waitForTurnIdle(
       child,
       (task) =>
-        task.capabilities?.stop === false && task.capabilities.send === false
+        task.capabilities?.stop === false && task.capabilities.send === false,
     );
     await expectSendRefused(client, child);
     await expectReply(client, owner, "spawn child done");
     await client.waitForTurnIdle(owner, (task) => task.alive);
-  }
+  },
+);
+
+function waitForChildInput(client: HarnessClient, tid: number) {
+  return client.waitForTurnIdle(
+    tid,
+    (task) => task.capabilities?.send === true,
+  );
+}
+
+function childEchoes(client: HarnessClient, tid: number, prompt: string) {
+  return client.frames.flatMap((frame) =>
+    "event" in frame &&
+    frame.tid === tid &&
+    frame.event.type === "item/started" &&
+    frame.event.item_type === "user_message" &&
+    (frame.event.text === prompt ||
+      frame.event.content?.some(
+        (block) => block.type === "text" && block.text === prompt,
+      ))
+      ? [frame.event]
+      : [],
+  );
+}
+
+async function expectChildEcho(
+  client: HarnessClient,
+  tid: number,
+  prompt: string,
+  correlation: string,
+) {
+  const echo = await client.waitForOne("child prompt echo", () =>
+    childEchoes(client, tid, prompt),
+  );
+  assert.equal(echo.correlation_id, correlation);
+}
+
+async function expectOwnerNotification(
+  client: HarnessClient,
+  owner: number,
+  cursor: number,
+) {
+  await client.waitFor("owner completes its notification turn", () => {
+    const events = client.frames
+      .slice(cursor)
+      .flatMap((frame) =>
+        "event" in frame && frame.tid === owner ? [frame.event] : [],
+      );
+    const notification = events.findIndex(
+      (event) =>
+        event.type === "item/started" &&
+        event.item_type === "user_message" &&
+        event.is_meta &&
+        event.content?.some(
+          (block) =>
+            block.type === "text" &&
+            block.text?.includes("has finished processing and is now idle"),
+        ),
+    );
+    return (
+      notification >= 0 &&
+      events
+        .slice(notification + 1)
+        .some((event) => event.type === "turn/result" && !event.is_error)
+    );
+  });
+  await client.waitForTurnIdle(owner, (task) => task.alive);
+}
+
+// Copilot wakes the owner with a notification after a background child follow-up.
+harnessTest(
+  "sends a follow-up to an idle background subagent",
+  copilotOnly,
+  async ({ client, agentType }) => {
+    const gate = "subagent-background-followup";
+    const owner = await client.createTask(
+      agentType,
+      `copilot subagent background explore: reply with "background-child-ok" copilot-response-gate=${gate}`,
+      "blank",
+    );
+    await responseGate(gate, "GET");
+    try {
+      await expectReply(client, owner, "spawn child done");
+    } finally {
+      await responseGate(gate, "POST");
+    }
+    const child = await subagentTask(client, owner);
+    await expectReply(client, child, "background-child-ok");
+    await waitForChildInput(client, child);
+    await client.waitForTurnIdle(owner);
+
+    const prompt = 'reply with "followup-ok"';
+    const cursor = client.frames.length;
+    const correlation = client.sendMessage(child, prompt);
+    await expectChildEcho(client, child, prompt, correlation);
+    await expectReply(client, child, "followup-ok");
+    await expectOwnerNotification(client, owner, cursor);
+  },
+);
+
+// Copilot accepts a running subagent steer and echoes it at the next boundary.
+harnessTest(
+  "steers a running subagent at its next turn boundary",
+  copilotOnly,
+  async ({ client, agentType }) => {
+    const gate = "subagent-steer";
+    const initialPrompt = `reply with "before-steer" copilot-response-gate=${gate}`;
+    const owner = await client.createTask(
+      agentType,
+      `copilot subagent sync explore: ${initialPrompt}`,
+      "blank",
+    );
+    const prompt = 'reply with "after-steer"';
+    await responseGate(gate, "GET");
+    let child: number;
+    let correlation: string;
+    try {
+      child = await subagentTask(client, owner);
+      await client.waitFor("running child accepts input", () => {
+        const task = client.tasks.get(child);
+        return task?.isProcessing && task.capabilities?.send;
+      });
+      const cursor = client.frames.length;
+      correlation = client.sendMessage(child, prompt);
+      await client.waitFor("native steer accepted", () =>
+        client.frames
+          .slice(cursor)
+          .some(
+            (frame) =>
+              "type" in frame &&
+              frame.type === "draft_updated" &&
+              frame.tid === child &&
+              frame.op === "sent",
+          ),
+      );
+      assert.deepEqual(childEchoes(client, child, prompt), []);
+    } finally {
+      await responseGate(gate, "POST");
+    }
+    await expectChildEcho(client, child, prompt, correlation);
+    await expectPrompt(client, child, initialPrompt);
+    await expectReply(client, child, "before-steer");
+    await expectPrompt(client, child, prompt);
+    await expectReply(client, child, "after-steer");
+  },
+);
+
+// Copilot can send to a completed sync subagent while its owner process lives.
+harnessTest(
+  "sends to a completed sync subagent",
+  copilotOnly,
+  async ({ client, agentType }) => {
+    const owner = await client.createTask(
+      agentType,
+      'copilot subagent sync explore: reply with "sync-initial-ok"',
+      "blank",
+    );
+    const child = await subagentTask(client, owner);
+    await expectReply(client, child, "sync-initial-ok");
+    await expectReply(client, owner, "spawn child done");
+    await waitForChildInput(client, child);
+
+    const prompt = 'reply with "sync-followup-ok"';
+    const correlation = client.sendMessage(child, prompt);
+    await expectChildEcho(client, child, prompt, correlation);
+    await expectReply(client, child, "sync-followup-ok");
+  },
+);
+
+// A resumed Copilot owner has no live routes for its previous process's children.
+harnessTest(
+  "refuses subagent input after the owner resumes",
+  copilotOnly,
+  async ({ client, agentType }) => {
+    const owner = await client.createTask(
+      agentType,
+      'copilot subagent sync explore: reply with "before-owner-restart"',
+      "blank",
+    );
+    const child = await subagentTask(client, owner);
+    await expectReply(client, child, "before-owner-restart");
+    await expectReply(client, owner, "spawn child done");
+    await waitForChildInput(client, child);
+    await client.waitForTurnIdle(owner);
+    await endTask(client, owner);
+    await client.waitForTurnIdle(owner, (task) => !task.alive);
+
+    client.sendMessage(owner, 'reply with "resumed-owner-ok"');
+    await expectReply(client, owner, "resumed-owner-ok");
+    await client.waitForTurnIdle(owner, (task) => task.alive);
+    const history = await client.reloadHistory(child);
+    assert.equal(history.capabilities?.send, false);
+    await expectReply(client, child, "before-owner-restart");
+    await expectSendRefused(client, child);
+  },
+);
+
+// Copilot's general-purpose agent can spawn a native child of its own.
+harnessTest(
+  "nests a grandchild beneath its native parent",
+  copilotOnly,
+  async ({ client, agentType }) => {
+    const prompt = 'reply with "grandchild-ok"';
+    const childPrompt = `copilot subagent sync explore: ${prompt}`;
+    const owner = await client.createTask(
+      agentType,
+      `copilot subagent sync general-purpose: ${childPrompt}`,
+      "blank",
+    );
+    const child = await subagentTask(client, owner);
+    const grandchild = await subagentTask(client, child);
+    await expectPrompt(client, child, childPrompt);
+    await expectPrompt(client, grandchild, prompt);
+    await expectReply(client, grandchild, "grandchild-ok");
+    await expectReply(client, owner, "spawn child done");
+    await client.waitForTurnIdle(owner);
+    // Copilot 1.0.123 lists the idle grandchild in the owner's tasks.list.
+    await waitForChildInput(client, grandchild);
+    assert.equal(await subagentTask(client, owner), child);
+  },
+);
+
+async function ownerUndoPreview(
+  client: HarnessClient,
+  owner: number,
+  prompt: string,
+) {
+  const history = await client.reloadHistory(owner);
+  const row = [...history.replacementEvents.values()].find(
+    (event) =>
+      event.type === "item/started" &&
+      event.history_boundary?.kind === "user" &&
+      event.content?.some((block) => block.text === prompt),
+  );
+  assert.ok(row?.type === "item/started" && row.history_boundary);
+  const anchor = row.history_boundary.anchor;
+  const previewId = crypto.randomUUID();
+  client.undoTask(owner, anchor, true, false, false, undefined, previewId);
+  const preview = await client.waitFor("owner Undo scope", () =>
+    client.frames.find(
+      (frame) =>
+        "type" in frame &&
+        frame.type === "undo_preview" &&
+        frame.correlation_id === previewId,
+    ),
+  );
+  assert.ok(
+    "type" in preview && preview.type === "undo_preview" && preview.scope,
+  );
+  return { anchor, scope: preview.scope };
+}
+
+// Copilot truncates subagent history when the owner undoes a turn.
+harnessTest(
+  "reloads surviving and removed child histories after owner Undo",
+  copilotOnly,
+  async ({ client, agentType }) => {
+    const initialPrompt = 'reply with "kept-child-initial"';
+    const owner = await client.createTask(
+      agentType,
+      `copilot subagent sync explore: ${initialPrompt}`,
+      "blank",
+    );
+    const kept = await subagentTask(client, owner);
+    await expectReply(client, kept, "kept-child-initial");
+    await waitForChildInput(client, kept);
+    await client.waitForTurnIdle(owner);
+
+    const second = 'copilot subagent sync explore: reply with "removed-child"';
+    client.sendMessage(owner, second);
+    const removed = await client.waitFor(
+      "second child identity",
+      () =>
+        [...client.tasks.values()].find(
+          (task) =>
+            task.parentTid === owner &&
+            task.resourceKind === "copilot_subagent" &&
+            task.tid !== kept,
+        )?.tid,
+    );
+    assert.ok(removed !== null);
+    await expectReply(client, removed, "removed-child");
+    await waitForChildInput(client, removed);
+    await client.waitForTurnIdle(owner);
+
+    const followup = 'reply with "kept-child-cut"';
+    const correlation = client.sendMessage(kept, followup);
+    await expectChildEcho(client, kept, followup, correlation);
+    await expectReply(client, kept, "kept-child-cut");
+    await waitForChildInput(client, kept);
+    await client.waitForTurnIdle(
+      owner,
+      (task) => task.historyOperations?.compact?.ready === true,
+    );
+
+    const { anchor, scope } = await ownerUndoPreview(client, owner, second);
+    const cursor = client.frames.length;
+    client.undoTask(
+      owner,
+      anchor,
+      false,
+      true,
+      false,
+      scope,
+      crypto.randomUUID(),
+    );
+    await client.waitFor("owner Undo reload", () =>
+      client.frames
+        .slice(cursor)
+        .some(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "task_reload" &&
+            frame.tid === owner,
+        ),
+    );
+    assert.equal(client.tasks.get(owner)?.alive, true);
+
+    assert.equal((await client.reloadHistory(removed)).resourceMissing, true);
+    await expect(
+      assistantText(taskView(client, removed), "removed-child"),
+    ).toHaveCount(0);
+    assert.equal((await client.reloadHistory(kept)).resourceMissing, false);
+    await expectPrompt(client, kept, initialPrompt);
+    await expectReply(client, kept, "kept-child-initial");
+    const keptView = taskView(client, kept);
+    await expect(
+      keptView.locator(".user-message", { hasText: followup }),
+    ).toHaveCount(0);
+    await expect(assistantText(keptView, "kept-child-cut")).toHaveCount(0);
+  },
+);
+
+// A Copilot follow-up can run while the owner is idle and has an Undo scope.
+harnessTest(
+  "refuses owner Undo while a subagent runs",
+  copilotOnly,
+  async ({ client, agentType }) => {
+    const owner = await client.createTask(
+      agentType,
+      'copilot subagent sync explore: reply with "history-guard-ready"',
+      "blank",
+    );
+    const child = await subagentTask(client, owner);
+    await expectReply(client, child, "history-guard-ready");
+    await expectReply(client, owner, "spawn child done");
+    await waitForChildInput(client, child);
+    await client.waitForTurnIdle(owner);
+    const prompt = 'reply with "root-mutation-anchor"';
+    client.sendMessage(owner, prompt);
+    await expectReply(client, owner, "root-mutation-anchor");
+    await client.waitForTurnIdle(
+      owner,
+      (task) => task.historyOperations?.compact?.ready === true,
+    );
+    const { anchor, scope } = await ownerUndoPreview(client, owner, prompt);
+
+    const gate = "subagent-history-guard";
+    client.sendMessage(
+      child,
+      `reply with "guarded-followup" copilot-response-gate=${gate}`,
+    );
+    try {
+      await responseGate(gate, "GET");
+      await client.waitFor(
+        "running child disables owner history operations",
+        () =>
+          client.tasks.get(child)?.capabilities?.interrupt &&
+          client.tasks.get(owner)?.historyOperations?.compact?.ready !== true,
+      );
+      const reason =
+        "Copilot history cannot be changed while a subagent may be running";
+      const dryRunRefused = client.expectServerError(
+        owner,
+        reason,
+        "undo_preview",
+      );
+      client.undoTask(
+        owner,
+        anchor,
+        true,
+        false,
+        false,
+        undefined,
+        crypto.randomUUID(),
+      );
+      await dryRunRefused;
+      const confirmRefused = client.expectServerError(owner, reason, "undo");
+      client.undoTask(
+        owner,
+        anchor,
+        false,
+        true,
+        false,
+        scope,
+        crypto.randomUUID(),
+      );
+      await confirmRefused;
+      assert.equal(client.tasks.get(owner)?.alive, true);
+      assert.equal(client.tasks.get(child)?.isProcessing, true);
+      assert.equal(client.childTids(owner, "undo-backup").length, 0);
+    } finally {
+      await responseGate(gate, "POST");
+    }
+    await expectReply(client, child, "guarded-followup");
+    await client.waitForTurnIdle(
+      owner,
+      (task) => task.historyOperations?.compact?.ready === true,
+    );
+    await client.waitFor("owner Fork and Undo capabilities return", () => {
+      const capabilities = client.tasks.get(owner)?.capabilities;
+      return capabilities?.fork && capabilities.undo;
+    });
+    await expectReply(client, owner, "root-mutation-anchor");
+  },
+);
+
+// A Copilot background spawn updates the native task card after settlement.
+harnessTest(
+  "clears the background clock live and after owner reload",
+  copilotOnly,
+  async ({ client, agentType }) => {
+    const gate = "subagent-background-clock";
+    const owner = await client.createTask(
+      agentType,
+      `copilot subagent background explore: reply with "background-clock-child" copilot-response-gate=${gate}`,
+      "blank",
+    );
+    const running = taskView(client, owner).locator(
+      '[title="Running in background"]',
+    );
+    try {
+      await responseGate(gate, "GET");
+      await expect(running).toBeVisible();
+    } finally {
+      await responseGate(gate, "POST");
+    }
+    const child = await subagentTask(client, owner);
+    await expectReply(client, child, "background-clock-child");
+    await expect(running).toHaveCount(0);
+    await client.waitForTurnIdle(owner);
+    await endTask(client, owner);
+    await client.waitForTurnIdle(owner, (task) => !task.alive);
+    await client.reloadHistory(owner);
+    await expect(running).toHaveCount(0);
+  },
 );

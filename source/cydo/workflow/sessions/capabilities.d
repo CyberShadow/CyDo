@@ -190,7 +190,9 @@ unittest
 		assert(taskCapabilities(task, copilot, ownerAlive, routeAttached, routeInputOpen)
 			== TaskCapabilities(manage: true,
 				interrupt: ownerAlive && routeAttached && running,
-				stop: ownerAlive && routeAttached && acceptsInput && !running));
+				stop: ownerAlive && routeAttached && acceptsInput && !running,
+				send: routeInputOpen && acceptsInput,
+				draft: routeInputOpen && acceptsInput));
 	}
 }
 

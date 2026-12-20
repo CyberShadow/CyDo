@@ -3202,7 +3202,7 @@ class App
 		tasks[tid].clearSubmissionCorrelationState();
 		clientHub.unsubscribeAll(tid);
 		clientHub.broadcastTaskReload(tid, reason, undoAnchor, awaitingReply);
-		taskResources.invalidatePreUndoViews(tid);
+		taskResources.invalidateOwnerHistoryViews(tid, reason == TaskReloadReason.undo && undoAnchor.length != 0);
 	}
 
 	package(cydo.server) string makeTaskDiagnosticEventJson(string subject, string body)

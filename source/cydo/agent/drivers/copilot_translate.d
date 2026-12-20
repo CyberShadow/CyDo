@@ -31,12 +31,14 @@ package(cydo.agent):
 }
 
 @JSONPartial struct CpModelChange { string newModel; }
+@JSONPartial struct CpSubagentCompletion { bool cancelled; }
 
 @JSONPartial struct CpUserMsgData
 {
 	string content;
 	@JSONOptional string messageId;
 	@JSONOptional CopilotAttachment[] attachments;
+	string delivery;
 }
 
 @JSONPartial struct CpDelta
@@ -140,6 +142,18 @@ final class CopilotAgentScopes
 	}
 
 	const(Invocation)* invocation(string agent) const { return agent in invocations; }
+
+	string[] pruneInvocations(const bool[string] retained)
+	{
+		string[] removed;
+		foreach (agent; invocations.keys)
+			if (agent !in retained)
+			{
+				invocations.remove(agent);
+				removed ~= agent;
+			}
+		return removed;
+	}
 
 	ResourceDiscovery resource(string agent) const
 	{
@@ -293,8 +307,7 @@ struct CopilotHistoryCore
 			case "subagent.completed":
 				if (projectionAgent.length && own)
 				{
-					@JSONPartial static struct Completion { bool cancelled; }
-					aborted = aborted || event.data.deserializeTo!Completion().cancelled;
+					aborted = aborted || event.data.deserializeTo!CpSubagentCompletion().cancelled;
 					return endOpenRun(source);
 				}
 				return null;
@@ -338,7 +351,8 @@ struct CopilotHistoryCore
 		{
 			const message = jsonParse!CpUserMsgData(event.data.toJson());
 			auto user = ItemStartedEvent(item_id: "cp-user-" ~ event.id, item_type: "user_message",
-				content: [ContentBlock("text", message.content)], uuid: event.id);
+				content: [ContentBlock("text", message.content)], uuid: event.id,
+				is_steering: projectionAgent.length && message.delivery == "queued");
 			foreach (ref attachment; message.attachments)
 				if (attachment.type == "blob" && attachment.mimeType.startsWith("image/"))
 					user.content ~= ContentBlock(type: "image", data: attachment.data, media_type: attachment.mimeType);

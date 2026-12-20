@@ -1379,6 +1379,7 @@ struct ItemPermissionEvent
 }
 
 @WireSemantics("Updates the disposition of a user message previously shown as pending.")
+@WireSemantics("A durable Copilot child cancellation or failure cancels its accepted submissions that never echoed.")
 struct UserMessageConsumedEvent
 {
 	string type = "user_message/consumed";
@@ -1768,6 +1769,7 @@ enum WsRequestType : string
 	@WireSemantics("Uses tool_use_id to target a blocked correlated CyDo call or a native foreground tool call. A matching live CyDo call takes precedence.")
 	background_tool_call = "background_tool_call",
 	@WireSemantics("For Codex, Compact leaves any task-mode reminder pending for steering into the next turn started by another submission.")
+	@WireSemantics("A Copilot owner cannot compact while a native subagent may be running.")
 	compact_task = "compact_task",
 	@WireSemantics("End cancels queued user wakes from Resume and returns queued outbox items. Plain End allows a claimed turn to reach its result before closing.")
 	@WireSemantics("End on an idle Copilot subagent cancels that subagent permanently without closing the owner session.")
@@ -1776,10 +1778,13 @@ enum WsRequestType : string
 	@WireSemantics("Task-scope Kill can cancel a pending user wake from the current subtree-Kill generation when there is no process to signal. Cancelling only a wake preserves the task status and prior session exit classification.")
 	kill = "kill",
 	dismiss_attention = "dismiss_attention",
+	@WireSemantics("A Copilot owner cannot fork while a native subagent may be running.")
 	fork_task = "fork_task",
 	@WireSemantics(`Set dry_run to preview. A scope-checked confirmation must echo a nonempty preview scope as expected_scope.`)
 	@WireSemantics("An effectively paused task gets error with the undo correlation_id when supplied. The operation is undo_preview for a preview or undo for a correlated confirmation.")
 	@WireSemantics("Copilot conversation undo requires a bound preview and a matching expected_scope. A successful undo on a stopped Copilot task publishes the reload before waking the task. Kill of the private undo owner preserves a confirmed reload and suppresses the wake.")
+	@WireSemantics("A Copilot owner refuses Undo preview and confirmation while a native subagent may be running.")
+	@WireSemantics("A successful Copilot owner Undo invalidates the history of every Copilot subagent resource of that owner.")
 	undo_task = "undo_task",
 	edit_message = "edit_message",
 	edit_raw_event = "edit_raw_event",
@@ -1793,6 +1798,8 @@ enum WsRequestType : string
 	request_task_settings = "request_task_settings",
 	request_task_prompts = "request_task_prompts",
 	set_draft = "set_draft",
+	@WireSemantics("A live Copilot subagent accepts text only. Its owner can queue a send until the child reaches its next turn boundary.")
+	@WireSemantics("Copilot subagent delivery is blocked while its owner has an unsettled history operation. A queued send refused by this gate is returned to the draft.")
 	seal_draft = "seal_draft",
 	recall_outbox_item = "recall_outbox_item",
 	remove_draft_images = "remove_draft_images",

@@ -2,13 +2,17 @@ module cydo.agent.drivers.copilot_subagents;
 
 import ae.utils.jsonrpc : JsonRpcException, JsonRpcResponse;
 import ae.utils.promise : Promise, reject;
-import cydo.agent.drivers.copilot_translate : CopilotAgentScopes, CopilotHistoryCore;
+import cydo.agent.drivers.copilot_translate : CopilotAgentScopes, CopilotHistoryCore,
+	translatedSource, withEvent;
 import cydo.agent.process : ExecFailure;
 import cydo.agent.sdk : SdkEvent;
 import cydo.agent.session;
-import cydo.foundation.json : JSONPartial, toJson;
-import cydo.protocol : ContentBlock, TranslatedEvent;
+import cydo.agent.session_output : SessionOutput;
+import cydo.foundation.json : JSONPartial, jsonParse, toJson;
+import cydo.protocol : ContentBlock, extractContentText, ItemStartedEvent, TranslatedEvent, UserMessageConsumedEvent;
 import cydo.runtime.launch.types : MemoryKill;
+import std.algorithm : any, filter, find;
+import std.array : array;
 import std.exception : enforce;
 import std.logger : warningf;
 import std.typecons : Nullable;
@@ -51,6 +55,9 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 	private bool refreshing;
 	private bool invalidated;
 	private bool gone;
+	private size_t pendingSends;
+	private bool snapshotUnavailable;
+	void delegate() onHistoryBusyChanged;
 
 	this(string ownerId, Promise!JsonRpcResponse delegate(string, string) request)
 	{
@@ -78,6 +85,12 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 			hostGone: true) : current;
 	}
 
+	bool mayBeRunning() const
+	{
+		return !gone && (pendingSends != 0 || refreshing || snapshotUnavailable
+			|| views.byValue.any!(current => current.running));
+	}
+
 	void refresh()
 	{
 		if (gone)
@@ -85,8 +98,10 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 		invalidated = true;
 		if (refreshing)
 			return;
+		const wasBusy = mayBeRunning;
 		refreshing = true;
 		invalidated = false;
+		notifyHistoryBusy(wasBusy);
 		request("session.tasks.list", toJson(ListParams(ownerId)))
 			.then((JsonRpcResponse response) {
 				if (gone)
@@ -94,8 +109,10 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 				if (response.isError)
 					throw new JsonRpcException(response.error.get);
 				update(response.result.deserializeTo!ListResult());
+				snapshotUnavailable = false;
 			})
 			.then(&refreshSettled, (Exception error) {
+				snapshotUnavailable = true;
 				if (!gone)
 					warningf("Copilot session.tasks.list failed: %s", error.msg);
 				refreshSettled();
@@ -104,9 +121,15 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 
 	private void refreshSettled()
 	{
+		const wasBusy = mayBeRunning;
 		refreshing = false;
 		if (invalidated)
+		{
+			// Keep admission closed across the handoff to the queued refresh.
+			snapshotUnavailable = true;
 			refresh();
+		}
+		notifyHistoryBusy(wasBusy);
 	}
 
 	private void update(ListResult snapshot)
@@ -144,6 +167,19 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 		}
 	}
 
+	private void notifyHistoryBusy(bool wasBusy)
+	{
+		if (wasBusy != mayBeRunning && onHistoryBusyChanged)
+			onHistoryBusyChanged();
+	}
+
+	private void settleSend()
+	{
+		const wasBusy = mayBeRunning;
+		--pendingSends;
+		notifyHistoryBusy(wasBusy);
+	}
+
 	void hostGone()
 	{
 		if (gone)
@@ -158,6 +194,29 @@ package final class CopilotSubagentRuns : NativeResourceEndHost
 				push(view(handle.id));
 			}
 		}
+	}
+
+	Promise!void sendMessage(string id, string message)
+	{
+		static struct Params { string sessionId; string id; string message; }
+		@JSONPartial static struct Result { bool sent; string error; }
+		const wasBusy = mayBeRunning;
+		++pendingSends;
+		notifyHistoryBusy(wasBusy);
+		return request("session.tasks.sendMessage", toJson(Params(ownerId, id, message)))
+			.then((JsonRpcResponse response) {
+				refresh();
+				if (response.isError)
+					throw new JsonRpcException(response.error.get);
+				const result = response.result.deserializeTo!Result();
+				enforce(result.sent, result.error);
+			}, (Exception error) {
+				refresh();
+				throw error;
+			}).then(&settleSend, (Exception error) {
+				settleSend();
+				throw error;
+			});
 	}
 
 	Promise!void interruptThread(string id)
@@ -201,19 +260,29 @@ package final class CopilotSubagentProjection
 		core = CopilotHistoryCore(scopes, id);
 	}
 
-	AgentSession attach(bool delegate() ownerInputClosed)
+	AgentSession attach(bool delegate() ownerInputClosed, Promise!void delegate(string) send)
 	{
 		assert(route is null);
-		route = new CopilotSubagentRoute(ownerInputClosed, core.runOpeningId, () { route = null; });
+		route = new CopilotSubagentRoute(ownerInputClosed, send, core.runOpeningId, () { route = null; });
 		return route;
 	}
 
-	void feed(SdkEvent event)
+	void close()
+	{
+		if (route)
+			route.end(EndMode.finishTurn);
+	}
+
+	void feed(SdkEvent event, bool discardsSubmissions)
 	{
 		const previous = core.runOpeningId;
 		auto rows = core.project(event);
-		if (route)
-			route.publish(previous, core.runOpeningId, rows);
+		if (auto attached = route)
+		{
+			attached.publish(event, previous, core.runOpeningId, rows);
+			if (discardsSubmissions && attached.alive)
+				attached.cancelSubmissions(event);
+		}
 	}
 }
 
@@ -221,25 +290,40 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 {
 	mixin ResourceSessionCallbacks;
 
+	private static final class Submission
+	{
+		string text;
+		string correlation;
+		Promise!AgentSubmissionReceipt receipt;
+		SessionOutput.Barrier barrier;
+		bool accepted;
+		bool resolved;
+	}
+
 	private bool delegate() ownerInputClosed;
+	private Promise!void delegate(string) send;
+	private Submission[] submissions;
 	private void delegate() detach;
 	private string withheldOpening;
 	private string reportedOpening;
 	private SessionEnding ending;
 	private InputStateObserver state;
-	private void delegate(TranslatedEvent) output;
+	private SessionOutput output;
 	private void delegate(string) liveTurn;
 	private void delegate() historyStale;
 	private void delegate(int) exited;
 
-	this(bool delegate() ownerInputClosed, string withheldOpening, void delegate() detach)
+	this(bool delegate() ownerInputClosed, Promise!void delegate(string) send,
+		string withheldOpening, void delegate() detach)
 	{
 		this.ownerInputClosed = ownerInputClosed;
+		this.send = send;
 		this.withheldOpening = withheldOpening;
 		this.detach = detach;
+		output = new SessionOutput;
 	}
 
-	void publish(string previous, string opening, TranslatedEvent[] rows)
+	void publish(SdkEvent event, string previous, string opening, TranslatedEvent[] rows)
 	{
 		if (withheldOpening.length)
 		{
@@ -259,13 +343,32 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 			emit(previous, rows[0 .. $ - 1]);
 			rows = rows[$ - 1 .. $];
 		}
-		emit(opening.length ? opening : previous, rows);
+		Submission echo;
+		if (event.type == "user.message" && opening.length && opening == event.id)
+		{
+			auto awaiting = submissions.find!(submission => !submission.resolved);
+			if (awaiting.length && event.data["content"].deserializeTo!string == awaiting[0].text)
+			{
+				echo = awaiting[0];
+				echo.resolved = true;
+				if (echo.accepted)
+					removeSubmission(echo);
+			}
+		}
+		emit(opening.length ? opening : previous, rows, echo);
 	}
 
-	private void emit(string opening, TranslatedEvent[] rows)
+	private void emit(string opening, TranslatedEvent[] rows, Submission echo = null)
 	{
-		foreach (row; rows)
-		{
+		foreach (i, row; rows)
+			queueRow(opening, row, i == rows.length - 1 ? echo : null);
+	}
+
+	private void queueRow(string opening, TranslatedEvent row, Submission echo)
+	{
+		if (echo)
+			output.hold(echo.barrier);
+		output.afterHeld({
 			if (!alive)
 				return;
 			if (opening.length && opening != reportedOpening)
@@ -274,16 +377,89 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 				if (liveTurn)
 					liveTurn(opening);
 			}
-			if (output)
-				output(row);
-		}
+			if (echo && echo.accepted)
+			{
+				auto user = jsonParse!ItemStartedEvent(row.translated);
+				user.correlation_id = echo.correlation;
+				row.translated = toJson(user);
+				output.publishInAction(row);
+				if (alive)
+					output.publishInAction(TranslatedEvent(toJson(UserMessageConsumedEvent(uuid: user.uuid,
+						consumed_as: user.is_steering ? "steering" : "turn_start",
+						correlation_id: echo.correlation, native_uuid: user.uuid)), null));
+			}
+			else
+				output.publishInAction(row);
+		});
 	}
 
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,
 		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
 		MessageSource source = MessageSource.harness)
 	{
-		return reject!AgentSubmissionReceipt(new Exception("Copilot subagent input is unavailable"));
+		if (inputClosed)
+			return reject!AgentSubmissionReceipt(new Exception("Copilot subagent input is closed"));
+		if (content.any!(block => block.type == "image"))
+			return reject!AgentSubmissionReceipt(cast(Exception) new ImageInputRefused(unsupportedImageInput));
+		auto submission = new Submission;
+		submission.text = extractContentText(content);
+		submission.correlation = correlationId;
+		submission.receipt = new Promise!AgentSubmissionReceipt;
+		submission.barrier = new SessionOutput.Barrier;
+		submissions ~= submission;
+		auto receipt = submission.receipt;
+		send(submission.text).then(() {
+			if (submission.receipt)
+			{
+				submission.accepted = true;
+				submission.receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
+				submission.receipt = null;
+				output.commit(submission.barrier);
+				if (submission.resolved)
+					removeSubmission(submission);
+			}
+		}, (Exception error) {
+			if (submission.receipt)
+				rejectSubmission(submission, error);
+		}).ignoreResult();
+		return receipt;
+	}
+
+	void cancelSubmissions(SdkEvent terminal)
+	{
+		Submission[] cancelled;
+		foreach (submission; submissions)
+			if (!submission.resolved)
+			{
+				// The receipt's commit must install the pending row before its cancellation.
+				output.hold(submission.barrier);
+				submission.resolved = true;
+				cancelled ~= submission;
+			}
+		if (!cancelled.length)
+			return;
+		submissions = submissions.filter!(entry => !entry.resolved || !entry.accepted).array;
+		auto source = translatedSource(terminal);
+		output.afterHeld({
+			foreach (submission; cancelled)
+				if (alive && submission.accepted)
+					output.publishInAction(withEvent(source, UserMessageConsumedEvent(
+						uuid: submission.correlation, consumed_as: "cancelled",
+						correlation_id: submission.correlation)));
+		});
+	}
+
+	private void removeSubmission(Submission submission)
+	{
+		submissions = submissions.filter!(entry => entry !is submission).array;
+	}
+
+	private void rejectSubmission(Submission submission, Exception error)
+	{
+		submission.receipt.reject(error);
+		submission.receipt = null;
+		output.commit(submission.barrier);
+		removeSubmission(submission);
 	}
 
 	@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
@@ -293,7 +469,7 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 	@property bool alive() { return !ending.begun; }
 	@property void onEnding(void delegate(EndingCause, string) callback) { ending.handler = callback; }
 	@property void onExit(void delegate(int) callback) { exited = callback; }
-	@property void onOutput(void delegate(TranslatedEvent) callback) { output = callback; }
+	@property void onOutput(void delegate(TranslatedEvent) callback) { output.sink = callback; }
 	@property void onLiveTurn(void delegate(string) callback) { liveTurn = callback; }
 	override @property void onResourceHistoryStale(void delegate() callback) { historyStale = callback; }
 
@@ -302,6 +478,11 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 		if (!ending.begin(EndingCause.requested))
 			return;
 		detach();
+		auto error = new Exception("Copilot subagent route ended before accepting message submission");
+		foreach (submission; submissions)
+			if (submission.receipt)
+				rejectSubmission(submission, error);
+		submissions = null;
 		ending.notify(null);
 		if (exited)
 			exited(0);
@@ -309,7 +490,7 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 
 	Promise!void setModel(ModelChange change) { assert(false, "Copilot subagents have no model control"); }
 	void invalidatePendingSubmittedMessages() {}
-	@property string imageInputRefusal() { return null; }
+	@property string imageInputRefusal() { return unsupportedImageInput; }
 	void interrupt() { assert(false, "Copilot subagents interrupt through their owner"); }
 	void signalScopeKill() { assert(false, "Copilot subagents share the owner's process"); }
 	bool kill() { assert(false, "Copilot subagents share the owner's process"); }
@@ -412,4 +593,109 @@ unittest // A declined native cancellation rejects with the runtime's reason.
 	assert(methods == ["session.tasks.list", "session.tasks.cancel", "session.tasks.list"]);
 	host.hostGone();
 	respond(`{"tasks":[]}`);
+}
+
+unittest // A subagent's text-only route refuses an image before sending.
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto projection = new CopilotSubagentProjection(new CopilotAgentScopes, "child");
+	auto route = projection.attach(() => false, (string) { assert(false); return null; });
+	string refusal;
+	route.sendMessage([ContentBlock(type: "image", data: "AA==", media_type: "image/png")])
+		.except((Exception error) { refusal = error.msg; }).ignoreResult();
+	drainNextTicks();
+	assert(refusal == unsupportedImageInput);
+}
+
+unittest // Terminal cancellation waits for receipts and settles accepted messages in FIFO order.
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : translatedEventHead;
+
+	foreach (type; ["subagent.completed", "subagent.failed"])
+	{
+		auto projection = new CopilotSubagentProjection(new CopilotAgentScopes, "child");
+		Promise!void[] replies;
+		auto route = projection.attach(() => false, (string) {
+			auto reply = new Promise!void;
+			replies ~= reply;
+			return reply;
+		});
+		string[] received, cancelled, rejected;
+		auto terminal = jsonParse!SdkEvent(`{"id":"terminal","type":` ~ toJson(type)
+			~ `,"agentId":"child","data":{"cancelled":true,"error":"failed"}}`);
+		route.onOutput = (row) {
+			if (translatedEventHead(row.translated).type != "user_message/consumed")
+				return;
+			auto consumed = jsonParse!UserMessageConsumedEvent(row.translated);
+			assert(consumed.consumed_as == "cancelled" && consumed.uuid == consumed.correlation_id);
+			assert(cancelled.length < received.length && received[cancelled.length] == consumed.correlation_id);
+			assert(jsonParse!SdkEvent(row.raw).id == terminal.id);
+			cancelled ~= consumed.correlation_id;
+		};
+		void submit(string id)
+		{
+			route.sendMessage([ContentBlock("text", id)], id)
+				.then((AgentSubmissionReceipt receipt) {
+					assert(receipt == AgentSubmissionReceipt.appServerAccepted);
+					received ~= id;
+				}, (Exception error) { rejected ~= error.msg; }).ignoreResult();
+		}
+		foreach (nonce; ["first", "second", "refused"])
+			submit(nonce);
+		replies[0].fulfill();
+		drainNextTicks();
+		assert(received == ["first"]);
+		projection.feed(terminal, true);
+		projection.feed(terminal, true);
+		assert(!cancelled.length);
+		replies[1].fulfill();
+		replies[2].reject(new Exception("refused"));
+		drainNextTicks();
+		assert(received == ["first", "second"] && cancelled == received && rejected == ["refused"]);
+		assert(!(cast(CopilotSubagentRoute) route).submissions.length);
+	}
+}
+
+unittest // Normal completion allows a later echo and route end rejects only outstanding receipts.
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : translatedEventHead;
+
+	auto projection = new CopilotSubagentProjection(new CopilotAgentScopes, "child");
+	Promise!void[] replies;
+	auto route = projection.attach(() => false, (string) {
+		auto reply = new Promise!void;
+		replies ~= reply;
+		return reply;
+	});
+	UserMessageConsumedEvent[] consumed;
+	route.onOutput = (row) {
+		if (translatedEventHead(row.translated).type == "user_message/consumed")
+			consumed ~= jsonParse!UserMessageConsumedEvent(row.translated);
+	};
+
+	route.sendMessage([ContentBlock("text", "queued")], "queued").ignoreResult();
+	replies[0].fulfill();
+	drainNextTicks();
+	projection.feed(jsonParse!SdkEvent(`{"id":"complete","type":"subagent.completed","agentId":"child","data":{}}`), false);
+	assert(!consumed.length);
+	projection.feed(jsonParse!SdkEvent(
+		`{"id":"echo","type":"user.message","agentId":"child","data":{"content":"queued","delivery":"queued"}}`), false);
+	assert(consumed.length == 1 && consumed[0].consumed_as == "steering" && consumed[0].correlation_id == "queued");
+
+	bool accepted;
+	string refusal;
+	route.sendMessage([ContentBlock("text", "accepted")], "accepted")
+		.then((AgentSubmissionReceipt) { accepted = true; }).ignoreResult();
+	route.sendMessage([ContentBlock("text", "unanswered")], "unanswered")
+		.except((Exception error) { refusal = error.msg; }).ignoreResult();
+	replies[1].fulfill();
+	drainNextTicks();
+	route.end(EndMode.finishTurn);
+	replies[2].fulfill();
+	drainNextTicks();
+	assert(accepted && refusal == "Copilot subagent route ended before accepting message submission");
+	assert(consumed.length == 1 && !(cast(CopilotSubagentRoute) route).submissions.length);
 }

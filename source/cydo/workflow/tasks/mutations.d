@@ -30,7 +30,7 @@ import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 import cydo.agent.contract : Agent, FileRewind, SessionConfig;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, ClaudeRewindUnconfirmed;
 import cydo.agent.drivers.claude_branches : ClaudeAppendUndo, classifyClaudeUndo;
-import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession;
+import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession, CopilotSubagentHistoryRefused;
 import cydo.agent.drivers.opencode : OpencodeAgent;
 import cydo.agent.drivers.opencode.children : OpencodeChildRoute;
 import cydo.agent.drivers.opencode.history : OpencodeUndoCut, opencodeUndoFiles, opencodeCutDigest, opencodeUndoScopeChanged, selectOpencodeUndoCut, translateHistoryRecords;
@@ -1015,8 +1015,7 @@ private:
 			&copilotUndoScope,
 			(AgentSession owner, HistoryBoundary boundary, bool revertFiles, string confirmedCut, void delegate() dispatched) {
 				assert(!revertFiles && !confirmedCut.length);
-				dispatched();
-				return (cast(CopilotSession) owner).truncateHistory(boundary);
+				return (cast(CopilotSession) owner).truncateHistory(boundary, dispatched);
 			},
 			(Agent agent, string sessionId, HistoryBoundary boundary, ProcessLaunch launch,
 				void delegate(string) completed, void delegate(string) failed) {
@@ -2118,7 +2117,9 @@ private:
 				}
 			}
 
-			if (live_ !is null && failure !is null && task !is null && !task.resource.isVirtual
+			const refusedBeforeDispatch = !revertDispatched_ && cast(CopilotSubagentHistoryRefused) failure !is null;
+			if (live_ !is null && failure !is null && !refusedBeforeDispatch
+				&& task !is null && !task.resource.isVirtual
 				&& host_.sessionForTask(tid) is live_ && live_.alive)
 				host_.requestTaskDead(tid, null, EndMode.cancelTurn).ignoreResult();
 
@@ -2127,7 +2128,7 @@ private:
 				try
 				{
 					enforce(task !is null, "Task not found");
-					if (revertDispatched_ || (copilot_ && !cast(TaskAgentUnavailable) failure))
+					if (revertDispatched_ || (copilot_ && !refusedBeforeDispatch && !cast(TaskAgentUnavailable) failure))
 					{
 						auto anchor = failure is null ? anchor_ : null;
 						if (task.resource.isVirtual)
