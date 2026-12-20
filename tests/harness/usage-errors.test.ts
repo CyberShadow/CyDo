@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
+import { readBackendLog } from "../lib/backend";
 import { harnessTest } from "../lib/harness";
 import {
   codexUsageLimits,
@@ -157,14 +158,14 @@ agents:
     if (agentType === "claude") {
       // Observe all three replies before asserting that nothing was published.
       await client.waitFor("three uncapped Claude usage replies", () => {
-        const replies = readFileSync(backendLog, "utf8").match(
+        const replies = readBackendLog(backendLog).match(
           /\[claude\] < .*"rate_limits_available"\s*:\s*false/g,
         );
         return (replies?.length ?? 0) >= 3;
       });
     } else {
       await client.waitFor("uncapped Codex account reply", () =>
-        hasUncappedCodexAccountReply(readFileSync(backendLog, "utf8")),
+        hasUncappedCodexAccountReply(readBackendLog(backendLog)),
       );
       assert.equal(await codexUsageRequests(), 0);
     }

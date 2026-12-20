@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import {
-  existsSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -8,6 +7,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
+import { readBackendLog } from "../lib/backend";
 import { harnessTest } from "../lib/harness";
 
 const because =
@@ -43,9 +43,8 @@ function titleUpdatesFor(client: HarnessClient, tid: number): string[] {
 }
 
 function countSessionInfoUpdates(logPath: string, tid: number): number {
-  if (!existsSync(logPath)) return 0;
   const prefix = `[agy-${tid}] < `;
-  return readFileSync(logPath, "utf8")
+  return readBackendLog(logPath)
     .split("\n")
     .filter((line) => line.includes(prefix))
     .map((line) => JSON.parse(line.slice(line.indexOf(prefix) + prefix.length)))
@@ -197,9 +196,8 @@ harnessTest(
       "one-shot title completes",
       () => client.tasks.get(tid)?.title === "per-agent",
     );
-    assert.match(
-      readFileSync(perAgentLog, "utf8"),
-      /agent process spawned: agy-oneshot/,
+    await client.waitFor("agy-oneshot spawn logged", () =>
+      /agent process spawned: agy-oneshot/.test(readBackendLog(perAgentLog)),
     );
     await waitForSessionInfoUpdates(client, perAgentLog, tid, 1);
     assert.equal(client.tasks.get(tid)?.title, "per-agent");

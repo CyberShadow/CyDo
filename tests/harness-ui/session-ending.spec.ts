@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TaskMessage } from "../../web/src/protocol";
+import { readBackendLog } from "../lib/backend";
 import {
   activeStatusBand,
   test,
@@ -351,13 +352,12 @@ workspaces:
 `,
   });
 
-  function findWorker(tid: number) {
-    const launchLine = new RegExp(
-      `agent process spawned: agy-${tid} pid (\\d+)$`,
-      "gm",
-    );
-    const launches = [...readFileSync(closeLog, "utf8").matchAll(launchLine)];
-    expect(launches).toHaveLength(1);
+  async function findWorker(tid: number) {
+    const launchLine = new RegExp(`agent process spawned: agy-${tid} pid (\\d+)$`, "gm");
+    await expect
+      .poll(() => [...readBackendLog(closeLog).matchAll(launchLine)].length)
+      .toBe(1);
+    const launches = [...readBackendLog(closeLog).matchAll(launchLine)];
     // Follow this task's launch through the sandbox supervisor.
     const pids = [Number(launches[0]![1])];
     const workers: number[] = [];
@@ -408,7 +408,7 @@ workspaces:
 
       const tid = Number(new URL(page.url()).pathname.split("/").at(-1));
       expect(tid).toBeGreaterThan(0);
-      const pid = findWorker(tid);
+      const pid = await findWorker(tid);
       const beforeEnd = readFileSync(closeLog, "utf8").length;
       const end = page.getByRole("button", { name: "End", exact: true });
       const kill = page.getByRole("button", { name: "Kill", exact: true });

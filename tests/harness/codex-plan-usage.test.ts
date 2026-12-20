@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
+import { readBackendLog } from "../lib/backend";
 import { harnessTest } from "../lib/harness";
 import {
   codexUsageLimits,
@@ -256,7 +256,7 @@ harnessTest(
     await sendTurn(client, tid, "hello");
 
     await client.waitFor("uncapped Codex account reply", () =>
-      hasUncappedCodexAccountReply(readFileSync(backendLog, "utf8")),
+      hasUncappedCodexAccountReply(readBackendLog(backendLog)),
     );
     assert.equal(await codexUsageRequests(), 0);
     assert.ok(
@@ -298,7 +298,7 @@ harnessTest(
     await sendTurn(client, tid, prompt);
 
     await client.waitFor("suggestion one-shot completion", () => {
-      const trace = readFileSync(backendLog, "utf8");
+      const trace = readBackendLog(backendLog);
       for (const [, payload] of trace.matchAll(/\[codex\] > (\{[^\n]*\})$/gm)) {
         const rpc = JSON.parse(payload!);
         if (

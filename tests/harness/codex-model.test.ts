@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
+import { readBackendLog } from "../lib/backend";
 import { harnessTest } from "../lib/harness";
 
 const workspace = "/tmp/cydo-test-workspace";
@@ -57,7 +58,7 @@ workspaces:
 
     // Match the native response to this task's thread to exclude other RPCs.
     const response = await client.waitFor("Codex thread/start response", () => {
-      for (const [, json] of readFileSync(backendLog, "utf8").matchAll(
+      for (const [, json] of readBackendLog(backendLog).matchAll(
         /\[codex\] < (\{[^\n]*\})$/gm,
       )) {
         const { result } = JSON.parse(json!);
@@ -65,7 +66,7 @@ workspaces:
           return result;
       }
     });
-    const requests = readFileSync(backendLog, "utf8").matchAll(
+    const requests = readBackendLog(backendLog).matchAll(
       /\[codex\] > (\{[^\n]*\})$/gm,
     );
     const start = Array.from(requests, ([, json]) => JSON.parse(json!)).find(

@@ -9,6 +9,7 @@ import {
 } from "../../web/src/components/FileViewer";
 import { ProbeView } from "../../web/src/headless/locator";
 import { extractResultText } from "../../web/src/toolResultFields";
+import { readBackendLog } from "../lib/backend";
 import { writeTestConfig } from "../lib/config";
 import { harnessTest } from "../lib/harness";
 
@@ -41,18 +42,20 @@ harnessTest(
     );
 
     const prefix = `[agy-${tid}] < `;
-    const requests = readFileSync(backendLog, "utf8")
-      .split("\n")
-      .filter((line) => line.includes(prefix))
-      .map((line) =>
-        JSON.parse(line.slice(line.indexOf(prefix) + prefix.length)),
-      )
-      .filter((rpc) => rpc.method === "session/request_permission");
-    assert.ok(
-      requests.some(
-        (rpc) => rpc.params.toolCall.rawInput.CommandLine === command,
-      ),
-      "Expected agy to request ACP permission for this command",
+    await client.waitFor(
+      "agy requests ACP permission for this command",
+      () =>
+        readBackendLog(backendLog)
+          .split("\n")
+          .filter((line) => line.includes(prefix))
+          .map((line) =>
+            JSON.parse(line.slice(line.indexOf(prefix) + prefix.length)),
+          )
+          .some(
+            (rpc) =>
+              rpc.method === "session/request_permission" &&
+              rpc.params.toolCall.rawInput.CommandLine === command,
+          ),
     );
     assert.ok(
       !client.frames.some(

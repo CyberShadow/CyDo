@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { writeTestConfig } from "./config";
@@ -251,6 +251,13 @@ export async function withBackend<T>(
       },
     },
   );
+}
+
+/** Return complete lines for polling a log appended in arbitrary stderr chunks. */
+export function readBackendLog(path: string): string {
+  if (!existsSync(path)) return "";
+  const log = readFileSync(path, "utf8");
+  return log.slice(0, log.lastIndexOf("\n") + 1);
 }
 
 interface BackendLifecycle {

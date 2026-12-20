@@ -10,6 +10,7 @@ import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
+import { readBackendLog } from "../lib/backend";
 import { readGeminiRequests } from "../lib/gemini-capture";
 import { writeTestConfig } from "../lib/config";
 import { expectSealedPromptReturn, harnessTest } from "../lib/harness";
@@ -378,22 +379,26 @@ workspaces:
         "Native: Antigravity Import Marker",
       ],
     );
-    const listingLog = readFileSync(importLog, "utf8");
+    const outbound = "[agy-list] > ";
+    const { listingLog, listRequests } = await client.waitFor(
+      "listing worker session/list logged",
+      () => {
+        const listingLog = readBackendLog(importLog);
+        const listRequests = listingLog
+          .split("\n")
+          .filter((line) => line.includes(outbound))
+          .map((line): { method?: string } =>
+            JSON.parse(line.slice(line.indexOf(outbound) + outbound.length)),
+          )
+          .filter((request) => request.method === "session/list");
+        return listRequests.length >= 1 && { listingLog, listRequests };
+      },
+    );
     assert.equal(
       [...listingLog.matchAll(/agent process spawned: agy-list/g)].length,
       1,
     );
-    const outbound = "[agy-list] > ";
-    const requests = listingLog
-      .split("\n")
-      .filter((line) => line.includes(outbound))
-      .map((line): { method?: string } =>
-        JSON.parse(line.slice(line.indexOf(outbound) + outbound.length)),
-      );
-    assert.equal(
-      requests.filter((request) => request.method === "session/list").length,
-      1,
-    );
+    assert.equal(listRequests.length, 1);
 
     const importedReplies: string[] = [];
     for (const imported of offers) {

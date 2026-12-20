@@ -14,6 +14,7 @@ import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView } from "../../web/src/headless/render";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
+import { readBackendLog } from "../lib/backend";
 import { blockedCommand } from "../lib/blocked-command";
 import {
   assertFirstPrompt,
@@ -658,14 +659,12 @@ workspaces:
       "generated title",
       () => client.tasks.get(tid)?.title === title,
     );
-    assert.match(
-      readFileSync(titleOptOutLog, "utf8"),
-      /agent process spawned: agy-oneshot/,
+    await client.waitFor("agy-oneshot spawn logged", () =>
+      /agent process spawned: agy-oneshot/.test(readBackendLog(titleOptOutLog)),
     );
     const prefix = `[agy-${tid}] < `;
     await client.waitFor("Antigravity reports its native title frame", () => {
-      if (!existsSync(titleOptOutLog)) return false;
-      return readFileSync(titleOptOutLog, "utf8")
+      return readBackendLog(titleOptOutLog)
         .split("\n")
         .filter((line) => line.includes(prefix))
         .some((line) => {

@@ -14,6 +14,7 @@ import {
   currentTaskTid,
   historyPathForTask,
 } from "./fixtures";
+import { readBackendLog } from "../lib/backend";
 
 type AnthropicMessage = {
   role: string;
@@ -393,7 +394,10 @@ test.describe("Copilot busy undo", () => {
       probe("omits", "user", "stall session"),
     ].join("\n"));
     await expect(assistantText(page, /^context-check-passed$/)).toBeVisible();
-    const lines = readFileSync(backendLog, "utf8").split("\n");
+    await expect
+      .poll(() => /\[copilot\] > .*"method":"sessions\.fork"/.test(readBackendLog(backendLog)))
+      .toBe(true);
+    const lines = readBackendLog(backendLog).split("\n");
     // This task launches the first Copilot process, before any title or suggestion session.
     const sourcePid = lines
       .map((line) => /agent process spawned: copilot pid (\d+)$/.exec(line)?.[1])

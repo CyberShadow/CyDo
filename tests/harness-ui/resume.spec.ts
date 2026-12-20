@@ -21,6 +21,7 @@ import {
   queryLiveBackendDb,
   sendMessage,
 } from "./fixtures";
+import { readBackendLog } from "../lib/backend";
 
 const rejectedSteerTest = test.extend({
   cydoConfig: async ({ agentType }, use) => {
@@ -663,7 +664,10 @@ gracefulRestartTest(
       path: logPath,
       contentType: "text/plain",
     });
-    const log = readFileSync(logPath, "utf8");
+    await expect
+      .poll(() => readBackendLog(logPath).includes("shutdown() complete"))
+      .toBe(true);
+    const log = readBackendLog(logPath);
     const start = log.indexOf("shutdown() called");
     const complete = log.indexOf("shutdown() complete");
     expect(start).toBeGreaterThanOrEqual(0);
