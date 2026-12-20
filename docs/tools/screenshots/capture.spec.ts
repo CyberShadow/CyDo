@@ -37,6 +37,10 @@ for (const theme of ['dark', 'light'] as const) {
     test('new-task', async ({ page }) => {
       await page.goto('/open-source/cydo');
       await page.locator('.task-type-picker').waitFor({ state: 'visible', timeout: 30_000 });
+      await expect(page.locator('.task-bar-loading')).toHaveCount(0);
+      await expect(page.locator('.sidebar-subtasks-summary').first()).toBeVisible();
+      await expect(page.locator('.sidebar-loading-item')).toHaveCount(0);
+      await expect(page.getByRole('combobox')).toHaveValue('claude');
       await page.screenshot({ path: `${OUTPUT_DIR}/new-task-${theme}.png` });
     });
 
@@ -86,7 +90,14 @@ for (const theme of ['dark', 'light'] as const) {
       await page.getByRole('button', { name: /^Files \d+$/ }).click();
       const viewer = page.locator('.file-viewer');
       await expect(viewer).toBeVisible();
-      await viewer.getByText('Diff', { exact: true }).click();
+      const zlib = viewer.locator('.file-tree-item[title$="utils/zlib.d"]');
+      await zlib.click();
+      await expect(zlib).toHaveClass(/\bselected\b/);
+      await viewer.getByRole('button', { name: 'Diff', exact: true }).click();
+      const addedLine = viewer.locator('.diff-added .diff-code:not(.syntax-code)')
+        .filter({ hasText: 'The quick brown fox jumps over the lazy dog' }).first();
+      await expect(addedLine).toBeInViewport();
+      await expect(page.getByText(/^The Python websockets library API changed/)).toBeInViewport();
 
       await page.screenshot({ path: `${OUTPUT_DIR}/file-viewer-${theme}.png` });
     });
@@ -105,13 +116,13 @@ for (const theme of ['dark', 'light'] as const) {
       // Open search popup
       await page.keyboard.press('Control+k');
       await page.locator('.search-popup').waitFor({ state: 'visible', timeout: 5_000 });
+      await page.getByRole('checkbox', { name: /Include sub-tasks/ }).check();
 
       // Type a query that matches tasks across workspaces
       await page.locator('.search-input').fill('implement');
 
-      // Wait for search results to populate
-      await page.locator('.search-result-item').first()
-        .waitFor({ state: 'visible', timeout: 5_000 });
+      // The top-level-only query has fewer results than the visible list.
+      await expect(page.locator('.search-result-item').nth(9)).toBeInViewport();
 
       await page.screenshot({ path: `${OUTPUT_DIR}/search-${theme}.png` });
     });
@@ -155,6 +166,8 @@ for (const theme of ['dark', 'light'] as const) {
       await page.setViewportSize({ width: 390, height: 844 });
       await page.goto('/open-source/cydo');
       await page.locator('.task-type-picker').waitFor({ state: 'visible', timeout: 30_000 });
+      await expect(page.locator('.task-bar-loading')).toHaveCount(0);
+      await expect(page.getByRole('combobox')).toHaveValue('claude');
       await page.screenshot({ path: `${OUTPUT_DIR}/mobile-new-task-${theme}.png` });
     });
 
