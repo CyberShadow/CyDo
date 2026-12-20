@@ -87,18 +87,16 @@ import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 import cydo.workflow.sessions.condition_waits : ConditionWaits, ConditionWaitsHost;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionDecision, HistoryOperationLaunchContext, MemoryKillNotice, maxMemoryKillResumes, NativeHistorySourceOperation, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost;
-import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
-	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
+import cydo.server.sandbox_files : SandboxFiles;
+import cydo.web.transport : ContentRoutes, DraftImageUploadReady, GitRoutes,
 	McpCallbacks, RawSourceLookupResult, RawSourceLookupStatus,
 	RawSourceReady, TransportAdapter, WebSocketCallbacks, WebSocketFeed;
-import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommit, readGitCommitFile,
-	readGitCommitSubjects;
 import cydo.workflow.usage.service : PlanUsageService;
 
 import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, TaskAgentCheck, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
-import cydo.protocol : WsRequestType, WsMessage, GitCommitSubjectsRequest, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, ImportUnavailableReason;
+import cydo.protocol : WsRequestType, WsMessage, RequestHistory, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, ScanStatusMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, ImportUnavailableReason;
 import cydo.server.attention_feed : publishTaskAttention;
 import cydo.protocol : CydoMeta, KillScope, ProjectInfo, RawHistorySource, TaskReloadReason, TaskStateMessage, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -559,6 +557,7 @@ class App
 		applyConfiguredLogLevel(config.log_level);
 		runtimeState.createAgents();
 		initializeDraftImageService();
+		auto sandboxFiles = makeSandboxFiles();
 		transport = new TransportAdapter(
 			webDistDir,
 			WebSocketCallbacks(
@@ -568,7 +567,7 @@ class App
 				onDisconnected: &onWebSocketDisconnected,
 			),
 			&lookupRawSource,
-			&lookupLiveFile,
+			&sandboxFiles.lookupLiveFile,
 			McpCallbacks(
 				dispatchTool: (tool, tid, itemId, args, cancellation) =>
 					workflowTools.dispatchTool(tool, tid, itemId, args, cancellation),
@@ -581,8 +580,8 @@ class App
 				},
 			),
 			auth,
-			ContentRoutes(serverEnv.contentHost, &unavailableShownTaskReason, &lookupContentFile),
-			GitRoutes(&lookupGitCommit, &lookupGitCommitFile, &lookupGitCommitSubjects),
+			ContentRoutes(serverEnv.contentHost, &unavailableShownTaskReason, &sandboxFiles.lookupContentFile),
+			GitRoutes(&sandboxFiles.lookupGitCommit, &sandboxFiles.lookupGitCommitFile, &sandboxFiles.lookupGitCommitSubjects),
 			&draftImages.load, &uploadDraftImage,
 		);
 		archiveManager = new ArchiveManager(ArchiveManagerHost(
@@ -1329,90 +1328,10 @@ class App
 		return null;
 	}
 
-	private void lookupContentFile(int tid, string root, string relative, ContentFileReady ready)
+	package(cydo.server) SandboxFiles makeSandboxFiles()
 	{
-		import cydo.workflow.show : readContentFileInSandbox;
-
-		auto reason = unavailableShownTaskReason(tid);
-		if (reason.length)
-		{
-			ready(ContentFileResult(reason: reason));
-			return;
-		}
-
-		void unavailable(Exception e)
-		{
-			if (cast(TaskAgentUnavailable) e)
-				reportUnavailableTaskAgent(tid, "Sandbox read unavailable", e.msg);
-			ready(ContentFileResult(reason: e.msg));
-		}
-		Promise!(immutable(ubyte)[]) read;
-		try
-			read = readContentFileInSandbox(&taskSessionRunner.runInTaskSandbox, tid, root, relative);
-		catch (Exception e)
-		{
-			unavailable(e);
-			return;
-		}
-		read.then((immutable(ubyte)[] bytes) {
-			ready(ContentFileResult(true, bytes));
-		}, &unavailable).ignoreResult();
-	}
-
-	package(cydo.server) void lookupLiveFile(int tid, string path, SandboxReadReady ready)
-	{
-		import cydo.workflow.show : readShownFile, ShownFile;
-
-		readInSandbox(tid, () => readShownFile(&taskSessionRunner.runInTaskSandbox, tid, path)
-			.then((ShownFile file) => SandboxReadResult(SandboxReadStatus.ok, file.mediaType, file.bytes, etag: file.etag)), ready);
-	}
-
-	package(cydo.server) void lookupGitCommit(int tid, GitCommitQuery query, SandboxReadReady ready)
-	{
-		readInSandbox(tid, () => readGitCommit(&taskSessionRunner.runInTaskSandbox, tid, query)
-			.then((immutable(ubyte)[] bytes) => SandboxReadResult(SandboxReadStatus.ok, "application/json", bytes)),
-			ready);
-	}
-
-	package(cydo.server) void lookupGitCommitFile(int tid, GitCommitFileQuery query, SandboxReadReady ready)
-	{
-		readInSandbox(tid, () => readGitCommitFile(&taskSessionRunner.runInTaskSandbox, tid, query)
-			.then((immutable(ubyte)[] bytes) => SandboxReadResult(SandboxReadStatus.ok, "application/json", bytes)),
-			ready);
-	}
-
-	package(cydo.server) void lookupGitCommitSubjects(int tid, GitCommitSubjectsRequest request, SandboxReadReady ready)
-	{
-		readInSandbox(tid, () => readGitCommitSubjects(&taskSessionRunner.runInTaskSandbox, tid, request)
-			.then((immutable(ubyte)[] bytes) => SandboxReadResult(SandboxReadStatus.ok, "application/json", bytes)),
-			ready);
-	}
-
-	private void readInSandbox(int tid, Promise!SandboxReadResult delegate() start, SandboxReadReady ready)
-	{
-		import cydo.workflow.show : ShownFileNotFound;
-		auto reason = unavailableShownTaskReason(tid);
-		if (reason.length)
-		{
-			ready(SandboxReadResult(status: tid in tasks ? SandboxReadStatus.unavailable : SandboxReadStatus.taskNotFound,
-				reason: reason));
-			return;
-		}
-		void unavailable(Exception e)
-		{
-			if (cast(TaskAgentUnavailable) e)
-				reportUnavailableTaskAgent(tid, "Sandbox read unavailable", e.msg);
-			ready(SandboxReadResult(cast(ShownFileNotFound) e ? SandboxReadStatus.fileNotFound : SandboxReadStatus.unavailable, reason: e.msg));
-		}
-		Promise!SandboxReadResult read;
-		try
-			read = start();
-		catch (Exception e)
-		{
-			unavailable(e);
-			return;
-		}
-		read.then(ready, &unavailable).ignoreResult();
+		return new SandboxFiles((tid, command) => taskSessionRunner.runInTaskSandbox(tid, command),
+			&unavailableShownTaskReason, &reportUnavailableTaskAgent, tid => (tid in tasks) !is null);
 	}
 
 	package(cydo.server) void lookupRawSource(int tid, size_t seq, RawSourceReady ready)

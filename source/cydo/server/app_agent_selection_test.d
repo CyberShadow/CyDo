@@ -1639,7 +1639,7 @@ unittest
 	auto path = buildPath(scratch.path, "file.md");
 	write(path, "File contents");
 	Nullable!SandboxReadResult result;
-	app.lookupLiveFile(tid, path, (SandboxReadResult value) { result = value; });
+	app.makeSandboxFiles().lookupLiveFile(tid, path, (SandboxReadResult value) { result = value; });
 	drainNextTicks();
 	assert(!result.isNull && result.get.status == SandboxReadStatus.unavailable);
 	assert(app.tasks[tid].agentName == "pool" && app.persistence.loadTasks()[$ - 1].agentName == "pool");

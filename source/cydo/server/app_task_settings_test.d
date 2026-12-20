@@ -630,7 +630,7 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 	SandboxReadResult lookup()
 	{
 		Nullable!SandboxReadResult result;
-		app.lookupGitCommitSubjects(tid, GitCommitSubjectsRequest([
+		app.makeSandboxFiles().lookupGitCommitSubjects(tid, GitCommitSubjectsRequest([
 			GitCommitReference(hash[0 .. 12], [fixture.repo]),
 			GitCommitReference(empty, [fixture.repo]),
 		]), (SandboxReadResult value) { result = value; });

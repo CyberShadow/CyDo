@@ -232,7 +232,7 @@ unittest // Live-file lookup reads through the task's existing launch.
 	SandboxReadResult lookup(string path)
 	{
 		Nullable!SandboxReadResult result;
-		app.lookupLiveFile(tid, path, (SandboxReadResult value) { result = value; });
+		app.makeSandboxFiles().lookupLiveFile(tid, path, (SandboxReadResult value) { result = value; });
 		socketManager.loop();
 		assert(!result.isNull, "Live-file lookup did not settle for " ~ path);
 		return result.get;
@@ -332,7 +332,7 @@ unittest // An archived task refuses live-file reads before building a launch or
 	));
 
 	Nullable!SandboxReadResult result;
-	app.lookupLiveFile(tid, "/tmp/file.md", (SandboxReadResult value) { result = value; });
+	app.makeSandboxFiles().lookupLiveFile(tid, "/tmp/file.md", (SandboxReadResult value) { result = value; });
 
 	assert(!result.isNull);
 	assert(result.get.status == SandboxReadStatus.unavailable);
@@ -407,9 +407,9 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 		Nullable!SandboxReadResult result;
 		SandboxReadReady ready = (SandboxReadResult value) { result = value; };
 		if (file)
-			app.lookupGitCommitFile(tid, fixture.fileQuery(hash, "file"), ready);
+			app.makeSandboxFiles().lookupGitCommitFile(tid, fixture.fileQuery(hash, "file"), ready);
 		else
-			app.lookupGitCommit(tid, GitCommitQuery(hash[0 .. 8], [fixture.repo]), ready);
+			app.makeSandboxFiles().lookupGitCommit(tid, GitCommitQuery(hash[0 .. 8], [fixture.repo]), ready);
 		socketManager.loop();
 		assert(!result.isNull, "Git lookup did not settle");
 		return result.get;
