@@ -1,5 +1,6 @@
 """Snapshot a CyDo database and optionally scale its task metadata."""
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -74,16 +75,18 @@ with sqlite3.connect(args.source.resolve().as_uri() + "?mode=ro", uri=True) as s
             projects = args.fixture_home / ".claude" / "projects" / "-cydo-benchmark"
             projects.mkdir(parents=True, exist_ok=True)
             parent_uuid = None
+            start = datetime(2026, 1, 1, tzinfo=timezone.utc)
             with (projects / f"{session_id}.jsonl").open("x", encoding="utf-8") as transcript:
                 for index in range(events):
                     event_uuid = str(uuid.uuid4())
                     text = f"CyDo benchmark transcript message {index + 1}"
                     if huge:
                         text += " x" * 5000
+                    timestamp = (start + timedelta(seconds=index)).isoformat(timespec="milliseconds")
                     row = {
                         "type": "user", "uuid": event_uuid, "parentUuid": parent_uuid,
                         "sessionId": session_id, "cwd": cwd,
-                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "timestamp": timestamp.replace("+00:00", "Z"),
                         "message": {"role": "user", "content": [{"type": "text", "text": text}]},
                     }
                     print(json.dumps(row), file=transcript)
