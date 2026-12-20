@@ -2,21 +2,25 @@ import resetIcon from "../icons/undo-14.svg?raw";
 import { AgentPicker, type SavedAgentSelection } from "./AgentPicker";
 import { TaskOrigin } from "./TaskOrigin";
 import { hasDraftTitle, type TaskSettingsError } from "../draftReconciler";
+import { effectiveEffort, inheritedEffort, pairForModel } from "../modelEffort";
 import { useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type {
   HTMLAttributes,
   TargetedEvent,
   TargetedKeyboardEvent,
+  RefObject,
 } from "preact";
 import type {
   AgentInfoEntry,
   TaskOverrides,
   TaskPromptsMessage,
   TaskSettingsDefaults,
+  TaskLiveModel,
 } from "../protocol";
 
 interface TaskSettingsFields {
   overrides: TaskOverrides;
+  liveModel?: TaskLiveModel;
   typePicker?: {
     options: readonly string[];
     selected: string;
@@ -35,7 +39,7 @@ interface TaskSettingsFields {
   createdByTid?: number;
   alive: boolean;
   processing?: boolean;
-  switchPending?: boolean;
+  writePending?: boolean;
   disabledReason?: string;
   defaultsLoadingReason?: string;
   defaultsLoadingIdentity?: "agent" | "taskType";
@@ -98,15 +102,11 @@ export function existingFieldStatus(
   {
     alive,
     processing,
-    supportsLive,
-    switchPending,
-    driverDisplayName,
+    applying,
   }: {
     alive: boolean;
     processing: boolean;
-    supportsLive: boolean;
-    switchPending: boolean;
-    driverDisplayName: string;
+    applying: boolean;
   },
 ): "enabled" | { disabled: string } {
   if (field === "agent" || field === "task_type")
@@ -116,11 +116,7 @@ export function existingFieldStatus(
   if (!alive) return "enabled";
   if (field !== "model_class" && field !== "effort")
     return { disabled: "End the task to change settings" };
-  if (!supportsLive)
-    return {
-      disabled: `${driverDisplayName} can't switch models in a running session. End the task to change.`,
-    };
-  if (switchPending)
+  if (applying)
     return {
       disabled:
         field === "model_class"
@@ -146,10 +142,20 @@ interface SettingsTextProps extends Pick<
   value: string;
   onCommit: (value: string) => void;
   onDraftChange?: (active: boolean) => void;
+  onEscape?: () => void;
+  skipBlurTo?: RefObject<HTMLButtonElement>;
 }
 
 function SettingsText({ mode, disabled, ...props }: SettingsTextProps) {
-  const { multiline, value, onCommit, onDraftChange, ...attributes } = props;
+  const {
+    multiline,
+    value,
+    onCommit,
+    onDraftChange,
+    onEscape,
+    skipBlurTo,
+    ...attributes
+  } = props;
   const Control = multiline ? "textarea" : "input";
   if (mode === "draft") {
     return (
@@ -164,7 +170,14 @@ function SettingsText({ mode, disabled, ...props }: SettingsTextProps) {
     );
   }
   if (disabled) return <Control {...attributes} value={value} disabled />;
-  return <TextEditor {...props} onDraftChange={onDraftChange} />;
+  return (
+    <TextEditor
+      {...props}
+      onDraftChange={onDraftChange}
+      onEscape={onEscape}
+      skipBlurTo={skipBlurTo}
+    />
+  );
 }
 
 // Enter and user blur commit the mounted editor's buffer. Escape cancels it.
@@ -175,6 +188,8 @@ function TextEditor({
   value,
   onCommit,
   onDraftChange,
+  onEscape,
+  skipBlurTo,
   ...attributes
 }: Omit<SettingsTextProps, "mode" | "disabled">) {
   const [draft, setDraft] = useState<string>();
@@ -185,14 +200,24 @@ function TextEditor({
     setDraft(undefined);
     if (draft !== value) onCommit(draft);
   };
+  const hasDraft = draft !== undefined;
+  useLayoutEffect(() => {
+    if (!hasDraft || !onDraftChange) return;
+    onDraftChange(true);
+    return () => {
+      onDraftChange(false);
+    };
+  }, [hasDraft, onDraftChange]);
   useLayoutEffect(() => {
     if (draft === undefined) return;
-    const element = ref.current!;
-    onDraftChange?.(true);
-    element.addEventListener("blur", commit);
+    const element: HTMLElement = ref.current!;
+    const onBlur = (event: FocusEvent) => {
+      if (!skipBlurTo?.current || event.relatedTarget !== skipBlurTo.current)
+        commit();
+    };
+    element.addEventListener("blur", onBlur);
     return () => {
-      element.removeEventListener("blur", commit);
-      onDraftChange?.(false);
+      element.removeEventListener("blur", onBlur);
     };
   });
   return (
@@ -209,9 +234,14 @@ function TextEditor({
         if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
           event.preventDefault();
           commit();
-        } else if (event.key === "Escape" && draft !== undefined) {
-          event.stopPropagation();
-          setDraft(undefined);
+        } else if (event.key === "Escape") {
+          if (draft !== undefined) {
+            event.stopPropagation();
+            setDraft(undefined);
+          } else if (onEscape) {
+            event.stopPropagation();
+            onEscape();
+          }
         }
       }}
     />
@@ -221,6 +251,7 @@ function TextEditor({
 export function TaskSettingsForm({
   defaults,
   overrides,
+  liveModel,
   agent,
   agentPicker,
   typePicker,
@@ -229,7 +260,7 @@ export function TaskSettingsForm({
   mode,
   alive,
   processing = false,
-  switchPending = false,
+  writePending = false,
   disabledReason,
   defaultsLoadingReason = "Loading task settings…",
   defaultsLoadingIdentity,
@@ -281,19 +312,30 @@ export function TaskSettingsForm({
   }, [firstError, rejectedPrompt, errorSelector]);
   const defaultsLoading = defaults === undefined;
   const gate = defaults?.allow_privileged_overrides === true;
-  const [choosingCustomModel, setChoosingCustomModel] = useState(false);
-  const editingCustomModel = useRef(false);
+  const [customChoice, setCustomChoice] = useState<
+    boolean | { liveFor: string | null }
+  >(false);
+  const [editingCustomModel, setEditingCustomModel] = useState(false);
+  const [groupRevision, setGroupRevision] = useState(0);
   const modelWriteError =
     mode === "existing"
       ? errors.find(({ field }) => field === "model_class")
       : undefined;
+  const revertModelButton = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
-    if (modelWriteError && !editingCustomModel.current)
-      setChoosingCustomModel(false);
+    if (modelWriteError && !editingCustomModel) setCustomChoice(false);
   }, [modelWriteError]);
   const id = useId();
   const effortList = `${id}-efforts`;
   const fieldLock = (field: keyof TaskOverrides | "agent" | "task_type") => {
+    if (
+      mode === "existing" &&
+      alive &&
+      agent.supports_live_model_change &&
+      !liveModel &&
+      (field === "model_class" || field === "effort")
+    )
+      return "The task is starting";
     if (defaultsLoading && field !== "agent" && field !== "task_type")
       return defaultsLoadingReason;
     if (overridesLocked)
@@ -301,9 +343,7 @@ export function TaskSettingsForm({
     const status = existingFieldStatus(field, {
       alive: mode === "existing" && alive,
       processing,
-      supportsLive: agent?.supports_live_model_change === true,
-      switchPending,
-      driverDisplayName: agent?.display_name ?? agent?.driver ?? "",
+      applying: writePending || liveModel?.status === "applying",
     });
     return status === "enabled" ? undefined : status.disabled;
   };
@@ -399,15 +439,32 @@ export function TaskSettingsForm({
   const modelClass = overrides.model_class;
   const selectedModel = models.find(({ name }) => name === modelClass);
   const isCustom = modelClass != null && selectedModel === undefined;
-  const inheritedEffort =
-    modelClass == null ? defaults?.effort : selectedModel?.effort;
+  const runningModel = mode === "existing" && alive ? liveModel : undefined;
+  // A live choice follows this model through an optimistic write or restore.
+  const chooseCustom = (model: string | null) => {
+    setCustomChoice(runningModel ? { liveFor: model } : true);
+  };
+  const customChosen =
+    customChoice === true ||
+    (customChoice !== false && customChoice.liveFor === (modelClass ?? null));
+  const pendingModel =
+    runningModel?.status === "refused" || runningModel?.status === "waiting"
+      ? runningModel
+      : undefined;
+  const pendingModelName = modelClass ?? defaults?.model_class ?? "Default";
   const displayedEffort =
-    mode === "existing" ? inheritedEffort : defaults?.effort;
-  const effortPlaceholder = defaultsLoading
-    ? "Default"
-    : displayedEffort
-      ? `Default: ${displayedEffort}`
-      : "Agent default";
+    defaults &&
+    (mode === "existing"
+      ? inheritedEffort(modelClass, defaults, models)
+      : defaults.effort);
+  const effortPlaceholder =
+    overrides.effort === ""
+      ? "Agent default"
+      : defaultsLoading
+        ? "Default"
+        : displayedEffort
+          ? `Default: ${displayedEffort}`
+          : "Agent default";
   const template =
     prompt === "first" ? "prompt_template" : "system_prompt_template";
   const templateSource =
@@ -477,8 +534,7 @@ export function TaskSettingsForm({
       }
     }
   };
-  const reset = (key: keyof TaskOverrides, keepCustomModel = false) => {
-    if (key === "model_class") setChoosingCustomModel(keepCustomModel);
+  const reset = (key: keyof TaskOverrides) => {
     onOverridesChange(
       Object.fromEntries(
         Object.entries(overrides).filter(([name]) => name !== key),
@@ -492,33 +548,83 @@ export function TaskSettingsForm({
   ) => {
     onOverridesChange({ ...overrides, [key]: value }, key);
   };
-  const customModel = choosingCustomModel || isCustom;
+  const pickModel = (model: string | null, keepCustomModel = false) => {
+    if (!keepCustomModel) setCustomChoice(false);
+    else if (mode === "existing" || model === null) chooseCustom(model);
+    if (defaults) {
+      onOverridesChange(
+        pairForModel(
+          overrides,
+          runningModel?.effort,
+          model,
+          defaults,
+          models,
+          agent?.driver,
+        ),
+        "model_class",
+      );
+    } else if (model === null) {
+      reset("model_class");
+    } else {
+      change("model_class", model);
+    }
+  };
+  const revert = pendingModel?.revert;
+  const revertModel =
+    revert && !modelLock
+      ? () => {
+          setCustomChoice(false);
+          setGroupRevision((n) => n + 1);
+          onOverridesChange(revert, "model_class");
+        }
+      : undefined;
+  const commitEffort = (value: string) => {
+    if (value !== "") change("effort", value);
+    else reset("effort");
+  };
+  const customModel = isCustom || customChosen || editingCustomModel;
   const marker = (
     label: string,
-    onReset: () => void,
+    onReset: (() => void) | undefined,
     reason?: string,
     refused = false,
     reasonId?: string,
+    pending = false,
   ) => (
     <span class="task-settings-modified">
-      {refused ? "Refused" : "Modified"}
-      <button
-        type="button"
-        class="msg-action-btn"
-        aria-label={`Reset ${label}`}
-        title={reason ?? disabledReason ?? `Reset ${label}`}
-        aria-describedby={
-          reason || disabledReason ? describedBy(reasonId) : undefined
-        }
-        disabled={reason !== undefined}
-        onClick={onReset}
-      >
-        <span
-          class="action-icon"
-          aria-hidden="true"
-          dangerouslySetInnerHTML={{ __html: resetIcon }}
-        />
-      </button>
+      {pending ? "Pending" : refused ? "Refused" : "Modified"}
+      {onReset && (
+        <button
+          type="button"
+          class="msg-action-btn"
+          aria-label={`${pending ? "Revert" : "Reset"} ${label}`}
+          title={
+            reason ??
+            disabledReason ??
+            `${pending ? "Revert" : "Reset"} ${label}`
+          }
+          aria-describedby={
+            reason || disabledReason ? describedBy(reasonId) : undefined
+          }
+          disabled={reason !== undefined}
+          ref={pending ? revertModelButton : undefined}
+          onPointerDown={
+            pending
+              ? (event) => {
+                  // Keep the draft focused until Revert removes the editor.
+                  event.preventDefault();
+                }
+              : undefined
+          }
+          onClick={onReset}
+        >
+          <span
+            class="action-icon"
+            aria-hidden="true"
+            dangerouslySetInnerHTML={{ __html: resetIcon }}
+          />
+        </button>
+      )}
     </span>
   );
   const overrideMarker = (
@@ -537,10 +643,14 @@ export function TaskSettingsForm({
       refused,
       reasonIds[key],
     );
-  const fieldLabel = (key: keyof TaskOverrides, refused = false) => (
+  const fieldLabel = (
+    key: keyof TaskOverrides,
+    refused = false,
+    modifier = overrideMarker(key, refused),
+  ) => (
     <div class="task-settings-label">
       <label for={`${id}-${key}`}>{fieldLabels[key]}</label>
-      {overrideMarker(key, refused)}
+      {modifier}
     </div>
   );
   const inlineErrorFields = new Set<string>();
@@ -731,7 +841,29 @@ export function TaskSettingsForm({
           </div>
         )}
         <div class="task-panel-row task-settings-field">
-          {fieldLabel("model_class")}
+          {fieldLabel(
+            "model_class",
+            false,
+            pendingModel
+              ? marker(
+                  "Model",
+                  revert ? () => revertModel?.() : undefined,
+                  modelLock,
+                  false,
+                  modelReasonId,
+                  true,
+                )
+              : modelClass != null &&
+                  marker(
+                    "Model",
+                    () => {
+                      pickModel(null);
+                    },
+                    modelLock,
+                    false,
+                    modelReasonId,
+                  ),
+          )}
           <select
             id={`${id}-model_class`}
             title={fieldTitle(
@@ -750,10 +882,14 @@ export function TaskSettingsForm({
             }
             onChange={(event) => {
               const value = event.currentTarget.value;
-              setChoosingCustomModel(value === "custom");
-              if (value === "default") reset("model_class");
-              else if (value !== "custom")
-                change("model_class", value.slice(6));
+              if (value === "custom") chooseCustom(modelClass ?? null);
+              else pickModel(value === "default" ? null : value.slice(6));
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && revertModel) {
+                event.stopPropagation();
+                revertModel();
+              }
             }}
           >
             <option value="default">{defaultModelText}</option>
@@ -767,6 +903,7 @@ export function TaskSettingsForm({
           {!agentPicker && !showTypeLoading && loadingNote}
           {customModel && (
             <SettingsText
+              key={groupRevision}
               mode={mode}
               aria-label="Custom model"
               title={fieldTitle(modelClass ?? "", modelLock)}
@@ -774,19 +911,18 @@ export function TaskSettingsForm({
               aria-describedby={describedBy(modelReasonId)}
               disabled={existingTextDisabled || modelLock !== undefined}
               value={modelClass ?? ""}
-              onDraftChange={(active) => {
-                editingCustomModel.current = active;
-              }}
+              onDraftChange={setEditingCustomModel}
               onFocus={
                 mode === "existing"
                   ? () => {
-                      setChoosingCustomModel(true);
+                      chooseCustom(modelClass ?? null);
                     }
                   : undefined
               }
+              onEscape={revertModel}
+              skipBlurTo={revertModelButton}
               onCommit={(value) => {
-                if (value === "") reset("model_class", true);
-                else change("model_class", value);
+                pickModel(value === "" ? null : value, true);
               }}
             />
           )}
@@ -795,12 +931,20 @@ export function TaskSettingsForm({
               {modelLock}
             </p>
           )}
+          {pendingModel && (
+            <p class="task-settings-note" role="status">
+              {pendingModel.status === "waiting"
+                ? "Applies when the current turn ends"
+                : pendingModel.reason}
+            </p>
+          )}
           {renderInlineErrors("model_class")}
         </div>
         {(agent?.supports_effort || overrides.effort !== undefined) && (
           <div class="task-panel-row task-settings-field">
             {fieldLabel("effort")}
             <SettingsText
+              key={groupRevision}
               mode={mode}
               id={`${id}-effort`}
               title={fieldTitle(
@@ -823,10 +967,9 @@ export function TaskSettingsForm({
                 !agent?.supports_effort
               }
               value={overrides.effort ?? ""}
-              onCommit={(value) => {
-                if (value === "") reset("effort");
-                else change("effort", value);
-              }}
+              onEscape={revertModel}
+              skipBlurTo={revertModelButton}
+              onCommit={commitEffort}
             />
             <datalist id={effortList}>
               {efforts.map((effort) => (
@@ -836,6 +979,13 @@ export function TaskSettingsForm({
             {effortReasonId && (
               <p id={effortReasonId} class="task-settings-note">
                 {effortLock}
+              </p>
+            )}
+            {pendingModel?.effort_unsupported && defaults && (
+              <p class="task-settings-note">
+                {pendingModelName} doesn't offer{" "}
+                {effectiveEffort(overrides, defaults, models)}. Choose an effort
+                it supports.
               </p>
             )}
             {renderInlineErrors("effort")}

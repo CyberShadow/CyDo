@@ -306,7 +306,7 @@ class AppServerProcess : NativeRunHost
 	}
 
 	private void routeFrame(string threadId, string turnId, TurnFrameKind kind,
-		Nullable!string echo, void delegate() deliver)
+		Nullable!string echo, void delegate() deliver, string admissionSource = null)
 	{
 		auto route = sessionForThread(threadId);
 		if (route.sequencer !is null)
@@ -314,8 +314,8 @@ class AppServerProcess : NativeRunHost
 			if (route.sequencer.hasExited)
 				return;
 			if (!echo.isNull)
-				route.sequencer.echo(turnId, echo.get);
-			route.sequencer.push(kind, turnId, deliver);
+				route.sequencer.echo(turnId, echo.get, admissionSource);
+			route.sequencer.push(kind, turnId, deliver, admissionSource);
 			return;
 		}
 		if (auto run = threadId in threads_)

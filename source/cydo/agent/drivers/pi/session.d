@@ -16,6 +16,7 @@ import cydo.agent.process : AgentProcess, ExecFailure, ProcessEnding;
 import cydo.agent.session;
 import cydo.agent.session_output : SessionOutput;
 import cydo.protocol;
+import cydo.runtime.config : ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.types : MemoryKill;
 import std.algorithm : any, canFind, count, countUntil, filter, find, findSplit, map, startsWith;
 import std.array : array, join, replace;
@@ -68,8 +69,10 @@ private struct PiConnection
 	void delegate() signalScopeKill;
 }
 
-final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialogSession
+final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialogSession, LiveSwitchSession
 {
+	mixin OpenedModelReport;
+
 	private PiConnection connection;
 	private SessionOutput output;
 	private Promise!void ready;
@@ -283,6 +286,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		if (defaults !is null)
 			defaults.ignoreResult();
 		SessionState profileDefaults;
+		string openingSource;
 		void validateResume(SessionState state)
 		{
 			if (resumeId.length)
@@ -307,11 +311,18 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			{
 				journalId = state.sessionId;
 				unregisteredJournalPath = state.sessionFile;
+				// This is the fresh profile pair before applying launch overrides.
+				if (state.model.id.length
+					&& !(state.model.provider == "unknown" && state.model.id == "unknown" && state.model.api == "unknown"))
+					profileSelection = selectionIn(state);
 			}
 			if (defaults is null)
 				return applySelection!(Phase.starting)(config.model, config.effort);
 			return defaults.then((SessionState profile) {
 				profileDefaults = profile;
+				// For an explicit model the probe only resolves that model's effort.
+				if (!explicitModel)
+					profileSelection = selectionIn(profile);
 				auto model = config.model;
 				if (!model.length && modelKey(state.model) != modelKey(profile.model))
 					model = modelKey(profile.model);
@@ -323,7 +334,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		}).then(() => selectionRequest!(Phase.starting, EntriesReply)(GetEntries()))
 			.then((EntriesReply entries) {
 				leaf = compactionsThrough = entries.leafId;
-				return selectionRequest!(Phase.starting, SessionState)(GetState());
+				return selectionRequest!(Phase.starting, SessionState)(GetState(), (string raw) { openingSource = raw; });
 			}).then((SessionState state) {
 				validateResume(state);
 				if (!resumeId.length)
@@ -345,6 +356,18 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 					enforce(phase == Phase.starting, "Pi startup was retired");
 					auto model = modelKey(state.model);
 					sessionFile = state.sessionFile;
+					// Launch and live switching clamp explicit effort the same way.
+					// Treating a clamp as a refusal is deferred from Decision 3.
+					nativeSelection = selectionIn(state);
+					if (!resumeId.length && !explicitModel && !profileSelection.model.length)
+					{
+						profileSelection.model = nativeSelection.model;
+						if (!explicitEffort)
+							profileSelection.effort = nativeSelection.effort;
+					}
+					if (explicitEffort)
+						requestedEffort = config.effort;
+					reportOpenedModel(explicitModel ? model : null, explicitEffort ? state.thinkingLevel : null);
 					phase = Phase.running;
 					if (unregisteredJournalPath.length && exists(unregisteredJournalPath))
 						registerFreshJournal();
@@ -354,10 +377,10 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 					notifyInputState();
 					emit(SessionInitEvent(session_id: state.sessionId, model: model,
 						cwd: config.workDir, tools: [], agent_version: actual, agent: "pi",
-						agent_name: config.agentName));
+						agent_name: config.agentName), openingSource);
 					if (actual != piTestedVersion)
 						warn("Untested Pi version", "Pi " ~ actual ~ " differs from the tested version " ~ piTestedVersion);
-					reportEffortClamp(state, config.effort);
+					reportEffortClamp(state, config.effort, openingSource);
 					if (journalRegistered)
 						connection.whenLaunchSettled(&notifyPublishedStateChanged);
 				});
@@ -483,12 +506,12 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		probe.process.closeInput();
 	}
 
-	private void reportEffortClamp(SessionState state, string requested)
+	private void reportEffortClamp(SessionState state, string requested, string source)
 	{
 		if (requested.length && state.thinkingLevel != requested)
 			warn("Pi applied a different thinking level",
 				"Pi applied thinking level " ~ state.thinkingLevel ~ " (requested "
-				~ requested ~ ") for " ~ modelKey(state.model));
+				~ requested ~ ") for " ~ modelKey(state.model), source);
 	}
 
 	private Promise!void applySelection(Phase expected)(string model, string effort)
@@ -500,16 +523,55 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		});
 	}
 
+	private Model[] availableModels;
+
+	private Model[] matchingModels(string requested)
+	{
+		auto matches = availableModels.filter!(model => modelKey(model) == requested).array;
+		return matches.length ? matches : availableModels.filter!(model => model.id == requested).array;
+	}
+
+	private Nullable!string requestedEffort;
+	private ModelSpec nativeSelection;
+	private ModelSpec profileSelection;
+
+	private static ModelSpec selectionIn(ref SessionState state)
+	{
+		return ModelSpec(ModelSpecFields(modelKey(state.model), state.thinkingLevel));
+	}
+
+	bool satisfies(ModelSpec desired, ModelSpec running)
+	{
+		auto wanted = canonicalDesired(desired);
+		auto current = canonicalDesired(running);
+		return wanted.model == current.model
+			&& (wanted.effort == current.effort || (!requestedEffort.isNull && desired.effort == requestedEffort.get && running == runningModel()));
+	}
+
+	ModelSpec canonicalDesired(ModelSpec desired)
+	{
+		if (desired.model.length)
+		{
+			auto matches = matchingModels(desired.model);
+			if (matches.length == 1)
+				desired.model = modelKey(matches[0]);
+		}
+		else
+			desired.model = profileSelection.model;
+		if (!desired.effort.length && desired.model == profileSelection.model)
+			desired.effort = profileSelection.effort;
+		return desired;
+	}
+
 	private Promise!void selectModel(Phase expected)(string requested)
 	{
 		if (requested.length == 0)
 			return resolve();
 		return selectionRequest!(expected, AvailableModels)(GetAvailableModels()).then((AvailableModels available) {
-			auto matches = available.models.filter!(model => modelKey(model) == requested).array;
-			if (matches.length == 0)
-				matches = available.models.filter!(model => model.id == requested).array;
+			availableModels = available.models;
+			auto matches = matchingModels(requested);
 			enforce(matches.length == 1, "Pi model " ~ requested
-				~ " is missing or ambiguous. Available models: " ~ available.models.map!modelKey.join(", "));
+				~ " is missing or ambiguous. Available models: " ~ availableModels.map!modelKey.join(", "));
 			return selectionRequest!(expected, Model)(SetModel(provider: matches[0].provider, modelId: matches[0].id))
 				.then((Model model) {});
 		});
@@ -573,29 +635,28 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		});
 	}
 
-	private Promise!Record rpc(bool waitForHistory = true, T)(T command)
+	private Promise!Record rpc(bool waitForHistory = true, T)(T command, void delegate(string) onReply = null)
 	{
 		auto reply = new Promise!Record;
 		writeRpc!waitForHistory(command, (record, failure, raw) {
 			if (failure)
 				reply.reject(failure);
 			else
+			{
+				if (onReply)
+					onReply(raw);
 				reply.fulfill(record);
+			}
 		});
 		return reply;
 	}
 
-	private Promise!Reply selectionRequest(Phase expected, Reply, T)(T command)
+	private Promise!Reply selectionRequest(Phase expected, Reply, T)(T command, void delegate(string) onReply = null)
 	{
 		enum retired = expected == Phase.starting ? "Pi startup was retired" : "Pi session is closing";
 		if (phase != expected || (expected == Phase.running && ending.begun))
 			return reject!Reply(new Exception(retired));
-		static if (expected == Phase.running)
-		{
-			if (checksPending)
-				return historyCheck.then(() => selectionRequest!(expected, Reply)(command));
-		}
-		return rpc(command).then((record) {
+		return rpc!false(command, onReply).then((record) {
 			enforce(phase == expected, retired);
 			static if (!is(Reply == void))
 				return parseReply!Reply(record);
@@ -855,10 +916,12 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			enforce(pendingCorrection is null, "A Pi correction is already outstanding");
 			auto result = new Promise!void;
 			pendingCorrection = result;
+			notifyInputState();
 			writeRpc(Prompt(message: "/" ~ correction ~ " " ~ text), (record, failure, raw) {
 				auto error = correctionError;
 				pendingCorrection = null;
 				correctionError = null;
+				notifyInputState();
 				if (failure || error)
 					result.reject(error ? error : failure);
 				else
@@ -886,6 +949,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 		historyCheck = historyCheck.then(() {
 			auto done = new Promise!void;
 			Record entries, state;
+			string stateSource;
 			Exception entriesFailure, stateFailure;
 			int replies;
 			void finish()
@@ -902,7 +966,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 					output.whenIdle(&sendNext);
 					done.fulfill();
 				}
-				classifyHistory(entries, entriesFailure, state, stateFailure, raw);
+				classifyHistory(entries, entriesFailure, state, stateFailure, raw, stateSource);
 			}
 			writeRpc!false(GetEntries(since: leaf), (record, failure, replyRaw) {
 				entries = record;
@@ -911,6 +975,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			});
 			writeRpc!false(GetState(), (record, failure, replyRaw) {
 				state = record;
+				stateSource = replyRaw;
 				stateFailure = failure;
 				finish();
 			});
@@ -919,7 +984,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	}
 
 	private void classifyHistory(Record entries, Exception entriesFailure,
-		Record stateRecord, Exception stateFailure, string raw)
+		Record stateRecord, Exception stateFailure, string raw, string stateSource)
 	{
 		if (userSetupFailure || entries.type != RecordType.response || stateRecord.type != RecordType.response)
 			return;
@@ -954,6 +1019,25 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			return;
 		}
 		leaf = batch.leafId;
+		auto selected = selectionIn(state);
+		if (selected == nativeSelection)
+			return;
+
+		auto running = runningModel();
+		if (selected.model != nativeSelection.model)
+		{
+			explicitModel = true;
+			running.model = selected.model;
+		}
+		if (selected.effort != nativeSelection.effort)
+		{
+			explicitEffort = true;
+			running.effort = selected.effort;
+		}
+		nativeSelection = selected;
+		requestedEffort.nullify();
+		emit(SessionMetadataEvent(model: selected.model), stateSource);
+		reportNativeModel(running.model, running.effort);
 	}
 
 	private void receive(string raw)
@@ -1225,6 +1309,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	{
 		if (onIdleChanged && wasIdle != idle)
 			onIdleChanged();
+		notifyInputState();
 	}
 
 	/// Reserve the session through the native reply and journal boundary.
@@ -1762,23 +1847,19 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 				&& !echoes[].any!(s => s.accepted && s.steering) && !queued[].any!(s => s.redelivery)));
 	}
 
-	Promise!void setModel(ModelChange change)
+	Promise!ModelSpec setModel(ModelChange change)
 	{
-		if (checksPending)
-			return historyCheck.then(() => setModel(change));
-		assert(!switchingModel, "A Pi model switch is already pending");
-		if (!idle)
-			return reject!void(new Exception(betweenTurnsRejection));
+		assert(modelChangeReady, "Pi model changes require an open, idle session");
 
 		auto model = change.model.get("");
 		auto effort = change.effort.get("");
 		auto resetEffort = !change.effort.isNull && !effort.length;
 		if (!change.model.isNull && !model.length && explicitModel)
-			return reject!void(new Exception("Model can't be cleared on a running task. End the task to clear it."));
+			return reject!ModelSpec(new Exception("Model can't be cleared on a running task. End the task to clear it."));
 		if (resetEffort && explicitEffort)
-			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
+			return reject!ModelSpec(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
 		if (!model.length && !effort.length)
-			return resolve();
+			return resolve(runningModel());
 
 		switchingModel = true;
 		notifyIdleChanged(true);
@@ -1791,35 +1872,40 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 			output.whenIdle(&sendNext);
 			notifyIdleChanged(false);
 		}
-		string defaultEffort;
+		const useProfileDefault = model.length && !effort.length;
 		Promise!void prepareSelection()
 		{
-			if (!model.length || effort.length)
-				return resolve();
-			if (resetEffort)
-				return resolveProfileDefault(model).then((SessionState profile) { effort = profile.thinkingLevel; });
-			return selectionRequest!(Phase.running, SessionState)(GetState()).then((SessionState current) {
-				effort = current.thinkingLevel;
-				if (explicitEffort)
-					return resolve();
-				return resolveProfileDefault(model).then((SessionState profile) { defaultEffort = profile.thinkingLevel; });
-			});
+			return useProfileDefault
+				? resolveProfileDefault(model).then((SessionState profile) { effort = profile.thinkingLevel; })
+				: resolve();
 		}
+		string source;
 		return prepareSelection()
 			.then(() => applySelection!(Phase.running)(model, effort))
-			.then(() => selectionRequest!(Phase.running, SessionState)(GetState()))
+			.then(() => selectionRequest!(Phase.running, SessionState)(GetState(), (string raw) { source = raw; }))
 			.then((SessionState state) {
-				if (resetEffort)
+				if (useProfileDefault)
 					enforce(state.thinkingLevel == effort, "Pi did not apply the profile default thinking level");
 				if (model.length)
 				{
 					explicitModel = true;
-					emit(SessionMetadataEvent(model: modelKey(state.model)));
+					change.model = modelKey(state.model);
+					emit(SessionMetadataEvent(model: modelKey(state.model)), source);
 				}
-				explicitEffort = explicitEffort || change.effort.get("").length
-					|| (defaultEffort.length && state.thinkingLevel != defaultEffort);
-				reportEffortClamp(state, effort);
-			}).then(&finish, (Exception error) {
+				explicitEffort = change.effort.get("").length != 0 || (!model.length && explicitEffort);
+				if (!explicitEffort)
+					requestedEffort.nullify();
+				else if (!change.effort.isNull)
+					requestedEffort = change.effort.get;
+				nativeSelection = selectionIn(state);
+				change.effort = explicitEffort ? state.thinkingLevel : null;
+				reportEffortClamp(state, effort, source);
+
+				return modelApplied(change);
+			}).then((ModelSpec pair) {
+				finish();
+				return pair;
+			}, delegate ModelSpec(Exception error) {
 				finish();
 				throw error;
 			});
@@ -1871,7 +1957,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	}
 
 	@property bool alive() { return !connection.exited() || defaultsProbe !is null; }
-	private InputStateObserver inputStateObserver_;
+	private LiveSwitchStateObserver inputStateObserver_;
 	@property InputState inputState()
 	{
 		if (ending.begun)
@@ -1885,15 +1971,19 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 
 	@property InputState publishedInputState() { return inputStateObserver_.published; }
 
+	private bool modelChangeAdmissible() { return idle && pendingCorrection is null && !output.hasHeldOutput; }
+	@property bool modelChangeReady() { return inputStateObserver_.checked(modelChangeAdmissible()); }
+	@property void onModelChangeReady(void delegate() callback) { inputStateObserver_.onModelChangeReady = callback; }
+
 	@property void onPublishedStateChanged(void delegate() callback)
 	{
 		publishedStateChanged_ = callback;
-		inputStateObserver_.bind(inputState, callback);
+		inputStateObserver_.bind(inputState, modelChangeAdmissible(), callback);
 	}
 
 	private void notifyInputState()
 	{
-		inputStateObserver_.update(inputState);
+		inputStateObserver_.update(inputState, modelChangeAdmissible());
 	}
 
 	@property bool inputClosed() { return connection.inputClosed(); }
@@ -4828,6 +4918,27 @@ PEER", "pi-peer", gate, state, unknownStatsReply]);
 		assert(ambiguous.session.startupFailure == "Pi model fixture is missing or ambiguous. Available models: anthropic/fixture, other/fixture");
 	}
 
+	@("Pi matches its reported profile model and effort when the selection is implicit")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.path : buildPath;
+
+		auto dir = TestDir("pi-profile-selection");
+		auto test = new FakePi(SessionConfig.init, buildPath(dir.path, "new.jsonl"));
+		test.state("medium");
+		test.reply("get_entries", `{"entries":[],"leafId":null}`);
+		test.state("medium");
+		test.reply("get_session_stats", unknownStatsReply);
+
+		auto running = test.session.runningModel();
+		auto profile = ModelSpec(ModelSpecFields("anthropic/fixture", "medium"));
+		assert(test.session.satisfies(profile, running));
+		assert(test.session.satisfies(ModelSpec.init, profile));
+		assert(test.session.satisfies(ModelSpec(ModelSpecFields(profile.model, "")), running));
+		assert(!test.session.satisfies(ModelSpec(ModelSpecFields(profile.model, "high")), running));
+	}
+
 	@("Pi switches model and effort between completed turns")
 	unittest
 	{
@@ -4843,7 +4954,7 @@ PEER", "pi-peer", gate, state, unknownStatsReply]);
 		test.session.onPublishedStateChanged = { readiness.update(test.session.inputState); };
 		bool switched;
 		test.session.setModel(ModelChange(Nullable!string("anthropic/replacement"), Nullable!string("low")))
-			.then(() { switched = true; }).ignoreResult();
+			.then((ModelSpec) { switched = true; }).ignoreResult();
 		assert(test.session.inputState == InputState.busy && changes == [InputState.busy]);
 		drainNextTicks();
 		test.reply("get_available_models",
@@ -4858,27 +4969,16 @@ PEER", "pi-peer", gate, state, unknownStatsReply]);
 		assert(jsonParse!SetThinkingLevel(test.writes[$ - 1]).level == "low");
 		test.reply("set_thinking_level");
 		assert(!switched && test.countEvents("session/metadata") == 0);
-		test.state("low", "replacement");
+		assert(test.command.type == "get_state");
+		auto readback = test.defaultStateJson("low", "replacement");
+		auto source = FakePi.replyLine(test.command, readback);
+		test.reply("get_state", readback);
 		assert(test.session.inputState == InputState.ready && changes == [InputState.busy, InputState.ready]);
 		assert(switched && test.countEvents("session/metadata") == 1);
 		assert(jsonParse!SessionMetadataEvent(test.events[$ - 1].translated).model == "anthropic/replacement");
+		assert(test.events[$ - 1].raw == source);
 		test.replyTo(commands[0], statsReply);
 		assert(test.countEvents("session/context_usage") == 3);
-	}
-
-	@("Pi rejects a model change during an active run")
-	unittest
-	{
-		auto test = new FakePi;
-		test.finishStartup();
-		test.start("active turn");
-		auto written = test.writes.length;
-		string error;
-		test.session.setModel(ModelChange(model: Nullable!string("anthropic/replacement")))
-			.except((Exception failure) { error = failure.msg; }).ignoreResult();
-		drainNextTicks();
-		assert(error == betweenTurnsRejection, error);
-		assert(test.writes.length == written && test.countEvents("session/metadata") == 0);
 	}
 
 	@("Pi reports the applied thinking level when a live effort change clamps")
@@ -4886,20 +4986,21 @@ PEER", "pi-peer", gate, state, unknownStatsReply]);
 	{
 		auto test = new FakePi;
 		test.finishStartup();
-		bool switched;
+		Nullable!ModelSpec applied;
 		test.session.setModel(ModelChange(effort: Nullable!string("xhigh")))
-			.then(() { switched = true; }).ignoreResult();
+			.then((ModelSpec pair) { applied = pair; }).ignoreResult();
 		drainNextTicks();
 		test.reply("set_thinking_level");
 		test.state("max");
-		assert(switched && test.countEvents("agent/notice") == 1);
+		assert(!applied.isNull && applied.get.model.length == 0 && applied.get.effort == "max");
+		assert(test.countEvents("agent/notice") == 1);
 		auto notice = jsonParse!AgentNoticeEvent(test.events[$ - 1].translated);
 		assert(notice.severity == TaskDiagnosticSeverity.warning);
 		assert(notice.subject == "Pi applied a different thinking level");
 		assert(notice.body == markdownLiteral("Pi applied thinking level max (requested xhigh) for anthropic/fixture"));
 	}
 
-	@("Pi preserves the running thinking level on a model-only switch")
+	@("Pi applies the carried effort on a model switch and reports clamps")
 	unittest
 	{
 		foreach (appliedLevel; ["low", "off"])
@@ -4913,10 +5014,9 @@ PEER", "pi-peer", gate, state, unknownStatsReply]);
 			assert(test.countEvents("session/init") == 1);
 
 			bool switched;
-			test.session.setModel(ModelChange(model: Nullable!string("anthropic/replacement")))
-				.then(() { switched = true; }).ignoreResult();
+			test.session.setModel(ModelChange(Nullable!string("anthropic/replacement"), Nullable!string("low")))
+				.then((ModelSpec) { switched = true; }).ignoreResult();
 			drainNextTicks();
-			test.state("low");
 			test.reply("get_available_models", `{"models":[{"provider":"anthropic","id":"replacement"}]}`);
 			assert(test.command.type == "set_model");
 			auto model = jsonParse!SetModel(test.writes[$ - 1]);
@@ -4995,8 +5095,6 @@ printf '{"type":"response","id":"3","command":"get_state","success":true,"data":
 IFS= read -r command
 case "$command" in *get_session_stats*) ;; *) exit 1 ;; esac
 printf '{"type":"response","id":"4","command":"get_session_stats","success":true,"data":%s}\n' "$4"
-IFS= read -r command
-printf '{"type":"response","id":"5","command":"get_state","success":true,"data":%s}\n' "$1"
 if test "$3" = finish; then
 	while IFS= read -r command; do :; done
 	exit 0
@@ -5122,7 +5220,7 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 		void startSwitch()
 		{
 			session.setModel(ModelChange(model: Nullable!string("anthropic/replacement")))
-				.then(() { assert(false, "The model switch should fail"); }, (Exception error) {
+				.then((ModelSpec) { assert(false, "The model switch should fail"); }, (Exception error) {
 					rejection = error.msg;
 					if (probeError)
 						release(ownerFd);
@@ -5634,7 +5732,33 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 		}
 	}
 
-	@("Pi holds a model change through the handled history check")
+	@("Pi model eligibility waits for correction success or failure")
+	unittest
+	{
+		foreach (rpcError; [cast(string) null, "correction rejected"])
+		{
+			auto test = new FakePi;
+			test.finishStartup();
+			int ready;
+			test.session.onModelChangeReady = () { ++ready; };
+			assert(test.session.modelChangeReady);
+
+			bool corrected;
+			string failure;
+			test.session.correctAbortedToolCall("Interrupted")
+				.then(() { corrected = true; }, (Exception error) { failure = error.msg; }).ignoreResult();
+			drainNextTicks();
+			assert(test.command.type == "prompt" && test.command.message == "/cydo-correct-nonce Interrupted");
+			assert(!corrected && failure is null);
+			assert(!test.session.modelChangeReady && ready == 0);
+
+			test.reply("prompt", rpcError is null ? handled : null, rpcError);
+			assert(corrected == (rpcError is null) && failure == rpcError);
+			assert(test.session.modelChangeReady && ready == 1);
+		}
+	}
+
+	@("Pi model eligibility waits for the handled history check")
 	unittest
 	{
 		foreach (bool navigated; [false, true])
@@ -5647,23 +5771,23 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 			assert(queries[0].type == "get_entries" && queries[1].type == "get_state");
 			auto writes = test.writes.length;
 
-			bool switched;
-			Exception rejected;
-			test.session.setModel(ModelChange(Nullable!string("anthropic/replacement"), Nullable!string("low")))
-				.then(() { switched = true; }).except((Exception error) { rejected = error; }).ignoreResult();
-			drainNextTicks();
-			assert(test.writes.length == writes && !switched && rejected is null);
+			assert(!test.session.modelChangeReady);
 			test.replyTo(queries[0], navigated ? `{"entries":[],"leafId":"other-leaf"}` : emptyEntries);
-			assert(test.writes.length == writes && !switched && rejected is null);
+			assert(test.writes.length == writes && !test.session.modelChangeReady);
 			test.replyTo(queries[1], test.defaultStateJson());
 
 			if (navigated)
 			{
 				assertPiSetupFailure(test, navigatedSubject, navigatedBody);
-				assert(test.writes.length == writes && !switched && rejected !is null);
+				assert(test.writes.length == writes && !test.session.modelChangeReady);
 			}
 			else
 			{
+				assert(test.writes.length == writes && test.session.modelChangeReady);
+				bool switched;
+				test.session.setModel(ModelChange(Nullable!string("anthropic/replacement"), Nullable!string("low")))
+					.then((ModelSpec) { switched = true; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
+				drainNextTicks();
 				assert(test.writes.length == writes + 1);
 				test.reply("get_available_models", `{"models":[{"provider":"anthropic","id":"replacement"}]}`);
 				assert(test.command.type == "set_model");
@@ -5672,7 +5796,7 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 				test.reply("set_model", `{"provider":"anthropic","id":"replacement"}`);
 				test.reply("set_thinking_level");
 				test.state("low", "replacement");
-				assert(switched && rejected is null);
+				assert(switched && test.session.modelChangeReady);
 			}
 		}
 	}
@@ -6420,4 +6544,28 @@ PEER", "pi-peer", state]);
 	socketManager.loop();
 	guard.assertNotFired();
 	assert(heldReaped && exits == [-9]);
+}
+
+@("Pi signals model eligibility once after native settlement and history verification")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new FakePi;
+	int ready;
+	test.session.onModelChangeReady = () { ++ready; };
+	assert(!test.session.modelChangeReady && ready == 0);
+	test.finishStartup();
+	assert(test.session.modelChangeReady && ready == 1);
+	test.start("active turn");
+	assert(!test.session.modelChangeReady && ready == 1);
+	test.settle(false);
+	drainNextTicks();
+	assert(!test.session.modelChangeReady && ready == 1);
+
+	test.verifyHistory();
+	drainNextTicks();
+	assert(test.session.modelChangeReady && ready == 2);
+	test.session.end(EndMode.finishTurn);
+	assert(!test.session.modelChangeReady && ready == 2);
 }

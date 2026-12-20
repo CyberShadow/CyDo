@@ -220,6 +220,7 @@ export function taskStateFromCatalogRow(
     canKill: entry.canKill ?? false,
     usageAgent: entry.usage_agent || undefined,
     usageModel: entry.usage_model || undefined,
+    liveModel: entry.live_model ?? undefined,
     capabilities: entry.capabilities,
     resourceKind: entry.resource_kind,
     resourceId: entry.resource_id || undefined,

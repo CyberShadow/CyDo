@@ -1441,7 +1441,7 @@ package(cydo) enum copilotHistoryCompactionRefusal = "Copilot history cannot be 
 
 class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessionHandler, AbortedToolCallCorrection
 {
-	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
+	Promise!ModelSpec setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
 	package(cydo) void delegate(string) onLiveHistoryEvent;
 	private void delegate() nativeIdleChanged;
@@ -2340,6 +2340,9 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 	}
 
 	@property InputState publishedInputState() { return inputState; }
+
+	@property bool modelChangeReady() { assert(false, "Copilot does not support live model changes"); }
+	@property void onModelChangeReady(void delegate() callback) {}
 
 	@property void onPublishedStateChanged(void delegate() callback)
 	{

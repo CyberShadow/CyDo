@@ -9,6 +9,7 @@ import type {
   McpServerStatus,
   McpStatusSnapshot,
   TaskStatusFile,
+  TaskLiveModel,
 } from "./generated/protocol";
 import type { StoredSubmissions } from "./storedSubmissions";
 // Shared display types for the UI.
@@ -423,6 +424,7 @@ export interface TaskState {
   capabilities?: TaskCapabilities;
   usageAgent?: string;
   usageModel?: string;
+  liveModel?: TaskLiveModel;
   inputState: TaskInputState;
   uuid: string;
   tid: number | null;

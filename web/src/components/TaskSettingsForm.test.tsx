@@ -98,6 +98,21 @@ it("shows an inherited effort without a reset action", () => {
   expect(button("Reset Effort")).toBeUndefined();
 });
 
+it("shows agent default for an explicit empty effort with inherited xhigh", () => {
+  const props = {
+    mode: "existing",
+    defaults: { ...defaults, effort: "xhigh" },
+  } as const;
+  const { input, render } = mount(props);
+  expect(input("Effort").placeholder).toBe("Default: xhigh");
+  expect(input("Effort").title).toBe("Default: xhigh");
+
+  render({ ...props, overrides: { effort: "" } });
+  expect(input("Effort").value).toBe("");
+  expect(input("Effort").placeholder).toBe("Agent default");
+  expect(input("Effort").title).toBe("Agent default");
+});
+
 it("marks an explicit effort as modified and resets only that key", async () => {
   const onOverridesChange = vi.fn();
   const { input, button } = mount({
@@ -765,14 +780,15 @@ it("shows and resets carried isolation while the gate is off", async () => {
 });
 
 it.each([
-  [{ mode: "existing", alive: true }, "End the task to change settings"],
+  [{ mode: "existing", alive: true }, "End the task to change settings", false],
   [
     { overridesLocked: true },
     "Overrides are locked while the draft change is pending",
+    true,
   ],
 ] as const)(
-  "disables override resets while settings are locked %#",
-  (props, reason) => {
+  "locks override resets according to field availability %#",
+  (props, reason, effortLocked) => {
     const { button } = mount({
       ...props,
       overrides: { effort: "high", isolate_filesystem: false },
@@ -781,7 +797,7 @@ it.each([
     expect(resetIsolation.disabled).toBe(true);
     expect(resetIsolation.title).toBe(reason);
     const resetEffort = button("Reset Effort")!;
-    expect(resetEffort.disabled).toBe(true);
+    expect(resetEffort.disabled).toBe(effortLocked);
     if ("overridesLocked" in props) expect(resetEffort.title).toBe(reason);
   },
 );
@@ -1328,6 +1344,11 @@ it.each([{}, { model_class: "saved" }])(
     const props = {
       mode: "existing" as const,
       alive: true,
+      liveModel: {
+        model: overrides.model_class ?? defaults.model,
+        effort: "",
+        status: "synced" as const,
+      },
       agent: {
         ...liveModelAgent,
         models: [{ name: "saved", model: "saved", effort: "" }],
@@ -1352,7 +1373,7 @@ it.each([{}, { model_class: "saved" }])(
     render({
       ...props,
       overrides: { model_class: "rejected-model" },
-      switchPending: true,
+      writePending: true,
     });
     render({
       ...props,
@@ -1449,11 +1470,15 @@ it("cancels effort on the first Escape and lets the second Escape propagate", as
 });
 
 it("discards an effort buffer on lock and starts with the committed value on unlock", async () => {
-  const props = { mode: "existing", overrides: { effort: "low" } } as const;
+  const props = {
+    mode: "existing",
+    alive: true,
+    overrides: { effort: "low" },
+  } as const;
   const { input, render, onOverridesChange } = mount(props);
   const old = input("Effort");
   await typeText(old, "high");
-  render({ ...props, alive: true });
+  render({ ...props, writePending: true });
   const disabled = input("Effort");
   expect(disabled).not.toBe(old);
   expect(disabled.disabled).toBe(true);
@@ -1770,6 +1795,7 @@ it("allows only model and effort edits on an idle live task", () => {
     mode: "existing",
     alive: true,
     agent: liveModelAgent,
+    liveModel: { model: defaults.model, effort: "medium", status: "synced" },
     defaults: { ...taskDefaults(true), native_subagents_permitted: true },
   });
 
@@ -1796,6 +1822,23 @@ it("allows only model and effort edits on an idle live task", () => {
   }
 });
 
+it("locks Model and Effort while the running selection is being established", () => {
+  const { root, select, input } = mount({
+    mode: "existing",
+    alive: true,
+    agent: liveModelAgent,
+    overrides: { model_class: "custom-model", effort: "low" },
+  });
+
+  for (const control of [select("Model"), input("Effort")]) {
+    expect(control.disabled).toBe(true);
+    const reason = root.ownerDocument.getElementById(
+      control.getAttribute("aria-describedby")!,
+    );
+    expect(reason?.textContent).toBe("The task is starting");
+  }
+});
+
 it.each([
   [
     { processing: true },
@@ -1803,7 +1846,14 @@ it.each([
     "Effort can be switched between turns",
   ],
   [
-    { switchPending: true },
+    {
+      liveModel: { model: "running-model", effort: "low", status: "applying" },
+    },
+    "Switching model…",
+    "Effort can be changed after the pending switch",
+  ],
+  [
+    { writePending: true },
     "Switching model…",
     "Effort can be changed after the pending switch",
   ],
@@ -1816,6 +1866,7 @@ it.each([
       agent: liveModelAgent,
       overrides: { model_class: "custom-model", effort: "low" },
       errors: [{ field: "effort", message: "Previous effort rejected" }],
+      liveModel: { model: "running-model", effort: "low", status: "synced" },
       ...props,
     });
     const custom = root.querySelector<HTMLInputElement>(
@@ -1844,24 +1895,31 @@ it.each([
   },
 );
 
-it("explains why Copilot cannot change the model on an alive task", () => {
-  const { select } = mount({
+it("allows a model edit on a running Copilot task and keeps Effort hidden", async () => {
+  const { select, label, onOverridesChange } = mount({
     mode: "existing",
     alive: true,
     agent: agentInfoEntry({
       name: "work-copilot",
       supports_steering: false,
       driver: "copilot",
-      availability: "available" as const,
-      display_name: "Copilot",
+      availability: "available",
+      supports_effort: false,
       supports_live_model_change: false,
+      models: [{ name: "small", model: "small-model", effort: "" }],
     }),
+    liveModel: { model: "running-model", effort: "", status: "synced" },
   });
   const control = select("Model");
-  expect(control.disabled).toBe(true);
-  expect(control.title).toContain(
-    "Copilot can't switch models in a running session. End the task to change.",
-  );
+  expect(control.disabled).toBe(false);
+  expect(label("Effort")).toBeUndefined();
+  await act(() => {
+    control.value = "model:small";
+    control.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
+    model_class: "small",
+  });
 });
 
 it("offers an effort reset on a live idle task with no configured default", () => {
@@ -1869,6 +1927,7 @@ it("offers an effort reset on a live idle task with no configured default", () =
     mode: "existing",
     alive: true,
     agent: liveModelAgent,
+    liveModel: { model: defaults.model, effort: "low", status: "synced" },
     defaults: { ...taskDefaults(true), effort: "" },
     overrides: { effort: "low" },
   });
@@ -1878,11 +1937,12 @@ it("offers an effort reset on a live idle task with no configured default", () =
   expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({});
 });
 
-it("offers Default and Reset Model on a live idle task with no configured default", () => {
+it("offers Default and Reset Model on a running agy task with no configured default", () => {
   const { button, select } = mount({
     mode: "existing",
     alive: true,
-    agent: liveModelAgent,
+    agent: { ...liveModelAgent, driver: "agy" },
+    liveModel: { model: "custom-model", effort: "medium", status: "synced" },
     defaults: { ...taskDefaults(true), model: "" },
     overrides: { model_class: "custom-model" },
   });
@@ -1893,6 +1953,47 @@ it("offers Default and Reset Model on a live idle task with no configured defaul
   ).toBe(false);
 });
 
+it.each(["Default", "Reset Model"])(
+  "sends the native OpenCode selection without inherited effort when using %s",
+  async (action) => {
+    const { button, select, onOverridesChange } = mount({
+      mode: "existing",
+      alive: true,
+      agent: {
+        ...liveModelAgent,
+        name: "opencode",
+        driver: "opencode",
+        models: [{ name: "large", model: "provider/model", effort: "high" }],
+      },
+      liveModel: { model: "provider/model", effort: "high", status: "synced" },
+      defaults: {
+        ...taskDefaults(true),
+        model_class: "",
+        model: "",
+        effort: "",
+      },
+      overrides: { model_class: "large" },
+    });
+
+    await act(() => {
+      if (action === "Reset Model") {
+        const reset = button("Reset Model")!;
+        expect(reset.disabled).toBe(false);
+        reset.click();
+      } else {
+        const model = select("Model");
+        const option = model.querySelector<HTMLOptionElement>(
+          'option[value="default"]',
+        )!;
+        expect(option.disabled).toBe(false);
+        model.value = option.value;
+        model.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+    expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({});
+  },
+);
+
 it("shows a live effort reset refusal under Effort", () => {
   const message =
     "Effort can't be cleared on a running task. End the task to clear it.";
@@ -1900,6 +2001,7 @@ it("shows a live effort reset refusal under Effort", () => {
     mode: "existing",
     alive: true,
     agent: liveModelAgent,
+    liveModel: { model: defaults.model, effort: "high", status: "synced" },
     overrides: { effort: "high" },
     errors: [{ field: "effort", message }],
   });
@@ -1930,4 +2032,299 @@ it("shows status file guidance as off while the task has no system prompt", () =
   expect(input("Status file").checked).toBe(true);
   expect(input("Status file").disabled).toBe(false);
   expect(button("Reset Status file")?.disabled).toBe(false);
+});
+
+const smallModelAgent = {
+  ...liveModelAgent,
+  models: [{ name: "small", model: "small-model", effort: "low" }],
+};
+
+const customModelField = 'input[aria-label="Custom model"]';
+const customModelInput = (root: HTMLElement) =>
+  root.querySelector<HTMLInputElement>(customModelField)!;
+
+function chooseCustomModel(model: HTMLSelectElement) {
+  return act(() => {
+    model.value = "custom";
+    model.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+const refusedModelProps = {
+  mode: "existing",
+  alive: true,
+  agent: smallModelAgent,
+  overrides: { model_class: "custom-x", effort: "high" },
+  liveModel: {
+    status: "refused",
+    model: "small-model",
+    effort: "low",
+    reason: "High effort is unavailable",
+    effort_unsupported: true,
+    revert: { model_class: "small" },
+  },
+} as const;
+
+it("carries running effort to a Custom choice from a refused saved model", async () => {
+  const props = {
+    ...refusedModelProps,
+    overrides: { model_class: "custom-x" },
+  };
+  const { root, input, render, onOverridesChange } = mount(props);
+  await typeText(customModelInput(root), "another-model");
+  await pressKey(customModelInput(root), "Enter");
+  const pair = { model_class: "another-model", effort: "low" };
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith(pair);
+
+  render({ ...props, overrides: pair });
+  expect(customModelInput(root).value).toBe("another-model");
+  expect(input("Effort").value).toBe("low");
+});
+
+it("shows the refusal and the saved effort with guidance to choose a supported effort", () => {
+  const { root, select, input, button } = mount(refusedModelProps);
+  const modelField = select("Model").closest(".task-settings-field");
+  expect(modelField?.textContent).toContain("Pending");
+  expect(modelField?.querySelector('[role="status"]')?.textContent).toBe(
+    refusedModelProps.liveModel.reason,
+  );
+  expect(button("Revert Model")).toBeDefined();
+  expect(customModelInput(root).value).toBe("custom-x");
+  const effort = input("Effort");
+  expect(effort.value).toBe("high");
+  expect(effort.closest(".task-settings-field")?.textContent).toContain(
+    "custom-x doesn't offer high. Choose an effort it supports.",
+  );
+  expect(root.querySelector('[role="alert"]')).toBeNull();
+});
+
+it("shows Pending without a Revert action when no revert target is available", () => {
+  const { select, button } = mount({
+    ...refusedModelProps,
+    liveModel: { ...refusedModelProps.liveModel, revert: undefined },
+  });
+  expect(
+    select("Model").closest(".task-settings-field")?.textContent,
+  ).toContain("Pending");
+  expect(button("Revert Model")).toBeUndefined();
+});
+
+it("shows that a waiting model change applies when the turn ends", () => {
+  const { select, button } = mount({
+    ...refusedModelProps,
+    processing: true,
+    liveModel: { status: "waiting", model: "small-model", effort: "low" },
+  });
+  const modelField = select("Model").closest(".task-settings-field");
+  expect(modelField?.textContent).toContain("Pending");
+  expect(modelField?.querySelector('[role="status"]')?.textContent).toBe(
+    "Applies when the current turn ends",
+  );
+  expect(button("Revert Model")).toBeUndefined();
+});
+
+it.each(["Model", "Effort"] as const)(
+  "writes the revert target and discards the buffered %s edit",
+  async (field) => {
+    const onOverridesChange = vi.fn();
+    const { root, input, button, select, render } = mount({
+      ...refusedModelProps,
+      onOverridesChange,
+    });
+    const editor = field === "Model" ? customModelInput(root) : input("Effort");
+    await typeText(editor, "other");
+    const revert = button("Revert Model")!;
+    await act(() => {
+      revert.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      revert.focus();
+      revert.click();
+    });
+
+    const overrides = refusedModelProps.liveModel.revert;
+    expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith(
+      overrides,
+      "model_class",
+    );
+    expect(customModelInput(root).value).toBe("custom-x");
+    expect(input("Effort").value).toBe("high");
+    render({
+      ...refusedModelProps,
+      onOverridesChange,
+      overrides,
+      liveModel: { status: "synced", model: "small-model", effort: "low" },
+    });
+    expect(select("Model").value).toBe("model:small");
+    expect(root.querySelector(customModelField)).toBeNull();
+    expect(input("Effort").value).toBe("");
+  },
+);
+
+it("uses the first Custom Escape to discard the draft and the second to revert", async () => {
+  const { root, onOverridesChange } = mount(refusedModelProps);
+  const custom = customModelInput(root);
+  await typeText(custom, "other");
+  const documentKeyDown = vi.fn();
+  document.addEventListener("keydown", documentKeyDown);
+  try {
+    await pressKey(custom, "Escape");
+    expect(custom.value).toBe("custom-x");
+    expect(onOverridesChange).not.toHaveBeenCalled();
+
+    await pressKey(custom, "Escape");
+    expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith(
+      refusedModelProps.liveModel.revert,
+    );
+    expect(documentKeyDown).not.toHaveBeenCalled();
+  } finally {
+    document.removeEventListener("keydown", documentKeyDown);
+  }
+});
+
+it.each(["Model", "Effort"] as const)(
+  "writes the revert target on Escape from %s without bubbling",
+  async (field) => {
+    const { input, select, onOverridesChange } = mount(refusedModelProps);
+    const documentKeyDown = vi.fn();
+    document.addEventListener("keydown", documentKeyDown);
+    try {
+      await pressKey(
+        field === "Model" ? select(field) : input(field),
+        "Escape",
+      );
+      expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith(
+        refusedModelProps.liveModel.revert,
+      );
+      expect(documentKeyDown).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("keydown", documentKeyDown);
+    }
+  },
+);
+
+it("keeps a buffered Custom edit through task end and commits it on blur", async () => {
+  const { root, render, select, onOverridesChange } = mount(refusedModelProps);
+  const custom = customModelInput(root);
+  await typeText(custom, "other-model");
+
+  render({ ...refusedModelProps, alive: false, liveModel: undefined });
+  expect(select("Model").value).toBe("custom");
+  expect(customModelInput(root).value).toBe("other-model");
+  expect(onOverridesChange).not.toHaveBeenCalled();
+
+  await act(() => {
+    custom.blur();
+  });
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
+    model_class: "other-model",
+    effort: "high",
+  });
+});
+
+it("keeps the saved Custom model when a task ends after a refusal", () => {
+  const { root, select, button, render } = mount(refusedModelProps);
+  expect(button("Revert Model")).toBeDefined();
+  render({ ...refusedModelProps, alive: false, liveModel: undefined });
+
+  expect(select("Model").value).toBe("custom");
+  expect(customModelInput(root).value).toBe("custom-x");
+  expect(button("Revert Model")).toBeUndefined();
+});
+
+const runningCustomModelProps = {
+  mode: "existing",
+  alive: true,
+  agent: liveModelAgent,
+  overrides: { model_class: "custom-x" },
+  liveModel: { status: "synced", model: "custom-x", effort: "" },
+} as const;
+
+it("keeps the custom editor open after clearing the model of a task that just ended", async () => {
+  const { root, select, render, onOverridesChange } = mount(
+    runningCustomModelProps,
+  );
+  const ended = {
+    ...runningCustomModelProps,
+    alive: false,
+    liveModel: undefined,
+  };
+  render(ended);
+
+  const custom = customModelInput(root);
+  await typeText(custom, "");
+  await pressKey(custom, "Enter");
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({});
+
+  render({ ...ended, overrides: {} });
+  expect(select("Model").value).toBe("custom");
+  expect(customModelInput(root)).toBe(custom);
+  expect(custom.value).toBe("");
+});
+
+it.each([
+  ["after the task ended", false],
+  ["while the task was still running", true],
+] as const)(
+  "keeps the custom editor focused after a stopped-task commit with focus acquired %s",
+  async (_focusTiming, alive) => {
+    const props = {
+      ...runningCustomModelProps,
+      alive,
+      agent: {
+        ...liveModelAgent,
+        models: [{ name: "neon-probe", model: "gemini-4-neon", effort: "" }],
+      },
+    };
+    const { root, select, render, onOverridesChange } = mount(props);
+    const custom = customModelInput(root);
+    await act(() => {
+      custom.focus();
+    });
+    const ended = { ...props, alive: false, liveModel: undefined };
+    if (alive) render(ended);
+    expect(document.activeElement).toBe(custom);
+
+    await typeText(custom, "neon-probe");
+    await pressKey(custom, "Enter");
+    const overrides = { model_class: "neon-probe" };
+    expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith(overrides);
+    render({ ...ended, overrides });
+
+    expect(select("Model").value).toBe("custom");
+    expect(customModelInput(root)).toBe(custom);
+    expect(custom.value).toBe("neon-probe");
+    expect(document.activeElement).toBe(custom);
+  },
+);
+
+it("selects the alias when its name is typed into a draft task's custom model field", async () => {
+  const props = {
+    mode: "draft",
+    agent: smallModelAgent,
+    overrides: { model_class: "custom-x" },
+  } as const;
+  const { root, select, render, onOverridesChange } = mount(props);
+  await typeText(customModelInput(root), "small");
+  const overrides = { model_class: "small" };
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith(overrides);
+  render({ ...props, overrides });
+
+  expect(select("Model").value).toBe("model:small");
+  expect(root.querySelector(customModelField)).toBeNull();
+});
+
+it("keeps Custom selected when a peer changes an unrelated setting on a live task", async () => {
+  const props = {
+    mode: "existing",
+    alive: true,
+    agent: smallModelAgent,
+    overrides: { model_class: "small" },
+    liveModel: { status: "synced", model: "small-model", effort: "low" },
+  } as const;
+  const { root, select, render, onOverridesChange } = mount(props);
+  await chooseCustomModel(select("Model"));
+
+  render({ ...props, overrides: { ...props.overrides, read_only: true } });
+  expect(select("Model").value).toBe("custom");
+  expect(customModelInput(root).value).toBe("small");
+  expect(onOverridesChange).not.toHaveBeenCalled();
 });

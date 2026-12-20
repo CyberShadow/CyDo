@@ -819,3 +819,16 @@ unittest
 	static foreach (S; AliasSeq!(CommandInput, CollabAgentInput, SubAgentActivityInput))
 		assert(protocolTypeScriptModule.indexOf(generateStruct!S()) >= 0, S.stringof);
 }
+
+@("Session init and metadata wire semantics are included in the fingerprint body")
+unittest
+{
+	import std.algorithm : startsWith;
+
+	static foreach (S; AliasSeq!(SessionInitEvent, SessionMetadataEvent))
+	{{
+		enum declaration = generateStruct!S();
+		assert(declaration.startsWith("/**\n"), S.stringof ~ " needs a wire-semantics annotation");
+		assert(protocolTypeScriptBody.indexOf(declaration) >= 0, S.stringof);
+	}}
+}

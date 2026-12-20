@@ -2269,11 +2269,15 @@ function handleMessages(req, res) {
     // category, which answers. (Only the conversation itself: a title
     // request quoting the prompt carries no tools.)
     if (
-      originalText?.includes("refuse-fallback-test") &&
+      userText?.includes("refuse-fallback-test") &&
       parsed.tools?.length > 0
     ) {
       if (model.startsWith("claude-opus-4-8")) {
         streamTextResponse(res, "fallback-answer", model);
+      } else if (userText.includes("hold model refusal")) {
+        holdResponseUntilFile(res, "model-refusal.release", () => {
+          streamRefusalResponse(res, "refused-partial", model);
+        });
       } else {
         streamRefusalResponse(res, "refused-partial", model);
       }

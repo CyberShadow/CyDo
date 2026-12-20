@@ -1702,3 +1702,132 @@ unittest
 		assert(sleeper.notices == ["cancelled_by_message marker previous output"]);
 	}
 }
+
+@("A model eligibility rise holds queued input until the switch settles")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.agent.contract : SessionConfig;
+	import cydo.agent.session : AgentSubmissionReceipt, InputState, ModelChange;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : LiveModelStatus, TaskOverrides;
+	import cydo.runtime.config : ModelSpec, ModelSpecFields;
+	import cydo.server.app_test_support : GatedModelChangeSession, GatedSubmissionRunner;
+	import cydo.server.live_model : LiveModelSync;
+	import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost;
+
+	// Also exercise startup, where the model edge and the first ready input
+	// publication occur in the same sample.
+	foreach (starting; [false, true])
+	{
+		auto scratch = TestDir("outbox-model-order");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = tid in app.tasks;
+		task.agentName = "test";
+		task.overrides = TaskOverrides(model_class: nullable("large"));
+		auto agent = app.runtimeState.registeredAgent("test");
+		agent.setModelAliases(["large": ModelSpec(ModelSpecFields("old-model"))]);
+		auto session = new GatedModelChangeSession;
+		session.starting = starting;
+		session.setEligible(false);
+		auto sync = new LiveModelSync(() => app.taskSessionRunner, (int id) => id in app.tasks,
+			app.taskSettings, &app.taskList.catalogChanged, &app.outbox.schedule,
+			(Exception error) { assert(false, error.msg); });
+		GatedSubmissionRunner runner;
+		bool publishedReady;
+		runner = new GatedSubmissionRunner(app, null, false, TaskSessionRunnerHost(
+			liveModelReady: &sync.reconcileReported,
+			catalogChanged: (int id) {
+				if (starting && session.publishedInputState == InputState.ready && !publishedReady)
+				{
+					publishedReady = true;
+					assert(runner.liveModelHoldsOutbox(id));
+				}
+				app.outbox.lifecycleChanged(id);
+			},
+		));
+		app.taskSessionRunner = runner;
+		runner.mapTestSession(tid, session, agent, sessionConfig: SessionConfig(model: "old-model"));
+
+		agent.setModelAliases(["large": ModelSpec(ModelSpecFields("new-model"))]);
+		app.liveModelSync.reconcileAll();
+	app.taskList.publisher.flush();
+		assert(session.inputState == (starting ? InputState.starting : InputState.ready));
+		assert(runner.liveModelView(tid).get.status == LiveModelStatus.waiting);
+		assert(session.requests.length == 0);
+
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
+			type: WsRequestType.seal_draft, tid: tid, item_id: firstId, text: "queued",
+			base_rev: nullable(task.draftRev))));
+		session.starting = false;
+		session.setEligible(true);
+		assert(publishedReady == starting);
+		assert(runner.liveModelHoldsOutbox(tid));
+		assert(session.requests.length == 0 && session.sendCalls == 0);
+		drainNextTicks();
+		assert(session.requests == [ModelChange(model: nullable("new-model"))]);
+		assert(runner.liveModelView(tid).get.status == LiveModelStatus.applying);
+		assert(session.sendCalls == 0 && task.outbox.length == 1);
+
+		session.gate.fulfill(ModelSpec(ModelSpecFields("new-model")));
+		drainNextTicks();
+		assert(runner.liveModelView(tid).get.status == LiveModelStatus.synced);
+		assert(session.correlations == [firstId]);
+		session.accept(0, AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+	}
+}
+
+@("An owner-bound outbox wake rechecks model reconciliation at grant")
+unittest
+{
+	import ae.net.asockets : DisconnectType, onNextTick, socketManager;
+	import cydo.agent.contract : SessionConfig;
+	import cydo.agent.session : AgentSubmissionReceipt;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : LiveModelStatus, TaskOverrides;
+	import cydo.runtime.config : ModelSpec, ModelSpecFields;
+	import cydo.server.app_test_support : GatedModelChangeSession, GatedSubmissionRunner;
+	import cydo.workflow.sessions.task_runner : TaskSessionRunnerHost;
+
+	auto scratch = TestDir("outbox-model-grant");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	task.overrides = TaskOverrides(model_class: nullable("large"));
+	auto agent = app.runtimeState.registeredAgent("test");
+	agent.setModelAliases(["large": ModelSpec(ModelSpecFields("old-model"))]);
+	auto session = new GatedModelChangeSession;
+	auto runner = new GatedSubmissionRunner(app, null);
+	app.taskSessionRunner = runner;
+	runner.mapTestSession(tid, session, agent, sessionConfig: SessionConfig(model: "old-model"));
+
+	app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
+		type: WsRequestType.seal_draft, tid: tid, item_id: firstId, text: "queued",
+		base_rev: nullable(task.draftRev))));
+	onNextTick(socketManager, {
+		assert(task.outboxLifecycle.wakePending && task.processQueue.alivePending);
+
+		agent.setModelAliases(["large": ModelSpec(ModelSpecFields("new-model"))]);
+		app.liveModelSync.reconcileAll();
+	app.taskList.publisher.flush();
+	});
+	drainNextTicks();
+	assert(runner.liveModelView(tid).get.status == LiveModelStatus.applying);
+	assert(!task.outboxLifecycle.wakePending);
+	assert(session.sendCalls == 0 && task.outbox.length == 1);
+
+	session.gate.fulfill(ModelSpec(ModelSpecFields("new-model")));
+	drainNextTicks();
+	assert(session.correlations == [firstId]);
+	session.accept(0, AgentSubmissionReceipt.localEnqueued);
+	drainNextTicks();
+}

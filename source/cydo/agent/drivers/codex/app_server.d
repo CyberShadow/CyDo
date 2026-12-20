@@ -74,7 +74,7 @@ package struct CodexServerOwner
 	void delegate() settleStoppedTrees;
 	void delegate(ThreadIdParams) noteThreadClosed;
 	Promise!ApprovalDecision delegate(CodexApprovalRequest) approve;
-	void delegate(string, string, TurnFrameKind, Nullable!string, void delegate()) routeFrame;
+	void delegate(string, string, TurnFrameKind, Nullable!string, void delegate(), string) routeFrame;
 	bool delegate() canReply;
 }
 
@@ -334,7 +334,7 @@ package class CodexServerRouter : ICodexServer
 
 	private void routeToSession(string threadId, string turnId,
 		void delegate(CodexSessionRouteTarget) handler, TurnFrameKind kind = TurnFrameKind.other,
-		Nullable!string echo = Nullable!string.init, bool childNeedsTurn = false)
+		Nullable!string echo = Nullable!string.init, bool childNeedsTurn = false, string admissionSource = null)
 	{
 		enforce(threadId.length, "Codex frame has no threadId");
 		if (childNeedsTurn && !turnId.length)
@@ -352,7 +352,7 @@ package class CodexServerRouter : ICodexServer
 					JsonRpcError.fromCode(JsonRpcErrorCode.internalError, error.msg)));
 		}
 		if (owner.routeFrame)
-			owner.routeFrame(threadId, turnId, kind, echo, &publish);
+			owner.routeFrame(threadId, turnId, kind, echo, &publish, admissionSource);
 		else
 			publish();
 	}
@@ -388,7 +388,7 @@ package class CodexServerRouter : ICodexServer
 			echo = Nullable!string(params.item.clientId);
 		}
 		routeToSession(params.threadId, params.turnId,
-			(session) => session.handleItemStarted(params, raw), TurnFrameKind.other, echo);
+			(session) => session.handleItemStarted(params, raw), TurnFrameKind.other, echo, admissionSource: raw);
 		return resolve();
 	}
 
@@ -492,7 +492,7 @@ package class CodexServerRouter : ICodexServer
 			"Codex turn/started arrived after its turn/completed");
 		owner.noteTurnStarted(params);
 		routeToSession(params.threadId, params.turn.id,
-			(session) => session.handleTurnStarted(TurnRef(params.turn.id), raw), TurnFrameKind.started);
+			(session) => session.handleTurnStarted(TurnRef(params.turn.id), raw), TurnFrameKind.started, admissionSource: raw);
 		owner.settleStoppedTrees();
 		return resolve();
 	}
@@ -650,7 +650,7 @@ package class CodexServerRouter : ICodexServer
 			}
 		}
 		if (owner.routeFrame)
-			owner.routeFrame(approval.threadId, approval.turnId, TurnFrameKind.other, Nullable!string.init, &publish);
+			owner.routeFrame(approval.threadId, approval.turnId, TurnFrameKind.other, Nullable!string.init, &publish, null);
 		else
 			publish();
 		return response;

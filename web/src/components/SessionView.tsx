@@ -807,7 +807,8 @@ function SessionViewInner({
                 mode="existing"
                 alive={task.alive}
                 processing={task.isProcessing}
-                switchPending={settings.edit.overrides.pending.length > 0}
+                writePending={settings.edit.overrides.pending.length > 0}
+                liveModel={task.liveModel}
                 defaults={settingsDefaults}
                 defaultsLoadingIdentity={loadingIdentity}
                 defaultsLoadingReason={
@@ -870,6 +871,7 @@ function SessionViewInner({
       sameDriverChoices,
       savedSelection,
       task.alive,
+      task.liveModel,
       task.isProcessing,
       settings,
       settingsDefaults,

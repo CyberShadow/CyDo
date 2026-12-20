@@ -30,12 +30,13 @@ import ae.utils.promise.concurrency : threadAsync;
 import cydo.agent.contract : HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, NativeTitleAgent, SessionConfig;
 import cydo.workflow.sessions.condition_waits : ConditionWaits, WakeOrigin;
 import cydo.workflow.sessions.capabilities : taskCapabilities;
+import cydo.protocol : LiveModelStatus, TaskLiveModel;
 import cydo.protocol : TaskCapabilities, TaskResourceKind, TaskStatus;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
 import cydo.agent.session : unsupportedImageInput, InputState, AgentDialog, AgentDialogOutcome, ExtensionDialogSession, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, McpStatusSession, NativeHistoryMutationSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
-	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest;
+	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest, LiveSwitchSession, NativeModelRefusal;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
@@ -45,7 +46,7 @@ import cydo.protocol : ContentBlock, ItemDeltaEvent, ItemStartedEvent, ProcessEx
 	ProcessStderrEvent, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskOverrides, TranslatedEvent,
 	markdownLiteral, translatedEventAs;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, driverSupportsPlanUsage;
-import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, UnsandboxedCommandExecution,
+import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, ModelSpecFields, PathMode, SandboxConfig, UnsandboxedCommandExecution,
 	driverSupportsEffort, opencodeModelSeparator, parseUnsandboxedCommandExecution, validateOpenCodeModelEffort;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -627,6 +628,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid) mcpStatusChanged;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
 	void delegate(int tid) catalogChanged;
+	void delegate(int tid, bool classifyOnly) liveModelReady;
 	void delegate(int tid, string reason) taskLaunchFailed;
 	void delegate(int tid) taskStopRequested;
 	void delegate(int tid) sessionRemoving;
@@ -927,6 +929,28 @@ class TaskSessionRunner
 	version (unittest) package(cydo) void delegate(int, TranslatedEvent) outputEnteredForTest;
 	package(cydo) TaskSessionRunnerHost host_;
 	private string[][int] shutdownParkedCalls_;
+	package(cydo) struct ModelRefusal
+	{
+		ModelSpec selection;
+		string reason;
+		bool effortUnsupported;
+	}
+
+	package(cydo) struct LiveModelState
+	{
+		LiveModelStatus phase;
+		string reason;
+		bool effortUnsupported;
+		Nullable!ModelRefusal refusal;
+		Nullable!TaskOverrides revert;
+		TaskOverrides appliedOverrides;
+		bool dirty;
+		bool due;
+		bool opening;
+		NativeModelRefusal nativeRefusal;
+		Nullable!ModelSpec settledFor;
+	}
+
 	package(cydo) struct SessionBinding
 	{
 		AgentSession session;
@@ -938,6 +962,7 @@ class TaskSessionRunner
 		Promise!void startup;
 		bool promptSubmitted;
 		bool provisionalWake;
+		LiveModelState liveModel;
 	}
 	private SessionBinding[int] sessions_;
 	private LiveUsageBinding[int] liveUsageBindings_;
@@ -1557,10 +1582,59 @@ class TaskSessionRunner
 		return tid in sessions_;
 	}
 
-	final AgentSession sessionForTask(int tid)
+	int[] liveModelTaskIds()
+	{
+		import std.algorithm : sort;
+
+		auto ids = sessions_.keys;
+		ids.sort;
+		return ids;
+	}
+
+	version (unittest) Nullable!TaskLiveModel liveModelView(int tid)
+	{
+		Nullable!TaskLiveModel view;
+		snapshotSession(tid, &view);
+		return view;
+	}
+
+	bool liveModelHoldsOutbox(int tid)
 	{
 		auto binding = sessionBinding(tid);
-		return binding is null ? null : binding.session;
+		return binding !is null && (binding.liveModel.due || binding.liveModel.phase == LiveModelStatus.applying);
+	}
+
+	bool modelApplied(int tid, AgentSession owner, ModelSpec pair)
+	{
+		auto binding = sessionBinding(tid);
+		if (binding is null || binding.session !is owner)
+			return false;
+		binding.sessionConfig.model = pair.model;
+		binding.sessionConfig.effort = pair.effort;
+		return true;
+	}
+
+	final AgentSession sessionForTask(int tid) => snapshotSession(tid, null);
+
+	final AgentSession snapshotSession(int tid, Nullable!TaskLiveModel* liveModel)
+	{
+		auto binding = sessionBinding(tid);
+		auto session = binding is null ? null : binding.session;
+		if (liveModel !is null)
+		{
+			if (session !is null && session.alive && !binding.liveModel.opening)
+			{
+				auto state = &binding.liveModel;
+				auto model = binding.sessionConfig.model;
+				auto effort = binding.sessionConfig.effort;
+				*liveModel = TaskLiveModel(model.length ? model : "", effort.length ? effort : "",
+					state.due ? LiveModelStatus.applying : state.phase, state.due ? null : state.reason,
+					!state.due && state.effortUnsupported, state.due ? Nullable!TaskOverrides.init : state.revert);
+			}
+			else
+				liveModel.nullify();
+		}
+		return session;
 	}
 
 	final void recordPromptSubmission(int tid, AgentSession owner)
@@ -1887,9 +1961,11 @@ class TaskSessionRunner
 	}
 
 	version (unittest) package(cydo) void mapTestSession(int tid, AgentSession session, Agent agent = null,
-		NativeHistoryProfile profile = NativeHistoryProfile.init, SessionConfig sessionConfig = SessionConfig.init)
+		NativeHistoryProfile profile = NativeHistoryProfile.init, SessionConfig sessionConfig = SessionConfig.init,
+		TaskOverrides appliedOverrides = TaskOverrides.init)
 	{
-		mapSession(tid, SessionBinding(session, agent, profile, sessionConfig));
+		mapSession(tid, SessionBinding(session, agent, profile, sessionConfig,
+			liveModel: LiveModelState(appliedOverrides: appliedOverrides)));
 	}
 
 	version (unittest) package(cydo) void unmapTestSession(int tid)
@@ -1901,8 +1977,11 @@ class TaskSessionRunner
 	{
 		if (auto previous = tid in sessions_)
 			detachSessionCallbacks(previous.session);
-		sessions_[tid] = binding;
 		auto session = binding.session;
+		auto live = cast(LiveSwitchSession) session;
+		binding.liveModel.opening = live !is null;
+		sessions_[tid] = binding;
+		session.onModelChangeReady = () => queueLiveModelReconcile(tid);
 		session.onPublishedStateChanged = () {
 			auto binding = tid in sessions_;
 			if (binding is null || binding.session !is session)
@@ -1926,15 +2005,54 @@ class TaskSessionRunner
 					&& host_.mcpStatusChanged !is null && !host_.shuttingDown())
 					host_.mcpStatusChanged(tid);
 			};
+		if (live !is null)
+			live.onOpenedModel = (ModelSpec pair, NativeModelRefusal refusal) {
+				auto current = sessionBinding(tid);
+				assert(current !is null && current.session is session);
+				current.sessionConfig.model = pair.model;
+				current.sessionConfig.effort = pair.effort;
+				current.liveModel.opening = false;
+				if (refusal.reason.length)
+					current.liveModel.nativeRefusal = refusal;
+				current.liveModel.settledFor.nullify();
+				host_.catalogChanged(tid);
+				if (host_.liveModelReady is null)
+					return;
+				host_.liveModelReady(tid, true);
+				queueLiveModelReconcile(tid);
+			};
 		if (!host_.shuttingDown())
 			host_.catalogChanged(tid);
 	}
 
 	private static void detachSessionCallbacks(AgentSession session)
 	{
+		if (auto live = cast(LiveSwitchSession) session)
+			live.onOpenedModel = null;
+		session.onModelChangeReady = null;
 		session.onPublishedStateChanged = null;
 		if (auto mcp = cast(McpStatusSession) session)
 			mcp.onMcpStatusChanged = null;
+	}
+
+	private void queueLiveModelReconcile(int tid)
+	{
+		auto binding = sessionBinding(tid);
+		if (!host_.liveModelReady || binding is null)
+			return;
+		if (binding.liveModel.phase != LiveModelStatus.waiting || binding.liveModel.due)
+			return;
+		auto owner = binding.session;
+		if (!owner.modelChangeReady)
+			return;
+		binding.liveModel.due = true;
+		host_.catalogChanged(tid);
+		onNextTick(socketManager, {
+			auto current = sessionBinding(tid);
+			if (current is null || current.session !is owner || !current.liveModel.due)
+				return;
+			host_.liveModelReady(tid, false);
+		});
 	}
 
 	private void unmapSession(int tid)
@@ -3983,7 +4101,8 @@ public:
 		if (cast(PlanUsageSource) session !is null)
 			liveUsageBindings_[tid] = LiveUsageBinding(td.agentName, taskAgent.driver, launch.sessionConfig.model);
 		mapSession(tid, SessionBinding(session, taskAgent, launch.processLaunch.nativeHistoryProfile,
-			launch.sessionConfig, provisionalWake: provisionalWake));
+			launch.sessionConfig, provisionalWake: provisionalWake,
+			liveModel: LiveModelState(appliedOverrides: td.overrides)));
 		bindRunHost(tid, session.resourceRunHost);
 		if (host_.resourceOwnerBindingChanged !is null && !host_.shuttingDown())
 			host_.resourceOwnerBindingChanged(tid);
@@ -4100,7 +4219,7 @@ public:
 				{
 					case "session/init": model = translatedEventAs!SessionInitEvent(ev.translated).model; break;
 					case "session/metadata": model = translatedEventAs!SessionMetadataEvent(ev.translated).model; break;
-					default: break;
+					default: model = ev.turnUsageModel; break;
 				}
 				if (model.length && model != binding.model)
 				{
@@ -5377,28 +5496,8 @@ public:
 	package(cydo) static ModelSpec launchModelSpec(string workspace, string agentName, Agent agent,
 		const(TaskTypeDef)* typeDef, const TaskOverrides overrides)
 	{
-		if (typeDef is null && overrides.model_class.isNull && overrides.effort.isNull)
-			return ModelSpec.init;
-		return resolveTaskModel(workspace, agentName, agent,
-			typeDef is null ? TaskTypeDef.init : *typeDef, overrides);
-	}
-
-	ModelSpec resolveTaskModel(const TaskData* td)
-	{
-		return resolveTaskModel(td, td.overrides);
-	}
-
-	ModelSpec resolveTaskModel(const TaskData* td, const TaskOverrides overrides)
-	{
-		auto inherited = inheritedTaskTypeDef(td);
-		return resolveTaskModel(td.workspace, td.agentName, taskAgent(td.tid),
-			inherited is null ? TaskTypeDef.init : *inherited, overrides);
-	}
-
-	package(cydo) static ModelSpec resolveTaskModel(string workspace, string agentName, Agent agent, const TaskTypeDef def, const TaskOverrides overrides)
-	{
 		auto modelClass = overrides.model_class.isNull
-			? resolveModelClass(def.model_class, workspace, agentName)
+			? resolveModelClass(typeDef, workspace, agentName)
 			: overrides.model_class.get;
 		auto spec = agent.resolveModelSpec(modelClass);
 		if (!overrides.effort.isNull)
@@ -5412,6 +5511,22 @@ public:
 		enforce(spec.effort.length == 0 || driverSupportsEffort(agent.driver),
 			"Agent '" ~ agentName ~ "' does not support model effort. Clear the effort setting.");
 		return spec;
+	}
+
+	ModelSpec resolveTaskModel(const TaskData* td)
+	{
+		return resolveTaskModel(td, td.overrides);
+	}
+
+	ModelSpec resolveTaskModel(const TaskData* td, const TaskOverrides overrides)
+	{
+		auto inherited = inheritedTaskTypeDef(td);
+		return launchModelSpec(td.workspace, td.agentName, taskAgent(td.tid), inherited, overrides);
+	}
+
+	package(cydo) static ModelSpec resolveTaskModel(string workspace, string agentName, Agent agent, const TaskTypeDef def, const TaskOverrides overrides)
+	{
+		return launchModelSpec(workspace, agentName, agent, &def, overrides);
 	}
 
 	bool taskReadOnly(const TaskData* td)
@@ -7195,7 +7310,7 @@ fi
 IFS= read -r initialize || exit 1
 initialize_id=${initialize#*'"request_id":"'}
 initialize_id=${initialize_id%%'"'*}
-printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{}}}\n' "$initialize_id"
+printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-5"}]}}}\n' "$initialize_id"
 SCRIPT";
 
 @("Claude stdin loss withdraws pending permission and queues Dead without signalling")
@@ -9029,7 +9144,7 @@ unittest
 
 version (unittest) class YieldGateTestSession : AgentSession
 {
-	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
+	Promise!ModelSpec setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
 	private void delegate(TranslatedEvent) onOutput_;
 	void outputCallback(TranslatedEvent event) { onOutput_(event); }
@@ -9094,6 +9209,9 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property bool inputClosed() { return stdinClosed; }
 	@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
 	@property InputState publishedInputState() { return inputState; }
+	@property bool modelChangeReady() { return !inputClosed; }
+	@property void onModelChangeReady(void delegate() callback) {}
+
 	@property void onPublishedStateChanged(void delegate() callback) {}
 	bool observesBackgroundWork = true;
 	@property bool backgroundWorkObservable() { return observesBackgroundWork; }
@@ -11199,6 +11317,33 @@ unittest
 			"Mapped catalog observation " ~ index.to!string ~ " has incomplete usage");
 	runner.removeSession(tid);
 	assert(runner.usageAgentForTask(tid) == "claude");
+}
+
+@("An applied live pair updates only the owning session and resets with a new binding")
+unittest
+{
+	import std.typecons : nullable;
+
+	auto task = TaskData(1, "local", "/workspace");
+	task.overrides = TaskOverrides(model_class: nullable("selected"));
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: id => &task));
+	auto owner = new YieldGateTestSession;
+	auto replacement = new YieldGateTestSession;
+	runner.mapTestSession(1, owner, sessionConfig: SessionConfig(model: "original", effort: "medium"),
+		appliedOverrides: task.overrides);
+	auto binding = runner.sessionBinding(1);
+	assert(binding.liveModel.appliedOverrides == task.overrides);
+	assert(runner.modelApplied(1, owner, ModelSpec(ModelSpecFields("original", "low"))));
+	assert(binding.sessionConfig.model == "original" && binding.sessionConfig.effort == "low");
+	assert(runner.modelApplied(1, owner, ModelSpec(ModelSpecFields("changed", "low"))));
+	assert(binding.sessionConfig.model == "changed" && binding.sessionConfig.effort == "low");
+	binding.liveModel.phase = LiveModelStatus.refused;
+	runner.unmapTestSession(1);
+	runner.mapTestSession(1, replacement, sessionConfig: SessionConfig(model: "restart", effort: "high"));
+	assert(!runner.modelApplied(1, owner, ModelSpec(ModelSpecFields("stale", "low"))));
+	auto resumed = runner.liveModelView(1).get;
+	assert(resumed.status == LiveModelStatus.synced && resumed.model == "restart" && resumed.effort == "high");
+	runner.unmapTestSession(1);
 }
 
 @("Antigravity Resume waits for the input observer after launch has settled")

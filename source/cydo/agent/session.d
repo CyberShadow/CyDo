@@ -14,6 +14,90 @@ import cydo.agent.process : ExecFailure;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallRuling;
 import cydo.protocol : AgentDialogKind, AgentDialogResult, ContentBlock, McpServerStatus, TranslatedEvent;
 
+import cydo.runtime.config : ModelSpec;
+
+struct NativeModelRefusal
+{
+	ModelSpec selection;
+	string reason;
+}
+
+interface LiveSwitchSession
+{
+	/// Reports the running selection at opening and after a native model change.
+	/// Defaults are empty values. The reason is present for a native refusal.
+	@property void onOpenedModel(void delegate(ModelSpec, NativeModelRefusal) callback);
+	bool satisfies(ModelSpec desired, ModelSpec running);
+	ModelSpec canonicalDesired(ModelSpec desired);
+}
+
+package(cydo) bool satisfies(LiveSwitchSession live, ModelSpec desired, ModelSpec running)
+{
+	return live is null ? desired == running : live.satisfies(desired, running);
+}
+
+package(cydo.agent) mixin template OpenedModelReport()
+{
+	import std.typecons : Nullable;
+	import cydo.agent.session : LiveSwitchSession, NativeModelRefusal;
+	import cydo.runtime.config : ModelSpec, ModelSpecFields;
+
+	private Nullable!ModelSpec runningModel_;
+	private void delegate(ModelSpec, NativeModelRefusal) runningModelHandler_;
+	private NativeModelRefusal nativeModelRefusal_;
+
+	@property void onOpenedModel(void delegate(ModelSpec, NativeModelRefusal) callback)
+	{
+		runningModelHandler_ = callback;
+		if (callback && !runningModel_.isNull)
+			callback(runningModel_.get, nativeModelRefusal_);
+	}
+
+	private void reportOpenedModel(string model, string effort, NativeModelRefusal refusal = NativeModelRefusal.init)
+	{
+		assert(runningModel_.isNull, "Session reported its opening selection twice");
+		runningModel_ = ModelSpec(ModelSpecFields(model, effort));
+		nativeModelRefusal_ = refusal;
+		if (runningModelHandler_)
+			runningModelHandler_(runningModel_.get, refusal);
+	}
+	private void reportNativeModel(string model, string effort, NativeModelRefusal refusal = NativeModelRefusal.init)
+	{
+		import ae.net.asockets : onNextTick, socketManager;
+
+		auto pair = ModelSpec(ModelSpecFields(model, effort));
+		runningModel_ = pair;
+		nativeModelRefusal_ = refusal;
+		auto handler = runningModelHandler_;
+		// Native reports and Promise fulfilments share the next-tick order.
+		if (handler)
+			onNextTick(socketManager, {
+				if (runningModelHandler_ == handler)
+					handler(pair, refusal);
+			});
+	}
+
+	private ModelSpec runningModel() { return runningModel_.get; }
+
+	private ModelSpec modelApplied(ModelChange change)
+	{
+		auto running = runningModel_.get;
+		if (!change.model.isNull)
+			running.model = change.model.get;
+		if (!change.effort.isNull)
+			running.effort = change.effort.get;
+		runningModel_ = running;
+		return running;
+	}
+
+	ModelSpec canonicalDesired(ModelSpec desired) { return desired; }
+	bool satisfies(ModelSpec desired, ModelSpec running)
+	{
+		LiveSwitchSession session = this;
+		return session.canonicalDesired(desired) == session.canonicalDesired(running);
+	}
+}
+
 /// The earliest submission boundary a concrete agent driver can prove.
 enum AgentSubmissionReceipt
 {
@@ -367,6 +451,54 @@ package(cydo.agent) struct InputStateObserver
 	}
 }
 
+/// Live-switch drivers publish input and model-change eligibility through
+/// one sample, including when input readiness itself stays the same.
+package(cydo) struct LiveSwitchStateObserver
+{
+	private InputStateObserver input_;
+	private bool modelChangeReady_;
+	private void delegate() onModelChangeReady_;
+
+	@property InputState published() const { return input_.published; }
+
+	void bind(InputState state, bool ready, void delegate() callback)
+	{
+		modelChangeReady_ = ready;
+		input_.bind(state, callback);
+	}
+
+	@property void onModelChangeReady(void delegate() callback)
+	{
+		onModelChangeReady_ = callback;
+	}
+
+	void sampleModelChange(bool ready)
+	{
+		bool rose = ready && !modelChangeReady_;
+		modelChangeReady_ = ready;
+		if (rose && onModelChangeReady_)
+			onModelChangeReady_();
+	}
+
+	void update(InputState state, bool ready)
+	{
+		sampleModelChange(ready);
+		input_.update(state);
+	}
+
+	void announce(InputState state, bool ready)
+	{
+		sampleModelChange(ready);
+		input_.announce(state);
+	}
+
+	bool checked(bool live) const
+	{
+		assert(live == modelChangeReady_, "Driver failed to publish model-change eligibility");
+		return live;
+	}
+}
+
 @("An unconditional input announcement samples before notifying")
 unittest
 {
@@ -381,6 +513,56 @@ unittest
 	assert(seen == [InputState.ready, InputState.busy]);
 }
 
+@("Model eligibility updates publish rising edges before input changes")
+unittest
+{
+	LiveSwitchStateObserver observer;
+	string[] events;
+	observer.onModelChangeReady = { events ~= "model"; };
+	observer.bind(InputState.busy, true, { events ~= "input"; });
+	assert(events.length == 0);
+
+	observer.update(InputState.busy, true);
+	observer.update(InputState.ready, false);
+	assert(events == ["input"]);
+	observer.update(InputState.ready, true);
+	observer.update(InputState.ready, true);
+	assert(events == ["input", "model"]);
+
+	observer.update(InputState.busy, false);
+	events = null;
+	observer.update(InputState.ready, true);
+	assert(events == ["model", "input"]);
+}
+
+@("Input announcements sample rising edges even when input is unchanged")
+unittest
+{
+	LiveSwitchStateObserver observer;
+	string[] events;
+	observer.bind(InputState.ready, false, { events ~= "input"; });
+	observer.onModelChangeReady = { events ~= "model"; };
+	observer.announce(InputState.ready, true);
+	observer.announce(InputState.ready, true);
+	observer.announce(InputState.busy, false);
+	assert(events == ["model", "input", "input", "input"]);
+}
+
+@("Eligibility reads require a matching sample in either direction")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	LiveSwitchStateObserver observer;
+	observer.bind(InputState.ready, false, null);
+	assert(!observer.checked(false));
+	assertThrown!AssertError(observer.checked(true));
+	observer.update(InputState.ready, true);
+	assert(observer.checked(true));
+	assertThrown!AssertError(observer.checked(false));
+}
+
 interface AgentSession
 {
 	/// When ready, sendMessage writes to the transport within pending event-loop
@@ -391,24 +573,36 @@ interface AgentSession
 	@property InputState publishedInputState();
 
 	/// Called only when the agent's supportsLiveModelChange is true.
-	/// A previous setModel must have settled before calling again.
 	/// Each present dimension is the value the user wants the session to run
 	/// (resolved task settings; an empty value requests the agent default).
-	/// Omitted dimensions keep their running values. Claude sends a control
+	/// The server sends each dimension whose resolved value differs from what
+	/// the driver last reported running.
+	/// A model change also carries a non-empty effort. A model change with
+	/// omitted effort uses the target model's launch default. Claude sends a control
 	/// for every present dimension. Its native slash-command settings are
 	/// untracked, so whether an effort clear is rejected depends on the
 	/// effort requested at launch or by the last successful CyDo write.
 	/// Codex supplies its stored model and effort on every new turn.
-	/// Rejects with a user-facing message when a dimension can't be applied
-	/// live, and with betweenTurnsRejection when the fold shows an open turn.
+	/// Requires modelChangeReady. Rejects with a user-facing message when a
+	/// dimension can't be applied live.
 	/// UnsupportedModelEffort reports a refused effort after the driver
 	/// restores the previous model and effort.
-	/// OpenCode also waits for native idle before writing if a CyDo admission
-	/// is still undelivered. Sends arriving during a switch are submitted in
-	/// order after it settles.
-	/// Fulfils once the driver accepts the requested values. A model change
-	/// emits session/metadata through onOutput.
-	Promise!void setModel(ModelChange change);
+	/// Sends arriving during a switch are submitted in order after it settles.
+	/// Fulfils with the running pair once the driver accepts the switch.
+	/// A model change emits session/metadata through onOutput.
+	Promise!ModelSpec setModel(ModelChange change);
+
+	/// Whether setModel may be called now. False during startup, while a
+	/// turn, steer, queued submission or native operation holds the session,
+	/// or once input has closed. Reading asserts that the last state sample
+	/// agrees with the current value.
+	/// Called only when the agent's supportsLiveModelChange is true.
+	@property bool modelChangeReady();
+
+	/// Called on a rising modelChangeReady edge, before the input-state
+	/// publication of the same sample. Drivers sample after every mutation
+	/// that changes eligibility, even when inputState stays the same.
+	@property void onModelChangeReady(void delegate() callback);
 
 	/// Send a user message to the agent.
 	///

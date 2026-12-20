@@ -12,7 +12,7 @@ import cydo.agent.session : AgentSession, InputState;
 
 import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : TaskData;
-import cydo.protocol : CatalogBase, TaskCapabilities, TaskCreatedMessage,
+import cydo.protocol : CatalogBase, TaskCapabilities, TaskCreatedMessage, TaskLiveModel,
 	TaskCatalogRow, TaskDetails, TaskDetailsMessage, TaskStatus;
 import cydo.web.catalog_publisher : CatalogPublisher, CatalogPublisherHost;
 public import cydo.web.catalog_store : TaskLaunchAvailability;
@@ -77,7 +77,7 @@ struct TaskListHost
 {
 	TaskData* delegate(int tid) getTask;
 	void delegate(scope void delegate(ref TaskData td)) forEachTask;
-	AgentSession delegate(int tid) sessionForTask;
+	AgentSession delegate(int tid, Nullable!TaskLiveModel* liveModel) sessionForTask;
 	bool delegate(int tid, out string killScope, bool permitsStop) taskCanKill;
 	string delegate(const TaskData* td) pauseUnavailable;
 	string delegate(ref TaskData td, AgentSession liveSession) imageInputUnavailable;
@@ -162,6 +162,12 @@ final class TaskList
 	{
 		if (publisher)
 			publisher.taskChanged(tid);
+	}
+
+	void catalogChangedAll()
+	{
+		if (publisher)
+			publisher.taskChangedAll();
 	}
 
 	void markDiscoveryImportOffers()
@@ -276,7 +282,7 @@ final class TaskList
 		host.forEachTask((ref TaskData td) {
 			if (td.catalogPending)
 				return;
-			auto session = host.sessionForTask(td.tid);
+			auto session = host.sessionForTask(td.tid, null);
 			placements ~= TaskListPlacement(td.tid, td.parentTid,
 				td.archiving ? td.archivingTo : td.archived, cast(string) td.status,
 				session !is null && session.alive, td.resource.isVirtual);
@@ -332,7 +338,8 @@ final class TaskList
 
 	private TaskCatalogRow currentCatalogRow(ref TaskData td, const TaskLaunchAvailability availability)
 	{
-		auto session = host.sessionForTask(td.tid);
+		Nullable!TaskLiveModel liveModel;
+		auto session = host.sessionForTask(td.tid, &liveModel);
 		string killScope;
 		Agent agent;
 		auto caps = host.capabilities(td, &agent, null);
@@ -340,7 +347,8 @@ final class TaskList
 		const alive = session !is null && session.alive;
 		return buildCatalogRow(td, 0, alive, host.tryEffectiveCwd(&td),
 			availability.browseOnly, caps, canKill, host.usageAgent(td.tid), host.usageModel(td.tid),
-			agent is null ? null : to!string(agent.driver), host.imageInputUnavailable(td, alive ? session : null));
+			agent is null ? null : to!string(agent.driver), host.imageInputUnavailable(td, alive ? session : null),
+			liveModel);
 	}
 
 	private TaskDetails currentTaskDetails(ref TaskData td, TaskLaunchAvailability availability)
@@ -349,7 +357,7 @@ final class TaskList
 		auto caps = host.capabilities(td, null, &runtimeAgent);
 		string killScope;
 		host.taskCanKill(td.tid, killScope, caps.stop);
-		auto session = host.sessionForTask(td.tid);
+		auto session = host.sessionForTask(td.tid, null);
 		return buildTaskDetails(td,
 			availability.importDestinations, availability.importUnavailableReason,
 			runtimeAgent is null ? null : to!string(runtimeAgent.driver), host.pauseUnavailable(&td),
@@ -415,7 +423,7 @@ version (unittest) private final class TaskListFixture
 				foreach (ref task; tasks)
 					visit(task);
 			},
-			sessionForTask: (int) => null,
+			sessionForTask: (int, Nullable!TaskLiveModel*) => null,
 			taskCanKill: (int, out string, bool) => false,
 			pauseUnavailable: (const TaskData*) => cast(string) null,
 			imageInputUnavailable: (ref TaskData task, AgentSession) => imageRefusals.get(task.tid, null),

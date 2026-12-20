@@ -1633,6 +1633,23 @@
               ${lib.optionalString (stem == "pi-driver") ''
               cp -r "$PI_CODING_AGENT_DIR" /tmp/pi-alt-home
               ''}
+              ${lib.optionalString (stem == "live-model-config-reload") ''
+              mkdir -p "$PI_CODING_AGENT_DIR/extensions"
+              cat > "$PI_CODING_AGENT_DIR/extensions/change-selection.ts" <<'PI_EXT'
+              export default function (pi: any) {
+                pi.registerCommand("extension-selection", {
+                  description: "Change the active Pi model and thinking level",
+                  handler: async (args: string, ctx: any) => {
+                    if (args === "model") {
+                      const model = ctx.modelRegistry.find("anthropic", "claude-haiku-4-5");
+                      if (!model || !await pi.setModel(model)) throw new Error("Cannot select Haiku");
+                    }
+                    pi.setThinkingLevel(args === "model" ? "high" : "low");
+                  },
+                });
+              }
+              PI_EXT
+              ''}
               ${lib.optionalString (stem == "pi-user-setup") ''
               mkdir -p "$PI_CODING_AGENT_DIR/skills/probe" "$PI_CODING_AGENT_DIR/extensions"
               cat > "$PI_CODING_AGENT_DIR/skills/probe/SKILL.md" <<'PI_SKILL'

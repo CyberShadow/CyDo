@@ -70,7 +70,7 @@ import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, His
 	SessionContextUsageEvent, TaskCapabilities,
 	TaskResourceKind, TranslatedEvent, UsageInfo;
 import cydo.agent.session : ResourceSessionCallbacks, McpStatusSession, McpStatusReply, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
-	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, betweenTurnsRejection, NativeHistoryMutationSession, InputState, InputStateObserver;
+	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SubmissionHistoryCancelled, NativeHistoryMutationSession, InputState, InputStateObserver, LiveSwitchStateObserver, LiveSwitchSession, OpenedModelReport;
 import cydo.runtime.config : AgentDriver, CodexApprovalPolicy, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -696,8 +696,8 @@ class CodexAgent : DriverServedHistoryAgent
 		return catalogFor(server).then((CodexModelCatalog catalog) {
 			auto slug = model is null
 				? defaultModel((string method, string params) => server.sendRequest(method, params), cwd, {})
-				: resolve(model);
-			return slug.then((string selected) => catalog.agenticBaseInstructions(selected, config.agenticWaitGuidance));
+				: resolve(Sourced!string(model));
+			return slug.then((Sourced!string selected) => catalog.agenticBaseInstructions(selected.value, config.agenticWaitGuidance));
 		});
 	}
 
@@ -1860,7 +1860,7 @@ private class AppServerStartupLease
 	bool released;
 }
 
-package Promise!string defaultModel(Promise!JsonRpcResponse delegate(string, string) send, string cwd,
+package Promise!(Sourced!string) defaultModel(Promise!JsonRpcResponse delegate(string, string) send, string cwd,
 	void delegate() onConfigRead)
 {
 	static struct ConfigReadParams { string cwd; }
@@ -1871,7 +1871,7 @@ package Promise!string defaultModel(Promise!JsonRpcResponse delegate(string, str
 			if (!model.isNull)
 			{
 				enforce(model.get.length > 0, "Codex config returned an empty model");
-				return resolve(model.get);
+				return resolve(Sourced!string(model.get, response.source));
 			}
 
 			return send("model/list", "{}").then((JsonRpcResponse catalog) {
@@ -1885,7 +1885,7 @@ package Promise!string defaultModel(Promise!JsonRpcResponse delegate(string, str
 					selected = entry.model;
 				}
 				enforce(selected !is null, "Codex did not report a default model");
-				return selected;
+				return Sourced!string(selected, catalog.source);
 			});
 		});
 }
@@ -2040,8 +2040,10 @@ unittest
 // ---------------------------------------------------------------------------
 
 
-class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, PlanUsageSource, LiveTurnSession, PermissionPromptSession, McpStatusSession
+class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, PlanUsageSource, LiveTurnSession, PermissionPromptSession, McpStatusSession, LiveSwitchSession
 {
+	mixin OpenedModelReport;
+
 	private AppServerProcess server;
 	private ResourceDiscovery childIdentity_;
 	private struct TurnOutput
@@ -2104,7 +2106,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	private void delegate() pendingCorrection_;
 	private Promise!void pendingCorrectionPromise_;
 	private immutable bool launchedWithoutModel;
-	private string attachmentDefaultModel;
+	private Sourced!string attachmentDefaultModel;
+	private string freshDefaultModel;
 	private string requestedModel;
 	private string currentModel;
 	private string currentEffort;
@@ -2257,6 +2260,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		alive_.bind(&notifyPublishedStateChanged);
 		this.output_ = new SessionOutput;
 		sequencer_ = new TurnSequencer;
+		sequencer_.onPublishing = () => inputStateObserver_.sampleModelChange(modelChangeAdmissible());
 		sequencer_.onSettled = () {
 			notifyInputState();
 			notifyThreadIdleChanged();
@@ -2266,6 +2270,11 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			settleClosingTree();
 		};
 		output_.onQueueSettled = &notifyInputState;
+		output_.onHoldChanged = () {
+			inputStateObserver_.sampleModelChange(modelChangeAdmissible());
+			if (undoTurnChangedHandler_)
+				undoTurnChangedHandler_();
+		};
 		this.agentName_ = config.agentName;
 		this.launchedWithoutModel = config.model is null;
 		this.currentEffort = config.effort;
@@ -2538,7 +2547,11 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			},
 			(string turnId) => admitsTurnEvent(turnId, TurnScope.diagnostic),
 			&routeTurnInFlight,
-			() { if (onServerRetiringForFork_) onServerRetiringForFork_(); },
+			() {
+				notifyInputState();
+				if (onServerRetiringForFork_)
+					onServerRetiringForFork_();
+			},
 			&notifyPublishedStateChanged,
 			&invalidateMcpStatus,
 			ownerKind_ != RouteOwnerKind.forkOperation ? &requestApproval : null,
@@ -2660,7 +2673,12 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		auto result = opened.value;
 		enforce(result.model.length > 0, "Codex returned an empty thread model");
 		if (launchedWithoutModel)
-			attachmentDefaultModel = result.model;
+		{
+			attachmentDefaultModel = Sourced!string(result.model, opened.source);
+			// A resumed attachment reports the restored model, not the profile default.
+			if (!resumeId.length)
+				freshDefaultModel = result.model;
+		}
 		if (requestedModel is null)
 			requestedModel = result.model;
 		currentModel = requestedModel;
@@ -2678,6 +2696,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 
 		server.registerSession(loadedThreadId, asRouteTarget(), root: true,
 			resumesTask: ownerKind_ == RouteOwnerKind.task);
+		reportOpenedModel(launchedWithoutModel ? null : currentModel, currentEffort);
 		updateThreadIdle(() {
 			threadId = sessionId = loadedThreadId;
 			notifyNativeSessionStarted(threadId);
@@ -2702,7 +2721,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		// a resumed session bootstraps its own events if the history supplies none.
 		output_.publish(TranslatedEvent(toJson(initEv), opened.source));
 
-		output_.publish(TranslatedEvent(toJson(SessionMetadataEvent(model: currentModel)), null));
+		output_.publish(TranslatedEvent(toJson(SessionMetadataEvent(model: currentModel)), opened.source));
 
 		// Drain queued messages now that the thread is ready.
 		deliverPendingCorrection();
@@ -3018,6 +3037,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		pendingCorrectionPromise_ = delivered;
 		if (threadId.length > 0)
 			deliverPendingCorrection();
+		notifyInputState();
 		return delivered;
 	}
 
@@ -3029,6 +3049,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			return;
 		pendingCorrection_ = null;
 		pendingCorrectionPromise_ = null;
+		notifyInputState();
 		abandoned.reject(new Exception("Codex session ended before its thread was attached"));
 	}
 
@@ -3055,52 +3076,55 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		});
 	}
 
-	Promise!void setModel(ModelChange change)
+	ModelSpec canonicalDesired(ModelSpec desired)
 	{
-		if (inputClosed || !betweenTurns)
-			return reject!void(new Exception(betweenTurnsRejection));
+		if (!desired.model.length)
+			desired.model = freshDefaultModel;
+		return desired;
+	}
+
+	Promise!ModelSpec setModel(ModelChange change)
+	{
+		assert(modelChangeReady, "Codex model changes require an attached, idle thread");
 
 		auto effort = change.effort.get(currentEffort);
 		if (effort.length == 0 && currentEffort.length > 0)
-			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
+			return reject!ModelSpec(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
 
-		void apply(string model)
+		void apply(string model, string source)
 		{
 			currentEffort = effort;
 			if (model is null)
 				return;
 			requestedModel = model;
-			// A pending attachment will publish the selection in session/init.
-			if (threadId.length > 0)
-				reportModel(requestedModel);
+			reportModel(requestedModel, source);
 		}
 
 		auto model = change.model.get(null);
 		if (change.model.isNull || model.length > 0)
 		{
-			apply(model);
-			return resolve();
+			apply(model, toJson(change));
+			return resolve(modelApplied(change));
 		}
-		if (threadId.length == 0)
-			return reject!void(new Exception("Wait for the Codex thread to attach before resetting its model."));
 		if (launchedWithoutModel)
 		{
-			apply(attachmentDefaultModel);
-			return resolve();
+			apply(attachmentDefaultModel.value, attachmentDefaultModel.source);
+			return resolve(modelApplied(change));
 		}
-		if (!threadRequestReady)
-			return reject!void(new Exception(betweenTurnsRejection));
-
 		auto reset = new Promise!void;
+		auto result = new Promise!ModelSpec;
+		reset.except((Exception error) { result.reject(error); }).ignoreResult();
 		updateThreadIdle(() { threadRequest_ = reset; });
-		void finish(string selectedModel, Exception error)
+		void finish(Sourced!string selectedModel, Exception error)
 		{
 			if (threadRequest_ !is reset)
 				return;
 			clearThreadRequest();
 			if (error is null)
 			{
-				apply(selectedModel);
+				freshDefaultModel = selectedModel.value;
+				apply(selectedModel.value, selectedModel.source);
+				result.fulfill(modelApplied(change));
 				reset.fulfill();
 			}
 			else
@@ -3109,21 +3133,21 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		}
 		try
 			readDefaultModel(reset).then(
-				(string selected) { finish(selected, null); },
-				(Exception error) { finish(null, error); }).ignoreResult();
+				(Sourced!string selected) { finish(selected, null); },
+				(Exception error) { finish(Sourced!string.init, error); }).ignoreResult();
 		catch (Exception error)
-			finish(null, error);
-		return reset;
+			finish(Sourced!string.init, error);
+		return result;
 	}
 
-	private Promise!string readDefaultModel(Promise!void reset)
+	private Promise!(Sourced!string) readDefaultModel(Promise!void reset)
 	{
 		return defaultModel((string method, string params) => sendCodexRequest(method, params), workDir, () {
 			enforce(threadRequest_ is reset, "Codex session closed during model reset");
 		});
 	}
 
-	private void reportModel(string model, string rawNotification = null)
+	private void reportModel(string model, string rawNotification)
 	{
 		import cydo.protocol : SessionMetadataEvent;
 
@@ -3156,10 +3180,12 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	{
 		startInFlight_ = true;
 		trackSubmission(submission);
+		auto selectedModel = requestedModel;
+		auto selectedEffort = currentEffort;
 		auto admission = sequencer_.begin(submission.wireId, submission.isContextBootstrap,
-			(string turnId, Exception failure) {
+			(string turnId, string modelSource, Exception failure) {
 				output_.afterHeld(() {
-					bool adoptedTurn;
+					bool freshTurn;
 					if (failure !is null)
 					{
 						removeExpectedEchoMessage(submission);
@@ -3169,18 +3195,19 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 					else
 					{
 						submission.turnId = turnId;
+						freshTurn = observedTurn_.id != turnId;
+						// Exit can release a successor receipt with the carrier still observed.
 						if (!observedTurn_.id.length)
 						{
 							turnInProgress = true;
 							observeTurn(turnId);
-							adoptedTurn = true;
 						}
 						fulfillSubmission(submission);
 					}
 					onNextTick(socketManager, {
 						sequencer_.receiptSettled(() {
-							if (adoptedTurn)
-								reportModel(requestedModel);
+							if (freshTurn)
+								reportModel(selectedModel, modelSource);
 							updateThreadIdle(() {
 								removeInFlightMessage(submission);
 								startInFlight_ = false;
@@ -3196,8 +3223,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			startParams.threadId = threadId;
 			startParams.approvalPolicy = codexApprovalPolicyWire(approvalPolicy_);
 			startParams.approvalsReviewer = "user";
-			startParams.model = codexRequestModel(requestedModel);
-			startParams.effort = currentEffort;
+			startParams.model = codexRequestModel(selectedModel);
+			startParams.effort = selectedEffort;
 			// Bootstrap input has no UI message to correlate.
 			startParams.clientUserMessageId = submission.wireId;
 			startParams.input = [TurnStartInput("text", submission.text)];
@@ -3220,7 +3247,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 						return;
 					}
 					submission.turnId = result.turn.id;
-					sequencer_.admitted(admission, result.turn.id);
+					sequencer_.admitted(admission, result.turn.id, response.source.idup);
 				}, (Exception error) {
 					// Confirmed exit settles input whose response was never read.
 					if (!server.dead && alive_)
@@ -3406,7 +3433,6 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			publishedTurn = turn;
 			callback();
 		};
-		output_.onHoldChanged = undoTurnChangedHandler_;
 	}
 
 	@property bool nativeHistoryTreeIdle() { return nativeHistoryIdle; }
@@ -3468,12 +3494,23 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		return compaction_.isNull && !sequencer_.busy && !turnInProgress && inFlightMessages_.length == 0;
 	}
 
+	private size_t interruptsInFlight_;
+
 	void interrupt()
 	{
-		if (!inputClosed && threadId.length)
-			server.interruptThread(threadId).then(() {}, (Exception e) {
-				warningf("turn/interrupt failed: %s", e.msg);
-			}).ignoreResult();
+		if (inputClosed || !threadId.length)
+			return;
+		++interruptsInFlight_;
+		notifyInputState();
+		void settled()
+		{
+			--interruptsInFlight_;
+			notifyInputState();
+		}
+		server.interruptThread(threadId).then(&settled, (Exception e) {
+			settled();
+			warningf("turn/interrupt failed: %s", e.msg);
+		}).ignoreResult();
 	}
 
 	bool kill()
@@ -3741,7 +3778,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	}
 
 	@property bool alive() { return alive_; }
-	private InputStateObserver inputStateObserver_;
+	private LiveSwitchStateObserver inputStateObserver_;
 	@property InputState inputState()
 	{
 		if (ownerKind_ == RouteOwnerKind.child)
@@ -3757,15 +3794,24 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 	/// Snapshots can be emitted from the output sink while the queue flushes.
 	@property InputState publishedInputState() { return inputStateObserver_.published; }
 
+	private bool modelChangeAdmissible()
+	{
+		return ownerKind_ == RouteOwnerKind.task && acceptsWork && threadIdle
+			&& !routeTurnInFlight() && !sequencer_.publishing && !startInFlight_
+			&& pendingCorrection_ is null && !output_.hasHeldOutput && !interruptsInFlight_;
+	}
+	@property bool modelChangeReady() { return inputStateObserver_.checked(modelChangeAdmissible()); }
+	@property void onModelChangeReady(void delegate() callback) { inputStateObserver_.onModelChangeReady = callback; }
+
 	@property void onPublishedStateChanged(void delegate() callback)
 	{
 		publishedStateChanged_ = callback;
-		inputStateObserver_.bind(inputState, callback);
+		inputStateObserver_.bind(inputState, modelChangeAdmissible(), callback);
 	}
 
 	private void notifyInputState()
 	{
-		inputStateObserver_.update(inputState);
+		inputStateObserver_.update(inputState, modelChangeAdmissible());
 	}
 
 	@property bool inputClosed()
@@ -4767,11 +4813,9 @@ unittest
 			sentParams ~= params;
 			if (onDispatched !is null)
 				onDispatched();
-			JsonRpcResponse response;
-			response.result = jsonParse!SO(method == "turn/start"
-				? "{\"turn\":{\"id\":\"started-turn\"}}"
-				: "{}");
-			return resolve(response);
+			return resolve(codexWireResponse(method == "turn/start"
+				? `{"id":1,"result":{"turn":{"id":"started-turn"}}}`
+				: `{"id":1,"result":{}}`));
 		}
 	}
 
@@ -5181,7 +5225,8 @@ version (unittest) private final class TestCodexEchoOrder
 		SessionThreadStartResult started;
 		started.thread.id = "echo-order";
 		started.model = model;
-		session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
+		session.onThreadStarted(Sourced!SessionThreadStartResult(started,
+			`{"id":1,"result":` ~ toJson(started) ~ "}"), null, "/work");
 		if (method != "turn/start")
 		{
 			session.onOutput = (TranslatedEvent) {};
@@ -5427,30 +5472,67 @@ unittest
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+	import cydo.protocol : SessionMetadataEvent;
+	import std.json : parseJSON;
 
-	foreach (evidence; 0 .. 4)
+	enum echo = `{"method":"item/started","params":{"threadId":"echo-order","turnId":"fresh","item":{"id":"fresh-echo","type":"userMessage","clientId":"nonce","content":[{"type":"text","text":"prompt"}]}}}`;
+	foreach (evidence; 0 .. 5)
 	{
 		auto test = new TestCodexEchoOrder("active-start");
-		test.observeTurn();
+		bool steer = evidence == 4;
+		test.session.currentModel = "rerouted-model";
+		string[] sources;
+		test.session.onOutput = (TranslatedEvent event) {
+			switch (translatedEventHead(event.translated).type)
+			{
+			case "session/metadata":
+				assert(jsonParse!SessionMetadataEvent(event.translated).model == "model");
+				sources ~= event.raw;
+				test.order ~= "model";
+				break;
+			case "turn/working": test.order ~= "start"; break;
+			case "item/started": test.order ~= "user_message"; break;
+			case "turn/result": test.order ~= "result"; break;
+			default: break;
+			}
+		};
 		test.start();
-		test.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"echo-order","turn":{"id":"fresh","rootTurnId":"fresh"}}}`);
-		if (evidence & 2)
-			test.connection.receiveNotification(`{"method":"item/started","params":{"threadId":"echo-order","turnId":"fresh","item":{"id":"fresh-echo","type":"userMessage","clientId":"nonce","content":[{"type":"text","text":"prompt"}]}}}`);
-		if (evidence & 1)
-			test.connection.respond(test.request, test.success("fresh"));
-		test.connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"echo-order","turn":{"id":"fresh","status":"completed"}}}`);
-		drainNextTicks();
-		assert(test.order.length == 0 && test.session.observedTurn_.id == "turn");
+		test.order = null;
+		if (!steer)
+		{
+			test.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"echo-order","turn":{"id":"fresh","rootTurnId":"fresh"}}}`);
+			if (evidence & 2)
+				test.connection.receiveNotification(echo);
+			if (evidence & 1)
+				test.connection.respond(test.request, test.success("fresh"));
+			test.connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"echo-order","turn":{"id":"fresh","status":"completed"}}}`);
+			drainNextTicks();
+			assert(test.order.length == 0 && test.session.observedTurn_.id == "turn");
+		}
+		else
+			test.connection.respond(test.request, test.success("turn"));
+
 		test.server.confirmedExit(42);
 		drainNextTicksAndDueTimers();
 		string[] expected;
 		if (evidence)
 			expected ~= "accepted";
+		if (evidence && !steer)
+			expected ~= "model";
+		if (!steer)
+			expected ~= "start";
 		if (evidence & 2)
 			expected ~= "user_message";
-		expected ~= ["result", "exit"];
+		if (!steer)
+			expected ~= "result";
+		expected ~= "exit";
 		assert(test.rejections.length == (evidence == 0 ? 1 : 0));
 		assert(test.order == expected, toJson(test.order));
+		assert(sources.length == (evidence && !steer ? 1 : 0));
+		if (evidence & 2)
+			assert(parseJSON(sources[0]) == parseJSON(echo), sources[0]);
+		else if (evidence == 1)
+			assert(parseJSON(sources[0])["result"]["turn"]["id"].str == "fresh", sources[0]);
 	}
 }
 
@@ -5497,17 +5579,18 @@ unittest
 	import cydo.foundation.testing : drainNextTicks;
 
 	auto test = new TestCodexEchoOrder("active-start");
-	test.observeTurn();
+	test.observeTurn(() { assert(!test.session.modelChangeReady); });
+	test.session.onModelChangeReady = () { test.order ~= "eligible"; };
 	test.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"echo-order","turn":{"id":"turn","rootTurnId":"turn"}}}`);
 	test.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"echo-order","turn":{"id":"fresh","rootTurnId":"fresh"}}}`);
 	test.connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"echo-order","turn":{"id":"fresh","status":"completed"}}}`);
 	test.connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"echo-order","turn":{"id":"turn","status":"completed"}}}`);
 	drainNextTicks();
-	assert(test.order.length == 0);
+	assert(test.order.length == 0 && !test.session.modelChangeReady);
 
 	test.connection.respond(test.request, test.success("fresh"));
 	drainNextTicks();
-	assert(test.order == ["result", "accepted", "result"], toJson(test.order));
+	assert(test.order == ["result", "accepted", "result", "eligible"], toJson(test.order));
 	assert(!test.session.turnInProgress && !test.session.startInFlight_);
 	assert(test.session.expectedEchoMessages_.length == 0);
 }
@@ -5737,6 +5820,8 @@ version (unittest) private void checkCodexCloseOnHeldResult(bool responseFirst)
 
 	auto test = new TestCodexEchoOrder;
 	test.observeTurn(() { test.session.end(EndMode.finishTurn); });
+	int ready;
+	test.session.onModelChangeReady = () { ++ready; };
 	test.submit("B");
 	assert(test.connection.sentMessages.length == 0);
 	if (responseFirst)
@@ -5762,6 +5847,7 @@ version (unittest) private void checkCodexCloseOnHeldResult(bool responseFirst)
 	assert(test.rejections.length == 1 && test.rejections[0].length > 0,
 		toJson(test.rejections));
 	assert(test.order == ["accepted", "user_message", "result", "exit"], toJson(test.order));
+	assert(ready == 0 && !test.session.modelChangeReady);
 }
 
 unittest // Closing on the held result beats the turn/completed drain.
@@ -5777,6 +5863,7 @@ unittest // Closing on the held result beats the turn/start continuation drain.
 @("Codex becomes ready at route attachment and can send or steer without agent input")
 unittest
 {
+	import cydo.agent.session : InputStateObserver;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 	import cydo.foundation.testing : drainNextTicks;
 
@@ -5812,6 +5899,7 @@ unittest
 @("Codex stays busy while unaccepted output holds a steer echo")
 unittest
 {
+	import cydo.agent.session : InputStateObserver;
 	import cydo.foundation.testing : drainNextTicks;
 
 	auto test = new TestCodexEchoOrder("active-start");
@@ -5831,6 +5919,7 @@ unittest
 @("Codex readiness catches up when an afterHeld action drains nested output")
 unittest
 {
+	import cydo.agent.session : InputStateObserver;
 	import cydo.foundation.testing : drainNextTicks;
 
 	auto test = new TestCodexEchoOrder("active-start");
@@ -7011,6 +7100,29 @@ unittest
 	drainNextTicks();
 	assert(outcomes == ["done"]);
 	connection.takeRequest!TurnStartParams("turn/start", "continue");
+
+	// Attachment must not announce an eligible gap before injecting a correction.
+	foreach (success; [true, false])
+	{
+		auto wire = new TestCodexConnection;
+		auto opening = makeCodexSessionForTest(makeTestAppServerProcess(wire), 1,
+			SessionConfig.init, "SYSTEM");
+		size_t eligible;
+		opening.onModelChangeReady = () { ++eligible; };
+		opening.correctAbortedToolCall("a pending correction")
+			.then(() { assert(success); }, (Exception) { assert(!success); }).ignoreResult();
+		opening.onOutput = (TranslatedEvent) { assert(!opening.modelChangeReady && eligible == 0); };
+		opening.onThreadStarted(Sourced!SessionThreadStartResult(started, `{"thread":{"id":"thread"}}`), "thread", "/work");
+		auto held = wire.takeRequest("thread/inject_items");
+		assert(!opening.modelChangeReady && eligible == 0);
+		JsonRpcResponse response = success ? result(`{}`) : JsonRpcResponse.init;
+		if (!success)
+			response.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "thread not found");
+		opening.onOutput = (TranslatedEvent) {};
+		wire.respond(held, response);
+		drainNextTicks();
+		assert(opening.modelChangeReady && eligible == 1);
+	}
 
 	// A rejected correction fails; nothing is retried.
 	outcomes = null;
@@ -9965,31 +10077,35 @@ unittest
 	drainNextTicks();
 
 	@JSONPartial static struct EventProbe { string type; }
-	string[] models;
+	string[] models, sources;
 	test.session.onOutput = (TranslatedEvent event) {
 		if (jsonParse!EventProbe(event.translated).type == "session/metadata")
+		{
 			models ~= jsonParse!SessionMetadataEvent(event.translated).model;
+			sources ~= event.raw;
+		}
 	};
 	bool fulfilled;
 	test.session.setModel(ModelChange(Nullable!string("model"), Nullable!string("")))
-		.then(() { fulfilled = true; }).ignoreResult();
+		.then((ModelSpec) { fulfilled = true; }).ignoreResult();
 	drainNextTicks();
 	assert(fulfilled && models.length == 0 && test.session.currentEffort == "");
 
 	fulfilled = false;
 	test.session.setModel(ModelChange(effort: Nullable!string("high")))
-		.then(() { fulfilled = true; }).ignoreResult();
+		.then((ModelSpec) { fulfilled = true; }).ignoreResult();
 	drainNextTicks();
 	assert(fulfilled && models.length == 0);
 	fulfilled = false;
 	test.session.setModel(ModelChange(Nullable!string("live-model"), Nullable!string("low")))
-		.then(() { fulfilled = true; }).ignoreResult();
+		.then((ModelSpec) { fulfilled = true; }).ignoreResult();
 	drainNextTicks();
 	assert(fulfilled && models == ["live-model"]);
+	assert(jsonParse!ModelChange(sources[0]) == ModelChange(Nullable!string("live-model"), Nullable!string("low")));
 
 	string rejection;
 	test.session.setModel(ModelChange(effort: Nullable!string("")))
-		.then(() { assert(false, "Clearing effort should have rejected"); },
+		.then((ModelSpec) { assert(false, "Clearing effort should have rejected"); },
 			(Exception e) { rejection = e.msg; }).ignoreResult();
 	drainNextTicks();
 	assert(rejection.canFind("End the task to clear it."), rejection);
@@ -9997,9 +10113,10 @@ unittest
 
 	fulfilled = false;
 	test.session.setModel(ModelChange(model: Nullable!string("model-only")))
-		.then(() { fulfilled = true; }).ignoreResult();
+		.then((ModelSpec) { fulfilled = true; }).ignoreResult();
 	drainNextTicks();
 	assert(fulfilled && models == ["live-model", "model-only"]);
+	assert(jsonParse!ModelChange(sources[1]) == ModelChange(model: Nullable!string("model-only")));
 	test.submit("next");
 	auto request = test.connection.takeRequest!TurnStartParams("turn/start", "next");
 	auto params = jsonParse!TurnStartParams(request.params.toJson());
@@ -10020,7 +10137,7 @@ unittest
 
 	auto next = ModelChange(effort: Nullable!string("low"));
 	bool accepted;
-	test.session.setModel(next).then(() { accepted = true; }).ignoreResult();
+	test.session.setModel(next).then((ModelSpec) { accepted = true; }).ignoreResult();
 	drainNextTicks();
 	assert(accepted);
 	test.submit("next");
@@ -10029,11 +10146,35 @@ unittest
 	assert(params.model == baseline.model && params.effort == "low");
 }
 
+@("Codex equates an implicit profile model only on fresh opening")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (resume; [null, "thread"])
+	{
+		auto server = makeTestAppServerProcess(new TestCodexConnection);
+		auto session = (new CodexAgent).makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+		SessionThreadStartResult started;
+		started.thread.id = "thread";
+		started.model = "gpt-6.2-sol";
+		session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), resume, "/work");
+		drainNextTicks();
+
+		auto profile = ModelSpec(ModelSpecFields(started.model, ""));
+		assert(session.satisfies(profile, session.runningModel()) == (resume is null));
+		assert(session.satisfies(ModelSpec.init, profile) == (resume is null));
+		assert(!session.satisfies(ModelSpec(ModelSpecFields(started.model, "low")), session.runningModel()));
+	}
+}
+
 @("Codex empty live model reset uses the attachment default, profile or catalog")
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
 	import cydo.protocol : SessionMetadataEvent, translatedEventHead;
+	import std.json : parseJSON;
 
 	void exercise(bool launchWithoutModel, string config, string catalog,
 		string expectedModel, string expectedError = null)
@@ -10044,16 +10185,19 @@ unittest
 		drainNextTicks();
 
 		test.session.setModel(ModelChange(model: Nullable!string("gpt-5.6-luna"))).ignoreResult();
-		string[] models;
+		string[] models, sources;
 		test.session.onOutput = (TranslatedEvent event) {
 			if (translatedEventHead(event.translated).type == "session/metadata")
+			{
 				models ~= jsonParse!SessionMetadataEvent(event.translated).model;
+				sources ~= event.raw;
+			}
 		};
 
 		bool accepted;
 		string error;
 		test.session.setModel(ModelChange(model: Nullable!string("")))
-			.then(() { accepted = true; }, (Exception e) { error = e.msg; }).ignoreResult();
+			.then((ModelSpec) { accepted = true; }, (Exception e) { error = e.msg; }).ignoreResult();
 		drainNextTicks();
 		if (launchWithoutModel)
 			assert(test.connection.sentMessages.length == 0);
@@ -10080,6 +10224,15 @@ unittest
 
 		assert(accepted == (expectedError is null) && error == expectedError, error);
 		assert(models == (accepted ? [expectedModel] : []));
+		if (accepted)
+		{
+			auto concrete = ModelSpec(ModelSpecFields(expectedModel, ""));
+			assert(test.session.satisfies(concrete, test.session.runningModel()));
+			if (launchWithoutModel)
+				assert(parseJSON(sources[0])["result"]["model"].str == expectedModel);
+			else
+				assert(parseJSON(sources[0])["result"] == parseJSON(catalog is null ? config : catalog));
+		}
 		if (launchWithoutModel)
 			test.submit("live reset");
 		auto request = test.connection.takeRequest!TurnStartParams("turn/start", "live reset");
@@ -10098,7 +10251,7 @@ unittest
 		"gpt-5.6-luna", "Codex reported more than one default model");
 }
 
-@("Codex preserves model changes accepted during thread attachment")
+@("Codex publishes thread init before a model change on startup readiness")
 unittest
 {
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
@@ -10109,48 +10262,36 @@ unittest
 	{
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
-		auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init,
-			RouteOwnerKind.task);
+		auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+		string[] events;
 		string[] models;
-		session.onOutput = (TranslatedEvent event) {
-			switch (translatedEventHead(event.translated).type)
-			{
-				case "session/init":
-					models ~= jsonParse!SessionInitEvent(event.translated).model;
-					break;
-				case "session/metadata":
-					models ~= jsonParse!SessionMetadataEvent(event.translated).model;
-					break;
-				default:
-					break;
-			}
+		session.onOutput = (event) {
+			auto type = translatedEventHead(event.translated).type;
+			events ~= type;
+			if (type == "session/init")
+				models ~= jsonParse!SessionInitEvent(event.translated).model;
+			else if (type == "session/metadata")
+				models ~= jsonParse!SessionMetadataEvent(event.translated).model;
 		};
-
+		int ready;
+		session.onModelChangeReady = {
+			++ready;
+			onNextTick(socketManager, {
+				assert(events == ["session/init", "session/metadata"]);
+				assert(models == ["gpt-6.2-sol", "gpt-6.2-sol"]);
+				session.setModel(ModelChange(model: Nullable!string("gpt-5.6-sol"))).ignoreResult();
+			});
+		};
 		session.startThread(method, "{}", method == "thread/resume" ? "thread" : null, "/work");
+		assert(!session.modelChangeReady && ready == 0);
 		auto attachment = connection.takeRequest(method);
-
-		string resetError;
-		session.setModel(ModelChange(model: Nullable!string("")))
-			.then(() { assert(false, "An unattached reset must reject"); },
-				(Exception error) { resetError = error.msg; }).ignoreResult();
-		drainNextTicks();
-		assert(resetError == "Wait for the Codex thread to attach before resetting its model.");
-		assert(connection.sentMessages.length == 0);
-
-		bool accepted;
-		session.setModel(ModelChange(model: Nullable!string("gpt-5.6-sol")))
-			.then(() { accepted = true; }).ignoreResult();
-		drainNextTicks();
-		assert(accepted && models.length == 0);
-
-		session.sendMessage([ContentBlock("text", "next")], "next").ignoreResult();
 		JsonRpcResponse reply;
 		reply.result = jsonParse!SO(`{"thread":{"id":"thread"},"model":"gpt-6.2-sol"}`);
 		connection.respond(attachment, reply);
 		drainNextTicks();
-		assert(models == ["gpt-5.6-sol", "gpt-5.6-sol"]);
-		auto next = connection.takeRequest!TurnStartParams("turn/start", "next");
-		assert(jsonParse!TurnStartParams(next.params.toJson()).model == "gpt-5.6-sol");
+		assert(ready == 1 && session.modelChangeReady);
+		assert(events == ["session/init", "session/metadata", "session/metadata"], events.to!string);
+		assert(models == ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-5.6-sol"]);
 	}
 }
 
@@ -10207,47 +10348,36 @@ unittest
 	assert(test.session.currentModel == "model" && models == ["gpt-5.6-terra", "model"]);
 }
 
-@("Codex rejects switching with queued, unaccepted, or running turns")
+@("Codex model changes wait for queued, unaccepted, or running turns")
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
-
-	auto next = ModelChange(Nullable!string("changed"), Nullable!string("low"));
-	void expectBusy(CodexSession session, ModelChange change)
-	{
-		auto original = session.currentModel;
-		string error;
-		session.setModel(change).then(() { assert(false, "Busy Codex accepted a switch"); },
-			(Exception e) { error = e.msg; }).ignoreResult();
-		drainNextTicks();
-		assert(error == betweenTurnsRejection && session.currentModel == original, error);
-	}
 
 	auto queued = new CodexSession(new AppServerProcess(SandboxInitLaunch.init),
 		1, SessionConfig.init, "SYSTEM");
 	queued.sendMessage([ContentBlock("text", "queued")]).ignoreResult();
 	assert(queued.pendingMessages_.length == 1);
-	expectBusy(queued, next);
+	assert(!queued.modelChangeReady);
 	queued.invalidatePendingSubmittedMessages();
 	drainNextTicks();
 
 	auto test = new TestCodexEchoOrder;
-	expectBusy(test.session, next);
+	assert(!test.session.modelChangeReady);
 	test.start();
 	test.echo();
 	test.connection.respond(test.request, test.success());
 	drainNextTicks();
-	expectBusy(test.session, next);
+	assert(!test.session.modelChangeReady);
 	auto equal = ModelChange(model: Nullable!string(test.session.currentModel));
-	expectBusy(test.session, equal);
 	test.complete();
 	drainNextTicks();
 	bool unchangedAccepted;
-	test.session.setModel(equal).then(() { unchangedAccepted = true; }).ignoreResult();
+	test.session.setModel(equal).then((ModelSpec) { unchangedAccepted = true; }).ignoreResult();
 	drainNextTicks();
 	assert(unchangedAccepted && test.connection.sentMessages.length == 0);
+	auto next = ModelChange(Nullable!string("changed"), Nullable!string("low"));
 	bool accepted;
-	test.session.setModel(next).then(() { accepted = true; }).ignoreResult();
+	test.session.setModel(next).then((ModelSpec) { accepted = true; }).ignoreResult();
 	drainNextTicks();
 	assert(accepted);
 	test.submit("switched");
@@ -10660,6 +10790,7 @@ unittest
 @("Codex transport loss preserves starting until exit")
 unittest
 {
+	import cydo.agent.session : InputStateObserver;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
@@ -10817,25 +10948,37 @@ unittest
 	enum thread = "01a24512-0568-7041-bcb5-dfae97e00f7d";
 	enum turn = "01a24512-06b2-7453-a457-14cf5b60f71d";
 
-	enum FollowUp { none, queued }
-	foreach (followUp; [FollowUp.none, FollowUp.queued])
+	enum FollowUp { none, queued, reminder }
+	foreach (followUp; [FollowUp.none, FollowUp.queued, FollowUp.reminder])
 	{
 		const queueDuring = followUp == FollowUp.queued;
+		enum reminder = "post-compaction reminder";
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
 		auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
 		session.onLiveTurn = (string id) {};
 		string[] events;
 		string[] order;
+		int modelReady;
+		bool reminderAccepted;
 		@JSONPartial static struct EventType { string type; }
 		session.onOutput = (TranslatedEvent event) {
 			events ~= event.translated;
-			order ~= jsonParse!EventType(event.translated).type;
+			auto type = jsonParse!EventType(event.translated).type;
+			order ~= type;
+			if (followUp == FollowUp.reminder && type == "session/compacted")
+			{
+				assert(!session.modelChangeReady);
+				session.sendMessage([ContentBlock("text", reminder)], "reminder", source: MessageSource.harness)
+					.then((AgentSubmissionReceipt) { reminderAccepted = true; }).ignoreResult();
+				assert(!connection.sentMessages.length);
+			}
 		};
 		SessionThreadStartResult threadStart;
 		threadStart.thread.id = thread;
 		threadStart.model = "codex-mini-latest";
 		session.onThreadStarted(Sourced!SessionThreadStartResult(threadStart, ""), null, "/work");
+		session.onModelChangeReady = () { ++modelReady; };
 		bool[] availability;
 		session.onThreadIdleChanged = () { availability ~= session.threadIdle; };
 
@@ -10869,8 +11012,8 @@ unittest
 		assert(order == ["ack", "turn/working", "session/status"]);
 		assert(!session.threadIdle && session.turnInProgress && availability == [false]);
 		assert(session.inputState == InputState.busy);
-		assert(session.openNativeTurn(openTurn) == (followUp == FollowUp.none));
-		if (followUp == FollowUp.none)
+		assert(session.openNativeTurn(openTurn) == !queueDuring);
+		if (!queueDuring)
 			assert(openTurn == turn);
 		assert(jsonParse!SessionStatusEvent(events[1]).status == "Compacting context...");
 		if (queueDuring)
@@ -10894,11 +11037,20 @@ unittest
 			connection.takeRequest!TurnStartParams("turn/start", "queued before acknowledgment");
 			assert(availability == [false]);
 		}
+		else if (followUp == FollowUp.reminder)
+		{
+			auto reminderRequest = connection.takeRequest!TurnStartParams("turn/start", reminder);
+			assert(!reminderAccepted && !session.modelChangeReady && modelReady == 0);
+			connection.respond(reminderRequest, TestCodexEchoOrder.success("reminder-turn"));
+			drainNextTicks();
+			assert(reminderAccepted && !session.modelChangeReady && modelReady == 0);
+		}
 		else
 		{
 			assert(session.inputState == InputState.ready);
 			assert(session.threadIdle && availability == [false, true]);
 			assert(session.openNativeTurn(openTurn) && openTurn is null);
+			assert(session.modelChangeReady && modelReady == 1);
 		}
 	}
 
@@ -14159,7 +14311,6 @@ unittest
 	drainNextTicks();
 	assert(f.connection.sentMessages.length == 0);
 }
-
 @("Codex queues fallback diagnostics behind the carrier and successor receipt")
 unittest
 {
@@ -14259,17 +14410,19 @@ unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
 	import cydo.protocol : SessionMetadataEvent;
+	import std.json : parseJSON;
 
 	foreach (fresh; [false, true])
 	{
-		auto test = new TestCodexEchoOrder(fresh ? "active-start" : "turn/start");
+		auto test = new TestCodexEchoOrder(fresh ? "active-start" : "turn/start",
+			model: "requested-model");
 		test.session.currentModel = "rerouted-model";
-		test.session.requestedModel = "requested-model";
 		test.session.onOutput = (TranslatedEvent event) {
 			switch (translatedEventHead(event.translated).type)
 			{
 			case "session/metadata":
 				assert(jsonParse!SessionMetadataEvent(event.translated).model == "requested-model");
+				assert(parseJSON(event.raw)["result"]["turn"]["id"].str == "fresh");
 				test.order ~= "requested model";
 				break;
 			case "turn/working": test.order ~= "successor start"; break;
@@ -14283,6 +14436,7 @@ unittest
 			test.order = null;
 		}
 		test.connection.respond(test.request, test.success("fresh"));
+		drainNextTicks();
 		test.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"echo-order","turn":{"id":"fresh","rootTurnId":"fresh"}}}`);
 		if (fresh)
 			test.complete();
@@ -14293,6 +14447,47 @@ unittest
 		expected ~= ["accepted", "requested model", "successor start"];
 		assert(test.order == expected, toJson(test.order));
 	}
+}
+
+@("Codex model restoration cites the native notification that admits the turn")
+unittest
+{
+	import std.json : parseJSON;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : SessionMetadataEvent;
+
+	enum start = `{"method":"turn/started","params":{"threadId":"echo-order","turn":{"id":"turn","rootTurnId":"turn"}}}`;
+	enum echo = `{"method":"item/started","params":{"threadId":"echo-order","turnId":"turn","item":{"id":"native","type":"userMessage","clientId":"nonce","content":[{"type":"text","text":"prompt"}]}}}`;
+	string[] sources;
+	foreach (startFirst; [true, false])
+	{
+		auto test = new TestCodexEchoOrder(model: "requested-model");
+		test.session.currentModel = "rerouted-model";
+		auto evidence = startFirst ? start : echo;
+		test.session.onOutput = (TranslatedEvent event) {
+			switch (translatedEventHead(event.translated).type)
+			{
+			case "session/metadata":
+				assert(jsonParse!SessionMetadataEvent(event.translated).model == "requested-model");
+				sources ~= event.raw;
+				test.order ~= "requested model";
+				break;
+			case "turn/working": test.order ~= "start"; break;
+			case "item/started": test.order ~= "echo"; break;
+			default: break;
+			}
+		};
+		test.connection.receiveNotification(evidence);
+		drainNextTicks();
+		assert(test.order == ["accepted", "requested model", startFirst ? "start" : "echo"], toJson(test.order));
+		test.connection.receiveNotification(startFirst ? echo : start);
+		test.connection.respond(test.request, test.success());
+		drainNextTicks();
+		assert(test.order == ["accepted", "requested model", startFirst ? "start" : "echo",
+			startFirst ? "echo" : "start"], toJson(test.order));
+	}
+	assert(sources.length == 2 && parseJSON(sources[0]) == parseJSON(start)
+		&& parseJSON(sources[1]) == parseJSON(echo), toJson(sources));
 }
 
 @("Codex notifies history idle when descendant output is last in a drain")
@@ -14385,4 +14580,78 @@ unittest
 	test.connection.respond(test.request, test.success());
 	drainNextTicks();
 	assert(test.order == ["accepted", "result"] && !test.rejections.length, toJson(test.order));
+}
+
+@("Codex model eligibility follows publication of the native turn result")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder("active-start");
+	assert(!test.session.modelChangeReady);
+	test.observeTurn(() { assert(!test.session.modelChangeReady); });
+	test.session.onModelChangeReady = () {
+		assert(test.session.modelChangeReady);
+		test.order ~= "eligible";
+	};
+	test.start();
+	drainNextTicks();
+	assert(!test.order.length && !test.session.modelChangeReady);
+
+	test.complete();
+	drainNextTicks();
+	assert(!test.order.length && !test.session.modelChangeReady);
+
+	test.connection.respond(test.request, TestCodexEchoOrder.success());
+	drainNextTicks();
+	assert(test.order == ["accepted", "result", "eligible"], toJson(test.order));
+}
+
+@("Codex model reset withholds eligibility until the default is resolved")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder;
+	test.echo();
+	test.respondThenComplete();
+	drainNextTicks();
+	assert(test.session.modelChangeReady);
+
+	int ready;
+	test.session.onModelChangeReady = () { ++ready; };
+	test.session.setModel(ModelChange(model: Nullable!string(""))).ignoreResult();
+	assert(ready == 0 && !test.session.modelChangeReady);
+	auto read = test.connection.takeRequest("config/read");
+	JsonRpcResponse reply;
+	reply.result = jsonParse!SO(`{"config":{"model":"configured-default"}}`);
+	test.connection.respond(read, reply);
+	drainNextTicks();
+	assert(ready == 1 && test.session.modelChangeReady);
+	test.session.end(EndMode.finishTurn);
+	assert(ready == 1 && !test.session.modelChangeReady);
+}
+
+@("Codex model eligibility waits for the interrupt acknowledgement after a turn ends")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder;
+	test.start();
+	test.echo();
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+
+	int ready;
+	test.session.onModelChangeReady = () { ++ready; };
+	test.session.interrupt();
+	auto interrupt = test.connection.takeRequest("turn/interrupt");
+	test.completeWithStatus("interrupted");
+	drainNextTicks();
+	assert(ready == 0 && !test.session.modelChangeReady);
+
+	test.connection.respond(interrupt, oneShotPoolResult("{}"));
+	drainNextTicks();
+	assert(ready == 1 && test.session.modelChangeReady);
 }

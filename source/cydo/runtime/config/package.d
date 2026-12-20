@@ -169,6 +169,14 @@ struct ModelSpec
 	}
 }
 
+package(cydo) string modelSelectionWhitespaceError(string field, string value)
+{
+	import cydo.foundation.text.ecmascript : trimEcmaScript;
+
+	return value == value.trimEcmaScript() ? null
+		: "Invalid " ~ field ~ " '" ~ value ~ "'. Remove leading or trailing whitespace.";
+}
+
 enum CodexApprovalPolicy { never, untrusted, on_request }
 
 /// Claude, Antigravity, OpenCode, and Codex consult policy. Only Claude uses
@@ -563,13 +571,20 @@ struct CydoConfig
 			if (driver.get != AgentDriver.codex && ac.permissions.approval_policy.set)
 				throw new Exception(format(
 					"agents['%s'].permissions.approval_policy: only Codex supports approval_policy", name));
-			if (driverSupportsEffort(driver.get))
-				continue;
 			foreach (modelClass, ref spec; ac.model_aliases)
-				if (spec.effort.length > 0)
-					throw new Exception(format(
-						"agents['%s'].model_aliases['%s']: the %s driver does not support `effort`",
-						name, modelClass, driver.get));
+			{
+				auto path = format("agents['%s'].model_aliases['%s']", name, modelClass);
+				if (!modelClass.length)
+					throw new Exception(path ~ ": model alias must not be empty");
+				if (auto error = modelSelectionWhitespaceError("model alias", modelClass))
+					throw new Exception(path ~ ": " ~ error);
+				if (auto error = modelSelectionWhitespaceError("model", spec.model))
+					throw new Exception(path ~ ": " ~ error);
+				if (auto error = modelSelectionWhitespaceError("effort", spec.effort))
+					throw new Exception(path ~ ": " ~ error);
+				if (!driverSupportsEffort(driver.get) && spec.effort.length > 0)
+					throw new Exception(format("%s: the %s driver does not support `effort`", path, driver.get));
+			}
 		}
 	}
 }
@@ -1110,6 +1125,35 @@ version (unittest)
 			{
 				write(path, prefix ~ aliasValue ~ "}}}\n");
 				assert(loadConfig(configDir).agents["claude"].model_aliases["large"].model == "opus", aliasValue);
+			}
+		});
+	}
+
+	@("Model aliases reject whitespace at config ingress and accept explicit resets")
+	unittest
+	{
+		import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
+		import std.exception : collectException;
+
+		withConfigFileFixture((string configDir, string path)
+		{
+			foreach (driver; ["agy", "claude", "codex", "opencode", "pi", "copilot"])
+			{
+				auto prefix = "workspaces: {}\nagents: {probe: {driver: " ~ driver ~ ", model_aliases: {";
+				foreach (entry; ["'': opus", "' ': opus", "' leading': opus", "'trailing ': opus",
+					"large: ' '", "large: ' opus'", "large: {model: 'opus '}",
+					"large: {effort: ' '}", "large: {effort: ' HIGH'}", "large: {effort: 'HIGH '}"])
+				{
+					write(path, prefix ~ entry ~ "}}}\n");
+					auto error = collectException!ConfigFileException(loadConfig(configDir));
+					assert(error !is null && error.kind == ConfigErrorKind.invalid, driver ~ ": " ~ entry);
+					assert(error.msg.canFind("model_aliases"), error.msg);
+				}
+
+				write(path, prefix ~ "large: {model: '', effort: ''}, small: 'sonnet'}}}\n");
+				auto aliases = loadConfig(configDir).agents["probe"].model_aliases;
+				assert(aliases["large"].model == "" && aliases["large"].effort == "");
+				assert(aliases["small"].model == "sonnet");
 			}
 		});
 	}

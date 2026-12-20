@@ -111,7 +111,7 @@ import cydo.protocol : BatchResultEnvelope,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : unsupportedImageInput, InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
+	MessageSource, LiveSwitchStateObserver, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, agentLimitsConfigured;
@@ -257,7 +257,7 @@ version (unittest) package(cydo.server) final class TestCodexPromptAgent : Codex
 
 version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSession, AbortedToolCallCorrection
 {
-	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
+	Promise!ModelSpec setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
 	Promise!AgentSubmissionReceipt[] gates;
 	string[] correlations;
@@ -314,6 +314,13 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 		exitHandler_ = null;
 		if (cb !is null)
 			cb(status);
+	}
+
+	void emitTurnResult()
+	{
+		import cydo.protocol : TurnResultEvent;
+
+		outputHandler_(TranslatedEvent(toJson(TurnResultEvent(result: "done")), null));
 	}
 
 	TranslatedEvent nativeUserEcho(string text, string correlationId = null,
@@ -423,12 +430,16 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	@property bool toolCallsSurviveStdinClose() { return surviveStdinClose; }
 	@property bool inputClosed() { return closed_ || !alive_; }
 	bool starting;
+	bool busy;
 	void delegate() publishedStateChanged;
 	@property InputState inputState()
 	{
-		return starting ? InputState.starting : inputClosed ? InputState.busy : InputState.ready;
+		return starting ? InputState.starting : (busy || inputClosed) ? InputState.busy : InputState.ready;
 	}
 	@property InputState publishedInputState() { return inputState; }
+	@property bool modelChangeReady() { return inputState == InputState.ready; }
+	@property void onModelChangeReady(void delegate() callback) {}
+
 	@property void onPublishedStateChanged(void delegate() callback) { publishedStateChanged = callback; }
 	@property bool alive() { return alive_; }
 }
@@ -484,7 +495,9 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 	override SessionBinding* sessionBinding(int tid)
 	{
 		sessionForTaskLookups[tid]++;
-		if (binding.session is null || (deferSessionUntilAlive_ && tid !in launched_))
+		if (binding.session is null)
+			return super.sessionBinding(tid);
+		if (deferSessionUntilAlive_ && tid !in launched_)
 			return null;
 		return &binding;
 	}
@@ -5402,15 +5415,41 @@ version (unittest) package(cydo.server) final class ColdCodexDiscoveryTestAgent 
 	}
 }
 
-version (unittest) package(cydo.server) final class GatedModelChangeSession : GatedSubmissionSession
+version (unittest) package(cydo.server) class GatedModelChangeSession : GatedSubmissionSession
 {
-	ModelChange[] requests;
-	Promise!void gate;
+	private bool eligible_ = true;
+	private LiveSwitchStateObserver observer_;
 
-	override Promise!void setModel(ModelChange change)
+	this()
 	{
+		observer_.bind(inputState, eligible_, null);
+	}
+
+	void setEligible(bool eligible)
+	{
+		eligible_ = eligible;
+		observer_.update(inputState, eligible_);
+	}
+
+	override @property bool modelChangeReady() { return observer_.checked(eligible_); }
+	override @property InputState publishedInputState() { return observer_.published; }
+	override @property void onModelChangeReady(void delegate() callback) { observer_.onModelChangeReady = callback; }
+	override @property void onPublishedStateChanged(void delegate() callback)
+	{
+		observer_.bind(inputState, eligible_, callback);
+	}
+
+	ModelChange[] requests;
+	void delegate() onSetModel;
+	Promise!ModelSpec gate;
+
+	override Promise!ModelSpec setModel(ModelChange change)
+	{
+		assert(modelChangeReady);
 		requests ~= change;
-		gate = new Promise!void;
+		if (onSetModel)
+			onSetModel();
+		gate = new Promise!ModelSpec;
 		return gate;
 	}
 }

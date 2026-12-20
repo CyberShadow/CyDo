@@ -21,6 +21,7 @@ enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=
 @WireSemantics("On the application feed, server_status is followed by workspaces_list, unscoped task_types_list, agents_list, and either tasks_resume for an accepted catalog offer or the first tasks_list packet otherwise. The server invokes any announced focus replay before sending initial notices; replay frames follow ordinary history readiness and may arrive before or after the notices. The server then sends notices_list, scan_status if a scan is running, and agent_usage snapshots, before any deferred tasks_list packets. Broadcasts can interleave with these initial snapshots, and task_updated can introduce a tid before its catalog row arrives.")
 @WireSemantics("A frame without type is a task envelope carrying event or unconfirmedUserEvent, with seq when sequenced.")
 @WireSemantics("Browser requests are WsMessage objects whose type is a WsRequestType. If decoding the request frame or its nested payloads fails, the connection closes without a reply. Handlers validate user-entered content, such as JSON in the raw-event editor, and return the existing error reply on the same connection. A request targeting an importable task can receive an import-first error.")
+@WireSemantics("After a config or task-type reload returns from installing its snapshots and publishing their load notices, the server reconciles each running task's saved model and effort. A live_model-only change uses task_catalog_updated. Status or stored details changes use task_updated. Identical catalog state sends no delta.")
 struct ProtocolRules {}
 
 version (unittest) size_t translatedEventParses;
@@ -65,6 +66,7 @@ struct TaskOverrides
 
 struct TaskSettingsDefaults
 {
+	@WireSemantics("A missing task type inherits the native model and effort defaults.")
 	string model_class = "";
 	string model = "";
 	string effort = "";
@@ -82,6 +84,7 @@ struct TaskSettingsDefaults
 	bool allow_privileged_overrides;
 	string prompt_template = "";
 	Nullable!string system_prompt_template;
+	@WireSemantics("A task_settings reply can include the inherited model resolution error. The other defaults and explicit overrides remain usable.")
 	@JSONOptional string error;
 }
 
@@ -856,6 +859,7 @@ struct TaskDiskUsageMessage
 }
 
 /// session/init
+@WireSemantics("Published before session/metadata in a new conversation. Codex publishes its initial session/init and session/metadata pair before applying any live model change. When a resumed OpenCode session keeps a model omitted from its session response, the source includes the native history record. A model change during OpenCode resume uses the native switch record or the acknowledged request and status.")
 struct SessionInitEvent
 {
 	string type = "session/init";
@@ -878,7 +882,7 @@ struct SessionInitEvent
 }
 
 /// session/metadata
-@WireSemantics("Reports the session's current model independently of init and may arrive with or without a preceding session/init.")
+@WireSemantics("In a new conversation, the driver publishes session/init before any session/metadata. A silent resume may publish metadata without a new init. Claude model-switch metadata uses the native control reply as its source and is deferred until after native init in a new conversation. A Claude default resume publishes the established model before accepting prompts. It cites the native settings reply for an already-matching model and the model switch reply for success. When the switch is refused, the source contains both the settings reply that identifies the kept model and the switch denial. Claude overload fallbacks are turn-scoped diagnostics and do not change the session model. Codex publishes live model metadata separately from its initial metadata. A model reported at turn admission cites the native reply, correlated user echo or turn start notification that admitted the turn. An attachment-default reset cites the attachment reply. An immediate explicit selection cites the requested selection because no native message establishes it at that point. Pi model-switch metadata and extension-originated selection metadata use the native state reply as source.")
 struct SessionMetadataEvent
 {
 	string type = "session/metadata";
@@ -1694,6 +1698,7 @@ struct TranslatedEvent
 	int sourceLine;     // 1-based physical JSONL line for raw, 0 when not file-backed
 	bool isContextBootstrap; // internal submission provenance, never sent on the wire
 	TurnActivity turnActivity; // internal work classification, never sent on the wire
+	string turnUsageModel; // internal usage attribution, never sent on the wire
 	/// On a turn/result whose agent knows it: the boundary at the end of the
 	/// turn, which belongs on the turn's last turn/stop. Never sent on the wire.
 	HistoryBoundary turnBoundary;
@@ -1862,6 +1867,7 @@ enum WsRequestType : string
 	@WireSemantics(`A missing correlation_id closes the connection. The settings write reports its result with task_write_result.`)
 	@WireSemantics("An effectively paused task gets a task_write_result with error Task is paused when correlation_id is nonempty.")
 	@WireSemantics("While the first sealed prompt is starting the task, the write reports task_write_result with error The task is starting.")
+	@WireSemantics("Validates and saves the overrides exactly as sent. On a running task, a catalog row with the saved overrides marks an available live model as applying before task_write_result. The server reconciles after acknowledgement. A live_model-only outcome uses task_catalog_updated, status or stored details changes use task_updated, and identical catalog state sends no delta.")
 	set_task_overrides = "set_task_overrides",
 	request_task_settings = "request_task_settings",
 	request_task_prompts = "request_task_prompts",
@@ -2396,6 +2402,31 @@ enum TaskInputState : string
 	busy = "busy",
 }
 
+enum LiveModelStatus
+{
+	synced,
+	@WireSemantics("A saved selection is due for reconciliation or a native model change is in flight.")
+	applying,
+	waiting,
+	refused,
+}
+
+struct TaskLiveModel
+{
+	@WireSemantics("Driver model the live session runs; empty means the agent default.")
+	string model;
+	@WireSemantics("Effort the live session runs; empty means the agent default.")
+	string effort;
+	@WireSemantics("Synced means the session runs the saved overrides resolved under the config from the last completed reload. Project load notices sent before the reload call returns can still carry the previous evaluation. Waiting means the change applies between turns. Refused means the saved selection cannot resolve or the agent cannot apply it live.")
+	LiveModelStatus status;
+	@WireSemantics("Refused only.")
+	@JSONOptional string reason;
+	@WireSemantics("Refused because the new model does not offer the saved effort.")
+	@JSONOptional bool effort_unsupported;
+	@WireSemantics("Refused only. Overrides that resolve to the running pair, if available.")
+	@JSONOptional Nullable!TaskOverrides revert;
+}
+
 @WireSemantics("Omitted fields take their defaults. Draft launch settings are available from the row before history is requested.")
 struct TaskCatalogRow
 {
@@ -2423,6 +2454,8 @@ struct TaskCatalogRow
 	@WireSemantics("The reason the task currently refuses image attachments. Omitted when accepted or unknown until the session reports its model. For Copilot it reflects the current model. The server re-checks at dispatch.")
 	@JSONOptional string image_input_unavailable;
 	@JSONOptional TaskOverrides overrides;
+	@WireSemantics("The running model and effort become available after the driver reports opening, or at launch for Copilot. The row carries the phase for its saved overrides. Identical catalog rows are coalesced.")
+	@JSONOptional Nullable!TaskLiveModel live_model;
 	@JSONOptional bool archived;
 	@WireSemantics(`true while an archive/unarchive transition is in progress`)
 	@JSONOptional bool archiving;

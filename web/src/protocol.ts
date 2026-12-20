@@ -64,6 +64,8 @@ export type {
   TaskCatalogRow,
   TaskDetails,
   TaskDetailsMessage,
+  TaskLiveModel,
+  LiveModelStatus,
   TasksListMessage,
   TasksResumeMessage,
   TaskStatus,

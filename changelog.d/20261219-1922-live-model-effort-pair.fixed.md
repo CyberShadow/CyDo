@@ -1,0 +1,3 @@
+Switching the model of a running task keeps its effort
+
+Task details on a running task now treats model and effort as one setting. Choosing a model shows and saves the effort the task will use, so a custom model no longer fails with "Effort can't be cleared", and a restart resumes with the same model and effort. If the agent can't apply the pair while running, it is saved anyway and Task details shows it as pending with the reason. Choose another effort or model, or use Revert when offered to keep what runs. A restart uses the saved settings and may fail if the new model doesn't offer the saved effort.

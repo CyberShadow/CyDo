@@ -17,7 +17,7 @@ import cydo.domain.tasks.model : TaskData, stdTimeToUnixMillis, taskArchiveState
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName,
 	resolveModelClass, isInteractive;
 
-import cydo.protocol : TaskResourceKind, ConditionWaitView, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage, AgentInfoEntry, AgentsListMessage, Notice, NoticesListMessage, ProjectTaskTypesListMessage, TaskCatalogRow, TaskDetails, TaskTypesListMessage, TasksListMessage, ImportUnavailableReason, TaskInputState, TaskStatus;
+import cydo.protocol : TaskLiveModel, TaskResourceKind, ConditionWaitView, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage, AgentInfoEntry, AgentsListMessage, Notice, NoticesListMessage, ProjectTaskTypesListMessage, TaskCatalogRow, TaskDetails, TaskTypesListMessage, TasksListMessage, ImportUnavailableReason, TaskInputState, TaskStatus;
 import cydo.runtime.config : CydoConfig, configPath, configWorkspaceName;
 import cydo.agent.session : InputState;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
@@ -32,7 +32,7 @@ private string omitEmpty(string value)
 TaskCatalogRow buildCatalogRow(ref TaskData td, size_t childCount, bool alive,
 	string effectiveCwd, bool browseOnly, TaskCapabilities capabilities = TaskCapabilities.init,
 	bool canKill = false, string usageAgent = null, string usageModel = null,
-	string driver = null, string imageInputUnavailable = null)
+	string driver = null, string imageInputUnavailable = null, Nullable!TaskLiveModel liveModel = Nullable!TaskLiveModel.init)
 {
 	auto runningResource = td.resource.isVirtual && td.isRunning(alive);
 	return TaskCatalogRow(
@@ -55,6 +55,7 @@ TaskCatalogRow buildCatalogRow(ref TaskData td, size_t childCount, bool alive,
 		driver: omitEmpty(driver),
 		image_input_unavailable: omitEmpty(imageInputUnavailable),
 		overrides: td.overrides,
+		live_model: liveModel,
 		archived: td.archiving ? td.archivingTo : td.archived,
 		archiving: td.archiving,
 		alive: alive,

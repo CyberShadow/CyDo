@@ -1347,7 +1347,7 @@ final class OpencodeSessionFold
 	private double turnCost_ = 0.0;
 	private Nullable!SessionErrorInfo lastStepError_;
 	private string[] turnStepRaws_;
-	private string currentModel_;
+	private ModelRef stepModel_;
 	private int completedTurns_;
 
 	// Streaming item state
@@ -1365,8 +1365,9 @@ final class OpencodeSessionFold
 	private PendingInbox[string] pendingInbox_;
 	private string[string] expectedEchoes_;
 	private bool[string] forbiddenEchoes_;
+	private enum Admission { steer, queue, parked }
 	// CyDo admissions remain outstanding until delivery or cancellation.
-	private bool[string] outstandingAdmissions_;
+	private Admission[string] outstandingAdmissions_;
 	void delegate(string) onProtocolFailure;
 
 	// Compaction streaming state
@@ -1401,6 +1402,7 @@ final class OpencodeSessionFold
 
 	@property string sessionId() const { return sessionId_; }
 	@property bool inExecution() const { return inExecution_; }
+	@property ModelRef stepModel() const { return stepModel_; }
 	@property int completedTurns() const { return completedTurns_; }
 
 	void expectEcho(string id, string correlation) { expectedEchoes_[id] = correlation; }
@@ -1433,6 +1435,15 @@ final class OpencodeSessionFold
 
 	@property bool awaitingEcho() const { return expectedEchoes_.length != 0; }
 	@property bool hasOutstandingAdmissions() const { return awaitingEcho || outstandingAdmissions_.length != 0; }
+	@property bool hasRunnableAdmissions() const
+	{
+		if (awaitingEcho)
+			return true;
+		foreach (admission; outstandingAdmissions_)
+			if (admission != Admission.parked)
+				return true;
+		return false;
+	}
 	@property bool hasPendingInbox() const { return pendingInbox_.length != 0; }
 
 	@property string[] pendingInboxIds() const { return pendingInbox_.keys; }
@@ -1683,7 +1694,7 @@ final class OpencodeSessionFold
 			throw new InboxProtocolFailure("OpenCode enqueued a duplicate inbox row: " ~ id);
 		}
 		if (expected)
-			outstandingAdmissions_[id] = true;
+			outstandingAdmissions_[id] = ev.data.item.delivery == "steer" ? Admission.steer : Admission.queue;
 		expectedEchoes_.remove(id);
 		pendingInbox_[id] = entry;
 		return entry.message.uuid.length
@@ -1781,6 +1792,11 @@ final class OpencodeSessionFold
 	private TranslatedEvent[] handleExecutionInterrupted(DurableEventEnvelope!ExecutionInterruptedData ev, string raw)
 	{
 		validateExecutionInterruptedReason(ev.data.reason);
+		// Interrupt retires the wake, leaving unconsumed steering in the inbox.
+		if (ev.data.reason == "user")
+			foreach (ref admission; outstandingAdmissions_)
+				if (admission == Admission.steer)
+					admission = Admission.parked;
 		auto result = TurnResultEvent(
 			subtype: "interrupted",
 			is_error: false,
@@ -1831,7 +1847,7 @@ final class OpencodeSessionFold
 		stepSinceIdle_ = true;
 		assistantText_ = null;
 		++stepCount_;
-		currentModel_ = ev.data.model.providerID ~ "/" ~ ev.data.model.id;
+		stepModel_ = ev.data.model;
 		return null;
 	}
 
@@ -1845,7 +1861,7 @@ final class OpencodeSessionFold
 		turnStepRaws_ ~= raw;
 
 		auto stop = TurnStopEvent(
-			model: currentModel_,
+			model: stepModel_.id.length ? stepModel_.providerID ~ "/" ~ stepModel_.id : null,
 			usage: usage,
 			uuid: ev.data.assistantMessageID,
 		);

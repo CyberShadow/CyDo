@@ -11,15 +11,14 @@ import std.string : representation, strip;
 import cydo.foundation.client : Client;
 import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
-import ae.utils.promise : Promise;
 
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : normalizeClaudeEffort;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, isPoolName, resolveTaskAgentName,
 	PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
-	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, displayNameForDriver,
+	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent,
 	TaskAgentCheck, isSelectableAgentName, renderEntryDefaultAgent, resolveTaskAgentPolicy;
-import cydo.agent.session : AgentSession, ModelChange, betweenTurnsRejection;
+import cydo.agent.session : AgentSession, betweenTurnsRejection;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, SingletonDef, byName,
 	isInteractive, loadTaskTypeSystemPrompt, renderPromptSource, resolvePromptSource,
 	resolveSystemPromptSource, applyTaskOverrides, copyTaskTypeDefinition, hasTaskSystemPrompt, singletonsOfferedTo, resolveModelClass, taskTypeChangeDestinations,
@@ -30,7 +29,7 @@ import cydo.domain.tasks.audience : TaskAudience, singletonOf, taskAudience;
 import cydo.domain.tasks.model : TaskData, TaskTable, statusFilePromptVar;
 import cydo.protocol : ErrorMessage, TaskOverrides, TaskSettingsDefaults, TaskSettingsMessage,
 	TaskStatus, TaskTypeChangeChoice, WsMessage, WsRequestType;
-import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, SandboxConfig, driverSupportsEffort;
+import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, SandboxConfig, driverSupportsEffort, modelSelectionWhitespaceError;
 import cydo.runtime.launch.sandbox_resolver : resolveIsolationFlags;
 import cydo.runtime.launch.types : ResolvedSandbox, TaskIsolationOverrides;
 import cydo.server.runtime_state : RuntimeState;
@@ -72,7 +71,6 @@ struct TaskSettingsHost
 	const(SingletonDef)[] delegate(string projectPath) singletonsForProject;
 	string delegate(const TaskData* td) outputPath;
 	TaskData* delegate(int tid) getTask;
-	Agent delegate(int tid) agentForTask;
 	AgentSession delegate(int tid) sessionForTask;
 	ConfiguredNativeHistoryContext delegate(const TaskData* td) taskNativeHistoryContext;
 	string delegate(int tid, ConfiguredNativeHistoryContext context, string[] isolationFields) validateHistoryProfile;
@@ -81,8 +79,8 @@ struct TaskSettingsHost
 	void delegate(int tid, string title) persistTitle;
 	void delegate(int tid, string title) broadcastTitleUpdate;
 	void delegate(Client ws, WsMessage json, string error, string errorField, string notice) finishTaskWrite;
-	void delegate(Client ws, WsMessage json, string error, string errorField, string notice) finishAsyncTaskWrite;
-	void delegate(Exception e) failFast;
+	void delegate(int tid) markLiveModelDue;
+	void delegate(int tid) reconcileLiveModel;
 	bool delegate(ref const TaskData td) taskRunning;
 	bool delegate(TaskData* task) isUnstartedDraft;
 	string delegate(string projectPath) taskTypeLoadRefusal;
@@ -98,7 +96,6 @@ private enum noStatusFileSystemPrompt = "Status file guidance requires a system 
 final class TaskSettings
 {
 	private TaskSettingsHost host;
-	private bool[int] liveModelWrites;
 
 	this(TaskSettingsHost host)
 	{
@@ -107,7 +104,7 @@ final class TaskSettings
 
 	private ref const(CydoConfig) config() => host.runtimeState.config;
 
-	private bool startingDraft(TaskData* task)
+	private bool startingDraft(const TaskData* task)
 	{
 		return !task.firstSubmissionAccepted
 			&& (task.outbox.length || host.sessionForTask(task.tid) !is null);
@@ -121,7 +118,7 @@ final class TaskSettings
 	}
 
 	string validateOverridesForTask(const TaskData* td, TaskOverrides replacement,
-		string description, string* errorField, ModelSpec* resolvedModel = null,
+		string description, string* errorField,
 		bool renderFirstPrompt = true)
 	{
 		import std.conv : to;
@@ -177,28 +174,38 @@ final class TaskSettings
 		if (!effortChanged && !modelChanged)
 			return null;
 
-		return validateModelOverrides(td.workspace, selected.name.require(), def, replacement,
-			effortChanged, errorField, resolvedModel);
+		return validateModelOverrides(td.workspace, selected.name.require(), typeDef, replacement,
+			effortChanged, errorField);
 	}
 
-	private string validateModelOverrides(string workspace, string agentName, const TaskTypeDef def,
-		const TaskOverrides overrides, bool effortChanged,
-		string* errorField, ModelSpec* resolvedModel = null)
+	bool usesDifferentDriver(const TaskData* task, AgentDriver runningDriver)
 	{
-		import std.algorithm : canFind;
+		auto selected = host.taskAgent(task);
+		return selected.agent !is null && selected.agent.driver != runningDriver;
+	}
 
+	ModelSpec desiredModel(const TaskData* task, const TaskOverrides overrides)
+	{
+		auto selected = host.taskAgent(task);
+		auto agent = selected.require();
+		auto typeDef = host.taskTypesForProject(task.projectPath).byName(task.taskType);
+		auto spec = TaskSessionRunner.launchModelSpec(task.workspace, selected.name.require(), agent, typeDef, overrides);
+		if (auto error = invalidModelEffort(agent, spec))
+			throw new Exception(error);
+		return spec;
+	}
+
+	private string validateModelOverrides(string workspace, string agentName, const(TaskTypeDef)* def,
+		const TaskOverrides overrides, bool effortChanged, string* errorField)
+	{
 		auto agent = host.runtimeState.tryAgentByName(agentName);
 		assert(agent !is null);
-		auto spec = TaskSessionRunner.resolveTaskModel(workspace, agentName, agent, def, overrides);
-		auto levels = agent.effortLevels;
-		auto validationEffort = agent.driver == AgentDriver.claude ? normalizeClaudeEffort(spec.effort) : spec.effort;
-		if (spec.effort.length && levels.length && !levels.canFind(validationEffort))
+		auto spec = TaskSessionRunner.launchModelSpec(workspace, agentName, agent, def, overrides);
+		if (auto error = invalidModelEffort(agent, spec))
 		{
 			*errorField = effortChanged ? "effort" : "model_class";
-			return "Invalid effort '" ~ spec.effort ~ "'. Choose " ~ levels.join(", ") ~ ".";
+			return error;
 		}
-		if (resolvedModel !is null)
-			*resolvedModel = spec;
 		return null;
 	}
 
@@ -257,91 +264,61 @@ final class TaskSettings
 			return host.finishTaskWrite(ws, json, "The task is starting", null, null);
 
 		auto changed = changedTaskOverrides(td.overrides, json.overrides);
-		if (tid in liveModelWrites)
-			return host.finishTaskWrite(ws, json, "A model change is already in progress",
-				changed.length == 1 ? changed[0] : null, null);
 		if (changed.length == 0)
 			return host.finishTaskWrite(ws, json, null, null, null);
-
-		void persist(bool asynchronous)
-		{
-			host.getTask(tid).overrides = json.overrides;
-			host.persistTaskOverrides(tid, json.overrides);
-			auto finish = asynchronous ? host.finishAsyncTaskWrite : host.finishTaskWrite;
-			finish(ws, json, null, null, null);
-		}
 
 		auto session = host.sessionForTask(tid);
 		auto alive = session !is null && session.alive;
 		string errorField;
-		ModelChange change;
 		try
 		{
-			if (alive)
-			{
-				auto agent = host.agentForTask(tid);
-				auto error = validateLiveOverrideChange(changed, agent.supportsLiveModelChange,
-					!td.sending.isNull,
-					displayNameForDriver(agent.driver), &errorField);
-				if (error.length > 0)
-					return host.finishTaskWrite(ws, json, error, errorField, null);
-			}
-
-			ModelSpec next;
-			auto error = validateOverridesForTask(td, json.overrides, td.draft, &errorField, &next);
-			if (error.length > 0)
+			if (auto error = validateOverrideWrite(td, json.overrides, changed, alive, !td.sending.isNull, &errorField))
 				return host.finishTaskWrite(ws, json, error, errorField, null);
-			if (td.agentSessionId.length)
-			{
-				import std.algorithm : filter, startsWith;
-				import std.array : array;
-
-				auto isolationFields = changed.filter!(field => field.startsWith("isolate_")).array;
-				if (isolationFields.length)
-				{
-					// The isolation controls render their field errors together.
-					errorField = isolationFields[0];
-					auto context = host.taskNativeHistoryContext(td);
-					context.isolation = TaskIsolationOverrides(json.overrides);
-					error = host.validateHistoryProfile(tid, context, isolationFields);
-					if (error.length)
-						return host.finishTaskWrite(ws, json, error, errorField, null);
-				}
-			}
-			if (alive)
-			{
-				import std.algorithm : canFind;
-
-				auto modelChanged = changed.canFind("model_class");
-				if (modelChanged)
-					change.model = next.model;
-				if (modelChanged || changed.canFind("effort"))
-					change.effort = next.effort;
-				assert(!change.model.isNull || !change.effort.isNull);
-			}
 		}
 		catch (Exception e)
 			return host.finishTaskWrite(ws, json, e.msg, errorField, null);
 
-		if (!alive)
-			return persist(false);
+		if (alive)
+			host.markLiveModelDue(tid);
+		td.overrides = json.overrides;
+		host.persistTaskOverrides(tid, json.overrides);
+		host.finishTaskWrite(ws, json, null, null, null);
+		if (alive)
+			host.reconcileLiveModel(tid);
+	}
 
-		liveModelWrites[tid] = true;
-		Promise!void switched;
-		try
-			switched = session.setModel(change);
-		catch (Exception e)
+	bool canOfferLiveOverrides(const TaskData* task, TaskOverrides replacement)
+	{
+		auto changed = changedTaskOverrides(task.overrides, replacement);
+		string errorField;
+		return changed.length && !validateOverrideWrite(task, replacement, changed,
+			true, false, &errorField).length;
+	}
+
+	private string validateOverrideWrite(const TaskData* task, TaskOverrides replacement,
+		string[] changed, bool alive, bool submissionInFlight, string* errorField)
+	{
+		if (alive)
+			if (auto error = validateLiveOverrideChange(changed, submissionInFlight, errorField))
+				return error;
+		if (auto error = validateOverridesForTask(task, replacement, task.draft, errorField))
+			return error;
+		if (task.agentSessionId.length)
 		{
-			liveModelWrites.remove(tid);
-			return host.finishTaskWrite(ws, json, e.msg, changed.length == 1 ? changed[0] : null, null);
+			import std.algorithm : filter, startsWith;
+			import std.array : array;
+
+			auto isolationFields = changed.filter!(field => field.startsWith("isolate_")).array;
+			if (isolationFields.length)
+			{
+				// The isolation controls render their field errors together.
+				*errorField = isolationFields[0];
+				auto context = host.taskNativeHistoryContext(task);
+				context.isolation = TaskIsolationOverrides(replacement);
+				return host.validateHistoryProfile(task.tid, context, isolationFields);
+			}
 		}
-		switched.then(() {
-			liveModelWrites.remove(tid);
-			persist(true);
-		}, (Exception e) {
-			liveModelWrites.remove(tid);
-			host.finishAsyncTaskWrite(ws, json, e.msg, changed.length == 1 ? changed[0] : null, null);
-		}).except(host.failFast).ignoreResult();
+		return null;
 	}
 
 	void setTaskTitle(Client ws, WsMessage json)
@@ -380,12 +357,17 @@ final class TaskSettings
 			auto typeDef = types.byName(td.taskType);
 			auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
 			auto ep = entryPoints.byName(td.entryPoint);
-			auto modelClass = resolveModelClass(def.model_class, td.workspace, td.agentName);
+			string modelClass, defaultsError;
+			try
+				modelClass = resolveModelClass(typeDef, td.workspace, td.agentName);
+			catch (Exception e)
+				defaultsError = e.msg;
 			auto audience = taskAudience(td, id => host.getTask(id), types, entryPoints,
 				host.singletonsForProject(td.projectPath));
 			auto defaults = resolveTaskSettingsDefaults(def, ep is null ? null : ep.prompt_template,
 				types.isInteractive(entryPoints, td.taskType), td.workspace, td.agentName, agent, modelClass,
 				host.promptSearchPath(td.projectPath), audience);
+			defaults.error = defaultsError;
 			if (!hasTaskSystemPrompt(typeDef, td.overrides.system_prompt_template))
 			{
 				defaults.status_file = false;
@@ -709,7 +691,17 @@ final class TaskSettings
 		return null;
 	}
 
-	version (unittest) bool modelChangeInProgress(int tid) const => (tid in liveModelWrites) !is null;
+}
+
+private string invalidModelEffort(Agent agent, ModelSpec spec)
+{
+	import std.algorithm : canFind;
+
+	auto levels = agent.effortLevels;
+	auto effort = agent.driver == AgentDriver.claude ? normalizeClaudeEffort(spec.effort) : spec.effort;
+	if (spec.effort.length && levels.length && !levels.canFind(effort))
+		return "Invalid effort '" ~ spec.effort ~ "'. Choose " ~ levels.join(", ") ~ ".";
+	return null;
 }
 
 private string[] changedTaskOverrides(const TaskOverrides current, const TaskOverrides replacement)
@@ -723,8 +715,7 @@ private string[] changedTaskOverrides(const TaskOverrides current, const TaskOve
 	return changed;
 }
 
-string validateLiveOverrideChange(string[] changed, bool supportsLive, bool submissionInFlight,
-	string driverDisplayName, string* errorField)
+string validateLiveOverrideChange(string[] changed, bool submissionInFlight, string* errorField)
 {
 	import std.algorithm : filter, map;
 	import std.array : array;
@@ -736,8 +727,6 @@ string validateLiveOverrideChange(string[] changed, bool supportsLive, bool subm
 		return "End the task to change " ~ restartFields.map!taskOverrideLabel.join(", ");
 	}
 	*errorField = changed.length == 1 ? changed[0] : null;
-	if (!supportsLive)
-		return driverDisplayName ~ " can't switch models in a running session. End the task to change.";
 	if (submissionInFlight)
 		return betweenTurnsRejection;
 	*errorField = null;
@@ -757,6 +746,11 @@ string validateTaskOverrides(const ref CydoConfig config, const TaskData* td, Ta
 			*errorField = field;
 		return reason;
 	}
+
+	if (auto error = modelSelectionWhitespaceError("model", replacement.model_class.get("")))
+		return reject("model_class", error);
+	if (auto error = modelSelectionWhitespaceError("effort", replacement.effort.get("")))
+		return reject("effort", error);
 
 	TaskOverrides privilegedChanges;
 	TaskOverrides sandboxChanges;
@@ -1152,24 +1146,17 @@ unittest // The sandbox verdict override accepts literal verdicts only.
 	assert(error.canFind("unsandboxed commands"), error);
 }
 
-@("Live model override validation enforces the idle supporting task boundary")
+@("Live model override validation enforces the idle task boundary")
 unittest
 {
 	import std.algorithm : canFind;
 
 	string field;
-	assert(validateLiveOverrideChange(["model_class", "effort"], true, false,
-		"Claude", &field).length == 0);
-	assert(validateLiveOverrideChange(["model_class", "read_only"], true, false,
-		"Claude", &field).canFind("End the task to change"));
+	assert(validateLiveOverrideChange(["model_class", "effort"], false, &field).length == 0);
+	assert(validateLiveOverrideChange(["model_class", "read_only"], false, &field).canFind("End the task to change"));
 	assert(field == "read_only");
 	field = null;
-	assert(validateLiveOverrideChange(["model_class"], false, false,
-		"Copilot", &field).canFind("Copilot can't switch models"));
-	assert(field == "model_class");
-	field = null;
-	assert(validateLiveOverrideChange(["effort"], true, true,
-		"Claude", &field).canFind("Model can be switched between turns"));
+	assert(validateLiveOverrideChange(["effort"], true, &field).canFind("Model can be switched between turns"));
 	assert(field == "effort");
 }
 
@@ -1243,7 +1230,7 @@ unittest // Draft model overrides persist in order without a live session.
 	import cydo.agent.resolver : testTaskAgent;
 	import cydo.foundation.testing : TestDir;
 	import cydo.foundation.client : TestClient;
-	import cydo.protocol : TaskCapabilities;
+	import cydo.protocol : TaskCapabilities, TaskLiveModel;
 	import cydo.runtime.config : configPath;
 	import cydo.server.config_resolution : loadRuntimeConfig;
 	import cydo.server.runtime_state : RuntimeStateHost;
@@ -1270,7 +1257,6 @@ unittest // Draft model overrides persist in order without a live session.
 	scope (exit) socket.disconnect();
 	string[] calls;
 	size_t taskLookups, sessionLookups, validationCalls;
-	TaskSettings settings;
 	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "override-write");
 	auto taskList = new TaskList(TaskListHost(
 		getTask: id => id in tasks,
@@ -1278,7 +1264,7 @@ unittest // Draft model overrides persist in order without a live session.
 			foreach (ref td; tasks)
 				visit(td);
 		},
-		sessionForTask: (int) => null,
+		sessionForTask: (int, Nullable!TaskLiveModel*) => null,
 		taskCanKill: (int, out string, bool) => false,
 		pauseUnavailable: (const TaskData*) => string.init,
 		imageInputUnavailable: (ref TaskData, AgentSession) => string.init,
@@ -1298,10 +1284,10 @@ unittest // Draft model overrides persist in order without a live session.
 	taskList.publisher.detailsFor(tid);
 	hub.beforeFakeSend = {
 		assert(!taskList.publisher.hasPending);
-		assert(task.overrides == replacement && !settings.modelChangeInProgress(tid));
+		assert(task.overrides == replacement);
 		calls ~= "broadcast";
 	};
-	settings = new TaskSettings(TaskSettingsHost(
+	auto settings = new TaskSettings(TaskSettingsHost(
 		runtimeState: state,
 		getTask: (id) {
 			++taskLookups;
@@ -1309,7 +1295,6 @@ unittest // Draft model overrides persist in order without a live session.
 		},
 		taskAgent: (td) {
 			assert(td is task);
-			assert(!settings.modelChangeInProgress(tid));
 			++validationCalls;
 			return testTaskAgent(td.agentName, agent);
 		},
@@ -1317,30 +1302,27 @@ unittest // Draft model overrides persist in order without a live session.
 		entryPointsForProject: path => (UserEntryPointDef[]).init,
 		promptSearchPath: path => (string[]).init,
 		sessionForTask: (id) {
-			assert(id == tid && !settings.modelChangeInProgress(tid));
+			assert(id == tid);
 			++sessionLookups;
 			return AgentSession.init;
 		},
 		persistTaskOverrides: (id, overrides) {
 			assert(id == tid && overrides == replacement && task.overrides == replacement);
-			assert(!settings.modelChangeInProgress(tid));
 			calls ~= "persist";
 		},
 		finishTaskWrite: (ws, json, error, field, notice) {
 			assert(ws is socket && json.tid == tid);
 			assert(json.type == request.type && json.correlation_id == request.correlation_id);
 			assert(error.length == 0 && field.length == 0 && notice.length == 0, error);
-			assert(!settings.modelChangeInProgress(tid));
 			taskList.publisher.flush();
 			calls ~= "finish";
 		},
 	));
 
-	assert(!settings.modelChangeInProgress(tid));
 	settings.setTaskOverrides(socket, request);
 	assert(calls == ["finish"] && task.overrides == request.overrides);
 	assert(taskLookups == 1 && sessionLookups == 1);
-	assert(validationCalls == 0 && !settings.modelChangeInProgress(tid));
+	assert(validationCalls == 0);
 
 	calls = null;
 	request.overrides = replacement;
@@ -1348,7 +1330,7 @@ unittest // Draft model overrides persist in order without a live session.
 	assert(calls == ["persist", "broadcast", "finish"]);
 	assert(parseJSON(socket.sent[0])["task"]["tid"].integer == tid);
 	assert(task.overrides == replacement);
-	assert(validationCalls == 1 && !settings.modelChangeInProgress(tid));
+	assert(validationCalls == 1);
 }
 
 unittest // Draft selection rejects started tasks and explicitly empty agent names.

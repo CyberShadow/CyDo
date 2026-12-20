@@ -431,6 +431,7 @@ export function sessionChrome(task: TaskState) {
     pauseUnavailable: task.pauseUnavailable,
     lastActive: task.lastActive,
     overrides: task.overrides,
+    liveModel: task.liveModel,
     projectPath: task.projectPath,
     effectiveCwd: task.effectiveCwd,
     resumable: task.resumable,

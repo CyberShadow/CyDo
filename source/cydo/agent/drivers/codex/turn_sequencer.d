@@ -13,7 +13,7 @@ package final class TurnSequencer
 		private string wireId;
 		private bool anonymous;
 		private string turnId;
-		private void delegate(string, Exception) settle;
+		private void delegate(string, string, Exception) settle;
 		package @property string admittedTurn() const { return turnId; }
 	}
 
@@ -46,6 +46,7 @@ package final class TurnSequencer
 	private Frame first, last;
 	private TurnFrames[string] framesByTurn;
 	private bool exited;
+	void delegate() onPublishing;
 	void delegate() onSettled;
 
 	@property bool busy() const { return settling || first !is null; }
@@ -58,7 +59,7 @@ package final class TurnSequencer
 		return turn !is null && turn.completions != 0;
 	}
 
-	Admission begin(string wireId, bool anonymous, void delegate(string, Exception) settle)
+	Admission begin(string wireId, bool anonymous, void delegate(string, string, Exception) settle)
 	{
 		assert(pending is null && !exited && !settling);
 		pending = new Admission;
@@ -68,15 +69,15 @@ package final class TurnSequencer
 		return pending;
 	}
 
-	void echo(string turnId, string wireId)
+	void echo(string turnId, string wireId, string source)
 	{
 		if (pending !is null && (pending.anonymous ? !wireId.length : wireId == pending.wireId))
-			admitted(pending, turnId);
+			admitted(pending, turnId, source);
 	}
 
-	void admitted(Admission admission, string turnId)
+	void admitted(Admission admission, string turnId, string source)
 	{
-		assert(turnId.length);
+		assert(turnId.length && source.length);
 		if (admission.turnId.length)
 		{
 			assert(admission.turnId == turnId, "Contradictory Codex admission evidence");
@@ -88,7 +89,7 @@ package final class TurnSequencer
 		admission.turnId = turnId;
 		pending = null;
 
-		auto receipt = new Frame(TurnFrameKind.receipt, turnId, () => admission.settle(turnId, null));
+		auto receipt = new Frame(TurnFrameKind.receipt, turnId, () => admission.settle(turnId, source, null));
 		if (turnId == open)
 		{
 			auto turn = turnId in framesByTurn;
@@ -109,16 +110,16 @@ package final class TurnSequencer
 			return;
 		assert(pending is admission);
 		pending = null;
-		insert(new Frame(TurnFrameKind.receipt, null, () => admission.settle(null, failure)), first);
+		insert(new Frame(TurnFrameKind.receipt, null, () => admission.settle(null, null, failure)), first);
 		pump();
 	}
 
-	void push(TurnFrameKind kind, string turnId, void delegate() deliver)
+	void push(TurnFrameKind kind, string turnId, void delegate() deliver, string source = null)
 	{
 		assert(!exited);
 		insert(new Frame(kind, turnId, deliver));
 		if (kind == TurnFrameKind.started && open is null && pending !is null)
-			admitted(pending, turnId);
+			admitted(pending, turnId, source);
 		else
 			pump();
 	}
@@ -153,6 +154,8 @@ package final class TurnSequencer
 		if (pumping)
 			return;
 		pumping = true;
+		if (onPublishing)
+			onPublishing();
 		scope (exit)
 		{
 			pumping = false;
@@ -316,7 +319,15 @@ unittest
 		ReplayFrame[] published;
 		bool tick;
 		seq.push(TurnFrameKind.started, "A", () {});
-		auto admission = seq.begin("nonce", false, (string turn, Exception failure) {
+		string expectedSource;
+		foreach (entry; input)
+			if (entry.kind == ReplayKind.reply || entry.kind == ReplayKind.echo)
+			{
+				expectedSource = entry.label;
+				break;
+			}
+		auto admission = seq.begin("nonce", false, (string turn, string source, Exception failure) {
+			assert(source == expectedSource);
 			published ~= failure is null
 				? ReplayFrame(ReplayKind.receipt, turn, "receipt " ~ turn)
 				: ReplayFrame(ReplayKind.refused, null, "refused");
@@ -333,15 +344,15 @@ unittest
 		void submit(ReplayFrame entry)
 		{
 			if (entry.kind == ReplayKind.reply)
-				seq.admitted(admission, entry.turn);
+				seq.admitted(admission, entry.turn, entry.label);
 			else
 			{
 				if (entry.kind == ReplayKind.echo)
-					seq.echo(entry.turn, "nonce");
+					seq.echo(entry.turn, "nonce", entry.label);
 				auto kind = entry.kind == ReplayKind.started ? TurnFrameKind.started
 					: entry.kind == ReplayKind.completed ? TurnFrameKind.completed
 					: TurnFrameKind.other;
-				seq.push(kind, entry.turn, () { published ~= entry; });
+				seq.push(kind, entry.turn, () { published ~= entry; }, entry.label);
 			}
 		}
 		foreach (entry; input)

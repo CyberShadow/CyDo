@@ -153,6 +153,53 @@ it("initializes task state from a snapshot entry", () => {
   });
 });
 
+it("initializes the live model from a snapshot entry", () => {
+  const liveModel = {
+    model: "running-model",
+    effort: "high",
+    status: "synced",
+  } as const;
+  const task = taskStateFromCatalogRow(
+    { ...taskUpdateFixture(entry).task, live_model: liveModel },
+    undefined,
+    undefined,
+    0,
+  );
+  expect(task.liveModel).toEqual(liveModel);
+});
+
+it("updates and clears the live model on an existing task", () => {
+  const previous = taskStateFromCatalogRow(
+    taskUpdateFixture(entry).task,
+    undefined,
+    undefined,
+    0,
+  );
+  const liveModel = {
+    model: "running-model",
+    effort: "high",
+    status: "refused",
+    reason: "The agent cannot switch to the saved model",
+    revert: { model_class: "large" },
+  } as const;
+  const updated = taskStateFromCatalogRow(
+    { ...taskUpdateFixture(entry).task, live_model: liveModel },
+    previous,
+    previous.uuid,
+    0,
+  );
+  expect(updated.liveModel).toEqual(liveModel);
+  expect(sessionChrome(updated).liveModel).toEqual(liveModel);
+  expect(
+    taskStateFromCatalogRow(
+      taskUpdateFixture(entry).task,
+      updated,
+      updated.uuid,
+      0,
+    ).liveModel,
+  ).toBeUndefined();
+});
+
 it("updates and clears the composer image refusal from task_updated", () => {
   let task = taskStateFromFixture(entry, undefined, undefined);
   const reason = "The current model does not support image input";

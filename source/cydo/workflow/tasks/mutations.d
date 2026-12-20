@@ -2533,93 +2533,99 @@ private:
 
 		auto lastUserId = json.revert_conversation ? snapshot.lastUserAnchor : null;
 		host_.getTask(tid).beginConfirmedNativeUndo(host_.historyOperationsChanged);
-		auto files = json.revert_files
-			? session.rewindFiles(boundary.checkpoint_uuid).then(
-				(FileRewind result) => result,
-				(Exception e) {
-					// Same tolerance as the JSONL mechanism's --rewind-files.
-					if (!e.msg.canFind("No file checkpoint found"))
-						throw new Exception("File revert failed: " ~ e.msg);
-					return FileRewind.init;
-				})
-			: resolve(FileRewind.init);
-		files.then((FileRewind rewind) {
-			auto td = host_.getTask(tid);
-			if (td is null)
-				return fail("Task not found");
-			if (!json.revert_conversation)
-			{
-				td.completeVerifiedNativeUndoCleanup(host_.historyOperationsChanged);
-				ws.sendUndoResult(tid, rewind.output, rewind.skipped);
-				return;
-			}
-			if (host_.writableSession(tid) !is session)
-			{
-				td.clearNativeUndoRefusalBeforeDispatch(host_.historyOperationsChanged);
-				fail("Session ended before the conversation rewind was sent");
-				return;
-			}
-			// A dispatched file rewind already began the combined operation.
-			if (!json.revert_files)
-			{
-				try
-					requireSourceAgent(td, "Undo failed");
-				catch (TaskAgentUnavailable e)
+		session.withNativeUndo({
+			auto files = json.revert_files
+				? session.rewindFiles(boundary.checkpoint_uuid).then(
+					(FileRewind result) => result,
+					(Exception e) {
+						// Same tolerance as the JSONL mechanism's --rewind-files.
+						if (!e.msg.canFind("No file checkpoint found"))
+							throw new Exception("File revert failed: " ~ e.msg);
+						return FileRewind.init;
+					})
+				: resolve(FileRewind.init);
+			return files.then((FileRewind rewind) {
+				auto td = host_.getTask(tid);
+				if (td is null)
+				{
+					fail("Task not found");
+					return resolve();
+				}
+				if (!json.revert_conversation)
+				{
+					td.completeVerifiedNativeUndoCleanup(host_.historyOperationsChanged);
+					ws.sendUndoResult(tid, rewind.output, rewind.skipped);
+					return resolve();
+				}
+				if (host_.writableSession(tid) !is session)
 				{
 					td.clearNativeUndoRefusalBeforeDispatch(host_.historyOperationsChanged);
-					fail("Undo failed: " ~ e.msg);
-					return;
+					fail("Session ended before the conversation rewind was sent");
+					return resolve();
 				}
-			}
-			session.rewindConversation(boundary.anchor, lastUserId, (string markerRow) {
-				auto content = readCompleteJsonl(access.path);
-				enforce(content.startsWith(snapshot.content),
-					"Claude rewrote the pre-undo transcript");
-				size_t end = snapshot.content.length;
-				bool found;
-				foreach (line; content[end .. $].splitter('\n'))
+				// A dispatched file rewind already began the combined operation.
+				if (!json.revert_files)
 				{
-					end += line.length + 1;
-					if (line == markerRow)
+					try
+						requireSourceAgent(td, "Undo failed");
+					catch (TaskAgentUnavailable e)
 					{
-						found = true;
-						break;
+						td.clearNativeUndoRefusalBeforeDispatch(host_.historyOperationsChanged);
+						fail("Undo failed: " ~ e.msg);
+						return resolve();
 					}
 				}
-				enforce(found, "Claude rewind marker is missing from its transcript");
-				auto prefix = content[0 .. end];
-				auto confirmed = host_.validateHistorySnapshot(tid, access, prefix);
-				HistorySnapshotBoundary active;
-				enforce(!confirmed.find(boundary.anchor, active),
-					"Claude rewind marker left the undo anchor active");
+				return session.rewindConversation(boundary.anchor, lastUserId, (string markerRow) {
+					auto content = readCompleteJsonl(access.path);
+					enforce(content.startsWith(snapshot.content),
+						"Claude rewrote the pre-undo transcript");
+					size_t end = snapshot.content.length;
+					bool found;
+					foreach (line; content[end .. $].splitter('\n'))
+					{
+						end += line.length + 1;
+						if (line == markerRow)
+						{
+							found = true;
+							break;
+						}
+					}
+					enforce(found, "Claude rewind marker is missing from its transcript");
+					auto prefix = content[0 .. end];
+					auto confirmed = host_.validateHistorySnapshot(tid, access, prefix);
+					HistorySnapshotBoundary active;
+					enforce(!confirmed.find(boundary.anchor, active),
+						"Claude rewind marker left the undo anchor active");
 
-				trimPendingSteeringTexts(tid, confirmed);
-				host_.resetSubmissionLineage(tid, Watermark.atBytes(prefix.length),
-					TaskReloadReason.undo, boundary.anchor);
-				host_.attachClaudeRewindPrefix(tid, prefix);
-			}).then(() {
-				auto task = host_.getTask(tid);
-				if (task is null)
-					return fail("Task not found");
-				task.completeVerifiedNativeUndoCleanup(host_.historyOperationsChanged);
-				ws.sendUndoResult(tid, rewind.output, rewind.skipped);
+					trimPendingSteeringTexts(tid, confirmed);
+					host_.resetSubmissionLineage(tid, Watermark.atBytes(prefix.length),
+						TaskReloadReason.undo, boundary.anchor);
+					host_.attachClaudeRewindPrefix(tid, prefix);
+				}).then(() {
+					auto task = host_.getTask(tid);
+					if (task is null)
+						return fail("Task not found");
+					task.completeVerifiedNativeUndoCleanup(host_.historyOperationsChanged);
+					ws.sendUndoResult(tid, rewind.output, rewind.skipped);
+				}, (Exception e) {
+					auto task = host_.getTask(tid);
+					if (task is null)
+						return fail(e.msg);
+					if (cast(ClaudeRewindUnconfirmed) e)
+					{
+						task.markNativeUndoUnverified(host_.historyOperationsChanged);
+						fail(e.msg ~ "; sends are blocked only in this running CyDo process");
+						return;
+					}
+					task.clearNativeUndoRefusalBeforeDispatch(host_.historyOperationsChanged);
+					fail(e.msg);
+				});
 			}, (Exception e) {
-				auto task = host_.getTask(tid);
-				if (task is null)
-					return fail(e.msg);
-				if (cast(ClaudeRewindUnconfirmed) e)
-				{
-					task.markNativeUndoUnverified(host_.historyOperationsChanged);
-					fail(e.msg ~ "; sends are blocked only in this running CyDo process");
-					return;
-				}
-				task.clearNativeUndoRefusalBeforeDispatch(host_.historyOperationsChanged);
+				if (auto task = host_.getTask(tid))
+					task.clearNativeUndoRefusalBeforeDispatch(host_.historyOperationsChanged);
 				fail(e.msg);
-			}).ignoreResult();
-		}, (Exception e) {
-			if (auto task = host_.getTask(tid))
-				task.clearNativeUndoRefusalBeforeDispatch(host_.historyOperationsChanged);
-			fail(e.msg);
+				return resolve();
+			});
 		}).ignoreResult();
 	}
 

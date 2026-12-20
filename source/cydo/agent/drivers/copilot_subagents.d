@@ -10,6 +10,7 @@ import cydo.agent.session;
 import cydo.agent.session_output : SessionOutput;
 import cydo.foundation.json : JSONPartial, jsonParse, toJson;
 import cydo.protocol : ContentBlock, extractContentText, ItemStartedEvent, TranslatedEvent, UserMessageConsumedEvent;
+import cydo.runtime.config : ModelSpec;
 import cydo.runtime.launch.types : MemoryKill;
 import std.algorithm : any, filter, find;
 import std.array : array;
@@ -497,7 +498,9 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 			exited(0);
 	}
 
-	Promise!void setModel(ModelChange change) { assert(false, "Copilot subagents have no model control"); }
+	@property bool modelChangeReady() { assert(false, "Copilot subagents have no model control"); }
+	@property void onModelChangeReady(void delegate() callback) {}
+	Promise!ModelSpec setModel(ModelChange change) { assert(false, "Copilot subagents have no model control"); }
 	void invalidatePendingSubmittedMessages() {}
 	@property string imageInputRefusal() { return unsupportedImageInput; }
 	void interrupt() { assert(false, "Copilot subagents interrupt through their owner"); }

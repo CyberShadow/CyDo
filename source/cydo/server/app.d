@@ -31,6 +31,7 @@ import ae.utils.promise.concurrency : threadAsync;
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult;
 import cydo.server.disk_inspection_requests : DiskInspectionRequests, DiskInspectionRequestsHost;
+import cydo.server.live_model : LiveModelSync;
 import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
 import cydo.server.task_type_subscriptions : TaskTypeSubscriptions, TaskTypeSubscriptionsHost;
 import cydo.server.task_settings : TaskSettings, TaskSettingsHost;
@@ -167,6 +168,7 @@ class App
 	package(cydo.server) TaskSettings taskSettings;
 	private SessionMcp sessionMcp;
 	package(cydo.server) DiskInspectionRequests diskInspections;
+	package(cydo.server) LiveModelSync liveModelSync;
 	package(cydo.server) TaskPrompts taskPrompts;
 	package(cydo.server) TaskCreation taskCreation;
 	package(cydo.server) SessionSteering sessionSteering;
@@ -245,7 +247,7 @@ class App
 		taskList = new TaskList(TaskListHost(
 			getTask: tid => tid in tasks,
 			forEachTask: &forEachTask,
-			sessionForTask: &sessionForTask,
+			sessionForTask: (tid, liveModel) => taskSessionRunner.snapshotSession(tid, liveModel),
 			taskCanKill: (int tid, out string killScope, bool permitsStop) =>
 				taskSessionRunner.taskCanKill(tid, killScope, permitsStop),
 			pauseUnavailable: td => taskSessionRunner.pauseUnavailable(td, runtimeState.pauseUnavailableReason),
@@ -315,7 +317,6 @@ class App
 			singletonsForProject: path => taskTypeCatalog.singletonsForProject(path),
 			outputPath: td => taskPathResolver.outputPath(td),
 			getTask: tid => tid in tasks,
-			agentForTask: tid => agentForTask(tid),
 			sessionForTask: tid => sessionForTask(tid),
 			taskNativeHistoryContext: td => taskSessionRunner.taskNativeHistoryContext(td),
 			validateHistoryProfile: (tid, context, fields) => validateHistoryProfile(tid, context, fields),
@@ -324,8 +325,8 @@ class App
 			persistTitle: (tid, title) => persistence.setTitle(tid, title),
 			broadcastTitleUpdate: &clientHub.broadcastTitleUpdate,
 			finishTaskWrite: (ws, json, error, field, notice) => clientHub.finishTaskWrite(ws, json, error, field, notice),
-			finishAsyncTaskWrite: (ws, json, error, field, notice) => clientHub.finishTaskWrite(ws, json, error, field, notice, true),
-			failFast: e => failFast(e),
+			markLiveModelDue: tid => liveModelSync.markDue(tid),
+			reconcileLiveModel: tid => liveModelSync.reconcile(tid),
 			taskRunning: (ref const TaskData td) => taskRunning(td),
 			isUnstartedDraft: task => isUnstartedDraft(task),
 			taskTypeLoadRefusal: path => taskTypeLoadRefusal(path),
@@ -335,6 +336,8 @@ class App
 			commitTaskSelection: (task, type, entry, agent, overrides) =>
 				commitTaskSelection(task, type, entry, agent, overrides),
 		));
+		liveModelSync = new LiveModelSync(() => taskSessionRunner, tid => tid in tasks,
+			taskSettings, &taskList.catalogChanged, &outbox.schedule, &failFast);
 		taskPrompts = new TaskPrompts(TaskPromptsHost(
 			projectRepo: path => projectRepos.lookup(path), reply: &clientHub.reply,
 			runtimeState: runtimeState,
@@ -942,6 +945,7 @@ class App
 				outbox.lifecycleChanged(tid);
 				taskList.catalogChanged(tid);
 			},
+			liveModelReady: &liveModelSync.reconcileReported,
 			taskLaunchFailed: &outbox.launchFailed,
 			taskStopRequested: &outbox.stopRequested,
 			sessionRemoving: &outbox.sessionRemoving,
@@ -3212,7 +3216,7 @@ class App
 			notices.reportLoadFailure("config", "config.yaml was not reloaded", result.rejection, true);
 			return false;
 		}
-		markAllCatalogTasks();
+		taskList.catalogChangedAll();
 		version (linux)
 			if (result.pauseUnavailableReasonChanged)
 				foreach (tid, ref task; tasks)
@@ -3237,10 +3241,10 @@ class App
 	{
 		if (!applyRuntimeConfig(commit()))
 			return;
-
 		tryReloadGlobalTaskTypes();
 		taskTypeCatalog.reloadProjects();
-		markAllCatalogTasks();
+		liveModelSync.reconcileAll();
+		taskList.catalogChangedAll();
 		refreshConfiguredTaskHistory();
 		discoveryService.discoverWorkspaces(config);
 		clientHub.broadcast(buildWorkspacesList(discoveryService.workspacesInfo));
@@ -3264,7 +3268,8 @@ class App
 	{
 		infof("Project config changed for %s, reloading task types...", projectPath);
 		taskTypeCatalog.reloadProject(projectPath);
-		markAllCatalogTasks();
+		liveModelSync.reconcileAll();
+		taskList.catalogChangedAll();
 		taskTypeSubscriptions.broadcastForPath(projectPath);
 	}
 
@@ -3274,7 +3279,8 @@ class App
 		if (tryReloadGlobalTaskTypes())
 		{
 			taskTypeCatalog.reloadProjects();
-			markAllCatalogTasks();
+			liveModelSync.reconcileAll();
+			taskList.catalogChangedAll();
 			taskTypeSubscriptions.broadcastAll();
 		}
 	}
@@ -3291,13 +3297,13 @@ class App
 		runtimeState.syncAgentInstructions();
 		return true;
 	}
-
 	private void handleRefreshWorkspacesMsg()
 	{
 		tryReloadGlobalTaskTypes();
 		taskTypeCatalog.reloadProjects();
+		liveModelSync.reconcileAll();
 		discoveryService.refresh(config);
-		markAllCatalogTasks();
+		taskList.catalogChangedAll();
 		taskTypeSubscriptions.broadcastAll();
 	}
 
@@ -3388,12 +3394,6 @@ class App
 	{
 		taskList.seed(clientHub);
 		tasks.bindObserver(taskList.publisher);
-	}
-
-	private void markAllCatalogTasks()
-	{
-		if (taskList.publisher)
-			taskList.publisher.taskChangedAll();
 	}
 
 	package(cydo.server) void schedulePauseAvailability(int tid)

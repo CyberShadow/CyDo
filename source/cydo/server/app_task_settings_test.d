@@ -29,7 +29,9 @@ import ae.sys.pidfile : createPidFile;
 import ae.sys.timing : setInterval, TimerTask;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve, reject;
-import std.typecons : Nullable;
+import std.typecons : Nullable, nullable;
+import cydo.protocol : LiveModelStatus, TaskLiveModel;
+import cydo.agent.session : LiveSwitchSession, NativeModelRefusal, UnsupportedModelEffort;
 import ae.utils.promise.concurrency : threadAsync;
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
@@ -102,11 +104,11 @@ import cydo.protocol : BatchResultEnvelope,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, InputState, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
-import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, agentLimitsConfigured;
+import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, ModelSpecFields, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, agentLimitsConfigured;
 import cydo.runtime.config.paths : configPath;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, draftHash, logDraftWrite, openDatabase;
 import cydo.server.config_resolution : loadRuntimeConfig;
@@ -1160,277 +1162,9 @@ unittest
 	}
 }
 
-@("App sends reach the driver during a switch and overrides persist only on acceptance")
+@("Live override writes send only the required changes from the running pair")
 unittest
 {
-	import std.algorithm : canFind;
-
-	foreach (outcome; ["fulfilled", "rejected", "unsupported"])
-	{
-		auto supported = outcome != "unsupported";
-		auto success = outcome == "fulfilled";
-		auto projectScratch = TestDir("a");
-		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-		fixture.configureInitialSubmission(projectScratch.path);
-		auto app = fixture.app;
-		auto tid = fixture.tid;
-		auto task = &app.tasks[tid];
-		task.agentName = supported ? "claude" : "copilot";
-		if (!supported)
-			app.runtimeState.testConfig.agents["copilot"] = AgentConfig(
-				driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
-
-		auto session = new GatedModelChangeSession;
-		auto runner = new GatedSubmissionRunner(app, session, false,
-			TaskSessionRunnerHost(taskAgent: &app.taskAgent,
-				taskTypeCatalog: app.taskTypeCatalog));
-		runner.binding.agent = app.taskAgent(tid).agent;
-		app.taskSessionRunner = runner;
-		auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
-			correlation_id: "live-model", overrides: TaskOverrides(
-				model_class: Nullable!string("claude-opus-4-8")));
-		auto oldRow = app.persistence.loadTasks()[0].overrides;
-		app.taskList.publisher.detailsFor(tid);
-		fixture.socket.sent = null;
-		app.handleWsMessage(fixture.socket.client, toJson(request));
-		assert(task.overrides == TaskOverrides.init);
-		assert(app.persistence.loadTasks()[0].overrides == oldRow);
-
-		if (!supported)
-		{
-			assert(session.requests.length == 0);
-			assert(fixture.socket.sent.length == 1);
-			auto result = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
-			assert(result.error.canFind("Copilot can't switch models"));
-			assert(result.error_field == "model_class");
-			assertTaskWriteResult(fixture.socket.sent[0], request, result.error);
-			continue;
-		}
-		assert(fixture.socket.sent.length == 0);
-		assert(session.requests.length == 1 && session.requests[0].model.get == "claude-opus-4-8");
-
-		auto concurrent = request;
-		concurrent.correlation_id = "concurrent-model";
-		{
-			TaskOverrides updatedOverrides = concurrent.overrides;
-			updatedOverrides.model_class = "claude-sonnet-4-6";
-			concurrent.overrides = updatedOverrides;
-		}
-		app.handleWsMessage(fixture.socket.client, toJson(concurrent));
-		assert(session.requests.length == 1);
-		auto replies = resumeReplies(fixture.socket.sent);
-		assert(replies.length == 1 && replies[0] == fixture.socket.sent[$ - 1]);
-		auto rejected = jsonParse!TaskWriteResultMessage(replies[0]);
-		assert(rejected.error.canFind("already in progress"));
-		assertTaskWriteResult(replies[0], concurrent, rejected.error);
-		fixture.socket.sent = null;
-
-		foreach (prompt; ["first", "second"])
-			app.sendPreparedTaskMessage(tid, session, task.claimTurn(TurnPurpose.mainWork), [ContentBlock("text", prompt)],
-				nonce: prompt).ignoreResult();
-		assert(session.sendCalls == 2 && session.correlations == ["first", "second"]);
-
-		if (success)
-			session.gate.fulfill();
-		else
-			session.gate.reject(new Exception("model denied by CLI"));
-		drainNextTicks();
-
-		assert(!app.taskSettings.modelChangeInProgress(tid));
-
-		if (success)
-		{
-			assert(task.overrides == request.overrides);
-			assert(jsonParse!TaskOverrides(app.persistence.loadTasks()[0].overrides)
-				== request.overrides);
-			assert(fixture.socket.sent.length >= 2, toJson(fixture.socket.sent));
-			auto update = jsonParse!TestCatalogPublication(fixture.socket.sent[$ - 2]);
-			assert((update.type == "task_catalog_updated" || update.type == "task_updated") && update.task.tid == tid
-				&& update.task.overrides == request.overrides);
-			assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
-		}
-		else
-		{
-			assert(task.overrides == TaskOverrides.init);
-			assert(app.persistence.loadTasks()[0].overrides == oldRow);
-			auto rejectionReplies = resumeReplies(fixture.socket.sent);
-			assert(rejectionReplies.length == 1);
-			auto result = jsonParse!TaskWriteResultMessage(rejectionReplies[0]);
-			assert(result.error_field == "model_class");
-			assertTaskWriteResult(rejectionReplies[0], request, "model denied by CLI");
-		}
-		session.accept(0, AgentSubmissionReceipt.localEnqueued);
-		session.accept(1, AgentSubmissionReceipt.localEnqueued);
-		drainNextTicks();
-	}
-}
-
-@("An effort-only live write after a keep-context mode switch keeps the running model")
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto scratch = TestDir("a");
-	auto root = scratch.path;
-	fixture.configureInitialSubmission(root);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto defs = repositoryTestPath("defs");
-	auto definitions = buildPath(root, "task-types.yaml");
-	write(definitions, "task_types:\n  source-mode:\n    model_class: model-a\n"
-		~ "  destination-mode:\n    model_class: model-b\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
-	app.taskTypeCatalog.reloadGlobal();
-	auto session = new GatedModelChangeSession;
-	auto runner = new GatedSubmissionRunner(app, session, false,
-		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
-			taskTypeCatalog: app.taskTypeCatalog));
-	app.taskSessionRunner = runner;
-	auto task = &app.tasks[tid];
-	task.agentName = "claude";
-	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.runtimeState.registeredAgent("claude");
-	task.taskType = "source-mode";
-	assert(runner.resolveTaskModel(task).model == "model-a");
-
-	// Keep-context commits the new task type while keeping the running session.
-	task.taskType = "destination-mode";
-	app.persistence.setTaskType(tid, task.taskType);
-	assert(runner.resolveTaskModel(task).model == "model-b");
-	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
-		correlation_id: "effort-after-mode-switch",
-		overrides: TaskOverrides(effort: Nullable!string("low")));
-	app.handleWsMessage(fixture.socket.client, toJson(request));
-	assert(session.requests.length == 1);
-	assert(session.requests[0].model.isNull && session.requests[0].effort.get == "low");
-	session.gate.fulfill();
-	drainNextTicks();
-	assert(task.overrides == request.overrides);
-	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
-}
-
-@("Live model writes reach the driver even when the new override matches a reloaded default")
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto scratch = TestDir("a");
-	auto root = scratch.path;
-	fixture.configureInitialSubmission(root);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto defs = repositoryTestPath("defs");
-	auto definitions = buildPath(root, "task-types.yaml");
-	enum prefix = "task_types:\n  current-mode:\n    model_class: ";
-	write(definitions, prefix ~ "model-a\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
-	app.taskTypeCatalog.reloadGlobal();
-	auto session = new GatedModelChangeSession;
-	auto runner = new GatedSubmissionRunner(app, session, false,
-		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
-			taskTypeCatalog: app.taskTypeCatalog));
-	app.taskSessionRunner = runner;
-	auto task = &app.tasks[tid];
-	task.agentName = "claude";
-	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.runtimeState.registeredAgent("claude");
-	task.taskType = "current-mode";
-	assert(runner.resolveTaskModel(task).model == "model-a");
-
-	write(definitions, prefix ~ "model-b\n");
-	app.taskTypeCatalog.reloadGlobal();
-	app.taskTypeCatalog.reloadProjects();
-	assert(runner.resolveTaskModel(task).model == "model-b");
-	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
-		correlation_id: "explicit-reloaded-default",
-		overrides: TaskOverrides(model_class: Nullable!string("model-b")));
-	app.handleWsMessage(fixture.socket.client, toJson(request));
-	assert(session.requests.length == 1 && session.requests[0].model.get == "model-b");
-	assert(!session.requests[0].effort.isNull && session.requests[0].effort.get == "");
-	assert(task.overrides == TaskOverrides.init);
-	session.gate.fulfill();
-	drainNextTicks();
-	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
-
-	write(definitions, prefix ~ "model-c\n");
-	app.taskTypeCatalog.reloadGlobal();
-	app.taskTypeCatalog.reloadProjects();
-	request.correlation_id = "reset-to-current-default";
-	request.overrides = TaskOverrides.init;
-	app.handleWsMessage(fixture.socket.client, toJson(request));
-	assert(session.requests.length == 2 && session.requests[1].model.get == "model-c");
-	assert(!session.requests[1].effort.isNull && session.requests[1].effort.get == "");
-	session.gate.fulfill();
-	drainNextTicks();
-	assert(task.overrides == TaskOverrides.init);
-	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
-}
-
-@("Explicit effort matching the current mode default reaches the driver before a later reset")
-unittest
-{
-	import cydo.runtime.config : ModelSpecFields;
-
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto scratch = TestDir("a");
-	auto root = scratch.path;
-	fixture.configureInitialSubmission(root);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto defs = repositoryTestPath("defs");
-	auto definitions = buildPath(root, "task-types.yaml");
-	write(definitions, "task_types:\n  source-mode:\n    model_class: model-a\n"
-		~ "  destination-mode:\n    model_class: alias-high\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
-	app.taskTypeCatalog.reloadGlobal();
-	app.runtimeState.registeredAgent("claude").setModelAliases(["alias-high": ModelSpec(ModelSpecFields("model-a", "high"))]);
-	auto session = new GatedModelChangeSession;
-	auto runner = new GatedSubmissionRunner(app, session, false,
-		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
-			taskTypeCatalog: app.taskTypeCatalog));
-	app.taskSessionRunner = runner;
-	auto task = &app.tasks[tid];
-	task.agentName = "claude";
-	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.runtimeState.registeredAgent("claude");
-	task.taskType = "destination-mode";
-	assert(runner.resolveTaskModel(task).effort == "high");
-
-	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
-		correlation_id: "explicit-mode-effort",
-		overrides: TaskOverrides(effort: Nullable!string("high")));
-	app.handleWsMessage(fixture.socket.client, toJson(request));
-	assert(session.requests.length == 1 && session.requests[0].model.isNull);
-	assert(session.requests[0].effort.get == "high");
-	session.gate.fulfill();
-	drainNextTicks();
-	auto accepted = task.overrides;
-
-	task.taskType = "source-mode";
-	app.persistence.setTaskType(tid, task.taskType);
-	request.correlation_id = "reset-effort";
-	request.overrides = TaskOverrides.init;
-	app.handleWsMessage(fixture.socket.client, toJson(request));
-	assert(session.requests.length == 2 && session.requests[1].model.isNull);
-	assert(!session.requests[1].effort.isNull && session.requests[1].effort.get == "");
-	enum error = "Effort can't be cleared on a running task. End the task to clear it.";
-	session.gate.reject(new Exception(error));
-	drainNextTicks();
-	auto reply = fixture.socket.sent[$ - 1];
-	assertTaskWriteResult(reply, request, error);
-	assert(jsonParse!TaskWriteResultMessage(reply).error_field == "effort");
-	assert(task.overrides == accepted && app.persistence.loadTasks()[0].overrides == toJson(accepted));
-}
-
-@("Live override writes supply the model and effort selected by their changed keys")
-unittest
-{
-	import cydo.runtime.config : ModelSpecFields;
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
@@ -1455,6 +1189,7 @@ unittest
 	app.runtimeState.registeredAgent("test").setModelAliases(["with-effort": ModelSpec(ModelSpecFields("resolved", "high"))]);
 	assert(app.taskSessionRunner.resolveTaskModel(task).model is null);
 
+	ModelSpec running;
 	void apply(string id, TaskOverrides overrides, ModelChange expected)
 	{
 		auto count = session.requests.length;
@@ -1465,10 +1200,12 @@ unittest
 		assert(session.requests[$ - 1] == expected);
 		if (!expected.model.isNull && expected.model.get is null)
 			assert(session.requests[$ - 1].model.get is null);
-		session.gate.fulfill();
+		running.model = expected.model.get(running.model);
+		running.effort = expected.effort.get(running.effort);
+		session.gate.fulfill(running);
 		drainNextTicks();
 		assert(app.persistence.loadTasks()[0].overrides == toJson(overrides));
-		assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+		assertTaskWriteResult(writeResult(fixture.socket, request.correlation_id), request);
 	}
 
 	auto empty = TaskOverrides.init;
@@ -1484,13 +1221,12 @@ unittest
 	auto identical = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "identical-live");
 	app.handleWsMessage(fixture.socket.client, toJson(identical));
 	assert(session.requests.length == count);
-	assertTaskWriteResult(fixture.socket.sent[$ - 1], identical);
+	assertTaskWriteResult(writeResult(fixture.socket, identical.correlation_id), identical);
 }
 
 @("Override validation rejects invalid Claude effort before live and dead writes")
 unittest
 {
-	import cydo.runtime.config : ModelSpecFields;
 
 	foreach (alive; [true, false])
 	{
@@ -1537,7 +1273,6 @@ unittest
 @("Claude override validation accepts launch-parser spellings and preserves the raw write")
 unittest
 {
-	import cydo.runtime.config : ModelSpecFields;
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
@@ -1546,60 +1281,86 @@ unittest
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	app.tasks[tid].agentName = "claude";
-	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.runtimeState.registeredAgent("claude");
-	app.runtimeState.registeredAgent("claude").setModelAliases([
-		"padded-effort": ModelSpec(ModelSpecFields("some-model", " low ")),
+	auto agent = app.runtimeState.registeredAgent("claude");
+	agent.setModelAliases([
+		"lowercase-effort": ModelSpec(ModelSpecFields("some-model", "low")),
 	]);
 	auto session = new GatedModelChangeSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
+	auto runner = new GatedSubmissionRunner(app, session, false,
 		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog));
+	runner.binding.agent = agent;
+	auto task = tid in app.tasks;
+	auto launched = app.taskSettings.desiredModel(task, task.overrides);
+	runner.binding.sessionConfig.model = launched.model;
+	runner.binding.sessionConfig.effort = launched.effort;
+	app.taskSessionRunner = runner;
 	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "effort-spelling");
-	foreach (raw; ["LOW", " low ", "\ufeffMED\u2028", " UltraCode "])
+	foreach (raw; ["LOW", "HIGH", "MED", "UltraCode"])
 	{
 		auto before = session.requests.length;
+		request.correlation_id = raw;
 		request.overrides.effort = raw;
 		app.handleWsMessage(fixture.socket.client, toJson(request));
-		assert(session.requests.length == before + 1 && session.requests[$ - 1].effort.get == raw);
-		session.gate.fulfill();
+		assert(session.requests.length == before + 1 && session.requests[$ - 1].effort.get == raw, raw);
+		auto change = session.requests[$ - 1];
+		session.gate.fulfill(pair(change.model.get(runner.binding.sessionConfig.model), raw));
 		drainNextTicks();
 		assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
-		assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+		assertTaskWriteResult(writeResult(fixture.socket, request.correlation_id), request);
 	}
 
-	request.overrides = TaskOverrides(model_class: Nullable!string("padded-effort"));
+	request.correlation_id = "lowercase-effort";
+	request.overrides = TaskOverrides(model_class: Nullable!string("lowercase-effort"));
 	app.handleWsMessage(fixture.socket.client, toJson(request));
-	assert(session.requests.length == 5 && session.requests[$ - 1].effort.get == " low ");
-	session.gate.fulfill();
+	assert(session.requests.length == 5 && session.requests[$ - 1].effort.get == "low");
+	session.gate.fulfill(pair("some-model", "low"));
 	drainNextTicks();
 	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
-	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+	assertTaskWriteResult(writeResult(fixture.socket, request.correlation_id), request);
+}
+
+@("Model and effort overrides reject whitespace without writing or applying")
+unittest
+{
+	foreach (agent; ["test", "claude"])
+	{
+		auto f = new LiveSettingsFixture(agent);
+		scope (exit) f.close();
+		f.start(selection("running"));
+		auto before = f.app.persistence.loadTasks()[0].overrides;
+		foreach (value; [" ", " high", "high ", "\t", "\u00a0high"])
+			foreach (field; ["model_class", "effort"])
+			{
+				TaskOverrides overrides;
+				if (field == "model_class")
+					overrides.model_class = value;
+				else
+					overrides.effort = value;
+				auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: f.tid,
+					correlation_id: field ~ value, overrides: overrides);
+				f.app.handleWsMessage(f.base.socket.client, toJson(request));
+				auto reply = jsonParse!TaskWriteResultMessage(writeResult(f.base.socket, request.correlation_id));
+				assert(reply.error.canFind("leading or trailing whitespace") && reply.error_field == field,
+					agent ~ ": " ~ field ~ " = " ~ value ~ ": " ~ reply.error);
+				assert(f.task.overrides == selection("running"));
+				assert(f.app.persistence.loadTasks()[0].overrides == before);
+				assert(f.session.requests.length == 0);
+			}
+	}
 }
 
 @("Codex override validation accepts model-defined effort")
 unittest
 {
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.configureInitialSubmission(projectScratch.path);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	app.tasks[tid].agentName = "test";
-	auto session = new GatedModelChangeSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
-		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
-			taskTypeCatalog: app.taskTypeCatalog));
-	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid, correlation_id: "custom-effort",
-		overrides: TaskOverrides(effort: Nullable!string("model-defined-effort")));
-	app.handleWsMessage(fixture.socket.client, toJson(request));
-	assert(session.requests.length == 1 && session.requests[0].model.isNull);
-	assert(session.requests[0].effort.get == "model-defined-effort");
-	session.gate.fulfill();
-	drainNextTicks();
-	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
-	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.start(selection("chosen-model"));
+	f.save("custom-effort", TaskOverrides(model_class: nullable("chosen-model"),
+		effort: nullable("model-defined-effort")));
+	assert(f.session.requests == [ModelChange(effort: nullable("model-defined-effort"))]);
+	f.settle();
+	f.assertSynced();
 }
 
 @("An earlier browser prompt rejects a model write before it reaches the driver")
@@ -1636,102 +1397,1416 @@ unittest
 	assert(app.tasks[tid].sending.isNull);
 	app.handleWsMessage(fixture.socket.client, toJson(request));
 	assert(session.requests.length == 1);
-	session.gate.fulfill();
+	session.gate.fulfill(pair("live-model", null));
 	drainNextTicks();
 	assert(app.tasks[tid].overrides == request.overrides);
 }
 
-@("An unchanged override write cannot bypass a pending switch")
-unittest
+private string writeResult(TestWebSocket socket, string id)
 {
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.configureInitialSubmission(projectScratch.path);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto session = new GatedModelChangeSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
-		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
-			taskTypeCatalog: app.taskTypeCatalog));
-	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
-		correlation_id: "live-model", overrides: TaskOverrides(
-			model_class: Nullable!string("live-model")));
-
-	TaskOverrides original;
-	original.model_class = "original-model";
-	app.tasks[tid].overrides = original;
-	app.persistence.setOverrides(tid, toJson(original));
-	assert(app.taskList.buildCurrentTaskListRows([tid], fixture.socket.client)[0].overrides == original);
-	fixture.socket.sent = null;
-	app.handleWsMessage(fixture.socket.client, toJson(request));
-	assert(session.requests.length == 1 && fixture.socket.sent.length == 0);
-	auto unchanged = request;
-	unchanged.correlation_id = "same-as-persisted";
-	unchanged.overrides = original;
-	app.handleWsMessage(fixture.socket.client, toJson(unchanged));
-	assert(session.requests.length == 1 && fixture.socket.sent.length == 1);
-	assertTaskWriteResult(fixture.socket.sent[0], unchanged, "A model change is already in progress");
-	assert(jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]).error_field is null);
-	assert(app.persistence.loadTasks()[0].overrides == toJson(original));
-	fixture.socket.sent = null;
-
-	session.gate.fulfill();
-	drainNextTicks();
-	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
-	assert(fixture.socket.sent.length >= 2, toJson(fixture.socket.sent));
-	auto replies = resumeReplies(fixture.socket.sent);
-	assert(replies.length == 1);
-	bool updated;
-	foreach (frame; fixture.socket.sent)
+	foreach_reverse (frame; socket.sent)
 	{
-		if (frame == replies[0])
-			break;
-		if (jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
-		{
-			auto update = jsonParse!TestCatalogPublication(frame);
-			updated |= update.task.tid == tid && update.task.overrides == request.overrides;
-		}
+		if (jsonParse!TestPublicationProbe(frame).type == "task_write_result"
+			&& jsonParse!TaskWriteResultMessage(frame).correlation_id == id)
+			return frame;
 	}
-	assert(updated);
-	assertTaskWriteResult(replies[0], request);
+	assert(false, "Missing write result for " ~ id);
 }
 
-@("A dead session releases its rejected model write before the next edit")
+private final class LiveSettingsFixture
+{
+	TestDir scratch;
+	GatedSubmissionFixture base;
+	App app;
+	GatedSubmissionRunner runner;
+	GatedModelChangeSession session;
+	int tid;
+
+	this(string agent = "test")
+	{
+		scratch = TestDir("live-settings");
+		scope (failure) destroy(scratch);
+		base = new GatedSubmissionFixture(":memory:", scratch.path);
+		app = base.app;
+		tid = base.tid;
+		base.configureInitialSubmission(scratch.path);
+		task.agentName = agent;
+	}
+
+	void close()
+	{
+		base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		destroy(scratch);
+	}
+
+	TaskData* task() { return tid in app.tasks; }
+
+	void setupRunner(void delegate(int) publishSnapshot = null)
+	{
+		import cydo.server.live_model : LiveModelSync;
+
+		auto sync = new LiveModelSync(() => app.taskSessionRunner, (int id) => id in app.tasks,
+			app.taskSettings, &app.taskList.catalogChanged, &app.outbox.schedule,
+			(Exception error) { assert(false, error.msg); });
+		runner = new GatedSubmissionRunner(app, null, false, TaskSessionRunnerHost(
+			agentForTask: (int id) => app.taskAgent(id).require(),
+			liveModelReady: &sync.reconcileReported,
+			catalogChanged: publishSnapshot is null ? &app.taskList.catalogChanged : publishSnapshot));
+		app.taskSessionRunner = runner;
+	}
+
+	GatedModelChangeSession launch(int id)
+	{
+		auto saved = id in app.tasks;
+		auto desired = runner.launchModelSpec(saved);
+		auto launched = new GatedModelChangeSession;
+		runner.mapTestSession(id, launched, app.taskAgent(saved).require(),
+			sessionConfig: SessionConfig(model: desired.model, effort: desired.effort),
+			appliedOverrides: saved.overrides);
+		return launched;
+	}
+
+	void start(TaskOverrides saved = TaskOverrides.init)
+	{
+		task.overrides = saved;
+		app.persistence.setOverrides(tid, toJson(saved));
+		setupRunner();
+		session = launch(tid);
+		app.taskList.publisher.flush();
+	}
+
+	void save(string id, TaskOverrides overrides)
+	{
+		auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
+			correlation_id: id, overrides: overrides);
+		app.handleWsMessage(base.socket.client, toJson(request));
+		assertTaskWriteResult(writeResult(base.socket, id), request);
+		assert(task.overrides == overrides);
+		assert(jsonParse!TaskOverrides(app.persistence.loadTasks()[0].overrides) == overrides);
+	}
+
+	TaskLiveModel published()
+	{
+		app.taskList.publisher.flush();
+		foreach_reverse (frame; base.socket.sent)
+			if (jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+			{
+				auto entry = jsonParse!TestCatalogPublication(frame).task;
+				if (entry.tid == tid && !entry.live_model.isNull)
+				{
+					assert(entry.overrides == task.overrides);
+					return entry.live_model.get;
+				}
+			}
+		assert(false, "Missing live model update");
+	}
+
+	TaskLiveModel[] liveUpdatesSince(size_t offset)
+	{
+		app.taskList.publisher.flush();
+		TaskLiveModel[] updates;
+		foreach (frame; base.socket.sent[offset .. $])
+		{
+			if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+				continue;
+			auto entry = jsonParse!TestCatalogPublication(frame).task;
+			if (entry.tid == tid)
+			{
+				assert(entry.overrides == task.overrides);
+				assert(!entry.live_model.isNull);
+				updates ~= entry.live_model.get;
+			}
+		}
+		return updates;
+	}
+
+	TaskOverrides offeredRevert()
+	{
+		import std.json : JSONType, parseJSON;
+
+		app.taskList.publisher.flush();
+		foreach_reverse (frame; base.socket.sent)
+		{
+			if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+				continue;
+			auto entry = jsonParse!TestCatalogPublication(frame).task;
+			if (entry.tid != tid)
+				continue;
+			auto live = entry.live_model.get;
+			assert(live.status == LiveModelStatus.refused && !live.revert.isNull);
+			auto raw = parseJSON(frame)["task"]["live_model"]["revert"];
+			foreach (field, value; raw.object)
+				assert(value.type != JSONType.null_, "Revert serialized JSON null for " ~ field);
+			auto candidate = live.revert.get;
+			assert(jsonParse!TaskOverrides(toJson(candidate)) == candidate);
+			return candidate;
+		}
+		assert(false, "Missing Revert task update");
+	}
+
+	void settle(Exception refusal = null)
+	{
+		assert(published().status == LiveModelStatus.applying);
+		if (refusal is null)
+		{
+			auto running = published();
+			auto change = session.requests[$ - 1];
+			session.gate.fulfill(pair(change.model.get(running.model), change.effort.get(running.effort)));
+		}
+		else
+			session.gate.reject(refusal);
+		drainNextTicks();
+	}
+
+	void assertSynced()
+	{
+		auto live = published();
+		auto desired = runner.launchModelSpec(task);
+		assert(live.status == LiveModelStatus.synced);
+		assert(live.model == desired.model && live.effort == desired.effort);
+	}
+
+	void reloadAliases(ModelSpec[string] aliases)
+	{
+
+		app.runtimeState.registeredAgent(task.agentName).setModelAliases(aliases);
+		app.liveModelSync.reconcileAll();
+	app.taskList.publisher.flush();
+	}
+}
+
+private void reloadInheritedModel(LiveSettingsFixture f, string modelYaml)
+{
+	auto projectConfig = buildPath(f.task.projectPath, ".cydo");
+	mkdirRecurse(projectConfig);
+	write(buildPath(projectConfig, "task-types.yaml"),
+		"task_types:\n  test:\n    model_class: " ~ modelYaml ~ "\n");
+	f.app.onProjectConfigChanged(f.task.projectPath);
+	drainNextTicks();
+}
+
+private void assertRefusalSurvivesInvalidDefaults(LiveSettingsFixture f)
+{
+	auto refused = f.published();
+	assert(refused.status == LiveModelStatus.refused);
+	auto requests = f.session.requests.dup;
+
+	reloadInheritedModel(f, `"{{ ' large ' }}"`);
+	auto invalid = f.published();
+	assert(invalid.status == LiveModelStatus.refused);
+	assert(invalid.reason.canFind("leading or trailing whitespace"), invalid.reason);
+	assert(invalid.model == refused.model && invalid.effort == refused.effort);
+	assert(f.session.requests == requests);
+
+	auto offset = f.base.socket.sent.length;
+	reloadInheritedModel(f, "large");
+	assert(f.liveUpdatesSince(offset) == [refused]);
+	assert(f.session.requests == requests);
+}
+
+private ModelSpec pair(string model, string effort = null)
+{
+	return ModelSpec(ModelSpecFields(model, effort));
+}
+
+private TaskOverrides selection(string model)
+{
+	return TaskOverrides(model_class: nullable(model));
+}
+
+private final class ReportingModelSession : GatedModelChangeSession, LiveSwitchSession
+{
+	void delegate(ModelSpec, NativeModelRefusal) reportModel;
+	bool satisfies(ModelSpec desired, ModelSpec running) { return desired == running; }
+	ModelSpec canonicalDesired(ModelSpec desired) { return desired; }
+	@property void onOpenedModel(void delegate(ModelSpec, NativeModelRefusal) callback) { reportModel = callback; }
+}
+
+private void checkFirstOpenedModelSnapshot(bool reloadDuringOpen)
+{
+	import std.json : parseJSON;
+
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	auto original = pair("original", "low");
+	auto latest = pair("latest", "high");
+	f.reloadAliases(["large": original]);
+	f.task.overrides = selection("large");
+	f.app.persistence.setOverrides(f.tid, toJson(f.task.overrides));
+	f.setupRunner(&f.app.taskList.catalogChanged);
+
+	auto session = new ReportingModelSession;
+	f.session = session;
+	session.starting = true;
+	session.setEligible(false);
+	f.runner.mapTestSession(f.tid, session, f.app.taskAgent(f.task).require(),
+		sessionConfig: SessionConfig(model: original.model, effort: original.effort),
+		appliedOverrides: f.task.overrides);
+	f.app.taskList.catalogChanged(f.tid);
+	f.app.taskList.publisher.flush();
+	auto startup = f.base.socket.sent[$ - 1];
+	assert(jsonParse!TestCatalogPublication(startup).task.alive);
+	assert("live_model" !in parseJSON(startup)["task"].object);
+	assert(f.runner.liveModelView(f.tid).isNull);
+
+	if (reloadDuringOpen)
+	{
+		auto offset = f.base.socket.sent.length;
+		f.reloadAliases(["large": latest]);
+		drainNextTicks();
+		size_t snapshots;
+		foreach (frame; f.base.socket.sent[offset .. $])
+		{
+			if (!jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+				continue;
+			auto entry = jsonParse!TestCatalogPublication(frame).task;
+			if (entry.tid != f.tid)
+				continue;
+			++snapshots;
+			assert(entry.alive && f.session.publishedInputState == InputState.starting);
+			assert("live_model" !in parseJSON(frame)["task"].object);
+		}
+		assert(snapshots == 0, "An unchanged opening row is coalesced");
+		assert(f.runner.liveModelView(f.tid).isNull);
+	}
+	assert(session.requests.length == 0);
+
+	auto beforeReport = f.base.socket.sent.length;
+	session.reportModel(original, NativeModelRefusal.init);
+	auto first = f.liveUpdatesSince(beforeReport);
+	assert(first.length == 1, toJson(first));
+	assert(first[0].model == original.model && first[0].effort == original.effort);
+	assert(first[0].status == (reloadDuringOpen ? LiveModelStatus.waiting : LiveModelStatus.synced));
+	session.starting = false;
+	session.setEligible(true);
+	drainNextTicks();
+
+	auto live = f.published();
+	assert(live.model == original.model && live.effort == original.effort);
+	if (reloadDuringOpen)
+	{
+		assert(live.status == LiveModelStatus.applying);
+		assert(session.requests == [ModelChange(nullable(latest.model), nullable(latest.effort))]);
+		f.settle();
+		f.assertSynced();
+	}
+	else
+	{
+		assert(live.status == LiveModelStatus.synced);
+		assert(session.requests.length == 0);
+	}
+}
+
+@("The first live model snapshot reconciles the latest saved pair after startup")
 unittest
 {
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	fixture.configureInitialSubmission(projectScratch.path);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto session = new GatedModelChangeSession;
-	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false,
-		TaskSessionRunnerHost(taskAgent: &app.taskAgent,
-			taskTypeCatalog: app.taskTypeCatalog));
-	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: tid,
-		correlation_id: "live-model", overrides: TaskOverrides(
-			model_class: Nullable!string("live-model")));
+	checkFirstOpenedModelSnapshot(true);
+}
 
-	app.handleWsMessage(fixture.socket.client, toJson(request));
-	assert(app.taskSettings.modelChangeInProgress(tid));
-	session.deliverServerExit(1);
-	session.gate.reject(new Exception("Claude exited before answering"));
+@("An opened model matching launch settings publishes synced without another apply")
+unittest
+{
+	checkFirstOpenedModelSnapshot(false);
+}
+
+@("A session fallback publishes refusal until the next saved model change")
+unittest
+{
+	auto f = new LiveSettingsFixture("claude");
+	scope (exit) f.close();
+	auto saved = pair("original", "high");
+	auto fallback = pair("fallback", "high");
+	auto replacement = pair("replacement", "low");
+	f.reloadAliases(["large": saved, "small": replacement]);
+	reloadInheritedModel(f, "large");
+	f.setupRunner(&f.app.taskList.catalogChanged);
+	auto session = new ReportingModelSession;
+	f.session = session;
+	f.runner.mapTestSession(f.tid, session, f.app.taskAgent(f.task).require(),
+		appliedOverrides: f.task.overrides);
+	session.reportModel(saved, NativeModelRefusal.init);
 	drainNextTicks();
-	assert(!app.taskSettings.modelChangeInProgress(tid) && fixture.socket.sent.length == 1);
-	assertTaskWriteResult(fixture.socket.sent[0], request, "Claude exited before answering");
-	assert(app.tasks[tid].overrides == TaskOverrides.init);
-	request.correlation_id = "dead-model";
-	app.handleWsMessage(fixture.socket.client, toJson(request));
+	f.assertSynced();
+
+	session.setEligible(false);
+	auto beforeFallback = f.base.socket.sent.length;
+	enum reason = "Claude refused; switched to the fallback model";
+	session.reportModel(fallback, NativeModelRefusal(saved, reason));
+	drainNextTicks();
+	assert(session.requests.length == 0);
+	auto live = f.published();
+	assert(live.status == LiveModelStatus.refused && live.reason == reason);
+	assert(live.model == fallback.model && live.effort == fallback.effort);
+	session.setEligible(true);
+	drainNextTicks();
+	assert(session.requests.length == 0);
+	foreach (update; f.liveUpdatesSince(beforeFallback))
+		assert(update.status == LiveModelStatus.refused && update.reason == reason);
+	assertRefusalSurvivesInvalidDefaults(f);
+	f.save("replacement", selection("small"));
+	assert(session.requests == [ModelChange(nullable(replacement.model), nullable(replacement.effort))]);
+	assert(f.published().status == LiveModelStatus.applying);
+	f.settle();
+	f.assertSynced();
+}
+
+@("Antigravity keeps its rolled-back pair and effort refusal across invalid inherited defaults")
+unittest
+{
+	import cydo.agent.drivers.agy : AgyAgent;
+
+	auto f = new LiveSettingsFixture("agy");
+	scope (exit) f.close();
+	f.app.runtimeState.testConfig.agents["agy"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.agy, true));
+	f.app.runtimeState.testAgentsByName["agy"] = new AgyAgent;
+	auto running = pair("gemini-4-neon", "xhigh");
+	auto requested = pair("gemini-3.1-pro", "xhigh");
+	f.reloadAliases(["large": running]);
+	reloadInheritedModel(f, "large");
+	f.start();
+	f.reloadAliases(["large": requested]);
+	assert(f.session.requests == [ModelChange(nullable(requested.model), nullable(requested.effort))]);
+
+	enum reason = "xhigh is unavailable on Gemini 3.1 Pro";
+	f.settle(new UnsupportedModelEffort(reason));
+	auto refused = f.published();
+	assert(refused.model == running.model && refused.effort == running.effort);
+	assert(refused.effort_unsupported && refused.reason == reason);
+	assertRefusalSurvivesInvalidDefaults(f);
+}
+
+@("A refusal during a combined switch remains refused after an equivalent reload")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	auto original = pair("original", "high");
+	auto requested = pair("requested", "low");
+	auto fallback = pair("fallback", "low");
+	f.reloadAliases(["large": original]);
+	f.task.overrides = selection("large");
+	f.app.persistence.setOverrides(f.tid, toJson(f.task.overrides));
+	f.setupRunner(&f.app.taskList.catalogChanged);
+	auto session = new ReportingModelSession;
+	f.session = session;
+	f.runner.mapTestSession(f.tid, session, f.app.taskAgent(f.task).require(),
+		appliedOverrides: f.task.overrides);
+	session.reportModel(original, NativeModelRefusal.init);
+	drainNextTicks();
+	f.assertSynced();
+
+	f.reloadAliases(["large": requested]);
+	assert(session.requests == [ModelChange(nullable(requested.model), nullable(requested.effort))]);
+	assert(f.published().status == LiveModelStatus.applying);
+	enum reason = "Requested model refused by the session";
+	session.reportModel(pair(fallback.model, original.effort), NativeModelRefusal(requested, reason));
+	drainNextTicks();
+	session.gate.fulfill(fallback);
+	drainNextTicks();
+
+	auto refused = f.published();
+	assert(refused.status == LiveModelStatus.refused && refused.reason == reason);
+	assert(refused.model == fallback.model && refused.effort == fallback.effort);
+	auto beforeReload = f.base.socket.sent.length;
+	f.reloadAliases(["large": requested, "small": original]);
+	assert(f.liveUpdatesSince(beforeReload).length == 0);
+	assert(f.published() == refused);
 	assert(session.requests.length == 1);
-	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
-	request.correlation_id = "dead-effort";
-	request.overrides.effort = "low";
-	app.handleWsMessage(fixture.socket.client, toJson(request));
-	assert(session.requests.length == 1);
-	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
-	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+}
+
+@("An alias reload changes effort alone and resends nonempty effort when the model changes")
+unittest
+{
+	import cydo.agent.drivers.opencode : OpencodeAgent;
+
+	foreach (agent; ["test", "opencode"])
+	{
+		auto f = new LiveSettingsFixture(agent);
+		scope (exit) f.close();
+		if (agent == "opencode")
+		{
+			f.app.runtimeState.testConfig.agents[agent] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.opencode, true));
+			f.app.runtimeState.testAgentsByName[agent] = new OpencodeAgent;
+		}
+		f.reloadAliases(["large": pair("provider/first", "low")]);
+		f.start(selection("large"));
+		f.reloadAliases(["large": pair("provider/first", "high")]);
+		assert(f.session.requests == [ModelChange(effort: nullable("high"))]);
+		f.settle();
+		f.assertSynced();
+
+		f.save("same-resolution", TaskOverrides(model_class: nullable("large"), effort: nullable("high")));
+		assert(f.session.requests.length == 1);
+
+		f.reloadAliases(["large": pair("provider/second", "high")]);
+		assert(f.session.requests.length == 2);
+		assert(f.session.requests[1] == ModelChange(nullable("provider/second"), nullable("high")));
+		f.settle();
+		f.assertSynced();
+	}
+}
+
+@("Global and project task type reloads apply inherited models and preserve explicit overrides")
+unittest
+{
+	foreach (project; [false, true])
+		foreach (explicitOverride; [false, true])
+		{
+			auto f = new LiveSettingsFixture;
+			scope (exit) f.close();
+			auto root = f.scratch.path;
+			auto global = buildPath(root, "task-types.yaml");
+			enum prefix = "task_types:\n  worker:\n    model_class: ";
+			write(global, prefix ~ "first\n");
+			f.app.taskTypeCatalog = new TaskTypeCatalog(f.app.configDir, repositoryTestPath("defs"),
+				global, (string name) => [name]);
+			f.app.taskTypeCatalog.reloadGlobal();
+			f.task.taskType = "worker";
+			mkdirRecurse(f.task.projectPath);
+			f.start(explicitOverride ? selection("pinned") : TaskOverrides.init);
+
+			if (project)
+			{
+				auto projectConfigDir = buildPath(f.task.projectPath, ".cydo");
+				mkdirRecurse(projectConfigDir);
+				write(buildPath(projectConfigDir, "task-types.yaml"), prefix ~ "second\n");
+				f.app.onProjectConfigChanged(f.task.projectPath);
+			}
+			else
+			{
+				write(global, prefix ~ "second\n");
+				f.app.onUserTaskTypesChanged();
+			}
+			if (explicitOverride)
+				assert(f.session.requests.length == 0);
+			else
+			{
+				assert(f.session.requests == [ModelChange(model: nullable("second"))]);
+				f.settle();
+				f.assertSynced();
+			}
+		}
+}
+
+@("A live override is saved and acknowledged before the driver starts applying")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.start(selection("first"));
+	auto next = selection("second");
+	f.session.onSetModel = () {
+		assert(jsonParse!TaskOverrides(f.app.persistence.loadTasks()[0].overrides) == next);
+		assertTaskWriteResult(writeResult(f.base.socket, "next"), WsMessage(
+			type: WsRequestType.set_task_overrides, tid: f.tid, correlation_id: "next", overrides: next));
+	};
+	f.save("next", next);
+	assert(f.session.requests == [ModelChange(model: nullable("second"))]);
+	auto applying = f.published();
+	assert(applying.status == LiveModelStatus.applying && applying.model == "first");
+	f.settle();
+	f.assertSynced();
+}
+
+@("A driver refusal preserves saved settings and offers the prior running overrides")
+unittest
+{
+	foreach (unsupportedEffort; [false, true])
+	{
+		auto f = new LiveSettingsFixture;
+		scope (exit) f.close();
+		auto original = selection("running");
+		f.start(original);
+		auto saved = TaskOverrides(model_class: nullable("pending"), effort: nullable("xhigh"));
+		f.save("pending", saved);
+		enum reason = "Driver declined the saved selection";
+		f.settle(unsupportedEffort ? new UnsupportedModelEffort(reason) : new Exception(reason));
+		auto refused = f.published();
+		assert(refused.status == LiveModelStatus.refused && refused.reason == reason);
+		assert(refused.effort_unsupported == unsupportedEffort && refused.revert.get == original);
+		assert(refused.model == "running");
+		assert(f.task.overrides == saved);
+		assert(jsonParse!TaskOverrides(f.app.persistence.loadTasks()[0].overrides) == saved);
+		f.save("revert", refused.revert.get);
+		assert(f.session.requests.length == 1);
+		f.assertSynced();
+	}
+}
+
+@("Reload refusal offers a resolution-equivalent Revert and retries only a new pair")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.reloadAliases(["large": pair("running", "low")]);
+	f.start(selection("large"));
+
+	auto effortOnly = ["large": pair("running", "high")];
+	f.reloadAliases(effortOnly);
+	f.settle(new Exception("Driver denied high effort"));
+	auto refused = f.published();
+	assert(refused.status == LiveModelStatus.refused && refused.reason == "Driver denied high effort");
+	assert(refused.revert.get == TaskOverrides(model_class: nullable("large"), effort: nullable("low")));
+	f.reloadAliases(effortOnly);
+	assert(f.session.requests.length == 1);
+
+	f.save("same-pair", TaskOverrides(model_class: nullable("running"), effort: nullable("high")));
+	assert(f.session.requests.length == 1);
+	assert(f.published().revert.get == TaskOverrides(model_class: nullable("running"), effort: nullable("low")));
+
+	f.save("new-pair", TaskOverrides(model_class: nullable("running"), effort: nullable("medium")));
+	assert(f.session.requests.length == 2);
+	f.settle();
+	f.assertSynced();
+}
+
+@("Revert pins the running model when a refused reload retargets its alias")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.reloadAliases(["large": pair("running", "low")]);
+	f.start(selection("large"));
+	f.reloadAliases(["large": pair("replacement", "low")]);
+	f.settle(new Exception("Driver declined the replacement model"));
+
+	auto refused = f.published();
+	assert(refused.status == LiveModelStatus.refused);
+	assert(refused.revert.get == TaskOverrides(model_class: nullable("running"), effort: nullable("low")));
+	f.save("revert", refused.revert.get);
+	assert(f.session.requests.length == 1);
+	f.assertSynced();
+}
+
+@("Reload changes Revert candidates even while its refused desired pair stays unchanged")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.reloadAliases(["original": pair("running", "low"), "next": pair("running", "high")]);
+	f.start(selection("original"));
+	f.save("next", selection("next"));
+	f.settle(new Exception("Driver denied high effort"));
+	assert(f.published().revert.get == selection("original"));
+
+	f.reloadAliases(["original": pair("different", "low"), "next": pair("running", "high")]);
+	assert(f.session.requests.length == 1);
+	assert(f.published().revert.get == TaskOverrides(model_class: nullable("next"), effort: nullable("low")));
+}
+
+@("Copilot saves a live model selection and reports that it applies on restart")
+unittest
+{
+	auto f = new LiveSettingsFixture("copilot");
+	scope (exit) f.close();
+	f.app.runtimeState.testConfig.agents["copilot"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
+	f.app.runtimeState.testAgentsByName["copilot"] = new CopilotAgent;
+	f.reloadAliases(["large": pair("first")]);
+	f.start(selection("large"));
+	f.reloadAliases(["large": pair("second")]);
+	auto refused = f.published();
+	assert(refused.status == LiveModelStatus.refused && refused.reason.canFind("apply when the task restarts"));
+	assert(refused.model == "first" && f.session.requests.length == 0);
+
+	f.save("third", selection("third"));
+	assert(f.published() == refused);
+	assert(f.session.requests.length == 0);
+
+	auto request = WsMessage(type: WsRequestType.set_task_overrides, tid: f.tid, correlation_id: "effort",
+		overrides: TaskOverrides(model_class: nullable("third"), effort: nullable("high")));
+	f.app.handleWsMessage(f.base.socket.client, toJson(request));
+	assertTaskWriteResult(writeResult(f.base.socket, "effort"), request,
+		"The configured agent does not support effort");
+	assert(f.task.overrides == selection("third") && f.session.requests.length == 0);
+}
+
+private void checkCopilotRevertDuringSubmission(bool startup)
+{
+	auto f = new LiveSettingsFixture("copilot");
+	scope (exit) f.close();
+	f.app.runtimeState.testConfig.agents["copilot"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
+	f.app.runtimeState.testAgentsByName["copilot"] = new CopilotAgent;
+	enum next = "second";
+	auto aliases = ["large": pair(next)];
+	auto original = selection("large");
+	auto running = selection("first");
+	f.reloadAliases(["large": pair("first")]);
+	f.start(original);
+	f.task.firstSubmissionAccepted = !startup;
+	f.session.starting = startup;
+	f.session.setEligible(!startup);
+	if (!startup)
+	{
+		f.reloadAliases(aliases);
+		assert(f.offeredRevert() == running);
+	}
+
+	enum item = "00000000-0000-4000-8000-000000000022";
+	f.app.handleWsMessage(f.base.socket.client, toJson(testSealDraft(f.app, f.tid, "prompt", item)));
+	drainNextTicks();
+	if (startup)
+		assert(f.session.sendCalls == 0 && f.task.outbox.length == 1 && !f.task.firstSubmissionAccepted);
+	else
+		assert(f.session.sendCalls == 1 && f.task.sending.get.id == item);
+
+	f.reloadAliases(aliases);
+	auto refused = f.published();
+	assert(refused.status == LiveModelStatus.refused && refused.revert == nullable(running),
+		"Reload must offer the running pair even while model writes are locked");
+	auto write = WsMessage(type: WsRequestType.set_task_overrides, tid: f.tid,
+		correlation_id: "locked-revert", overrides: running);
+	f.app.handleWsMessage(f.base.socket.client, toJson(write));
+	assertTaskWriteResult(writeResult(f.base.socket, write.correlation_id), write,
+		startup ? "The task is starting" : betweenTurnsRejection);
+	assert(f.task.overrides == original);
+
+	if (startup)
+	{
+		f.session.starting = false;
+		f.session.setEligible(true);
+		drainNextTicks();
+		assert(f.session.sendCalls == 1 && f.task.sending.get.id == item);
+	}
+	f.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(f.task.firstSubmissionAccepted && f.task.sending.isNull);
+	f.save("unlocked-revert", f.offeredRevert());
+	assert(f.session.requests.length == 0);
+	f.assertSynced();
+}
+
+@("Copilot reload keeps Revert while a prompt submission is in flight")
+unittest
+{
+	checkCopilotRevertDuringSubmission(false);
+}
+
+@("Copilot reload offers Revert while the first prompt waits for startup")
+unittest
+{
+	checkCopilotRevertDuringSubmission(true);
+}
+
+@("Antigravity Revert explicitly clears a newly inherited effort")
+unittest
+{
+	import cydo.agent.drivers.agy : AgyAgent;
+
+	auto f = new LiveSettingsFixture("agy");
+	scope (exit) f.close();
+	f.app.runtimeState.testConfig.agents["agy"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.agy, true));
+	f.app.runtimeState.testAgentsByName["agy"] = new AgyAgent;
+	enum model = "gemini-3.1-pro";
+	f.reloadAliases(["large": pair(model)]);
+	f.start(selection("large"));
+	f.reloadAliases(["large": pair(model, "xhigh"), model: pair(model, "xhigh")]);
+	assert(f.session.requests == [ModelChange(effort: nullable("xhigh"))]);
+	f.settle(new Exception("Thinking level xhigh is not offered"));
+
+	auto revert = f.offeredRevert();
+	assert(revert == TaskOverrides(model_class: nullable("large"), effort: nullable("")));
+	f.save("revert-default-effort", revert);
+	assert(f.session.requests.length == 1);
+	f.assertSynced();
+}
+
+@("Copilot's offered Revert restores the running model and preserves restart-only settings")
+unittest
+{
+	auto f = new LiveSettingsFixture("copilot");
+	scope (exit) f.close();
+	f.app.runtimeState.testConfig.agents["copilot"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
+	f.app.runtimeState.testAgentsByName["copilot"] = new CopilotAgent;
+	// The native binding can represent default effort as a non-null empty string.
+	f.reloadAliases(["large": pair("first", "")]);
+	f.start(TaskOverrides(model_class: nullable("large"), unsandboxed_command_execution: nullable("no")));
+	f.reloadAliases(["large": pair("second")]);
+
+	f.save("revert", f.offeredRevert());
+	assert(f.task.overrides == TaskOverrides(model_class: nullable("first"),
+		unsandboxed_command_execution: nullable("no")));
+	assert(f.session.requests.length == 0);
+	f.assertSynced();
+}
+
+@("Claude can save Revert when the running alias gains invalid effort")
+unittest
+{
+	auto f = new LiveSettingsFixture("claude");
+	scope (exit) f.close();
+	f.reloadAliases(["large": pair("sonnet")]);
+	f.start(selection("large"));
+	f.reloadAliases(["large": pair("sonnet", "invalid-effort-probe")]);
+
+	assert(f.published().reason.canFind("Invalid effort"));
+	f.save("revert", f.offeredRevert());
+	assert(f.session.requests.length == 0);
+	f.assertSynced();
+	assert(f.published().model == "sonnet" && f.published().effort == "");
+}
+
+@("Revert restores a removed Pi or OpenCode alias running on default effort")
+unittest
+{
+	import cydo.agent.drivers.opencode : OpencodeAgent;
+	import cydo.agent.drivers.pi : PiAgent;
+
+	foreach (driver; [AgentDriver.pi, AgentDriver.opencode])
+	{
+		auto name = driver == AgentDriver.pi ? "pi" : "opencode";
+		auto f = new LiveSettingsFixture(name);
+		scope (exit) f.close();
+		f.app.runtimeState.testConfig.agents[name] = AgentConfig(driver: SetInfo!AgentDriver(driver, true));
+		f.app.runtimeState.testAgentsByName[name] = driver == AgentDriver.pi ? cast(Agent) new PiAgent : new OpencodeAgent;
+		f.reloadAliases(["large": pair("anthropic/sonnet")]);
+		f.start(selection("large"));
+		f.reloadAliases(null);
+		f.settle(new Exception("Driver declined the model reset"));
+
+		f.save("revert", f.offeredRevert());
+		assert(f.session.requests.length == 1, name);
+		f.assertSynced();
+		assert(f.published().model == "anthropic/sonnet" && f.published().effort == "", name);
+	}
+}
+
+@("Task updates serialize both live defaults as empty strings")
+unittest
+{
+	import std.json : JSONType, parseJSON;
+
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.start();
+	f.app.taskList.catalogChanged(f.tid);
+	f.app.taskList.publisher.flush();
+	auto live = parseJSON(f.base.socket.sent[$ - 1])["task"]["live_model"];
+	foreach (field; ["model", "effort"])
+	{
+		assert(live[field].type == JSONType.string, field ~ ": " ~ live[field].toString());
+		assert(live[field].str == "");
+	}
+}
+
+@("Each live model write publishes a truthful task update")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.start(selection("running"));
+	auto offset = f.base.socket.sent.length;
+	f.session.onSetModel = () {
+		auto frames = f.base.socket.sent[offset .. $];
+		assert(frames.length == 2);
+		auto applying = jsonParse!TestCatalogPublication(frames[0]);
+		assert(applying.task.overrides == selection("replacement"));
+		assert(applying.task.live_model.get.status == LiveModelStatus.applying);
+		assert(jsonParse!TaskWriteResultMessage(frames[1]).correlation_id == "next");
+	};
+	f.save("next", selection("replacement"));
+	drainNextTicks();
+	auto updates = f.liveUpdatesSince(offset);
+	assert(updates.length == 1, "Expected one task_updated for the write");
+	assert(updates[0].status == LiveModelStatus.applying && updates[0].model == "running");
+	f.settle();
+	f.assertSynced();
+}
+
+@("Each alias reload publishes a truthful task update")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.reloadAliases(["large": pair("running", "low")]);
+	f.start(selection("large"));
+
+	f.app.runtimeState.registeredAgent("test").setModelAliases(["large": pair("replacement", "high")]);
+	auto offset = f.base.socket.sent.length;
+	// Config reload can already have a task snapshot queued by another config change.
+	f.app.liveModelSync.reconcileAll();
+	f.app.taskList.publisher.flush();
+	drainNextTicks();
+	auto updates = f.liveUpdatesSince(offset);
+	assert(updates.length == 1, "Expected one task_updated for the reload");
+	assert(updates[0].status == LiveModelStatus.applying && updates[0].model == "running" && updates[0].effort == "low");
+	f.settle();
+	f.assertSynced();
+}
+
+@("Live model reload waits for all project snapshots despite a notice flush")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	auto app = f.app;
+	auto global = buildPath(f.scratch.path, "task-types.yaml");
+	enum prefix = "task_types:\n  worker:\n    model_class: ";
+	write(global, prefix ~ "large\n");
+	string[] installed;
+	bool reloading;
+	size_t[] noticeOffsets;
+	GatedModelChangeSession otherSession;
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
+		global, (string name) => [name], (string project, string error, bool kept) {
+			if (!reloading)
+				return;
+			assert(error is null);
+			assert(f.session.requests.length == 0 && otherSession.requests.length == 0);
+			app.notices.reportProjectTaskTypeLoad(project, "Project reload notice fixture", true);
+			noticeOffsets ~= f.base.socket.sent.length;
+		}, null, (string project) {
+			if (reloading && project.length)
+				installed ~= project;
+		});
+	auto other = buildPath(f.scratch.path, "other");
+	foreach (path; [f.task.projectPath, other])
+	{
+		mkdirRecurse(buildPath(path, ".cydo"));
+		app.taskTypeCatalog.getTaskTypesForProject(path);
+	}
+	int otherTid = f.tid + 1;
+	app.tasks[otherTid] = TaskData(otherTid, "local", other);
+	app.tasks[otherTid].taskType = "worker";
+	app.tasks[otherTid].agentName = "test";
+	app.tasks[otherTid].status = TaskStatus.active;
+	f.task.taskType = "worker";
+	auto agent = app.runtimeState.registeredAgent("test");
+	agent.setModelAliases(["large": pair("original")]);
+	f.start();
+	otherSession = f.launch(otherTid);
+	app.taskList.publisher.flush();
+
+	// Both old snapshots would now resolve to the intermediate alias. Each
+	// project replaces it, so neither session should receive that selection.
+	agent.setModelAliases(["large": pair("intermediate")]);
+	write(buildPath(f.task.projectPath, ".cydo", "task-types.yaml"), prefix ~ "final-model\n");
+	write(buildPath(other, ".cydo", "task-types.yaml"), prefix ~ "original\n");
+	auto offset = f.base.socket.sent.length;
+	reloading = true;
+	app.onUserTaskTypesChanged();
+	assert(installed.length == 2);
+	assert(noticeOffsets.length == 2 && offset < noticeOffsets[0] && noticeOffsets[0] < noticeOffsets[1]);
+	foreach (noticeOffset; noticeOffsets)
+		assert(jsonParse!TestPublicationProbe(f.base.socket.sent[noticeOffset - 1]).type == "notices_list");
+	foreach (frame; f.base.socket.sent[offset .. noticeOffsets[$ - 1]])
+		if (jsonParse!TestPublicationProbe(frame).isCatalogUpdate)
+		{
+			auto live = jsonParse!TestCatalogPublication(frame).task.live_model;
+			assert(live.isNull || live.get.status != LiveModelStatus.applying);
+		}
+	assert(otherSession.requests.length == 0);
+	assert(f.session.requests == [ModelChange(model: nullable("final-model"))]);
+	f.settle();
+	f.assertSynced();
+}
+
+@("A second alias reload coalesces an identical waiting or applying row")
+unittest
+{
+	foreach (eligible; [false, true])
+	{
+		auto f = new LiveSettingsFixture;
+		scope (exit) f.close();
+		f.reloadAliases(["large": pair("running", "low")]);
+		f.start(selection("large"));
+		f.session.setEligible(eligible);
+		f.reloadAliases(["large": pair("first", "medium")]);
+		auto expected = eligible ? LiveModelStatus.applying : LiveModelStatus.waiting;
+		assert(f.published().status == expected);
+
+		auto offset = f.base.socket.sent.length;
+		f.reloadAliases(["large": pair("latest", "high")]);
+		drainNextTicks();
+		auto updates = f.liveUpdatesSince(offset);
+		assert(updates.length == 0, "The same phase and running pair produce no catalog delta");
+
+		if (eligible)
+			f.settle();
+		else
+		{
+			f.session.setEligible(true);
+			drainNextTicks();
+		}
+		assert(f.session.requests[$ - 1] == ModelChange(nullable("latest"), nullable("high")));
+		f.settle();
+		f.assertSynced();
+	}
+}
+
+@("A refusal received while applying cannot refuse a newer saved model")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	auto fable = pair("claude-fable-5-2", "high");
+	auto opus = pair("claude-opus-4-8", "high");
+	auto sonnet = pair("claude-sonnet-5-5", "high");
+	f.reloadAliases(["large": opus]);
+	f.task.overrides = selection("large");
+	f.app.persistence.setOverrides(f.tid, toJson(f.task.overrides));
+	f.setupRunner(&f.app.taskList.catalogChanged);
+	auto session = new ReportingModelSession;
+	f.session = session;
+	f.runner.mapTestSession(f.tid, session, f.app.taskAgent(f.task).require(),
+		appliedOverrides: f.task.overrides);
+	session.reportModel(opus, NativeModelRefusal.init);
+	drainNextTicks();
+
+	f.reloadAliases(["large": fable]);
+	assert(f.published().status == LiveModelStatus.applying);
+	f.reloadAliases(["large": sonnet]);
+	session.reportModel(opus, NativeModelRefusal(fable, "Model refused; switched to Opus 4.8"));
+	assert(f.published().status == LiveModelStatus.applying);
+	session.gate.fulfill(opus);
+	drainNextTicks();
+
+	assert(session.requests == [ModelChange(nullable(fable.model), nullable("high")),
+		ModelChange(nullable(sonnet.model), nullable("high"))]);
+	assert(f.published().status == LiveModelStatus.applying);
+	f.settle();
+	f.assertSynced();
+}
+
+@("A successful native mapping settles the saved pair after one apply")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.reloadAliases(["large": pair("initial", "low")]);
+	f.start(selection("large"));
+	auto aliases = ["large": pair("requested", "high")];
+	f.reloadAliases(aliases);
+	assert(f.session.requests == [ModelChange(nullable("requested"), nullable("high"))]);
+	f.session.gate.fulfill(pair("resolved", "medium"));
+	drainNextTicks();
+
+	auto settled = f.published();
+	assert(settled.status == LiveModelStatus.synced);
+	assert(settled.model == "resolved" && settled.effort == "medium");
+	f.reloadAliases(aliases);
+	drainNextTicks();
+	assert(f.session.requests.length == 1);
+	assert(f.published() == settled);
+}
+
+@("Model eligibility rises during apply leave success and refusal unchanged")
+unittest
+{
+	foreach (refused; [false, true])
+	{
+		auto f = new LiveSettingsFixture;
+		scope (exit) f.close();
+		f.start(selection("running"));
+		f.save("next", selection("replacement"));
+		f.session.setEligible(false);
+		f.session.setEligible(true);
+		drainNextTicks();
+		assert(f.session.requests.length == 1);
+		f.settle(refused ? new Exception("Driver declined replacement") : null);
+		assert(f.session.requests.length == 1);
+		assert(f.published().status == (refused ? LiveModelStatus.refused : LiveModelStatus.synced));
+	}
+}
+
+@("A dirty apply waits for eligibility before applying the latest reload")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.reloadAliases(["large": pair("running")]);
+	f.start(selection("large"));
+	f.reloadAliases(["large": pair("first")]);
+	f.session.setEligible(false);
+	f.reloadAliases(["large": pair("latest")]);
+	f.settle();
+	assert(f.published().status == LiveModelStatus.waiting);
+	assert(f.session.requests == [ModelChange(model: nullable("first"))]);
+
+	f.session.setEligible(true);
+	drainNextTicks();
+	assert(f.session.requests == [ModelChange(model: nullable("first")), ModelChange(model: nullable("latest"))]);
+	f.settle();
+	f.assertSynced();
+}
+
+@("A scheduled retry rechecks eligibility when its tick runs")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.reloadAliases(["large": pair("running")]);
+	f.start(selection("large"));
+	f.session.setEligible(false);
+	f.reloadAliases(["large": pair("replacement")]);
+
+	f.session.setEligible(true);
+	assert(f.runner.liveModelHoldsOutbox(f.tid));
+	f.session.setEligible(false);
+	drainNextTicks();
+	assert(f.session.requests.length == 0);
+	assert(f.runner.liveModelView(f.tid).get.status == LiveModelStatus.waiting);
+	assert(!f.runner.liveModelHoldsOutbox(f.tid));
+
+	f.session.setEligible(true);
+	drainNextTicks();
+	assert(f.session.requests == [ModelChange(model: nullable("replacement"))]);
+	f.settle();
+	f.assertSynced();
+}
+
+private void checkCoalescedPublications(Exception intermediateFailure)
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.reloadAliases(["large": pair("second", "low")]);
+	f.start(TaskOverrides(model_class: nullable("first"), effort: nullable("low")));
+	f.save("intermediate", TaskOverrides(model_class: nullable("intermediate"), effort: nullable("medium")));
+	f.save("saved", selection("large"));
+	f.reloadAliases(["large": pair("latest", "high")]);
+	assert(f.session.requests == [ModelChange(nullable("intermediate"), nullable("medium"))]);
+	auto offset = f.base.socket.sent.length;
+	f.settle(intermediateFailure);
+	assert(f.session.requests.length == 2);
+	assert(f.session.requests[1] == ModelChange(nullable("latest"), nullable("high")));
+	auto updates = f.liveUpdatesSince(offset);
+	assert(updates.length == (intermediateFailure is null ? 1 : 0),
+		"Settlement publishes only a change to the running pair");
+	foreach (live; updates)
+	{
+		assert(live.status == LiveModelStatus.applying,
+			"Published a settled status while the latest switch was still gated");
+		assert(live.model == (intermediateFailure is null ? "intermediate" : "first"));
+		assert(live.effort == (intermediateFailure is null ? "medium" : "low"));
+	}
+	f.settle();
+	f.assertSynced();
+}
+
+@("A coalesced successful apply does not publish the superseded pair as synced")
+unittest
+{
+	checkCoalescedPublications(null);
+}
+
+@("A coalesced failed apply does not publish a refusal for the superseded pair")
+unittest
+{
+	checkCoalescedPublications(new Exception("Driver declined the intermediate model"));
+}
+
+@("A discarded binding's late settlement does not overwrite its replacement")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.start(selection("first"));
+	f.save("pending", selection("second"));
+	auto old = f.session;
+	assert(f.published().status == LiveModelStatus.applying);
+	f.runner.unmapTestSession(f.tid);
+	f.app.taskList.catalogChanged(f.tid);
+	f.app.taskList.publisher.flush();
+	auto stopped = jsonParse!TestCatalogPublication(f.base.socket.sent[$ - 1]).task;
+	assert(!stopped.alive && stopped.live_model.isNull);
+	f.save("stopped", selection("third"));
+	f.session = f.launch(f.tid);
+	f.app.taskList.catalogChanged(f.tid);
+	f.app.taskList.publisher.flush();
+	f.assertSynced();
+	auto frames = f.base.socket.sent.length;
+	old.gate.fulfill(pair("second", null));
+	drainNextTicks();
+	assert(f.base.socket.sent.length == frames);
+	assert(f.runner.liveModelView(f.tid).get.model == "third");
+	assert(f.session.requests.length == 0);
+}
+
+@("An unresolved desired model and a valid default produce different live outcomes")
+unittest
+{
+	import cydo.agent.drivers.opencode : OpencodeAgent;
+
+	auto f = new LiveSettingsFixture("opencode");
+	scope (exit) f.close();
+	f.app.runtimeState.testConfig.agents["opencode"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.opencode, true));
+	f.app.runtimeState.testAgentsByName["opencode"] = new OpencodeAgent;
+	f.reloadAliases(["large": pair("provider/running", "low")]);
+	f.start(selection("large"));
+	f.reloadAliases(["large": pair("invalid-model")]);
+	auto refused = f.published();
+	assert(refused.status == LiveModelStatus.refused && refused.reason.canFind("invalid-model"));
+	assert(f.session.requests.length == 0);
+
+	f.reloadAliases(null);
+	assert(f.session.requests.length == 1);
+	assert(!f.session.requests[0].model.isNull && f.session.requests[0].model.get.length == 0);
+	assert(!f.session.requests[0].effort.isNull && f.session.requests[0].effort.get.length == 0);
+	enum reason = "Model can't be cleared on a running task. Start a new task to use the default model.";
+	f.settle(new Exception(reason));
+	auto clear = f.published();
+	assert(clear.status == LiveModelStatus.refused && clear.reason == reason);
+}
+
+@("A live OpenCode task with a missing task type can select the native default")
+unittest
+{
+	import cydo.agent.drivers.opencode : OpencodeAgent;
+
+	auto f = new LiveSettingsFixture("opencode");
+	scope (exit) f.close();
+	auto agent = new OpencodeAgent;
+	agent.setModelAliases(["large": pair("provider/configured", "low"),
+		"running": pair("provider/running", "high")]);
+	f.app.runtimeState.testConfig.agents["opencode"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.opencode, true));
+	f.app.runtimeState.testAgentsByName["opencode"] = agent;
+	f.task.taskType = "removed-task-type";
+	f.start(selection("running"));
+
+	f.base.socket.sent = null;
+	f.app.handleWsMessage(f.base.socket.client,
+		toJson(WsMessage(type: WsRequestType.request_task_settings, tid: f.tid)));
+	assert(f.base.socket.sent.length == 1);
+	auto settings = jsonParse!TaskSettingsMessage(f.base.socket.sent[0]);
+	assert(settings.type == "task_settings" && settings.task_type == "removed-task-type");
+	assert(settings.defaults.error is null, settings.defaults.error);
+	assert(settings.defaults.model_class == "", settings.defaults.model_class);
+	assert(settings.defaults.model == "", settings.defaults.model);
+	assert(settings.defaults.effort == "", settings.defaults.effort);
+
+	f.save("native-default", TaskOverrides.init);
+	assert(f.session.requests == [ModelChange(Nullable!string(""), Nullable!string(""))]);
+}
+
+@("A model reload reconciles sessions in task order and isolates errors")
+unittest
+{
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	auto app = f.app;
+	app.runtimeState.testConfig.agents["copilot"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
+	app.runtimeState.testAgentsByName["copilot"] = new CopilotAgent;
+
+	int addTask(string agent)
+	{
+		auto id = app.persistence.createTask();
+		app.tasks[id] = TaskData(id, f.task.workspace, f.task.projectPath);
+		auto task = id in app.tasks;
+		task.status = TaskStatus.active;
+		task.firstSubmissionAccepted = true;
+		task.taskType = f.task.taskType;
+		task.agentName = agent;
+		task.overrides = selection("configured");
+		app.persistence.setOverrides(id, toJson(task.overrides));
+		task.history.reset(Watermark.none());
+		return id;
+	}
+
+	auto claude = addTask("claude");
+	auto copilot = addTask("copilot");
+	foreach (name; ["test", "claude", "copilot"])
+		app.runtimeState.registeredAgent(name).setModelAliases(["configured": pair("first")]);
+	f.task.overrides = selection("configured");
+	app.persistence.setOverrides(f.tid, toJson(f.task.overrides));
+	f.setupRunner();
+	auto copilotSession = f.launch(copilot);
+	auto claudeSession = f.launch(claude);
+	f.session = f.launch(f.tid);
+	int[] calls;
+	f.session.onSetModel = () { calls ~= f.tid; };
+	claudeSession.onSetModel = () { calls ~= claude; };
+	copilotSession.onSetModel = () { calls ~= copilot; };
+
+	foreach (name; ["test", "claude", "copilot"])
+		app.runtimeState.registeredAgent(name).setModelAliases(["configured": pair("second")]);
+	app.liveModelSync.reconcileAll();
+	app.taskList.publisher.flush();
+	assert(calls == [f.tid, claude]);
+	assert(copilotSession.requests.length == 0);
+	assert(f.runner.liveModelView(copilot).get.status == LiveModelStatus.refused);
+	claudeSession.gate.reject(new Exception("Claude declined"));
+	f.settle();
+	f.assertSynced();
+	assert(f.runner.liveModelView(claude).get.reason == "Claude declined");
+
+	app.runtimeState.registeredAgent("claude").setModelAliases(["configured": pair("second", "invalid-effort-probe")]);
+	app.runtimeState.registeredAgent("test").setModelAliases(["configured": pair("third")]);
+	app.liveModelSync.reconcileAll();
+	app.taskList.publisher.flush();
+	assert(calls == [f.tid, claude, f.tid]);
+	assert(claudeSession.requests.length == 1);
+	assert(f.runner.liveModelView(claude).get.reason.canFind("Invalid effort"));
+	assert(f.session.requests.length == 2);
+	f.settle();
+	f.assertSynced();
+}
+
+@("Reconciliation resolves aliases from the new configured agent after a sandbox change")
+unittest
+{
+	import cydo.runtime.config : configPath;
+
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	auto app = f.app;
+	auto original = app.runtimeState.registeredAgent("test");
+	original.setModelAliases(["configured": pair("first")]);
+	f.start(selection("configured"));
+	mkdirRecurse(app.configDir);
+	write(configPath(app.configDir),
+		"workspaces:\n  local: {root: '" ~ f.scratch.path ~ "'}\n"
+		~ "default_agent: test\nagents:\n  test:\n    driver: codex\n"
+		~ "    model_aliases: {configured: {model: second}}\n"
+		~ "    sandbox: {env: {CYDO_MODEL_TEST_SETTING: changed}}\n");
+	app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost.init);
+
+	auto reload = app.runtimeState.testReload();
+	assert(reload.rejection is null, reload.rejection);
+	app.liveModelSync.reconcileAll();
+	app.taskList.publisher.flush();
+	assert(app.runtimeState.registeredAgent("test") !is original);
+	assert(original.resolveModelSpec("configured").model == "first");
+	assert(f.session.requests == [ModelChange(model: nullable("second"))]);
+	f.settle();
+	f.assertSynced();
+}
+
+@("Reloading an agent with a different driver leaves the current session on its running pair")
+unittest
+{
+	import cydo.runtime.config : configPath;
+
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	f.reloadAliases(["configured": pair("codex-model", "low")]);
+	f.start(selection("configured"));
+	auto app = f.app;
+	mkdirRecurse(app.configDir);
+	write(configPath(app.configDir),
+		"workspaces:\n  local: {root: '" ~ f.scratch.path ~ "'}\n"
+		~ "default_agent: test\nagents:\n  test:\n    driver: claude\n"
+		~ "    model_aliases: {configured: {model: sonnet, effort: high}}\n");
+	app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost.init);
+
+	auto offset = f.base.socket.sent.length;
+	auto reload = app.runtimeState.testReload();
+	assert(reload.rejection is null, reload.rejection);
+	app.liveModelSync.reconcileAll();
+	app.taskList.publisher.flush();
+	drainNextTicks();
+
+	assert(app.runtimeState.registeredAgent("test").driver == AgentDriver.claude);
+	assert(f.session.requests.length == 0);
+	auto updates = f.liveUpdatesSince(offset);
+	assert(updates.length == 1, toJson(updates));
+	assert(updates[0].status != LiveModelStatus.applying);
+	assert(updates[0].model == "codex-model" && updates[0].effort == "low");
+}
+
+@("A keep-context relaunch uses the destination type's model and the saved effort")
+unittest
+{
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	final class RelaunchAgent : CodexAgent
+	{
+		string resumed;
+		SessionConfig launched;
+
+		override string executableName(string[string] env) { return "/bin/sh"; }
+		override AgentSession createSession(int tid, string resumeId, ProcessLaunch launch,
+			SessionConfig config = SessionConfig.init)
+		{
+			resumed = resumeId;
+			launched = config;
+			return new GatedModelChangeSession;
+		}
+	}
+
+	auto f = new LiveSettingsFixture;
+	scope (exit) f.close();
+	auto root = f.scratch.path;
+	auto env = ScopedEnv(["HOME": root, "SHELL": "/bin/sh"]);
+	auto app = f.app;
+	auto definitions = buildPath(root, "task-types.yaml");
+	auto prompts = buildPath(app.configDir, "defs", "prompts");
+	mkdirRecurse(prompts);
+	write(buildPath(prompts, "next.md"), "Resume the assignment.\n");
+	write(definitions, "task_types:\n  original:\n    model_class: source-model\n"
+		~ "    continuations:\n      next: {task_type: successor, keep_context: true, prompt_template: prompts/next.md}\n"
+		~ "  successor: {model_class: destination-model}\n");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
+		definitions, (string name) => [name]);
+	app.taskTypeCatalog.reloadGlobal();
+	app.runtimeState.testConfig.workspaces[0].sandbox = SandboxConfig(
+		isolate_filesystem: SetInfo!bool(false), isolate_processes: SetInfo!bool(false),
+		isolate_environment: SetInfo!bool(false));
+	auto agent = new RelaunchAgent;
+	app.runtimeState.testAgentsByName["test"] = agent;
+	auto task = f.task;
+	task.taskType = "original";
+	task.overrides = TaskOverrides(effort: nullable("high"));
+	app.persistence.setOverrides(f.tid, toJson(task.overrides));
+	task.agentSessionId = "01a1feae-9e4c-7d83-a43c-dbd595e0221d";
+
+	auto host = TaskSessionRunnerHost(
+		getTask: (int id) => id in app.tasks,
+		taskTypeCatalog: app.taskTypeCatalog,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		runtimeBase: RuntimeDirBase(root, "cydo"),
+		taskDir: (const TaskData* td) => buildPath(root, "task"),
+		effectiveCwd: (const TaskData*) => root,
+		mcpSocketPath: () => "",
+		resolveSharedTmpPath: (int) => buildPath(root, "shared-tmp"),
+		reportMcpToolDescriptionLimit: (string project, string type, ToolDescriptionViolation[] violations) {},
+	);
+	configureControllableSessionHost(host, agent);
+	auto runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	assert(runner.launchModelSpec(task) == pair("source-model", "high"));
+
+	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int id) => id in app.tasks,
+		taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
+		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
+		promptSearchPath: &app.taskTypeCatalog.promptSearchPath,
+		persistTaskType: &app.persistence.setTaskType,
+		persistTaskOverrides: (int id, TaskOverrides overrides) => app.persistence.setOverrides(id, toJson(overrides)),
+		taskDir: (int, string workspace, string project) => root,
+		taskSystemPromptForMessage: (const TaskData*, const(TaskTypeDef)*, Nullable!string) => "",
+		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
+			string[string] vars, string bodyVar, int id) => CydoMeta.init,
+		emitTaskReload: (int id, TaskReloadReason reason) {},
+		transitionTaskFrom: &app.transitionTask,
+		persistResultText: &app.persistence.setResultText,
+		appendTaskDiagnostic: (int id, string subject, string message) { assert(false, subject ~ " — " ~ message); },
+		systemKeyword: () => "SYSTEM",
+		readPromptFile: (string path, string project, string[string] vars) => "correction",
+		correctAbortedToolCall: &app.correctAbortedToolCall,
+		wakeSession: (int id, TaskWakeWrite send) {
+			assert(runner.sessionForTask(id) is null);
+			runner.spawnTaskSession(id);
+			return send(runner.sessionForTask(id));
+		},
+		sendTaskMessage: (int id, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
+			const(ContentBlock)[] broadcastContent, const(CydoMeta)[] meta, string nonce,
+			void delegate(TaskData*) commit) =>
+			app.sendTaskMessage(id, target, claim, content, broadcastContent, meta, nonce, acceptedSubmissionMutation: commit),
+	));
+	auto switchMode = backend.handleSwitchMode(f.tid.to!string, "next");
+	assert(!switchMode.isError, switchMode.text);
+	backend.spawnContinuation(f.tid);
+	drainNextTicks();
+	assert(task.taskType == "successor");
+	assert(app.persistence.loadTasks()[0].taskType == "successor");
+	assert(agent.resumed == task.agentSessionId);
+	assert(agent.launched.model == "destination-model" && agent.launched.effort == "high");
+	auto live = runner.liveModelView(f.tid).get;
+	assert(live.status == LiveModelStatus.synced && live.model == agent.launched.model && live.effort == agent.launched.effort);
+	auto session = cast(GatedModelChangeSession) runner.sessionForTask(f.tid);
+	assert(session.requests.length == 0);
+	assert(session.sendCalls == 1 && session.corrections == ["correction"]);
+	session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
 }
 
 private GatedSubmissionFixture statusFileSettingsFixture(string root, string agentName)

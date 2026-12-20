@@ -1,3 +1,4 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -443,7 +444,9 @@ harnessTest(
         (frame) =>
           "type" in frame && frame.type === "task_details" && frame.tid === tid,
       );
-      assert.ok(details && "type" in details && details.type === "task_details");
+      assert.ok(
+        details && "type" in details && details.type === "task_details",
+      );
       assert.equal(snapshot.agent_name, agentName);
       assert.equal(snapshot.alive, true);
       assert.equal(snapshot.usage_model, usageModel);
@@ -488,12 +491,17 @@ harnessTest(
         client.frames.find(
           (frame) =>
             "type" in frame &&
-            (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
+            (frame.type === "task_updated" ||
+              frame.type === "task_catalog_updated") &&
             frame.task.tid === tid &&
             frame.task.usage_model === initialModel,
         ),
     );
-    assert.ok("type" in before && (before.type === "task_updated" || before.type === "task_catalog_updated"));
+    assert.ok(
+      "type" in before &&
+        (before.type === "task_updated" ||
+          before.type === "task_catalog_updated"),
+    );
     assert.equal(before.task.alive ?? false, false);
     assert.equal(before.task.browse_only ?? false, false);
     const since = client.frames.length;
@@ -523,14 +531,22 @@ harnessTest(
           .find(
             (frame) =>
               "type" in frame &&
-              (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
+              (frame.type === "task_updated" ||
+                frame.type === "task_catalog_updated") &&
               frame.task.tid === tid &&
               frame.task.usage_model === updatedModel,
           ),
     );
-    assert.ok("type" in after && (after.type === "task_updated" || after.type === "task_catalog_updated"));
+    assert.ok(
+      "type" in after &&
+        (after.type === "task_updated" ||
+          after.type === "task_catalog_updated"),
+    );
     assert.equal(after.task.alive ?? false, false);
-    assert.equal(after.task.browse_only ?? false, before.task.browse_only ?? false);
+    assert.equal(
+      after.task.browse_only ?? false,
+      before.task.browse_only ?? false,
+    );
     assert.equal(after.task.resumable ?? false, before.task.resumable ?? false);
     assert.equal(client.tasks.get(tid)?.usageModel, updatedModel);
   },
@@ -587,7 +603,8 @@ harnessTest(
           .find(
             (frame) =>
               "type" in frame &&
-              (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
+              (frame.type === "task_updated" ||
+                frame.type === "task_catalog_updated") &&
               frame.task.tid === tid &&
               !frame.task.alive &&
               frame.task.usage_model === model,
@@ -659,7 +676,8 @@ ${readFileSync(path, "utf8")}`,
       client.frames.find(
         (frame) =>
           "type" in frame &&
-          frame.type === "task_updated" &&
+          (frame.type === "task_updated" ||
+            frame.type === "task_catalog_updated") &&
           frame.task.tid === tid,
       ),
     );
@@ -683,7 +701,11 @@ ${readFileSync(path, "utf8")}`,
         if (!("type" in frame)) return [];
         if (frame.type === "tasks_list" || frame.type === "tasks_resume")
           return frame.tasks;
-        if ((frame.type === "task_updated" || frame.type === "task_catalog_updated")) return [frame.task];
+        if (
+          frame.type === "task_updated" ||
+          frame.type === "task_catalog_updated"
+        )
+          return [frame.task];
         return [];
       })
       .filter((entry) => entry.tid === tid);
@@ -762,6 +784,8 @@ harnessTest(
     const tid = await client.createTask(agentType, "hello", "blank");
     await waitForSuccessfulTurn(client, tid);
 
+    const running = client.tasks.get(tid)?.liveModel;
+    assert.equal(running?.status, "synced");
     const overloadTurn = client.frames.length;
     client.sendMessage(tid, "usage-model-overload-probe");
     await waitForSuccessfulTurn(client, tid, overloadTurn);
@@ -779,27 +803,30 @@ harnessTest(
           frame.event.subject === "Model switched",
       ),
     );
+    for (const frame of client.frames.slice(overloadTurn)) {
+      if (
+        "type" in frame &&
+        (frame.type === "task_updated" ||
+          frame.type === "task_catalog_updated") &&
+        frame.task.tid === tid
+      )
+        assert.deepEqual(frame.task.live_model, running);
+    }
     assert.equal(client.tasks.get(tid)?.usageModel, "sonnet");
 
-    const metadataIndex = client.frames.findIndex(
-      (frame) =>
-        "event" in frame &&
-        frame.tid === tid &&
-        frame.event.type === "session/metadata" &&
-        frame.event.model === "claude-sonnet-5-5",
-    );
-    assert.notEqual(metadataIndex, -1, "Expected Sonnet metadata");
+    assert.equal(client.tasks.get(tid)?.model, "claude-opus-5-5");
     assert.ok(
       client.frames
-        .slice(metadataIndex + 1)
+        .slice(overloadTurn)
         .some(
           (frame) =>
             "type" in frame &&
-            (frame.type === "task_updated" || frame.type === "task_catalog_updated") &&
+            (frame.type === "task_updated" ||
+              frame.type === "task_catalog_updated") &&
             frame.task.tid === tid &&
             frame.task.usage_model === "sonnet",
         ),
-      "Expected a Sonnet task update after fallback metadata",
+      "Expected a Sonnet usage update for the fallback turn",
     );
 
     const nextTurn = client.frames.length;
@@ -817,6 +844,7 @@ harnessTest(
         ),
     );
     assert.equal(client.tasks.get(tid)?.usageModel, "opus");
+    assert.deepEqual(client.tasks.get(tid)?.liveModel, running);
   },
 );
 
@@ -827,7 +855,7 @@ harnessTest(
     only: ["claude"],
     because:
       "Exercises Claude's Fable refusal and session-scoped Opus fallback",
-    cydoConfig: `${claudeConfig}    model_aliases: {large: fable, medium: fable, small: fable}
+    cydoConfig: `${claudeConfig}    model_aliases: {large: fable, medium: fable, small: haiku}
 `,
   },
   async ({ client, agentType }) => {
@@ -841,7 +869,58 @@ harnessTest(
     );
     assert.ok(init && "event" in init && init.event.type === "session/init");
     assert.equal(init.event.model, "claude-fable-5-2");
+    const notice = client.frames
+      .flatMap((frame) => {
+        if (!("event" in frame) || frame.tid !== tid) return [];
+        if (frame.event.type === "turn/retracted") return [frame.event.notice];
+        if (frame.event.type === "cydo/task_diagnostic") return [frame.event];
+        return [];
+      })
+      .find((event) => event?.subject === "Model refused; switched");
+    assert.ok(notice?.body);
+    const settled = await client.reloadHistory(tid);
+    assert.equal(settled.liveModel?.status, "refused");
+    assert.equal(settled.usageModel, "opus");
+    assert.equal(settled.liveModel.model, "claude-opus-4-8");
+    assert.equal(settled.liveModel.reason, notice.body);
+
+    const offset = readMockCapture("anthropic").length;
+    const followUp = "Continue on the fallback model";
+    const nextTurn = client.frames.length;
+    client.sendMessage(tid, followUp);
+    await waitForSuccessfulTurn(client, tid, nextTurn);
+    const requests = readMockCapture<{
+      stream: boolean;
+      model: string;
+      lastUserTextBlocks: string[];
+    }>("anthropic")
+      .slice(offset)
+      .filter(
+        (request) =>
+          request.stream && request.lastUserTextBlocks.includes(followUp),
+      );
+    assert.ok(
+      requests.length > 0,
+      "Expected a provider request for the follow-up",
+    );
+    for (const request of requests)
+      assert.equal(request.model, settled.liveModel.model);
+    assert.deepEqual(client.tasks.get(tid)?.liveModel, settled.liveModel);
     assert.equal(client.tasks.get(tid)?.usageModel, "opus");
+    for (const frame of client.frames) {
+      if (
+        "type" in frame &&
+        (frame.type === "task_updated" ||
+          frame.type === "task_catalog_updated") &&
+        frame.task.tid === tid
+      )
+        assert.ok(
+          !["waiting", "applying"].includes(
+            frame.task.live_model?.status ?? "",
+          ),
+        );
+    }
+
     assert.ok(
       !client.frames.some(
         (frame) =>
@@ -851,6 +930,19 @@ harnessTest(
           frame.event.subject === "Failed to load session history",
       ),
     );
+
+    const write = await client.setTaskOverrides(tid, { model_class: "small" });
+    assert.equal(write.error, undefined);
+    const switched = await client.waitFor(
+      "new saved model applies after fallback",
+      () => {
+        const live = client.tasks.get(tid)?.liveModel;
+        return live?.status === "synced" && live.model === "claude-haiku-5-5"
+          ? live
+          : undefined;
+      },
+    );
+    assert.deepEqual((await client.reloadHistory(tid)).liveModel, switched);
   },
 );
 
@@ -907,14 +999,16 @@ ${agentType === "claude" ? "    sandbox: {env: {CLAUDE_CODE_OAUTH_TOKEN: shared-
     );
     await waitForSuccessfulTurn(client, x);
     if (agentType === "claude") {
-      const first = await client.waitFor("x's first row-bearing usage update", () =>
-        client.frames.find(
-          (frame) =>
-            "type" in frame &&
-            frame.type === "agent_usage" &&
-            frame.agent === "x" &&
-            frame.rows.length > 0,
-        ),
+      const first = await client.waitFor(
+        "x's first row-bearing usage update",
+        () =>
+          client.frames.find(
+            (frame) =>
+              "type" in frame &&
+              frame.type === "agent_usage" &&
+              frame.agent === "x" &&
+              frame.rows.length > 0,
+          ),
       );
       assert.ok("type" in first && first.type === "agent_usage");
       assert.equal(

@@ -26,6 +26,7 @@ export const taskStateFieldClasses = {
   resourceToolUseId: "catalog",
   usageAgent: "catalog",
   usageModel: "catalog",
+  liveModel: "catalog",
   tid: "catalog",
   status: "catalog",
   messages: "history",

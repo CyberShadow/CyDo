@@ -38,8 +38,8 @@ import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, Discovered
 	NativeTitleAgent, PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
 import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, FramingMode, InteractiveLaunch, ReadinessQueue, SandboxInitLaunch, interactiveLaunch;
-import cydo.agent.session : UnsupportedModelEffort, InputState, InputStateObserver, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
-	betweenTurnsRejection, DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
+import cydo.agent.session : UnsupportedModelEffort, InputState, LiveSwitchStateObserver, LiveSwitchSession, OpenedModelReport, ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
+	 DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,
 	NativeRunHost, NativeTitleSource, PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
 	ToolPermissionRequest;
 import cydo.agent.session_output : SessionOutput;
@@ -983,8 +983,10 @@ unittest
 	assert(completed);
 }
 
-final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCallsSession, AcpWorkerHandler, PlanUsageSource, PermissionPromptSession, NativeTitleSource
+final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCallsSession, AcpWorkerHandler, PlanUsageSource, PermissionPromptSession, NativeTitleSource, LiveSwitchSession
 {
+	mixin OpenedModelReport;
+
 	mixin ResourceSessionCallbacks;
 	private struct QueuedPrompt
 	{
@@ -1012,13 +1014,14 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private string workDir_;
 	private SessionConfig config_;
 	private AgyUpdateTranslator translator_;
+	private ModelSpec freshDefault_;
 	private AgyUpdateTranslator replayTranslator_;
 	private SessionOutput output_;
 	private SessionOutput.Barrier pauseOutput_;
 	private SessionEnding ending_;
 
 	private AgyWorkerLifecycle lifecycle_;
-	private InputStateObserver inputStateObserver_;
+	private LiveSwitchStateObserver inputStateObserver_;
 	private Vec!(void delegate()) opening_;
 	private JSONFragment[] openingSource_;
 	private TranslatedEvent[] resumedHistoryEvents_;
@@ -1156,7 +1159,9 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				resumedHistoryEvents_ ~= replayTranslator_.flushOpenItems();
 			if (op != AgyOp.overlayLoad)
 				historyReady_.open();
-			applyConfigOptions(result.configOptions);
+			auto reported = applyConfigOptions(result.configOptions);
+			if (!resumeSessionId_.length && reported.model.length)
+				freshDefault_ = reported;
 			advance();
 		});
 	}
@@ -1201,15 +1206,17 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			});
 	}
 
-	private void applyConfigOptions(AcpConfigOption[] options)
+	private ModelSpec applyConfigOptions(AcpConfigOption[] options)
 	{
+		ModelSpec reported;
 		foreach (ref option; options)
 		{
 			if (option.id == "model")
-				translator_.model = option.currentValue;
+				translator_.model = reported.model = option.currentValue;
 			else if (option.id == "thought_level")
-				translator_.effort = option.currentValue;
+				translator_.effort = reported.effort = option.currentValue;
 		}
+		return reported;
 	}
 
 	private void finishSessionStart(string rawSource)
@@ -1229,6 +1236,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			onNativeSessionStarted_(server_.boundSessionId);
 
 		// session/new commits the native database before it returns.
+		// In agy 1.5.31 session/load opens at the profile defaults,
+		// including when the preceding session ran an explicit selection.
+		reportOpenedModel(config_.model.length ? translator_.model : null,
+			config_.effort.length ? translator_.effort : null);
 		persistedSessionId_ = server_.boundSessionId;
 		if (onNativeSessionPersisted_)
 			onNativeSessionPersisted_(persistedSessionId_);
@@ -1236,20 +1247,26 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	// ---- AgentSession implementation ----
 
-	Promise!void setModel(ModelChange change)
+	ModelSpec canonicalDesired(ModelSpec desired)
 	{
-		if (!lifecycle_.outstanding.isNull)
-			return reject!void(new Exception(betweenTurnsRejection));
-		if (lifecycle_.phase != AgyPhase.ready || inputClosed)
-			return reject!void(new Exception("Antigravity session is not ready"));
+		if (!desired.model.length)
+			desired.model = freshDefault_.model;
+		if (!desired.effort.length && desired.model == freshDefault_.model)
+			desired.effort = freshDefault_.effort;
+		return desired;
+	}
+
+	Promise!ModelSpec setModel(ModelChange change)
+	{
+		assert(modelChangeReady, "Antigravity model changes require an open, idle session");
 		if (!change.model.isNull && change.model.get.length == 0)
-			return reject!void(new Exception("Model can't be cleared on a running task. End the task to clear it."));
+			return reject!ModelSpec(new Exception("Model can't be cleared on a running task. End the task to clear it."));
 		if (!change.effort.isNull && change.effort.get.length == 0)
-			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
+			return reject!ModelSpec(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
 
 		assert(!change.model.isNull || !change.effort.isNull);
 
-		auto result = new Promise!void;
+		auto result = new Promise!ModelSpec;
 		const previousModel = translator_.model;
 		const previousEffort = translator_.effort;
 		Exception switchFailure;
@@ -1272,7 +1289,13 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				meta.model = translator_.model;
 				output_.publish(TranslatedEvent(toJson(meta), toJson(source), AbsTime.init, 0));
 				if (switchFailure is null)
-					result.fulfill();
+				{
+					if (!change.model.isNull)
+						change.model = translator_.model;
+					if (!change.effort.isNull)
+						change.effort = translator_.effort;
+					result.fulfill(modelApplied(change));
+				}
 				else
 					result.reject(new UnsupportedModelEffort(switchFailure.msg));
 			}
@@ -2009,15 +2032,24 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	@property InputState publishedInputState() { return inputStateObserver_.published; }
 
+	private bool modelChangeAdmissible()
+	{
+		return lifecycle_.phase == AgyPhase.ready && lifecycle_.outstanding.isNull
+			&& !pendingPrompts_.length && !pendingPermissions_.length && !inputClosed && persistedSessionId_.length;
+	}
+
+	@property bool modelChangeReady() { return inputStateObserver_.checked(modelChangeAdmissible()); }
+	@property void onModelChangeReady(void delegate() callback) { inputStateObserver_.onModelChangeReady = callback; }
+
 	@property void onPublishedStateChanged(void delegate() callback)
 	{
 		onPublishedStateChanged_ = callback;
-		inputStateObserver_.bind(inputState, callback);
+		inputStateObserver_.bind(inputState, modelChangeAdmissible(), callback);
 	}
 
 	void notifyInputState()
 	{
-		inputStateObserver_.update(inputState);
+		inputStateObserver_.update(inputState, modelChangeAdmissible());
 	}
 
 	@property bool inputClosed()
@@ -2052,6 +2084,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			subagents_.withdrawPermissions();
 		auto pending = pendingPermissions_;
 		pendingPermissions_ = null;
+		notifyInputState();
 		foreach (withdraw; pending)
 			withdraw();
 		if (permissionRequestWithdrawnHandler_ !is null)
@@ -2241,6 +2274,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 					return AcpPermissionResult.cancelled;
 				auto admission = lifecycle_.admit(AgyFrame(AgyFrame.Kind.permissionRequest));
 				pendingPermissions_.remove(toolUseId);
+				notifyInputState();
 				if (admission != AgyAdmission.consult)
 					return AcpPermissionResult.cancelled;
 
@@ -5306,7 +5340,7 @@ unittest
 	ModelChange change;
 	change.model = "gemini-4-neon";
 	bool configured;
-	f.session.setModel(change).then({ configured = true; },
+	f.session.setModel(change).then((ModelSpec) { configured = true; },
 		(Exception e) { assert(false, e.msg); }).ignoreResult();
 	bool accepted;
 	f.session.sendMessage([ContentBlock("text", "queued")]).then(
@@ -5316,9 +5350,33 @@ unittest
 	f.reply(`{"configOptions":[]}`);
 	assert(f.methods == ["session/new", "session/set_config_option", "session/prompt"]);
 	assert(configured && accepted);
+	assert(!f.session.modelChangeReady);
 	f.reply(`{"stopReason":"end_turn"}`);
 	f.session.end(EndMode.finishTurn);
 	f.finish();
+}
+
+@("Antigravity equates an implicit profile selection only on fresh opening")
+unittest
+{
+	foreach (resume; [null, "X"])
+	{
+		auto dir = TestDir("agy-profile-selection");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		f.start(resume);
+		socketManager.loop();
+		f.reply(`{"sessionId":"X","configOptions":[{"id":"model","currentValue":"gemini-4-neon"},{"id":"thought_level","currentValue":"high"}]}`);
+
+		auto session = cast(AgySession) f.session;
+		assert(session !is null);
+		auto profile = ModelSpec(ModelSpecFields("gemini-4-neon", "high"));
+		assert(session.satisfies(profile, session.runningModel()) == (resume is null));
+		assert(session.satisfies(ModelSpec.init, profile) == (resume is null));
+		assert(!session.satisfies(ModelSpec(ModelSpecFields(profile.model, "low")), profile));
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+	}
 }
 
 @("Antigravity rejects clearing the live model without changing its configuration")
@@ -5339,7 +5397,7 @@ unittest
 		if (effort !is null)
 			change.effort = effort;
 		string rejection;
-		f.session.setModel(change).then({ assert(false, "Clearing the live model succeeded"); },
+		f.session.setModel(change).then((ModelSpec) { assert(false, "Clearing the live model succeeded"); },
 			(Exception e) { rejection = e.msg; }).ignoreResult();
 		socketManager.loop();
 		assert(f.methods == ["session/new"]);
@@ -5380,7 +5438,7 @@ unittest
 			change.model = "gemini-3.1-pro";
 		change.effort = "xhigh";
 		Exception rejection;
-		f.session.setModel(change).then({ assert(false, "Unexpected switch success"); },
+		f.session.setModel(change).then((ModelSpec) { assert(false, "Unexpected switch success"); },
 			(Exception e) { rejection = e; }).ignoreResult();
 		socketManager.loop();
 		assert(rejection is null && f.methods == ["session/new", "session/set_config_option"]);
@@ -5417,7 +5475,7 @@ version (unittest) private void testAgyLiveConfigRestore(bool refuseRestore)
 	change.model = "gemini-3.1-pro";
 	change.effort = "xhigh";
 	Exception switchError;
-	f.session.setModel(change).then({ assert(false, "Unexpected switch success"); },
+	f.session.setModel(change).then((ModelSpec) { assert(false, "Unexpected switch success"); },
 		(Exception e) { switchError = e; }).ignoreResult();
 	bool accepted;
 	Exception promptError;
@@ -6056,7 +6114,7 @@ unittest
 		change.model = "gemini-4-neon";
 		change.effort = "high";
 		int rejected;
-		f.session.setModel(change).then({ assert(false, "Config should fail"); },
+		f.session.setModel(change).then((ModelSpec) { assert(false, "Config should fail"); },
 			(Exception error) { rejected++; }).ignoreResult();
 		assert(f.methods == ["session/new", "session/set_config_option"]);
 		if (corruption.length)
@@ -10016,4 +10074,68 @@ unittest
 	assert(!owner.admitsSubagentRoute && !owner.canLoadSubagent);
 	f.finish();
 	assert(f.server.inputClosed && !owner.admitsSubagentRoute && !owner.canLoadSubagent);
+}
+
+@("Antigravity signals model eligibility only after a steerable prompt completes")
+unittest
+{
+	foreach (steer; [false, true])
+	{
+		auto dir = TestDir("agy-model-eligibility");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		bindAgy(f);
+		int ready;
+		f.session.onModelChangeReady = () { ++ready; };
+		assert(f.session.modelChangeReady);
+
+		sendAgy(f, "Run a turn").ignoreResult();
+		socketManager.loop();
+		assert(ready == 0 && !f.session.modelChangeReady);
+
+		f.update("X");
+		assert(f.session.inputState == InputState.ready);
+		assert(ready == 0 && !f.session.modelChangeReady);
+		if (steer)
+		{
+			sendAgy(f, "Steer the turn").ignoreResult();
+			socketManager.loop();
+			assert(ready == 0 && !f.session.modelChangeReady);
+		}
+		f.replyTo(2, agyEndTurn);
+		if (steer)
+		{
+			assert(ready == 0 && !f.session.modelChangeReady);
+			f.replyTo(3, agyEndTurn);
+		}
+		assert(ready == 1 && f.session.modelChangeReady);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+		assert(ready == 1 && !f.session.modelChangeReady);
+	}
+}
+
+@("Antigravity model eligibility waits for an opened and persisted session")
+unittest
+{
+	foreach (resume; [null, "R"])
+	{
+		auto dir = TestDir("agy-model-startup");
+		auto f = new AgyLifecycleFixture(dir.path);
+		scope (exit) f.assertWritesComplete();
+		f.start(resume, effort: "high");
+		int ready;
+		f.session.onModelChangeReady = () { ++ready; };
+		assert(!f.session.modelChangeReady);
+		socketManager.loop();
+		assert(!f.session.modelChangeReady && ready == 0);
+		f.reply(`{"sessionId":"` ~ (resume is null ? "X" : resume) ~ `"}`);
+		assert(f.methods[$ - 1] == "session/set_config_option");
+		assert(!f.session.modelChangeReady && ready == 0);
+		f.reply(`{"configOptions":[]}`);
+		assert(f.session.modelChangeReady && ready == 1);
+		f.session.end(EndMode.finishTurn);
+		f.finish();
+		assert(!f.session.modelChangeReady && ready == 1);
+	}
 }

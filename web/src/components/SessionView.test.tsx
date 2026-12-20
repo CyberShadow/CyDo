@@ -3613,7 +3613,12 @@ describe("existing task details", () => {
     const onSetTaskTitle = vi.fn();
     roots.render(
       session(
-        { alive: true, title: "Running task" },
+        {
+          alive: true,
+          title: "Running task",
+          // The model and effort controls lock while the driver applies a pair.
+          liveModel: { model: "running", effort: "", status: "applying" },
+        },
         false,
         undefined,
         undefined,

@@ -342,15 +342,21 @@ final class OpencodeHistoryTranslator
 	private string assistantText_;
 	private UsageInfo turnUsage_;
 	private double turnCost_ = 0.0;
+	private ModelRef lastModel_;
+	private string lastModelSource_;
 
 	@property bool stepSinceIdle() const { return stepSinceIdle_; }
 
-	TranslatedEvent[] translateRecords(const JSONFragment[] records)
+	TranslatedEvent[] translateRecords(const JSONFragment[] records, string modelCut = null)
 	{
 		TranslatedEvent[] rows;
+		bool kept = true;
 		foreach (ref record; records)
 		{
-			rows ~= translateRecord(record.json.idup);
+			// A staged native cut leaves its suffix readable until commit.
+			if (kept && modelCut.length && readJsonDiscriminator(record.json, "id") == modelCut)
+				kept = false;
+			rows ~= translateRecord(record.json.idup, kept);
 			stampTurnBoundary(rows);
 		}
 		foreach (ref row; rows)
@@ -361,7 +367,7 @@ final class OpencodeHistoryTranslator
 	/// Translate a single projected message record JSON into zero or more `TranslatedEvent`s.
 	/// Throws `OpencodeHistoryException` (carrying `rawJson`) on an unknown record `type`
 	/// or schema mismatch.
-	TranslatedEvent[] translateRecord(string rawJson)
+	TranslatedEvent[] translateRecord(string rawJson, bool kept = true)
 	{
 		string recordType;
 		try
@@ -379,13 +385,24 @@ final class OpencodeHistoryTranslator
 				auto rec = jsonParse!SyntheticMessageRecord(rawJson);
 				return [syntheticRecordRow(rec.id, rec.text, rec.metadata, rawJson, rec.time.created, true)];
 			case "assistant":
-				return translateAssistant(jsonParse!AssistantMessageRecord(rawJson), rawJson);
+				auto rec = jsonParse!AssistantMessageRecord(rawJson);
+				if (kept)
+				{
+					lastModel_ = rec.model;
+					lastModelSource_ = rawJson;
+				}
+				return translateAssistant(rec, rawJson);
 			case "compaction":
 				return translateCompaction(rawJson);
 			case "idle":
 				return translateIdle(jsonParse!IdleMessageRecord(rawJson), rawJson);
 			case "model-switched":
 				auto rec = jsonParse!ModelSwitchedRecord(rawJson);
+				if (kept)
+				{
+					lastModel_ = rec.model;
+					lastModelSource_ = rawJson;
+				}
 				auto ev = SessionMetadataEvent(model: rec.model.providerID ~ "/" ~ rec.model.id);
 				return [TranslatedEvent(toJson(ev), rawJson, epochMillisToAbsTime(rec.time.created))];
 			case "system":
@@ -855,15 +872,17 @@ struct OpencodeReplay
 {
 	TranslatedEvent[] rows;
 	bool stepSinceIdle;
+	ModelRef lastModel;
+	string lastModelSource;
 }
 
 Promise!OpencodeReplay fetchSessionHistory(OpencodeHttpClient client, string sessionId,
-	int pageLimit = 200, bool child = false)
+	int pageLimit = 200, bool child = false, string modelCut = null)
 {
 	return fetchSessionRecords(client, sessionId, pageLimit).then((JSONFragment[] records) {
 		auto translator = new OpencodeHistoryTranslator(child);
-		auto rows = translator.translateRecords(records);
-		return OpencodeReplay(rows, translator.stepSinceIdle);
+		auto rows = translator.translateRecords(records, modelCut);
+		return OpencodeReplay(rows, translator.stepSinceIdle, translator.lastModel_, translator.lastModelSource_);
 	});
 }
 

@@ -2,7 +2,9 @@ import {
   readMockCapture,
   type MockCaptureApi,
 } from "../../web/src/test-support/appendLogs";
-import { readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { join } from "node:path";
+import { writeTestConfig } from "../lib/config";
 import {
   assistantText,
   enterSession,
@@ -11,7 +13,6 @@ import {
   sendMessage,
   taskDetailsToggle,
   test,
-  killTask,
 } from "./fixtures";
 
 type CaptureRecord = {
@@ -23,6 +24,31 @@ type CaptureRecord = {
   effort?: string | null;
   reasoningEffort?: string | null;
 };
+
+function conversationRequest(
+  captureApi: MockCaptureApi,
+  offset: number,
+  prompt: string,
+  agentType: string,
+) {
+  // Title and suggestion one-shots quote prompts inside their instructions.
+  return readMockCapture<CaptureRecord>(captureApi)
+    .slice(offset)
+    .find((record) => {
+      if (agentType === "pi") {
+        return (
+          record.tools?.length &&
+          record.userText
+            ?.replace(/\n+\[\/SYSTEM\]\s*$/, "")
+            .trimEnd()
+            .endsWith(prompt)
+        );
+      }
+      return agentType === "claude"
+        ? record.stream === true && record.lastUserTextBlocks?.includes(prompt)
+        : record.userText === prompt;
+    });
+}
 
 // Copilot cannot switch models in a running session.
 test(
@@ -70,24 +96,12 @@ test(
     ) => {
       const offset = readMockCapture<CaptureRecord>(captureApi).length;
       await sendAndWait(prompt);
-      // Title one-shots quote prompts inside their instructions.
-      const request = readMockCapture<CaptureRecord>(captureApi)
-        .slice(offset)
-        .find((record) => {
-          if (pi) {
-            return (
-              record.tools?.length &&
-              record.userText
-                ?.replace(/\n+\[\/SYSTEM\]\s*$/, "")
-                .trimEnd()
-                .endsWith(prompt)
-            );
-          }
-          return claude
-            ? record.stream === true &&
-                record.lastUserTextBlocks?.includes(prompt)
-            : record.userText === prompt;
-        });
+      const request = conversationRequest(
+        captureApi,
+        offset,
+        prompt,
+        agentType,
+      );
       expect(request, `conversation request for "${prompt}"`).toMatchObject(
         anthropic || agy
           ? { model: expectedModel, effort: expectedEffort }
@@ -95,17 +109,28 @@ test(
       );
     };
 
+    if (claude) {
+      const projectConfig = "/tmp/cydo-test-workspace/.cydo";
+      mkdirSync(projectConfig, { recursive: true });
+      writeFileSync(
+        join(projectConfig, "task-types.yaml"),
+        `task_types:
+  conversation:
+    model_class: "{{ '' }}"
+`,
+      );
+    }
     const first = "Live switch baseline turn A";
     const offset = readMockCapture<CaptureRecord>(captureApi).length;
     await enterSession(page);
     await toggle.click();
-    if (opencode) {
+    if (claude || opencode) {
       await panel
         .getByRole("combobox", { name: "Model", exact: true })
         .selectOption("custom");
-      await panel.getByRole("textbox", { name: "Custom model" }).fill(
-        "anthropic/claude-sonnet-4-6",
-      );
+      await panel
+        .getByRole("textbox", { name: "Custom model" })
+        .fill(claude ? "claude-sonnet-4-6" : "anthropic/claude-sonnet-4-6");
     }
     await panel.getByLabel("Effort", { exact: true }).fill("high");
     await toggle.click();
@@ -148,16 +173,14 @@ test(
       name: "Reset Effort",
       exact: true,
     });
-    await expect(resetEffort).toBeEnabled();
     if (opencode) {
+      await expect(resetEffort).toBeEnabled();
       // OpenCode can restore the model's default effort. Verify the low
       // override first, so an ignored reset cannot pass the next request.
       await expectRequest("OpenCode live low effort");
       await expect(panel).toBeHidden();
       await toggle.click();
-    }
-    await resetEffort.click();
-    if (opencode) {
+      await resetEffort.click();
       await expect(resetEffort).toHaveCount(0, { timeout });
       await expectRequest("OpenCode live default effort", model, null);
       await expect(panel).toBeHidden();
@@ -166,10 +189,16 @@ test(
       await effortInput.press("Enter");
       await expect(resetEffort).toBeVisible({ timeout });
     } else {
-      await expect(
-        panel.getByRole("alert").filter({ hasText: "Effort can't be cleared" }),
-      ).toBeVisible({ timeout });
-      await expect(effortInput).toHaveValue(effort);
+      await resetEffort.click();
+      await expect(panel.getByText("Pending", { exact: true })).toBeVisible({
+        timeout,
+      });
+      await expect(panel.getByRole("status")).toContainText(
+        "Effort can't be cleared",
+        { timeout },
+      );
+      await expect(effortInput).toHaveValue("");
+      await expect(resetEffort).toHaveCount(0);
     }
     await toggle.click();
     await expect(panel).toBeHidden();
@@ -230,11 +259,43 @@ test(
     }
     await expectRequest("Live inherited turn C");
 
-    await killTask(bar);
-    await bar.getByRole("button", { name: "Resume", exact: true }).click();
-    await expectRequest("Live resumed turn D");
+    const resume = bar.getByRole("button", { name: "Resume", exact: true });
+    await bar.getByRole("button", { name: "End", exact: true }).click();
+    await expect(resume).toBeVisible({ timeout });
+    await resume.click();
+    // Claude 2.1.348 defaults Opus 4.8 to high without --effort.
+    // Agy 1.5.31 opens at Neon/high; selecting only Carbon keeps the thought level.
+    // Pi uses its native profile's medium effort.
+    const resumedEffort = opencode
+      ? effort
+      : claude || agy
+        ? "high"
+        : pi
+          ? "medium"
+          : null;
+    await expectRequest("Live resumed turn D", model, resumedEffort);
+    if (!opencode) {
+      await toggle.click();
+      await expect(effortInput).toHaveValue("");
+      await expect(resetEffort).toHaveCount(0);
+      await toggle.click();
+    }
+    if (claude) {
+      await toggle.click();
+      const modelInput = panel.getByRole("combobox", {
+        name: "Model",
+        exact: true,
+      });
+      await modelInput.selectOption("default");
+      await expect(modelInput).toHaveValue("default", { timeout });
+      await toggle.click();
+      await expectRequest(
+        "Claude turn after Default",
+        "claude-opus-5-5",
+        "medium",
+      );
+    }
     if (pi) {
-      const resume = bar.getByRole("button", { name: "Resume", exact: true });
       await bar.getByRole("button", { name: "End", exact: true }).click();
       await expect(resume).toBeVisible({ timeout });
       await toggle.click();
@@ -244,7 +305,6 @@ test(
       });
       await resetModel.click();
       await expect(resetModel).toHaveCount(0, { timeout });
-      await resetEffort.click();
       await expect(resetEffort).toHaveCount(0, { timeout });
       await toggle.click();
       await resume.click();
@@ -254,6 +314,112 @@ test(
         "medium",
       );
     }
+  },
+);
+
+const carryModels = {
+  claude: ["claude-sonnet-4-6", "claude-opus-4-8", "low"],
+  codex: ["gpt-5.2-codex", "gpt-5.3-codex", "low"],
+  pi: ["anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6", "low"],
+  opencode: ["anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6", "low"],
+  agy: ["gemini-4-carbon", "gemini-4-neon", "medium"],
+} as const;
+
+const carryTest = test.extend({
+  cydoConfig: async ({ agentType }, use) => {
+    const [model, , effort] =
+      carryModels[agentType as keyof typeof carryModels];
+    await use(`default_agent: ${agentType}
+agents:
+  ${agentType}:
+    driver: ${agentType}
+    model_aliases:
+      large: {model: ${model}, effort: ${effort}}
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+`);
+  },
+});
+
+// Copilot cannot switch models in a running session.
+carryTest(
+  "keeps the effort in effect across a model switch and a restart",
+  { tag: "@no-copilot" },
+  async ({ page, agentType, backend }) => {
+    const [, model, effort] =
+      carryModels[agentType as keyof typeof carryModels];
+    const captureApi: MockCaptureApi =
+      agentType === "codex"
+        ? "openai"
+        : agentType === "agy"
+          ? "gemini"
+          : "anthropic";
+    const capturedModel = model.replace(/^anthropic\//, "");
+    const timeout = responseTimeout(agentType);
+    const bar = page.locator(".task-bar:visible");
+    const toggle = taskDetailsToggle(bar);
+    const panel = page.getByRole("region", {
+      name: "Task details",
+      exact: true,
+    });
+    const modelSelect = panel.getByRole("combobox", {
+      name: "Model",
+      exact: true,
+    });
+    const effortInput = panel.getByLabel("Effort", { exact: true });
+    const sendAndWait = async (prompt: string) => {
+      await sendMessage(page, prompt);
+      await expect(assistantText(page, prompt)).toBeVisible({ timeout });
+      await expect(page.locator(".btn-stop:visible")).toHaveCount(0, {
+        timeout,
+      });
+    };
+    const expectCarriedEffort = async (prompt: string) => {
+      const offset = readMockCapture<CaptureRecord>(captureApi).length;
+      await sendAndWait(prompt);
+      expect(
+        conversationRequest(captureApi, offset, prompt, agentType),
+        `conversation request for "${prompt}"`,
+      ).toMatchObject(
+        agentType === "codex"
+          ? { model: capturedModel, reasoningEffort: effort }
+          : { model: capturedModel, effort },
+      );
+    };
+
+    await enterSession(page);
+    await toggle.click();
+    await modelSelect.selectOption("model:large");
+    await toggle.click();
+    await sendAndWait("Start with the configured model alias");
+
+    await toggle.click();
+    await modelSelect.selectOption("custom");
+    const custom = panel.getByRole("textbox", { name: "Custom model" });
+    await custom.fill(model);
+    await custom.press("Enter");
+    await expect(bar.locator(".banner-model")).toHaveText(model, { timeout });
+    await expect(panel.getByRole("alert")).toHaveCount(0);
+    await expect(effortInput).toHaveValue(effort);
+    await expect(
+      panel.getByRole("button", { name: "Reset Effort", exact: true }),
+    ).toBeVisible();
+
+    await expectCarriedEffort("Use the carried effort after a live switch");
+
+    await backend.restart();
+    await page.reload();
+    await expect(
+      bar.getByRole("button", { name: "End", exact: true }),
+    ).toBeVisible({
+      timeout,
+    });
+    await expectCarriedEffort("Use the carried effort after a backend restart");
+
+    await page.reload();
+    await toggle.click();
+    await expect(effortInput).toHaveValue(effort);
   },
 );
 
@@ -349,9 +515,9 @@ test(
   },
 );
 
-// Antigravity rejects Neon's xhigh effort after switching to Gemini 3.1 Pro.
+// Antigravity offers xhigh on Neon and rejects it on Gemini 3.1 Pro.
 test(
-  "restores the live model and effort when the new model rejects the saved effort",
+  "keeps an incompatible model switch pending until choosing a supported effort",
   { tag: "@agy-only" },
   async ({ page, agentType }) => {
     const captureApi = "gemini";
@@ -386,30 +552,196 @@ test(
     await expect(bar.locator(".banner-model")).toHaveText(model);
 
     await toggle.click();
-    await custom.fill("gemini-3.1-pro");
-    await custom.press("Enter");
-    await expect(panel.getByRole("alert")).toContainText(
-      'Thinking level "xhigh" is not offered',
-      { timeout },
-    );
-    await expect(bar.locator(".banner-model")).toHaveText(model);
+    const nextModel = "gemini-3.1-pro";
+    const nextEffort = "high";
+    const chooseNextModel = async () => {
+      await custom.fill(nextModel);
+      await custom.press("Enter");
+      await expect(
+        panel.getByRole("button", { name: "Revert Model" }),
+      ).toBeVisible({
+        timeout,
+      });
+    };
+    await chooseNextModel();
+    const expectRefused = async () => {
+      await expect(panel.getByText("Pending", { exact: true })).toBeVisible({
+        timeout,
+      });
+      await expect(panel.getByRole("status")).toContainText(
+        'Thinking level "xhigh" is not offered',
+      );
+      await expect(custom).toHaveValue(nextModel);
+      await expect(effortInput).toHaveValue(effort);
+      await expect(panel.getByRole("alert")).toHaveCount(0);
+      await expect(bar.locator(".banner-model")).toHaveText(model);
+    };
+    await expectRefused();
 
-    await toggle.click();
-    await expect(panel).toBeHidden();
     await page.reload();
     await toggle.click();
+    await expectRefused();
+    await panel.getByRole("button", { name: "Revert Model" }).click();
     await expect(custom).toHaveValue(model);
     await expect(effortInput).toHaveValue(effort);
+    await expect(panel.getByText("Pending", { exact: true })).toHaveCount(0);
+    await expect(bar.locator(".banner-model")).toHaveText(model);
+
+    await chooseNextModel();
+    await effortInput.fill(nextEffort);
+    await effortInput.press("Enter");
+    await expect(bar.locator(".banner-model")).toHaveText(nextModel, {
+      timeout,
+    });
+
+    await page.reload();
+    await toggle.click();
+    await expect(custom).toHaveValue(nextModel);
+    await expect(effortInput).toHaveValue(nextEffort);
     await toggle.click();
 
     const offset = readMockCapture<CaptureRecord>(captureApi).length;
-    const prompt = "Live restored model turn";
+    const prompt = "Live committed model turn";
     await sendMessage(page, prompt);
     await expect(assistantText(page, prompt)).toBeVisible({ timeout });
     expect(
-      readMockCapture<CaptureRecord>(captureApi)
-        .slice(offset)
-        .find((record) => record.userText === prompt),
-    ).toMatchObject({ model, effort });
+      conversationRequest(captureApi, offset, prompt, agentType),
+    ).toMatchObject({
+      model: nextModel,
+      effort: nextEffort,
+    });
+  },
+);
+
+const liveReloadConfigPath = "/tmp/playwright-home/.config/cydo/config.yaml";
+
+function liveReloadConfig(driver: "claude" | "pi", model: string, effort = "") {
+  return `default_agent: ${driver}
+agents:
+  ${driver}:
+    driver: ${driver}
+    model_aliases:
+      large: {model: ${model}${effort ? `, effort: ${effort}` : ""}}
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+`;
+}
+
+// Pi supports distinct effort defaults for each model in its native profile.
+test(
+  "Pi alias reload uses the target model's native effort live and after restart",
+  { tag: "@pi-only" },
+  async ({ page, agentType, backend }) => {
+    const profile = process.env.PI_CODING_AGENT_DIR;
+    if (!profile) throw new Error("Pi test environment is unset");
+    const settings = profile + "/settings.json";
+    const original = readFileSync(settings, "utf8");
+    const [sonnet, opus] = carryModels.pi;
+    const timeout = responseTimeout(agentType);
+    const bar = page.locator(".task-bar:visible");
+    const turn = async (prompt: string) => {
+      const offset = readMockCapture<CaptureRecord>("anthropic").length;
+      await sendMessage(page, prompt);
+      await expect(assistantText(page, prompt)).toBeVisible({ timeout });
+      await expect(page.locator(".btn-stop:visible")).toHaveCount(0, {
+        timeout,
+      });
+      const request = conversationRequest(
+        "anthropic",
+        offset,
+        prompt,
+        agentType,
+      );
+      expect(request, prompt).toBeDefined();
+      return { model: request?.model, effort: request?.effort };
+    };
+
+    try {
+      writeFileSync(
+        settings,
+        JSON.stringify({
+          ...JSON.parse(original),
+          defaultProvider: "anthropic",
+          defaultModel: sonnet.split("/")[1],
+          modelThinkingLevels: { [sonnet]: "high", [opus]: "low" },
+        }),
+      );
+      writeTestConfig(liveReloadConfigPath, liveReloadConfig("pi", sonnet));
+      await enterSession(page);
+      await expect(await turn("Use the Sonnet profile default")).toEqual({
+        model: sonnet.split("/")[1],
+        effort: "high",
+      });
+      writeTestConfig(liveReloadConfigPath, liveReloadConfig("pi", opus));
+      await expect(bar.locator(".banner-model")).toHaveText(opus, { timeout });
+      const switched = await turn("Use the Opus profile default live");
+
+      await backend.restart();
+      await page.reload();
+      const resumed = await turn("Use the Opus profile default after restart");
+      expect(resumed).toEqual({ model: opus.split("/")[1], effort: "low" });
+      expect(switched).toEqual(resumed);
+    } finally {
+      writeFileSync(settings, original);
+    }
+  },
+);
+
+// Claude reports the result and native command completion separately.
+test(
+  "Claude applies a waiting alias reload before the next provider request",
+  { tag: "@claude-only" },
+  async ({ page, agentType, backend }) => {
+    const [sonnet, opus] = carryModels.claude;
+    const timeout = responseTimeout(agentType);
+    const bar = page.locator(".task-bar:visible");
+    const panel = page.getByRole("region", {
+      name: "Task details",
+      exact: true,
+    });
+    const toggle = taskDetailsToggle(bar);
+
+    writeTestConfig(
+      liveReloadConfigPath,
+      liveReloadConfig("claude", sonnet, "low"),
+    );
+    await enterSession(page);
+    const baseline = "Start Claude on Sonnet with low effort";
+    await sendMessage(page, baseline);
+    await expect(assistantText(page, baseline)).toBeVisible({ timeout });
+    await expect(page.locator(".btn-stop:visible")).toHaveCount(0, { timeout });
+    await expect(bar.locator(".banner-model")).toHaveText(sonnet, { timeout });
+
+    const started = join(backend.wsDir, "claude-model-reload.started");
+    const release = started + ".release";
+    try {
+      await sendMessage(
+        page,
+        `run command with timeout 600000 touch '${started}' && until test -f '${release}'; do sleep 0.1; done`,
+      );
+      await expect.poll(() => existsSync(started), { timeout }).toBe(true);
+      writeTestConfig(
+        liveReloadConfigPath,
+        liveReloadConfig("claude", opus, "high"),
+      );
+      await toggle.click();
+      await expect(panel.getByRole("status")).toContainText(
+        "Applies when the current turn ends",
+        { timeout },
+      );
+      await toggle.click();
+    } finally {
+      writeFileSync(release, "");
+    }
+
+    await expect(bar.locator(".banner-model")).toHaveText(opus, { timeout });
+    const prompt = "Use Claude's reloaded model and effort";
+    const offset = readMockCapture<CaptureRecord>("anthropic").length;
+    await sendMessage(page, prompt);
+    await expect(assistantText(page, prompt)).toBeVisible({ timeout });
+    expect(
+      conversationRequest("anthropic", offset, prompt, agentType),
+    ).toMatchObject({ model: opus, effort: "high" });
   },
 );

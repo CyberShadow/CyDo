@@ -352,7 +352,8 @@ final class Outbox
 				returnAll(task, reason);
 				return;
 			}
-			if (session.inputState != InputState.ready || task.outboxLifecycle.wakePending)
+			if (session.inputState != InputState.ready || task.outboxLifecycle.wakePending
+				|| host.runner().liveModelHoldsOutbox(tid))
 				return;
 			task.outboxLifecycle.wakePending = true;
 			host.runner().wakeSession(tid, target => grantDrain(tid, target), onRejected: (Exception error) {
@@ -480,6 +481,8 @@ final class Outbox
 			schedule(tid);
 			return resolve();
 		}
+		if (host.runner().liveModelHoldsOutbox(tid))
+			return resolve();
 		if (auto reason = drainRefusal(tid))
 		{
 			returnAll(*task, reason);

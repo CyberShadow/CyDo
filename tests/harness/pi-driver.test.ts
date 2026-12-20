@@ -1148,6 +1148,14 @@ harnessTest(
       assert.equal(operations.edit_raw_event ?? false, false);
     }
     assert.equal(capture.effort, "max");
+    for (const task of [
+      client.tasks.get(tid),
+      await client.reloadHistory(tid),
+    ]) {
+      assert.equal(task?.liveModel?.status, "synced");
+      assert.equal(task.liveModel.model, "anthropic/claude-opus-4-6");
+      assert.equal(task.liveModel.effort, "max");
+    }
     assert.ok(
       events(client, tid, "agent/notice").some(
         (notice) =>

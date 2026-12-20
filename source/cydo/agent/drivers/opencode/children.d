@@ -13,6 +13,7 @@ import cydo.agent.session_output : SessionOutput;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallDecision, ToolCallRuling;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import cydo.protocol;
+import cydo.runtime.config : ModelSpec;
 import cydo.runtime.launch.types : MemoryKill;
 import std.exception : enforce;
 import std.typecons : Nullable;
@@ -380,8 +381,11 @@ package(cydo) final class OpencodeChildRoute : NativeHistoryMutationSession, Per
 
 	@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
 	@property InputState publishedInputState() { return state_.published; }
+	@property bool modelChangeReady() { assert(false, "OpenCode child routes do not support live model changes"); }
+	@property void onModelChangeReady(void delegate() callback) {}
+
 	@property void onPublishedStateChanged(void delegate() callback) { state_.bind(inputState, callback); }
-	Promise!void setModel(ModelChange change) { assert(0, "OpenCode children have no model control"); }
+	Promise!ModelSpec setModel(ModelChange change) { assert(0, "OpenCode children have no model control"); }
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,
 		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
 		MessageSource source = MessageSource.harness)

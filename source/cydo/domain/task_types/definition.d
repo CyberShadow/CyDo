@@ -23,6 +23,7 @@ import cydo.domain.policy.unsandboxed_command : defaultUnsandboxedCommandExecuti
 
 import cydo.foundation.text.template_functions : ParsedTemplateOverride, PromptConfigException,
 	TemplateHelpers, loadTemplate, parseTemplateAst = parseTemplateOverride, renderStrictTemplate;
+import cydo.runtime.config : modelSelectionWhitespaceError;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException, loadConfigYaml, parseConfigNode, readConfigText;
 
 import std.algorithm : canFind, filter, map, reverse, sort;
@@ -1721,7 +1722,15 @@ string resolveAgent(DjinjaTemplate expr, string parentAgentType, string workspac
 /// Render a `model_class:` expression after the task's agent has been resolved.
 string resolveModelClass(DjinjaTemplate expr, string workspace, string agent)
 {
-	return expr.render(["workspace": workspace, "agent": agent]).strip;
+	auto model = expr.render(["workspace": workspace, "agent": agent]);
+	if (auto error = modelSelectionWhitespaceError("model", model))
+		throw new Exception(error);
+	return model;
+}
+
+string resolveModelClass(const(TaskTypeDef)* def, string workspace, string agent)
+{
+	return def is null ? "" : resolveModelClass(def.model_class, workspace, agent);
 }
 
 // ---------------------------------------------------------------------------
@@ -1782,6 +1791,9 @@ string[] validateTaskTypes(const(TaskTypeDef)[] types, const(UserEntryPointDef)[
 	auto interactiveTypes = interactiveTypeSet(types, entryPoints);
 	foreach (ref def; types)
 	{
+		if (!def.model_class.dynamic())
+			if (auto error = modelSelectionWhitespaceError("model", def.model_class.source()))
+				errors ~= format("%s: model_class: %s", def.name, error);
 		try
 			evaluateUnsandboxedCommandExecution(def.unsandboxed_command_execution,
 				format("task type '%s'", def.name), def.name, (def.name in interactiveTypes) !is null);
@@ -3117,6 +3129,31 @@ unittest // 26. Validator accepts an open-ended model_class label
 
 	auto errors = validateTaskTypes([t], [], [], &isKnownTestAgent);
 	assert(errors.length == 0, errors.to!string);
+}
+
+@("Task type validation rejects a padded literal model_class")
+unittest
+{
+	TaskTypeDef t;
+	t.name = "worker";
+	t.agent = "claude";
+	t.model_class = " sonnet ";
+	auto errors = validateTaskTypes([t], [], [], &isKnownTestAgent);
+	assert(errors.length == 1, errors.to!string);
+	assert(errors[0].canFind("Remove leading or trailing whitespace"), errors[0]);
+}
+
+@("Task type model resolution rejects a padded template result")
+unittest
+{
+	import std.exception : collectException;
+
+	foreach (expression; ["{{ ' sonnet' }}", "{{ 'sonnet ' }}"])
+	{
+		auto error = collectException(resolveModelClass(DjinjaTemplate(expression), "local", "claude"));
+		assert(error !is null && error.msg.canFind("Remove leading or trailing whitespace"), expression);
+	}
+	assert(resolveModelClass(DjinjaTemplate("{{ '' }}"), "local", "claude") == "");
 }
 
 unittest // 4. Validator errors on keep_context cluster with disagreeing hardcoded agents (with entry points)

@@ -2,6 +2,7 @@ import {
   readMockCapture,
   type MockCaptureApi,
 } from "../../web/src/test-support/appendLogs";
+import { writeFileSync } from "fs";
 import {
   assistantText,
   enterSession,
@@ -876,5 +877,81 @@ test(
     expect(submitted).toBeUndefined();
     await send.click();
     await expect.poll(() => submitted).toEqual([imageId]);
+  },
+);
+
+// Claude permits pinning an explicit live model after default rendering fails.
+test(
+  "fresh task details can pin a model after a padded default reload",
+  { tag: "@claude-only" },
+  async ({ page, agentType }) => {
+    const timeout = responseTimeout(agentType);
+    const snapshots = new Map<number, { status: string; model: string }>();
+    let settings: { defaults: { error?: string } } | undefined;
+    page.on("websocket", (socket) => {
+      if (new URL(socket.url()).pathname !== "/_/ws") return;
+      socket.on("framereceived", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (
+          frame.type === "task_updated" ||
+          frame.type === "task_catalog_updated"
+        )
+          snapshots.set(frame.task.tid, frame.task.live_model);
+        if (frame.type === "task_settings") settings = frame;
+      });
+    });
+
+    await enterSession(page);
+    const baseline = "Task details before an invalid model default";
+    await sendMessage(page, baseline);
+    await expect(assistantText(page, baseline)).toBeVisible({ timeout });
+    await expect(page.locator(".btn-stop:visible")).toHaveCount(0, { timeout });
+    const tid = currentTaskTid(page);
+    await expect
+      .poll(() => snapshots.get(tid)?.status, { timeout })
+      .toBe("synced");
+    writeFileSync(
+      "/tmp/playwright-home/.config/cydo/task-types.yaml",
+      `task_types:
+  conversation:
+    model_class: "{{ ' large ' }}"
+`,
+    );
+    await expect
+      .poll(() => snapshots.get(tid)?.status, { timeout })
+      .toBe("refused");
+
+    await page.reload();
+    await expect(assistantText(page, baseline)).toBeVisible({ timeout });
+    await taskDetailsToggle(page).click();
+    const panel = detailsPanel(page);
+    const model = panel.getByRole("combobox", { name: "Model", exact: true });
+    const error = "Remove leading or trailing whitespace";
+    await expect(
+      panel.getByRole("alert").filter({ hasText: error }),
+    ).toBeVisible({ timeout: 15_000 });
+    expect(settings?.defaults.error).toContain(error);
+    await expect(model).toBeEnabled();
+    await expect(panel.getByLabel("Effort", { exact: true })).toBeEnabled();
+    await model.selectOption("custom");
+    const pin = "claude-opus-4-8";
+    const custom = panel.getByRole("textbox", { name: "Custom model" });
+    await custom.fill(pin);
+    await custom.press("Enter");
+    await expect
+      .poll(() => snapshots.get(tid), { timeout })
+      .toMatchObject({
+        status: "synced",
+        model: pin,
+      });
+
+    const prompt = "Task details after pinning a valid model";
+    await sendMessage(page, prompt);
+    await expect(assistantText(page, prompt)).toBeVisible({ timeout });
+    expect(
+      readMockCapture<CaptureRecord>("anthropic").find(
+        ({ userText }) => userText === prompt,
+      )?.model,
+    ).toBe(pin);
   },
 );

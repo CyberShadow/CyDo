@@ -176,6 +176,7 @@ private ModelRef normalizeNativeModel(ModelRef model)
 }
 
 private struct ModelRequest { ModelRef model; }
+private struct ModelChangeSource { ModelRequest request; ushort status; }
 
 @JSONPartial package struct EventScopeEnvelope
 {
@@ -295,6 +296,7 @@ private struct NativeSession
 {
 	@JSONRequired string id;
 	@JSONOptional ModelRef model;
+	@JSONOptional SessionRevertInfo revert;
 }
 
 private struct NativeSessionResponse
@@ -855,8 +857,10 @@ private McpStatusReply parseMcpStatus(string raw)
 	return reply;
 }
 
-final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession
+final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession, LiveSwitchSession
 {
+	mixin OpenedModelReport;
+
 	mixin OpencodeRouteIo;
 	private @property OpencodeHttpClient client() { return server_.client; }
 	private @property auto onLeaseIdle() { return &onOutputIdle; }
@@ -885,7 +889,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	private SessionOutput output_;
 	private SessionOutput.Barrier pauseOutput_;
 	private SessionEnding ending_;
-	private InputStateObserver state_;
+	private LiveSwitchStateObserver state_;
 	private ReadinessQueue readiness_;
 	private string id_, createdId_, instructions_, failure_, version_;
 	private string directory_;
@@ -893,6 +897,8 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	// Init and the transcript at open or at the last committed root revert.
 	private TranslatedEvent[] openingHistory_;
 	private ModelRef model_;
+	private ModelSpec freshDefault_;
+	private bool awaitingFreshDefaultStep_;
 	private void delegate() workerSpawned_, abandoned_, reaped_, heldReaped_;
 	private void delegate(int) exited_;
 	private void delegate(string) started_, persisted_, stderr_;
@@ -902,7 +908,6 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	private bool interruptPending_;
 	private bool closing_;
 	private bool eofStarted_, eofObserved_;
-	private Promise!void modelTerminal_;
 	private string eofIdleId_;
 	private bool[string] foldedIdleIds_;
 	private string[] openingFrames_;
@@ -917,6 +922,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	private this()
 	{
 		output_ = new SessionOutput;
+		output_.onQueueSettled = () => state_.update(inputState, modelChangeAdmissible());
 		server_ = new NativeServer;
 		runHost_ = new OpencodeRunHost(&interruptSession);
 		leaseExited_ = new Promise!void;
@@ -993,19 +999,28 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 			data.model = normalizeNativeModel(data.model);
 			if (ending_.begun)
 				return resolve();
-			// A default selection on resume keeps the native model, as in Pi.
+			// An omitted selection on resume keeps the saved native model.
 			auto selection = create.model.get(ModelRef.init);
-			auto selected = resumeId.length && selection.id.length && selection != data.model
+			const changesModel = resumeId.length && selection.id.length && selection != data.model;
+			auto modelRequest = ModelRequest(selection);
+			auto selected = changesModel
 				? server_.client.request("POST", "/api/session/" ~ data.id ~ "/model",
-					toJson(ModelRequest(selection))).then((HttpJsonResponse) { data.model = selection; })
+					toJson(modelRequest)).then((HttpJsonResponse reply) {
+						data.model = selection;
+						raw = toJson(ModelChangeSource(modelRequest, reply.status));
+					})
 				: resolve();
 			return selected.then({
 				// Take the replay before any resumed submission can reach OpenCode.
-				return resumeId.length ? fetchSessionHistory(server_.client, data.id)
+				auto modelCut = data.model.id.length ? null : data.revert.messageID;
+				return resumeId.length ? fetchSessionHistory(server_.client, data.id, modelCut: modelCut)
 					: resolve(OpencodeReplay.init);
 			}).then((OpencodeReplay replay) {
 				if (ending_.begun)
 					return resolve();
+				if (changesModel && normalizeNativeModel(replay.lastModel) == normalizeNativeModel(selection)
+					&& readJsonDiscriminator(replay.lastModelSource, "type") == "model-switched")
+					raw = replay.lastModelSource;
 				enforce(!createdId_.length || createdId_ == data.id,
 					"OpenCode session.created did not match the created session");
 				auto inbox = resumeId.length ? server_.client.request("GET", "/api/session/" ~ data.id ~ "/inbox")
@@ -1036,7 +1051,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 						return seeded.then({
 							if (ending_.begun)
 								return resolve();
-							return finishOpening(data, raw, directory, config, replay, inboxResponse.responseBody, children, childInboxes, childWindows, childSteps);
+							return finishOpening(data, raw, directory, config, replay, inboxResponse.responseBody, children, childInboxes, childWindows, childSteps, resumeId.length != 0);
 						});
 					});
 				});
@@ -1046,7 +1061,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 
 	private Promise!void finishOpening(NativeSession data, string raw, string directory, SessionConfig config,
 		OpencodeReplay replay, string inboxRaw, ResourceDiscovery[] children,
-		JSONFragment[][string] childInboxes, string[string] childWindows, bool[string] childSteps = null)
+		JSONFragment[][string] childInboxes, string[string] childWindows, bool[string] childSteps = null, bool resumed = false)
 	{
 		// CyDo owns the session (docs/assumptions.md). The stdio server
 		// does not resume executions at boot, so opening is quiescent.
@@ -1069,6 +1084,11 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		}
 		id_ = data.id;
 		model_ = normalizeNativeModel(data.model);
+		if (resumed && !model_.id.length && replay.lastModel.id.length)
+		{
+			model_ = normalizeNativeModel(replay.lastModel);
+			raw = bundleRawJson([raw, replay.lastModelSource]);
+		}
 		fold_ = new OpencodeSessionFold(id_);
 		fold_.seedStepSinceIdle(replay.stepSinceIdle);
 		fold_.onProtocolFailure = &fail;
@@ -1104,6 +1124,15 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		openingFrames_ = null;
 		if (ending_.begun)
 			return resolve();
+		if (!resumed && !config.model.length)
+		{
+			if (model_.id.length)
+				freshDefault_ = ModelSpec(ModelSpecFields(model_.providerID ~ "/" ~ model_.id, model_.variant));
+			else
+				awaitingFreshDefaultStep_ = true;
+		}
+		reportOpenedModel((resumed || config.model.length) && model_.id.length
+			? model_.providerID ~ "/" ~ model_.id : null, model_.variant);
 		opening_ = false;
 		readiness_.open();
 		announceState();
@@ -1206,9 +1235,11 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 
 		assert(sessionId !in revertInFlight_);
 		revertInFlight_[sessionId] = OpencodeRevert(transcriptChanged: dispatched);
+		state_.update(inputState, modelChangeAdmissible());
 		void release()
 		{
 			revertInFlight_.remove(sessionId);
+			state_.update(inputState, modelChangeAdmissible());
 			if (!revertInFlight_.length)
 				onNextTick(socketManager, { output_.whenIdle(&onOutputIdle); });
 		}
@@ -1296,12 +1327,14 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		}
 	}
 
-	@property bool nativeHistoryIdle()
+	private bool nativeWorkerIdle()
 	{
 		return !opening_ && !inputClosed && !closing_ && !switching_ && !interruptPending_
 			&& !posted_ && !queued_.length && !permissions_.length
-			&& !fold_.inExecution && !fold_.hasOutstandingAdmissions;
+			&& !fold_.inExecution;
 	}
+
+	@property bool nativeHistoryIdle() { return nativeWorkerIdle && !fold_.hasOutstandingAdmissions; }
 
 	@property bool nativeHistoryTreeIdle()
 	{
@@ -1504,6 +1537,15 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		}
 		auto wasExecuting = fold.inExecution;
 		auto rows = fold.fold(raw);
+		if (awaitingFreshDefaultStep_ && !switching_ && event.type == "session.step.started")
+		{
+			auto model = normalizeNativeModel(fold.stepModel);
+			if (model.id.length)
+			{
+				freshDefault_ = ModelSpec(ModelSpecFields(model.providerID ~ "/" ~ model.id, model.variant));
+				awaitingFreshDefaultStep_ = false;
+			}
+		}
 		if (rows.length && id_ in revertInFlight_)
 		{
 			fail("OpenCode root produced output during a CyDo revert — " ~ raw);
@@ -1524,17 +1566,12 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 				withdrawPermission(request);
 			if (abandoned_)
 				abandoned_();
-			if (auto terminal = modelTerminal_)
-			{
-				modelTerminal_ = null;
-				terminal.fulfill();
-			}
+
 		}
 		if (rows.length && (executionTerminal(event.type)
 			|| (event.type == "session.compaction.ended" && !wasExecuting)))
 			requestContextUsage();
-		state_.update(inputState);
-		notifyNativeIdle();
+		state_.update(inputState, modelChangeAdmissible());
 	}
 
 	private void discoverChild(ref ResourceDiscovery discovery, string parentId, string windowStart, JSONFragment[] inbox = null, bool stepSinceIdle = false)
@@ -1586,7 +1623,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	/// Child rows also read the owner's liveness and input state.
 	private void announceState()
 	{
-		state_.announce(inputState);
+		state_.announce(inputState, modelChangeAdmissible());
 		foreach (ref child; children_)
 			if (child.route)
 				child.route.announceState();
@@ -1609,7 +1646,10 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	}
 
 	@property InputState publishedInputState() { return state_.published; }
-	@property void onPublishedStateChanged(void delegate() callback) { state_.bind(inputState, callback); }
+	@property bool modelChangeReady() { return state_.checked(modelChangeAdmissible()); }
+	@property void onModelChangeReady(void delegate() callback) { state_.onModelChangeReady = callback; }
+
+	@property void onPublishedStateChanged(void delegate() callback) { state_.bind(inputState, modelChangeAdmissible(), callback); }
 
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,
 		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
@@ -1646,53 +1686,55 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	void invalidatePendingSubmittedMessages() {}
 	@property string imageInputRefusal() { return null; }
 
-	Promise!void setModel(ModelChange change)
+	private bool modelChangeAdmissible()
 	{
-		if (inputClosed || opening_ || switching_ || fold_.inExecution || posted_ || queued_.length
-			|| output_.hasHeldOutput)
-			return reject!void(new Exception(betweenTurnsRejection));
+		return nativeWorkerIdle && !fold_.hasRunnableAdmissions && !revertInFlight_.length && !output_.hasHeldOutput;
+	}
+
+	ModelSpec canonicalDesired(ModelSpec desired)
+	{
+		if (desired.effort == "default")
+			desired.effort = "";
+		if (!desired.model.length)
+			desired.model = freshDefault_.model;
+		if (!desired.effort.length && desired.model == freshDefault_.model)
+			desired.effort = freshDefault_.effort;
+		return desired;
+	}
+
+	Promise!ModelSpec setModel(ModelChange change)
+	{
+		assert(modelChangeReady, "OpenCode model changes require an open, idle session");
 
 		auto selection = change.model.get("");
 		auto effort = change.effort.get("");
+		auto currentModel = model_;
+		if (!currentModel.id.length && freshDefault_.model.length)
+			currentModel = nativeModel(freshDefault_.model, freshDefault_.effort);
 		if (!change.model.isNull && !selection.length && model_.id.length)
-			return reject!void(new Exception("Model can't be cleared on a running task. End the task to clear it."));
-		if (!selection.length && !effort.length && (change.effort.isNull || !model_.id.length))
-			return resolve();
+			return reject!ModelSpec(new Exception("Model can't be cleared on a running task. Start a new task to use the default model."));
+		if (!selection.length && !effort.length && (change.effort.isNull || !currentModel.id.length))
+			return resolve(runningModel());
 		try
-			validateOpenCodeModelEffort(selection.length ? selection : model_.id, effort);
+			validateOpenCodeModelEffort(selection.length ? selection : currentModel.id, effort);
 		catch (Exception error)
-			return reject!void(error);
+			return reject!ModelSpec(error);
 
-		struct ModelChangeSource { ModelRequest request; ushort status; }
 		ModelRequest request;
-		Promise!HttpJsonResponse writeModel()
-		{
-			if (closing_)
-				throw new OpencodeHttpClosed;
-			// Native idle can precede the terminal frame. Let the fold catch up
-			// before writing. An autonomous wake after native idle can still race
-			// the write, as with other drivers.
-			if (fold_.inExecution)
-			{
-				modelTerminal_ = new Promise!void;
-				return modelTerminal_.then(&writeModel);
-			}
-			return server_.client.request("POST", path ~ "/model", toJson(request));
-		}
-
 		switching_ = true;
 		announceState();
 		notifyNativeIdle();
 		return resolve().then({
-			request.model = selection.length ? nativeModel(selection, model_.variant) : model_;
-			// A present empty effort selects the explicit model's default
-			// variant. Only an omitted effort keeps the current variant.
-			if (!change.effort.isNull)
+			request.model = selection.length ? nativeModel(selection, effort) : currentModel;
+			// An effort-only clear selects the current model's default variant.
+			if (selection.length || !change.effort.isNull)
 				request.model.variant = effort.length ? effort : "default";
-			return fold_.hasOutstandingAdmissions ? server_.waitForIdle(id_) : resolve();
-		}).then(&writeModel).then((response) {
+			return server_.client.request("POST", path ~ "/model", toJson(request));
+		}).then((HttpJsonResponse response) {
 			// OpenCode 2.5.1 returns 204, so the accepted request is our model state.
 			model_ = normalizeNativeModel(request.model);
+			if (!change.model.isNull && model_.id.length)
+				awaitingFreshDefaultStep_ = false;
 			// This HTTP model response has no position in the native stream.
 			output_.publish(TranslatedEvent(toJson(SessionMetadataEvent(
 				model: model_.providerID ~ "/" ~ model_.id)), toJson(ModelChangeSource(request, response.status))));
@@ -1700,7 +1742,11 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 			announceState();
 			notifyNativeIdle();
 			output_.whenIdle(&onOutputIdle);
-		}).except((Exception error) {
+			if (!change.model.isNull)
+				change.model = model_.providerID ~ "/" ~ model_.id;
+			change.effort = model_.variant;
+			return modelApplied(change);
+		}, delegate ModelSpec(Exception error) {
 			switching_ = false;
 			announceState();
 			notifyNativeIdle();
@@ -1756,13 +1802,16 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	private void interruptRoot()
 	{
 		interruptPending_ = true;
+		announceState();
 		notifyNativeIdle();
 		interruptSession(id_).then({
 			interruptPending_ = false;
+			announceState();
 			output_.whenIdle(&onOutputIdle);
 		}).except((Exception error) {
 			interruptPending_ = false;
 			failRequest(error);
+			announceState();
 		}).ignoreResult();
 	}
 
@@ -1798,15 +1847,6 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		notifyNativeIdle();
 	}
 
-	private void cancelModelTerminalWait()
-	{
-		if (auto terminal = modelTerminal_)
-		{
-			modelTerminal_ = null;
-			terminal.reject(new OpencodeHttpClosed);
-		}
-	}
-
 	private void cancelRevertWaits()
 	{
 		foreach (ref revert; revertInFlight_)
@@ -1823,7 +1863,6 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		if (closing_)
 			return;
 		closing_ = true;
-		cancelModelTerminalWait();
 		cancelRevertWaits();
 		server_.close();
 		if (!process && !server_.client)
@@ -1867,7 +1906,6 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 		auto reason = new Exception("OpenCode process exited");
 		const notifyEnding = ending_.begin(EndingCause.exited);
 		announceState();
-		cancelModelTerminalWait();
 		if (notifyEnding)
 		{
 			readiness_.close(reason);
@@ -2433,7 +2471,9 @@ version (unittest)
 		session.fold_ = new OpencodeSessionFold("root");
 		session.fold_.onProtocolFailure = &session.fail;
 		session.opening_ = false;
+		session.reportOpenedModel(null, null);
 		session.readiness_.open();
+		session.onPublishedStateChanged = null;
 		return session;
 	}
 }
@@ -3478,117 +3518,100 @@ unittest
 	}
 }
 
-@("OpenCode fences model switches for an undelivered admission")
+@("OpenCode holds model eligibility from an admission receipt through the execution terminal")
 unittest
 {
-	import ae.sys.timing : setTimeout;
-	import core.time : msecs;
-
-	foreach (scenario; ["successor", "late-terminal", "parked", "idle"])
-	{
-		auto session = testSession();
-		string id;
-		int waits, switches;
-		bool releasedWait, releasedTerminal, switched;
-		enum change = ModelChange(model: Nullable!string("anthropic/claude"));
-		LoopbackFixture fixture;
-		auto guard = HangGuard("OpenCode model switch with an admitted steer", { session.server_.close(); fixture.stop(); });
-		scope (exit) fixture.stop();
-		void releaseHeldTerminal()
+	auto session = testSession();
+	string id;
+	int prompts, ready;
+	bool switched;
+	enum change = ModelChange(model: Nullable!string("anthropic/claude"));
+	LoopbackFixture fixture;
+	auto guard = HangGuard("OpenCode model switch after an accepted prompt", { session.server_.close(); fixture.stop(); });
+	scope (exit) fixture.stop();
+	fixture = LoopbackFixture.start((request, conn) {
+		auto response = new HttpResponse;
+		if (isTestContextUsage(request))
+			jsonResponse(response, emptyContextUsage);
+		else if (request.resource == testSessionPath ~ "/prompt")
 		{
-			if (!session.modelTerminal_)
-			{
-				if (!guard.fired())
-					setTimeout(&releaseHeldTerminal, 1.msecs);
-				return;
-			}
-			assert(session.fold_.inExecution && switches == 0);
-			releasedTerminal = true;
-			execution(session, "succeeded");
+			assert(request.method == "POST" && ++prompts == 1);
+			id = jsonParse!Prompt(cast(string) request.data[].joinData().toGC()).id;
+			setAdmissionResponse(response, id);
 		}
-
-		fixture = LoopbackFixture.start((request, conn) {
-			auto response = new HttpResponse;
-			if (isTestContextUsage(request))
-			{
-				jsonResponse(response, emptyContextUsage);
-				conn.sendResponse(response);
-				return;
-			}
-			assert(request.method == "POST");
-			if (request.resource == testSessionPath ~ "/prompt")
-			{
-				assert(scenario != "idle");
-				id = jsonParse!Prompt(cast(string) request.data[].joinData().toGC()).id;
-				setAdmissionResponse(response, id);
-			}
-			else if (request.resource == testWaitPath)
-			{
-				assert(scenario != "idle" && ++waits == 1 && switches == 0);
-				response.status = HttpStatusCode.NoContent;
-				if (scenario == "successor")
-				{
-					// Queue the response only after the successor terminates.
-					// The separate connection could otherwise carry /model first.
-					setTimeout({
-						assert(!session.fold_.inExecution && switches == 0);
-						execution(session, "started");
-						inboxFrame(session, "delivered", id);
-						execution(session, "succeeded");
-						releasedWait = true;
-						conn.sendResponse(response);
-					}, 25.msecs);
-					return;
-				}
-				if (scenario == "late-terminal")
-				{
-					execution(session, "started");
-					inboxFrame(session, "delivered", id);
-					setTimeout(&releaseHeldTerminal, 1.msecs);
-				}
-				releasedWait = true;
-			}
-			else
-			{
-				assert(request.resource == testSessionPath ~ "/model" && ++switches == 1);
-				assert(waits == (scenario == "idle" ? 0 : 1));
-				assert(releasedWait == (scenario != "idle"));
-				assert(releasedTerminal == (scenario == "late-terminal"));
-				response.status = HttpStatusCode.NoContent;
-			}
-			conn.sendResponse(response);
-		});
-		session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
-		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
-		auto ready = resolve();
-		if (scenario != "idle")
+		else
 		{
+			assert(request.method == "POST" && request.resource == testSessionPath ~ "/model");
+			assert(ready == 1 && !switched);
+			response.status = HttpStatusCode.NoContent;
+		}
+		conn.sendResponse(response);
+	});
+	session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+	session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+	assert(session.modelChangeReady);
+	session.onModelChangeReady = () { ++ready; };
+	auto receipt = session.sendMessage([ContentBlock("text", "hello")], "nonce");
+	assert(!session.modelChangeReady);
+	receipt.then((AgentSubmissionReceipt accepted) {
+		assert(accepted == AgentSubmissionReceipt.appServerAccepted);
+		onNextTick(socketManager, {
+			assert(!session.modelChangeReady && ready == 0, "HTTP acceptance must hold eligibility before SSE");
+			inboxFrame(session, "enqueued", id);
+			assert(!session.modelChangeReady && ready == 0, "An admitted prompt must hold eligibility before execution");
 			execution(session, "started");
-			ready = session.sendMessage([ContentBlock("text", "hello")], "nonce").then((AgentSubmissionReceipt) {
-				auto committed = new Promise!void;
-				onNextTick(socketManager, { committed.fulfill(); });
-				return committed;
-			}).then({
-				inboxFrame(session, "enqueued", id);
-				execution(session, scenario == "parked" ? "interrupted" : "succeeded");
-				assert(session.fold_.hasPendingInbox && !session.fold_.inExecution);
-			});
+			inboxFrame(session, "delivered", id);
+			assert(!session.modelChangeReady && ready == 0);
+			execution(session, "succeeded");
+			assert(session.modelChangeReady && ready == 1);
+			session.setModel(change).then((ModelSpec) {
+				switched = true;
+				session.end(EndMode.terminate);
+			}, (Exception error) { assert(false, error.msg); }).ignoreResult();
+		});
+	}).ignoreResult();
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(prompts == 1 && switched);
+}
+
+@("OpenCode holds model eligibility through the root interrupt reply")
+unittest
+{
+	auto session = testSession();
+	int interrupts, ready;
+	LoopbackFixture fixture;
+	auto guard = HangGuard("OpenCode model eligibility after interrupt", { session.server_.close(); fixture.stop(); });
+	scope (exit) fixture.stop();
+	fixture = LoopbackFixture.start((request, conn) {
+		auto response = new HttpResponse;
+		if (isTestContextUsage(request))
+			jsonResponse(response, emptyContextUsage);
+		else
+		{
+			assert(request.method == "POST" && request.resource == testSessionPath ~ "/interrupt" && ++interrupts == 1);
+			execution(session, "interrupted");
+			assert(!session.modelChangeReady && ready == 0, "The terminal must leave the outstanding interrupt reserved");
+			jsonResponse(response, `{"interrupted":true}`);
 		}
-		InputState[] seen;
-		session.onPublishedStateChanged = { seen ~= session.publishedInputState; };
-		ready.then({
-			auto pending = session.setModel(change);
-			assert(seen.length && seen[$ - 1] == InputState.busy);
-			return pending;
-		}).then({
-			assert(seen[$ - 1] == InputState.ready);
-			switched = true;
+		conn.sendResponse(response);
+	});
+	session.server_.lease.onReadyError = (reason) { guard.cancel(); fixture.stop(); };
+	session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+	assert(session.modelChangeReady);
+	session.onModelChangeReady = () {
+		++ready;
+		onNextTick(socketManager, {
+			assert(session.modelChangeReady);
 			session.end(EndMode.terminate);
-		}).ignoreResult();
-		socketManager.loop();
-		guard.assertNotFired();
-		assert(switched && switches == 1 && session.closing_ && session.server_.client.closed);
-	}
+		});
+	};
+	execution(session, "started");
+	session.interrupt();
+	assert(!session.modelChangeReady);
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(interrupts == 1 && ready == 1);
 }
 
 version (linux)
@@ -3764,6 +3787,105 @@ unittest
 	assert(output == ["turn/working", "agent/unrecognized", "turn/result"]);
 }
 
+@("OpenCode learns the implicit model from the first native step only after a fresh opening")
+unittest
+{
+	import std.string : splitLines;
+
+	auto frames = import("opencode/reasoning.sse.ndjson").splitLines;
+	auto id = decodeSessionCreatedEvent(frames[1]).data.sessionID;
+	auto raw = `{"data":{"id":` ~ toJson(id) ~ "}}";
+	auto data = jsonParse!NativeSessionResponse(raw).data;
+	auto concrete = ModelSpec(ModelSpecFields("anthropic/claude-sonnet-4-6", ""));
+	foreach (resumed; [false, true])
+	{
+		auto session = new OpencodeSession;
+		Nullable!ModelSpec opened;
+		session.onOpenedModel = (pair, refusal) { opened = pair; };
+		session.finishOpening(data, raw, "/work", SessionConfig.init, OpencodeReplay.init,
+			null, null, null, null, null, resumed).ignoreResult();
+		drainNextTicks();
+		assert(!opened.isNull && opened.get == ModelSpec.init);
+		assert(!session.satisfies(concrete, session.runningModel()));
+
+		foreach (frame; frames[2 .. 6])
+			session.receiveEvent(frame);
+		assert(readJsonDiscriminator(frames[5], "type") == "session.step.started");
+		drainNextTicks();
+		assert(session.satisfies(ModelSpec.init, concrete) == !resumed);
+		assert(session.runningModel() == ModelSpec.init);
+		assert(!session.satisfies(ModelSpec(ModelSpecFields(concrete.model, "low")), concrete));
+	}
+}
+
+@("OpenCode reports the replayed model when the resumed session omits it")
+unittest
+{
+	assertModelLessResume(false);
+}
+
+@("OpenCode does not recover an opening model from a staged revert suffix")
+unittest
+{
+	assertModelLessResume(true);
+}
+
+version (unittest)
+private void assertModelLessResume(bool staged)
+{
+	auto history = jsonParse!MessagePage(import("opencode/reasoning.history.json"));
+	history.cursor = typeof(history.cursor).init;
+	// A staged GET returns revert metadata while /message still includes the suffix.
+	auto nativeSession = staged
+		? `{"data":{"id":"root","revert":{"messageID":"msg_fixture_reasoning_1",`
+			~ `"snapshot":"964ba9b322a6c08c9888a49ef3b104f025ee7534","files":[]}}}`
+		: `{"data":{"id":"root"}}`;
+	auto session = new OpencodeSession;
+	auto fixture = LoopbackFixture.start((request, conn) {
+		assert(request.method == "GET", request.resource);
+		auto response = new HttpResponse;
+		switch (request.resource)
+		{
+		case testSessionPath:
+			jsonResponse(response, nativeSession);
+			break;
+		case testSessionPath ~ "/message?limit=200&order=asc":
+			jsonResponse(response, toJson(history));
+			break;
+		case testSessionPath ~ "/inbox":
+			jsonResponse(response, `{"data":[]}`);
+			break;
+		case "/api/session?parentID=root":
+			jsonResponse(response, emptyMessagePage);
+			break;
+		default:
+			assert(false, request.resource);
+		}
+		conn.sendResponse(response);
+	});
+	scope (exit) fixture.stop();
+	auto guard = HangGuard("OpenCode model-less resume", { session.server_.close(); fixture.stop(); });
+	session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+	Nullable!ModelSpec opened;
+	Nullable!string initModel;
+	session.onOutput = (row) {
+		if (translatedEventHead(row.translated).type == "session/init")
+			initModel = translatedEventAs!SessionInitEvent(row.translated).model;
+	};
+	session.onOpenedModel = (pair, refusal) {
+		opened = pair;
+		guard.cancel();
+		session.server_.client.close();
+		fixture.stop();
+	};
+	session.openSession("root", "/work", SessionConfig.init);
+	socketManager.loop();
+	guard.assertNotFired();
+	auto expected = staged ? ModelSpec.init : ModelSpec(ModelSpecFields("anthropic/claude-sonnet-4-6", ""));
+	assert(!opened.isNull && opened.get == expected, toJson(opened));
+	assert(!initModel.isNull && initModel.get == expected.model, toJson(initModel));
+}
+
 @("OpenCode rejects default-model effort on launch, resume, one-shot and live changes")
 unittest
 {
@@ -3783,9 +3905,68 @@ unittest
 		.then((string) { assert(false); }, (Exception e) { oneShotFailure = e.msg; }).ignoreResult();
 	auto session = testSession();
 	session.setModel(ModelChange(effort: Nullable!string("high")))
-		.then({ assert(false); }, (Exception e) { modelFailure = e.msg; }).ignoreResult();
+		.then((ModelSpec) { assert(false); }, (Exception e) { modelFailure = e.msg; }).ignoreResult();
 	drainNextTicks();
 	assert(oneShotFailure == message && modelFailure == message);
+}
+
+@("OpenCode applies and clears live effort on the model learned from a native step")
+unittest
+{
+	import std.string : splitLines;
+
+	auto frames = import("opencode/reasoning.sse.ndjson").splitLines;
+	auto id = decodeSessionCreatedEvent(frames[1]).data.sessionID;
+	auto raw = `{"data":{"id":` ~ toJson(id) ~ "}}";
+	auto session = new OpencodeSession;
+	session.finishOpening(jsonParse!NativeSessionResponse(raw).data, raw, "/work",
+		SessionConfig.init, OpencodeReplay.init, null, null, null, null, null, false).ignoreResult();
+	drainNextTicks();
+	assert(session.runningModel() == ModelSpec.init);
+
+	foreach (frame; frames[2 .. $])
+		session.receiveEvent(frame);
+	drainNextTicks();
+	assert(session.modelChangeReady);
+
+	enum provider = "anthropic";
+	enum model = "claude-sonnet-4-6";
+	string[] variants;
+	auto fixture = LoopbackFixture.start((request, conn) {
+		assert(request.method == "POST" && request.resource == "/api/session/" ~ id ~ "/model");
+		auto body = jsonParse!ModelRequest(cast(string) request.data[].joinData().toGC());
+		assert(body.model.providerID == provider && body.model.id == model);
+		variants ~= body.model.variant;
+		auto response = new HttpResponse;
+		response.status = HttpStatusCode.NoContent;
+		conn.sendResponse(response);
+	});
+	scope (exit) fixture.stop();
+	session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+	scope (exit) session.server_.client.close();
+	auto guard = HangGuard("OpenCode learned model effort changes", { session.server_.client.close(); fixture.stop(); });
+	scope (exit) guard.cancel();
+
+	bool finished;
+	session.setModel(ModelChange(effort: Nullable!string("high"))).then((ModelSpec applied) {
+		assert(applied.effort == "high");
+		return session.setModel(ModelChange.init);
+	}).then((ModelSpec queried) {
+		assert(queried.effort == "high" && variants == ["high"]);
+		return session.setModel(ModelChange(effort: Nullable!string("")));
+	}).then((ModelSpec cleared) {
+		assert(cleared.effort == "");
+		return session.setModel(ModelChange.init);
+	}).then((ModelSpec queried) {
+		assert(queried.effort == "" && variants == ["high", "default"]);
+		finished = true;
+		guard.cancel();
+		session.server_.client.close();
+		fixture.stop();
+	}).except((Exception error) { assert(false, error.msg); }).ignoreResult();
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(finished);
 }
 
 @("Recorded OpenCode execution events route child rows and drive run watches")
@@ -4949,7 +5130,7 @@ unittest
 		enum records = `{"data":[{"type":"user","id":"msg_cut"}],"cursor":{}}`;
 		const boundary = HistoryBoundary("msg_cut", HistoryBoundaryKind.user);
 		bool changed, settled;
-		uint stageRequests, commitRequests, inboxReads, prompts, rejectedPrompts;
+		uint stageRequests, commitRequests, inboxReads, prompts, rejectedPrompts, modelRequests;
 		OpencodeChildRoute child;
 		if (outcome == "stage rejected")
 		{
@@ -5015,6 +5196,11 @@ unittest
 					? `{"data":[{"type":"user","id":"msg_cut"},{"type":"user","id":"msg_new"}],"cursor":{}}`
 					: records);
 				break;
+			case testSessionPath ~ "/model":
+				assert(outcome == "commit rejected" && settled && !session.revertInFlight_.length);
+				assert(request.method == "POST" && ++modelRequests == 1);
+				response.status = HttpStatusCode.NoContent;
+				break;
 			case testSessionPath ~ "/revert/stage":
 				assert(outcome != "scope changed" && request.method == "POST" && ++stageRequests == 1);
 				jsonResponse(response, `{"message":"Session is busy"}`);
@@ -5073,6 +5259,18 @@ unittest
 		});
 		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
 		auto confirmed = selectOpencodeUndoCut(jsonParse!MessagePage(records).data, boundary);
+		if (outcome == "commit rejected")
+		{
+			assert(session.modelChangeReady);
+			session.onModelChangeReady = () {
+				session.onModelChangeReady = null;
+				onNextTick(socketManager, {
+					assert(session.modelChangeReady);
+					session.setModel(ModelChange(model: Nullable!string("provider/replacement")))
+						.then((ModelSpec) { finish(); }, (Exception error) { assert(false, error.msg); }).ignoreResult();
+				});
+			};
+		}
 		session.revertNative(session.id_, boundary, false, opencodeCutDigest(confirmed),
 			() { changed = true; }).then(
 			() {
@@ -5088,14 +5286,16 @@ unittest
 				else
 					assert(error.msg.canFind("Session is busy"), error.msg);
 				settled = true;
-				if (outcome != "stage rejected")
+				if (outcome != "stage rejected" && outcome != "commit rejected")
 					finish();
 			}).ignoreResult();
+		assert(!session.modelChangeReady, "A reserved native revert must hold the model change");
 		socketManager.loop();
 		guard.assertNotFired();
 		assert(settled && stageRequests == (outcome != "scope changed"));
 		assert(commitRequests == (outcome != "stage rejected" && outcome != "scope changed"));
 		assert(inboxReads == hasParkedNotice);
+		assert(modelRequests == (outcome == "commit rejected"));
 		assert(prompts == (outcome == "stage rejected" ? 2 : 0) && rejectedPrompts == prompts);
 	}
 }
@@ -5182,4 +5382,40 @@ unittest
 	socketManager.loop();
 	guard.assertNotFired();
 	assert(refused);
+}
+
+@("OpenCode model eligibility waits for execution and held output to settle")
+unittest
+{
+	foreach (holdOutput; [false, true])
+	{
+		auto session = new OpencodeSession;
+		int ready;
+		session.onModelChangeReady = () { ++ready; };
+		assert(!session.modelChangeReady && ready == 0);
+
+		NativeSession data;
+		data.id = "root";
+		session.finishOpening(data, "{}", "/work", SessionConfig.init, OpencodeReplay.init, null, null, null, null).ignoreResult();
+		drainNextTicks();
+		assert(session.modelChangeReady && ready == 1);
+
+		execution(session, "started");
+		drainNextTicks();
+		assert(!session.modelChangeReady && ready == 1);
+		auto barrier = new SessionOutput.Barrier;
+		if (holdOutput)
+			session.output_.hold(barrier);
+		execution(session, "succeeded");
+		drainNextTicks();
+		if (holdOutput)
+		{
+			assert(!session.modelChangeReady && ready == 1);
+			session.output_.commit(barrier);
+			drainNextTicks();
+		}
+		assert(session.modelChangeReady && ready == 2);
+		session.end(EndMode.terminate);
+		assert(!session.modelChangeReady && ready == 2);
+	}
 }

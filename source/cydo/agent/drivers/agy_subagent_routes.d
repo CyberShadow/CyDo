@@ -19,6 +19,7 @@ import cydo.agent.session_output : SessionOutput;
 import cydo.domain.policy.permissions;
 import cydo.foundation.json : toJson;
 import cydo.protocol;
+import cydo.runtime.config : ModelSpec;
 import cydo.runtime.launch.types : MemoryKill;
 
 private final class AgySubagentPermission
@@ -513,8 +514,11 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 	@property bool inputClosed() { return !alive || hub.owner.inputClosed; }
 	@property InputState inputState() { return InputState.busy; }
 	@property InputState publishedInputState() { return inputState; }
+	@property bool modelChangeReady() { assert(false, "Antigravity subagent routes do not support live model changes"); }
+	@property void onModelChangeReady(void delegate() callback) {}
+
 	@property void onPublishedStateChanged(void delegate()) {}
-	Promise!void setModel(ModelChange) { assert(false); }
+	Promise!ModelSpec setModel(ModelChange) { assert(false); }
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[], string = null, bool = false,
 		string = null, MessageSource = MessageSource.harness) { assert(false); }
 	void invalidatePendingSubmittedMessages() { assert(false); }

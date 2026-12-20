@@ -6,6 +6,8 @@ version (unittest) import cydo.agent.resolver : testTaskAgent;
 
 version (unittest):
 
+import cydo.runtime.config : ModelSpec;
+
 import cydo.runtime.launch.types : MemoryKill;
 import cydo.foundation.testing : TestDir;
 import core.lifetime : move;
@@ -60,7 +62,7 @@ unittest
 
 		import cydo.agent.session : ModelChange;
 
-		Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
+		Promise!ModelSpec setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 		int stops;
 		int closes;
 		void delegate(int) exitCallback;
@@ -112,6 +114,9 @@ unittest
 		@property bool inputClosed() { return closes != 0; }
 		@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
 		@property InputState publishedInputState() { return inputState; }
+		@property bool modelChangeReady() { return !inputClosed; }
+		@property void onModelChangeReady(void delegate() callback) {}
+
 		@property void onPublishedStateChanged(void delegate() callback) {}
 		@property bool alive() { return true; }
 		@property bool backgroundWorkObservable() { return false; }

@@ -9,7 +9,8 @@ harnessTest(
   "can switch model after silent resume",
   {
     only: ["claude"],
-    because: "Exercises Claude's live model control before its first resumed turn",
+    because:
+      "Exercises Claude's live model control before its first resumed turn",
   },
   async ({ client, agentType }) => {
     const reply = "silent-resume-ready";
@@ -39,10 +40,17 @@ harnessTest(
 
     const result = await client.setTaskOverrides(tid, { model_class: "small" });
     assert.equal(result.error, undefined);
-    const switched = client.tasks.get(tid);
-    assert.ok(switched?.model);
+    const switched = await client.waitFor("native Haiku switch settles", () => {
+      const task = client.tasks.get(tid);
+      return task?.liveModel?.status === "synced" &&
+        task.model &&
+        /^(?:claude-)?haiku(?:-|$)/.test(task.model)
+        ? task
+        : undefined;
+    });
+    assert.ok(switched.model);
     const switchedModel = switched.model;
-    assert.match(switchedModel, /^(?:claude-)?haiku(?:-|$)/);
+    assert.equal(switched.liveModel?.model, switchedModel);
     assert.ok(initialModel);
     assert.notEqual(switchedModel, initialModel);
     assert.equal(switched.sessionInfo, null);
@@ -50,6 +58,7 @@ harnessTest(
     const reloaded = await client.reloadHistory(tid);
     assert.equal(reloaded.alive, true);
     assert.equal(reloaded.model, switchedModel);
+    assert.deepEqual(reloaded.liveModel, switched.liveModel);
     assert.equal(reloaded.sessionInfo, null);
 
     const nextReply = "silent-resume-model-switched";

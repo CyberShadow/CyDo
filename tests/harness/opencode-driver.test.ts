@@ -19,7 +19,13 @@ import {
   getCydoTaskResultItems,
 } from "../../web/src/toolResultFields";
 import { blockedCommand } from "../lib/blocked-command";
-import { expectSealedPromptReturn, harnessTest, sealTaskMessage } from "../lib/harness";
+import { writeTestConfig } from "../lib/config";
+import {
+  expectSealedPromptReturn,
+  harnessTest,
+  sealTaskMessage,
+} from "../lib/harness";
+import { rawSource } from "../lib/raw-source";
 import { toolResult } from "../lib/rendered-fixtures";
 import { endTask } from "../lib/session-lifecycle";
 
@@ -271,9 +277,9 @@ harnessTest(
     assert.ok(qid && child);
     await client.waitForTurnIdle(parent);
     client.sendMessage(parent, `call answer ${qid} opencode-mcp-answer`);
-    await expect(toolResult(await taskView(client, child), "Ask")).toContainText(
-      "opencode-mcp-answer",
-    );
+    await expect(
+      toolResult(await taskView(client, child), "Ask"),
+    ).toContainText("opencode-mcp-answer");
   },
 );
 
@@ -913,6 +919,70 @@ harnessTest(
   },
 );
 
+// OpenCode can park admitted input when Interrupt retires its active turn.
+harnessTest(
+  "applies a model reload while an OpenCode steer is parked",
+  {
+    only: ["opencode"],
+    because: "Exercises the native admitted inbox after an interrupt",
+    cydoConfig: config,
+  },
+  async ({ client, backend }) => {
+    const held = blockedCommand(backend.wsDir, "opencode-parked-model-reload");
+    const tid = await client.createTask(agent, held.prompt, "blank");
+    const steer = 'reply with "OpenCode parked during model reload"';
+    try {
+      await held.waitForStart(client);
+      const initial = client.tasks.get(tid)?.liveModel;
+      assert.equal(initial?.status, "synced");
+      assert.equal(initial.model, "anthropic/claude-opus-4-6");
+      const correlation = client.sendMessage(tid, steer);
+      const echo = await client.waitForOne("admitted steer echo", () =>
+        userEchoes(client, tid, steer),
+      );
+      assert.ok(echo.uuid);
+      assert.equal(echo.correlation_id, correlation);
+      client.interrupt(tid);
+      await client.waitForTurnIdle(tid, () => results(client, tid).length > 0);
+      assert.deepEqual(
+        results(client, tid).map(({ end_reason }) => end_reason),
+        ["interrupted"],
+      );
+      assert.deepEqual(consumption(client, tid, echo.uuid), []);
+
+      const model = "anthropic/claude-sonnet-4-6";
+      writeTestConfig(
+        "/tmp/playwright-home/.config/cydo/config.yaml",
+        config.replace(
+          "large: {model: anthropic/claude-opus-4-6, effort: high}",
+          `large: {model: ${model}, effort: low}`,
+        ),
+      );
+      await client.waitFor(
+        "reload syncs before a prompt wakes the parked steer",
+        () => {
+          const live = client.tasks.get(tid)?.liveModel;
+          return (
+            live?.status === "synced" &&
+            live.model === model &&
+            live.effort === "low"
+          );
+        },
+      );
+      assert.deepEqual(consumption(client, tid, echo.uuid), []);
+
+      const prompt = 'reply with "OpenCode wakes after model reload"';
+      client.sendMessage(tid, prompt);
+      const request = await providerRequest(client, prompt);
+      assert.equal(request.model, "claude-sonnet-4-6");
+      assert.equal(request.effort, "low");
+      await settledReply(client, tid, "OpenCode wakes after model reload");
+    } finally {
+      held.release();
+    }
+  },
+);
+
 // OpenCode only: reads the native session history after an ungraceful backend exit.
 harnessTest(
   "resumes after a backend crash with each earlier reply present once",
@@ -993,7 +1063,7 @@ harnessTest(
     because: "Checks model selection through OpenCode's native model API.",
     cydoConfig: config,
   },
-  async ({ client }) => {
+  async ({ client, backend }) => {
     const tid = await client.createDraftTask(
       agent,
       "Model selection",
@@ -1018,6 +1088,14 @@ harnessTest(
       (await client.setTaskOverrides(tid, { model_class: "small" })).error,
       undefined,
     );
+    await client.waitFor("saved model applies to OpenCode", () => {
+      const live = client.tasks.get(tid)?.liveModel;
+      return (
+        live?.status === "synced" &&
+        live.model === "anthropic/claude-sonnet-4-6" &&
+        live.effort === "low"
+      );
+    });
     const second = 'reply with "OpenCode switched model"';
     client.sendMessage(tid, second);
     await settledReply(client, tid, "OpenCode switched model");
@@ -1043,16 +1121,253 @@ harnessTest(
       (await client.setTaskOverrides(tid, { model_class: "large" })).error,
       undefined,
     );
-    client.resumeTask(tid);
-    await client.waitForTurnIdle(tid, (task) => task.alive);
-    const third = 'reply with "OpenCode resumed model"';
-    client.sendMessage(tid, third);
-    await settledReply(client, tid, "OpenCode resumed model");
-    const resumed = await providerRequest(client, third);
-    assert.deepEqual(
-      [resumed.model, resumed.effort],
-      ["claude-opus-4-6", "high"],
+    // Start with an empty backend history cache so the resumed driver supplies
+    // the opening snapshot when the new client requests history.
+    client.disconnect();
+    await backend.crash();
+    await backend.start();
+    const resumedClient = new HarnessClient();
+    try {
+      await resumedClient.waitForTaskList();
+      resumedClient.resumeTask(tid);
+      await resumedClient.waitFor(
+        "resumed OpenCode input opens",
+        () => resumedClient.tasks.get(tid)?.inputState === "ready",
+      );
+      const historyCursor = resumedClient.frames.length;
+      await resumedClient.reloadHistory(tid);
+      const openings = resumedClient.frames
+        .slice(historyCursor)
+        .filter(
+          (frame) =>
+            "event" in frame &&
+            frame.tid === tid &&
+            frame.event.type === "session/init",
+        );
+      assert.equal(openings.length, 1);
+      const [opening] = openings;
+      assert.ok(
+        opening && "event" in opening && opening.event.type === "session/init",
+      );
+      assert.equal(opening.event.model, "anthropic/claude-opus-4-6");
+      assert.ok("seq" in opening && opening.seq !== undefined);
+      const source = await rawSource(backend, tid, opening.seq);
+      const model = {
+        providerID: "anthropic",
+        id: "claude-opus-4-6",
+        variant: "high",
+      };
+      const records = (Array.isArray(source) ? source : [source]) as {
+        type?: string;
+        model?: typeof model;
+        request?: { model?: typeof model };
+        status?: number;
+      }[];
+      assert.ok(
+        records.some((record) => {
+          const selected =
+            record.type === "model-switched"
+              ? record.model
+              : record.status === 204
+                ? record.request?.model
+                : undefined;
+          return (
+            selected?.providerID === model.providerID &&
+            selected.id === model.id &&
+            selected.variant === model.variant
+          );
+        }),
+        `Opening source must identify the acknowledged Opus/high selection: ${JSON.stringify(source)}`,
+      );
+      const third = 'reply with "OpenCode resumed model"';
+      resumedClient.sendMessage(tid, third);
+      await settledReply(resumedClient, tid, "OpenCode resumed model");
+      const resumed = await providerRequest(resumedClient, third);
+      assert.deepEqual(
+        [resumed.model, resumed.effort],
+        ["claude-opus-4-6", "high"],
+      );
+      resumedClient.assertHealthy();
+      assert.deepEqual(resumedClient.unknownAgentData(), []);
+    } finally {
+      resumedClient.close();
+    }
+  },
+);
+
+// OpenCode learns the pinned profile's default model from native step output.
+harnessTest(
+  "changes effort after saving the equivalent implicit OpenCode model",
+  {
+    only: ["opencode"],
+    because:
+      "Exercises effort-only changes on OpenCode's learned default model.",
+    cydoConfig: config.replace(/    model_aliases:\n(?:      .*\n)+/, ""),
+  },
+  async ({ client }) => {
+    const model = "anthropic/claude-sonnet-4-6";
+    const tid = await client.createDraftTask(
+      agent,
+      "Learned default model effort",
+      "local",
+      workspace,
     );
+    const first = 'reply with "OpenCode implicit model"';
+    client.sendMessage(tid, first);
+    await settledReply(client, tid, "OpenCode implicit model");
+    const implicit = await providerRequest(client, first);
+    assert.deepEqual(
+      [implicit.model, implicit.effort],
+      ["claude-sonnet-4-6", null],
+    );
+
+    const savedPhases = (cursor: number) =>
+      client.frames
+        .slice(cursor)
+        .flatMap((frame) =>
+          "type" in frame &&
+          (frame.type === "task_updated" ||
+            frame.type === "task_catalog_updated") &&
+          frame.task.tid === tid &&
+          frame.task.overrides?.model_class === model
+            ? [frame.task.live_model?.status]
+            : [],
+        );
+
+    const cursor = client.frames.length;
+    assert.equal(
+      (await client.setTaskOverrides(tid, { model_class: model })).error,
+      undefined,
+    );
+    const saved = await client.waitFor(
+      "saved explicit equivalent model is synced",
+      () => {
+        const task = client.tasks.get(tid);
+        return task?.overrides?.model_class === model &&
+          task.liveModel?.status === "synced"
+          ? task
+          : undefined;
+      },
+    );
+    assert.equal(saved.liveModel?.model, "");
+    assert.deepEqual(savedPhases(cursor), ["applying", "synced"]);
+
+    assert.equal(
+      (
+        await client.setTaskOverrides(tid, {
+          model_class: model,
+          effort: "high",
+        })
+      ).error,
+      undefined,
+    );
+    await client.waitFor(
+      "saved high effort applies before the next prompt",
+      () => {
+        const live = client.tasks.get(tid)?.liveModel;
+        assert.notEqual(live?.status, "refused", live?.reason);
+        return live?.status === "synced" && live.effort === "high";
+      },
+    );
+    const next = 'reply with "OpenCode high effort after implicit model"';
+    client.sendMessage(tid, next);
+    await settledReply(
+      client,
+      tid,
+      "OpenCode high effort after implicit model",
+    );
+    const applied = await providerRequest(client, next);
+    assert.deepEqual(
+      [applied.model, applied.effort],
+      ["claude-sonnet-4-6", "high"],
+    );
+
+    const reload = async (reloadedConfig: string, hasLarge: boolean) => {
+      const reloadCursor = client.frames.length;
+      writeTestConfig(
+        "/tmp/playwright-home/.config/cydo/config.yaml",
+        reloadedConfig,
+      );
+      await client.waitFor("reloaded large alias target", () =>
+        client.frames
+          .slice(reloadCursor)
+          .some(
+            (frame) =>
+              "type" in frame &&
+              frame.type === "agents_list" &&
+              frame.agents.some(
+                ({ name, models }) =>
+                  name === agent &&
+                  models.some(
+                    (choice) =>
+                      choice.name === "large" &&
+                      choice.model === (hasLarge ? model : "") &&
+                      choice.effort === (hasLarge ? "high" : ""),
+                  ),
+              ),
+          ),
+      );
+    };
+    await reload(config.replace("anthropic/claude-opus-4-6", model), true);
+    assert.equal(
+      (
+        await client.setTaskOverrides(tid, {
+          model_class: "large",
+          effort: "high",
+        })
+      ).error,
+      undefined,
+    );
+    await client.waitFor("saved high-effort alias is synced", () => {
+      const task = client.tasks.get(tid);
+      return (
+        task?.overrides?.model_class === "large" &&
+        task.overrides.effort === "high" &&
+        task.liveModel?.status === "synced" &&
+        task.liveModel.effort === "high"
+      );
+    });
+
+    await reload(config.replace(/^      large:.*\n/m, ""), false);
+    const retired = await client.waitFor(
+      "retired alias leaves the saved high effort pending",
+      () => {
+        const live = client.tasks.get(tid)?.liveModel;
+        return live?.status === "refused" ? live : undefined;
+      },
+    );
+    assert.deepEqual([retired.model, retired.effort], ["", "high"]);
+    assert.deepEqual(retired.revert, { model_class: model, effort: "high" });
+
+    const revertCursor = client.frames.length;
+    assert.equal(
+      (await client.setTaskOverrides(tid, retired.revert)).error,
+      undefined,
+    );
+    await client.waitFor("concrete Revert target is saved and synced", () => {
+      const task = client.tasks.get(tid);
+      return (
+        task?.overrides?.model_class === model &&
+        task.overrides.effort === "high" &&
+        task.liveModel?.status === "synced"
+      );
+    });
+    assert.deepEqual(savedPhases(revertCursor), ["applying", "synced"]);
+    assert.equal(client.tasks.get(tid)?.liveModel?.model, "");
+    const afterRevert =
+      'reply with "OpenCode effort after reverting the retired alias"';
+    client.sendMessage(tid, afterRevert);
+    await settledReply(
+      client,
+      tid,
+      "OpenCode effort after reverting the retired alias",
+    );
+    const reverted = await providerRequest(client, afterRevert);
+    assert.deepEqual(
+      [reverted.model, reverted.effort],
+      ["claude-sonnet-4-6", "high"],
+    );
+    assert.equal(client.tasks.get(tid)?.liveModel?.status, "synced");
   },
 );
 
@@ -1085,6 +1400,16 @@ harnessTest(
           .error,
         undefined,
       );
+      if (client.tasks.get(tid)?.alive) {
+        await client.waitFor("saved OpenCode pair applies", () => {
+          const live = client.tasks.get(tid)?.liveModel;
+          return (
+            live?.status === "synced" &&
+            live.model === `anthropic/${model}` &&
+            live.effort === (effort ?? "")
+          );
+        });
+      }
       const text = `OpenCode default effort ${alias} ${cursor}`;
       const prompt = `reply with "${text}"`;
       client.sendMessage(tid, prompt);
