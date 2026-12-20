@@ -57,7 +57,7 @@ import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.pi.session : PiSession;
 import cydo.agent.drivers.copilot : CopilotSession, copilotHistoryCompactionRefusal;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
-import cydo.domain.tasks.model : failureNote, ConditionWaitSpec, NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, worktreePathForTaskDir;
+import cydo.domain.tasks.model : failureNote, ConditionWaitSpec, NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, ownerTid, runStateFromOwnerHost, resourceIdentity, statusFilePromptVar, worktreePathForTaskDir;
 import cydo.agent.contract : InterruptedToolCallRepair, ResourceDiscovery, ShutdownToolResultRepair, TaskResource;
 import cydo.agent.session : LiveTurnSession, NativeRunHost, NativeRunView, NativeRunWatch, NativeTitleSource;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -3256,11 +3256,16 @@ public:
 			if (taskAgent.driver == AgentDriver.codex)
 				sessionConfig.agenticWaitGuidance = agenticWaitGuidance(td.projectPath, audience);
 			if (rendersDeveloperPrompt && (typeDef !is null || !td.overrides.system_prompt_template.isNull))
+			{
+				auto outputFile = host_.outputPath(td);
+				auto statusFile = statusFilePromptVar(patched, audience == TaskAudience.userFacing,
+					audience == TaskAudience.singleton, outputFile);
 				sessionConfig.appendSystemPrompt = loadTaskTypeSystemPrompt(patched, taskTypes,
 					td.taskType, host_.taskTypeCatalog.promptSearchPath(td.projectPath),
 					audience == TaskAudience.userFacing,
-					host_.currentConfig().suggestions, host_.outputPath(td), singletons: singletons,
-					sourceOverride: td.overrides.system_prompt_template);
+					host_.currentConfig().suggestions, outputFile, singletons: singletons,
+					sourceOverride: td.overrides.system_prompt_template, statusFile: statusFile);
+			}
 		}
 		sessionConfig.mcpSocketPath = host_.mcpSocketPath();
 

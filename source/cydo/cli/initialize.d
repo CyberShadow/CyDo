@@ -17,7 +17,7 @@ import cydo.runtime.config.paths : configPath, userTaskTypesPath;
 import cydo.runtime.config.yaml : loadYamlString, parseYamlConfigString;
 import dyaml.node : Node;
 
-import std.algorithm : canFind, count, sort, startsWith;
+import std.algorithm : any, canFind, count, sort, startsWith;
 import std.array : array, join;
 import std.conv : to;
 import std.exception : assertThrown, enforce;
@@ -565,6 +565,7 @@ unittest
 
 version (unittest)
 {
+	import cydo.domain.tasks.model : statusFilePromptVar;
 	import cydo.domain.task_types.definition : TaskTypeConfig, buildTaskGuidancePromptVars,
 		isUserFacingType, loadTaskTypeSystemPrompt, promptTemplateSource, renderContinuationPrompt,
 		renderPrompt, renderSystemPromptMaster, resolveAgent, resolveModelClass, substituteVars;
@@ -635,8 +636,10 @@ version (unittest)
 		{
 			auto name = role.name;
 			bool userFacing = isUserFacingType(catalog.types, catalog.entryPoints, name);
+			auto statusFile = statusFilePromptVar(role, userFacing,
+				catalog.singletons.any!(s => s.task_type == name), outputFile);
 			auto vars = buildTaskGuidancePromptVars(catalog.types, name, catalog.singletons,
-				userFacing, suggestions, dirs, outputFile);
+				userFacing, suggestions, dirs, outputFile, statusFile: statusFile);
 			vars["task_type"] = name;
 			vars["output_file"] = outputFile;
 			vars["output_dir"] = outputDir;
@@ -645,7 +648,7 @@ version (unittest)
 				: "";
 			auto rendered = loadTaskTypeSystemPrompt(role, catalog.types, name, dirs,
 				userFacing, suggestions, outputFile,
-				null, catalog.singletons);
+				null, catalog.singletons, statusFile: statusFile);
 			assert(rendered == renderSystemPromptMaster(name, dirs, vars), name);
 			auto firstText = vars["role_prompt"].strip;
 			if (role.system_prompt_template.length == 0)

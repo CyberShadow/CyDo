@@ -17,7 +17,7 @@ import cydo.domain.task_types.definition : SingletonDef, TaskTemplateSource, Tas
 	byName, loadProjectMemory, loadTaskTypeSystemPrompt, promptTemplateSource,
 	readProjectMemory, renderPromptSource, resolvePromptSource, singletonsOfferedTo, substituteVars;
 import cydo.domain.tasks.audience : TaskAudience, singletonOf, taskAudience;
-import cydo.domain.tasks.model : TaskData;
+import cydo.domain.tasks.model : TaskData, statusFilePromptVar;
 import cydo.foundation.system.framing : prependTaskFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, sessionStartSubject, wrapKnownSystemMessage;
 import cydo.foundation.text.template_functions : PromptConfigException;
@@ -237,13 +237,15 @@ final class TaskPrompts
 		auto entryPoints = host.entryPointsForProject(td.projectPath);
 		auto projectSingletons = host.singletonsForProject(td.projectPath);
 		auto singletons = singletonsOfferedTo(taskTypes, entryPoints, projectSingletons, def.name);
+		const audience = taskAudience(td, id => host.getTask(id), taskTypes, entryPoints, projectSingletons);
+		auto outputFile = host.outputPath(td);
+		auto statusFile = statusFilePromptVar(def, audience == TaskAudience.userFacing,
+			audience == TaskAudience.singleton, outputFile);
 		return loadTaskTypeSystemPrompt(def, taskTypes, def.name,
-			host.promptSearchPath(td.projectPath),
-			taskAudience(td, id => host.getTask(id), taskTypes, entryPoints, projectSingletons)
-			== TaskAudience.userFacing,
-			config.suggestions, host.outputPath(td),
+			host.promptSearchPath(td.projectPath), audience == TaskAudience.userFacing,
+			config.suggestions, outputFile,
 			singletons: singletons, sourceOverride: sourceOverride,
-			sourceUsed: sourceUsed);
+			sourceUsed: sourceUsed, statusFile: statusFile);
 	}
 
 	/// Read a prompt template file from the prompt search path and substitute variables.

@@ -1,5 +1,7 @@
 module cydo.domain.task_types.catalog;
 
+import cydo.domain.task_types.status_file : evaluateStatusFile;
+
 version (unittest) import cydo.foundation.testing : requireUnprivilegedTestRunner, TestDir;
 
 import cydo.foundation.platform.fs : attributesAreDirectory, isMissingPathError;
@@ -136,6 +138,18 @@ class TaskTypeCatalog
 	{
 		auto errors = validateTaskTypes(snapshot.types, snapshot.entryPoints, snapshot.singletons,
 			agentLeaves, snapshot.promptDirs);
+		foreach (ref def; snapshot.types)
+		{
+			auto source = "task type '" ~ def.name ~ "'";
+			try
+			{
+				foreach (interactive; [false, true])
+					foreach (singleton; [false, true])
+						evaluateStatusFile(def.status_file, source, def.name, interactive, singleton);
+			}
+			catch (Exception e)
+				errors ~= e.msg;
+		}
 		if (errors.length > 0)
 			throw new ConfigFileException(ConfigErrorKind.invalid, paths, errors.join("; "));
 	}
@@ -941,6 +955,10 @@ unittest // An invalid project override preserves only a previously accepted sna
 		tuple("syntax error", "", "task_types: [\n"),
 		tuple("invalid", "read_only", PackCatalogFixture.yaml("invalid") ~ "    read_only: [true]\n"),
 		tuple("invalid", "unknown_field", PackCatalogFixture.yaml("invalid") ~ "    unknown_field: true\n"),
+		tuple("invalid", "task type 'sample': status_file", PackCatalogFixture.yaml("invalid")
+			~ "    status_file: \"{{ 'maybe' }}\"\n"),
+		tuple("invalid", "task type 'sample': status_file", PackCatalogFixture.yaml("invalid")
+			~ "    status_file: \"{{ 'maybe' if interactive and singleton else 'yes' }}\"\n"),
 		tuple("invalid", "references unknown type 'missing'", PackCatalogFixture.yaml("invalid")
 			~ "    creatable_tasks:\n      delegate:\n        task_type: missing\n"),
 	])

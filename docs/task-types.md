@@ -117,7 +117,8 @@ their sessions. Subsequent lookups skip type-specific behavior when the
 definition is missing, including prompt wrapping, the model override on
 session launch, and automatic continuation on yield.
 
-In task-type YAML, only `agent` and `model_class` are templates. The
+In task-type YAML, `agent`, `model_class`, `unsandboxed_command_execution` and
+`status_file` accept Djinja expressions. The
 choice of prompt file, `enabled`, and the workflow edges are fixed for
 the merged configuration. Use separate packs for setups that need
 different wording for different model families.

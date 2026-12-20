@@ -104,3 +104,38 @@ unittest
 	add(18, "conversation", 42, "fork");
 	assertThrown(audience(18));
 }
+
+unittest // Launch prompt helpers enable guidance for the shipped integrator singleton and omit it for plan.
+{
+	import cydo.domain.task_types.definition : loadTaskTypes, loadTaskTypeSystemPrompt, packagedTaskTypesPath;
+	import cydo.domain.tasks.model : outputPathForTaskDir, statusFilePromptVar;
+	import cydo.foundation.testing : TestDir;
+	import std.algorithm : canFind;
+	import std.path : buildPath, dirName;
+
+	auto config = loadTaskTypes(packagedTaskTypesPath());
+	auto dirs = [dirName(packagedTaskTypesPath())];
+	auto taskDir = TestDir("status-launch");
+	auto output = outputPathForTaskDir(taskDir.path);
+	auto path = buildPath(taskDir.path, "STATUS.md");
+
+	string render(string type, string entryPoint = "")
+	{
+		auto task = TaskData(1, "local", "");
+		task.taskType = type;
+		task.entryPoint = entryPoint;
+		auto audience = taskAudience(&task, id => null,
+			config.types, config.entryPoints, config.singletons);
+		auto def = *config.types.byName(type);
+		auto statusFile = statusFilePromptVar(def, audience == TaskAudience.userFacing,
+			audience == TaskAudience.singleton, output);
+		return loadTaskTypeSystemPrompt(def, config.types, type, dirs,
+			audience == TaskAudience.userFacing, false, output, statusFile: statusFile);
+	}
+
+	auto integrator = render("integrator", "integrator");
+	assert(integrator.canFind("## Status File") && integrator.canFind(path), integrator);
+
+	auto plan = render("plan");
+	assert(!plan.canFind("## Status File") && !plan.canFind(path), plan);
+}

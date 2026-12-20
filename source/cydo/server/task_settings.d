@@ -25,7 +25,7 @@ import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, Singl
 	taskTypeChangeDestinationRefusal, taskTypeChangeInteractiveSet, TaskOverrideCarry, TaskOverrideDrop;
 import cydo.domain.tasks.lifecycle : TaskTypeChange;
 import cydo.domain.tasks.audience : TaskAudience, singletonOf, taskAudience;
-import cydo.domain.tasks.model : TaskData, TaskTable;
+import cydo.domain.tasks.model : TaskData, TaskTable, statusFilePromptVar;
 import cydo.protocol : ErrorMessage, TaskOverrides, TaskSettingsDefaults, TaskSettingsMessage,
 	TaskStatus, TaskTypeChangeChoice, WsMessage;
 import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, SandboxConfig, driverSupportsEffort;
@@ -152,11 +152,13 @@ final class TaskSettings
 				{
 					auto projectSingletons = host.singletonsForProject(td.projectPath);
 					auto singletons = singletonsOfferedTo(types, entryPoints, projectSingletons, td.taskType);
+					const audience = taskAudience(td, id => host.getTask(id), types, entryPoints, projectSingletons);
+					auto statusFile = statusFilePromptVar(def, audience == TaskAudience.userFacing,
+						audience == TaskAudience.singleton, output);
 					loadTaskTypeSystemPrompt(def, types, td.taskType, dirs,
-						taskAudience(td, id => host.getTask(id), types, entryPoints, projectSingletons)
-							== TaskAudience.userFacing,
-						config.suggestions, output,
-						singletons: singletons, sourceOverride: replacement.system_prompt_template);
+						audience == TaskAudience.userFacing, config.suggestions, output,
+						singletons: singletons, sourceOverride: replacement.system_prompt_template,
+						statusFile: statusFile);
 				}
 			}, errorField);
 		if (error.length)

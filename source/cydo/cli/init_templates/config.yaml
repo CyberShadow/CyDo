@@ -1134,6 +1134,7 @@ workspaces: {}
 
 ## task_dir
 ## Purpose: Determines where CyDo stores each task.
+## CyDo shows a STATUS.md file in this directory at the bottom of the task view.
 ## Type: Djinja path string.
 ## Default: {{ workspace_root }}/.cydo/tasks/{{ tid }}. Restart after changing
 ##   it.

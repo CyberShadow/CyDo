@@ -555,6 +555,10 @@ task_types: {}
 #     read_only: false
 #     output_type: []
 #     unsandboxed_command_execution: no
+##   status_file accepts yes, no, or a Djinja expression using task_type,
+##   interactive, and singleton. By default it is yes for singleton audiences
+##   and no otherwise. When yes, the system prompt asks agents to maintain STATUS.md.
+#     status_file: "{{ 'yes' if singleton else 'no' }}"
 #     allow_native_subagents: false
 #     allow_wait_until: false
 #     creatable_entry_points:

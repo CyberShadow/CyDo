@@ -17,6 +17,7 @@ version (unittest) import cydo.foundation.testing : TestDir;
 
 import configy.attributes : Key, Name, Optional, SetInfo;
 import configy.read : ConfigParser;
+import cydo.domain.task_types.status_file : defaultStatusFileExpr;
 import cydo.domain.policy.unsandboxed_command : defaultUnsandboxedCommandExecutionExpr,
 	evaluateUnsandboxedCommandExecution;
 
@@ -180,6 +181,7 @@ struct TaskTypeDef
 	@Optional bool allow_native_subagents;
 	@Optional SetInfo!bool allow_wait_until;
 	string unsandboxed_command_execution = defaultUnsandboxedCommandExecutionExpr;
+	string status_file = defaultStatusFileExpr;
 
 	// Flow control
 	@Optional @Key("name") CreatableTaskDef[] creatable_tasks;
@@ -2755,7 +2757,7 @@ string renderSystemPromptSource(ref const TaskTypeDef def, string[] typesDirs,
 	if (!hasRole)
 		enforce!PromptConfigException(def.system_prompt_template.length == 0, format(
 			"Task type '%s' role template '%s' not found.", def.name, def.system_prompt_template));
-	foreach (key; ["generated_guidance", "interactive", "suggestions", "stewards"])
+	foreach (key; ["generated_guidance", "interactive", "suggestions", "stewards", "status_file"])
 		if (key !in extraVars)
 			throw new Exception(format(
 				"Task type '%s' requires %s when loading a system prompt.",
@@ -3367,7 +3369,7 @@ unittest
 /// Build the generated vars required by renderSystemPromptSource() for task guidance.
 string[string] buildTaskGuidancePromptVars(const(TaskTypeDef)[] allTypes, string typeName,
 	const(SingletonDef)[] singletons, bool userFacing, bool suggestions, string[] typesDirs = null,
-	string outputFile = "", string[string] extraVars = null)
+	string outputFile = "", string[string] extraVars = null, string statusFile = "")
 {
 	import std.algorithm : any;
 	import std.path : buildPath, dirName;
@@ -3402,6 +3404,7 @@ string[string] buildTaskGuidancePromptVars(const(TaskTypeDef)[] allTypes, string
 		"interactive": interactiveStr,
 		"suggestions": suggestionsStr,
 		"stewards": stewardsStr,
+		"status_file": statusFile,
 	];
 }
 
@@ -3410,10 +3413,10 @@ string loadTaskTypeSystemPrompt(ref const TaskTypeDef def, const(TaskTypeDef)[] 
 	string typeName, string[] typesDirs, bool userFacing, bool suggestions, string outputFile = "",
 	string[string] extraVars = null, const(SingletonDef)[] singletons = null,
 	Nullable!string sourceOverride = Nullable!string.init,
-	TaskTemplateSource* sourceUsed = null)
+	TaskTemplateSource* sourceUsed = null, string statusFile = "")
 {
 	auto vars = buildTaskGuidancePromptVars(allTypes, typeName, singletons, userFacing, suggestions,
-		typesDirs, outputFile, extraVars);
+		typesDirs, outputFile, extraVars, statusFile);
 	foreach (k, v; extraVars)
 		vars[k] = v;
 	auto source = resolveSystemPromptSource(def, typesDirs, sourceOverride);
@@ -4035,6 +4038,46 @@ unittest // Master sections support layered overrides, nested includes, and fail
 		overflowErr is null ? "no exception" : overflowErr.msg);
 }
 
+unittest // The shipped master renders the status section only for a supplied path.
+{
+	import std.path : dirName;
+
+	auto config = loadTaskTypes(packagedTaskTypesPath());
+	auto def = *config.types.byName("plan");
+	auto dirs = [dirName(packagedTaskTypesPath())];
+	auto taskDir = TestDir("status-master");
+	auto path = buildPath(taskDir.path, "STATUS.md");
+
+	auto enabled = loadTaskTypeSystemPrompt(def, config.types, def.name, dirs, false, false,
+		outputFile: buildPath(dirName(path), "output.md"), statusFile: path);
+	assert(enabled.canFind("## Status File\n\nKeep a short Markdown status in `" ~ path ~ "`"), enabled);
+
+	auto disabled = loadTaskTypeSystemPrompt(def, config.types, def.name, dirs, false, false,
+		outputFile: buildPath(dirName(path), "output.md"), statusFile: "");
+	assert(!disabled.canFind("## Status File") && !disabled.canFind(path), disabled);
+}
+
+unittest // A project's status section replaces the shipped section in the shared master.
+{
+	import std.file : mkdirRecurse, write;
+	import std.path : dirName;
+
+	auto project = TestDir("status-prompt");
+	auto projectDefs = buildPath(project.path, ".cydo", "defs");
+	auto section = buildPath(projectDefs, "system_prompts", "master", "status_file.md");
+	mkdirRecurse(dirName(section));
+	write(section, `{% if status_file %}Project progress goes in {{ status_file }}.{% endif %}`);
+
+	auto config = loadTaskTypes(packagedTaskTypesPath());
+	auto def = *config.types.byName("plan");
+	auto dirs = [projectDefs, dirName(packagedTaskTypesPath())];
+	auto path = buildPath(project.path, "STATUS.md");
+	auto rendered = loadTaskTypeSystemPrompt(def, config.types, def.name, dirs, false, false,
+		outputFile: buildPath(dirName(path), "output.md"), statusFile: path);
+	assert(rendered.canFind("Project progress goes in " ~ path ~ "."), rendered);
+	assert(!rendered.canFind("## Status File"), rendered);
+}
+
 unittest // System prompt role templates and master sections receive task_type.
 {
 	import std.array : replace;
@@ -4083,12 +4126,13 @@ unittest // Each required system prompt variable must be supplied, even if its v
 
 	auto def = TaskTypeDef(name: "test");
 	auto source = TaskTemplateSource(text: "Role prompt");
-	foreach (missing; ["generated_guidance", "interactive", "suggestions", "stewards"])
+	foreach (missing; ["generated_guidance", "interactive", "suggestions", "stewards", "status_file"])
 	{
-		auto vars = ["generated_guidance": "", "interactive": "", "suggestions": "", "stewards": ""];
+		auto vars = ["generated_guidance": "", "interactive": "", "suggestions": "", "stewards": "", "status_file": ""];
 		vars.remove(missing);
 		auto error = collectException(renderSystemPromptSource(def, null, source, "", vars));
-		assert(error !is null && error.msg.canFind(missing), missing);
+		assert(error !is null, missing);
+		assert(error.msg == "Task type 'test' requires " ~ missing ~ " when loading a system prompt.", error.msg);
 	}
 }
 
@@ -4373,7 +4417,7 @@ unittest // Override variables are checked even along branches the render skips.
 	auto role = resolveSystemPromptSource(type, null, Nullable!string(
 		"{% if generated_guidance %}{{ hidden_role_variable }}{% endif %}"));
 	auto unknownRole = collectException!ConfigFileException(renderSystemPromptSource(
-		type, null, role, "", ["generated_guidance": "", "interactive": "", "suggestions": "", "stewards": ""]));
+		type, null, role, "", ["generated_guidance": "", "interactive": "", "suggestions": "", "stewards": "", "status_file": ""]));
 	assert(unknownRole !is null && unknownRole.msg.canFind("hidden_role_variable")
 		&& unknownRole.msg.canFind("System prompt template"));
 

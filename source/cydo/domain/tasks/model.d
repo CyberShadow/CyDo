@@ -27,6 +27,7 @@ import ae.utils.statequeue : LockingStateQueue;
 import cydo.agent.contract : HistoryAccess, HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
+import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.protocol : PermissionPromptPayload;
 import cydo.protocol : AskUserQuestionDraftAnswer, Base, ConditionCheck, ContentBlock, DraftImage, DraftImageList, OutboxEntry, OutboxItemState, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, McpStatusSnapshot, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
@@ -140,6 +141,15 @@ string statusFilePathForTaskDir(string taskDir)
 {
 	enforce(taskDir.length > 0, "taskDir must not be empty");
 	return buildPath(taskDir, statusFileName);
+}
+
+string statusFilePromptVar(ref const TaskTypeDef def, bool interactive, bool singleton, string outputFile)
+{
+	import cydo.domain.task_types.status_file : evaluateStatusFile;
+	import std.path : dirName;
+
+	return evaluateStatusFile(def.status_file, "task type '" ~ def.name ~ "'", def.name, interactive, singleton)
+		? statusFilePathForTaskDir(dirName(outputFile)) : "";
 }
 
 string worktreePathForTaskDir(string taskDir)
