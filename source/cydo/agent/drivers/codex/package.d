@@ -1,5 +1,7 @@
 module cydo.agent.drivers.codex;
 
+import cydo.agent.history_index : HistoryIndex, HistoryLocatorIndex;
+
 import cydo.foundation.platform.process : EnvironmentEntry;
 import core.lifetime : move;
 
@@ -206,6 +208,8 @@ package(cydo) enum RouteOwnerKind { task, forkOperation, child }
 
 class CodexAgent : DriverServedHistoryAgent
 {
+	@property HistoryLocatorIndex historyLocatorIndex() { return null; }
+
 	private AppServerProcess[string] serverPool; // keyed by workspace+sandbox signature
 	private AppServerStartupGate[string] appServerStartupGates;
 	private Promise!CodexModelCatalog[string] catalogs;

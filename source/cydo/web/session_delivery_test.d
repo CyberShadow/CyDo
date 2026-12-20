@@ -1323,6 +1323,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		historyResolution = TaskHistoryResolution.access(
 			HistoryAccess(agent, NativeHistoryProfile(agent.driver, root), resumeId, path));
 	}
+	import cydo.workflow.history.native_history : prepareHistoryIndexForTest;
+	prepareHistoryIndexForTest(agent, NativeHistoryProfile(agent.driver, buildPath(fixture.root, "claude-profile")));
 	task.history.reset(Watermark.none());
 	hub.subscribe(ws.client, 1, Nullable!HistoryOperations.init, task.history.generation);
 	auto historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(

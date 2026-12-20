@@ -57,7 +57,7 @@ import cydo.web.snapshots : buildAgentsList, buildNoticesList,
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost, LocalUserProvenance;
-import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, prepareHistoryIndexForTest, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.protocol.user_event : MessageTextFields, messageText;
 import cydo.domain.tasks.history_operations : NativeSessionState;
@@ -3604,6 +3604,7 @@ unittest
 		app.tasks[row.tid] = move(td);
 	}
 	app.taskResources.initializeLoaded();
+	prepareHistoryIndexForTest(agent, profile);
 	app.taskSessionRunner.bindResourceTestOwner(owner, new GatedSubmissionSession, agent, profile);
 
 	// Startup recovery must leave zeroed virtual rows at 0.

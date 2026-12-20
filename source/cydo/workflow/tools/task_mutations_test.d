@@ -202,6 +202,9 @@ unittest
 				task.history.reset(watermarkFromPath(path));
 			},
 		));
+		import cydo.workflow.history.native_history : prepareHistoryIndexForTest;
+		runner.testLaunchProfile = access.profile;
+		prepareHistoryIndexForTest(agent, runner.testLaunchProfile);
 		task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid)));
 		DeferredSession original;
 		if (!cold)

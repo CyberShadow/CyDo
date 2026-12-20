@@ -54,6 +54,7 @@ import cydo.runtime.launch.types : RuntimeDirBase, AgentSandboxConfig, AgentScop
 	MemoryKill, MemoryKiller, NativeHistoryRule, ProcessLaunch, TaskIsolationOverrides;
 import launchSandbox = cydo.runtime.launch.sandbox;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
+version (unittest) import cydo.workflow.history.native_history : prepareHistoryIndexForTest;
 import cydo.agent.contract : HistoryAccess, LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.pi.session : PiSession;
@@ -1895,6 +1896,7 @@ class TaskSessionRunner
 	void installResourceTestOwner(int tid, AgentSession session, Agent agent, NativeHistoryProfile profile,
 		SessionConfig sessionConfig = SessionConfig.init)
 	{
+		prepareHistoryIndexForTest(agent, profile);
 		TaskSessionLaunch launch;
 		launch.processLaunch.nativeHistoryProfile = profile;
 		launch.sessionConfig = sessionConfig;
@@ -3728,6 +3730,7 @@ public:
 	version (unittest) package(cydo) void installControllableSession(int tid, AgentSession session,
 		Agent agent, NativeHistoryProfile profile, string resumeId)
 	{
+		prepareHistoryIndexForTest(agent, profile);
 		auto launch = TaskSessionLaunch(ProcessLaunch(nativeHistoryProfile: profile), SessionConfig.init);
 		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
 		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
@@ -6579,6 +6582,7 @@ unittest
 	write(historyFile, "{\"type\":\"user\"}\n");
 
 	Agent agent = new ClaudeCodeAgent();
+	prepareHistoryIndexForTest(agent, NativeHistoryProfile(agent.driver, buildPath(root, "claude-profile")));
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		runtimeBase: RuntimeDirBase(root, "cydo"),
 		getTask: (int tid) {
@@ -6616,6 +6620,7 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 	withGitMetadataLaunchFixture(gitEnv, fixtureName,
 		(GitMetadataLaunchFixture fixture) {
 			auto profileRoot = buildPath(fixture.root, agentName ~ "-profile");
+			prepareHistoryIndexForTest(agent, NativeHistoryProfile(agent.driver, profileRoot));
 			auto executable = buildPath(fixture.root, agentName ~ "-blocking-agent");
 			write(executable, "#!/bin/sh\n" ~ childScript);
 			assert(execute(["chmod", "+x", executable]).status == 0);
@@ -9090,11 +9095,13 @@ unittest
 /// session callback wiring and exit handling.
 version (unittest) final class FollowUpExitRunner : TaskSessionRunner
 {
+	private string fixtureRoot_;
 	private string sharedTmpPath_;
 
 	this(string fixtureRoot, TaskSessionRunnerHost host)
 	{
 		super(withTestAdmissionDefaults(host));
+		fixtureRoot_ = fixtureRoot;
 		sharedTmpPath_ = buildPath(fixtureRoot, "shared-tmp");
 		mkdirRecurse(sharedTmpPath_);
 	}
@@ -9104,6 +9111,9 @@ version (unittest) final class FollowUpExitRunner : TaskSessionRunner
 	{
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;
+		auto agent = taskAgent.require();
+		launch.processLaunch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, fixtureRoot_);
+		prepareHistoryIndexForTest(agent, launch.processLaunch.nativeHistoryProfile);
 		return launch;
 	}
 }
@@ -9365,6 +9375,7 @@ unittest
 		unrestrictedLaunchTestSandbox(), "", workspace);
 	scope (exit) runner.cleanupTaskLaunch(task);
 	auto agent = new DeferredExitTestAgent;
+	prepareHistoryIndexForTest(agent, NativeHistoryProfile(agent.driver, buildPath(fixture.root, "claude-profile")));
 	with (runner.host_)
 	{
 		agentForTask = (int tid) => agent;
@@ -9445,6 +9456,7 @@ unittest
 	task.agentSessionId = "existing-session";
 	task.status = TaskStatus.completed;
 	auto agent = new DeferredExitTestAgent;
+	prepareHistoryIndexForTest(agent, NativeHistoryProfile(agent.driver, buildPath(fixture.root, "claude-profile")));
 	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 		unrestrictedLaunchTestSandbox(), "", workspace);
 	scope(exit) runner.cleanupTaskLaunch(task);
@@ -9637,6 +9649,7 @@ unittest
 				scope (exit) runner.cleanupTaskLaunch(task);
 
 				auto agent = new DeferredExitTestAgent;
+				prepareHistoryIndexForTest(agent, NativeHistoryProfile(agent.driver, buildPath(fixture.root, "claude-profile")));
 				auto path = buildPath(fixture.root, "history.jsonl");
 				JsonlTracker tracker;
 				tracker.getTask = runner.host_.getTask;
@@ -10905,6 +10918,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 				~ "  next: {model_class: large}\n";
 		auto catalog = gitMetadataTaskCatalog(fixture, types);
 		agent = new DeferredExitTestAgent;
+		prepareHistoryIndexForTest(agent, NativeHistoryProfile(agent.driver, buildPath(root, "claude-profile")));
 		runner = gitMetadataTestRunner(taskTable, catalog, fixture,
 			unrestrictedLaunchTestSandbox(), "", root);
 		with (runner.host_)

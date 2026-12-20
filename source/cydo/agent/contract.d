@@ -1,4 +1,5 @@
 module cydo.agent.contract;
+import cydo.agent.history_index : HistoryLocatorIndex;
 
 import cydo.foundation.platform.process : EnvironmentEntry;
 import std.exception : enforce;
@@ -149,8 +150,12 @@ enum wholeSessionCapabilities = TaskCapabilities(
 /// Describes an agent type: its sandbox requirements, git identity,
 /// and how to create sessions. Separates agent metadata from
 /// the runtime AgentSession interface.
+
 interface Agent
 {
+	/// Null when historyPath needs no prepared index.
+	@property HistoryLocatorIndex historyLocatorIndex();
+
 	/// Add joined sandbox requirements and environment for this agent software.
 	/// Drivers cannot write declarations and must never downgrade access.
 	void configureSandbox(ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv);
@@ -203,7 +208,8 @@ interface Agent
 	ModelSpec resolveModelSpec(string modelClass);
 
 	/// Locate the agent's history file for a session in an exact configured
-	/// profile. Returns null when the session cannot be found there; callers
+	/// profile. Requires the profile's index to be prepared when historyLocatorIndex
+	/// is non-null. Returns null when the session cannot be found there. Callers
 	/// own the existence check on the returned path.
 	string historyPath(string sessionId, const ref NativeHistoryProfile profile, HistoryTarget target = HistoryTarget.init);
 

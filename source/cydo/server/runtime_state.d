@@ -22,7 +22,7 @@ import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv
 import cydo.runtime.launch.types : AgentScopeHost, ResolvedSandbox, RuntimeDirBase, TaskIsolationOverrides;
 import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.web.snapshots : buildServerStatus;
-import cydo.workflow.history.native_history : PreparedNativeHistoryEnv;
+import cydo.workflow.history.native_history : PreparedNativeHistoryEnv, historyIndexTargets, prepareHistoryIndexesNow;
 
 version (unittest) import cydo.foundation.testing : drainNextTicks;
 version (linux) import ae.utils.promise.concurrency : threadAsync;
@@ -185,6 +185,7 @@ final class RuntimeState
 		foreach (name, ref ac; config.agents)
 			agentsByName[name] = createConfiguredAppAgent(config, name);
 		nativeHistoryEnv = PreparedNativeHistoryEnv(config, agentsByName);
+		prepareHistoryIndexesNow(historyIndexTargets(config, agentsByName, nativeHistoryEnv));
 	}
 
 	void configureHeicConverter()
@@ -335,6 +336,7 @@ final class RuntimeState
 		auto result = ConfigReload(
 			authLifetimeChanged: candidate.auth.lifetimeSeconds() != config.auth.lifetimeSeconds());
 		auto historyEnv = PreparedNativeHistoryEnv(candidate, planned);
+		prepareHistoryIndexesNow(historyIndexTargets(candidate, planned, historyEnv));
 		config = candidate;
 		nativeHistoryEnv = historyEnv;
 		poolAllocator.commit(prepared.pools);

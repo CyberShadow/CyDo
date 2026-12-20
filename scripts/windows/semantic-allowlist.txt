@@ -36,6 +36,7 @@ cydo.agent.drivers.pi.rpc
 cydo.agent.drivers.pi.translate
 cydo.agent.drivers.pi.tree
 cydo.agent.drivers.registry
+cydo.agent.history_index
 cydo.agent.process
 cydo.agent.queue_operation
 cydo.agent.resolver

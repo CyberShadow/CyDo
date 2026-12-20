@@ -1,5 +1,7 @@
 module cydo.agent.drivers.copilot;
 
+import cydo.agent.history_index : HistoryIndex, HistoryLocatorIndex;
+
 import cydo.foundation.observed : Observed;
 import cydo.foundation.platform.process : EnvironmentEntry;
 import cydo.runtime.launch.types : MemoryKill;
@@ -223,6 +225,8 @@ private Promise!string forkHistoryOn(SdkProcess server, string sessionId, Histor
 
 class CopilotAgent : DriverServedHistoryAgent
 {
+	@property HistoryLocatorIndex historyLocatorIndex() { return null; }
+
 	private ModelSpec[string] modelAliasOverrides;
 	private string systemKeyword_ = "SYSTEM";
 	// Shared SDK process for one-shot requests.

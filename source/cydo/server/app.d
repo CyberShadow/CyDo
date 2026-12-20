@@ -3310,8 +3310,6 @@ class App
 		}
 		auto taskAgent = runtimeState.registeredAgent(task.agentName);
 		if (taskAgent is null)
-			taskAgent = runtimeState.tryCreateConfiguredAppAgent(task.agentName);
-		if (taskAgent is null)
 			return profileRefusal is null ? agentUnavailable : profileRefusal;
 		if (profileRefusal !is null)
 		{

@@ -1,5 +1,7 @@
 module cydo.agent.drivers.pi;
 
+import cydo.agent.history_index : HistoryIndex, HistoryLocatorIndex;
+
 import cydo.foundation.platform.process : EnvironmentEntry;
 import cydo.foundation.platform.fs : realPath, writeNewPrivateFile;
 import cydo.foundation.json : JSONFragment, JSONPartial, toJson;
@@ -36,8 +38,11 @@ private enum rpcSessionFlags = ["--no-prompt-templates"];
 
 final class PiAgent : Agent
 {
+	private HistoryLocatorIndex locator;
+	this() { locator = new HistoryLocatorIndex(&scanHistory); }
+	@property HistoryLocatorIndex historyLocatorIndex() { return locator; }
+
 	private ModelSpec[string] aliases;
-	private string[string][string] historyPaths;
 	private Promise!string[string] versions;
 	private string extensionPath;
 
@@ -296,29 +301,45 @@ final class PiAgent : Agent
 	string historyPath(string id, const ref NativeHistoryProfile profile, HistoryTarget target = HistoryTarget.init)
 	{
 		assert(target.isSession, "Driver supports only whole-session history");
-		if (auto paths = profile.root in historyPaths)
-			if (auto path = id in *paths)
-				return *path;
-		auto sessions = buildPath(profile.root, "sessions");
+		return locator.lookup(profile.root, id);
+	}
+
+	private static HistoryIndex scanHistory(string root)
+	{
+		HistoryIndex snapshot;
+		auto sessions = buildPath(root, "sessions");
 		if (!exists(sessions))
-			return null;
-		string match;
+			return snapshot;
 		foreach (folder; dirEntries(sessions, SpanMode.shallow))
-			if (folder.isDir)
+		{
+			try
+			{
+				if (!folder.isDir)
+					continue;
 				foreach (entry; dirEntries(folder.name, SpanMode.shallow))
-					if (entry.isFile && entry.name.endsWith("_" ~ id ~ ".jsonl"))
+					if (entry.isFile && entry.name.endsWith(".jsonl"))
 					{
-						enforce(match is null, "Duplicate Pi history path for " ~ id);
-						match = entry.name;
+						auto basename = baseName(entry.name, ".jsonl");
+						foreach (i, c; basename)
+							if (c == '_')
+							{
+								auto id = basename[i + 1 .. $];
+								if (id in snapshot.paths)
+									snapshot.ambiguous[id] = true;
+								else
+									snapshot.paths[id] = entry.name;
+							}
 					}
-		if (match !is null)
-			registerHistoryPath(id, match, profile);
-		return match;
+			}
+			catch (FileException e)
+				warningf("Pi history scan skipped %s: %s", folder.name, e.msg);
+		}
+		return snapshot;
 	}
 
 	void registerHistoryPath(string id, string path, const ref NativeHistoryProfile profile)
 	{
-		historyPaths[profile.root][id] = path;
+		locator.assign(profile.root, id, path);
 	}
 
 	ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content)
@@ -417,6 +438,7 @@ unittest
 
 	auto exactPath = buildPath(profile.root, "exact.jsonl");
 	write(exactPath, "{\"type\":\"session\",\"version\":3,\"id\":\"resume\",\"cwd\":\"/workspace/job:wt\",\"timestamp\":\"2026-12-05T00:00:00Z\"}\n");
+	agent.locator.install(profile.root, agent.locator.scan(profile.root));
 	agent.registerHistoryPath("resume", exactPath, profile);
 	auto resumed = agent.prepareRpcLaunch(12, "resume", launch, config);
 	assert(resumed.args[7 .. 9] == ["--session", exactPath]);
@@ -488,6 +510,7 @@ fi
 cat >/dev/null
 SH", "pi-launch", argvFile, state, unknownStatsReply]);
 		auto agent = new PiAgent;
+		agent.locator.install(scratch.path, agent.locator.scan(scratch.path));
 		auto session = agent.createSession(12, "resume", launch);
 		auto extension = agent.lastMcpConfigPath;
 		assert(extension.length > 0 && exists(extension));
@@ -666,4 +689,104 @@ unittest
 	assert(result.status == 0, result.output);
 	static struct Result { string[] cases; }
 	assert(jsonParse!Result(result.output.strip).cases == ["B1", "B2", "B3", "B4", "B5", "B6", "B7"]);
+}
+
+@("Pi history resolves every underscore-delimited ID suffix")
+unittest
+{
+	import cydo.foundation.testing : TestDir;
+	import std.file : write;
+
+	auto scratch = TestDir("pi-history");
+	auto profile = NativeHistoryProfile(AgentDriver.pi, scratch.path);
+	auto project = scratch.sub(buildPath("sessions", "project"));
+	auto journal = buildPath(project, "ts_a_b.jsonl");
+	write(journal, "");
+	auto agent = new PiAgent;
+	auto index = agent.historyLocatorIndex;
+	index.install(profile.root, index.scan(profile.root));
+
+	assert(agent.historyPath("a_b", profile) == journal);
+	assert(agent.historyPath("b", profile) == journal);
+}
+
+@("Pi history rejects duplicate IDs while still resolving unique IDs")
+unittest
+{
+	import cydo.foundation.testing : TestDir;
+	import std.exception : collectException;
+	import std.file : write;
+
+	auto scratch = TestDir("pi-history");
+	auto profile = NativeHistoryProfile(AgentDriver.pi, scratch.path);
+	auto first = scratch.sub(buildPath("sessions", "first"));
+	auto second = scratch.sub(buildPath("sessions", "second"));
+	write(buildPath(first, "one_duplicate.jsonl"), "");
+	write(buildPath(second, "two_duplicate.jsonl"), "");
+	auto unique = buildPath(second, "two_unique.jsonl");
+	write(unique, "");
+	auto agent = new PiAgent;
+	auto index = agent.historyLocatorIndex;
+	index.install(profile.root, index.scan(profile.root));
+
+	auto error = collectException(agent.historyPath("duplicate", profile));
+	assert(error !is null && error.msg == "Duplicate Pi history path for duplicate");
+	assert(agent.historyPath("unique", profile) == unique);
+}
+
+@("Pi history finds journals created after preparation through registration")
+unittest
+{
+	import cydo.foundation.testing : TestDir;
+	import std.file : write;
+
+	auto scratch = TestDir("pi-history");
+	auto profile = NativeHistoryProfile(AgentDriver.pi, scratch.path);
+	auto agent = new PiAgent;
+	auto index = agent.historyLocatorIndex;
+	index.install(profile.root, index.scan(profile.root));
+	assert(agent.historyPath("late", profile) is null);
+
+	auto project = scratch.sub(buildPath("sessions", "project"));
+	auto journal = buildPath(project, "ts_late.jsonl");
+	write(journal, "");
+	assert(agent.historyPath("late", profile) is null);
+	agent.registerHistoryPath("late", journal, profile);
+	assert(agent.historyPath("late", profile) == journal);
+}
+
+@("Pi history scan skips an unreadable session directory")
+unittest
+{
+	import core.sys.posix.unistd : geteuid;
+	import cydo.foundation.testing : TestDir;
+	import std.conv : octal;
+	import std.exception : collectException;
+	import std.file : getAttributes, setAttributes, write;
+
+	auto scratch = TestDir("pi-index-unreadable");
+	auto readable = scratch.sub("sessions/readable");
+	auto blocked = scratch.sub("sessions/blocked");
+	auto path = buildPath(readable, "time_readable.jsonl");
+	write(path, "");
+	write(buildPath(blocked, "time_blocked.jsonl"), "");
+	auto permissions = getAttributes(blocked);
+	setAttributes(blocked, octal!000);
+	scope (exit) setAttributes(blocked, permissions);
+
+	auto error = collectException!FileException(dirEntries(blocked, SpanMode.shallow));
+	if (error is null)
+	{
+		assert(geteuid() == 0, "Expected the session directory to deny enumeration");
+		import std.stdio : writeln;
+		writeln("Pi unreadable-directory test skipped because root can enumerate mode-000 directories");
+		return;
+	}
+
+	auto agent = new PiAgent;
+	auto profile = NativeHistoryProfile(AgentDriver.pi, scratch.path);
+	auto index = agent.historyLocatorIndex;
+	index.install(profile.root, index.scan(profile.root));
+	assert(agent.historyPath("readable", profile) == path);
+	assert(agent.historyPath("blocked", profile) is null);
 }

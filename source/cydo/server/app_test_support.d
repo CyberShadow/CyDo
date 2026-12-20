@@ -59,7 +59,7 @@ import cydo.web.snapshots : buildAgentsList, buildNoticesList,
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost, LocalUserProvenance;
-import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, prepareHistoryIndexForTest, resolveNativeHistoryContext, unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.protocol.user_event : MessageTextFields, messageText;
 import cydo.domain.tasks.history_operations : NativeSessionState;
@@ -5164,6 +5164,7 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 	auto path = buildPath(root, "projects", sessionId ~ ".jsonl");
 	mkdirRecurse(dirName(path));
 	write(path, import("claude-virtual/rewind-repeat.jsonl"));
+	prepareHistoryIndexForTest(agent, profile);
 	agent.registerHistoryPath(sessionId, path, profile);
 	app.projectRepos.admitBeforeLoop([root]);
 	app.tasks[owner].projectPath = root;
@@ -5273,6 +5274,9 @@ version (unittest) package(cydo.server) final class AgentChangeFixture
 		app.runtimeState.testAgentsByName["claude"] = new ClaudeCodeAgent;
 		target = new ClaudeCodeAgent;
 		app.runtimeState.testAgentsByName["target"] = target;
+		auto profile = NativeHistoryProfile(AgentDriver.claude, profileRoot);
+		prepareHistoryIndexForTest(app.runtimeState.testAgentsByName["claude"], profile);
+		prepareHistoryIndexForTest(target, profile);
 		app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int id) => id in app.tasks,
 			currentConfig: () => &app.runtimeState.testConfig(),
@@ -5286,6 +5290,8 @@ version (unittest) package(cydo.server) final class AgentChangeFixture
 	{
 		mkdirRecurse(buildPath(profileRoot, "projects", "checkout"));
 		write(transcript, "");
+		auto profile = NativeHistoryProfile(AgentDriver.claude, profileRoot);
+		app.runtimeState.testAgentsByName["claude"].registerHistoryPath(sessionId, transcript, profile);
 	}
 
 	WsMessage changeAgent(string name)

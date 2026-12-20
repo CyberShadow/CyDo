@@ -4119,6 +4119,8 @@ unittest
 	loadHistory();
 	auto revertAgent = new RevertAgent;
 	auto claude = new DeferredExitTestAgent;
+	import cydo.workflow.history.native_history : prepareHistoryIndexForTest;
+	prepareHistoryIndexForTest(claude, NativeHistoryProfile(claude.driver, root));
 	Agent configuredAgent = revertAgent;
 	access = HistoryAccess.driverServed(revertAgent,
 		NativeHistoryProfile(revertAgent.driver, root), task.agentSessionId);

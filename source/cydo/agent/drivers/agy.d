@@ -1,4 +1,6 @@
 module cydo.agent.drivers.agy;
+
+import cydo.agent.history_index : HistoryIndex, HistoryLocatorIndex;
 import core.lifetime : move;
 
 import cydo.runtime.launch.types : MemoryKill;
@@ -2471,6 +2473,8 @@ private final class AgyOneShotHandler : AgyPassiveSessionHandler
 
 final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, UncorrelatedMcpAgent, NativeTitleAgent
 {
+	@property HistoryLocatorIndex historyLocatorIndex() { return null; }
+
 	private ModelSpec[string] modelAliases_;
 	private string systemKeyword_ = "SYSTEM";
 	version (unittest)

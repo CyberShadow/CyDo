@@ -21,7 +21,7 @@ import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.tasks.model : TaskData, TaskTable, parseRawTaskEnvelope, stdTimeToUnixMillis;
 import cydo.foundation.text.jsonl : readCompleteJsonl;
 import cydo.workflow.history.jsonl_store : loadTaskHistoryContent;
-import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, HistoryIndexTarget, ResolvedNativeHistoryContext, prepareHistoryIndexesNow, resolveNativeHistoryContext;
 import cydo.agent.contract : HistoryAccess;
 
 /// The events of a task whose agent serves its history itself. The export
@@ -188,6 +188,8 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 			eventsMap[format!"%d"(t.tid)] = driverServedEvents(driver, t, resolved);
 			continue;
 		}
+		if (auto index = agent.historyLocatorIndex)
+			prepareHistoryIndexesNow([HistoryIndexTarget(index, resolved.profile.driver, resolved.profile.root)]);
 		auto jsonlPath = agent.historyPath(t.agentSessionId, resolved.profile);
 		import std.file : exists, isFile;
 		import std.path : isAbsolute;

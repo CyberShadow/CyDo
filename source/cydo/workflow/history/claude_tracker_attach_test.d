@@ -79,6 +79,8 @@ unittest
 			setTimes(original, older, older);
 			setTimes(duplicate, newer, newer);
 		}
+		import cydo.workflow.history.native_history : prepareHistoryIndexForTest;
+		prepareHistoryIndexForTest(agent, profile);
 		auto baseline = ClaudeLaunchBaseline.read(agent.historyPath(id, profile));
 		if (hasDuplicate)
 			assertThrown(agent.registerLiveHistoryPath(id, movedCwd, profile));

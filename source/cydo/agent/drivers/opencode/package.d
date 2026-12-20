@@ -1,5 +1,7 @@
 module cydo.agent.drivers.opencode;
 
+import cydo.agent.history_index : HistoryIndex, HistoryLocatorIndex;
+
 import cydo.foundation.platform.process : EnvironmentEntry;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
@@ -18,6 +20,8 @@ import std.typecons : Nullable;
 
 final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 {
+	@property HistoryLocatorIndex historyLocatorIndex() { return null; }
+
 	private ModelSpec[string] aliases_;
 	private Promise!string[string] versions_;
 

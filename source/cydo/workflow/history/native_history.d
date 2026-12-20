@@ -16,7 +16,7 @@ import cydo.agent.contract : HistoryTarget, Agent, DriverServedHistoryAgent, His
 	LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchTarget, TaskHistoryResolution,
 	UnavailableHistory, UnavailableHistoryKind;
 import cydo.agent.resolver : resolveConfiguredAgent;
-import cydo.runtime.config : CydoConfig, SandboxConfig;
+import cydo.runtime.config : AgentDriver, CydoConfig, SandboxConfig;
 import cydo.runtime.launch.environment : resolveNativeHistoryProfile, nativeProfileHomeVariable;
 import cydo.runtime.launch.sandbox_paths : SandboxPaths;
 import cydo.foundation.platform.process : processEnvironmentKey, processEnvironmentSnapshot;
@@ -24,6 +24,130 @@ import cydo.foundation.platform.path : expandAllTildes;
 import cydo.runtime.launch.sandbox_resolver : renderSandboxEnvValue, resolveIsolationFlags, resolveSandbox;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
 	NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
+
+import ae.utils.promise : Promise, all;
+import ae.utils.promise.concurrency : threadAsync;
+import cydo.agent.history_index : HistoryIndex, HistoryIndexScan, HistoryLocatorIndex;
+
+struct HistoryIndexTarget
+{
+	HistoryLocatorIndex index;
+	AgentDriver driver;
+	string root;
+}
+
+private HistoryLocatorIndex[][string][AgentDriver] groupMissingHistoryIndexes(HistoryIndexTarget[] targets)
+{
+	HistoryLocatorIndex[][string][AgentDriver] groups;
+	foreach (target; targets)
+	{
+		if (target.index.installed(target.root))
+			continue;
+		auto group = groups.get(target.driver, null).get(target.root, null);
+		if (!group.canFind(target.index))
+			groups[target.driver][target.root] = group ~ target.index;
+	}
+	return groups;
+}
+
+HistoryIndexTarget[] historyIndexTargets(const ref CydoConfig config,
+	Agent[string] agents, const ref PreparedNativeHistoryEnv env)
+{
+	HistoryIndexTarget[] result;
+	string[] workspaces = [""];
+	foreach (ref workspace; config.workspaces)
+		workspaces ~= workspace.name;
+	foreach (name, ref configured; config.agents)
+	{
+		auto agent = agents[name];
+		auto locator = agent.historyLocatorIndex;
+		if (locator is null)
+			continue;
+		foreach (workspace; workspaces)
+			foreach (isolated; [false, true])
+			{
+				TaskIsolationOverrides overrides;
+				overrides.isolate_environment = isolated;
+				auto context = ConfiguredNativeHistoryContext(name, workspace, null, false, overrides);
+				NativeHistoryProfile profile;
+				try
+					profile = env.resolve(config, agent, context);
+				catch (Exception)
+					continue;
+				result ~= HistoryIndexTarget(locator, profile.driver, profile.root);
+			}
+	}
+	return result;
+}
+
+private void installHistoryIndex(string root, HistoryLocatorIndex[] locators, HistoryIndex snapshot)
+{
+	foreach (locator; locators)
+		if (!locator.installed(root))
+			locator.install(root, snapshot);
+}
+
+private HistoryIndex scanHistoryIndex(HistoryIndexScan scan, string root)
+{
+	try
+		return scan(root);
+	catch (Exception e)
+		return HistoryIndex(failure: e.msg);
+}
+
+void prepareHistoryIndexesNow(HistoryIndexTarget[] targets)
+{
+	foreach (roots; groupMissingHistoryIndexes(targets))
+		foreach (root, locators; roots)
+			installHistoryIndex(root, locators, scanHistoryIndex(locators[0].scan, root));
+}
+
+version (unittest) void prepareHistoryIndexForTest(Agent agent, NativeHistoryProfile profile)
+{
+	if (auto index = agent.historyLocatorIndex)
+		prepareHistoryIndexesNow([HistoryIndexTarget(index, profile.driver, profile.root)]);
+}
+
+final class HistoryIndexScans
+{
+	private Promise!HistoryIndex[string][AgentDriver] pending;
+
+	bool ready(HistoryIndexTarget[] targets)
+	{
+		foreach (target; targets)
+			if (!target.index.installed(target.root))
+				return false;
+		return true;
+	}
+
+	Promise!void prepare(HistoryIndexTarget[] targets)
+	{
+		Promise!void[] jobs;
+		foreach (driver, roots; groupMissingHistoryIndexes(targets))
+			foreach (root, locators; roots)
+				jobs ~= prepareGroup(driver, root, locators, locators[0].scan);
+		return all(jobs);
+	}
+
+	private Promise!void prepareGroup(AgentDriver driver, string root,
+		HistoryLocatorIndex[] locators, HistoryIndexScan scan)
+	{
+		auto job = pending.get(driver, null).get(root, null);
+		if (job is null)
+		{
+			job = scanOffLoop(scan, root);
+			pending[driver][root] = job;
+			job.finish({ pending[driver].remove(root); }).ignoreResult();
+		}
+		return job.then((HistoryIndex snapshot) { installHistoryIndex(root, locators, snapshot); });
+	}
+
+	private static Promise!HistoryIndex scanOffLoop(HistoryIndexScan scan, string root)
+	{
+		auto copiedRoot = root.idup;
+		return threadAsync(() => scanHistoryIndex(scan, copiedRoot));
+	}
+}
 
 struct ConfiguredNativeHistoryContext
 {
@@ -931,5 +1055,188 @@ unittest
 			runtime, prepared);
 		assert(profile == launched.profile && profile.rootFromEnv);
 		assert(profile.root == (i == 0 ? oldRoot : newRoot));
+	}
+}
+
+@("History preparation covers every Claude and Pi launch profile")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.pi : PiAgent;
+	import cydo.runtime.config : AgentConfig, AgentDriver, WorkspaceConfig;
+	import std.algorithm.searching : any;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("history-targets");
+	auto home = buildPath(scratch.path, "home");
+	auto vars = ScopedEnv(["HOME": home, "CLAUDE_CONFIG_DIR": null,
+		"PI_CODING_AGENT_DIR": buildPath(scratch.path, "pi-inherited")]);
+	CydoConfig config;
+	config.sandbox.env["HOME"] = home;
+	config.sandbox.env["CLAUDE_CONFIG_DIR"] = buildPath(scratch.path, "claude-global");
+	config.workspaces = [WorkspaceConfig("local", scratch.path)];
+	config.workspaces[0].sandbox.env["CLAUDE_CONFIG_DIR"] = buildPath(scratch.path, "claude-workspace");
+	Agent[string] agents = ["claude": cast(Agent) new ClaudeCodeAgent,
+		"claude-alt": cast(Agent) new ClaudeCodeAgent, "pi": cast(Agent) new PiAgent];
+	foreach (name, agent; agents)
+	{
+		AgentConfig configured;
+		configured.driver = SetInfo!AgentDriver(agent.driver, true);
+		config.agents[name] = configured;
+	}
+	auto prepared = PreparedNativeHistoryEnv(config, agents);
+	auto targets = historyIndexTargets(config, agents, prepared);
+	foreach (name, agent; agents)
+		foreach (workspace; ["", "local"])
+			foreach (isolated; [false, true])
+			{
+				TaskIsolationOverrides overrides;
+				overrides.isolate_environment = isolated;
+				auto context = ConfiguredNativeHistoryContext(name, workspace, scratch.path, false, overrides);
+				auto launch = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init,
+					RuntimeDirBase(scratch.path, "cydo"), &prepared);
+				assert(targets.any!(target => target.index is agent.historyLocatorIndex
+					&& target.driver == launch.profile.driver && target.root == launch.profile.root),
+					name ~ "/" ~ workspace ~ ": missing target for " ~ launch.profile.root);
+			}
+}
+
+@("Synchronous history preparation scans a shared root once")
+unittest
+{
+	import cydo.agent.history_index : HistoryIndex;
+	import cydo.runtime.config : AgentDriver;
+
+	static size_t scans;
+	static HistoryIndex scan(string root)
+	{
+		++scans;
+		return HistoryIndex(["session": root ~ "/session.jsonl"]);
+	}
+
+	scans = 0;
+	auto first = new HistoryLocatorIndex(&scan);
+	auto second = new HistoryLocatorIndex(&scan);
+	prepareHistoryIndexesNow([HistoryIndexTarget(first, AgentDriver.claude, "profile"),
+		HistoryIndexTarget(second, AgentDriver.claude, "profile")]);
+	assert(scans == 1);
+	assert(first.lookup("profile", "session") == "profile/session.jsonl");
+	assert(second.lookup("profile", "session") == "profile/session.jsonl");
+}
+
+@("Overlapping history preparation shares a scan and later preparation scans again")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import core.atomic : atomicLoad, atomicOp, atomicStore;
+	import cydo.agent.history_index : HistoryIndex;
+	import cydo.runtime.config : AgentDriver;
+	import std.conv : to;
+
+	static shared uint scans;
+	static HistoryIndex scan(string root)
+	{
+		auto generation = atomicOp!"+="(scans, 1u);
+		return HistoryIndex(["session": root ~ "/session-" ~ generation.to!string ~ ".jsonl"]);
+	}
+
+	atomicStore(scans, 0u);
+	auto coordinator = new HistoryIndexScans;
+	auto first = new HistoryLocatorIndex(&scan);
+	auto second = new HistoryLocatorIndex(&scan);
+	coordinator.prepare([HistoryIndexTarget(first, AgentDriver.claude, "profile")]).ignoreResult();
+	coordinator.prepare([HistoryIndexTarget(second, AgentDriver.claude, "profile")]).ignoreResult();
+	assert(!first.installed("profile") && !second.installed("profile"));
+	socketManager.loop();
+	assert(atomicLoad(scans) == 1);
+	assert(first.lookup("profile", "session") == "profile/session-1.jsonl");
+	assert(second.lookup("profile", "session") == "profile/session-1.jsonl");
+
+	auto later = new HistoryLocatorIndex(&scan);
+	coordinator.prepare([HistoryIndexTarget(later, AgentDriver.claude, "profile")]).ignoreResult();
+	socketManager.loop();
+	assert(atomicLoad(scans) == 2);
+	assert(later.lookup("profile", "session") == "profile/session-2.jsonl");
+}
+
+@("Registration during asynchronous history preparation wins over the scan")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.agent.history_index : HistoryIndex;
+	import cydo.runtime.config : AgentDriver;
+
+	auto index = new HistoryLocatorIndex(root => HistoryIndex(["session": root ~ "/scanned.jsonl"]));
+	auto coordinator = new HistoryIndexScans;
+	coordinator.prepare([HistoryIndexTarget(index, AgentDriver.claude, "profile")]).ignoreResult();
+	index.register("profile", "session", "profile/registered.jsonl");
+	socketManager.loop();
+	assert(index.lookup("profile", "session") == "profile/registered.jsonl");
+}
+
+@("Claude and Pi ignore missing history roots and retain errors opening existing roots")
+unittest
+{
+	import core.stdc.errno : EACCES;
+	import core.sys.posix.unistd : geteuid;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.pi : PiAgent;
+	import std.conv : octal;
+	import std.exception : collectException;
+	import std.file : FileException, SpanMode, dirEntries, getAttributes, mkdirRecurse, setAttributes, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("history-root-errors");
+	foreach (agent; [cast(Agent) new ClaudeCodeAgent, cast(Agent) new PiAgent])
+	{
+		auto missing = NativeHistoryProfile(agent.driver, buildPath(scratch.path, "missing"));
+		prepareHistoryIndexForTest(agent, missing);
+		assert(agent.historyPath("session", missing) is null);
+
+		auto historyDir = agent.driver == AgentDriver.claude ? "projects" : "sessions";
+		if (agent.driver == AgentDriver.claude)
+		{
+			auto root = scratch.sub("file-claude");
+			write(buildPath(root, historyDir), "");
+			auto profile = NativeHistoryProfile(agent.driver, root);
+			prepareHistoryIndexForTest(agent, profile);
+			assert(agent.historyPath("session", profile) is null);
+			assert(agent.enumerateAllSessions(profile).length == 0);
+		}
+
+		foreach (blockParent; [true, false])
+		{
+			auto root = scratch.sub(buildPath(historyDir, blockParent ? "blocked-parent" : "blocked-root"));
+			auto path = buildPath(root, historyDir);
+			mkdirRecurse(path);
+			auto blocked = blockParent ? root : path;
+			auto permissions = getAttributes(blocked);
+			setAttributes(blocked, octal!000);
+			scope (exit) setAttributes(blocked, permissions);
+
+			auto error = collectException!FileException(dirEntries(path, SpanMode.shallow));
+			if (error is null)
+			{
+				assert(geteuid() == 0, "Expected mode-000 permissions to deny opening the history root");
+				import std.stdio : writeln;
+				writeln("History-root test skipped because root bypasses mode-000 permissions");
+				continue;
+			}
+			assert(error.errno == EACCES, error.msg);
+
+			auto profile = NativeHistoryProfile(agent.driver, root);
+			prepareHistoryIndexForTest(agent, profile);
+			if (blockParent)
+			{
+				assert(agent.historyPath("session", profile) is null);
+				assert(agent.enumerateAllSessions(profile).length == 0);
+			}
+			else
+			{
+				auto stored = collectException(agent.historyPath("session", profile));
+				assert(stored !is null && stored.msg == error.msg);
+			}
+		}
 	}
 }

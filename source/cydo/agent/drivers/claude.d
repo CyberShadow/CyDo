@@ -1,5 +1,7 @@
 module cydo.agent.drivers.claude;
 
+import cydo.agent.history_index : HistoryIndex, HistoryLocatorIndex;
+
 import cydo.foundation.platform.process : EnvironmentEntry;
 import cydo.runtime.launch.types : MemoryKill;
 
@@ -75,6 +77,10 @@ package(cydo) string normalizeClaudeEffort(string effort)
 
 class ClaudeCodeAgent : ShutdownToolResultRepair
 {
+	private HistoryLocatorIndex locator;
+	this() { locator = new HistoryLocatorIndex(&scanHistory); }
+	@property HistoryLocatorIndex historyLocatorIndex() { return locator; }
+
 	void configureSandbox(ref SandboxPaths paths, ref string[string] env, ref EnvironmentEntry[] driverEnv)
 	{
 		foreach (path; executableMountPaths(resolveExecutablePath(executableName(env), env)))
@@ -146,19 +152,6 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	private string lastMcpConfigPath_;
 	@property string lastMcpConfigPath() { return lastMcpConfigPath_; }
 
-	// Claude names its per-project history directory after the CLI process's
-	// own observed CWD. Sandbox path rewriting can spell that CWD differently
-	// from any path CyDo derives (a symlink kept literal inside the sandbox
-	// resolves on the host), so sessions are located by ID, never derived
-	// from a CWD. registeredHistoryPaths_ holds exact locations CyDo learned
-	// first-hand (live session init, fork creation, discovery import);
-	// scannedHistoryPaths_ is a once-per-profile disk snapshot. The snapshot
-	// is authoritative for its root: a miss never rescans, so a profile is
-	// scanned exactly once per process no matter how many absent sessions
-	// are looked up.
-	private string[string][string] registeredHistoryPaths_; // root → session ID → path
-	private string[string][string] scannedHistoryPaths_;    // root → session ID → path
-
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
@@ -188,33 +181,45 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile)
 	{
-		import std.file : DirEntry, dirEntries, SpanMode;
-		import cydo.foundation.platform.fs : exists = pathExists, isDir = pathIsDirectory;
-		import std.path : baseName, buildPath;
-
 		enforce(profile.driver == driver,
 			"Claude history profile driver does not match Claude");
-		auto projectsDir = buildPath(profile.root, "projects");
-		if (!exists(projectsDir) || !isDir(projectsDir))
+		return enumerateHistory(profile.root);
+	}
+
+	private static HistoryIndex scanHistory(string root)
+	{
+		HistoryIndex snapshot;
+		foreach (ref session; enumerateHistory(root))
+			snapshot.paths[session.sessionId] = session.exactHistoryPath;
+		return snapshot;
+	}
+
+	private static DiscoveredSession[] enumerateHistory(string root)
+	{
+		import cydo.foundation.platform.fs : exists = pathExists, isDir = pathIsDirectory;
+		import std.file : DirEntry, dirEntries, SpanMode;
+		import std.path : baseName, buildPath;
+
+		auto projects = buildPath(root, "projects");
+		if (!exists(projects) || !isDir(projects))
 			return [];
 
 		DiscoveredSession[] result;
 		size_t[string] sessionIndices;
-		foreach (DirEntry projEntry; dirEntries(projectsDir, SpanMode.shallow))
+		foreach (DirEntry projEntry; dirEntries(projects, SpanMode.shallow))
 		{
-			version (Windows)
-			{
-				import cydo.foundation.platform.fs : attributesAreDirectory;
-				import cydo.foundation.platform.path : existingPathAttributes;
-
-				if (!attributesAreDirectory(existingPathAttributes(projEntry.name)))
-					continue;
-			}
-			else if (!projEntry.isDir)
-				continue;
-
 			try
 			{
+				version (Windows)
+				{
+					import cydo.foundation.platform.fs : attributesAreDirectory;
+					import cydo.foundation.platform.path : existingPathAttributes;
+
+					if (!attributesAreDirectory(existingPathAttributes(projEntry.name)))
+						continue;
+				}
+				else if (!projEntry.isDir)
+					continue;
 				foreach (DirEntry fileEntry; dirEntries(projEntry.name, "*.jsonl", SpanMode.shallow))
 				{
 					auto sessionId = baseName(fileEntry.name, ".jsonl");
@@ -432,25 +437,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 			"Claude history profile driver does not match Claude");
 		enforce(sessionId.length > 0,
 			"Claude history path requires a session ID");
-		if (auto registered = profile.root in registeredHistoryPaths_)
-			if (auto path = sessionId in *registered)
-				return *path;
-		if (auto scanned = profile.root in scannedHistoryPaths_)
-		{
-			if (auto path = sessionId in *scanned)
-				return *path;
-			return null;
-		}
-		// First lookup for this root: take the one snapshot. Sessions that
-		// appear later are registered at their point of creation, so an
-		// absent session cannot trigger repeated scans.
-		string[string] paths;
-		foreach (ref session; enumerateAllSessions(profile))
-			paths[session.sessionId] = session.exactHistoryPath;
-		scannedHistoryPaths_[profile.root] = paths;
-		if (auto path = sessionId in paths)
-			return *path;
-		return null;
+		return locator.lookup(profile.root, sessionId);
 	}
 
 	void registerHistoryPath(string sessionId, string path,
@@ -466,15 +453,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		enforce(path.length > 0 && isAbsolute(path)
 			&& path.startsWith(projectsDir ~ "/"),
 			"Claude history path is not inside the supplied profile projects directory");
-		if (auto registered = profile.root in registeredHistoryPaths_)
-			if (auto existing = sessionId in *registered)
-			{
-				enforce(*existing == path,
-					"Claude session " ~ sessionId
-					~ " is already registered at a different history path");
-				return;
-			}
-		registeredHistoryPaths_[profile.root][sessionId] = path;
+		locator.register(profile.root, sessionId, path);
 	}
 
 	/// Bind a live session to its history file. Claude appends to the copy
@@ -491,14 +470,17 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 			"Claude session initialization did not provide a CWD");
 		auto derived = buildPath(profile.root, "projects", mangleProjectPath(cwd),
 			sessionId ~ ".jsonl");
-		auto known = historyPath(sessionId, profile);
+		enforce(profile.driver == driver,
+			"Claude history profile driver does not match Claude");
+		enforce(sessionId.length > 0, "Claude history path requires a session ID");
+		auto known = locator.lookupForRegistration(profile.root, sessionId);
 		enforce(!known.length || known == derived || !exists(derived),
 			"Claude session " ~ sessionId ~ " has a second transcript at " ~ derived
 			~ ", which Claude appends to instead of " ~ known);
 		if (known.length && known != derived)
 			tracef("Claude session %s reported CWD %s; keeping its history at %s "
 				~ "rather than the CWD-derived %s", sessionId, cwd, known, derived);
-		registeredHistoryPaths_[profile.root][sessionId] = known.length ? known : derived;
+		locator.assign(profile.root, sessionId, known.length ? known : derived);
 	}
 
 	string createHistoryForkDestination(string sessionId, string sourceHistoryPath,
@@ -549,6 +531,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		auto agent = new ClaudeCodeAgent();
 		auto profile = NativeHistoryProfile(AgentDriver.claude, root);
 
+		agent.locator.install(root, agent.locator.scan(root));
 		auto sessions = agent.enumerateAllSessions(profile);
 		assert(sessions.count!(session => session.sessionId == idD) == 1);
 		auto duplicate = sessions.find!(session => session.sessionId == idD)[0];
@@ -605,6 +588,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 
 		auto agent = new ClaudeCodeAgent();
 		auto profile = NativeHistoryProfile(AgentDriver.claude, root);
+		agent.locator.install(root, agent.locator.scan(root));
 		auto createdPath = buildPath(createdDir, idA ~ ".jsonl");
 
 		// 23. a session Claude is creating has no transcript yet, so the
@@ -644,9 +628,44 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 
 		// 27. after restart, the profile scan supplies the same known path.
 		auto restarted = new ClaudeCodeAgent();
+		restarted.locator.install(root, restarted.locator.scan(root));
 		assert(restarted.historyPath(idA, profile) == createdPath);
 		restarted.registerLiveHistoryPath(idA, resumed, profile);
 		assert(restarted.historyPath(idA, profile) == createdPath);
+	}
+
+	@("Claude live init registers a transcript after a failed history scan")
+	unittest
+	{
+		import std.path : buildPath;
+
+		auto scratch = TestDir("claude-live-index-failure");
+		auto agent = new ClaudeCodeAgent;
+		auto root = scratch.path;
+		auto profile = NativeHistoryProfile(AgentDriver.claude, root);
+		agent.locator.install(root, HistoryIndex(failure: "history directory is unreadable"));
+		agent.registerLiveHistoryPath("new-session", "/checkout", profile);
+		assert(agent.historyPath("new-session", profile)
+			== buildPath(root, "projects", "-checkout", "new-session.jsonl"));
+	}
+
+	@("Claude history metadata errors leave sibling projects searchable")
+	unittest
+	{
+		import std.file : symlink, write;
+		import std.path : buildPath;
+
+		auto scratch = TestDir("claude-history-project-error");
+		auto broken = scratch.sub("projects/broken");
+		symlink(buildPath(broken, "missing"), buildPath(broken, "unreadable.jsonl"));
+		auto readable = scratch.sub("projects/readable");
+		auto path = buildPath(readable, "session.jsonl");
+		write(path, "");
+		auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
+		auto agent = new ClaudeCodeAgent;
+		agent.locator.install(profile.root, agent.locator.scan(profile.root));
+		assert(agent.historyPath("session", profile) == path);
+		assert(agent.historyPath("unreadable", profile) is null);
 	}
 
 	/// Rule E (task 42281, revised in task 67412 plan v2): prompts,
@@ -15716,4 +15735,25 @@ unittest
 		`{"type":"control_request","request_id":` ~ toJson(id) ~ `,"request":` ~ request ~ `}`);
 	assert(parseJSON(sent[2]) == envelope(reconnectId, `{"subtype":"mcp_reconnect","serverName":"auth"}`));
 	assert(parseJSON(sent[3]) == envelope(toggleId, `{"subtype":"mcp_toggle","serverName":"auth","enabled":true}`));
+}
+
+@("Claude subagent and pre-undo history resolve from the prepared owner path")
+unittest
+{
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("cl");
+	auto profile = NativeHistoryProfile(AgentDriver.claude, scratch.path);
+	enum session = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+	auto project = scratch.sub(buildPath("projects", "-home-user-original"));
+	auto ownerPath = buildPath(project, session ~ ".jsonl");
+	write(ownerPath, "");
+	auto agent = new ClaudeCodeAgent;
+	auto index = agent.historyLocatorIndex;
+	index.install(profile.root, index.scan(profile.root));
+
+	assert(agent.historyPath(session, profile, HistoryTarget(TaskResourceKind.claude_subagent, "abc"))
+		== buildPath(project, session, "subagents", "agent-abc.jsonl"));
+	assert(agent.historyPath(session, profile, HistoryTarget(TaskResourceKind.claude_pre_undo)) == ownerPath);
 }

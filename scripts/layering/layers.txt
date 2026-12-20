@@ -58,7 +58,7 @@ layer core
   opencode: cydo.agent.drivers.opencode*
 
 layer agent-api
-  agent: cydo.agent.contract cydo.agent.session cydo.agent.session_output cydo.agent.acp cydo.agent.sdk cydo.agent.queue_operation
+  agent: cydo.agent.contract cydo.agent.history_index cydo.agent.session cydo.agent.session_output cydo.agent.acp cydo.agent.sdk cydo.agent.queue_operation
 
 layer pool-selection
   agent_pools: cydo.domain.agents.pool_selection
