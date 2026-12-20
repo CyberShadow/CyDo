@@ -1,5 +1,10 @@
 import { hasDraftText } from "../composerModel";
-import type { KillScope } from "../generated/protocol";
+import type {
+  KillScope,
+  QuestionEventLocationMessage,
+  QuestionEventRef,
+} from "../generated/protocol";
+import { parseQuestionEventQuery } from "../routing";
 import {
   SuggestionChipContext,
   createSuggestionChipStore,
@@ -68,6 +73,7 @@ import { SystemBanner, normalizeSessionStatus } from "./SystemBanner";
 import { deriveBandStatus } from "./StatusBand";
 import {
   conversationOutline,
+  resolveHistoryOrigin,
   wholeTaskOutline,
   type ConversationOutlineEntry,
 } from "../conversationOutline";
@@ -121,6 +127,14 @@ interface SessionViewProps {
     maxEvents: number,
     startBefore: number,
   ) => void;
+  locateQuestionEvent?: (
+    tid: number,
+    ref: QuestionEventRef,
+    correlationId: string,
+  ) => boolean;
+  questionEventLocation?: QuestionEventLocationMessage | null;
+  questionEventSearch?: string;
+  consumeQuestionEvent?: (tid: number, ref: QuestionEventRef) => void;
   onLoadMoreHistory?: (tid: number) => void;
   onLoadAllHistory?: (tid: number) => void;
   outlineOpen?: boolean;
@@ -285,6 +299,10 @@ function SessionViewInner({
   onFork,
   onUndo,
   onExpandHistory,
+  locateQuestionEvent,
+  questionEventLocation,
+  questionEventSearch,
+  consumeQuestionEvent,
   onLoadMoreHistory,
   onLoadAllHistory,
   outlineOpen = false,
@@ -346,18 +364,14 @@ function SessionViewInner({
   const tid = task.tid as number;
   const containerRef = useRef<HTMLDivElement>(null);
   const showOutline = isActive && outlineOpen;
+  const questionEvent = parseQuestionEventQuery(questionEventSearch ?? "");
   const selectOutlineEntry = useCallback(
     (entry: ConversationOutlineEntry, deferred = false) => {
-      const messageKey = entry.messageKey!;
-      const row = containerRef.current?.querySelector(
-        `[data-outline-key="${CSS.escape(messageKey)}"]`,
+      const target = historyOriginElement(
+        containerRef.current,
+        entry.messageKey!,
+        entry.blockKey,
       );
-      const target =
-        entry.blockKey === undefined || row?.classList.contains("show-source")
-          ? row
-          : row?.querySelector(
-              `[data-outline-key="${CSS.escape(entry.blockKey)}"]`,
-            );
       if (!target) {
         if (deferred) return;
         throw new Error(`Missing conversation overview target: ${entry.key}`);
@@ -1022,6 +1036,23 @@ function SessionViewInner({
             onClose={onCloseOutline!}
           />
         )}
+        {isActive &&
+          questionEvent &&
+          locateQuestionEvent &&
+          consumeQuestionEvent && (
+            <QuestionEventJump
+              key={`${tid}/${questionEvent.qid}/${questionEvent.event}`}
+              uuid={uuid}
+              tid={tid}
+              container={containerRef}
+              question={questionEvent}
+              location={questionEventLocation}
+              locate={locateQuestionEvent}
+              consume={consumeQuestionEvent}
+              connected={connectionStatus === "connected"}
+              onExpandHistory={onExpandHistory}
+            />
+          )}
       </div>
       {task.undoApplying ? (
         <div class="undo-progress-banner" role="status">
@@ -1085,12 +1116,192 @@ function SessionViewInner({
 
 export const SessionView = memo(SessionViewInner);
 
-type PendingOutlineJump = Pick<
-  ConversationOutlineEntry,
-  "origin" | "originKind"
-> & {
-  messageIdEpoch: number;
-};
+function historyOriginElement(
+  container: HTMLElement | null,
+  messageKey: string,
+  blockKey?: string,
+) {
+  const row = container?.querySelector(
+    `[data-outline-key="${CSS.escape(messageKey)}"]`,
+  );
+  return blockKey === undefined || row?.classList.contains("show-source")
+    ? row
+    : row?.querySelector(`[data-outline-key="${CSS.escape(blockKey)}"]`);
+}
+
+type OutlineFrame = ReturnType<typeof outlineFrame>;
+
+function useHistoryOriginJump<T extends { origin: number }>(
+  uuid: string,
+  tid: number,
+  onExpandHistory: Props["onExpandHistory"],
+  resolve: (task: OutlineFrame, target: T) => void,
+) {
+  const task = useTaskProjection(uuid, outlineFrame)!;
+  const store = useTaskStore();
+  const pending = useRef<{ target: T; messageIdEpoch: number } | null>(null);
+  useLayoutEffect(() => {
+    const unsubscribe = store.subscribeTask(uuid)(() => {
+      const jump = pending.current;
+      if (!jump) return;
+      const current = store.project(uuid, outlineFrame);
+      if (
+        !current?.historyLoaded ||
+        current.messageIdEpoch !== jump.messageIdEpoch ||
+        (!current.historyBusy &&
+          current.historyWindowStart > jump.target.origin)
+      )
+        pending.current = null;
+    });
+    return () => {
+      unsubscribe();
+      pending.current = null;
+    };
+  }, [store, uuid]);
+  const scheduled = pending.current;
+  // Wait for the replayed transcript to paint before resolving its DOM target.
+  useEffect(() => {
+    if (!scheduled || pending.current !== scheduled) return;
+    const current = store.project(uuid, outlineFrame);
+    if (!current || current.historyBusy || current !== task) return;
+    pending.current = null;
+    resolve(current, scheduled.target);
+  }, [resolve, scheduled, store, task, uuid]);
+  return {
+    task,
+    cancel: () => {
+      pending.current = null;
+    },
+    expand: (target: T) => {
+      const current = store.project(uuid, outlineFrame)!;
+      if (
+        !current.historyLoaded ||
+        current.messageIdEpoch !== task.messageIdEpoch ||
+        current.historyBusy ||
+        current.historyWindowStart <= target.origin
+      )
+        return;
+      pending.current = { target, messageIdEpoch: current.messageIdEpoch };
+      onExpandHistory!(
+        tid,
+        current.historyLength - target.origin,
+        target.origin + 1,
+      );
+    },
+  };
+}
+
+function questionReplay(task: TaskState) {
+  return {
+    epoch: task.historyCheckpoint?.epoch,
+    generation: task.historyCheckpoint?.generation,
+  };
+}
+
+function QuestionEventJump({
+  uuid,
+  tid,
+  container,
+  question,
+  location,
+  locate,
+  consume,
+  connected,
+  onExpandHistory,
+}: Pick<Props, "uuid" | "onExpandHistory"> & {
+  tid: number;
+  container: RefObject<HTMLDivElement>;
+  question: QuestionEventRef;
+  location: Props["questionEventLocation"];
+  locate: NonNullable<Props["locateQuestionEvent"]>;
+  consume: NonNullable<Props["consumeQuestionEvent"]>;
+  connected: boolean;
+}) {
+  const store = useTaskStore();
+  const { epoch, generation } = useTaskProjection(uuid, questionReplay)!;
+  const attempt = useRef<{
+    epoch: string;
+    generation: number;
+    correlationId: string;
+    handled: boolean;
+  }>();
+  function issue() {
+    const checkpoint = store.getTask(uuid)?.historyCheckpoint;
+    const correlationId = crypto.randomUUID();
+    attempt.current =
+      checkpoint && locate(tid, question, correlationId)
+        ? {
+            epoch: checkpoint.epoch,
+            generation: checkpoint.generation,
+            correlationId,
+            handled: false,
+          }
+        : undefined;
+  }
+  const finish = (
+    task: OutlineFrame,
+    located: QuestionEventLocationMessage & { origin: number },
+  ) => {
+    const { origin } = located;
+    const keys = resolveHistoryOrigin(task, origin);
+    const target =
+      keys &&
+      historyOriginElement(container.current, keys.messageKey, keys.blockKey);
+    if (target) {
+      target.scrollIntoView({ block: "start" });
+      consume(tid, question);
+      return;
+    }
+    const checkpoint = store.getTask(uuid)!.historyCheckpoint;
+    if (
+      checkpoint?.epoch === located.epoch &&
+      checkpoint.generation === located.generation &&
+      checkpoint.length <= located.length
+    )
+      throw new Error(`Missing question event target at origin ${origin}`);
+    // A row applied after the lookup can retire the located origin.
+    issue();
+  };
+  const { task, expand } = useHistoryOriginJump(
+    uuid,
+    tid,
+    onExpandHistory,
+    finish,
+  );
+  useEffect(() => {
+    if (!connected) {
+      attempt.current = undefined;
+      return;
+    }
+    if (
+      !task.historyLoaded ||
+      task.historyBusy ||
+      epoch === undefined ||
+      generation === undefined
+    )
+      return;
+    const current = attempt.current;
+    if (current?.epoch !== epoch || current.generation !== generation) {
+      issue();
+      return;
+    }
+    if (
+      current.handled ||
+      location?.correlation_id !== current.correlationId ||
+      location.epoch !== epoch ||
+      location.generation !== generation
+    )
+      return;
+    current.handled = true;
+    if (location.origin === null) consume(tid, question);
+    else {
+      const located = { ...location, origin: location.origin };
+      if (located.origin < task.historyWindowStart) expand(located);
+      else finish(task, located);
+    }
+  });
+  return null;
+}
 
 const OutlineHost = memo(function OutlineHost({
   uuid,
@@ -1103,27 +1314,18 @@ const OutlineHost = memo(function OutlineHost({
   onSelect: (entry: ConversationOutlineEntry, deferred?: boolean) => void;
   onClose: () => void;
 }) {
-  const task = useTaskProjection(uuid, outlineFrame)!;
-  const store = useTaskStore();
-  const pendingOutlineJump = useRef<PendingOutlineJump | null>(null);
-  useLayoutEffect(() => {
-    const unsubscribe = store.subscribeTask(uuid)(() => {
-      const jump = pendingOutlineJump.current;
-      if (!jump) return;
-      const current = store.project(uuid, outlineFrame);
-      // A later expansion must not revive a jump whose request has failed.
-      if (
-        !current?.historyLoaded ||
-        current.messageIdEpoch !== jump.messageIdEpoch ||
-        (!current.historyBusy && current.historyWindowStart > jump.origin)
-      )
-        pendingOutlineJump.current = null;
-    });
-    return () => {
-      unsubscribe();
-      pendingOutlineJump.current = null;
-    };
-  }, [store, uuid]);
+  const { task, cancel, expand } = useHistoryOriginJump(
+    uuid,
+    tid,
+    onExpandHistory,
+    (current, { origin, originKind }: ConversationOutlineEntry) => {
+      const entry = conversationOutline(current).find(
+        (entry) => entry.origin === origin && entry.originKind === originKind,
+      );
+      // A live echo or removal can eliminate the clicked identity.
+      if (entry) onSelect(entry, true);
+    },
+  );
   const { historyLoaded, messages, blocks, outlinePrefix } = task;
   const entries = useMemo(
     () =>
@@ -1135,21 +1337,6 @@ const OutlineHost = memo(function OutlineHost({
         : [],
     [historyLoaded, messages, blocks, outlinePrefix],
   );
-  const scheduledJump = pendingOutlineJump.current;
-  // Let the replayed transcript paint before scrolling to its new rows.
-  useEffect(() => {
-    if (!scheduledJump || pendingOutlineJump.current !== scheduledJump) return;
-    // Preact can flush this effect before the outline renders a newer update.
-    const current = store.project(uuid, outlineFrame);
-    if (!current || current.historyBusy || current !== task) return;
-    pendingOutlineJump.current = null;
-    const { origin, originKind } = scheduledJump;
-    const entry = conversationOutline(current).find(
-      (entry) => entry.origin === origin && entry.originKind === originKind,
-    );
-    // A live echo or removal can eliminate the clicked identity.
-    if (entry) onSelect(entry, true);
-  }, [onSelect, scheduledJump, store, task, uuid]);
 
   return (
     <ConversationOutline
@@ -1158,28 +1345,14 @@ const OutlineHost = memo(function OutlineHost({
       historyBusy={task.historyBusy}
       onSelect={(entry) => {
         if (entry.messageKey !== undefined) {
-          pendingOutlineJump.current = null;
+          cancel();
           onSelect(entry);
           return;
         }
-        const { origin, originKind } = entry;
-        const current = store.project(uuid, outlineFrame)!;
-        if (
-          !current.historyLoaded ||
-          current.messageIdEpoch !== task.messageIdEpoch ||
-          current.historyBusy ||
-          current.historyWindowStart <= origin
-        )
-          return;
-        pendingOutlineJump.current = {
-          origin,
-          originKind,
-          messageIdEpoch: current.messageIdEpoch,
-        };
-        onExpandHistory!(tid, current.historyLength - origin, origin + 1);
+        expand(entry);
       }}
       onClose={() => {
-        pendingOutlineJump.current = null;
+        cancel();
         onClose();
       }}
     />

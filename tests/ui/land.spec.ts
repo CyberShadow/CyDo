@@ -49,7 +49,7 @@ test("Land starts the project's integrator and returns its answer", async ({
   await expect(requestTarget).toBeVisible();
   await expect(requestTarget).toHaveAttribute(
     "href",
-    new RegExp(`/task/${integratorTid}$`),
+    new RegExp(`/task/${integratorTid}\\?qid=\\d+&event=question_received$`),
   );
 
   // The request had reached the integrator as a question from the author,

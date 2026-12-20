@@ -136,7 +136,7 @@ final class LiveToolCall : ToolCallEnricher
 	{
 		assert(!settled_, "Enrichment from a settled tool call");
 		assert(enrichment.item_id.length == 0
-			&& (enrichment.target_tid != 0
+			&& (enrichment.target_tid != 0 || enrichment.qid != 0
 				|| enrichment.spawned_child != enrichment.spawned_child.init
 				|| !enrichment.waiting.isNull));
 		enrichment.item_id = itemId_;

@@ -17,7 +17,12 @@ import type {
   AskUserQuestionSubmission,
   WsRequest,
 } from "../protocol";
-import type { AgentDialogResponseRequest } from "../generated/protocol";
+import type {
+  AgentDialogResponseRequest,
+  LocateQuestionEventRequest,
+  QuestionEventLocationMessage,
+  QuestionEventRef,
+} from "../generated/protocol";
 import {
   canonicalUserTextFromDisplayMessage,
   systemMessageLabel,
@@ -30,10 +35,12 @@ import { HistoryRequests, type HistoryWindowOptions } from "./historyRequests";
 import { TaskModel } from "./taskModel";
 import { openNodeWebSocket } from "./webSocket";
 
+type TaskControlFrame = Exclude<ControlMessage, QuestionEventLocationMessage>;
+
 type ReceivedFrame =
   | (Pick<TaskEventEnvelope, "tid" | "event"> &
       Partial<Pick<TaskEventSeqEnvelope, "seq">>)
-  | ControlMessage;
+  | TaskControlFrame;
 
 export class WaitTimeoutError extends Error {
   constructor(label: string) {
@@ -73,6 +80,9 @@ export class HarnessClient {
   }
   private readonly received: ReceivedFrame[] = [];
   readonly frames: readonly ReceivedFrame[] = this.received;
+  private readonly questionEventLocations: (QuestionEventLocationMessage & {
+    appliedLength: number | undefined;
+  })[] = [];
   private readonly rawReceived: unknown[] = [];
   readonly rawFrames: readonly unknown[] = this.rawReceived;
   private readonly sent: Readonly<Record<string, unknown>>[] = [];
@@ -144,6 +154,14 @@ export class HarnessClient {
           raw,
           {
             onControlMessage: (msg) => {
+              if (msg.type === "question_event_location") {
+                this.questionEventLocations.push({
+                  ...msg,
+                  appliedLength: this.tasks.get(msg.tid)?.historyCheckpoint
+                    ?.length,
+                });
+                return;
+              }
               this.received.push(msg);
               this.control(msg);
             },
@@ -195,7 +213,7 @@ export class HarnessClient {
     };
   }
 
-  private control(msg: ControlMessage) {
+  private control(msg: TaskControlFrame) {
     this.historyRequests.receive(msg);
     if (this.historyRequests.drops(msg)) return;
     const historyTid =
@@ -525,6 +543,23 @@ export class HarnessClient {
         ),
     );
     return { error: result.error };
+  }
+
+  async locateQuestionEvent(tid: number, event: QuestionEventRef) {
+    const firstLocation = this.questionEventLocations.length;
+    const correlation_id = crypto.randomUUID();
+    const request: LocateQuestionEventRequest = {
+      type: "locate_question_event",
+      tid,
+      event,
+      correlation_id,
+    };
+    this.send(request);
+    return this.waitFor("question event location", () =>
+      this.questionEventLocations
+        .slice(firstLocation)
+        .find((frame) => frame.correlation_id === correlation_id),
+    );
   }
 
   sendMessage(tid: number, text: string, attachments: ContentBlock[] = []) {

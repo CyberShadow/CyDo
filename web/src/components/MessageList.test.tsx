@@ -1,3 +1,4 @@
+import { withQuestionEvent } from "../routing";
 import { fixtureEventStream } from "../testing/isolatedEventFixtures";
 import { replay, type HistoryOperation } from "../historyWindowTestHelpers";
 import { replayStream } from "../testing/replayStreams";
@@ -205,6 +206,9 @@ type TestMessageListProps = Omit<
   outbox?: TaskState["outbox"];
   inputState?: TaskState["inputState"];
   store?: TaskStore;
+  getTaskEventHref?: NonNullable<
+    Parameters<typeof withTaskLinks>[1]
+  >["getTaskEventHref"];
 };
 
 function MessageListWithTaskLinks({
@@ -212,6 +216,7 @@ function MessageListWithTaskLinks({
   outbox = [],
   inputState = "stopped",
   store,
+  getTaskEventHref,
   ...props
 }: TestMessageListProps) {
   const task = {
@@ -226,6 +231,7 @@ function MessageListWithTaskLinks({
     {
       tasks: new Map([[task.uuid, task]]),
       store,
+      getTaskEventHref,
     },
   );
 }
@@ -3515,10 +3521,15 @@ describe("bundled system messages", () => {
     label: "Sub-task results",
     text: "[SYSTEM: Sub-task results]\n\nResults body\n\n[/SYSTEM]",
   };
-  function bundle(metas: DisplayMessage["cydoMetas"]) {
+  function bundle(metas: DisplayMessage["cydoMetas"], eventRoutes = false) {
     return (
       <MessageListWithTaskLinks
         taskTid={1}
+        getTaskEventHref={
+          eventRoutes
+            ? (tid, _task, event) => withQuestionEvent(`/task/${tid}`, event)
+            : undefined
+        }
         messages={[
           {
             id: "bundled-system",
@@ -3596,6 +3607,35 @@ describe("bundled system messages", () => {
     ).toBe("Flattened text");
     expect(doc.querySelector(".user-content-items")).toBeNull();
   });
+
+  it.each([false, true])(
+    "uses each system part's own event href when bundled=%s",
+    (bundled) => {
+      const question = {
+        ...first,
+        tid: 5,
+        source_event: { qid: 42, event: "question_sent" },
+      } as const;
+      const answer = {
+        ...result,
+        tid: 6,
+        source_event: { qid: 43, event: "answer_sent" },
+      } as const;
+      const doc = new DOMParser().parseFromString(
+        renderToString(bundle(bundled ? [question, answer] : [question], true)),
+        "text/html",
+      );
+      expect(
+        Array.from(
+          doc.querySelectorAll('[data-testid="system-message-task-link"]'),
+          (link) => link.getAttribute("href"),
+        ),
+      ).toEqual([
+        "/task/5?qid=42&event=question_sent",
+        ...(bundled ? ["/task/6?qid=43&event=answer_sent"] : []),
+      ]);
+    },
+  );
 
   it("links the task in template and divider labels without expanding the divider", async () => {
     stubResizeObserver();

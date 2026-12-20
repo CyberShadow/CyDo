@@ -6,6 +6,8 @@ import {
 } from "./reconnectPolicy";
 import type {
   AgentDialogResponseRequest,
+  LocateQuestionEventRequest,
+  QuestionEventRef,
   RemoveDraftImagesRequest,
   RequestHistory,
   RecallOutboxItemRequest,
@@ -514,6 +516,20 @@ export class Connection {
 
   unsubscribeHistory(tid: number) {
     return this.send({ type: "unsubscribe_history", tid });
+  }
+
+  locateQuestionEvent(
+    tid: number,
+    event: QuestionEventRef,
+    correlation_id: string,
+  ) {
+    const request: LocateQuestionEventRequest = {
+      type: "locate_question_event",
+      tid,
+      event,
+      correlation_id,
+    };
+    return this.send(request);
   }
 
   forkTask(tid: number, anchor: string) {

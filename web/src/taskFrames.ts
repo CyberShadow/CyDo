@@ -78,6 +78,7 @@ export const controlDisposition = {
   task_deleted: "task",
   server_status: "global", // Sets dev mode and checks the frontend build ID.
   focus_hint: "navigation", // Changes the active browser route.
+  question_event_location: "navigation",
   workspaces_list: "global", // Populates the workspace picker.
   scan_status: "global", // Displays discovery progress.
   task_types_list: "global", // Populates task type metadata.

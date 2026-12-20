@@ -4038,3 +4038,370 @@ it("opens and keeps the file viewer open for an untracked agy read_file path", a
     "untracked.txt",
   );
 });
+
+it.each([
+  "missing",
+  "loaded",
+  "view source",
+  "expand",
+  "epoch reset",
+  "stale generation",
+] as const)(
+  "handles a question-event jump with %s history",
+  async (scenario) => {
+    const root = roots.create();
+    const store = new TaskStore();
+    const uuid = crypto.randomUUID();
+    const scrollTargets: (string | null)[] = [];
+    const scrollDescriptor = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      "scrollIntoView",
+    );
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value(this: Element) {
+        scrollTargets.push(this.getAttribute("data-outline-key"));
+      },
+    });
+    onTestFinished(() => {
+      if (scrollDescriptor)
+        Object.defineProperty(
+          Element.prototype,
+          "scrollIntoView",
+          scrollDescriptor,
+        );
+      else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    });
+
+    const ref = { qid: 42, event: "question_received" } as const;
+    const target = {
+      id: "delivery",
+      type: "user" as const,
+      seq: 4,
+      content: [{ type: "text" as const, text: "May I proceed?" }],
+    };
+    const windowStart =
+      scenario === "expand" || scenario === "epoch reset" ? 10 : 0;
+    const sourceRow = "ask-source";
+    const askBlock = "ask-block";
+    const sourceState: Partial<TaskState> = {
+      messages: [
+        {
+          id: sourceRow,
+          type: "assistant",
+          content: [],
+          seq: 4,
+          blockIds: [askBlock],
+          rawSource: { type: "item/started", item_id: askBlock },
+        },
+      ],
+      blocks: new Map([
+        [
+          askBlock,
+          {
+            itemId: askBlock,
+            type: "tool_use",
+            name: "Ask",
+            toolServer: "cydo",
+            text: "",
+            completed: false,
+            creationOrder: 0,
+            originSeq: 4,
+          },
+        ],
+      ]),
+    };
+    const initial: Partial<TaskState> = {
+      uuid,
+      historyLoaded: true,
+      historyLength: 20,
+      historyWindowStart: windowStart,
+      historyCheckpoint: {
+        epoch: "first",
+        generation: 1,
+        length: 20,
+        window_start: windowStart,
+      },
+      messages: windowStart ? [] : [target],
+      ...(scenario === "view source" ? sourceState : {}),
+    };
+    const locateQuestionEvent = vi.fn<
+      NonNullable<ComponentProps<typeof SessionView>["locateQuestionEvent"]>
+    >(() => true);
+    const consumeQuestionEvent = vi.fn();
+    const publish = (update: Partial<TaskState>) => {
+      store.publish([[uuid, { ...store.getTask(uuid)!, ...update }]], "always");
+    };
+    const onExpandHistory = vi.fn(() => {
+      publish({ historyRequests: ["expand"] });
+    });
+    const props = {
+      locateQuestionEvent,
+      consumeQuestionEvent,
+      onExpandHistory,
+      questionEventSearch: "?qid=42&event=question_received",
+    };
+    const location = {
+      type: "question_event_location",
+      tid: 7,
+      event: ref,
+      origin: scenario === "missing" ? null : 4,
+      epoch: "first",
+      generation: 1,
+      length: 20,
+    } as const;
+
+    roots.render(
+      session(
+        initial,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        props,
+        undefined,
+        store,
+      ),
+      root,
+    );
+    expect(locateQuestionEvent).toHaveBeenCalledExactlyOnceWith(
+      7,
+      ref,
+      expect.any(String),
+    );
+    if (scenario === "view source") {
+      await act(() => {
+        root.querySelector<HTMLButtonElement>('[title="View source"]')!.click();
+      });
+      expect(
+        root.querySelector(".show-source")?.getAttribute("data-outline-key"),
+      ).toBe(sourceRow);
+      expect(root.querySelector(`[data-outline-key="${askBlock}"]`)).toBeNull();
+    }
+    function reply(generation: number, callIndex = 0) {
+      roots.render(
+        session(
+          store.getTask(uuid),
+          false,
+          undefined,
+          undefined,
+          undefined,
+          {
+            ...props,
+            questionEventLocation: {
+              ...location,
+              generation,
+              correlation_id: locateQuestionEvent.mock.calls[callIndex]![2],
+            },
+          },
+          undefined,
+          store,
+        ),
+        root,
+      );
+    }
+
+    reply(scenario === "stale generation" ? 2 : 1);
+    if (scenario === "stale generation") {
+      expect(consumeQuestionEvent).not.toHaveBeenCalled();
+      expect(scrollTargets).toEqual([]);
+      await act(() => {
+        publish({
+          historyCheckpoint: { ...initial.historyCheckpoint!, generation: 2 },
+        });
+      });
+      expect(locateQuestionEvent.mock.calls).toEqual([
+        [7, ref, expect.any(String)],
+        [7, ref, expect.any(String)],
+      ]);
+      expect(consumeQuestionEvent).not.toHaveBeenCalled();
+      reply(2, 1);
+    }
+    if (windowStart) {
+      expect(onExpandHistory).toHaveBeenCalledExactlyOnceWith(7, 16, 5);
+      expect(consumeQuestionEvent).not.toHaveBeenCalled();
+      expect(scrollTargets).toEqual([]);
+      await act(() => {
+        publish({
+          historyRequests: [],
+          historyWindowStart: 4,
+          messages: [target],
+          ...(scenario === "epoch reset"
+            ? {
+                messageIdEpoch: 1,
+                historyCheckpoint: {
+                  ...initial.historyCheckpoint!,
+                  epoch: "second",
+                },
+              }
+            : {}),
+        });
+      });
+    } else {
+      expect(onExpandHistory).not.toHaveBeenCalled();
+    }
+    if (scenario === "epoch reset") {
+      expect(scrollTargets).toEqual([]);
+      expect(consumeQuestionEvent).not.toHaveBeenCalled();
+      return;
+    }
+    expect(scrollTargets).toEqual(
+      scenario === "missing"
+        ? []
+        : [scenario === "view source" ? sourceRow : "delivery"],
+    );
+    expect(consumeQuestionEvent).toHaveBeenCalledExactlyOnceWith(7, ref);
+  },
+);
+
+it.each(["revisit", "live echo", "expanded echo", "missing target"] as const)(
+  "binds a question-event reply to its lookup across %s",
+  async (scenario) => {
+    const root = roots.create();
+    const store = new TaskStore();
+    const uuid = crypto.randomUUID();
+    const ref = { qid: 42, event: "question_received" } as const;
+    const query = "?qid=42&event=question_received";
+    const delivery = {
+      id: "delivery",
+      type: "user" as const,
+      seq: 4,
+      content: [{ type: "text" as const, text: "May I proceed?" }],
+    };
+    const expanding = scenario === "expanded echo";
+    const checkpoint = {
+      epoch: "first",
+      generation: 1,
+      length: 20,
+      window_start: expanding ? 10 : 0,
+    };
+    const state: Partial<TaskState> = {
+      uuid,
+      historyLoaded: true,
+      historyLength: checkpoint.length,
+      historyWindowStart: checkpoint.window_start,
+      historyCheckpoint: checkpoint,
+      messages: expanding
+        ? []
+        : [scenario === "missing target" ? { ...delivery, seq: 5 } : delivery],
+    };
+    const scrollTargets: (string | null)[] = [];
+    const descriptor = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      "scrollIntoView",
+    );
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value(this: Element) {
+        scrollTargets.push(this.getAttribute("data-outline-key"));
+      },
+    });
+    onTestFinished(() => {
+      if (descriptor)
+        Object.defineProperty(Element.prototype, "scrollIntoView", descriptor);
+      else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    });
+    const locateQuestionEvent = vi.fn<
+      NonNullable<ComponentProps<typeof SessionView>["locateQuestionEvent"]>
+    >(() => true);
+    const consumeQuestionEvent = vi.fn();
+    const publish = (update: Partial<TaskState>) => {
+      store.publish([[uuid, { ...store.getTask(uuid)!, ...update }]], "always");
+    };
+    const onExpandHistory = vi.fn(() => {
+      publish({ historyRequests: ["expand"] });
+    });
+    function renderJump(
+      search: string,
+      location?: ComponentProps<typeof SessionView>["questionEventLocation"],
+    ) {
+      roots.render(
+        session(
+          store.getTask(uuid) ?? state,
+          false,
+          undefined,
+          undefined,
+          undefined,
+          {
+            locateQuestionEvent,
+            consumeQuestionEvent,
+            onExpandHistory,
+            questionEventSearch: search,
+            questionEventLocation: location,
+          },
+          undefined,
+          store,
+        ),
+        root,
+      );
+    }
+    renderJump(query);
+    const first = locateQuestionEvent.mock.calls[0]![2];
+    const reply = {
+      type: "question_event_location",
+      tid: 7,
+      event: ref,
+      epoch: checkpoint.epoch,
+      generation: checkpoint.generation,
+      correlation_id: first,
+      origin: 4,
+      length: 20,
+    } as const;
+
+    if (scenario === "missing target") {
+      expect(() => {
+        renderJump(query, reply);
+      }).toThrow("Missing question event target at origin 4");
+      expect(locateQuestionEvent).toHaveBeenCalledOnce();
+      expect(consumeQuestionEvent).not.toHaveBeenCalled();
+      expect(scrollTargets).toEqual([]);
+      return;
+    }
+    if (scenario === "revisit") {
+      renderJump("");
+      renderJump(query);
+      renderJump(query, { ...reply, origin: null });
+      renderJump(query, reply);
+    } else {
+      const publishEcho = () => {
+        const windowStart = expanding ? 4 : 0;
+        publish({
+          messages: [{ ...delivery, id: "echo", seq: 20 }],
+          historyRequests: [],
+          historyWindowStart: windowStart,
+          historyLength: 21,
+          historyCheckpoint: {
+            ...checkpoint,
+            length: 21,
+            window_start: windowStart,
+          },
+        });
+      };
+      if (expanding) {
+        renderJump(query, reply);
+        expect(onExpandHistory).toHaveBeenCalledExactlyOnceWith(7, 16, 5);
+        await act(publishEcho);
+      } else {
+        await act(() => {
+          // useSessionManager's flush publishes the batched task rows before Preact commits the reply.
+          publishEcho();
+          renderJump(query, reply);
+        });
+      }
+    }
+    expect(consumeQuestionEvent).not.toHaveBeenCalled();
+    expect(scrollTargets).toEqual([]);
+    expect(locateQuestionEvent).toHaveBeenCalledTimes(2);
+    const second = locateQuestionEvent.mock.calls[1]![2];
+    expect(second).not.toBe(first);
+    renderJump(query, {
+      ...reply,
+      correlation_id: second,
+      ...(scenario === "revisit" ? {} : { origin: 20, length: 21 }),
+    });
+    expect(scrollTargets).toEqual([
+      scenario === "revisit" ? "delivery" : "echo",
+    ]);
+    expect(consumeQuestionEvent).toHaveBeenCalledExactlyOnceWith(7, ref);
+  },
+);

@@ -90,6 +90,35 @@ function outlineUserBadge(flags: Parameters<typeof messageBadges>[0]) {
 
 const blockPreviews = new WeakMap<Block, string>();
 
+export function resolveHistoryOrigin(
+  { messages, blocks }: Pick<TaskState, "messages" | "blocks">,
+  origin: number,
+): { messageKey: string; blockKey?: string } | undefined {
+  for (const msg of messages) {
+    if (msg.parentToolUseId || msg.isSidechain) continue;
+    if (msg.type === "user") {
+      const seq = Array.isArray(msg.seq) ? msg.seq[0] : msg.seq;
+      if (
+        !msg.pending &&
+        !msg.isMeta &&
+        !msg.isCompactSummary &&
+        (msg.originSeq ?? seq) === origin
+      )
+        return { messageKey: msg.id };
+    } else if (msg.type === "assistant") {
+      for (const key of msg.blockIds ?? []) {
+        const block = blocks.get(key);
+        if (
+          block?.type === "tool_use" &&
+          !block.isSidechain &&
+          block.originSeq === origin
+        )
+          return { messageKey: msg.id, blockKey: key };
+      }
+    }
+  }
+}
+
 export function conversationOutline({
   messages,
   blocks,

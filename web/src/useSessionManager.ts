@@ -11,7 +11,11 @@ import {
   type PendingSeal,
   type ServerComposer,
 } from "./composerModel";
-import type { AgentDialogResponseRequest } from "./generated/protocol";
+import type {
+  AgentDialogResponseRequest,
+  QuestionEventLocationMessage,
+  QuestionEventRef,
+} from "./generated/protocol";
 import type { KillScope } from "./generated/protocol";
 import { serverEndpoints } from "./serverEndpoints";
 import {
@@ -170,6 +174,7 @@ import {
   buildProjectHref,
   canonicalTaskRedirect,
   parseRoute,
+  parseQuestionEventQuery,
   readBrowserRoute,
   parseTaskId,
   type TaskHref,
@@ -916,7 +921,17 @@ export function useTaskManager(
   ) => void,
   controlledImageStore?: ControlledImageStore,
   draftImageUploads?: DraftImageUploads,
-): TaskManager & { paneRetention: PaneRetention } {
+): TaskManager & {
+  paneRetention: PaneRetention;
+  locateQuestionEvent: (
+    tid: number,
+    ref: QuestionEventRef,
+    correlationId: string,
+  ) => boolean;
+  questionEventLocation: QuestionEventLocationMessage | null;
+  questionEventSearch: string;
+  consumeQuestionEvent: (tid: number, ref: QuestionEventRef) => void;
+} {
   const [paneRetention] = useState(() => new PaneRetention());
   const [workspacesReceived, setWorkspacesReceived] = useState(false);
   const [connectionStatus, setConnectionStatus] =
@@ -994,6 +1009,32 @@ export function useTaskManager(
   const prevNoticeIdsRef = useRef<Set<string>>(new Set());
   const initialNoticeLoadRef = useRef(true);
   const { route, path } = useLocation();
+  const [questionEventLocation, setQuestionEventLocation] =
+    useState<QuestionEventLocationMessage | null>(null);
+  const locateQuestionEvent = useCallback(
+    (tid: number, ref: QuestionEventRef, correlationId: string) =>
+      connRef.current?.locateQuestionEvent(tid, ref, correlationId) ?? false,
+    [],
+  );
+  const consumeQuestionEvent = useCallback(
+    (tid: number, ref: QuestionEventRef) => {
+      const visit = parseQuestionEventQuery(location.search);
+      if (
+        parseTaskId(readBrowserRoute().tid) !== tid ||
+        visit?.qid !== ref.qid ||
+        visit.event !== ref.event
+      )
+        throw new Error("Cannot consume a question event from another visit");
+      const current = new URL(location.href);
+      current.searchParams.delete("qid");
+      current.searchParams.delete("event");
+      routerNavigateRef.current(
+        current.pathname + current.search + current.hash,
+        true,
+      );
+    },
+    [],
+  );
   const routerNavigateRef = useRef(route);
   useLayoutEffect(() => {
     routerNavigateRef.current = route;
@@ -1161,8 +1202,12 @@ export function useTaskManager(
   );
 
   const navigate = useCallback(
-    (destination: ReturnType<typeof parseRoute>, replace?: boolean) => {
-      const href = routeHref(destination);
+    (
+      destination: ReturnType<typeof parseRoute>,
+      replace?: boolean,
+      search = "",
+    ) => {
+      const href = routeHref(destination) + search;
       if (replace) routerNavigateRef.current(href, true);
       else routerNavigateRef.current(href);
       rememberRouteProject();
@@ -2438,6 +2483,9 @@ export function useTaskManager(
       )
         return;
       switch (msg.type) {
+        case "question_event_location":
+          setQuestionEventLocation(msg);
+          break;
         case "task_write_result": {
           if (msg.tid === -1 && msg.error !== undefined) {
             const editorId = correlationToEditorRef.current.get(
@@ -3734,7 +3782,11 @@ export function useTaskManager(
       urlProject: current.project,
     });
     if (target !== null)
-      navigate({ workspace: ws, project: proj, tid: String(tid) }, true);
+      navigate(
+        { workspace: ws, project: proj, tid: String(tid) },
+        true,
+        location.search,
+      );
   }, [
     activeTaskId,
     activeWorkspace,
@@ -4965,6 +5017,10 @@ export function useTaskManager(
     expandHistory,
     loadMoreHistory,
     loadAllHistory,
+    locateQuestionEvent,
+    questionEventLocation,
+    questionEventSearch: location.search,
+    consumeQuestionEvent,
     unsendMessage,
     backgroundToolCall,
     compactTask,

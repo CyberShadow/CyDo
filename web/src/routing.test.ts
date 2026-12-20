@@ -1,3 +1,4 @@
+import { parseQuestionEventQuery, withQuestionEvent } from "./routing";
 import { describe, expect, it } from "vitest";
 import {
   buildProjectHref,
@@ -243,5 +244,38 @@ describe("canonicalTaskRedirect", () => {
         urlProject: "a/b",
       }),
     ).toBe("/ws/a%3Ab/task/7");
+  });
+});
+
+describe("question event routes", () => {
+  it.each([
+    "question_sent",
+    "question_received",
+    "answer_sent",
+    "answer_received",
+  ] as const)("round-trips %s and preserves other parameters", (event) => {
+    const href = withQuestionEvent("/ws/project/task/7?panel=open", {
+      qid: 42,
+      event,
+    });
+    const url = new URL(href, "https://example.test");
+    expect(url.pathname).toBe("/ws/project/task/7");
+    expect(url.searchParams.get("panel")).toBe("open");
+    expect(parseQuestionEventQuery(url.search)).toEqual({ qid: 42, event });
+  });
+
+  it.each([
+    "",
+    "?qid=42",
+    "?event=answer_sent",
+    "?qid=0&event=answer_sent",
+    "?qid=-1&event=answer_sent",
+    "?qid=1.5&event=answer_sent",
+    "?qid=2147483648&event=answer_sent",
+    "?qid=42&event=unknown",
+    "?qid=42&qid=7&event=answer_sent",
+    "?qid=42&event=answer_sent&event=question_sent",
+  ])("rejects malformed search %j", (search) => {
+    expect(parseQuestionEventQuery(search)).toBeNull();
   });
 });

@@ -1198,6 +1198,24 @@ enum StopHookSummarySubtype { stop_hook_summary }
 
 enum CydoMetaSeverity { none, info, error }
 
+enum QuestionEvent : string
+{
+	@WireSemantics("The Ask or Request tool call in the asking task.")
+	question_sent = "question_sent",
+	@WireSemantics("The question message, reminder, or incoming carrier event in the answering task.")
+	question_received = "question_received",
+	@WireSemantics("The Answer tool call in the answering task.")
+	answer_sent = "answer_sent",
+	@WireSemantics("The answer message or incoming carrier event in the asking task.")
+	answer_received = "answer_received",
+}
+
+struct QuestionEventRef
+{
+	@JSONRequired int qid;
+	@JSONRequired QuestionEvent event;
+}
+
 @WireSemantics("A user row with a non-empty metadata list is a CyDo-framed delivery.")
 struct CydoMeta
 {
@@ -1211,6 +1229,8 @@ struct CydoMeta
 	@JSONOptional string text;
 	@WireSemantics("The task the message comes from: the asker of a question, the parent asking a follow-up, the answerer of an answer, or the sub-task waiting for an answer. Rendered immediately after label.")
 	@JSONOptional int tid;
+	@WireSemantics("The event in tid that this question, follow-up, reminder, or answer message comes from.")
+	@JSONOptional Nullable!QuestionEventRef source_event;
 }
 
 @WireSemantics("Introduces a content item.")
@@ -1546,6 +1566,8 @@ struct CydoItemEnrichedEvent
 	@JSONOptional ItemEnrichmentSpawnedChild spawned_child;
 	@WireSemantics(`Current wait snapshot for the task.`)
 	@JSONOptional Nullable!CarrierWait waiting;
+	@WireSemantics("The question an Ask or Request call created.")
+	@JSONOptional int qid;
 }
 
 /// Parse an ISO 8601 timestamp with whole seconds or one to nine fractional digits,
@@ -1723,6 +1745,7 @@ enum WsRequestType : string
 	mcp_toggle = "mcp_toggle",
 	create_task = "create_task",
 	request_history = "request_history",
+	locate_question_event = "locate_question_event",
 	@WireSemantics(`Ends this socket's live delivery for the task after its earlier
  request_history replies for that task. Frames already sent still arrive.
  It is ignored if the socket holds no active subscription. A later
@@ -1862,6 +1885,7 @@ struct WsMessage
 	@JSONOptional string dialog_id;
 	@JSONOptional Nullable!AgentDialogResult outcome;
 	@JSONOptional string value;
+	@JSONOptional @TSType("QuestionEventRef") JSONFragment event;
 }
 
 @JSONPartial struct DeniedCall
@@ -2424,6 +2448,31 @@ enum ErrorOperation : string
 	undo_preview = "undo_preview",
 	undo = "undo",
 	request_history = "request_history",
+	locate_question_event = "locate_question_event",
+}
+
+struct LocateQuestionEventRequest
+{
+	string type = "locate_question_event";
+	int tid;
+	QuestionEventRef event;
+	@WireSemantics("Nonempty. Echoed by the question_event_location reply.")
+	@JSONRequired string correlation_id;
+}
+
+struct QuestionEventLocationMessage
+{
+	string type = "question_event_location";
+	int tid;
+	QuestionEventRef event;
+	@WireSemantics("Origin of the first matching occurrence, using the history outline identity for a user row or the start sequence for a tool call. Null if absent from the current history. Valid only for the given epoch, generation and length.")
+	Nullable!int origin;
+	string epoch;
+	ulong generation;
+	@WireSemantics("The correlation_id of the request this reply answers.")
+	string correlation_id;
+	@WireSemantics("History length the origin was computed over. The task's rows before length reach a subscribed requesting socket before this reply, so a client checkpoint in the same epoch and generation with a greater length has applied rows that may have retired the located identity.")
+	int length;
 }
 
 struct ErrorMessage

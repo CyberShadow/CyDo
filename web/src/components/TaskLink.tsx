@@ -1,7 +1,8 @@
 import type { TaskState } from "../types";
 import { createContext, type ComponentChildren } from "preact";
 import { useContext } from "preact/hooks";
-import type { TaskHref } from "../routing";
+import type { TaskHref, TaskRouteFields } from "../routing";
+import type { QuestionEventRef } from "../generated/protocol";
 import type { TaskManager, TypeInfo } from "../useSessionManager";
 import {
   lineageLookup,
@@ -13,6 +14,11 @@ import { ensureIconStyles, taskIconName } from "./TaskTypeIcon";
 
 interface TaskRoutes {
   getTaskHref: TaskHref;
+  getTaskEventHref?: (
+    id: string,
+    task: TaskRouteFields | undefined,
+    event: QuestionEventRef,
+  ) => string;
   // Route catalog for pending task specs and links without a task row.
   taskTypes: TypeInfo[];
   taskTypesFor: TaskManager["taskTypesFor"];
@@ -132,6 +138,7 @@ export function TaskIdentity({
 
 export function TaskLink({
   tid,
+  event,
   layout,
   testId,
   markdownDestination,
@@ -139,19 +146,25 @@ export function TaskLink({
   taskType: typeOverride,
 }: {
   tid: number;
+  event?: QuestionEventRef;
   layout: "chip" | "row";
   testId: string;
   markdownDestination?: string;
   title?: string;
   taskType?: string;
 }) {
-  const { getTaskHref, taskTypes, taskTypesFor } = useTaskRoutes();
+  const { getTaskHref, getTaskEventHref, taskTypes, taskTypesFor } =
+    useTaskRoutes();
   const task = useTidProjection(tid, linkView);
   const title = titleOverride || task?.title || `Task #${tid}`;
   return (
     <a
       class={`task-link task-link-${layout}${task?.tint ?? ""}`}
-      href={getTaskHref(String(tid), task)}
+      href={
+        event && getTaskEventHref
+          ? getTaskEventHref(String(tid), task, event)
+          : getTaskHref(String(tid), task)
+      }
       data-markdown-destination={markdownDestination}
       data-testid={testId}
       title={title}

@@ -46,10 +46,15 @@ test(
           .locator(".cydo-task-spec:visible", { hasText: "hold for an answer" })
           .locator(".tool-input-field", { hasText: /^qid:\s*\d+$/ })
           .locator(".field-value");
-        await expect(qid).toHaveText(/^\s*\d+\s*$/);
+        let questionId: string | undefined;
+        await expect
+          .poll(async () => {
+            questionId = (await qid.textContent())?.trim();
+            return questionId;
+          })
+          .toMatch(/^\d+$/);
         await expect(assistantText(page, /^Done\.$/)).toBeVisible();
-        const answer = `call answer ${(await qid.innerText()).trim()} continue`;
-        return () => sendMessage(page, answer);
+        return () => sendMessage(page, `call answer ${questionId} continue`);
       },
     );
   },

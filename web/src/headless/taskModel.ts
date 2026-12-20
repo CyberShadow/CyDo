@@ -156,7 +156,9 @@ export class TaskModel {
     this.update(tid, detachTaskHistory);
   }
 
-  applyControl(msg: ControlMessage) {
+  applyControl(
+    msg: Exclude<ControlMessage, { type: "question_event_location" }>,
+  ) {
     const invalidatedTid = stashInvalidatedBy(msg);
     if (invalidatedTid !== undefined)
       this.stashedHistory.delete(invalidatedTid);

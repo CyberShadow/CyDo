@@ -265,7 +265,9 @@ const normalizationCases = [
   {
     name: "extracts follow-up body from params.item.text",
     fields: { params: { item: { text: followUpText } } },
-    appendedMeta: followUpMeta,
+    appendedMeta: [
+      { ...followUpMeta[0]!, source_event: { qid: 1, event: "question_sent" } },
+    ],
     expected: {
       text: followUpBody,
       label: `${followUpLabel} 5`,

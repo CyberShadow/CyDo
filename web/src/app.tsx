@@ -40,7 +40,12 @@ import {
   type DraftComposer,
   type TaskManager,
 } from "./useSessionManager";
-import { parseTaskId } from "./routing";
+import {
+  parseTaskId,
+  withQuestionEvent,
+  type TaskRouteFields,
+} from "./routing";
+import type { QuestionEventRef } from "./generated/protocol";
 import { NotificationEffects } from "./useNotifications";
 import { workspaceRouteSegments } from "./generated/protocol";
 import { useToast } from "./useToast";
@@ -364,6 +369,10 @@ function AppContent() {
     expandHistory,
     loadMoreHistory,
     loadAllHistory,
+    locateQuestionEvent,
+    questionEventLocation,
+    questionEventSearch,
+    consumeQuestionEvent,
     unsendMessage,
     recallOutboxItem,
     backgroundToolCall,
@@ -449,7 +458,16 @@ function AppContent() {
   }, [customCss]);
 
   const taskRoutes = useMemo(
-    () => ({ getTaskHref, taskTypes: typeInfo, taskTypesFor }),
+    () => ({
+      getTaskHref,
+      getTaskEventHref: (
+        id: string,
+        task: TaskRouteFields | undefined,
+        event: QuestionEventRef,
+      ) => withQuestionEvent(getTaskHref(id, task), event),
+      taskTypes: typeInfo,
+      taskTypesFor,
+    }),
     [getTaskHref, typeInfo, taskTypesFor],
   );
   const browserTaskId = getActiveTaskId();
@@ -1002,6 +1020,14 @@ function AppContent() {
                           onFork={fork}
                           onUndo={undoPreview}
                           onExpandHistory={expandHistory}
+                          locateQuestionEvent={locateQuestionEvent}
+                          questionEventLocation={
+                            isActive ? questionEventLocation : null
+                          }
+                          questionEventSearch={
+                            isActive ? questionEventSearch : undefined
+                          }
+                          consumeQuestionEvent={consumeQuestionEvent}
                           onLoadMoreHistory={loadMoreHistory}
                           onLoadAllHistory={loadAllHistory}
                           onUnsend={unsendMessage}

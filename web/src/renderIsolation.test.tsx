@@ -689,6 +689,18 @@ it("canonicalizes the active task URL when its published project changes", async
   expect(connection.requestHistory).toHaveBeenCalledTimes(1);
 });
 
+it("keeps the question event query on a canonical task redirect", async () => {
+  const { flushPublication } = await mountAppForRenderCounts(
+    `/task/${tid}?qid=42&event=question_received`,
+    <App />,
+  );
+  await flushPublication(() => {
+    publishProject([taskEntry(tid)]);
+  });
+  expect(location.pathname).toBe(`/source/project/task/${tid}`);
+  expect(location.search).toBe("?qid=42&event=question_received");
+});
+
 it("ignores adoption snapshot changes after the active persisted draft is owned", async () => {
   const draft = taskEntry(tid, {
     status: "pending",

@@ -1489,8 +1489,7 @@ public:
 					[TaskStatus.active, TaskStatus.alive], TaskStatus.waiting,
 					TaskNotificationChange.preserve);
 			host_.broadcastFocusHint(askerTid, targetTid);
-			if (announceTarget)
-				call.enrich(CydoItemEnrichedEvent(target_tid: targetTid));
+			call.enrich(CydoItemEnrichedEvent(target_tid: announceTarget ? targetTid : 0, qid: qid));
 			return awaitEvent(askerTid, call, qid: qid, cancellation: cancellation);
 		});
 	}
@@ -6832,7 +6831,7 @@ unittest
 		assert(!returned);
 		auto qid = f.persistence.loadQuestions()[0].qid;
 		assert(call.events.array == [
-			CydoItemEnrichedEvent(target_tid: 1),
+			CydoItemEnrichedEvent(target_tid: 1, qid: qid),
 			waitingEnrichment(CarrierWait(null, [WaitingQuestion(qid, 1)], 0)),
 		]);
 	}
@@ -6927,7 +6926,7 @@ unittest
 		drainNextTicks();
 		assert(f.singletonForTaskCalls == 1);
 		auto qid = f.persistence.loadQuestions()[0].qid;
-		auto target = CydoItemEnrichedEvent(target_tid: 2);
+		auto target = CydoItemEnrichedEvent(target_tid: 2, qid: qid);
 		auto waiting = waitingEnrichment(CarrierWait(null, [WaitingQuestion(qid, 2)], 0));
 		assert(requestCall.events.array == [target, waiting]);
 		assert(f.tasks[1].status == TaskStatus.waiting && requested.text.length == 0);
@@ -7102,7 +7101,7 @@ unittest
 		drainNextTicks();
 		auto qid = f.persistence.loadQuestions()[0].qid;
 		assert(call.events.array == [
-			CydoItemEnrichedEvent(target_tid: 2),
+			CydoItemEnrichedEvent(target_tid: 2, qid: qid),
 			waitingEnrichment(CarrierWait(null, [WaitingQuestion(qid, 2)], 0)),
 		]);
 	}
@@ -7749,6 +7748,7 @@ unittest
 		auto q = parseMailboxIncomingEvent!QuestionResult(grandparentResult);
 		assert(q.tid == 3 && q.qid > 0);
 		assert(call.events.array == [
+			CydoItemEnrichedEvent(qid: q.qid),
 			waitingEnrichment(CarrierWait(null, [WaitingQuestion(q.qid, 1)], 0)),
 		]);
 		auto answerCall = new RecordingEnricher;
@@ -14142,7 +14142,7 @@ unittest
 		drainNextTicks();
 
 		assert(results.length == 1 && parseMailboxIncomingEvent!QuestionResult(results[0]).qid == qid);
-		assert(call.events.length == 0);
+		assert(call.events.array == (scenario == Scenario.ask ? [CydoItemEnrichedEvent(qid: qid + 1)] : null));
 		auto payload = parseJSON(results[0].text);
 		assert(payload.object.length == 3 && payload["note"].str.length > 0);
 		if (scenario == Scenario.committing)
@@ -14363,12 +14363,13 @@ unittest
 	auto secondQid = parseMailboxIncomingEvent!QuestionResult(secondQuestion).qid;
 	auto remaining = WaitingQuestion(secondQid, 3);
 	auto both = waitingEnrichment(CarrierWait(null, [WaitingQuestion(firstQid, 2), remaining], 0));
-	assert(sibling.events.array == [both]);
+	auto qidEnrichment = CydoItemEnrichedEvent(qid: secondQid);
+	assert(sibling.events.array == [qidEnrichment, both]);
 
 	b.handleAnswer("2", new RecordingEnricher, firstQid, "first reply").ignoreResult();
 	drainNextTicks();
 	assert(firstResults.length == 1 && secondResults.length == 0);
-	assert(sibling.events.array == [both, waitingEnrichment(CarrierWait(null, [remaining], 0))]);
+	assert(sibling.events.array == [qidEnrichment, both, waitingEnrichment(CarrierWait(null, [remaining], 0))]);
 }
 
 @("A handoff updates the running child shown by the Task carrier")
@@ -14477,7 +14478,7 @@ unittest
 	auto question = parseMailboxIncomingEvent!QuestionResult(presented);
 	assert(question.message == "land this");
 	assert(call.events.array == [
-		CydoItemEnrichedEvent(target_tid: 2),
+		CydoItemEnrichedEvent(target_tid: 2, qid: question.qid),
 		waitingEnrichment(CarrierWait(null, [WaitingQuestion(question.qid, 2)], 0)),
 	]);
 	assert(f.singletonForTaskCalls == 1);

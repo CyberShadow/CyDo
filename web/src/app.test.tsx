@@ -323,6 +323,10 @@ vi.mock("./useSessionManager", async (importOriginal) => {
           ? (id: string) => "/task/" + id
           : vi.fn(),
         getByTid: state.getByTid,
+        locateQuestionEvent: vi.fn(() => false),
+        questionEventLocation: null,
+        questionEventSearch: "",
+        consumeQuestionEvent: vi.fn(),
         refreshWorkspaces: vi.fn(),
         scanState: "idle",
         recallOutboxItem: vi.fn(),

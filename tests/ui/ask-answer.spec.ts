@@ -213,7 +213,7 @@ test("Ask/Answer: same-workspace top-level peer Ask succeeds", async ({
   await expect(askTarget).toBeVisible();
   await expect(askTarget).toHaveAttribute(
     "href",
-    new RegExp(`/task/${targetTid}$`),
+    new RegExp(`/task/${targetTid}\\?qid=${qid}&event=question_received$`),
   );
   await expect(page.locator(".toast-item-error")).toHaveCount(0);
 });

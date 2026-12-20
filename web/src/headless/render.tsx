@@ -13,8 +13,10 @@ import {
   buildProjectHref,
   taskPath,
   type TaskHref,
+  withQuestionEvent,
   type TaskRouteFields,
 } from "../routing";
+import type { QuestionEventRef } from "../generated/protocol";
 import { existingTaskSettings } from "../existingTaskSettings";
 import {
   locatorView,
@@ -184,6 +186,11 @@ function taskMarkup(
           <TaskRoutesContext.Provider
             value={{
               getTaskHref,
+              getTaskEventHref: (
+                id: string,
+                _task: TaskRouteFields | undefined,
+                event: QuestionEventRef,
+              ) => withQuestionEvent(getTaskHref(id), event),
               taskTypes: [],
               taskTypesFor: () => [],
             }}

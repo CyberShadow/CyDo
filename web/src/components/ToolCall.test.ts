@@ -1,3 +1,4 @@
+import { withQuestionEvent } from "../routing";
 // @vitest-environment jsdom
 import {
   afterEach,
@@ -70,7 +71,7 @@ import bashEditDiff from "../testFixtures/claude-bash-edit-diff.json";
 import {
   TaskWaitingView,
   ToolCall,
-  callTargetTid,
+  callTarget,
   codexAgentStatesKind,
   decodeAgentsStates,
   formatCydoTaskResultItem,
@@ -7413,7 +7414,89 @@ describe("CreateTask", () => {
   });
 });
 
-describe("callTargetTid", () => {
+describe("CyDo result event links", () => {
+  const roots = ownedRoots();
+  const inputs = {
+    Task: { tasks: [{ description: "Research", task_type: "research" }] },
+    Ask: { tid: 7, message: "Ready?" },
+    Answer: { qid: 42, message: "Yes" },
+  };
+
+  it.each([
+    [
+      "Task",
+      {
+        incoming_event: {
+          status: "question",
+          tid: 7,
+          qid: 42,
+          message: "Ready?",
+        },
+      },
+      "/task/7?qid=42&event=question_sent",
+    ],
+    [
+      "Ask",
+      {
+        incoming_event: { status: "answered", tid: 7, qid: 42, message: "Yes" },
+      },
+      "/task/7?qid=42&event=answer_sent",
+    ],
+    [
+      "Answer",
+      { status: "delivered", tid: 7, qid: 42 },
+      "/task/7?qid=42&event=answer_received",
+    ],
+    [
+      "Ask",
+      { result: { status: "open", tid: 7, qid: 42 } },
+      "/task/7?qid=42&event=question_received",
+    ],
+    [
+      "Ask",
+      { result: { status: "ready", tid: 7, qid: 42 } },
+      "/task/7?qid=42&event=question_received",
+    ],
+    [
+      "Task",
+      { tasks: [{ status: "success", tid: 7, summary: "Done" }] },
+      "/task/7",
+    ],
+  ] as const)(
+    "renders a linked result for %s with %j",
+    (name, toolResult, href) => {
+      const root = roots.create();
+      roots.render(
+        withTaskLinks(
+          h(ToolCall, {
+            name,
+            toolServer: "cydo",
+            driver: "claude",
+            toolUseId: "tool-1",
+            input: inputs[name],
+            result: makeResult({ toolResult }),
+          }),
+          {
+            getTaskEventHref: (tid, _task, event) =>
+              withQuestionEvent(`/task/${tid}`, event),
+          },
+        ),
+        root,
+      );
+      expect(
+        root
+          .querySelector('[data-testid="cydo-task-spec-open"]')
+          ?.getAttribute("href"),
+      ).toBe(href);
+      if (name === "Answer")
+        expect(
+          root.querySelector('[data-testid="cydo-call-target-open"]'),
+        ).toBeNull();
+    },
+  );
+});
+
+describe("callTarget", () => {
   it.each([
     ["Ask", { tid: 5 }, undefined, 5],
     ["Ask", { tid: 5 }, { targetTid: 9 }, 5],
@@ -7421,21 +7504,36 @@ describe("callTargetTid", () => {
     ["Ask", {}, undefined, undefined],
     ["Ask", { tid: -1 }, { targetTid: 9 }, 9],
     ["Ask", { tid: -1 }, undefined, undefined],
-    ["Answer", { qid: 3 }, { targetTid: 9 }, 9],
+    [
+      "Answer",
+      { qid: 3 },
+      { targetTid: 9 },
+      9,
+      { qid: 3, event: "answer_received" },
+    ],
+    ["Answer", { qid: 3 }, undefined, undefined],
+    ["Ask", { tid: 5 }, { qid: 3 }, 5, { qid: 3, event: "question_received" }],
+    [
+      "Request",
+      { to: "integrator" },
+      { targetTid: 9, qid: 3 },
+      9,
+      { qid: 3, event: "question_received" },
+    ],
     ["Request", { to: "integrator" }, { targetTid: 9 }, 9],
     ["Task", { tid: 5 }, { targetTid: 9 }, undefined],
   ] as const)(
     "resolves %s with input %j and enrichment %j",
-    (name, input, enrichment, expected) => {
-      expect(callTargetTid(name, "claude", "cydo", input, enrichment)).toBe(
-        expected,
+    (name, input, enrichment, tid, event?) => {
+      expect(callTarget(name, "claude", "cydo", input, enrichment)).toEqual(
+        tid === undefined ? undefined : { tid, event },
       );
     },
   );
 
   it("ignores a tool from another server with the same name", () => {
     expect(
-      callTargetTid("Ask", "claude", "other", { tid: 5 }, { targetTid: 9 }),
+      callTarget("Ask", "claude", "other", { tid: 5 }, { targetTid: 9 }),
     ).toBeUndefined();
   });
 });
@@ -7483,6 +7581,7 @@ describe("CyDo carrier wait", () => {
     waiting: NonNullable<ItemEnrichment["waiting"]>,
     name: keyof typeof calls = "Task",
     result?: ToolResult,
+    eventRoutes = false,
   ) {
     const root = roots.create();
     const { input, enrichment } = calls[name];
@@ -7497,11 +7596,30 @@ describe("CyDo carrier wait", () => {
           enrichment: { ...enrichment, waiting },
           result,
         }),
+        {
+          getTaskEventHref: eventRoutes
+            ? (tid, _task, event) => withQuestionEvent(`/task/${tid}`, event)
+            : undefined,
+        },
       ),
       root,
     );
     return root.querySelector(selector);
   }
+
+  it("links a waiting question to its delivery and leaves the batch links plain", () => {
+    const waiting = renderWait(
+      { ...empty, batches, questions },
+      "Task",
+      undefined,
+      true,
+    )!;
+    expect(
+      Array.from(waiting.querySelectorAll(rowLink), (link) =>
+        link.getAttribute("href"),
+      ),
+    ).toEqual(["/task/3", "/task/4", "/task/7?qid=42&event=question_received"]);
+  });
 
   it("hides the wait when Task is waiting only on its own batch", () => {
     expect(renderWait({ ...empty, batches })).toBeNull();
@@ -7713,6 +7831,32 @@ describe("CyDo call target link", () => {
         /Asked|Delivered|Answered by|Question from|Open\x20task/,
       );
       expect(root.querySelector("[data-testid='tool-result']")).toBeNull();
+    },
+  );
+
+  it.each([true, false])(
+    "renders the Ask event href when supported=%s",
+    (eventRoutes) => {
+      const root = roots.create();
+      roots.render(
+        withTaskLinks(
+          h(ToolCall, {
+            ...props,
+            name: "Ask",
+            input: { tid: 7 },
+            enrichment: { qid: 42 },
+          }),
+          {
+            getTaskEventHref: eventRoutes
+              ? (tid, _task, event) => withQuestionEvent(`/task/${tid}`, event)
+              : undefined,
+          },
+        ),
+        root,
+      );
+      expect(root.querySelector(targetLink)?.getAttribute("href")).toBe(
+        eventRoutes ? "/task/7?qid=42&event=question_received" : "/task/7",
+      );
     },
   );
 

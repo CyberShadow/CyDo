@@ -16,6 +16,7 @@ import {
   extractResultText,
 } from "../../web/src/toolResultFields";
 import { supportsMcpCallCorrelation } from "../lib/agent";
+import { queryLiveBackendDb } from "../lib/history";
 import { harnessTest } from "../lib/harness";
 import { killTask } from "../lib/session-lifecycle";
 import {
@@ -473,7 +474,10 @@ harnessTest(
     if (supportsMcpCallCorrelation(agentType)) {
       await expect(
         ask.locator('[data-testid="cydo-call-target-open"]'),
-      ).toHaveAttribute("href", /\/task\/1$/);
+      ).toHaveAttribute(
+        "href",
+        new RegExp(`/task/1\\?qid=${qid}&event=question_received$`),
+      );
       await expect(ask.locator('[data-testid="tool-result"]')).toHaveCount(0);
       const waiting = await client.waitFor(
         `task ${child} cydo:Ask waiting snapshot`,
@@ -510,7 +514,10 @@ harnessTest(
         currentMessageList(view).locator(
           '[data-testid="cydo-call-target-open"]',
         ),
-      ).toHaveAttribute("href", /\/task\/2$/);
+      ).toHaveAttribute(
+        "href",
+        new RegExp(`/task/2\\?qid=${qid}&event=answer_received$`),
+      );
     } else {
       await expect(
         currentMessageList(view).locator(
@@ -961,6 +968,17 @@ harnessTest(
       await expect(
         view.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
       ).toBeVisible();
+      const qid = await client.waitFor("queued question is persisted", () =>
+        queryLiveBackendDb<{ qid: number }>(
+          join(backend.workDir, "data/cydo/cydo.db"),
+          `SELECT qid FROM questions WHERE asker_tid = ${parent} AND answerer_tid = ${child}`,
+        )[0]?.qid,
+      );
+      const located = await client.locateQuestionEvent(child, {
+        qid,
+        event: "question_received",
+      });
+      assert.equal(located.origin, null);
       const turnFinished = (frame: HarnessClient["frames"][number]) =>
         "event" in frame &&
         frame.tid === child &&
@@ -1004,7 +1022,7 @@ harnessTest(
         status: "answered",
       });
       assert.match(match.message ?? "", /^non-direct-answer/);
-      assert.equal(typeof match.qid, "number");
+      assert.equal(match.qid, qid);
     } finally {
       rmSync(releasePath, { force: true });
     }

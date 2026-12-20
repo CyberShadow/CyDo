@@ -321,7 +321,10 @@ test("Ask/Answer: child asks parent, parent answers", async ({
       .locator('[style*="display: contents"] .message-list')
       .getByTestId("cydo-call-target-open");
     await expect(pendingAskTarget).toBeVisible();
-    await expect(pendingAskTarget).toHaveAttribute("href", /\/task\/1$/);
+    await expect(pendingAskTarget).toHaveAttribute(
+      "href",
+      new RegExp(`/task/1\\?qid=${capturedQid}&event=question_received$`),
+    );
     const pendingAsk = page
       .locator('[style*="display: contents"] .message-list .tool-call')
       .filter({ has: page.getByTestId("cydo-call-target-open") });
@@ -399,7 +402,10 @@ test("Ask/Answer: child asks parent, parent answers", async ({
   // ACP toolCallId is not propagated to MCP, so agy has no child-task link.
   if (supportsMcpCallCorrelation(agentType)) {
     await expect(answerTarget).toBeVisible();
-    await expect(answerTarget).toHaveAttribute("href", /\/task\/2$/);
+    await expect(answerTarget).toHaveAttribute(
+      "href",
+      new RegExp(`/task/2\\?qid=${capturedQid}&event=answer_received$`),
+    );
   } else {
     await expect(answerTarget).toHaveCount(0);
   }

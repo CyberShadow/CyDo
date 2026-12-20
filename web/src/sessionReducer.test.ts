@@ -2968,6 +2968,35 @@ describe("cydo/item_enriched reducer", () => {
     );
   });
 
+  it("stores a question enrichment and rejects a second qid for the same call", () => {
+    const before = reduceMessage(
+      makeState(),
+      {
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: "ask",
+        name: "Ask",
+        tool_server: "cydo",
+        input: { tid: 7, message: "Ready?" },
+      },
+      0,
+      undefined,
+      { rowBase: 0 },
+    );
+    const question = {
+      type: "cydo/item_enriched",
+      item_id: "ask",
+      qid: 42,
+    } as const;
+    const after = reduceMessage(before, question, 1, undefined, { base: 0 });
+    expect(after.itemEnrichments.get(after.itemIdMap.get("ask")!)).toEqual({
+      qid: 42,
+    });
+    expect(() =>
+      reduceMessage(after, { ...question, qid: 43 }, 2, undefined, { base: 0 }),
+    ).toThrow(/duplicate question enrichment/i);
+  });
+
   it("attaches targets to two pending Answers in reverse start order", () => {
     let s = startAnswer(
       startAnswer(makeState(), "first", 0, 0),

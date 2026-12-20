@@ -486,6 +486,7 @@
         "harness-ui/heic-photo.spec.ts" = [ "data/colors.heic" ];
         "harness-ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
         "ui/ask-answer.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
+        "ui/question-event-links.spec.ts" = [ "harness-ui/ask-answer-helpers.ts" ];
         "harness-ui/export-html.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
         "ui/export-cdn-fixtures.spec.ts" = [ "ui/export-cdn-fixtures.ts" ];
         "ui/export-html.spec.ts" = [

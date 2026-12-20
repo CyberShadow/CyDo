@@ -55,6 +55,7 @@ import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBound
 import cydo.workflow.history.operations : HistoryBoundaryEvent,
 	UnjournaledHistoryRecovery, unjournaledHistoryRecovery;
 import cydo.workflow.history.outline : historyOutline;
+import cydo.workflow.history.question_events : locateQuestionEvent;
 import cydo.workflow.history.window : ReplayWindow, selectReplayWindow;
 
 package(cydo):
@@ -1792,6 +1793,40 @@ class HistoryEventPipeline
 		sendHistoryBundle(reply, td, len, Data(toJson(header).representation), replay, terminal, &window);
 	}
 
+	void handleLocateQuestionEvent(Client ws, int tid, string text)
+	{
+		import cydo.protocol : LocateQuestionEventRequest, QuestionEventLocationMessage;
+
+		LocateQuestionEventRequest request;
+		try
+		{
+			request = jsonParse!LocateQuestionEventRequest(text);
+		}
+		catch (Exception)
+		{
+			// The protocol parser reports decode errors as Exception.
+			request = LocateQuestionEventRequest.init;
+		}
+		if (tid <= 0 || request.tid != tid || request.event.qid <= 0 || !request.correlation_id.length)
+		{
+			host_.sendTo(ws, Data(toJson(ErrorMessage("error", "Invalid question event request",
+				tid, ErrorOperation.locate_question_event)).representation));
+			return;
+		}
+		auto td = host_.getTask(tid);
+		if (td is null || !td.history.isLoaded)
+		{
+			host_.sendTo(ws, Data(toJson(ErrorMessage("error", "Task history is unavailable",
+				tid, ErrorOperation.locate_question_event)).representation));
+			return;
+		}
+		auto origin = locateQuestionEvent(td.history, request.event,
+			(ref const UserEventInput event) => host_.replayMetaJson(event, tid));
+		host_.sendTo(ws, Data(toJson(QuestionEventLocationMessage(tid: tid, event: request.event,
+			origin: origin, epoch: epoch_, generation: td.history.deliveryGeneration,
+			correlation_id: request.correlation_id, length: cast(int) td.history.length)).representation));
+	}
+
 	private HistoryOutlineEntry[] replayOutline(TaskData* td, size_t windowStart)
 	{
 		return windowStart ? historyOutline(td.history, windowStart,
@@ -1850,7 +1885,8 @@ class HistoryEventPipeline
 			string[string] vars;
 			foreach (key, value; part.vars)
 				vars[key] = value;
-			ev.meta ~= CydoMeta(part.label, vars, part.bodyVar, part.bodyMarkdown, part.severity, part.text, part.tid);
+			ev.meta ~= CydoMeta(part.label, vars, part.bodyVar, part.bodyMarkdown, part.severity,
+				part.text, part.tid, part.source_event);
 		}
 		auto userEvent = toJson(ev);
 		auto envelope = UnconfirmedUserEventEnvelope(tid, JSONFragment(userEvent), nonce, browserNonce, nativeUuid, agentAcked);
@@ -3956,6 +3992,26 @@ unittest
 	assert(jsonParse!TaskHistoryEndMessage(ws.sent[4]).type == "task_history_end");
 }
 
+@("Question event lookup rejects missing and empty correlation IDs")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	auto ws = new TestClient;
+	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto f = new DriverHistoryPipelineFixture;
+	f.pipeline.host_.sendTo = (Client, Data data) { f.sent ~= cast(string) data.toGC(); };
+	foreach (correlation; ["", `,"correlation_id":""`])
+	{
+		f.pipeline.handleLocateQuestionEvent(ws, f.tid,
+			`{"type":"locate_question_event","tid":1,"event":{"qid":1,"event":"question_received"}` ~ correlation ~ "}");
+		auto error = jsonParse!ErrorMessage(f.sent[$ - 1]);
+		assert(error.tid == f.tid && error.operation == ErrorOperation.locate_question_event);
+		assert(error.message == "Invalid question event request");
+	}
+	assert(f.sent.length == 2);
+}
+
 @("A Copilot SDK read error reports driverRead through the served history pipeline")
 unittest
 {
@@ -5204,6 +5260,8 @@ unittest
 // A delta inside unconfirmed user content cannot absorb the next live delta.
 unittest
 {
+	import cydo.protocol : QuestionEvent, QuestionEventRef;
+
 	enum extras = `{"label":"provisional","event":{"type":"item/delta","item_id":"x","content":"nested"}}`;
 	enum delta = `{"type":"item/delta","item_id":"x","content":"live"}`;
 	auto f = new DriverHistoryPipelineFixture;
@@ -5212,7 +5270,9 @@ unittest
 
 	auto block = ContentBlock("text", "provisional");
 	block.extras = JSONFragment(extras);
-	f.pipeline.appendUnconfirmedUserMessage(f.tid, [block], null, [CydoMeta("Receipt label")], "nonce");
+	auto source = QuestionEventRef(7, QuestionEvent.question_sent);
+	f.pipeline.appendUnconfirmedUserMessage(f.tid, [block], null,
+		[CydoMeta("Receipt label", source_event: Nullable!QuestionEventRef(source))], "nonce");
 	auto unconfirmed = cast(string) f.task.history[0].toGC();
 	f.pipeline.appendAndBroadcastTaskEvent(f.tid, TranslatedEvent(delta, null));
 
@@ -5222,7 +5282,8 @@ unittest
 	auto user = jsonParse!UnconfirmedUserEventEnvelope(first);
 	assert(user.tid == f.tid && user.correlation_id == "nonce");
 	auto message = jsonParse!ItemStartedEvent(user.unconfirmedUserEvent.json);
-	assert(user.unconfirmedUserEvent.json.canFind(`"meta":[{"label":"Receipt label"}]`));
+	assert(message.meta.length == 1 && message.meta[0].label == "Receipt label"
+		&& message.meta[0].source_event.get == source);
 	assert(message.item_type == "user_message" && message.pending);
 	assert(message.content.length == 1 && message.content[0].text == block.text);
 	assert(message.content[0].extras.json == extras);

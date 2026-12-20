@@ -12,7 +12,7 @@ import std.typecons : Nullable, nullable;
 
 package(cydo):
 
-private Payload readPayload(Payload, string field = "event")(ref HistoryStore history, size_t seq)
+Payload readPayload(Payload, string field = "event")(ref HistoryStore history, size_t seq)
 {
 	@JSONPartial static struct Envelope
 	{
@@ -143,8 +143,8 @@ private OutlineUserBody selectUserOrigin(ref HistoryStore history, size_t origin
 	return history.memoizedOutlineUser(origin, replayUserMeta);
 }
 
-private OutlineUserBody selectVisibleUser(ref HistoryStore history, size_t origin,
-	scope string delegate(ref const UserEventInput) replayUserMeta)
+auto selectVisibleUser(alias hasMeta, Selector)(ref HistoryStore history, size_t origin,
+	scope Selector select)
 {
 	// An echo inherits the first non-null metadata in its reconciliation
 	// chain, even if the source itself no longer has a visible entry.
@@ -161,44 +161,16 @@ private OutlineUserBody selectVisibleUser(ref HistoryStore history, size_t origi
 	}
 	foreach_reverse (ancestor; ancestors)
 	{
-		auto body = selectUserOrigin(history, ancestor, replayUserMeta);
-		if (body.hasMeta)
+		auto body = select(ancestor);
+		if (hasMeta(body))
 			return body;
 	}
-	return selectUserOrigin(history, origin, replayUserMeta);
+	return select(origin);
 }
 
-// Keep the fold in parity with the browser's full-replay capture in
-// web/src/testing/outlineStreams.test.ts, checked by outline_test.d.
-// Window parity is exercised by tests/harness/conversation-outline-window.test.ts.
-HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStart,
-	scope string delegate(ref const UserEventInput) replayUserMeta)
+auto foldOutlineUsers(ref HistoryStore history, size_t windowStart)
 {
-	assert(windowStart <= history.length);
-	if (!windowStart) return null;
-
-	// Row scope and abandonment can arrive after a block's last text
-	// update. Resolve these exclusions before reading any block payload.
-	bool[int] sidechainRows, abandonedBlocks;
-	foreach (seq, facts; history.eventFacts)
-	{
-		if ((facts.kind == EventKind.turnStop || facts.kind == EventKind.turnDelta) &&
-			(facts.flags & EventFlag.sidechain))
-		{
-			const row = history.rowBaseAt(seq);
-			if (row >= 0)
-				sidechainRows[row] = true;
-		}
-		else if (facts.kind == EventKind.itemAbandoned)
-		{
-			const origin = history.primaryBaseAt(seq);
-			if (origin >= 0 && origin < windowStart)
-				abandonedBlocks[origin] = true;
-		}
-	}
-
 	User[int] users;
-	Block[int] blocks;
 	foreach (seq, facts; history.eventFacts)
 	{
 		if (facts.kind == EventKind.other || facts.kind == EventKind.itemOutputDelta ||
@@ -264,11 +236,75 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 				user.nativeOrigin = history.nativeUserOriginAt(seq).get;
 			break;
 
+		default: break;
+		}
+	}
+	return users;
+}
+
+struct HiddenBlockOrigins
+{
+	private bool[int] sidechainRows, abandonedBlocks;
+
+	bool hidesRow(int row)
+	{
+		return (row in sidechainRows) !is null;
+	}
+
+	bool hides(int origin, int row, ubyte flags)
+	{
+		return hidesRow(row) || (origin in abandonedBlocks) !is null ||
+			(flags & (EventFlag.sidechain | EventFlag.nested)) != 0;
+	}
+}
+
+HiddenBlockOrigins hiddenBlockOrigins(ref HistoryStore history)
+{
+	// Row scope and abandonment can arrive after a block's last text
+	// update. Resolve these exclusions before reading any block payload.
+	HiddenBlockOrigins hidden;
+	foreach (seq, facts; history.eventFacts)
+	{
+		if ((facts.kind == EventKind.turnStop || facts.kind == EventKind.turnDelta) &&
+			(facts.flags & EventFlag.sidechain))
+		{
+			const row = history.rowBaseAt(seq);
+			if (row >= 0)
+				hidden.sidechainRows[row] = true;
+		}
+		else if (facts.kind == EventKind.itemAbandoned)
+		{
+			const origin = history.primaryBaseAt(seq);
+			if (origin >= 0)
+				hidden.abandonedBlocks[origin] = true;
+		}
+	}
+	return hidden;
+}
+
+// Keep the fold in parity with the browser's full-replay capture in
+// web/src/testing/outlineStreams.test.ts, checked by outline_test.d.
+// Window parity is exercised by tests/harness/conversation-outline-window.test.ts.
+HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStart,
+	scope string delegate(ref const UserEventInput) replayUserMeta)
+{
+	assert(windowStart <= history.length);
+	if (!windowStart) return null;
+
+	auto hidden = hiddenBlockOrigins(history);
+	auto users = foldOutlineUsers(history, windowStart);
+	Block[int] blocks;
+	foreach (seq, facts; history.eventFacts)
+	{
+		const origin = cast(int) seq;
+		const base = history.baseAt(seq);
+		switch (facts.kind)
+		{
 		case EventKind.textStart:
 		case EventKind.toolStart:
-			if (base.row in sidechainRows) break;
 			if (base.primary >= 0)
 			{
+				if (hidden.hidesRow(base.row)) break;
 				if (auto block = base.primary in blocks)
 					if (block.ask && (facts.flags & EventFlag.hasInput))
 						block.replaceQuestions(base.ask);
@@ -276,8 +312,7 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 			}
 			// Block entries use the start sequence, independently of
 			// where their containing row began.
-			if (seq >= windowStart || origin in abandonedBlocks ||
-				(facts.flags & (EventFlag.sidechain | EventFlag.nested))) break;
+			if (seq >= windowStart || hidden.hides(origin, base.row, facts.flags)) break;
 			if (facts.kind == EventKind.textStart)
 			{
 				Block block = Block(row: base.row);
@@ -329,10 +364,7 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 				block.denied = true;
 			break;
 
-		case EventKind.assistantStart:
-			break;
-
-		default: assert(0);
+		default: break;
 		}
 	}
 
@@ -340,7 +372,8 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 	foreach (origin, user; users)
 	{
 		if (user.pending || user.hidden) continue;
-		auto body = selectVisibleUser(history, origin, replayUserMeta);
+		auto body = selectVisibleUser!(body => body.hasMeta)(history, origin,
+			(size_t seq) => selectUserOrigin(history, seq, replayUserMeta));
 		entries ~= OrderedEntry(user.order, HistoryOutlineEntry(origin, HistoryOutlineKind.user,
 			body.text, body.label, body.labelIsPreview, user.steering, user.synthetic,
 			native_origin: user.nativeOrigin));

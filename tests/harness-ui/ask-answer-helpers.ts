@@ -261,9 +261,14 @@ export async function extractLatestQuestionQid(page: Page): Promise<number> {
     .locator(".system-user-message")
     .filter({ hasText: /Question from task.*qid=\d+/ })
     .last();
-  await expect(latestQuestion).toHaveText(/qid=\d+/);
-  const text = await latestQuestion.textContent();
-  return Number.parseInt(text!.match(/qid=(\d+)/)![1]!, 10);
+  let qid: string | undefined;
+  await expect
+    .poll(async () => {
+      qid = (await latestQuestion.textContent())?.match(/qid=(\d+)/)?.[1];
+      return qid;
+    })
+    .toMatch(/^\d+$/);
+  return Number(qid);
 }
 
 export async function activeTid(page: Page): Promise<number> {

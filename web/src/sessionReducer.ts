@@ -2806,12 +2806,13 @@ function reduceItemEnriched(
   base: number | null,
   seq?: number,
 ): SessionState {
-  const { item_id, target_tid, spawned_child, waiting } = event;
+  const { item_id, target_tid, spawned_child, waiting, qid } = event;
   const target = resolveItemBase(s, item_id, base, "tool");
   if (target === undefined) return s;
   const { blockKey } = target;
   if (
     target_tid === undefined &&
+    qid === undefined &&
     spawned_child === undefined &&
     waiting == null
   ) {
@@ -2820,6 +2821,9 @@ function reduceItemEnriched(
   const existing = s.itemEnrichments.get(blockKey);
   if (target_tid !== undefined && existing?.targetTid !== undefined) {
     throw new Error(`Duplicate target task enrichment for item ${item_id}`);
+  }
+  if (qid !== undefined && existing?.qid !== undefined) {
+    throw new Error(`Duplicate question enrichment for item ${item_id}`);
   }
   if (
     spawned_child !== undefined &&
@@ -2836,6 +2840,7 @@ function reduceItemEnriched(
     : b.adopt<ItemEnrichment>({});
   t.itemEnrichments.set(blockKey, enrichment);
   if (target_tid !== undefined) enrichment.targetTid = target_tid;
+  if (qid !== undefined) enrichment.qid = qid;
   if (spawned_child !== undefined) {
     const spawnedTids = enrichment.spawnedTids
       ? b.map(enrichment.spawnedTids)

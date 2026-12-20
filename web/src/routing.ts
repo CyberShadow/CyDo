@@ -11,7 +11,39 @@ export type TaskHref = (
 
 // URL construction/decoding for the `/<workspace>/<project>/...` route family.
 
-import { workspaceRouteSegments } from "./generated/protocol";
+import {
+  workspaceRouteSegments,
+  type QuestionEventRef,
+} from "./generated/protocol";
+
+export function parseQuestionEventQuery(
+  search: string,
+): QuestionEventRef | null {
+  const params = new URLSearchParams(search);
+  const [id, ...extraIds] = params.getAll("qid");
+  const [event, ...extraEvents] = params.getAll("event");
+  if (!id || !/^[1-9]\d*$/.test(id) || extraIds.length || extraEvents.length)
+    return null;
+  const qid = Number(id);
+  if (qid > 2_147_483_647) return null;
+  switch (event) {
+    case "question_sent":
+    case "question_received":
+    case "answer_sent":
+    case "answer_received":
+      return { qid, event };
+    default:
+      return null;
+  }
+}
+
+export function withQuestionEvent(href: string, ref: QuestionEventRef): string {
+  const [path, query] = href.split("?");
+  const params = new URLSearchParams(query);
+  params.set("qid", String(ref.qid));
+  params.set("event", ref.event);
+  return `${path}?${params}`;
+}
 
 const { syntheticWorkspace, task, archive, importSessions } =
   workspaceRouteSegments;

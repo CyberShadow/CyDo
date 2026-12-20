@@ -2966,7 +2966,7 @@ unittest
 		"mcp_toggle": A.mcp_toggle,
 	];
 	// Compact shares the live history operation between its projection and handler.
-	string[] globals = ["create_task", "request_history", "unsubscribe_history", "recall_outbox_item", "compact_task", "pause", "unpause",
+	string[] globals = ["create_task", "request_history", "locate_question_event", "unsubscribe_history", "recall_outbox_item", "compact_task", "pause", "unpause",
 		"request_task_settings", "request_task_prompts", "refresh_workspaces", "request_task_types"];
 	// Kill uses the same dedicated predicate as the published Kill capability.
 	string[] separatelyAdmitted = ["kill"];

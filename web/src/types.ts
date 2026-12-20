@@ -402,6 +402,7 @@ export function itemBlockKey(messageId: string, itemId: string): string {
 export interface ItemEnrichment {
   waiting?: CarrierWait;
   targetTid?: number;
+  qid?: number;
   spawnedTids?: ReadonlyMap<number, number>;
 }
 

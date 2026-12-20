@@ -157,7 +157,7 @@ harnessTest(
     await expect(waiting).toHaveCount(0);
     await expect(
       currentMessageList(view).locator('[data-testid="cydo-call-target-open"]'),
-    ).toHaveAttribute("href", new RegExp(`/task/${target}$`));
+    ).toHaveAttribute("href", new RegExp(`/task/${target}\\?qid=${qid}&event=question_received$`));
   },
 );
 

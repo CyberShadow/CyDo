@@ -578,7 +578,12 @@ function SystemMessagePart({
   const severityClass = meta.severity === "error" ? " severity-error" : "";
 
   const taskLink = meta.tid !== undefined && (
-    <TaskLink tid={meta.tid} layout="chip" testId="system-message-task-link" />
+    <TaskLink
+      tid={meta.tid}
+      event={meta.source_event ?? undefined}
+      layout="chip"
+      testId="system-message-task-link"
+    />
   );
   const toggleFull = (event: TargetedMouseEvent<HTMLDivElement>) => {
     if (event.target instanceof Element && event.target.closest(".task-link"))

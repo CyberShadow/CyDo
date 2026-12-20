@@ -11,7 +11,7 @@ import {
   PROTOCOL_FINGERPRINT,
   type ItemStartedEvent,
 } from "../generated/protocol";
-import type { ControlMessage, TaskListEntry } from "../protocol";
+import type { TaskListEntry } from "../protocol";
 import type { TaskState } from "../types";
 import { TaskModel } from "./taskModel";
 import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
@@ -385,7 +385,10 @@ it("loads a task list and merges a later snapshot into the same task", () => {
   });
 });
 
-it.each<{ frame: ControlMessage; expected: Partial<TaskState> }>([
+it.each<{
+  frame: Parameters<TaskModel["applyControl"]>[0];
+  expected: Partial<TaskState>;
+}>([
   {
     frame: { type: "title_update", tid: 1, title: "Renamed" },
     expected: { title: "Renamed" },

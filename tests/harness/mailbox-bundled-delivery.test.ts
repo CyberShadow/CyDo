@@ -116,7 +116,7 @@ async function expectMultipart(
   for (const [index, asker] of (askerTids ?? []).entries())
     await expect(parts.nth(index).locator(taskChip)).toHaveAttribute(
       "href",
-      `/task/${asker}`
+      new RegExp(`/task/${asker}\\?qid=\\d+&event=question_sent$`)
     );
 }
 
@@ -257,11 +257,11 @@ harnessTest(
           ).toBeVisible();
           await expect(firstRow.locator(taskChip)).toHaveAttribute(
             "href",
-            `/task/${firstAsker}`
+            new RegExp(`/task/${firstAsker}\\?qid=\\d+&event=question_sent$`)
           );
           await expect(secondRow.locator(taskChip)).toHaveAttribute(
             "href",
-            `/task/${secondAsker}`
+            new RegExp(`/task/${secondAsker}\\?qid=\\d+&event=question_sent$`)
           );
           return;
         }

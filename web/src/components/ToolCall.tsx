@@ -50,6 +50,7 @@ import type {
   CollabAgentInput,
   CommandInput,
   ConditionWaitView,
+  QuestionEventRef,
   SubAgentActivityInput,
   TaskResourceKind,
   TaskStatusFile,
@@ -3714,20 +3715,64 @@ export function resultTaskCaption(
   }
 }
 
-export function callTargetTid(
+export function resultQuestionEvent(
+  status: unknown,
+  qid: unknown,
+): QuestionEventRef | undefined {
+  if (typeof qid !== "number") return undefined;
+  switch (status) {
+    case "answered":
+      return { qid, event: "answer_sent" };
+    case "question":
+      return { qid, event: "question_sent" };
+    case "delivered":
+      return { qid, event: "answer_received" };
+    case "open":
+    case "ready":
+      return { qid, event: "question_received" };
+    default:
+      return undefined;
+  }
+}
+
+export function callTarget(
   name: string,
   driver: string | undefined,
   toolServer: string | undefined,
   input: Record<string, unknown> | undefined,
   enrichment?: ItemEnrichment,
-): number | undefined {
+): { tid: number; event?: QuestionEventRef } | undefined {
   switch (qualifiedToolKey(name, toolServer, driver)) {
     case "cydo:Ask":
-      if (typeof input?.tid === "number" && input.tid !== -1) return input.tid;
-      return enrichment?.targetTid;
-    case "cydo:Answer":
-    case "cydo:Request":
-      return enrichment?.targetTid;
+    case "cydo:Request": {
+      const tid =
+        name === "Ask" && typeof input?.tid === "number" && input.tid !== -1
+          ? input.tid
+          : enrichment?.targetTid;
+      const qid = enrichment?.qid;
+      return tid === undefined
+        ? undefined
+        : {
+            tid,
+            event:
+              qid === undefined
+                ? undefined
+                : { qid, event: "question_received" },
+          };
+    }
+    case "cydo:Answer": {
+      const tid = enrichment?.targetTid;
+      const qid = input?.qid;
+      return tid === undefined
+        ? undefined
+        : {
+            tid,
+            event:
+              typeof qid === "number"
+                ? { qid, event: "answer_received" }
+                : undefined,
+          };
+    }
     default:
       return undefined;
   }
@@ -3843,6 +3888,7 @@ export function CarrierWaitSection({
               <TaskLink
                 layout="row"
                 tid={target_tid}
+                event={{ qid, event: "question_received" }}
                 testId="cydo-waiting-task-link"
               />
             </TaskLinkCaption>
@@ -4550,6 +4596,7 @@ export function toolResultView(
               <TaskLink
                 layout="row"
                 tid={tidVal}
+                event={resultQuestionEvent(fields.status, fields.qid)}
                 testId="cydo-task-spec-open"
               />
             ) : null;
@@ -5101,13 +5148,7 @@ export const ToolCall = memo(
     const localFileAccess = useLocalFileAccess();
     const nativeTask = taskRun?.foreground ? undefined : taskRun;
     const qKey = qualifiedToolKey(name, toolServer, driver);
-    const targetTid = callTargetTid(
-      name,
-      driver,
-      toolServer,
-      input,
-      enrichment,
-    );
+    const target = callTarget(name, driver, toolServer, input, enrichment);
     const subagentLinkTestId =
       qKey === "agy/invoke_subagent"
         ? "agy-subagent-open"
@@ -5284,10 +5325,11 @@ export const ToolCall = memo(
               kind="opencode_session"
             />
           )}
-          {targetTid !== undefined && (
+          {target !== undefined && (
             <TaskLink
               layout="chip"
-              tid={targetTid}
+              tid={target.tid}
+              event={target.event}
               testId="cydo-call-target-open"
             />
           )}

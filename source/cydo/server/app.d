@@ -1476,7 +1476,6 @@ class App
 	{
 		return task.resource.isVirtual ? tasks[ownerTid(task, &lookupTask)].paused : task.paused;
 	}
-
 	package(cydo.server) void handleWsMessage(Client ws, string text)
 	{
 		WsMessage json;
@@ -1495,7 +1494,6 @@ class App
 		catch (Exception e)
 		{
 			import std.json : JSONType, JSONValue, parseJSON;
-
 			JSONValue wire;
 			try
 				wire = parseJSON(text);
@@ -1508,6 +1506,8 @@ class App
 			auto tid = "tid" in fields;
 			const hasTid = tid !is null && tid.type == JSONType.integer
 				&& tid.integer >= int.min && tid.integer <= int.max;
+			if (type !is null && type.type == JSONType.string && type.str == WsRequestType.locate_question_event)
+				return historyPipeline.handleLocateQuestionEvent(ws, -1, text);
 			if (type !is null && type.type == JSONType.string && type.str == WsRequestType.request_history && hasTid)
 			{
 				historyPipeline.rejectHistoryRequest(ws, cast(int) tid.integer, "Invalid history request");
@@ -1526,7 +1526,6 @@ class App
 				json.dry_run ? "Invalid undo preview request" : "Invalid undo request");
 			return;
 		}
-
 		const correlatedWrite = requiresCorrelation(json.type);
 		if (correlatedWrite && json.correlation_id.length == 0)
 		{
@@ -1539,7 +1538,7 @@ class App
 			|| (json.type == WsRequestType.kill && !json.scope_.isNull && json.scope_.get == KillScope.task)))
 			outbox.stopRequested(json.tid);
 		const paused = task !is null && effectivelyPaused(*task);
-		if (paused && json.type != WsRequestType.seal_draft
+		if (paused && json.type != WsRequestType.seal_draft && json.type != WsRequestType.locate_question_event
 			&& !(json.type == WsRequestType.close_stdin && (task.hasPendingWait || task.status == TaskStatus.sleeping))
 			&& rejectPausedTaskRequest(ws, json, commandAction(json.type),
 				(socket, request, reason) => clientHub.finishTaskWrite(socket, request, reason),
@@ -1559,7 +1558,7 @@ class App
 					json.tid, decision, json.type);
 			}
 		}
-		else if (task !is null && json.type != WsRequestType.request_history
+		else if (task !is null && json.type != WsRequestType.request_history && json.type != WsRequestType.locate_question_event
 			&& json.type != WsRequestType.recall_outbox_item && json.type != WsRequestType.unsubscribe_history)
 		{
 			auto action = commandAction(json.type);
@@ -1614,6 +1613,7 @@ class App
 				break;
 			case WsRequestType.create_task:       taskCreation.createTask(ws, json); break;
 			case WsRequestType.request_history:   handleRequestHistory(ws, historyRequest); break;
+			case WsRequestType.locate_question_event: historyPipeline.handleLocateQuestionEvent(ws, json.tid, text); break;
 			case WsRequestType.unsubscribe_history: historyPipeline.unsubscribe(ws, json.tid, &clientHub.unsubscribe); break;
 			case WsRequestType.resume:            sessionSteering.resumeTask(ws, json); break;
 			case WsRequestType.interrupt:         handleInterruptMsg(ws, json); break;

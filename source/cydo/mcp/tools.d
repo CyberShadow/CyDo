@@ -20,6 +20,23 @@ private enum string mailboxDescription =
 	~ "When you go idle, queued events arrive as system messages. "
 	~ "Ending your turn with your sub-tasks or questions outstanding does not end your task; it waits for them.";
 
+// These public MCP tools can return a carrier from WorkflowToolsBackend.awaitEvent.
+package(cydo) enum CarrierTool : string
+{
+	task = "Task",
+	ask = "Ask",
+	answer = "Answer",
+	request = "Request",
+}
+
+package(cydo) bool isCarrierTool(string name)
+{
+	import std.traits : EnumMembers;
+	static foreach (tool; EnumMembers!CarrierTool)
+		if (name == tool) return true;
+	return false;
+}
+
 enum string taskToolDescription =
 	"Create sub-tasks that run autonomously and return their output.\n\n"
 	~ "Use this when work can stand alone in its own session. Detailed task-type guidance "
@@ -163,7 +180,7 @@ interface CydoTools
 	+/
 
 	@Description(taskToolDescription ~ "\n\nAvailable task types:\n\n{{creatable_task_types}}")
-	@McpName("Task")
+	@McpName(CarrierTool.task)
 	McpResult createTasks(
 		@Description("Task specifications to create")
 		TaskSpec[] tasks
@@ -213,7 +230,7 @@ interface CydoTools
 	);
 
 	@Description(askToolDescription)
-	@McpName("Ask")
+	@McpName(CarrierTool.ask)
 	McpResult ask(
 	    @Description("The question to ask")
 	    string message,
@@ -223,7 +240,7 @@ interface CydoTools
 	);
 
 	@Description(answerToolDescription)
-	@McpName("Answer")
+	@McpName(CarrierTool.answer)
 	McpResult answer(
 	    @Description("The ID of the question received in a tool result or system message")
 	    int qid,
@@ -232,7 +249,7 @@ interface CydoTools
 	);
 
 	@Description(requestToolDescription ~ "{{singletons}}")
-	@McpName("Request")
+	@McpName(CarrierTool.request)
 	McpResult request(
 	    @Description("Name of the singleton to ask") string to,
 	    @Description("The request to send") string message

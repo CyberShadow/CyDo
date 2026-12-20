@@ -47,12 +47,12 @@ harnessTest(
     );
     const question = waiting.locator('[data-testid="cydo-waiting-question"]');
     await expect(question).toContainText("Question ");
-    await expect(question.locator(waitTaskLink)).toHaveAttribute(
-      "href",
-      `/task/${parent}`,
-    );
     const qid = (await question.textContent())?.match(/Question (\d+)/)?.[1];
     assert.ok(qid);
+    await expect(question.locator(waitTaskLink)).toHaveAttribute(
+      "href",
+      `/task/${parent}?qid=${qid}&event=question_received`,
+    );
 
     // The restored question and its reply anchor the parent's recovery turn.
     await waitForTurnAfterSystemMessage(client, parent, "Question from task");
