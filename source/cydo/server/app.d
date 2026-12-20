@@ -1131,13 +1131,19 @@ class App
 			recoverLastActive();
 		}, () => resumeInFlightTasks(noResumeTasks));
 
-		transport.startHttpServer(serverEnv.tlsCert, serverEnv.tlsKey);
+		transport.startHttpServer(serverEnv.tlsIdentity, serverEnv.tlsKeyOrPassword);
 		auto listenSocket = serverEnv.listenSocket;
 		auto listenAddress = serverEnv.listenAddressOrDefault;
 		auto boundPort = transport.listen(listenSocket, listenAddress,
 			listenSocket !is null ? 0 : serverEnv.listenPortOrDefault);
 		controlServer = new ControlServer(auth, listenSocket !is null ? null : listenAddress, boundPort,
 			transport.tls, controlDirectory(runtimeBase), shutdown);
+	}
+
+	void releaseTlsContext()
+	{
+		if (transport !is null)
+			transport.releaseTlsContext();
 	}
 
 	/// Graceful shutdown: stop all agent sessions and close servers.
@@ -1162,20 +1168,8 @@ class App
 					ca.shutdownAllServers(EndMode.terminate);
 		}
 		clientHub.disconnectAll();
-		auto server = transport is null ? null : transport.server;
-		if (server)
-		{
-			transport.stopAuthSweep();
-			server.close();
-			// server.close() only disconnects idle connections; force-close in-flight requests so the loop can drain.
-			{
-				import std.array : array;
-				import ae.net.asockets : disconnectable;
-				foreach (c; server.connections.iterator.array)
-					if (c.conn.state.disconnectable)
-						c.conn.disconnect("shutting down");
-			}
-		}
+		if (transport !is null)
+			transport.stopHttpServer();
 		if (configWatcher !is null)
 			configWatcher.stop();
 

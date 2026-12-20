@@ -5,7 +5,7 @@ import std.algorithm : all, canFind, splitter;
 import std.ascii : isAlphaNum, isASCII, isDigit, isHexDigit;
 import std.conv : to;
 import std.path : baseName;
-import std.string : lastIndexOf, representation;
+import std.string : indexOf, lastIndexOf, representation;
 import std.typecons : Nullable;
 import std.uni : toLower;
 import std.utf : validate, UTFException;
@@ -44,19 +44,58 @@ bool parseContentHost(string host)
 	return !last.all!isDigit && !hexNumber;
 }
 
+private bool validEmbeddedIpv4(const(ubyte)[] address)
+{
+	uint octets;
+	foreach (octet; address.splitter(cast(ubyte) '.'))
+	{
+		if (!octet.length || octet.length > 3 || !octet.all!isDigit
+			|| (octet.length > 1 && octet[0] == '0'))
+			return false;
+		uint value;
+		foreach (digit; octet)
+			value = value * 10 + digit - '0';
+		if (value > 255)
+			return false;
+		++octets;
+	}
+	return octets == 4;
+}
+
+private int ipv6GroupCount(string part, bool allowIpv4)
+{
+	if (!part.length)
+		return 0;
+	int groups;
+	foreach (group; part.representation.splitter(cast(ubyte) ':'))
+	{
+		if (group.length && group.length <= 4 && group.all!isHexDigit)
+			++groups;
+		else if (allowIpv4 && group.ptr + group.length == part.representation.ptr + part.length
+			&& validEmbeddedIpv4(group))
+			groups += 2;
+		else
+			return -1;
+	}
+	return groups;
+}
+
+private bool validIpv6Literal(string literal)
+{
+	auto compression = literal.indexOf("::");
+	if (compression < 0)
+		return ipv6GroupCount(literal, true) == 8;
+	auto left = ipv6GroupCount(literal[0 .. compression], false);
+	auto right = ipv6GroupCount(literal[compression + 2 .. $], true);
+	return left >= 0 && right >= 0 && left + right < 8;
+}
+
 bool validPreviewHost(string host)
 {
-	import core.sys.posix.arpa.inet : inet_pton;
-	import core.sys.posix.sys.socket : AF_INET6;
-	import std.string : toStringz;
-
 	if (host.length && host[0] == '[' && host[$ - 1] == ']')
 	{
 		auto literal = host[1 .. $ - 1];
-		if (!literal.representation.all!(c => c != 0 && isASCII(c)))
-			return false;
-		ubyte[16] address;
-		return inet_pton(AF_INET6, literal.toStringz, address.ptr) == 1;
+		return literal.representation.all!isASCII && validIpv6Literal(literal);
 	}
 	return validDnsLabels(host);
 }
@@ -405,4 +444,26 @@ unittest
 	assert(!parseContentHost("content.\xFFexample"));
 	assert(!validPreviewHost("content.\xFFexample"));
 	assert(!validPreviewHost("[::1\0junk]"));
+}
+
+unittest
+{
+	// Preserve Linux's former inet_pton classification for bracketed literals
+	// and its DNS-label classification for other hosts.
+	foreach (host; [
+		"[::]", "[::1]", "[2001:DB8::a]", "[1:2:3:4:5:6:7:8]",
+		"[::ffff:1.2.3.4]", "[1:2:3:4:5:6:0.255.0.255]",
+		"127.0.0.1", "999.1.2.3", "localhost", "preview-host.example",
+	])
+		assert(validPreviewHost(host), host);
+
+	foreach (host; [
+		"::1", "::ffff:1.2.3.4", "[fe80::1%eth0]", "[fe80::1%25eth0]", "[fe80::1%3]",
+		"[]", "[::1", "[::1]:80", "[127.0.0.1]", "[1:2:3:4:5:6:7]",
+		"[1:2:3:4:5:6:7:8:9]", "[1:2:3:4:5:6:7::8]", "[1::2::3]", "[:::1]",
+		"[::10000]", "[::g]", "[::ffff:1.2.3]", "[::ffff:1.2.3.256]",
+		"[::ffff:1.2.3.04]", "[1.2.3.4::]", "", "preview..example", "preview.example.",
+		"Preview.example", "-preview.example",
+	])
+		assert(!validPreviewHost(host), host);
 }

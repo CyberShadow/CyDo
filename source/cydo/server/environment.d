@@ -24,12 +24,17 @@ struct ServerEnvironment
 {
 	string tlsCert;
 	string tlsKey;
+	string tlsPfx;
+	string tlsPfxPassword;
 	string authMode;
 	bool legacyAuthVariablesSet;
 	string listenSocket;
 	string listenAddress;
 	string listenPort;
 	string contentHost;
+
+	@property string tlsIdentity() const => currentPlatform == Platform.windows ? tlsPfx : tlsCert;
+	@property string tlsKeyOrPassword() const => currentPlatform == Platform.windows ? tlsPfxPassword : tlsKey;
 
 	/// Authentication is on unless CYDO_AUTH=disabled.
 	@property bool authEnabled() const => authMode is null;
@@ -56,6 +61,20 @@ struct ServerEnvironment
 			if (!authEnabled)
 				return "CYDO_CONTENT_HOST cannot be set with CYDO_AUTH=disabled.";
 		}
+
+		if (platform == Platform.windows)
+		{
+			if (tlsCert !is null || tlsKey !is null)
+				return "CYDO_TLS_CERT and CYDO_TLS_KEY are unsupported on Windows. "
+					~ "Use CYDO_TLS_PFX and optionally CYDO_TLS_PFX_PASSWORD.";
+			if (tlsPfxPassword !is null && !tlsPfx.length)
+				return "CYDO_TLS_PFX_PASSWORD requires a PFX path in CYDO_TLS_PFX.";
+			if (tlsPfx !is null && !tlsPfx.length)
+				return "CYDO_TLS_PFX must name a PFX file.";
+		}
+		else if (tlsPfx !is null || tlsPfxPassword !is null)
+			return "CYDO_TLS_PFX and CYDO_TLS_PFX_PASSWORD are unsupported on Linux. "
+				~ "Use CYDO_TLS_CERT and CYDO_TLS_KEY.";
 
 		if (listenSocket !is null)
 			if (auto reason = unsupportedFeatureReason(Feature.publicUnixListener, "CYDO_LISTEN_SOCKET", platform))
@@ -86,6 +105,8 @@ ServerEnvironment consumeServerEnvironment()
 	return ServerEnvironment(
 		tlsCert: take("CYDO_TLS_CERT"),
 		tlsKey: take("CYDO_TLS_KEY"),
+		tlsPfx: take("CYDO_TLS_PFX"),
+		tlsPfxPassword: take("CYDO_TLS_PFX_PASSWORD"),
 		authMode: take("CYDO_AUTH"),
 		legacyAuthVariablesSet: legacyUser !is null || legacyPassword !is null,
 		listenSocket: take("CYDO_LISTEN_SOCKET"),
@@ -97,7 +118,7 @@ ServerEnvironment consumeServerEnvironment()
 
 unittest
 {
-	import std.process : execute;
+	version (Posix) import std.process : execute;
 
 	import cydo.foundation.testing : ScopedEnv;
 
@@ -109,6 +130,8 @@ unittest
 		"CYDO_CONTENT_HOST": "content.example.net",
 		"CYDO_TLS_CERT": null,
 		"CYDO_TLS_KEY": null,
+		"CYDO_TLS_PFX": "server.pfx",
+		"CYDO_TLS_PFX_PASSWORD": "test password",
 		"CYDO_LISTEN_SOCKET": null,
 		"CYDO_LISTEN_ADDRESS": null,
 	]);
@@ -120,13 +143,46 @@ unittest
 	assert(serverEnv.contentHost == "content.example.net");
 	assert(serverEnv.tlsCert is null);
 	assert(serverEnv.tlsKey is null);
+	assert(serverEnv.tlsPfx == "server.pfx");
+	assert(serverEnv.tlsPfxPassword == "test password");
 	assert(serverEnv.listenSocket is null);
 	assert(serverEnv.listenAddress is null);
 
 	// Nothing consumed remains visible to the backend or to its children.
-	foreach (name; ["CYDO_AUTH_USER", "CYDO_AUTH_PASS", "CYDO_AUTH", "CYDO_LISTEN_PORT", "CYDO_CONTENT_HOST"])
+	foreach (name; [
+		"CYDO_AUTH_USER", "CYDO_AUTH_PASS", "CYDO_AUTH", "CYDO_LISTEN_PORT", "CYDO_CONTENT_HOST",
+		"CYDO_TLS_PFX", "CYDO_TLS_PFX_PASSWORD",
+	])
 	{
 		assert(name !in environment, name);
-		assert(execute(["sh", "-c", "printf %s \"${" ~ name ~ "+set}\""]).output == "", name);
+		version (Posix)
+			assert(execute(["sh", "-c", "printf %s \"${" ~ name ~ "+set}\""]).output == "", name);
+	}
+}
+
+unittest
+{
+	import std.algorithm.searching : canFind;
+
+	assert(ServerEnvironment().startupRefusal(Platform.windows) is null);
+	assert(ServerEnvironment(tlsPfx: "server.pfx").startupRefusal(Platform.windows) is null);
+	assert(ServerEnvironment(tlsPfx: "server.pfx", tlsPfxPassword: "test password")
+		.startupRefusal(Platform.windows) is null);
+
+	foreach (settings; [ServerEnvironment(tlsCert: "cert.pem"), ServerEnvironment(tlsKey: "key.pem")])
+	{
+		auto reason = settings.startupRefusal(Platform.windows);
+		assert(reason.canFind("unsupported on Windows") && reason.canFind("CYDO_TLS_PFX"), reason);
+	}
+	assert(ServerEnvironment(tlsPfxPassword: "test password").startupRefusal(Platform.windows)
+		.canFind("requires a PFX path"));
+	assert(ServerEnvironment(tlsPfx: "").startupRefusal(Platform.windows)
+		.canFind("CYDO_TLS_PFX must name a PFX file"));
+
+	assert(ServerEnvironment(tlsCert: "cert.pem", tlsKey: "key.pem").startupRefusal(Platform.linux) is null);
+	foreach (settings; [ServerEnvironment(tlsPfx: "server.pfx"), ServerEnvironment(tlsPfxPassword: "")])
+	{
+		auto reason = settings.startupRefusal(Platform.linux);
+		assert(reason.canFind("unsupported on Linux") && reason.canFind("CYDO_TLS_CERT"), reason);
 	}
 }

@@ -18,8 +18,23 @@ version (Posix)
 }
 else version (Windows)
 {
-	HttpsServer createHttpsServer(string cert, string key)
+	import ae.net.ssl.schannel;
+
+	HttpsServer createHttpsServer(string pfx, string password)
 	{
-		throw new Exception("TLS on Windows is not implemented yet");
+		auto server = new HttpsServer();
+		server.ctx.setIdentityFromPKCS12(pfx, password);
+		return server;
+	}
+}
+
+/// Delete the imported machine key. The owner calls this once on normal or
+/// exceptional exit, after the HTTPS connections drain on graceful shutdown.
+void releaseHttpsContext(HttpsServer server)
+{
+	version (Windows)
+	{
+		destroy(server.ctx);
+		server.ctx = null;
 	}
 }

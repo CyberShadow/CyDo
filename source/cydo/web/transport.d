@@ -18,7 +18,7 @@ import ae.net.asockets : ConnectionAdapter, DisconnectType, IConnection, onNextT
 import ae.net.endpoint : SocketEndpoint;
 import ae.net.http.common : HttpRequest, HttpStatusCode;
 import ae.net.http.responseex : HttpResponseEx;
-import ae.net.http.server : Acceptor, HttpServer, HttpServerConnection;
+import ae.net.http.server : Acceptor, HttpServer, HttpServerConnection, HttpsServer;
 import ae.net.http.websocket : PerMessageDeflate, WebSocketAdapter, accept;
 import ae.sys.data : Data;
 import ae.sys.dataset : bytes, joinData;
@@ -42,7 +42,7 @@ import cydo.web.auth_http : AuthGate;
 import cydo.web.content;
 import cydo.web.endpoints : EndpointKind, classifyEndpoint, pwaPublicFiles, webSocketResource;
 import cydo.web.request_policy : Authority, OriginRule, checkRequestPolicy, parseHostHeader;
-import cydo.web.tls : createHttpsServer;
+import cydo.web.tls : createHttpsServer, releaseHttpsContext;
 import cydo.web.websocket_attempts : RecentWebSocketAttempts, isValidWebSocketAttempt;
 
 version (unittest) import cydo.auth.credential : PasswordCredential;
@@ -236,16 +236,38 @@ class TransportAdapter
 		auth_.onSessionsEnded = &grants_.revoke;
 	}
 
-	void startHttpServer(string sslCert, string sslKey)
+	void startHttpServer(string identity, string keyOrPassword)
 	{
-		tls_ = !!(sslCert || sslKey);
+		tls_ = !!(identity || keyOrPassword);
 		if (tls_)
-			server_ = createHttpsServer(sslCert, sslKey);
+			server_ = createHttpsServer(identity, keyOrPassword);
 		else
 			server_ = new HttpServer();
 
 		server_.handleRequest = &handleRequest;
 		auth_.startSweep();
+	}
+
+	void stopHttpServer()
+	{
+		import std.array : array;
+		import ae.net.asockets : disconnectable;
+
+		if (server_ is null)
+			return;
+		stopAuthSweep();
+		server_.close();
+		// close() only disconnects idle connections. Cancel in-flight requests so the loop can drain.
+		foreach (connection; server_.connections.iterator.array)
+			if (connection.conn.state.disconnectable)
+				connection.conn.disconnect("shutting down");
+	}
+
+	/// Release the TLS identity on process exit. Safe before startHttpServer completes.
+	void releaseTlsContext()
+	{
+		if (auto https = cast(HttpsServer) server_)
+			releaseHttpsContext(https);
 	}
 
 	/// Bind the HTTP server started by startHttpServer. A Unix socket path replaces

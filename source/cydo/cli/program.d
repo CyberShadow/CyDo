@@ -313,6 +313,8 @@ static:
 		initLogger();
 		raiseOpenFileLimit();
 		auto app = new App(resolveConfigDir());
+		// The SChannel identity imports a machine key that only this release deletes.
+		scope (exit) app.releaseTlsContext();
 		auto shutdown = new ShutdownController(&app.shutdown, &app.forceKillAgents);
 		app.start(databaseDurability(), noResumeTasks.value, shutdown);
 

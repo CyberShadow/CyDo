@@ -38,9 +38,20 @@ a [drop-in](#environment-and-logs).
   On Linux, an empty value lets the kernel choose an abstract socket name, which CyDo logs.
   The TCP loopback restriction for disabled authentication does not apply to
   Unix sockets. In this mode, `cydo open` cannot produce a login link.
-- `CYDO_TLS_CERT` and `CYDO_TLS_KEY` are paths to the PEM certificate chain
-  and private key. Setting either enables HTTPS, so set both and use the full
-  certificate chain. Restart CyDo to load renewed certificates.
+- On Linux, `CYDO_TLS_CERT` and `CYDO_TLS_KEY` are paths to the PEM certificate
+  chain and private key. Setting either enables HTTPS, so set both and use the
+  full certificate chain. Linux rejects either of the Windows TLS variables.
+- On Windows, set `CYDO_TLS_PFX` to the path of a PKCS#12 bundle containing
+  exactly one certificate and its private key. Extra private keys in the
+  bundle are imported and remain in the Windows machine key store. The server
+  certificate must be signed directly by a CA trusted by the clients. SChannel
+  does not send intermediate certificates supplied in the bundle. Set
+  `CYDO_TLS_PFX_PASSWORD` if the bundle is password-protected. Windows rejects
+  either of the Linux TLS variables. CyDo deletes the imported machine key
+  on exit, including after a failed startup. A crash, forced kill, or power
+  loss can leave a key file under `%ProgramData%/Microsoft/Crypto/Keys` or
+  `%ProgramData%/Microsoft/Crypto/RSA/MachineKeys`. Restart CyDo after
+  replacing the certificate files on either platform.
 - When `CYDO_AUTH` is unset, CyDo requires sign-in. Set a password with
   `cydo passwd` or sign in locally with `cydo open`. The only accepted value
   is `disabled`. An empty value or any other value prevents startup. Disabled

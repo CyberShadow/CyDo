@@ -139,6 +139,7 @@ cydo.server.runtime_state
 cydo.server.task_list
 cydo.web.auth_http
 cydo.web.client_hub
+cydo.web.content
 cydo.web.control
 cydo.web.endpoints
 cydo.web.request_policy
