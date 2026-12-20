@@ -48,7 +48,7 @@ final class FileHistoryRead
 {
 	Duration elapsed;
 	string content;
-	string claudeVerdictContent;
+	size_t claudeVerdictBytes;
 	size_t claudeObservedBytes;
 	bool readClaudeFile;
 	ClaudeRewindMarker[] markers;
@@ -74,6 +74,7 @@ FileHistoryRead runFileHistoryJob(FileHistoryJob job)
 	auto start = MonoTime.currTime;
 	auto result = new FileHistoryRead;
 	scope(exit) result.elapsed = MonoTime.currTime - start;
+	string claudeVerdictContent;
 	if (job.resource)
 	{
 		try
@@ -100,16 +101,16 @@ FileHistoryRead runFileHistoryJob(FileHistoryJob job)
 			{
 				auto physicalContent = cast(string) read(job.path);
 				result.claudeObservedBytes = physicalContent.length;
-				result.claudeVerdictContent = completeJsonlPrefix(physicalContent);
+				claudeVerdictContent = completeJsonlPrefix(physicalContent);
 				result.readClaudeFile = true;
 				result.content = completeJsonlPrefix(
-					result.claudeVerdictContent[0 .. min(bytes, result.claudeVerdictContent.length)]);
+					claudeVerdictContent[0 .. min(bytes, claudeVerdictContent.length)]);
 			}
 			else
 				result.content = completeJsonlPrefix(cast(string) read(job.path, cast(size_t) bytes));
 		}
 	}
-	prepareFileHistory(job, result);
+	prepareFileHistory(job, result, claudeVerdictContent);
 	return result;
 }
 
@@ -123,7 +124,7 @@ FileHistoryRead runFileHistoryJob(FileHistoryJob job, string content)
 	return result;
 }
 
-private void prepareFileHistory(FileHistoryJob job, FileHistoryRead result)
+private void prepareFileHistory(FileHistoryJob job, FileHistoryRead result, string claudeVerdictContent = null)
 {
 	try
 	{
@@ -136,7 +137,7 @@ private void prepareFileHistory(FileHistoryJob job, FileHistoryRead result)
 				: claude.discoverResourcesFromMarkers(job.owner, result.markers);
 			result.discovered = true;
 		}
-		replayFileHistory(job, result);
+		replayFileHistory(job, result, claudeVerdictContent);
 		foreach (ref marker; result.markers)
 			retainRewindMarker(job.tid, result.staged, marker, result.persistedBoundaries, result.enqueueIndices);
 	}
@@ -229,7 +230,7 @@ private void retainRewindMarker(int tid, ref StagedHistory loaded, const ref Cla
 	loaded.sourceLine = loaded.sourceLine[0 .. insertion] ~ marker.line ~ loaded.sourceLine[insertion .. $];
 }
 
-private void replayFileHistory(FileHistoryJob job, FileHistoryRead result)
+private void replayFileHistory(FileHistoryJob job, FileHistoryRead result, string claudeVerdictContent)
 {
 	auto ta = job.agent;
 	auto tid = job.tid;
@@ -280,10 +281,10 @@ private void replayFileHistory(FileHistoryJob job, FileHistoryRead result)
 	TranslatedEvent[][int] queueOriginUpdates;
 	if (ta.driver == AgentDriver.claude && (result.readClaudeFile || content.length > 0))
 	{
-		auto verdictContent = result.readClaudeFile ? result.claudeVerdictContent : completeJsonlPrefix(content);
+		auto verdictContent = result.readClaudeFile ? claudeVerdictContent : completeJsonlPrefix(content);
 		result.claudePromptUuids = ClaudeCodeAgent.historyPromptUuids(verdictContent,
 			(string uuid) { result.ambiguousClaudePrompts ~= uuid; });
-		result.claudeVerdictContent = verdictContent;
+		result.claudeVerdictBytes = verdictContent.length;
 	}
 	if (ta.driver == AgentDriver.claude && content.length > 0)
 	{
@@ -550,7 +551,7 @@ unittest
 	auto result = runFileHistoryJob(job);
 	assert(result.readClaudeFile);
 	assert(result.claudeObservedBytes == physical.length);
-	assert(result.claudeVerdictContent == first ~ second);
+	assert(result.claudeVerdictBytes == first.length + second.length);
 	assert(result.content == first);
 }
 

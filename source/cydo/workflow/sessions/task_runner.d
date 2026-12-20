@@ -9941,7 +9941,7 @@ unittest
 	drainNextTicks();
 	socketManager.loop();
 
-	assert(baselines == [ClaudeLaunchBaseline(agent.path, prefix, prefix.length)]);
+	assert(baselines == [ClaudeLaunchBaseline(agent.path, prefix)]);
 	assert(received == [enqueue, dequeue, prompt]);
 }
 

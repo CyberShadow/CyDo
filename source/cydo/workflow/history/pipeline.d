@@ -1244,7 +1244,7 @@ class HistoryEventPipeline
 
 			// Replay already withheld boundaries for ambiguous rows in its own verdict.
 			if (result !is null && result.readClaudeFile && seedClaudePromptVerdict.seed !is null)
-				seedClaudePromptVerdict.seed(result.claudeVerdictContent, result.claudeObservedBytes,
+				seedClaudePromptVerdict.seed(result.claudeVerdictBytes, result.claudeObservedBytes,
 					result.claudePromptUuids, result.ambiguousClaudePrompts);
 
 			if (orphan)
@@ -4278,22 +4278,19 @@ unittest
 	assertFileInstallCallbackFailure(true, true);
 }
 
-version (unittest) private void assertDeferredClaudePromptVerdict(bool sameSize, bool discoveryDiagnostic = false)
+version (unittest) private void assertDeferredClaudePromptVerdict(bool discoveryDiagnostic, bool rejected = false)
 {
 	import cydo.agent.contract : LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchTarget;
 	import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
 	import std.algorithm : filter;
-	import std.array : array, replace;
-	import std.file : write;
+	import std.array : array;
+	import std.file : append, write;
 
 	auto scratch = TestDir("hp");
 	auto f = new FileHistoryPipelineFixture(scratch.path);
 	auto path = f.sessionAccess.path;
-	auto unique = f.transcript("another transcript prompt").replace(`"uuid":"prompt"`, `"uuid":"unique"`);
-	auto duplicate = unique.replace(`"uuid":"unique"`, `"uuid":"prompt"`);
-	auto original = f.transcript(f.original) ~ (sameSize ? unique : "");
-	auto rewritten = f.transcript(f.original) ~ duplicate;
-	assert(sameSize ? original.length == rewritten.length : original.length < rewritten.length);
+	auto original = f.transcript(f.original);
+	auto duplicate = f.transcript("another transcript prompt");
 	write(path, original);
 	f.session.history.reload(Watermark.atBytes(original.length));
 
@@ -4323,8 +4320,14 @@ version (unittest) private void assertDeferredClaudePromptVerdict(bool sameSize,
 
 	f.request();
 	assert(f.jobs.completions.length == 1 && f.client.sent.length == 0);
-	write(path, rewritten);
+	append(path, duplicate);
+	tracker.ingestMirrorRows(f.owner, [duplicate[0 .. $ - 1]]);
 	assert(tracker.persistedClaudeUserUuids(f.owner).ambiguous("prompt"));
+	if (rejected)
+	{
+		auto latched = tracker.latchClaudeHistoryRejection(f.owner);
+		assert(latched);
+	}
 	f.jobs.release();
 
 	auto events = f.assertReply();
@@ -4341,22 +4344,22 @@ version (unittest) private void assertDeferredClaudePromptVerdict(bool sameSize,
 	assert(!retained.isNull && retained.get.ambiguous("prompt"));
 }
 
-@("Deferred Claude replay withholds a prompt boundary after the transcript grows")
+@("Deferred Claude replay withholds a prompt boundary after a mirrored duplicate arrives")
 unittest
 {
 	assertDeferredClaudePromptVerdict(false);
 }
 
-@("Deferred Claude replay withholds a prompt boundary after a same-size transcript rewrite")
+@("Deferred Claude replay folds a newer verdict before discovery publishes an owner diagnostic")
 unittest
 {
 	assertDeferredClaudePromptVerdict(true);
 }
 
-@("Deferred Claude replay folds a newer verdict before discovery publishes an owner diagnostic")
+@("Deferred Claude replay withholds a prompt boundary after live history rejection")
 unittest
 {
-	assertDeferredClaudePromptVerdict(true, true);
+	assertDeferredClaudePromptVerdict(false, true);
 }
 
 @("A background Claude rewind grammar rejection installs one latched diagnostic")
@@ -4521,7 +4524,7 @@ unittest
 		assert(id == f.owner);
 		return JsonlTracker.ClaudePromptSeed(
 			() => Nullable!(ClaudeCodeAgent.HistoryPromptUuids).init,
-			(string content, size_t bytes, ClaudeCodeAgent.HistoryPromptUuids uuids, const(string)[] ambiguous) {
+			(size_t completeBytes, size_t observedBytes, ClaudeCodeAgent.HistoryPromptUuids uuids, const(string)[] ambiguous) {
 				f.calls ~= "seed";
 			});
 	};

@@ -1936,8 +1936,8 @@ unittest
 				assert(fixture.session.nativeSubmissionUuids[i] == nonce);
 				assert(ClaudeCodeAgent.historyRowClassifications == classifications);
 				assert(historyStoreFullTraversals == traversals);
-				assert(claudePromptVerdictReads == (attached ? reads + i + 1 : reads),
-					"An attached mirror verifies the transcript without classifying it");
+				assert(claudePromptVerdictReads == reads,
+					"An attached mirror answers from memory");
 				fixture.session.accept(i, AgentSubmissionReceipt.localEnqueued);
 				drainNextTicks();
 			}
