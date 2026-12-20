@@ -57,6 +57,35 @@ async function assertNativeUsage(
   assert.equal(native?.response?.response?.totalTokens, usedTokens);
 }
 
+async function assertCopilotContextReply(
+  backend: TestBackend,
+  tid: number,
+  usage: {
+    seq: number;
+    usedTokens: number;
+    contextWindow: number;
+    autoCompactTokens?: number;
+  },
+) {
+  const native = (await rawSource(backend, tid, usage.seq)) as {
+    jsonrpc: string;
+    id: number | string;
+    result: {
+      contextInfo: {
+        totalTokens: number;
+        limit: number;
+        compactionThreshold: number;
+      };
+    };
+  };
+  assert.equal(native.jsonrpc, "2.0");
+  assert.ok(typeof native.id === "number" || typeof native.id === "string");
+  const info = native.result.contextInfo;
+  assert.equal(info.totalTokens, usage.usedTokens);
+  assert.equal(info.limit, usage.contextWindow);
+  assert.equal(info.compactionThreshold, usage.autoCompactTokens);
+}
+
 async function assertNativePush(
   backend: TestBackend,
   agentType: "codex" | "agy",
@@ -90,11 +119,11 @@ async function assertNativePush(
   }
 }
 
-// These agents publish native context usage. Copilot, Pi, and OpenCode are covered by later units.
+// These agents publish native context usage. Pi and OpenCode are covered by Unit 4.
 harnessTest(
   "reports native context usage after the first turn",
   {
-    only: ["claude", "codex", "agy"],
+    only: ["claude", "codex", "agy", "copilot"],
     because: "These are the agents with context-usage producers in this unit",
   },
   async ({ client, agentType, backend }) => {
@@ -102,17 +131,25 @@ harnessTest(
     const result = await client.waitForOne("first turn result", () =>
       turnResults(client, tid),
     );
-    const { usedTokens, contextWindow, autoCompactTokens, seq } =
-      await waitForUsage(client, tid, agentType === "claude" ? result.seq : 0);
+    const usage = await waitForUsage(
+      client,
+      tid,
+      agentType === "claude" || agentType === "copilot" ? result.seq : 0,
+    );
+    const { usedTokens, contextWindow, autoCompactTokens, seq } = usage;
     assert.ok(usedTokens > 0);
     assert.ok(contextWindow > 0);
-    if (agentType === "claude") {
+    if (agentType === "claude" || agentType === "copilot") {
       assert.ok(
         autoCompactTokens !== undefined &&
           autoCompactTokens > 0 &&
           autoCompactTokens < contextWindow,
       );
-      await assertNativeUsage(backend, tid, seq, usedTokens);
+      if (agentType === "copilot") {
+        await assertCopilotContextReply(backend, tid, usage);
+      } else {
+        await assertNativeUsage(backend, tid, seq, usedTokens);
+      }
     } else {
       assert.equal(autoCompactTokens, undefined);
       assert.ok(agentType === "codex" || agentType === "agy");
@@ -128,14 +165,14 @@ harnessTest(
   },
 );
 
-// Claude queries after a result, while Codex and Antigravity push during the turn.
+// Claude and Copilot query after a turn. Codex and Antigravity push during it.
 harnessTest(
   "refreshes context usage after an immediate follow-up",
   {
-    only: ["claude", "codex", "agy"],
+    only: ["claude", "codex", "agy", "copilot"],
     because: "These are the agents with context-usage producers in this unit",
   },
-  async ({ client, agentType }) => {
+  async ({ client, agentType, backend }) => {
     let cursor: number | undefined;
     client.onTaskEvent = (tid, event) => {
       if (event.type !== "turn/result") return;
@@ -153,7 +190,10 @@ harnessTest(
     );
     assert.equal(result.event.is_error, false);
     await client.waitForTurnIdle(tid);
-    if (agentType === "claude") {
+    if (agentType === "copilot") {
+      const usage = await waitForUsage(client, tid, result.seq);
+      await assertCopilotContextReply(backend, tid, usage);
+    } else if (agentType === "claude") {
       await waitForUsage(client, tid, result.seq);
     } else {
       const latest = latestUsageFrame(client, tid, followUpCursor);
@@ -213,13 +253,13 @@ harnessTest(
   },
 );
 
-// Codex and Antigravity have no native query, so the meter waits for the next push.
+// Codex and Antigravity wait for a push. Copilot returns null context info until a turn.
 harnessTest(
   "repopulates context usage on resume after a session file replay",
   {
     only: ["claude"],
     because:
-      "Only Claude queries on resume in this unit. Codex and Antigravity wait for the next push",
+      "Codex and Antigravity wait for their next push, and Copilot returns null context info after resume until the next turn",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);

@@ -15,7 +15,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSyst
 	systemMessageSubject, tryKnownSystemMessageMatch;
 import cydo.protocol : AgentNoticeEvent, ContentBlock, CydoMeta, HistoryBoundary, HistoryBoundaryKind,
 	ItemCompletedEvent, ItemDeltaEvent, ItemResultEvent, ItemStartedEvent, ProcessStderrEvent,
-	SessionInitEvent, SessionMetadataEvent, TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
+	SessionContextUsageEvent, SessionInitEvent, SessionMetadataEvent, TaskDiagnosticSeverity, TranslatedEvent, TurnEndReason, TurnResultEvent, TurnStopEvent,
 	UsageInfo, makeUnrecognizedEvent, markdownLiteral, parseIso8601Timestamp, translatedEventAs,
 	translatedEventHead;
 
@@ -480,6 +480,18 @@ TranslatedEvent sessionError(SdkEvent event)
 		~ sessionErrorMessage(event)));
 }
 
+TranslatedEvent contextUsagePush(SdkEvent event)
+{
+	@JSONPartial static struct Usage { int currentTokens; int tokenLimit; }
+	const usage = event.data.deserializeTo!Usage();
+	SessionContextUsageEvent measurement;
+	if (usage.currentTokens > 0)
+		measurement.used_tokens = usage.currentTokens;
+	if (usage.tokenLimit > 0)
+		measurement.context_window = usage.tokenLimit;
+	return withEvent(translatedSource(event), measurement);
+}
+
 TranslatedEvent[] ignored(SdkEvent event)
 {
 	switch (event.type)
@@ -499,7 +511,6 @@ TranslatedEvent[] ignored(SdkEvent event)
 		case "pending_messages.modified":
 		case "session.title_changed":
 		case "session.tools_updated":
-		case "session.usage_info":
 		case "assistant.streaming_delta":
 		case "assistant.usage":
 		case "permission.requested":

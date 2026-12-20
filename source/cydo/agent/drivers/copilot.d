@@ -38,7 +38,7 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverSe
 	PersistedHistoryBoundary,
 	RewindResult, SessionConfig, SessionMeta;
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemStartedEvent, ProcessExitEvent,
-	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind;
+	ProcessStderrEvent, SessionContextUsageEvent, SessionInitEvent, TranslatedEvent, TurnEndReason, TurnResultEvent, TaskCapabilities, TaskResourceKind, TurnWorkingEvent, HistoryBoundary, HistoryBoundaryKind;
 import cydo.agent.session : ImageInputRefused, AbortedToolCallCorrection, ResourceSessionCallbacks, AgentSession, NativeHistoryMutationSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled, InputState, InputStateObserver;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
@@ -1419,6 +1419,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 	private string startupFailure_;
 	private bool replayMode; // true during session.resume replay
 	private bool closing_;
+	private ulong contextUsageEpoch_;
 
 	private CopilotHistoryCore core;
 	private CopilotSendLedger ledger;
@@ -2011,6 +2012,54 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 		}
 	}
 
+	private void queryContextInfo()
+	{
+		if (server is null || inputClosed || ending_.begun || core.runOpen)
+			return;
+
+		static struct Params
+		{
+			string sessionId;
+			int promptTokenLimit;
+			int outputTokenLimit;
+			bool resolveOutputTokenLimit;
+		}
+		@JSONPartial static struct ContextInfo
+		{
+			int totalTokens;
+			int limit;
+			@JSONOptional Nullable!int compactionThreshold;
+		}
+		@JSONPartial static struct Result { @JSONOptional Nullable!ContextInfo contextInfo; }
+
+		const epoch = ++contextUsageEpoch_;
+		server.sendRequest("session.metadata.contextInfo", toJson(Params(sessionId)))
+			.then((JsonRpcResponse response) {
+				if (inputClosed || ending_.begun)
+					return;
+				if (response.isError)
+				{
+					output_.publish(TranslatedEvent(toJson(ProcessStderrEvent(
+						text: "Copilot refused session.metadata.contextInfo: " ~ response.error.get.message)),
+						response.source));
+					return;
+				}
+				if (contextUsageEpoch_ != epoch)
+					return;
+				const info = response.result.deserializeTo!Result().contextInfo;
+				if (info.isNull)
+					return;
+				SessionContextUsageEvent measurement;
+				if (info.get.totalTokens > 0)
+					measurement.used_tokens = info.get.totalTokens;
+				if (info.get.limit > 0)
+					measurement.context_window = info.get.limit;
+				if (info.get.compactionThreshold.get(0) > 0)
+					measurement.auto_compact_tokens = info.get.compactionThreshold;
+				output_.publish(TranslatedEvent(toJson(measurement), response.source));
+			}).ignoreResult();
+	}
+
 	private void handleReadyEvent(SdkEvent event, string messageId)
 	{
 
@@ -2051,6 +2100,11 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 						if (auto callback = toolCallsAbandonedHandler_)
 							output_.afterHeld(callback);
 						publish(rows);
+						queryContextInfo();
+						break;
+					case "session.usage_info":
+						++contextUsageEpoch_;
+						output_.publish(contextUsagePush(event));
 						break;
 					case "session.warning":
 						publish([sessionWarning(event, translatedSource(event))]);
@@ -2088,6 +2142,7 @@ class CopilotSession : NativeHistoryMutationSession, SdkSessionHandler, AbortedT
 					currentModel_ = event.data.deserializeTo!CpModelChange().newModel;
 					inputStateObserver_.republish();
 					publish(rows);
+					queryContextInfo();
 					break;
 				case "session.start":
 					// The live session publishes its init from the startup response.
@@ -2441,6 +2496,9 @@ version (unittest) private final class TestCopilotConnection : IConnection
 	private string[string] fixtureEchoIds;
 	string lastFixtureDurableId;
 
+	// Keep telemetry requests available to meter tests without interleaving
+	// them with the scripted submission, history and lifecycle requests.
+	private JsonRpcRequest[] contextInfoRequests;
 	string[] sentMessages;
 	private ReadDataHandler readDataHandler;
 	private DisconnectHandler disconnectHandler;
@@ -2455,8 +2513,14 @@ version (unittest) private final class TestCopilotConnection : IConnection
 		ubyte[] message;
 		foreach (ref datum; data)
 			datum.enter((contents) { message ~= cast(ubyte[]) contents; });
-		sentMessages ~= cast(string) message;
-		auto request = jsonParse!JsonRpcRequest(sentMessages[$ - 1]);
+		auto line = cast(string) message;
+		auto request = jsonParse!JsonRpcRequest(line);
+		if (request.method == "session.metadata.contextInfo")
+		{
+			contextInfoRequests ~= request;
+			return;
+		}
+		sentMessages ~= line;
 		if (request.method == "session.send")
 		{
 			auto key = toJson(request.id);
@@ -2468,6 +2532,14 @@ version (unittest) private final class TestCopilotConnection : IConnection
 
 	JsonRpcRequest takeRequest(string expectedMethod)
 	{
+		if (expectedMethod == "session.metadata.contextInfo")
+		{
+			assert(contextInfoRequests.length > 0, "Copilot did not request context info");
+			auto request = contextInfoRequests[0];
+			contextInfoRequests = contextInfoRequests[1 .. $];
+			assert(request.id, "Copilot context info request has no JSON-RPC id");
+			return request;
+		}
 		assert(sentMessages.length > 0,
 			"Copilot test connection has no pending request");
 		auto request = jsonParse!JsonRpcRequest(sentMessages[0]);
@@ -3564,6 +3636,139 @@ version (unittest) package(cydo) final class TestCopilotEchoOrder
 			"submission rejected");
 		connection.respond(request, response);
 	}
+}
+
+version (unittest) private struct TestCopilotContextUsage
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	TestCopilotEchoOrder turn;
+	TranslatedEvent[] output;
+
+	void start()
+	{
+		turn = new TestCopilotEchoOrder(false);
+		turn.session.onOutput = (TranslatedEvent event) {
+			auto type = translatedEventHead(event.translated).type;
+			if (type == "session/context_usage" || type == "process/stderr")
+				output ~= event;
+		};
+		turn.connection.respond(turn.request, turn.success());
+		drainNextTicks();
+		turn.echo();
+		assert(turn.connection.contextInfoRequests.length == 0);
+	}
+
+	JsonRpcRequest idle()
+	{
+		turn.idle();
+		drainNextTicks();
+		auto request = turn.connection.takeRequest("session.metadata.contextInfo");
+		assert(turn.connection.contextInfoRequests.length == 0);
+		return request;
+	}
+
+	string reply(JsonRpcRequest request, string result)
+	{
+		auto raw = `{"jsonrpc":"2.0", "id":` ~ toJson(request.id) ~ ", " ~ result ~ "}";
+		turn.connection.receive(raw);
+		drainNextTicks();
+		return raw;
+	}
+
+	static immutable measurement =
+		`"result":{"contextInfo":{"totalTokens":10422,"limit":128000,"compactionThreshold":102400}}`;
+}
+
+@("Copilot idle requests context usage and publishes the sourced reply")
+unittest
+{
+	TestCopilotContextUsage test;
+	test.start();
+	auto request = test.idle();
+	import std.json : parseJSON;
+	assert(parseJSON(request.params.toJson()) == parseJSON(`{"sessionId":"echo-order",
+		"promptTokenLimit":0,"outputTokenLimit":0,"resolveOutputTokenLimit":false}`));
+	assert(test.output.length == 0);
+	auto raw = test.reply(request, test.measurement);
+
+	assert(test.output.length == 1 && test.output[0].raw == raw);
+	auto usage = translatedEventAs!SessionContextUsageEvent(test.output[0].translated);
+	assert(usage.used_tokens.get == 10422);
+	assert(usage.context_window.get == 128000);
+	assert(usage.auto_compact_tokens.get == 102400);
+	assert(test.turn.connection.contextInfoRequests.length == 0);
+}
+
+@("Copilot drops a context info reply overtaken by a native push")
+unittest
+{
+	TestCopilotContextUsage test;
+	test.start();
+	auto request = test.idle();
+	test.turn.event("session.usage_info", "usage", `{"currentTokens":12000,"tokenLimit":128000}`, true);
+	test.reply(request, test.measurement);
+
+	assert(test.output.length == 1);
+	auto usage = translatedEventAs!SessionContextUsageEvent(test.output[0].translated);
+	assert(usage.used_tokens.get == 12000 && usage.context_window.get == 128000);
+	assert(usage.auto_compact_tokens.isNull);
+	auto push = jsonParse!SdkEvent(test.output[0].raw);
+	assert(push.type == "session.usage_info" && push.id == "usage");
+}
+
+@("Copilot drops a context info reply overtaken by a model change query")
+unittest
+{
+	TestCopilotContextUsage test;
+	test.start();
+	auto older = test.idle();
+	test.turn.event("session.model_change", "switch",
+		`{"newModel":"next-model","previousModel":"model","source":"user"}`);
+	auto newer = test.turn.connection.takeRequest("session.metadata.contextInfo");
+
+	// The older reply is stale even while the newer query is still pending.
+	test.reply(older, test.measurement);
+	assert(test.output.length == 0);
+	auto raw = test.reply(newer,
+		`"result":{"contextInfo":{"totalTokens":12000,"limit":200000,"compactionThreshold":170000}}`);
+	assert(test.output.length == 1 && test.output[0].raw == raw);
+	assert(test.turn.connection.contextInfoRequests.length == 0);
+}
+
+@("Copilot publishes no context usage for a null context info reply")
+unittest
+{
+	TestCopilotContextUsage test;
+	test.start();
+	test.reply(test.idle(), `"result":{"contextInfo":null}`);
+	assert(test.output.length == 0);
+}
+
+@("Copilot does not query context usage after closing input")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	TestCopilotContextUsage test;
+	test.start();
+	// Keep the fixture transport ready so an unwanted write is observable.
+	test.turn.session.closing_ = true;
+	assert(test.turn.session.inputClosed);
+	test.turn.idle();
+	drainNextTicks();
+	assert(test.turn.connection.contextInfoRequests.length == 0);
+}
+
+@("Copilot reports a native context info error with its raw reply")
+unittest
+{
+	TestCopilotContextUsage test;
+	test.start();
+	auto raw = test.reply(test.idle(), `"error":{"code":-32602,"message":"invalid context limits"}`);
+	assert(test.output.length == 1 && test.output[0].raw == raw);
+	auto error = translatedEventAs!ProcessStderrEvent(test.output[0].translated);
+	assert(error.text == "Copilot refused session.metadata.contextInfo: invalid context limits");
 }
 
 version (unittest) private struct TestCopilotImageSession

@@ -1,7 +1,10 @@
 import type { HarnessClient } from "../../web/src/headless/client";
 import type { AgentType } from "./agent";
 
-const trailingContextUsage: ReadonlySet<AgentType> = new Set(["claude"]);
+const trailingContextUsage: ReadonlySet<AgentType> = new Set([
+  "claude",
+  "copilot",
+]);
 
 // Wait before capturing root-task history after a completed turn. Use the
 // wire event so a measurement with unknown occupancy also settles history.
