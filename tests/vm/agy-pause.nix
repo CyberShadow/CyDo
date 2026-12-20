@@ -1,7 +1,7 @@
-{ pkgs, cydoTest, mockApiSrc, claude, testsSrc }:
+{ pkgs, cydoTest, mockApiSrc, claude, testsSrc, forceShutdown ? false }:
 
 pkgs.testers.runNixOSTest {
-  name = "cydo-agy-pause";
+  name = if forceShutdown then "cydo-agy-force-shutdown" else "cydo-agy-pause";
 
   nodes.machine = {
     imports = [ (import ./agent-scope-guest.nix { inherit cydoTest mockApiSrc claude testsSrc; }) ];
@@ -33,7 +33,8 @@ pkgs.testers.runNixOSTest {
     """), timeout=HANG_TIMEOUT)
     machine.succeed(ctl("start cydo.service"), timeout=HANG_TIMEOUT)
     machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
+  '' + (if forceShutdown then builtins.readFile ./agy-force-shutdown.py else ''
     print(value(alice("python3 /etc/cydo-vm/agy-pause-client.py")))
     machine.succeed(ctl("stop cydo.service"), timeout=HANG_TIMEOUT)
-  '';
+  '');
 }

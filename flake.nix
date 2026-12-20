@@ -2394,6 +2394,12 @@
             claude = pkgs.claude-code;
             testsSrc = ./tests;
           };
+          vm-agy-force-shutdown = import ./tests/vm/agy-pause.nix {
+            inherit pkgs cydoTest mockApiSrc;
+            claude = pkgs.claude-code;
+            testsSrc = ./tests;
+            forceShutdown = true;
+          };
           vm-memory-limits = import ./tests/vm/memory-limits.nix {
             inherit pkgs cydoTest mockApiSrc;
             claude = pkgs.claude-code;

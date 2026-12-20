@@ -1,6 +1,7 @@
 import errno
 import json
 import os
+import sys
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
@@ -92,7 +93,7 @@ def assert_frozen():
                     except (FileNotFoundError, ProcessLookupError):
                         continue
                     if b"--acp" in args or b"acp" in args:
-                        return
+                        return scope
         sleep(0.1)
     raise AssertionError("Antigravity worker was not frozen in its scope")
 
@@ -113,11 +114,16 @@ def ws_connect():
 with ws_connect() as ws:
     until("initial tasks", lambda f: f.get("type") == "tasks_list" and f["complete"])
     target, _ = create_ready("pause-target-ready")
-    asker, asker_revision = create_ready("pause-asker-ready")
+    force_shutdown = sys.argv[1:] == ["--force-shutdown"]
+    if not force_shutdown:
+        asker, asker_revision = create_ready("pause-asker-ready")
     send("pause", tid=target)
     paused = task_update(target, lambda task: task["paused"])
     assert paused.get("pause_unavailable") is None, paused
-    assert_frozen()
+    scope = assert_frozen()
+    if force_shutdown:
+        print(scope)
+        sys.exit(0)
     seal(asker, asker_revision, f"call ask {target} pause-mailbox-question")
     task_update(target, lambda task: task["paused"] and task["isProcessing"])
     with ws_connect() as reader:

@@ -2106,6 +2106,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		rejectPendingPrompts(new Exception("Antigravity ACP server exited"));
 		if (onToolCallsAbandoned_)
 			onToolCallsAbandoned_();
+		if (pauseOutput_ !is null)
+			releasePauseOutput();
 		output_.afterHeld({
 			if (onExit_)
 				onExit_(status);
