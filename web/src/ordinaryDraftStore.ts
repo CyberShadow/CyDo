@@ -31,12 +31,12 @@ export function createOrdinaryDraftStore(
   read: (uuid: string) => string | undefined = () => undefined,
   onEdit?: (uuid: string, text: string) => void,
 ) {
-  const subscriptions = new Map<string, Subscription>();
+  const subscriptions = new Map<string, Set<Subscription>>();
 
   const retire = (uuid: string) => {
-    const subscription = subscriptions.get(uuid);
+    const listeners = subscriptions.get(uuid);
     subscriptions.delete(uuid);
-    subscription?.onRetire?.();
+    for (const subscription of listeners ?? []) subscription.onRetire?.();
   };
 
   return {
@@ -45,21 +45,28 @@ export function createOrdinaryDraftStore(
       onEdit?.(uuid, text);
     },
     publish(uuid: string, prepended: boolean) {
-      subscriptions.get(uuid)?.listener(read(uuid) ?? "", prepended);
+      const listeners = subscriptions.get(uuid);
+      if (!listeners) return;
+      const text = read(uuid) ?? "";
+      for (const { listener } of listeners) listener(text, prepended);
     },
     register(
       uuid: string,
       listener: OrdinaryDraftListener,
       onRetire?: () => void,
     ) {
-      if (subscriptions.has(uuid))
-        throw new Error(`Ordinary draft already has a listener: ${uuid}`);
+      const listeners = subscriptions.get(uuid) ?? new Set<Subscription>();
+      subscriptions.set(uuid, listeners);
       const subscription = { listener, onRetire };
-      subscriptions.set(uuid, subscription);
+      listeners.add(subscription);
       const current = read(uuid);
       if (current !== undefined) listener(current);
       return () => {
-        if (subscriptions.get(uuid) === subscription)
+        if (
+          listeners.delete(subscription) &&
+          listeners.size === 0 &&
+          subscriptions.get(uuid) === listeners
+        )
           subscriptions.delete(uuid);
       };
     },

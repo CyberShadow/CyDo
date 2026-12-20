@@ -1,4 +1,6 @@
 import type { RefObject } from "preact";
+import type { DraftImageUploads } from "../draftImageUploads";
+import { TaskInputBox } from "./TaskInputBox";
 import { useEffect, useState } from "preact/hooks";
 import type { ServerAgenticConfigUi } from "../generated/protocol";
 import {
@@ -25,6 +27,8 @@ interface Props {
   fileChoice: string | undefined;
   onFileChoice: (file: string) => void;
   onClose: () => void;
+  onNavigateToTask: (tid: number) => void;
+  draftImageUploads: DraftImageUploads;
   agents: readonly AgentInfoEntry[];
   notices: Record<string, Notice>;
   manager: Pick<
@@ -37,6 +41,11 @@ interface Props {
     | "clearSettingsCreateError"
     | "onExistingAgentChange"
     | "taskSettings"
+    | "send"
+    | "saveDraft"
+    | "ordinaryDraftStore"
+    | "heicConversion"
+    | "getHeicConversion"
   >;
 }
 
@@ -88,6 +97,9 @@ function SettingsContent({
   onFileChoice,
   agents,
   notices,
+  onClose,
+  onNavigateToTask,
+  draftImageUploads,
   manager: {
     settingsEntryPoint,
     tasksLoaded,
@@ -97,6 +109,11 @@ function SettingsContent({
     clearSettingsCreateError,
     onExistingAgentChange,
     taskSettings,
+    send,
+    saveDraft,
+    ordinaryDraftStore,
+    heicConversion,
+    getHeicConversion,
   },
 }: Props) {
   const tasks = useTaskIndex("settings");
@@ -227,6 +244,24 @@ function SettingsContent({
           }}
         />
       </div>
+      {target && (
+        <TaskInputBox
+          key={target.uuid}
+          uuid={target.uuid}
+          tid={target.tid}
+          heicConversion={heicConversion}
+          getHeicConversion={getHeicConversion}
+          ordinaryDraftStore={ordinaryDraftStore}
+          draftImageUploads={draftImageUploads}
+          onSaveDraft={saveDraft}
+          onSend={(uuid, text, images) => {
+            if (!send(uuid, text, images)) return false;
+            onClose();
+            onNavigateToTask(target.tid);
+            return true;
+          }}
+        />
+      )}
       {error && (
         <p class="task-settings-note task-settings-error" role="alert">
           {error}

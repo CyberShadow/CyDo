@@ -6772,3 +6772,7 @@ a.task-link:hover,
   max-height: 45vh;
   overflow: auto;
 }
+
+.settings-dialog > .input-box {
+  padding-inline: 0;
+}

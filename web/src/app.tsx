@@ -928,6 +928,8 @@ function AppContent() {
                   onClose={() => {
                     setSettingsOpen(false);
                   }}
+                  onNavigateToTask={handleSearchSelect}
+                  draftImageUploads={draftImageUploads}
                   agents={agents}
                   notices={mergedNotices}
                   manager={manager}

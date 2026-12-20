@@ -47,12 +47,52 @@ describe("OrdinaryDraftStore", () => {
     expect(listener).toHaveBeenCalledExactlyOnceWith("first snapshot", false);
   });
 
-  it("rejects duplicate listeners", () => {
-    const { store } = adapter();
-    store.register("task", () => {});
-    expect(() => store.register("task", () => {})).toThrow(
-      "Ordinary draft already has a listener: task",
-    );
+  it("publishes the draft to both listeners for one task", () => {
+    const { store, text } = adapter();
+    const first = vi.fn();
+    const second = vi.fn();
+    store.register("task", first);
+    store.register("task", second);
+
+    text.set("task", "shared draft");
+    store.publish("task", false);
+
+    expect(first).toHaveBeenCalledExactlyOnceWith("shared draft", false);
+    expect(second).toHaveBeenCalledExactlyOnceWith("shared draft", false);
+  });
+
+  it("retires both listeners for one task", () => {
+    const { store, text } = adapter();
+    const first = vi.fn();
+    const second = vi.fn();
+    const retireFirst = vi.fn();
+    const retireSecond = vi.fn();
+    store.register("task", first, retireFirst);
+    store.register("task", second, retireSecond);
+
+    store.retire("task");
+    text.set("task", "replacement draft");
+    store.publish("task", false);
+
+    expect(retireFirst).toHaveBeenCalledTimes(1);
+    expect(retireSecond).toHaveBeenCalledTimes(1);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+  });
+
+  it("unregisters only the listener that was removed", () => {
+    const { store, text } = adapter();
+    const first = vi.fn();
+    const second = vi.fn();
+    const unregister = store.register("task", first);
+    store.register("task", second);
+
+    unregister();
+    text.set("task", "remaining draft");
+    store.publish("task", false);
+
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledExactlyOnceWith("remaining draft", false);
   });
 
   it("keeps a replacement subscription when stale cleanup runs", () => {

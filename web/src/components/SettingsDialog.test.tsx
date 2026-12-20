@@ -4,6 +4,8 @@ import type { ComponentProps } from "preact";
 import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { createDraftImageUploads } from "../draftImageUploads";
+import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import {
   changeAgent,
   existingTaskSettings,
@@ -62,6 +64,18 @@ function openSettings({
   const onExistingAgentChange = vi.fn(() => "retarget");
   const onAgentChoice = vi.fn();
   const retargetAttempt: Props["retargetAttempt"] = { current: null };
+  const onClose = vi.fn();
+  const onNavigateToTask = vi.fn();
+  const send = vi.fn(() => false);
+  const draftImageUploads = createDraftImageUploads(vi.fn());
+  const drafts = new Map<string, string>();
+  const ordinaryDraftStore = createOrdinaryDraftStore(
+    (uuid) => drafts.get(uuid),
+    (uuid, text) => {
+      drafts.set(uuid, text);
+      ordinaryDraftStore.publish(uuid, false);
+    },
+  );
   const manager: Props["manager"] = {
     settingsEntryPoint: {
       name: "configure",
@@ -79,6 +93,11 @@ function openSettings({
     clearSettingsCreateError: vi.fn(),
     onExistingAgentChange,
     taskSettings: new Map(),
+    send,
+    saveDraft: vi.fn(),
+    ordinaryDraftStore,
+    heicConversion: { available: false },
+    getHeicConversion: () => ({ available: false }),
   };
   const config = {
     enabled,
@@ -120,7 +139,9 @@ function openSettings({
                 onAgentChoice={onAgentChoice}
                 fileChoice={fileChoice}
                 onFileChoice={setFileChoice}
-                onClose={() => {}}
+                onClose={onClose}
+                onNavigateToTask={onNavigateToTask}
+                draftImageUploads={draftImageUploads}
                 agents={[]}
                 notices={notices}
                 manager={manager}
@@ -139,6 +160,9 @@ function openSettings({
     onExistingAgentChange,
     onAgentChoice,
     manager,
+    onClose,
+    onNavigateToTask,
+    send,
     setAgent: (agentName: string) => {
       const task = store.getByTid(42)!;
       store.publish([[task.uuid, { ...task, agentName }]], "always");
@@ -163,6 +187,24 @@ it("shows only the setup instructions when agentic configuration is disabled", (
   ).toEqual(["Close"]);
   expect(settings.fetchFile).not.toHaveBeenCalled();
   expect(settings.createSettingsDraft).not.toHaveBeenCalled();
+});
+
+it("keeps the dialog open with the draft when the composer declines to send", async () => {
+  const settings = openSettings({ target: "draft" });
+  settings.fetchFile.mockImplementation(() => new Promise(() => {}));
+  settings.render();
+  const input = settings.root.querySelector("textarea")!;
+  await act(() => {
+    input.value = "Keep this request";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(() => {
+    settings.root.querySelector<HTMLButtonElement>(".btn-send")!.click();
+  });
+  expect(settings.send).toHaveBeenCalledTimes(1);
+  expect(input.value).toBe("Keep this request");
+  expect(settings.onClose).not.toHaveBeenCalled();
+  expect(settings.onNavigateToTask).not.toHaveBeenCalled();
 });
 
 it("requests a draft and waits to read until a target is available", () => {

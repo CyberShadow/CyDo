@@ -81,6 +81,7 @@ import { ConversationOutline } from "./ConversationOutline";
 import { MessageList } from "./MessageList";
 import { usePendingOutbox } from "../usePendingOutbox";
 import { InputBox } from "./InputBox";
+import { TaskInputBox } from "./TaskInputBox";
 import type { ControlledImageStore } from "../controlledImageStore";
 import { SessionConfig } from "./SessionConfig";
 import {
@@ -1586,33 +1587,13 @@ const ComposerArea = memo(function ComposerArea({
   quoteSelection,
 }: ComposerAreaProps) {
   const task = useTaskProjection(uuid, composer)!;
-  const hiddenImageIds = useMemo(
-    () =>
-      new Set(
-        task.pendingSeals.flatMap((seal) => seal.images.map(({ id }) => id)),
-      ),
-    [task.pendingSeals],
-  );
   const browseOnlyReason = task.browseOnly ? BROWSE_ONLY_REASON : undefined;
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const resumeRef = useRef<HTMLButtonElement>(null);
   const pasteTextRef = useRef<((text: string) => void) | null>(null);
-  const handleSend = useCallback(
-    (text: string, images?: readonly DraftImage[]) => {
-      requestNotificationPermissionFromGesture();
-      return onSend(task.uuid, text, images);
-    },
-    [onSend, task.uuid],
-  );
-
   const handlePromote = useCallback(() => {
     onPromote?.(tid);
   }, [onPromote, tid]);
-
-  const handleSaveDraft = useCallback(
-    (trigger: DraftSaveTrigger) => onSaveDraft?.(tid, trigger) ?? false,
-    [onSaveDraft, tid],
-  );
 
   // Recheck after each composer render so a newly mounted input or import
   // button can take focus, including when a prompt releases the composer.
@@ -1778,37 +1759,20 @@ const ComposerArea = memo(function ComposerArea({
             </span>
           </div>
         )}
-        <InputBox
+        <TaskInputBox
+          key="input-box"
+          uuid={uuid}
+          tid={tid}
           heicConversion={heicConversion}
           getHeicConversion={getHeicConversion}
-          key="input-box"
-          onSend={handleSend}
-          submitDisabled={task.composerSendBlocked}
-          suggestionSendAllowed={isActive && task.suggestionSendAllowed}
-          canActivateSuggestion={
-            canActivateSuggestion
-              ? (fill) => canActivateSuggestion(uuid, fill)
-              : undefined
-          }
-          onInterrupt={
-            task.canInterrupt
-              ? () => {
-                  onInterrupt(task.uuid);
-                }
-              : undefined
-          }
-          isProcessing={task.isProcessing}
-          ending={task.ending}
-          disabled={connectionStatus !== "connected"}
-          imageInputUnavailable={task.imageInputUnavailable}
-          sessionId={task.uuid}
-          tid={tid}
-          serverDraft={task.serverDraft}
-          serverDraftImages={task.serverDraftImages}
-          hiddenImageIds={hiddenImageIds}
-          draftImageUploads={draftImageUploads!}
           ordinaryDraftStore={ordinaryDraftStore}
-          onSaveDraft={onSaveDraft ? handleSaveDraft : undefined}
+          draftImageUploads={draftImageUploads!}
+          onSend={onSend}
+          onSaveDraft={onSaveDraft}
+          onInterrupt={onInterrupt}
+          suggestionsActive={isActive}
+          canActivateSuggestion={canActivateSuggestion}
+          disabled={connectionStatus !== "connected"}
           inputRef={inputRef}
           insertTextRef={insertTextRef}
           pasteTextRef={pasteTextRef}

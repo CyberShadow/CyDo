@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import type { ControlMessage, TaskListEntry } from "../../web/src/protocol";
 import { serverEndpoints } from "../../web/src/serverEndpoints";
-import { expect, test } from "./fixtures";
+import { assistantText, expect, sendMessage, test } from "./fixtures";
 
 test("Settings explains how to enable agentic configuration", async ({
   page,
@@ -100,5 +100,45 @@ ui: {agentic_config: true, sidebar: {order: oldest_first}}
           started: task.first_submission_accepted ?? false,
         })),
     ).toEqual([{ tid: fileRequestTaskId, status: "pending", started: false }]);
+  });
+
+  test("Settings sends a wrapped request and continues with the task's shared draft", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const open = page.getByRole("button", { name: "Settings", exact: true });
+    const dialog = page.getByRole("dialog", { name: "Settings" });
+    const dialogInput = dialog.locator(".input-textarea");
+    const taskInput = page.locator(".input-textarea:visible");
+    const first = 'reply with "configuration reviewed"';
+    const second = 'reply with "configuration summarized"';
+
+    await open.click();
+    await sendMessage(dialog, first);
+    await expect(dialog).toHaveCount(0);
+    await expect(page).toHaveURL(/\/task\/\d+$/);
+    const message = page.locator(".user-message:visible", { hasText: first });
+    await expect(message).toContainText(
+      "The user's configuration request follows.",
+    );
+    await expect(assistantText(page, /^configuration reviewed$/)).toBeVisible();
+    const taskUrl = page.url();
+
+    await taskInput.fill("keep");
+    await page.locator(".sidebar-back-btn:visible").click();
+    await expect(page).toHaveURL("/");
+    await open.click();
+    await expect(dialogInput).toHaveValue("keep");
+
+    await sendMessage(dialog, second);
+    await expect(dialog).toHaveCount(0);
+    await expect(page).toHaveURL(taskUrl);
+    await expect(message).toBeVisible();
+    await expect(
+      page.locator(".user-message:visible", { hasText: second }),
+    ).toHaveText(second);
+    await expect(
+      assistantText(page, /^configuration summarized$/),
+    ).toBeVisible();
   });
 });
