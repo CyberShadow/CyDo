@@ -6,8 +6,6 @@ module cydo.mcp.server;
 
 version (unittest) import cydo.foundation.testing : HangGuard, TestDir, hangTimeout;
 
-version (Posix):
-
 import std.conv : to;
 import std.exception : enforce;
 import std.process : environment;
@@ -19,7 +17,7 @@ import ae.net.asockets : ConnectionAdapter, DisconnectType, IConnection, socketM
 import ae.net.http.client : Connector, HttpClient;
 import ae.net.jsonrpc.binding : jsonRpcDispatcher, RPCFlatten, RPCName, RPCNotification;
 import ae.net.jsonrpc.codec : JsonRpcCodec;
-import ae.net.jsonrpc.stdio : stdioLDJsonRpcConnection;
+version (Posix) import ae.net.jsonrpc.stdio : stdioLDJsonRpcConnection;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.sys.timing : setInterval, TimerTask;
@@ -45,7 +43,10 @@ void runMcpServer()
 
 	infof("CyDo MCP proxy starting (tid=%s, socket=%s)", tid, socketPath);
 
-	auto conn = stdioLDJsonRpcConnection();
+	version (Windows)
+		auto conn = new WindowsMcpStdin;
+	else version (Posix)
+		auto conn = stdioLDJsonRpcConnection();
 	auto codec = new JsonRpcCodec(new McpStdioConnection(conn));
 
 	auto allowEmptyCallId = environment.get("CYDO_MCP_ALLOW_EMPTY_CALL_ID", "") == "1";
@@ -54,9 +55,13 @@ void runMcpServer()
 	}, allowEmptyCallId);
 	codec.handleRequest = &impl.handleRequest;
 
-	socketManager.loop();
+	version (Windows)
+		conn.run();
+	else
+		socketManager.loop();
 	infof("CyDo MCP proxy exiting");
 }
+
 
 private:
 
@@ -103,6 +108,87 @@ final class McpStdioConnection : ConnectionAdapter
 			return;
 		}
 		super.onReadData(data);
+	}
+}
+
+version (Windows)
+final class WindowsMcpStdin : ConnectionAdapter
+{
+	import ae.net.sync : thisThread;
+	import ae.net.asockets : ConnectionState;
+
+	private bool closed;
+
+	this()
+	{
+		import core.sys.windows.windows : FILE_TYPE_PIPE, GetFileType, GetStdHandle, STD_INPUT_HANDLE;
+
+		enforce(GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_PIPE,
+			"The Windows MCP relay requires piped stdin");
+		super(thisThread);
+	}
+
+	override @property ConnectionState state()
+	{
+		return closed ? ConnectionState.disconnected : ConnectionState.connected;
+	}
+
+	override @property void handleReadData(ReadDataHandler value) { readDataHandler = value; }
+
+	override void send(scope Data[] data, int priority)
+	{
+		import std.stdio : stdout;
+
+		foreach (part; data)
+			stdout.rawWrite(part.unsafeContents);
+		stdout.writeln();
+		stdout.flush();
+	}
+
+	override void disconnect(string reason, DisconnectType type)
+	{
+		closed = true;
+		onDisconnect(reason, type);
+	}
+
+	void run()
+	{
+		import core.thread : Thread;
+		import std.stdio : stdin;
+		import std.string : chomp;
+
+		auto anchor = thisThread;
+		anchor.armPending();
+		Exception readError;
+		// Inherited pipe handles can be synchronous. Hand off one line at a time
+		// through ae so dispatch stays on the loop while stdin can block.
+		auto reader = new Thread({
+			while (true)
+			{
+				string line;
+				try
+					line = stdin.readln();
+				catch (Exception e)
+					readError = e;
+
+				bool finished;
+				anchor.runWait({
+					if (line is null)
+						disconnect("stdin closed", DisconnectType.graceful);
+					else
+						onReadData(Data(line.chomp.asBytes));
+					finished = closed;
+					if (!finished)
+						anchor.armPending();
+				});
+				if (finished)
+					return;
+			}
+		}).start();
+		socketManager.loop();
+		reader.join();
+		if (readError)
+			throw readError;
 	}
 }
 
@@ -806,7 +892,7 @@ unittest
 	assert(lenientRejected && !lenientInvalidParams);
 }
 
-struct BackendToolCall
+package(cydo) struct BackendToolCall
 {
 	string tid;
 	string tool;

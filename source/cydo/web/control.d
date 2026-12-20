@@ -10,8 +10,8 @@ version (unittest) import std.file : exists;
 import std.path : buildPath, dirName;
 import std.string : indexOf;
 
-version (unittest) import ae.net.asockets : DisconnectType;
-import ae.net.asockets : disconnectable, onNextTick, socketManager;
+version (unittest) import ae.net.asockets : disconnectable, DisconnectType;
+import ae.net.asockets : onNextTick, socketManager;
 import ae.net.http.client : Connector, HttpClient;
 import ae.net.http.common : HttpRequest, HttpResponse, HttpStatusCode;
 import ae.net.http.responseex : HttpResponseEx;
@@ -21,7 +21,8 @@ import ae.sys.dataset : DataVec, joinData;
 import ae.utils.array : asBytes;
 import cydo.foundation.json : jsonParse, toJson;
 import cydo.foundation.platform.local_endpoint : connectLocalEndpoint, listenLocalEndpoint,
-	localEndpointConnector, LocalConnectStatus, removeLocalEndpoint;
+	LocalConnectResult, LocalConnectStatus, LocalEndpoint, resolveLocalEndpoint;
+version (unittest) import cydo.foundation.platform.local_endpoint : localEndpointConnector;
 
 public import cydo.foundation.platform.signals : ShutdownController; // ControlServer constructor parameter
 
@@ -54,8 +55,9 @@ private struct ErrorReply { string error; }
 
 final class ControlServer
 {
-	private HttpServer server;
-	private string address;
+	private LocalEndpoint endpoint;
+	version (unittest) private string address() { return endpoint.address; }
+	version (unittest) package(cydo) HttpServer server() { return endpoint.server; }
 
 	/// A null listen address describes a Unix-socket web listener.
 	this(AuthGate auth, string listenAddress, ushort port, bool tls,
@@ -123,24 +125,16 @@ final class ControlServer
 			}
 			conn.sendResponse(response);
 		};
-		auto endpoint = listenLocalEndpoint(directory, "control.sock", (Acceptor acceptor) {
+		endpoint = listenLocalEndpoint(directory, "control.sock", (Acceptor acceptor) {
 			auto listener = new HttpServer(acceptor);
 			listener.handleRequest = handleRequest;
 			return listener;
 		});
-		server = endpoint.server;
-		address = endpoint.address;
 	}
 
 	void close()
 	{
-		import std.array : array;
-
-		server.close();
-		foreach (c; server.connections.iterator.array)
-			if (c.conn.state.disconnectable)
-				c.conn.disconnect("shutting down");
-		removeLocalEndpoint(address);
+		endpoint.close();
 	}
 }
 
@@ -161,34 +155,31 @@ private HttpRequest controlRequest(string endpoint, string body)
 	return request;
 }
 
-/// Return null only when there is no listener.
-private Connector connectControl(string socketPath)
+private LocalConnectResult connectControl(string socketPath, bool waitingForExit = false)
 {
 	if (!checkDirectories(dirName(socketPath), false))
-		return null;
+		return LocalConnectResult(LocalConnectStatus.absent);
 
-	auto connection = connectLocalEndpoint(socketPath);
-	final switch (connection.status)
-	{
-		case LocalConnectStatus.absent:
-			return null;
-		case LocalConnectStatus.failed:
-		case LocalConnectStatus.busy:
-			throw new ControlError("Could not connect to the CyDo control socket at " ~ socketPath ~ ": " ~ connection.error);
-		case LocalConnectStatus.connected:
-			return connection.connector;
-	}
+	auto address = resolveLocalEndpoint(socketPath);
+	if (address is null)
+		return LocalConnectResult(LocalConnectStatus.absent);
+
+	auto connection = connectLocalEndpoint(address);
+	if (connection.status == LocalConnectStatus.failed ||
+		(connection.status == LocalConnectStatus.busy && !waitingForExit))
+		throw new ControlError("Could not connect to the CyDo control socket at " ~ socketPath ~ ": " ~ connection.error);
+	return connection;
 }
 
 private HttpResponse postControl(string socketPath, HttpRequest request, void delegate() onShutdownAccepted = null)
 {
-	auto connector = connectControl(socketPath);
-	if (connector is null)
+	auto connection = connectControl(socketPath);
+	if (connection.status == LocalConnectStatus.absent)
 		return null;
 
 	HttpResponse result;
 	string reason;
-	auto client = new HttpClient(onShutdownAccepted is null ? 5.seconds : Duration.zero, connector);
+	auto client = new HttpClient(onShutdownAccepted is null ? 5.seconds : Duration.zero, connection.connector);
 	// The client sends immediately on an already connected socket in keep-alive mode.
 	client.keepAlive = true;
 	if (onShutdownAccepted is null)
@@ -248,9 +239,13 @@ bool requestShutdown(RuntimeDirBase runtimeBase, bool force, void delegate() onA
 		return false;
 
 	// An idle connection can close while agents are still draining.
-	while (auto connector = connectControl(path))
+	while (true)
 	{
-		connector.getConnection().disconnect();
+		auto connection = connectControl(path, true);
+		if (connection.status == LocalConnectStatus.absent)
+			break;
+		if (connection.status == LocalConnectStatus.connected)
+			connection.connector.getConnection().disconnect();
 		Thread.sleep(100.msecs);
 	}
 	return true;

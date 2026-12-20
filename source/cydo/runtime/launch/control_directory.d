@@ -15,11 +15,16 @@ package(cydo):
 
 string controlDirectory(RuntimeDirBase runtimeBase)
 {
-	return buildPath(runtimeDir(runtimeBase), "control");
+	version (Windows)
+		return buildPath(runtimeBase.parent, runtimeBase.name, "control");
+	else
+		return buildPath(runtimeDir(runtimeBase), "control");
 }
 
 string prepareControlDirectory(RuntimeDirBase runtimeBase)
 {
+	version (Windows)
+		runtimeDir(runtimeBase);
 	auto directory = controlDirectory(runtimeBase);
 	checkDirectories(directory, true);
 	return directory;
@@ -51,7 +56,26 @@ bool checkDirectories(string directory, bool create)
 else version (Windows)
 bool checkDirectories(string directory, bool create)
 {
-	throw new ControlError("The CyDo control directory is not yet supported on Windows: " ~ directory);
+	import cydo.foundation.platform.windows_fs : createPrivateDirectory, inspectPrivateDirectory, PrivateDirectory;
+
+	auto runtime = dirName(directory);
+	auto runtimeStatus = inspectPrivateDirectory(runtime);
+	if (!create && runtimeStatus == PrivateDirectory.missing)
+		return false;
+	enforce!ControlError(runtimeStatus == PrivateDirectory.valid,
+		"CyDo runtime directory must be owned by the current user and have a private DACL: " ~ runtime);
+
+	auto status = inspectPrivateDirectory(directory);
+	if (status == PrivateDirectory.missing)
+	{
+		if (!create)
+			return false;
+		createPrivateDirectory(directory);
+		status = inspectPrivateDirectory(directory);
+	}
+	enforce!ControlError(status == PrivateDirectory.valid,
+		"CyDo control directory must be owned by the current user and have a private DACL: " ~ directory);
+	return true;
 }
 
 final class ControlError : Exception

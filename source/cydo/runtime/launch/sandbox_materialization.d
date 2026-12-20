@@ -63,7 +63,16 @@ string runtimeDir(RuntimeDirBase runtimeBase)
 {
 	auto base = runtimeBase.parent;
 	version (Windows)
-		makePrivateDirectory(base);
+	{
+		import cydo.foundation.platform.windows_fs : createPrivateDirectory;
+
+		if (!exists(base))
+			createPrivateDirectory(base);
+		auto path = buildPath(base, runtimeBase.name);
+		if (!exists(path))
+			createPrivateDirectory(path);
+		return path;
+	}
 	else
 	{
 		if (runtimeBase.name == "cydo" && !exists(base))
@@ -74,13 +83,11 @@ string runtimeDir(RuntimeDirBase runtimeBase)
 					~ parent ~ " (for " ~ base ~ ")");
 			makePrivateDirectory(base);
 		}
+		auto path = buildPath(base, runtimeBase.name);
+		if (!exists(path))
+			makePrivateDirectory(path);
+		return path;
 	}
-	auto path = buildPath(base, runtimeBase.name);
-	version (Windows)
-		makePrivateDirectory(path);
-	else if (!exists(path))
-		makePrivateDirectory(path);
-	return path;
 }
 
 public import cydo.foundation.platform.fs : makePrivateDirectory;

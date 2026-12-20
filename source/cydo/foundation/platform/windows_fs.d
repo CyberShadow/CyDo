@@ -255,8 +255,6 @@ bool canSearchDirectory(string path, out uint nativeError)
 
 bool readRegularFile(string path, out string text, scope Exception delegate(string) unreadable)
 {
-	import std.array : appender;
-
 	if (GetFileAttributesW(path.toUTF16z) == INVALID_FILE_ATTRIBUTES)
 	{
 		auto error = GetLastError();
@@ -264,10 +262,27 @@ bool readRegularFile(string path, out string text, scope Exception delegate(stri
 			return false;
 		throw unreadable((new FileException(path, error)).msg);
 	}
+	return readRegularFileOnOpen(path, text, unreadable, false);
+}
+
+package(cydo) bool readEndpointRendezvous(string path, out string text, scope Exception delegate(string) unreadable)
+{
+	return readRegularFileOnOpen(path, text, unreadable, true);
+}
+
+private bool readRegularFileOnOpen(string path, out string text, scope Exception delegate(string) unreadable,
+	bool allowMissingOnOpen)
+{
+	import std.array : appender;
 
 	auto handle = openPath(path, GENERIC_READ);
 	if (handle == INVALID_HANDLE_VALUE)
-		throw unreadable((new FileException(path, GetLastError())).msg);
+	{
+		auto error = GetLastError();
+		if (allowMissingOnOpen && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND))
+			return false;
+		throw unreadable((new FileException(path, error)).msg);
+	}
 	scope (exit) CloseHandle(handle);
 
 	BY_HANDLE_FILE_INFORMATION info;
@@ -291,7 +306,7 @@ bool readRegularFile(string path, out string text, scope Exception delegate(stri
 	return true;
 }
 
-private struct PrivateSecurity
+package(cydo) struct PrivateSecurity
 {
 	SECURITY_DESCRIPTOR descriptor;
 	SECURITY_ATTRIBUTES attributes;
@@ -336,6 +351,71 @@ private void check(BOOL result, string operation)
 {
 	if (!result)
 		throw new FileException(operation, GetLastError());
+}
+
+package(cydo) bool hasPrivateSecurity(HANDLE handle, string path, bool directory)
+{
+	import core.sys.windows.accctrl : SE_OBJECT_TYPE;
+	import core.sys.windows.aclapi : GetSecurityInfo;
+
+	PrivateSecurity expected;
+	expected.initialize(directory);
+	PSID owner;
+	PACL acl;
+	PSECURITY_DESCRIPTOR descriptor;
+	auto error = GetSecurityInfo(handle, SE_OBJECT_TYPE.SE_FILE_OBJECT,
+		OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, null, &acl, null, &descriptor);
+	if (error != ERROR_SUCCESS)
+		throw new FileException(path, error);
+	scope (exit) LocalFree(descriptor);
+
+	SECURITY_DESCRIPTOR_CONTROL control;
+	DWORD revision;
+	check(GetSecurityDescriptorControl(descriptor, &control, &revision), path);
+	if (!EqualSid(owner, expected.sid()) || !(control & SE_DACL_PROTECTED) || acl is null || acl.AceCount != 1)
+		return false;
+
+	void* actualAce;
+	void* expectedAce;
+	check(GetAce(acl, 0, &actualAce), path);
+	check(GetAce(expected.dacl(), 0, &expectedAce), path);
+	auto length = (cast(ACE_HEADER*) actualAce).AceSize;
+	return length == (cast(ACE_HEADER*) expectedAce).AceSize
+		&& (cast(ubyte*) actualAce)[0 .. length] == (cast(ubyte*) expectedAce)[0 .. length];
+}
+
+package(cydo) enum PrivateDirectory { missing, unsafe, valid }
+
+package(cydo) PrivateDirectory inspectPrivateDirectory(string path)
+{
+	auto handle = openPath(path, FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_FLAG_OPEN_REPARSE_POINT);
+	if (handle == INVALID_HANDLE_VALUE)
+	{
+		auto error = GetLastError();
+		if (isMissingPathError(error))
+			return PrivateDirectory.missing;
+		if (error == ERROR_ACCESS_DENIED)
+			return PrivateDirectory.unsafe;
+		throw new FileException(path, error);
+	}
+	scope (exit) CloseHandle(handle);
+
+	FileAttributeTag tagged;
+	check(queryFileAttributeTag(handle, tagged), path);
+	return attributesAreDirectory(tagged.attributes) && !(tagged.attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+		&& hasPrivateSecurity(handle, path, true) ? PrivateDirectory.valid : PrivateDirectory.unsafe;
+}
+
+package(cydo) void createPrivateDirectory(string path)
+{
+	PrivateSecurity security;
+	security.initialize(true);
+	if (!CreateDirectoryW(path.toUTF16z, &security.attributes))
+	{
+		auto error = GetLastError();
+		if (error != ERROR_ALREADY_EXISTS)
+			throw new FileException(path, error);
+	}
 }
 
 void makePrivateDirectory(string path)
@@ -408,9 +488,14 @@ void writeNewPrivateFile(string path, string content, string description)
 void writePrivateFileAtomically(string path, string contents, string description)
 {
 	import std.path : dirName;
+	makePrivateDirectory(dirName(path));
+	replacePrivateFileAtomically(path, contents, description);
+}
+
+package(cydo) void replacePrivateFileAtomically(string path, string contents, string description)
+{
 	import std.uuid : randomUUID;
 
-	makePrivateDirectory(dirName(path));
 	auto temporary = path ~ "." ~ randomUUID().toString;
 	writePrivateFile(temporary, contents, description);
 	auto temporaryName = temporary.toUTF16z;
