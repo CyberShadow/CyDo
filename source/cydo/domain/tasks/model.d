@@ -1698,7 +1698,7 @@ final class TaskProcessQueue
 	void requeueWakesAfterTransportLoss(ulong incarnation, bool reopen = true)
 	{
 		assert(!deadPending);
-		requestDead(null, false, DeadIntent.init, incarnation).ignoreResult();
+		requestDead(supersedes: false, intent: DeadIntent.init, incarnation: incarnation).ignoreResult();
 		const wasAlivePending = alivePending;
 		const hadUserWake = userWakePending;
 		mutatePending({
@@ -1760,6 +1760,18 @@ final class TaskProcessQueue
 	Promise!void requestDead(void delegate() granted = null, bool supersedes = true,
 		DeadIntent intent = DeadIntent.init, ulong incarnation = 0)
 	{
+		return requestDeadImpl(granted, supersedes, intent, incarnation);
+	}
+
+	Promise!void requestDead(Promise!void delegate() granted, bool supersedes = true,
+		DeadIntent intent = DeadIntent.init, ulong incarnation = 0)
+	{
+		return requestDeadImpl(granted, supersedes, intent, incarnation);
+	}
+
+	private Promise!void requestDeadImpl(Grant)(Grant granted, bool supersedes,
+		DeadIntent intent, ulong incarnation)
+	{
 		auto request = new DeadRequest;
 		request.intent = intent;
 		request.incarnation = incarnation;
@@ -1779,20 +1791,52 @@ final class TaskProcessQueue
 				onPendingChanged_();
 		}
 		return queue_.addGoal(ProcessState.Dead).then((Queue.Lock lock) {
+			bool handedOff;
+			scope (exit)
+				if (!handedOff)
+					queue_.release(lock);
 			dequeue();
-			scope(exit) queue_.release(lock);
-			if (granted !is null)
-				granted();
-			if (!deadPending && afterDead_ !is null)
+			void afterDead()
 			{
-				auto callback = afterDead_;
-				afterDead_ = null;
-				callback();
+				if (!deadPending && afterDead_ !is null)
+				{
+					auto callback = afterDead_;
+					afterDead_ = null;
+					callback();
+				}
 			}
-			return resolve();
+			static if (is(Grant == void delegate()))
+			{
+				if (granted !is null)
+					granted();
+				afterDead();
+				return resolve();
+			}
+			else
+			{
+				void finish()
+				{
+					scope (exit) queue_.release(lock);
+					afterDead();
+				}
+				try
+				{
+					auto pending = granted().then(&finish, (Exception error) {
+						finish();
+						throw error;
+					});
+					handedOff = true;
+					return pending;
+				}
+				catch (Exception error)
+				{
+					afterDead();
+					return reject!void(error);
+				}
+			}
 		}, (Exception) {
 			dequeue();
-			return requestDead(granted, supersedes, intent, incarnation);
+			return requestDeadImpl(granted, supersedes, intent, incarnation);
 		});
 	}
 }
@@ -1814,11 +1858,11 @@ unittest
 		foreach (second; [EndMode.finishTurn, EndMode.cancelTurn, EndMode.terminate])
 		{
 			auto queue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Alive);
-			queue.requestDead(null, true, TaskProcessQueue.DeadIntent(first), 1).ignoreResult();
-			queue.requestDead(null, true, TaskProcessQueue.DeadIntent(second, true), 1).ignoreResult();
+			queue.requestDead(supersedes: true, intent: TaskProcessQueue.DeadIntent(first), incarnation: 1).ignoreResult();
+			queue.requestDead(supersedes: true, intent: TaskProcessQueue.DeadIntent(second, true), incarnation: 1).ignoreResult();
 			assert(queue.deadIntentFor(1) == TaskProcessQueue.DeadIntent(max(first, second), true));
 
-			queue.requestDead(null, true, TaskProcessQueue.DeadIntent(first), 2).ignoreResult();
+			queue.requestDead(supersedes: true, intent: TaskProcessQueue.DeadIntent(first), incarnation: 2).ignoreResult();
 			assert(queue.mergePendingDeadIntent(2, TaskProcessQueue.DeadIntent(second, true)));
 			assert(queue.deadIntentFor(2) == TaskProcessQueue.DeadIntent(max(first, second), true));
 			socketManager.loop();
@@ -1831,9 +1875,9 @@ unittest
 	import ae.net.asockets : socketManager;
 
 	auto queue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Alive);
-	queue.requestDead(null, true, TaskProcessQueue.DeadIntent(EndMode.cancelTurn), 1).ignoreResult();
-	queue.requestDead(null, true, TaskProcessQueue.DeadIntent(EndMode.finishTurn, true), 1).ignoreResult();
-	queue.requestDead(null, true, TaskProcessQueue.DeadIntent.init, 2).ignoreResult();
+	queue.requestDead(supersedes: true, intent: TaskProcessQueue.DeadIntent(EndMode.cancelTurn), incarnation: 1).ignoreResult();
+	queue.requestDead(supersedes: true, intent: TaskProcessQueue.DeadIntent(EndMode.finishTurn, true), incarnation: 1).ignoreResult();
+	queue.requestDead(supersedes: true, intent: TaskProcessQueue.DeadIntent.init, incarnation: 2).ignoreResult();
 	assert(queue.deadIntentFor(1) == TaskProcessQueue.DeadIntent(EndMode.cancelTurn, true));
 	assert(queue.deadIntentFor(2) == TaskProcessQueue.DeadIntent.init);
 	socketManager.loop();
@@ -1965,6 +2009,93 @@ unittest
 	socketManager.loop();
 	assert(calls == ["first Dead", "second Dead", "repump"]);
 	assertThrown!AssertError(queue.repumpAfterDead(null));
+}
+
+@("TaskProcessQueue holds Dead through asynchronous grants and releases on failure")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	enum Completion { fulfill, reject, throwSynchronously }
+	foreach (completion; [Completion.fulfill, Completion.reject, Completion.throwSynchronously])
+	{
+		string[] calls;
+		auto queue = new TaskProcessQueue((ProcessState state) {
+			if (state == ProcessState.Alive)
+				calls ~= "Alive transition";
+			return resolve(state);
+		}, ProcessState.Alive);
+		auto grant = new Promise!void;
+		auto failure = new Exception("Dead grant failed");
+		bool deadFulfilled;
+		Exception deadRejected;
+		queue.repumpAfterDead({ calls ~= "afterDead"; });
+		queue.requestDead(delegate Promise!void() {
+			calls ~= "Dead granted";
+			queue.requestAlive(() {
+				calls ~= "Alive granted";
+				return resolve();
+			}).ignoreResult();
+			if (completion == Completion.throwSynchronously)
+				throw failure;
+			return grant;
+		}).then({
+			deadFulfilled = true;
+		}, (Exception error) {
+			deadRejected = error;
+		}).ignoreResult();
+		socketManager.loop();
+
+		if (completion != Completion.throwSynchronously)
+		{
+			assert(calls == ["Dead granted"]);
+			assert(queue.alivePending && !deadFulfilled && deadRejected is null);
+			if (completion == Completion.fulfill)
+				grant.fulfill();
+			else
+				grant.reject(failure);
+			socketManager.loop();
+		}
+
+		assert(calls == ["Dead granted", "afterDead", "Alive transition", "Alive granted"]);
+		assert(!queue.alivePending);
+		assert(deadFulfilled == (completion == Completion.fulfill));
+		assert(deadRejected is (completion == Completion.fulfill ? null : failure));
+	}
+}
+
+@("A throwing Dead dequeue observer releases both grant locks")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	foreach (asyncGrant; [false, true])
+	{
+		auto queue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
+		auto failure = new Exception("Dead dequeue observer failed");
+		bool deadQueued, aliveGranted;
+		Exception deadRejected;
+		queue.observePendingChanges({
+			if (queue.deadPending)
+				deadQueued = true;
+			else if (deadQueued)
+			{
+				deadQueued = false;
+				queue.requestAlive(() {
+					aliveGranted = true;
+					return resolve();
+				}).ignoreResult();
+				throw failure;
+			}
+		});
+		auto dead = asyncGrant
+			? queue.requestDead(delegate Promise!void() { assert(false, "Dead grant ran after observer failure"); })
+			: queue.requestDead(delegate void() { assert(false, "Dead grant ran after observer failure"); });
+		dead.then({ assert(false, "Dead fulfilled after observer failure"); },
+			(Exception error) { deadRejected = error; }).ignoreResult();
+		socketManager.loop();
+		assert(deadRejected is failure && aliveGranted && !queue.deadPending && !queue.alivePending);
+	}
 }
 
 @("TaskProcessQueue clears dequeued wakes from its backing array")

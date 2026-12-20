@@ -1951,7 +1951,7 @@ unittest
 		startAgyRoutePrompt(f);
 		if (finishTurn)
 		{
-			runner.requestDead(owner, null, EndMode.finishTurn, userEnd: true).ignoreResult();
+			runner.requestDead(owner, mode: EndMode.finishTurn, userEnd: true).ignoreResult();
 			drainNextTicks();
 			assert(f.session.inputClosed && f.session.inputState == InputState.busy
 				&& runner.writableSession(owner) is null);

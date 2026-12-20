@@ -1208,7 +1208,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					held();
 					expect(1, 1, [], 0);
 					assert(1 in runner.endScans_);
-					runner.requestDead(1, null, EndMode.cancelTurn).ignoreResult();
+					runner.requestDead(1, mode: EndMode.cancelTurn).ignoreResult();
 					closed(EndMode.cancelTurn, false);
 					break;
 				case HeldEndProbe.scanFailure:

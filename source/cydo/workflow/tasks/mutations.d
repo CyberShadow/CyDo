@@ -126,6 +126,7 @@ struct TaskMutationServiceHost
 	const(TaskTypeDef)* delegate(string projectPath, string taskTypeName) taskTypeForProject;
 	Promise!ProcessState delegate(ProcessState) delegate(int tid) makeProcessQueueSF;
 	Promise!void delegate(int tid, void delegate() granted, EndMode mode) requestTaskDead;
+	Promise!void delegate(int tid, Promise!void delegate() granted, EndMode mode) holdTaskDead;
 	Promise!void delegate(int tid, void delegate() granted) waitForTaskExit;
 	Promise!void delegate(int tid, TaskWakeWrite write) wakeSession;
 

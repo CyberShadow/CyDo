@@ -1032,6 +1032,7 @@ class App
 			},
 			makeProcessQueueSF: &makeProcessQueueSF,
 			requestTaskDead: (int tid, void delegate() granted, EndMode mode) => taskSessionRunner.requestDead(tid, granted, mode),
+			holdTaskDead: (int tid, Promise!void delegate() granted, EndMode mode) => taskSessionRunner.requestDead(tid, granted, mode),
 			waitForTaskExit: (int tid, void delegate() granted) => taskSessionRunner.waitForTaskExit(tid, granted),
 			wakeSession: (int tid, TaskWakeWrite write) => taskSessionRunner.wakeSession(tid, write),
 			persistence: () => &persistence,
@@ -1053,9 +1054,7 @@ class App
 			servedHistoryMode: &historyOperationsPublisher.servedHistoryMode,
 			resolveTaskHistory: &resolveTaskHistory,
 			reportUnavailableHistory: &historyLineage.reportUnavailableHistory,
-			requireLiveHistoryLaunch: (int tid, const ref HistoryAccess access) {
-				return taskSessionRunner.requireLiveHistoryLaunch(tid, access);
-			},
+			requireLiveHistoryLaunch: &taskSessionRunner.requireLiveHistoryLaunch,
 			captureNativeHistorySource: &taskSessionRunner.captureNativeHistorySource,
 			openNativeHistorySourceOperation:
 				&taskSessionRunner.openNativeHistorySourceOperation!NativeHistorySourceOperation,

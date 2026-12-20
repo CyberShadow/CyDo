@@ -1424,6 +1424,18 @@ class TaskSessionRunner
 	Promise!void requestDead(int tid, void delegate() granted = null,
 		EndMode mode = EndMode.finishTurn, bool intentional = true, bool userEnd = false)
 	{
+		return requestDeadImpl(tid, granted, mode, intentional, userEnd);
+	}
+
+	Promise!void requestDead(int tid, Promise!void delegate() granted,
+		EndMode mode = EndMode.finishTurn, bool intentional = true, bool userEnd = false)
+	{
+		return requestDeadImpl(tid, granted, mode, intentional, userEnd);
+	}
+
+	private Promise!void requestDeadImpl(Grant)(int tid, Grant granted,
+		EndMode mode, bool intentional, bool userEnd)
+	{
 		auto task = requireTask(tid, "Task must exist when requesting exit");
 		auto session = sessionForTask(tid);
 		if (session !is null)
@@ -1437,7 +1449,7 @@ class TaskSessionRunner
 		return queueDead(task, sessionForTask(tid), granted, false, TaskProcessQueue.DeadIntent.init);
 	}
 
-	private Promise!void queueDead(TaskData* task, AgentSession session, void delegate() granted,
+	private Promise!void queueDead(Grant)(TaskData* task, AgentSession session, Grant granted,
 		bool supersedes, TaskProcessQueue.DeadIntent intent)
 	{
 		const wasEnding = sessionEnding(task.tid);
@@ -2714,7 +2726,7 @@ public:
 			if (task.killPromise !is null)
 				sessionForTask(tid).end(EndMode.terminate);
 			else if (!upgraded)
-				requestDead(tid, null, EndMode.terminate).ignoreResult();
+				requestDead(tid, mode: EndMode.terminate).ignoreResult();
 		}
 	}
 
@@ -2731,7 +2743,7 @@ public:
 		if (task.processQueue.mergePendingDeadIntent(task.sessionIncarnation, intent, supersedes: true))
 			task.exitRequested = true;
 		else
-			requestDead(task.tid, null, EndMode.terminate).ignoreResult();
+			requestDead(task.tid, mode: EndMode.terminate).ignoreResult();
 	}
 
 	/// Plain End waits for settlement. A repeated End starts closing.
@@ -2776,7 +2788,7 @@ public:
 				TaskProcessQueue.DeadIntent(EndMode.finishTurn, true)))
 				task.exitRequested = true;
 			if (queue.supersedeQueuedUserWakes() && !queue.alivePending)
-				queue.requestDead(null, false).ignoreResult();
+				queue.requestDead(supersedes: false).ignoreResult();
 			return;
 		}
 
@@ -3070,7 +3082,7 @@ public:
 				settleFailedOutcome(tid, "Killed by the user", "Task killed");
 			}
 			else
-				requestDead(tid, null, plan.action == KillAction.terminateStartup ? EndMode.terminate : EndMode.finishTurn).ignoreResult();
+				requestDead(tid, mode: plan.action == KillAction.terminateStartup ? EndMode.terminate : EndMode.finishTurn).ignoreResult();
 			if (killProcess)
 			{
 				auto effective = session.kill();
@@ -4121,11 +4133,11 @@ public:
 			case EndingCause.startupFailed:
 				if (!current.processQueue.mergePendingDeadIntent(current.sessionIncarnation,
 					TaskProcessQueue.DeadIntent(EndMode.cancelTurn)))
-					requestDead(tid, null, EndMode.cancelTurn, intentional: false).ignoreResult();
+					requestDead(tid, mode: EndMode.cancelTurn, intentional: false).ignoreResult();
 				break;
 			case EndingCause.exited:
 				if (!current.processQueue.deadPending)
-					requestDead(tid, null, EndMode.cancelTurn, intentional: false).ignoreResult();
+					requestDead(tid, mode: EndMode.cancelTurn, intentional: false).ignoreResult();
 				break;
 			}
 			if (cause != EndingCause.requested && !current.wasKilledByUser)
@@ -7278,7 +7290,7 @@ unittest
 			auto original = agent.session;
 			original.exitOnClose = false;
 			runner.endTask(1);
-			runner.requestDead(1, null, EndMode.cancelTurn).ignoreResult();
+			runner.requestDead(1, mode: EndMode.cancelTurn).ignoreResult();
 			runner.resumeTask(1).ignoreResult();
 			drainNextTicks();
 			assert(original.endModes == [EndMode.cancelTurn]);
@@ -9008,7 +9020,7 @@ unittest
 			task.observeTurn();
 			if (deadPending)
 			{
-				runner.requestDead(1, null, EndMode.terminate).ignoreResult();
+				runner.requestDead(1, mode: EndMode.terminate).ignoreResult();
 				assert(runner.writableSession(1) is null && runner.sessionForTask(1) is agent.session);
 				runner.requestTaskEnd(1);
 				assert(agent.session.cancellations == 0 && !task.turns.endRequested);
@@ -12358,7 +12370,7 @@ unittest
 			case Ending.end: runner.endTask(1); break;
 			case Ending.undo:
 				task.setUndoStopInProgress(true, &runner.pauseAvailabilityChanged);
-				runner.requestDead(1, null, EndMode.cancelTurn).ignoreResult();
+				runner.requestDead(1, mode: EndMode.cancelTurn).ignoreResult();
 				break;
 		}
 		drainNextTicks();

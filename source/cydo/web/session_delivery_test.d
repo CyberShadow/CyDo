@@ -1822,7 +1822,7 @@ unittest
 		}
 
 		bool stopped;
-		runner.requestDead(1, null, EndMode.cancelTurn)
+		runner.requestDead(1, mode: EndMode.cancelTurn)
 			.then(() { stopped = true; }, (Exception e) { assert(false, e.msg); })
 			.ignoreResult();
 		drainNextTicks();
