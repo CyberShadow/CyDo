@@ -280,6 +280,13 @@ struct AgentsConfig
 		return runnable.remove(name);
 	}
 
+	const(string)[] leaves(string name) const
+	{
+		if (auto pool = name in pools)
+			return pool.pool.members;
+		return name in runnable ? [name] : null;
+	}
+
 	static AgentsConfig fromYAML(scope ConfigParser!AgentsConfig parser)
 	{
 		import std.sumtype : match;

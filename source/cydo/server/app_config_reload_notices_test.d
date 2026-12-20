@@ -89,7 +89,7 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 import cydo.workflow.usage.service : PlanUsageService;
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
-	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
+	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : CydoMeta, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, HistoryOperations, NoticeLevel, TaskListEntry, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
@@ -334,7 +334,7 @@ import cydo.protocol : AuthMethod;
 	app.configWatcher.start(app.config.ui.custom_css.path);
 	scope (exit) app.configWatcher.stop();
 	app.taskTypeCatalog = new TaskTypeCatalog(configDir, root, definitions,
-		name => agentMembers(app.config, name));
+		name => agentLeaves(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
 	foreach (agentName; app.config.agents.keys)
 		app.runtimeState.testAgentsByName[agentName] = app.runtimeState.createConfiguredAppAgent(app.runtimeState.testConfig, agentName);
@@ -614,7 +614,7 @@ YAML";
 		assert(originalTypes.byName("successor") !is null);
 
 		fixture.reload(candidate);
-		assert(agentMembers(app.config, "p") == ["b"] && agentMembers(app.config, "a") == ["b"],
+		assert(agentLeaves(app.config, "p") == ["b"] && agentLeaves(app.config, "a") == ["b"],
 			"The global config reload should apply both pool definitions");
 		assert("config" !in app.notices);
 		auto error = catalog.loadError(fixture.project);
@@ -651,8 +651,8 @@ YAML";
 		"p: {pool: {members: [b]"));
 
 	assert("config" !in app.notices);
-	assert(agentMembers(app.config, "retired") is null);
-	assert(agentMembers(app.config, "p") == ["b"] && agentMembers(app.config, "a") == ["b", "c"]);
+	assert(agentLeaves(app.config, "retired") is null);
+	assert(agentLeaves(app.config, "p") == ["b"] && agentLeaves(app.config, "a") == ["b", "c"]);
 	auto error = catalog.loadError(fixture.project);
 	assert(error.canFind(fixture.overridePath) && error.canFind("retiring: agent 'retired' is not a configured agent"), error);
 	assert(catalog.getTaskTypesForProject(fixture.project) is originalTypes);
@@ -698,7 +698,7 @@ YAML";
 	assert(app.config.agents["review-q"].driver.value == AgentDriver.claude);
 	assert(!isPoolName(app.config, "review-q"));
 	assert("review-q" in app.runtimeState.testAgentsByName);
-	assert(agentMembers(app.config, "review-p") == ["review-member"]);
+	assert(agentLeaves(app.config, "review-p") == ["review-member"]);
 
 	error = catalog.loadError(fixture.project);
 	assert(error.canFind(fixture.overridePath) && error.canFind("keep_context cluster")

@@ -10,7 +10,7 @@ import ae.utils.promise : Promise, resolve;
 import ae.utils.statequeue : StateQueue;
 
 import cydo.agent.contract : Agent;
-import cydo.agent.resolver : agentMembers, createConfiguredAgent, displayNameForDriver, isConfiguredAgentName, isPoolName, tryCreateConfiguredAgent;
+import cydo.agent.resolver : agentLeaves, createConfiguredAgent, displayNameForDriver, isConfiguredAgentName, isPoolName, tryCreateConfiguredAgent;
 import cydo.domain.agents.pool_selection : PoolAllocator;
 import cydo.protocol : AgentAvailability, AgentInfoEntry, ModelChoice, PoolStrategy;
 import cydo.runtime.config : AgentConfig, CydoConfig, ModelSpec, SandboxConfig, configPath, driverSupportsEffort, agentLimitsConfigured;
@@ -267,7 +267,7 @@ final class RuntimeState
 
 	private void checkTaskTypeAgents(ref CydoConfig candidate)
 	{
-		host.checkTaskTypeAgents(name => agentMembers(candidate, name),
+		host.checkTaskTypeAgents(name => agentLeaves(candidate, name),
 			name => isConfiguredAgentName(config, name) == isConfiguredAgentName(candidate, name)
 				&& isPoolName(config, name) == isPoolName(candidate, name));
 	}

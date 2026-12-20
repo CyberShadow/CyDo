@@ -397,10 +397,10 @@ void generateDot(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoi
 // ---------------------------------------------------------------------------
 
 private void printValidationErrors(TaskTypeConfig config, string[] promptDirs,
-	const(string)[] delegate(string) agentMembers)
+	const(string)[] delegate(string) agentLeaves)
 {
 	auto errors = validateTaskTypes(config.types, config.entryPoints, config.singletons,
-		agentMembers, promptDirs);
+		agentLeaves, promptDirs);
 	if (errors.length > 0)
 	{
 		writeln("=== Validation Errors ===\n");
@@ -410,18 +410,18 @@ private void printValidationErrors(TaskTypeConfig config, string[] promptDirs,
 	}
 }
 
-void runSimulator(TaskTypeConfig config, string[] promptDirs, const(string)[] delegate(string) agentMembers)
+void runSimulator(TaskTypeConfig config, string[] promptDirs, const(string)[] delegate(string) agentLeaves)
 {
-	printValidationErrors(config, promptDirs, agentMembers);
+	printValidationErrors(config, promptDirs, agentLeaves);
 
 	printTypes(config.types, config.entryPoints);
 	writeln();
 	simulateWorkflow(config.types, config.entryPoints);
 }
 
-void runDot(TaskTypeConfig config, string[] promptDirs, const(string)[] delegate(string) agentMembers)
+void runDot(TaskTypeConfig config, string[] promptDirs, const(string)[] delegate(string) agentLeaves)
 {
-	printValidationErrors(config, promptDirs, agentMembers);
+	printValidationErrors(config, promptDirs, agentLeaves);
 
 	generateDot(config.types, config.entryPoints);
 }

@@ -104,18 +104,18 @@ class TaskTypeCatalog
 	private string configDir;
 	private string taskTypesDir;
 	private string taskTypesPath;
-	private const(string)[] delegate(string) agentMembers;
+	private const(string)[] delegate(string) agentLeaves;
 	private void delegate(string, string, bool) onProjectLoad;
 	private void delegate(string) beforeProjectLoad;
 
-	this(string configDir, string taskTypesDir, string taskTypesPath, const(string)[] delegate(string) agentMembers,
+	this(string configDir, string taskTypesDir, string taskTypesPath, const(string)[] delegate(string) agentLeaves,
 		void delegate(string projectPath, string error, bool keptPrevious) onProjectLoad = null,
 		void delegate(string projectPath) beforeProjectLoad = null)
 	{
 		this.configDir = configDir;
 		this.taskTypesDir = taskTypesDir;
 		this.taskTypesPath = taskTypesPath;
-		this.agentMembers = agentMembers;
+		this.agentLeaves = agentLeaves;
 		this.onProjectLoad = onProjectLoad is null
 			? delegate void(string projectPath, string error, bool keptPrevious) {}
 			: onProjectLoad;
@@ -124,18 +124,18 @@ class TaskTypeCatalog
 			: beforeProjectLoad;
 	}
 
-	this(string configDir, string taskTypesDir, string taskTypesPath, const(string)[] function(string) agentMembers,
+	this(string configDir, string taskTypesDir, string taskTypesPath, const(string)[] function(string) agentLeaves,
 		void delegate(string projectPath, string error, bool keptPrevious) onProjectLoad = null,
 		void delegate(string projectPath) beforeProjectLoad = null)
 	{
-		this(configDir, taskTypesDir, taskTypesPath, (string name) => agentMembers(name),
+		this(configDir, taskTypesDir, taskTypesPath, (string name) => agentLeaves(name),
 			onProjectLoad, beforeProjectLoad);
 	}
 
 	private void validateSnapshot(TaskTypeSnapshot snapshot, string paths)
 	{
 		auto errors = validateTaskTypes(snapshot.types, snapshot.entryPoints, snapshot.singletons,
-			agentMembers, snapshot.promptDirs);
+			agentLeaves, snapshot.promptDirs);
 		if (errors.length > 0)
 			throw new ConfigFileException(ConfigErrorKind.invalid, paths, errors.join("; "));
 	}
@@ -267,7 +267,7 @@ class TaskTypeCatalog
 			auto conflicts = validateKeepContextAgentClusters(types, candidate);
 			if (conflicts.length == 0)
 				continue;
-			auto existing = validateKeepContextAgentClusters(types, agentMembers);
+			auto existing = validateKeepContextAgentClusters(types, agentLeaves);
 			foreach (cluster, conflict; conflicts)
 				if (cluster !in existing && conflict.literals.all!(name => keepsAgentKind(name)))
 					throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir),

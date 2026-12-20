@@ -91,7 +91,7 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 import cydo.workflow.usage.service : PlanUsageService;
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
-	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
+	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : ErrorOperation, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, PoolStrategy, WsMessage;
@@ -826,7 +826,7 @@ YAML");
 	app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: scratch.path,
 		allowed_agents: SetInfo!(string[])(["claude"], true))];
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
-		definitions, name => agentMembers(app.config, name));
+		definitions, name => agentLeaves(app.config, name));
 
 	auto snapshot = parseJSON(app.taskTypeSubscriptions.snapshot("local", project));
 	auto noticeId = "task-types:entry-agents:" ~ encodeNoticeKey("local")
@@ -1275,7 +1275,7 @@ user_entry_points:
     prompt_template: prompts/blank.md
 EOS");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
-		name => agentMembers(app.config, name));
+		name => agentLeaves(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
 
 	auto snapshot = jsonParse!TaskTypesListMessage(app.taskTypeSubscriptions.snapshot("local", null));
@@ -1450,7 +1450,7 @@ singletons:
     offered_to: interactive
 EOS");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), definitions,
-		name => agentMembers(app.config, name));
+		name => agentLeaves(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
 	auto runner = new GatedSubmissionRunner(app, fixture.session, true);
 	app.taskSessionRunner = runner;

@@ -93,7 +93,7 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 	readGitCommitSubjects;
 import cydo.workflow.usage.service : PlanUsageService;
 
-import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, TaskAgentCheck, taskOverrideLabel,
+import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, TaskAgentCheck, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : CydoMeta, TaskStateMessage;
@@ -496,7 +496,7 @@ class App
 			auto taskTypesPath = buildPath(baseDir, "defs/task-types.yaml");
 			webDistDir = buildPath(baseDir, "web/dist/");
 			taskTypeCatalog = new TaskTypeCatalog(configDir, taskTypesDir, taskTypesPath,
-				(string name) => agentMembers(config, name), &notices.reportProjectTaskTypeLoad,
+				(string name) => agentLeaves(config, name), &notices.reportProjectTaskTypeLoad,
 				projectPath => configWatcher.ensureProjectWatch(projectPath));
 		}
 		taskTypeCatalog.reloadGlobal();

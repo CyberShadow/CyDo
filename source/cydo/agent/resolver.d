@@ -39,16 +39,14 @@ bool isConfiguredAgentName(const ref CydoConfig config, string agentName)
 	return (agentName in config.agents) !is null;
 }
 
-const(string)[] agentMembers(const ref CydoConfig config, string name)
+const(string)[] agentLeaves(const ref CydoConfig config, string name)
 {
-	if (auto pool = name in config.agents.pools)
-		return pool.pool.members;
-	return isConfiguredAgentName(config, name) ? [name] : null;
+	return config.agents.leaves(name);
 }
 
 bool isSelectableAgentName(const ref CydoConfig config, string name)
 {
-	return agentMembers(config, name) !is null;
+	return agentLeaves(config, name) !is null;
 }
 
 bool isPoolName(const ref CydoConfig config, string name)
@@ -378,7 +376,7 @@ struct TaskAgentPolicy
 			return true;
 		if (check == TaskAgentCheck.keep && isConfiguredAgentName(*config, agent))
 			foreach (name; allowed)
-				if (agentMembers(*config, name).canFind(agent))
+				if (agentLeaves(*config, name).canFind(agent))
 					return true;
 		return false;
 	}

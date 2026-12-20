@@ -713,7 +713,7 @@ version (unittest)
 unittest // The complete examples and documented edits load through the runtime.
 {
 	import cydo.agent.resolver : createConfiguredAgent, effectiveDefaultAgentName,
-		agentMembers, resolvePermissionSettings;
+		agentLeaves, resolvePermissionSettings;
 	import cydo.domain.policy.permissions : evaluatePermissionPolicy;
 	import cydo.domain.task_types.definition : parsePromptTemplateText, validateTaskTypes;
 	import cydo.domain.tasks.model : resolveTaskDir;
@@ -809,7 +809,7 @@ unittest // The complete examples and documented edits load through the runtime.
 	write(buildPath(root, "prompts", "sample_report.md"),
 		"Write a report at {{ output_file }} about: {{ task_description }}");
 	auto promptDirs = [root, dirName(packaged)];
-	auto configured = (string name) => agentMembers(config, name);
+	auto configured = (string name) => agentLeaves(config, name);
 	auto catalog = loadTaskTypes(packaged, overlay);
 	auto errors = validateTaskTypes(catalog.types, catalog.entryPoints, catalog.singletons,
 		configured, promptDirs);

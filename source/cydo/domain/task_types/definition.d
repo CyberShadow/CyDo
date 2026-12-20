@@ -1686,7 +1686,7 @@ string resolveModelClass(DjinjaTemplate expr, string workspace, string agent)
 // ---------------------------------------------------------------------------
 
 string[] validateTaskTypes(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints,
-	const(SingletonDef)[] singletons, const(string)[] delegate(string) agentMembers,
+	const(SingletonDef)[] singletons, const(string)[] delegate(string) agentLeaves,
 	string[] typesDirs = null, Platform platform = currentPlatform)
 {
 	import cydo.foundation.system.framing : validateTemplateSource;
@@ -1990,20 +1990,20 @@ string[] validateTaskTypes(const(TaskTypeDef)[] types, const(UserEntryPointDef)[
 			if (allowed.length == 0)
 				errors ~= def.name ~ ": allowed_agents must list at least one agent; omit it to allow all";
 			foreach (name; allowed)
-				if (agentMembers(name) is null)
+				if (agentLeaves(name) is null)
 					errors ~= unknownAgent(name, format!"task_types['%s'].allowed_agents (%s)"(def.name, name),
 						format("%s.allowed_agents: '%s' is not a configured agent", def.name, name));
 			if (allowed.length && !def.agent.dynamic && !allowed.canFind(def.agent.source))
 				errors ~= format("%s: agent '%s' is not in allowed_agents [%s]", def.name,
 					def.agent.source, allowed.join(", "));
 		}
-		if (!def.agent.dynamic && agentMembers(def.agent.source) is null)
+		if (!def.agent.dynamic && agentLeaves(def.agent.source) is null)
 			errors ~= unknownAgent(def.agent.source,
 				format!"task_types['%s'].agent (%s)"(def.name, def.agent.source),
 				format("%s: agent '%s' is not a configured agent", def.name, def.agent.source));
 	}
 
-	return errors ~ validateKeepContextAgentClusters(types, agentMembers).values
+	return errors ~ validateKeepContextAgentClusters(types, agentLeaves).values
 		.map!(conflict => conflict.message).array;
 }
 
@@ -2014,7 +2014,7 @@ package(cydo) struct KeepContextAgentConflict
 }
 
 package(cydo) KeepContextAgentConflict[string] validateKeepContextAgentClusters(const(TaskTypeDef)[] types,
-	const(string)[] delegate(string) agentMembers)
+	const(string)[] delegate(string) agentLeaves)
 {
 	KeepContextAgentConflict[string] errors;
 	// Hardcoded agents within a keep_context cluster must have the same members.
@@ -2074,7 +2074,7 @@ package(cydo) KeepContextAgentConflict[string] validateKeepContextAgentClusters(
 				continue;
 			auto literal = dp.agent.source;
 			literals ~= literal;
-			if (agentMembers(literal) !is null)
+			if (agentLeaves(literal) !is null)
 				hardcodedAgents[m] = literal;
 		}
 
@@ -2083,9 +2083,9 @@ package(cydo) KeepContextAgentConflict[string] validateKeepContextAgentClusters(
 		auto configuredLiterals = hardcodedAgents.values;
 		if (configuredLiterals.length < 2)
 			continue;
-		auto referenceMembers = agentMembers(configuredLiterals[0]);
+		auto referenceMembers = agentLeaves(configuredLiterals[0]);
 		if (!configuredLiterals[1 .. $].any!((literal) {
-			auto candidate = agentMembers(literal);
+			auto candidate = agentLeaves(literal);
 			return candidate.length != referenceMembers.length
 				|| candidate.any!(name => !referenceMembers.canFind(name));
 		}))
@@ -2106,11 +2106,11 @@ package(cydo) KeepContextAgentConflict[string] validateKeepContextAgentClusters(
 }
 
 string[] validateTaskTypes(const(TaskTypeDef)[] types, const(UserEntryPointDef)[] entryPoints,
-	const(SingletonDef)[] singletons, const(string)[] function(string) agentMembers,
+	const(SingletonDef)[] singletons, const(string)[] function(string) agentLeaves,
 	string[] typesDirs = null)
 {
 	return validateTaskTypes(types, entryPoints, singletons,
-		(string name) => agentMembers(name), typesDirs);
+		(string name) => agentLeaves(name), typesDirs);
 }
 
 /// Compute which types are "tree-read-only": the type itself is read_only,

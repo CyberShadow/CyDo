@@ -26,7 +26,7 @@ import std.array : join;
 import std.format : format;
 import std.exception : enforce;
 
-import cydo.agent.resolver : agentMembers, effectiveDefaultAgentName, isSelectableAgentName;
+import cydo.agent.resolver : agentLeaves, effectiveDefaultAgentName, isSelectableAgentName;
 import cydo.agent.drivers.registry : availableAgentDrivers;
 import cydo.domain.usage.plan_usage : driverSupportsPlanUsage;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, SandboxConfig, configPath, effectiveDriver, loadConfig;
@@ -156,7 +156,7 @@ private void validatePlatformSandbox(const ref CydoConfig config, Platform platf
 		foreach (name, ref agent; config.agents)
 		{
 			if (ws.allowed_agents.set && !ws.allowed_agents.value.canFind!(allowed =>
-				agentMembers(config, allowed).canFind(name)))
+				agentLeaves(config, allowed).canFind(name)))
 				continue;
 			validateSandboxIsolation(config.sandbox, agent.sandbox, ws.sandbox, TaskIsolationOverrides.init,
 				format!"agents['%s'].sandbox"(name), source, platform);

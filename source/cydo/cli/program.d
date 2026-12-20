@@ -54,7 +54,7 @@ import cydo.web.transport : McpCallbacks, RawSourceLookupResult, RawSourceLookup
 import cydo.domain.usage.tracker : AgentUsageTracker;
 import cydo.mcp.tool_descriptions : checkConfiguredToolDescriptions, mcpToolDescriptionMaxChars;
 
-import cydo.agent.resolver : agentMembers;
+import cydo.agent.resolver : agentLeaves;
 import cydo.agent.contract : Agent;
 import cydo.protocol : BatchResultEnvelope, ContentBlock,
 	ItemStartedEvent, SessionRateLimitEvent, TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
@@ -416,7 +416,7 @@ static:
 		auto taskTypes = loadCliTaskTypes(configDir, resolveTaskTypesPath(), project, promptDirs);
 		auto config = loadRuntimeConfig(configDir);
 		runSimulator(taskTypes, promptDirs,
-			(string name) => agentMembers(config, name));
+			(string name) => agentLeaves(config, name));
 	}
 
 	@(`Generate Graphviz dot output for task types.`)
@@ -430,7 +430,7 @@ static:
 		auto taskTypes = loadCliTaskTypes(configDir, resolveTaskTypesPath(), project, promptDirs);
 		auto config = loadRuntimeConfig(configDir);
 		runDot(taskTypes, promptDirs,
-			(string name) => agentMembers(config, name));
+			(string name) => agentLeaves(config, name));
 	}
 
 	@(`Dump agent context for a task type. Without --workspace, workspace selection is approximated by the first containing root. The backend uses discovery, which honors exclusions and workspace order. Pass --workspace for an exact workspace preview.`)

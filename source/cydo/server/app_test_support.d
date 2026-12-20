@@ -90,7 +90,7 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 import cydo.workflow.usage.service : PlanUsageService;
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
-	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
+	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentLeaves, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : CydoMeta, DraftUpdatedMessage, KillScope;
@@ -4062,7 +4062,7 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 	app.configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost.init);
 	app.configWatcher.start(app.config.ui.custom_css.path);
 	app.taskTypeCatalog = new TaskTypeCatalog(configDir, root, definitions,
-		name => agentMembers(app.config, name), &app.notices.reportProjectTaskTypeLoad,
+		name => agentLeaves(app.config, name), &app.notices.reportProjectTaskTypeLoad,
 		&app.configWatcher.ensureProjectWatch);
 	foreach (name; app.config.agents.keys)
 		app.runtimeState.testAgentsByName[name] = app.runtimeState.createConfiguredAppAgent(app.runtimeState.testConfig, name);
@@ -5459,7 +5459,7 @@ version (unittest) package(cydo.server) void testPoolTypeChange()
 	app.runtimeState.poolAllocator.commit(prepared);
 	auto defs = repositoryTestPath("defs");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
-		(string name) => agentMembers(app.config, name));
+		(string name) => agentLeaves(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		getTask: (int id) => id in app.tasks,
