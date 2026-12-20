@@ -1,6 +1,6 @@
 module cydo.workflow.batch.registry;
 
-import std.algorithm : sort;
+import std.algorithm : canFind, sort;
 import std.format : format;
 
 import cydo.mcp : McpResult;
@@ -104,6 +104,16 @@ public:
 	{
 		foreach (batch; batches_)
 			if (batch.parentTid == parentTid)
+				return true;
+		return false;
+	}
+
+	/// Whether an incomplete batch has no running slots and will complete
+	/// when its remaining claimed results commit.
+	bool hasCommittingBatch(int parentTid) const
+	{
+		foreach (ref batch; batches_)
+			if (batch.parentTid == parentTid && !batch.complete && !batch.state.canFind(SlotState.running))
 				return true;
 		return false;
 	}
@@ -352,4 +362,25 @@ unittest
 	BatchHandle owner;
 	size_t slot;
 	assert(!registry.findClaimedChild(2, owner, slot));
+}
+
+@("A batch is committing once its remaining results are all claimed")
+unittest
+{
+	auto registry = BatchRegistry((int) {});
+	auto handle = registry.rebuild(1, 2, [2, 3, 4]);
+	assert(!registry.hasCommittingBatch(1));
+	registry.claimChild(handle, 0, 2);
+	assert(!registry.hasCommittingBatch(1));
+	assert(!registry.recordChildDone(handle, 0, 2, McpResult("second", false)));
+	assert(!registry.hasCommittingBatch(1));
+	registry.claimChild(handle, 2, 4);
+	assert(!registry.hasCommittingBatch(1));
+
+	BatchHandle owner;
+	assert(!registry.dropPendingChild(3, owner));
+	assert(owner == handle && registry.hasCommittingBatch(1));
+	assert(!registry.hasCommittingBatch(99));
+	assert(registry.recordChildDone(handle, 1, 4, McpResult("fourth", false)));
+	assert(!registry.hasCommittingBatch(1));
 }

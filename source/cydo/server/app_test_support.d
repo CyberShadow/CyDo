@@ -31,6 +31,7 @@ import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult, ToolCallCancellation;
+import cydo.mcp.payloads : TaskResult;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, checkRenderedCydoToolDescriptionViolations,
 	mcpToolDescriptionMaxChars;
@@ -2792,6 +2793,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			app.tasks[childTid].status = TaskStatus.completed;
 			app.tasks[childTid].resultText = "batch payload";
 			app.persistence.addTaskDep(createdTid, childTid, 1, 0);
+			app.persistence.setTaskDepResult(1, childTid, toJson(TaskResult(tid: childTid, summary: "batch payload")));
 			backend.rebuildWaits();
 			assert(backend.pump(createdTid));
 			drainNextTicks();
@@ -2829,6 +2831,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			app.tasks[childTid].status = TaskStatus.completed;
 			app.tasks[childTid].resultText = "batch result";
 			app.persistence.addTaskDep(createdTid, childTid, 1, 0);
+			app.persistence.setTaskDepResult(1, childTid, toJson(TaskResult(tid: childTid, summary: "batch result")));
 			backend.rebuildWaits();
 			assert(backend.pump(createdTid));
 			drainNextTicks();
@@ -3287,11 +3290,14 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			fixture.app.tasks[childTid] = TaskData(childTid, "test", projectPath);
 			fixture.app.tasks[childTid].status = TaskStatus.failed;
 			fixture.app.persistence.addTaskDep(createdTid, childTid, 1, 0);
-			fixture.app.workflowTools.rebuildWaits();
+			fixture.app.persistence.setTaskDepResult(1, childTid, toJson(TaskResult(tid: childTid, status: "error")));
+			auto backend = fixture.app.workflowTools;
+			backend.rebuildWaits();
+			assert(backend.describeWait(createdTid).queued_events == 1 && old.sendCalls == 1);
 			if (mailboxRetry)
 			{
 				task.closeTurnForTest();
-				assert(fixture.app.workflowTools.pump(createdTid));
+				assert(backend.pump(createdTid));
 				drainNextTicks();
 				assert(task.turns.busy && !task.turns.turnOpen && old.sendCalls == 2);
 			}

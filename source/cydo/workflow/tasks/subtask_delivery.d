@@ -15,6 +15,7 @@ import std.range : retro;
 import std.string : splitLines, strip;
 
 import ae.utils.promise : Promise, resolve;
+import ae.utils.promise.concurrency : threadAsync;
 
 import cydo.agent.session : AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome;
 import cydo.domain.tasks.model : TaskData, TaskTable, TurnClaim, TurnLedger, TurnPurpose;
@@ -120,6 +121,7 @@ struct SubtaskResultDeliveryHost
 	void delegate(void delegate() cb) onNextTick;
 	void delegate(int tid, string subject, string body)
 		appendAndBroadcastRecoveryDeliveryDiagnostic;
+	Promise!SubtaskResultFacts delegate(SubtaskResultFacts delegate()) runProbe;
 }
 
 class SubtaskResultDelivery
@@ -131,6 +133,13 @@ public:
 	this(SubtaskResultDeliveryHost host)
 	{
 		host_ = host;
+		if (host_.runProbe is null)
+		{
+			version (unittest)
+				host_.runProbe = job => resolve(job());
+			else
+				host_.runProbe = job => threadAsync(job);
+		}
 	}
 
 	Promise!SubmissionOutcome sendSystemRestartNudge(int tid, AgentSession target, TurnClaim claim, bool retryToolCall)
@@ -186,7 +195,19 @@ public:
 		return attempt;
 	}
 
-	TaskResult taskResult(int tid)
+	Promise!TaskResult taskResult(int tid)
+	{
+		auto inputs = snapshot(requireTask(tid, "Task must exist when building sub-task result"));
+		return host_.runProbe(makeProbeJob(cast(immutable) inputs))
+			.then((SubtaskResultFacts facts) => assemble(inputs, facts));
+	}
+
+	private static SubtaskResultFacts delegate() makeProbeJob(immutable SubtaskResultInputs inputs)
+	{
+		return () => probe(inputs);
+	}
+
+	version (unittest) TaskResult taskResultNow(int tid)
 	{
 		auto inputs = snapshot(requireTask(tid, "Task must exist when building sub-task result"));
 		return assemble(inputs, probe(cast(immutable) inputs));
@@ -439,14 +460,14 @@ unittest
 		taskProducesCommitOutput: (string projectPath, string taskType) => true,
 	));
 
-	auto result = delivery.taskResult(2);
+	auto result = delivery.taskResultNow(2);
 	auto cherryPick = "git cherry-pick " ~ firstCommit ~ " " ~ secondCommit;
 	auto talkNote = " Use mcp__cydo__Ask(question, 2) to ask follow-up questions.";
 	assert(result.commits == [secondCommit, firstCommit]);
 	assert(result.note == "Cherry-pick commits from the worktree: " ~ cherryPick ~ talkNote);
 
 	checkedTestGit(["-C", repo, "branch", "cydo/2"]);
-	result = delivery.taskResult(2);
+	result = delivery.taskResultNow(2);
 	assert(result.commits == [secondCommit, firstCommit]);
 	assert(result.note == "The commits are on branch `cydo/2` in the worktree. To cherry-pick them: "
 		~ cherryPick ~ talkNote);
@@ -455,7 +476,7 @@ unittest
 	checkedTestGit(["-C", repo, "commit", "--allow-empty", "-qm", "detached work"]);
 	auto detachedCommit = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
 
-	result = delivery.taskResult(2);
+	result = delivery.taskResultNow(2);
 	assert(result.commits == [detachedCommit, secondCommit, firstCommit]);
 	assert(result.note == "Cherry-pick commits from the worktree: "
 		~ cherryPick ~ " " ~ detachedCommit ~ talkNote);
@@ -464,7 +485,7 @@ unittest
 	auto warnedLog = executeDetached(["git", "-C", repo, "log", "--format=%H", taskStartHead ~ "..HEAD"]);
 	assert(warnedLog.status == 0 && warnedLog.output.canFind("refname 'HEAD' is ambiguous"));
 	tasks[2].status = TaskStatus.failed;
-	result = delivery.taskResult(2);
+	result = delivery.taskResultNow(2);
 	assert(result.commits == [detachedCommit, secondCommit, firstCommit]);
 	assert(result.note == "The worktree is included. To cherry-pick the commits: "
 		~ cherryPick ~ " " ~ detachedCommit ~ ".");
@@ -499,10 +520,10 @@ unittest
 
 	auto note = "Read the output file for full findings. The worktree path is included for adopting changes";
 	auto talkNote = " Use mcp__cydo__Ask(question, 2) to ask follow-up questions.";
-	assert(delivery.taskResult(2).note == note ~ "." ~ talkNote);
+	assert(delivery.taskResultNow(2).note == note ~ "." ~ talkNote);
 
 	checkedTestGit(["-C", repo, "branch", "cydo/2"]);
-	assert(delivery.taskResult(2).note == note ~ "; its work is on branch `cydo/2`." ~ talkNote);
+	assert(delivery.taskResultNow(2).note == note ~ "; its work is on branch `cydo/2`." ~ talkNote);
 }
 
 unittest
@@ -538,7 +559,7 @@ unittest
 		taskProducesCommitOutput: (string projectPath, string taskType) => true,
 	));
 
-	auto result = delivery.taskResult(2);
+	auto result = delivery.taskResultNow(2);
 	assert(result.commits == ["(not available - check git log)"]);
 	assert(result.note.canFind("pre-upgrade task"));
 	assert(!result.note.canFind("git cherry-pick"));
@@ -547,7 +568,7 @@ unittest
 	assert(result.worktree == repo);
 
 	tasks[2].status = TaskStatus.failed;
-	result = delivery.taskResult(2);
+	result = delivery.taskResultNow(2);
 	assert(result.commits.length == 0);
 	assert(result.note == "Read the output file. The worktree is included.");
 
@@ -557,7 +578,7 @@ unittest
 
 	tasks[2].resultText = null;
 	tasks[2].recordFailure("Agent failed before producing output", "Task failed");
-	result = delivery.taskResult(2);
+	result = delivery.taskResultNow(2);
 	assert(result.summary == "" && result.error == tasks[2].failureText);
 	assert(toJson(result).canFind(`"summary":""`));
 }
@@ -584,18 +605,18 @@ unittest
 		worktreePath: (const TaskData*) => scratch.path,
 	));
 	auto expected = TaskResult(tid: 2, summary: "Partial report", error: "Failed", status: "error");
-	assert(delivery.taskResult(2) == expected);
+	assert(delivery.taskResultNow(2) == expected);
 
 	write(target, "partial output");
 	expected.output_file = output;
 	expected.note = "Read the output file.";
-	assert(delivery.taskResult(2) == expected);
+	assert(delivery.taskResultNow(2) == expected);
 
 	remove(output);
 	symlink(scratch.path, output);
 	expected.output_file = null;
 	expected.note = null;
-	assert(delivery.taskResult(2) == expected);
+	assert(delivery.taskResultNow(2) == expected);
 
 	auto gitPath = buildPath(scratch.path, ".git");
 	auto linkedRepo = TestDir("failed-result-linked-repo");
@@ -606,7 +627,7 @@ unittest
 	symlink(buildPath(linkedRepo.path, ".git"), gitPath);
 	expected.worktree = scratch.path;
 	expected.note = "The worktree is included, on branch `cydo/2`.";
-	assert(delivery.taskResult(2) == expected);
+	assert(delivery.taskResultNow(2) == expected);
 }
 
 @("Failed results survive malformed Git metadata and an unborn HEAD")
@@ -633,7 +654,7 @@ unittest
 	));
 	auto expected = TaskResult(tid: 2, summary: "Partial report", error: "Failed", status: "error",
 		output_file: output, worktree: scratch.path, note: "Read the output file. The worktree is included.");
-	assert(delivery.taskResult(2) == expected);
+	assert(delivery.taskResultNow(2) == expected);
 
 	remove(gitPath);
 	auto gitEnv = testGitEnvironment();
@@ -642,7 +663,7 @@ unittest
 	task.taskStartHead = checkedTestGit(["-C", scratch.path, "rev-parse", "HEAD"]).strip;
 	checkedTestGit(["-C", scratch.path, "switch", "--orphan", "cydo/2"]);
 	expected.note = "Read the output file. The worktree is included, on branch `cydo/2`.";
-	assert(delivery.taskResult(2) == expected);
+	assert(delivery.taskResultNow(2) == expected);
 }
 
 @("Successful results retain assigned checkout paths and legacy guidance")
@@ -673,7 +694,7 @@ unittest
 		auto note = commitOutput
 			? "The commit list is unavailable for this pre-upgrade task. Check git log in the worktree."
 			: "The worktree contains the implementation, on branch `cydo/2`.";
-		assert(delivery.taskResult(2) == TaskResult(tid: 2, summary: "Finished",
+		assert(delivery.taskResultNow(2) == TaskResult(tid: 2, summary: "Finished",
 			worktree: worktree, note: note ~ talkNote, status: "success",
 			commits: commitOutput ? ["(not available - check git log)"] : null));
 	}
@@ -730,4 +751,59 @@ unittest
 	child.resultText = "later summary";
 	auto result = delivery.assemble(inputs, delivery.probe(inputs));
 	assert(result.summary == "terminal summary");
+}
+
+
+@("The sub-task result worker settles through the event loop and rejects a failed Git log")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : drainNextTicks;
+	import std.file : write;
+	import std.string : startsWith;
+
+	auto gitEnv = testGitEnvironment();
+	auto repo = TestDir("subtask-probe");
+	initTestRepo(gitEnv, repo.path);
+	auto work = buildPath(repo.path, "work.txt");
+	write(work, "base");
+	checkedTestGit(["-C", repo.path, "add", "work.txt"]);
+	checkedTestGit(["-C", repo.path, "commit", "-qm", "base"]);
+	auto start = checkedTestGit(["-C", repo.path, "rev-parse", "HEAD"]).strip;
+	write(work, "child");
+	checkedTestGit(["-C", repo.path, "commit", "-qam", "child"]);
+
+	auto child = TaskData(2, "local", repo.path);
+	child.worktreeTid = 2;
+	child.taskStartHead = start;
+	child.resultText = "Finished";
+	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		getTask: (int) => &child,
+		outputPath: (const TaskData*) => "",
+		worktreePath: (const TaskData*) => repo.path,
+		taskProducesCommitOutput: (string project, string taskType) => true,
+		runProbe: job => threadAsync(job),
+	));
+
+	auto expected = delivery.taskResultNow(2);
+	assert(expected.commits.length == 1);
+	bool settled;
+	TaskResult actual;
+	Exception failure;
+	delivery.taskResult(2).then((TaskResult result) {
+		actual = result;
+		settled = true;
+	}).except((Exception error) { failure = error; }).ignoreResult();
+	drainNextTicks();
+	assert(!settled && failure is null);
+	socketManager.loop();
+	assert(settled && actual == expected && failure is null);
+
+	child.taskStartHead = "missing-start-object";
+	settled = false;
+	delivery.taskResult(2).then((TaskResult) { settled = true; })
+		.except((Exception error) { failure = error; }).ignoreResult();
+	socketManager.loop();
+	assert(!settled && failure !is null);
+	assert(failure.msg.startsWith("Failed to collect commits for task 2 (git status 128): "));
 }

@@ -2504,18 +2504,31 @@ public:
 		size_t slot;
 		if (!batchRegistry_.findOwnerOfChild(tid, handle, slot))
 			return batchRegistry_.isFinished(tid);
-		if (recordSlot(handle, slot, tid))
-			deliverCompletedBatch(handle);
+		prepareSlot(handle, slot, tid);
 		return true;
 	}
 
-
-	private bool recordSlot(BatchHandle handle, size_t slot, int tid)
+	private void prepareSlot(BatchHandle handle, size_t slot, int tid)
 	{
-		auto result = recordedResult(childResult(tid));
-		host_.persistTaskDepResult(handle.batchId, tid, result.text);
+		auto pending = subtaskResultDelivery_.taskResult(tid);
 		batchRegistry_.claimChild(handle, slot, tid);
-		return batchRegistry_.recordChildDone(handle, slot, tid, result);
+		pending.then((TaskResult result) => commitSlot(tid, toJson(result)), (Exception error) {
+			BatchHandle owner;
+			size_t claimedSlot;
+			if (batchRegistry_.findClaimedChild(tid, owner, claimedSlot))
+				failFast(error);
+		}).except(&failFast).ignoreResult();
+	}
+
+	private void commitSlot(int tid, string json)
+	{
+		BatchHandle handle;
+		size_t slot;
+		if (!batchRegistry_.findClaimedChild(tid, handle, slot))
+			return; // The parent abandoned the batch while the probe was in flight.
+		host_.persistTaskDepResult(handle.batchId, tid, json);
+		if (batchRegistry_.recordChildDone(handle, slot, tid, recordedResult(json)))
+			deliverCompletedBatch(handle);
 	}
 
 	void removeDeletedBatchChild(int tid)
@@ -2688,7 +2701,7 @@ public:
 				if (stored.length)
 					batchRegistry_.recordChildDone(handle, slot, childTid, recordedResult(stored));
 				else if (child.status == TaskStatus.completed || child.status == TaskStatus.failed)
-					recordSlot(handle, slot, childTid);
+					prepareSlot(handle, slot, childTid);
 			}
 		}
 
@@ -2781,11 +2794,6 @@ private:
 			if (!granted && wakeCancelled !is null)
 				wakeCancelled();
 		});
-	}
-
-	private string childResult(int tid)
-	{
-		return toJson(subtaskResultDelivery_.taskResult(tid));
 	}
 
 	private static McpResult recordedResult(string json)
@@ -3175,6 +3183,8 @@ public:
 		return change;
 	}
 
+	/// Whether a delivery was claimed or a batch is committing and its
+	/// completion will pump again.
 	bool pump(int tid)
 	{
 		import std.array : join;
@@ -3188,7 +3198,8 @@ public:
 		auto session = host_.sessionForTask is null ? null : host_.sessionForTask(tid);
 		if (td.paused && session is null)
 			return false;
-		if (mailbox(tid).empty || mailbox(tid).parked)
+		bool landing = batchRegistry_.hasCommittingBatch(tid);
+		if ((mailbox(tid).empty || mailbox(tid).parked) && !landing)
 			return false;
 		if (td.status != TaskStatus.active && td.status != TaskStatus.alive
 			&& td.status != TaskStatus.waiting && td.status != TaskStatus.sleeping
@@ -3203,6 +3214,9 @@ public:
 		}
 		if (td.turns.busy || td.hasPendingQuestion)
 			return false;
+		// Completing the batch queues its event and unparks the mailbox.
+		if (mailbox(tid).empty || mailbox(tid).parked)
+			return true;
 		assert(host_.wakeSession !is null
 			&& host_.broadcastTaskUpdate !is null && host_.sendPreparedKnownSystemMessage !is null,
 			"Mailbox delivery requires wakeSession, send and snapshot hosts");
@@ -4511,6 +4525,480 @@ version (unittest) package(cydo) T parseMailboxIncomingEvent(T)(McpResult result
 	return result.text.jsonParse!CarrierResult.incoming_event.json.jsonParse!T;
 }
 
+version (unittest) package(cydo) void advanceSubtaskResultToDelivery()
+{
+	import ae.net.asockets : socketManager;
+
+	// Advance assembly and commit, leaving the carrier's result callback queued.
+	auto handlers = &__traits(getMember, socketManager, "nextTickHandlers");
+	handlers.drain();
+	handlers.drain();
+}
+
+version (unittest) private final class GatedBatchProbes
+{
+	import cydo.workflow.tasks.subtask_delivery : SubtaskResultFacts;
+
+	private Promise!void[] gates;
+	int[] persistedChildren;
+	Exception probeFailure;
+
+	this(WorkflowToolsBackend backend)
+	{
+		backend.subtaskResultDelivery_ = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+			getTask: backend.host_.getTask,
+			outputPath: backend.host_.outputPath,
+			worktreePath: backend.host_.worktreePath,
+			taskProducesCommitOutput: backend.host_.taskProducesCommitOutput,
+			runProbe: (SubtaskResultFacts delegate() job) {
+				auto gate = new Promise!void;
+				gates ~= gate;
+				return gate.then(() {
+					try
+						return job();
+					catch (Exception error)
+					{
+						probeFailure = error;
+						throw error;
+					}
+				});
+			},
+		));
+		auto persist = backend.host_.persistTaskDepResult;
+		backend.host_.persistTaskDepResult = (ulong batchId, int tid, string json) {
+			persistedChildren ~= tid;
+			persist(batchId, tid, json);
+		};
+	}
+
+	size_t started() const { return gates.length; }
+
+	void release(size_t probe)
+	{
+		gates[probe].fulfill();
+		drainNextTicks();
+	}
+}
+
+version (unittest) private void addBatchProbeSibling(BatchInvariantFixture f, TaskStatus status)
+{
+	f.tasks[3] = TaskData(3, "local", f.projectPath);
+	f.tasks[3].parentTid = 1;
+	f.tasks[3].status = status;
+	f.tasks[3].resultText = "third task";
+}
+
+version (unittest) private JSONFragment[] readBatchProbeEnvelope(WorkflowToolsBackend b, BatchHandle handle)
+{
+	assert(b.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.batch, handle.batchId)]);
+	McpResult delivered;
+	b.awaitEvent(1, new RecordingEnricher)
+		.then((McpResult result) { delivered = result; }).ignoreResult();
+	drainNextTicks();
+	assert(!delivered.isError);
+	return parseMailboxIncomingEvent!BatchResultEnvelope(delivered).tasks;
+}
+
+@("An idle parent waits for a committing batch without claiming a turn")
+unittest
+{
+	import cydo.workflow.sessions.task_runner : DeferredExitTestSession;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	auto b = f.makeBackend();
+	auto probes = new GatedBatchProbes(b);
+	AgentSession session = new DeferredExitTestSession;
+	b.host_.sessionForTask = (int tid) => tid == 1 ? session : null;
+	b.host_.wakeSession = (int tid, TaskWakeWrite write) {
+		assert(tid == 1 && !session.inputClosed);
+		++f.wakeCalls;
+		return resolve().then(() => write(session));
+	};
+	f.createHeldBatch(b, 1, [2]);
+	assert(!b.pump(1));
+	f.tasks[2].resultText = "gated batch result";
+	assert(b.finalizeCompletedSubTask(2));
+	assert(probes.started == 1 && probes.persistedChildren.length == 0);
+
+	f.tasks[1].observeTurn();
+	assert(!b.pump(1));
+	f.tasks[1].closeTurnForTest();
+	f.tasks[1].treeKilled = true;
+	assert(!b.pump(1));
+	f.tasks[1].treeKilled = false;
+	assert(b.pump(1));
+	assert(f.tasks[1].turns.quiescent && b.mailbox(1).empty);
+	assert(f.wakeCalls == 0 && f.sendCalls == 0);
+
+	probes.release(0);
+	assert(probes.persistedChildren == [2]);
+	assert(f.wakeCalls == 1 && f.sendCalls == 1 && f.acceptedPreparedTids == [1]);
+	assert(f.tasks[1].turns.turnOpen && f.sentBodies[0].canFind("gated batch result"));
+	assert(f.persistence.loadTaskDeps().length == 0);
+}
+
+@("Batch probes may finish out of order while results keep registration order")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].observeTurn();
+	f.tasks[2].status = TaskStatus.completed;
+	f.tasks[2].resultText = "second task";
+	addBatchProbeSibling(f, TaskStatus.completed);
+	auto b = f.makeBackend();
+	auto probes = new GatedBatchProbes(b);
+	auto handle = f.createHeldBatch(b, 1, [2, 3]);
+
+	assert(b.recordChildTerminal(2));
+	assert(b.recordChildTerminal(3));
+	assert(probes.started == 2 && probes.persistedChildren.length == 0);
+	probes.release(1);
+	assert(b.mailbox(1).empty && !b.batchRegistry_.complete(handle));
+	assert(b.describeWait(1).batches == [WaitingBatch(handle.batchId, null, 2)]);
+	assert(probes.persistedChildren == [3]);
+
+	probes.release(0);
+	assert(probes.persistedChildren == [3, 2]);
+	auto deps = f.persistence.loadTaskDeps();
+	assert(deps.length == 1 && deps[0].childTids == [2, 3]);
+	auto results = readBatchProbeEnvelope(b, handle);
+	assert(results.length == 2);
+	foreach (slot, tid; [2, 3])
+	{
+		assert(results[slot].json == deps[0].results[slot]);
+		assert(results[slot].json.jsonParse!TaskResult.tid == tid);
+	}
+}
+
+@("Repeated terminal notifications share one pending batch probe")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].observeTurn();
+	f.tasks[2].status = TaskStatus.completed;
+	f.tasks[2].resultText = "completed";
+	auto b = f.makeBackend();
+	auto probes = new GatedBatchProbes(b);
+	auto handle = f.createHeldBatch(b, 1, [2]);
+
+	assert(b.recordChildTerminal(2));
+	assert(b.recordChildTerminal(2));
+	drainNextTicks();
+	assert(probes.started == 1 && probes.persistedChildren.length == 0);
+
+	probes.release(0);
+	assert(probes.started == 1 && probes.persistedChildren == [2]);
+	assert(b.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.batch, handle.batchId)]);
+}
+
+@("Batch registration awaits probes for children that already finished")
+unittest
+{
+	foreach (mixed; [false, true])
+	{
+		auto scratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(scratch.path);
+		f.tasks[1].observeTurn();
+		f.tasks[2].status = TaskStatus.completed;
+		f.tasks[2].resultText = "completed before registration";
+		auto launched = [LaunchedTask(2)];
+		if (mixed)
+		{
+			addBatchProbeSibling(f, TaskStatus.active);
+			f.tasks[3].firstSubmissionAccepted = true;
+			launched ~= LaunchedTask(3);
+		}
+		auto b = f.makeBackend();
+		auto probes = new GatedBatchProbes(b);
+		auto handle = BatchHandle(1, 2);
+		McpResult[] delivered;
+		b.registerBatchAndAwait("1", new RecordingEnricher, launched, new ToolCallCancellation)
+			.then((McpResult result) { delivered ~= result; }).ignoreResult();
+		drainNextTicks();
+		assert(probes.started == 1);
+		assert(delivered.length == 0 && !b.batchRegistry_.complete(handle));
+
+		if (mixed)
+		{
+			assert(b.finalizeCompletedSubTask(3));
+			assert(probes.started == 2);
+			probes.release(1);
+			assert(probes.persistedChildren == [3]);
+			assert(delivered.length == 0 && !b.batchRegistry_.complete(handle));
+		}
+
+		probes.release(0);
+		assert(delivered.length == 1 && !delivered[0].isError);
+		auto envelope = parseMailboxIncomingEvent!BatchResultEnvelope(delivered[0]);
+		assert(envelope.tasks.length == launched.length);
+		foreach (slot, child; launched)
+		{
+			auto result = envelope.tasks[slot].json.jsonParse!TaskResult;
+			assert(result.tid == child.childTid);
+			assert(result.summary == f.tasks[child.childTid].resultText);
+		}
+	}
+}
+
+@("A batch probe delivers the summary captured when its child finished")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].observeTurn();
+	f.tasks[2].resultText = "terminal summary";
+	auto b = f.makeBackend();
+	auto probes = new GatedBatchProbes(b);
+	McpResult delivered;
+	b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(2)], new ToolCallCancellation)
+		.then((McpResult result) { delivered = result; }).ignoreResult();
+
+	assert(b.finalizeCompletedSubTask(2));
+	assert(probes.started == 1 && probes.persistedChildren.length == 0);
+	f.tasks[2].resultText = "updated summary";
+	probes.release(0);
+
+	assert(!delivered.isError);
+	auto envelope = parseMailboxIncomingEvent!BatchResultEnvelope(delivered);
+	assert(envelope.tasks.length == 1);
+	assert(envelope.tasks[0].json.jsonParse!TaskResult.summary == "terminal summary");
+}
+
+@("A pending batch probe cannot persist or deliver after abandonment")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].observeTurn();
+	f.tasks[2].status = TaskStatus.completed;
+	f.tasks[2].resultText = "completed before abandonment";
+	auto b = f.makeBackend();
+	auto probes = new GatedBatchProbes(b);
+	f.createHeldBatch(b, 1, [2]);
+
+	assert(b.recordChildTerminal(2));
+	assert(probes.started == 1 && probes.persistedChildren.length == 0);
+	b.abandonTreeWork(1);
+	probes.release(0);
+
+	assert(probes.persistedChildren.length == 0);
+	assert(b.mailbox(1).empty);
+	assert(f.persistence.loadTaskDeps().length == 0);
+}
+
+@("Archiving after subtree Kill discards a failed result probe")
+unittest
+{
+	import cydo.foundation.client : Client;
+	import cydo.workflow.sessions.task_runner : MemoryExitFixture;
+	import cydo.workflow.workspace.archive_manager :
+		ArchiveManager, ArchiveManagerHost, ArchiveQueueFixture, ArchiveTaskSnapshot, archiveTaskSnapshot;
+	import std.file : exists;
+	import std.string : startsWith;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("claimed-archive");
+	auto checkout = new ArchiveQueueFixture(gitEnv, scratch.path);
+	checkout.addTask(2, 1);
+	auto path = checkout.worktreePath(2);
+	auto start = checkedTestGit(["-C", path, "rev-parse", "HEAD"]).strip;
+	checkedTestGit(["-C", path, "switch", "-c", "cydo/2"]);
+	checkedTestGit(["-C", path, "commit", "--allow-empty", "-qm", "child commit"]);
+
+	auto f = new BatchInvariantFixture(scratch.path);
+	auto sessions = new MemoryExitFixture(scratch.path, TaskStatus.active,
+		"parent-session", false, false, f.taskTable);
+	f.tasks[1].projectPath = checkout.repoDir;
+	f.tasks[2].projectPath = checkout.repoDir;
+	f.tasks[2].worktreeTid = 2;
+	f.tasks[2].taskStartHead = start;
+	f.tasks[2].resultText = "terminal success";
+	auto b = f.makeBackend();
+	b.host_.worktreePath = (const TaskData* task) => path;
+	b.host_.taskProducesCommitOutput = (string projectPath, string taskType) => true;
+	auto probes = new GatedBatchProbes(b);
+	f.createHeldBatch(b, 1, [2]);
+	assert(b.finalizeCompletedSubTask(2));
+	assert(probes.started == 1 && b.pendingBatchParent(2) == 1);
+	assert(exists(path));
+
+	string[] errors;
+	auto manager = new ArchiveManager(ArchiveManagerHost(
+		sharedTmpBase: scratch.path,
+		tryGetTask: (int tid, out ArchiveTaskSnapshot task) {
+			task = archiveTaskSnapshot(f.tasks[tid], false);
+			return true;
+		},
+		snapshotTasks: () {
+			ArchiveTaskSnapshot[int] tasks;
+			foreach (tid; [1, 2])
+				tasks[tid] = archiveTaskSnapshot(f.tasks[tid], false);
+			return tasks;
+		},
+		tryTaskDir: (int tid, string workspace, string projectPath) => checkout.taskDirs[tid],
+		updateTaskState: (int tid, bool archived, bool archiving) {
+			f.tasks[tid].archived = archived;
+			f.tasks[tid].archiving = archiving;
+			return true;
+		},
+		persistArchived: (int tid, bool archived) {},
+		broadcastTaskUpdate: (int tid) {},
+		sendAsyncError: (Client _, int tid, string message) { errors ~= message; },
+		markArchiveQueued: (int tid, bool goal) { f.tasks[tid].archiving = true; },
+		pendingBatchParent: &b.pendingBatchParent,
+	), new TreeTurns);
+	manager.handleSetArchived(null, 2, true);
+	drainNextTicks();
+	assert(errors.length == 1 && errors[0].canFind("has not received its result"));
+	assert(exists(path) && !f.tasks[2].archived);
+	errors = null;
+
+	auto runner = sessions.runner;
+	runner.host_.snapshotTaskIds = () => [1, 2];
+	runner.host_.abandonTreeWork = &b.abandonTreeWork;
+	runner.host_.hasLiveBatchOwner = &b.hasLiveBatchOwner;
+	runner.host_.recordChildTerminal = &b.recordChildTerminal;
+	assert(runner.killTaskTree(1, (int) => true).length == 0);
+	drainNextTicks();
+	assert(f.tasks[1].treeKilled && f.tasks[2].treeKilled);
+	assert(f.persistence.loadTaskDeps().length == 0 && b.pendingBatchParent(2) == 0);
+
+	manager.handleSetArchived(null, 2, true);
+	socketManager.loop();
+	assert(errors.length == 0 && f.tasks[2].archived && !exists(path));
+	probes.release(0);
+	assert(probes.probeFailure !is null
+		&& probes.probeFailure.msg.startsWith("Failed to collect commits for task 2 (git status 128): "));
+	assert(probes.persistedChildren.length == 0 && b.mailbox(1).empty && f.sentTids.length == 0);
+	assert(f.persistence.loadTaskDeps().length == 0);
+}
+
+@("A failed result probe for a claimed child fails fast")
+unittest
+{
+	import std.exception : collectException;
+	import std.file : mkdirRecurse;
+	import std.string : startsWith;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("claimed-probe");
+	auto f = new BatchInvariantFixture(scratch.path);
+	mkdirRecurse(f.projectPath);
+	initTestRepo(gitEnv, f.projectPath);
+	checkedTestGit(["-C", f.projectPath, "commit", "--allow-empty", "-qm", "base"]);
+	f.tasks[2].worktreeTid = 2;
+	f.tasks[2].taskStartHead = "missing-start-object";
+	auto b = f.makeBackend();
+	b.host_.worktreePath = (const TaskData*) => f.projectPath;
+	b.host_.taskProducesCommitOutput = (string projectPath, string taskType) => true;
+	auto probes = new GatedBatchProbes(b);
+	f.createHeldBatch(b, 1, [2]);
+	assert(b.finalizeCompletedSubTask(2));
+
+	auto failure = collectException(probes.release(0));
+	assert(failure !is null && failure is probes.probeFailure);
+	assert(failure.msg.startsWith("Failed to collect commits for task 2 (git status 128): "));
+	assert(b.pendingBatchParent(2) == 1 && b.mailbox(1).empty);
+	assert(probes.persistedChildren.length == 0);
+}
+
+@("Deleting a pending sibling keeps a claimed result pending after its slot shifts")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].observeTurn();
+	f.tasks[2].status = TaskStatus.completed;
+	f.tasks[2].resultText = "surviving child";
+	addBatchProbeSibling(f, TaskStatus.pending);
+	auto b = f.makeBackend();
+	auto probes = new GatedBatchProbes(b);
+	// Put the legacy pending child first so deletion moves the claimed slot.
+	auto handle = f.createHeldBatch(b, 1, [3, 2]);
+
+	assert(b.recordChildTerminal(2));
+	assert(probes.started == 1);
+	assert(b.pendingBatchParent(2) == 1 && !b.hasLiveBatchOwner(2));
+	b.removeDeletedBatchChild(3);
+	drainNextTicks();
+	assert(!b.hasBatchChild(3) && b.pendingBatchParent(2) == 1);
+	assert(b.mailbox(1).empty && !b.batchRegistry_.complete(handle));
+
+	probes.release(0);
+	assert(probes.persistedChildren == [2]);
+	auto results = readBatchProbeEnvelope(b, handle);
+	assert(results.length == 1);
+	auto slot = results[0].json.jsonParse!TaskResult;
+	assert(slot.tid == 2 && slot.summary == "surviving child");
+}
+
+@("Startup reuses stored results and probes terminal children with unrecorded results")
+unittest
+{
+	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
+
+	foreach (restart; [false, true])
+	{
+		auto scratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(scratch.path);
+		f.tasks[1].status = TaskStatus.waiting;
+		f.tasks[2].status = TaskStatus.completed;
+		f.tasks[2].resultText = "changed since recording";
+		addBatchProbeSibling(f, TaskStatus.completed);
+		auto handle = BatchHandle(1, 2);
+		auto stored = TaskResult(summary: "original stored summary", tid: 2);
+		auto storedJson = toJson(stored);
+		f.persistence.addTaskDep(1, 2, handle.batchId, 0);
+		f.persistence.addTaskDep(1, 3, handle.batchId, 1);
+		f.persistence.setTaskDepResult(handle.batchId, 2, storedJson);
+		f.wakeGate = new Promise!void;
+
+		auto b = f.makeBackend();
+		auto probes = new GatedBatchProbes(b);
+		b.rebuildWaits();
+		b.pumpRestoredMailboxes();
+		drainNextTicks();
+		assert(probes.started == 1 && probes.persistedChildren.length == 0);
+		assert(b.mailbox(1).empty && !b.batchRegistry_.complete(handle));
+		assert(f.wakeCalls == 0);
+		assert(f.persistence.loadTaskDeps()[0].results == [storedJson, ""]);
+
+		auto interrupted = probes;
+		if (restart)
+		{
+			// A process restart discards the original in-flight callback.
+			b = f.makeBackend();
+			probes = new GatedBatchProbes(b);
+			b.rebuildWaits();
+			b.pumpRestoredMailboxes();
+			drainNextTicks();
+			assert(probes.started == 1 && probes.persistedChildren.length == 0);
+			assert(b.mailbox(1).empty && !b.batchRegistry_.complete(handle));
+			assert(f.wakeCalls == 0);
+		}
+
+		probes.release(0);
+		assert(probes.persistedChildren == [3]);
+		if (restart)
+			assert(interrupted.persistedChildren.length == 0);
+		assert(f.wakeCalls == 1);
+		assert(b.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.batch, handle.batchId)]);
+		auto deps = f.persistence.loadTaskDeps();
+		assert(deps.length == 1 && deps[0].childTids == [2, 3]);
+		assert(deps[0].results[0] == storedJson);
+		auto recorded = deps[0].results[1].jsonParse!TaskResult;
+		assert(recorded.tid == 3 && recorded.summary == "third task");
+
+		f.wakeGate.fulfill();
+		drainNextTicks();
+		assert(f.sentTids == [1] && f.sentBodies.length == 1);
+		assert(parseRecoveredBatchResults(f.sentBodies[0]) == [stored, recorded]);
+	}
+}
+
 version (unittest) private auto mailboxIncomingEvent(McpResult result)
 {
 	import std.json : parseJSON;
@@ -4640,6 +5128,7 @@ unittest
 	f.tasks[2].status = TaskStatus.failed;
 	f.tasks[2].resultText = "failed batch first";
 	assert(b.recordChildTerminal(2));
+	advanceSubtaskResultToDelivery();
 	b.handleAnswer("3", new RecordingEnricher, qid, "own answer second").ignoreResult();
 	drainNextTicks();
 	assert(asked.length == 1 && asked[0].isError);
@@ -5685,6 +6174,8 @@ unittest
 		f.tasks[4].resultText = "second batch result";
 		f.persistence.addTaskDep(1, 4, 4, 0);
 		f.persistence.addTaskDep(1, 3, 3, 0);
+		foreach (tid; [3, 4])
+			f.persistence.setTaskDepResult(tid, tid, toJson(TaskResult(tid: tid, summary: f.tasks[tid].resultText)));
 
 		auto firstAnswer = f.persistence.insertQuestion(1, 2, "first outgoing Ask");
 		f.persistence.insertQuestion(2, 1, "first incoming question");
@@ -5697,7 +6188,9 @@ unittest
 
 		auto b = f.makeBackend();
 		b.rebuildWaits();
+		assert(f.wakeCalls == 0 && b.mailbox(1).events.length == 6);
 		b.pumpRestoredMailboxes();
+		assert(f.wakeCalls == 1 && f.sentTids.length == 0);
 		drainNextTicks();
 
 		assert(f.sentTids == [1]);
@@ -5733,8 +6226,13 @@ unittest
 			TaskNotificationChange change) {
 			assert(false, "Rejected recovery must not transition a failed owner");
 		};
+		f.shuttingDown = true;
 		b.rebuildWaits();
+		drainNextTicks();
+		assert(f.wakeCalls == 0 && b.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.batch, 2)]);
+		f.shuttingDown = false;
 		b.pumpRestoredMailboxes();
+		assert(f.wakeCalls == 1);
 		drainNextTicks();
 		assert(f.wakeCalls == 1 && f.sentTids == [1]);
 		auto results = parseRecoveredBatchResults(f.sentBodies[0]);
@@ -5808,8 +6306,13 @@ unittest
 		f.persistence.addTaskDep(1, 2, 2, 0);
 
 		auto b = f.makeBackend();
+		f.shuttingDown = true;
 		b.rebuildWaits();
+		drainNextTicks();
+		assert(f.wakeCalls == 0 && b.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.batch, 2)]);
+		f.shuttingDown = false;
 		b.pumpRestoredMailboxes();
+		assert(f.wakeCalls == 1);
 		drainNextTicks();
 
 		assert(f.wakeCalls == 1 && f.sentTids == [1]);
@@ -5915,10 +6418,11 @@ unittest
 		// Leave the failure notice queued in the old backend when it shuts down.
 		auto beforeRestart = f.makeBackend();
 		beforeRestart.rebuildWaits();
+		f.shuttingDown = true;
+		drainNextTicks();
 		auto result = f.persistence.loadTaskDeps()[1].results[0].jsonParse!TaskResult;
 		assert(result.tid == completedChild && result.status == "success"
 			&& result.summary == "completed before restart");
-		f.shuttingDown = true;
 		f.tasks[failedAnswerer].status = TaskStatus.failed;
 		beforeRestart.onTaskTerminal(failedAnswerer);
 		assert(beforeRestart.mailbox(lostNoticeAsker).events ==
@@ -6332,9 +6836,19 @@ unittest
 					return submission;
 				});
 			};
+		f.shuttingDown = true;
+		f.wakeGate = new Promise!void;
 		b.rebuildWaits();
-		auto deps = f.persistence.loadTaskDeps();
+		drainNextTicks();
+		f.shuttingDown = false;
 		assert(b.pump(1), caseName);
+		auto deps = f.persistence.loadTaskDeps();
+		assert(deps.length == 1 && deps[0].childTids == [2, 3], caseName);
+		assert(deps[0].results[0].jsonParse!TaskResult.summary == firstResult
+			&& deps[0].results[1].jsonParse!TaskResult.summary == secondResult, caseName);
+		assert(f.wakeCalls == 1 && offeredTids.length == 0, caseName);
+		f.wakeGate.fulfill();
+		f.wakeGate = null;
 		drainNextTicks();
 		assert(offeredTids == [1], caseName);
 		assert(offeredBody.canFind(firstResult) && offeredBody.canFind(secondResult), caseName);
@@ -6411,6 +6925,7 @@ unittest
 		assert(f.sendCalls == 1 && b.mailbox(1).empty);
 		f.tasks[3].resultText = "second result";
 		assert(b.finalizeCompletedSubTask(3));
+		drainNextTicks();
 		assert(f.sendCalls == 1 && !b.pump(1));
 
 		enum refusal = "native mailbox refusal";
@@ -6481,6 +6996,7 @@ unittest
 		auto handle = f.createHeldBatch(b, 1, [2]);
 		f.tasks[2].resultText = "completed before shutdown";
 		assert(b.finalizeCompletedSubTask(2));
+		drainNextTicks();
 		f.tasks[1].closeTurnForTest();
 
 		f.shuttingDown = true;
@@ -6519,9 +7035,9 @@ unittest
 		auto handle = BatchHandle(1, 2);
 		auto b = f.makeBackend();
 		b.rebuildWaits();
-		auto deps = f.persistence.loadTaskDeps();
-
 		f.shuttingDown = true;
+		drainNextTicks();
+		auto deps = f.persistence.loadTaskDeps();
 		assert(!b.pump(1));
 		assert(f.wakeCalls == 0 && f.sendCalls == 0);
 		assert(b.mailbox(1).events.length == 1 && b.batchRegistry_.exists(handle));
@@ -6568,6 +7084,7 @@ unittest
 		auto handle = f.createHeldBatch(b, 2, [4]);
 		f.tasks[4].resultText = "held batch result";
 		assert(b.finalizeCompletedSubTask(4));
+		drainNextTicks();
 		b.handleAsk("3", new RecordingEnricher, "second held question", 2, new ToolCallCancellation).then((McpResult r) {
 			secondResolved = true;
 		}).ignoreResult();
@@ -6824,11 +7341,16 @@ unittest
 		f.tasks[2].resultText = "completed before restart";
 		f.preparedSendGate = new Promise!SubmissionOutcome;
 		auto b = f.makeBackend();
+		f.shuttingDown = true;
 		b.rebuildWaits();
+		drainNextTicks();
+		assert(f.wakeCalls == 0 && b.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.batch, 2)]);
 		auto result = f.persistence.loadTaskDeps()[0].results[0].jsonParse!TaskResult;
 		assert(result.tid == 2 && result.status == "success"
 			&& result.summary == "completed before restart");
+		f.shuttingDown = false;
 		b.pumpRestoredMailboxes();
+		assert(f.wakeCalls == 1);
 		drainNextTicks();
 		assert(f.sentTids == [1] && f.focusHints.length == 0);
 		f.preparedSendGate.fulfill(SubmissionOutcome());
@@ -7059,6 +7581,7 @@ unittest
 		auto handle = f.createHeldBatch(b, 1, [2]);
 		f.tasks[2].resultText = "held result";
 		assert(b.finalizeCompletedSubTask(2));
+		drainNextTicks();
 		assert(f.sendCalls == 0);
 		f.tasks[1].closeTurnForTest();
 		f.tasks[1].hasPendingQuestion = true;
@@ -7259,6 +7782,7 @@ unittest
 		auto handle = f.createHeldBatch(b, 2, [4]);
 		f.tasks[4].resultText = "batch result";
 		assert(b.finalizeCompletedSubTask(4));
+		drainNextTicks();
 		f.tasks[2].closeTurnForTest();
 
 		McpResult[] first, second;
@@ -7319,6 +7843,7 @@ unittest
 		auto handle = f.createHeldBatch(b, 2, [4]);
 		f.tasks[4].resultText = "batch result";
 		assert(b.finalizeCompletedSubTask(4));
+		drainNextTicks();
 		f.tasks[2].closeTurnForTest();
 
 		McpResult[] first, second;
@@ -7397,6 +7922,7 @@ unittest
 		auto handle = f.createHeldBatch(b, 1, [2]);
 		f.tasks[2].resultText = "older batch";
 		assert(b.finalizeCompletedSubTask(2));
+		drainNextTicks();
 		auto older = b.mailbox(1).events[0];
 		McpResult first;
 		b.awaitEvent(1, new RecordingEnricher).then((McpResult r) { first = r; }).ignoreResult();
@@ -7684,6 +8210,7 @@ unittest
 		auto handle = f.createHeldBatch(b, 1, [2]);
 		f.tasks[2].resultText = "batch result";
 		assert(b.finalizeCompletedSubTask(2));
+		drainNextTicks();
 		f.tasks[1].closeTurnForTest();
 		assert(b.pump(1));
 		drainNextTicks();
@@ -8458,6 +8985,7 @@ unittest
 
 	f.tasks[2].resultText = "handed-off batch result";
 	assert(b.finalizeCompletedSubTask(2));
+	advanceSubtaskResultToDelivery();
 	assert(!b.mailbox(1).hasWaiter && b.mailbox(1).empty);
 	assert(carrier.length == 0);
 
@@ -8642,6 +9170,7 @@ unittest
 
 	f.tasks[2].resultText = "child finished first";
 	assert(b.finalizeCompletedSubTask(2));
+	advanceSubtaskResultToDelivery();
 	assert(result.text.length == 0 && !b.mailbox(1).hasWaiter);
 	assert(b.backgroundCarrier(1, call).canFind("already returning"));
 	drainNextTicks();
@@ -8706,6 +9235,7 @@ unittest
 		{
 			f.tasks[2].resultText = "child completes just before parent ends";
 			assert(b.finalizeCompletedSubTask(2));
+			advanceSubtaskResultToDelivery();
 			assert(!b.mailbox(1).hasWaiter && b.mailbox(1).empty);
 		}
 		f.shuttingDown = true;
@@ -11082,6 +11612,7 @@ unittest
 		{
 			b.spawnContinuation(2);
 			assert(f.tasks[3].status == TaskStatus.failed);
+			advanceSubtaskResultToDelivery();
 		}
 		assert(replacements == 0 && !b.hasBatchChild(3));
 		auto deps = f.persistence.loadTaskDeps();
@@ -11871,6 +12402,7 @@ unittest
 
 	f.tasks[3].resultText = "second batch payload";
 	assert(b.finalizeCompletedSubTask(3));
+	advanceSubtaskResultToDelivery();
 	assert(!b.mailbox(1).hasWaiter && b.mailbox(1).empty && second.length == 0);
 	first[0].settleDelivery(false);
 	assert(b.mailbox(1).events == [firstEvent]);
@@ -12682,6 +13214,7 @@ unittest
 
 	f.tasks[3].status = TaskStatus.completed;
 	assert(b.recordChildTerminal(3));
+	drainNextTicks();
 	assert(b.describeWait(1).batches.length == 0);
 }
 
@@ -14937,6 +15470,7 @@ unittest
 		assert(parent.status == TaskStatus.failed && runner.sessionForTask(1) is null);
 
 		sessions.agent.sessions[1].exit(-9);
+		advanceSubtaskResultToDelivery();
 		assert(parent.processQueue.alivePending && !runner.killPlan(1, true).any);
 		bool reopened;
 		void reopen()

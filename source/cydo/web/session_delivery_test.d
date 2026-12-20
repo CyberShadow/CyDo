@@ -10,7 +10,7 @@ version (unittest) import cydo.agent.resolver : testTaskAgent;
 
 version (unittest):
 
-import cydo.workflow.tools.backend : makeTestWorkflowToolsBackend;
+import cydo.workflow.tools.backend : advanceSubtaskResultToDelivery, makeTestWorkflowToolsBackend;
 import cydo.domain.tasks.model : receiveForTest, withTestProcessQueue;
 import cydo.foundation.testing : testGitEnvironment, TestDir;
 import std.conv : to;
@@ -162,6 +162,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		{
 			lifecycle.transitionTask(tid, from, to, change);
 		}
+		bool holdBackfillDelivery;
 		WorkflowToolsBackend makeBackend()
 		{
 			return makeTestWorkflowToolsBackend(WorkflowToolsHost(
@@ -211,7 +212,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				transitionTask: (int tid, TaskStatus from, TaskStatus to,
 					TaskNotificationChange change) { transition(tid, [from], to, change); },
 				transitionTaskFrom: &transition,
-				shuttingDown: () => false,
+				shuttingDown: () => holdBackfillDelivery,
 				persistResultText: &persistence.setResultText,
 				persistAddTaskDep: &persistence.addTaskDep,
 				persistTaskDepResult: &persistence.setTaskDepResult,
@@ -269,7 +270,11 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			tasks[3].resultText = nestedReport;
 			assert(backend.finalizeCompletedSubTask(3));
 			if (ending == RecordedYieldEnd.failedTurn)
+			{
+				advanceSubtaskResultToDelivery();
 				child.closeTurnForTest();
+				assert(child.turns.quiescent && backend.describeWait(2).queued_events == 1);
+			}
 			assert(childSubmissions.length == 0);
 		}
 
@@ -426,6 +431,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			if (probe.nestedBatch)
 			{
 				assert(child.turns.busy && !child.turns.turnOpen);
+				assert(backend.describeWait(2).queued_events == 1);
 				assert(runner.sessionForTask(2) is agent.session && !agent.session.stdinClosed);
 				assert(!child.processQueue.deadPending);
 			}
@@ -436,6 +442,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			}
 			auto db = Persistence(dbPath, Durability.fast);
 			assert(db.loadTasks()[1].status == "failed");
+			drainNextTicks();
 			auto json = db.loadTaskDeps()[0].results[0];
 			auto outcome = json.jsonParse!TaskResult;
 			assert(outcome.tid == 2 && outcome.status == "error" && outcome.summary == summary
@@ -675,8 +682,16 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				auto row = db.loadTasks()[1];
 				assert(row.yielded && row.status == "failed" && row.resultText == expected && row.failureText == expectedFailure);
 				assert(db.loadTaskDeps()[0].results == [""]);
+				holdBackfillDelivery = true;
 				reload();
+				drainNextTicks();
+				auto backfilled = persistence.loadTaskDeps()[0].results[0].jsonParse!TaskResult;
+				assert(backfilled.tid == 2 && backfilled.status == "error" && backfilled.summary == expected);
+				assert(tasks[1].turns.quiescent && backend.describeWait(1).queued_events == 1);
+				assert(restoredDeliveries.length == 0);
+				holdBackfillDelivery = false;
 				backend.pumpRestoredMailboxes();
+				assert(tasks[1].turns.busy);
 				socketManager.loop();
 				break;
 			}
