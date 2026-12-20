@@ -478,7 +478,7 @@ class CodexAgent : DriverServedHistoryAgent
 	Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+		Promise!DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
 		assert(target.isSession || target.kind == TaskResourceKind.codex_thread,
 			"Codex history requires a session or child thread");
@@ -492,24 +492,27 @@ class CodexAgent : DriverServedHistoryAgent
 		}
 
 		auto threadId = target.isSession ? sessionId : target.id;
-		bool hasChildRoute;
-		AppServerProcess server;
+		Promise!void turnStartSettled()
+		{
+			auto owner = liveOwner();
+			return owner !is null && owner.alive && (target.isSession || owner.currentThreadId == threadId)
+				? owner.whenTurnStartSettled() : resolve();
+		}
 		try
 		{
 			if (auto owner = liveOwner())
-			{
-				server = owner.server;
-				hasChildRoute = !target.isSession && owner.currentThreadId == threadId;
-			}
-			else
-			{
-				auto launch = obtainLaunch();
-				enforce(launch.processLaunch.nativeHistoryProfile.sameHistory(profile),
-					"Codex history for session " ~ sessionId ~ " belongs to " ~ profile.root
+				return readHistoryOn(owner.server, threadId, liveTurnIds, &turnStartSettled,
+					target.isSession, !target.isSession && owner.currentThreadId == threadId);
+
+			auto capturedProfile = profile;
+			return obtainLaunch().then((launch) {
+				enforce(launch.processLaunch.nativeHistoryProfile.sameHistory(capturedProfile),
+					"Codex history for session " ~ sessionId ~ " belongs to " ~ capturedProfile.root
 					~ " but the launch resolves to " ~ launch.processLaunch.nativeHistoryProfile.root);
 				auto workspace = poolWorkspace(launch.sessionConfig.workspace);
-				server = getOrCreateServer(workspace, launch.processLaunch);
-			}
+				auto server = getOrCreateServer(workspace, launch.processLaunch);
+				return readHistoryOn(server, threadId, liveTurnIds, &turnStartSettled, target.isSession);
+			});
 		}
 		catch (Exception e)
 		{
@@ -518,11 +521,6 @@ class CodexAgent : DriverServedHistoryAgent
 			unavailable.reject(e);
 			return unavailable;
 		}
-		return readHistoryOn(server, threadId, liveTurnIds, () {
-			auto owner = liveOwner();
-			return owner !is null && owner.alive && (target.isSession || owner.currentThreadId == threadId)
-				? owner.whenTurnStartSettled() : resolve();
-		}, target.isSession, hasChildRoute);
 	}
 
 	private Promise!DriverHistory readHistoryOn(AppServerProcess server, string threadId,
@@ -6025,7 +6023,7 @@ unittest
 	agent.setSystemKeyword("SYSTEM");
 	bool replayed;
 	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
-	DriverHistoryLaunch noLaunch()
+	Promise!DriverHistoryLaunch noLaunch()
 	{
 		assert(false, "history should reuse the thread's app-server");
 	}
@@ -7439,7 +7437,7 @@ unittest
 			outcomes ~= "read";
 		}, (Exception e) { outcomes ~= e.msg; }).ignoreResult();
 	}
-	DriverHistoryLaunch noLaunch()
+	Promise!DriverHistoryLaunch noLaunch()
 	{
 		assert(false, "a live session's history is read on its own app-server");
 	}
@@ -7474,7 +7472,8 @@ unittest
 	SessionConfig config;
 	config.workspace = "workspace";
 	observe(agent.loadHistory("thread", profile, () => null, delegate const(bool[string])() => null,
-		() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config)));
+		() => resolve(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config))));
+	drainNextTicks();
 	read = connection.takeRequest("thread/read");
 
 	// The codec settles the read when the app-server exits.
@@ -7529,7 +7528,7 @@ unittest
 	outcomes = null;
 	auto otherProfile = NativeHistoryProfile(AgentDriver.codex, "/other-codex-profile");
 	observe(agent.loadHistory("thread", otherProfile, () => null, delegate const(bool[string])() => null,
-		() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config)));
+		() => resolve(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config))));
 	drainNextTicks();
 	assert(outcomes == ["Codex history for session thread belongs to " ~ otherProfile.root
 		~ " but the launch resolves to " ~ profile.root]);
@@ -7537,7 +7536,7 @@ unittest
 	// A launch that cannot be had is a history that cannot be read.
 	outcomes = null;
 	observe(agent.loadHistory("thread", profile, () => null, delegate const(bool[string])() => null,
-		delegate DriverHistoryLaunch() { throw new Exception("no sandbox"); }));
+		delegate Promise!DriverHistoryLaunch() { throw new Exception("no sandbox"); }));
 	drainNextTicks();
 	assert(outcomes == ["no sandbox"]);
 }
@@ -7576,7 +7575,7 @@ version (unittest) private struct TestCodexStartup
 		SessionConfig config;
 		config.workspace = workspace;
 		return agent.loadHistory("thread", launch.nativeHistoryProfile, () => null, delegate const(bool[string])() => null,
-			() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config));
+			() => resolve(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config)));
 	}
 }
 
@@ -7645,6 +7644,7 @@ unittest
 		return startup.connection;
 	};
 	startup.read("retry", startup.failingExecutable).ignoreResult();
+	drainNextTicks();
 	auto initialize = startup.connection.takeRequest("initialize");
 	assert(startup.spawnAttempts == 3);
 	JsonRpcResponse initialized;
@@ -7696,8 +7696,10 @@ version (unittest) private void testQueuedFailureDuringLogin(string loginResult)
 	auto env = ScopedEnv(["CODEX_API_KEY": "test-startup-key"]);
 
 	startup.read("initializing", startup.workingExecutable).ignoreResult();
+	drainNextTicks();
 	auto initialize = startup.connection.takeRequest("initialize");
 	startup.read("queued", startup.failingExecutable).ignoreResult();
+	drainNextTicks();
 	assert(startup.spawnAttempts == 1, "second startup must wait for initialize");
 
 	JsonRpcResponse initialized;
@@ -7896,7 +7898,7 @@ unittest
 		(Exception e) { routeFailure = e.msg; }).ignoreResult();
 	string historyFailure;
 	agent.loadHistory("thread", launch.nativeHistoryProfile, () => null, delegate const(bool[string])() => null,
-		() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config))
+		() => resolve(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config)))
 		.then((DriverHistory) { assert(false, "failed startup loaded history"); },
 			(Exception e) { historyFailure = e.msg; }).ignoreResult();
 

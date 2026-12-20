@@ -420,7 +420,7 @@ unittest
 
 enum DriverHistoryLockPolicy { wait, failIfBusy }
 
-struct DriverHistoryLaunch
+final class DriverHistoryLaunch
 {
 	int tid;
 	DriverHistoryLockPolicy lockPolicy;
@@ -471,7 +471,9 @@ interface DriverServedHistoryAgent : Agent
 {
 	/// Reject with the detail to display when history is unavailable.
 	/// Use the server of `currentOwner` when a session is attached at launch.
-	/// Otherwise `obtainLaunch` provides the launch of the task's own process.
+	/// Otherwise `obtainLaunch` resolves asynchronously with a launch for the task.
+	/// It may be the launch of a session that attached while the read was waiting.
+	/// The driver must keep the history pending until the launch promise settles.
 	/// `liveTurnIds` returns the turns delivered live to the history generation,
 	/// including turns from sessions that attach or leave during the read.
 	/// Writable route history ends where the route's live rows begin.
@@ -481,7 +483,7 @@ interface DriverServedHistoryAgent : Agent
 	Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init);
+		Promise!DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init);
 }
 
 struct TaskResource

@@ -544,7 +544,7 @@ version (unittest) private final class GatedSubmissionCodexAgent : CodexAgent
 	override Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+		Promise!DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
 		assert(0, "Exit fixture does not request driver history");
 	}

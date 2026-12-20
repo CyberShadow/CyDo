@@ -948,7 +948,7 @@ unittest
 		scope (exit) if (owner !is null) owner();
 		auto original = new AgyAgent;
 		auto replacement = new AgyAgent;
-		auto launch = DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy, ProcessLaunch.init, SessionConfig.init);
+		auto launch = new DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy, ProcessLaunch.init, SessionConfig.init);
 		launch.processLaunch.nativeHistoryProfile.root = profile;
 		const(bool[string]) turnIds() { return null; }
 		foreach (agent; [original, replacement])
@@ -956,7 +956,7 @@ unittest
 			Exception failure;
 			try
 				agent.loadHistory("native", launch.processLaunch.nativeHistoryProfile, () => null,
-					&turnIds, () => launch).await;
+					&turnIds, () => resolve(launch)).await;
 			catch (Exception e)
 				failure = e;
 			assert(failure !is null && failure.msg.startsWith("Antigravity task 1 has a live or loading worker"));
@@ -2813,7 +2813,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+		Promise!DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
 		auto isChild = target.kind == TaskResourceKind.agy_subagent;
 		assert(target.isSession || isChild, "Unsupported Antigravity history target");
@@ -2843,7 +2843,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 			if (auto owner = currentOwner())
 				return readLive(owner);
 
-			auto historyLaunch = obtainLaunch();
+			auto historyLaunch = obtainLaunch().await;
 			AgyLease lease;
 			for (;;)
 			{
@@ -4252,7 +4252,7 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 	{
 		const(bool[string]) turnIds() { return null; }
 		return agent.loadHistory("R", launch.nativeHistoryProfile, owner, &turnIds,
-			() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, SessionConfig.init));
+			() => resolve(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, SessionConfig.init)));
 	}
 }
 
@@ -5078,6 +5078,7 @@ unittest
 			(Exception e) { readError = e; }).ignoreResult();
 	}
 	observe(f.read(() => owner));
+	drainNextTicks();
 	f.start();
 	owner = f.session;
 	observe(f.read(() => owner));
@@ -7239,7 +7240,7 @@ version (unittest) private Promise!DriverHistory readAgyDepthHistory(AgyLifecycl
 	AgentSession owner = null)
 {
 	return f.agent.loadHistory(depthRoot, f.launch.nativeHistoryProfile, () => owner, delegate const(bool[string])() { return null; },
-		() => DriverHistoryLaunch(1, policy, f.launch, SessionConfig.init), target);
+		() => resolve(new DriverHistoryLaunch(1, policy, f.launch, SessionConfig.init)), target);
 }
 
 @("Antigravity enumerates the owner without listing its child or grandchild as importable sessions")

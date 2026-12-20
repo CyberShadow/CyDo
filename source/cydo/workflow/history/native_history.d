@@ -909,7 +909,7 @@ version (unittest)
 		override Promise!DriverHistory loadHistory(string sessionId,
 			const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 			const(bool[string]) delegate() liveTurnIds,
-			DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+			Promise!DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 		{
 			assert(0, "Unexpected driver history read");
 		}

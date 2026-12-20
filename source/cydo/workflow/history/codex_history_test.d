@@ -5,6 +5,7 @@ version (unittest):
 import ae.sys.data : Data;
 import cydo.foundation.json : JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcResponse;
+import ae.utils.promise : Promise;
 
 import cydo.agent.contract : DriverHistory, DriverHistoryLaunch, SessionConfig;
 import cydo.agent.drivers.codex : CodexAgent, RouteOwnerKind, SO, TestCodexConnection, makeCodexSessionForTest;
@@ -88,7 +89,7 @@ unittest
 		string failure;
 		auto profile = NativeHistoryProfile(AgentDriver.codex, "/unused-profile");
 		agent.loadHistory("thread", profile, () => owner, () => history.liveNativeTurnIds,
-			delegate DriverHistoryLaunch() { assert(false, "expected the live session's server"); })
+			delegate Promise!DriverHistoryLaunch() { assert(false, "expected the live session's server"); })
 			.then((DriverHistory value) { loaded = value.events; }, (Exception e) { failure = e.msg; }).ignoreResult();
 		drainNextTicks();
 
@@ -158,7 +159,7 @@ unittest
 		string failure;
 		auto profile = NativeHistoryProfile(AgentDriver.codex, "/unused-profile");
 		agent.loadHistory("thread", profile, () => owner, () => history.liveNativeTurnIds,
-			delegate DriverHistoryLaunch() { assert(false, "expected the live session's server"); })
+			delegate Promise!DriverHistoryLaunch() { assert(false, "expected the live session's server"); })
 			.then((DriverHistory value) { loaded = value.events; },
 				(Exception e) { failure = e.msg; }).ignoreResult();
 		connection.respond(connection.takeRequest("thread/read"), result(

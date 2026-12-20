@@ -163,19 +163,19 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 	SessionMeta readSessionMeta(const ref DiscoveredSession session) { return SessionMeta.init; }
 
 	Promise!(JSONFragment[]) readUndoRecords(string sessionId, HistoryTarget target,
-		AgentSession owner, DriverHistoryLaunch delegate() obtainLaunch)
+		AgentSession owner, Promise!DriverHistoryLaunch delegate() obtainLaunch)
 	{
 		if (auto route = cast(OpencodeChildRoute) owner)
 			return route.readNativeRecords(target.id);
 		if (auto session = cast(OpencodeSession) owner)
 			return session.readNativeRecords(sessionId);
 		assert(target.isSession);
-		return coldReadOpencodeRecords(obtainLaunch().processLaunch, sessionId);
+		return obtainLaunch().then((launch) => coldReadOpencodeRecords(launch.processLaunch, sessionId));
 	}
 
 	Promise!DriverHistory loadHistory(string sessionId, const ref NativeHistoryProfile profile,
 		AgentSession delegate() currentOwner, const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+		Promise!DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
 		assert(target.isSession || target.kind == TaskResourceKind.opencode_session);
 		Promise!DriverHistory dispatch()
@@ -194,7 +194,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 				leaseExited = owner.leaseExited;
 			}
 			else
-				return readPassiveOpencodeHistory(obtainLaunch(), sessionId, target);
+				return obtainLaunch().then((launch) => readPassiveOpencodeHistory(launch, sessionId, target));
 
 			if (target.isSession)
 				return live;

@@ -383,7 +383,7 @@ class CopilotAgent : DriverServedHistoryAgent
 	Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+		Promise!DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
 		assert(target.isSession || target.kind == TaskResourceKind.copilot_subagent);
 		try
@@ -409,10 +409,13 @@ class CopilotAgent : DriverServedHistoryAgent
 			}
 			else
 			{
-				auto launch = obtainLaunch().processLaunch;
-				enforce(launch.nativeHistoryProfile.sameHistory(profile),
-					"Copilot history launch must use the captured source profile");
-				snapshot = withColdSdk(launch, ProcessPurpose.agent, &read);
+				auto capturedProfile = profile;
+				snapshot = obtainLaunch().then((historyLaunch) {
+					auto launch = historyLaunch.processLaunch;
+					enforce(launch.nativeHistoryProfile.sameHistory(capturedProfile),
+						"Copilot history launch must use the captured source profile");
+					return withColdSdk(launch, ProcessPurpose.agent, &read);
+				});
 			}
 			return snapshot.then((SdkEvent[] events) {
 				auto history = translatePersistedHistory(events, liveTurnIds(), target);
@@ -7781,7 +7784,7 @@ unittest
 		string failure, refused;
 		(new CopilotAgent).loadHistory("source", profile, () => owner,
 			delegate const(bool[string])() => null,
-			delegate DriverHistoryLaunch() { assert(false, "Live history spawned a cold SDK"); })
+			delegate Promise!DriverHistoryLaunch() { assert(false, "Live history spawned a cold SDK"); })
 			.then((DriverHistory history) { loaded = history; completed = true; },
 				(Exception error) { failure = error.msg; }).ignoreResult();
 		server.sendRequest("session.abort", "{}")
@@ -7833,7 +7836,7 @@ unittest
 			bool finished;
 			agent.loadHistory("source", profile, () => owner,
 				delegate const(bool[string])() => overlap ? ["u2": true] : null,
-				delegate DriverHistoryLaunch() { assert(false, "Live history spawned a cold SDK"); })
+				delegate Promise!DriverHistoryLaunch() { assert(false, "Live history spawned a cold SDK"); })
 				.then((DriverHistory history) { loaded = history; finished = true; }).ignoreResult();
 			drainNextTicksAndDueTimers();
 			if (expire)
@@ -8714,7 +8717,7 @@ version (unittest) private Promise!DriverHistory testColdCopilotRead(CopilotAgen
 	import cydo.agent.contract : DriverHistoryLockPolicy;
 
 	return agent.loadHistory("source", launch.nativeHistoryProfile, delegate AgentSession() => null, delegate const(bool[string])() => null,
-		() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, SessionConfig.init));
+		() => resolve(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, SessionConfig.init)));
 }
 
 version (linux)

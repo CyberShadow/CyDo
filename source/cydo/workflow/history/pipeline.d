@@ -4637,7 +4637,7 @@ unittest
 	fixture.pipeline.host_.loadDriverHistory = (int, HistoryAccess resolved) =>
 		resolved.historyDriver.loadHistory(resolved.sessionId, profile, () => test.session,
 			delegate const(bool[string])() => null,
-			delegate DriverHistoryLaunch() { assert(false, "Expected the live SDK host"); });
+			delegate Promise!DriverHistoryLaunch() { assert(false, "Expected the live SDK host"); });
 
 	bool loaded;
 	fixture.pipeline.whenHistoryLoaded(fixture.tid, () { loaded = true; });

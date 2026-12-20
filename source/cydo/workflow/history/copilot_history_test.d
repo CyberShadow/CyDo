@@ -2,6 +2,7 @@ module cydo.workflow.history.copilot_history_test;
 
 version (unittest):
 
+import ae.utils.promise : Promise;
 import cydo.foundation.json : jsonParse, toJson;
 
 import cydo.agent.drivers.copilot : CopilotAgent, TestCopilotEchoOrder;
@@ -46,7 +47,7 @@ unittest
 	DriverHistory loaded;
 	(new CopilotAgent).loadHistory("echo-order", profile,
 		() => test.session, delegate const(bool[string])() => null,
-		delegate DriverHistoryLaunch() { assert(false, "Expected the live SDK host"); })
+		delegate Promise!DriverHistoryLaunch() { assert(false, "Expected the live SDK host"); })
 		.then((DriverHistory history) { loaded = history; }).ignoreResult();
 	drainNextTicks();
 	request = test.connection.takeRequest("sessions.readPersistedEvents");

@@ -31,6 +31,7 @@ private string[] driverServedEvents(DriverServedHistoryAgent driver,
 	ref Persistence.TaskRow t, ResolvedNativeHistoryContext resolved)
 {
 	import ae.net.asockets : socketManager;
+	import ae.utils.promise : resolve;
 	import cydo.runtime.launch.sandbox : cleanup, prepareProcessLaunch;
 	import cydo.runtime.launch.types : ProcessLaunch;
 
@@ -44,7 +45,7 @@ private string[] driverServedEvents(DriverServedHistoryAgent driver,
 		launched = true;
 		SessionConfig config;
 		config.workspace = t.workspace;
-		return DriverHistoryLaunch(t.tid, DriverHistoryLockPolicy.failIfBusy, launch, config);
+		return resolve(new DriverHistoryLaunch(t.tid, DriverHistoryLockPolicy.failIfBusy, launch, config));
 	}).then((DriverHistory loaded) { history = loaded; },
 		(Exception e) { failure = e; }).ignoreResult();
 	socketManager.loop();

@@ -2613,7 +2613,7 @@ public:
 	Promise!DriverHistory loadDriverHistory(int tid, HistoryAccess access)
 	{
 		return withHistoryReadLaunch!DriverHistory(tid, access,
-			(int owner, DriverHistoryLaunch delegate() obtainLaunch) {
+			(int owner, Promise!DriverHistoryLaunch delegate() obtainLaunch) {
 				return access.historyDriver.loadHistory(access.sessionId, access.profile,
 					() {
 						if (access.target.kind != TaskResourceKind.copilot_subagent)
@@ -2635,12 +2635,12 @@ public:
 		auto agent = cast(OpencodeAgent) access.agent;
 		assert(agent !is null);
 		return withHistoryReadLaunch!(JSONFragment[])(tid, access,
-			(int, DriverHistoryLaunch delegate() obtainLaunch) =>
+			(int, Promise!DriverHistoryLaunch delegate() obtainLaunch) =>
 				agent.readUndoRecords(access.sessionId, access.target, owner, obtainLaunch));
 	}
 
 	private Promise!T withHistoryReadLaunch(T)(int tid, HistoryAccess access,
-		Promise!T delegate(int owner, DriverHistoryLaunch delegate() obtainLaunch) read)
+		Promise!T delegate(int owner, Promise!DriverHistoryLaunch delegate() obtainLaunch) read)
 	{
 		// A passive read owns its launch until the worker has exited.
 		const owner = access.target.isSession ? tid
@@ -2655,7 +2655,7 @@ public:
 				LaunchOwnership.operation, access.previewWorkspace, usesModel: false);
 			readLaunch = launch.processLaunch;
 			launched = true;
-			return DriverHistoryLaunch(owner, DriverHistoryLockPolicy.wait, launch.processLaunch, launch.sessionConfig);
+			return resolve(new DriverHistoryLaunch(owner, DriverHistoryLockPolicy.wait, launch.processLaunch, launch.sessionConfig));
 		});
 		void release()
 		{
@@ -6475,14 +6475,16 @@ unittest
 		override Promise!DriverHistory loadHistory(string sessionId,
 			const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 			const(bool[string]) delegate() liveTurnIds,
-			DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+			Promise!DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 		{
 			assert(currentOwner() is null);
-			auto launch = obtainLaunch();
-			assert(launch.processLaunch.nativeHistoryProfile.sameHistory(profile));
-			assert(!launch.sessionConfig.model.length && !launch.sessionConfig.effort.length);
-			return resolve(DriverHistory([TranslatedEvent(
-				toJson(SessionInitEvent(session_id: sessionId)), null)]));
+			auto capturedProfile = profile;
+			return obtainLaunch().then((launch) {
+				assert(launch.processLaunch.nativeHistoryProfile.sameHistory(capturedProfile));
+				assert(!launch.sessionConfig.model.length && !launch.sessionConfig.effort.length);
+				return DriverHistory([TranslatedEvent(
+					toJson(SessionInitEvent(session_id: sessionId)), null)]);
+			});
 		}
 	}
 
@@ -6518,19 +6520,22 @@ unittest
 
 version (unittest) private final class ColdImportPreviewTestAgent : CodexAgent
 {
-	Nullable!DriverHistoryLaunch launch;
+	DriverHistoryLaunch launch;
 
 	override string executableName(string[string] env) { return "/bin/true"; }
 
 	override Promise!DriverHistory loadHistory(string sessionId,
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
-		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
+		Promise!DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
 		assert(currentOwner() is null);
-		launch = obtainLaunch();
-		assert(launch.get.processLaunch.nativeHistoryProfile.sameHistory(profile));
-		return resolve(DriverHistory.init);
+		auto capturedProfile = profile;
+		return obtainLaunch().then((obtained) {
+			launch = obtained;
+			assert(obtained.processLaunch.nativeHistoryProfile.sameHistory(capturedProfile));
+			return DriverHistory.init;
+		});
 	}
 }
 
@@ -6571,10 +6576,10 @@ unittest
 			drainNextTicks();
 
 			assert(loaded);
-			assert(agent.launch.get.tid == task.tid);
-			assert(agent.launch.get.sessionConfig.workspace == "local");
-			assert(agent.launch.get.sessionConfig.workDir == fixture.linkedCheckout);
-			assert(agent.launch.get.processLaunch.sandbox.env["CODEX_HOME"] == workspaceProfile);
+			assert(agent.launch.tid == task.tid);
+			assert(agent.launch.sessionConfig.workspace == "local");
+			assert(agent.launch.sessionConfig.workDir == fixture.linkedCheckout);
+			assert(agent.launch.processLaunch.sandbox.env["CODEX_HOME"] == workspaceProfile);
 			assert(task.launch.nativeHistoryProfile.root.length == 0);
 		});
 }
@@ -11819,10 +11824,11 @@ version (unittest) private void readChildHistoryUsing(ChildHistoryServer source)
 			read = agent.loadHistory(ownerId, profile, () => null,
 				() => cast(const(bool[string])) null, () {
 				launches++;
-				return DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config);
+				return resolve(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config));
 			}, target);
 			break;
 	}
+	drainNextTicks();
 	assert(launches == (source == ChildHistoryServer.pooled ? 1 : 0));
 
 	string[] stops;
