@@ -1,8 +1,8 @@
-import errno
 import json
-import os
-import sys
 from pathlib import Path
+import re
+import subprocess
+import sys
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -10,7 +10,7 @@ from websockets.sync.client import connect
 
 HANG_TIMEOUT = 540
 project = Path("/home/alice/ws/proj")
-scopes = Path("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service")
+cgroup_root = Path("/sys/fs/cgroup")
 
 
 def send(kind, **fields):
@@ -60,42 +60,30 @@ def create_ready(label):
     return tid, task["draft_rev"]
 
 
-def scope_directories(path, prefix, suffix):
-    try:
-        with os.scandir(path) as scan:
-            return [Path(entry.path) for entry in scan
-                    if entry.name.startswith(prefix) and entry.name.endswith(suffix)
-                    and entry.is_dir(follow_symlinks=False)]
-    except FileNotFoundError:
-        return []
-
-
-def assert_frozen():
+def wait_for_task_scope(tid, previous=None):
+    attachment = re.compile(rf"scope holder pid \d+ joined (/.+\.scope) for agy-{tid} pid \d+ ")
     deadline = monotonic() + HANG_TIMEOUT
     while monotonic() < deadline:
-        for instance in scope_directories(scopes, "cydo_", ".slice"):
-            for scope in scope_directories(instance, "run-", ".scope"):
-                try:
-                    if "frozen 1" not in (scope / "cgroup.events").read_text().splitlines():
-                        continue
-                    pids = (scope / "cgroup.procs").read_text().split()
-                except OSError as error:
-                    if error.errno not in (errno.ENOENT, errno.ENODEV):
-                        raise
-                    try:
-                        scope.stat()
-                    except FileNotFoundError:
-                        continue
-                    raise
-                for pid in pids:
-                    try:
-                        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-                    except (FileNotFoundError, ProcessLookupError):
-                        continue
-                    if b"--acp" in args or b"acp" in args:
-                        return scope
+        journal = subprocess.check_output(
+            ["journalctl", "--boot", "--output=cat", "_SYSTEMD_USER_UNIT=cydo.service"],
+            text=True,
+        )
+        matches = attachment.findall(journal)
+        if matches:
+            scope = cgroup_root / matches[-1].removeprefix("/")
+            if scope != previous:
+                return scope
         sleep(0.1)
-    raise AssertionError("Antigravity worker was not frozen in its scope")
+    raise AssertionError(f"No scope attachment for Antigravity task {tid} after {previous}")
+
+
+def assert_frozen(scope):
+    deadline = monotonic() + HANG_TIMEOUT
+    while monotonic() < deadline:
+        if "frozen 1" in (scope / "cgroup.events").read_text().splitlines():
+            return
+        sleep(0.1)
+    raise AssertionError(f"Antigravity scope did not freeze: {scope}")
 
 
 def ws_connect():
@@ -111,16 +99,22 @@ def ws_connect():
     )
 
 
+def ready(task):
+    return (task["alive"] and not task["isProcessing"] and not task["paused"]
+            and task.get("pause_unavailable") is None and task["status"] != "failed")
+
+
 with ws_connect() as ws:
     until("initial tasks", lambda f: f.get("type") == "tasks_list" and f["complete"])
     target, _ = create_ready("pause-target-ready")
+    scope = wait_for_task_scope(target)
     force_shutdown = sys.argv[1:] == ["--force-shutdown"]
     if not force_shutdown:
         asker, asker_revision = create_ready("pause-asker-ready")
     send("pause", tid=target)
     paused = task_update(target, lambda task: task["paused"])
     assert paused.get("pause_unavailable") is None, paused
-    scope = assert_frozen()
+    assert_frozen(scope)
     if force_shutdown:
         print(scope)
         sys.exit(0)
@@ -141,3 +135,35 @@ with ws_connect() as ws:
     turn_result(target)
     task_update(target, lambda task: task["alive"] and not task["isProcessing"])
     print("Antigravity scope froze and the buffered mailbox prompt settled after Unpause")
+
+    # Charge the allocator to the idle agent's limited cgroup. Group OOM
+    # ensures the worker itself is reaped.
+    assert int((scope / "memory.max").read_text()) == 512 * 1024**2
+    (scope / "memory.oom.group").write_text("1")
+    allocator = subprocess.run(
+        ["sh", "-ec", 'echo $$ > "$1/cgroup.procs"; exec python3 -c "bytearray(1024**3)"',
+         "allocator", str(scope)],
+        timeout=30,
+    )
+    assert allocator.returncode == -9, allocator.returncode
+
+    task_update(target, lambda task: not task["alive"])
+    live = task_update(target, lambda task: task["status"] == "failed" or ready(task))
+    with ws_connect() as reader:
+        snapshots = {}
+        deadline = monotonic() + HANG_TIMEOUT
+        while (remaining := deadline - monotonic()) > 0:
+            frame = json.loads(reader.recv(timeout=remaining))
+            if frame.get("type") == "tasks_list":
+                snapshots.update((task["tid"], task) for task in frame["tasks"])
+                if frame["complete"]:
+                    break
+        else:
+            raise TimeoutError("fresh task snapshot")
+    fresh = snapshots[target]
+    assert ready(live) and ready(fresh), (live, fresh)
+    replacement = wait_for_task_scope(target, previous=scope)
+    send("pause", tid=target)
+    task_update(target, lambda task: task["paused"])
+    assert_frozen(replacement)
+    print(f"Antigravity resumed after kernel OOM and Pause froze {replacement}")

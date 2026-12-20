@@ -1,4 +1,4 @@
-agent_scope = value(alice("python3 /etc/cydo-vm/agy-pause-client.py --force-shutdown"))
+agent_scope = value("python3 /etc/cydo-vm/agy-pause-client.py --force-shutdown")
 pid = int(service_pid())
 assert pid > 0, pid
 service_scope = "/sys/fs/cgroup" + value(ctl("show cydo.service -p ControlGroup --value"))
