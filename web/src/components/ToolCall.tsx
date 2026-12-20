@@ -5154,7 +5154,9 @@ export const ToolCall = memo(
         ? "agy-subagent-open"
         : qKey === "claude/Task" || qKey === "claude/Agent"
           ? "claude-subagent-open"
-          : undefined;
+          : qKey === "copilot/task"
+            ? "copilot-subagent-open"
+            : undefined;
     const [requested, setRequested] = useState(false);
     const [inputOpenOverride, setInputOpenOverride] = useState<boolean | null>(
       null,

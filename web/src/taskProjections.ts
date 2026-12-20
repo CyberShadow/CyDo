@@ -328,7 +328,8 @@ export function lineageLookup(snapshot: LineageSnapshot) {
       entry.tid !== null &&
       entry.parentTid &&
       (entry.resourceKind === "claude_subagent" ||
-        entry.resourceKind === "agy_subagent") &&
+        entry.resourceKind === "agy_subagent" ||
+        entry.resourceKind === "copilot_subagent") &&
       entry.resourceToolUseId
     ) {
       let children = toolUseChildren.get(entry.parentTid);

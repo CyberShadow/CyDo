@@ -1010,24 +1010,56 @@ it.each([
   },
 );
 
-it.each([
+const subagentTools = [
+  {
+    driver: "agy",
+    toolName: "invoke_subagent",
+    resourceKind: "agy_subagent",
+    input: { TypeName: "research", Prompt: "Investigate" },
+    testId: "agy-subagent-open",
+  },
+  {
+    driver: "copilot",
+    toolName: "task",
+    resourceKind: "copilot_subagent",
+    input: { agent_type: "research", prompt: "Investigate" },
+    testId: "copilot-subagent-open",
+  },
+] as const;
+
+const subagentLinkCases = [
   { view: "owner", taskTid: 7, toolUseId: "owner-call", childTid: 8 },
   { view: "nested", taskTid: 8, toolUseId: "nested-call", childTid: 9 },
   { view: "nonmatching", taskTid: 7, toolUseId: "nested-call", childTid: null },
-])(
-  "renders the Antigravity subagent link for the $view case",
-  ({ taskTid, toolUseId, childTid }) => {
+];
+
+it.each(
+  subagentTools.flatMap((tool) =>
+    subagentLinkCases.map((linkCase) => ({ ...tool, ...linkCase })),
+  ),
+)(
+  "renders the $driver subagent link for the $view case",
+  ({
+    driver,
+    toolName,
+    resourceKind,
+    input,
+    testId,
+    taskTid,
+    toolUseId,
+    childTid,
+  }) => {
     const child = {
       ...makeTaskState(8, true, false, "Research the issue"),
       parentTid: 7,
-      resourceKind: "agy_subagent" as const,
+      resourceKind,
       resourceId: "child-conversation",
       resourceToolUseId: "owner-call",
     };
     const grandchild = {
       ...makeTaskState(9, true, false, "Inspect the files"),
       parentTid: 8,
-      resourceKind: "agy_subagent" as const,
+      resourceKind,
       resourceId: "grandchild-conversation",
       resourceToolUseId: "nested-call",
     };
@@ -1047,10 +1079,10 @@ it.each([
               {
                 itemId: toolUseId,
                 type: "tool_use",
-                name: "invoke_subagent",
-                driver: "agy",
+                name: toolName,
+                driver,
                 text: "",
-                input: { TypeName: "research", Prompt: "Investigate" },
+                input,
                 completed: true,
                 creationOrder: 0,
               },
@@ -1067,9 +1099,7 @@ it.each([
         },
       ),
     );
-    const links = container.querySelectorAll(
-      '[data-testid="agy-subagent-open"]',
-    );
+    const links = container.querySelectorAll(`[data-testid="${testId}"]`);
     expect(Array.from(links, (link) => link.getAttribute("href"))).toEqual(
       childTid === null ? [] : [`/task/${childTid}`],
     );
