@@ -2028,7 +2028,30 @@ it("keeps chips draggable across an AskUserQuestion and refocuses the restored c
     JSON.stringify({
       answers: [{ selectedOptions: [], customText: "Only changed files" }],
     }),
+    expect.any(String) as unknown,
   );
+  expect(submit.textContent).toBe("Sending…");
+  expect(submit.disabled).toBe(true);
+  expect(takeCounts()).toMatchObject({
+    AskUserFormHost: 1,
+    SessionViewInner: 0,
+  });
+
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "ask_user_question",
+      tid,
+      tool_use_id: null,
+    });
+  });
+  const correlation_id = connection.sendAskUserResponse.mock.calls[0]![3];
+  await act(() => {
+    connection.onControlMessage({
+      type: "task_write_result",
+      tid,
+      correlation_id,
+    });
+  });
   expect(root.querySelector(".ask-user-form")).toBeNull();
   const textarea = root.querySelector<HTMLTextAreaElement>(".input-textarea");
   expect(textarea).not.toBeNull();

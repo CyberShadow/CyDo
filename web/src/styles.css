@@ -6444,8 +6444,7 @@ a.task-link:hover,
   margin-inline-start: -4px;
 }
 
-.permission-prompt-timer,
-.permission-prompt-sending {
+.permission-prompt-timer {
   color: var(--text-dim);
   font-size: 12px;
 }
@@ -6529,24 +6528,6 @@ a.task-link:hover,
 
 .btn.permission-allow-btn:hover:not(:disabled) {
   background: var(--accent-dim);
-}
-
-.permission-prompt-form.sending > :not(.permission-prompt-header) {
-  opacity: 0.5;
-}
-
-.permission-prompt-sending {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.permission-prompt-spinner {
-  width: 10px;
-  height: 10px;
-  border: 2px solid var(--border);
-  border-top-color: var(--accent);
-  animation: spin 0.8s linear infinite;
 }
 
 .task-settings-form {

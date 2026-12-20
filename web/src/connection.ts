@@ -582,12 +582,18 @@ export class Connection {
     return this.send(response);
   }
 
-  sendAskUserResponse(tid: number, toolUseId: string, content: string) {
-    this.send({
+  sendAskUserResponse(
+    tid: number,
+    toolUseId: string,
+    content: string,
+    correlationId: string,
+  ) {
+    return this.send({
       type: "ask_user_response",
       tid,
       tool_use_id: toolUseId,
       content,
+      correlation_id: correlationId,
     });
   }
 
@@ -619,12 +625,14 @@ export class Connection {
     tid: number,
     toolUseId: string,
     content: string,
+    correlationId: string,
   ) {
-    this.send({
+    return this.send({
       type: "permission_prompt_response",
       tid,
       tool_use_id: toolUseId,
       content,
+      correlation_id: correlationId,
     });
   }
 

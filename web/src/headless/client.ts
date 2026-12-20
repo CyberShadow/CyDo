@@ -663,15 +663,30 @@ export class HarnessClient {
     answers: AskUserQuestionSubmittedAnswer[],
     comment?: string,
   ) {
+    const correlation_id = crypto.randomUUID();
     this.send({
       type: "ask_user_response",
       tid,
+      correlation_id,
       tool_use_id: this.tasks.get(tid)!.pendingAskUser!.toolUseId,
       content: JSON.stringify({
         answers,
         ...(comment ? { comment } : {}),
       } satisfies AskUserQuestionSubmission),
     });
+    return correlation_id;
+  }
+
+  answerPermission(tid: number, content: string) {
+    const correlation_id = crypto.randomUUID();
+    this.send({
+      type: "permission_prompt_response",
+      tid,
+      correlation_id,
+      tool_use_id: this.tasks.get(tid)!.pendingPermission!.toolUseId,
+      content,
+    });
+    return correlation_id;
   }
 
   respondAgentDialog(

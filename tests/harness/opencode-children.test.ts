@@ -64,6 +64,7 @@ async function allowPermission(client: HarnessClient, tid: number) {
   );
   client["send"]({
     type: "permission_prompt_response",
+    correlation_id: crypto.randomUUID(),
     tid,
     tool_use_id: permission.toolUseId,
     content: JSON.stringify({ behavior: "allow" }),
@@ -378,6 +379,7 @@ for (const behavior of ["allow", "deny"] as const) {
       assert.equal(launch.toolName, "subagent");
       client["send"]({
         type: "permission_prompt_response",
+        correlation_id: crypto.randomUUID(),
         tid: owner,
         tool_use_id: launch.toolUseId,
         content: JSON.stringify({ behavior: "allow" }),
@@ -391,6 +393,7 @@ for (const behavior of ["allow", "deny"] as const) {
       assert.ok(!existsSync(marker));
       client["send"]({
         type: "permission_prompt_response",
+        correlation_id: crypto.randomUUID(),
         tid: child,
         tool_use_id: permission.toolUseId,
         content: JSON.stringify({ behavior }),

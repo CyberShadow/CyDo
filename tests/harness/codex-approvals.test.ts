@@ -55,6 +55,7 @@ function answer(
 ) {
   client.send({
     type: "permission_prompt_response",
+    correlation_id: crypto.randomUUID(),
     tid: prompt.tid,
     tool_use_id: prompt.tool_use_id,
     content: JSON.stringify({ behavior }),

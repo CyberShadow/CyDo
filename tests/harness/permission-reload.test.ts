@@ -94,14 +94,35 @@ for (const [change, alias] of [
           change === "removal"
             ? "Unknown configured agent: reload-alias"
             : `Task ${tid} has native history but names pool reload-alias. Restore the original agent under this name in the config to resume its history.`;
-        const refused = client.expectServerError(tid, message);
-        client["send"]({
-          type,
-          ...prompt,
-          ...(type === "permission_prompt_response"
-            ? { content: JSON.stringify({ behavior: "allow" }) }
-            : {}),
-        });
+        let refused;
+        if (type === "permission_prompt_response") {
+          const correlationId = client.answerPermission(
+            tid,
+            JSON.stringify({ behavior: "allow" }),
+          );
+          refused = client
+            .waitForOne("permission answer refusal", () =>
+              client.frames
+                .slice(cursor)
+                .filter(
+                  (frame) =>
+                    "type" in frame &&
+                    frame.type === "task_write_result" &&
+                    frame.correlation_id === correlationId,
+                ),
+            )
+            .then((frame) => {
+              assert.deepEqual(frame, {
+                type: "task_write_result",
+                tid,
+                correlation_id: correlationId,
+                error: message,
+              });
+            });
+        } else {
+          refused = client.expectServerError(tid, message);
+          client.send({ type, ...prompt });
+        }
         await Promise.all([
           refused,
           // A reply on the same socket bounds the admission check.

@@ -11,7 +11,6 @@ import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { h, render } from "preact";
 import renderToString from "preact-render-to-string";
 import { SessionView } from "./components/SessionView";
-import { permissionAwaitingAgent } from "./permissionHandoff";
 import { act } from "preact/test-utils";
 import {
   afterEach,
@@ -88,9 +87,12 @@ const MockConnection = vi.hoisted(
       );
       readonly sendAgentDialogResponse =
         vi.fn<Connection["sendAgentDialogResponse"]>();
-      readonly sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>();
-      readonly sendPermissionPromptResponse =
-        vi.fn<Connection["sendPermissionPromptResponse"]>();
+      readonly sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>(
+        () => true,
+      );
+      readonly sendPermissionPromptResponse = vi.fn<
+        Connection["sendPermissionPromptResponse"]
+      >(() => true);
       readonly unsendMessage = vi.fn<Connection["unsendMessage"]>(() => true);
       readonly undoTask = vi.fn<Connection["undoTask"]>();
       readonly resumeTask = vi.fn<Connection["resumeTask"]>(() => true);
@@ -478,15 +480,138 @@ describe("task event batches", () => {
 
     const answer = JSON.stringify({ error: "Dismissed" });
     await act(() => {
-      manager.sendAskUserResponse(tid, "first", answer);
+      manager.sendAskUserResponse(tid, "first", answer, vi.fn());
     });
 
     expect(connection.sendAskUserResponse).toHaveBeenCalledExactlyOnceWith(
       tid,
       "first",
       answer,
+      expect.any(String) as unknown,
     );
     expect(currentTask()).toBe(current);
+  });
+
+  describe.each([
+    { kind: "question", error: "Question is no longer active" },
+    { kind: "permission", error: "Permission prompt is no longer active" },
+  ] as const)("$kind answer settlement", ({ kind, error }) => {
+    const toolUseId = "pending-tool";
+    const content =
+      kind === "question"
+        ? JSON.stringify({ error: "Dismissed" })
+        : JSON.stringify({ behavior: "allow" });
+    let before: TaskState;
+
+    beforeEach(async () => {
+      await flush(() => {
+        connection.onControlMessage(
+          kind === "question"
+            ? {
+                type: "ask_user_question",
+                tid,
+                tool_use_id: toolUseId,
+                questions: [],
+                draft: { answers: [], comment: "" },
+              }
+            : {
+                type: "permission_prompt",
+                tid,
+                tool_use_id: toolUseId,
+                tool_name: "Bash",
+                name: "Bash",
+                input: { command: "echo test" },
+                allow_for_session: false,
+                deny_reason: true,
+                draft: { reasonOpen: false, reason: "" },
+              },
+        );
+      });
+      before = currentTask();
+      expect(
+        (kind === "question" ? before.pendingAskUser : before.pendingPermission)
+          ?.toolUseId,
+      ).toBe(toolUseId);
+    });
+
+    function sender() {
+      return kind === "question"
+        ? connection.sendAskUserResponse
+        : connection.sendPermissionPromptResponse;
+    }
+
+    function submit(onSettled: () => void) {
+      const send =
+        kind === "question"
+          ? manager.sendAskUserResponse
+          : manager.sendPermissionPromptResponse;
+      send(tid, toolUseId, content, onSettled);
+      const call = sender().mock.lastCall!;
+      expect(call).toEqual([tid, toolUseId, content, expect.any(String)]);
+      return call[3];
+    }
+
+    function receive(correlation_id: string, reason?: string) {
+      connection.onControlMessage({
+        type: "task_write_result",
+        tid,
+        correlation_id,
+        ...(reason === undefined ? {} : { error: reason }),
+      });
+    }
+
+    it.each(["success", "error"] as const)(
+      "leaves task state to the server and settles on %s",
+      async (result) => {
+        const onSettled = vi.fn();
+        let id!: string;
+        await act(() => {
+          id = submit(onSettled);
+        });
+        expect(currentTask()).toBe(before);
+        expect(onSettled).not.toHaveBeenCalled();
+
+        await act(() => {
+          receive(id, result === "error" ? error : undefined);
+        });
+        expect(onSettled).toHaveBeenCalledOnce();
+        expect(manager.serverError).toEqual(
+          result === "error" ? { tid, message: error } : null,
+        );
+        expect(currentTask()).toBe(before);
+      },
+    );
+
+    it("settles only outstanding answers on disconnect", async () => {
+      const replied = vi.fn();
+      const outstanding = vi.fn();
+      await act(() => {
+        const id = submit(replied);
+        submit(outstanding);
+        receive(id);
+      });
+      expect(replied).toHaveBeenCalledOnce();
+      expect(outstanding).not.toHaveBeenCalled();
+
+      await act(() => {
+        connection.onStatusChange("disconnected");
+      });
+      expect(outstanding).toHaveBeenCalledOnce();
+      expect(replied).toHaveBeenCalledOnce();
+    });
+
+    it("settles synchronously and drops ownership when sending fails", async () => {
+      sender().mockReturnValueOnce(false);
+      const onSettled = vi.fn();
+      let id!: string;
+      await act(() => {
+        id = submit(onSettled);
+        expect(onSettled).toHaveBeenCalledOnce();
+      });
+      expect(() => {
+        receive(id);
+      }).toThrow("Unknown task write result");
+    });
   });
 
   it("waits for server status before requesting history with the configured budget", async () => {
@@ -2953,28 +3078,6 @@ describe("task event batches", () => {
     expect(currentTask()).toBe(edited);
   });
 
-  async function submitPermission() {
-    await flush(() => {
-      connection.onControlMessage({
-        type: "permission_prompt",
-        draft: { reasonOpen: false, reason: "" },
-        tid,
-        tool_use_id: permissionToolId,
-        allow_for_session: false,
-        deny_reason: true,
-        tool_name: "Bash",
-        name: "Bash",
-        input: { command: "echo test" },
-      });
-    });
-    await act(() => {
-      manager.sendPermissionPromptResponse(tid, permissionToolId, "allow");
-    });
-    const submitted = currentTask().submittedPermission;
-    expect(submitted?.toolUseId).toBe(permissionToolId);
-    return submitted;
-  }
-
   const permissionTool: ReplayEvent = {
     kind: "event",
     event: {
@@ -3045,13 +3148,7 @@ describe("task event batches", () => {
     return renderToString(sessionView());
   }
 
-  it.each([
-    "permission",
-    "handoff",
-    "question",
-    "dialog",
-    "rejection",
-  ] as const)(
+  it.each(["permission", "question", "dialog", "rejection"] as const)(
     "keeps the transcript read-only while a revisit awaits %s history",
     async (kind) => {
       const permission = {
@@ -3098,9 +3195,7 @@ describe("task event batches", () => {
           ? 'class="ask-user-form"'
           : kind === "dialog"
             ? "agent-dialog-form"
-            : kind === "handoff"
-              ? "permission-prompt-sending"
-              : "permission-prompt";
+            : "permission-prompt";
 
       const operations = {
         fork: {},
@@ -3153,11 +3248,6 @@ describe("task event batches", () => {
         connection.onControlMessage(prompt);
         endHistory();
       });
-      if (kind === "handoff") {
-        await act(() => {
-          manager.sendPermissionPromptResponse(tid, permissionToolId, "allow");
-        });
-      }
       const loaded = renderSession();
       expect(compactButton(loaded)?.disabled).toBe(false);
       expect(loaded).toContain(marker);
@@ -3306,7 +3396,6 @@ describe("task event batches", () => {
     const live = getLiveTaskForTest!(tid)!;
     expect(live.historyLoaded).toBe(false);
     expect(loadingView(published)).toEqual({
-      permission: permissionAwaitingAgent(live),
       hasMessages: live.messages.length > 0,
     });
     expect(published.historyReceived).toBe(expectedReceived);
@@ -3318,7 +3407,6 @@ describe("task event batches", () => {
     const receiptNonce = "receipt";
     const echoNonce = "echo";
     const controlNonce = "correlation";
-    await submitPermission();
 
     const step = async (received: number, receive: () => void) => {
       await flush(receive);
@@ -3387,13 +3475,9 @@ describe("task event batches", () => {
     await step(7, () => {
       deliver(permissionTool);
     });
-    expect(loadingView(currentTask()).permission?.toolUseId).toBe(
-      permissionToolId,
-    );
     await step(8, () => {
       deliver(permissionStage("accepted"));
     });
-    expect(loadingView(currentTask()).permission).toBeUndefined();
     await flush(endHistory);
   });
 
@@ -3451,63 +3535,8 @@ describe("task event batches", () => {
     },
   );
 
-  it("shows the submitted permission as soon as its block replays", async () => {
-    await requestInitialHistory(3);
-    const submitted = await submitPermission();
-    await flush(startHistory);
-    await flush(() => {
-      deliver(permissionTool);
-      deliver(permissionStage("answered"));
-    });
-
-    expect(currentTask().historyLoaded).toBe(false);
-    expect(permissionAwaitingAgent(currentTask())).toBe(submitted);
-    expect(renderSession()).toContain("permission-prompt-sending");
-    await flush(endHistory);
-    expect(renderSession()).toContain("permission-prompt-sending");
-  });
-
-  it("clears the submitted permission as soon as acceptance replays", async () => {
-    await requestInitialHistory(3);
-    await flush(startHistory);
-    const start = currentTask();
-    const earlyEvents = replayEvents.slice(0, 5);
-    await flush(() => {
-      earlyEvents.forEach(deliver);
-    });
-    await flush(() => {
-      deliver(permissionTool);
-    });
-    const submitted = await submitPermission();
-    expect(permissionAwaitingAgent(currentTask())).toBe(submitted);
-    expect(renderSession()).toContain("permission-prompt-sending");
-
-    const accepted = permissionStage("accepted");
-    await flush(() => {
-      deliver(accepted);
-    });
-    expect(currentTask().historyLoaded).toBe(false);
-    expect(permissionAwaitingAgent(currentTask())).toBeUndefined();
-    expect(renderSession()).not.toContain("permission-prompt-sending");
-
-    await flush(endHistory);
-    const reduced = [...earlyEvents, permissionTool, accepted].reduce(
-      reduceEvent,
-      start,
-    );
-    expect(currentTask()).toEqual(
-      completedHistory({
-        ...reduced,
-        pendingPermission: null,
-        submittedPermission: submitted,
-        isProcessing: true,
-      }),
-    );
-  });
-
   it("keeps the same write batch open until the replay is published", async () => {
     await requestInitialHistory(3);
-    const submitted = await submitPermission();
     await flush(startHistory);
     await flush(() => {
       deliver(replayEvents[0]!);
@@ -3520,8 +3549,6 @@ describe("task event batches", () => {
       });
       expect(object).toHaveBeenCalled();
       const [batch] = object.mock.contexts;
-      expect(currentTask().submittedPermission).toBe(submitted);
-      expect(permissionAwaitingAgent(currentTask())).toBeUndefined();
       expect(close).not.toHaveBeenCalled();
 
       object.mockClear();

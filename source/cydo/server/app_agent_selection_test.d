@@ -2791,10 +2791,17 @@ unittest
 		foreach (command; ["permission_prompt_response", "permission_prompt_cancel_timeout"])
 		{
 			auto first = fixture.socket.sent.length;
-			app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: command, tid: task.tid,
-				tool_use_id: "pending-permission", content: JSONFragment(toJson(`{"behavior":"allow"}`)))));
-			auto refusal = jsonParse!ErrorMessage(fixture.socket.sent[first]);
-			assert(refusal.type == "error" && refusal.message == reason);
+			auto request = WsMessage(type: command, tid: task.tid, tool_use_id: "pending-permission",
+				content: JSONFragment(toJson(`{"behavior":"allow"}`)),
+				correlation_id: command == "permission_prompt_response" ? "permission-answer" : null);
+			app.handleWsMessage(fixture.socket.client, toJson(request));
+			if (command == "permission_prompt_response")
+				assertTaskWriteResult(fixture.socket.sent[first], request, reason);
+			else
+			{
+				auto refusal = jsonParse!ErrorMessage(fixture.socket.sent[first]);
+				assert(refusal.type == "error" && refusal.message == reason);
+			}
 			assert(task.history.lastEventContents().canFind("Permission denied"));
 			assert(task.history.lastEventContents().canFind(reason));
 			assert(permissions.replay() == ["pending-permission"] && !permissions.cancelledTimers.length);
@@ -3289,6 +3296,7 @@ unittest
 				auto correlatedWrite = action == A.draft || action == A.configure || command == "resume"
 					|| command == "set_task_title" || command == "set_ask_user_draft"
 					|| command == "set_permission_draft" || command == "seal_draft"
+					|| command == "ask_user_response" || command == "permission_prompt_response"
 					|| claudeLive.canFind(action);
 				foreach (payload; fixture.socket.sent)
 				{

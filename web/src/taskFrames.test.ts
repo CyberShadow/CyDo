@@ -1521,40 +1521,6 @@ it("acknowledges only the prompt draft edit with the matching correlation ID", (
   expect(bothSaved.pendingPermission?.draft).toEqual(snapshotPermission.draft);
 });
 
-it.each([
-  { pendingId: "submitted", actionable: true },
-  { pendingId: "different", actionable: false },
-  { pendingId: null, actionable: false },
-])(
-  "reconciles a submitted permission against snapshot prompt $pendingId",
-  ({ pendingId, actionable }) => {
-    const submittedPermission = {
-      allowForSession: false,
-      denyReason: true,
-      draft: snapshotPermission.draft,
-      toolUseId: "submitted",
-      toolName: "Bash",
-      input: { command: "pwd" },
-    };
-    const started = startEmptyHistory({
-      ...makeTaskState(tid),
-      submittedPermission,
-    });
-    expect(started.submittedPermission).toEqual(submittedPermission);
-    const updated = applyTaskControl(started, {
-      ...emptyTaskSnapshot,
-      permission_prompt:
-        pendingId === null
-          ? null
-          : { ...snapshotPermission, tool_use_id: pendingId },
-    });
-    expect(updated.pendingPermission?.toolUseId ?? null).toBe(pendingId);
-    expect(updated.submittedPermission).toEqual(
-      actionable ? undefined : submittedPermission,
-    );
-  },
-);
-
 it("does not end the live turn when replaying a historical result", () => {
   const task = applyTaskControl(
     enqueueHistoryRequest(

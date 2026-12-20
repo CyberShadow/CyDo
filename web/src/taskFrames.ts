@@ -504,11 +504,6 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
             ? { ...msg.agent_dialog, type: "agent_dialog", tid: msg.tid }
             : null,
           livePermissionMode: msg.permission_mode ?? undefined,
-          submittedPermission:
-            msg.permission_prompt?.tool_use_id ===
-            task.submittedPermission?.toolUseId
-              ? undefined
-              : task.submittedPermission,
         },
         msg.history_operations,
       );

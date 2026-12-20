@@ -385,6 +385,7 @@ export interface TaskManager {
     tid: number,
     toolUseId: string,
     content: string,
+    onSettled: () => void,
   ) => void;
   editPermissionDraft: (
     tid: number,
@@ -401,6 +402,7 @@ export interface TaskManager {
     tid: number,
     toolUseId: string,
     content: string,
+    onSettled: () => void,
   ) => void;
   editMessage: (tid: number, uuid: string, content: string) => void;
   editRawEvent: (tid: number, seq: number, content: string) => void;
@@ -1600,6 +1602,7 @@ export function useTaskManager(
           tid: number;
           field: "overrides" | "agent" | "taskType";
         }
+      | { kind: "prompt-answer"; tid: number; onSettled: () => void }
       | {
           kind: "panel-title";
           tid: number;
@@ -2539,6 +2542,10 @@ export function useTaskManager(
               publishComposerReadiness(owner.tid);
               break;
             }
+            case "prompt-answer":
+              owner.onSettled();
+              if (msg.error !== undefined) showServerError(msg.error, msg.tid);
+              break;
             case "panel-title":
               setPendingTitleSaves((pending) => {
                 const next = new Set(pending);
@@ -3450,6 +3457,7 @@ export function useTaskManager(
           endUnsendDelivery(tid);
         for (const owner of writeOwnersRef.current.values()) {
           if (owner.kind === "mcp") owner.onResult("Connection closed");
+          if (owner.kind === "prompt-answer") owner.onSettled();
         }
         writeOwnersRef.current.clear();
         setPendingTitleSaves(new Set());
@@ -4563,15 +4571,20 @@ export function useTaskManager(
   );
 
   const sendAskUserResponse = useCallback(
-    (tid: number, toolUseId: string, content: string) => {
-      connRef.current?.sendAskUserResponse(tid, toolUseId, content);
-      const t = findByTid(tid);
-      if (t?.pendingAskUser?.toolUseId === toolUseId) {
-        const updated = { ...t, pendingAskUser: null, isProcessing: true };
-        commitTask(t.uuid, updated);
+    (
+      tid: number,
+      toolUseId: string,
+      content: string,
+      onSettled: () => void,
+    ) => {
+      const id = crypto.randomUUID();
+      writeOwnersRef.current.set(id, { kind: "prompt-answer", tid, onSettled });
+      if (!connRef.current?.sendAskUserResponse(tid, toolUseId, content, id)) {
+        writeOwnersRef.current.delete(id);
+        onSettled();
       }
     },
-    [commitTask],
+    [],
   );
 
   const editPermissionDraft = useCallback(
@@ -4618,20 +4631,27 @@ export function useTaskManager(
   );
 
   const sendPermissionPromptResponse = useCallback(
-    (tid: number, toolUseId: string, content: string) => {
-      connRef.current?.sendPermissionPromptResponse(tid, toolUseId, content);
-      const t = findByTid(tid);
-      if (t?.pendingPermission?.toolUseId === toolUseId) {
-        const updated = {
-          ...t,
-          pendingPermission: null,
-          submittedPermission: t.pendingPermission,
-          isProcessing: true,
-        };
-        commitTask(t.uuid, updated);
+    (
+      tid: number,
+      toolUseId: string,
+      content: string,
+      onSettled: () => void,
+    ) => {
+      const id = crypto.randomUUID();
+      writeOwnersRef.current.set(id, { kind: "prompt-answer", tid, onSettled });
+      if (
+        !connRef.current?.sendPermissionPromptResponse(
+          tid,
+          toolUseId,
+          content,
+          id,
+        )
+      ) {
+        writeOwnersRef.current.delete(id);
+        onSettled();
       }
     },
-    [commitTask],
+    [],
   );
 
   const editMessage = useCallback(

@@ -256,7 +256,10 @@ function finishShellInput(root: HTMLElement) {
 it("lets the user cancel the timeout only while the timed prompt accepts input", async () => {
   const root = roots.create();
   const onCancelTimeout = vi.fn();
-  const render = (expiresAt?: number, sending = false) => {
+  const render = (
+    expiresAt?: number,
+    sending?: ComponentProps<typeof PermissionPromptForm>["sending"],
+  ) => {
     roots.render(
       <PermissionPromptForm
         {...draftProps}
@@ -280,8 +283,8 @@ it("lets the user cancel the timeout only while the timed prompt accepts input",
   render();
   await finishShellInput(root);
   expect(cancelButton()).toBeNull();
-  render(deadline, true);
-  expect(cancelButton()).toBeNull();
+  render(deadline, "allow");
+  expect(cancelButton()?.disabled).toBe(true);
   render(deadline);
   const button = cancelButton();
   expect(button).not.toBeNull();
@@ -309,7 +312,7 @@ function renderPermissionDraftForm(
     expiresAt,
     snapshot,
   }: {
-    sending: boolean;
+    sending?: ComponentProps<typeof PermissionPromptForm>["sending"];
     expiresAt?: number;
     snapshot?: PermissionPromptDraft;
   }) {
@@ -336,7 +339,7 @@ function renderPermissionDraftForm(
   }
 
   const render = (
-    sending = false,
+    sending?: ComponentProps<typeof PermissionPromptForm>["sending"],
     overrides: { expiresAt?: number; snapshot?: PermissionPromptDraft } = {
       expiresAt: props.expiresAt,
     },
@@ -427,7 +430,7 @@ it("unregisters the reason inserter while sending", async () => {
   const { insertTextRef, render, deny } = renderPermissionDraftForm();
   await deny();
   expect(insertTextRef.current).toBeTypeOf("function");
-  render(true);
+  render("deny");
   expect(insertTextRef.current).toBeNull();
 });
 
@@ -477,7 +480,7 @@ it("cancels the queued reason save when a snapshot replaces the displayed draft"
     await typeReason("Superseded");
     expect(root.querySelector("textarea")?.value).toBe("Superseded");
 
-    render(false, { snapshot: { reasonOpen: true, reason: "Restored" } });
+    render(undefined, { snapshot: { reasonOpen: true, reason: "Restored" } });
 
     expect(root.querySelector("textarea")?.value).toBe("Restored");
     await act(() => {
@@ -500,8 +503,8 @@ it("keeps the editor tab's pending text when another tab cancels the timeout", a
     const other = renderPermissionDraftForm(props);
     other.onCancelTimeout.mockImplementation(() => {
       // The cancellation notification changes only the deadline in each tab.
-      editor.render(false, {});
-      other.render(false, {});
+      editor.render(undefined, {});
+      other.render(undefined, {});
     });
 
     await editor.typeReason("Review the path");
@@ -569,10 +572,13 @@ it("shows a restored denial reason without taking focus", () => {
 it("keeps the submitted denial reason visible and disabled while sending", () => {
   const { root } = renderPermissionDraftForm({
     draft: { reasonOpen: true, reason: "Review the path" },
-    sending: true,
+    sending: "deny",
   });
 
   const reason = root.querySelector("textarea")!;
   expect(reason.value).toBe("Review the path");
   expect(reason.disabled).toBe(true);
+  const deny = root.querySelector<HTMLButtonElement>(".permission-deny-btn")!;
+  expect(deny.textContent).toBe("Sending…");
+  expect(deny.disabled).toBe(true);
 });

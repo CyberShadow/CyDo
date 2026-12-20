@@ -1,5 +1,4 @@
 import { fieldsOfClass, type FieldsOf } from "./taskStateFields";
-import { permissionAwaitingAgent } from "./permissionHandoff";
 import type {
   ControlMessage,
   TaskHistoryStartMessage,
@@ -27,10 +26,7 @@ export function historyRefreshing(task: TaskState): boolean {
 }
 
 export function loadingView(task: TaskState) {
-  return {
-    permission: permissionAwaitingAgent(task),
-    hasMessages: task.messages.length > 0,
-  };
+  return { hasMessages: task.messages.length > 0 };
 }
 
 /** Exclude an explicitly removed user message by its snapshot identity. */
@@ -336,7 +332,6 @@ function resetTaskTimeline(
     pendingCheckpoint: undefined,
     resume: undefined,
     historyLoaded: false,
-    submittedPermission: undefined,
     historyTotal: undefined,
     historyReceived: undefined,
     undoPending: undefined,
@@ -375,7 +370,6 @@ export function resetTaskForHistoryReplay(
     serverDraft: task.serverDraft,
     pendingAskUser: task.pendingAskUser,
     pendingPermission: task.pendingPermission,
-    submittedPermission: task.submittedPermission,
   };
 }
 

@@ -15,7 +15,7 @@ export class MockConnection {
   setAskUserDraft = vi.fn<Connection["setAskUserDraft"]>();
   setPermissionDraft = vi.fn<Connection["setPermissionDraft"]>();
   sendAgentDialogResponse = vi.fn<Connection["sendAgentDialogResponse"]>();
-  sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>();
+  sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>(() => true);
   createTask = vi.fn<Connection["createTask"]>();
   writeComposer = vi.fn<Connection["writeComposer"]>(() => true);
   recallOutboxItem = vi.fn<Connection["recallOutboxItem"]>(() => true);

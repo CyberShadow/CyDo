@@ -560,17 +560,17 @@ unittest
 	{
 		import std.algorithm : canFind;
 
-		const settingWrite = ["set_entry_point", "set_agent_name", "set_task_title",
-			"set_task_type", "set_task_overrides"].canFind(command);
+		const correlatedWrite = ["set_entry_point", "set_agent_name", "set_task_title",
+			"set_task_type", "set_task_overrides", "ask_user_response", "permission_prompt_response"].canFind(command);
 		auto message = WsMessage(type: command, tid: tid, workspace: "local",
 			scope_: command == "kill" ? Nullable!KillScope(KillScope.task) : Nullable!KillScope.init,
 			title: "new title", content: JSONFragment(`"new draft"`),
 			dry_run: preview, correlation_id: preview ? "capability-preview"
-				: settingWrite ? "capability-write" : null);
+				: correlatedWrite ? "capability-write" : null);
 		auto before = socket.sent.length;
 		app.handleWsMessage(socket.client, toJson(message));
 		assert(socket.sent.length == before + 1, command);
-		if (settingWrite)
+		if (correlatedWrite)
 		{
 			assertTaskWriteResult(socket.sent[$ - 1], message,
 				"This task does not support " ~ command);
@@ -1447,10 +1447,11 @@ unittest
 			app.handleWsMessage(socket.client, toJson(message));
 			assert(socket.sent.length == before + 1, command);
 			auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
-			const settingWrite = command == "set_entry_point" || command == "set_agent_name"
-				|| command == "set_task_title" || command == "set_task_type";
+			const correlatedWrite = command == "set_entry_point" || command == "set_agent_name"
+				|| command == "set_task_title" || command == "set_task_type"
+				|| command == "ask_user_response" || command == "permission_prompt_response";
 			assert(error.type == "error" && error.tid == fixture.tid
-				&& error.message == (settingWrite ? command ~ " requires correlation_id"
+				&& error.message == (correlatedWrite ? command ~ " requires correlation_id"
 					: "Import this session before using task commands"), command);
 			if (command == "undo_task")
 				assert(error.operation == (dryRun ? "undo_preview" : "undo")

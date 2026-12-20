@@ -2,7 +2,10 @@ import closeIcon from "../icons/close-14.svg?raw";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 
-import type { PermissionPromptDraft } from "../protocol";
+import type {
+  PermissionPromptDraft,
+  PermissionPromptResponse,
+} from "../protocol";
 import { usePromptDraftSave } from "../usePromptDraftSave";
 import { toolInputView, ToolCallLabel } from "./ToolCall";
 
@@ -15,8 +18,8 @@ interface Props {
   reason?: string;
   /** When CyDo denies the call unanswered (Unix ms); absent: never. */
   expiresAt?: number;
-  /** Answered: awaiting the agent taking the answer. */
-  sending?: boolean;
+  /** The answer sent from here, awaiting the server's reply. */
+  sending?: PermissionPromptResponse["behavior"];
   insertTextRef?: RefObject<((text: string) => void) | null>;
   draft: PermissionPromptDraft;
   onDraftEdit: (draft: PermissionPromptDraft) => void;
@@ -92,7 +95,13 @@ export function PermissionPromptForm({
       focusOnOpen.current = false;
     }
 
-    if (!insertTextRef || !denyReason || !draft.reasonOpen || sending) return;
+    if (
+      !insertTextRef ||
+      !denyReason ||
+      !draft.reasonOpen ||
+      sending !== undefined
+    )
+      return;
     insertTextRef.current = (quoted) => {
       const textarea = textareaRef.current!;
       const previous = textarea.value;
@@ -109,7 +118,7 @@ export function PermissionPromptForm({
   });
 
   return (
-    <div class={`permission-prompt-form${sending ? " sending" : ""}`}>
+    <div class="permission-prompt-form">
       <div class="permission-prompt-header">
         <div class="permission-prompt-title">
           <span>Allow</span>
@@ -118,30 +127,24 @@ export function PermissionPromptForm({
           </div>
           <span>?</span>
         </div>
-        {sending ? (
-          <span class="permission-prompt-sending">
-            <span class="permission-prompt-spinner" />
-            Sending…
-          </span>
-        ) : (
-          expiresAt !== undefined && (
-            <div class="permission-prompt-timer">
-              <PermissionPromptTimeout expiresAt={expiresAt} />
-              <button
-                type="button"
-                class="close-btn"
-                title="Cancel the automatic denial and wait for your answer"
-                aria-label="Cancel the automatic denial and wait for your answer"
-                onClick={onCancelTimeout}
-              >
-                <span
-                  class="action-icon"
-                  aria-hidden="true"
-                  dangerouslySetInnerHTML={{ __html: closeIcon }}
-                />
-              </button>
-            </div>
-          )
+        {expiresAt !== undefined && (
+          <div class="permission-prompt-timer">
+            <PermissionPromptTimeout expiresAt={expiresAt} />
+            <button
+              type="button"
+              class="close-btn"
+              title="Cancel the automatic denial and wait for your answer"
+              aria-label="Cancel the automatic denial and wait for your answer"
+              onClick={onCancelTimeout}
+              disabled={sending !== undefined}
+            >
+              <span
+                class="action-icon"
+                aria-hidden="true"
+                dangerouslySetInnerHTML={{ __html: closeIcon }}
+              />
+            </button>
+          </div>
         )}
       </div>
       <div class="permission-prompt-content" data-quotable>
@@ -162,7 +165,7 @@ export function PermissionPromptForm({
               onInput={(e) => {
                 editReason(e.currentTarget.value);
               }}
-              disabled={sending}
+              disabled={sending !== undefined}
             />
             <button
               class="btn permission-deny-btn"
@@ -170,9 +173,9 @@ export function PermissionPromptForm({
                 save.cancel();
                 onDeny(draft.reason || undefined);
               }}
-              disabled={sending}
+              disabled={sending !== undefined}
             >
-              Deny
+              {sending === "deny" ? "Sending…" : "Deny"}
             </button>
           </>
         ) : (
@@ -188,9 +191,9 @@ export function PermissionPromptForm({
               onDraftEdit(next);
               save.now(next);
             }}
-            disabled={sending}
+            disabled={sending !== undefined}
           >
-            Deny
+            {sending === "deny" ? "Sending…" : "Deny"}
           </button>
         )}
         {allowForSession && (
@@ -200,9 +203,9 @@ export function PermissionPromptForm({
               save.cancel();
               onAllowForSession();
             }}
-            disabled={sending}
+            disabled={sending !== undefined}
           >
-            Allow for session
+            {sending === "allow_for_session" ? "Sending…" : "Allow for session"}
           </button>
         )}
         <button
@@ -211,9 +214,9 @@ export function PermissionPromptForm({
             save.cancel();
             onAllow();
           }}
-          disabled={sending}
+          disabled={sending !== undefined}
         >
-          Allow
+          {sending === "allow" ? "Sending…" : "Allow"}
         </button>
       </div>
     </div>

@@ -1,7 +1,6 @@
 import { hasDraftText } from "./composerModel";
 import { historyBusy, stagesHistoryReplay } from "./taskFrames";
 import { historyRefreshing } from "./historyReplayReset";
-import { permissionAwaitingAgent } from "./permissionHandoff";
 import { computeStatusClass } from "./taskStatus";
 import {
   groupNestedChildren,
@@ -381,10 +380,7 @@ export function canTaskActivateSuggestion(
     !task.ending &&
     !(
       task.capabilities?.respond &&
-      (task.pendingAgentDialog ||
-        task.pendingAskUser ||
-        task.pendingPermission ||
-        permissionAwaitingAgent(task))
+      (task.pendingAgentDialog || task.pendingAskUser || task.pendingPermission)
     )
   );
 }
@@ -510,9 +506,7 @@ export function composer(task: TaskState) {
   const refreshing = historyRefreshing(task);
   const canRespond = caps?.respond;
   const ask = canRespond ? task.pendingAskUser : undefined;
-  const permission = canRespond
-    ? (task.pendingPermission ?? permissionAwaitingAgent(task))
-    : undefined;
+  const permission = canRespond ? task.pendingPermission : undefined;
   return {
     canCompose: canCompose(task),
     imageInputUnavailable: task.imageInputUnavailable,
@@ -552,7 +546,6 @@ export function composer(task: TaskState) {
     permissionExpiresAt: permission?.expiresAt,
     permissionAllowForSession: permission?.allowForSession,
     permissionDenyReason: permission?.denyReason,
-    permissionSending: permission !== undefined && !task.pendingPermission,
   };
 }
 
@@ -560,7 +553,7 @@ export const askDraft = (task: TaskState) => ({
   draft: task.pendingAskUser?.draft,
 });
 export const permissionDraft = (task: TaskState) => ({
-  draft: (task.pendingPermission ?? permissionAwaitingAgent(task))?.draft,
+  draft: task.pendingPermission?.draft,
 });
 
 export function fileViewerData(task: TaskState) {

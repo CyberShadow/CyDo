@@ -42,7 +42,6 @@ import {
   transcriptFrame,
   outlineFrame,
 } from "../taskProjections";
-import { permissionAwaitingAgent } from "../permissionHandoff";
 import type { SubtaskEnd } from "../subtaskResultParent";
 import type { ToastEntry } from "../useToast";
 import type { Theme } from "../useTheme";
@@ -152,7 +151,12 @@ interface SessionViewProps {
     draft: AskUserQuestionDraft,
   ) => void;
   onAgentDialogResponse?: (response: AgentDialogResponseRequest) => void;
-  onAskUserResponse: (tid: number, toolUseId: string, content: string) => void;
+  onAskUserResponse: (
+    tid: number,
+    toolUseId: string,
+    content: string,
+    onSettled: () => void,
+  ) => void;
   onPermissionDraftEdit: (
     tid: number,
     toolUseId: string,
@@ -168,6 +172,7 @@ interface SessionViewProps {
     tid: number,
     toolUseId: string,
     content: string,
+    onSettled: () => void,
   ) => void;
   theme: Theme;
   onToggleTheme: () => void;
@@ -498,10 +503,7 @@ function SessionViewInner({
       const insertText = insertTextRef.current;
       if (!insertText) {
         const current = store.getTask(uuid);
-        if (
-          current?.capabilities?.respond &&
-          (current.pendingPermission || permissionAwaitingAgent(current))
-        ) {
+        if (current?.capabilities?.respond && current.pendingPermission) {
           addToast?.("info", "Click Deny to add a reason, then quote into it");
         } else {
           return false;
@@ -1559,7 +1561,6 @@ const ComposerArea = memo(function ComposerArea({
         expiresAt={task.permissionExpiresAt}
         allowForSession={task.permissionAllowForSession!}
         denyReason={task.permissionDenyReason!}
-        sending={task.permissionSending}
         driver={task.driver}
         insertTextRef={insertTextRef}
       />
@@ -1676,10 +1677,18 @@ const AskUserFormHost = memo(function AskUserFormHost({
   insertTextRef,
 }: AskUserFormHostProps) {
   const { draft } = useTaskProjection(uuid, askDraft)!;
+  const [sending, setSending] = useState<"submit" | "dismiss">();
+  const submit = (action: "submit" | "dismiss", content: string) => {
+    setSending(action);
+    onAskUserResponse(tid, toolUseId, content, () => {
+      setSending(undefined);
+    });
+  };
   return (
     <AskUserForm
       questions={questions}
       draft={draft!}
+      sending={sending}
       onDraftEdit={(draft) => {
         onAskUserDraftEdit(tid, toolUseId, draft);
       }}
@@ -1688,12 +1697,11 @@ const AskUserFormHost = memo(function AskUserFormHost({
       }}
       insertTextRef={insertTextRef}
       onSubmit={(submission) => {
-        onAskUserResponse(tid, toolUseId, JSON.stringify(submission));
+        submit("submit", JSON.stringify(submission));
       }}
       onAbort={() => {
-        onAskUserResponse(
-          tid,
-          toolUseId,
+        submit(
+          "dismiss",
           JSON.stringify({
             error: "User refused to answer questions",
           } satisfies AskUserQuestionResponse),
@@ -1719,7 +1727,6 @@ type PermissionPromptFormHostProps = Pick<
   expiresAt?: number;
   allowForSession: boolean;
   denyReason: boolean;
-  sending: boolean;
   driver?: string;
   insertTextRef: RefObject<((text: string) => void) | null>;
 };
@@ -1739,28 +1746,17 @@ const PermissionPromptFormHost = memo(function PermissionPromptFormHost({
   expiresAt,
   allowForSession,
   denyReason,
-  sending,
   driver,
   insertTextRef,
 }: PermissionPromptFormHostProps) {
   const { draft } = useTaskProjection(uuid, permissionDraft)!;
-  const handlePermissionAllow = (behavior: "allow" | "allow_for_session") => {
-    onPermissionPromptResponse(
-      tid,
-      toolUseId,
-      JSON.stringify({ behavior } satisfies PermissionPromptResponse),
-    );
-  };
-
-  const handlePermissionDeny = (toolUseId: string, message?: string) => {
-    onPermissionPromptResponse(
-      tid,
-      toolUseId,
-      JSON.stringify({
-        behavior: "deny",
-        ...(message ? { message } : {}),
-      } satisfies PermissionPromptResponse),
-    );
+  const [sending, setSending] =
+    useState<PermissionPromptResponse["behavior"]>();
+  const submit = (response: PermissionPromptResponse) => {
+    setSending(response.behavior);
+    onPermissionPromptResponse(tid, toolUseId, JSON.stringify(response), () => {
+      setSending(undefined);
+    });
   };
 
   return (
@@ -1786,13 +1782,13 @@ const PermissionPromptFormHost = memo(function PermissionPromptFormHost({
         onPermissionPromptCancelTimeout(tid, toolUseId);
       }}
       onAllow={() => {
-        handlePermissionAllow("allow");
+        submit({ behavior: "allow" });
       }}
       onAllowForSession={() => {
-        handlePermissionAllow("allow_for_session");
+        submit({ behavior: "allow_for_session" });
       }}
       onDeny={(message) => {
-        handlePermissionDeny(toolUseId, message);
+        submit({ behavior: "deny", ...(message ? { message } : {}) });
       }}
     />
   );

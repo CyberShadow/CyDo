@@ -13,6 +13,8 @@ import { Markdown } from "./Markdown";
 
 interface Props {
   questions: AskQuestion[];
+  /** The action taken here, awaiting the server's reply. */
+  sending?: "submit" | "dismiss";
   draft: AskUserQuestionDraft;
   onDraftEdit: (draft: AskUserQuestionDraft) => void;
   onDraftSave: (draft: AskUserQuestionDraft) => void;
@@ -23,6 +25,7 @@ interface Props {
 
 export function AskUserForm({
   questions,
+  sending,
   draft,
   onDraftEdit,
   onDraftSave,
@@ -76,7 +79,7 @@ export function AskUserForm({
       focusOnOpen.current = null;
     }
 
-    if (!insertTextRef) return;
+    if (!insertTextRef || sending !== undefined) return;
     insertTextRef.current = (quoted) => {
       const target =
         focusOrder.current[0] ??
@@ -160,6 +163,7 @@ export function AskUserForm({
               return (
                 <button
                   key={oi}
+                  disabled={sending !== undefined}
                   class={`ask-option-btn ${selected ? "selected" : ""}`}
                   onClick={() => {
                     toggleOption(qi, opt.label);
@@ -179,6 +183,7 @@ export function AskUserForm({
               );
             })}
             <button
+              disabled={sending !== undefined}
               class={`ask-option-btn other ${draft.answers[qi]!.other ? "selected" : ""}`}
               onClick={() => {
                 toggleOther(qi);
@@ -189,6 +194,7 @@ export function AskUserForm({
             {draft.answers[qi]!.other && (
               <textarea
                 class="text-input ask-custom-input"
+                disabled={sending !== undefined}
                 placeholder="Type your answer..."
                 value={draft.answers[qi]!.customText}
                 ref={textareaRefs[qi]}
@@ -206,6 +212,7 @@ export function AskUserForm({
       <div class="ask-submit-row">
         <textarea
           class="text-input ask-comment-input"
+          disabled={sending !== undefined}
           placeholder="Additional notes (optional)"
           rows={1}
           value={draft.comment}
@@ -219,19 +226,22 @@ export function AskUserForm({
         />
         <button
           class="btn"
+          disabled={sending !== undefined}
           onClick={() => {
             save.cancel();
             onAbort();
           }}
         >
-          Dismiss
+          {sending === "dismiss" ? "Sending…" : "Dismiss"}
         </button>
         <button
           class="ask-submit-btn"
-          disabled={!hasAnyAnswer && draft.comment === ""}
+          disabled={
+            sending !== undefined || (!hasAnyAnswer && draft.comment === "")
+          }
           onClick={handleSubmit}
         >
-          Submit
+          {sending === "submit" ? "Sending…" : "Submit"}
         </button>
       </div>
     </div>

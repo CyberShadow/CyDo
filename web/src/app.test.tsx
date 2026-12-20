@@ -49,7 +49,9 @@ const state = vi.hoisted(() => ({
   dismissServerError: vi.fn(),
   toggleTheme: vi.fn(),
   agentUsage: {} as TaskManager["agentUsage"],
-  sendPermissionPromptResponse: vi.fn(),
+  sendAskUserResponse: vi.fn<TaskManager["sendAskUserResponse"]>(),
+  sendPermissionPromptResponse:
+    vi.fn<TaskManager["sendPermissionPromptResponse"]>(),
   setArchived: vi.fn(),
   closeStdin: vi.fn(),
   editPermissionDraft: vi.fn<TaskManager["editPermissionDraft"]>(),
@@ -267,7 +269,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         editAskUserDraft: vi.fn(),
         saveAskUserDraft: vi.fn(),
         sendAgentDialogResponse: vi.fn(),
-        sendAskUserResponse: vi.fn(),
+        sendAskUserResponse: state.sendAskUserResponse,
         editPermissionDraft: state.editPermissionDraft,
         savePermissionDraft: vi.fn(),
         sendPermissionPromptResponse: state.sendPermissionPromptResponse,
@@ -435,6 +437,7 @@ vi.mock("./useTheme", () => ({
     Provider: ({ children }: { children: ComponentChildren }) => children,
   },
   useTheme: () => ({ theme: "dark", toggleTheme: state.toggleTheme }),
+  useCurrentTheme: () => "dark",
 }));
 
 vi.mock("./useToast", () => ({
@@ -500,7 +503,9 @@ beforeEach(() => {
   state.navigateToProject.mockClear();
   state.navigateHome.mockClear();
   state.hasNewTaskRow = true;
+  state.sendAskUserResponse.mockClear();
   state.sendPermissionPromptResponse.mockClear();
+  state.editPermissionDraft.mockClear();
   state.setArchived.mockClear();
   state.closeStdin.mockClear();
   state.getByTid.mockReset();
@@ -730,117 +735,176 @@ describe("custom CSS", () => {
   });
 });
 
-describe("permission prompt responses", () => {
-  const roots = ownedRoots();
-  const tid = 42;
-  const toolUseId = "toolu_visible";
+describe.each(["question", "permission"] as const)(
+  "%s prompt responses",
+  (kind) => {
+    const roots = ownedRoots();
+    const tid = 42;
+    const toolUseId = "toolu_visible";
+    const selector =
+      kind === "question" ? ".ask-user-form" : ".permission-prompt-form";
+    const controls =
+      kind === "question"
+        ? (["Submit", "Dismiss"] as const)
+        : (["Allow", "Deny"] as const);
+    const sender = () =>
+      kind === "question"
+        ? state.sendAskUserResponse
+        : state.sendPermissionPromptResponse;
 
-  async function renderPrompt() {
-    const task = {
-      capabilities: testTaskCapabilities,
-      ...makeTaskState(tid, true, false, "Permission task", true),
-      status: "active" as const,
-      pendingPermission: {
-        allowForSession: false,
-        denyReason: true,
-        draft: { reasonOpen: false, reason: "" },
-        toolUseId,
-        toolName: "Bash",
-        input: { command: "echo example" },
-      },
-    };
-    state.tasks.set(task.uuid, task);
-    state.activeTaskId = String(tid);
+    function prompt(
+      id: string,
+    ): Pick<TaskState, "pendingAskUser" | "pendingPermission"> {
+      return kind === "question"
+        ? {
+            pendingPermission: null,
+            pendingAskUser: {
+              toolUseId: id,
+              questions: [
+                {
+                  header: "Region",
+                  question: "Which region?",
+                  options: [{ label: "East", description: "" }],
+                  multiSelect: false,
+                },
+              ],
+              draft: {
+                answers: [
+                  { selectedOptions: [], other: true, customText: "West" },
+                ],
+                comment: "",
+              },
+            },
+          }
+        : {
+            pendingAskUser: null,
+            pendingPermission: {
+              allowForSession: false,
+              denyReason: true,
+              draft: { reasonOpen: false, reason: "" },
+              toolUseId: id,
+              toolName: "Bash",
+              input: { command: "echo example" },
+            },
+          };
+    }
 
-    const container = roots.create();
-    await act(() => {
-      render(h(App, {}), container);
-    });
-    return container;
-  }
-
-  it.each([false, true])(
-    "keeps a submitted permission prompt only when its tool block exists (%s)",
-    (hasBlock) => {
+    async function renderPrompt() {
       const task = {
         capabilities: testTaskCapabilities,
-        ...makeTaskState(tid, true, false, "Permission task", true),
+        ...makeTaskState(tid, true, false, "Prompt task", true),
         status: "active" as const,
-        pendingPermission: null,
-        submittedPermission: {
-          allowForSession: false,
-          denyReason: true,
-          draft: { reasonOpen: false, reason: "" },
-          toolUseId,
-          toolName: hasBlock ? "Bash" : "UnsandboxedCommand",
-          input: { command: "echo example" },
-        },
+        ...prompt(toolUseId),
       };
-      if (hasBlock) {
-        task.blocks = new Map();
-        task.blocks.set(toolUseId, {
-          itemId: toolUseId,
-          type: "tool_use",
-          name: "Bash",
-          text: "",
-          completed: false,
-          creationOrder: 0,
-          permission: "answered",
-        });
-      }
       state.tasks.set(task.uuid, task);
       state.activeTaskId = String(tid);
+      const container = roots.create();
+      const update = async (pending: ReturnType<typeof prompt>) => {
+        state.tasks.set(task.uuid, { ...task, ...pending });
+        await act(() => {
+          render(h(App, {}), container);
+        });
+      };
+      await update(prompt(toolUseId));
+      return {
+        update,
+        form: () => container.querySelector(selector),
+        button: (label: string) => {
+          if (label === "Allow" || label === "Deny")
+            return container.querySelector<HTMLButtonElement>(
+              label === "Allow"
+                ? ".permission-allow-btn"
+                : ".permission-deny-btn",
+            )!;
+          return [
+            ...container.querySelectorAll<HTMLButtonElement>(
+              `${selector} button`,
+            ),
+          ].find((button) => button.textContent.trim() === label)!;
+        },
+      };
+    }
 
-      const html = renderToString(h(App, {}));
-      expect(html.includes("permission-prompt-sending")).toBe(hasBlock);
-      expect(html.includes("permission-prompt-form")).toBe(hasBlock);
-    },
-  );
+    it.each([...controls])(
+      "shows Sending on the clicked button and disables controls after %s",
+      async (label) => {
+        const { form, button, update } = await renderPrompt();
+        if (label === "Deny") {
+          await act(() => {
+            button(label).click();
+          });
+          expect(sender()).not.toHaveBeenCalled();
+          const [editedTid, editedTool, draft] =
+            state.editPermissionDraft.mock.lastCall!;
+          expect([editedTid, editedTool]).toEqual([tid, toolUseId]);
+          expect(draft.reasonOpen).toBe(true);
+          const pending = prompt(toolUseId);
+          await update({
+            ...pending,
+            pendingPermission: { ...pending.pendingPermission!, draft },
+          });
+        }
+        const target = button(label);
+        expect(target.disabled).toBe(false);
+        await act(() => {
+          target.click();
+        });
 
-  it("allows the tool call identified by the shown prompt", async () => {
-    const container = await renderPrompt();
-    await act(() => {
-      container
-        .querySelector<HTMLButtonElement>(".permission-allow-btn")!
-        .click();
-    });
+        expect(sender()).toHaveBeenCalledOnce();
+        const [answeredTid, answeredTool, content, onSettled] =
+          sender().mock.lastCall!;
+        expect([answeredTid, answeredTool]).toEqual([tid, toolUseId]);
+        expect(JSON.parse(content)).toEqual(
+          {
+            Submit: { answers: [{ selectedOptions: [], customText: "West" }] },
+            Dismiss: { error: "User refused to answer questions" },
+            Allow: { behavior: "allow" },
+            Deny: { behavior: "deny" },
+          }[label],
+        );
+        expect(onSettled).toEqual(expect.any(Function));
+        const sending = [...form()!.querySelectorAll("button")].filter(
+          (candidate) => candidate.textContent.trim() === "Sending…",
+        );
+        expect(sending).toHaveLength(1);
+        expect(sending[0]).toBe(target);
+        expect(target.disabled).toBe(true);
+        expect(
+          form()?.querySelector(
+            "button:enabled:not(.markdown-toggle-btn), textarea:enabled",
+          ),
+        ).toBeNull();
 
-    expect(state.sendPermissionPromptResponse).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      toolUseId,
-      JSON.stringify({ behavior: "allow" }),
+        await act(onSettled);
+        expect(form()?.textContent).not.toContain("Sending…");
+        expect(button(label).disabled).toBe(false);
+      },
     );
-  });
 
-  it("denies the tool call identified by the shown prompt", async () => {
-    const container = await renderPrompt();
-    const denyButton = () =>
-      container.querySelector<HTMLButtonElement>(".permission-deny-btn")!;
-    await act(() => {
-      denyButton().click();
-    });
-    const [editedTid, editedToolUseId, draft] =
-      state.editPermissionDraft.mock.lastCall!;
-    expect([editedTid, editedToolUseId]).toEqual([tid, toolUseId]);
-    const task = [...state.tasks.values()][0]!;
-    state.tasks.set(task.uuid, {
-      ...task,
-      pendingPermission: { ...task.pendingPermission!, draft },
-    });
-    await act(() => {
-      render(h(App, {}), container);
-    });
-    await act(() => {
-      denyButton().click();
-    });
+    it("keeps a newer prompt independent of an earlier answer's settlement", async () => {
+      const { form, button, update } = await renderPrompt();
+      await act(() => {
+        button(controls[0]).click();
+      });
+      const settleFirst = sender().mock.lastCall![3];
 
-    expect(state.sendPermissionPromptResponse).toHaveBeenCalledExactlyOnceWith(
-      tid,
-      toolUseId,
-      JSON.stringify({ behavior: "deny" }),
-    );
-  });
-});
+      await update(prompt("next-tool"));
+      expect(form()?.textContent).not.toContain("Sending…");
+      await act(() => {
+        button(controls[0]).click();
+      });
+      expect(sender().mock.lastCall?.[1]).toBe("next-tool");
+      expect(form()?.textContent).toContain("Sending…");
+
+      await act(settleFirst);
+      expect(form()?.textContent).toContain("Sending…");
+      expect(button("Sending…").disabled).toBe(true);
+
+      await update({ pendingPermission: null, pendingAskUser: null });
+      expect(form()).toBeNull();
+    });
+  },
+);
 
 describe("server command errors", () => {
   const roots = ownedRoots();

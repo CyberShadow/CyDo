@@ -1577,7 +1577,7 @@ class App
 					if (json.type == WsRequestType.unsend_message)
 						return clientHub.reply(ws, SessionSteering.unsendError(json, taskRefusalReason(decision, json.type)));
 					if (json.correlation_id.length && (correlatedWrite || hasOptionalWriteResult(json.type)))
-						return clientHub.finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
+						return finishCorrelatedTaskRefusal(ws, json, decision, (socket, request, reason) => clientHub.finishTaskWrite(socket, request, reason), &recordUnavailableAgentRefusal);
 					auto reply = json.type == WsRequestType.undo_task
 						? MutationReplySocket.forUndo((Data data) => clientHub.reply(ws, data), json)
 						: MutationReplySocket((Data data) => clientHub.reply(ws, data));
@@ -1653,11 +1653,11 @@ class App
 			}
 			case WsRequestType.remove_draft_images: handleRemoveDraftImages(ws, json); break;
 			case WsRequestType.delete_task:       handleDeleteTaskMsg(json); break;
-			case WsRequestType.ask_user_response: workflowTools.handleAskUserResponse(json); break;
+			case WsRequestType.ask_user_response: clientHub.finishTaskWrite(ws, json, workflowTools.handleAskUserResponse(json)); break;
 			case WsRequestType.agent_dialog_response: workflowTools.handleAgentDialogResponse(text); break;
 			case WsRequestType.set_ask_user_draft: draftSync.setAskUserDraft(ws, json); break;
 			case WsRequestType.set_permission_draft: draftSync.setPermissionDraft(ws, json); break;
-			case WsRequestType.permission_prompt_response: workflowTools.handlePermissionPromptResponse(json); break;
+			case WsRequestType.permission_prompt_response: clientHub.finishTaskWrite(ws, json, workflowTools.handlePermissionPromptResponse(json)); break;
 			case WsRequestType.permission_prompt_cancel_timeout: workflowTools.handlePermissionPromptTimeoutCancel(json); break;
 			case WsRequestType.approve_retry:     sessionSteering.approveRetry(ws, json); break;
 			case WsRequestType.refresh_workspaces: handleRefreshWorkspacesMsg(); break;

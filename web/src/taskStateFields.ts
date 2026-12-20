@@ -113,7 +113,6 @@ export const taskStateFieldClasses = {
   pendingAgentDialog: "snapshot",
   pendingAskUser: "snapshot",
   pendingPermission: "snapshot",
-  submittedPermission: "carried",
   trackedFiles: "history",
   trackedEditPathsByToolUseId: "history",
   blocks: "history",

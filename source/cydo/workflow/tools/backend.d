@@ -1960,7 +1960,8 @@ public:
 		return typeof(return)(oldDraft);
 	}
 
-	void handleAskUserResponse(WsMessage json)
+	/// Returns null when the answer settles the open prompt, otherwise why it was not applied.
+	string handleAskUserResponse(WsMessage json)
 	{
 		import std.json : JSONOptions, JSONType, parseJSON;
 		import std.string : stripRight;
@@ -1970,17 +1971,11 @@ public:
 		auto tid = json.tid;
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
-			return;
+			return "Task does not exist";
 
 		auto pending = tid in pendingAskUserQuestions_;
-		if (pending is null)
-			return;
-
-		if (json.tool_use_id != pending.toolUseId)
-		{
-			warningf("Ignoring stale AskUserQuestion response for task %s: %s", tid, json.tool_use_id);
-			return;
-		}
+		if (pending is null || json.tool_use_id != pending.toolUseId)
+			return "Question is no longer active";
 
 		auto content = jsonParse!string(json.content.json);
 		// Retain duplicate members so the field counts reject them.
@@ -2051,6 +2046,7 @@ public:
 		promise.fulfill(result);
 		host_.clearAskUserQuestionPrompt(tid);
 		host_.broadcastTaskUpdate(tid);
+		return null;
 	}
 
 	Nullable!PermissionPromptDraft replacePermissionDraft(int tid, string toolUseId,
@@ -2096,17 +2092,14 @@ public:
 		host_.notifyPermissionPromptTimeoutCancelled(tid, head.prompt.toolUseId);
 	}
 
-	void handlePermissionPromptResponse(WsMessage json)
+	/// Returns null when the answer settles the open prompt, otherwise why it was not applied.
+	string handlePermissionPromptResponse(WsMessage json)
 	{
 		enforce(json.tool_use_id.length > 0, "Permission response requires tool_use_id");
 		auto tid = json.tid;
 		auto queue = tid in permissionPromptQueues_;
 		if (queue is null || (*queue)[0].prompt.toolUseId != json.tool_use_id)
-		{
-			warningf("Ignoring stale permission response for task %s, tool use %s",
-				tid, json.tool_use_id);
-			return;
-		}
+			return "Permission prompt is no longer active";
 
 		PermissionDecision decision;
 		try
@@ -2130,6 +2123,7 @@ public:
 			decision = PermissionDecision(false, "Invalid response");
 
 		settleHead(tid, decision);
+		return null;
 	}
 
 	private void settleHead(int tid, PermissionDecision decision)
@@ -9930,18 +9924,19 @@ private final class AskUserResponseTest
 
 	void respond(string content)
 	{
-		respond(content, shown);
+		assert(respond(content, shown) is null);
 	}
 
-	void respond(string content, string toolUseId)
+	string respond(string content, string toolUseId)
 	{
 		WsMessage response;
 		response.type = "ask_user_response";
 		response.tid = tid;
 		response.tool_use_id = toolUseId;
 		response.content = JSONFragment(toJson(content));
-		backend.handleAskUserResponse(response);
+		auto error = backend.handleAskUserResponse(response);
 		drainNextTicks();
+		return error;
 	}
 
 	void assertCompleted()
@@ -9962,7 +9957,7 @@ unittest
 
 	f.open();
 	assert(f.shown != firstId);
-	f.respond(`{"error":"Dismissed"}`, firstId);
+	assert(f.respond(`{"error":"Dismissed"}`, firstId) == "Question is no longer active");
 	assert(!f.answered && f.clears == 1 && f.task.hasPendingQuestion);
 	assertThrown(f.respond(`{"error":"Dismissed"}`, ""));
 	assert(!f.answered && f.clears == 1 && f.task.hasPendingQuestion);
@@ -10236,14 +10231,14 @@ package(cydo) final class PermissionQueueTest
 			.then((string decision) { decisions[id] = decision; });
 	}
 
-	void respond(string id, string content = `{"behavior":"allow"}`)
+	void respond(string id, string content = `{"behavior":"allow"}`, string expectedError = null)
 	{
 		WsMessage response;
 		response.type = "permission_prompt_response";
 		response.tid = tid;
 		response.tool_use_id = id;
 		response.content = JSONFragment(toJson(content));
-		backend.handlePermissionPromptResponse(response);
+		assert(backend.handlePermissionPromptResponse(response) == expectedError);
 	}
 
 	void cancelTimeout(string id)
@@ -10334,7 +10329,7 @@ unittest // An answer for a queued prompt cannot settle either request.
 	import ae.net.asockets : socketManager;
 
 	auto t = new PermissionQueueTest;
-	t.respond("second");
+	t.respond("second", expectedError: "Permission prompt is no longer active");
 	socketManager.loop();
 	assert(t.shown == ["first"]);
 	assert(t.clears == 0);

@@ -138,7 +138,7 @@ struct TaskWriteResultMessage
 	string type = "task_write_result";
 	int tid;
 	string correlation_id;
-	@WireSemantics("A failed correlated create reports tid -1 (no task created), error and optional error_field. Draft writes can fail with draft_conflict, validation, paused, archived or already_returned. already_sent is reserved for an item that has begun draining.")
+	@WireSemantics("A failed correlated create reports tid -1 (no task created), error and optional error_field. Draft writes can fail with draft_conflict, validation, paused, archived or already_returned. already_sent is reserved for an item that has begun draining. A prompt answer can report Question is no longer active, Permission prompt is no longer active, Task does not exist, or the task's admission refusal.")
 	@JSONOptional string error;
 	@JSONOptional string error_field;
 	@JSONOptional string notice;
@@ -1772,10 +1772,12 @@ enum WsRequestType : string
 	remove_draft_images = "remove_draft_images",
 	delete_task = "delete_task",
 	@WireSemantics("content is a JSON string containing an AskUserQuestionSubmission or an object containing only a non-empty error string.")
+	@WireSemantics("Requires correlation_id. The sender alone receives one task_write_result: success when the answer settles the open question, error Question is no longer active when it does not, or the task's admission refusal.")
 	ask_user_response = "ask_user_response",
 	agent_dialog_response = "agent_dialog_response",
 	set_ask_user_draft = "set_ask_user_draft",
 	set_permission_draft = "set_permission_draft",
+	@WireSemantics("Requires correlation_id. The sender alone receives one task_write_result: success when the answer settles the head permission prompt, error Permission prompt is no longer active when it does not, or the task's admission refusal.")
 	permission_prompt_response = "permission_prompt_response",
 	permission_prompt_cancel_timeout = "permission_prompt_cancel_timeout",
 	@WireSemantics("A delivery failure is reported only to the requesting socket.")

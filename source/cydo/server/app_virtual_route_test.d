@@ -22,14 +22,14 @@ import cydo.domain.tasks.model : HistoryReplayDelivery, PendingPermission, Proce
 	permissionPromptMessage;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks;
-import cydo.protocol : ContentBlock, DraftUpdatedMessage, TaskWriteResultMessage,
+import cydo.protocol : ContentBlock, DraftUpdatedMessage, ErrorMessage, TaskWriteResultMessage,
 	HistoryOperations, ItemStartedEvent, PermissionAllow, PermissionDeny, PermissionPromptClearedMessage, PermissionPromptMessage, PoolStrategy, RequestHistory, SequencedUserReceipt,
 	TaskCapabilities, TaskDiagnosticEvent,
 	TaskEventSeqEnvelope, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskReloadMessage, TaskResourceKind,
 	TaskStateMessage, TaskStatus, TranslatedEvent, UserMessageConsumedEvent, WsMessage;
 import cydo.runtime.config : AgentDriver, AgentPoolConfig, PoolSpec;
 import cydo.runtime.launch.types : NativeHistoryProfile;
-import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionSession, TestPublicationProbe;
+import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionSession, TestPublicationProbe, assertTaskWriteResult;
 import cydo.workflow.history.pipeline : HistoryEventPipeline;
 import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskSessionRunnerHost, makeTestTaskSessionRunner;
 import cydo.workflow.tools.backend : WorkflowToolsHost, makeTestWorkflowToolsBackend;
@@ -1033,8 +1033,19 @@ unittest
 	assert(prompt.type == "permission_prompt" && prompt.tid == f.task.tid && prompt.tool_use_id == "t1");
 	assert(f.task.hasPendingQuestion && !app.tasks[f.base.tid].hasPendingQuestion);
 
-	app.handleWsMessage(f.base.socket.client, toJson(WsMessage(type: "permission_prompt_response",
-		tid: f.task.tid, tool_use_id: "t1", content: JSONFragment(toJson(`{"behavior":"allow"}`)))));
+	auto answer = WsMessage(type: "permission_prompt_response", tid: f.task.tid, tool_use_id: "t1",
+		content: JSONFragment(toJson(`{"behavior":"allow"}`)));
+	auto first = f.base.socket.sent.length;
+	app.handleWsMessage(f.base.socket.client, toJson(answer));
+	assert(f.base.socket.sent.length == first + 1);
+	auto error = jsonParse!ErrorMessage(f.base.socket.sent[first]);
+	assert(error.type == "error" && error.tid == f.task.tid
+		&& error.message == "permission_prompt_response requires correlation_id");
+	assert(decision is null && f.task.hasPendingQuestion);
+
+	answer.correlation_id = "virtual-permission-answer";
+	app.handleWsMessage(f.base.socket.client, toJson(answer));
+	assertTaskWriteResult(f.base.socket.sent[$ - 1], answer);
 	drainNextTicks();
 	assert(jsonParse!PermissionAllow(decision).behavior == "allow");
 	assert(!f.task.hasPendingQuestion);

@@ -569,9 +569,6 @@ export interface TaskState {
   } | null;
   /** Pending permission prompt. Undefined until the server establishes it. */
   pendingPermission?: PermissionPromptState | null;
-  /** The PermissionPrompt last answered here; shown as sending until the
-   *  agent takes the answer (its tool_use block's permission stage). */
-  submittedPermission?: PermissionPromptState;
   /** Files modified by the agent, keyed by absolute file path. */
   trackedFiles: Map<string, TrackedFile>;
   trackedEditPathsByToolUseId: Map<string, Map<string, true>>;

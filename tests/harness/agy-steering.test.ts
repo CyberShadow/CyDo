@@ -530,6 +530,7 @@ harnessTest(
 
       client.send({
         type: "permission_prompt_response",
+        correlation_id: crypto.randomUUID(),
         tid,
         tool_use_id: toolUseId,
         content: JSON.stringify({ behavior: "allow" }),

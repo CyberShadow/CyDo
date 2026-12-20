@@ -1615,7 +1615,8 @@ unittest
 			expectResult(WsMessage(type: "set_entry_point", correlation_id: "settings-test", tid: tid, entry_point: entry),
 				null, "Unknown entry point: " ~ entry);
 		const before = rowFor(tid);
-		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides", "set_task_type"])
+		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides", "set_task_type",
+			"ask_user_response", "permission_prompt_response"])
 		{
 			fixture.socket.sent = null;
 			fixture.app.handleWsMessage(fixture.socket.client, toJson(WsMessage(type: command, tid: tid)));
@@ -1635,7 +1636,8 @@ unittest
 		fixture.app.tasks[tid].status = TaskStatus.importable;
 		expectResult(WsMessage(type: "set_draft", tid: tid, base_rev: Nullable!long(2), content: JSONFragment(`""`)),
 			null, "Import this session before using task commands");
-		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides", "set_task_type"])
+		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides", "set_task_type",
+			"ask_user_response", "permission_prompt_response"])
 			expectResult(WsMessage(type: command, tid: tid), null, "Import this session before using task commands");
 	}
 

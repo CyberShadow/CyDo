@@ -979,6 +979,7 @@ for (const behavior of ["deny", "allow"] as const) {
       assert.equal(existsSync(marker), false);
       client["send"]({
         type: "permission_prompt_response",
+        correlation_id: crypto.randomUUID(),
         tid,
         tool_use_id: prompt.toolUseId,
         content: JSON.stringify({ behavior }),

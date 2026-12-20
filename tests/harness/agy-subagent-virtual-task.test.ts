@@ -238,6 +238,7 @@ agents:
 
     client["send"]({
       type: "permission_prompt_response",
+      correlation_id: crypto.randomUUID(),
       tid: childTid,
       tool_use_id: command.itemId,
       content: JSON.stringify({ behavior: "allow" }),

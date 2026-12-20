@@ -78,7 +78,7 @@ test("approve a host command and see its output", async ({
 
   await form.locator(".permission-allow-btn").click();
   await expect(form).toHaveCount(0);
-  await expect(page.locator(".permission-prompt-sending")).toHaveCount(0);
+  await expect(page.getByText("Sending…")).toHaveCount(0);
   await expect(page.locator(".tool-result-container")).toContainText(
     "host-env-marker:/tmp/cydo-test-workspace",
     { timeout },

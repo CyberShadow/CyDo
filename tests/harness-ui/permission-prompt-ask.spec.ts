@@ -57,7 +57,7 @@ workspaces:
     // Click Allow — the backend sends allow back to Claude, which runs the command.
     await page.locator(".permission-allow-btn").click();
 
-    // Form disappears once Claude takes the answer.
+    // Form disappears once the server records the answer.
     await expect(form).not.toBeVisible();
 
     // Session completes with "Done." from the mock LLM.
@@ -239,7 +239,7 @@ workspaces:
 
   // Claude exposes the permission form and delivers a native tool result after approval.
   test(
-    "keeps a submitted permission hidden until its reconnect bundle",
+    "does not bring back an answered permission prompt across a reconnect",
     { tag: "@claude-only" },
     async ({ page, agentType }) => {
       const timeout = responseTimeout(agentType);
@@ -293,6 +293,10 @@ workspaces:
       await expect(form).toBeVisible({ timeout });
       await form.locator(".permission-allow-btn").click();
       await expect.poll(() => submitted).toBe(true);
+      await expect(form.locator(".permission-allow-btn")).toHaveText(
+        "Sending…",
+      );
+      await expect(form.locator(".permission-allow-btn")).toBeDisabled();
       resuming = true;
       await close!();
       await expect.poll(() => readyToResume).toBeDefined();
@@ -300,7 +304,7 @@ workspaces:
         timeout,
       });
       await expect(form).toHaveCount(0);
-      await expect(page.locator(".permission-prompt-sending")).toHaveCount(0);
+      await expect(page.getByText("Sending…")).toHaveCount(0);
       readyToResume!();
       await expect.poll(() => snapshotHeld, { timeout }).toBe(true);
       await expect(
@@ -309,13 +313,13 @@ workspaces:
         }),
       ).toBeVisible({ timeout });
       await expect(form).toHaveCount(0);
-      await expect(page.locator(".permission-prompt-sending")).toHaveCount(0);
+      await expect(page.getByText("Sending…")).toHaveCount(0);
       release = true;
       for (const forward of held.splice(0)) forward();
       await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
       expect(resumed).toBe(true);
       await expect(form).toHaveCount(0);
-      await expect(page.locator(".permission-prompt-sending")).toHaveCount(0);
+      await expect(page.getByText("Sending…")).toHaveCount(0);
     },
   );
 });

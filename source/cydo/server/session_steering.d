@@ -99,7 +99,8 @@ bool requiresCorrelation(string command)
 {
 	return command == WsRequestType.set_entry_point || command == WsRequestType.set_agent_name
 		|| command == WsRequestType.set_task_title || command == WsRequestType.set_task_overrides
-		|| command == WsRequestType.set_task_type || command == WsRequestType.set_draft_selection;
+		|| command == WsRequestType.set_task_type || command == WsRequestType.set_draft_selection
+		|| command == WsRequestType.ask_user_response || command == WsRequestType.permission_prompt_response;
 }
 
 bool hasOptionalWriteResult(string command)
@@ -132,6 +133,14 @@ string taskRefusalReason(const ref TaskActionDecision decision, string command)
 	auto refusal = decision.refusal.get;
 	return refusal.kind == TaskRefusal.Kind.unsupported
 		? "This task does not support " ~ command : refusal.reason;
+}
+
+void finishCorrelatedTaskRefusal(Client ws, WsMessage json, const ref TaskActionDecision decision,
+	void delegate(Client, WsMessage, string) finishTaskWrite,
+	void delegate(int, const ref TaskActionDecision, string) recordUnavailableAgentRefusal)
+{
+	finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
+	recordUnavailableAgentRefusal(json.tid, decision, json.type);
 }
 
 string sealRefusal(const ref TaskData task, bool paused,
