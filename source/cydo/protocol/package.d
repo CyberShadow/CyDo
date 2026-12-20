@@ -2040,7 +2040,7 @@ struct HistoryOutlineEntry
 	@JSONOptional string native_origin;
 }
 
-@WireSemantics(`A request_history reply opens with task_history_start, then sends sequenced replay frames and history_operations when available, and closes the replay window with task_history_end. Buffered frames and supplemental state can follow before subscription. A failed request receives one error with operation "request_history". Replies follow request order on the same socket for the task.`)
+@WireSemantics(`A full request_history reply opens with task_history_start, then sends any sequenced replay frames, one task_state snapshot, and task_history_end. Buffered frames omitted from the replay can follow before subscription. A failed request receives one error with operation "request_history". Replies follow request order on the same socket for the task.`)
 struct TaskHistoryStartMessage
 {
 	string type = "task_history_start";
@@ -2313,7 +2313,7 @@ struct TitleUpdateMessage
 	string title;
 }
 
-@WireSemantics("Dev-mode trace ID emitted when the input files are ready, before the one-shot starts. Replayed on history subscription.")
+@WireSemantics("Dev-mode trace ID emitted when the input files are ready, before the one-shot starts. The current trace ID is included in task_state on history subscription.")
 struct SuggestionTraceMessage
 {
 	string type = "suggestion_trace";
