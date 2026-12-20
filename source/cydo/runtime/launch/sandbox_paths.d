@@ -5,7 +5,8 @@ version (unittest) import cydo.foundation.testing : ScopedEnv;
 import std.algorithm : canFind, endsWith, sort, splitter, startsWith;
 import std.exception : enforce;
 import std.format : format;
-import std.path : dirName, expandTilde;
+import std.path : dirName;
+import cydo.foundation.platform.path : expandTilde;
 import std.typecons : Nullable;
 
 import cydo.runtime.config : PathMode;

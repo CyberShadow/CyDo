@@ -2760,6 +2760,12 @@
           '';
         } // testChecks)
       ) // {
+        x86_64-windows.fs-smoke =
+          import ./nix/windows/fs-smoke.nix {
+            pkgs = pkgsFor "x86_64-linux";
+            seeds = self.legacyPackages.x86_64-linux.windowsToolchainSeeds;
+            inherit (self.packages.x86_64-windows.cydo-core-smoke) sources;
+          };
         x86_64-windows.process-smoke =
           import ./nix/windows/process-smoke.nix {
             pkgs = pkgsFor "x86_64-linux";

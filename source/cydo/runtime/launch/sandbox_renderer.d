@@ -20,7 +20,7 @@ import cydo.runtime.launch.control_directory : prepareControlDirectory;
 version (linux) import cydo.runtime.launch.sandbox_materialization : createGitConfigOverlay, createGroupTempFile,
 	createPasswdTempFile, cleanup, emptyFilePath, globalGitConfigSources;
 import cydo.runtime.launch.environment : effectiveChildEnvValue,
-	isolatedChildHomeBaseline, resolveNativeHistoryProfile;
+	isolatedChildHomeBaseline, resolveNativeHistoryProfile, effectiveNativeProfileHome;
 import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount, PlannedSandboxSymlink,
 	SandboxPathOrigin, SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
@@ -483,7 +483,9 @@ void materializeNativeHistoryProfile(ref ResolvedSandbox sandbox,
 		"Native history launch profile root must be an absolute directory: "
 		~ profile.root);
 	mkdirRecurse(profile.root);
-	enforce(isDir(profile.root),
+	import cydo.foundation.platform.fs : pathIsDirectory;
+
+	enforce(pathIsDirectory(profile.root),
 		"Native history launch profile root is not a directory: " ~ profile.root);
 	sandbox.paths.require(profile.root, PathAccess.rw,
 		SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
@@ -495,12 +497,13 @@ void materializeNativeHistoryProfile(ref ResolvedSandbox sandbox,
 		"Native history launch profile root is capped read-only by sandbox configuration: "
 		~ profile.root);
 
-	auto home = effectiveChildEnvValue(sandbox, "HOME");
+	version (Windows) auto home = effectiveNativeProfileHome(sandbox);
+	else auto home = effectiveChildEnvValue(sandbox, "HOME").value;
 	foreach (requirement; rule.homeSupportRequirements)
 	{
 		if (profile.rootFromEnv && requirement.scope_ == NativeProfileSupportScope.defaultProfileOnly)
 			continue;
-		auto path = buildPath(home.value, requirement.homeRelativePath);
+		auto path = buildPath(home, requirement.homeRelativePath);
 		auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
 			rule.profileEnvName, requirement.purpose);
 		final switch (requirement.grant)

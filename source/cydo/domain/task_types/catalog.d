@@ -2,7 +2,7 @@ module cydo.domain.task_types.catalog;
 
 version (unittest) import cydo.foundation.testing : requireUnprivilegedTestRunner, TestDir;
 
-import cydo.foundation.platform.fs : attributesAreDirectory;
+import cydo.foundation.platform.fs : attributesAreDirectory, isMissingPathError;
 import std.algorithm : all, map, reverse, sort;
 import std.array : array, join;
 import dyaml.node : Node;
@@ -28,14 +28,13 @@ private string[] orderedPackDirectories(string[] paths)
 
 private string[] taskTypePackDirectories(string path)
 {
-	import core.stdc.errno : ENOENT, ENOTDIR;
 	import std.file : FileException;
 
 	try
 		return orderedPackDirectories(directoryEntryPaths(path));
 	catch (FileException e)
 	{
-		if (e.errno != ENOENT && e.errno != ENOTDIR)
+		if (!isMissingPathError(e.errno))
 			throw new ConfigFileException(ConfigErrorKind.unreadable, path, e.msg);
 		return null;
 	}

@@ -199,7 +199,8 @@ version (linux)
 string resolveExecutablePath(string executable, const string[string] env)
 {
 	import std.algorithm : splitter, startsWith;
-	import std.path : buildPath, expandTilde;
+	import std.path : buildPath;
+	import cydo.foundation.platform.path : expandTilde;
 	import std.process : environment;
 
 	if (executable.length == 0)

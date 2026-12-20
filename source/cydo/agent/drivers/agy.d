@@ -53,7 +53,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSyst
 import cydo.foundation.text.title : truncateTitle;
 import cydo.protocol;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
-import cydo.runtime.launch.environment : effectiveChildEnvValue;
+import cydo.runtime.launch.environment : effectiveChildEnvValue, nativeProfileHomeVariable;
 import cydo.runtime.launch.sandbox : cleanup, cydoBinaryDir, cydoBinaryPath, effectiveEnvValue,
 	executableMountPaths, prepareProcessLaunch, resolveExecutablePath;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -805,6 +805,7 @@ private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 		processLabel, handler, opts, release);
 }
 
+version (linux)
 private AcpProcess spawnAgyOneShot(ProcessLaunch launch, AcpWorkerHandler handler)
 {
 	import core.sys.posix.sys.stat : mkdir;
@@ -839,11 +840,17 @@ private AcpProcess spawnAgyOneShot(ProcessLaunch launch, AcpWorkerHandler handle
 	return spawnAgyAcp(workerLaunch, handler, "agy-oneshot", "Antigravity ACP (one-shot)",
 		bypassPermissions: false, disposableProfile: directory, release: &release);
 }
+else version (Windows)
+private AcpProcess spawnAgyOneShot(ProcessLaunch launch, AcpWorkerHandler handler)
+{
+	throw new Exception("Antigravity agent driver is unsupported on Windows");
+}
 
 // ---------------------------------------------------------------------------
 // AgySession — AgentSession backed by `agy acp`.
 // ---------------------------------------------------------------------------
 
+version (linux)
 private string ensureAgyLockDirectory(string profileRoot)
 {
 	import core.stdc.errno : EEXIST, errno;
@@ -864,6 +871,7 @@ private string ensureAgyLockDirectory(string profileRoot)
 
 private struct AgyLease { void delegate() release; }
 
+version (linux)
 private AgyLease acquireAgyWorkerLock(string profileRoot, int tid,
 	DriverHistoryLockPolicy policy, bool delegate() abandon = null) @async
 {
@@ -900,6 +908,12 @@ private AgyLease acquireAgyWorkerLock(string profileRoot, int tid,
 	}
 	acquired = true;
 	return AgyLease(() { close(fd); });
+}
+else version (Windows)
+private AgyLease acquireAgyWorkerLock(string profileRoot, int tid,
+	DriverHistoryLockPolicy policy, bool delegate() abandon = null) @async
+{
+	throw new Exception("Antigravity agent driver is unsupported on Windows");
 }
 
 @("Antigravity worker locks block replacement readers and reject busy exports")
@@ -1789,7 +1803,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	@property string planUsageUnsupportedReason()
 	{
-		auto home = effectiveChildEnvValue(launch_.sandbox, "HOME");
+		auto home = effectiveChildEnvValue(launch_.sandbox, nativeProfileHomeVariable);
 		return launch_.nativeHistoryProfile.root == buildPath(home.value, launch_.nativeHistoryRule.homeRelativeDefault)
 			? null : "agy can only report quota for its default profile";
 	}

@@ -2,7 +2,7 @@ module cydo.agent.contract;
 
 import cydo.foundation.platform.process : EnvironmentEntry;
 import std.exception : enforce;
-import std.file : exists, isFile;
+import cydo.foundation.platform.fs : exists = pathExists, isFile = pathIsFile;
 import std.path : isAbsolute;
 import std.stdio : File;
 import std.typecons : Nullable;

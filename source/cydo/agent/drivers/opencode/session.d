@@ -129,6 +129,7 @@ package Promise!string probeOpencodeVersion(ProcessLaunch launch)
 	return result;
 }
 
+version (linux)
 private void writeInstructions(string path, string content)
 {
 	import core.sys.posix.fcntl : open, O_CREAT, O_EXCL, O_WRONLY, O_CLOEXEC;
@@ -143,6 +144,11 @@ private void writeInstructions(string path, string content)
 	file.fdopen(fd, "wb");
 	file.rawWrite(content);
 	file.close();
+}
+else version (Windows)
+private void writeInstructions(string path, string content)
+{
+	throw new Exception("OpenCode agent driver is unsupported on Windows");
 }
 
 private string serverPassword()

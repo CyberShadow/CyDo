@@ -63,7 +63,8 @@ bool verifyPassword(const(char)[] password, const ref PasswordCredential credent
 Nullable!PasswordCredential loadCredential(string path = credentialPath())
 {
 	import cydo.foundation.json : jsonParse;
-	import core.stdc.errno : ENOENT;
+	version (Windows) import cydo.foundation.platform.fs : isMissingPathError;
+	else import core.stdc.errno : ENOENT;
 	import std.algorithm : all;
 	import std.ascii : isHexDigit;
 	import std.base64 : Base64;
@@ -75,7 +76,9 @@ Nullable!PasswordCredential loadCredential(string path = credentialPath())
 		source = readText(path);
 	catch (FileException e)
 	{
-		if (e.errno == ENOENT)
+		version (Windows) bool missing = isMissingPathError(e.errno);
+		else bool missing = e.errno == ENOENT;
+		if (missing)
 			return typeof(return).init;
 		throw e;
 	}

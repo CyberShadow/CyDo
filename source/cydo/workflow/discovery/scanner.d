@@ -93,7 +93,7 @@ void runDiscover(string root, string name,
 DiscoveredProject[] discoverProjects(
 	string root, string name, string[] exclude, ProjectDiscoveryConfig pdConfig)
 {
-	import std.path : expandTilde;
+	import cydo.foundation.platform.path : expandTilde;
 
 	root = expandTilde(root);
 

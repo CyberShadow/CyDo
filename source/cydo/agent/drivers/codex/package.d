@@ -235,11 +235,14 @@ class CodexAgent : DriverServedHistoryAgent
 			paths.requireReadVisible(path,
 				SandboxPathOrigin(SandboxPathOriginKind.agentRequirement, "codex",
 					"Codex executable"));
-		auto home = environment.get("HOME", "/tmp");
-		if (dirName(codexPath) == home ~ "/.npm-packages/bin")
-			paths.requireReadVisible(home ~ "/.npm-packages",
-				SandboxPathOrigin(SandboxPathOriginKind.agentRequirement, "codex",
-					"Codex npm package root"));
+		version (linux)
+		{
+			auto home = environment.get("HOME", "/tmp");
+			if (dirName(codexPath) == home ~ "/.npm-packages/bin")
+				paths.requireReadVisible(home ~ "/.npm-packages",
+					SandboxPathOrigin(SandboxPathOriginKind.agentRequirement, "codex",
+						"Codex npm package root"));
+		}
 
 		// Pass through Codex-required env vars so they survive --clearenv
 		void passthrough(string key)
@@ -1049,7 +1052,8 @@ class CodexAgent : DriverServedHistoryAgent
 
 	private DiscoveredSession[] scanSessions(const ref NativeHistoryProfile profile)
 	{
-		import std.file : DirEntry, dirEntries, exists, SpanMode;
+		import std.file : DirEntry, dirEntries, SpanMode;
+		import cydo.foundation.platform.fs : exists = pathExists;
 		import std.path : baseName, buildPath;
 		import std.regex : ctRegex, matchAll;
 
@@ -1182,7 +1186,7 @@ class CodexAgent : DriverServedHistoryAgent
 
 	string[string] readSessionNames(const ref NativeHistoryProfile profile)
 	{
-		import std.file : exists;
+		import cydo.foundation.platform.fs : exists = pathExists;
 		import std.path : buildPath;
 		import std.regex : ctRegex, matchAll;
 		import std.stdio : File;

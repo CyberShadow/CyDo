@@ -17,10 +17,11 @@ import cydo.agent.contract : HistoryTarget, Agent, DriverServedHistoryAgent, His
 	UnavailableHistory, UnavailableHistoryKind;
 import cydo.agent.resolver : resolveConfiguredAgent;
 import cydo.runtime.config : CydoConfig, SandboxConfig;
-import cydo.runtime.launch.environment : resolveNativeHistoryProfile;
+import cydo.runtime.launch.environment : resolveNativeHistoryProfile, nativeProfileHomeVariable;
 import cydo.runtime.launch.sandbox_paths : SandboxPaths;
 import cydo.foundation.platform.process : processEnvironmentKey, processEnvironmentSnapshot;
-import cydo.runtime.launch.sandbox_resolver : expandAllTildes, renderSandboxEnvValue, resolveIsolationFlags, resolveSandbox;
+import cydo.foundation.platform.path : expandAllTildes;
+import cydo.runtime.launch.sandbox_resolver : renderSandboxEnvValue, resolveIsolationFlags, resolveSandbox;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
 	NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 
@@ -159,7 +160,7 @@ private:
 public:
 	this(const ref CydoConfig config, Agent[string] agents)
 	{
-		bool[string] keys = ["HOME": true];
+		bool[string] keys = [nativeProfileHomeVariable: true];
 		foreach (agent; agents)
 			keys[agent.nativeHistoryRule.profileEnvName] = true;
 		auto hostEnv = processEnvironmentSnapshot();
@@ -206,7 +207,7 @@ private:
 		auto agentEnv = layers.agent.env;
 		auto globalEnv = config.sandbox.env;
 		string[string] result;
-		foreach (key; ["HOME", layers.rule.profileEnvName])
+		foreach (key; [nativeProfileHomeVariable, layers.rule.profileEnvName])
 		{
 			if (auto value = processEnvironmentKey(workspaceEnv, key) in workspaceEnv)
 				result[key] = preparedValue(Key(Scope.workspace, context.workspaceName, key), *value);
@@ -228,7 +229,7 @@ private:
 		}
 		// Programmatically constructed configs can supply literals directly.
 		enforce(!raw.canFind("{{"), "Native history template must be prepared for sandbox.env." ~ key.variable);
-		return expandAllTildes(raw, environment.get("HOME", ""));
+		return expandAllTildes(raw, environment.get(nativeProfileHomeVariable, ""));
 	}
 }
 

@@ -187,7 +187,8 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile)
 	{
-		import std.file : DirEntry, dirEntries, exists, isDir, SpanMode;
+		import std.file : DirEntry, dirEntries, SpanMode;
+		import cydo.foundation.platform.fs : exists = pathExists, isDir = pathIsDirectory;
 		import std.path : baseName, buildPath;
 
 		enforce(profile.driver == driver,
@@ -200,7 +201,15 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		size_t[string] sessionIndices;
 		foreach (DirEntry projEntry; dirEntries(projectsDir, SpanMode.shallow))
 		{
-			if (!projEntry.isDir)
+			version (Windows)
+			{
+				import cydo.foundation.platform.fs : attributesAreDirectory;
+				import cydo.foundation.platform.path : existingPathAttributes;
+
+				if (!attributesAreDirectory(existingPathAttributes(projEntry.name)))
+					continue;
+			}
+			else if (!projEntry.isDir)
 				continue;
 
 			try
@@ -511,7 +520,8 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 	/// only a guess about where a file is about to appear.
 	private static string preferExistingHistoryPath(string derived, string known)
 	{
-		import std.file : exists, timeLastModified;
+		import std.file : timeLastModified;
+		import cydo.foundation.platform.fs : exists = pathExists;
 		if (known.length == 0 || known == derived)
 			return derived;
 		auto derivedExists = exists(derived);
@@ -1218,7 +1228,8 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		const(ClaudeRewindMarker)[] markers)
 	{
 		import std.algorithm.sorting : multiSort;
-		import std.file : dirEntries, exists, readText, SpanMode;
+		import std.file : dirEntries, readText, SpanMode;
+		import cydo.foundation.platform.fs : exists = pathExists;
 		import std.path : baseName, buildPath, stripExtension;
 
 		ResourceDiscovery[] discoveries;

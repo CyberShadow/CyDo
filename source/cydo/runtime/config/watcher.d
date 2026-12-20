@@ -3,13 +3,14 @@ module cydo.runtime.config.watcher;
 import core.stdc.errno : ENOENT, ENOTDIR;
 import core.time : Duration, MonoTime, msecs;
 import std.exception : ErrnoException;
-import std.file : exists, FileException;
+import std.file : FileException;
+import cydo.foundation.platform.fs : exists = pathExists;
 import std.logger : warningf;
 import std.path : baseName, buildPath, dirName;
 
 import ae.sys.timing : mainTimer, setTimeout, TimerTask;
 
-import cydo.foundation.platform.fs : FileKind, fileKindNoFollow, readLink;
+import cydo.foundation.platform.fs : FileKind, fileKindNoFollow, isMissingPathError, readLink;
 import cydo.foundation.platform.path : directoryEntryPaths;
 import cydo.foundation.platform.watcher : BatchWatcher, WatchEvents, WatchId;
 import cydo.runtime.config : configPath;
@@ -354,7 +355,7 @@ private:
 
 	static bool probe(string path, scope void delegate() query)
 	{
-		uint code;
+		bool missing;
 		string message;
 		try
 		{
@@ -363,15 +364,15 @@ private:
 		}
 		catch (FileException e)
 		{
-			code = e.errno;
+			missing = isMissingPathError(e.errno);
 			message = e.msg;
 		}
 		catch (ErrnoException e)
 		{
-			code = e.errno;
+			missing = e.errno == ENOENT || e.errno == ENOTDIR;
 			message = e.msg;
 		}
-		if (code != ENOENT && code != ENOTDIR)
+		if (!missing)
 			warningf("Could not watch configuration path %s: %s", path, message);
 		return false;
 	}

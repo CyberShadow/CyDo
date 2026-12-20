@@ -1,9 +1,10 @@
 module cydo.runtime.storage.disk_usage;
 
-import cydo.runtime.launch.sandbox_materialization : isTaskTmpDirName, tmpRuntimeDirName;
+import cydo.runtime.launch.sandbox_materialization : isTaskTmpDirName;
+version (linux) import cydo.runtime.launch.sandbox_materialization : tmpRuntimeDirName;
 import core.stdc.errno : EACCES, ENOENT, EPERM, errno;
 import cydo.foundation.platform.fs : canSearchDirectory, inspectPathNoFollow, inspectPathWithBirthTime,
-	readLink, BirthFileMetadata, FileKind, PathMetadata;
+	readLink, isMissingPathError, BirthFileMetadata, FileKind, PathMetadata;
 public import cydo.foundation.platform.directory : listDirectory = listChildPaths;
 import std.algorithm : any, sort, startsWith;
 import std.conv : to;
@@ -25,6 +26,7 @@ private struct SharedTmpEntryId
 {
 	ulong device;
 	ulong inode;
+	version (Windows) ulong inodeHigh;
 	long birthSeconds;
 	uint birthNanoseconds;
 }
@@ -58,6 +60,7 @@ struct DiskEntry
 	long apparentBytes;
 	ulong device;
 	ulong inode;
+	version (Windows) ulong inodeHigh;
 	bool symlink;
 	string symlinkTarget;
 }
@@ -178,6 +181,8 @@ DiskUsageResult aggregateDiskUsage(DiskScanInput input, DiskEntry[] entries,
 		visitedPaths[entry.absolutePath] = true;
 		long bytes;
 		auto inodeKey = entry.device.to!string ~ ":" ~ entry.inode.to!string;
+		version (Windows)
+			inodeKey ~= ":" ~ entry.inodeHigh.to!string;
 		if (inodeKey !in visitedInodes)
 		{
 			visitedInodes[inodeKey] = true;
@@ -293,7 +298,11 @@ private bool permissionDenied(int error)
 
 private SharedTmpEntryId sharedTmpEntryId(ref const BirthFileMetadata info)
 {
-	return SharedTmpEntryId(info.device, info.inode, info.birthSeconds, info.birthNanoseconds);
+	auto id = SharedTmpEntryId(device: info.device, inode: info.inode,
+		birthSeconds: info.birthSeconds, birthNanoseconds: info.birthNanoseconds);
+	version (Windows)
+		id.inodeHigh = info.inodeHigh;
+	return id;
 }
 
 immutable(SharedTmpBaseline) snapshotSharedTmp(string sharedTmpDir)
@@ -318,13 +327,16 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 		unmeasured ~= DiskUnmeasured(category, path[root.length + 1 .. $], error);
 	}
 
-	auto runtimeName = category == DiskCategory.sharedTemporary ? tmpRuntimeDirName() : null;
+	string runtimeName;
+	version (linux)
+		runtimeName = category == DiskCategory.sharedTemporary ? tmpRuntimeDirName() : null;
 
 	void walk(string path, bool isRoot, bool sharedTopLevel = false)
 	{
 		FileKind kind;
 		long bytes;
 		ulong device, inode;
+		version (Windows) ulong inodeHigh;
 		if (sharedTopLevel)
 		{
 			BirthFileMetadata info;
@@ -338,6 +350,7 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 			bytes = cast(long) info.size;
 			device = identity.device;
 			inode = identity.inode;
+			version (Windows) inodeHigh = identity.inodeHigh;
 		}
 		else
 		{
@@ -353,6 +366,7 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 			bytes = info.size;
 			device = info.device;
 			inode = info.inode;
+			version (Windows) inodeHigh = info.inodeHigh;
 		}
 		auto isDirectory = kind == FileKind.directory;
 		if (isRoot && !isDirectory)
@@ -360,11 +374,12 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 		if (isDirectory)
 		{
 			// Listing needs read permission, but measuring children also needs search permission.
-			if (!canSearchDirectory(path))
+			uint nativeError;
+			if (!canSearchDirectory(path, nativeError))
 			{
 				auto error = errno;
 				if (error == ENOENT && !isRoot) return;
-				auto failure = new FileException(path, error);
+				auto failure = new FileException(path, nativeError);
 				if (!isRoot && permissionDenied(error))
 				{
 					recordUnmeasured(path, failure.msg);
@@ -377,8 +392,20 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 				children = list(path);
 			catch (FileException e)
 			{
-				if (e.errno == ENOENT && !isRoot) return;
-				if (!isRoot && permissionDenied(e.errno))
+				version (Windows)
+				{
+					import core.sys.windows.windows : ERROR_ACCESS_DENIED;
+
+					bool missing = isMissingPathError(e.errno);
+					bool denied = e.errno == ERROR_ACCESS_DENIED;
+				}
+				else
+				{
+					bool missing = e.errno == ENOENT;
+					bool denied = permissionDenied(e.errno);
+				}
+				if (missing && !isRoot) return;
+				if (!isRoot && denied)
 				{
 					recordUnmeasured(path, e.msg);
 					return;
@@ -397,13 +424,16 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 		entry.apparentBytes = bytes;
 		entry.device = device;
 		entry.inode = inode;
+		version (Windows) entry.inodeHigh = inodeHigh;
 		entry.symlink = kind == FileKind.symlink;
 		if (entry.symlink)
 		{
 			try entry.symlinkTarget = readLink(path);
 			catch (FileException e)
 			{
-				if (e.errno == ENOENT) return;
+				version (Windows) bool missing = isMissingPathError(e.errno);
+				else bool missing = e.errno == ENOENT;
+				if (missing) return;
 				throw new Exception("Cannot read disk usage symlink " ~ path ~ ": " ~ e.msg);
 			}
 		}

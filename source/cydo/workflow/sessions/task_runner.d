@@ -3357,12 +3357,21 @@ public:
 			mkdirRecurse(plan.memoryDir);
 		sandbox.sharedTmpPath = host_.resolveSharedTmpPath(td.tid);
 		auto taskTmpPath = launchSandbox.taskTmpHostPath(sandbox.sharedTmpPath, td.tid);
-		mkdirRecurse(taskTmpPath);
+		version (Windows)
+			launchSandbox.makePrivateDirectory(taskTmpPath);
+		else
+			mkdirRecurse(taskTmpPath);
 		import cydo.foundation.platform.process : setProcessEnvironment;
 
+		auto agentTmpPath = launchSandbox.taskTmpAgentPath(
+			sandbox.sharedTmpPath, td.tid, sandbox.isolate_filesystem);
 		sandbox.env = sandbox.env.dup;
-		setProcessEnvironment(sandbox.env, "TMPDIR", launchSandbox.taskTmpAgentPath(
-			sandbox.sharedTmpPath, td.tid, sandbox.isolate_filesystem));
+		setProcessEnvironment(sandbox.env, "TMPDIR", agentTmpPath);
+		version (Windows)
+		{
+			setProcessEnvironment(sandbox.env, "TMP", agentTmpPath);
+			setProcessEnvironment(sandbox.env, "TEMP", agentTmpPath);
+		}
 		launch.sessionConfig.tasksDir = tasksRoot;
 		return launch;
 	}

@@ -1,5 +1,22 @@
 module cydo.foundation.platform.fs;
 
+/// Classify errors from Phobos FileException or native filesystem APIs.
+bool isMissingPathError(uint error)
+{
+	version (Windows)
+	{
+		import core.sys.windows.windows : ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND;
+
+		return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY;
+	}
+	else
+	{
+		import core.stdc.errno : ENOENT, ENOTDIR;
+
+		return error == ENOENT || error == ENOTDIR;
+	}
+}
+
 enum FileKind { other, file, directory, symlink }
 
 struct PathMetadata
@@ -9,6 +26,7 @@ struct PathMetadata
 	uint owner;
 	long size;
 	ulong device, inode;
+	version (Windows) ulong inodeHigh;
 }
 
 struct BirthFileMetadata
@@ -18,13 +36,15 @@ struct BirthFileMetadata
 	ulong device, inode;
 	long birthSeconds;
 	uint birthNanoseconds;
+	version (Windows) ulong inodeHigh;
 }
 
 version (Posix)
 {
 	public import ae.sys.file : realPath;
 	public import core.sys.posix.unistd : currentGroupId = getgid, currentUserId = getuid;
-	public import std.file : readLink, symlink;
+	public import std.file : pathExists = exists, pathIsDirectory = isDir, pathIsFile = isFile,
+		pathSize = getSize, readLink, symlink;
 
 	string userStateDir()
 	{
@@ -81,12 +101,17 @@ version (Posix)
 		return FileKind.other;
 	}
 
-	bool canSearchDirectory(string path)
+	/// Return the native error for diagnostics while preserving errno for classification.
+	bool canSearchDirectory(string path, out uint nativeError)
 	{
+		import core.stdc.errno : errno;
 		import core.sys.posix.unistd : X_OK, access;
 		import std.string : toStringz;
 
-		return access(path.toStringz, X_OK) == 0;
+		if (access(path.toStringz, X_OK) == 0)
+			return true;
+		nativeError = errno;
+		return false;
 	}
 
 	string userConfigDir()
@@ -234,23 +259,11 @@ version (Posix)
 }
 else version (Windows)
 {
-	// P3.2 implements these operations on Windows.
-	string realPath(string path);
-	string userConfigDir();
-	string userStateDir();
-	bool attributesAreDirectory(uint attributes);
-	FileKind fileKindNoFollow(string path);
-	int inspectPathNoFollow(string path, out PathMetadata metadata);
-	bool canSearchDirectory(string path);
-	bool inspectPathWithBirthTime(string path, out BirthFileMetadata metadata);
-	uint currentUserId() pure nothrow @nogc @trusted;
-	uint currentGroupId() pure nothrow @nogc @trusted;
-	void makePrivateDirectory(string path);
-	string readLink(string path);
-	void symlink(string target, string link);
-	bool readRegularFile(string path, out string text, scope Exception delegate(string) unreadable);
-	void writePrivateFileAtomically(string path, string contents, string description);
-	void writeNewPrivateFile(string path, string content, string description);
+	public import cydo.foundation.platform.windows_fs : realPath, userConfigDir, userStateDir,
+		attributesAreDirectory, fileKindNoFollow, inspectPathNoFollow, canSearchDirectory,
+		inspectPathWithBirthTime, makePrivateDirectory, readLink, symlink, fileIdentity,
+		readRegularFile, writePrivateFileAtomically, writeNewPrivateFile,
+		pathExists, pathIsDirectory, pathIsFile, pathSize;
 }
 
 // O_PATH and /proc/self/fd pin the inode while restoring permissions on Linux.

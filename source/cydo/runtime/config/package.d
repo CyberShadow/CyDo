@@ -654,7 +654,7 @@ private void normalizeWorkspacePaths(ref CydoConfig config)
 {
 	import cydo.foundation.platform.path : bestEffortProjectPathIdentity;
 	import std.exception : enforce;
-	import std.file : exists, isDir;
+	import cydo.foundation.platform.fs : exists = pathExists, isDir = pathIsDirectory;
 	foreach (ref ws; config.workspaces)
 	{
 		auto root = bestEffortProjectPathIdentity(ws.root);

@@ -9,7 +9,7 @@ import std.logger : warningf;
 import std.path : buildPath, dirName, isAbsolute;
 import std.process : environment;
 
-import cydo.foundation.platform.fs : currentGroupId, currentUserId;
+version (linux) import cydo.foundation.platform.fs : currentGroupId, currentUserId;
 
 import cydo.runtime.launch.environment : effectiveChildEnvValue;
 import cydo.runtime.launch.types : ResolvedSandbox, RuntimeDirBase;
@@ -35,6 +35,7 @@ package(cydo) final class RuntimeDirectoryError : Exception
 	}
 }
 
+version (linux)
 /// Select the runtime parent and name without accessing the filesystem.
 RuntimeDirBase selectRuntimeDirBase(string xdg, uint uid = currentUserId()) pure
 {
@@ -42,33 +43,63 @@ RuntimeDirBase selectRuntimeDirBase(string xdg, uint uid = currentUserId()) pure
 		: RuntimeDirBase("/tmp", tmpRuntimeDirName(uid));
 }
 
-unittest
+version (linux) unittest
 {
 	assert(selectRuntimeDirBase("", 1234) == RuntimeDirBase("/tmp", "cydo-1234"));
 	assert(selectRuntimeDirBase("/run/user/1234", 1234) == RuntimeDirBase("/run/user/1234", "cydo"));
 	assert(selectRuntimeDirBase("/tmp", 1234) == RuntimeDirBase("/tmp", "cydo"));
 }
 
+version (Windows)
+RuntimeDirBase selectRuntimeDirBase(string)
+{
+	import cydo.foundation.platform.fs : userStateDir;
+
+	return RuntimeDirBase(userStateDir(), "runtime");
+}
+
 /// Materialize the CyDo runtime directory under the selected base.
 string runtimeDir(RuntimeDirBase runtimeBase)
 {
 	auto base = runtimeBase.parent;
-	if (runtimeBase.name == "cydo" && !exists(base))
-	{
-		auto parent = dirName(base);
-		if (!exists(parent) || !isDir(parent))
-			throw new RuntimeDirectoryError("XDG_RUNTIME_DIR requires an existing parent directory: "
-				~ parent ~ " (for " ~ base ~ ")");
+	version (Windows)
 		makePrivateDirectory(base);
+	else
+	{
+		if (runtimeBase.name == "cydo" && !exists(base))
+		{
+			auto parent = dirName(base);
+			if (!exists(parent) || !isDir(parent))
+				throw new RuntimeDirectoryError("XDG_RUNTIME_DIR requires an existing parent directory: "
+					~ parent ~ " (for " ~ base ~ ")");
+			makePrivateDirectory(base);
+		}
 	}
 	auto path = buildPath(base, runtimeBase.name);
-	if (!exists(path))
+	version (Windows)
+		makePrivateDirectory(path);
+	else if (!exists(path))
 		makePrivateDirectory(path);
 	return path;
 }
 
 public import cydo.foundation.platform.fs : makePrivateDirectory;
 
+string taskTemporaryParent()
+{
+	version (Windows)
+	{
+		import cydo.foundation.platform.fs : userStateDir;
+
+		auto parent = userStateDir();
+		makePrivateDirectory(parent);
+		return parent;
+	}
+	else
+		return tempDir();
+}
+
+version (linux)
 string sharedTmpBasePath(string directory, uint uid = currentUserId()) pure
 {
 	import std.conv : to;
@@ -76,6 +107,13 @@ string sharedTmpBasePath(string directory, uint uid = currentUserId()) pure
 	return buildPath(directory, "cydo-shared-tmp-" ~ uid.to!string);
 }
 
+else version (Windows)
+string sharedTmpBasePath(string directory)
+{
+	return buildPath(directory, "cydo-shared-tmp");
+}
+
+version (linux)
 /// Return the base directory for sandboxed tasks' shared /tmp trees.
 /// Deliberately not under $XDG_RUNTIME_DIR: /run/user/<uid> is a small tmpfs
 /// unsuited to bulk /tmp data.
@@ -123,6 +161,15 @@ string sharedTmpBaseDir(string directory)
 	return base;
 }
 
+else version (Windows)
+string sharedTmpBaseDir(string directory)
+{
+	auto base = sharedTmpBasePath(directory);
+	makePrivateDirectory(base);
+	return base;
+}
+
+version (linux)
 string tmpRuntimeDirName(uint uid = currentUserId()) pure
 {
 	import std.conv : to;

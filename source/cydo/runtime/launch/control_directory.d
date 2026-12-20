@@ -1,7 +1,10 @@
 module cydo.runtime.launch.control_directory;
 
-import core.stdc.errno : ENOENT, errno;
-import cydo.foundation.platform.fs : currentUserId, inspectPathNoFollow, FileKind, PathMetadata;
+version (Posix)
+{
+	import core.stdc.errno : ENOENT, errno;
+	import cydo.foundation.platform.fs : currentUserId, inspectPathNoFollow, FileKind, PathMetadata;
+}
 import cydo.runtime.launch.sandbox_materialization : makePrivateDirectory, runtimeDir;
 import cydo.runtime.launch.types : RuntimeDirBase;
 import std.conv : octal;
@@ -22,6 +25,7 @@ string prepareControlDirectory(RuntimeDirBase runtimeBase)
 	return directory;
 }
 
+version (Posix)
 bool checkDirectories(string directory, bool create)
 {
 	auto runtime = dirName(directory);
@@ -42,6 +46,12 @@ bool checkDirectories(string directory, bool create)
 		&& (metadata.mode & octal!7777) == octal!700,
 		"CyDo control directory must be owned by the current user and have mode 0700: " ~ directory);
 	return true;
+}
+
+else version (Windows)
+bool checkDirectories(string directory, bool create)
+{
+	throw new ControlError("The CyDo control directory is not yet supported on Windows: " ~ directory);
 }
 
 final class ControlError : Exception

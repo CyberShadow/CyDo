@@ -82,7 +82,8 @@ LoadedHistory loadTaskHistory(int tid, string jsonlPath,
 	ulong maxBytes = ulong.max,
 	TranslatedEvent[] delegate() finishReplay = null)
 {
-	import std.file : exists, read;
+	import std.file : read;
+	import cydo.foundation.platform.fs : exists = pathExists;
 
 	if (jsonlPath.length == 0 || !exists(jsonlPath))
 		return LoadedHistory();

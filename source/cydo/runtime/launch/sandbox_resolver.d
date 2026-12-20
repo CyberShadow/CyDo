@@ -4,6 +4,7 @@ import cydo.foundation.platform.process : EnvironmentEntry, mergeProcessEnvironm
 	processEnvironmentKey, processEnvironmentSnapshot;
 version (Windows) import cydo.foundation.platform.process : validateProcessEnvironment;
 import cydo.foundation.platform.features : Feature, Platform, currentPlatform, requireFeature;
+import cydo.runtime.launch.environment : nativeProfileHomeVariable;
 
 version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 
@@ -14,10 +15,11 @@ version (linux) import cydo.foundation.platform.fs : attributesAreDirectory, att
 import std.file : exists, getAttributes, isFile, isSymlink, mkdirRecurse;
 import std.format : format;
 import std.logger : warningf;
-import std.path : buildNormalizedPath, buildPath, dirName, expandTilde, isAbsolute, pathSplitter, relativePath;
+import std.path : buildNormalizedPath, buildPath, dirName, isAbsolute, pathSplitter, relativePath;
+
 import std.stdio : File;
 import std.typecons : Tuple;
-import cydo.foundation.platform.path : existingPathAttributes;
+import cydo.foundation.platform.path : expandAllTildes, existingPathAttributes;
 import cydo.foundation.process : executeDetached;
 import std.string : lastIndexOf, strip;
 
@@ -733,16 +735,6 @@ void overrideBool(ref bool dest, SetInfo!bool source)
 		dest = source.value;
 }
 
-/// Replace every occurrence of ~/ with HOME followed by /.
-/// Leave the text unchanged when HOME is empty.
-package(cydo) string expandAllTildes(string value, string home)
-{
-	import std.array : replace;
-	if (home.length == 0)
-		return value;
-	return value.replace("~/", home ~ "/");
-}
-
 private final class SandboxEnvRender : Render
 {
 	private string home;
@@ -763,7 +755,7 @@ private final class SandboxEnvRender : Render
 
 package(cydo) string renderSandboxEnvValue(string raw, const string[string] hostEnv)
 {
-	auto home = hostEnv.get(processEnvironmentKey(hostEnv, "HOME"), "");
+	auto home = hostEnv.get(processEnvironmentKey(hostEnv, nativeProfileHomeVariable), "");
 	if (!raw.canFind("{{"))
 		return expandAllTildes(raw, home);
 
@@ -774,6 +766,9 @@ package(cydo) string renderSandboxEnvValue(string raw, const string[string] host
 	UniNode[string] envMap;
 	foreach (k, v; hostEnv)
 		envMap[k] = UniNode(v);
+	version (Windows)
+		if (auto value = processEnvironmentKey(hostEnv, "PATH") in hostEnv)
+			envMap["PATH"] = UniNode(*value);
 
 	UniNode[string] data;
 	data["env"] = UniNode(envMap);

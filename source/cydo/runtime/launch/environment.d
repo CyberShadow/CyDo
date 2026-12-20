@@ -11,6 +11,11 @@ import cydo.foundation.platform.process : processEnvironmentKey, processEnvironm
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
 	ResolvedSandbox;
 
+version (Windows)
+	enum nativeProfileHomeVariable = "USERPROFILE";
+else
+	enum nativeProfileHomeVariable = "HOME";
+
 struct ChildEnvValue
 {
 	bool present;
@@ -41,16 +46,22 @@ ChildEnvValue effectiveChildEnvValue(
 	return ChildEnvValue(false, "");
 }
 
+string effectiveNativeProfileHome(const ref ResolvedSandbox sandbox)
+{
+	auto home = effectiveChildEnvValue(sandbox, nativeProfileHomeVariable);
+	enforce(home.present && home.value.length > 0,
+		"Native history configuration requires a nonempty effective " ~ nativeProfileHomeVariable);
+	enforce(isAbsolute(home.value),
+		"Native history configuration requires an absolute effective " ~ nativeProfileHomeVariable ~ ": "
+		~ home.value);
+	return home.value;
+}
+
 NativeHistoryProfile resolveNativeHistoryProfile(
 	const ref ResolvedSandbox sandbox,
 	const ref NativeHistoryRule rule)
 {
-	auto home = effectiveChildEnvValue(sandbox, "HOME");
-	enforce(home.present && home.value.length > 0,
-		"Native history configuration requires a nonempty effective HOME");
-	enforce(isAbsolute(home.value),
-		"Native history configuration requires an absolute effective HOME: "
-		~ home.value);
+	auto home = effectiveNativeProfileHome(sandbox);
 
 	auto configuredRoot = effectiveChildEnvValue(sandbox, rule.profileEnvName);
 	string root;
@@ -65,7 +76,7 @@ NativeHistoryProfile resolveNativeHistoryProfile(
 		root = configuredRoot.value;
 	}
 	else
-		root = buildPath(home.value, rule.homeRelativeDefault);
+		root = buildPath(home, rule.homeRelativeDefault);
 
 	enforce(root.length > 0,
 		"Native history configuration resolved an empty profile root");

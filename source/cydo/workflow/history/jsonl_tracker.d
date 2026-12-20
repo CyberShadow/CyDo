@@ -945,7 +945,7 @@ struct JsonlTracker
 
 	private void attachClaudeFeed(int tid, LiveHistoryWatchTarget target)
 	{
-		import std.file : exists;
+		import cydo.foundation.platform.fs : exists = pathExists;
 
 		auto previous = tid in claudeFeeds;
 		if (previous !is null && previous.attached)
@@ -1165,9 +1165,11 @@ struct JsonlTracker
 		ClaudeTranscriptFeed* feed, const(ClassifiedRow)[] inputs = null)
 	{
 		import std.algorithm : find;
-		import core.stdc.errno : ENOENT;
+		version (Windows) import cydo.foundation.platform.fs : isMissingPathError;
+		else import core.stdc.errno : ENOENT;
 		import std.exception : ErrnoException;
-		import std.file : FileException, getSize, read;
+		import std.file : FileException, read;
+		import cydo.foundation.platform.fs : getSize = pathSize;
 		import std.utf : validate;
 
 		auto verdict = claudePromptVerdict(tid, path);
@@ -1198,7 +1200,9 @@ struct JsonlTracker
 			}
 			catch (FileException e)
 			{
-				if (e.errno != ENOENT)
+				version (Windows) bool missing = isMissingPathError(e.errno);
+				else bool missing = e.errno == ENOENT;
+				if (!missing)
 					throw e;
 				present = false;
 			}
@@ -1222,7 +1226,9 @@ struct JsonlTracker
 			try size = getSize(path);
 			catch (FileException e)
 			{
-				if (e.errno != ENOENT)
+				version (Windows) bool missing = isMissingPathError(e.errno);
+				else bool missing = e.errno == ENOENT;
+				if (!missing)
 					throw e;
 				present = false;
 			}
@@ -1240,7 +1246,12 @@ struct JsonlTracker
 						content = cast(string) file.rawRead(new ubyte[cast(size_t) (size - completeBytes)]);
 					}
 					catch (ErrnoException e)
-						throw new FileException(path, e.errno);
+					{
+						version (Windows)
+							throw new ErrnoException(path, e.errno);
+						else
+							throw new FileException(path, e.errno);
+					}
 					assert(content.length == size - completeBytes,
 						"Claude transcript shrank during verdict refresh");
 					scan = completeJsonlPrefix(content);
@@ -1457,7 +1468,7 @@ struct JsonlTracker
 	/// Attach the live feed for file-backed boundary tracking.
 	void startJsonlWatch(int tid)
 	{
-		import std.file : exists;
+		import cydo.foundation.platform.fs : exists = pathExists;
 		import std.path : baseName, dirName;
 		import std.logger : tracef;
 
@@ -1541,7 +1552,8 @@ struct JsonlTracker
 		jsonlPaths[tid] = jsonlPath;
 		if (tid !in jsonlReadPos)
 		{
-			import std.file : getSize, read;
+			import std.file : read;
+			import cydo.foundation.platform.fs : getSize = pathSize;
 			auto watermark = getTask(tid).history.watermark;
 			// The history store loads complete lines within a snapshot's byte
 			// limit. Leave an unfinished record for the tail to read in full.
@@ -1580,7 +1592,7 @@ struct JsonlTracker
 	void processNewJsonlContent(int tid, string jsonlPath)
 	{
 		import std.array : array;
-		import std.file : exists, getSize;
+		import cydo.foundation.platform.fs : exists = pathExists, getSize = pathSize;
 		import std.logger : tracef;
 		auto context = tid in liveContexts;
 		assert(context is null || context.agent.driver != AgentDriver.claude);

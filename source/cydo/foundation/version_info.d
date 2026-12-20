@@ -3,7 +3,8 @@ module cydo.foundation.version_info;
 import std.algorithm : all, startsWith;
 import std.ascii : isDigit;
 import std.exception : enforce;
-import std.file : exists, readText, thisExePath;
+import std.file : readText, thisExePath;
+import cydo.foundation.platform.fs : exists = pathExists;
 import std.path : buildPath, dirName;
 
 string cydoVersion()

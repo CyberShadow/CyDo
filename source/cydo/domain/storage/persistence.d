@@ -27,27 +27,12 @@ package(cydo) void logDraftWrite(int tid, string status, string site,
 		tid, status, site, oldDraft.length, oldHash[0 .. 8], newDraft.length, newHash[0 .. 8], browser);
 }
 
-/// Open the cydo database, preferring the legacy data/cydo.db if present.
+/// Open the CyDo database, preferring the legacy data/cydo.db on POSIX.
 Persistence openDatabase(Durability durability)
 {
-	import std.file : exists;
-	import std.path : buildPath;
-	import std.process : environment;
+	import cydo.runtime.config.paths : userDatabasePath;
 
-	import cydo.foundation.platform.fs : userStateDir;
-	import std.logger : warningf;
-
-	auto xdgDataDir = userStateDir();
-	string dbPath;
-	if (exists("data/cydo.db"))
-	{
-		dbPath = "data/cydo.db";
-		warningf("Warning: using legacy database at data/cydo.db — move it to %s to silence this warning",
-			buildPath(xdgDataDir, "cydo.db"));
-	}
-	else
-		dbPath = buildPath(xdgDataDir, "cydo.db");
-	return Persistence(dbPath, durability);
+	return Persistence(userDatabasePath(), durability);
 }
 
 enum Durability { durable, fast }
@@ -116,7 +101,14 @@ struct Persistence
 
 		import ae.sys.database : selectValue;
 
-		mkdirRecurse(dirName(dbPath));
+		version (Windows)
+		{
+			import cydo.foundation.platform.fs : makePrivateDirectory;
+
+			makePrivateDirectory(dirName(dbPath));
+		}
+		else
+			mkdirRecurse(dirName(dbPath));
 		db = Database(dbPath, [
 			// Migration 0: original sessions table
 			"CREATE TABLE sessions (" ~

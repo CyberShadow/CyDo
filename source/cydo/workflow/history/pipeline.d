@@ -9,7 +9,8 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 import std.algorithm : any, canFind, startsWith;
 import std.algorithm.mutation : move;
 import std.exception : enforce;
-import std.file : exists, getSize, read;
+import std.file : read;
+import cydo.foundation.platform.fs : exists = pathExists, getSize = pathSize;
 import std.format : format;
 import std.logger : errorf, infof, tracef, warningf;
 version (unittest) import std.path : dirName;
@@ -1367,7 +1368,7 @@ class HistoryEventPipeline
 				final switch (resolution.kind)
 				{
 				case TaskHistoryResolutionKind.access:
-					import core.stdc.errno : ENOENT, ENOTDIR;
+					import cydo.foundation.platform.fs : isMissingPathError;
 					import std.algorithm : min;
 					import std.file : FileException;
 					string content;
@@ -1380,7 +1381,7 @@ class HistoryEventPipeline
 					}
 					catch (FileException error)
 					{
-						if (error.errno != ENOENT && error.errno != ENOTDIR)
+						if (!isMissingPathError(error.errno))
 							throw error;
 						outcome.missing = true;
 						break;

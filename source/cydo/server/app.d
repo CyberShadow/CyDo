@@ -119,7 +119,7 @@ import cydo.domain.storage.persistence : Durability, OutboxItem, Persistence, lo
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.server.draft_images : DraftImageService;
 import cydo.server.environment : consumeServerEnvironment;
-import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDirBase;
+import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDirBase, taskTemporaryParent;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, TaskTypeDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	formatCompactSingletonToolSummary, PromptTemplate, parsePromptTemplateText,
@@ -452,7 +452,6 @@ class App
 
 	void start(Durability durability, bool noResumeTasks)
 	{
-		import std.file : tempDir;
 		import std.process : environment;
 
 		// Consume server-only settings before anything can spawn a child.
@@ -483,7 +482,7 @@ class App
 		auto pools = runtimeState.preparePools(runtimeState.config);
 		runtimeState.poolAllocator.commit(pools);
 		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
-		sharedTmpBase = tempDir();
+		sharedTmpBase = taskTemporaryParent();
 		runtimeState.configureHeicConverter();
 		version (linux) runtimeState.probeAgentScopes();
 		planUsageService.configChanged(config);

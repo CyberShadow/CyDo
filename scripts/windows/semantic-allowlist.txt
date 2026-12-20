@@ -2,6 +2,7 @@
 # Remove an entry only when its module is deleted or renamed.
 cydo.agent.acp
 cydo.agent.contract
+cydo.agent.drivers.agy
 cydo.agent.drivers.agy_lifecycle
 cydo.agent.drivers.agy_subagent_routes
 cydo.agent.drivers.agy_subagents
@@ -28,6 +29,7 @@ cydo.agent.drivers.opencode.children
 cydo.agent.drivers.opencode.events
 cydo.agent.drivers.opencode.history
 cydo.agent.drivers.opencode.server
+cydo.agent.drivers.opencode.session
 cydo.agent.drivers.pi
 cydo.agent.drivers.pi.image_echo
 cydo.agent.drivers.pi.rpc
@@ -79,6 +81,7 @@ cydo.foundation.platform.reverse_lines
 cydo.foundation.platform.signals
 cydo.foundation.platform.terminal
 cydo.foundation.platform.watcher
+cydo.foundation.platform.windows_fs
 cydo.foundation.platform.windows_process
 cydo.foundation.process
 cydo.foundation.server_epoch
@@ -116,6 +119,7 @@ cydo.runtime.launch.environment
 cydo.runtime.launch.helper_jail
 cydo.runtime.launch.sandbox
 cydo.runtime.launch.sandbox_init
+cydo.runtime.launch.sandbox_materialization
 cydo.runtime.launch.sandbox_paths
 cydo.runtime.launch.sandbox_renderer
 cydo.runtime.launch.sandbox_resolver

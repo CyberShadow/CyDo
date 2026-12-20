@@ -2800,7 +2800,8 @@ package(cydo) string renderSystemPromptMaster(string taskType, string[] typesDir
 /// Ensure MEMORY.md exists for a task that uses project memory.
 void ensureProjectMemory(const(TaskTypeDef)* def, string projectPath)
 {
-	import std.file : exists, mkdirRecurse, write;
+	import std.file : mkdirRecurse, write;
+	import cydo.foundation.platform.fs : exists = pathExists;
 	import std.path : buildPath;
 
 	if (def is null || !def.memory || projectPath.length == 0)
@@ -2818,7 +2819,8 @@ void ensureProjectMemory(const(TaskTypeDef)* def, string projectPath)
 /// Read and frame current project memory without creating files.
 string readProjectMemory(const(TaskTypeDef)* def, string projectPath, string[] typesDirs)
 {
-	import std.file : exists, readText;
+	import std.file : readText;
+	import cydo.foundation.platform.fs : exists = pathExists;
 	import std.path : buildPath;
 	import std.utf : UTFException;
 

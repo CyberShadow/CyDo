@@ -2,11 +2,13 @@ module cydo.foundation.text.template_functions;
 
 import std.algorithm : canFind;
 import std.exception : enforce;
-import std.file : FileException, exists, isDir, readText;
+import std.file : FileException, readText;
+import cydo.foundation.platform.fs : exists = pathExists, isDir = pathIsDirectory;
 import std.format : format;
 import std.math : isNaN;
 import std.meta : AliasSeq;
-import std.path : buildPath, expandTilde, isAbsolute;
+import std.path : buildPath, isAbsolute;
+import cydo.foundation.platform.path : expandTilde;
 import std.typecons : Nullable;
 import std.utf : UTFException;
 

@@ -38,10 +38,85 @@ void validateContentReadPaths(string root, string relative)
 
 version (Windows)
 {
-	// P3.2 implements these operations on Windows.
-	FileOrDirectory readFileOrDirectory(string path, size_t maxBytes, size_t maxEntries);
-	immutable(ubyte)[] readFileBeneath(string root, string relative, size_t maxBytes);
-	string[] listChildPaths(string path);
+	FileOrDirectory readFileOrDirectory(string path, size_t maxBytes, size_t maxEntries)
+	{
+		import cydo.foundation.platform.fs : pathIsDirectory;
+		import std.file : read;
+		import std.format : format;
+
+		enforce(isAbsolute(path), path ~ ": expected an absolute path");
+		if (pathIsDirectory(path))
+			return FileOrDirectory(isDirectory: true, directory: listDirectory(path, maxEntries));
+		auto bytes = cast(immutable(ubyte)[]) read(path, maxBytes + 1);
+		enforce(bytes.length <= maxBytes,
+			format("%s exceeds %s bytes; at most %s bytes can be shown", path, maxBytes, maxBytes));
+		return FileOrDirectory(bytes: bytes);
+	}
+
+	private DirectorySnapshot listDirectory(string path, size_t maxEntries)
+	{
+		import cydo.foundation.platform.fs : FileKind, fileKindNoFollow, isMissingPathError, pathSize, readLink;
+		import cydo.foundation.platform.windows_fs : targetMetadata;
+		import std.algorithm : min, sort;
+		import std.file : FileException;
+		import std.path : baseName;
+
+		alias Kind = DirectoryChildKind;
+		DirectoryChild[] entries;
+		foreach (child; listChildPaths(path))
+		{
+			DirectoryChild entry;
+			entry.name = child.baseName;
+			final switch (fileKindNoFollow(child))
+			{
+			case FileKind.other: break;
+			case FileKind.file:
+				entry.kind = Kind.file;
+				entry.size = pathSize(child);
+				break;
+			case FileKind.directory: entry.kind = Kind.directory; break;
+			case FileKind.symlink:
+				entry.symlinkTarget = readLink(child);
+				try
+				{
+					auto target = targetMetadata(child);
+					if (target.kind == FileKind.directory)
+						entry.kind = Kind.directory;
+					else if (target.kind == FileKind.file)
+					{
+						entry.kind = Kind.file;
+						entry.size = cast(ulong) target.size;
+					}
+				}
+				catch (FileException e)
+				{
+					if (!isMissingPathError(e.errno))
+						throw e;
+					entry.kind = Kind.brokenSymlink;
+				}
+				break;
+			}
+			entries ~= entry;
+		}
+		entries.sort!((a, b) {
+			bool aDir = a.kind == Kind.directory;
+			bool bDir = b.kind == Kind.directory;
+			return aDir == bDir ? a.name < b.name : aDir;
+		});
+		return DirectorySnapshot(entries.length, entries[0 .. min(maxEntries, entries.length)]);
+	}
+
+	immutable(ubyte)[] readFileBeneath(string root, string relative, size_t maxBytes)
+	{
+		throw new Exception("Reading a file beneath a content root is not yet supported on Windows");
+	}
+
+	string[] listChildPaths(string path)
+	{
+		import cydo.foundation.platform.path : directoryEntryPaths;
+
+		return directoryEntryPaths(path);
+	}
 }
 
 version (Posix):

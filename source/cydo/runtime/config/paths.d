@@ -4,6 +4,27 @@ import std.path : buildPath;
 
 public import cydo.foundation.platform.fs : resolveConfigDir = userConfigDir;
 
+string userDatabasePath()
+{
+	import cydo.foundation.platform.fs : userStateDir;
+
+	auto path = buildPath(userStateDir(), "cydo.db");
+	version (Posix)
+	{
+		import std.file : exists;
+		import std.logger : warningf;
+
+		enum legacy = "data/cydo.db";
+		if (exists(legacy))
+		{
+			warningf("Warning: using legacy database at data/cydo.db — move it to %s to silence this warning",
+				path);
+			return legacy;
+		}
+	}
+	return path;
+}
+
 string configPath(string configDir)
 {
 	return buildPath(configDir, "config.yaml");
@@ -19,7 +40,7 @@ string userDefsDir(string configDir)
 	return buildPath(configDir, "defs");
 }
 
-unittest
+version (Posix) unittest
 {
 	import cydo.foundation.testing : ScopedEnv;
 	import std.exception : assertThrown;

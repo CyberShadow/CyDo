@@ -44,7 +44,8 @@ import cydo.foundation.text.template_functions : PromptConfigException;
 import std.algorithm : any;
 import std.exception : enforce;
 import std.format : format;
-import std.path : buildPath, expandTilde, isAbsolute;
+import std.path : buildPath, isAbsolute;
+import cydo.foundation.platform.path : expandTilde;
 import std.typecons : Nullable;
 
 enum defaultTaskDirTemplate = "{{ workspace_root }}/.cydo/tasks/{{ tid }}";
@@ -271,7 +272,7 @@ Watermark historyWatermark(HistoryAccess access)
 /// nothing is readable".
 Watermark watermarkFromPath(string path)
 {
-    import std.file : exists, getSize;
+    import cydo.foundation.platform.fs : exists = pathExists, getSize = pathSize;
     return (path.length > 0 && exists(path))
         ? Watermark.atBytes(getSize(path))
         : Watermark.none();

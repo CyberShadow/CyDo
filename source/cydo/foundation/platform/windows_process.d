@@ -85,18 +85,29 @@ private string findExecutable(string executable, const string[string] env, out s
 	auto searchPath = env.get(processEnvironmentKey(env, "PATH"), null);
 	auto extensions = env.get(processEnvironmentKey(env, "PATHEXT"), defaultPathExt);
 
-	bool isCandidate(string path)
+	bool isCandidate(string path, bool searchingPath)
 	{
-		// Stop at an existing batch file so callers can report why it cannot launch.
-		return isExecutableFile(path) || (isBatchScript(path) && isProcessFile(path));
+		import std.file : FileException;
+
+		try
+		{
+			// Stop at an existing batch file so callers can report why it cannot launch.
+			return isExecutableFile(path) || (isBatchScript(path) && isProcessFile(path));
+		}
+		catch (FileException e)
+		{
+			if (!searchingPath)
+				throw e;
+			return false;
+		}
 	}
 
-	string findIn(string path)
+	string findIn(string path, bool searchingPath = false)
 	{
 		if (extension(path).length)
-			return isCandidate(path) ? path : null;
+			return isCandidate(path, searchingPath) ? path : null;
 		foreach (suffix; extensions.splitter(';'))
-			if (suffix.length && isCandidate(path ~ suffix))
+			if (suffix.length && isCandidate(path ~ suffix, searchingPath))
 				return path ~ suffix;
 		return null;
 	}
@@ -116,7 +127,7 @@ private string findExecutable(string executable, const string[string] env, out s
 		auto directory = entry.length >= 2 && entry.startsWith('"') && entry.endsWith('"')
 			? entry[1 .. $ - 1] : entry;
 		if (directory.length)
-			if (auto found = findIn(buildPath(absoluteWindowsPath(directory), executable)))
+			if (auto found = findIn(buildPath(absoluteWindowsPath(directory), executable), true))
 				return found;
 	}
 	return null;
@@ -133,10 +144,10 @@ bool isExecutableFile(string path)
 
 private bool isProcessFile(string path)
 {
-	import std.utf : toUTF16z;
+	import cydo.foundation.platform.path : existingPathAttributes;
 
-	auto attributes = GetFileAttributesW(path.toUTF16z);
-	return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+	auto attributes = existingPathAttributes(path);
+	return attributes != 0 && !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE));
 }
 
 package(cydo) string[string] inheritedWindowsEnvironment() @trusted
