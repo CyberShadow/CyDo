@@ -31,7 +31,7 @@ import {
   settleHistoryRequestError,
   taskStateFromEntry,
 } from "./taskFrames";
-import { acknowledgePromptDraft } from "./promptControls";
+import { settlePromptDraft } from "./promptControls";
 import {
   composer,
   draftBannerMetadata,
@@ -1327,14 +1327,14 @@ it("acknowledges only the prompt draft edit with the matching correlation ID", (
       pendingDraftEdit: "permission-edit",
     },
   };
-  const stale = acknowledgePromptDraft(task, "older-edit");
+  const stale = settlePromptDraft(task, "older-edit");
   expect(stale.pendingAskUser?.pendingDraftEdit).toBe("ask-edit");
   expect(stale.pendingPermission?.pendingDraftEdit).toBe("permission-edit");
-  const askSaved = acknowledgePromptDraft(stale, "ask-edit");
+  const askSaved = settlePromptDraft(stale, "ask-edit");
   expect(askSaved.pendingAskUser?.pendingDraftEdit).toBeUndefined();
   expect(askSaved.pendingAskUser?.draft).toEqual(snapshotQuestion.draft);
   expect(askSaved.pendingPermission?.pendingDraftEdit).toBe("permission-edit");
-  const bothSaved = acknowledgePromptDraft(askSaved, "permission-edit");
+  const bothSaved = settlePromptDraft(askSaved, "permission-edit");
   expect(bothSaved.pendingPermission?.pendingDraftEdit).toBeUndefined();
   expect(bothSaved.pendingPermission?.draft).toEqual(snapshotPermission.draft);
 });

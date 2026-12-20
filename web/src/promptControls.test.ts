@@ -1,5 +1,9 @@
 import { expect, it } from "vitest";
-import { applyPromptControl, applyPromptDraftUpdate } from "./promptControls";
+import {
+  applyPromptControl,
+  applyPromptDraftUpdate,
+  settlePromptDraft,
+} from "./promptControls";
 import type {
   AskUserDraftUpdatedMessage,
   AskUserQuestionMessage,
@@ -150,3 +154,29 @@ it("replaces a locally edited permission draft with the same-id prompt snapshot"
       .pendingPermission?.draft,
   ).toEqual(permissionPrompt.draft);
 });
+
+it.each([
+  { field: "pendingAskUser", prompt, update },
+  {
+    field: "pendingPermission",
+    prompt: permissionPrompt,
+    update: permissionUpdate,
+  },
+] as const)(
+  "applies a peer update after settling $field",
+  ({ field, prompt, update }) => {
+    const clean = applyPromptControl(base, prompt);
+    const task = {
+      ...clean,
+      [field]: { ...clean[field]!, pendingDraftEdit: "c1" },
+    };
+
+    expect(applyPromptDraftUpdate(task, update)).toEqual(task);
+
+    const settled = settlePromptDraft(task, "c1");
+    expect(settled[field]?.pendingDraftEdit).toBeUndefined();
+    expect(applyPromptDraftUpdate(settled, update)[field]?.draft).toEqual(
+      update.new_draft,
+    );
+  },
+);

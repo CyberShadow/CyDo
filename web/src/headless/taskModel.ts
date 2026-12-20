@@ -7,7 +7,7 @@ import {
 } from "../historyReplayReset";
 import type { HistoryReferences } from "../frameDispatch";
 import { eventFindings } from "./diagnostics";
-import { acknowledgePromptDraft } from "../promptControls";
+import { settlePromptDraft } from "../promptControls";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import type {
   AgentUsageMessage,
@@ -218,9 +218,9 @@ export class TaskModel {
         this.agentUsage = applyAgentUsage(this.agentUsage, msg);
         break;
       case "task_write_result":
-        if (msg.error === undefined && this.tasks.has(msg.tid))
+        if (this.tasks.has(msg.tid))
           this.update(msg.tid, (task) =>
-            acknowledgePromptDraft(task, msg.correlation_id),
+            settlePromptDraft(task, msg.correlation_id),
           );
         break;
       case "server_status":

@@ -19,7 +19,8 @@ function retainPromptDraft<Draft>(
     : { draft };
 }
 
-export function acknowledgePromptDraft(
+// A write result, successful or refused, settles its own edit only.
+export function settlePromptDraft(
   task: TaskState,
   correlationId: string,
 ): TaskState {

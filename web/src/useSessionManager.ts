@@ -14,7 +14,7 @@ import {
 import type { AgentDialogResponseRequest } from "./generated/protocol";
 import type { KillScope } from "./generated/protocol";
 import { serverEndpoints } from "./serverEndpoints";
-import { acknowledgePromptDraft } from "./promptControls";
+import { settlePromptDraft } from "./promptControls";
 import {
   canTaskActivateSuggestion,
   ordinaryDraftIndicatorPresent,
@@ -2413,11 +2413,8 @@ export function useTaskManager(
           switch (owner.kind) {
             case "prompt-draft": {
               const task = findByTid(msg.tid);
-              if (task && msg.error === undefined) {
-                const updated = acknowledgePromptDraft(
-                  task,
-                  msg.correlation_id,
-                );
+              if (task) {
+                const updated = settlePromptDraft(task, msg.correlation_id);
                 if (updated !== task)
                   commitTask(task.uuid, updated, "if-present");
               }
