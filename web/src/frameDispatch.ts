@@ -439,7 +439,21 @@ export function dispatchServerFrame(
   const accept = (frame: Record<string, unknown> | null = raw) =>
     gate?.accept(frame) ?? true;
   if (raw.type === "tasks_list") {
-    if (typeof raw.complete !== "boolean" || !Array.isArray(raw.tasks))
+    if (
+      typeof raw.complete !== "boolean" ||
+      !Array.isArray(raw.tasks) ||
+      (raw.history_tid !== undefined &&
+        (typeof raw.history_tid !== "number" ||
+          !Number.isSafeInteger(raw.history_tid) ||
+          raw.history_tid <= 0 ||
+          !raw.tasks.some(
+            (row: unknown) =>
+              typeof row === "object" &&
+              row !== null &&
+              "tid" in row &&
+              row.tid === raw.history_tid,
+          )))
+    )
       throw new Error("Invalid tasks list message");
     if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if (raw.type === "history_operations") {

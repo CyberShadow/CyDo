@@ -1228,7 +1228,7 @@ class App
 	}
 
 	package(cydo.server) void onWebSocketAccepted(Client ws, string frontendBuildId = "",
-		WebSocketFeed feed = WebSocketFeed.app, int focusTid = 0)
+		WebSocketFeed feed = WebSocketFeed.app, int focusTid = 0, bool focusHistory = false)
 	{
 		if (feed == WebSocketFeed.attention)
 			return taskList.openAttentionFeed(clientHub, ws);
@@ -1240,7 +1240,7 @@ class App
 		clientHub.reply(ws, Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
 		taskTypeSubscriptions.serve(ws, "", "");
 		clientHub.reply(ws, Data(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent).representation));
-		taskList.startBootstrap(ws, focusTid, clientHub);
+		taskList.startBootstrap(ws, focusTid, clientHub, focusHistory ? (Client client, int tid) => handleRequestHistory(client, RequestHistory(tid: tid, max_events: config.ui.history.initial_events)) : null);
 		clientHub.reply(ws, Data(notices.listMessage().representation));
 		if (discoveryService.scanInProgress)
 			clientHub.reply(ws, Data(toJson(ScanStatusMessage("scan_status", true)).representation));

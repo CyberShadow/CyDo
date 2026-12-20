@@ -1668,3 +1668,134 @@ unittest
 	assert(peer.sent.length == frameCount);
 	assert(runner.sessionForTaskLookups == lookups);
 }
+
+@("Opted-in focus history matches the explicit request bytes")
+unittest
+{
+	import std.algorithm : map;
+	import std.array : array;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : TaskHistoryStartMessage;
+	import cydo.runtime.image.converter : UnavailableHeicConverter;
+
+	auto scratch = TestDir("focus-history");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
+	app.runtimeState.testConfig.ui.history.initial_events = SetInfo!int(1);
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	foreach (seq, raw; [`{"type":"turn/stop"}`, `{"type":"item/started","item_type":"text"}`])
+	{
+		auto event = toJson(TaskEventEnvelope(tid, cast(long) seq, JSONFragment(raw)));
+		task.history.appendLive(Data(event.representation), null);
+	}
+
+	@JSONPartial static struct FrameHeader { string type; }
+	auto requested = new TestWebSocket;
+	scope (exit) requested.disconnectIfConnected("test complete", DisconnectType.requested);
+	registerTestWebSocket(app, requested, "test", true, tid, false);
+	drainNextTicksAndDueTimers();
+	assert(!app.clientHub.isSubscribed(requested.client, tid));
+	const explicitStart = requested.sent.length;
+	app.handleWsMessage(requested.client, toJson(RequestHistory(tid: tid, max_events: 1)));
+	const expected = requested.sent[explicitStart .. $];
+	const expectedKinds = expected.map!(wire => jsonParse!FrameHeader(wire).type).array;
+	assert(expectedKinds == ["task_details", "task_history_start", null, "task_state", "task_history_end"],
+		toJson(expectedKinds));
+	auto header = jsonParse!TaskHistoryStartMessage(expected[1]);
+	assert(header.total == 1 && header.window_start == 1 && header.history_length == 2);
+
+	auto pushed = new TestWebSocket;
+	scope (exit) pushed.disconnectIfConnected("test complete", DisconnectType.requested);
+	registerTestWebSocket(app, pushed, "test", true, tid, true);
+	auto packetIndex = pushed.sent.countUntil!(wire => jsonParse!FrameHeader(wire).type == "tasks_list");
+	assert(packetIndex >= 0);
+	auto packet = jsonParse!TasksListMessage(pushed.sent[packetIndex]);
+	assert(!packet.complete && packet.history_tid == tid);
+	const start = packetIndex + 1;
+	assert(pushed.sent.length >= start + expected.length);
+	assert(pushed.sent[start .. start + expected.length] == expected);
+	assert(app.clientHub.isSubscribed(pushed.client, tid));
+	drainNextTicksAndDueTimers();
+}
+
+@("Opted-in focus history matches the explicit request bytes after a deferred file load")
+unittest
+{
+	import std.algorithm : map;
+	import std.array : array;
+	import std.file : write;
+	import std.path : buildPath;
+	import cydo.domain.tasks.model : historyWatermark;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : TaskHistoryStartMessage;
+	import cydo.runtime.image.converter : UnavailableHeicConverter;
+	import cydo.workflow.history.file_load : FileHistoryRead;
+	import cydo.workflow.history.pipeline : FileHistoryDone;
+
+	auto scratch = TestDir("focus-file-history");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
+	app.runtimeState.testConfig.ui.history.initial_events = SetInfo!int(1);
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	runner.binding = typeof(runner.binding).init;
+	auto task = tid in app.tasks;
+	task.agentName = "claude";
+	task.agentSessionId = "focus-file-history";
+	auto agent = app.runtimeState.registeredAgent("claude");
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
+	auto path = buildPath(scratch.path, "history.jsonl");
+	write(path, `{"type":"user","uuid":"prompt","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"hello"}}` ~ "\n");
+	auto access = HistoryAccess(agent, profile, task.agentSessionId, path);
+	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
+	app.clientHub.unsubscribeAll(tid);
+	task.history.reset(historyWatermark(access));
+
+	void delegate() completeRead;
+	app.historyPipeline.host_.runFileHistoryJob = (FileHistoryRead delegate() job, FileHistoryDone done) {
+		assert(completeRead is null);
+		auto result = job();
+		completeRead = () => done(result, null);
+	};
+
+	@JSONPartial static struct FrameHeader { string type; }
+	auto requested = new TestWebSocket;
+	scope (exit) requested.disconnectIfConnected("test complete", DisconnectType.requested);
+	registerTestWebSocket(app, requested, "test", true, tid, false);
+	drainNextTicksAndDueTimers();
+	assert(!app.clientHub.isSubscribed(requested.client, tid));
+	const explicitStart = requested.sent.length;
+	app.handleWsMessage(requested.client, toJson(RequestHistory(tid: tid, max_events: 1)));
+	assert(completeRead !is null && task.history.isLoading);
+
+	auto pushed = new TestWebSocket;
+	scope (exit) pushed.disconnectIfConnected("test complete", DisconnectType.requested);
+	registerTestWebSocket(app, pushed, "test", true, tid, true);
+	auto packetIndex = pushed.sent.countUntil!(wire => jsonParse!FrameHeader(wire).type == "tasks_list");
+	assert(packetIndex >= 0);
+	auto packet = jsonParse!TasksListMessage(pushed.sent[packetIndex]);
+	assert(!packet.complete && packet.history_tid == tid);
+	drainNextTicksAndDueTimers();
+	assert(requested.sent.length == explicitStart);
+	assert(pushed.sent.countUntil!(wire => jsonParse!FrameHeader(wire).type == "task_details") == -1);
+	assert(!app.clientHub.isSubscribed(pushed.client, tid));
+
+	completeRead();
+	const expected = requested.sent[explicitStart .. $];
+	const expectedKinds = expected.map!(wire => jsonParse!FrameHeader(wire).type).array;
+	assert(expectedKinds == ["task_details", "task_history_start", null, "task_state", "task_history_end"],
+		toJson(expectedKinds));
+	auto header = jsonParse!TaskHistoryStartMessage(expected[1]);
+	assert(header.total == 1 && header.window_start == 0 && header.history_length == 1);
+	auto start = pushed.sent.countUntil!(wire => jsonParse!FrameHeader(wire).type == "task_details");
+	assert(start > packetIndex);
+	assert(pushed.sent.length >= start + expected.length);
+	assert(pushed.sent[start .. start + expected.length] == expected);
+	assert(app.clientHub.isSubscribed(pushed.client, tid));
+}

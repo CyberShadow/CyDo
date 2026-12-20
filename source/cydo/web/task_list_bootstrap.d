@@ -9,7 +9,7 @@ import cydo.foundation.client : Client;
 import ae.sys.timing : TimerTask, setTimeout;
 import ae.sys.data : Data;
 
-import cydo.protocol : TaskCatalogRow;
+import cydo.protocol : TaskCatalogRow, TaskStatus;
 import cydo.web.client_hub : ClientHub;
 import cydo.web.snapshots : TaskListPlacement, buildTasksList, planTaskListPackets;
 
@@ -17,6 +17,7 @@ final class TaskListBootstrap
 {
 	private Client ws;
 	private int focusTid;
+	private void delegate(Client, int) pushHistory;
 	private bool[int] listed;
 	private size_t nextPacket;
 	private TimerTask pending;
@@ -31,10 +32,11 @@ final class TaskListBootstrap
 	this(Client ws, int focusTid, ClientHub hub,
 		TaskListPlacement[] delegate() capturePlacements,
 		TaskCatalogRow[] delegate(int[], Client) buildRows, long delegate() draftImagesSeq, void delegate() finish,
-		long delegate() revision, string epoch)
+		long delegate() revision, string epoch, void delegate(Client, int) pushHistory = null)
 	{
 		this.ws = ws;
 		this.focusTid = focusTid;
+		this.pushHistory = pushHistory;
 		this.hub = hub;
 		this.capturePlacements = capturePlacements;
 		this.buildRows = buildRows;
@@ -64,12 +66,17 @@ final class TaskListBootstrap
 						tids ~= tid;
 
 		auto rows = buildRows(tids, ws);
+		auto historyTid = nextPacket == 0 && pushHistory !is null
+			&& rows.canFind!(row => row.tid == focusTid && row.status != TaskStatus.importable) ? focusTid : 0;
 		auto jsonStart = MonoTime.currTime;
-		auto payload = buildTasksList(rows, complete, draftImagesSeq(), complete ? revision() : 0, epoch);
+		auto payload = buildTasksList(rows, complete, draftImagesSeq(), complete ? revision() : 0, epoch, historyTid);
 		auto jsonUs = (MonoTime.currTime - jsonStart).total!"usecs";
 		hub.sendTo(ws, Data(payload.representation));
 		infof("task-list-bootstrap packet=%d rows=%d build_us=%d json_us=%d bytes=%d",
 			nextPacket, rows.length, (jsonStart - buildStart).total!"usecs", jsonUs, payload.length);
+
+		if (historyTid)
+			pushHistory(ws, historyTid);
 
 		if (complete)
 		{

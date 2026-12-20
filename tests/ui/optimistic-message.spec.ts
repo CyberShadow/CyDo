@@ -79,6 +79,19 @@ function deliveredPrompts(...prompts: string[]) {
   return readMockCapture("openai").flatMap(readPrompts);
 }
 
+async function useExplicitInitialHistory(page: Page) {
+  await page.addInitScript(() => {
+    window.WebSocket = class extends window.WebSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        const target = new URL(url, location.href);
+        if (target.pathname === "/_/ws")
+          target.searchParams.delete("focus_history");
+        super(target, protocols);
+      }
+    };
+  });
+}
+
 async function openPendingInPeer(page: Page, text: string) {
   const peer = await page.context().newPage();
   await peer.goto(page.url());
@@ -96,6 +109,7 @@ startingTest(
     await expect(page).toHaveURL(/\/task\/\d+$/);
     const tid = currentTaskTid(page);
     const peer = await page.context().newPage();
+    await useExplicitInitialHistory(peer);
     let holdPeerStartup = false;
     const startupFrames: (() => void)[] = [];
     let peerRequestedHistory = false;
@@ -271,20 +285,25 @@ startingTest(
   async ({ page, agentType, releaseAgent }) => {
     const text = "outbox-before-history";
     let holdHistory = false;
-    let resumeHistory: (() => void) | undefined;
+    let pushedTid: number | undefined;
+    const heldFrames: (() => void)[] = [];
     await page.routeWebSocket(
       (url) => url.pathname === "/_/ws",
       (socket) => {
         const server = socket.connectToServer();
-        socket.onMessage((data) => {
+        server.onMessage((data) => {
+          const frame = JSON.parse(data.toString());
+          if (holdHistory && frame.type === "tasks_list" && frame.history_tid)
+            pushedTid = frame.history_tid;
           if (
             holdHistory &&
-            JSON.parse(data.toString()).type === "request_history"
+            (heldFrames.length ||
+              (frame.type === "task_details" && frame.tid === pushedTid))
           ) {
-            resumeHistory = () => server.send(data);
+            heldFrames.push(() => socket.send(data));
             return;
           }
-          server.send(data);
+          socket.send(data);
         });
       },
     );
@@ -297,11 +316,11 @@ startingTest(
     const sends = observeSends(page);
     holdHistory = true;
     await page.reload();
-    await expect.poll(() => resumeHistory).toBeDefined();
+    await expect.poll(() => heldFrames.length).toBeGreaterThan(0);
     await expect(startingRow(page, text)).toBeVisible();
     await expect(page.locator(".welcome-prompt:visible")).toHaveCount(0);
     holdHistory = false;
-    resumeHistory!();
+    for (const deliver of heldFrames) deliver();
     releaseAgent();
     await expect(assistantText(page, text)).toBeVisible({
       timeout: responseTimeout(agentType),
@@ -319,6 +338,7 @@ test("Send seals and delivers once after the initial history request fails", asy
   let failHistory = false;
   let releaseSeal: (() => void) | undefined;
   const sends = observeSends(page);
+  await useExplicitInitialHistory(page);
   await page.routeWebSocket(
     (url) => url.pathname === "/_/ws",
     (socket) => {

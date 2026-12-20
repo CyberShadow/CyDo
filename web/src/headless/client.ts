@@ -53,6 +53,7 @@ export class WaitTimeoutError extends Error {
 
 interface ConnectOptions {
   focus?: number;
+  focusHistory?: boolean;
 }
 export class HarnessClient {
   private model = new TaskModel();
@@ -131,9 +132,13 @@ export class HarnessClient {
     });
   }
 
-  private connect({ focus }: ConnectOptions) {
+  private connect({ focus, focusHistory }: ConnectOptions) {
     const url = new URL(`ws://127.0.0.1:3940${serverEndpoints.ws}`);
-    if (focus !== undefined) url.searchParams.set("focus", String(focus));
+    if (focus !== undefined) {
+      url.searchParams.set("focus", String(focus));
+      if (focusHistory && !this.model.hasStashedHistory(focus))
+        url.searchParams.set("focus_history", "1");
+    }
     const socket = openNodeWebSocket(url.href);
     this.socket = socket;
     const protocolGate = new ServerFrameGate(() => {
@@ -218,6 +223,8 @@ export class HarnessClient {
   }
 
   private control(msg: TaskControlFrame) {
+    if (msg.type === "tasks_list" && msg.history_tid !== undefined)
+      this.historyRequests.expect(msg.history_tid);
     this.historyRequests.receive(msg);
     if (this.historyRequests.drops(msg)) return;
     const historyTid =
@@ -949,7 +956,7 @@ export class HarnessClient {
   subscribeHistory(tid: number) {
     if (!this.tasks.has(tid))
       throw new Error(`Cannot request history for unknown task ${tid}`);
-    this.historyRequests.subscribe(tid);
+    this.historyRequests.subscribeExplicitly(tid);
   }
 
   unsubscribeHistory(tid: number) {

@@ -1367,6 +1367,7 @@ test(
     let holdRegular = false;
     const requests: { workspace: string; resume?: unknown }[] = [];
     const replies: string[] = [];
+    const pushedTids: number[] = [];
     await page.routeWebSocket(
       (url) => url.pathname === "/_/ws",
       (socket) => {
@@ -1383,6 +1384,8 @@ test(
         });
         server.onMessage((payload) => {
           const frame = JSON.parse(payload.toString());
+          if (reconnecting && frame.type === "tasks_list" && frame.history_tid)
+            pushedTids.push(frame.history_tid);
           if (
             reconnecting &&
             frame.tid === tid &&
@@ -1421,9 +1424,8 @@ test(
             .poll(() => replies)
             .toEqual(["task_history_start", "task_history_end"]);
           await expect(row).toHaveCount(1);
-          expect(
-            requests.map(({ workspace, resume }) => [workspace, resume]),
-          ).toEqual([["", undefined]]);
+          expect(pushedTids).toEqual([tid]);
+          expect(requests).toHaveLength(0);
         },
         { baseURL: BACKEND_URL },
       );

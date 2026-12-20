@@ -30,7 +30,12 @@ export class HistoryRequests {
 
   subscribe(tid: number) {
     this.wanted.add(tid);
-    this.ensureHistory(tid, true);
+    if (!this.channel.failedVisit(tid)) this.ensureHistory(tid, true);
+  }
+
+  subscribeExplicitly(tid: number) {
+    this.channel.releaseVisit(tid);
+    this.subscribe(tid);
   }
 
   detach(tid: number) {
@@ -44,7 +49,8 @@ export class HistoryRequests {
 
   reloadSubscribed(tid: number) {
     // H1 permits a fresh full request on reload even with a reply outstanding.
-    if (this.wanted.has(tid)) this.sendRequest(tid, false);
+    if (this.wanted.has(tid) && !this.channel.failedVisit(tid))
+      this.sendRequest(tid, false);
   }
 
   tryExplicitReload(
@@ -80,6 +86,11 @@ export class HistoryRequests {
     return [...this.wanted, ...this.deleted].filter((tid) =>
       this.channel.inFlight(tid),
     );
+  }
+
+  expect(tid: number) {
+    this.wanted.add(tid);
+    this.channel.expect(tid, "", true);
   }
 
   private ensureHistory(tid: number, allowResume: boolean) {

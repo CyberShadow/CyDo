@@ -588,7 +588,10 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
     window.WebSocket = class extends window.WebSocket {
       constructor(url: string | URL, protocols?: string | string[]) {
         const target = new URL(url, location.href);
-        if (target.pathname === "/_/ws") target.searchParams.delete("focus");
+        if (target.pathname === "/_/ws") {
+          target.searchParams.delete("focus");
+          target.searchParams.delete("focus_history");
+        }
         super(target, protocols);
       }
     };

@@ -204,11 +204,11 @@ final class TaskList
 		return scopes;
 	}
 
-	void startBootstrap(Client ws, int focusTid, ClientHub hub)
+	void startBootstrap(Client ws, int focusTid, ClientHub hub, void delegate(Client, int) pushHistory)
 	{
 		auto bootstrap = new TaskListBootstrap(ws, focusTid, hub, &captureTaskListPlacements,
 			&buildStoredTaskListRows, host.draftImageSequence, { bootstraps.remove(ws); },
-			() => publisher.rev, publisher.epoch);
+			() => publisher.rev, publisher.epoch, pushHistory);
 		bootstraps[ws] = bootstrap;
 		bootstrap.step();
 	}

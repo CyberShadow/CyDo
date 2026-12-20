@@ -91,6 +91,14 @@ Each live catalog update and deletion has a strictly increasing `catalog_rev`
 on its socket. The complete packet carries the server's `catalog_epoch`
 and current `catalog_rev`, which may equal the most recent delta revision.
 
+Append `&focus_history=1` when connecting with a focus whose history has
+no retained checkpoint. If the first packet carries `history_tid`, register
+a pending reply for that task using the initial budget from `server_status`.
+The server queues the usual history request immediately after sending the
+packet. The reply includes task details, replay rows and the task state
+snapshot, and ends with `task_history_end`, which establishes live delivery.
+Use an explicit request for a checkpoint resume or an importable preview.
+
 Each catalog row requires `tid`, `status` and `child_count`. Other row fields
 omit their defaults. A missing `effective_cwd` uses `project_path`, and an
 empty value indicates that no effective directory is available. The optional

@@ -137,11 +137,21 @@ export class TaskModel {
       );
   }
 
-  registerRequest(tid: number, kind: HistoryRequestKind) {
+  hasStashedHistory(tid: number) {
+    return this.stashedHistory.has(tid);
+  }
+
+  registerRequest(tid: number, kind: HistoryRequestKind, budget?: number) {
     const task = this.tasks.get(tid);
     if (!task)
       throw new Error(`Cannot request history for unknown task ${tid}`);
-    this.set(tid, enqueueHistoryRequest(task, kind));
+    this.set(
+      tid,
+      enqueueHistoryRequest(
+        budget === undefined ? task : { ...task, historyWindowRequest: budget },
+        kind,
+      ),
+    );
   }
 
   private snapshot(
@@ -165,6 +175,8 @@ export class TaskModel {
     this.set(entry.tid, stash ? seedRetainedTask(seeded, stash) : seeded);
   }
 
+  private initialHistoryBudget?: number;
+
   detachHistory(tid: number) {
     this.update(tid, detachTaskHistory);
   }
@@ -179,6 +191,15 @@ export class TaskModel {
       case "tasks_list":
         msg.tasks.forEach((entry) => {
           this.snapshot(entry, msg.draft_images_seq);
+          if (entry.tid === msg.history_tid) {
+            if (this.initialHistoryBudget === undefined)
+              throw new Error("Focus history requires server status");
+            this.registerRequest(
+              entry.tid,
+              "replace",
+              this.initialHistoryBudget,
+            );
+          }
         });
         if (msg.complete) this.stashedHistory.clear();
         break;
@@ -245,6 +266,7 @@ export class TaskModel {
         break;
       case "server_status":
         this.devMode = msg.dev_mode;
+        this.initialHistoryBudget = msg.ui.history.initial_events;
         break;
       case "focus_hint":
       case "workspaces_list":

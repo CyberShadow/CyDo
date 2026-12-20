@@ -140,7 +140,7 @@ enum WebSocketFeed { app, attention }
 struct WebSocketCallbacks
 {
 	ClientHub hub;
-	void delegate(Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid) onAccepted;
+	void delegate(Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid, bool focusHistory) onAccepted;
 	void delegate(Client ws, string text) onMessage;
 	void delegate(Client ws, string reason, DisconnectType type) onDisconnected;
 }
@@ -567,6 +567,7 @@ class TransportAdapter
 
 		WebSocketFeed feed;
 		int focusTid;
+		bool focusHistory;
 		string frontendBuildId;
 		WebSocketAdapter ws;
 		try
@@ -585,6 +586,12 @@ class TransportAdapter
 				focusTid = to!int(value);
 				if (focusTid == 0)
 					throw new Exception("Invalid WebSocket focus");
+			}
+			foreach (value; parameters.valuesOf("focus_history"))
+			{
+				if (focusHistory || !focusTid || value != "1")
+					throw new Exception("Invalid WebSocket focus_history");
+				focusHistory = true;
 			}
 			auto buildId = parameters.get("build_id", "");
 			if (buildId.length <= 64 && buildId.representation.all!(c => isAlphaNum(c) || c == '_' || c == '-'))
@@ -613,7 +620,7 @@ class TransportAdapter
 			auth_.register(ws, session.get);
 		ws.sendBinary = true;
 		auto client = websocketCallbacks_.hub.register(ws);
-		websocketCallbacks_.onAccepted(client, frontendBuildId, feed, focusTid);
+		websocketCallbacks_.onAccepted(client, frontendBuildId, feed, focusTid, focusHistory);
 		if (feed == WebSocketFeed.attention)
 			ws.handleReadData = (Data data) {
 				ws.disconnect("Unexpected data on attention feed", DisconnectType.requested);
@@ -1744,12 +1751,13 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	PerMessageDeflate deflateMode = PerMessageDeflate.negotiate,
 	WebSocketTestObserver observer = WebSocketTestObserver.init, int* acceptedFocusTid = null,
 	RawSourceLookupStatus rawSourceStatus = RawSourceLookupStatus.ok,
-	LiveFileWrite liveFileWrite = null, string ifMatch = null, string ifNoneMatch = null, string clientMessage = null)
+	LiveFileWrite liveFileWrite = null, string ifMatch = null, string ifNoneMatch = null, string clientMessage = null,
+	bool* acceptedFocusHistory = null)
 {
 	import std.file : mkdir, mkdirRecurse, rmdirRecurse, write;
 	import cydo.foundation.testing : TestDir;
 
-	const upgrade = webSocketUpgrade || resource == webSocketResource || acceptedBuildId !is null || acceptedFocusTid !is null;
+	const upgrade = webSocketUpgrade || resource == webSocketResource || acceptedBuildId !is null || acceptedFocusTid !is null || acceptedFocusHistory !is null;
 	assert(upgrade || (observer.onAccepted is null && observer.onDisconnected is null
 		&& observer.onMessage is null && clientMessage is null),
 		"A WebSocket observer requires an upgrade request");
@@ -1781,7 +1789,7 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	void delegate() finishLogout;
 	void delegate() finishDisconnect;
 	auto callbacks = WebSocketCallbacks(observer.hub is null ? new ClientHub : observer.hub);
-	callbacks.onAccepted = (Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid) {
+	callbacks.onAccepted = (Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid, bool focusHistory) {
 		accepted++;
 		if (observer.onAccepted !is null)
 			observer.onAccepted(ws, frontendBuildId);
@@ -1791,6 +1799,8 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 			callbacks.hub.reply(ws, Data(webSocketPayload.representation));
 		if (acceptedFocusTid !is null)
 			*acceptedFocusTid = focusTid;
+		if (acceptedFocusHistory !is null)
+			*acceptedFocusHistory = focusHistory;
 	};
 	callbacks.onMessage = (Client ws, string text) {
 		assert(observer.onMessage !is null, "Unexpected client message in the WebSocket request fixture");
@@ -2040,7 +2050,9 @@ unittest
 unittest
 {
 	foreach (query; ["focus", "focus=", "focus=0", "focus=-1", "focus=%2B1",
-		"focus=1.5", "focus=1x", "focus=2147483648", "focus=%", "focus=1&%66ocus=1"])
+		"focus=1.5", "focus=1x", "focus=2147483648", "focus=%", "focus=1&%66ocus=1",
+		"focus_history=1", "focus=1&focus_history", "focus=1&focus_history=",
+		"focus=1&focus_history=0", "focus=1&focus_history=1&%66ocus_history=1"])
 	{
 		int acceptedFocusTid = -1;
 		auto response = requestOverUnixSocket(false, webSocketResource ~ "?" ~ query,
@@ -2050,10 +2062,12 @@ unittest
 	}
 
 	int acceptedFocusTid = -1;
-	auto response = requestOverUnixSocket(false, webSocketResource ~ "?%66ocus=%39%39%39",
-		"localhost:3940", "http://localhost:3940", acceptedFocusTid: &acceptedFocusTid);
+	bool acceptedFocusHistory;
+	auto response = requestOverUnixSocket(false, webSocketResource ~ "?%66ocus=%39%39%39&focus_history=1",
+		"localhost:3940", "http://localhost:3940", acceptedFocusTid: &acceptedFocusTid,
+		acceptedFocusHistory: &acceptedFocusHistory);
 	assert(response.status == HttpStatusCode.SwitchingProtocols);
-	assert(acceptedFocusTid == 999);
+	assert(acceptedFocusTid == 999 && acceptedFocusHistory);
 }
 
 version (unittest) private enum webSocketAttemptProbe = "/_/api/websocket-attempt";
@@ -2071,7 +2085,7 @@ unittest
 	auto probeConnector = localEndpointConnector(socketPath);
 	IConnection connection = wsConnector.getConnection();
 	auto callbacks = WebSocketCallbacks(new ClientHub);
-	callbacks.onAccepted = (Client ws, string buildId, WebSocketFeed feed, int focusTid) {};
+	callbacks.onAccepted = (Client ws, string buildId, WebSocketFeed feed, int focusTid, bool focusHistory) {};
 	callbacks.onDisconnected = (Client ws, string reason, DisconnectType type) {};
 	auto adapter = new TransportAdapter("", callbacks, null, null, McpCallbacks.init, auth.gate);
 	adapter.startHttpServer(null, null);
@@ -2196,7 +2210,7 @@ unittest
 		int accepted;
 		int disconnected;
 		auto callbacks = WebSocketCallbacks(new ClientHub);
-		callbacks.onAccepted = (Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid) {
+		callbacks.onAccepted = (Client ws, string frontendBuildId, WebSocketFeed feed, int focusTid, bool focusHistory) {
 			assert(feed == WebSocketFeed.attention);
 			assert(frontendBuildId == "frontend-test");
 			accepted++;

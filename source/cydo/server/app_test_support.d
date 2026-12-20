@@ -90,7 +90,7 @@ import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionD
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
 	McpCallbacks, RawSourceLookupResult, RawSourceLookupStatus,
-	RawSourceReady, TransportAdapter, WebSocketCallbacks;
+	RawSourceReady, TransportAdapter, WebSocketCallbacks, WebSocketFeed;
 import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommit, readGitCommitFile,
 	readGitCommitSubjects;
 import cydo.workflow.usage.service : PlanUsageService;
@@ -5590,7 +5590,7 @@ version (unittest) package(cydo.server) final class CodexResourceOwnerForTest : 
 }
 
 version (unittest) package(cydo.server) void registerTestWebSocket(App app, TestWebSocket ws,
-	string frontendBuildId = "", bool sendInitialSnapshots = false)
+	string frontendBuildId = "", bool sendInitialSnapshots = false, int focusTid = 0, bool focusHistory = false)
 {
 	ws.client = app.clientHub.register(ws);
 	ws.handleDisconnect = (reason, type) {
@@ -5601,7 +5601,7 @@ version (unittest) package(cydo.server) void registerTestWebSocket(App app, Test
 	{
 		if (app.taskList.publisher is null)
 			app.seedCatalog();
-		app.onWebSocketAccepted(ws.client, frontendBuildId);
+		app.onWebSocketAccepted(ws.client, frontendBuildId, WebSocketFeed.app, focusTid, focusHistory);
 	}
 	else
 	{

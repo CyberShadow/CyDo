@@ -599,6 +599,140 @@ function historyReply(socket: MockWebSocket, tid: number, ...rows: string[]) {
   socket.receive({ type: "task_history_end", tid });
 }
 
+it("settles pushed focus history without sending a request", async () => {
+  const tid = 7;
+  const client = new HarnessClient({ focus: tid, focusHistory: true });
+  const socket = completeHandshake(sockets[0]!);
+  expect(new URL(socket.url).searchParams.get("focus")).toBe(String(tid));
+  expect(new URL(socket.url).searchParams.get("focus_history")).toBe("1");
+  socket.receive({
+    ...tasksListFixture([{ tid, child_count: 0, status: "alive" }], false),
+    history_tid: tid,
+  });
+  expect(client.tasks.get(tid)?.historyRequests).toEqual(["replace"]);
+  const settled = vi.fn();
+  const history = client.waitForHistory().then(settled);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(settled).not.toHaveBeenCalled();
+
+  historyReply(socket, tid, "Pushed prompt");
+  await vi.advanceTimersByTimeAsync(50);
+  expect(settled).toHaveBeenCalledOnce();
+  await history;
+
+  expect(socket.sentFrames()).toEqual([]);
+  expect(client.tasks.get(tid)).toMatchObject({
+    historyLoaded: true,
+    historyRequests: [],
+    messages: [{ type: "user", content: [{ text: "Pushed prompt" }] }],
+  });
+  client.close();
+});
+
+it("retries failed pushed focus history on explicit subscription", () => {
+  const tid = 7;
+  const client = new HarnessClient({ focus: tid, focusHistory: true });
+  const socket = completeHandshake(sockets[0]!);
+  const child = {
+    tid,
+    parent_tid: 1,
+    child_count: 0,
+    status: "alive",
+  } as const;
+  socket.receive({
+    ...tasksListFixture([child], false),
+    history_tid: tid,
+  });
+  socket.receive(taskUpdateFixture({ ...child, title: "Pending push" }));
+  expect(socket.sentFrames()).toEqual([]);
+
+  socket.receive({
+    type: "error",
+    operation: "request_history",
+    tid,
+    message: "Task history is unavailable",
+  });
+  expect(socket.sentFrames()).toEqual([]);
+
+  socket.receive({
+    type: "task_catalog_updated",
+    catalog_rev: 2,
+    draft_images_seq: 0,
+    task: { ...child, title: "Renamed child" },
+  });
+  socket.receive({
+    ...taskUpdateFixture({ ...child, title: "Renamed again" }),
+    catalog_rev: 3,
+  });
+  expect(client.tasks.get(tid)?.title).toBe("Renamed again");
+  expect(socket.sentFrames()).toEqual([]);
+
+  socket.receive({ type: "task_reload", tid, reason: "exit" });
+  expect(socket.sentFrames()).toEqual([]);
+
+  client.subscribeHistory(tid);
+  expect(socket.sentFrames()).toEqual([{ type: "request_history", tid }]);
+
+  historyReply(socket, tid, "Retried prompt");
+  client.subscribeHistory(tid);
+  expect(socket.sentFrames()).toEqual([{ type: "request_history", tid }]);
+  expect(client.tasks.get(tid)?.messages).toMatchObject([
+    { type: "user", content: [{ text: "Retried prompt" }] },
+  ]);
+  client.assertHealthy();
+  client.close();
+});
+
+it("automatically retries a failed explicit child request on its next update", () => {
+  const tid = 7;
+  const child = {
+    tid,
+    parent_tid: 1,
+    child_count: 0,
+    status: "alive",
+  } as const;
+  const client = new HarnessClient({ focus: 1 });
+  const socket = completeHandshake(sockets[0]!);
+  socket.receive(tasksListFixture([child], true));
+  client.subscribeHistory(tid);
+  expect(socket.sentFrames()).toEqual([{ type: "request_history", tid }]);
+
+  socket.receive({
+    type: "error",
+    operation: "request_history",
+    tid,
+    message: "Task history is unavailable",
+  });
+  socket.receive(taskUpdateFixture({ ...child, title: "Renamed child" }));
+  expect(socket.sentFrames()).toEqual([
+    { type: "request_history", tid },
+    { type: "request_history", tid },
+  ]);
+  historyReply(socket, tid, "Retried child prompt");
+  expect(client.tasks.get(tid)?.messages).toMatchObject([
+    { type: "user", content: [{ text: "Retried child prompt" }] },
+  ]);
+  client.assertHealthy();
+  client.close();
+});
+
+it("fails on a focus replay without a push announcement or request", () => {
+  const tid = 7;
+  const client = new HarnessClient({ focus: tid });
+  const socket = completeHandshake(sockets[0]!);
+  expect(new URL(socket.url).searchParams.has("focus_history")).toBe(false);
+  socket.receive(
+    tasksListFixture([{ tid, child_count: 0, status: "alive" }], false),
+  );
+
+  startHistory(socket, tid, 0);
+
+  expect(() => {
+    client.assertHealthy();
+  }).toThrow("Unexpected history start for tid 7");
+  client.close();
+});
+
 it("returns the final replay when a task reload overlaps an explicit reload", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);

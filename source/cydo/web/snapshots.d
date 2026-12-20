@@ -177,10 +177,10 @@ unittest
 	assert(parseJSON(toJson(entry))["usage_model"].str == "opus");
 }
 
-string buildTasksList(TaskCatalogRow[] entries, bool complete, long draftImagesSeq, long revision = 0, string epoch = null)
+string buildTasksList(TaskCatalogRow[] entries, bool complete, long draftImagesSeq, long revision = 0, string epoch = null, int historyTid = 0)
 {
 	return toJson(TasksListMessage("tasks_list", complete, draftImagesSeq, entries,
-		complete ? Nullable!long(revision) : Nullable!long.init, complete ? epoch : null));
+		complete ? Nullable!long(revision) : Nullable!long.init, complete ? epoch : null, historyTid));
 }
 
 struct TaskListPlacement

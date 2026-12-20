@@ -2,8 +2,14 @@ import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type { ControlMessage } from "./protocol";
 import { subscriberOnlyControl } from "./taskFrames";
 
+interface HistoryRequest {
+  workspace: string;
+  failed: boolean;
+}
+
 interface HistoryChannelEntry {
-  requests: string[];
+  requests: HistoryRequest[];
+  retainedVisit?: HistoryRequest;
   preReloadRequests: number;
   readonly outstanding: number;
   started: boolean;
@@ -21,7 +27,7 @@ export class HistoryChannel {
     this.expect(tid, workspace);
   }
 
-  expect(tid: number, workspace: string) {
+  expect(tid: number, workspace: string, retainForVisit = false) {
     const entry: HistoryChannelEntry = this.entries.get(tid) ?? {
       requests: [],
       preReloadRequests: 0,
@@ -33,8 +39,19 @@ export class HistoryChannel {
       deleted: false,
       detached: false,
     };
-    entry.requests.push(workspace);
+    const request = { workspace, failed: false };
+    entry.requests.push(request);
+    if (retainForVisit) entry.retainedVisit = request;
     this.entries.set(tid, entry);
+  }
+
+  failedVisit(tid: number): boolean {
+    return this.entries.get(tid)?.retainedVisit?.failed ?? false;
+  }
+
+  releaseVisit(tid: number) {
+    const entry = this.entries.get(tid);
+    if (entry) delete entry.retainedVisit;
   }
 
   receive(msg: ControlMessage) {
@@ -86,14 +103,15 @@ export class HistoryChannel {
       entry.started = true;
       entry.detached = false;
     } else {
-      const workspace = entry.requests.shift()!;
+      const request = entry.requests.shift()!;
+      request.failed = reply === "error";
       const preReload = entry.preReloadRequests > 0;
       if (preReload) entry.preReloadRequests--;
       entry.started = false;
       if (entry.deleted) {
         if (!entry.outstanding) this.entries.delete(tid);
       } else if (reply === "end") {
-        entry.subscriptionScope = workspace;
+        entry.subscriptionScope = request.workspace;
         entry.subscriptionCovers = !preReload;
       }
     }
@@ -120,7 +138,7 @@ export class HistoryChannel {
     if (entry.outstanding)
       return (
         entry.outstanding > entry.preReloadRequests &&
-        entry.requests.at(-1) === workspace
+        entry.requests.at(-1)!.workspace === workspace
       );
     return entry.subscriptionCovers && entry.subscriptionScope === workspace;
   }

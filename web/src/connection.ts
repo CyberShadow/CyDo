@@ -46,7 +46,10 @@ export type { DraftSaveTrigger } from "./protocol";
 const WEBSOCKET_DELAY_CHECK_MS = 3000;
 
 export class Connection {
-  constructor(private readonly frontendBuildId = "") {}
+  constructor(
+    private readonly frontendBuildId = "",
+    private readonly wantsFocusHistory: (tid: number) => boolean = () => false,
+  ) {}
 
   private status: ConnectionStatus = "connecting";
   private ws: WebSocket | null = null;
@@ -114,8 +117,11 @@ export class Connection {
     if (this.frontendBuildId)
       url.searchParams.set("build_id", this.frontendBuildId);
     const focus = parseTaskId(readBrowserRoute().tid);
-    if (focus !== null && focus > 0 && focus <= 2_147_483_647)
+    if (focus !== null && focus > 0 && focus <= 2_147_483_647) {
       url.searchParams.set("focus", String(focus));
+      if (this.wantsFocusHistory(focus))
+        url.searchParams.set("focus_history", "1");
+    }
     const attempt = Array.from(
       crypto.getRandomValues(new Uint8Array(16)),
       (byte) => byte.toString(16).padStart(2, "0"),

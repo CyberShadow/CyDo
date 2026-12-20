@@ -2887,7 +2887,18 @@ export function useTaskManager(
               msg.draft_images_seq,
             );
             if (!result) continue;
-            updates.set(result.updated.uuid, result.updated);
+            let updated = result.updated;
+            if (entry.tid === msg.history_tid) {
+              const config = historyConfigRef.current;
+              if (!config)
+                throw new Error("Focus history requires server status");
+              updated = registerHistoryRequest(
+                updated,
+                "replace",
+                config.initial_events,
+              );
+            }
+            updates.set(updated.uuid, updated);
             effects.push(...result.effects);
           }
           commitTasks(updates);
@@ -3311,6 +3322,7 @@ export function useTaskManager(
       updateTaskSettings,
       invalidatePanelCatalog,
       applyTaskSnapshotEntry,
+      registerHistoryRequest,
       ensureHistory,
       requestHistory,
       ordinaryDraftStore,
@@ -3331,7 +3343,10 @@ export function useTaskManager(
       localStorage.removeItem(legacyOutboxKey);
       localStorage.removeItem("cydo.outbox.accepted-draft-images.v1");
     }
-    const conn = new Connection(localBuildId);
+    const conn = new Connection(
+      localBuildId,
+      (tid) => !stashedHistoryRef.current.has(tid),
+    );
     connRef.current = conn;
 
     // Buffer incoming messages and flush on rAF so that hundreds of replay
@@ -3719,6 +3734,12 @@ export function useTaskManager(
     };
     conn.onControlMessage = (msg) => {
       if (!isCurrentOpenEpoch(openConnectionEpochRef.current)) return;
+      if (msg.type === "tasks_list" && msg.history_tid !== undefined)
+        historyChannelRef.current.expect(
+          msg.history_tid,
+          "",
+          getActiveTaskId() === String(msg.history_tid),
+        );
       historyChannelRef.current.receive(msg);
       if (historyChannelRef.current.drops(msg)) return;
       if (msg.type === "draft_updated") {
@@ -3921,6 +3942,12 @@ export function useTaskManager(
   const activeHistoryTask =
     activeHistoryTid === null ? undefined : findByTid(activeHistoryTid);
   const activeHistoryUuid = activeHistoryTask?.uuid;
+  useEffect(() => {
+    if (activeHistoryTid === null) return;
+    return () => {
+      historyChannelRef.current.releaseVisit(activeHistoryTid);
+    };
+  }, [activeHistoryTid]);
   const activeHistoryWorkspace = historyRequestWorkspace(
     activeHistoryTask,
     activeWorkspace,
@@ -3943,6 +3970,7 @@ export function useTaskManager(
     const t = findByTid(tid);
     if (!t) return;
     if (t.detailsLoaded && controlledOwnerByTidRef.current.has(tid)) return;
+    if (historyChannelRef.current.failedVisit(tid)) return;
     const requested = ensureHistory(t, activeHistoryWorkspace);
     if (!requested) return;
     if (requested !== t) commitTask(t.uuid, requested, "if-present");

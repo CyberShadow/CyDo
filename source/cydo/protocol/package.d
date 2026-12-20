@@ -15,10 +15,10 @@ struct WireSemantics
 	string text;
 }
 
-enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=attention query parameter an optional single positive integer focus query parameter, and an optional single attempt query parameter of 1–64 ASCII letters, digits, underscores, or hyphens; malformed or duplicate feed, focus, or attempt values are rejected with HTTP 400. After authentication, supplied attempt IDs are recorded for /_/api/websocket-attempt. Application sockets receive server_status first. Application clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. Attention sockets start with attention_snapshot and disconnect on any inbound data. The browser app uses the server's build_id, when available, to decide whether to reload.";
+enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=attention query parameter, an optional single positive integer focus query parameter, and an optional single attempt query parameter of 1–64 ASCII letters, digits, underscores, or hyphens; a single focus_history=1 is allowed with focus. Malformed or duplicate feed, focus, focus_history, or attempt values are rejected with HTTP 400. After authentication, supplied attempt IDs are recorded for /_/api/websocket-attempt. Application sockets receive server_status first. Application clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. Attention sockets start with attention_snapshot and disconnect on any inbound data. The browser app uses the server's build_id, when available, to decide whether to reload.";
 
 @WireSemantics(protocolHandshakeRule)
-@WireSemantics("On the application feed, server_status is followed by workspaces_list, unscoped task_types_list, agents_list, and the first tasks_list packet. The server then sends notices_list, scan_status if a scan is running, and agent_usage snapshots, before the deferred tasks_list packets. Broadcasts can interleave with these initial snapshots, and task_updated can introduce a tid before its catalog row arrives.")
+@WireSemantics("On the application feed, server_status is followed by workspaces_list, unscoped task_types_list, agents_list, and the first tasks_list packet. The server invokes any announced focus replay before sending initial notices; replay frames follow ordinary history readiness and may arrive before or after the notices. The server then sends notices_list, scan_status if a scan is running, and agent_usage snapshots, before the deferred tasks_list packets. Broadcasts can interleave with these initial snapshots, and task_updated can introduce a tid before its catalog row arrives.")
 @WireSemantics("A frame without type is a task envelope carrying event or unconfirmedUserEvent, with seq when sequenced.")
 @WireSemantics("Browser requests are WsMessage objects whose type is a WsRequestType. If decoding the request frame or its nested payloads fails, the connection closes without a reply. Handlers validate user-entered content, such as JSON in the raw-event editor, and return the existing error reply on the same connection. A request targeting an importable task can receive an import-first error.")
 struct ProtocolRules {}
@@ -2263,6 +2263,7 @@ struct TaskAttentionMessage
 
 @WireSemantics(`The first packet contains unarchived non-importable roots plus the focus task's closure (the focused task, its ancestor chain, and its direct children) when focus names an existing task. Subsequent packets include remaining unarchived descendants of alive roots, other unarchived tasks, then all remaining tasks. Only the last packet has complete=true. Each tid appears once. Catalog rows omit details, which are sent with history or a full task update.`)
 @WireSemantics("Only complete carries catalog_rev and catalog_epoch. The revision is the store revision for that turn and may equal the last delta on the socket. The epoch is the server process identity also used by history.")
+@WireSemantics("On the first packet, history_tid announces a requested focus_history replay queued immediately after this packet. Treat it as a pending request_history with the initial_events budget, empty workspace and no checkpoint.")
 struct TasksListMessage
 {
 	string type = "tasks_list";
@@ -2271,6 +2272,7 @@ struct TasksListMessage
 	TaskCatalogRow[] tasks;
 	@JSONOptional Nullable!long catalog_rev;
 	@JSONOptional string catalog_epoch;
+	@JSONOptional int history_tid;
 }
 
 @WireSemantics("Full task row and details upsert. During initial catalog delivery, task_updated can introduce a tid before its tasks_list row arrives; the later row carries the same or newer state. When a change also produces title_update, draft_updated, or draft_images_updated, its catalog update is sent first.")
