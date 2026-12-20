@@ -620,7 +620,7 @@ class AppServerProcess : NativeRunHost
 				if (error.code == JsonRpcErrorCode.methodNotFound)
 				{
 					auto tev = TranslatedEvent(makeUnrecognizedEvent("unknown method: " ~ request.method),
-						request.source.idup);
+						request.source);
 					emitForRequest(request, tev);
 				}
 				else

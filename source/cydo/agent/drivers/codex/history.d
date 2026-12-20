@@ -88,7 +88,7 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 			auto params = ThreadListParams(threadId, 100, cursor);
 			step!ThreadListResult(request("thread/list", toJson(params)),
 				(ThreadListResult page, JsonRpcResponse raw) {
-					auto source = page.data.length ? raw.source.idup : null;
+					auto source = page.data.length ? raw.source : null;
 					import std.datetime.systime : unixTimeToStdTime;
 					foreach (entry; page.data)
 					{
@@ -986,8 +986,6 @@ unittest
 	assert(read.failure is null, read.failure);
 	assert(read.history.resources.length == 1);
 	auto discovery = read.history.resources[0];
-	assert(discovery.resource.id == "child" && discovery.discoverySource == frame);
-	assert(GC.addrOf(discovery.discoverySource.ptr) !is frameBlock,
-		"Codex discovery source aliases the JSON-RPC frame");
+	assert(discovery.resource.id == "child" && discovery.discoverySource is frame);
 	assert(GC.addrOf(discovery.resource.id.ptr) !is frameBlock, "Codex descendant ID aliases the JSON-RPC frame");
 }

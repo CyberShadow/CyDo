@@ -264,7 +264,7 @@ unittest
 		assert(frameBlock !is null);
 		router.dispatch(codexWireRequest(frame)).ignoreResult();
 		assert(threadEvents.length == 1 && threadEvents[0].raw == frame);
-		assert(GC.addrOf(threadEvents[0].raw.ptr) !is frameBlock);
+		assert(GC.addrOf(threadEvents[0].raw.ptr) is frameBlock);
 		auto diagnostic = jsonParse!TaskDiagnosticEvent(threadEvents[0].translated);
 		assert(diagnostic.type == "cydo/task_diagnostic");
 		assert(diagnostic.severity.to!string == test[1]);
@@ -273,7 +273,7 @@ unittest
 		if (i >= 5)
 		{
 			assert(allEvents.length == 1 && allEvents[0].raw == frame);
-			assert(GC.addrOf(allEvents[0].raw.ptr) !is frameBlock);
+			assert(GC.addrOf(allEvents[0].raw.ptr) is frameBlock);
 			assert(jsonParse!TaskDiagnosticEvent(allEvents[0].translated).type == "cydo/task_diagnostic");
 		}
 		else
@@ -329,7 +329,7 @@ package class CodexServerRouter : ICodexServer
 	private string source()
 	{
 		assert(dispatchRequest.source !is null);
-		return dispatchRequest.source.idup;
+		return dispatchRequest.source;
 	}
 
 	private void routeToSession(string threadId, string turnId,
@@ -810,5 +810,5 @@ package TranslatedEvent makeDispatchFailureEvent(JsonRpcRequest request, JsonRpc
 		~ "): " ~ markdownLiteral(error.message);
 	if (!request.isNotification)
 		event.body ~= "\n\n" ~ requestOutcome;
-	return TranslatedEvent(toJson(event), request.source.idup);
+	return TranslatedEvent(toJson(event), request.source);
 }

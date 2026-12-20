@@ -14759,3 +14759,38 @@ unittest
 	drainNextTicks();
 	assert(ready == 1 && test.session.modelChangeReady);
 }
+
+@("Codex publishes the codec-owned notification source")
+unittest
+{
+	import core.memory : GC;
+	import std.array : array;
+	import std.range : repeat;
+
+	import cydo.agent.drivers.codex.process : observeCodexRequestSourceForTest;
+	import cydo.foundation.testing : drainNextTicks;
+
+	enum threadId = "ownership-thread";
+	auto fixture = new CodexChildRouteFixture(threadId);
+	fixture.connection.receiveNotification(
+		`{"method":"turn/started","params":{"threadId":"ownership-thread","turn":{"id":"a","rootTurnId":"a"}}}`);
+	fixture.connection.receiveNotification(
+		`{"method":"item/started","params":{"threadId":"ownership-thread","turnId":"a","item":{"type":"agentMessage","id":"reply","text":""}}}`);
+	drainNextTicks();
+	fixture.output[threadId] = null;
+
+	string dispatchedSource;
+	observeCodexRequestSourceForTest(fixture.server, (source) { dispatchedSource = source; });
+	auto frame = `{"method":"item/agentMessage/delta","params":{"threadId":"ownership-thread","turnId":"a","itemId":"reply","delta":"`
+		~ 'x'.repeat(1024 * 1024).array.idup ~ `"}}`;
+	auto frameBlock = GC.addrOf(frame.ptr);
+	assert(frameBlock !is null);
+	fixture.connection.receiveNotification(frame);
+	drainNextTicks();
+
+	auto events = fixture.output[threadId];
+	assert(events.length == 1 && translatedEventHead(events[0].translated).type == "item/delta");
+	assert(dispatchedSource == frame);
+	assert(events[0].raw is dispatchedSource, "Codex copied the codec-owned notification");
+	assert(GC.addrOf(events[0].raw.ptr) !is frameBlock, "codec reused the transport buffer");
+}
