@@ -28,6 +28,10 @@ Cases listed under "Must be handled" are real and in scope.
   backend speaks it, and it changes freely, without compatibility or changelog
   entries. The protocol fingerprint check rejects a mismatched frontend.
 - **Only CyDo writes its database.** A hand-edited database is out of scope.
+- **Typed prompts never imitate CyDo framing.** CyDo assumes the user never
+  manually types a message that looks like a CyDo-framed system message (e.g.
+  `[SYSTEM: Question from task 1 (qid=1)] …`). CyDo treats such text as the
+  system message it imitates, including task chips and question-event links.
 - **One user at a time.** At most one person is acting on a given task at a
   time. Concurrent conflicting actions from several tabs/clients on the same
   task (e.g. two tabs clicking Undo simultaneously) are out of scope.
