@@ -182,6 +182,7 @@ function headerGeometry(header: Locator) {
       ]
         .filter((box) => box.scrollWidth > box.clientWidth)
         .map((box) => box.className),
+      hovered: element.matches(":hover"),
       headerInsideCard: inside(rect, card.getBoundingClientRect()),
       patternWidth: visiblePattern && visiblePattern.width,
       patternFullyVisible: Boolean(
@@ -227,6 +228,16 @@ function headerGeometry(header: Locator) {
       tagsOverflow: segment && segment.scrollWidth > segment.clientWidth,
     };
   });
+}
+
+async function hoveredGeometry(header: Locator) {
+  let geometry!: Awaited<ReturnType<typeof headerGeometry>>;
+  await expect(async () => {
+    await header.locator(".tool-name").hover();
+    geometry = await headerGeometry(header);
+    expect(geometry.hovered).toBe(true);
+  }).toPass();
+  return geometry;
 }
 
 // Claude and Copilot use the same search flags and different path argument shapes.
@@ -295,7 +306,7 @@ test(
       expect(geometry.copy.visible).toBe(true);
       expect(geometry.copy.hit).toBe(true);
       await page.evaluate(() => navigator.clipboard.writeText(""));
-      await page.mouse.click(geometry.copy.x, geometry.copy.y);
+      await header.locator(".tool-path-wrap .btn-copy").click();
       await expect
         .poll(() => page.evaluate(() => navigator.clipboard.readText()))
         .toBe(fullPath);
@@ -322,8 +333,7 @@ test(
             "aria-expanded",
             String(expanded),
           );
-          await toolName.hover();
-          const geometry = await headerGeometry(header);
+          const geometry = await hoveredGeometry(header);
           if (pattern === "PATHCOPY")
             await clickCopy(header, geometry, expanded);
           expect(geometry.overflows).toEqual([]);
@@ -385,8 +395,7 @@ test(
     for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 844 });
       await expect(read).toHaveAttribute("aria-expanded", "false");
-      await read.locator(".tool-name").hover();
-      const geometry = await headerGeometry(read);
+      const geometry = await hoveredGeometry(read);
       expect(geometry.overflows).toEqual([]);
       expect(geometry.headerInsideCard).toBe(true);
       await clickCopy(read, geometry, false);
@@ -475,26 +484,31 @@ test(
       page,
       `call permissiontool ${name} ${JSON.stringify(input)}`,
     );
+    await expect(assistantText(page, "Done.").last()).toBeVisible();
     const header = page.locator(".message-list .tool-header").filter({
       has: page.locator(".tool-name").getByText(name, { exact: true }),
     });
     const toolName = header.locator(".tool-name");
+    const viewFile = header.getByTitle("View file", { exact: true });
     for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 844 });
       for (const expanded of [false, true]) {
         if ((await header.getAttribute("aria-expanded")) !== String(expanded))
           await toolName.click();
-        await toolName.hover();
-        await expect(
-          header.getByTitle("View file", { exact: true }),
-        ).toBeVisible();
-        const { copy } = await headerGeometry(header);
+        await expect(header).toHaveAttribute("aria-expanded", String(expanded));
+        let geometry!: Awaited<ReturnType<typeof headerGeometry>>;
+        await expect(async () => {
+          await toolName.hover();
+          geometry = await headerGeometry(header);
+          expect(geometry.hovered).toBe(true);
+          expect(await viewFile.isVisible()).toBe(true);
+        }).toPass();
         expect(
-          copy.hit,
+          geometry.copy.hit,
           `Copy hit target at ${width}px, expanded=${expanded}`,
         ).toBe(true);
         await page.evaluate(() => navigator.clipboard.writeText(""));
-        await page.mouse.click(copy.x, copy.y);
+        await header.locator(".tool-path-wrap .btn-copy").click();
         await expect
           .poll(() => page.evaluate(() => navigator.clipboard.readText()))
           .toBe(fullPath);
