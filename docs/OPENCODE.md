@@ -90,6 +90,9 @@ rediscovered child during opening, the open fails with “OpenCode session chang
 CyDo uses the TypeScript server through `opencode serve`.
 `opencode-native` is a Rust client for that server.
 
+The live owner worker subscribes to `mcp.status.changed` over SSE. CyDo
+refreshes its MCP server list when the owner location reports a change.
+
 ## Native subagents
 
 To allow new children, set `allow_native_subagents` on a task type with

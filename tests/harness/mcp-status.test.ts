@@ -72,6 +72,31 @@ function configure(agentType: AgentType, servers: Record<string, Registration>) 
     );
     return;
   }
+  if (agentType === "opencode") {
+    const profilePath = join(
+      process.env.XDG_CONFIG_HOME!,
+      "opencode",
+      "opencode.json",
+    );
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    const mcp = Object.fromEntries(
+      Object.entries(servers).map(([name, registration]) => {
+        assert.ok("command" in registration);
+        return [
+          name,
+          {
+            type: "local",
+            command: [registration.command, ...registration.args],
+            codemode: false,
+            protocol: "legacy",
+          },
+        ];
+      }),
+    );
+    profile.mcp = { ...profile.mcp, ...mcp };
+    writeFileSync(profilePath, JSON.stringify(profile));
+    return;
+  }
   assert.equal(agentType, "claude");
   writeFileSync(
     join(repo, ".mcp.json"),
@@ -156,11 +181,11 @@ async function start(
   return tid;
 }
 
-// Claude refreshes on session init. Codex and Copilot have native MCP notifications.
+// Claude refreshes on session init. Codex, Copilot, and OpenCode send native MCP notifications.
 harnessTest(
   "publishes live MCP status without a request",
   {
-    only: ["claude", "codex", "copilot"],
+    only: ["claude", "codex", "copilot", "opencode"],
     because: "These drivers publish live status on native startup signals",
   },
   async ({ client, agentType }) => {
@@ -170,6 +195,7 @@ harnessTest(
       [failing]: stdio(failing, "fail").registration,
     });
     const tid = await start(client, agentType);
+    const reservedName = agentType === "opencode" ? "mcp__cydo_" : "cydo";
     await client.waitFor("live MCP startup inventory", () => {
       const current = client.tasks.get(tid)?.mcpStatus;
       return (
@@ -183,7 +209,7 @@ harnessTest(
         ) &&
         current.servers.some(
           (server) =>
-            server.name === "cydo" &&
+            server.name === reservedName &&
             server.state === "connected" &&
             server.reserved,
         )
@@ -480,13 +506,12 @@ harnessTest(
   },
 );
 
-// Codex exposes live status without native per-thread MCP mutations.
+// Codex and OpenCode publish status with read-only MCP capabilities.
 harnessTest(
   "refuses unsupported MCP actions with correlated errors",
   {
-    only: ["codex"],
-    because:
-      "Codex supports MCP status on a live thread but has no per-thread mutations",
+    only: ["codex", "opencode"],
+    because: "Codex and OpenCode expose MCP status with read-only capabilities",
   },
   async ({ client, agentType }) => {
     installFixture();
@@ -584,5 +609,28 @@ harnessTest(
       "Connected",
     );
     await expect(panel.locator("pre")).toHaveCount(0);
+  },
+);
+
+// OpenCode one-shot title workers share the native event transport.
+harnessTest(
+  "generates a title with a configured OpenCode MCP server",
+  {
+    only: ["opencode"],
+    because:
+      "Checks that OpenCode one-shot workers tolerate native MCP startup",
+  },
+  async ({ client }) => {
+    installFixture();
+    configure("opencode", { [healthy]: stdio(healthy, "ok").registration });
+    const title = "OpenCode MCP title";
+    const tid = await client.createTask("opencode", `reply with "${title}"`);
+    await expect(assistantText(taskView(client, tid), title)).toBeVisible();
+    await client.waitForTurnIdle(tid);
+    await snapshot(client, tid, healthy, "connected");
+    await client.waitFor(
+      "the one-shot title is displayed",
+      () => client.tasks.get(tid)?.title === title,
+    );
   },
 );

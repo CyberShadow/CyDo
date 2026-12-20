@@ -154,7 +154,7 @@ unittest
 		Driver(new ClaudeCodeAgent, [Kind.claude_subagent, Kind.claude_pre_undo], true, true),
 		Driver(new CodexAgent, [Kind.codex_thread], true),
 		Driver(new CopilotAgent, [Kind.copilot_subagent], true, true),
-		Driver(new OpencodeAgent, [Kind.opencode_session]),
+		Driver(new OpencodeAgent, [Kind.opencode_session], true),
 		Driver(new AgyAgent, [Kind.agy_subagent]),
 		Driver(new PiAgent),
 	])

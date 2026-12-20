@@ -62,7 +62,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 				interrupt: state.routeAttached && state.resourceRunning, manage: true);
 		assert(kind == TaskResourceKind.whole_session);
 		return TaskCapabilities(send: true, interrupt: true, stop: true, resume: true, draft: true,
-			configure: true, respond: true, manage: true, ask_target: true);
+			configure: true, respond: true, manage: true, ask_target: true, mcp_status: state.ownerAlive);
 	}
 
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,

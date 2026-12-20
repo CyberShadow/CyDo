@@ -29,6 +29,8 @@ import std.typecons : Nullable;
 import std.uuid : randomUUID;
 
 package enum opencodeTestedVersion = "2.5.1";
+private enum cydoMcpName = "mcp__cydo_";
+private enum mcpStatusChangedEvent = "mcp.status.changed";
 
 private struct LocalMcp
 {
@@ -58,7 +60,7 @@ private OpenCodeConfig sessionConfig(int tid, const ref SessionConfig config, st
 	OpenCodeConfig generated;
 	generated.instructions = [instructions];
 	// tool/mcp.ts and tool/runtime.ts join the server and tool names with "_".
-	generated.mcp = ["mcp__cydo_": LocalMcp(command: [cydoBinaryPath, "mcp-server"], environment: [
+	generated.mcp = [cydoMcpName: LocalMcp(command: [cydoBinaryPath, "mcp-server"], environment: [
 		"CYDO_TID": tid.to!string,
 		"CYDO_SOCKET": config.mcpSocketPath,
 		"CYDO_TOOL_PLACEHOLDERS": toJson(config.toolPlaceholders),
@@ -349,7 +351,8 @@ private class NativeServer
 			});
 	}
 
-	void start(ProcessLaunch launch, OpenCodeConfig config, bool subscribe = true)
+	// A null event list opens only the HTTP client.
+	void start(ProcessLaunch launch, OpenCodeConfig config, const(string)[] eventTypes = subscribedEventTypes)
 	{
 		auto password = serverPassword();
 		EnvironmentEntry[] overrides = [
@@ -362,8 +365,8 @@ private class NativeServer
 			try
 			{
 				client = new OpencodeHttpClient(url, password);
-				if (subscribe)
-					events.connect(url, password);
+				if (eventTypes !is null)
+					events.connect(url, password, eventTypes);
 				else
 					events.onConnected(null);
 			}
@@ -449,7 +452,7 @@ package Promise!DriverHistory readPassiveOpencodeHistory(DriverHistoryLaunch his
 		}).ignoreResult();
 	};
 	try
-		worker.start(launch, OpenCodeConfig.init, false);
+		worker.start(launch, OpenCodeConfig.init, null);
 	catch (Exception e)
 		result.reject(e);
 	return result;
@@ -747,7 +750,44 @@ package mixin template OpencodeRouteIo()
 	@JSONRequired Usage data;
 }
 
-final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession
+private McpStatusReply parseMcpStatus(string raw)
+{
+	@JSONPartial static struct Status
+	{
+		@JSONRequired string status;
+		@JSONOptional string error;
+	}
+	@JSONPartial static struct Row
+	{
+		@JSONRequired string name;
+		@JSONRequired Status status;
+	}
+	@JSONPartial static struct Response
+	{
+		@JSONRequired Row[] data;
+	}
+	McpStatusReply reply;
+	reply.source = JSONFragment(raw);
+	foreach (row; jsonParse!Response(raw).data)
+	{
+		McpServerState state;
+		with (McpServerState)
+			switch (row.status.status)
+			{
+				case "connected": state = connected; break;
+				case "pending": state = pending; break;
+				case "failed": state = failed; break;
+				case "needs_auth": state = needs_auth; break;
+				case "disabled": state = disabled; break;
+				default: state = unknown; break;
+			}
+		reply.servers ~= McpServerStatus(name: row.name, state: state, native_status: row.status.status,
+			error: row.status.error, reserved: row.name == cydoMcpName);
+	}
+	return reply;
+}
+
+final class OpencodeSession : McpStatusSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession
 {
 	mixin OpencodeRouteIo;
 	private @property OpencodeHttpClient client() { return server_.client; }
@@ -767,6 +807,8 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 	private InputStateObserver state_;
 	private ReadinessQueue readiness_;
 	private string id_, createdId_, instructions_, failure_, version_;
+	private string directory_;
+	private void delegate() mcpStatusChanged_;
 	private TranslatedEvent[] openingHistory_;
 	private ModelRef model_;
 	private void delegate() workerSpawned_, abandoned_, reaped_, heldReaped_;
@@ -802,6 +844,7 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 		Promise!string delegate(ProcessLaunch) versionFor)
 	{
 		this();
+		directory_ = launch.workDir;
 		server_.onFailure = &fail;
 		server_.onExit = &processExited;
 		server_.lease.onStderr = (line) { if (stderr_) stderr_(line); };
@@ -818,7 +861,7 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 				auto instructions = buildPath(overlay, randomUUID().toString() ~ ".txt");
 				writeInstructions(instructions, config.appendSystemPrompt);
 				instructions_ = instructions;
-				server_.start(launch, sessionConfig(tid, config, instructions_));
+				server_.start(launch, sessionConfig(tid, config, instructions_), subscribedEventTypes ~ mcpStatusChangedEvent);
 				process.onReaped = { if (reaped_) reaped_(); };
 				process.onHeldReaped = { if (heldReaped_) heldReaped_(); };
 				process.onStateChanged = &announceState;
@@ -1022,12 +1065,40 @@ final class OpencodeSession : AgentSession, DeferredProcessSession, PermissionPr
 		output_.publish(TranslatedEvent(toJson(event), raw));
 	}
 
+	@property string reservedMcpServerName() { return cydoMcpName; }
+	@property string mcpTogglePersistence() { return null; }
+	@property void onMcpStatusChanged(void delegate() callback) { mcpStatusChanged_ = callback; }
+
+	Promise!McpStatusReply mcpStatus()
+	{
+		import std.uri : encodeComponent;
+
+		auto result = new Promise!McpStatusReply;
+		readiness_.wait({
+			client.request("GET", "/api/mcp?location[directory]=" ~ encodeComponent(directory_))
+				.then((HttpJsonResponse response) => parseMcpStatus(response.responseBody))
+				.then((McpStatusReply reply) { result.fulfill(reply); },
+					(Exception error) { result.reject(error); }).ignoreResult();
+		}, (Exception error) { result.reject(error); });
+		return result;
+	}
+
+	Promise!void mcpReconnect(string name) { assert(false); }
+	Promise!void mcpToggle(string name, bool enabled) { assert(false); }
+
 	private void receiveEvent(string raw)
 	{
 		EventScopeEnvelope event;
 		try
 		{
 			event = decodeEventScope(raw);
+			if (event.type == mcpStatusChangedEvent)
+			{
+				@JSONPartial static struct Scope { @JSONRequired LocationRef location; }
+				if (jsonParse!Scope(raw).location.directory == directory_ && mcpStatusChanged_)
+					mcpStatusChanged_();
+				return;
+			}
 			if (!fold_ && event.type != "session.created")
 			{
 				openingFrames_ ~= raw;
@@ -1686,6 +1757,108 @@ unittest
 	assert(sessionConfig(42, config, "/tmp/instructions").permissions == generated.permissions[0 .. $ - 1]);
 }
 
+@("OpenCode maps MCP status rows and preserves the native reply")
+unittest
+{
+	// GET /api/mcp captured from the pinned OpenCode 2.5.1 binary.
+	enum raw = `{"location":{"directory":"/tmp/cydo-task-68964/tmp5d79ee9q"},"data":[{"name":"broken","status":{"status":"failed","error":"NotFound: ChildProcess.spawn (/no-such-executable )"}},{"name":"off","status":{"status":"disabled"}}]}`;
+	auto reply = parseMcpStatus(raw);
+	assert(reply.source.json == raw);
+	assert(reply.servers == [
+		McpServerStatus("broken", McpServerState.failed, "failed",
+			"NotFound: ChildProcess.spawn (/no-such-executable )"),
+		McpServerStatus("off", McpServerState.disabled, "disabled"),
+	]);
+
+	enum extra = `{"location":{"directory":"/work"},"data":[`
+		~ `{"name":"mcp__cydo_","status":{"status":"connected"}},`
+		~ `{"name":"starting","status":{"status":"pending"}},`
+		~ `{"name":"remote","status":{"status":"needs_auth","error":"Authorization required"}},`
+		~ `{"name":"future","status":{"status":"unrecognized"}}]}`;
+	assert(parseMcpStatus(extra).servers == [
+		McpServerStatus("mcp__cydo_", McpServerState.connected, "connected", reserved: true),
+		McpServerStatus("starting", McpServerState.pending, "pending"),
+		McpServerStatus("remote", McpServerState.needs_auth, "needs_auth", "Authorization required"),
+		McpServerStatus("future", McpServerState.unknown, "unrecognized"),
+	]);
+}
+
+@("OpenCode queues MCP status until ready and rejects it if startup fails")
+unittest
+{
+	auto session = new OpencodeSession;
+	session.directory_ = "/work with spaces";
+	enum raw = `{"location":{"directory":"/work with spaces"},"data":[]}`;
+	int requests;
+	auto fixture = LoopbackFixture.start((request, conn) {
+		assert(request.method == "GET");
+		assert(request.resource == "/api/mcp?location[directory]=%2Fwork%20with%20spaces");
+		assert(request.headers["Authorization"] == basicAuthHeader("test"));
+		++requests;
+		auto response = new HttpResponse;
+		jsonResponse(response, raw);
+		conn.sendResponse(response);
+	});
+	scope (exit) fixture.stop();
+	auto guard = HangGuard("OpenCode MCP status waits for readiness", { session.server_.close(); fixture.stop(); });
+	bool completed;
+	session.mcpStatus().then((McpStatusReply reply) {
+		assert(reply.source.json == raw && requests == 1);
+		completed = true;
+		guard.cancel();
+		session.server_.close();
+		fixture.stop();
+	}).ignoreResult();
+	drainNextTicks();
+	assert(requests == 0 && !completed);
+	session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+	session.readiness_.open();
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(completed);
+
+	auto failed = new OpencodeSession;
+	bool rejected;
+	failed.mcpStatus().then((McpStatusReply) { assert(false); }, (Exception error) {
+		assert(error.msg == "OpenCode worker failed to start");
+		rejected = true;
+	}).ignoreResult();
+	failed.fail("OpenCode worker failed to start");
+	drainNextTicks();
+	assert(rejected);
+}
+
+@("OpenCode MCP status events invalidate only the owner at the event location")
+unittest
+{
+	// Location-scoped SSE event captured from the pinned OpenCode 2.5.1 binary.
+	enum raw = `{"id":"evt_28f7e70a7001mnHXS2VsnRehKw","created":1797703757992,"type":"mcp.status.changed","location":{"directory":"/tmp/cydo-task-68964/tmp5d79ee9q"},"data":{"server":"broken"}}`;
+	auto owner = new OpencodeSession;
+	owner.directory_ = "/tmp/cydo-task-68964/tmp5d79ee9q";
+	owner.id_ = "root";
+	owner.fold_ = new OpencodeSessionFold("root");
+	owner.children_["child"] = OpencodeChild("root", "Child", windowStart: Nullable!string("evt_child"));
+	auto child = owner.attachResource(ResourceDiscovery(TaskResource(TaskResourceKind.opencode_session, "child")));
+	assert(child !is null);
+	assert(cast(McpStatusSession) child is null);
+
+	auto other = new OpencodeSession;
+	other.directory_ = "/other";
+	int ownerChanges, otherChanges;
+	TranslatedEvent[] rows;
+	owner.onOutput = (row) { rows ~= row; };
+	child.onOutput = (row) { rows ~= row; };
+	other.onOutput = (row) { rows ~= row; };
+	owner.onMcpStatusChanged = { ++ownerChanges; };
+	other.onMcpStatusChanged = { ++otherChanges; };
+
+	owner.receiveEvent(raw);
+	other.receiveEvent(raw);
+
+	assert(ownerChanges == 1 && otherChanges == 0);
+	assert(rows.length == 0);
+}
+
 @("OpenCode parses prefixed semver output")
 unittest
 {
@@ -2027,7 +2200,7 @@ SH");
 				worker.close();
 			}, (error) { worker.onFailure(error.msg); }).ignoreResult();
 		};
-		worker.start(launch, config, false);
+		worker.start(launch, config, null);
 		socketManager.loop();
 		guard.assertNotFired();
 		assert(failure is null, failure);
