@@ -13,12 +13,14 @@ struct BatchHandle
 	ulong batchId;
 }
 
+enum SlotState { running, claimed, recorded }
+
 struct BatchState
 {
 	int parentTid;
 	int[] childTids;
 	McpResult[] results;
-	bool[] done;
+	SlotState[] state;
 	size_t completed;
 	bool complete() const { return completed == childTids.length; }
 }
@@ -74,7 +76,7 @@ public:
 		batch.parentTid = parentTid;
 		batch.childTids = childTids.dup;
 		batch.results = new McpResult[childTids.length];
-		batch.done = new bool[childTids.length];
+		batch.state = new SlotState[childTids.length];
 		batches_[batchId] = batch;
 		foreach (childTid; childTids)
 			ownerByChild_[childTid] = batchId;
@@ -108,19 +110,51 @@ public:
 
 	bool findOwnerOfChild(int childTid, out BatchHandle handle, out size_t slot) const
 	{
+		return findChildInState(childTid, SlotState.running, handle, slot);
+	}
+
+	bool findClaimedChild(int childTid, out BatchHandle handle, out size_t slot) const
+	{
+		return findChildInState(childTid, SlotState.claimed, handle, slot);
+	}
+
+	private bool findChildInState(int childTid, SlotState state, out BatchHandle handle, out size_t slot) const
+	{
+		BatchHandle owner;
+		size_t index;
+		auto batch = findChildSlot(childTid, owner, index);
+		if (batch is null || batch.state[index] != state)
+			return false;
+		handle = owner;
+		slot = index;
+		return true;
+	}
+
+	private const(BatchState)* findChildSlot(int childTid, out BatchHandle handle, out size_t slot) const
+	{
 		auto id = childTid in ownerByChild_;
-		if (id is null) return false;
+		if (id is null)
+			return null;
 		auto batch = *id in batches_;
 		assert(batch !is null);
 		foreach (i, tid; batch.childTids)
 			if (tid == childTid)
 			{
-				if (batch.done[i]) return false;
 				handle = BatchHandle(batch.parentTid, *id);
 				slot = i;
-				return true;
+				return batch;
 			}
 		assert(0, "batch owner has no child slot");
+	}
+
+	void claimChild(BatchHandle handle, size_t slot, int childTid)
+	{
+		auto batch = handle.batchId in batches_;
+		assert(batch !is null && batch.parentTid == handle.parentTid);
+		assert(slot < batch.childTids.length && batch.childTids[slot] == childTid);
+		assert(batch.state[slot] == SlotState.running);
+		batch.state[slot] = SlotState.claimed;
+		onChanged_(handle.parentTid);
 	}
 
 	bool recordChildDone(BatchHandle handle, size_t slot, int childTid,
@@ -129,9 +163,9 @@ public:
 		auto batch = handle.batchId in batches_;
 		assert(batch !is null && batch.parentTid == handle.parentTid);
 		assert(slot < batch.childTids.length && batch.childTids[slot] == childTid);
-		assert(!batch.done[slot]);
+		assert(batch.state[slot] != SlotState.recorded);
 		batch.results[slot] = result;
-		batch.done[slot] = true;
+		batch.state[slot] = SlotState.recorded;
 		batch.completed++;
 		onChanged_(handle.parentTid);
 		return batch.complete;
@@ -142,13 +176,13 @@ public:
 		size_t slot;
 		if (!findOwnerOfChild(childTid, handle, slot))
 		{
-			assert(!hasChild(childTid), "Deleted batch child cannot have recorded a result");
+			assert(!isFinished(childTid), "Deleted batch child cannot have finished");
 			return false;
 		}
 		auto batch = &batches_[handle.batchId];
 		batch.childTids = batch.childTids[0 .. slot] ~ batch.childTids[slot + 1 .. $];
 		batch.results = batch.results[0 .. slot] ~ batch.results[slot + 1 .. $];
-		batch.done = batch.done[0 .. slot] ~ batch.done[slot + 1 .. $];
+		batch.state = batch.state[0 .. slot] ~ batch.state[slot + 1 .. $];
 		ownerByChild_.remove(childTid);
 		onChanged_(handle.parentTid);
 		return batch.complete;
@@ -165,15 +199,12 @@ public:
 		return id is null ? 0 : batches_[*id].parentTid;
 	}
 
-	bool isRecorded(int childTid) const
+	bool isFinished(int childTid) const
 	{
-		auto id = childTid in ownerByChild_;
-		if (id is null) return false;
-		auto batch = *id in batches_;
-		assert(batch !is null);
-		foreach (i, tid; batch.childTids)
-			if (tid == childTid) return batch.done[i];
-		assert(0, "batch owner has no child slot");
+		BatchHandle handle;
+		size_t slot;
+		auto batch = findChildSlot(childTid, handle, slot);
+		return batch !is null && batch.state[slot] != SlotState.running;
 	}
 
 	int[] children(BatchHandle handle) const
@@ -237,12 +268,12 @@ unittest
 	assert(registry.findOwnerOfChild(2, owner, slot) && slot == 0);
 	assert(!registry.recordChildDone(handle, 1, 3, McpResult("third", false)));
 	assert(!registry.findOwnerOfChild(3, owner, slot));
-	assert(registry.isRecorded(3) && !registry.isRecorded(2));
+	assert(registry.isFinished(3) && !registry.isFinished(2));
 	assert(registry.recordChildDone(handle, 0, 2, McpResult("second", false)));
 	assert(registry.envelope(handle)[0].text == "second");
 	assert(registry.envelope(handle)[1].text == "third");
 	registry.remove(handle);
-	assert(!registry.isRecorded(3));
+	assert(!registry.isFinished(3));
 	assert(!registry.hasBatches(1));
 }
 
@@ -275,4 +306,50 @@ unittest
 	auto older = registry.rebuild(1, 3, [3, 4]);
 	assert(registry.handlesOf(1) == [older, newer]);
 	assert(registry.handlesOf(99).length == 0);
+}
+
+
+@("A claimed child is finished for its parent before its result is recorded")
+unittest
+{
+	auto registry = BatchRegistry((int) {});
+	auto handle = registry.rebuild(1, 2, [2]);
+	registry.claimChild(handle, 0, 2);
+
+	BatchHandle owner;
+	size_t slot;
+	assert(!registry.findOwnerOfChild(2, owner, slot));
+	assert(registry.isFinished(2) && !registry.complete(handle));
+	assert(registry.parentOfChild(2) == 1);
+	assert(registry.recordChildDone(handle, 0, 2, McpResult("second", false)));
+	assert(registry.envelope(handle)[0].text == "second");
+}
+
+@("A claimed child can be looked up after a pending sibling shifts its slot")
+unittest
+{
+	auto registry = BatchRegistry((int) {});
+	auto handle = registry.rebuild(1, 2, [2, 3]);
+	registry.claimChild(handle, 1, 3);
+
+	BatchHandle owner;
+	size_t slot;
+	assert(!registry.dropPendingChild(2, owner));
+	assert(registry.findClaimedChild(3, owner, slot));
+	assert(owner == handle && slot == 0);
+	assert(registry.recordChildDone(owner, slot, 3, McpResult("third", false)));
+	assert(registry.envelope(handle)[0].text == "third");
+}
+
+@("Removing a batch also removes its claims")
+unittest
+{
+	auto registry = BatchRegistry((int) {});
+	auto handle = registry.rebuild(1, 2, [2]);
+	registry.claimChild(handle, 0, 2);
+	registry.remove(handle);
+
+	BatchHandle owner;
+	size_t slot;
+	assert(!registry.findClaimedChild(2, owner, slot));
 }

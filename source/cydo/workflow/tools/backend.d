@@ -2503,7 +2503,7 @@ public:
 		BatchHandle handle;
 		size_t slot;
 		if (!batchRegistry_.findOwnerOfChild(tid, handle, slot))
-			return batchRegistry_.isRecorded(tid);
+			return batchRegistry_.isFinished(tid);
 		if (recordSlot(handle, slot, tid))
 			deliverCompletedBatch(handle);
 		return true;
@@ -2514,6 +2514,7 @@ public:
 	{
 		auto result = recordedResult(childResult(tid));
 		host_.persistTaskDepResult(handle.batchId, tid, result.text);
+		batchRegistry_.claimChild(handle, slot, tid);
 		return batchRegistry_.recordChildDone(handle, slot, tid, result);
 	}
 
@@ -2968,7 +2969,7 @@ private:
 				continue;
 			auto batch = WaitingBatch(handle.batchId);
 			foreach (child; batchRegistry_.children(handle))
-				if (batchRegistry_.isRecorded(child))
+				if (batchRegistry_.isFinished(child))
 					++batch.finished;
 				else
 					batch.running ~= child;
@@ -8276,7 +8277,7 @@ unittest
 			import std.exception : collectException;
 			auto expected = failure == Failure.commit ? commitFailure : persistFailure;
 			assert(collectException(drainNextTicks()) is expected);
-			assert(results.length == 0 && b.hasBatchChild(4) && !b.batchRegistry_.isRecorded(4));
+			assert(results.length == 0 && b.hasBatchChild(4) && !b.batchRegistry_.isFinished(4));
 			assert(f.tasks[4].status == TaskStatus.active);
 			continue;
 		}
