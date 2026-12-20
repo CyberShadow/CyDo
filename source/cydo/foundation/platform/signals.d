@@ -1,5 +1,65 @@
 module cydo.foundation.platform.signals;
 
+/// Shared by shutdown sources that dispatch on the event-loop thread.
+final class ShutdownController
+{
+	private void delegate() onShutdown, onForceKill;
+	private enum State { running, graceful, forced }
+	private State state;
+
+	this(void delegate() onShutdown, void delegate() onForceKill)
+	{
+		this.onShutdown = onShutdown;
+		this.onForceKill = onForceKill;
+	}
+
+	bool inProgress() const
+	{
+		return state != State.running;
+	}
+
+	void requestGraceful()
+	{
+		if (inProgress)
+			return;
+		state = State.graceful;
+		onShutdown();
+	}
+
+	void requestForce()
+	{
+		requestGraceful();
+		if (state == State.forced)
+			return;
+		state = State.forced;
+		onForceKill();
+	}
+}
+
+@("Shutdown requests start gracefully and escalate at most once")
+unittest
+{
+	foreach (forceFirst; [false, true])
+	{
+		string[] events;
+		auto shutdown = new ShutdownController({ events ~= "shutdown"; }, { events ~= "force"; });
+		assert(!shutdown.inProgress);
+		if (forceFirst)
+			shutdown.requestForce();
+		else
+		{
+			shutdown.requestGraceful();
+			shutdown.requestGraceful();
+			assert(events == ["shutdown"]);
+			shutdown.requestForce();
+		}
+		assert(shutdown.inProgress);
+		shutdown.requestForce();
+		shutdown.requestGraceful();
+		assert(events == ["shutdown", "force"]);
+	}
+}
+
 version (linux)
 {
 	import core.atomic : atomicOp;
@@ -101,8 +161,7 @@ version (linux)
 	// ae's signal handlers acquire the GC lock, which can deadlock during GC.
 	private extern(C) int pipe2(int* pipefd, int flags) nothrow @nogc @system;
 
-	private void delegate(Data) shutdownPipeReader(void delegate() onShutdown,
-		void delegate() onForceKill)
+	private void delegate(Data) shutdownPipeReader(ShutdownController shutdown)
 	{
 		uint deliveries;
 		return (Data data) {
@@ -111,13 +170,12 @@ version (linux)
 				switch (deliveries)
 				{
 					case 0:
-						// Future shutdown triggers can invoke the same event-loop callback.
 						++deliveries;
-						onShutdown();
+						shutdown.requestGraceful();
 						break;
 					case 1:
 						++deliveries;
-						onForceKill();
+						shutdown.requestForce();
 						break;
 					default:
 						return;
@@ -127,7 +185,7 @@ version (linux)
 	}
 
 	/// Dispatch graceful and forced shutdown requests on the event-loop thread.
-	void onShutdownRequested(void delegate() onShutdown, void delegate() onForceKill)
+	void onShutdownRequested(ShutdownController shutdown)
 	{
 		import core.sys.posix.fcntl : O_CLOEXEC, O_NONBLOCK;
 		import ae.net.asockets : FileConnection;
@@ -140,7 +198,7 @@ version (linux)
 		// Daemon read connection — does not keep the event loop alive by itself.
 		auto readConn = new FileConnection(fds[0]);
 		readConn.daemonRead = true;
-		readConn.handleReadData = shutdownPipeReader(onShutdown, onForceKill);
+		readConn.handleReadData = shutdownPipeReader(shutdown);
 		readConn.handleDisconnect = (string reason, DisconnectType) {
 			import std.logger : infof;
 			infof("shutdown pipe read end disconnected: %s", reason);
@@ -170,16 +228,39 @@ version (linux)
 		import std.string : representation;
 
 		string[] events;
-		auto read = shutdownPipeReader(
+		auto shutdown = new ShutdownController(
 			{ events ~= "shutdown"; },
 			{ events ~= "force kill"; },
 		);
+		auto read = shutdownPipeReader(shutdown);
 		read(Data("".representation));
 		assert(events.length == 0);
 		read(Data("\x01".representation));
 		assert(events == ["shutdown"]);
 		read(Data("\x01\x01".representation));
 		assert(events == ["shutdown", "force kill"]);
+	}
+
+	@("Control requests and signal deliveries share shutdown state")
+	unittest
+	{
+		import std.string : representation;
+
+		foreach (controlFirst; [false, true])
+		{
+			string[] events;
+			auto shutdown = new ShutdownController({ events ~= "shutdown"; }, { events ~= "force"; });
+			auto read = shutdownPipeReader(shutdown);
+			if (controlFirst)
+				shutdown.requestGraceful();
+			read(Data("\x01".representation));
+			shutdown.requestGraceful();
+			assert(events == ["shutdown"]);
+			if (!controlFirst)
+				shutdown.requestForce();
+			read(Data("\x01".representation));
+			assert(events == ["shutdown", "force"]);
+		}
 	}
 
 	@("A third shutdown signal takes its default disposition before the pipe is read")
@@ -386,5 +467,5 @@ version (linux)
 else version (Windows)
 {
 	void initializeProcessSignals();
-	void onShutdownRequested(void delegate() onShutdown, void delegate() onForceKill);
+	void onShutdownRequested(ShutdownController shutdown);
 }

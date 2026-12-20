@@ -183,6 +183,17 @@ agent again. For a systemd user unit, use a drop-in with an empty
 `ExecStart=` followed by the unit's CyDo executable and
 `server --no-resume-tasks` on a new `ExecStart=` line.
 
+Run `cydo stop` to ask the backend to shut down gracefully over its private
+control endpoint. The command uses the same runtime directory as `cydo open`.
+It prints a waiting message and waits without a timeout for the backend to
+close the endpoint. If agents stall, run `cydo stop --force` from another
+shell to force-kill the remaining agents. Ctrl-C interrupts the waiting client.
+
+The command exits with status 0 once the endpoint closes. It exits with
+status 2 and reports that no backend is running if it finds no listener.
+Other errors, such as access denied or rejection by the backend, exit with
+status 1.
+
 The shipped unit lets CyDo coordinate shutdown. On stop, systemd sends
 SIGTERM to the CyDo backend, which asks its agents to exit and waits for
 them. If an agent stalls during shutdown, run

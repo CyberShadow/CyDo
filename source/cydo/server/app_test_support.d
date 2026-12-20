@@ -210,7 +210,9 @@ version (unittest) package(cydo.server) void withShutdownTestApp(void delegate(A
 		auto auth = new AuthGate(false, null, Nullable!PasswordCredential.init);
 		app.transport = new TransportAdapter("", WebSocketCallbacks.init, null, null, McpCallbacks.init, auth);
 		app.transport.setMcpServerForTest(new ShutdownTestMcpServer);
-		app.controlServer = new ControlServer(auth, null, 0, false, buildPath(root, "control"));
+		import cydo.foundation.platform.signals : ShutdownController;
+		app.controlServer = new ControlServer(auth, null, 0, false, buildPath(root, "control"),
+			new ShutdownController(&app.shutdown, &app.forceKillAgents));
 		test(app);
 	});
 }

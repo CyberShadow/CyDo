@@ -54,7 +54,7 @@ import cydo.workflow.sessions.disk_usage : measureDiskUsageAsync;
 import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost;
 import cydo.web.client_hub : ClientHub;
 import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
-import cydo.web.control : ControlServer;
+import cydo.web.control : ControlServer, ShutdownController;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
 import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, NativeSessionKey,
 	NativeSessionCandidates, NativeSessionOwners,
@@ -450,7 +450,7 @@ class App
 			}, () => MonoTime.currTime, () => Clock.currTime.toUnixTime);
 	}
 
-	void start(Durability durability, bool noResumeTasks)
+	void start(Durability durability, bool noResumeTasks, ShutdownController shutdown)
 	{
 		import std.process : environment;
 
@@ -1117,11 +1117,11 @@ class App
 		auto boundPort = transport.listen(listenSocket, listenAddress,
 			listenSocket !is null ? 0 : serverEnv.listenPortOrDefault);
 		controlServer = new ControlServer(auth, listenSocket !is null ? null : listenAddress, boundPort,
-			transport.tls, controlDirectory(runtimeBase));
+			transport.tls, controlDirectory(runtimeBase), shutdown);
 	}
 
 	/// Graceful shutdown: stop all agent sessions and close servers.
-	/// Called from the self-pipe shutdown handler (runs in the event loop thread).
+	/// Called on the event-loop thread.
 	void shutdown()
 	{
 		infof("shutdown() called, cleaning up resources");

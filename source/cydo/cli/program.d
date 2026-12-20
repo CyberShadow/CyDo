@@ -33,7 +33,7 @@ import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 import cydo.cli.open_matching : findOpenProjectName, pathIsUnderRoot;
 import cydo.cli.initialize : initializeUserConfiguration;
 import cydo.cli.tasktype_config : loadCliTaskTypes;
-import cydo.foundation.platform.signals : initializeProcessSignals, onShutdownRequested;
+import cydo.foundation.platform.signals : initializeProcessSignals, onShutdownRequested, ShutdownController;
 import cydo.foundation.process : raiseOpenFileLimit;
 import cydo.runtime.config.paths : resolveConfigDir;
 import cydo.runtime.config.yaml : yamlConfigDiagnostic;
@@ -313,11 +313,27 @@ static:
 		initLogger();
 		raiseOpenFileLimit();
 		auto app = new App(resolveConfigDir());
-		app.start(databaseDurability(), noResumeTasks.value);
+		auto shutdown = new ShutdownController(&app.shutdown, &app.forceKillAgents);
+		app.start(databaseDurability(), noResumeTasks.value, shutdown);
 
-		onShutdownRequested(&app.shutdown, &app.forceKillAgents);
+		onShutdownRequested(shutdown);
 
 		socketManager.loop();
+	}
+
+	@(`Ask the running CyDo backend to shut down and wait for it to stop.`)
+	void stop(Switch!"Force-kill agents during shutdown." force)
+	{
+		import core.stdc.stdlib : exit;
+		import cydo.web.control : requestShutdown;
+
+		initializeProcessSignals();
+		auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
+		if (!requestShutdown(runtimeBase, force.value, { stderr.writeln("Waiting for CyDo to stop…"); }))
+		{
+			stderr.writeln("No CyDo backend is running.");
+			exit(2);
+		}
 	}
 
 	/// Run the MCP server.

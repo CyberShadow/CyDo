@@ -1,19 +1,18 @@
 /// Local launcher and credential control over a private local endpoint.
 module cydo.web.control;
 
-version (unittest) import core.time : Duration;
 version (unittest) import cydo.foundation.testing : HangGuard, ScopedEnv, TestDir;
 
 import cydo.runtime.launch.types : RuntimeDirBase;
-import core.time : seconds;
+import core.time : Duration, msecs, seconds;
 import std.conv : to;
 version (unittest) import std.file : exists;
 import std.path : buildPath, dirName;
 import std.string : indexOf;
 
 version (unittest) import ae.net.asockets : DisconnectType;
-import ae.net.asockets : disconnectable, socketManager;
-import ae.net.http.client : HttpClient;
+import ae.net.asockets : disconnectable, onNextTick, socketManager;
+import ae.net.http.client : Connector, HttpClient;
 import ae.net.http.common : HttpRequest, HttpResponse, HttpStatusCode;
 import ae.net.http.responseex : HttpResponseEx;
 import ae.net.http.server : Acceptor, HttpServer, HttpServerConnection;
@@ -23,6 +22,8 @@ import ae.utils.array : asBytes;
 import cydo.foundation.json : jsonParse, toJson;
 import cydo.foundation.platform.local_endpoint : connectLocalEndpoint, listenLocalEndpoint,
 	localEndpointConnector, LocalConnectStatus, removeLocalEndpoint;
+
+public import cydo.foundation.platform.signals : ShutdownController; // ControlServer constructor parameter
 
 import cydo.auth.credential : loadCredential;
 import cydo.protocol : serverPathPrefix;
@@ -47,6 +48,8 @@ private enum unixSocketError = "CyDo is listening on a unix socket (CYDO_LISTEN_
 private struct LoginLinkRequest { string next; }
 private struct LoginLinkReply { string url; }
 private struct ReloadReply { bool auth_enabled; bool epoch_changed; }
+private struct ShutdownRequest { bool force; }
+private struct ShutdownReply { bool already_in_progress; }
 private struct ErrorReply { string error; }
 
 final class ControlServer
@@ -56,7 +59,7 @@ final class ControlServer
 
 	/// A null listen address describes a Unix-socket web listener.
 	this(AuthGate auth, string listenAddress, ushort port, bool tls,
-		string directory)
+		string directory, ShutdownController shutdown)
 	{
 		checkDirectories(directory, true);
 		auto base = listenAddress is null ? null : linkBase(listenAddress, port, tls);
@@ -94,6 +97,25 @@ final class ControlServer
 						response.serveJson(ErrorReply(e.msg));
 					}
 					break;
+				case "POST /control/shutdown":
+					auto body = bodyText(request);
+					ShutdownRequest shutdownRequest;
+					try
+					{
+						if (body.length)
+							shutdownRequest = body.jsonParse!ShutdownRequest;
+					}
+					catch (Exception)
+					{
+						response.setStatus(HttpStatusCode.BadRequest);
+						response.serveJson(ErrorReply("Invalid shutdown request."));
+						break;
+					}
+					response.setStatus(HttpStatusCode.Accepted);
+					response.serveJson(ShutdownReply(shutdown.inProgress));
+					conn.sendResponse(response);
+					onNextTick(socketManager, shutdownRequest.force ? &shutdown.requestForce : &shutdown.requestGraceful);
+					return;
 				default:
 					response.setStatus(HttpStatusCode.NotFound);
 					response.serveJson(ErrorReply("Unknown control endpoint."));
@@ -140,7 +162,7 @@ private HttpRequest controlRequest(string endpoint, string body)
 }
 
 /// Return null only when there is no listener.
-private HttpResponse postControl(string socketPath, HttpRequest request)
+private Connector connectControl(string socketPath)
 {
 	if (!checkDirectories(dirName(socketPath), false))
 		return null;
@@ -154,23 +176,41 @@ private HttpResponse postControl(string socketPath, HttpRequest request)
 		case LocalConnectStatus.busy:
 			throw new ControlError("Could not connect to the CyDo control socket at " ~ socketPath ~ ": " ~ connection.error);
 		case LocalConnectStatus.connected:
-			break;
+			return connection.connector;
 	}
+}
+
+private HttpResponse postControl(string socketPath, HttpRequest request, void delegate() onShutdownAccepted = null)
+{
+	auto connector = connectControl(socketPath);
+	if (connector is null)
+		return null;
 
 	HttpResponse result;
 	string reason;
-	auto client = new HttpClient(5.seconds, connection.connector);
+	auto client = new HttpClient(onShutdownAccepted is null ? 5.seconds : Duration.zero, connector);
 	// The client sends immediately on an already connected socket in keep-alive mode.
 	client.keepAlive = true;
-	request.headers["Connection"] = "close";
+	if (onShutdownAccepted is null)
+		request.headers["Connection"] = "close";
 	client.handleResponse = (HttpResponse response, string disconnectReason) {
 		result = response;
 		reason = disconnectReason;
+		if (onShutdownAccepted !is null && response !is null)
+		{
+			if (response.status == HttpStatusCode.Accepted)
+				onShutdownAccepted();
+			else if (client.connected())
+				client.disconnect();
+		}
 	};
 	client.request(request);
 	socketManager.loop();
 	if (result is null)
 		throw new ControlError("Could not contact the CyDo control socket at " ~ socketPath ~ ": " ~ reason);
+	if (onShutdownAccepted !is null && result.status != HttpStatusCode.Accepted)
+		throw new ControlError("CyDo shutdown request returned HTTP " ~ result.status.to!ushort.to!string
+			~ " " ~ result.statusMessage);
 	if (result.status / 100 != 2)
 		throw new ControlError(bodyText(result).jsonParse!ErrorReply.error);
 	return result;
@@ -199,6 +239,23 @@ CredentialReload requestCredentialReload(RuntimeDirBase runtimeBase)
 	return reply.epoch_changed ? CredentialReload.applied : CredentialReload.unchanged;
 }
 
+bool requestShutdown(RuntimeDirBase runtimeBase, bool force, void delegate() onAccepted)
+{
+	import core.thread : Thread;
+
+	auto path = buildPath(controlDirectory(runtimeBase), "control.sock");
+	if (postControl(path, controlRequest("shutdown", ShutdownRequest(force).toJson()), onAccepted) is null)
+		return false;
+
+	// An idle connection can close while agents are still draining.
+	while (auto connector = connectControl(path))
+	{
+		connector.getConnection().disconnect();
+		Thread.sleep(100.msecs);
+	}
+	return true;
+}
+
 unittest // Control requests use the bound address and the web listener's TLS state.
 {
 	import std.algorithm : canFind;
@@ -220,7 +277,7 @@ unittest // Control requests use the bound address and the web listener's TLS st
 		tuple(cast(string) null, false, cast(string) null),
 	])
 	{
-		auto server = new ControlServer(gate, scenario[0], 3940, scenario[1], directory);
+		auto server = new ControlServer(gate, scenario[0], 3940, scenario[1], directory, new ShutdownController({}, {}));
 		assert(server.address == path);
 		auto response = requestDuringControlTest(server,
 			controlRequest("login-link", LoginLinkRequest("/local/project").toJson()));
@@ -267,6 +324,89 @@ version (unittest) private HttpResponse requestDuringControlTest(ControlServer s
 	return result;
 }
 
+@("Control shutdown acknowledges before EOF even when the callback closes the server")
+unittest
+{
+	auto scratch = TestDir("w");
+	auto directory = buildPath(scratch.path, "control");
+	auto gate = new AuthGate(false, null, typeof(loadCredential()).init);
+
+	foreach (body; ["", "{}", `{"force":true}`])
+	{
+		ControlServer server;
+		bool handled;
+		bool expectsForce = body == `{"force":true}`;
+		string[] events;
+		auto shutdown = new ShutdownController({
+			events ~= "graceful";
+			if (!expectsForce)
+			{
+				assert(handled);
+				server.close();
+			}
+		}, {
+			assert(handled);
+			events ~= "force";
+			server.close();
+		});
+		if (expectsForce)
+			shutdown.requestGraceful();
+
+		server = new ControlServer(gate, null, 0, false, directory, shutdown);
+		auto handleRequest = server.server.handleRequest;
+		server.server.handleRequest = (HttpRequest request, HttpServerConnection connection) {
+			handleRequest(request, connection);
+			handled = true;
+		};
+
+		auto connector = localEndpointConnector(server.address);
+		auto client = new HttpClient(Duration.zero, connector);
+		client.keepAlive = true;
+		bool acknowledged, disconnected;
+		auto guard = HangGuard("control shutdown", {
+			if (client.connected())
+				client.disconnect();
+			if (exists(server.address))
+				server.close();
+		});
+		scope (exit) guard.cancel();
+		client.handleResponse = (HttpResponse response, string reason) {
+			assert(response !is null, reason);
+			assert(response.status == HttpStatusCode.Accepted);
+			assert(bodyText(response).jsonParse!ShutdownReply.already_in_progress == expectsForce);
+			acknowledged = true;
+		};
+		client.handleDisconnect = (string, DisconnectType) {
+			assert(acknowledged && !exists(server.address));
+			disconnected = true;
+			guard.cancel();
+		};
+		client.request(controlRequest("shutdown", body));
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(disconnected);
+		assert(events == (expectsForce ? ["graceful", "force"] : ["graceful"]));
+	}
+}
+
+@("Control shutdown rejects invalid JSON and force values")
+unittest
+{
+	auto scratch = TestDir("w");
+	auto directory = buildPath(scratch.path, "control");
+	auto gate = new AuthGate(false, null, typeof(loadCredential()).init);
+	auto shutdown = new ShutdownController({ assert(0); }, { assert(0); });
+
+	foreach (body; ["{", `{"force":"true"}`])
+	{
+		auto server = new ControlServer(gate, null, 0, false, directory, shutdown);
+		auto response = requestDuringControlTest(server, controlRequest("shutdown", body));
+		assert(response.status == HttpStatusCode.BadRequest);
+		assert(bodyText(response).jsonParse!ErrorReply.error == "Invalid shutdown request.");
+		assert(!shutdown.inProgress);
+	}
+}
+
 unittest // Reload works through a Unix web listener, and revokes sessions only on an epoch change.
 {
 	import std.file : rmdirRecurse, tempDir;
@@ -292,7 +432,7 @@ import cydo.protocol : AuthMethod;
 	bool reload()
 	{
 		auto directory = buildPath(root, "control");
-		auto server = new ControlServer(gate, null, 0, false, directory);
+		auto server = new ControlServer(gate, null, 0, false, directory, new ShutdownController({}, {}));
 		assert(server.address == buildPath(directory, "control.sock"));
 		auto result = requestDuringControlTest(server,
 			controlRequest("reload-credentials", "{}"));
