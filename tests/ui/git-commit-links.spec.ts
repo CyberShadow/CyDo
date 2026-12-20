@@ -32,11 +32,15 @@ test(
       "13px",
     );
     await expect(chip).toHaveText(`${abbrev} ${description}`);
+    await reference.scrollIntoViewIfNeeded();
     await expect(reference).toHaveAttribute("title", `${hash} · init\n${description}`);
 
+    const cardBodySelector = ".git-commit-expansion > .local-file-expansion-body";
+    const cardBody = reply.locator(cardBodySelector);
     const card = reply.locator(".git-commit-card");
     await expect(card).toHaveCount(0);
     await chip.click();
+    await cardBody.scrollIntoViewIfNeeded();
     await expect(card.getByText("init", { exact: true })).toBeVisible();
     const caption = reply.locator(
       ".git-commit-expansion > figcaption.local-file-expansion-caption",
@@ -60,6 +64,7 @@ test(
     await file
       .getByRole("button", { name: "Expand README.md", exact: true })
       .click();
+    await file.locator(".expandable-row-frame").scrollIntoViewIfNeeded();
     await expect(diffLine).toBeVisible();
     await expect(diffLine).toContainText("test");
 
@@ -81,10 +86,12 @@ test(
     await sendMessage(page, `reply with "[${editDescription}](x-git-object:${editHash})"`);
     const editReply = assistantText(page, editDescription);
     await editReply.locator(".git-commit-chip .task-link-title").click();
+    await editReply.locator(cardBodySelector).scrollIntoViewIfNeeded();
     const guide = editReply.locator(".git-commit-card .expandable-row").filter({
       has: page.getByText(documentPath, { exact: true }),
     });
     await guide.getByRole("button", { name: "Expand guide.md", exact: true }).click();
+    await guide.locator(".expandable-row-frame").scrollIntoViewIfNeeded();
     const lineDiff = guide.locator(".diff-view");
     await expect(lineDiff.locator(".diff-added")).toContainText("Changed paragraph.");
     await expect(lineDiff).not.toContainText("Guide introduction");

@@ -251,6 +251,11 @@ galleryTest(
     }
 
     await label.click();
+    const galleryPanel = page.locator(".local-file-expansion").filter({
+      has: page.getByTitle(join(directory, "index.html"), { exact: true }),
+    });
+    await expect(galleryPanel).toHaveCount(1);
+    await galleryPanel.scrollIntoViewIfNeeded();
     const preview = page
       .frameLocator(".live-file-frame iframe")
       .frameLocator("iframe");
@@ -393,6 +398,7 @@ test("A parent expands a relative file link in a child worktree report", async (
   await report
     .getByRole("link", { name: "Spike findings", exact: true })
     .click();
+  await report.locator(".local-file-expansion").scrollIntoViewIfNeeded();
   expect(new URL((await previewRequest).url()).searchParams.get("tid")).toBe(
     String(childTid),
   );
