@@ -73,6 +73,8 @@ harnessTest(
     const view = taskView(client, tid);
     // master undo-claude-live-middle.spec.ts:200
     await expect(assistantText(view, bootstrap)).toBeVisible();
+    // The bootstrap reply anchors the turn before sending again.
+    await client.waitForTurnIdle(tid);
 
     const turn = "boundary-cross-driver";
     const targetPrompt = userPrompt(turn);

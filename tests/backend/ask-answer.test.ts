@@ -8,7 +8,7 @@ import {
 } from "../../web/src/toolResultFields";
 import { isTaskWaiting } from "../../web/src/taskStatus";
 import type { TaskState } from "../../web/src/types";
-import { harnessTest } from "../lib/harness";
+import { harnessTest, waitForTurnAfterSystemMessage } from "../lib/harness";
 import { killTask } from "../lib/session-lifecycle";
 import { currentMessageList, toolResult } from "../lib/rendered-fixtures";
 
@@ -433,16 +433,15 @@ harnessTest(
     );
     const { qid: firstQid, tid: firstChild } = first;
     assert.ok(typeof firstQid === "number" && typeof firstChild === "number");
+    const secondChild = children.find((child) => child !== firstChild)!;
     const secondQid = await client.waitFor(
       "queued question delivered to parent",
-      () =>
-        questionQid(
-          client.tasks.get(parent),
-          children.find((child) => child !== firstChild)!,
-          "what approach?",
-        ),
+      () => questionQid(client.tasks.get(parent), secondChild, "what approach?"),
     );
     assert.ok(secondQid > firstQid);
+
+    // Only the queued question is a system message, and secondQid ties it to the second child.
+    await waitForTurnAfterSystemMessage(client, parent, "Question from task");
 
     client.sendMessage(parent, `call answer ${firstQid} answer one`);
     await waitForResultItem(

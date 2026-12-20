@@ -24,6 +24,8 @@ harnessTest(
       `call task test_memory_check check context contains ${framingMarker}`,
     );
     await expectSubtaskResult(client, tid, "context-check-passed");
+    // The subtask result anchors the parent's turn.
+    await client.waitForTurnIdle(tid);
 
     const placeholderMarker = Buffer.from(
       "(Memory is currently empty.)",
@@ -84,6 +86,8 @@ harnessTest(
         `call task test_memory_check check context contains ${encoded}`,
       );
       await expectSubtaskResult(client, tid, "context-check-passed");
+      // The subtask result anchors the parent's turn.
+      await client.waitForTurnIdle(tid);
 
       // Task 2: a second independent sub-task also sees the same memory
       await sendFromComposer(
