@@ -10,7 +10,7 @@ import std.algorithm : any, canFind, startsWith;
 import std.algorithm.mutation : move;
 import std.exception : enforce;
 import std.file : read;
-import cydo.foundation.platform.fs : exists = pathExists, getSize = pathSize;
+version (unittest) import cydo.foundation.platform.fs : getSize = pathSize;
 import std.format : format;
 import std.logger : errorf, infof, tracef, warningf;
 version (unittest) import std.path : dirName;
@@ -29,7 +29,7 @@ import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.contract : Agent, DriverHistory, HistoryTarget, PersistedHistoryBoundary, PersistedHistoryBoundaryKind;
-import cydo.agent.drivers.claude_branches : ClaudeRewindMarker, claudeRewindMarkers;
+import cydo.agent.drivers.claude_branches : ClaudeRewindMarker;
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
 import cydo.protocol.references : EventKind;
@@ -50,6 +50,7 @@ import cydo.agent.contract : ResourceDiscovery, ResourceRunState;
 import cydo.workflow.history.native_history : unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
+import cydo.workflow.history.file_load : FileHistoryJob, FileHistoryRead, runFileHistoryJob;
 import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, loadTaskHistoryContent;
 
 import cydo.workflow.history.operations : HistoryBoundaryEvent,
@@ -1244,19 +1245,17 @@ class HistoryEventPipeline
 			}
 			return move(loaded);
 		};
-		auto translate = (string content, string claudeVerdictContent) {
-			// Only session transcripts, and their prefixes, record rewinds.
-			auto markers = ta.driver == AgentDriver.claude && target.kind != TaskResourceKind.claude_subagent
-				? claudeRewindMarkers(content, jsonlPath) : null;
-			if (scratch is null && target.isSession && td.status != TaskStatus.importable && host_.discoverResources !is null)
-			{
-				auto claude = cast(ClaudeCodeAgent) ta;
-				discoveries = claude is null ? ta.discoverResources(access, content)
-					: claude.discoverResourcesFromMarkers(access, markers);
-				discoveredResources = true;
-			}
-			auto loaded = replayContent(content, claudeVerdictContent);
-			foreach (ref marker; markers)
+		auto job = FileHistoryJob(ta, access, jsonlPath, target, 0, byteLimit,
+			scratch is null && target.isSession && td.status != TaskStatus.importable
+				&& host_.discoverResources !is null,
+			resourceLoad !is null, scratch !is null);
+		auto translate = (FileHistoryRead result) {
+			discoveries = result.discoveries;
+			discoveredResources = result.discovered;
+			claudeObservedBytes = result.claudeObservedBytes;
+			readClaudeFile = result.readClaudeFile;
+			auto loaded = replayContent(result.content, result.claudeVerdictContent);
+			foreach (ref marker; result.markers)
 				retainRewindMarker(tid, loaded, marker, persistedBoundaries);
 			return move(loaded);
 		};
@@ -1264,30 +1263,13 @@ class HistoryEventPipeline
 		auto readPrefix = (ulong maxBytes) {
 			if (orphan || ta is null)
 				return LoadedHistory.init;
-			if (!byteLimit.isNull)
-			{
-				import std.algorithm : min;
-				maxBytes = min(maxBytes, byteLimit.get);
-			}
-			string content, claudeVerdictContent;
-			if (scratch !is null)
-				content = scratch.content;
-			else if (jsonlPath.length > 0 && maxBytes > 0 && exists(jsonlPath))
-			{
-				if (ta.driver == AgentDriver.claude && byteLimit.isNull)
-				{
-					auto physicalContent = cast(string) read(jsonlPath);
-					claudeObservedBytes = physicalContent.length;
-					claudeVerdictContent = completeJsonlPrefix(physicalContent);
-					readClaudeFile = true;
-					import std.algorithm : min;
-					content = completeJsonlPrefix(claudeVerdictContent[0 .. min(maxBytes, claudeVerdictContent.length)]);
-				}
-				else
-					content = completeJsonlPrefix(cast(string) read(jsonlPath, cast(size_t) maxBytes));
-			}
+			job.maxBytes = maxBytes;
+			auto result = scratch is null ? runFileHistoryJob(job) : runFileHistoryJob(job, scratch.content);
+			historyLoadError = result.historyLoadError;
+			if (historyLoadError.length > 0)
+				return LoadedHistory.init;
 			try
-				return translate(content, claudeVerdictContent);
+				return translate(result);
 			catch (ClaudeHistoryError error)
 			{
 				if (scratch !is null)
@@ -1372,25 +1354,15 @@ class HistoryEventPipeline
 				final switch (resolution.kind)
 				{
 				case TaskHistoryResolutionKind.access:
-					import cydo.foundation.platform.fs : isMissingPathError;
-					import std.algorithm : min;
-					import std.file : FileException;
-					string content;
-					try
+					auto result = runFileHistoryJob(job);
+					if (result.missing)
 					{
-						auto bytes = getSize(access.path);
-						if (!access.byteLimit.isNull)
-							bytes = min(bytes, access.byteLimit.get);
-						content = completeJsonlPrefix(cast(string) read(access.path, cast(size_t) bytes));
-					}
-					catch (FileException error)
-					{
-						if (!isMissingPathError(error.errno))
-							throw error;
 						outcome.missing = true;
 						break;
 					}
-					outcome.history = translate(content, null);
+					if (result.historyLoadError.length > 0)
+						throw new Exception(result.historyLoadError);
+					outcome.history = translate(result);
 					if (resourceLoad.replay is null)
 					{
 						auto staged = &outcome.history;

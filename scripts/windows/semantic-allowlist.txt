@@ -150,6 +150,7 @@ cydo.workflow.batch.registry
 cydo.workflow.discovery.scanner
 cydo.workflow.discovery.service
 cydo.workflow.exporter.html
+cydo.workflow.history.file_load
 cydo.workflow.history.jsonl_edit
 cydo.workflow.history.jsonl_store
 cydo.workflow.history.jsonl_tracker
