@@ -53,6 +53,7 @@ import type {
   ConditionWaitView,
   SubAgentActivityInput,
   TaskResourceKind,
+  TaskStatusFile,
 } from "../generated/protocol";
 import type {
   Block,
@@ -94,6 +95,7 @@ import { useTidProjection } from "../useTaskStore";
 import { ContextDisclosure } from "./ContextDisclosure";
 import { CodePre, CopyButton } from "./CopyButton";
 import checkIcon from "../icons/check.svg?raw";
+import fileViewerIcon from "../icons/file-viewer.svg?raw";
 import errorIcon from "../icons/error.svg?raw";
 import pauseIcon from "../icons/pause.svg?raw";
 import clockIcon from "../icons/clock.svg?raw";
@@ -108,6 +110,7 @@ import {
   FileContentPreview,
   SvgPreview,
 } from "./file-preview/FileContentPreview";
+import { OpenInFileViewerButton } from "./file-preview/OpenInFileViewerButton";
 import { SourceRenderedToggle } from "./file-preview/SourceRenderedToggle";
 import { SourceNodeView } from "./SourceNodeView";
 import { PathDisplay } from "./PathDisplay";
@@ -3937,6 +3940,45 @@ function TaskWaitingFrame({
       </div>
       {children}
     </div>
+  );
+}
+
+export function TaskStatusView({ status }: { status: TaskStatusFile }) {
+  const access = useLocalFileAccess();
+  return (
+    <TaskWaitingFrame
+      testId="task-status"
+      icon={
+        <span
+          class="action-icon"
+          dangerouslySetInnerHTML={{ __html: fileViewerIcon }}
+        />
+      }
+      title="Status"
+      subtitle={
+        <>
+          <PathDisplay path={status.path} />
+          {access && (
+            <OpenInFileViewerButton path={status.path} access={access} />
+          )}
+        </>
+      }
+    >
+      <div class="tool-input-formatted">
+        {status.problem != null ? (
+          <div class="tool-waiting-note">
+            STATUS.md is not shown: {status.problem}
+          </div>
+        ) : (
+          <Markdown
+            text={status.text!}
+            class="text-content"
+            stableBlocks
+            suggestions
+          />
+        )}
+      </div>
+    </TaskWaitingFrame>
   );
 }
 

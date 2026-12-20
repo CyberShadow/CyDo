@@ -422,6 +422,15 @@ export interface BlockRange {
   end: number;
 }
 
+export function blockLines(source: string, { start, end }: BlockRange): string {
+  if (start >= end) throw new Error("Expected a nonempty block range");
+  const lineStart = start === 0 ? 0 : source.lastIndexOf("\n", start - 1) + 1;
+  const lineEnd = source.indexOf("\n", end - 1);
+  return blockMarkdown(
+    source.slice(lineStart, lineEnd < 0 ? source.length : lineEnd),
+  ).replace(/^[ \t]+$/, "");
+}
+
 function blockMarkdown(source: string): string {
   // Treat trailing blank lines as separators, including in an unclosed fence.
   return source.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");

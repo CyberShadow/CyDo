@@ -45,9 +45,14 @@ import type {
 import type {
   ConditionWaitView,
   SessionInitEvent,
+  TaskStatusFile,
 } from "../generated/protocol";
 import { McpServerList } from "./McpServerList";
-import { ConditionWaitSection, TaskWaitingView } from "./ToolCall";
+import {
+  ConditionWaitSection,
+  TaskStatusView,
+  TaskWaitingView,
+} from "./ToolCall";
 import {
   TaskStoreContext,
   useTaskBlocks,
@@ -135,6 +140,7 @@ interface Props {
   onViewFile?: (filePath: string) => void;
   itemEnrichments?: Map<string, ItemEnrichment>;
   conditionWait?: ConditionWaitView;
+  statusFile?: TaskStatusFile | null;
   conditionPaused?: boolean;
   conditionWaking?: boolean;
   conditionDisconnected?: boolean;
@@ -1368,6 +1374,7 @@ export function MessageList({
   onViewFile,
   itemEnrichments,
   conditionWait,
+  statusFile,
   conditionPaused,
   conditionWaking,
   conditionDisconnected,
@@ -1674,6 +1681,7 @@ export function MessageList({
                   }
                 />
               )}
+              {statusFile && <TaskStatusView status={statusFile} />}
               {subtaskEnd && <SubtaskEndFooter end={subtaskEnd} />}
             </div>
           </RowActivationContext.Provider>

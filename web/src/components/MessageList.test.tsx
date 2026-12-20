@@ -37,6 +37,7 @@ import {
   reduceTaskEvent,
 } from "../taskFrames";
 import type { AgnosticEvent } from "../protocol";
+import type { TaskStatusFile } from "../generated/protocol";
 import { TaskStore } from "../taskStore";
 import { TaskStoreContext, useTaskProjection } from "../useTaskStore";
 import { transcriptFrame } from "../taskProjections";
@@ -290,6 +291,123 @@ describe("MessageList row activation", () => {
     expect(current.hasAttribute("data-forced")).toBe(false);
     intersections.deliverByRootMargin("150% 0px", current, true);
     expect(current.hasAttribute("data-forced")).toBe(true);
+  });
+});
+
+describe("MessageList task status", () => {
+  const path = "/tasks/1/STATUS.md";
+
+  function mount(props: Partial<TestMessageListProps> = {}) {
+    const root = roots.create();
+    const openInFileViewer = vi.fn();
+    return {
+      root,
+      openInFileViewer,
+      frame: () => root.querySelector('[data-testid="task-status"]'),
+      show: (statusFile: TaskStatusFile | null) =>
+        act(() => {
+          roots.render(
+            <LocalFileContext.Provider
+              value={{
+                tid: 1,
+                baseDir: "/workspace",
+                ancestorPaths: [],
+                openInFileViewer,
+              }}
+            >
+              <MessageListWithTaskLinks
+                taskTid={1}
+                messages={[]}
+                blocks={new Map()}
+                replacementEvents={new Map()}
+                isProcessing={false}
+                bandStatus=""
+                {...props}
+                statusFile={statusFile}
+              />
+            </LocalFileContext.Provider>,
+            root,
+          );
+        }),
+    };
+  }
+
+  it("places the status between the condition wait and subtask footer", async () => {
+    const { root, show } = mount({
+      conditionWait: {
+        description: "Ready marker",
+        command: "test -e ready",
+        interval_seconds: 300,
+        started_at: 1,
+        checking: false,
+        check_count: 0,
+        consecutive_errors: 0,
+      },
+      subtaskEnd: { parentTid: 2, failed: false },
+    });
+    await show({ path, text: "Ready for review.", problem: null });
+    const frames = root.querySelectorAll(
+      '[data-testid="condition-wait"], [data-testid="task-status"], [data-testid="subtask-finished-footer"]',
+    );
+    expect(
+      Array.from(frames, (frame) => frame.getAttribute("data-testid")),
+    ).toEqual(["condition-wait", "task-status", "subtask-finished-footer"]);
+  });
+
+  it("renders Markdown with task chips and files relative to the session cwd", async () => {
+    const { frame, show, openInFileViewer } = mount();
+    await show({
+      path,
+      text: "## Checks\n\nSee [1](/task/1) and [report](./report.txt).",
+      problem: null,
+    });
+    const status = frame();
+    expect(status?.querySelector(".markdown h2")?.textContent).toBe("Checks");
+    expect(
+      status
+        ?.querySelector('.markdown a[data-testid="markdown-task-reference"]')
+        ?.getAttribute("href"),
+    ).toBe("/task/1");
+    expect(
+      status?.querySelector(".markdown a.local-file-link-label")?.textContent,
+    ).toBe("report");
+    await act(() => {
+      status!
+        .querySelector<HTMLButtonElement>(
+          '.markdown button[aria-label="Open /workspace/report.txt in the file viewer"]',
+        )!
+        .click();
+    });
+    expect(openInFileViewer).toHaveBeenCalledExactlyOnceWith(
+      "/workspace/report.txt",
+    );
+  });
+
+  it("shows a notice when the file cannot be rendered", async () => {
+    const { frame, show } = mount();
+    await show({ path, text: null, problem: "is not valid UTF-8" });
+    expect(frame()?.textContent).toMatch(
+      /STATUS\.md is not shown:.*is not valid UTF-8/,
+    );
+    expect(frame()?.querySelector(".markdown")).toBeNull();
+  });
+
+  it("updates the existing frame and removes it when the file disappears", async () => {
+    const { frame, show } = mount();
+    await show({ path, text: "First update", problem: null });
+    const initial = frame();
+    expect(initial?.querySelector(".markdown p")?.textContent).toBe(
+      "First update",
+    );
+
+    await show({ path, text: "Second update", problem: null });
+    expect(frame()).toBe(initial);
+    expect(frame()?.querySelector(".markdown p")?.textContent).toBe(
+      "Second update",
+    );
+
+    await show(null);
+    expect(frame()).toBeNull();
   });
 });
 

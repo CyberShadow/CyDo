@@ -1,8 +1,11 @@
 import { createIncremarkParser } from "@incremark/core";
 import type { Html, Paragraph, RootContent, Text } from "mdast";
 import { expect, it } from "vitest";
-import { CydoMarkedAstBuilder } from "./markdownParser";
-import { assembleRawHtml, rootProvenance } from "./rawHtml";
+import {
+  CydoMarkedAstBuilder,
+  SuggestionMarkedAstBuilder,
+} from "./markdownParser";
+import { assembleRawHtml, blockLines, rootProvenance } from "./rawHtml";
 
 function html(value: string): Html {
   return { type: "html", value };
@@ -226,11 +229,11 @@ it.each([
   );
 });
 
-function parseRoot(source: string) {
+function parseRoot(source: string, astBuilder = CydoMarkedAstBuilder) {
   const parser = createIncremarkParser({
     gfm: true,
     breaks: false,
-    astBuilder: CydoMarkedAstBuilder,
+    astBuilder,
   } as Parameters<typeof createIncremarkParser>[0]);
   const update = parser.append(source);
   const originals = update.ast.children;
@@ -424,4 +427,63 @@ it("keeps a phrasing placeholder in the repaired position of misnested formattin
       children: [{ tagName: "b", children: [emphasis] }, text("after")],
     },
   ]);
+});
+
+it.each([
+  ["A\nB", 0, 2, "A"],
+  ["A\n\n \nB", 0, 5, "A"],
+  ["\n \nA", 0, 4, "A"],
+  ["- a \n- b \n\nTail", 0, 9, "- a \n- b "],
+  ["\u00a0A", 0, 2, "\u00a0A"],
+  ["    a", 0, 5, "    a"],
+  ["     a", 0, 6, "     a"],
+  [" \t", 0, 2, ""],
+])(
+  "recovers block lines in %j from [%i, %i)",
+  (source, start, end, expected) => {
+    expect(blockLines(source, { start, end })).toBe(expected);
+  },
+);
+
+it("rejects an empty block range", () => {
+  expect(() => blockLines("A", { start: 0, end: 0 })).toThrow(
+    "nonempty block range",
+  );
+});
+
+it.each([
+  "Paragraph",
+  "\u00a0Paragraph",
+  "# ATX heading",
+  "Setext heading\n==============",
+  "    Indented code",
+  "     More indented code",
+  "\tTab-indented code",
+  "- a \n- b ",
+  "1. Parent\n   1. Nested",
+  "```text\nfirst\n\nlast\n```",
+  "| A | B |\n| --- | --- |\n| a | b |",
+  "> A quote\nlazy continuation",
+  "<div>HTML</div>",
+  ":::note\nDirective\n:::",
+  "[id]: https://example.test/",
+  "***",
+])("recovers exact root lines for %j across separators", (fixture) => {
+  for (const separator of ["\n\n", "\n \n", "\n\t\n\n", "\n\n\n"]) {
+    for (const blocks of [
+      [fixture, "After"],
+      ["Before", fixture, "After"],
+      ["Before", fixture],
+    ]) {
+      const source = blocks.join(separator);
+      const { originals, ranges } = parseRoot(
+        source,
+        SuggestionMarkedAstBuilder,
+      );
+      expect(
+        originals.map((node) => blockLines(source, ranges.get(node)!)),
+        source,
+      ).toEqual(blocks);
+    }
+  }
 });

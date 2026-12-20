@@ -21,6 +21,7 @@ import {
 } from "../lib/markdownParser";
 import {
   assembleRawHtml,
+  blockLines,
   isPhrasingNode,
   rootProvenance,
   type BlockRange,
@@ -115,6 +116,7 @@ export function MdastRenderer({
   source,
   rawHtml,
   suggestions,
+  stableBlocks,
   pendingBlocks,
 }: {
   ast: Root;
@@ -122,6 +124,7 @@ export function MdastRenderer({
   source: string;
   rawHtml: boolean;
   suggestions?: boolean;
+  stableBlocks?: boolean;
   pendingBlocks?: ReadonlySet<RootContent>;
 }): VNode {
   const definitions = new Map<string, Definition>();
@@ -132,6 +135,24 @@ export function MdastRenderer({
   );
   const assembled = rawHtml ? assembleRawHtml(resolved) : undefined;
   const children = assembled?.children ?? resolved;
+  let keys = assembled?.keys;
+  if (stableBlocks && !assembled) {
+    const occurrences = new Map<string, number>();
+    const stableKeys = new Map<RootContent, string>();
+    for (const [i, node] of resolved.entries()) {
+      const original = ast.children[i]!;
+      const range = blockRanges.get(original);
+      if (!range)
+        throw new Error(`Missing stable block range for ${original.type}`);
+      // A block's identity follows its type and exact non-separator source lines.
+      // Incremark can split indented code or multiline HTML comments at a blank line at EOF, then merge and remount them on append.
+      const key = `${original.type}\u0000${blockLines(source, range)}`;
+      const occurrence = occurrences.get(key) ?? 0;
+      occurrences.set(key, occurrence + 1);
+      stableKeys.set(node, `${key}\u0000${occurrence}`);
+    }
+    keys = stableKeys;
+  }
   const suggestionBlocks = suggestions
     ? new Map(
         resolved.map((node, i): [RootContent, SuggestionRenderOptions] => {
@@ -166,7 +187,7 @@ export function MdastRenderer({
   const content = (
     <ReferenceQuoteContext.Provider value={quotes}>
       <FlowMetadataContext.Provider
-        value={{ markdown: sources, suppressed, keys: assembled?.keys }}
+        value={{ markdown: sources, suppressed, keys }}
       >
         <FlowChildren items={children} suggestionBlocks={suggestionBlocks} />
       </FlowMetadataContext.Provider>

@@ -978,7 +978,8 @@ function SessionViewInner({
           pendingOutbox.length === 0 &&
           !task.isProcessing &&
           subtaskEnd === undefined &&
-          !task.hasConditionWait ? (
+          !task.hasConditionWait &&
+          !task.hasStatusFile ? (
           <div class="welcome-prompt">
             <div class="welcome-box">
               <LogoBanner />
@@ -1326,6 +1327,7 @@ const TranscriptHost = memo(function TranscriptHost({
       onViewFile={openFileViewer}
       itemEnrichments={task.itemEnrichments}
       conditionWait={task.conditionWait}
+      statusFile={task.statusFile}
       conditionPaused={task.paused}
       conditionWaking={task.status === "sleeping" && task.alive}
       conditionDisconnected={!exportMode && connectionStatus !== "connected"}

@@ -1098,6 +1098,30 @@ it("hides the welcome panel until the outbox is empty again", async () => {
   expect(root.querySelector(".welcome-prompt")).not.toBeNull();
 });
 
+it("shows the status frame in place of welcome for a task with no messages", async () => {
+  const root = roots.create();
+  await act(() => {
+    roots.render(
+      session({
+        historyLoaded: true,
+        messages: [],
+        statusFile: {
+          path: "/tasks/7/STATUS.md",
+          text: "## Ready for review",
+          problem: null,
+        },
+      }),
+      root,
+    );
+  });
+
+  expect(root.querySelector(".welcome-prompt")).toBeNull();
+  expect(
+    root.querySelector('.message-list [data-testid="task-status"] h2')
+      ?.textContent,
+  ).toBe("Ready for review");
+});
+
 it("recalls a queued outbox item by task and item ID", async () => {
   const root = roots.create();
   const onRecall = vi.fn();

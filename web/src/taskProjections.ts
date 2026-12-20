@@ -410,6 +410,7 @@ export function sessionChrome(task: TaskState) {
     canResume: !!task.capabilities?.resume,
     canStop: !!task.capabilities?.stop,
     hasConditionWait: task.conditionWait !== undefined,
+    hasStatusFile: task.statusFile != null,
     createdAt: task.createdAt,
     driver: task.configuredDriver,
     endRequested: task.endRequested,

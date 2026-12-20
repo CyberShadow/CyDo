@@ -25,6 +25,7 @@ interface Props {
   class?: string;
   enableSourceToggle?: boolean;
   staticRendering?: boolean;
+  stableBlocks?: boolean;
   documentMode?: boolean;
   suggestions?: boolean;
   streaming?: boolean;
@@ -38,6 +39,7 @@ export const Markdown: FunctionComponent<Props> = memo(
     class: className,
     enableSourceToggle = true,
     staticRendering = false,
+    stableBlocks = false,
     documentMode = false,
     suggestions = false,
     streaming = false,
@@ -64,15 +66,15 @@ export const Markdown: FunctionComponent<Props> = memo(
     // normalizing carriage returns.
     const source = text.replace(/\r\n?/g, "\n");
     const { ast, blockRanges, pendingBlocks } = useMemo(() => {
-      if (!source.startsWith(prevTextRef.current)) {
+      if (stableBlocks || !source.startsWith(prevTextRef.current)) {
         parser.reset();
         prevTextRef.current = "";
-        revision.current++;
+        if (!stableBlocks) revision.current++;
       }
       const update = parser.append(source.slice(prevTextRef.current.length));
       prevTextRef.current = source;
       const blockRanges = new Map<RootContent, BlockRange>();
-      if (!staticRendering) {
+      if (!staticRendering || stableBlocks) {
         for (const block of [
           ...parser.getCompletedBlocks(),
           ...update.pending,
@@ -88,7 +90,7 @@ export const Markdown: FunctionComponent<Props> = memo(
         blockRanges,
         pendingBlocks: new Set(update.pending.map((block) => block.node)),
       };
-    }, [parser, source, staticRendering]);
+    }, [parser, source, staticRendering, stableBlocks]);
     const { tokens, pending } = useHighlight(showRaw ? text : null, "markdown");
     if (!text) return null;
 
@@ -101,6 +103,7 @@ export const Markdown: FunctionComponent<Props> = memo(
             source={source}
             rawHtml={documentMode}
             suggestions={suggestions && !documentMode}
+            stableBlocks={stableBlocks}
             pendingBlocks={streaming ? pendingBlocks : undefined}
           />
         </StaticMarkdownContext.Provider>
@@ -113,12 +116,13 @@ export const Markdown: FunctionComponent<Props> = memo(
       return (
         <div class={containerClass} {...rest}>
           <MdastRenderer
-            key={revision.current}
+            key={stableBlocks ? undefined : revision.current}
             ast={ast}
             blockRanges={blockRanges}
             source={source}
             rawHtml={documentMode}
             suggestions={suggestions && !documentMode}
+            stableBlocks={stableBlocks}
             pendingBlocks={streaming ? pendingBlocks : undefined}
           />
         </div>
@@ -151,12 +155,13 @@ export const Markdown: FunctionComponent<Props> = memo(
         ) : (
           <div class={containerClass} {...rest}>
             <MdastRenderer
-              key={revision.current}
+              key={stableBlocks ? undefined : revision.current}
               ast={ast}
               blockRanges={blockRanges}
               source={source}
               rawHtml={documentMode}
               suggestions={suggestions && !documentMode}
+              stableBlocks={stableBlocks}
               pendingBlocks={streaming ? pendingBlocks : undefined}
             />
           </div>
