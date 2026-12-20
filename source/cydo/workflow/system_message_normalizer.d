@@ -141,6 +141,7 @@ private:
 	/// file; plain text for content typed by the user. `sessionStart` is the only
 	/// kind whose body is user-typed (the user's first message wrapped into a
 	/// session-start system message); everything else carries agent-generated content.
+	/// Undo uses this distinction to recover plain-text bodies from framed rows.
 	static bool bodyMarkdownForKind(KnownSystemMessageKind kind)
 	{
 		final switch (kind)
@@ -455,5 +456,88 @@ unittest
 		assert(metas.length == 1 && metas[0].tid == (index == 0 ? 6 : 0));
 		if (index == 1)
 			assert(json == `[{"label":"Answer to your question 3 from task"}]`);
+	}
+}
+
+@("live system message metadata distinguishes plain prompts from Markdown deliveries")
+unittest
+{
+	import std.traits : EnumMembers;
+
+	alias Kind = KnownSystemMessageKind;
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
+	foreach (kind; EnumMembers!KnownSystemMessageKind)
+	{
+		auto labelOnly = normalizer.buildKnownSystemMessageMeta(kind);
+		assert(labelOnly.bodyVar is null && labelOnly.vars is null, systemMessageSubject(kind));
+	}
+
+	foreach (kind, bodyVar; [
+		Kind.sessionStart: "task_description",
+		Kind.taskPrompt: "task_description",
+		Kind.handoff: "task_description",
+		Kind.followUpFromParent: "message",
+		Kind.questionFromTask: "message",
+		Kind.subTaskWaitingForAnswer: "question",
+	])
+	{
+		auto meta = normalizer.buildKnownSystemMessageMeta(
+			kind, systemMessageSubject(kind), [bodyVar: "prompt body"], bodyVar);
+		assert(meta.bodyVar == bodyVar && meta.vars == [bodyVar: "prompt body"]);
+		assert(meta.bodyMarkdown == (kind != Kind.sessionStart),
+			systemMessageSubject(kind));
+	}
+}
+
+@("replayed first prompts retain body and Markdown metadata")
+unittest
+{
+	import cydo.domain.task_types.definition : CreatableTaskDef;
+	import cydo.foundation.system.known_messages : sessionStartSubject,
+		taskPromptSubject, wrapKnownSystemMessage;
+
+	string templateText = "Instructions\n\n{{ task_description }}";
+	auto entries = [UserEntryPointDef(name: "work", prompt_template: "start.md")];
+	auto types = [TaskTypeDef(name: "parent", creatable_tasks: [
+		CreatableTaskDef(name: "worker", prompt_template: "child.md"),
+	])];
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+		systemKeyword: () => "SYSTEM",
+		projectPathForTask: (int tid) => "",
+		taskTypesForProject: (string project) => types,
+		entryPointsForProject: (string project) => entries,
+		loadTemplateText: (string name, string project) => templateText));
+
+	alias Kind = KnownSystemMessageKind;
+	enum typed = "Line one\n\nLine two";
+	enum attributed = typed ~ "\n\n---\nThis task description was written by another task (`tid` 42) using mcp__cydo__CreateTask, not by the user.";
+	foreach (kind, subject; [
+		Kind.sessionStart: sessionStartSubject("work"),
+		Kind.taskPrompt: taskPromptSubject("parent", "worker"),
+	])
+	{
+		auto description = kind == Kind.sessionStart ? attributed : typed;
+		auto text = wrapKnownSystemMessage("SYSTEM", kind, "Instructions\n\n" ~ description,
+			subject: subject);
+		templateText = "Instructions\n\n{{ task_description }}";
+		auto recovered = normalizer.normalizedMeta(1, text).get;
+		assert(recovered.bodyMarkdown == (kind == Kind.taskPrompt), subject);
+		assert(recovered.bodyVar == "task_description", subject);
+		assert(recovered.vars == ["task_description": description], subject);
+
+		templateText = "Instructions";
+		auto staticBody = normalizer.normalizedMeta(1,
+			wrapKnownSystemMessage("SYSTEM", kind, templateText, subject: subject)).get;
+		assert(staticBody.bodyVar == "task_description" && staticBody.bodyMarkdown == recovered.bodyMarkdown &&
+			staticBody.vars is null, subject);
+
+		foreach (unavailableTemplate; ["", "Changed instructions\n\n{{ task_description }}"])
+		{
+			templateText = unavailableTemplate;
+			auto fallback = normalizer.normalizedMeta(1, text).get;
+			assert(fallback.label == recovered.label, subject);
+			assert(fallback.bodyVar is null &&
+				fallback.vars is null, subject);
+		}
 	}
 }

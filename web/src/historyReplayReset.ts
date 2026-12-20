@@ -7,10 +7,7 @@ import type {
 } from "./protocol";
 import { historyBoundaryOf } from "./historyBoundary";
 import type { DisplayMessage, PreReloadDraft, TaskState } from "./types";
-import {
-  canonicalUserTextFromDisplayMessage,
-  submissionIdentities,
-} from "./userText";
+import { submissionIdentities, undoRecoverableText } from "./userText";
 
 function isRecoverableUserInput(message: DisplayMessage): boolean {
   return (
@@ -132,19 +129,23 @@ export function snapshotUserDrafts(
     }
   }
   const drafts = [
-    ...removed.map(
-      (message): PreReloadDraft => ({
-        text:
-          message.localCommandRecovery?.command ??
-          canonicalUserTextFromDisplayMessage(message),
-        identities: [
-          ...submissionIdentities(message),
-          ...correlationReloadIdentities(message),
-        ],
-        removedByUndo: true,
-      }),
-    ),
+    ...removed.flatMap((message): PreReloadDraft[] => {
+      const text = undoRecoverableText(message);
+      if (text === undefined) return [];
+      return [
+        {
+          text,
+          identities: [
+            ...submissionIdentities(message),
+            ...correlationReloadIdentities(message),
+          ],
+          removedByUndo: true,
+        },
+      ];
+    }),
     ...unconfirmed.flatMap((message): PreReloadDraft[] => {
+      const text = undoRecoverableText(message);
+      if (text === undefined) return [];
       const identities =
         task.driver === "claude"
           ? submissionIdentities(message)
@@ -153,9 +154,7 @@ export function snapshotUserDrafts(
             : [];
       // Ordinary reload can recover only sends with a settling identity.
       if (identities.length === 0) return [];
-      return [
-        { text: canonicalUserTextFromDisplayMessage(message), identities },
-      ];
+      return [{ text, identities }];
     }),
   ].filter((draft) => draft.text.trim() !== "");
   return drafts.length > 0 ? drafts : undefined;

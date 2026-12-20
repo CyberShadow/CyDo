@@ -11,7 +11,7 @@ function getBodyVarValue(cydoMeta?: CydoMeta): string | undefined {
   const bodyVar = cydoMeta?.bodyVar;
   if (!bodyVar) return undefined;
   const bodyValue = cydoMeta.vars?.[bodyVar];
-  if (typeof bodyValue === "string" && bodyValue.length > 0) return bodyValue;
+  if (typeof bodyValue === "string") return bodyValue;
   return undefined;
 }
 
@@ -20,7 +20,7 @@ export function canonicalUserTextFromContentAndMeta(
   cydoMetas?: CydoMeta[],
 ): string {
   const bodyVarValue = getBodyVarValue(cydoMetas?.[0]);
-  if (bodyVarValue !== undefined) return bodyVarValue;
+  if (bodyVarValue) return bodyVarValue;
   if (!content || content.length === 0) return "";
   return content
     .filter(
@@ -38,6 +38,20 @@ export function canonicalUserTextFromDisplayMessage(
     message.content,
     message.cydoMetas,
   );
+}
+
+export function undoRecoverableText(
+  message: DisplayMessage,
+): string | undefined {
+  const { cydoMetas } = message;
+  if (!cydoMetas?.length)
+    return (
+      message.localCommandRecovery?.command ??
+      canonicalUserTextFromDisplayMessage(message)
+    );
+  if (cydoMetas.length !== 1) return undefined;
+  const meta = cydoMetas[0]!;
+  return meta.bodyMarkdown ? undefined : getBodyVarValue(meta);
 }
 
 export function submissionIdentities(message: DisplayMessage): string[] {

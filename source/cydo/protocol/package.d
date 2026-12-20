@@ -1151,11 +1151,13 @@ enum StopHookSummarySubtype { stop_hook_summary }
 
 enum CydoMetaSeverity { none, info, error }
 
+@WireSemantics("A user row with a non-empty metadata list is a CyDo-framed delivery.")
 struct CydoMeta
 {
 	string label;
 	@JSONOptional string[string] vars;
 	@JSONOptional string bodyVar;
+	@WireSemantics("Conversation undo restores only a captured body variable from a framed row with exactly one metadata entry and a plain-text body (bodyMarkdown false). Bundled deliveries and other framed rows restore nothing.")
 	@JSONOptional bool bodyMarkdown;
 	@JSONOptional CydoMetaSeverity severity;
 	@WireSemantics("Framed text of this system message. Present only when the user message carries more than one.")

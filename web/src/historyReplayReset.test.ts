@@ -1441,3 +1441,231 @@ it("restores a legacy Claude undo suffix without matching replay identities", ()
     }),
   ).toBe("repeat\n\nrepeat");
 });
+
+describe("recovering user text from CyDo-framed history", () => {
+  function userEvent(
+    id: string,
+    text: string,
+    meta?: ItemStartedEvent["meta"],
+  ): ItemStartedEvent {
+    return {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: id,
+      content: [{ type: "text", text }],
+      meta,
+    };
+  }
+
+  function receipt(task: TaskState, event: ItemStartedEvent, seq: number) {
+    return reduceUnconfirmedUserMessage(
+      task,
+      event,
+      undefined,
+      event.item_id,
+      false,
+      seq,
+      event.item_id,
+      null,
+    );
+  }
+
+  function undoBoundary(event: ItemStartedEvent): ItemStartedEvent {
+    return {
+      ...event,
+      history_boundary: { kind: "user", anchor: "undo-here" },
+    };
+  }
+
+  function reloadAfterUndo(
+    task: TaskState,
+    anchor: ItemStartedEvent,
+    seq: number,
+  ) {
+    const before = {
+      ...task,
+      replacementEvents: new Map([[seq, anchor]]),
+    };
+    return resetTaskForHistoryReplay(
+      resetTaskForReload(
+        before,
+        snapshotUserDrafts(before, {
+          reason: "undo",
+          undo_anchor: "undo-here",
+        }),
+      ),
+      0,
+    );
+  }
+
+  const reminder = userEvent("reminder", "[SYSTEM: Wait ended]", [
+    { label: "Wait ended" },
+  ]);
+  const questionMeta = {
+    label: "Question from task",
+    vars: { message: "What should I inspect?" },
+    bodyVar: "message",
+    bodyMarkdown: true,
+  };
+  const question = userEvent(
+    "question",
+    "[SYSTEM: Question from task]\n\nWhat should I inspect?\n\n[/SYSTEM]",
+    [questionMeta],
+  );
+  const bundle = userEvent(
+    "bundle",
+    "[SYSTEM: Question from task]\n\nWhat should I inspect?\n\n[/SYSTEM]\n\n[SYSTEM: Follow-up from parent]\n\nInspect the tests.\n\n[/SYSTEM]",
+    [
+      questionMeta,
+      {
+        label: "Follow-up from parent",
+        vars: { message: "Inspect the tests." },
+        bodyVar: "message",
+        bodyMarkdown: true,
+      },
+    ],
+  );
+
+  describe.each(["claude", "codex", "copilot"] as const)("%s", (driver) => {
+    it.each(["live", "replayed"] as const)(
+      "recovers only the typed prompt from a %s undo suffix with injected notices",
+      (delivery) => {
+        const text = "Review the changes";
+        const prompt = undoBoundary(userEvent("prompt", text));
+        const before = [prompt, reminder, question, bundle].reduce<TaskState>(
+          (task, event, seq) =>
+            delivery === "live"
+              ? reduceMessage(
+                  receipt(task, event, seq * 2),
+                  { ...event, meta: undefined },
+                  seq * 2 + 1,
+                  undefined,
+                  { base: seq * 2 },
+                )
+              : reduceMessage(
+                  task,
+                  { ...event, is_replay: true },
+                  seq,
+                  undefined,
+                  { base: null },
+                ),
+          { ...makeTaskState(1, true, true), driver, historyLoaded: true },
+        );
+        expect(
+          reconcileInputDraft(
+            reloadAfterUndo(before, prompt, delivery === "live" ? 1 : 0),
+          ),
+        ).toBe(text);
+      },
+    );
+
+    it("does not recover a pending mailbox bundle on exit reload", () => {
+      const initial = { ...makeTaskState(1, true, true), driver };
+      const prompt = userEvent("prompt", "Review the changes");
+      const before = receipt(receipt(initial, prompt, 0), bundle, 1);
+      const after = resetTaskForHistoryReplay(
+        resetTaskForReload(before, snapshotUserDrafts(before)),
+        0,
+      );
+      expect(reconcileInputDraft(after)).toBe("Review the changes");
+    });
+  });
+
+  const text = "Review the changes\n\nStart with the tests.";
+  const starterMeta = {
+    label: "Session start: work",
+    vars: { task_description: text },
+    bodyVar: "task_description",
+  };
+
+  function framedPrompt(meta: ItemStartedEvent["meta"]) {
+    return undoBoundary(
+      userEvent(
+        "first-prompt",
+        `[SYSTEM: ${meta?.[0]?.label}]\n\nInstructions\n\n${text}\n\n[/SYSTEM]`,
+        meta,
+      ),
+    );
+  }
+
+  it("recovers the typed body from a live framed first prompt", () => {
+    const event = framedPrompt([starterMeta]);
+    const before = reduceMessage(
+      receipt(
+        makeTaskState(1, true, true),
+        userEvent(event.item_id, text, [starterMeta]),
+        0,
+      ),
+      { ...event, meta: undefined },
+      1,
+      undefined,
+      { base: 0 },
+    );
+    expect(reconcileInputDraft(reloadAfterUndo(before, event, 1))).toBe(text);
+  });
+
+  it.each([
+    { scenario: "a session-start prompt", meta: [starterMeta], expected: text },
+    {
+      scenario: "a Markdown task prompt",
+      meta: [
+        { ...starterMeta, label: "Task prompt: worker", bodyMarkdown: true },
+      ],
+      expected: undefined,
+    },
+    {
+      scenario: "a static template with no captured body",
+      meta: [{ ...starterMeta, vars: {} }],
+      expected: undefined,
+    },
+    {
+      scenario: "a label-only fallback",
+      meta: [{ label: starterMeta.label }],
+      expected: undefined,
+    },
+  ])(
+    "recovers the available typed body when replay supplies $scenario",
+    ({ meta, expected }) => {
+      const event = framedPrompt(meta);
+      const before = reduceMessage(
+        makeTaskState(1, true, true),
+        { ...event, is_replay: true },
+        0,
+        undefined,
+        { base: null },
+      );
+      expect(reconcileInputDraft(reloadAfterUndo(before, event, 0))).toBe(
+        expected,
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "recovers a lost framed first prompt on exit reload only if it is absent from replay (replayed: %s)",
+    (replayed) => {
+      const initial = {
+        ...makeTaskState(1, true, true),
+        driver: "claude" as const,
+      };
+      const first = framedPrompt([starterMeta]);
+      const before = receipt(receipt(initial, reminder, 0), first, 1);
+      const reloading = resetTaskForHistoryReplay(
+        resetTaskForReload(
+          before,
+          snapshotUserDrafts(before, { reason: "exit" }),
+        ),
+        replayed ? 1 : 0,
+      );
+      const after = replayed
+        ? reduceMessage(
+            reloading,
+            { ...first, uuid: first.item_id, is_replay: true },
+            0,
+            undefined,
+            { base: null },
+          )
+        : reloading;
+      expect(reconcileInputDraft(after)).toBe(replayed ? undefined : text);
+    },
+  );
+});
