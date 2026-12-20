@@ -1,6 +1,15 @@
-import { expect, test, type BrowserContext } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 
 const OUTPUT_DIR = process.env.SCREENSHOT_OUTPUT || '/tmp/screenshots';
+
+async function capture(page: Page, name: string) {
+  // Let the browser deliver resize observations for the rendered content.
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
+  expect(await page.locator('.toast-item-error').count(), 'error toasts').toBe(0);
+  await page.screenshot({ path: `${OUTPUT_DIR}/${name}.png` });
+}
 
 let cookies: Awaited<ReturnType<BrowserContext['cookies']>>;
 
@@ -31,7 +40,7 @@ for (const theme of ['dark', 'light'] as const) {
       await page.goto('/');
       // Wait for welcome page with project list
       await page.locator('.welcome-page-header .logo-banner').waitFor({ state: 'visible', timeout: 30_000 });
-      await page.screenshot({ path: `${OUTPUT_DIR}/main-page-${theme}.png` });
+      await capture(page, `main-page-${theme}`);
     });
 
     test('new-task', async ({ page }) => {
@@ -41,7 +50,7 @@ for (const theme of ['dark', 'light'] as const) {
       await expect(page.locator('.sidebar-subtasks-summary').first()).toBeVisible();
       await expect(page.locator('.sidebar-loading-item')).toHaveCount(0);
       await expect(page.getByRole('combobox')).toHaveValue('claude');
-      await page.screenshot({ path: `${OUTPUT_DIR}/new-task-${theme}.png` });
+      await capture(page, `new-task-${theme}`);
     });
 
     test('conversation', async ({ page }) => {
@@ -69,7 +78,7 @@ for (const theme of ['dark', 'light'] as const) {
       await chip.waitFor({ state: 'visible', timeout: 60_000 });
       await chip.scrollIntoViewIfNeeded();
 
-      await page.screenshot({ path: `${OUTPUT_DIR}/conversation-${theme}.png` });
+      await capture(page, `conversation-${theme}`);
     });
 
     test('file-viewer', async ({ page }) => {
@@ -99,7 +108,7 @@ for (const theme of ['dark', 'light'] as const) {
       await expect(addedLine).toBeInViewport();
       await expect(page.getByText(/^The Python websockets library API changed/)).toBeInViewport();
 
-      await page.screenshot({ path: `${OUTPUT_DIR}/file-viewer-${theme}.png` });
+      await capture(page, `file-viewer-${theme}`);
     });
 
     test('search', async ({ page }) => {
@@ -124,7 +133,7 @@ for (const theme of ['dark', 'light'] as const) {
       // The top-level-only query has fewer results than the visible list.
       await expect(page.locator('.search-result-item').nth(9)).toBeInViewport();
 
-      await page.screenshot({ path: `${OUTPUT_DIR}/search-${theme}.png` });
+      await capture(page, `search-${theme}`);
     });
 
     test('tool-calls', async ({ page }) => {
@@ -150,7 +159,7 @@ for (const theme of ['dark', 'light'] as const) {
         await page.waitForTimeout(300);
       }
 
-      await page.screenshot({ path: `${OUTPUT_DIR}/tool-calls-${theme}.png` });
+      await capture(page, `tool-calls-${theme}`);
     });
 
     // ── Mobile screenshots (portrait) ────────────────────────────────
@@ -159,7 +168,7 @@ for (const theme of ['dark', 'light'] as const) {
       await page.setViewportSize({ width: 390, height: 844 });
       await page.goto('/');
       await page.locator('.welcome-page-header .logo-banner').waitFor({ state: 'visible', timeout: 30_000 });
-      await page.screenshot({ path: `${OUTPUT_DIR}/mobile-main-page-${theme}.png` });
+      await capture(page, `mobile-main-page-${theme}`);
     });
 
     test('mobile-new-task', async ({ page }) => {
@@ -168,7 +177,7 @@ for (const theme of ['dark', 'light'] as const) {
       await page.locator('.task-type-picker').waitFor({ state: 'visible', timeout: 30_000 });
       await expect(page.locator('.task-bar-loading')).toHaveCount(0);
       await expect(page.getByRole('combobox')).toHaveValue('claude');
-      await page.screenshot({ path: `${OUTPUT_DIR}/mobile-new-task-${theme}.png` });
+      await capture(page, `mobile-new-task-${theme}`);
     });
 
     test('mobile-file-viewer', async ({ page }) => {
@@ -191,7 +200,7 @@ for (const theme of ['dark', 'light'] as const) {
       await page.locator('.message.assistant-message').first()
         .waitFor({ state: 'visible', timeout: 30_000 });
 
-      await page.screenshot({ path: `${OUTPUT_DIR}/mobile-conversation-${theme}.png` });
+      await capture(page, `mobile-conversation-${theme}`);
     });
 
     test('mobile-sidebar', async ({ page }) => {
@@ -220,7 +229,7 @@ for (const theme of ['dark', 'light'] as const) {
       await page.locator('.task-bar:visible .hamburger-btn').click();
       await page.locator('.sidebar').waitFor({ state: 'visible', timeout: 5_000 });
 
-      await page.screenshot({ path: `${OUTPUT_DIR}/mobile-sidebar-${theme}.png` });
+      await capture(page, `mobile-sidebar-${theme}`);
     });
   });
 }
