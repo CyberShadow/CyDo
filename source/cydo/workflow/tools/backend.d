@@ -17509,7 +17509,7 @@ unittest
 	bool renderFails;
 	auto waits = new ConditionWaits(ConditionWaitsHost(
 		currentConfig: () => &config,
-		acquireOperationLaunch: id => OperationLaunch.init,
+		acquireOperationLaunch: id => resolve(OperationLaunch.init),
 		renderWakeMessage: (id, vars) {
 			if (renderFails)
 				throw new Exception("undefined wake variable");
@@ -17626,7 +17626,7 @@ unittest
 		currentConfig: () => &config,
 		acquireOperationLaunch: (int id) {
 			++launches;
-			return OperationLaunch.init;
+			return resolve(OperationLaunch.init);
 		},
 	));
 	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(

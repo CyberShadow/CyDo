@@ -42,7 +42,7 @@ struct ConditionWaitsHost
 	void delegate(int, TaskStatus[], TaskStatus, TaskNotificationChange) applyTransition;
 	void delegate(int) publishTaskSnapshot;
 	void delegate(int, bool) persistNeedsAttention;
-	OperationLaunch delegate(int) acquireOperationLaunch;
+	Promise!OperationLaunch delegate(int) acquireOperationLaunch;
 	void delegate(int, string) wakeFromConditionWait;
 	string delegate(int, string[string]) renderWakeMessage;
 	void delegate(int, string, string) appendTaskDiagnostic;
@@ -83,10 +83,12 @@ final class ConditionWaits
 	private ConditionWaitsHost host;
 	private WakeAttempt[int] wakes_;
 	private TimerTask[int] timers;
-	private struct ProbeSlot
+	private final class ProbeSlot
 	{
 		ConditionProbe probe;
 		void delegate() onCancel;
+
+		this(void delegate() onCancel) { this.onCancel = onCancel; }
 	}
 	private ProbeSlot[int] probes;
 	private long delegate(long) startupJitter;
@@ -120,30 +122,42 @@ final class ConditionWaits
 			timeout == 0 ? Nullable!long.init : Nullable!long(timeout));
 	}
 
-	private ConditionProbe startProbe(int tid, string command, Duration timeout,
-		void delegate(ProbeResult) done, long deadlineAt = long.max, void delegate() onCancel = null)
+	private void startProbe(int tid, string command, Duration timeout,
+		void delegate(ProbeResult) done, long deadlineAt = long.max,
+		void delegate() onExpired = null, void delegate() onCancel = null)
 	{
 		assert(tid !in probes);
-		probes[tid] = ProbeSlot(null, onCancel);
-		scope (failure) probes.remove(tid);
-		auto launch = host.acquireOperationLaunch(tid);
-		const sampled = MonoTime.currTime();
-		const remaining = deadlineAt - now();
-		if (remaining <= 0)
-		{
-			launch.release();
-			probes.remove(tid);
-			return null;
-		}
-		auto expires = deadlineAt == long.max ? Nullable!MonoTime.init
-			: Nullable!MonoTime(sampled + remaining.msecs);
-		auto probe = new ConditionProbe(launch.launch, command, timeout,
-			cast(size_t) host.currentConfig().wait_until.max_output_bytes, (ProbeResult result) {
+		auto slot = new ProbeSlot(onCancel);
+		probes[tid] = slot;
+		host.acquireOperationLaunch(tid).then((OperationLaunch launch) {
+			if (probes.get(tid, null) !is slot)
+			{
+				launch.release();
+				return;
+			}
+			const sampled = MonoTime.currTime();
+			const remaining = deadlineAt - now();
+			if (remaining <= 0)
+			{
+				launch.release();
 				probes.remove(tid);
-				done(result);
-			}, () => launch.release(), expires);
-		probes[tid].probe = probe;
-		return probe;
+				onExpired();
+				return;
+			}
+			auto expires = deadlineAt == long.max ? Nullable!MonoTime.init
+				: Nullable!MonoTime(sampled + remaining.msecs);
+			slot.probe = new ConditionProbe(launch.launch, command, timeout,
+				cast(size_t) host.currentConfig().wait_until.max_output_bytes, (ProbeResult result) {
+					probes.remove(tid);
+					done(result);
+				}, () => launch.release(), expires);
+		}, (Exception error) {
+			if (probes.get(tid, null) !is slot)
+				return;
+			probes.remove(tid);
+			done(ProbeResult(ConditionCheck(outcome: ConditionCheckOutcome.error,
+				finished_at: now(), exit_code: -1, launch_error: error.msg)));
+		}).ignoreResult();
 	}
 
 	version (unittest) void delegate() preflightFulfilledForTest;
@@ -163,21 +177,17 @@ final class ConditionWaits
 
 		auto result = new Promise!ConditionCheck;
 		bool settled;
-		try
-			startProbe(tid, command, host.currentConfig().wait_until.checkTimeout(),
-				(ProbeResult probeResult) {
-					settled = true;
-					result.fulfill(probeResult.check);
-					version (unittest)
-						if (preflightFulfilledForTest !is null)
-							preflightFulfilledForTest();
-				}, onCancel: {
-					settled = true;
-					result.fulfill(cancelled());
-				});
-		catch (Exception e)
-			return resolve(ConditionCheck(outcome: ConditionCheckOutcome.error,
-				finished_at: now(), exit_code: -1, launch_error: e.msg));
+		startProbe(tid, command, host.currentConfig().wait_until.checkTimeout(),
+			(ProbeResult probeResult) {
+				settled = true;
+				result.fulfill(probeResult.check);
+				version (unittest)
+					if (preflightFulfilledForTest !is null)
+						preflightFulfilledForTest();
+			}, onCancel: {
+				settled = true;
+				result.fulfill(cancelled());
+			});
 		cancellation.onCancel({
 			if (!settled)
 				cancelProbe(tid);
@@ -267,7 +277,8 @@ final class ConditionWaits
 		{
 			auto slot = *entry;
 			probes.remove(tid);
-			slot.probe.cancel();
+			if (slot.probe !is null)
+				slot.probe.cancel();
 			if (slot.onCancel !is null)
 				slot.onCancel();
 		}
@@ -335,21 +346,9 @@ final class ConditionWaits
 		state.checking = true;
 		task.conditionWait = Nullable!ConditionWaitState(state);
 		auto timeout = host.currentConfig().wait_until.checkTimeout();
-		ConditionProbe probe;
-		try
-			probe = startProbe(tid, state.spec.command, timeout,
-				(ProbeResult result) => recordCheck(tid, result.check), deadline(state));
-		catch (Exception e)
-		{
-			recordCheck(tid, ConditionCheck(outcome: ConditionCheckOutcome.error,
-				finished_at: now(), exit_code: -1, launch_error: e.msg));
-			return;
-		}
-		if (probe is null)
-		{
-			finishWait(tid, "timeout");
-			return;
-		}
+		startProbe(tid, state.spec.command, timeout,
+			(ProbeResult result) => recordCheck(tid, result.check), deadline(state),
+			onExpired: () => finishWait(tid, "timeout"));
 		host.publishTaskSnapshot(tid);
 	}
 
@@ -500,7 +499,7 @@ version (unittest) private final class ConditionWaitFixture
 	long jitterLimit;
 	void delegate() publish;
 
-	this()
+	this(Promise!OperationLaunch pending = null)
 	{
 		persistence = Persistence(":memory:", Durability.fast);
 		tid = persistence.createTask("local", "/project");
@@ -519,7 +518,10 @@ version (unittest) private final class ConditionWaitFixture
 				assert(id == tid && value);
 				++attentionWrites;
 			},
-			acquireOperationLaunch: (int id) { ++launches; return OperationLaunch.init; },
+			acquireOperationLaunch: (int id) {
+				++launches;
+				return pending is null ? resolve(OperationLaunch.init) : pending;
+			},
 			wakeFromConditionWait: (int id, string body) {
 				assert(id == tid && task.status == TaskStatus.sleeping && !task.conditionWait.isNull);
 				woke = body;
@@ -757,7 +759,7 @@ unittest
 	import ae.sys.timing : setInterval;
 	import std.file : exists;
 	import std.path : buildPath;
-	import cydo.foundation.testing : TestDir;
+	import cydo.foundation.testing : drainNextTicks, TestDir;
 
 	foreach (shutdown; [false, true])
 	{
@@ -766,7 +768,9 @@ unittest
 		auto ready = buildPath(scratch.path, "ready");
 		f.enter("touch '" ~ ready ~ "'; sleep 1000");
 		assert(f.waits.checkNow(f.tid) is null);
+		drainNextTicks();
 		auto probe = f.waits.probes[f.tid].probe;
+		assert(probe !is null);
 		bool cancelled;
 		auto watchdog = setTimeout({ assert(false, "Cancelled probe did not reap"); }, 10.seconds);
 		TimerTask observe;
@@ -814,4 +818,146 @@ unittest
 	restored.schedule(f.tid, true);
 	assert(restored.timers.length == 1 && !f.task.conditionWait.get.nextCheckAt.isNull);
 	restored.shutdown();
+}
+
+@("A condition check reserves its slot while launch acquisition is pending")
+unittest
+{
+	auto pending = new Promise!OperationLaunch;
+	auto f = new ConditionWaitFixture(pending);
+	f.enter("exit 1");
+	scope (exit) f.waits.shutdown();
+	assert(f.waits.checkNow(f.tid) is null);
+	assert(f.waits.checkNow(f.tid) == "A check is already running");
+	assert(f.launches == 1 && f.task.conditionWait.get.checking);
+}
+
+@("Cancelling a pending condition check releases its late launch once without recording a check")
+unittest
+{
+	import std.file : exists, write;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+	import std.path : buildPath;
+	import cydo.agent.process : DiagnosticTestLogger;
+	import cydo.foundation.testing : drainNextTicks, TestDir;
+
+	auto scratch = TestDir("condition-wait-late-launch");
+	auto temp = buildPath(scratch.path, "launch-temp");
+	auto log = new DiagnosticTestLogger(LogLevel.warning);
+	auto previousLog = stdThreadLocalLog;
+	stdThreadLocalLog = log;
+	scope (exit) stdThreadLocalLog = previousLog;
+
+	foreach (cancel; ["suspend", "forget", "shutdown"])
+	{
+		auto pending = new Promise!OperationLaunch;
+		auto f = new ConditionWaitFixture(pending);
+		f.enter("exit 0");
+		auto before = f.persistence.loadConditionWaits()[0];
+		assert(f.waits.checkNow(f.tid) is null);
+		auto slot = f.waits.probes[f.tid];
+		switch (cancel)
+		{
+			case "suspend": f.waits.suspend(f.tid); break;
+			case "forget": f.waits.forget(f.tid); break;
+			case "shutdown": f.waits.shutdown(); break;
+			default: assert(false);
+		}
+
+		write(temp, "");
+		OperationLaunch launch;
+		launch.owned = true;
+		launch.launch.sandbox.tempFiles = [temp];
+		pending.fulfill(launch);
+		drainNextTicks();
+		assert(slot.probe is null && f.woke is null, cancel);
+		assert(!exists(temp) && log.messages.length == 0, cancel);
+		assert(f.persistence.loadConditionWaits()[0] == before, cancel);
+	}
+}
+
+@("A rejected condition launch acquisition records an error check")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto pending = new Promise!OperationLaunch;
+	auto f = new ConditionWaitFixture(pending);
+	f.enter("exit 1");
+	scope (exit) f.waits.shutdown();
+	assert(f.waits.checkNow(f.tid) is null);
+	pending.reject(new Exception("Git probe failed"));
+	drainNextTicks();
+
+	auto state = f.task.conditionWait.get;
+	assert(!state.checking && state.checkCount == 1 && state.consecutiveErrors == 1);
+	auto check = state.lastCheck.get;
+	assert(check.outcome == ConditionCheckOutcome.error && check.exit_code == -1);
+	assert(check.launch_error == "Git probe failed");
+	assert(jsonParse!ConditionCheck(f.persistence.loadConditionWaits()[0].lastCheckJson) == check);
+}
+
+@("A condition wait whose deadline passes during launch acquisition wakes with timeout")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.file : exists, write;
+	import std.path : buildPath;
+	import cydo.foundation.testing : TestDir;
+
+	auto pending = new Promise!OperationLaunch;
+	auto f = new ConditionWaitFixture(pending);
+	auto scratch = TestDir("condition-wait-expired-launch");
+	auto temp = buildPath(scratch.path, "launch-temp");
+	write(temp, "");
+	OperationLaunch launch;
+	launch.owned = true;
+	launch.launch.sandbox.tempFiles = [temp];
+
+	f.enter("exit 0", 1);
+	assert(f.waits.checkNow(f.tid) is null);
+	auto slot = f.waits.probes[f.tid];
+	auto deliver = setTimeout({ pending.fulfill(launch); }, 1.seconds);
+	scope (exit)
+	{
+		if (deliver.isWaiting())
+			deliver.cancel();
+		f.waits.shutdown();
+	}
+	socketManager.loop();
+	assert(f.woke == "timeout marker " && slot.probe is null && !exists(temp));
+	assert(f.persistence.loadConditionWaits()[0].checkCount == 0);
+	f.waits.commitWake(f.tid, null);
+	assert(f.task.status == TaskStatus.active && f.persistence.loadConditionWaits().length == 0);
+}
+
+@("Cancelling preflight during acquisition fulfils the cancellation before the launch arrives")
+unittest
+{
+	import std.file : exists, write;
+	import std.path : buildPath;
+	import cydo.foundation.testing : drainNextTicks, TestDir;
+
+	auto pending = new Promise!OperationLaunch;
+	auto f = new ConditionWaitFixture(pending);
+	auto cancellation = new ToolCallCancellation;
+	auto result = f.waits.preflight(f.tid, "exit 0", cancellation);
+	auto slot = f.waits.probes[f.tid];
+	Nullable!ConditionCheck check;
+	result.then((ConditionCheck completed) { check = completed; }).ignoreResult();
+
+	cancellation.cancel();
+	drainNextTicks();
+	assert(check.get.outcome == ConditionCheckOutcome.error);
+	assert(check.get.launch_error == "cancelled by the agent");
+
+	auto scratch = TestDir("condition-preflight-late-launch");
+	auto temp = buildPath(scratch.path, "launch-temp");
+	write(temp, "");
+	OperationLaunch launch;
+	launch.owned = true;
+	launch.launch.sandbox.tempFiles = [temp];
+	pending.fulfill(launch);
+	drainNextTicks();
+	assert(slot.probe is null && !exists(temp));
 }

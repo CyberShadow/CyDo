@@ -3209,17 +3209,28 @@ public:
 
 	/// Use the live session's launch while one runs, else a launch built from
 	/// the current configuration for this one command.
-	OperationLaunch acquireOperationLaunch(int tid, lazy string prefixTempDir = tempDir())
+	Promise!OperationLaunch acquireOperationLaunch(int tid, lazy string prefixTempDir = tempDir())
 	{
-		auto td = requireTask(tid, "Task not found");
-		enforce(td.status != TaskStatus.importable, "The task is importable");
-		bool owned = td.launch.nativeHistoryProfile.root.length == 0;
-		auto launch = owned
-			? buildTaskSessionLaunch(tid, host_.taskAgent(td), inheritedTaskTypeDef(td),
-				inlineGitMetadataSource(),
-				LaunchOwnership.operation, prefixTempDir: prefixTempDir).processLaunch
-			: td.copyLaunch();
-		return OperationLaunch(launch, owned);
+		try
+		{
+			auto prefix = prefixTempDir;
+			auto td = requireTask(tid, "Task not found");
+			enforce(td.status != TaskStatus.importable, "The task is importable");
+			if (td.launch.nativeHistoryProfile.root.length)
+				return resolve(OperationLaunch(td.copyLaunch(), false));
+
+			return probeLaunchGitMetadata(tid).then((LaunchGitProbes probes) {
+				auto current = host_.getTask(tid);
+				enforce(current !is null, "Task not found");
+				if (current.launch.nativeHistoryProfile.root.length)
+					return OperationLaunch(current.copyLaunch(), false);
+				auto launch = buildTaskSessionLaunch(tid, host_.taskAgent(current), inheritedTaskTypeDef(current),
+					&probes.grant, LaunchOwnership.operation, prefixTempDir: prefix);
+				return OperationLaunch(launch.processLaunch, true);
+			});
+		}
+		catch (Exception error)
+			return reject!OperationLaunch(error);
 	}
 
 	/// Use the live session's launch while one runs, else a launch built from
@@ -3232,36 +3243,36 @@ public:
 	private Promise!SandboxedCommandResult runSandboxedCommand(int tid, string[] command,
 		lazy string prefixTempDir)
 	{
-		auto op = acquireOperationLaunch(tid, prefixTempDir);
+		return acquireOperationLaunch(tid, prefixTempDir).then((OperationLaunch op) {
+			AgentProcess child;
+			try
+			{
+				auto spec = launchSandbox.resolvedProcessSpec(op.launch, command);
+				child = new AgentProcess(launchSandbox.renderCommand(op.launch, spec, false),
+					noStdin: true, mode: FramingMode.raw);
+			}
+			catch (Exception e)
+			{
+				op.release();
+				return reject!SandboxedCommandResult(e);
+			}
 
-		AgentProcess child;
-		try
-		{
-			auto spec = launchSandbox.resolvedProcessSpec(op.launch, command);
-			child = new AgentProcess(launchSandbox.renderCommand(op.launch, spec, false),
-				noStdin: true, mode: FramingMode.raw);
-		}
-		catch (Exception e)
-		{
-			op.release();
-			return reject!SandboxedCommandResult(e);
-		}
-
-		import std.array : appender;
-		auto stdout = appender!(immutable(ubyte)[])();
-		auto stderr = appender!string();
-		auto result = new Promise!SandboxedCommandResult;
-		child.onStdoutLine = (string chunk) { stdout.put(cast(immutable(ubyte)[]) chunk); };
-		child.onStderrLine = (string line) {
-			if (stderr.data.length)
-				stderr.put('\n');
-			stderr.put(line);
-		};
-		child.onExit = (int status) {
-			op.release();
-			result.fulfill(SandboxedCommandResult(status, stdout.data, stderr.data));
-		};
-		return result;
+			import std.array : appender;
+			auto stdout = appender!(immutable(ubyte)[])();
+			auto stderr = appender!string();
+			auto result = new Promise!SandboxedCommandResult;
+			child.onStdoutLine = (string chunk) { stdout.put(cast(immutable(ubyte)[]) chunk); };
+			child.onStderrLine = (string line) {
+				if (stderr.data.length)
+					stderr.put('\n');
+				stderr.put(line);
+			};
+			child.onExit = (int status) {
+				op.release();
+				result.fulfill(SandboxedCommandResult(status, stdout.data, stderr.data));
+			};
+			return result;
+		});
 	}
 
 	private TaskSessionLaunch buildTaskSessionLaunch(int tid, TaskAgent selected,
@@ -6367,6 +6378,7 @@ version (unittest) private void withSandboxedCommandTestRunner(scope ref const(S
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				sandbox, "", fixture.linkedCheckout, "", "", isolateFilesystem,
 				"", AgentDriver.claude, configuredAgent);
+			runner.host_.shuttingDown = () => false;
 			test(runner, &tasks[1], fixture);
 		});
 }
@@ -6384,6 +6396,17 @@ version (unittest) private SandboxedCommandResult waitForSandboxedCommand(
 	assert(!result.isNull, "The sandboxed command did not finish");
 	return result.get;
 }
+
+version (unittest) private Exception sandboxedCommandFailure(Promise!SandboxedCommandResult command)
+{
+	Exception failure;
+	command.then((SandboxedCommandResult) { assert(false, "Sandboxed command unexpectedly succeeded"); },
+		(Exception error) { failure = error; }).ignoreResult();
+	socketManager.loop();
+	assert(failure !is null, "The sandboxed command did not reject");
+	return failure;
+}
+
 
 unittest
 {
@@ -6407,7 +6430,9 @@ unittest
 				td.installLaunch(updatedLaunch);
 			}
 			assert(td.overrides == TaskOverrides.init);
-			runner.host_.currentConfig().workspaces = [];
+			runner.host_.runLaunchProbe = (LaunchGitProbes delegate()) {
+				assert(false, "A live launch must bypass Git probing");
+			};
 			auto result = waitForSandboxedCommand(runner.runInTaskSandbox(1,
 				["/bin/sh", "-c", "printf %s \"$MARK\""]));
 			assert(result.status == 0);
@@ -6416,10 +6441,11 @@ unittest
 		delegate Agent(int) { assert(false, "A live launch must be reused without building a launch"); });
 }
 
+@("A one-shot sandbox command waits for Git grants and cleans up its owned launch")
 unittest
 {
 	import std.range : empty;
-	import std.file : dirEntries, mkdir, SpanMode, write;
+	import std.file : dirEntries, exists, mkdir, readText, SpanMode, write;
 	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
 
 	auto gitEnv = testGitEnvironment();
@@ -6431,7 +6457,10 @@ unittest
 			auto bin = buildPath(fixture.root, "bin");
 			mkdir(bin);
 			auto bwrap = buildPath(bin, "bwrap");
+			auto args = buildPath(fixture.root, "bwrap-args");
+			auto runtime = runtimeDir(runner.host_.runtimeBase);
 			write(bwrap, "#!/bin/sh\n"
+				~ "printf '%s\\n' \"$@\" > '" ~ args ~ "'\n"
 				~ "while [ \"$#\" -gt 0 ]; do\n"
 				~ "  case \"$1\" in\n"
 				~ "    --chdir) cd \"$2\" || exit 1; shift ;;\n"
@@ -6443,14 +6472,46 @@ unittest
 			assert(execute(["chmod", "+x", bwrap]).status == 0);
 			runner.host_.bwrapCandidates = [bwrap];
 
-			auto prefixTemps = TestDir("op");
-			auto runtime = runtimeDir(runner.host_.runtimeBase);
-			auto command = runner.runSandboxedCommand(1,
-				["/bin/sh", "-c", "printf %s \"$PWD\""], prefixTemps.path);
-			auto createdOverlay = !dirEntries(runtime, "cydo-gitconfig-*", SpanMode.shallow).empty;
+			td.projectPath = fixture.primaryRepo;
+			td.worktreeTid = td.tid;
+			runner.host_.worktreePath = (const TaskData*) => fixture.linkedCheckout;
+			auto inlineLaunch = runner.prepareOperationSessionLaunch(td.tid,
+				runner.host_.taskAgent(td), runner.inheritedTaskTypeDef(td));
+			auto spec = launchSandbox.resolvedProcessSpec(inlineLaunch.processLaunch, ["/bin/sh", "-c", ":"]);
+			auto inlineArgs = launchSandbox.renderCommand(inlineLaunch.processLaunch, spec, false).argv;
+			launchSandbox.cleanup(inlineLaunch.processLaunch.sandbox);
 
+			auto pending = new Promise!LaunchGitProbes;
+			LaunchGitProbes delegate() job;
+			runner.host_.runLaunchProbe = (LaunchGitProbes delegate() probe) {
+				assert(job is null);
+				job = probe;
+				return pending;
+			};
+			auto prefixTemps = TestDir("op");
+			auto command = runner.runSandboxedCommand(td.tid,
+				["/bin/sh", "-c", "printf %s \"$PWD\""], prefixTemps.path);
+			bool settled, otherTickRan;
+			command.then((SandboxedCommandResult) { settled = true; },
+				(Exception) { settled = true; }).ignoreResult();
+			onNextTick(socketManager, { otherTickRan = true; });
+			drainNextTicks();
+			assert(job !is null && otherTickRan && !settled && !exists(args));
+			assert(dirEntries(runtime, "cydo-gitconfig-*", SpanMode.shallow).empty);
+
+			pending.fulfill(job());
+			drainNextTicks();
+			assert(!dirEntries(runtime, "cydo-gitconfig-*", SpanMode.shallow).empty,
+				"The operation launch created no Git config overlay");
 			auto result = waitForSandboxedCommand(command);
-			assert(createdOverlay, "The operation launch created no Git config overlay");
+			import std.array : split;
+			auto actualArgs = readText(args).split("\n");
+			foreach (path; [fixture.commonGitDir, fixture.linkedGitDir])
+			{
+				import std.algorithm : count;
+				assert(inlineArgs.count(path) > 0);
+				assert(actualArgs.count(path) == inlineArgs.count(path));
+			}
 			assert(result.status == 0, result.stderr);
 			assert(cast(string) result.stdout == fixture.linkedCheckout);
 			assert(dirEntries(prefixTemps.path, SpanMode.shallow).empty,
@@ -6484,7 +6545,8 @@ unittest
 	withSandboxedCommandTestRunner(gitEnv, "importable",
 		(TaskSessionRunner runner, TaskData* td, GitMetadataLaunchFixture) {
 			td.status = TaskStatus.importable;
-			assertThrown!Exception(runner.runInTaskSandbox(1, ["/bin/sh", "-c", ":"]));
+			assert(sandboxedCommandFailure(runner.runInTaskSandbox(1, ["/bin/sh", "-c", ":"])).msg
+				== "The task is importable");
 		},
 		delegate Agent(int) { assert(false, "An importable task must be rejected before building a launch"); });
 }
@@ -11697,7 +11759,6 @@ unittest // Launch failures preserve the stored agent and existing native histor
 unittest
 {
 	import std.algorithm : canFind;
-	import std.exception : collectException;
 	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
 	import cydo.protocol : PoolStrategy;
 
@@ -11707,7 +11768,7 @@ unittest
 			auto config = runner.host_.currentConfig();
 			config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
 			task.agentName = "pool";
-			auto refusal = collectException!TaskAgentUnavailable(runner.runInTaskSandbox(task.tid,
+			auto refusal = cast(TaskAgentUnavailable) sandboxedCommandFailure(runner.runInTaskSandbox(task.tid,
 				["/bin/sh", "-c", "printf ok"]));
 			assert(refusal !is null && refusal.state == TaskAgentState.unallocatedPool
 				&& refusal.msg.canFind("Task 1 names pool pool"));
@@ -11722,7 +11783,6 @@ unittest
 	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
 	import cydo.protocol : PoolStrategy;
 	import std.algorithm : canFind;
-	import std.exception : collectException;
 
 	auto gitEnv = testGitEnvironment();
 	withSandboxedCommandTestRunner(gitEnv, "bound-pool",
@@ -11731,7 +11791,7 @@ unittest
 			config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
 			task.agentName = "pool";
 			task.agentSessionId = "native-session";
-			auto rejection = collectException!TaskAgentUnavailable(runner.runInTaskSandbox(task.tid,
+			auto rejection = cast(TaskAgentUnavailable) sandboxedCommandFailure(runner.runInTaskSandbox(task.tid,
 				["/bin/sh", "-c", "printf ok"]));
 			assert(rejection !is null && rejection.state == TaskAgentState.boundPool
 				&& rejection.msg.canFind("Restore the original agent"));
@@ -11742,13 +11802,12 @@ unittest
 @("A pre-session sandbox read rejects a removed concrete agent with its diagnostic")
 unittest
 {
-	import std.exception : collectException;
 
 	auto gitEnv = testGitEnvironment();
 	withSandboxedCommandTestRunner(gitEnv, "removed-agent",
 		(TaskSessionRunner runner, TaskData* task, GitMetadataLaunchFixture fixture) {
 			task.agentName = "removed";
-			auto rejection = collectException!TaskAgentUnavailable(runner.runInTaskSandbox(task.tid,
+			auto rejection = cast(TaskAgentUnavailable) sandboxedCommandFailure(runner.runInTaskSandbox(task.tid,
 				["/bin/sh", "-c", "printf ok"]));
 			assert(rejection !is null && rejection.state == TaskAgentState.unconfigured
 				&& rejection.msg == "Unknown configured agent: removed");
@@ -12551,6 +12610,51 @@ version (unittest) private final class LaunchProbeFixture
 		assert(lifecycle.diagnostics[0].canFind("Failed to resume session")
 			&& lifecycle.diagnostics[0].canFind(reason));
 	}
+}
+
+@("A sandbox command reuses a live launch installed while Git probing is pending")
+unittest
+{
+	import std.file : exists, write;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "operation-probe-live", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		auto command = fixture.runner.runInTaskSandbox(fixture.task.tid,
+			["/bin/sh", "-c", "printf %s \"$MARK\""]);
+		assert(fixture.job !is null);
+		auto liveTemp = buildPath(git.root, "live-temp");
+		write(liveTemp, "");
+		auto launch = fixture.task.copyLaunch();
+		launch.nativeHistoryProfile.root = buildPath(git.root, "live-profile");
+		launch.sandboxPrefix = ["env", "MARK=live"];
+		launch.sandbox.tempFiles = [liveTemp];
+		fixture.task.installLaunch(launch);
+
+		fixture.release();
+		auto result = waitForSandboxedCommand(command);
+		assert(result.status == 0 && cast(string) result.stdout == "live");
+		assert(exists(liveTemp), "The command cleaned up a borrowed launch");
+	});
+}
+
+@("Deleting a draft during Git probing rejects its sandbox command")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "operation-probe-deleted", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		fixture.task.status = TaskStatus.pending;
+		auto command = fixture.runner.runInTaskSandbox(fixture.task.tid, ["/bin/sh", "-c", ":"]);
+		assert(fixture.job !is null);
+		fixture.runner.host_.getTask = (int) => null;
+		Exception failure;
+		command.then((SandboxedCommandResult) { assert(false, "Deleted task ran its command"); },
+			(Exception error) { failure = error; }).ignoreResult();
+
+		fixture.release();
+		assert(failure !is null && failure.msg == "Task not found");
+	});
 }
 
 @("A pending Git probe leaves the loop responsive and installs the inline launch grants")
@@ -13528,7 +13632,7 @@ version (unittest) package(cydo) final class SleepingExitFixture
 		waits = new ConditionWaits(ConditionWaitsHost(
 			getTask: id => task, snapshotTaskIds: () => [1], currentConfig: () => &config,
 			persistence: &database, applyTransition: &lifecycle.applyTransition,
-			publishTaskSnapshot: (int) {}, acquireOperationLaunch: id => OperationLaunch.init,
+			publishTaskSnapshot: (int) {}, acquireOperationLaunch: id => resolve(OperationLaunch.init),
 			wakeFromConditionWait: &runner.wakeFromConditionWait,
 			renderWakeMessage: (id, vars) {
 				if (renderFails)
