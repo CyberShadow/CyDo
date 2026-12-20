@@ -2458,12 +2458,11 @@ class HistoryEventPipeline
 			return;
 		foreach (seq; 0 .. td.history.length)
 		{
-			auto view = readHistoryEnvelope(td.history[seq]);
-			if (view.isUnconfirmed)
+			if (!td.history.factsAt(seq).isConversationUser)
 				continue;
+			auto view = readHistoryEnvelope(td.history[seq]);
 			auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
-			if (!probe.isConversationUser
-				|| !newlyAmbiguous.canFind(probe.history_boundary.anchor))
+			if (!newlyAmbiguous.canFind(probe.history_boundary.anchor))
 				continue;
 			auto event = markAmbiguousClaudePrompt(view.event, probe);
 			if (event.json !is null)
