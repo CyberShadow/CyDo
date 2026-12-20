@@ -1435,6 +1435,18 @@ final class OpencodeSessionFold
 	@property bool hasOutstandingAdmissions() const { return awaitingEcho || outstandingAdmissions_.length != 0; }
 	@property bool hasPendingInbox() const { return pendingInbox_.length != 0; }
 
+	@property string[] pendingInboxIds() const { return pendingInbox_.keys; }
+
+	void dropRevertedInboxEntries(string[] candidates, const JSONFragment[] stillPending)
+	{
+		bool[string] retained;
+		foreach (ref row; stillPending)
+			retained[readJsonDiscriminator(row.json, "id")] = true;
+		foreach (id; candidates)
+			if (id !in retained)
+				pendingInbox_.remove(id);
+	}
+
 	bool ownsShell(string id) const
 	{
 		return (id in shells_) !is null;

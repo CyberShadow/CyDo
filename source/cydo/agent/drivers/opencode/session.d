@@ -5,7 +5,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract;
 import cydo.agent.drivers.opencode.children;
 import cydo.agent.drivers.opencode.events;
-import cydo.agent.drivers.opencode.history : fetchChildResources, fetchLastRecordId, fetchLatestIdleMessage, fetchSessionHistory, fetchStepSinceIdle, idleMessageId, OpencodeReplay;
+import cydo.agent.drivers.opencode.history : fetchChildResources, fetchLastRecordId, fetchLatestIdleMessage, fetchSessionHistory, fetchSessionRecords, fetchStepSinceIdle, selectOpencodeUndoCut, opencodeCutDigest, opencodeUndoScopeChanged, OpencodeHistoryTranslator, idleMessageId, OpencodeReplay;
 import cydo.agent.drivers.opencode.server;
 import cydo.agent.process : AgentProcess, EnvironmentEntry, ExecFailure, InteractiveLaunch, ReadinessQueue, interactiveLaunch;
 import cydo.agent.session;
@@ -16,7 +16,7 @@ import cydo.protocol;
 import cydo.runtime.config : ModelSpec, ModelSpecFields, opencodeModelSeparator, validateOpenCodeModelEffort;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
 import cydo.runtime.launch.types : MemoryKill, ProcessLaunch;
-import std.algorithm.searching : canFind;
+import std.algorithm.searching : canFind, find;
 import std.array : join;
 import std.base64 : Base64;
 import std.conv : to;
@@ -458,6 +458,74 @@ package Promise!DriverHistory readPassiveOpencodeHistory(DriverHistoryLaunch his
 	return result;
 }
 
+private Promise!string forkOpencodeHistory(OpencodeHttpClient client, string id, HistoryBoundary boundary)
+{
+	static struct ForkRequest { @JSONOptional string before; }
+
+	Promise!string fork(string before)
+	{
+		return client.request("POST", "/api/session/" ~ id ~ "/fork", toJson(ForkRequest(before)))
+			.then((response) => jsonParse!NativeSessionResponse(response.responseBody).data.id);
+	}
+
+	return resolve().then(() {
+		if (boundary.kind == HistoryBoundaryKind.user || !boundary.anchor.length)
+			return fork(boundary.anchor);
+		return fetchSessionRecords(client, id).then((JSONFragment[] records) {
+			enforce(boundary.anchor.startsWith("through:"), "Invalid OpenCode turn boundary");
+			foreach (index, record; records)
+				if (idleMessageId(record.json) == boundary.anchor["through:".length .. $])
+					return fork(index + 1 == records.length ? null
+						: readJsonDiscriminator(records[index + 1].json, "id"));
+			throw new Exception("OpenCode could not find the fork turn boundary");
+		});
+	});
+}
+
+private Promise!T runPassiveOpencodeOperation(T)(ProcessLaunch launch, string operation,
+	Promise!T delegate(OpencodeHttpClient) run)
+{
+	auto result = new Promise!T;
+	auto worker = new NativeServer;
+	T value;
+	bool completed;
+	Exception failure;
+	worker.onFailure = (reason) { failure = new Exception(reason); worker.close(); };
+	worker.onExit = (status) {
+		if (failure)
+			result.reject(failure);
+		else if (!completed || status != 0)
+			result.reject(new Exception("OpenCode " ~ operation ~ " worker exited before completion"));
+		else
+			result.fulfill(value);
+	};
+	worker.events.onConnected = (string url) {
+		resolve().then(() => run(worker.client)).then((T loaded) {
+			value = loaded;
+			completed = true;
+			worker.close();
+		}, (Exception error) {
+			failure = error;
+			worker.close();
+		}).ignoreResult();
+	};
+	try
+		worker.start(launch, OpenCodeConfig.init, null);
+	catch (Exception error)
+		result.reject(error);
+	return result;
+}
+
+package Promise!string coldForkOpencodeHistory(ProcessLaunch launch, string id, HistoryBoundary boundary)
+{
+	return runPassiveOpencodeOperation!string(launch, "fork", client => forkOpencodeHistory(client, id, boundary));
+}
+
+package Promise!(JSONFragment[]) coldReadOpencodeRecords(ProcessLaunch launch, string id)
+{
+	return runPassiveOpencodeOperation!(JSONFragment[])(launch, "history", client => fetchSessionRecords(client, id));
+}
+
 package Promise!string opencodeOneShot(ProcessLaunch launch, ModelSpec spec, string text)
 {
 	try
@@ -787,7 +855,7 @@ private McpStatusReply parseMcpStatus(string raw)
 	return reply;
 }
 
-final class OpencodeSession : McpStatusSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession
+final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, DeferredProcessSession, PermissionPromptSession, ReceiptDecisionSession
 {
 	mixin OpencodeRouteIo;
 	private @property OpencodeHttpClient client() { return server_.client; }
@@ -799,7 +867,18 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 	private OpencodeSessionFold fold_;
 	private OpencodeChild[string] children_;
 	private bool[string] forkedSessions_;
-	private bool[string] revertInFlight_;
+	private struct OpencodeRevert
+	{
+		string messageID;
+		JSONFragment[] kept;
+		bool committed;
+		Promise!void folded;
+		void delegate() transcriptChanged;
+		Promise!void delegate() refreshInbox;
+	}
+	private OpencodeRevert[string] revertInFlight_;
+	private void delegate() nativeIdleChanged_;
+	private bool lastNativeIdle_, lastNativeTreeIdle_;
 	private bool[string] unroutedShells_;
 	private OpencodeRunHost runHost_;
 	private bool delegate(ref ResourceDiscovery) resourceDiscovered_;
@@ -811,6 +890,7 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 	private string id_, createdId_, instructions_, failure_, version_;
 	private string directory_;
 	private void delegate() mcpStatusChanged_;
+	// Init and the transcript at open or at the last committed root revert.
 	private TranslatedEvent[] openingHistory_;
 	private ModelRef model_;
 	private void delegate() workerSpawned_, abandoned_, reaped_, heldReaped_;
@@ -1008,12 +1088,7 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 		// Native model-switched records need session/init even in replay.
 		openingHistory_ = [init] ~ replay.rows;
 		announceState();
-		foreach_reverse (ref row; replay.rows)
-			if (translatedEventHead(row.translated).type == "turn/result")
-			{
-				foldedIdleIds_[idleMessageId(row.raw)] = true;
-				break;
-			}
+		seedFoldedIdleIds();
 		if (started_)
 			started_(id_);
 		if (persisted_)
@@ -1032,6 +1107,7 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 		opening_ = false;
 		readiness_.open();
 		announceState();
+		notifyNativeIdle();
 		output_.whenIdle(&onOutputIdle);
 		return resolve();
 	}
@@ -1093,6 +1169,171 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 	Promise!void mcpReconnect(string name) { assert(false); }
 	Promise!void mcpToggle(string name, bool enabled) { assert(false); }
 
+	private void seedFoldedIdleIds()
+	{
+		foldedIdleIds_ = null;
+		foreach_reverse (ref row; openingHistory_)
+			if (translatedEventHead(row.translated).type == "turn/result")
+			{
+				foldedIdleIds_[idleMessageId(row.raw)] = true;
+				break;
+			}
+	}
+
+	Promise!void whenHistoryReady()
+	{
+		auto ready = new Promise!void;
+		readiness_.wait(() { ready.fulfill(); }, (Exception error) { ready.reject(error); });
+		return ready;
+	}
+
+	@property string nativeSessionId() { return id_; }
+
+	Promise!string forkNative(string sessionId, HistoryBoundary boundary)
+	{
+		return forkOpencodeHistory(client, sessionId, boundary);
+	}
+
+	Promise!(JSONFragment[]) readNativeRecords(string sessionId)
+	{
+		return resolve().then(() => fetchSessionRecords(client, sessionId));
+	}
+
+	Promise!void revertNative(string sessionId, HistoryBoundary boundary, bool files,
+		string confirmedCut, void delegate() dispatched)
+	{
+		static struct StageRequest { string messageID; bool files; }
+
+		assert(sessionId !in revertInFlight_);
+		revertInFlight_[sessionId] = OpencodeRevert(transcriptChanged: dispatched);
+		void release()
+		{
+			revertInFlight_.remove(sessionId);
+			if (!revertInFlight_.length)
+				onNextTick(socketManager, { output_.whenIdle(&onOutputIdle); });
+		}
+
+		return readNativeRecords(sessionId).then((JSONFragment[] records) {
+			auto cut = selectOpencodeUndoCut(records, boundary);
+			enforce(nativeHistoryTreeIdle, "Undo needs the OpenCode session and its subagents idle");
+			enforce(opencodeCutDigest(cut) == confirmedCut, opencodeUndoScopeChanged);
+			auto entry = sessionId in revertInFlight_;
+			entry.messageID = cut.messageId;
+			entry.kept = cut.kept;
+			auto path = "/api/session/" ~ sessionId ~ "/revert";
+			return client.request("POST", path ~ "/stage", toJson(StageRequest(cut.messageId, files)));
+		}).then((response) => client.request("POST", "/api/session/" ~ sessionId ~ "/revert/commit"))
+			.then((response) {
+				enforce(response.status == 204, "OpenCode revert commit expected HTTP 204");
+				auto entry = sessionId in revertInFlight_;
+				if (entry.committed)
+					return resolve();
+				if (closing_)
+					throw new OpencodeHttpClosed;
+				return entry.folded = new Promise!void;
+			}).then({
+				auto refresh = revertInFlight_[sessionId].refreshInbox;
+				if (refresh is null)
+					release();
+				else
+				{
+					// The cut is durable. Keep dispatch held until the inbox is
+					// synchronized or the lease is lost, independently of undo.
+					resolve().then(refresh).then(&release, (Exception error) {
+						scope (exit) release();
+						failRequest(error);
+					}).ignoreResult();
+				}
+			}, (Exception error) {
+				release();
+				throw error;
+			});
+	}
+
+	private void foldRevert(string id, OpencodeChild* child, const ref EventScopeEnvelope event, string raw)
+	{
+		auto entry = id in revertInFlight_;
+		enforce(entry !is null, "OpenCode " ~ event.type ~ " without a CyDo revert in flight for " ~ id);
+		switch (event.type)
+		{
+		case "session.revert.staged":
+			auto stage = decodeSessionRevertStagedEvent(raw);
+			enforce(stage.revert.messageID == entry.messageID, "OpenCode staged a different revert boundary");
+			return;
+		case "session.revert.committed":
+			auto commit = jsonParse!SessionRevertCommittedData(event.data.json);
+			enforce(!entry.committed && commit.to == entry.messageID, "OpenCode committed an unexpected revert boundary");
+			if (child)
+			{
+				enforce(child.route !is null, "OpenCode reverted a child without an attached route");
+				auto kept = entry.kept;
+				child.route.restartWindowAfterRevert(kept.length ? readJsonDiscriminator(kept[$ - 1].json, "id") : null);
+			}
+			else
+			{
+				assert(translatedEventHead(openingHistory_[0].translated).type == "session/init");
+				openingHistory_ = [openingHistory_[0]] ~ new OpencodeHistoryTranslator().translateRecords(entry.kept);
+				seedFoldedIdleIds();
+			}
+			auto targetFold = child ? child.fold : fold_;
+			auto parked = targetFold.pendingInboxIds;
+			// The message and inbox APIs omit the sequence numbers used to prune
+			// the inbox at the cut. Check only entries pending at the committed fold.
+			if (parked.length)
+				entry.refreshInbox = () => client.request("GET", "/api/session/" ~ id ~ "/inbox").then((response) {
+					targetFold.dropRevertedInboxEntries(parked, jsonParse!InboxResponse(response.responseBody).data);
+				});
+			entry.committed = true;
+			if (entry.transcriptChanged)
+				entry.transcriptChanged();
+			if (entry.folded)
+				entry.folded.fulfill();
+			return;
+		case "session.revert.cleared":
+			throw new Exception("OpenCode cleared a CyDo revert");
+		default:
+			assert(0, "Unexpected OpenCode revert event type");
+		}
+	}
+
+	@property bool nativeHistoryIdle()
+	{
+		return !opening_ && !inputClosed && !closing_ && !switching_ && !interruptPending_
+			&& !posted_ && !queued_.length && !permissions_.length
+			&& !fold_.inExecution && !fold_.hasOutstandingAdmissions;
+	}
+
+	@property bool nativeHistoryTreeIdle()
+	{
+		if (!nativeHistoryIdle || backgroundWork.length)
+			return false;
+		foreach (ref child; children_)
+			if ((child.fold && (child.fold.inExecution || child.fold.hasOutstandingAdmissions))
+				|| (child.route && !child.route.localSubmissionsIdle))
+				return false;
+		return true;
+	}
+
+	@property bool preservesPreUndoHistory() { return true; }
+	@property void onNativeHistoryIdleChanged(void delegate() callback) { nativeIdleChanged_ = callback; }
+	@property void onNativeUndoScopeChanged(void delegate() callback) {}
+
+	private void notifyNativeIdle()
+	{
+		const idle = nativeHistoryIdle;
+		const treeIdle = nativeHistoryTreeIdle;
+		if (idle != lastNativeIdle_ || treeIdle != lastNativeTreeIdle_)
+		{
+			lastNativeIdle_ = idle;
+			lastNativeTreeIdle_ = treeIdle;
+			if (nativeIdleChanged_)
+				output_.afterHeld(nativeIdleChanged_);
+		}
+		foreach (ref child; children_)
+			if (child.route)
+				child.route.notifyNativeIdle(treeIdle);
+	}
+
 	private void receiveEvent(string raw)
 	{
 		EventScopeEnvelope event;
@@ -1137,8 +1378,11 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 	private void handleEvent(string raw, EventScopeEnvelope event)
 	{
 		scope (exit)
+		{
+			notifyNativeIdle();
 			if (draining_)
 				output_.whenIdle(&onOutputIdle);
+		}
 		auto fold = fold_;
 		OpencodeChild* child;
 		string childId;
@@ -1199,13 +1443,19 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 				auto id = eventSessionId(event);
 				if (id in forkedSessions_)
 					return;
-				if (event.type.startsWith("session.revert."))
-					enforce(id in revertInFlight_, "OpenCode " ~ event.type ~ " without a CyDo revert in flight for " ~ id);
 				if (id.length && id != id_ && !(id == "global" && event.type.startsWith("form.")))
 				{
 					child = id in children_;
 					childId = id;
 					enforce(child !is null, "OpenCode " ~ event.type ~ " belongs to unknown session " ~ id);
+				}
+				if (event.type.startsWith("session.revert."))
+				{
+					foldRevert(id, child, event, raw);
+					return;
+				}
+				if (child)
+				{
 					if (!child.route && event.type == "shell.created")
 						unroutedShells_[jsonParse!ShellCreatedData(event.data.json).info.id] = true;
 					if (!child.route)
@@ -1254,6 +1504,11 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 		}
 		auto wasExecuting = fold.inExecution;
 		auto rows = fold.fold(raw);
+		if (rows.length && id_ in revertInFlight_)
+		{
+			fail("OpenCode root produced output during a CyDo revert — " ~ raw);
+			return;
+		}
 
 		foreach (row; rows)
 			output_.publish(row);
@@ -1279,6 +1534,7 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 			|| (event.type == "session.compaction.ended" && !wasExecuting)))
 			requestContextUsage();
 		state_.update(inputState);
+		notifyNativeIdle();
 	}
 
 	private void discoverChild(ref ResourceDiscovery discovery, string parentId, string windowStart, JSONFragment[] inbox = null, bool stepSinceIdle = false)
@@ -1316,6 +1572,7 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 		fold.onFormCreated = (const ref FormCreatedData form, string directory, string raw) {
 			cancelForm(form, directory, raw, route);
 		};
+		route.bindNativeHistory(this);
 		child.route = route;
 		child.windowStart.nullify();
 		return route;
@@ -1370,9 +1627,11 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 
 	private void onOutputIdle()
 	{
+		// Publish queued work before dispatch installs the admission barrier.
+		notifyNativeIdle();
 		if (draining_)
 			advanceDrain();
-		else if (!ending_.begun && !closing_ && !opening_ && !posted_ && !switching_)
+		else if (!ending_.begun && !closing_ && !opening_ && !posted_ && !switching_ && !revertInFlight_.length)
 		{
 			if (queued_.length)
 				dispatchSubmission();
@@ -1423,6 +1682,7 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 
 		switching_ = true;
 		announceState();
+		notifyNativeIdle();
 		return resolve().then({
 			request.model = selection.length ? nativeModel(selection, model_.variant) : model_;
 			// A present empty effort selects the explicit model's default
@@ -1438,10 +1698,12 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 				model: model_.providerID ~ "/" ~ model_.id)), toJson(ModelChangeSource(request, response.status))));
 			switching_ = false;
 			announceState();
+			notifyNativeIdle();
 			output_.whenIdle(&onOutputIdle);
 		}).except((Exception error) {
 			switching_ = false;
 			announceState();
+			notifyNativeIdle();
 			output_.whenIdle(&onOutputIdle);
 			throw error;
 		});
@@ -1494,6 +1756,7 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 	private void interruptRoot()
 	{
 		interruptPending_ = true;
+		notifyNativeIdle();
 		interruptSession(id_).then({
 			interruptPending_ = false;
 			output_.whenIdle(&onOutputIdle);
@@ -1532,6 +1795,7 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 			draining_ = true;
 			output_.whenIdle(&onOutputIdle);
 		}
+		notifyNativeIdle();
 	}
 
 	private void cancelModelTerminalWait()
@@ -1543,12 +1807,24 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 		}
 	}
 
+	private void cancelRevertWaits()
+	{
+		foreach (ref revert; revertInFlight_)
+			if (revert.folded && !revert.committed)
+			{
+				auto folded = revert.folded;
+				revert.folded = null;
+				folded.reject(new OpencodeHttpClosed);
+			}
+	}
+
 	private void closeLease()
 	{
 		if (closing_)
 			return;
 		closing_ = true;
 		cancelModelTerminalWait();
+		cancelRevertWaits();
 		server_.close();
 		if (!process && !server_.client)
 			onNextTick(socketManager, { processExited(0); });
@@ -1598,6 +1874,7 @@ final class OpencodeSession : McpStatusSession, DeferredProcessSession, Permissi
 		}
 		rejectQueued(reason);
 		output_.sequence({
+			cancelRevertWaits();
 			if (instructions_.length)
 			{
 				try
@@ -3599,7 +3876,7 @@ unittest
 	output.sequence({ reported["msg_live"] = true; });
 	auto client = new OpencodeHttpClient("http://127.0.0.1:1", "test");
 	bool loaded;
-	loadOpencodeChildHistory(client, output, "child", "", () => reported, () {
+	loadOpencodeChildHistory(client, output, "child", () => "", () => reported, () {
 		assert("msg_live" in reported);
 		return reported;
 	}).then((DriverHistory history) {
@@ -4200,7 +4477,7 @@ unittest
 		session.id_ = data.sessionID;
 		session.fold_ = new OpencodeSessionFold(session.id_);
 		session.fold_.onProtocolFailure = &session.fail;
-		session.revertInFlight_[session.id_] = true;
+		session.revertInFlight_[session.id_] = OpencodeSession.OpencodeRevert(data.revert.messageID);
 		session.receiveEvent(raw);
 		drainNextTicks();
 		assert(!rows.length && !session.closing_);
@@ -4209,32 +4486,395 @@ unittest
 	assert(false, "Missing staged Git revert");
 }
 
-@("OpenCode accepts the owner's revert control events while a revert is in flight")
+@("OpenCode rebases the root transcript and idle watermark on a committed revert")
 unittest
 {
 	import std.string : splitLines;
 
-	auto session = testSession();
-	TranslatedEvent[] rows;
-	session.onOutput = (row) { rows ~= row; };
-	string[] seen;
-	foreach (line; import("opencode/fork-revert.sse.ndjson").splitLines)
+	auto pre = jsonParse!MessagePage(import("opencode/fork-revert.pre-revert.history.json")).data;
+	auto after = jsonParse!MessagePage(import("opencode/fork-revert.history.json")).data;
+	auto frames = import("opencode/fork-revert.sse.ndjson").splitLines;
+	auto stage = frames.find!(raw => readJsonDiscriminator(raw, "type") == "session.revert.staged");
+	auto committed = stage[1];
+	auto stageFrame = decodeEventScope(stage[0]);
+	auto root = eventSessionId(stageFrame);
+	auto init = TranslatedEvent(toJson(SessionInitEvent(session_id: root)), null);
+	foreach (mode; ["ok", "output", "wrong commit", "duplicate commit", "wrong stage"])
 	{
-		auto frame = decodeEventScope(line);
-		if (!frame.type.startsWith("session.revert."))
-			continue;
-		if (!seen.length)
+		auto session = testSession();
+		session.id_ = root;
+		session.fold_ = new OpencodeSessionFold(session.id_);
+		session.fold_.onProtocolFailure = &session.fail;
+		session.server_.client = new OpencodeHttpClient("http://127.0.0.1:1", "test");
+		session.openingHistory_ = [init] ~ new OpencodeHistoryTranslator().translateRecords(pre);
+		session.seedFoldedIdleIds();
+		session.opening_ = false;
+		string failure;
+		session.onEnding = (EndingCause, string reason) { failure = reason; };
+		auto cut = mode == "wrong stage" ? "wrong" : "msg_fixture_fr_2";
+		int commits;
+		session.revertInFlight_[session.id_] = OpencodeSession.OpencodeRevert(cut, pre[0 .. 3],
+			transcriptChanged: () { ++commits; });
+		session.receiveEvent(stage[0]);
+		assert(commits == 0);
+		if (mode == "wrong commit")
+			session.revertInFlight_[session.id_].messageID = "wrong";
+		if (mode != "wrong stage")
+			session.receiveEvent(committed);
+		if (mode == "duplicate commit")
+			session.receiveEvent(committed);
+		assert(commits == (mode == "ok" || mode == "output" || mode == "duplicate commit"));
+		if (mode == "ok")
 		{
-			session.id_ = eventSessionId(frame);
-			session.fold_ = new OpencodeSessionFold(session.id_);
-			session.fold_.onProtocolFailure = &session.fail;
-			session.revertInFlight_[session.id_] = true;
+			bool loaded;
+			session.readHistory(session.id_).then((DriverHistory history) {
+				assert(history.events == [init] ~ new OpencodeHistoryTranslator().translateRecords(after[0 .. 3]));
+				loaded = true;
+			}).ignoreResult();
+			drainNextTicks();
+			assert(loaded);
+			assert(session.foldedIdleIds_.keys == ["msg_28f34f0740010NFvj0wNJb8aIh"]);
+			session.revertInFlight_.remove(session.id_);
 		}
-		assert(eventSessionId(frame) == session.id_);
-		seen ~= frame.type;
-		session.receiveEvent(line);
+		if (mode == "ok" || mode == "output")
+			foreach (raw; stage[2 .. $])
+			{
+				session.receiveEvent(raw);
+				if (failure.length)
+				{
+					assert(failure.canFind(raw));
+					break;
+				}
+			}
+		drainNextTicks();
+		if (mode == "ok")
+		{
+			assert(!failure.length);
+			assert(idleMessageId(after[$ - 1].json) in session.foldedIdleIds_);
+		}
+		else
+			assert(failure.canFind(mode == "wrong stage" ? stage[0] : mode == "output"
+				? "OpenCode root produced output during a CyDo revert" : committed), failure);
+		session.server_.close();
 	}
-	drainNextTicks();
-	assert(seen == ["session.revert.staged", "session.revert.committed"]);
-	assert(!rows.length && !session.closing_);
+}
+
+@("OpenCode rebases a child history window only when its revert is committed")
+unittest
+{
+	import std.string : splitLines;
+
+	enum page = import("opencode/child-revert.child-0.history.json");
+	auto pre = jsonParse!MessagePage(import("opencode/child-revert.child-0.pre-revert.history.json")).data;
+	auto frames = import("opencode/child-revert.sse.ndjson").splitLines;
+	auto root = decodeSessionCreatedEvent(frames[1]).data.sessionID;
+	auto first = readJsonDiscriminator(pre[0].json, "id");
+	foreach (resumed; [false, true])
+		foreach (committed; [false, true])
+		{
+			auto session = testSession();
+			auto fixture = LoopbackFixture.start((request, conn) {
+				auto response = new HttpResponse;
+				jsonResponse(response, page);
+				conn.sendResponse(response);
+			});
+			scope (exit) fixture.stop();
+			scope (exit) session.server_.close();
+			session.id_ = root;
+			session.fold_ = new OpencodeSessionFold(root);
+			session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+			OpencodeChildRoute route;
+			string childId;
+			session.onResourceDiscovered = (ref ResourceDiscovery identity) {
+				childId = identity.resource.id;
+				if (resumed)
+					session.children_[childId].windowStart = Nullable!string(idleMessageId(pre[$ - 1].json));
+				route = cast(OpencodeChildRoute) session.attachResource(identity);
+				route.onPreToolUse = (request) => ToolCallRuling(ToolCallDecision.ask);
+				route.onToolPermissionRequest = (prompt, escalation) => new Promise!string;
+				return true;
+			};
+			foreach (raw; frames[2 .. $])
+			{
+				auto frame = decodeEventScope(raw);
+				if (frame.type.startsWith("session.revert."))
+				{
+					if (!committed || eventSessionId(frame) != childId)
+						continue;
+					if (frame.type == "session.revert.staged")
+						session.revertInFlight_[childId] = OpencodeSession.OpencodeRevert(first);
+					session.receiveEvent(raw);
+				}
+				else if (!resumed || frame.type == "session.created")
+					receiveRecordedChildFrame(session, raw);
+			}
+			assert(route !is null);
+			bool settled;
+			auto guard = HangGuard("OpenCode child revert window", { session.server_.close(); fixture.stop(); });
+			route.readHistory(childId, null).then((DriverHistory history) {
+				assert(committed && !history.events.length);
+				settled = true;
+				guard.cancel();
+				session.server_.close();
+				fixture.stop();
+			}, (Exception error) {
+				assert(!committed && error.msg.startsWith(resumed
+					? "OpenCode history lacks window start record"
+					: "OpenCode previously published record lies outside history prefix"), error.msg);
+				settled = true;
+				guard.cancel();
+				session.server_.close();
+				fixture.stop();
+			}).ignoreResult();
+			socketManager.loop();
+			guard.assertNotFired();
+			assert(settled);
+		}
+}
+
+@("OpenCode settles native revert rejections, worker exit, and a committed cut with a parked notice")
+unittest
+{
+	import ae.sys.timing : setTimeout;
+	import core.time : msecs;
+
+	foreach (outcome; ["scope changed", "stage rejected", "commit rejected", "worker exited", "parked notice", "inbox worker exited"])
+	{
+		auto session = testSession();
+		enum records = `{"data":[{"type":"user","id":"msg_cut"}],"cursor":{}}`;
+		const boundary = HistoryBoundary("msg_cut", HistoryBoundaryKind.user);
+		bool changed, settled;
+		uint stageRequests, commitRequests, inboxReads, prompts, rejectedPrompts;
+		OpencodeChildRoute child;
+		if (outcome == "stage rejected")
+		{
+			session.onResourceDiscovered = (ref ResourceDiscovery) => true;
+			auto identity = ResourceDiscovery(TaskResource(TaskResourceKind.opencode_session, "child"), null, "Child");
+			session.discoverChild(identity, "root", "");
+			child = cast(OpencodeChildRoute) session.attachResource(identity);
+		}
+		const hasParkedNotice = outcome == "parked notice" || outcome == "inbox worker exited";
+		if (hasParkedNotice)
+		{
+			session.openingHistory_ = [TranslatedEvent(toJson(SessionInitEvent(session_id: session.id_)), null)];
+			session.fold_.seedInbox([JSONFragment(inboxRecord("msg_fork_notice", "synthetic", "<fork-notice>"))]);
+			assert(session.fold_.hasPendingInbox && session.nativeHistoryTreeIdle);
+		}
+		LoopbackFixture fixture;
+		auto guard = HangGuard("OpenCode revert rejection", { session.server_.close(); fixture.stop(); });
+		scope (exit) fixture.stop();
+		void finish()
+		{
+			guard.cancel();
+			session.server_.close();
+			fixture.stop();
+		}
+		void submissionRefused(Exception error)
+		{
+			assert(cast(OpencodeHttpException) error);
+			if (++rejectedPrompts == 2)
+				finish();
+		}
+
+		void finishAfterInbox()
+		{
+			if (!settled || session.id_ in session.revertInFlight_)
+			{
+				if (!guard.fired())
+					setTimeout(&finishAfterInbox, 1.msecs);
+				return;
+			}
+			assert(session.fold_.hasPendingInbox == (outcome == "inbox worker exited"));
+			finish();
+		}
+
+		void exitAfterCommitResponse()
+		{
+			if (!session.revertInFlight_[session.id_].folded)
+			{
+				if (!guard.fired())
+					setTimeout(&exitAfterCommitResponse, 1.msecs);
+				return;
+			}
+			session.client.close();
+			session.processExited(1);
+		}
+
+		fixture = LoopbackFixture.start((request, conn) {
+			auto response = new HttpResponse;
+			switch (request.resource)
+			{
+			case testSessionPath ~ "/message?limit=200&order=asc":
+				assert(request.method == "GET");
+				jsonResponse(response, outcome == "scope changed"
+					? `{"data":[{"type":"user","id":"msg_cut"},{"type":"user","id":"msg_new"}],"cursor":{}}`
+					: records);
+				break;
+			case testSessionPath ~ "/revert/stage":
+				assert(outcome != "scope changed" && request.method == "POST" && ++stageRequests == 1);
+				jsonResponse(response, `{"message":"Session is busy"}`);
+				if (outcome == "stage rejected")
+				{
+					session.sendMessage([ContentBlock("text", "root prompt")]).except(&submissionRefused).ignoreResult();
+					child.sendMessage([ContentBlock("text", "child prompt")]).except(&submissionRefused).ignoreResult();
+					assert(session.posted_ is null && session.queued_.length == 1 && !child.localSubmissionsIdle);
+					response.status = HttpStatusCode.Conflict;
+				}
+				break;
+			case testSessionPath ~ "/prompt":
+			case "/api/session/child/prompt":
+				assert(request.method == "POST" && !session.revertInFlight_.length);
+				++prompts;
+				response.status = HttpStatusCode.Conflict;
+				break;
+			case testSessionPath ~ "/revert/commit":
+				assert(request.method == "POST" && ++commitRequests == 1);
+				if (outcome == "commit rejected")
+				{
+					jsonResponse(response, `{"message":"Session is busy"}`);
+					response.status = HttpStatusCode.Conflict;
+				}
+				else
+				{
+					response.status = HttpStatusCode.NoContent;
+					if (outcome == "worker exited")
+						setTimeout(&exitAfterCommitResponse, 1.msecs);
+					else
+					{
+						assert(hasParkedNotice);
+						frame(session, "session.revert.committed", `{"sessionID":"root","to":"msg_cut"}`);
+					}
+				}
+				break;
+			case testSessionPath ~ "/inbox":
+				assert(hasParkedNotice && request.method == "GET" && ++inboxReads == 1);
+				assert(changed && session.fold_.hasPendingInbox);
+				setTimeout(&finishAfterInbox, 1.msecs);
+				if (outcome == "inbox worker exited")
+				{
+					setTimeout({
+						assert(settled, "Verified undo must settle before the inbox read finishes");
+						session.client.close();
+						session.processExited(1);
+					}, 1.msecs);
+					return;
+				}
+				jsonResponse(response, `{"data":[]}`);
+				break;
+			default:
+				assert(false, request.resource);
+			}
+			conn.sendResponse(response);
+		});
+		session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+		auto confirmed = selectOpencodeUndoCut(jsonParse!MessagePage(records).data, boundary);
+		session.revertNative(session.id_, boundary, false, opencodeCutDigest(confirmed),
+			() { changed = true; }).then(
+			() {
+				assert(hasParkedNotice && changed);
+				settled = true;
+			},
+			(Exception error) {
+				assert(!changed && session.id_ !in session.revertInFlight_);
+				if (outcome == "worker exited")
+					assert(cast(OpencodeHttpClosed) error);
+				else if (outcome == "scope changed")
+					assert(error.msg == opencodeUndoScopeChanged, error.msg);
+				else
+					assert(error.msg.canFind("Session is busy"), error.msg);
+				settled = true;
+				if (outcome != "stage rejected")
+					finish();
+			}).ignoreResult();
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(settled && stageRequests == (outcome != "scope changed"));
+		assert(commitRequests == (outcome != "stage rejected" && outcome != "scope changed"));
+		assert(inboxReads == hasParkedNotice);
+		assert(prompts == (outcome == "stage rejected" ? 2 : 0) && rejectedPrompts == prompts);
+	}
+}
+
+@("OpenCode tree idleness covers child prompts before native admission and until execution ends")
+unittest
+{
+	import std.array : replace;
+
+	auto session = testSession();
+	OpencodeChildRoute attach(string id)
+	{
+		auto identity = ResourceDiscovery(TaskResource(TaskResourceKind.opencode_session, id), null, id);
+		session.discoverChild(identity, "root", "");
+		return cast(OpencodeChildRoute) session.attachResource(identity);
+	}
+	session.onResourceDiscovered = (ref ResourceDiscovery) => true;
+	auto child = attach("child");
+	auto sibling = attach("sibling");
+	bool[] rootIdle, siblingIdle;
+	session.onNativeHistoryIdleChanged = () { rootIdle ~= session.nativeHistoryTreeIdle; };
+	sibling.onNativeHistoryIdleChanged = () { siblingIdle ~= sibling.nativeHistoryTreeIdle; };
+	session.notifyNativeIdle();
+	assert(rootIdle == [true] && siblingIdle == [true]);
+
+	enum records = `{"data":[{"type":"user","id":"msg_cut"}],"cursor":{}}`;
+	const boundary = HistoryBoundary("msg_cut", HistoryBoundaryKind.user);
+	auto cut = selectOpencodeUndoCut(jsonParse!MessagePage(records).data, boundary);
+	auto confirmed = opencodeCutDigest(cut);
+	string submissionId;
+	bool accepted, refused;
+	LoopbackFixture fixture;
+	auto guard = HangGuard("OpenCode child admission tree idleness", { session.server_.close(); fixture.stop(); });
+	scope (exit) fixture.stop();
+	fixture = LoopbackFixture.start((request, conn) {
+		auto response = new HttpResponse;
+		if (request.resource == "/api/session/child/prompt")
+		{
+			assert(!child.localSubmissionsIdle && !session.nativeHistoryTreeIdle && !sibling.nativeHistoryTreeIdle);
+			assert(rootIdle == [true, false] && siblingIdle == [true, false]);
+			submissionId = jsonParse!Prompt(cast(string) request.data[].joinData().toGC()).id;
+			session.revertNative("root", boundary, false, confirmed, () { assert(false); })
+				.then(() { assert(false, "Accepted undo during child admission"); }, (Exception error) {
+					assert(error.msg == "Undo needs the OpenCode session and its subagents idle", error.msg);
+					assert(accepted && !session.nativeHistoryTreeIdle && !sibling.nativeHistoryTreeIdle);
+					void childFrame(string name, string fields = null)
+					{
+						auto raw = frameJson("session." ~ name, `{"sessionID":"child"` ~ fields ~ "}", 1);
+						session.receiveEvent(raw.replace(`"aggregateID":"root"`, `"aggregateID":"child"`));
+					}
+					const inbox = `,"inboxID":` ~ toJson(submissionId);
+					childFrame("inbox.enqueued", inbox ~ `,"item":{"type":"user","delivery":"steer","payload":{"text":"hello"}}`);
+					assert(!session.nativeHistoryTreeIdle && !sibling.nativeHistoryTreeIdle);
+					childFrame("execution.started");
+					childFrame("inbox.delivered", inbox);
+					assert(!session.nativeHistoryTreeIdle && !sibling.nativeHistoryTreeIdle);
+					childFrame("execution.succeeded");
+					assert(session.nativeHistoryTreeIdle && sibling.nativeHistoryTreeIdle);
+					assert(rootIdle == [true, false, true] && siblingIdle == [true, false, true]);
+					refused = true;
+					guard.cancel();
+					session.server_.close();
+					fixture.stop();
+				}).ignoreResult();
+			jsonResponse(response, `{"data":` ~ inboxRecord(submissionId, "user", "hello").replace(
+				`"sessionID":"root"`, `"sessionID":"child"`) ~ "}");
+		}
+		else
+		{
+			assert(request.resource == testSessionPath ~ "/message?limit=200&order=asc", request.resource);
+			jsonResponse(response, records);
+		}
+		conn.sendResponse(response);
+	});
+	session.server_.client = new OpencodeHttpClient(fixture.baseUrl, "test");
+	auto hold = new SessionOutput.Barrier;
+	session.output_.hold(hold);
+	child.sendMessage([ContentBlock("text", "hello")]).then((AgentSubmissionReceipt) {
+		assert(child.localSubmissionsIdle && !session.nativeHistoryTreeIdle && !sibling.nativeHistoryTreeIdle);
+		accepted = true;
+	}).ignoreResult();
+	assert(!child.localSubmissionsIdle && !session.nativeHistoryTreeIdle && !sibling.nativeHistoryTreeIdle);
+	session.output_.commit(hold);
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(refused);
 }

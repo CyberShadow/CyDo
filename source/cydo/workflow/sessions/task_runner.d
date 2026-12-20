@@ -2087,6 +2087,13 @@ class TaskSessionRunner
 			if (acceptsEvents())
 				host_.publishTaskSnapshot(tid);
 		};
+		if (host_.broadcastHistoryOperations !is null)
+			if (auto native = cast(NativeHistoryMutationSession) route)
+				native.onNativeHistoryIdleChanged = () {
+					if (acceptsEvents())
+						host_.broadcastHistoryOperations(tid);
+				};
+
 		string reportedTurn;
 		route.onOutput = (TranslatedEvent event) {
 			auto turn = reportedTurn;
@@ -2560,38 +2567,56 @@ public:
 
 	Promise!DriverHistory loadDriverHistory(int tid, HistoryAccess access)
 	{
-		// The launch a read without a live session starts its process from
-		// is the read's own, as a fork's is; it is given up when the read settles.
-		auto resourceTid = tid;
-		if (!access.target.isSession)
-			tid = ownerTid(*requireTask(tid, "Virtual history requires an existing task"), host_.getTask);
+		return withHistoryReadLaunch!DriverHistory(tid, access,
+			(int owner, DriverHistoryLaunch delegate() obtainLaunch) {
+				return access.historyDriver.loadHistory(access.sessionId, access.profile,
+					() {
+						if (auto routes = owner in resourceSessions_)
+							if (auto route = tid in *routes)
+								return *route;
+						return sessionForTask(owner);
+					}, () {
+						auto td = host_.getTask(tid);
+						return td is null ? null : td.history.liveNativeTurnIds;
+					}, obtainLaunch, access.target);
+			});
+	}
+
+	Promise!(JSONFragment[]) loadOpencodeUndoRecords(int tid, HistoryAccess access, AgentSession owner)
+	{
+		import cydo.agent.drivers.opencode : OpencodeAgent;
+
+		auto agent = cast(OpencodeAgent) access.agent;
+		assert(agent !is null);
+		return withHistoryReadLaunch!(JSONFragment[])(tid, access,
+			(int, DriverHistoryLaunch delegate() obtainLaunch) =>
+				agent.readUndoRecords(access.sessionId, access.target, owner, obtainLaunch));
+	}
+
+	private Promise!T withHistoryReadLaunch(T)(int tid, HistoryAccess access,
+		Promise!T delegate(int owner, DriverHistoryLaunch delegate() obtainLaunch) read)
+	{
+		// A passive read owns its launch until the worker has exited.
+		const owner = access.target.isSession ? tid
+			: ownerTid(*requireTask(tid, "Virtual history requires an existing task"), host_.getTask);
 		ProcessLaunch readLaunch;
 		bool launched;
-		auto history = access.historyDriver.loadHistory(access.sessionId, access.profile,
-			() {
-				if (auto routes = tid in resourceSessions_)
-					if (auto route = resourceTid in *routes)
-						return *route;
-				return sessionForTask(tid);
-			}, () {
-				auto td = host_.getTask(resourceTid);
-				return td is null ? null : td.history.liveNativeTurnIds;
-			}, () {
-				assert(!launched, "A history read obtains one launch");
-				auto td = requireTask(tid, "History launch requires an existing task");
-				auto launch = buildTaskSessionLaunch(tid, TaskAgent(host_.taskAgent(td).name, access.agent), inheritedTaskTypeDef(td),
-					inlineGitMetadataSource(),
-					LaunchOwnership.operation, access.previewWorkspace, usesModel: false);
-				readLaunch = launch.processLaunch;
-				launched = true;
-				return DriverHistoryLaunch(tid, DriverHistoryLockPolicy.wait, launch.processLaunch, launch.sessionConfig);
-			}, access.target);
+		auto history = read(owner, () {
+			assert(!launched, "A history read obtains one launch");
+			auto td = requireTask(owner, "History launch requires an existing task");
+			auto launch = buildTaskSessionLaunch(owner, TaskAgent(host_.taskAgent(td).name, access.agent), inheritedTaskTypeDef(td),
+				inlineGitMetadataSource(),
+				LaunchOwnership.operation, access.previewWorkspace, usesModel: false);
+			readLaunch = launch.processLaunch;
+			launched = true;
+			return DriverHistoryLaunch(owner, DriverHistoryLockPolicy.wait, launch.processLaunch, launch.sessionConfig);
+		});
 		void release()
 		{
 			if (launched)
 				launchSandbox.cleanup(readLaunch.sandbox);
 		}
-		history.then((DriverHistory) { release(); }, (Exception) { release(); }).ignoreResult();
+		history.then((T) { release(); }, (Exception) { release(); }).ignoreResult();
 		return history;
 	}
 

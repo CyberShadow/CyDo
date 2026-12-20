@@ -275,7 +275,7 @@ test(
     const statusBand = activeStatusBand(page);
     await expect(statusBand).toHaveAttribute("data-status", "idle");
     await earlierAssistant.hover();
-    const supportsFork = agentType !== "pi" && agentType !== "opencode";
+    const supportsFork = agentType !== "pi";
     if (!supportsFork) {
       await expect(forkButton).toHaveCount(0);
     } else {
@@ -289,8 +289,13 @@ test(
     await expect(statusBand).toHaveAttribute("data-status", "working");
     await earlierAssistant.hover();
 
-    // Native Codex and Copilot forks are unavailable during a running turn.
-    if (agentType === "codex" || agentType === "copilot" || !supportsFork) {
+    // Native Codex, Copilot, and OpenCode forks are unavailable during a running turn.
+    if (
+      agentType === "codex" ||
+      agentType === "copilot" ||
+      agentType === "opencode" ||
+      !supportsFork
+    ) {
       await expect(forkButton).toHaveCount(0);
     } else {
       const beforeFork = await snapshotTids(page);

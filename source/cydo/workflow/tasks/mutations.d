@@ -31,6 +31,10 @@ import cydo.agent.contract : Agent, FileRewind, SessionConfig;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, ClaudeRewindUnconfirmed;
 import cydo.agent.drivers.claude_branches : ClaudeAppendUndo, classifyClaudeUndo;
 import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession;
+import cydo.agent.drivers.opencode : OpencodeAgent;
+import cydo.agent.drivers.opencode.children : OpencodeChildRoute;
+import cydo.agent.drivers.opencode.history : OpencodeUndoCut, opencodeUndoFiles, opencodeCutDigest, opencodeUndoScopeChanged, selectOpencodeUndoCut, translateHistoryRecords;
+import cydo.agent.drivers.opencode.session : OpencodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexSession, codexTurnId;
 version (unittest) import cydo.agent.drivers.codex : ThreadForkOutcome;
 import cydo.agent.session : AgentSession, NativeHistoryMutationSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
@@ -39,7 +43,7 @@ import cydo.domain.task_types.definition : TaskTypeDef;
 import cydo.domain.tasks.model : HistoryStore, NativeUndoState, TaskEnvelope, parseTaskEnvelope, ProcessState, TaskData, TaskProcessQueue, TaskWakeWrite, Watermark, ownerTid, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.protocol : TaskReloadReason, ErrorMessage, FileRevertPreview, FileRevertSkips, HistoryOperationMechanism, TaskCreatedMessage, TaskStatus, UndoPreviewMessage, UndoResultMessage, ErrorOperation, UndoCountUnit, WsMessage;
-import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText, TranslatedEvent;
+import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText, TranslatedEvent, translatedEventAs;
 import cydo.foundation.text.jsonl : jsonlRows, readCompleteJsonl;
 version (unittest) import cydo.workflow.history.pipeline : assertHistoryScanCandidatesMatchParse;
 import cydo.workflow.history.jsonl_edit : replaceClaudeQueueMessageContent, replaceUserMessageContent;
@@ -135,6 +139,8 @@ struct TaskMutationServiceHost
 	void delegate(int tid, TaskStatus[] expectedFrom, TaskStatus to,
 		TaskNotificationChange notification) transitionTaskFrom;
 
+	string delegate(string translated, int tid) normalizeHistoryUserMessage;
+	Promise!(JSONFragment[]) delegate(int tid, HistoryAccess access, AgentSession owner) loadOpencodeUndoRecords;
 	void delegate(int tid) ensureHistoryLoaded;
 	void delegate(int tid, void delegate() ready, void delegate(string) fail) whenHistoryLoaded;
 	ubyte delegate(int tid) servedHistoryMode;
@@ -248,6 +254,8 @@ unittest
 
 version (unittest) package(cydo) TaskMutationService makeTestTaskMutationService(TaskMutationServiceHost host)
 {
+	if (host.normalizeHistoryUserMessage is null)
+		host.normalizeHistoryUserMessage = (string translated, int) => translated;
 	if (host.taskCreationRefusal is null)
 		host.taskCreationRefusal = (const TaskData*) => null;
 	if (host.captureHistoryOperationLaunch is null)
@@ -426,8 +434,7 @@ public:
 		host_.broadcastFocusHint(tid, result.tid);
 	}
 
-	private enum undoScopeChanged =
-		"The conversation changed since Undo was opened. Open Undo again to review what will be removed.";
+	private alias undoScopeChanged = opencodeUndoScopeChanged;
 
 	private static string undoScope(int count, scope const(char[])[] identities)
 	{
@@ -922,6 +929,32 @@ private:
 		}
 	}
 
+	private static final class OpencodeHistorySourceOperation : NativeHistorySourceOperation
+	{
+		OpencodeSession owner;
+
+		this(ProcessLaunch launch) { super(launch, "OpenCode"); }
+
+		void attachOwner(OpencodeSession session)
+		{
+			owner = session;
+			owner.onEnding = (EndingCause, string) { notifyClosing(); };
+			owner.onExit = (int) { release(); };
+		}
+
+		@property override bool acceptsClose() const { return !released_; }
+
+		override void closeStdin(EndMode mode = EndMode.finishTurn)
+		{
+			if (released_)
+				return;
+			if (owner is null)
+				release();
+			else
+				owner.end(mode);
+		}
+	}
+
 	private struct NativeFileRevertPlan
 	{
 		bool available;
@@ -941,7 +974,7 @@ private:
 		void function(Agent, AgentSession, int, string, HistoryBoundary, ProcessLaunch, SessionConfig,
 			void delegate(string) completed, void delegate(string) failed) fork;
 		string function(ref HistoryStore, size_t, AgentSession, out int, out bool) undoScope;
-		Promise!void function(AgentSession, HistoryBoundary, bool, void delegate()) undo;
+		Promise!void function(AgentSession, HistoryBoundary, bool, string, void delegate()) undo;
 		void function(Agent, string, HistoryBoundary, ProcessLaunch,
 			void delegate(string), void delegate(string)) coldFork;
 		bool stopsBeforeBackup;
@@ -963,8 +996,8 @@ private:
 				=> (cast(CodexAgent) agent).forkHistory(owner, childTid, sessionId, boundary, launch,
 					config, completed, failed),
 			&codexUndoScope,
-			(AgentSession owner, HistoryBoundary boundary, bool revertFiles, void delegate() dispatched) {
-				assert(!revertFiles);
+			(AgentSession owner, HistoryBoundary boundary, bool revertFiles, string confirmedCut, void delegate() dispatched) {
+				assert(!revertFiles && !confirmedCut.length);
 				return (cast(CodexSession) owner).revertThread(codexTurnId(boundary), dispatched);
 			},
 		),
@@ -980,8 +1013,8 @@ private:
 					.then(completed, (Exception error) { failed(error.msg); }).ignoreResult();
 			},
 			&copilotUndoScope,
-			(AgentSession owner, HistoryBoundary boundary, bool revertFiles, void delegate() dispatched) {
-				assert(!revertFiles);
+			(AgentSession owner, HistoryBoundary boundary, bool revertFiles, string confirmedCut, void delegate() dispatched) {
+				assert(!revertFiles && !confirmedCut.length);
 				dispatched();
 				return (cast(CopilotSession) owner).truncateHistory(boundary);
 			},
@@ -992,6 +1025,33 @@ private:
 			},
 			true,
 			true, // Preserve Copilot's offline undo wake.
+		),
+		AgentDriver.opencode: NativeHistoryMutation(
+			HistoryOperationMechanism.opencode_native, "OpenCode", "session", UndoCountUnit.history_entries,
+			(AgentSession owner) => cast(NativeHistoryMutationSession) owner,
+			&openOpencodeHistoryOwner,
+			(AgentSession owner) => (cast(OpencodeSession) owner).whenHistoryReady(),
+			(Agent agent, AgentSession owner, int childTid, string sessionId,
+				HistoryBoundary boundary, ProcessLaunch launch, SessionConfig config,
+				void delegate(string) completed, void delegate(string) failed) {
+				auto child = cast(OpencodeChildRoute) owner;
+				auto fork = child !is null ? child.forkNative(sessionId, boundary)
+					: (cast(OpencodeSession) owner).forkNative(sessionId, boundary);
+				fork.then(completed, (Exception error) { failed(error.msg); }).ignoreResult();
+			},
+			null,
+			(AgentSession owner, HistoryBoundary boundary, bool revertFiles, string confirmedCut, void delegate() dispatched) {
+				if (auto child = cast(OpencodeChildRoute) owner)
+					return child.revertNative(boundary, revertFiles, confirmedCut, dispatched);
+				auto root = cast(OpencodeSession) owner;
+				return root.revertNative(root.nativeSessionId, boundary, revertFiles, confirmedCut, dispatched);
+			},
+			(Agent agent, string sessionId, HistoryBoundary boundary, ProcessLaunch launch,
+				void delegate(string) completed, void delegate(string) failed) {
+				(cast(OpencodeAgent) agent).coldForkHistory(sessionId, boundary, launch)
+					.then(completed, (Exception error) { failed(error.msg); }).ignoreResult();
+			},
+			false, false, true, null, true,
 		),
 	];
 
@@ -1021,6 +1081,76 @@ private:
 			(void delegate(AgentSession) ready, void delegate(Exception) failed)
 				=> operation.owner.whenHistoryReady().then(() { ready(operation.owner); }, failed),
 			() { operation.closeStdin(); }, operation.exited, operation);
+	}
+
+	private static NativeHistoryOwner openOpencodeHistoryOwner(TaskMutationService service,
+		int tid, const ref HistoryAccess access, NativeHistorySource captured)
+	{
+		auto opencode = cast(OpencodeAgent) access.agent;
+		auto sessionId = access.sessionId;
+		auto operation = cast(OpencodeHistorySourceOperation) service.host_.openNativeHistorySourceOperation(
+			tid, access, captured, "OpenCode", opencode !is null && access.profile.driver == AgentDriver.opencode,
+			(ProcessLaunch launch) => new OpencodeHistorySourceOperation(launch),
+			(NativeHistorySourceOperation operation, TaskSessionLaunch launch) {
+				(cast(OpencodeHistorySourceOperation) operation).attachOwner(
+					opencode.openHistoryOwner(tid, sessionId, launch.processLaunch, launch.sessionConfig));
+			});
+		return NativeHistoryOwner(
+			(void delegate(AgentSession) ready, void delegate(Exception) failed)
+				=> operation.owner.whenHistoryReady().then(() { ready(operation.owner); }, failed),
+			() { operation.closeStdin(); }, operation.closed, operation);
+	}
+
+	private static string opencodeUndoScope(ref HistoryStore history, const ref OpencodeUndoCut cut, out int count)
+	{
+		import ae.utils.array : as;
+
+		bool[string] loadedIds;
+		foreach (seq; 0 .. history.length)
+		{
+			TaskEnvelope!HistoryBoundaryEvent entry;
+			history[seq].enter((scope const(ubyte)[] bytes) {
+				entry = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+			});
+			if (entry.isUnconfirmed)
+				continue;
+			auto row = entry.event;
+			if (countsNativeUndoRow(row))
+				loadedIds[row.uuid] = true;
+		}
+
+		count = 0;
+		foreach (ref row; translateHistoryRecords(cut.removed))
+		{
+			auto event = translatedEventAs!HistoryBoundaryEvent(row.translated);
+			if (countsNativeUndoRow(event))
+			{
+				enforce(event.uuid in loadedIds,
+					"OpenCode native undo row is missing from loaded history: " ~ event.uuid);
+				++count;
+			}
+		}
+
+		return opencodeCutDigest(cut);
+	}
+
+	private static bool countsNativeUndoRow(const ref HistoryBoundaryEvent row)
+	{
+		return row.uuid.length && ((row.type == "item/started" && row.item_type == "user_message" && !row.is_synthetic)
+			|| (row.type == "turn/stop" && row.history_boundary.kind == HistoryBoundaryKind.agent_turn));
+	}
+
+	private static NativeFileRevertPlan opencodeFilePlan(const ref OpencodeUndoCut cut, HistoryBoundary boundary)
+	{
+		if (boundary.kind == HistoryBoundaryKind.agent_turn)
+			return NativeFileRevertPlan(false, "File revert is only available when undoing a message");
+
+		auto files = opencodeUndoFiles(cut.removed);
+		if (files.startedSubagents)
+			return NativeFileRevertPlan(false, "This turn started subagents; their changes are not reverted");
+		if (!files.paths.length)
+			return NativeFileRevertPlan(false, "No file changes recorded (OpenCode needs a Git workspace for file snapshots)");
+		return NativeFileRevertPlan(true, null, files.paths);
 	}
 
 	private static string copilotUndoScope(ref HistoryStore history, size_t matchedSeq,
@@ -1064,9 +1194,7 @@ private:
 			if (entry.isUnconfirmed)
 				continue;
 			auto row = entry.event;
-			const user = row.type == "item/started" && row.item_type == "user_message" && !row.is_synthetic;
-			const assistant = row.type == "turn/stop" && row.history_boundary.kind == HistoryBoundaryKind.agent_turn;
-			if (row.uuid.length && (user || assistant))
+			if (countsNativeUndoRow(row))
 				anchors ~= row.uuid;
 		}
 		count = cast(int) anchors.length;
@@ -1588,15 +1716,26 @@ private:
 			string prompt;
 			if (boundary.kind == HistoryBoundaryKind.user)
 			{
+				import cydo.protocol : CydoMeta;
+
 				@JSONPartial static struct UserPrompt
 				{
 					@JSONOptional ContentBlock[] content;
 					@JSONOptional string text;
+					@JSONOptional CydoMeta[] meta;
 				}
 				import ae.utils.array : as;
 				td.history[matchedSeq].enter((scope const(ubyte)[] bytes) {
-					auto item = parseTaskEnvelope!UserPrompt(bytes.as!(const(char)[])).event;
+					auto event = parseTaskEnvelope!JSONFragment(bytes.as!(const(char)[])).event;
+					auto item = translatedEventAs!UserPrompt(host_.normalizeHistoryUserMessage(event.json.idup, tid));
 					prompt = item.content.length > 0 ? extractContentText(item.content) : item.text;
+					if (item.meta.length)
+					{
+						const meta = item.meta[0];
+						if (auto body = meta.bodyVar in meta.vars)
+							if (body.length)
+								prompt = *body;
+					}
 				});
 			}
 			auto owner = mutation.ownerSession(td.resource.isVirtual
@@ -1705,96 +1844,116 @@ private:
 			auto session = mutation.ownerSession(td.resource.isVirtual ? route : host_.writableSession(tid));
 			bool needsBackup = mutation.backsUpEveryUndo || !decision.inPlace;
 			auto destination = decision.destination;
-			auto filePlan = mutation.filePlan is null
-				? NativeFileRevertPlan(false, "File revert is unavailable for this history boundary")
-				: mutation.filePlan(td.history, matchedSeq, boundary);
-			if (!json.dry_run && json.revert_files)
-			{
-				if (!filePlan.available)
-					return fail(filePlan.refusal);
-				if (!json.revert_conversation)
-					return fail(mutation.ownerName ~ " reverts files only together with the conversation");
-			}
 			auto mapped = td.resource.isVirtual ? route : host_.sessionForTask(tid);
+			void continueUndo(int count, bool bound, string undoScope, NativeFileRevertPlan filePlan)
+			{
+				if (!json.dry_run && json.revert_files)
+				{
+					if (!filePlan.available)
+						return fail(filePlan.refusal);
+					if (!json.revert_conversation)
+						return fail(mutation.ownerName ~ " reverts files only together with the conversation");
+				}
+				if (json.dry_run)
+				{
+					auto preview = UndoPreviewMessage("undo_preview", tid, ws.correlationId,
+						count, mutation.previewUnit, filePlan.available, bound ? undoScope : "");
+					if (filePlan.available)
+						preview.file_changes = FileRevertPreview(Nullable!(string[])(filePlan.files));
+					preview.files_require_conversation = mutation.filesRequireConversation;
+					ws.send(Data(toJson(preview).representation));
+					return;
+				}
+				if (!json.revert_conversation)
+				{
+					ws.sendUndoResult(tid, "");
+					return;
+				}
+				if (td.nativeUndoState != NativeUndoState.idle)
+					return fail("An undo is already in progress");
+				if (!bound || json.expected_scope != undoScope)
+					return fail(undoScopeChanged);
+
+
+				Promise!void request(AgentSession owner, void delegate() dispatched)
+				{
+					return mutation.undo(owner, boundary, json.revert_files,
+						mutation.mechanism == HistoryOperationMechanism.opencode_native ? undoScope : null, dispatched);
+				}
+				if (!needsBackup)
+					(new NativeHistoryRevert(ws, tid, boundary.anchor, session)).dispatch(session, &request);
+				else
+				{
+					NativeHistorySource sourceLaunch;
+					try
+					{
+						auto launchTid = td.resource.isVirtual ? ownerTid(*td, host_.getTask) : tid;
+						host_.captureHistoryOperationLaunch(launchTid, access, destination, true);
+						// Capture the mapped owner's launch context before waiting for its exit.
+						if (!mutation.backsUpEveryUndo || session is null)
+							sourceLaunch = host_.captureNativeHistorySource(launchTid, access, destination);
+					}
+					catch (Exception e)
+						return fail(e.msg);
+					auto undo = new NativeHistoryRevert(ws, tid, boundary.anchor, mutation.wakesAfterStoppedUndo);
+					const tookStop = mapped !is null && (session is null || mutation.stopsBeforeBackup);
+					void revert()
+					{
+						revertStoppedNativeHistory(undo, access, mutation, sourceLaunch, &request);
+					}
+					void backUp()
+					{
+						backUpNativeHistory(ws, tid, access, mutation, tookStop ? null : session, destination, sourceLaunch, () {
+							undo.backedUp();
+							if (mutation.backsUpEveryUndo)
+							{
+								if (session !is null)
+									undo.dispatch(session, &request);
+								else
+									revert();
+							}
+							else if (!tookStop && session !is null && host_.sessionForTask(tid) is session)
+								undo.stop(&revert);
+							else
+								host_.requestTaskDead(tid, &revert, EndMode.cancelTurn)
+									.except(&undo.settle).except(&failFastNativeUndo).ignoreResult();
+						}, &undo.settle);
+					}
+					try
+					{
+						if (!tookStop)
+							backUp();
+						else if (mutation.backsUpEveryUndo)
+							host_.waitForTaskExit(tid, &backUp)
+								.except(&undo.settle).except(&failFastNativeUndo).ignoreResult();
+						else
+							undo.stop(&backUp);
+					}
+					catch (Exception e)
+						undo.settle(e);
+				}
+			}
+
 			int count;
-			bool bound;
-			auto undoScope = mutation.undoScope(td.history, matchedSeq, mutation.ownerSession(mapped), count, bound);
-			if (json.dry_run)
+			if (mutation.mechanism == HistoryOperationMechanism.opencode_native)
 			{
-				auto preview = UndoPreviewMessage("undo_preview", tid, ws.correlationId,
-					count, mutation.previewUnit, filePlan.available, bound ? undoScope : "");
-				if (filePlan.available)
-					preview.file_changes = FileRevertPreview(Nullable!(string[])(filePlan.files));
-				preview.files_require_conversation = mutation.filesRequireConversation;
-				ws.send(Data(toJson(preview).representation));
-				return;
+				host_.loadOpencodeUndoRecords(tid, access, mapped).then((JSONFragment[] records) {
+					auto live = cast(NativeHistoryMutationSession) mapped;
+					if (live !is null && !live.nativeHistoryTreeIdle)
+						return fail("Undo needs the OpenCode session and its subagents idle");
+					auto cut = selectOpencodeUndoCut(records, boundary);
+					auto scope_ = opencodeUndoScope(td.history, cut, count);
+					continueUndo(count, true, scope_, opencodeFilePlan(cut, boundary));
+				}).except((Exception error) { fail(error.msg); }).ignoreResult();
 			}
-			if (!json.revert_conversation)
-			{
-				ws.sendUndoResult(tid, "");
-				return;
-			}
-			if (td.nativeUndoState != NativeUndoState.idle)
-				return fail("An undo is already in progress");
-			if (!bound || json.expected_scope != undoScope)
-				return fail(undoScopeChanged);
-
-
-			Promise!void request(AgentSession owner, void delegate() dispatched)
-			{
-				return mutation.undo(owner, boundary, json.revert_files, dispatched);
-			}
-			if (!needsBackup)
-				(new NativeHistoryRevert(ws, tid, boundary.anchor, session)).dispatch(session, &request);
 			else
 			{
-				NativeHistorySource sourceLaunch;
-				try
-				{
-					auto launchTid = td.resource.isVirtual ? ownerTid(*td, host_.getTask) : tid;
-					host_.captureHistoryOperationLaunch(launchTid, access, destination, true);
-					// Capture the mapped owner's launch context before waiting for its exit.
-					if (!mutation.backsUpEveryUndo || session is null)
-						sourceLaunch = host_.captureNativeHistorySource(launchTid, access, destination);
-				}
-				catch (Exception e)
-					return fail(e.msg);
-				auto undo = new NativeHistoryRevert(ws, tid, boundary.anchor, mutation.wakesAfterStoppedUndo);
-				const tookStop = mapped !is null && (session is null || mutation.stopsBeforeBackup);
-				void revert()
-				{
-					revertStoppedNativeHistory(undo, access, mutation, sourceLaunch, &request);
-				}
-				void backUp()
-				{
-					backUpNativeHistory(ws, tid, access, mutation, tookStop ? null : session, destination, sourceLaunch, () {
-						undo.backedUp();
-						if (mutation.backsUpEveryUndo)
-						{
-							if (session !is null)
-								undo.dispatch(session, &request);
-							else
-								revert();
-						}
-						else if (!tookStop && session !is null && host_.sessionForTask(tid) is session)
-							undo.stop(&revert);
-						else
-							host_.requestTaskDead(tid, &revert, EndMode.cancelTurn)
-								.except(&undo.settle).except(&failFastNativeUndo).ignoreResult();
-					}, &undo.settle);
-				}
-				try
-				{
-					if (!tookStop)
-						backUp();
-					else if (mutation.backsUpEveryUndo)
-						host_.waitForTaskExit(tid, &backUp)
-							.except(&undo.settle).except(&failFastNativeUndo).ignoreResult();
-					else
-						undo.stop(&backUp);
-				}
-				catch (Exception e)
-					undo.settle(e);
+				bool bound;
+				auto scope_ = mutation.undoScope(td.history, matchedSeq, mutation.ownerSession(mapped), count, bound);
+				auto filePlan = mutation.filePlan is null
+					? NativeFileRevertPlan(false, "File revert is unavailable for this history boundary")
+					: mutation.filePlan(td.history, matchedSeq, boundary);
+				continueUndo(count, bound, scope_, filePlan);
 			}
 		}, (string reason) => fail("Undo failed: " ~ reason));
 	}
@@ -6419,7 +6578,7 @@ private void checkPrivateCopilotUndoExit(PrivateCopilotUndo outcome)
 	{
 		service.revertStoppedNativeHistory(revert, access, mutation, NativeHistorySource.init,
 			(AgentSession session, void delegate() dispatched) =>
-				mutation.undo(session, HistoryBoundary("user", HistoryBoundaryKind.user), false, dispatched));
+				mutation.undo(session, HistoryBoundary("user", HistoryBoundaryKind.user), false, null, dispatched));
 	}
 	if (kill)
 		openPrivateOwner();
@@ -7459,7 +7618,7 @@ version (unittest) private void checkAlwaysBackupNativeUndo(bool revertFailure, 
 		(cast(AlwaysBackupTestSession) session).calls ~= "fork";
 		completed("backup-session");
 	};
-	mutation.undo = (AgentSession session, HistoryBoundary boundary, bool revertFiles, void delegate() dispatched) {
+	mutation.undo = (AgentSession session, HistoryBoundary boundary, bool revertFiles, string confirmedCut, void delegate() dispatched) {
 		assert(boundary.anchor == "before:prompt" && !revertFiles);
 		auto live = cast(AlwaysBackupTestSession) session;
 		live.calls ~= "revert";
@@ -7680,7 +7839,7 @@ unittest
 
 	TaskMutationService.NativeHistoryMutation mutation = *(AgentDriver.copilot in TaskMutationService.nativeHistoryMutations);
 	mutation.ownerSession = (AgentSession session) => cast(AlwaysBackupTestSession) session;
-	mutation.undo = (AgentSession session, HistoryBoundary boundary, bool revertFiles, void delegate() dispatched) {
+	mutation.undo = (AgentSession session, HistoryBoundary boundary, bool revertFiles, string confirmedCut, void delegate() dispatched) {
 		assert(boundary.anchor == "before:turn" && !revertFiles);
 		(cast(AlwaysBackupTestSession) session).calls ~= "revert";
 		dispatched();
@@ -7700,4 +7859,75 @@ unittest
 	f.reads[1].fulfill(DriverHistory.init);
 	drainNextTicks();
 	assert(f.task.history.isLoaded && f.task.history.length == 0);
+}
+
+@("OpenCode previews native user and assistant cuts from recorded history")
+unittest
+{
+	import cydo.agent.drivers.opencode.events : readJsonDiscriminator;
+	import cydo.agent.drivers.opencode.history : MessagePage;
+	import cydo.protocol : TaskEventEnvelope;
+
+	static foreach (fixture; [
+		["git-write.history.json", "msg_fixture_git_1", "written.txt"],
+		["git-failed-step.history.json", "msg_fixture_failed_git", "written.txt"],
+		["child-revert.pre-revert.history.json", "msg_fixture_spawn_revert", ""],
+		["fork-revert.pre-revert.history.json", "msg_fixture_fr_1", ""],
+		["steer-queue.history.json", "msg_fixture_sq_1", ""],
+	])
+	{{
+		auto records = jsonParse!MessagePage(import("opencode/" ~ fixture[0])).data;
+		TaskData task = TaskData(1, "", "");
+		task.history.reset(Watermark.none());
+		foreach (row; translateHistoryRecords(records))
+			task.history.appendLive(Data(toJson(TaskEventEnvelope(1, 0,
+				JSONFragment(row.translated))).representation), row.raw);
+
+		void assertScope(string anchor, HistoryBoundaryKind kind, size_t expectedCut, int expectedCount)
+		{
+			HistoryBoundary boundary;
+			bool opens;
+			size_t seq;
+			assert(TaskMutationService.resolveLoadedBoundary(task.history, anchor, boundary, opens, seq));
+			assert(boundary.kind == kind && opens == (expectedCut == 0));
+			auto cut = selectOpencodeUndoCut(records, boundary);
+			assert(cut.kept == records[0 .. expectedCut] && cut.removed == records[expectedCut .. $]);
+			assert(cut.messageId == readJsonDiscriminator(records[expectedCut].json, "id"));
+			auto expected = OpencodeUndoCut(readJsonDiscriminator(records[expectedCut].json, "id"),
+				records[0 .. expectedCut], records[expectedCut .. $]);
+			int count;
+			auto scope_ = TaskMutationService.opencodeUndoScope(task.history, cut, count);
+			assert(count == expectedCount);
+			assert(scope_ == opencodeCutDigest(expected));
+		}
+
+		static if (fixture[0] == "git-write.history.json")
+			enum userCount = 6;
+		else static if (fixture[0] == "git-failed-step.history.json")
+			enum userCount = 1;
+		else static if (fixture[0] == "child-revert.pre-revert.history.json")
+			enum userCount = 3;
+		else
+			enum userCount = 4;
+		assertScope(fixture[1], HistoryBoundaryKind.user, 0, userCount);
+		static if (fixture[0] == "child-revert.pre-revert.history.json")
+			assertScope("through:msg_28f351550001NItyhonrCvkQKC", HistoryBoundaryKind.agent_turn, 5, 1);
+		else static if (fixture[0] == "steer-queue.history.json")
+			assertScope("through:msg_27b716865001EJAci6XAXUmlju", HistoryBoundaryKind.agent_turn, 1, 3);
+
+		auto boundary = HistoryBoundary(fixture[1], HistoryBoundaryKind.user);
+		auto cut = selectOpencodeUndoCut(records, boundary);
+		auto plan = TaskMutationService.opencodeFilePlan(cut, boundary);
+		static if (fixture[0] == "git-failed-step.history.json")
+			assert(plan.available && plan.files == [fixture[2]]);
+		else static if (fixture[2].length)
+			assert(plan.available && plan.files == [fixture[2], "shell.txt"]);
+		else static if (fixture[0] == "child-revert.pre-revert.history.json")
+			assert(!plan.available && plan.refusal == "This turn started subagents; their changes are not reverted");
+		else
+			assert(!plan.available && plan.refusal == "No file changes recorded (OpenCode needs a Git workspace for file snapshots)");
+		boundary.kind = HistoryBoundaryKind.agent_turn;
+		plan = TaskMutationService.opencodeFilePlan(cut, boundary);
+		assert(!plan.available && plan.refusal == "File revert is only available when undoing a message");
+	}}
 }

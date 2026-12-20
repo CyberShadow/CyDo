@@ -5,7 +5,7 @@ import cydo.agent.contract : DriverHistory;
 import cydo.agent.drivers.opencode.events;
 import cydo.agent.drivers.opencode.history : OpencodeHistoryTranslator, fetchSessionRecords, idleMessageId;
 import cydo.agent.drivers.opencode.server : OpencodeHttpClient, OpencodeHttpClosed, OpencodeHttpException;
-import cydo.agent.drivers.opencode.session : EventScopeEnvelope, OpencodeRouteIo, isMissingSession,
+import cydo.agent.drivers.opencode.session : EventScopeEnvelope, OpencodeRouteIo, OpencodeSession, isMissingSession,
 	PermissionNotFound, Prompt, isStaleSettlement, userPrompt;
 import cydo.agent.process : ExecFailure, ReadinessQueue;
 import cydo.agent.session;
@@ -140,7 +140,7 @@ package final class OpencodeRunHost : NativeRunHost
 }
 
 package Promise!DriverHistory loadOpencodeChildHistory(OpencodeHttpClient client, SessionOutput output,
-	string id, string windowStart, const(bool[string]) delegate() reportedIds, const(bool[string]) delegate() liveIds)
+	string id, string delegate() windowStartId, const(bool[string]) delegate() reportedIds, const(bool[string]) delegate() liveIds)
 {
 	auto result = new Promise!DriverHistory;
 	output.sequence({
@@ -148,6 +148,7 @@ package Promise!DriverHistory loadOpencodeChildHistory(OpencodeHttpClient client
 			if (client.closed)
 				throw new OpencodeHttpClosed;
 			auto live = liveIds ? liveIds() : null;
+			auto windowStart = windowStartId();
 			auto reported = reportedIds();
 			bool[string] before;
 			foreach (recordId; reported.byKey)
@@ -208,10 +209,10 @@ package Promise!DriverHistory loadOpencodeChildHistory(OpencodeHttpClient client
 	return result;
 }
 
-/// History is the listing prefix that precedes the route's live window.
-/// The route publishes every in-window record from its first frame and
-/// reports its native record ID as the opaque live turn ID.
-package final class OpencodeChildRoute : AgentSession, PermissionPromptSession, LiveTurnSession
+/// History includes records through the start of the current live window,
+/// at attach or the last committed CyDo revert, and reported records that
+/// are not live in the reading generation.
+package(cydo) final class OpencodeChildRoute : NativeHistoryMutationSession, PermissionPromptSession, LiveTurnSession
 {
 	mixin ResourceSessionCallbacks;
 	mixin OpencodeRouteIo;
@@ -234,6 +235,9 @@ package final class OpencodeChildRoute : AgentSession, PermissionPromptSession, 
 	private void delegate(int) exited_;
 	private bool[string] reported_;
 	private bool detached_;
+	private OpencodeSession owner_;
+	private void delegate() nativeIdleChanged_;
+	private bool lastNativeIdle_, lastNativeTreeIdle_;
 
 	this(OpencodeSessionFold fold, string windowStart, SessionOutput output, OpencodeHttpClient delegate() client,
 		bool delegate() ownerInputClosed, Promise!void delegate(string) interrupt,
@@ -317,10 +321,59 @@ package final class OpencodeChildRoute : AgentSession, PermissionPromptSession, 
 		}
 	}
 
+	Promise!(JSONFragment[]) readNativeRecords(string id)
+	{
+		assert(id == id_);
+		return owner_.readNativeRecords(id_);
+	}
+
 	Promise!DriverHistory readHistory(string id, const(bool[string]) delegate() liveIds)
 	{
 		assert(id == id_);
-		return loadOpencodeChildHistory(client, output_, id, windowStart_, () => reported_, liveIds);
+		return loadOpencodeChildHistory(client, output_, id, () => windowStart_, () => reported_, liveIds);
+	}
+
+	void bindNativeHistory(OpencodeSession owner) { owner_ = owner; }
+
+	void restartWindowAfterRevert(string keptThrough)
+	{
+		windowStart_ = keptThrough;
+		reported_ = null;
+	}
+
+	@property bool localSubmissionsIdle() { return posted_ is null && !queued_.length; }
+
+	@property bool nativeHistoryIdle()
+	{
+		return !inputClosed && !fold_.inExecution && !fold_.hasOutstandingAdmissions
+			&& localSubmissionsIdle && !permissions_.length;
+	}
+
+	@property bool nativeHistoryTreeIdle() { return owner_.nativeHistoryTreeIdle; }
+	@property bool preservesPreUndoHistory() { return true; }
+	@property void onNativeHistoryIdleChanged(void delegate() callback) { nativeIdleChanged_ = callback; }
+	@property void onNativeUndoScopeChanged(void delegate() callback) {}
+
+	void notifyNativeIdle(bool treeIdle)
+	{
+		const idle = nativeHistoryIdle;
+		if (idle == lastNativeIdle_ && treeIdle == lastNativeTreeIdle_)
+			return;
+		lastNativeIdle_ = idle;
+		lastNativeTreeIdle_ = treeIdle;
+		if (nativeIdleChanged_)
+			output_.afterHeld(nativeIdleChanged_);
+	}
+
+	Promise!string forkNative(string sessionId, HistoryBoundary boundary)
+	{
+		assert(sessionId == id_);
+		return owner_.forkNative(id_, boundary);
+	}
+
+	Promise!void revertNative(HistoryBoundary boundary, bool files, string confirmedCut, void delegate() dispatched)
+	{
+		return owner_.revertNative(id_, boundary, files, confirmedCut, dispatched);
 	}
 
 	package void announceState() { state_.announce(inputState); }

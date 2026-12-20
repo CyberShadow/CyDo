@@ -1041,17 +1041,15 @@ class App
 				persistence.setAgentSessionId(tid, agentSessionId);
 				publishImportOwnershipChange(agentSessionId);
 			},
-			setRelationType: (int tid, string relationType) {
-				persistence.setRelationType(tid, relationType);
-			},
+			setRelationType: &persistence.setRelationType,
 			setTitle: (int tid, string title) {
 				persistence.setTitle(tid, title);
 			},
 			transitionTask: &transitionTask,
 			transitionTaskFrom: &transitionTask,
-			ensureHistoryLoaded: (int tid) {
-				historyPipeline.ensureHistoryLoaded(tid);
-			},
+			normalizeHistoryUserMessage: &systemMessageNormalizer.normalizeKnownSystemMessageMeta,
+			loadOpencodeUndoRecords: &taskSessionRunner.loadOpencodeUndoRecords,
+			ensureHistoryLoaded: (int tid) { historyPipeline.ensureHistoryLoaded(tid); },
 			whenHistoryLoaded: &historyPipeline.whenHistoryLoaded,
 			servedHistoryMode: &historyOperationsPublisher.servedHistoryMode,
 			resolveTaskHistory: &resolveTaskHistory,

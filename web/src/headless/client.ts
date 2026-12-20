@@ -820,6 +820,10 @@ export class HarnessClient {
     this.send({ type: "edit_message", tid, anchor, content });
   }
 
+  forkTask(tid: number, anchor: string) {
+    this.send({ type: "fork_task", tid, anchor });
+  }
+
   undoTask(
     tid: number,
     anchor: string,

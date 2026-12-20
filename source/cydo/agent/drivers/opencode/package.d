@@ -57,18 +57,37 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 	TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.opencode_session)
+		{
+			const historyMutation = state.ownerAlive && state.routeAttached && !state.resourceRunning;
 			return TaskCapabilities(send: state.routeInputOpen, draft: state.routeInputOpen,
 				respond: state.ownerAlive && state.routeAttached,
-				interrupt: state.routeAttached && state.resourceRunning, manage: true);
+				interrupt: state.routeAttached && state.resourceRunning, manage: true,
+				fork: historyMutation, undo: historyMutation, file_revert: historyMutation);
+		}
 		assert(kind == TaskResourceKind.whole_session);
 		return TaskCapabilities(send: true, interrupt: true, stop: true, resume: true, draft: true,
-			configure: true, respond: true, manage: true, ask_target: true, mcp_status: state.ownerAlive);
+			configure: true, respond: true, manage: true, ask_target: true, mcp_status: state.ownerAlive,
+			fork: true, undo: true, file_revert: true);
 	}
 
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
 		return new OpencodeSession(tid, resumeSessionId, launch, config, &versionFor);
+	}
+
+	OpencodeSession openHistoryOwner(int tid, string sessionId, ProcessLaunch launch, SessionConfig config)
+	{
+		assert(sessionId.length);
+		// A history owner keeps the session's native model.
+		config.model = null;
+		config.effort = null;
+		return new OpencodeSession(tid, sessionId, launch, config, &versionFor);
+	}
+
+	Promise!string coldForkHistory(string sessionId, HistoryBoundary boundary, ProcessLaunch launch)
+	{
+		return coldForkOpencodeHistory(launch, sessionId, boundary);
 	}
 
 	private Promise!string versionFor(ProcessLaunch launch)
@@ -107,7 +126,7 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 
 	@property string lastMcpConfigPath() { return null; }
 	@property bool needsBash() { return false; }
-	@property bool supportsFileRevert() { return false; }
+	@property bool supportsFileRevert() { return true; }
 	@property bool supportsLiveModelChange() { return true; }
 	@property bool supportsSteering() { return true; }
 	@property bool supportsDeveloperPrompt() { return true; }
@@ -134,10 +153,21 @@ final class OpencodeAgent : DriverServedHistoryAgent, UncorrelatedMcpAgent
 	bool isForkableLine(string) { return false; }
 	bool isHistoryPrompt(string) { return false; }
 	Nullable!AbsTime workRecordTime(string) { return Nullable!AbsTime.init; }
-	RewindResult rewindFiles(string, string, ProcessLaunch) { return RewindResult(false, "OpenCode does not support file revert"); }
+	RewindResult rewindFiles(string, string, ProcessLaunch) { assert(0, "OpenCode reverts files through native history operations"); }
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile) { return null; }
 	string[string] readSessionNames(const ref NativeHistoryProfile profile) { return null; }
 	SessionMeta readSessionMeta(const ref DiscoveredSession session) { return SessionMeta.init; }
+
+	Promise!(JSONFragment[]) readUndoRecords(string sessionId, HistoryTarget target,
+		AgentSession owner, DriverHistoryLaunch delegate() obtainLaunch)
+	{
+		if (auto route = cast(OpencodeChildRoute) owner)
+			return route.readNativeRecords(target.id);
+		if (auto session = cast(OpencodeSession) owner)
+			return session.readNativeRecords(sessionId);
+		assert(target.isSession);
+		return coldReadOpencodeRecords(obtainLaunch().processLaunch, sessionId);
+	}
 
 	Promise!DriverHistory loadHistory(string sessionId, const ref NativeHistoryProfile profile,
 		AgentSession delegate() currentOwner, const(bool[string]) delegate() liveTurnIds,

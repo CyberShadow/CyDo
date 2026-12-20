@@ -117,6 +117,12 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 		return result;
 
 	case AgentDriver.opencode:
+		enum native = HistoryOperationMechanism.opencode_native;
+		enum kinds = HistoryOperationKinds(native, native, HistoryOperationMechanism.none, native);
+		if (session != NativeSessionState.liveBusy)
+			result.fork = kinds;
+		if (session == NativeSessionState.dead || session == NativeSessionState.liveReady)
+			result.undo = kinds;
 		return result;
 
 	case AgentDriver.agy:
@@ -231,8 +237,15 @@ unittest
 	enum codexLegacyExpected = [Ops(codexFork, Kinds.init),
 		Ops(codexFork, Kinds.init), Ops.init];
 
+	enum opencode = Mechanism.opencode_native;
+	enum opencodeKinds = Kinds(opencode, opencode, none, opencode);
+
 	foreach (session; [EnumMembers!NativeSessionState])
 	{
+		auto opencodeExpected = session == NativeSessionState.liveBusy ? Ops.init
+			: session == NativeSessionState.liveSubtreeBusy ? Ops(opencodeKinds)
+			: Ops(opencodeKinds, opencodeKinds);
+		assert(selectHistoryOperations(AgentDriver.opencode, session, 0) == opencodeExpected);
 		auto index = session == NativeSessionState.liveSubtreeBusy
 			? NativeSessionState.liveBusy : session;
 		foreach (mode; [ubyte(0), cast(ubyte) CodexHistoryMode.legacy,

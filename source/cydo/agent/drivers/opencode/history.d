@@ -662,11 +662,45 @@ string[] opencodeStepFiles(const(char)[] raw)
 	case "session.step.failed":
 		return jsonParse!(Step!StepFailedData)(raw).data.files;
 	case "assistant":
-		auto snapshot = jsonParse!AssistantMessageRecord(raw).snapshot;
-		return !snapshot.isNull && snapshot.get.start.length ? snapshot.get.files : null;
+		return opencodeStepFiles(jsonParse!AssistantMessageRecord(raw));
 	default:
 		assert(false, "Expected OpenCode step event or assistant record");
 	}
+}
+
+private string[] opencodeStepFiles(AssistantMessageRecord step)
+{
+	auto snapshot = step.snapshot;
+	return !snapshot.isNull && snapshot.get.start.length ? snapshot.get.files : null;
+}
+
+struct OpencodeUndoFiles
+{
+	string[] paths;
+	bool startedSubagents;
+}
+
+OpencodeUndoFiles opencodeUndoFiles(const JSONFragment[] removed)
+{
+	OpencodeUndoFiles result;
+	bool[string] seen;
+	foreach (ref record; removed)
+	{
+		if (readJsonDiscriminator(record.json, "type") != "assistant")
+			continue;
+		auto step = jsonParse!AssistantMessageRecord(record.json);
+		foreach (ref part; step.content)
+			if (readJsonDiscriminator(part.json, "type") == "tool"
+				&& jsonParse!AssistantToolPart(part.json).name == "subagent")
+				return OpencodeUndoFiles(startedSubagents: true);
+		foreach (path; opencodeStepFiles(step))
+			if (path !in seen)
+			{
+				seen[path] = true;
+				result.paths ~= path;
+			}
+	}
+	return result;
 }
 
 string idleMessageId(const(char)[] raw)
@@ -723,6 +757,62 @@ Promise!bool fetchStepSinceIdle(OpencodeHttpClient client, string sessionId)
 	}
 
 	return fetchPage("order=desc");
+}
+
+struct OpencodeUndoCut
+{
+	string messageId;
+	JSONFragment[] kept;
+	JSONFragment[] removed;
+}
+
+enum opencodeUndoScopeChanged =
+	"The conversation changed since Undo was opened. Open Undo again to review what will be removed.";
+
+string opencodeCutDigest(const ref OpencodeUndoCut cut)
+{
+	import std.digest : LetterCase, toHexString;
+	import std.digest.sha : SHA256;
+	import std.string : representation;
+
+	SHA256 hash;
+	hash.start();
+	hash.put(cut.messageId.representation);
+	hash.put("\n".representation);
+	foreach (ref record; cut.removed)
+	{
+		hash.put(record.json.representation);
+		hash.put("\n".representation);
+	}
+	return toHexString!(LetterCase.lower)(hash.finish()).idup;
+}
+
+/// Select the same native suffix for undo scope and the revert request.
+OpencodeUndoCut selectOpencodeUndoCut(JSONFragment[] records, HistoryBoundary boundary)
+{
+	import std.exception : enforce;
+
+	size_t firstAssistant = records.length;
+	foreach (index, record; records)
+	{
+		auto id = readJsonDiscriminator(record.json, "id");
+		auto type = readJsonDiscriminator(record.json, "type");
+		if (boundary.kind == HistoryBoundaryKind.user && type == "user" && id == boundary.anchor)
+			return OpencodeUndoCut(id, records[0 .. index], records[index .. $]);
+		if (type == "idle")
+		{
+			if (boundary.kind == HistoryBoundaryKind.agent_turn && boundary.anchor == "through:" ~ id)
+			{
+				enforce(firstAssistant < index, "OpenCode undo execution has no assistant record");
+				auto target = readJsonDiscriminator(records[firstAssistant].json, "id");
+				return OpencodeUndoCut(target, records[0 .. firstAssistant], records[firstAssistant .. $]);
+			}
+			firstAssistant = records.length;
+		}
+		if (type == "assistant" && firstAssistant == records.length)
+			firstAssistant = index;
+	}
+	throw new Exception("OpenCode could not find the undo boundary");
 }
 
 /// Fetch the message listing in ascending order, following the native cursor.

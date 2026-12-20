@@ -166,12 +166,13 @@ private class FakeRouteSession : RouteOutputSession, PermissionPromptSession, Li
 private final class NativeHistoryTestRoute : FakeRouteSession, NativeHistoryMutationSession
 {
 	bool treeIdle = true;
+	void delegate() idleChanged;
 
 	this(RouteTestOwner owner) { super(owner); }
 	@property bool nativeHistoryIdle() { return true; }
 	@property bool nativeHistoryTreeIdle() { return treeIdle; }
 	@property bool preservesPreUndoHistory() { return true; }
-	@property void onNativeHistoryIdleChanged(void delegate()) {}
+	@property void onNativeHistoryIdleChanged(void delegate() callback) { idleChanged = callback; }
 	@property void onNativeUndoScopeChanged(void delegate()) {}
 }
 
@@ -186,6 +187,7 @@ private final class VirtualRouteHistoryFixture
 	RouteTestOwner ownerSession;
 	FakeRouteSession route;
 	TaskCapabilities[] childSnapshots;
+	int[] historyOperationUpdates;
 	HistoryEventPipeline pipeline;
 	TaskData* task;
 	Promise!DriverHistory[] reads;
@@ -255,6 +257,7 @@ private final class VirtualRouteHistoryFixture
 			currentConfig: () => &app.runtimeState.testConfig(),
 			taskTypeCatalog: app.taskTypeCatalog,
 			appendResourceEvent: &pipeline.appendLive,
+			broadcastHistoryOperations: (int id) { historyOperationUpdates ~= id; },
 			shuttingDown: () => false,
 			publishTaskSnapshot: (int id) {
 				if (id == tid)
@@ -2055,4 +2058,36 @@ unittest
 			f.assertLeaseFree();
 		}
 	}
+}
+
+@("Native history idle notifications only publish for the current child route")
+unittest
+{
+	auto scratch = TestDir("vr-history-idle");
+	auto fixture = new VirtualRouteHistoryFixture(scratch.path, nativeHistory: true);
+	scope (exit) fixture.close();
+	auto route = cast(NativeHistoryTestRoute) fixture.route;
+	auto runner = fixture.base.app.taskSessionRunner;
+	const tid = fixture.task.tid;
+	fixture.historyOperationUpdates = null;
+	route.idleChanged();
+	assert(fixture.historyOperationUpdates == [tid]);
+
+	route.detach();
+	auto replacement = new NativeHistoryTestRoute(fixture.ownerSession);
+	runner.registerResourceSession(fixture.base.tid, tid, replacement);
+	fixture.historyOperationUpdates = null;
+	route.idleChanged();
+	assert(!fixture.historyOperationUpdates.length);
+	replacement.idleChanged();
+	assert(fixture.historyOperationUpdates == [tid]);
+
+	auto temporaryOwner = new RouteTestOwner;
+	runner.bindResourceTestOwner(fixture.base.tid, temporaryOwner, new RouteTestAgent,
+		NativeHistoryProfile(AgentDriver.copilot, scratch.path));
+	temporaryOwner.deliverServerExit(0);
+	assert(runner.sessionForTask(fixture.base.tid) is null);
+	fixture.historyOperationUpdates = null;
+	replacement.idleChanged();
+	assert(!fixture.historyOperationUpdates.length);
 }
