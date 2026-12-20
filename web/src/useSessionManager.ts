@@ -14,7 +14,13 @@ import {
 import type { AgentDialogResponseRequest } from "./generated/protocol";
 import type { KillScope } from "./generated/protocol";
 import { serverEndpoints } from "./serverEndpoints";
-import { settlePromptDraft } from "./promptControls";
+import {
+  interruptPromptEdits,
+  recoverPromptEdits,
+  settlePromptDraft,
+  type InterruptedPromptEdits,
+  type PromptDraftWrite,
+} from "./promptControls";
 import {
   canTaskActivateSuggestion,
   ordinaryDraftIndicatorPresent,
@@ -1232,6 +1238,9 @@ export function useTaskManager(
     reconcileHistoryRef.current?.();
   }, []);
   const stashedHistoryRef = useRef(new Map<number, StashedHistory>());
+  const interruptedPromptEditsRef = useRef(
+    new Map<number, InterruptedPromptEdits>(),
+  );
   const deletedHistoryRequestsRef = useRef(
     new Map<number, { outstanding: number; started: boolean }>(),
   );
@@ -1589,6 +1598,46 @@ export function useTaskManager(
           onResult: (success: boolean) => void;
         }
     >(),
+  );
+  const sendPromptDraft = useCallback(
+    (tid: number, write: PromptDraftWrite) => {
+      const { field, toolUseId, draft, correlation } = write;
+      writeOwnersRef.current.set(correlation, { kind: "prompt-draft", tid });
+      const sent =
+        field === "pendingAskUser"
+          ? connRef.current?.setAskUserDraft(tid, toolUseId, draft, correlation)
+          : connRef.current?.setPermissionDraft(
+              tid,
+              toolUseId,
+              draft,
+              correlation,
+            );
+      if (!sent) writeOwnersRef.current.delete(correlation);
+    },
+    [],
+  );
+  const commitObservedPromptEdits = useCallback(
+    (
+      tid: number,
+      task: TaskState,
+      fields: readonly (keyof InterruptedPromptEdits)[],
+      publication: "always" | "if-present",
+    ) => {
+      const interrupted = interruptedPromptEditsRef.current.get(tid);
+      if (!interrupted) {
+        commitTask(task.uuid, task, publication);
+        return;
+      }
+      const recovered = recoverPromptEdits(task, interrupted, fields, () =>
+        crypto.randomUUID(),
+      );
+      if (recovered.remaining)
+        interruptedPromptEditsRef.current.set(tid, recovered.remaining);
+      else interruptedPromptEditsRef.current.delete(tid);
+      commitTask(task.uuid, recovered.task, publication);
+      for (const write of recovered.writes) sendPromptDraft(tid, write);
+    },
+    [commitTask, sendPromptDraft],
   );
   const composerWritePending = useCallback(
     (tid: number) =>
@@ -2880,6 +2929,7 @@ export function useTaskManager(
           unsendRequestsRef.current.delete(tid);
           draftImageUploads?.forgetTask(tid);
           composers.current.delete(tid);
+          interruptedPromptEditsRef.current.delete(tid);
           if (taskSettingsRef.current.has(tid))
             updateTaskSettings(tid, undefined);
           removeTaskIdentity(tid);
@@ -2896,7 +2946,12 @@ export function useTaskManager(
             msg.session_status === null ? [] : observeTaskMessage(tid);
           const task = findByTid(tid);
           if (task)
-            commitTask(task.uuid, applyTaskControl(task, msg), "if-present");
+            commitObservedPromptEdits(
+              tid,
+              applyTaskControl(task, msg),
+              ["pendingAskUser", "pendingPermission"],
+              "if-present",
+            );
           executeDraftEffects(statusEffects);
           if (msg.turn_working_ts !== null)
             executeDraftEffects(observeTaskMessage(tid));
@@ -2946,12 +3001,26 @@ export function useTaskManager(
           });
           break;
         }
-        case "agent_dialog":
         case "ask_user_question":
+        case "permission_prompt": {
+          const task = findByTid(msg.tid);
+          if (!task) break;
+          commitObservedPromptEdits(
+            msg.tid,
+            applyTaskControl(task, msg),
+            [
+              msg.type === "ask_user_question"
+                ? "pendingAskUser"
+                : "pendingPermission",
+            ],
+            "always",
+          );
+          break;
+        }
+        case "agent_dialog":
         case "ask_user_draft_updated":
         case "permission_draft_updated":
-        case "permission_prompt_timeout_cancelled":
-        case "permission_prompt": {
+        case "permission_prompt_timeout_cancelled": {
           const t = findByTid(msg.tid);
           if (!t) break;
           const updated = applyTaskControl(t, msg);
@@ -3082,6 +3151,7 @@ export function useTaskManager(
       isCurrentOpenEpoch,
       commitTask,
       commitTasks,
+      commitObservedPromptEdits,
     ],
   );
 
@@ -3382,6 +3452,13 @@ export function useTaskManager(
           if (task.tid === null) continue;
           const stash = stashOf(task);
           if (stash) stashedHistoryRef.current.set(task.tid, stash);
+          const interrupted = interruptPromptEdits(
+            task,
+            interruptedPromptEditsRef.current.get(task.tid),
+          );
+          if (interrupted)
+            interruptedPromptEditsRef.current.set(task.tid, interrupted);
+          else interruptedPromptEditsRef.current.delete(task.tid);
         }
         // Buffered frames are dropped with the closed epoch, but their stash
         // invalidations still apply because the reconnect stash crosses epochs.
@@ -4378,12 +4455,14 @@ export function useTaskManager(
         !prompt.pendingDraftEdit
       )
         return;
-      const id = prompt.pendingDraftEdit;
-      writeOwnersRef.current.set(id, { kind: "prompt-draft", tid });
-      if (!connRef.current?.setAskUserDraft(tid, toolUseId, draft, id))
-        writeOwnersRef.current.delete(id);
+      sendPromptDraft(tid, {
+        field: "pendingAskUser",
+        toolUseId,
+        draft,
+        correlation: prompt.pendingDraftEdit,
+      });
     },
-    [],
+    [sendPromptDraft],
   );
 
   const sendAgentDialogResponse = useCallback(
@@ -4434,12 +4513,14 @@ export function useTaskManager(
         !prompt.pendingDraftEdit
       )
         return;
-      const id = prompt.pendingDraftEdit;
-      writeOwnersRef.current.set(id, { kind: "prompt-draft", tid });
-      if (!connRef.current?.setPermissionDraft(tid, toolUseId, draft, id))
-        writeOwnersRef.current.delete(id);
+      sendPromptDraft(tid, {
+        field: "pendingPermission",
+        toolUseId,
+        draft,
+        correlation: prompt.pendingDraftEdit,
+      });
     },
-    [],
+    [sendPromptDraft],
   );
 
   const sendPermissionPromptCancelTimeout = useCallback(

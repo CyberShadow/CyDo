@@ -1,16 +1,130 @@
 import type {
   AskUserDraftUpdatedMessage,
+  AskUserQuestionDraft,
   ControlMessage,
   PermissionDraftUpdatedMessage,
+  PermissionPromptDraft,
 } from "./protocol";
-import { askUserDraftEquals } from "./promptDrafts";
+import { askUserDraftEquals, permissionDraftEquals } from "./promptDrafts";
 import type { TaskState } from "./types";
 
+type PromptEdit<Draft> = { toolUseId: string; draft: Draft };
+type LivePrompt<Draft> = PromptEdit<Draft> & { pendingDraftEdit?: string };
+
+export type InterruptedPromptEdits = {
+  pendingAskUser?: PromptEdit<AskUserQuestionDraft>;
+  pendingPermission?: PromptEdit<PermissionPromptDraft>;
+};
+
+type PromptField = keyof InterruptedPromptEdits;
+
+export type PromptDraftWrite = {
+  [Field in PromptField]: NonNullable<InterruptedPromptEdits[Field]> & {
+    field: Field;
+    correlation: string;
+  };
+}[PromptField];
+
+function interruptPromptEdit<Draft>(
+  prompt: LivePrompt<Draft> | null | undefined,
+  previous: PromptEdit<Draft> | undefined,
+): PromptEdit<Draft> | undefined {
+  if (prompt === undefined) return previous;
+  if (prompt?.pendingDraftEdit)
+    return { toolUseId: prompt.toolUseId, draft: prompt.draft };
+}
+
+export function interruptPromptEdits(
+  task: TaskState,
+  previous: InterruptedPromptEdits | undefined,
+): InterruptedPromptEdits | undefined {
+  const pendingAskUser = interruptPromptEdit(
+    task.pendingAskUser,
+    previous?.pendingAskUser,
+  );
+  const pendingPermission = interruptPromptEdit(
+    task.pendingPermission,
+    previous?.pendingPermission,
+  );
+  if (pendingAskUser || pendingPermission)
+    return { pendingAskUser, pendingPermission };
+}
+
+function recoverPromptEdit<Draft, Prompt extends LivePrompt<Draft>>(
+  prompt: Prompt | null | undefined,
+  edit: PromptEdit<Draft>,
+  equals: (a: Draft, b: Draft) => boolean,
+  newCorrelation: () => string,
+) {
+  if (prompt?.pendingDraftEdit !== undefined)
+    throw new Error("Cannot recover an interrupted edit over a live edit");
+  if (prompt?.toolUseId !== edit.toolUseId || equals(prompt.draft, edit.draft))
+    return;
+  const correlation = newCorrelation();
+  return {
+    prompt: { ...prompt, draft: edit.draft, pendingDraftEdit: correlation },
+    correlation,
+  };
+}
+
+export function recoverPromptEdits(
+  task: TaskState,
+  interrupted: InterruptedPromptEdits,
+  fields: readonly PromptField[],
+  newCorrelation: () => string,
+) {
+  const remaining = { ...interrupted };
+  const writes: PromptDraftWrite[] = [];
+
+  if (fields.includes("pendingAskUser") && interrupted.pendingAskUser) {
+    const edit = interrupted.pendingAskUser;
+    delete remaining.pendingAskUser;
+    const recovered = recoverPromptEdit(
+      task.pendingAskUser,
+      edit,
+      askUserDraftEquals,
+      newCorrelation,
+    );
+    if (recovered) {
+      task = { ...task, pendingAskUser: recovered.prompt };
+      writes.push({
+        field: "pendingAskUser",
+        ...edit,
+        correlation: recovered.correlation,
+      });
+    }
+  }
+  if (fields.includes("pendingPermission") && interrupted.pendingPermission) {
+    const edit = interrupted.pendingPermission;
+    delete remaining.pendingPermission;
+    const recovered = recoverPromptEdit(
+      task.pendingPermission,
+      edit,
+      permissionDraftEquals,
+      newCorrelation,
+    );
+    if (recovered) {
+      task = { ...task, pendingPermission: recovered.prompt };
+      writes.push({
+        field: "pendingPermission",
+        ...edit,
+        correlation: recovered.correlation,
+      });
+    }
+  }
+
+  return {
+    task,
+    remaining:
+      remaining.pendingAskUser || remaining.pendingPermission
+        ? remaining
+        : undefined,
+    writes,
+  };
+}
+
 function retainPromptDraft<Draft>(
-  previous:
-    | { toolUseId: string; draft: Draft; pendingDraftEdit?: string }
-    | null
-    | undefined,
+  previous: LivePrompt<Draft> | null | undefined,
   toolUseId: string,
   draft: Draft,
 ) {
@@ -113,8 +227,7 @@ export function applyPromptDraftUpdate(
     if (
       pending?.toolUseId !== message.tool_use_id ||
       pending.pendingDraftEdit ||
-      pending.draft.reasonOpen !== message.old_draft.reasonOpen ||
-      pending.draft.reason !== message.old_draft.reason
+      !permissionDraftEquals(pending.draft, message.old_draft)
     )
       return task;
     return {

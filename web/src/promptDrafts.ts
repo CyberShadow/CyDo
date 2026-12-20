@@ -2,7 +2,15 @@ import type {
   AskUserQuestionDraft,
   AskUserQuestionDraftAnswer,
   AskQuestion,
+  PermissionPromptDraft,
 } from "./protocol";
+
+export function permissionDraftEquals(
+  a: PermissionPromptDraft,
+  b: PermissionPromptDraft,
+): boolean {
+  return a.reasonOpen === b.reasonOpen && a.reason === b.reason;
+}
 
 export function askUserDraftEquals(
   a: AskUserQuestionDraft,
