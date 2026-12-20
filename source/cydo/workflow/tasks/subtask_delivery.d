@@ -82,6 +82,30 @@ unittest
 	}
 }
 
+struct SubtaskResultInputs
+{
+	int tid;
+	bool failed;
+	string summary;
+	string error;
+	string resultNote;
+	string outputPath;
+	string worktree;
+	bool hasWorktree;
+	string repoPath;
+	int worktreeTid;
+	string taskStartHead;
+	bool producesCommits;
+}
+
+struct SubtaskResultFacts
+{
+	bool hasOutput;
+	bool worktreeIncluded;
+	string branch;
+	string[] commits;
+}
+
 struct SubtaskResultDeliveryHost
 {
 	TaskData* delegate(int tid) getTask;
@@ -164,7 +188,8 @@ public:
 
 	TaskResult taskResult(int tid)
 	{
-		return buildTaskResult(tid);
+		auto inputs = snapshot(requireTask(tid, "Task must exist when building sub-task result"));
+		return assemble(inputs, probe(cast(immutable) inputs));
 	}
 
 	void recoveryDeliveryFailed(int tid, Exception error)
@@ -173,149 +198,166 @@ public:
 	}
 
 private:
-	TaskResult buildTaskResult(int tid)
+	SubtaskResultInputs snapshot(const TaskData* td)
 	{
-		auto td = requireTask(tid, "Task must exist when building sub-task result");
-		return td.status == TaskStatus.failed ? buildFailedTaskResult(td) : buildSuccessfulTaskResult(td);
-	}
-
-	TaskResult buildSuccessfulTaskResult(const TaskData* td)
-	{
-		auto tid = td.tid;
-		auto tdOut = host_.outputPath(td);
-		bool hasOutput = tdOut.length > 0 && exists(tdOut);
-		bool hasWorktree = td.hasWorktree;
-		auto worktree = hasWorktree ? host_.worktreePath(td) : null;
-		string branch;
-		if (hasWorktree)
-		{
-			auto branchTip = worktreeBranchTip(td.repoPath, td.worktreeTid);
-			if (branchTip !is null)
-			{
-				branch = worktreeBranchName(td.worktreeTid);
-				if (exists(worktree))
-				{
-					auto head = executeDetached(["git", "-C", worktree, "rev-parse", "--verify", "--quiet", "HEAD"]);
-					enforce(head.status == 0 || head.status == 1,
-						"Failed to resolve worktree HEAD for task " ~ to!string(tid) ~ ": " ~ head.output.strip);
-					if (head.status != 0 || head.output.strip != branchTip)
-						branch = null;
-				}
-			}
-		}
-		auto summary = td.resultText;
-		auto talkNote = " Use mcp__cydo__Ask(question, " ~ to!string(tid) ~ ") to ask follow-up questions.";
-		string note;
-		if (hasOutput && hasWorktree)
-			note = "Read the output file for full findings. The worktree path is included for adopting changes"
-				~ (branch is null ? "." : "; its work is on branch `" ~ branch ~ "`.")
-				~ talkNote;
-		else if (hasOutput)
-			note = "Read the output file for full findings." ~ talkNote;
-		else if (hasWorktree)
-			note = "The worktree contains the implementation"
-				~ (branch is null ? "." : ", on branch `" ~ branch ~ "`.")
-				~ talkNote;
-
-		auto result = TaskResult(
-			summary: summary,
-			output_file: hasOutput ? tdOut : null,
-			worktree: worktree,
-			note: note.length > 0 ? note : td.resultNote,
-			status: "success",
-		);
-		result.tid = tid;
-
-		if (host_.taskProducesCommitOutput(td.projectPath, td.taskType) && td.hasWorktree)
-		{
-			if (td.taskStartHead.length == 0)
-			{
-				warningf("Task %d has no task start HEAD; commit list is unavailable for pre-upgrade task", tid);
-				result.commits = ["(not available - check git log)"];
-				note = "The commit list is unavailable for this pre-upgrade task. Check git log in the worktree." ~ talkNote;
-			}
-			else
-			{
-				result.commits = commitsSinceStart(td, worktree);
-				if (result.commits.length > 0)
-					note = (branch is null ? "Cherry-pick commits from the worktree: git cherry-pick "
-						: "The commits are on branch `" ~ branch ~ "` in the worktree. To cherry-pick them: git cherry-pick ")
-						~ result.commits.retro.join(" ") ~ talkNote;
-			}
-			result.note = note.length > 0 ? note : td.resultNote;
-		}
-
-		return result;
-	}
-
-	TaskResult buildFailedTaskResult(const TaskData* td)
-	{
-		import core.sys.posix.sys.stat : S_ISDIR, S_ISREG, stat, stat_t;
-		import std.process : Config;
-		import std.string : toStringz;
-
 		string artifactPath(string delegate(const TaskData*) resolvePath)
 		{
 			try
 				return resolvePath(td);
 			catch (PromptConfigException)
-			{
-				// An unresolvable path for an already-failed child must not abort the batch.
 				return null;
+		}
+
+		auto failed = td.status == TaskStatus.failed;
+		auto output = failed ? artifactPath(host_.outputPath) : host_.outputPath(td);
+		string worktree;
+		if (td.hasWorktree)
+			worktree = failed ? artifactPath(host_.worktreePath) : host_.worktreePath(td);
+		return SubtaskResultInputs(
+			tid: td.tid,
+			failed: failed,
+			summary: failed && td.resultText is null ? "" : td.resultText,
+			error: failed ? td.failureText : null,
+			resultNote: td.resultNote,
+			outputPath: output,
+			worktree: worktree,
+			hasWorktree: td.hasWorktree,
+			repoPath: td.repoPath,
+			worktreeTid: td.worktreeTid,
+			taskStartHead: td.taskStartHead,
+			producesCommits: td.hasWorktree && (!failed || worktree.length > 0 && td.taskStartHead.length > 0)
+				&& host_.taskProducesCommitOutput(td.projectPath, td.taskType),
+		);
+	}
+
+	static SubtaskResultFacts probe(immutable SubtaskResultInputs inputs)
+	{
+		SubtaskResultFacts facts;
+		if (inputs.failed)
+		{
+			import core.sys.posix.sys.stat : S_ISDIR, S_ISREG, stat, stat_t;
+			import std.process : Config;
+			import std.string : toStringz;
+
+			stat_t metadata;
+			auto output = inputs.outputPath;
+			facts.hasOutput = output.length > 0 && stat(output.toStringz, &metadata) == 0
+				&& S_ISREG(metadata.st_mode);
+			if (inputs.worktree.length == 0)
+				return facts;
+			auto gitPath = buildPath(inputs.worktree, ".git");
+			if (stat(gitPath.toStringz, &metadata) != 0
+				|| !(S_ISDIR(metadata.st_mode) || S_ISREG(metadata.st_mode)))
+				return facts;
+
+			facts.worktreeIncluded = true;
+			auto branch = worktreeBranchName(inputs.worktreeTid);
+			// A failed child may have left a partial or modified checkout.
+			auto gitArgs = ["git", "-C", inputs.worktree, "--git-dir", gitPath];
+			auto head = executeDetached(gitArgs ~ ["symbolic-ref", "--quiet", "HEAD"],
+				config: Config.stderrPassThrough);
+			if (head.status == 0 && head.output == "refs/heads/" ~ branch ~ "\n")
+				facts.branch = branch;
+
+			if (inputs.producesCommits)
+			{
+				auto log = executeDetached(gitArgs ~ ["log", "--format=%H", inputs.taskStartHead ~ "..HEAD"],
+					config: Config.stderrPassThrough);
+				if (log.status == 0)
+					facts.commits = parseFailedChildCommitList(log.output);
+			}
+			return facts;
+		}
+
+		facts.hasOutput = inputs.outputPath.length > 0 && exists(inputs.outputPath);
+		facts.worktreeIncluded = inputs.hasWorktree;
+		if (inputs.hasWorktree)
+		{
+			auto branchTip = worktreeBranchTip(inputs.repoPath, inputs.worktreeTid);
+			if (branchTip !is null)
+			{
+				facts.branch = worktreeBranchName(inputs.worktreeTid);
+				if (exists(inputs.worktree))
+				{
+					auto head = executeDetached(["git", "-C", inputs.worktree, "rev-parse", "--verify", "--quiet", "HEAD"]);
+					enforce(head.status == 0 || head.status == 1,
+						"Failed to resolve worktree HEAD for task " ~ inputs.tid.to!string ~ ": " ~ head.output.strip);
+					if (head.status != 0 || head.output.strip != branchTip)
+						facts.branch = null;
+				}
 			}
 		}
 
-		auto result = TaskResult(tid: td.tid, summary: td.resultText is null ? "" : td.resultText,
-			error: td.failureText, status: "error");
-		auto output = artifactPath(host_.outputPath);
-		stat_t metadata;
-		if (output.length > 0 && stat(output.toStringz, &metadata) == 0 && S_ISREG(metadata.st_mode))
+		if (inputs.producesCommits && inputs.taskStartHead.length > 0)
 		{
-			result.output_file = output;
-			result.note = "Read the output file.";
+			auto log = executeDetached(["git", "-C", inputs.worktree,
+				"log", "--format=%H", inputs.taskStartHead ~ "..HEAD"]);
+			enforce(log.status == 0,
+				"Failed to collect commits for task " ~ inputs.tid.to!string
+				~ " (git status " ~ log.status.to!string ~ "): " ~ log.output.strip);
+			auto commits = log.output.strip;
+			facts.commits = commits.length > 0 ? commits.splitLines : null;
 		}
-
-		auto worktree = td.hasWorktree ? artifactPath(host_.worktreePath) : null;
-		if (worktree.length == 0)
-			return result;
-		auto gitPath = buildPath(worktree, ".git");
-		if (stat(gitPath.toStringz, &metadata) != 0
-			|| !(S_ISDIR(metadata.st_mode) || S_ISREG(metadata.st_mode)))
-			return result;
-
-		result.worktree = worktree;
-		if (result.note.length > 0)
-			result.note ~= " ";
-		result.note ~= "The worktree is included";
-		auto branch = worktreeBranchName(td.worktreeTid);
-		// The failed child may have left a partial or modified checkout; Git metadata is optional.
-		auto gitArgs = ["git", "-C", worktree, "--git-dir", gitPath];
-		auto head = executeDetached(gitArgs ~ ["symbolic-ref", "--quiet", "HEAD"],
-			config: Config.stderrPassThrough);
-		result.note ~= head.status == 0 && head.output == "refs/heads/" ~ branch ~ "\n"
-			? ", on branch `" ~ branch ~ "`." : ".";
-
-		if (td.taskStartHead.length > 0 && host_.taskProducesCommitOutput(td.projectPath, td.taskType))
-		{
-			auto log = executeDetached(gitArgs ~ ["log", "--format=%H", td.taskStartHead ~ "..HEAD"],
-				config: Config.stderrPassThrough);
-			if (log.status == 0)
-				result.commits = parseFailedChildCommitList(log.output);
-			if (result.commits.length > 0)
-				result.note ~= " To cherry-pick the commits: git cherry-pick " ~ result.commits.retro.join(" ") ~ ".";
-		}
-		return result;
+		return facts;
 	}
 
-	private static string[] commitsSinceStart(const TaskData* td, string worktree)
+	static TaskResult assemble(in SubtaskResultInputs inputs, in SubtaskResultFacts facts)
 	{
-		auto logResult = executeDetached(["git", "-C", worktree,
-			"log", "--format=%H", td.taskStartHead ~ "..HEAD"]);
-		assert(logResult.status == 0,
-			"Failed to collect commits for task " ~ td.tid.to!string
-			~ " (git status " ~ logResult.status.to!string ~ "): " ~ logResult.output.strip);
-		auto commits = logResult.output.strip;
-		return commits.length > 0 ? commits.splitLines : null;
+		auto branch = facts.branch;
+		auto result = TaskResult(
+			tid: inputs.tid,
+			summary: inputs.summary,
+			error: inputs.error,
+			output_file: facts.hasOutput ? inputs.outputPath : null,
+			worktree: facts.worktreeIncluded ? inputs.worktree : null,
+			commits: facts.commits.dup,
+			status: inputs.failed ? "error" : "success",
+		);
+		if (inputs.failed)
+		{
+			if (facts.hasOutput)
+				result.note = "Read the output file.";
+			if (facts.worktreeIncluded)
+			{
+				if (facts.hasOutput)
+					result.note ~= " ";
+				result.note ~= "The worktree is included";
+				result.note ~= branch is null ? "." : ", on branch `" ~ branch ~ "`.";
+				if (result.commits.length > 0)
+					result.note ~= " To cherry-pick the commits: git cherry-pick " ~ result.commits.retro.join(" ") ~ ".";
+			}
+			return result;
+		}
+
+		auto talkNote = " Use mcp__cydo__Ask(question, " ~ inputs.tid.to!string ~ ") to ask follow-up questions.";
+		string note;
+		if (facts.hasOutput && facts.worktreeIncluded)
+			note = "Read the output file for full findings. The worktree path is included for adopting changes"
+				~ (branch is null ? "." : "; its work is on branch `" ~ branch ~ "`.")
+				~ talkNote;
+		else if (facts.hasOutput)
+			note = "Read the output file for full findings." ~ talkNote;
+		else if (facts.worktreeIncluded)
+			note = "The worktree contains the implementation"
+				~ (branch is null ? "." : ", on branch `" ~ branch ~ "`.")
+				~ talkNote;
+
+		if (inputs.producesCommits)
+		{
+			if (inputs.taskStartHead.length == 0)
+			{
+				warningf("Task %d has no task start HEAD; commit list is unavailable for pre-upgrade task", inputs.tid);
+				result.commits = ["(not available - check git log)"];
+				note = "The commit list is unavailable for this pre-upgrade task. Check git log in the worktree." ~ talkNote;
+			}
+			else if (result.commits.length > 0)
+				note = (branch is null ? "Cherry-pick commits from the worktree: git cherry-pick "
+					: "The commits are on branch `" ~ branch ~ "` in the worktree. To cherry-pick them: git cherry-pick ")
+					~ result.commits.retro.join(" ") ~ talkNote;
+		}
+
+		result.note = note.length > 0 ? note : inputs.resultNote;
+		return result;
 	}
 
 	void handleRecoveryDeliveryFailure(int parentTid, Exception error,
@@ -397,14 +439,14 @@ unittest
 		taskProducesCommitOutput: (string projectPath, string taskType) => true,
 	));
 
-	auto result = delivery.buildTaskResult(2);
+	auto result = delivery.taskResult(2);
 	auto cherryPick = "git cherry-pick " ~ firstCommit ~ " " ~ secondCommit;
 	auto talkNote = " Use mcp__cydo__Ask(question, 2) to ask follow-up questions.";
 	assert(result.commits == [secondCommit, firstCommit]);
 	assert(result.note == "Cherry-pick commits from the worktree: " ~ cherryPick ~ talkNote);
 
 	checkedTestGit(["-C", repo, "branch", "cydo/2"]);
-	result = delivery.buildTaskResult(2);
+	result = delivery.taskResult(2);
 	assert(result.commits == [secondCommit, firstCommit]);
 	assert(result.note == "The commits are on branch `cydo/2` in the worktree. To cherry-pick them: "
 		~ cherryPick ~ talkNote);
@@ -413,7 +455,7 @@ unittest
 	checkedTestGit(["-C", repo, "commit", "--allow-empty", "-qm", "detached work"]);
 	auto detachedCommit = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
 
-	result = delivery.buildTaskResult(2);
+	result = delivery.taskResult(2);
 	assert(result.commits == [detachedCommit, secondCommit, firstCommit]);
 	assert(result.note == "Cherry-pick commits from the worktree: "
 		~ cherryPick ~ " " ~ detachedCommit ~ talkNote);
@@ -422,7 +464,7 @@ unittest
 	auto warnedLog = executeDetached(["git", "-C", repo, "log", "--format=%H", taskStartHead ~ "..HEAD"]);
 	assert(warnedLog.status == 0 && warnedLog.output.canFind("refname 'HEAD' is ambiguous"));
 	tasks[2].status = TaskStatus.failed;
-	result = delivery.buildTaskResult(2);
+	result = delivery.taskResult(2);
 	assert(result.commits == [detachedCommit, secondCommit, firstCommit]);
 	assert(result.note == "The worktree is included. To cherry-pick the commits: "
 		~ cherryPick ~ " " ~ detachedCommit ~ ".");
@@ -457,10 +499,10 @@ unittest
 
 	auto note = "Read the output file for full findings. The worktree path is included for adopting changes";
 	auto talkNote = " Use mcp__cydo__Ask(question, 2) to ask follow-up questions.";
-	assert(delivery.buildTaskResult(2).note == note ~ "." ~ talkNote);
+	assert(delivery.taskResult(2).note == note ~ "." ~ talkNote);
 
 	checkedTestGit(["-C", repo, "branch", "cydo/2"]);
-	assert(delivery.buildTaskResult(2).note == note ~ "; its work is on branch `cydo/2`." ~ talkNote);
+	assert(delivery.taskResult(2).note == note ~ "; its work is on branch `cydo/2`." ~ talkNote);
 }
 
 unittest
@@ -496,7 +538,7 @@ unittest
 		taskProducesCommitOutput: (string projectPath, string taskType) => true,
 	));
 
-	auto result = delivery.buildTaskResult(2);
+	auto result = delivery.taskResult(2);
 	assert(result.commits == ["(not available - check git log)"]);
 	assert(result.note.canFind("pre-upgrade task"));
 	assert(!result.note.canFind("git cherry-pick"));
@@ -505,7 +547,7 @@ unittest
 	assert(result.worktree == repo);
 
 	tasks[2].status = TaskStatus.failed;
-	result = delivery.buildTaskResult(2);
+	result = delivery.taskResult(2);
 	assert(result.commits.length == 0);
 	assert(result.note == "Read the output file. The worktree is included.");
 
@@ -515,7 +557,7 @@ unittest
 
 	tasks[2].resultText = null;
 	tasks[2].recordFailure("Agent failed before producing output", "Task failed");
-	result = delivery.buildTaskResult(2);
+	result = delivery.taskResult(2);
 	assert(result.summary == "" && result.error == tasks[2].failureText);
 	assert(toJson(result).canFind(`"summary":""`));
 }
@@ -673,4 +715,19 @@ unittest
 	drainNextTicks();
 	assert(settled && task.turns.quiescent && !task.turns.turnOpen);
 	assert(sends == 0 && task.status == TaskStatus.active);
+}
+
+
+@("Sub-task result probing and assembly use a value snapshot")
+unittest
+{
+	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		outputPath: (const TaskData*) => "",
+	));
+	auto child = TaskData(2, "local", "/repo");
+	child.resultText = "terminal summary";
+	immutable inputs = cast(immutable) delivery.snapshot(&child);
+	child.resultText = "later summary";
+	auto result = delivery.assemble(inputs, delivery.probe(inputs));
+	assert(result.summary == "terminal summary");
 }
