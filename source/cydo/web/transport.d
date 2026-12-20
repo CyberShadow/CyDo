@@ -108,6 +108,7 @@ enum SandboxReadStatus
 {
 	ok,
 	taskNotFound,
+	fileNotFound,
 	unavailable,
 }
 
@@ -117,6 +118,7 @@ struct SandboxReadResult
 	string mediaType;
 	immutable(ubyte)[] bytes;
 	string reason;
+	string etag;
 }
 
 enum WebSocketFeed { app, attention }
@@ -987,11 +989,17 @@ class TransportAdapter
 				response.headers["X-Content-Type-Options"] = "nosniff";
 				response.headers["Content-Security-Policy"] = "sandbox; default-src 'none'";
 				response.headers["Cache-Control"] = "no-store";
+				if (result.etag.length)
+					response.headers["ETag"] = result.etag;
 				conn.sendResponse(response.serveData(Data(result.bytes), result.mediaType));
 				return;
 			case SandboxReadStatus.taskNotFound:
 				response.setStatus(HttpStatusCode.NotFound);
 				conn.sendResponse(response.serveText("Task not found"));
+				return;
+			case SandboxReadStatus.fileNotFound:
+				response.setStatus(HttpStatusCode.NotFound);
+				conn.sendResponse(response.serveText("File does not exist"));
 				return;
 			case SandboxReadStatus.unavailable:
 				response.setStatus(HttpStatusCode.UnprocessableContent);
@@ -2258,6 +2266,8 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 		remove(socketPath);
 
 	immutable(ubyte)[] bytes = [0x89, 0x50, 0, 0xFF];
+	enum tag = `"sha256-test-tag"`;
+	enum listing = `{"entries":[],"total":0}`;
 	enum reason = "The task is archived";
 	string[] lookups;
 	SocketConnection client;
@@ -2279,11 +2289,17 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 				request("tid=17&path=/unknown", "HEAD", true);
 				setTimeout({
 					assert(lookups == ["/file"], "The pending reply must keep its request");
-					ready(SandboxReadResult(SandboxReadStatus.ok, "image/png", bytes));
+					ready(SandboxReadResult(status: SandboxReadStatus.ok, mediaType: "image/png", bytes: bytes, etag: tag));
 				}, 100.msecs);
 				break;
 			case "/unknown":
 				ready(SandboxReadResult(SandboxReadStatus.taskNotFound));
+				break;
+			case "/missing":
+				ready(SandboxReadResult(SandboxReadStatus.fileNotFound));
+				break;
+			case "/directory":
+				ready(SandboxReadResult(SandboxReadStatus.ok, "application/json", listing.asBytes));
 				break;
 			case "/archived":
 				ready(SandboxReadResult(status: SandboxReadStatus.unavailable, reason: reason));
@@ -2333,6 +2349,8 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 	assert(headers.canFind("\r\ncontent-security-policy: sandbox; default-src 'none'\r\n"), headers);
 	assert(headers.canFind("\r\ncache-control: no-store\r\n"), headers);
 
+	assert(headers.canFind("\r\netag: " ~ tag ~ "\r\n"), headers);
+
 	auto bodyStart = headerEnd + 4;
 	auto nextResponse = bodyStart + bytes.length;
 	assert(success.length >= nextResponse, success);
@@ -2344,6 +2362,15 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 	assert(lookups == ["/file", "/unknown", "/archived"]);
 	assert(unavailable.startsWith("HTTP/1.1 422 ") && unavailable.endsWith("\r\n\r\n" ~ reason),
 		unavailable);
+
+	auto missing = exchange("tid=17&path=/missing", true);
+	assert(missing.startsWith("HTTP/1.1 404 ")
+		&& missing.endsWith("\r\n\r\nFile does not exist"), missing);
+
+	auto directory = exchange("tid=17&path=/directory", true);
+	assert(directory.startsWith("HTTP/1.1 200 ") && directory.endsWith("\r\n\r\n" ~ listing), directory);
+	auto directoryHeaders = directory[0 .. directory.indexOf("\r\n\r\n")].toLower;
+	assert(!directoryHeaders.canFind("\r\netag:"), directoryHeaders);
 }
 
 unittest // Git routes validate query parameters before dispatching and preserve lookup results.

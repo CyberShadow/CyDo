@@ -70,10 +70,24 @@ immutable(ubyte)[] readContentFile(string root, string relative)
 	return readFileBeneath(root, relative, showMaxBytes);
 }
 
+string shownFileTag(const(ubyte)[] bytes)
+{
+	import std.digest : LetterCase, toHexString;
+	import std.digest.sha : sha256Of;
+
+	return `"sha256-` ~ toHexString!(LetterCase.lower)(sha256Of(bytes)).idup ~ `"`;
+}
+
+class ShownFileNotFound : Exception
+{
+	this() { super("File does not exist"); }
+}
+
 struct ShownFile
 {
 	string mediaType;
 	immutable(ubyte)[] bytes;
+	string etag;
 }
 
 Promise!ShownFile readShownFile(Promise!SandboxedCommandResult delegate(int, string[]) run,
@@ -87,6 +101,8 @@ Promise!ShownFile readShownFile(Promise!SandboxedCommandResult delegate(int, str
 	enforce(!path.canFind('\0'), "The file path contains a NUL character");
 	return run(tid, [cydoBinaryPath, "read-shown-file", "--", path])
 		.then((SandboxedCommandResult result) {
+			if (result.status == 2)
+				throw new ShownFileNotFound;
 			enforce(result.status == 0, result.stderr.strip);
 			auto headerEnd = result.stdout.countUntil(cast(ubyte) '\n');
 			enforce(headerEnd >= 0, "Missing shown entry kind header");
@@ -143,7 +159,7 @@ ShownFile classifyShownFile(string path, immutable(ubyte)[] bytes)
 		mediaType = "text/plain; charset=utf-8";
 		break;
 	}
-	return ShownFile(mediaType, bytes);
+	return ShownFile(mediaType, bytes, shownFileTag(bytes));
 }
 
 unittest

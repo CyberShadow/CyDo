@@ -169,6 +169,7 @@ import cydo.server.app_test_support;
 
 unittest // Live-file lookup reads through the task's existing launch.
 {
+	import cydo.workflow.show : shownFileTag;
 	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
 	import std.uuid : randomUUID;
 	import cydo.protocol : DirectoryEntry, DirectoryEntryKind, DirectoryListing;
@@ -238,9 +239,7 @@ unittest // Live-file lookup reads through the task's existing launch.
 	}
 
 	auto missingResult = lookup(missing);
-	assert(missingResult.status == SandboxReadStatus.unavailable);
-	assert(missingResult.reason.canFind(missing)
-		&& missingResult.reason.canFind("No such file or directory"), missingResult.reason);
+	assert(missingResult.status == SandboxReadStatus.fileNotFound, missingResult.reason);
 
 	auto binaryResult = lookup(binary);
 	assert(binaryResult.status == SandboxReadStatus.unavailable);
@@ -251,6 +250,7 @@ unittest // Live-file lookup reads through the task's existing launch.
 	assert(markdownResult.status == SandboxReadStatus.ok, markdownResult.reason);
 	assert(markdownResult.mediaType == "text/plain; charset=utf-8");
 	assert(markdownResult.bytes == cast(immutable(ubyte)[]) markdownText);
+	assert(markdownResult.etag == shownFileTag(markdownResult.bytes));
 
 	auto pngResult = lookup(png);
 	assert(pngResult.status == SandboxReadStatus.ok, pngResult.reason);
@@ -260,6 +260,7 @@ unittest // Live-file lookup reads through the task's existing launch.
 	auto directoryResult = lookup(directory);
 	assert(directoryResult.status == SandboxReadStatus.ok, directoryResult.reason);
 	assert(directoryResult.mediaType == "application/json");
+	assert(directoryResult.etag is null);
 	auto listing = jsonParse!DirectoryListing(cast(string) directoryResult.bytes);
 	assert(listing.total == 1);
 	assert(listing.entries == [DirectoryEntry("readme.md", DirectoryEntryKind.file, null, false, Nullable!ulong(5))]);
@@ -283,6 +284,27 @@ unittest // Live-file lookup reads through the task's existing launch.
 		auto invalidResult = lookup(directory);
 		assert(invalidResult.status == SandboxReadStatus.unavailable, output);
 	}
+}
+
+unittest // The internal CLI distinguishes missing paths from unsupported file types.
+{
+	import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
+	import std.exception : errnoEnforce;
+	import std.string : toStringz;
+
+	if (!externalTestsEnabled("read-shown-file CLI exit statuses"))
+		return;
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto scratch = TestDir("a");
+	auto missing = buildPath(scratch.path, "missing");
+	auto fifo = buildPath(scratch.path, "fifo");
+	errnoEnforce(mkfifo(fifo.toStringz, S_IRUSR | S_IWUSR) == 0, fifo);
+
+	auto missingResult = execute([cli, "read-shown-file", "--", missing]);
+	assert(missingResult.status == 2, missingResult.output);
+	auto fifoResult = execute([cli, "read-shown-file", "--", fifo]);
+	assert(fifoResult.status == 1, fifoResult.output);
 }
 
 unittest // An archived task refuses live-file reads before building a launch or loading history.

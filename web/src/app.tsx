@@ -1,3 +1,5 @@
+import { SettingsDialog } from "./components/SettingsDialog";
+import settingsIcon from "./icons/settings.svg?raw";
 import type { KillScope } from "./generated/protocol";
 import { serverEndpoints } from "./serverEndpoints";
 import { createDraftImageUploads } from "./draftImageUploads";
@@ -342,6 +344,20 @@ function AppContent() {
     createDraftImageUploads(uploadDraftImage),
   );
   const { toasts, addToast, dismissToast, clearToasts } = useToast();
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsAgent, setSettingsAgent] = useState<string>();
+  const settingsRetargetAttempt = useRef<{
+    tid: number;
+    agent: string;
+    id: string;
+  } | null>(null);
+  const [settingsFile, setSettingsFile] = useState<string>();
+  const manager = useTaskManager(
+    addToast,
+    controlledImageStore,
+    draftImageUploads,
+    settingsOpen,
+  );
   const {
     store,
     paneRetention,
@@ -442,7 +458,7 @@ function AppContent() {
     getByTid,
     refreshWorkspaces,
     scanState,
-  } = useTaskManager(addToast, controlledImageStore, draftImageUploads);
+  } = manager;
   useLayoutEffect(() => {
     if (customCss === undefined) return;
     const style = document.createElement("style");
@@ -882,8 +898,40 @@ function AppContent() {
               {home && (
                 <div class="welcome-corner-controls">
                   {connected && authEnabled && <AccountMenu />}
+                  {connected && ui.agentic_config && (
+                    <button
+                      class="btn"
+                      type="button"
+                      aria-label="Settings"
+                      onClick={() => {
+                        manager.clearSettingsCreateError();
+                        setSettingsOpen(true);
+                      }}
+                    >
+                      <span
+                        class="action-icon"
+                        dangerouslySetInnerHTML={{ __html: settingsIcon }}
+                      />
+                    </button>
+                  )}
                   <ThemeToggle theme={theme} onToggle={toggleTheme} />
                 </div>
+              )}
+              {home && connected && settingsOpen && ui.agentic_config && (
+                <SettingsDialog
+                  config={ui.agentic_config}
+                  agentChoice={settingsAgent}
+                  retargetAttempt={settingsRetargetAttempt}
+                  onAgentChoice={setSettingsAgent}
+                  fileChoice={settingsFile}
+                  onFileChoice={setSettingsFile}
+                  onClose={() => {
+                    setSettingsOpen(false);
+                  }}
+                  agents={agents}
+                  notices={mergedNotices}
+                  manager={manager}
+                />
               )}
               {home &&
                 (connected ? (

@@ -1,3 +1,4 @@
+import { settingsTask } from "./settingsTarget";
 import { hasDraftText } from "./composerModel";
 import { historyBusy, stagesHistoryReplay } from "./taskFrames";
 import { historyRefreshing } from "./historyReplayReset";
@@ -263,6 +264,7 @@ export const taskIndexKeys = {
   }),
   sidebar: sidebarKey,
   catalog: taskSummary,
+  settings: settingsTask,
   panes: (task: TaskState) => ({
     uuid: task.uuid,
     tid: task.tid,

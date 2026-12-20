@@ -1,3 +1,4 @@
+import { configureEntryPoint } from "./settingsTarget";
 import {
   composerAcceptsPress,
   pendingSeal,
@@ -916,6 +917,15 @@ function readLocalBuildId(): string {
   return match?.[1] ?? "";
 }
 
+export interface LiveTaskManager extends TaskManager {
+  settingsEntryPoint?: import("./generated/protocol").EntryPointEntry | null;
+  createSettingsDraft: (agent: string) => void;
+  settingsCreatePending: boolean;
+  settingsCreateError: { agent: string; message: string } | null;
+  onExistingAgentChange: (tid: number, agentName: string) => string | undefined;
+  clearSettingsCreateError: () => void;
+}
+
 export function useTaskManager(
   addToast: (
     level: "info" | "warning" | "error" | "alert",
@@ -923,7 +933,8 @@ export function useTaskManager(
   ) => void,
   controlledImageStore?: ControlledImageStore,
   draftImageUploads?: DraftImageUploads,
-): TaskManager & {
+  settingsOpen = false,
+): LiveTaskManager & {
   paneRetention: PaneRetention;
   locateQuestionEvent: (
     tid: number,
@@ -998,6 +1009,16 @@ export function useTaskManager(
   const [authEnabled, setAuthEnabled] = useState(false);
   const [devMode, setDevMode] = useState(false);
   const [ui, setUi] = useState<UiConfig>({});
+  const settingsCreateRef = useRef<{
+    correlation: string;
+    agent: string;
+  } | null>(null);
+  const [settingsCreatePending, setSettingsCreatePending] = useState(false);
+  const [settingsCreateError, setSettingsCreateError] =
+    useState<LiveTaskManager["settingsCreateError"]>(null);
+  const clearSettingsCreateError = useCallback(() => {
+    setSettingsCreateError(null);
+  }, []);
   const [customCss, setCustomCss] = useState<string>();
   const historyConfigRef = useRef<HistoryUiConfig>();
   const [heicConversion, setHeicConversion] = useState<HeicConversionStatus>({
@@ -2494,6 +2515,16 @@ export function useTaskManager(
           break;
         case "task_write_result": {
           if (msg.tid === -1 && msg.error !== undefined) {
+            const attempt = settingsCreateRef.current;
+            if (attempt && attempt.correlation === msg.correlation_id) {
+              settingsCreateRef.current = null;
+              setSettingsCreatePending(false);
+              setSettingsCreateError({
+                agent: attempt.agent,
+                message: msg.error,
+              });
+              break;
+            }
             const editorId = correlationToEditorRef.current.get(
               msg.correlation_id,
             );
@@ -2769,7 +2800,22 @@ export function useTaskManager(
 
           // Non-draft task_created (unicast to this client for a task created
           // without a matching draft — e.g. from another code path).
-          const t = taskStateFromCreated(msg);
+          const settingsAttempt = settingsCreateRef.current;
+          const settingsDraft =
+            settingsAttempt && settingsAttempt.correlation === correlationId;
+          const created = taskStateFromCreated(msg);
+          const t = settingsDraft
+            ? {
+                ...created,
+                entryPoint: configureEntryPoint,
+                agentName: msg.agent_name,
+              }
+            : created;
+          if (settingsDraft) {
+            expectedFocusRef.current.add(`0:${tid}`);
+            settingsCreateRef.current = null;
+            setSettingsCreatePending(false);
+          }
           bindTaskUuid(tid, t.uuid);
           commitTask(t.uuid, { ...t, composerSendBlocked: true });
           if (
@@ -3572,6 +3618,9 @@ export function useTaskManager(
         composerResetEpochRef.current++;
         applyDraftEvent({ type: "connection-reset" });
         expectedFocusRef.current.clear();
+        settingsCreateRef.current = null;
+        setSettingsCreatePending(false);
+        setSettingsCreateError(null);
         routeProjectCacheRef.current = null;
         requestedProjectTypesRef.current.clear();
         workspacesRef.current = [];
@@ -3759,6 +3808,22 @@ export function useTaskManager(
   );
   const routeEditorId = showingOutbox ? undefined : ownedRouteEditorId;
   const projectEntryPoints = draftMetadata.catalogs;
+  const settingsConfig = ui.agentic_config;
+  const settingsWorkspace = settingsConfig?.enabled
+    ? settingsConfig.workspace
+    : undefined;
+  const settingsProjectPath = settingsConfig?.enabled
+    ? settingsConfig.project_path
+    : undefined;
+  const settingsCatalog =
+    settingsWorkspace !== undefined && settingsProjectPath !== undefined
+      ? projectEntryPoints.get(
+          createProjectKey(settingsWorkspace, settingsProjectPath),
+        )
+      : undefined;
+  const settingsEntryPoint = settingsCatalog
+    ? (settingsCatalog.find(({ name }) => name === configureEntryPoint) ?? null)
+    : undefined;
 
   // Track the task and ownership inputs to the redirect and history guards.
   const activeRouteKey = useLayoutExternalStore(
@@ -3885,6 +3950,9 @@ export function useTaskManager(
       activeTid === null ? undefined : getPublishedTask(activeTid);
     for (const project of [
       routeDraftProject,
+      settingsOpen && settingsWorkspace !== undefined
+        ? { workspace: settingsWorkspace, projectPath: settingsProjectPath }
+        : undefined,
       {
         workspace: selectedTask?.workspace ?? "",
         projectPath: selectedTask
@@ -3911,6 +3979,9 @@ export function useTaskManager(
     activeRouteKey,
     getPublishedTask,
     projectEntryPoints,
+    settingsOpen,
+    settingsWorkspace,
+    settingsProjectPath,
     renderedConnectionEpoch,
     isCurrentOpenEpoch,
   ]);
@@ -4558,6 +4629,7 @@ export function useTaskManager(
       publishComposerReadiness(tid);
       updateTaskSettings(tid, { ...settings, edit: state });
       conn.setAgentName(tid, write.agentName, write.id);
+      return write.id;
     },
     [publishComposerReadiness, updateTaskSettings],
   );
@@ -5013,6 +5085,32 @@ export function useTaskManager(
     tasksListEpochRef.current === renderedConnectionEpoch &&
     isCurrentOpenEpoch(renderedConnectionEpoch);
 
+  const createSettingsDraft = useCallback(
+    (agent: string) => {
+      if (
+        settingsCreateRef.current !== null ||
+        !tasksLoaded ||
+        !settingsEntryPoint?.allowed_agents.includes(agent) ||
+        settingsWorkspace === undefined ||
+        settingsProjectPath === undefined
+      )
+        return;
+      const correlation = crypto.randomUUID();
+      settingsCreateRef.current = { correlation, agent };
+      setSettingsCreateError(null);
+      setSettingsCreatePending(true);
+      connRef.current!.createTask(
+        settingsWorkspace,
+        settingsProjectPath,
+        configureEntryPoint,
+        undefined,
+        agent,
+        correlation,
+      );
+    },
+    [tasksLoaded, settingsEntryPoint, settingsWorkspace, settingsProjectPath],
+  );
+
   return {
     dispatchDraftIntentForTest:
       import.meta.env.MODE === "test" ? dispatchDraftIntent : undefined,
@@ -5028,6 +5126,11 @@ export function useTaskManager(
     connectionStatus,
     signedOut,
     tasksLoaded,
+    settingsEntryPoint,
+    createSettingsDraft,
+    settingsCreatePending,
+    settingsCreateError,
+    clearSettingsCreateError,
     canActivateSuggestion,
     send,
     recallOutboxItem,

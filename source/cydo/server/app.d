@@ -1364,7 +1364,7 @@ class App
 		import cydo.workflow.show : readShownFile, ShownFile;
 
 		readInSandbox(tid, () => readShownFile(&taskSessionRunner.runInTaskSandbox, tid, path)
-			.then((ShownFile file) => SandboxReadResult(SandboxReadStatus.ok, file.mediaType, file.bytes)), ready);
+			.then((ShownFile file) => SandboxReadResult(SandboxReadStatus.ok, file.mediaType, file.bytes, etag: file.etag)), ready);
 	}
 
 	package(cydo.server) void lookupGitCommit(int tid, GitCommitQuery query, SandboxReadReady ready)
@@ -1390,11 +1390,11 @@ class App
 
 	private void readInSandbox(int tid, Promise!SandboxReadResult delegate() start, SandboxReadReady ready)
 	{
-		alias Status = SandboxReadStatus;
+		import cydo.workflow.show : ShownFileNotFound;
 		auto reason = unavailableShownTaskReason(tid);
 		if (reason.length)
 		{
-			ready(SandboxReadResult(status: tid in tasks ? Status.unavailable : Status.taskNotFound,
+			ready(SandboxReadResult(status: tid in tasks ? SandboxReadStatus.unavailable : SandboxReadStatus.taskNotFound,
 				reason: reason));
 			return;
 		}
@@ -1402,7 +1402,7 @@ class App
 		{
 			if (cast(TaskAgentUnavailable) e)
 				reportUnavailableTaskAgent(tid, "Sandbox read unavailable", e.msg);
-			ready(SandboxReadResult(status: Status.unavailable, reason: e.msg));
+			ready(SandboxReadResult(cast(ShownFileNotFound) e ? SandboxReadStatus.fileNotFound : SandboxReadStatus.unavailable, reason: e.msg));
 		}
 		Promise!SandboxReadResult read;
 		try

@@ -538,8 +538,13 @@
   padding: 8px 16px;
 }
 
-.welcome-page > .notice-bar {
+.welcome-page > .notice-bar,
+.session-empty-inner > .notice-bar,
+.settings-dialog > .notice-bar {
   padding: 0;
+}
+
+.welcome-page > .notice-bar {
   margin-bottom: 24px;
 }
 
@@ -831,6 +836,7 @@ button.task-bar-title {
 .task-bar .task-bar-panel-toggle > .action-icon,
 .theme-toggle > .action-icon,
 .account-menu-trigger > .action-icon,
+.welcome-corner-controls > .btn > .action-icon,
 .task-panel-header-row > .close-btn > .action-icon,
 .task-bar
   button:is(
@@ -2658,7 +2664,7 @@ button.task-bar-title {
     .system-user-body:has(> .user-text:not(:empty))
   )
   > .btn-copy,
-.source-view .code-pre-wrap > :is(.btn-copy, .edit-btn) {
+:is(.source-view, .settings-dialog) .code-pre-wrap > :is(.btn-copy, .edit-btn) {
   position: relative;
   float: right;
   top: auto;
@@ -4334,6 +4340,11 @@ dialog.modal::backdrop {
   box-shadow: 0 6px 16px var(--overlay-dark);
 }
 
+:is(.task-panel, .settings-dialog) {
+  --task-panel-row-min-height: 36px;
+  --task-panel-field-gap: 12px;
+}
+
 /* Task-bar popovers sit above the transcript and its action menus. */
 .kill-menu,
 .task-panel {
@@ -4344,9 +4355,7 @@ dialog.modal::backdrop {
   --task-panel-section-inset: 12px;
   /* Fit Unsandboxed commands, Modified and reset on one line. */
   --task-panel-label-width: calc(22ch + 5rem);
-  --task-panel-row-min-height: 36px;
   --task-panel-row-gap: 8px;
-  --task-panel-field-gap: 12px;
   --task-panel-header-padding: 8px;
   --task-panel-header-height: calc(
     var(--icon-btn-size) + 2 * var(--task-panel-header-padding) + 1px
@@ -4917,7 +4926,8 @@ div.task-panel-title .task-panel-title-control {
   position: relative;
 }
 
-.btn.account-menu-trigger {
+.btn.account-menu-trigger,
+.welcome-corner-controls > .btn {
   display: grid;
   place-items: center;
   width: var(--icon-btn-size);
@@ -4928,6 +4938,7 @@ div.task-panel-title .task-panel-title-control {
 }
 
 .btn.account-menu-trigger:hover,
+.welcome-corner-controls > .btn:hover,
 .btn.account-menu-trigger[aria-expanded="true"] {
   border-color: var(--accent);
   color: var(--text);
@@ -5069,7 +5080,6 @@ div.task-panel-title .task-panel-title-control {
 }
 
 .session-empty-inner > .notice-bar {
-  padding: 0;
   margin-bottom: 16px;
   text-align: left;
 }
@@ -6618,6 +6628,11 @@ a.task-link:hover,
   align-self: center;
 }
 
+.task-settings-field > .task-settings-label,
+.task-settings-note {
+  font-size: 12px;
+}
+
 .task-settings-modified {
   color: var(--accent);
 }
@@ -6715,4 +6730,45 @@ a.task-link:hover,
   .task-settings-check > .task-settings-note {
     grid-column: 2;
   }
+}
+
+.settings-dialog-panel {
+  width: min(760px, calc(100vw - 32px));
+  max-height: calc(100dvh - 24px);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-dialog-panel > .modal-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.settings-dialog {
+  --task-panel-label-width: max-content;
+
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  gap: inherit;
+  overflow-y: auto;
+}
+
+.settings-dialog .code-pre-wrap:has(> pre) {
+  display: flow-root;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.settings-dialog .code-pre-wrap:has(> pre) > :is(.btn-copy, .edit-btn) {
+  margin-top: var(--copy-button-top);
+  margin-bottom: 0;
+}
+
+.settings-dialog pre {
+  max-height: 45vh;
+  overflow: auto;
 }

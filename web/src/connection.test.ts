@@ -306,47 +306,50 @@ describe("Connection client behavior", () => {
     });
   });
 
-  it("sends an agent name only for an explicit create choice", () => {
+  it("omits a configure draft while preserving an ordinary explicit empty draft", () => {
     const conn = new Connection();
     conn.connect();
     const socket = completeHandshake(MockWebSocket.instances[0]!);
 
     conn.createTask(
-      "workspace",
-      "/project",
-      "entry",
+      "cydo-config",
+      "/config",
+      "configure",
       undefined,
-      undefined,
-      "default",
+      "codex",
+      "settings",
     );
     conn.createTask(
       "workspace",
       "/project",
       "entry",
+      "",
       undefined,
-      "codex",
-      "explicit",
+      "ordinary",
     );
 
-    const request = {
-      type: "create_task",
-      workspace: "workspace",
-      project_path: "/project",
-      entry_point: "entry",
-      draft: "",
-    };
-    expect(socket.send).toHaveBeenNthCalledWith(
-      1,
-      JSON.stringify({ ...request, correlation_id: "default" }),
-    );
-    expect(socket.send).toHaveBeenNthCalledWith(
-      2,
-      JSON.stringify({
-        ...request,
-        agent_name: "codex",
-        correlation_id: "explicit",
-      }),
-    );
+    expect(socket.send.mock.calls).toEqual([
+      [
+        JSON.stringify({
+          type: "create_task",
+          workspace: "cydo-config",
+          project_path: "/config",
+          entry_point: "configure",
+          agent_name: "codex",
+          correlation_id: "settings",
+        }),
+      ],
+      [
+        JSON.stringify({
+          type: "create_task",
+          workspace: "workspace",
+          project_path: "/project",
+          entry_point: "entry",
+          draft: "",
+          correlation_id: "ordinary",
+        }),
+      ],
+    ]);
     conn.disconnect();
   });
 

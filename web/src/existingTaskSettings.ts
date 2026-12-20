@@ -15,6 +15,7 @@ export interface ExistingTaskSettings {
   desiredOverrides: TaskOverrides;
   observedOverrides: TaskOverrides;
   agent: FieldSync<string>;
+  agentRefusalId?: string;
   desiredAgent: string;
   observedAgent: string;
   taskType: FieldSync<string>;
@@ -155,9 +156,18 @@ function identityEditor<Write>(
 
 export const {
   change: changeAgent,
-  settle: settleAgent,
+  settle: settleAgentField,
   observe: observeAgent,
 } = identityEditor("agent", (id, agentName) => ({ id, agentName }));
+export function settleAgent(
+  state: ExistingTaskSettings,
+  id: string,
+  error?: string,
+) {
+  const next = settleAgentField(state, id, error);
+  return next.error !== state.error ? { ...next, agentRefusalId: id } : next;
+}
+
 export const {
   change: changeTaskType,
   settle: settleTaskType,

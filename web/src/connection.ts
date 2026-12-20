@@ -500,7 +500,7 @@ export class Connection {
       workspace: workspace ?? "",
       project_path: projectPath ?? "",
       entry_point: entryPoint ?? "",
-      draft: draft ?? "",
+      draft,
       agent_name: agentName,
       correlation_id: correlationId ?? "",
     });

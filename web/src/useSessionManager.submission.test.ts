@@ -348,7 +348,9 @@ function ManagerProbe() {
   );
 }
 
-function serverStatus(initialEvents = 500): ControlMessage {
+function serverStatus(
+  initialEvents = 500,
+): Extract<ControlMessage, { type: "server_status" }> {
   return {
     type: "server_status",
     protocol_fingerprint: PROTOCOL_FINGERPRINT,
@@ -564,7 +566,7 @@ function projectTaskTypes(
   entryPoint: string,
   taskType: string,
   defaultAgent = "agent",
-): ControlMessage {
+): Extract<ControlMessage, { type: "project_task_types_list" }> {
   return {
     type: "project_task_types_list",
     workspace: "source",
@@ -923,6 +925,102 @@ describe("submission acknowledgement routing", () => {
     vi.useRealTimers();
     testState.hidden = true;
     testState.animationFrames.clear();
+  });
+
+  async function bootstrapSettings() {
+    testState.route.workspace = null;
+    testState.route.project = null;
+    await renderManager();
+    const receive = testState.connection!.onControlMessage!;
+    const status = serverStatus();
+    await act(() => {
+      receive({
+        ...status,
+        ui: {
+          ...status.ui,
+          agentic_config: {
+            enabled: true,
+            config_path: "/config/config.yaml",
+            workspace: "cydo-config",
+            project_path: "/config",
+            files: ["config.yaml"],
+          },
+        },
+      });
+      receive({
+        ...projectTaskTypes("configure", "configure"),
+        workspace: "cydo-config",
+        project_path: "/config",
+      });
+      receive(tasksList([]));
+    });
+    return receive;
+  }
+
+  it("creates one Settings draft and keeps the home route after its focus hint", async () => {
+    const receive = await bootstrapSettings();
+    const { createTask } = testState.connection!;
+    await act(() => {
+      manager!.createSettingsDraft("agent");
+      manager!.createSettingsDraft("agent");
+    });
+    expect(manager!.settingsCreatePending).toBe(true);
+    expect(createTask.mock.calls).toEqual([
+      [
+        "cydo-config",
+        "/config",
+        "configure",
+        undefined,
+        "agent",
+        expect.any(String),
+      ],
+    ]);
+    const correlationId = requireWriteId(createTask.mock.calls[0]?.[5]);
+    await act(() => {
+      receive(
+        taskCreatedMessage({
+          tid: 71,
+          workspace: "cydo-config",
+          project_path: "/config",
+          agent_name: "agent",
+          correlation_id: correlationId,
+        }),
+      );
+      receive({ type: "focus_hint", from_tid: 0, to_tid: 71 });
+    });
+    expect(manager!.settingsCreatePending).toBe(false);
+    expect(manager!.activeTaskId).toBeNull();
+    expect(testState.navigate).not.toHaveBeenCalled();
+  });
+
+  it("reports a refused Settings create and permits a retry", async () => {
+    const receive = await bootstrapSettings();
+    const { createTask } = testState.connection!;
+    await act(() => {
+      manager!.createSettingsDraft("agent");
+    });
+    const correlationId = requireWriteId(createTask.mock.calls[0]?.[5]);
+    await act(() => {
+      receive({
+        type: "task_write_result",
+        tid: -1,
+        correlation_id: correlationId,
+        error: "Configure is unavailable",
+      });
+    });
+    expect(manager!.settingsCreatePending).toBe(false);
+    expect(manager!.settingsCreateError).toEqual({
+      agent: "agent",
+      message: "Configure is unavailable",
+    });
+
+    await act(() => {
+      manager!.createSettingsDraft("agent");
+    });
+    expect(createTask).toHaveBeenCalledTimes(2);
+    expect(createTask.mock.calls[1]?.[5]).not.toBe(correlationId);
+    expect(manager!.settingsCreateError).toBeNull();
+    expect(manager!.settingsCreatePending).toBe(true);
   });
 
   it("updates the sidebar when a snapshot only requests End", async () => {

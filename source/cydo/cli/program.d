@@ -190,7 +190,9 @@ static:
 	@(`Internal command that reads a shown file inside a task's sandbox.`)
 	void readShownFile(Parameter!(string, "Absolute file path.") path)
 	{
+		import core.stdc.errno : ENOENT;
 		import core.stdc.stdlib : exit;
+		import std.exception : ErrnoException;
 		import std.stdio : stdout;
 		import cydo.workflow.show : readShowableEntry;
 
@@ -203,7 +205,8 @@ static:
 		catch (Exception e)
 		{
 			stderr.writeln(e.msg);
-			exit(1);
+			auto failure = cast(ErrnoException) e;
+			exit(failure !is null && failure.errno == ENOENT ? 2 : 1);
 		}
 	}
 
