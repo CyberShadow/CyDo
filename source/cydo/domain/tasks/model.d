@@ -4264,7 +4264,7 @@ struct TaskEnvelope(T)
 	int tid;
 	long ts;
 	Nullable!TaskEnvelopeObject unconfirmedUserEvent;
-	// Capturing a JSONFragment copies the event only for non-immutable input.
+	// A JSONFragment event borrows from the envelope.
 	static if (is(T == JSONFragment))
 		JSONFragment event;
 	else

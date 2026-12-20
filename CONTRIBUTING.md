@@ -232,7 +232,10 @@ Key ae modules used: `ae.net.http.*`, `ae.net.asockets`, `ae.sys.process`, `ae.s
 
 **Backend layering.** The rules live in `scripts/layering/layers.txt`.
 Import ae JSON parsing only through `cydo.foundation.json`. Its `jsonParse`
-parses a private copy of the input so retained strings own their bytes.
+returns owned decoded strings and lets `JSONFragment` and `JSONExtras`
+borrow from the parse input. Use `OwnedJSONFragment` or `OwnedJSONExtras`
+for JSON that outlives that input. Reparse owned fragments with
+`jsonParse!T(fragment.json)` so decoded strings have independent storage.
 Use unrenamed selective imports for `ae.utils.jsonrpc`, `ae.net.jsonrpc`
 and its submodules, and `ae.net.http.responseex`. Use the wrapper to parse
 JSON-RPC instead of ae's borrowing request and response helpers.

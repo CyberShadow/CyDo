@@ -1,4 +1,8 @@
-/// Strings and fragments retained by jsonParse own their bytes.
+/// Decoded strings own their bytes. JSONFragment and JSONExtras borrow from
+/// the parse input, which must stay alive and unchanged while they are used.
+/// Retain JSON as OwnedJSONFragment or OwnedJSONExtras when it outlives that input.
+/// Reparse owned fragments with jsonParse!T(fragment.json) to keep decoded
+/// strings independent of the fragment's storage.
 /// Import ae JSON parsing only here, as specified by layers.txt.
 module cydo.foundation.json;
 
@@ -138,7 +142,6 @@ template jsonParse(T)
 	T jsonParse(const(char)[] input)
 	{
 		import ae.utils.json : parse = jsonParse;
-		input = input.idup;
 		return parse!T(input);
 	}
 }
@@ -146,7 +149,6 @@ template jsonParse(T)
 void jsonParse(T)(const(char)[] input, ref T result)
 {
 	import ae.utils.json : parse = jsonParse;
-	input = input.idup;
 	parse(input, result);
 }
 
@@ -185,10 +187,12 @@ unittest
 	{
 		assert(key == "extra" && value.json == "42");
 		assert(GC.addrOf(key.ptr) !is sourceBlock);
-		assert(GC.addrOf(value.json.ptr) !is sourceBlock);
+		assert(value.json.ptr >= input.ptr && value.json.ptr + value.json.length <= input.ptr + input.length);
 	}
 	assert(payload.extras.length == 1);
-	assert(payload.raw.json == "[true]" && GC.addrOf(payload.raw.json.ptr) !is sourceBlock);
+	assert(payload.raw.json == "[true]");
+	assert(payload.raw.json.ptr >= input.ptr &&
+		payload.raw.json.ptr + payload.raw.json.length <= input.ptr + input.length);
 
 	auto tree = jsonParse!(SerializedObject!())(input);
 	auto label = tree.deserializeTo!Payload.label;
@@ -197,6 +201,8 @@ unittest
 	Payload byRef;
 	jsonParse(input, byRef);
 	assert(byRef.label == "small" && GC.addrOf(byRef.label.ptr) !is sourceBlock);
+	assert(byRef.raw.json is payload.raw.json);
+	assert(byRef.extras["extra"].json is payload.extras["extra"].json);
 
 	auto empty = jsonParse!string("\"\"");
 	assert(empty !is null && empty.length == 0);

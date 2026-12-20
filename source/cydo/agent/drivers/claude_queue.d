@@ -807,7 +807,7 @@ struct Row
 	bool hasImage;
 	bool hasUuid;
 	bool hasMergeMembers;
-	string promptContent;
+	const(char)[] promptContent;
 
 	static Row fromHistory(const ref ClaudeCodeAgent.HistoryRow history, int lineNum, bool runOpen, string identity)
 	{
@@ -922,7 +922,7 @@ struct Row
 
 		auto content = data.message.json.length && data.message.json[0] != 'n'
 			? claudeQueueObject!Message(data.message, lineNum, "message").content.json : null;
-		row.promptContent = content.idup;
+		row.promptContent = content;
 		ClaudeHistoryUser.Item[] items;
 		if (content.length && content[0] == '[')
 		{

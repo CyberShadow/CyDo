@@ -6120,7 +6120,7 @@ unittest
 	session.translateLiveLine(frame);
 	assert(received == [large, small]);
 	auto entriesBlock = GC.addrOf(entries.ptr);
-	assert(entriesBlock !is null);
+	assert(entriesBlock is frameBlock, "mirror entries do not borrow from stdout");
 	foreach (row; received)
 	{
 		auto rowBlock = GC.addrOf(row.ptr);
@@ -6144,6 +6144,26 @@ unittest
 	assert(row.kind == ClaudeCodeAgent.HistoryRowKind.assistant && row.uuid == "record-id");
 	assert(GC.addrOf(row.uuid.ptr) !is lineBlock, "decoded history UUID aliases the row");
 	assert(GC.addrOf(row.uuid.ptr) !is GC.addrOf(row.wire.uuid.json.ptr), "decoded UUID aliases its JSON fragment");
+}
+
+@("JSON ingress 5: Claude history replay borrows message and content from the row")
+unittest
+{
+	enum rowPrefix = `{"type":"assistant","uuid":"record-id","message":`;
+	enum messagePrefix = `{"id":"message-id","content":`;
+	enum content = `[{"type":"text","text":"Hello from history"}]`;
+	enum message = messagePrefix ~ content ~ "}";
+	auto line = (rowPrefix ~ message ~ "}").idup;
+
+	auto row = ClaudeCodeAgent.parseHistoryRow(line);
+	assert(row.kind == ClaudeCodeAgent.HistoryRowKind.assistant);
+	assert(row.uuid == "record-id" && row.messageId == "message-id");
+	assert(row.wire.message.json == message);
+	assert(row.message.content.json == content);
+	assert(row.wire.message.json.ptr is line.ptr + rowPrefix.length,
+		"history message does not borrow from the row");
+	assert(row.message.content.json.ptr is line.ptr + rowPrefix.length + messagePrefix.length,
+		"history message content does not borrow from the row");
 }
 
 // Main transcript rows are delivered in the order they appeared in the frame.

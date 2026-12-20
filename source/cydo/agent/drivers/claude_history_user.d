@@ -149,7 +149,6 @@ private string legacyCommandInvocation(string text)
 				if (name == "type")
 				{
 					value.valueReader(jsonCustomDeserializer(&header.type));
-					header.type = JSONFragment(header.type.json.idup);
 					promptType = null;
 					try promptType = jsonParse!string(header.type.json);
 					catch (Exception error)
@@ -162,7 +161,6 @@ private string legacyCommandInvocation(string text)
 				else if (name == "tool_use_id")
 				{
 					value.valueReader(jsonCustomDeserializer(&header.tool_use_id));
-					header.tool_use_id = JSONFragment(header.tool_use_id.json.idup);
 				}
 			}
 		}
@@ -757,7 +755,7 @@ unittest
 	assertDetachedSlices(reservations, cast(const(void)[]) buffer);
 }
 
-@("JSON ingress 5: Claude history user block headers own their bytes")
+@("JSON ingress 5: Claude history user fragments borrow from the split input")
 unittest
 {
 	import core.memory : GC;
@@ -781,18 +779,12 @@ unittest
 	assert(user.items[0].content.json.length == 1024 * 1024 + 2);
 	auto header = user.blocks[0];
 	assert(header.type.json == `"tool_result"` && header.tool_use_id.json == `"tool-id"`);
-	auto itemContentBlock = GC.addrOf(user.items[0].content.json.ptr);
-	assert(itemContentBlock !is lineBlock, "tool result content aliases the row");
-	assert(itemContentBlock !is splitBlock, "tool result content aliases the split input");
-	assert(itemContentBlock !is messageBlock, "tool result content aliases the message");
+	assert(splitBlock is messageBlock);
+	foreach (fragment; [user.items[0].content, header.type, header.tool_use_id])
+		assert(fragment.json.ptr >= splitContent.ptr &&
+			fragment.json.ptr + fragment.json.length <= splitContent.ptr + splitContent.length);
 	auto toolIdBlock = GC.addrOf(user.items[0].tool_use_id.ptr);
 	assert(toolIdBlock !is lineBlock, "decoded tool ID aliases the row");
 	assert(toolIdBlock !is splitBlock, "decoded tool ID aliases the split input");
 	assert(toolIdBlock !is messageBlock, "decoded tool ID aliases the message");
-	auto typeBlock = GC.addrOf(header.type.json.ptr);
-	assert(typeBlock !is splitBlock, "block type aliases the split input");
-	assert(typeBlock !is messageBlock, "block type aliases the message");
-	auto headerIdBlock = GC.addrOf(header.tool_use_id.json.ptr);
-	assert(headerIdBlock !is splitBlock, "block tool ID aliases the split input");
-	assert(headerIdBlock !is messageBlock, "block tool ID aliases the message");
 }
