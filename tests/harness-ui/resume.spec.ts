@@ -1,3 +1,5 @@
+import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
+import type { ToolResultContent } from "../../web/src/types";
 import { requestPromptReader } from "../lib/outbox-requests";
 import type { TaskUpdatedMessage, TaskListEntry, TaskEventEnvelope, AgnosticEvent, ItemResultEvent } from "../../web/src/protocol";
 import type { Locator, Page } from "@playwright/test";
@@ -12,6 +14,7 @@ import {
 import {
   test,
   expect,
+  activeStatusBand,
   assistantText,
   currentTaskTid,
   enterSession,
@@ -395,6 +398,8 @@ test("MCP tools work after backend restart", async ({ page, backend }) => {
   await sendBtn.click();
 
   await expect(assistantText(page, "mcp-ready")).toBeVisible();
+  // The mcp-ready reply anchors the turn that must finish before restart.
+  await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
 
   // Restart — task is auto-resumed with the new MCP socket
   await backend.restart();
@@ -421,6 +426,11 @@ test("MCP tools work after backend restart", async ({ page, backend }) => {
       .locator("[data-testid='tool-result']")
       .getByText("sub-task-done", { exact: true }),
   ).toBeVisible();
+  await expect(
+    page.locator('[style*="display: contents"] .system-user-message', {
+      hasText: "Restart nudge",
+    }),
+  ).toHaveCount(0);
 });
 
 // Codex only: reproduces interrupted Ask delivery in the Codex restart path
@@ -434,22 +444,41 @@ test(
       isProcessing: boolean;
     }[] = [];
     let refusedQuestionId: string | undefined;
+    let parentTurnResults = 0;
+    let askRefusalAt: number | undefined;
+    let answerSuccessAt: number | undefined;
     page.on("websocket", (ws) => {
       ws.on("framereceived", (frame) => {
         try {
           const data = JSON.parse(frame.payload.toString()) as Partial<Pick<TaskUpdatedMessage, "type"> & Pick<TaskEventEnvelope, "tid">> & {
-            event?: Partial<Pick<AgnosticEvent, "type"> & Pick<ItemResultEvent, "is_error" | "content">>;
+            event?: Partial<Pick<AgnosticEvent, "type"> & Pick<ItemResultEvent, "is_error" | "content" | "tool_result">>;
             task?: Partial<Pick<TaskListEntry, "tid" | "status" | "isProcessing">>;
           };
-          if (
-            data.tid === 1 &&
-            data.event?.type === "item/result" &&
-            data.event.is_error
-          ) {
-            const match = JSON.stringify(data.event.content)?.match(
-              /Sub-task has a pending question \(qid=(\d+)\)\. Use Answer/,
-            );
-            if (match) refusedQuestionId = match[1];
+          if (data.tid === 1 && data.event?.type === "turn/result") {
+            ++parentTurnResults;
+          }
+          if (data.tid === 1 && data.event?.type === "item/result") {
+            if (data.event.is_error) {
+              const match = JSON.stringify(data.event.content)?.match(
+                /Sub-task has a pending question \(qid=(\d+)\)\. Use Answer/,
+              );
+              if (match) {
+                refusedQuestionId = match[1];
+                askRefusalAt = parentTurnResults;
+              }
+            } else {
+              const items = getCydoTaskResultItems({
+                toolUseId: "",
+                content: data.event.content as ToolResultContent,
+                toolResult: data.event.tool_result,
+              });
+              if (items?.some((item) => {
+                const result = item as Record<string, unknown>;
+                return result.status === "success" && result.tid === 2;
+              })) {
+                answerSuccessAt = parentTurnResults;
+              }
+            }
           }
           if (
             data.type === "task_updated" &&
@@ -485,6 +514,8 @@ test(
         .getByText("restart-interrupted-question", { exact: true })
         .last(),
     ).toBeVisible();
+    // The question in the Task result anchors the parent's turn before restart.
+    await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
     const parentUrl = page.url();
     await backend.restart();
     await page.goto(parentUrl);
@@ -492,16 +523,38 @@ test(
     await expect(page.locator('.sidebar-item[data-tid="2"]')).toBeVisible();
     await page.locator('.sidebar-item[data-tid="1"]').click();
 
+    const parentMessages = page.locator('[style*="display: contents"] .message-list');
+    const questionRow = '.system-user-message:has-text("Question from task")';
+    await expect(parentMessages.locator(questionRow)).toHaveCount(1);
+    // The reply after the restored question anchors the recovery turn.
+    await expect(
+      parentMessages
+        .locator(`.message-wrapper:has(${questionRow}) ~ .message-wrapper [data-testid="assistant-text"]`)
+        .getByText("Done.", { exact: true }),
+    ).toBeVisible();
+    await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
+    await expect(
+      parentMessages.locator(".system-user-message", { hasText: "Restart nudge" }),
+    ).toHaveCount(0);
+
     // The restored question is presented to the parent and must be answered
     // before a follow-up Ask can reach the child.
     await sendMessage(page, "call ask 2 restart-follow-up");
-    await expect.poll(() => refusedQuestionId).toMatch(/^\d+$/);
+    // Wait for the parent's turn result after the Ask refusal.
+    await expect
+      .poll(() => askRefusalAt !== undefined && parentTurnResults > askRefusalAt)
+      .toBe(true);
     await sendMessage(page, `call answer ${refusedQuestionId} restart-reply`);
     const child = page.locator('.sidebar-item[data-tid="2"]');
     await expect(
       child.locator(".task-type-icon.completed, .task-type-icon.resumable"),
     ).toBeVisible();
     await page.locator('.sidebar-item[data-tid="1"]').click();
+
+    // Wait for the parent's turn result after the Answer carries the child's outcome.
+    await expect
+      .poll(() => answerSuccessAt !== undefined && parentTurnResults > answerSuccessAt)
+      .toBe(true);
 
     const updateStart = parentTaskUpdates.length;
     await sendMessage(page, "call ask 2 restart-follow-up");
@@ -513,8 +566,8 @@ test(
       )
       .toBe(true);
 
-    const parentMessages = page.locator('[data-tid="1"] .message-list');
-    const followUpAnswer = parentMessages
+    const followUpAnswer = page
+      .locator('[data-tid="1"] .message-list')
       .getByText("follow-up-answered", { exact: true })
       .last();
     await expect(followUpAnswer).toBeVisible();

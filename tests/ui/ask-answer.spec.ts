@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test, expect, enterSession, sendMessage } from "./fixtures";
+import { test, expect, activeStatusBand, enterSession, sendMessage } from "./fixtures";
 import {
   activeTid,
   createTopLevelTask,
@@ -12,6 +12,7 @@ import {
   observeTaskEvents,
   observeSelectionHistory,
   openTask,
+  parseTaskResultItems,
   waitForTaskEvent,
   observeTaskResultItems,
   waitForTaskResultItem,
@@ -89,12 +90,31 @@ test("Ask/Answer: two children asking simultaneously are queued", async ({
   );
   expect(secondQid).toBeGreaterThan(firstQid);
 
+  // The queued question anchors the next parent turn result.
+  await waitForTaskEvent(
+    events,
+    ({ tid, event }) => tid === 1 && event.type === "turn/result",
+    { sinceIndex: secondQuestion.index + 1 },
+  );
+  await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
+
   // Answer the first child using the observed qid.
   await sendMessage(page, `call answer ${firstQid} answer one`);
 
-  await waitForTaskResultItem(
-    observedTaskResults,
-    (item) => item["status"] === "delivered" && item["qid"] === firstQid,
+  const delivered = await waitForTaskEvent(
+    events,
+    ({ tid, event }) =>
+      tid === 1 &&
+      event.type === "item/result" &&
+      (parseTaskResultItems(event)?.some(
+        (item) => item["status"] === "delivered" && item["qid"] === firstQid,
+      ) ?? false),
+  );
+  // The delivered result anchors the first Answer turn.
+  await waitForTaskEvent(
+    events,
+    ({ tid, event }) => tid === 1 && event.type === "turn/result",
+    { sinceIndex: delivered.index + 1 },
   );
 
   // The first Answer focuses its child. The batch is still open, so
