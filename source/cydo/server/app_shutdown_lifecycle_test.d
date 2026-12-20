@@ -342,6 +342,70 @@ unittest
 	});
 }
 
+version (linux)
+@("Shutdown discards an in-flight config reload without publishing it")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.runtime.config : configPath;
+	import cydo.runtime.image.converter : UnavailableHeicConverter;
+	import cydo.runtime.launch.agent_scope : AgentScopeProbeRequest;
+	import cydo.server.runtime_state : AgentScopeProbeOutcome;
+	import cydo.web.client_hub : addTestClient;
+	import std.file : mkdir, write;
+	import std.path : buildPath;
+
+	@JSONPartial static struct FrameHeader { string type; }
+
+	withShutdownTestApp((App app) {
+		enum original = "workspaces: {}\n";
+		auto path = configPath(app.configDir);
+		write(path, original);
+		app.runtimeState.loadConfig();
+		app.runtimeState.createAgents();
+		app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
+		app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost.init);
+		auto definitions = buildPath(app.configDir, "task-types.yaml");
+		write(definitions, "task_types: {}\n");
+		mkdir(buildPath(app.configDir, "prompts"));
+		write(buildPath(app.configDir, "prompts", "blank.md"), "Blank prompt\n");
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, app.configDir, definitions,
+			name => agentMembers(app.config, name));
+
+		auto accepted = app.config;
+		app.notices.reportLoadFailure("config", "config.yaml was not reloaded", "Previous rejection", true);
+		auto notices = app.notices.listMessage();
+
+		auto pending = new Promise!AgentScopeProbeOutcome;
+		size_t probes;
+		app.runtimeState.testRunProbe((immutable AgentScopeProbeRequest request) {
+			++probes;
+			return pending;
+		});
+		write(path, original ~ "system_keyword: CANDIDATE\n");
+		app.configWatcher.start(app.config.ui.custom_css.path);
+		app.runtimeState.requestReload();
+		drainNextTicks();
+		assert(probes == 1 && app.config == accepted);
+
+		app.shutdown();
+		// Shutdown disconnects existing clients. Observe any broadcasts from the late completion.
+		auto observer = new TestWebSocket;
+		addTestClient(app.clientHub, observer);
+		scope (exit) observer.disconnectIfConnected();
+		pending.fulfill(AgentScopeProbeOutcome.init);
+		drainNextTicks();
+
+		assert(app.config == accepted);
+		assert(app.notices.listMessage() == notices);
+		foreach (frame; observer.sent)
+		{
+			auto type = jsonParse!FrameHeader(frame).type;
+			assert(type != "notices_list" && type != "agents_list", frame);
+		}
+	});
+}
+
 private enum CopilotShutdownCase
 {
 	completedTurn, persistedPrompt, pendingRead, failedRead,
@@ -1249,7 +1313,8 @@ unittest
 	{
 		auto start = ws.sent.length;
 		write(configFile, configWithWorkspace(workspace, root));
-		app.onConfigChanged();
+		app.runtimeState.requestReload();
+		drainNextTicks();
 		TaskListEntry[] updates;
 		foreach (frame; ws.sent[start .. $])
 			if (jsonParse!FrameHeader(frame).type == "task_updated")

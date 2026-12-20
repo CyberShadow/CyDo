@@ -268,7 +268,8 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 	{
 		socket.sent = null;
 		write(configFile, config);
-		app.onConfigChanged();
+		app.runtimeState.requestReload();
+		drainNextTicks();
 		bool[] updates;
 		foreach (payload; socket.sent)
 		{
@@ -350,7 +351,8 @@ import cydo.protocol : AuthMethod;
 	])
 	{
 		write(configFile, candidate);
-		app.onConfigChanged();
+		app.runtimeState.requestReload();
+		drainNextTicks();
 		assert(app.config == acceptedConfig, candidate);
 		assert(app.runtimeState.testAgentsByName.length == acceptedAgents.length, candidate);
 		foreach (name, originalAgent; acceptedAgents)
@@ -368,14 +370,20 @@ import cydo.protocol : AuthMethod;
 
 	version (linux)
 	{
+		import cydo.runtime.launch.agent_scope : agentScopeProbeRequest, probeAgentScopeHost;
+
 		write(configFile, original ~ "sandbox: {limits: {memory: {max: 1G}}}\n");
-		assert(!app.tryApplyRuntimeConfig());
+		auto candidate = loadRuntimeConfig(configDir);
+		auto request = agentScopeProbeRequest(configDir, candidate, true);
+		auto failure = collectException(probeAgentScopeHost(request));
+		assert(failure !is null && failure.msg.canFind("systemd user service"));
+		assert(!app.applyRuntimeConfig(app.runtimeState.testReload()));
 		assert(app.config == acceptedConfig);
 		assert(app.runtimeState.agentScopeHost.isNull);
 		auto notice = "config" in app.notices;
 		assert(notice !is null);
 		assert(notice.description == "config.yaml was not reloaded");
-		assert(notice.action.canFind("systemd user service"), notice.action);
+		assert(notice.action == configFile ~ ": invalid: " ~ failure.msg, notice.action);
 	}
 
 	// Exercise the same config and agent publication as the watcher callback.
@@ -398,11 +406,11 @@ import cydo.protocol : AuthMethod;
 			~ marker ~ "\"\n");
 		setAttributes(systemctl, octal!700);
 		auto pathEnv = ScopedEnv(["PATH": bin ~ ":" ~ environment.get("PATH", "")]);
-		assert(app.tryApplyRuntimeConfig());
+		assert(app.applyRuntimeConfig(app.runtimeState.testReload()));
 		assert(!exists(marker));
 	}
 	else
-		assert(app.tryApplyRuntimeConfig());
+		assert(app.applyRuntimeConfig(app.runtimeState.testReload()));
 	assert("config" !in app.notices, "An accepted config reload should clear the notice");
 	assert(app.runtimeState.registeredAgent("work-claude") is acceptedDefault);
 	assert(acceptedDefault.resolveModelSpec("large").model == "after-reload");
@@ -427,7 +435,7 @@ import cydo.protocol : AuthMethod;
 	assert(socket.state == ConnectionState.connected);
 
 	write(configFile, original ~ "auth: {session_lifetime: {hours: 2}}\n");
-	assert(app.tryApplyRuntimeConfig());
+	assert(app.applyRuntimeConfig(app.runtimeState.testReload()));
 	foreach (string hash; persistence.db.stmt!"SELECT token_hash FROM auth_sessions".iterate())
 		assert(false, "Reload should delete the expired session: " ~ hash);
 	assert(socket.state == ConnectionState.disconnected,
@@ -495,7 +503,8 @@ unittest
 
 	socket.sent = null;
 	writeConfig("After reload");
-	app.onConfigChanged();
+	app.runtimeState.requestReload();
+	drainNextTicks();
 	auto reload = socket.sent.find!(frame => jsonParse!TestPublicationProbe(frame).type == "agents_list");
 	assert(!reload.empty, "Reload should broadcast the agent catalog");
 	assertCatalog(reload.front, "After reload");
@@ -537,7 +546,7 @@ unittest
 	assert(catalog.getTaskTypesForProject(project).byName("worker").allowed_agents.value == allowed);
 
 	write(configFile, remaining);
-	app.onConfigChanged();
+	app.runtimeState.requestReload();
 	drainNextTicks();
 	assert("retired" !in app.config.agents && "retired" !in app.runtimeState.testAgentsByName,
 		"The global config reload should remove retired");
@@ -1720,7 +1729,8 @@ unittest
 	assert(notice.action.canFind("review-claude"));
 
 	write(configFile, initialConfig ~ "  review-claude: {driver: claude}\n");
-	app.onConfigChanged();
+	app.runtimeState.requestReload();
+	drainNextTicks();
 	assert(catalog.getTaskTypesForProject("").byName("reviewer") !is null);
 	assert("task-types" !in app.notices);
 }

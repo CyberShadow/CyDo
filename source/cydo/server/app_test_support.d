@@ -4111,7 +4111,7 @@ YAML";
 	void reload(string config)
 	{
 		write(configFile, config);
-		app.onConfigChanged();
+		app.runtimeState.requestReload();
 		drainNextTicks();
 	}
 }

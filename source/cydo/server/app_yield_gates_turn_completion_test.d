@@ -2648,7 +2648,8 @@ unittest
 				reportImportFailures: (ImportFailure[]) {},
 			), null, (WorkspaceDiscoveryJob[] jobs) =>
 				resolve(jobs.map!(job => WorkspaceDiscoveryOutcome(job.workspace, true)).array));
-			app.onConfigChanged();
+			app.runtimeState.requestReload();
+			drainNextTicks();
 			assert(fixture.socket.sent[first .. $].count!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_updated"
 					&& jsonParse!TaskUpdatedMessage(frame).task.tid == tid) == 1);

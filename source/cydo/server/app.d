@@ -66,7 +66,7 @@ import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeli
 	HistoryEventPipelineHost, LocalUserProvenance, withBrowserNonce;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
 import cydo.server.route_submissions : RouteSubmissions, RouteSubmissionsHost;
-import cydo.server.runtime_state : RuntimeState, RuntimeStateHost;
+import cydo.server.runtime_state : ConfigReload, RuntimeState, RuntimeStateHost;
 import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.protocol.user_event : MessageTextFields;
 import cydo.workflow.history.operations : HistoryBoundaryEvent;
@@ -225,6 +225,7 @@ class App
 			webDistDir: () => webDistDir,
 			runtimeBase: () => runtimeBase,
 			broadcast: payload => clientHub.broadcast(payload),
+			applyReload: &applyConfigReload,
 		));
 		taskList = new TaskList(TaskListHost(
 			getTask: tid => tid in tasks,
@@ -615,7 +616,7 @@ class App
 			reportImportFailures: &notices.reportImportFailures,
 		));
 		configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost(
-			onConfigChanged: &onConfigChanged,
+			onConfigChanged: &runtimeState.requestReload,
 			onProjectConfigChanged: &onProjectConfigChanged,
 			onUserTaskTypesChanged: &onUserTaskTypesChanged,
 		));
@@ -1135,6 +1136,7 @@ class App
 		historyLineage.close();
 		taskList.cancelBootstraps();
 		discoveryService.close();
+		runtimeState.closeReloads();
 		derivedTextJobs.close();
 		conditionWaits.shutdown();
 		TaskSessionRunner.refuseTaskWakesOnShutdown(tasks);
@@ -3524,9 +3526,8 @@ class App
 		historyOperationsPublisher.schedule(tid);
 	}
 
-	package(cydo.server) bool tryApplyRuntimeConfig()
+	package(cydo.server) bool applyRuntimeConfig(ConfigReload result)
 	{
-		auto result = runtimeState.reload();
 		if (result.rejection !is null)
 		{
 			notices.reportLoadFailure("config", "config.yaml was not reloaded", result.rejection, true);
@@ -3596,11 +3597,10 @@ class App
 		taskList.sendTaskUpdates(updates);
 	}
 
-	package(cydo.server) void onConfigChanged()
+	private void applyConfigReload(ConfigReload delegate() commit)
 	{
-		infof("Config file changed, reloading...");
 		auto before = capturePublishedTaskConfig();
-		if (!tryApplyRuntimeConfig())
+		if (!applyRuntimeConfig(commit()))
 			return;
 
 		tryReloadGlobalTaskTypes();

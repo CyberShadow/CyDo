@@ -596,3 +596,52 @@ unittest
 	])
 		assertThrown(agentScopeCgroupPath(invalid, slice));
 }
+
+@("The threaded scope probe reconciles the slice and rejects a required host failure")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise.concurrency : threadAsync;
+	import std.conv : octal;
+	import std.file : mkdir, setAttributes, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("scope-threaded");
+	auto argv = buildPath(scratch.path, "argv");
+	auto env = ScopedEnv(["PATH": scratch.path, "TEST_SCOPE_ARGV": argv]);
+	auto systemctl = buildPath(scratch.path, "systemctl");
+	write(systemctl, "#!/bin/sh\ncase \"$*\" in\n"
+		~ "--version) printf '%s\\n' 'systemd 254';;\n"
+		~ "'--user show --property=MainPID --value -- cydo.service') printf '%s\\n' "
+		~ thisProcessID.to!string ~ ";;\n"
+		~ "'--user show --property=ControlGroup --value') printf '%s\\n' '/user-manager';;\n"
+		~ "'--user set-property --runtime -- '*) printf '%s\\n' \"$0\" \"$@\" > \"$TEST_SCOPE_ARGV\";;\n"
+		~ "*) exit 1;;\nesac\n");
+	setAttributes(systemctl, octal!700);
+	auto systemdRun = buildPath(scratch.path, "systemd-run");
+	write(systemdRun, "");
+	setAttributes(systemdRun, octal!700);
+	mkdir(buildPath(scratch.path, "user-manager"));
+	auto controllers = buildPath(scratch.path, "user-manager", "cgroup.controllers");
+	write(controllers, "cpu memory pids\n");
+
+	auto cgroup = "0::/user.slice/user@" ~ getuid().to!string ~ ".service/cydo.service";
+	CydoConfig config;
+	immutable request = testProbeRequest(config, true, cgroup, scratch.path);
+	typeof(probeAgentScopeHost(request)) outcome;
+	threadAsync(() => probeAgentScopeHost(request))
+		.then(result => outcome = result).ignoreResult();
+	socketManager.loop();
+	assert(!outcome.host.isNull);
+	assert(outcome.host.get == AgentScopeHost(request.slice, "cydo.service"));
+	assert(outcome.reason is null);
+	assert(readText(argv).splitLines() == [systemctl] ~ request.setPropertyArgs[1 .. $]);
+
+	write(controllers, "cpu memory\n");
+	Exception failure;
+	threadAsync(() => probeAgentScopeHost(request))
+		.then((typeof(outcome)) {}, (Exception e) { failure = e; }).ignoreResult();
+	socketManager.loop();
+	assert(failure !is null);
+	assert(failure.msg.canFind("pids controller delegation"), failure.msg);
+}

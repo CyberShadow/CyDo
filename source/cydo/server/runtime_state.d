@@ -5,6 +5,10 @@ import std.exception : enforce;
 import std.logger : infof, warningf;
 import std.typecons : Nullable;
 
+import ae.net.asockets : onNextTick, socketManager;
+import ae.utils.promise : Promise, resolve;
+import ae.utils.statequeue : StateQueue;
+
 import cydo.agent.contract : Agent;
 import cydo.agent.resolver : agentMembers, createConfiguredAgent, displayNameForDriver, isConfiguredAgentName, isPoolName, tryCreateConfiguredAgent;
 import cydo.domain.agents.pool_selection : PoolAllocator;
@@ -20,6 +24,8 @@ import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.web.snapshots : buildServerStatus;
 import cydo.workflow.history.native_history : PreparedNativeHistoryEnv;
 
+version (unittest) import cydo.foundation.testing : drainNextTicks;
+version (linux) import ae.utils.promise.concurrency : threadAsync;
 version (linux) import cydo.runtime.launch.agent_scope :
 	AgentScopeProbeRequest, agentScopeProbeRequest, probeAgentScopeHost;
 
@@ -34,6 +40,7 @@ struct RuntimeStateHost
 	string delegate() webDistDir;
 	RuntimeDirBase delegate() runtimeBase;
 	void delegate(string payload) broadcast;
+	void delegate(ConfigReload delegate() commit) applyReload;
 }
 
 struct ConfigReload
@@ -43,12 +50,35 @@ struct ConfigReload
 	bool pauseUnavailableReasonChanged;
 }
 
+struct AgentScopeProbeOutcome
+{
+	Nullable!AgentScopeHost host;
+	string reason;
+	string rejection;
+}
+
+private struct PreparedReload
+{
+	CydoConfig candidate;
+	PoolAllocator.PreparedConfig pools;
+	AgentScopeProbeOutcome probe;
+	string rejection;
+}
+
 final class RuntimeState
 {
 	private string configDir;
 	private RuntimeStateHost host;
 	private Agent[string] agentsByName;
 	private HeicConverter heicConverter_;
+	private ulong requestedGeneration_;
+	private StateQueue!ulong reloads_;
+	private bool reloadsClosed_;
+	version (linux)
+	{
+		private alias ProbeRunner = Promise!AgentScopeProbeOutcome delegate(immutable AgentScopeProbeRequest);
+		private ProbeRunner runProbe_;
+	}
 	PoolAllocator poolAllocator;
 	CydoConfig config;
 	PreparedNativeHistoryEnv nativeHistoryEnv;
@@ -68,6 +98,14 @@ final class RuntimeState
 	{
 		this.configDir = configDir;
 		this.host = host;
+		reloads_ = StateQueue!ulong(&reloadTo, 0);
+		version (linux)
+		{
+			version (unittest)
+				runProbe_ = request => resolve(makeProbeJob(request)());
+			else
+				runProbe_ = request => threadAsync(makeProbeJob(request));
+		}
 	}
 
 	Agent registeredAgent(string name)
@@ -107,7 +145,16 @@ final class RuntimeState
 	version (linux) void probeAgentScopes()
 	{
 		const requireHost = agentLimitsConfigured(config);
-		auto probe = probeScopes(config, requireHost);
+		string unavailableReason;
+		Exception requiredFailure;
+		auto request = buildScopeProbeRequest(config, requireHost, unavailableReason, requiredFailure);
+		if (requiredFailure)
+			throw requiredFailure;
+		typeof(probeAgentScopeHost(request)) probe;
+		if (unavailableReason !is null)
+			probe.reason = unavailableReason;
+		else
+			probe = probeAgentScopeHost(request);
 		agentScopeHost = probe.host;
 		pauseUnavailableReason_ = probe.reason;
 		if (probe.host.isNull)
@@ -119,30 +166,18 @@ final class RuntimeState
 	}
 
 	version (linux) private immutable(AgentScopeProbeRequest) buildScopeProbeRequest(
-		const ref CydoConfig candidate, bool requireHost, out string unavailableReason)
+		const ref CydoConfig candidate, bool requireHost, out string unavailableReason, out Exception requiredFailure)
 	{
 		try
 			return agentScopeProbeRequest(configDir, candidate, requireHost);
 		catch (Exception e)
 		{
 			if (requireHost)
-				throw e;
-			unavailableReason = e.msg;
+				requiredFailure = e;
+			else
+				unavailableReason = e.msg;
 			return AgentScopeProbeRequest.init;
 		}
-	}
-
-	version (linux) private auto probeScopes(const ref CydoConfig candidate, bool requireHost)
-	{
-		string unavailableReason;
-		auto request = buildScopeProbeRequest(candidate, requireHost, unavailableReason);
-		if (unavailableReason.length)
-		{
-			typeof(probeAgentScopeHost(request)) result;
-			result.reason = unavailableReason;
-			return result;
-		}
-		return probeAgentScopeHost(request);
 	}
 
 	void createAgents()
@@ -183,54 +218,117 @@ final class RuntimeState
 		host.broadcast(serverStatusMessage());
 	}
 
-	ConfigReload reload()
+	void requestReload()
 	{
-		CydoConfig candidate;
-		Nullable!AgentScopeHost candidateHost;
-		version (linux)
-			string candidatePauseUnavailableReason;
-		Agent[string] planned;
-		string[] reused;
-		PoolAllocator.PreparedConfig pools;
+		assert(!reloadsClosed_, "Config reload requested after shutdown");
+		// Superseded goals reject; reloadTo handles transition failures.
+		reloads_.setGoal(++requestedGeneration_).ignoreResult();
+	}
+
+	void closeReloads()
+	{
+		reloadsClosed_ = true;
+	}
+
+	private Promise!ulong reloadTo(ulong generation)
+	{
+		if (reloadsClosed_)
+			return resolve(generation);
+		// A synchronous throw from the next transition can be lost in StateQueue.onComplete.
+		try
+			return prepareReload().then((PreparedReload prepared) {
+				if (!reloadsClosed_)
+					host.applyReload(() => commitReload(prepared));
+				return generation;
+			}).except((Exception e) {
+				onNextTick(socketManager, { throw e; });
+				return generation;
+			});
+		catch (Exception e)
+		{
+			onNextTick(socketManager, { throw e; });
+			return new Promise!ulong;
+		}
+	}
+
+	version (linux) private static AgentScopeProbeOutcome delegate() makeProbeJob(
+		immutable AgentScopeProbeRequest request)
+	{
+		return () {
+			try
+			{
+				auto probe = probeAgentScopeHost(request);
+				return AgentScopeProbeOutcome(probe.host, probe.reason);
+			}
+			catch (Exception e)
+				return AgentScopeProbeOutcome(rejection: e.msg);
+		};
+	}
+
+	private void checkTaskTypeAgents(ref CydoConfig candidate)
+	{
+		host.checkTaskTypeAgents(name => agentMembers(candidate, name),
+			name => isConfiguredAgentName(config, name) == isConfiguredAgentName(candidate, name)
+				&& isPoolName(config, name) == isPoolName(candidate, name));
+	}
+
+	private Promise!PreparedReload prepareReload()
+	{
+		infof("Config file changed, reloading...");
+		PreparedReload prepared;
 		try
 		{
-			candidate = loadRuntimeConfig(configDir, host.watchCustomCss);
-			host.checkTaskTypeAgents(name => agentMembers(candidate, name),
-				name => isConfiguredAgentName(config, name) == isConfiguredAgentName(candidate, name)
-					&& isPoolName(config, name) == isPoolName(candidate, name));
-			pools = preparePools(candidate);
-			foreach (name, ref ac; candidate.agents)
-			{
-				auto existing = name in agentsByName;
-				auto old = name in config.agents;
-				if (existing && old && old.driver.value == ac.driver.value
-					&& old.sandbox.env == ac.sandbox.env)
-				{
-					planned[name] = *existing;
-					reused ~= name;
-				}
-				else
-					planned[name] = createConfiguredAppAgent(candidate, name);
-			}
-			version (linux)
-			{
-				try
-				{
-					const requireHost = agentLimitsConfigured(candidate);
-					auto probe = probeScopes(candidate, requireHost);
-					if (requireHost && !probe.host.isNull)
-						infof("Agent limits use %s (bound to %s)", probe.host.get.slice, probe.host.get.boundUnit);
-					candidateHost = probe.host;
-					candidatePauseUnavailableReason = probe.reason;
-				}
-				catch (Exception e)
-					throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
-			}
+			prepared.candidate = loadRuntimeConfig(configDir, host.watchCustomCss);
+			checkTaskTypeAgents(prepared.candidate);
+			prepared.pools = preparePools(prepared.candidate);
 		}
 		catch (ConfigFileException e)
+			return resolve(PreparedReload(rejection: e.msg));
+
+		version (linux)
 		{
-			warningf("Config reload rejected; keeping the current config: %s", e.msg);
-			return ConfigReload(rejection: e.msg);
+			Exception requiredFailure;
+			auto request = buildScopeProbeRequest(prepared.candidate, agentLimitsConfigured(prepared.candidate),
+				prepared.probe.reason, requiredFailure);
+			if (requiredFailure)
+				prepared.probe.rejection = requiredFailure.msg;
+			else if (prepared.probe.reason is null)
+				return runProbe_(request).then((AgentScopeProbeOutcome outcome) {
+					prepared.probe = outcome;
+					return prepared;
+				});
+		}
+		return resolve(prepared);
+	}
+
+	private ConfigReload commitReload(PreparedReload prepared)
+	{
+		if (prepared.rejection !is null)
+			return rejectReload(prepared.rejection);
+		if (prepared.probe.rejection !is null)
+			return rejectReload(new ConfigFileException(ConfigErrorKind.invalid,
+				configPath(configDir), prepared.probe.rejection).msg);
+
+		auto candidate = prepared.candidate;
+		try
+			checkTaskTypeAgents(candidate);
+		catch (ConfigFileException e)
+			return rejectReload(e.msg);
+
+		Agent[string] planned;
+		string[] reused;
+		foreach (name, ref ac; candidate.agents)
+		{
+			auto existing = name in agentsByName;
+			auto old = name in config.agents;
+			if (existing && old && old.driver.value == ac.driver.value
+				&& old.sandbox.env == ac.sandbox.env)
+			{
+				planned[name] = *existing;
+				reused ~= name;
+			}
+			else
+				planned[name] = createConfiguredAppAgent(candidate, name);
 		}
 
 		const jailChanged = globalUsesBwrap(config.sandbox) != globalUsesBwrap(candidate.sandbox);
@@ -239,15 +337,17 @@ final class RuntimeState
 		auto historyEnv = PreparedNativeHistoryEnv(candidate, planned);
 		config = candidate;
 		nativeHistoryEnv = historyEnv;
-		poolAllocator.commit(pools);
+		poolAllocator.commit(prepared.pools);
 		if (jailChanged)
 			configureHeicConverter();
-		agentScopeHost = candidateHost;
+		agentScopeHost = prepared.probe.host;
 		version (linux)
 		{
-			if (candidatePauseUnavailableReason != pauseUnavailableReason_)
+			if (agentLimitsConfigured(candidate) && !agentScopeHost.isNull)
+				infof("Agent limits use %s (bound to %s)", agentScopeHost.get.slice, agentScopeHost.get.boundUnit);
+			if (prepared.probe.reason != pauseUnavailableReason_)
 			{
-				pauseUnavailableReason_ = candidatePauseUnavailableReason;
+				pauseUnavailableReason_ = prepared.probe.reason;
 				if (pauseUnavailableReason_.length)
 					infof("Agent scopes unavailable: %s", pauseUnavailableReason_);
 				result.pauseUnavailableReasonChanged = true;
@@ -260,6 +360,12 @@ final class RuntimeState
 		}
 		agentsByName = planned;
 		return result;
+	}
+
+	private ConfigReload rejectReload(string reason)
+	{
+		warningf("Config reload rejected; keeping the current config: %s", reason);
+		return ConfigReload(rejection: reason);
 	}
 
 	Agent tryAgentByName(string name)
@@ -437,6 +543,20 @@ final class RuntimeState
 
 	version (unittest)
 	{
+		version (linux) void testRunProbe(ProbeRunner runProbe)
+		{
+			runProbe_ = runProbe;
+		}
+
+		ConfigReload testReload()
+		{
+			Nullable!PreparedReload prepared;
+			prepareReload().then((PreparedReload result) { prepared = result; },
+				(Exception e) { onNextTick(socketManager, { throw e; }); }).ignoreResult();
+			drainNextTicks();
+			return commitReload(prepared.get);
+		}
+
 		ref HeicConverter testHeicConverter() return => heicConverter_;
 		ref CydoConfig testConfig() return => config;
 		ref Agent[string] testAgentsByName() return => agentsByName;
@@ -570,13 +690,13 @@ unittest // Rejected reloads preserve the accepted config, agents, and native hi
 	}
 
 	write(path, agents ~ "default_agent: missing\nsandbox: {env: {HOME: /new-home}}\n");
-	auto invalidConfig = state.reload();
+	auto invalidConfig = state.testReload();
 	assert(invalidConfig.rejection.canFind("default_agent"));
 	assert(validationCalls == 0);
 	assertUnchanged();
 
 	write(path, agents ~ "default_agent: worker\nsandbox: {env: {HOME: /new-home}}\n");
-	auto invalidTaskType = state.reload();
+	auto invalidTaskType = state.testReload();
 	assert(invalidTaskType.rejection.canFind("Task type rejected the candidate"));
 	assert(validationCalls == 1);
 	assertUnchanged();
@@ -639,7 +759,7 @@ unittest // Reload reuses, replaces, removes, and adds agents according to the c
 	assertUserBoundary("cydo");
 
 	write(path, candidate);
-	auto result = state.reload();
+	auto result = state.testReload();
 	assert(result.rejection is null, result.rejection);
 	assert(state.registeredAgent("retained") is retained);
 	assert(retained.resolveModelSpec("large").model == "after");
@@ -676,7 +796,7 @@ unittest // Reload reports changes to effective auth lifetime.
 	void assertAuthLifetimeChanged(string options, bool authChanged)
 	{
 		write(path, base ~ options);
-		auto result = state.reload();
+		auto result = state.testReload();
 		assert(result.rejection is null, result.rejection);
 		assert(result.authLifetimeChanged == authChanged, options);
 	}
@@ -765,20 +885,308 @@ unittest // Reload replaces and retires the HEIC converter only when effective j
 	// Force the converter factory's unavailable path regardless of installed tools.
 	auto env = ScopedEnv(["PATH": scratch.path]);
 	write(path, base ~ stillJailed);
-	auto result = state.reload();
+	auto result = state.testReload();
 	assert(result.rejection is null, result.rejection);
 	assert(state.heicConverter is previous);
 	assert(previous.retireCalls == 0);
 
 	write(path, base ~ unjailed);
-	result = state.reload();
+	result = state.testReload();
 	assert(result.rejection is null, result.rejection);
 	auto replacement = state.heicConverter;
 	assert(cast(UnavailableHeicConverter) replacement !is null);
 	assert(previous.retireCalls == 1);
 
-	result = state.reload();
+	result = state.testReload();
 	assert(result.rejection is null, result.rejection);
 	assert(state.heicConverter is replacement);
 	assert(previous.retireCalls == 1);
+}
+
+version (linux) version (unittest)
+{
+	private final class HoldingReloadProbe
+	{
+		immutable(AgentScopeProbeRequest)[] requests;
+		Promise!AgentScopeProbeOutcome[] pending;
+
+		Promise!AgentScopeProbeOutcome run(immutable AgentScopeProbeRequest request)
+		{
+			requests ~= request;
+			auto gate = new Promise!AgentScopeProbeOutcome;
+			pending ~= gate;
+			return gate;
+		}
+
+		void settle(size_t index, AgentScopeProbeOutcome outcome = AgentScopeProbeOutcome.init)
+		{
+			pending[index].fulfill(outcome);
+			drainNextTicks();
+		}
+	}
+
+	private enum reloadTestConfig = "workspaces: {}\ndefault_agent: worker\nagents: {worker: {driver: claude}}\n";
+
+	private RuntimeState makeQueuedReloadState(string dir, HoldingReloadProbe probe,
+		void delegate(ConfigReload delegate()) apply,
+		typeof(RuntimeStateHost.checkTaskTypeAgents) check = null)
+	{
+		import std.file : write;
+
+		if (check is null)
+			check = (const(string)[] delegate(string) members, bool delegate(string) keepsAgentKind) {};
+		write(configPath(dir), reloadTestConfig);
+		auto state = new RuntimeState(dir, RuntimeStateHost(
+			watchCustomCss: (string path) {},
+			checkTaskTypeAgents: check,
+			applyReload: apply));
+		state.loadConfig();
+		state.createAgents();
+		state.testRunProbe(&probe.run);
+		return state;
+	}
+
+	@("Reload probes and commits each generation in order and coalesces pending requests")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.file : write;
+
+		auto scratch = TestDir("reload-order");
+		auto probe = new HoldingReloadProbe;
+		RuntimeState state;
+		string[] committed;
+		state = makeQueuedReloadState(scratch.path, probe, (ConfigReload delegate() commit) {
+			assert(commit().rejection is null);
+			committed ~= state.config.system_keyword;
+			assert(probe.requests.length == committed.length);
+		});
+		auto path = configPath(scratch.path);
+		write(path, reloadTestConfig ~ "system_keyword: FIRST\ntotal_agent_limits: {memory: {max: 1G}}\n");
+		state.requestReload();
+		drainNextTicks();
+		assert(probe.requests.length == 1 && committed.length == 0);
+
+		write(path, reloadTestConfig ~ "system_keyword: SECOND\ntotal_agent_limits: {memory: {max: 2G}}\n");
+		foreach (_; 0 .. 3)
+			state.requestReload();
+		drainNextTicks();
+		assert(probe.requests.length == 1 && committed.length == 0);
+
+		probe.settle(0);
+		assert(committed == ["FIRST"] && state.config.system_keyword == "FIRST");
+		assert(probe.requests.length == 2);
+		foreach (index, memory; ["1073741824", "2147483648"])
+		{
+			auto request = probe.requests[index];
+			assert(request.requireHost);
+			assert(request.setPropertyArgs == ["systemctl", "--user", "set-property", "--runtime", "--",
+				request.slice, "MemoryMax=" ~ memory, "MemoryHigh=infinity", "MemorySwapMax=infinity",
+				"TasksMax=infinity", "CPUWeight=50"]);
+		}
+		probe.settle(1);
+		assert(committed == ["FIRST", "SECOND"] && state.config.system_keyword == "SECOND");
+		assert(probe.requests.length == 2);
+	}
+
+	@("Closing reloads discards a pending candidate and any queued rerun")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.file : write;
+
+		foreach (queueRerun; [false, true])
+		{
+			auto scratch = TestDir("reload-close");
+			auto probe = new HoldingReloadProbe;
+			auto state = makeQueuedReloadState(scratch.path, probe,
+				commit => assert(false, "Reload reached the host after closure"));
+			auto accepted = state.config;
+			write(configPath(scratch.path), reloadTestConfig ~ "system_keyword: CANDIDATE\n");
+			state.requestReload();
+			drainNextTicks();
+			assert(probe.requests.length == 1);
+			if (queueRerun)
+				state.requestReload();
+			state.closeReloads();
+			probe.settle(0);
+			assert(probe.requests.length == 1);
+			assert(state.config == accepted);
+		}
+	}
+
+	@("Requesting a reload after closure asserts")
+	unittest
+	{
+		import core.exception : AssertError;
+		import std.exception : assertThrown;
+
+		auto state = new RuntimeState(null, RuntimeStateHost.init);
+		state.closeReloads();
+		assertThrown!AssertError(state.requestReload());
+	}
+
+	@("Requests made during reload publication coalesce into one rerun")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+
+		auto scratch = TestDir("reload-reentrant");
+		auto probe = new HoldingReloadProbe;
+		RuntimeState state;
+		size_t commits;
+		state = makeQueuedReloadState(scratch.path, probe, (ConfigReload delegate() commit) {
+			assert(commit().rejection is null);
+			if (++commits == 1)
+			{
+				state.requestReload();
+				state.requestReload();
+			}
+		});
+		state.requestReload();
+		drainNextTicks();
+		assert(probe.requests.length == 1 && commits == 0);
+		probe.settle(0);
+		assert(probe.requests.length == 2 && commits == 1);
+		probe.settle(1);
+		assert(probe.requests.length == 2 && commits == 2);
+	}
+
+	@("Reload reuses an agent adopted while its probe was pending")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+
+		auto scratch = TestDir("reload-adoption");
+		auto probe = new HoldingReloadProbe;
+		size_t commits;
+		auto state = makeQueuedReloadState(scratch.path, probe, (ConfigReload delegate() commit) {
+			assert(commit().rejection is null);
+			++commits;
+		});
+		state.requestReload();
+		drainNextTicks();
+		assert(probe.requests.length == 1 && commits == 0);
+		auto replacement = state.createConfiguredAppAgent(state.config, "worker");
+		assert(replacement !is state.registeredAgent("worker"));
+		state.adoptAgent("worker", replacement);
+		probe.settle(0);
+		assert(commits == 1 && state.registeredAgent("worker") is replacement);
+	}
+
+	@("Reload rechecks catalog compatibility after the probe")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.file : write;
+
+		enum message = "Task type added during the probe depends on worker";
+		auto scratch = TestDir("reload-catalog");
+		auto probe = new HoldingReloadProbe;
+		auto path = configPath(scratch.path);
+		ConfigReload result;
+		size_t validations;
+		auto state = makeQueuedReloadState(scratch.path, probe, (ConfigReload delegate() commit) { result = commit(); },
+			(const(string)[] delegate(string) members, bool delegate(string) keepsAgentKind) {
+				if (++validations == 2)
+					throw new ConfigFileException(ConfigErrorKind.invalid, path, message);
+			});
+		auto originalHost = AgentScopeHost("original.slice", "cydo.service");
+		state.agentScopeHost = originalHost;
+		auto accepted = state.config;
+		auto worker = state.registeredAgent("worker");
+		auto history = state.nativeHistoryEnv;
+		write(path, "workspaces: {}\ndefault_agent: candidate\nagents: {candidate: {driver: claude}}\n"
+			~ "sandbox: {env: {HOME: /candidate-home}}\n");
+		state.requestReload();
+		drainNextTicks();
+		assert(validations == 1 && probe.requests.length == 1 && result.rejection is null);
+		probe.settle(0, AgentScopeProbeOutcome(
+			host: Nullable!AgentScopeHost(AgentScopeHost("candidate.slice", "cydo.service"))));
+		assert(validations == 2 && result.rejection == new ConfigFileException(ConfigErrorKind.invalid, path, message).msg);
+		assert(state.config == accepted);
+		assert(state.registeredAgent("worker") is worker && state.registeredAgent("candidate") is null);
+		assert(state.nativeHistoryEnv == history);
+		assert(state.agentScopeHost.get == originalHost);
+	}
+
+	@("A rejected scope probe preserves the last accepted config, agents, and scope host")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.file : write;
+
+		enum message = "Failed to set slice properties";
+		auto scratch = TestDir("reload-probe-rejection");
+		auto probe = new HoldingReloadProbe;
+		ConfigReload result;
+		auto state = makeQueuedReloadState(scratch.path, probe, (ConfigReload delegate() commit) { result = commit(); });
+		auto originalHost = AgentScopeHost("original.slice", "cydo.service");
+		state.agentScopeHost = originalHost;
+		auto accepted = state.config;
+		auto worker = state.registeredAgent("worker");
+		write(configPath(scratch.path), "workspaces: {}\ndefault_agent: candidate\n"
+			~ "agents: {candidate: {driver: claude}}\ntotal_agent_limits: {memory: {max: 1G}}\n");
+		state.requestReload();
+		drainNextTicks();
+		assert(probe.requests.length == 1 && result.rejection is null);
+		probe.settle(0, AgentScopeProbeOutcome(rejection: message));
+		assert(result.rejection == configPath(scratch.path) ~ ": invalid: " ~ message);
+		assert(state.config == accepted);
+		assert(state.registeredAgent("worker") is worker && state.registeredAgent("candidate") is null);
+		assert(state.agentScopeHost.get == originalHost);
+	}
+
+	@("An available scope host clears the pause unavailability reason")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+
+		enum reason = "The systemd user manager is unavailable";
+		auto scratch = TestDir("reload-probe-available");
+		auto probe = new HoldingReloadProbe;
+		ConfigReload result;
+		auto state = makeQueuedReloadState(scratch.path, probe, (ConfigReload delegate() commit) { result = commit(); });
+
+		state.requestReload();
+		drainNextTicks();
+		assert(probe.requests.length == 1);
+		probe.settle(0, AgentScopeProbeOutcome(reason: reason));
+		assert(result.rejection is null && result.pauseUnavailableReasonChanged);
+		assert(state.agentScopeHost.isNull && state.pauseUnavailableReason == reason);
+
+		state.requestReload();
+		drainNextTicks();
+		assert(probe.requests.length == 2);
+		auto availableHost = AgentScopeHost("available.slice", "cydo.service");
+		probe.settle(1, AgentScopeProbeOutcome(host: Nullable!AgentScopeHost(availableHost)));
+		assert(result.rejection is null && result.pauseUnavailableReasonChanged);
+		assert(state.agentScopeHost.get == availableHost && state.pauseUnavailableReason is null);
+
+		state.requestReload();
+		drainNextTicks();
+		assert(probe.requests.length == 3);
+		probe.settle(2, AgentScopeProbeOutcome(host: Nullable!AgentScopeHost(availableHost)));
+		assert(result.rejection is null && !result.pauseUnavailableReasonChanged);
+	}
+
+	@("An invalid candidate is rejected before the scope probe starts")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import std.algorithm : canFind;
+		import std.file : write;
+
+		auto scratch = TestDir("reload-invalid");
+		auto probe = new HoldingReloadProbe;
+		ConfigReload result;
+		auto state = makeQueuedReloadState(scratch.path, probe, (ConfigReload delegate() commit) { result = commit(); });
+		auto accepted = state.config;
+		write(configPath(scratch.path), "workspaces: {}\ndefault_agent: missing\n");
+		state.requestReload();
+		drainNextTicks();
+		assert(probe.requests.length == 0);
+		assert(result.rejection.canFind("default_agent"), result.rejection);
+		assert(state.config == accepted);
+	}
 }
