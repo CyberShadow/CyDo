@@ -403,7 +403,7 @@ export class HarnessClient {
       const cursor = this.frames.length;
       const itemId = crypto.randomUUID();
       await this.sealMessage(tid, itemId, text, [], true);
-      await this.waitFor("first outbox message in history", () => {
+      await this.waitFor("first outbox item delivery", () => {
         let inOutbox = false;
         for (const frame of this.frames.slice(cursor)) {
           if (
@@ -413,16 +413,13 @@ export class HarnessClient {
             frame.outbox
           ) {
             const present = frame.outbox.some((item) => item.id === itemId);
-            if (inOutbox && !present && frame.op === "return")
-              throw new Error(frame.reason);
+            if (inOutbox && !present) {
+              if (frame.op === "sent") return true;
+              if (frame.op === "return") throw new Error(frame.reason);
+            }
             inOutbox = present;
           }
         }
-        return this.tasks
-          .get(tid)
-          ?.messages.some((message) => message.nonce === itemId)
-          ? true
-          : undefined;
       });
     }
     return tid;

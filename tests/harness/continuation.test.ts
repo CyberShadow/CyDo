@@ -8,6 +8,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { canKillTask, computeStatusClass } from "../../web/src/taskStatus";
 import type { AgentType } from "../lib/agent";
@@ -331,6 +332,88 @@ async function assertRepairReload(
   await client.waitForHistory();
   assert.deepEqual(client.tasks.get(reload.tid)?.recoveredDrafts, []);
 }
+
+// The AGY continuation replays the original prompt from native history.
+harnessTest(
+  "task creation completes after AGY continuation replays the first prompt",
+  {
+    only: ["agy"],
+    because: "Exercises AGY's native history replay during SwitchMode.",
+  },
+  async ({ client, agentType }) => {
+    const prompt = "call switchmode plan";
+    const waitFor = client.waitFor.bind(client);
+    const onTaskEvent = client.onTaskEvent;
+    const promptRows = (tid: number) =>
+      client.tasks
+        .get(tid)!
+        .messages.filter(
+          (message) =>
+            message.type === "user" &&
+            canonicalUserTextFromDisplayMessage(message) === prompt,
+        );
+    client.waitFor = async (label, find) => {
+      if (label !== "seal result") return waitFor(label, find);
+
+      const seal = client.sentFrames.at(-1);
+      assert.ok(seal?.type === "seal_draft");
+      const { tid, item_id: nonce } = seal;
+      assert.ok(typeof tid === "number" && typeof nonce === "string");
+
+      let sawLiveNonce = false;
+      client.onTaskEvent = (eventTid, event) => {
+        onTaskEvent?.(eventTid, event);
+        if (
+          eventTid !== tid ||
+          continuationReloads(client).some((reload) => reload.tid === tid)
+        )
+          return;
+        if (promptRows(tid).some((message) => message.nonce === nonce))
+          sawLiveNonce = true;
+      };
+
+      // Let the real continuation replace the transcript before createTask
+      // can start checking whether the first submission completed.
+      const result = await waitFor(
+        "seal result after continuation replay",
+        () => {
+          const reload = client.frames.findIndex(
+            (frame) =>
+              "type" in frame &&
+              frame.type === "task_reload" &&
+              frame.reason === "continuation" &&
+              frame.tid === tid,
+          );
+          if (
+            reload >= 0 &&
+            client.frames
+              .slice(reload + 1)
+              .some(
+                (frame) =>
+                  "type" in frame &&
+                  frame.type === "task_history_end" &&
+                  frame.tid === tid,
+              )
+          )
+            return find();
+        },
+      );
+      assert.ok(sawLiveNonce, "The live user row carried the seal nonce");
+      const replayed = exactlyOne(
+        promptRows(tid),
+        "The original prompt survived replay",
+      );
+      assert.equal(replayed.nonce, undefined, "Replay has no browser nonce");
+      return result;
+    };
+    try {
+      await client.createTask(agentType, prompt);
+    } finally {
+      client.waitFor = waitFor;
+      client.onTaskEvent = onTaskEvent;
+    }
+  },
+);
 
 harnessTest(
   "keep_context continuation injects prompt template",
