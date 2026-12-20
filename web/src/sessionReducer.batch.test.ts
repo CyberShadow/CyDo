@@ -531,8 +531,8 @@ describe.each(imageCompanionStreams)("$name", ({ events }) => {
   it.each(splittings)("preserves state and identity with $name", ({ size }) => {
     const initial = {
       ...makeTaskState(1),
+      model: "claude-sonnet",
       sessionInfo: {
-        model: "claude-sonnet",
         version: "1.0.0",
         sessionId: "sid-1",
         cwd: "/tmp/project",

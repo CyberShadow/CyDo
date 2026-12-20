@@ -67,6 +67,7 @@ interface Props {
   taskType?: string;
   entryPoint?: string;
   sessionInfo?: SessionInfo | null;
+  model?: string | null;
   agent_session_id?: TaskListEntry["agent_session_id"];
   livePermissionMode?: string;
   cost?: number;
@@ -101,6 +102,7 @@ export function TaskPanel({
   taskType,
   entryPoint,
   sessionInfo,
+  model,
   agent_session_id,
   livePermissionMode,
   cost,
@@ -319,6 +321,12 @@ export function TaskPanel({
                 <dd>{entryPoint}</dd>
               </div>
             )}
+            {model && (
+              <div class="task-panel-row">
+                <dt>Model</dt>
+                <dd>{model}</dd>
+              </div>
+            )}
             {agent_session_id && (
               <div class="task-panel-row">
                 <dt>Session ID</dt>
@@ -360,12 +368,6 @@ export function TaskPanel({
                   <dt>Directory</dt>
                   <dd>{sessionInfo.cwd}</dd>
                 </div>
-                {sessionInfo.model && (
-                  <div class="task-panel-row">
-                    <dt>Model</dt>
-                    <dd>{sessionInfo.model}</dd>
-                  </div>
-                )}
                 <div class="task-panel-row">
                   <dt>Permissions</dt>
                   <dd>{livePermissionMode ?? sessionInfo.permission_mode}</dd>

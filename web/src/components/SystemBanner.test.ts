@@ -1128,17 +1128,29 @@ describe("task bar", () => {
       tools: ["Read"],
       mcp_servers: [{ name: "project-mcp", status: "connected" }],
     } as const;
-    const first = reduceMessage(makeTaskState(42), {
-      ...init,
-      tools: [...init.tools],
-      mcp_servers: [...init.mcp_servers],
-    });
     const props = { tid: 42, taskType: "implement", cost: 0.25 };
-    roots.render(bar({ ...props, sessionInfo: first.sessionInfo }), root);
+    const beforeInit = reduceMessage(makeTaskState(42), {
+      type: "session/metadata",
+      model: "haiku",
+    });
+    roots.render(bar({ ...props, model: beforeInit.model }), root);
     await act(() => {
       root.querySelector<HTMLButtonElement>(".task-bar-panel-toggle")!.click();
     });
     const panel = root.querySelector(".task-panel")!;
+    expect(panel.textContent).toContain("haiku");
+    expect(panel.querySelector("details")).toBeNull();
+
+    const first = reduceMessage(beforeInit, {
+      ...init,
+      tools: [...init.tools],
+      mcp_servers: [...init.mcp_servers],
+    });
+    roots.render(
+      bar({ ...props, sessionInfo: first.sessionInfo, model: first.model }),
+      root,
+    );
+    expect(panel.textContent).toContain("sonnet");
     expect(panel.textContent).toContain("implement");
     expect(panel.textContent).toContain("$0.2500");
     const session = panel.querySelector("details")!;
@@ -1159,7 +1171,10 @@ describe("task bar", () => {
       tools: [],
       mcp_servers: [],
     });
-    roots.render(bar({ ...props, sessionInfo: second.sessionInfo }), root);
+    roots.render(
+      bar({ ...props, sessionInfo: second.sessionInfo, model: second.model }),
+      root,
+    );
     expect(panel.querySelector("details")?.textContent).toContain("2.0.0");
     expect(panel.querySelector("details")?.textContent).not.toContain("1.0.0");
   });

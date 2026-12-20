@@ -165,6 +165,7 @@ export function transcript(
       return edits.length ? [{ path, edits }] : [];
     }),
     sessionInfo: state.sessionInfo,
+    model: state.model,
   };
 }
 

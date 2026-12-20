@@ -98,6 +98,8 @@ ReplayWindow selectReplayWindow(ref HistoryStore history, size_t maxEvents, size
 		if (window.context.length && window.userBeforeWindow)
 			break;
 	}
+	if (window.context.length == 0 && metadata < window.start)
+		window.context = [metadata];
 	return window;
 }
 
@@ -222,8 +224,8 @@ unittest
 	assert(selectReplayWindow(history, 2, 0).context == [2, 4]);
 	auto olderMetadata = windowTestHistory(initEvent, metadata, initEvent, user);
 	assert(selectReplayWindow(olderMetadata, 1, 0).context == [2]);
-	auto noInit = windowTestHistory(metadata, user);
-	assert(selectReplayWindow(noInit, 1, 0).context.length == 0);
+	auto noInit = windowTestHistory(metadata, user, metadata, user);
+	assert(selectReplayWindow(noInit, 1, 0) == ReplayWindow(3, [2], true));
 	assert(selectReplayWindow(history, 0, 0).context.length == 0);
 }
 

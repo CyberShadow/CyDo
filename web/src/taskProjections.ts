@@ -421,6 +421,7 @@ export function sessionChrome(task: TaskState) {
     effectiveCwd: task.effectiveCwd,
     resumable: task.resumable,
     sessionInfo: task.sessionInfo,
+    model: task.model,
     agent_session_id: task.agent_session_id,
     livePermissionMode: task.livePermissionMode,
     status: task.status,

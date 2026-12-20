@@ -813,6 +813,7 @@ function SessionViewInner({
         agentPool={agentIsPool && !agentBound}
         agentDriver={boundPoolName ? undefined : task.driver}
         sessionInfo={task.sessionInfo}
+        model={task.model}
         agent_session_id={task.agent_session_id}
         livePermissionMode={task.livePermissionMode}
         entryPoint={task.entryPoint}

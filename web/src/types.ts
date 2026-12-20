@@ -330,7 +330,6 @@ export type Block =
     });
 
 export interface SessionInfo {
-  model: string;
   version: string;
   sessionId: string;
   cwd: string;
@@ -425,6 +424,7 @@ export interface TaskState {
   lastStderrRowId: string | undefined;
   replacementEvents: Map<number, import("./protocol").AgnosticEvent>;
   sessionInfo: SessionInfo | null;
+  model: string | null;
   sessionStatus?: string | null;
   livePermissionMode?: string;
   compactOutputChars?: number | null;
@@ -617,6 +617,7 @@ export function makeTaskState(
     lastStderrRowId: undefined,
     replacementEvents: sharedEmptyMap,
     sessionInfo: null,
+    model: null,
     agent_session_id: "",
     sessionStatus: null,
     compactOutputChars: null,

@@ -32,8 +32,8 @@ function asEvent(event: object): Parameters<typeof reduceMessage>[1] {
 function makeState() {
   return {
     ...makeTaskState(1),
+    model: "claude-sonnet",
     sessionInfo: {
-      model: "claude-sonnet",
       version: "1.0.0",
       sessionId: "sid-1",
       cwd: "/tmp/project",
@@ -640,8 +640,8 @@ describe("session init and metadata reducers", () => {
     expect(initialized.agentName).toBe("reviewer");
     expect(initialized.sessionStatus).toBeNull();
     expect(initialized.turnWorking).toBe(false);
+    expect(initialized.model).toBe("codex-mini");
     expect(initialized.sessionInfo).toMatchObject({
-      model: "codex-mini",
       version: "2.0.0",
       sessionId: "sid-2",
       cwd: "/tmp/replay-project",
@@ -662,10 +662,8 @@ describe("session init and metadata reducers", () => {
     const metadata = { type: "session/metadata", model: "codex-max" };
     const updated = reduceMessage(initialized, asEvent(metadata), 11);
 
-    expect(updated.sessionInfo).toMatchObject({
-      ...initialized.sessionInfo,
-      model: "codex-max",
-    });
+    expect(updated.model).toBe("codex-max");
+    expect(updated.sessionInfo).toBe(initialized.sessionInfo);
     expect(updated.messages).toHaveLength(2);
     expect(updated.messages[1]).toEqual(
       expect.objectContaining({
@@ -680,20 +678,34 @@ describe("session init and metadata reducers", () => {
       updated,
       asEvent({ type: "session/metadata", model: "codex-latest" }),
     );
-    expect(latest.sessionInfo?.model).toBe("codex-latest");
+    expect(latest.model).toBe("codex-latest");
     expect(latest.messages.filter((m) => m.subtype === "init")).toHaveLength(1);
     expect(
       latest.messages.filter((m) => m.subtype === "metadata"),
     ).toHaveLength(2);
   });
 
-  it("rejects metadata received before session init", () => {
-    expect(() =>
-      reduceMessage(
-        makeTaskState(1),
-        asEvent({ type: "session/metadata", model: "codex-max" }),
-      ),
-    ).toThrow("session/metadata received before session/init");
+  it("updates the model without session init and preserves transient state", () => {
+    const initial = {
+      ...makeTaskState(1),
+      sessionStatus: "compacting",
+      turnWorking: true,
+    };
+    const metadata = { type: "session/metadata" as const, model: "codex-max" };
+    const updated = reduceMessage(initial, metadata, 10);
+
+    expect(updated.model).toBe("codex-max");
+    expect(updated.sessionInfo).toBeNull();
+    expect(updated.sessionStatus).toBe("compacting");
+    expect(updated.turnWorking).toBe(true);
+    expect(updated.messages).toEqual([
+      expect.objectContaining({
+        type: "system",
+        subtype: "metadata",
+        rawSource: metadata,
+        seq: 10,
+      }),
+    ]);
   });
 });
 

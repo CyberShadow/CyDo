@@ -213,8 +213,8 @@ harnessTest(
     assert.deepEqual(row.models, [spark]);
     await waitForTurn(client, tid);
     const task = client.tasks.get(tid);
-    assert.ok(task?.sessionInfo?.model);
-    assert.equal(task.usageModel, task.sessionInfo.model);
+    assert.ok(task?.model);
+    assert.equal(task.usageModel, task.model);
     assert.notEqual(task.usageModel, spark);
 
     const view = taskView(client, tid);

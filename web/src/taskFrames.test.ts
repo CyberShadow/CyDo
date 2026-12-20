@@ -2001,11 +2001,13 @@ it("matches continuous idle permission mode and the open prompt across history b
   });
   const comparable = ({
     sessionInfo,
+    model,
     sessionStatus,
     livePermissionMode,
     pendingAskUser,
   }: TaskState) => ({
     sessionInfo,
+    model,
     sessionStatus,
     livePermissionMode,
     pendingAskUser,

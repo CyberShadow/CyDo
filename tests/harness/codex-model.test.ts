@@ -75,7 +75,7 @@ workspaces:
     assert.ok(start);
     assert.ok(!("model" in start.params), "thread/start must omit the model");
     assert.equal(response.model, initialModel);
-    assert.equal(session.model, response.model);
+    assert.equal(client.tasks.get(tid)?.model, response.model);
   },
 );
 
@@ -101,7 +101,7 @@ harnessTest(
             !frame.event.is_error,
         ),
     );
-    assert.equal(client.tasks.get(tid)?.sessionInfo?.model, initialModel);
+    assert.equal(client.tasks.get(tid)?.model, initialModel);
 
     const cursor = client.frames.length;
     client.sendMessage(tid, "codex-model-reroute-probe");
@@ -116,7 +116,7 @@ harnessTest(
             !frame.event.is_error,
         ),
     );
-    assert.equal(client.tasks.get(tid)?.sessionInfo?.model, "gpt-5.6-terra");
+    assert.equal(client.tasks.get(tid)?.model, "gpt-5.6-terra");
 
     const capturePath = process.env.MOCK_OPENAI_CAPTURE;
     assert.ok(capturePath, "the harness must capture Codex's upstream requests");
@@ -142,6 +142,6 @@ harnessTest(
       requests.find(({ userText }) => userText === nextPrompt)?.model,
       initialModel,
     );
-    assert.equal(client.tasks.get(tid)?.sessionInfo?.model, initialModel);
+    assert.equal(client.tasks.get(tid)?.model, initialModel);
   },
 );

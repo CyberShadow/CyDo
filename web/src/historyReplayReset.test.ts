@@ -75,8 +75,8 @@ function makeRichState(): TaskState {
     uuid: "task-uuid-7",
     sessionStatus: "compacting",
     turnWorking: true,
+    model: "codex-mini-latest",
     sessionInfo: {
-      model: "codex-mini-latest",
       version: "1.0.0",
       sessionId: "sid-7",
       cwd: "/tmp/project",
@@ -772,6 +772,7 @@ describe("history replay reset", () => {
     expect(reset.messages).toEqual([]);
     expect(reset.replacementEvents.size).toBe(0);
     expect(reset.sessionInfo).toBeNull();
+    expect(reset.model).toBeNull();
     expect(reset.totalCost).toBeUndefined();
     expect(reset.msgIdCounter).toBe(before.msgIdCounter);
     expect(reset.historyOperations).toBeNull();
@@ -852,6 +853,7 @@ describe("history replay reset", () => {
       canKill: false,
       historyLoaded: false,
       sessionInfo: null,
+      model: null,
       sessionStatus: null,
       turnWorking: false,
       totalCost: undefined,
@@ -884,12 +886,12 @@ describe("history replay reset", () => {
     );
 
     expect(replayed.driver).toBe("codex");
+    expect(replayed.model).toBe("codex-max");
     expect(replayed.sessionInfo).toMatchObject({
       sessionId: "replayed-sid",
       cwd: "/tmp/replayed-project",
       tools: ["Read"],
       version: "2.0.0",
-      model: "codex-max",
     });
     expect(replayed.messages.map((message) => message.subtype)).toEqual([
       "init",

@@ -405,9 +405,8 @@ harnessTest(
     );
     const running = client.tasks.get(tid);
     assert.ok(running);
-    const { sessionInfo, usageModel, usageAgent } = running;
+    const { model, usageModel, usageAgent } = running;
     assert.ok(usageAgent);
-    const model = sessionInfo?.model;
     const expectedModel =
       agentType === "claude"
         ? model?.match(/^claude-(?:\d+-)*([a-z]+)(?:-|$)/)?.[1]

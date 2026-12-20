@@ -653,5 +653,6 @@ it.each([
     expect(identity(settled)).toEqual(identity(continuous));
     expect(identity(settled)).toEqual(identity(fresh));
     expect(settled.sessionInfo).toEqual(fresh.sessionInfo);
+    expect(settled.model).toBe(fresh.model);
   }
 });

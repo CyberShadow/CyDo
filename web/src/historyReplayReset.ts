@@ -218,6 +218,7 @@ function emptyHistoryProjection(): HistoryFields<"history"> {
     lastStderrRowId: undefined,
     replacementEvents: new Map(),
     sessionInfo: null,
+    model: null,
     historyIdentity: undefined,
     totalCost: undefined,
     contextUsage: undefined,

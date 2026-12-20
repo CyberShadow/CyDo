@@ -293,8 +293,8 @@ function reduceSessionInitBootstrap(
   // pre-task_updated blocks still get the correct driver identity.
   t.driver = msg.agent ?? t.driver;
   t.agentName = msg.agent_name ?? t.agentName;
+  t.model = msg.model;
   t.sessionInfo = b.adopt({
-    model: msg.model,
     version: msg.agent_version,
     sessionId: msg.session_id,
     cwd: msg.cwd,
@@ -322,9 +322,6 @@ function reduceSessionMetadata(
   msg: SystemMetadataMessage,
   seq?: number,
 ): SessionState {
-  if (!s.sessionInfo) {
-    throw new Error("session/metadata received before session/init");
-  }
   const t = b.object(s);
   const metadataMsg = b.adopt<DisplayMessage>({
     id: mintMessageId(t, "metadata", seq),
@@ -334,8 +331,7 @@ function reduceSessionMetadata(
     rawSource: msg,
     seq,
   });
-  t.sessionInfo = b.object(s.sessionInfo);
-  t.sessionInfo.model = msg.model;
+  t.model = msg.model;
   t.messages = b.array(t.messages);
   t.messages.push(metadataMsg);
   return t;

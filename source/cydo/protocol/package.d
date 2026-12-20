@@ -775,6 +775,7 @@ struct SessionInitEvent
 }
 
 /// session/metadata
+@WireSemantics("Reports the session's current model independently of init and may arrive with or without a preceding session/init.")
 struct SessionMetadataEvent
 {
 	string type = "session/metadata";

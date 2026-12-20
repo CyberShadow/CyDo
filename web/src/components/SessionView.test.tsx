@@ -1404,9 +1404,9 @@ it.each([
             {
               historyLoaded: true,
               status: "completed",
+              model: "claude-sonnet",
               sessionInfo: {
                 sessionId: "sid",
-                model: "claude-sonnet",
                 version: "1.0.0",
                 cwd: exported ? "/w" : "",
                 tools: [],

@@ -32,6 +32,7 @@ export const taskStateFieldClasses = {
   lastStderrRowId: "history",
   replacementEvents: "history",
   sessionInfo: "history",
+  model: "history",
   sessionStatus: "snapshot",
   livePermissionMode: "snapshot",
   compactOutputChars: "snapshot",
