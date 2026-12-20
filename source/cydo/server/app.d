@@ -45,14 +45,14 @@ import cydo.server.task_resources : TaskResources, TaskResourcesHost;
 import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.client_prompts : ClientPrompts;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
-import cydo.server.outbox : Outbox, OutboxHost, restorePersistedTasks;
+import cydo.server.outbox : Outbox, OutboxHost, OutboxRefusal, restorePersistedTasks;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot, archiveTaskSnapshot;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
 import cydo.workflow.sessions.disk_usage : measureDiskUsageAsync;
-import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost;
+import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost, WorktreePreparationFailure;
 import cydo.web.client_hub : ClientHub;
 import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
 import cydo.web.control : ControlServer, ShutdownController;
@@ -218,6 +218,17 @@ class App
 	this(string configDir)
 	{
 		this.configDir = configDir;
+		treeTurns = new TreeTurns;
+		worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
+			getTask: &lookupTask, findRootTid: &findRootTid,
+			persistWorktreeTid: &persistence.setWorktreeTid, shuttingDown: () => shuttingDown,
+			preparationCleanupFailed: (int tid, string message) {
+				if (tid in tasks)
+					historyPipeline.appendTaskDiagnostic(tid, "Failed to remove a prepared worktree", message);
+			},
+			taskDirFor: (tid, workspace, project) => taskPathResolver.resolveTaskDirForTask(tid, workspace, project),
+			worktreePath: td => taskPathResolver.worktreePath(td),
+		), treeTurns);
 		clientHub = new ClientHub();
 		runtimeState = new RuntimeState(configDir, RuntimeStateHost(
 			watchCustomCss: path => configWatcher.watchCustomCss(path),
@@ -251,7 +262,7 @@ class App
 		));
 		outbox = new Outbox(OutboxHost(&persistence, &clientHub.broadcast,
 			&reportOutboxDiagnostic, tid => tid in tasks, cb => onNextTick(socketManager, cb),
-			&outboxDrainRefusal, () => taskSessionRunner, &bindTaskAgent, &materializePendingTask, tid => sessionSteering.onResumeGranted(tid),
+			&outboxRefusal, () => taskSessionRunner, &bindTaskAgent, () => worktreeAllocator, tid => sessionSteering.onResumeGranted(tid),
 			&prepareTaskLaunchPrompt, td => taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint),
 			() => taskPrompts,
 			(tid, target, claim, content, broadcast, meta, itemId, isContextBootstrap, accepted, releaseSessionStart) =>
@@ -260,7 +271,7 @@ class App
 			&activateRunningTurn,
 			(tid, text) => derivedTextJobs.titleAcceptedSubmission(tid, text), &taskList.broadcastTaskUpdate,
 			(tid, settled) => historyPipeline.afterSubmissionHistory(tid, settled),
-			&reopensForUser, &failFast, (tid, itemId, blocks) => routeSubmissions.submit(tid, itemId, blocks)));
+			&reopensForUser, &failFast, (tid, itemId, blocks) => routeSubmissions.submit(tid, itemId, blocks), &reportUnavailableTaskLaunch, () => shuttingDown));
 		conditionWaits = new ConditionWaits(ConditionWaitsHost(
 			getTask: tid => tid in tasks,
 			snapshotTaskIds: &snapshotTaskIdsForResume,
@@ -575,7 +586,6 @@ class App
 			GitRoutes(&lookupGitCommit, &lookupGitCommitFile, &lookupGitCommitSubjects),
 			&draftImages.load, &uploadDraftImage,
 		);
-		treeTurns = new TreeTurns;
 		archiveManager = new ArchiveManager(ArchiveManagerHost(
 			sharedTmpBase: sharedTmpBase,
 			tryGetTask: &tryGetArchiveTask,
@@ -593,15 +603,7 @@ class App
 			markArchiveQueued: &markArchiveQueued,
 			pendingBatchParent: (int childTid) => workflowTools.pendingBatchParent(childTid),
 		), treeTurns);
-		worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
-			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
-			persistWorktreeTid: (int tid, int worktreeTid) {
-				persistence.setWorktreeTid(tid, worktreeTid);
-			},
-			findRootTid: &findRootTid,
-			taskDirFor: &taskPathResolver.resolveTaskDirForTask,
-			worktreePath: &taskPathResolver.worktreePath,
-		), treeTurns);
+
 		discoveryService = new DiscoveryService(DiscoveryServiceHost(
 			runtimeBase: runtimeBase,
 			snapshotTasks: &snapshotDiscoveryTasks,
@@ -754,7 +756,11 @@ class App
 					.byName(taskTypeName);
 				return typeDef !is null && typeDef.output_type.canFind(OutputType.commit);
 			},
-			setupWorktreeForEdge: &worktreeAllocator.setupForEdge,
+			prepareAttempt: &worktreeAllocator.prepareAttempt, reservePreparation: &worktreeAllocator.reserve,
+			preparationReserved: &worktreeAllocator.reserved,
+			discardReservedTask: (int tid) { persistence.deleteTask(tid); },
+			persistReservedAgent: &persistence.setAgentName,
+			applyUnpublishedTaskTransition: &taskLifecycle.applyTransition,
 			linkWorktreeFiles: (const TaskData* td) => taskSessionRunner.linkWorktreeFiles(td),
 			shuttingDown: () => shuttingDown,
 			correctAbortedToolCall: &correctAbortedToolCall,
@@ -1805,16 +1811,16 @@ class App
 		void rejectInitialSubmission(Exception e)
 		{
 			reported = true;
-			auto failed = tid in tasks;
-			assert(failed !is null,
-				"Initial message submission task disappeared");
+			if (cast(SessionSubmissionCancelled) e)
+				return;
+			auto failed = &tasks[tid];
 			// TaskSessionRunner already owns a failed launch and its diagnostic.
 			if (cast(TaskAgentUnavailable) e)
 			{
 				if (failed.agentBound || sessionForTask(tid) !is null)
 					reportUnavailableTaskAgent(tid, "Failed to submit initial message", e.msg);
 			}
-			else if (!cast(SessionSubmissionCancelled) e && failed.status != TaskStatus.failed
+			else if (failed.status != TaskStatus.failed
 				&& !(cast(TaskWakeFailed) e && failed.failureText.length))
 			{
 				assert(failed.status == TaskStatus.pending || failed.status == TaskStatus.active,
@@ -1829,7 +1835,6 @@ class App
 			}
 		}
 
-		auto td = &tasks[tid];
 		auto textContent = extractContentText(blocks);
 		try
 			bindTaskAgent(tid);
@@ -1838,38 +1843,49 @@ class App
 			rejectInitialSubmission(e);
 			return resolve(SubmissionOutcome(e));
 		}
-		auto prepared = outbox.prepareUserPrompt(td, blocks, textContent);
-		if (prepared.outcome.rejection !is null)
-		{
-			rejectInitialSubmission(prepared.outcome.rejection);
-			return resolve(prepared.outcome);
-		}
 		void commitAcceptedInitialSubmission(TaskData* accepted)
 		{
 			if (!accepted.firstSubmissionAccepted)
 				outbox.recordAcceptedDescription(accepted, textContent);
 			derivedTextJobs.titleAcceptedSubmission(tid, textContent);
 		}
-		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.mainWork);
-		return submitThroughWake((int wakeTid, TaskWakeWrite write) =>
-			taskSessionRunner.wakeSession(wakeTid, write,
-				onRejected: (Exception e) {
-					if (cast(SessionSubmissionCancelled) e || cast(TaskWakeFailed) e)
-						rejectInitialSubmission(e);
-				}),
-			tid, (AgentSession target) {
-			prepared.beginDispatch(&tasks[tid], blocks);
-			return sendTaskMessage(tid, target, claim, prepared.message, blocks, prepared.meta,
-				null, prepared.ownsSessionStart, &commitAcceptedInitialSubmission, releaseSessionStart: () => prepared.releaseSessionStart());
-		}).then((SubmissionOutcome outcome) {
-			if (outcome.rejection !is null && !reported)
-				rejectInitialSubmission(outcome.rejection);
-			taskSessionRunner.settleClaim(tid, claim, outcome);
-			return outcome;
-		}).except((Exception e) {
-			failFast(e);
-			return new Promise!SubmissionOutcome;
-		});
+		auto prepare = () => outbox.prepareUserPrompt(&tasks[tid], blocks, textContent);
+		Promise!SubmissionOutcome dispatch(Outbox.PreparedSubmission prepared)
+		{
+			if (prepared.outcome.rejection !is null)
+			{
+				rejectInitialSubmission(prepared.outcome.rejection);
+				return resolve(prepared.outcome);
+			}
+			auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.mainWork);
+			return submitThroughWake((int wakeTid, TaskWakeWrite write) =>
+				taskSessionRunner.wakeSession(wakeTid, write,
+					onRejected: (Exception e) {
+						if (cast(SessionSubmissionCancelled) e || cast(TaskWakeFailed) e)
+							rejectInitialSubmission(e);
+					}),
+				tid, (AgentSession target) {
+				prepared.beginDispatch(&tasks[tid], blocks);
+				return sendTaskMessage(tid, target, claim, prepared.message, blocks, prepared.meta,
+					null, prepared.ownsSessionStart, &commitAcceptedInitialSubmission, releaseSessionStart: () => prepared.releaseSessionStart());
+			}).then((SubmissionOutcome outcome) {
+				if (outcome.rejection !is null && !reported)
+					rejectInitialSubmission(outcome.rejection);
+				taskSessionRunner.settleClaim(tid, claim, outcome);
+				return outcome;
+			}).except((Exception e) {
+				failFast(e);
+				return new Promise!SubmissionOutcome;
+			});
+		}
+		auto prepared = prepare();
+		if (prepared.outcome.rejection !is null)
+			return dispatch(prepared);
+		return outbox.afterMaterialization(tid, (bool materialized) => dispatch(materialized ? prepare() : prepared),
+			(WorktreePreparationFailure failure) {
+				rejectInitialSubmission(failure);
+				return SubmissionOutcome(failure);
+			});
 	}
 
 	package(cydo.server) void handleRequestHistory(Client ws, RequestHistory json)
@@ -2026,28 +2042,21 @@ class App
 			historyPipeline.retainTaskDiagnostic(tid, subject, body);
 	}
 
-	private string outboxDrainRefusal(int tid)
+	private OutboxRefusal outboxRefusal(int tid)
 	{
 		auto task = &tasks[tid];
 		if (task.archived)
-			return "Task is archived";
+			return OutboxRefusal("Task is archived");
 		if (effectivelyPaused(*task))
-			return "Task is paused";
+			return OutboxRefusal("Task is paused");
 		if (taskSessionRunner.nativeHistorySourceOperationInProgress(tid))
-			return "Wait for the history operation before sending a message";
+			return OutboxRefusal("Wait for the history operation before sending a message");
 		if (auto refusal = nativeUndoDeliveryRefusal(task))
-			return refusal;
+			return OutboxRefusal(refusal);
 		auto send = taskSessionRunner.admitTask(*task).decide(TaskAction.send);
 		if (!send.admitted)
-		{
-			auto reason = taskRefusalReason(send, "message");
-			if (send.refusal.get.kind == TaskRefusal.Kind.unavailableAgent)
-				reportUnavailableTaskLaunch(tid, new TaskAgentUnavailable(send.refusal.get.agentState, reason));
-			return reason;
-		}
-		if (isArchiveTransitioning(tid))
-			return "Task is being archived";
-		return task.resource.isVirtual ? null : taskTypeLoadRefusal(task.projectPath);
+			return OutboxRefusal(taskRefusalReason(send, "message"), send.refusal.get);
+		return OutboxRefusal(task.resource.isVirtual ? null : taskTypeLoadRefusal(task.projectPath));
 	}
 
 	private bool reopensForUser(const TaskData* td)
@@ -2187,7 +2196,7 @@ class App
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
 			return;
-		if (!isUnstartedDraft(&tasks[tid]))
+		if (worktreeAllocator.reserved(tid) || !isUnstartedDraft(&tasks[tid]))
 			return;
 		deleteWorkflowTask(tid);
 		// Broadcast deletion to all clients
@@ -2503,7 +2512,7 @@ class App
 		auto td = tid in tasks;
 		if (td is null)
 			return false;
-		task = archiveTaskSnapshot(*td, taskRunning(*td));
+		task = archiveTaskSnapshot(*td, taskRunning(*td) || worktreeAllocator.reserved(tid));
 		return true;
 	}
 
@@ -2511,7 +2520,7 @@ class App
 	{
 		ArchiveTaskSnapshot[int] snapshot;
 		foreach (tid, ref td; tasks)
-			snapshot[tid] = archiveTaskSnapshot(td, taskRunning(td));
+			snapshot[tid] = archiveTaskSnapshot(td, taskRunning(td) || worktreeAllocator.reserved(tid));
 		return snapshot;
 	}
 
@@ -3051,27 +3060,6 @@ class App
 		auto configured = selected.require();
 		auto binding = taskSessionRunner.sessionBinding(tid);
 		return binding is null ? configured : cast(Agent) binding.agent;
-	}
-
-	/// Finalize pending task runtime state right before the first message starts it.
-	/// This keeps draft tasks cheap and defers worktree creation until the task
-	/// is actually materialized by the first send.
-	private void materializePendingTask(int tid)
-	{
-		auto td = &tasks[tid];
-		if (taskAlive(tid) || td.firstSubmissionAccepted || td.agentBound
-			|| (td.status != TaskStatus.pending && td.status != TaskStatus.failed))
-			return;
-
-		if (td.entryPoint.length == 0)
-			return;
-
-		auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
-		if (ep is null)
-			return;
-		if (td.worktreeTid > 0 || ep.worktree == WorktreeMode.inherit)
-			return;
-		worktreeAllocator.setupForEdge(tid, td.parentTid, ep.worktree);
 	}
 
 	/// Returns a stateFunc delegate bound to a specific tid.

@@ -4,21 +4,23 @@ import std.algorithm : any, canFind, filter, map;
 import std.array : array, join, replace;
 import std.logger : errorf;
 import std.string : strip, stripLeft, stripRight;
-import std.typecons : nullable;
+import std.typecons : Nullable, nullable;
 
 import cydo.foundation.json : JSONFragment, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
-import cydo.agent.session : AgentSession, InputState, SubmissionOutcome;
+import cydo.agent.resolver : TaskAgentUnavailable;
+import cydo.agent.session : AgentSession, InputState, SessionSubmissionCancelled, SubmissionOutcome;
 import cydo.domain.storage.persistence : OutboxItem, Persistence;
-import cydo.domain.task_types.definition : UserEntryPointDef;
+import cydo.domain.task_types.definition : UserEntryPointDef, WorktreeMode;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
 import cydo.protocol : CydoMeta, ContentBlock, DraftImageList, DraftOperation, DraftUpdatedMessage, TaskStatus,
 	WsMessage;
 import cydo.server.draft_images : draftImageSubmissionBlock, validDraftId;
 import cydo.server.task_prompts : TaskPrompts;
-import cydo.workflow.sessions.task_runner : TaskSessionRunner;
-import cydo.workflow.workspace.worktree_allocator : WorktreePreparationFailure;
+import cydo.workflow.sessions.task_runner : TaskRefusal, TaskSessionRunner;
+import cydo.workflow.workspace.worktree_allocator : PreparationCancellation, PreparationCause,
+	PreparationOutcome, PreparationRequest, WorktreeAllocator, WorktreePreparationFailure;
 
 package(cydo):
 
@@ -30,6 +32,12 @@ void restorePersistedTasks(scope void delegate() load, scope void delegate() pre
 	resume();
 }
 
+struct OutboxRefusal
+{
+	string reason;
+	TaskRefusal admission;
+}
+
 struct OutboxHost
 {
 	Persistence* persistence;
@@ -37,10 +45,10 @@ struct OutboxHost
 	void delegate(int tid, string subject, string body, bool publish) diagnostic;
 	TaskData* delegate(int tid) lookup;
 	void delegate(void delegate()) nextTick;
-	string delegate(int tid) refusal;
+	OutboxRefusal delegate(int tid) refusal;
 	TaskSessionRunner delegate() runner;
 	void delegate(int tid) bindTaskAgent;
-	void delegate(int tid) materialize;
+	WorktreeAllocator delegate() allocator;
 	void delegate(int tid) resumeGranted;
 	SubmissionOutcome delegate(int tid, scope void delegate()) prepareLaunchPrompt;
 	const(UserEntryPointDef)* delegate(TaskData* task) entryPoint;
@@ -56,6 +64,8 @@ struct OutboxHost
 	bool delegate(const(TaskData)* task) reopensForUser;
 	void delegate(Exception) failFast;
 	Promise!SubmissionOutcome delegate(int tid, string itemId, ContentBlock[] blocks) sendRoute;
+	void delegate(int tid, TaskAgentUnavailable) reportUnavailable;
+	bool delegate() shuttingDown;
 }
 
 final class Outbox
@@ -118,10 +128,19 @@ final class Outbox
 		returnOutbox(task, reason, includeSending: true, startup: startup);
 	}
 
-	private void returnOutbox(ref TaskData task, string reason, bool includeSending, bool startup = false)
+	private void returnOutbox(ref TaskData task, string reason, bool includeSending, bool startup = false,
+		long throughSeq = long.max)
 	{
 		const returnSending = includeSending && !task.sending.isNull && !task.sendingReceiptAccepted;
-		auto items = returnSending ? [task.sending.get] ~ task.outbox : task.outbox;
+		size_t count;
+		foreach (ref item; task.outbox)
+		{
+			if (item.seq > throughSeq)
+				break;
+			++count;
+		}
+		auto queuedItems = task.outbox[0 .. count];
+		auto items = returnSending ? [task.sending.get] ~ queuedItems : queuedItems;
 		if (!items.length)
 			return;
 		auto prefix = items.map!(item => normalizeNewlines(item.text).strip)
@@ -130,7 +149,7 @@ final class Outbox
 		task.mutateOutbox((ref queued, ref sending) {
 			if (returnSending)
 				sending.nullify();
-			queued = null;
+			queued = queued[count .. $];
 		});
 		if (!startup)
 			publish(task, DraftOperation.returned, null, prefix, reason);
@@ -235,14 +254,40 @@ final class Outbox
 		});
 	}
 
+	private string admissionRefusal(int tid)
+	{
+		auto refusal = host.refusal(tid);
+		if (refusal.admission.kind == TaskRefusal.Kind.unavailableAgent)
+			host.reportUnavailable(tid, new TaskAgentUnavailable(refusal.admission.agentState, refusal.reason));
+		return refusal.reason;
+	}
+
+	private static string archiveTransitionRefusal(const TaskData* task)
+	{
+		return task.archiving ? "Task is being archived" : null;
+	}
+
+	private string drainRefusal(int tid)
+	{
+		if (auto reason = admissionRefusal(tid))
+			return reason;
+		return archiveTransitionRefusal(host.lookup(tid));
+	}
+
 	private void pump(ref TaskData task)
 	{
+		if (host.shuttingDown())
+		{
+			if (!task.outboxLifecycle.starting)
+				returnOutbox(task, "CyDo is shutting down", includeSending: false);
+			return;
+		}
 		const tid = task.tid;
 		if (task.resource.isVirtual)
 		{
 			if (!task.sending.isNull || !task.outbox.length)
 				return;
-			if (auto reason = host.refusal(tid))
+			if (auto reason = drainRefusal(tid))
 				return returnAll(task, reason);
 			drain(task, null).except(host.failFast).ignoreResult();
 			return;
@@ -258,7 +303,10 @@ final class Outbox
 		case Phase.stopped:
 			if (!task.outbox.length)
 				return;
-			if (auto reason = host.refusal(tid))
+			auto reason = admissionRefusal(tid);
+			if (reason is null && preparationEntry(&task) is null)
+				reason = archiveTransitionRefusal(&task);
+			if (reason !is null)
 			{
 				returnAll(task, reason);
 				return;
@@ -276,7 +324,7 @@ final class Outbox
 					host.runner().requestDead(tid).ignoreResult();
 				return;
 			}
-			if (auto reason = host.refusal(tid))
+			if (auto reason = drainRefusal(tid))
 			{
 				returnAll(task, reason);
 				return;
@@ -299,32 +347,104 @@ final class Outbox
 	private void start(int tid, ref TaskData task)
 	{
 		task.outboxLifecycle.starting = true;
+		const resume = task.firstSubmissionAccepted;
 		const stopEpoch = task.outboxLifecycle.stopEpoch;
-		startForOutbox(tid, {
-			if (auto current = host.lookup(tid))
-			{
-				auto observed = observe(*current);
-				if (!current.firstSubmissionAccepted || current.status == TaskStatus.sleeping)
-					current.outboxLifecycle.owned = observed.session;
-				schedule(tid);
-			}
-		}).then({
+		const firstSeq = task.outbox[0].seq;
+		const lastSeq = task.outbox[$ - 1].seq;
+
+		void startupSettled(Exception error = null)
+		{
 			if (auto current = host.lookup(tid))
 			{
 				current.outboxLifecycle.starting = false;
+				if (error !is null)
+				{
+					observe(*current);
+					if (current.outboxLifecycle.stopEpoch == stopEpoch)
+						returnAll(*current, error.msg);
+				}
 				schedule(tid);
 			}
-		}, (Exception error) {
-			if (auto current = host.lookup(tid))
-			{
-				current.outboxLifecycle.starting = false;
-				observe(*current);
-				if (current.outboxLifecycle.stopEpoch == stopEpoch)
-					returnAll(*current, error.msg);
-				else
+		}
+
+		void launch()
+		{
+			host.runner().startTask(tid, {
+				if (auto current = host.lookup(tid))
+				{
+					if (resume && current.status != TaskStatus.sleeping)
+						host.resumeGranted(tid);
+					auto observed = observe(*current);
+					if (!current.firstSubmissionAccepted || current.status == TaskStatus.sleeping)
+						current.outboxLifecycle.owned = observed.session;
 					schedule(tid);
+				}
+			}, userReopen: true, allowSleeping: true)
+				.then(() => startupSettled(), &startupSettled).except(host.failFast).ignoreResult();
+		}
+
+		Exception preflightFailure;
+		try
+		{
+			if (!resume)
+				host.bindTaskAgent(tid);
+			else if (!task.agentSessionId.length)
+				throw new Exception("This task has no saved session to resume");
+			host.runner().preflightRetryableTaskLaunch(tid);
+			if (!resume && !task.overrides.prompt_template.isNull)
+				host.prompts().validateFirstMessageOverride(&task);
+		}
+		catch (Exception failure)
+			preflightFailure = failure;
+		if (preflightFailure !is null)
+		{
+			host.runner().reportLaunchFailure(tid, preflightFailure);
+			startupSettled(preflightFailure);
+			return;
+		}
+
+		Nullable!PreparationCancellation recalled(TaskData* current)
+		{
+			if (!current.outbox.length || current.outbox[0].seq != firstSeq)
+				return nullable(PreparationCancellation(PreparationCause.recall, "The first sealed message was recalled"));
+			return typeof(return).init;
+		}
+
+		void settle(PreparationOutcome outcome)
+		{
+			auto current = host.lookup(tid);
+			assert(current !is null, "A reserved first-send task cannot disappear");
+			final switch (outcome.kind)
+			{
+			case PreparationOutcome.Kind.prepared:
+				launch();
+				return;
+			case PreparationOutcome.Kind.failed:
+				host.runner().reportLaunchFailure(tid, outcome.failure);
+				returnAll(*current, outcome.failure.msg);
+				break;
+			case PreparationOutcome.Kind.cancelled:
+				final switch (outcome.cancellation.cause)
+				{
+				case PreparationCause.stop, PreparationCause.recall:
+					break;
+				case PreparationCause.shutdown:
+					returnAll(*current, outcome.cancellation.reason);
+					break;
+				case PreparationCause.invalid:
+					returnOutbox(*current, outcome.cancellation.reason, includeSending: true, throughSeq: lastSeq);
+					break;
+				case PreparationCause.resume, PreparationCause.hold:
+					assert(false, "Unexpected cancellation of a first send");
+				}
+				break;
 			}
-		}).ignoreResult();
+			current.outboxLifecycle.starting = false;
+			schedule(tid);
+		}
+
+		if (resume || !materialize(tid, &recalled, &settle))
+			launch();
 	}
 
 	private Promise!void grantDrain(int tid, AgentSession target)
@@ -339,7 +459,7 @@ final class Outbox
 			schedule(tid);
 			return resolve();
 		}
-		if (auto reason = host.refusal(tid))
+		if (auto reason = drainRefusal(tid))
 		{
 			returnAll(*task, reason);
 			return resolve();
@@ -385,35 +505,99 @@ final class Outbox
 		});
 	}
 
-	private Promise!void startForOutbox(int tid, void delegate() onGrant)
+	Promise!SubmissionOutcome afterMaterialization(int tid, Promise!SubmissionOutcome delegate(bool materialized) start,
+		SubmissionOutcome delegate(WorktreePreparationFailure) rejectStart)
+	{
+		auto result = new Promise!SubmissionOutcome;
+		if (!materialize(tid, null, (PreparationOutcome outcome) {
+			final switch (outcome.kind)
+			{
+			case PreparationOutcome.Kind.prepared:
+				start(true).then(&result.fulfill, &result.reject).ignoreResult();
+				break;
+			case PreparationOutcome.Kind.failed:
+				result.fulfill(rejectStart(outcome.failure));
+				break;
+			case PreparationOutcome.Kind.cancelled:
+				result.fulfill(SubmissionOutcome(new SessionSubmissionCancelled(outcome.cancellation.reason)));
+				break;
+			}
+		}))
+		{
+			if (auto reason = archiveTransitionRefusal(host.lookup(tid)))
+				return resolve(SubmissionOutcome(new SessionSubmissionCancelled(reason)));
+			return start(false);
+		}
+		return result;
+	}
+
+	private bool needsWorktree(const TaskData* task)
+	{
+		return !host.runner().taskAlive(task.tid) && !task.firstSubmissionAccepted && !task.agentBound
+			&& (task.status == TaskStatus.pending || task.status == TaskStatus.failed)
+			&& task.worktreeTid == 0 && task.entryPoint.length > 0;
+	}
+
+	private const(UserEntryPointDef)* preparationEntry(TaskData* task)
+	{
+		if (!needsWorktree(task))
+			return null;
+		auto entry = host.entryPoint(task);
+		return entry !is null && entry.worktree != WorktreeMode.inherit ? entry : null;
+	}
+
+	private bool materialize(int tid, Nullable!PreparationCancellation delegate(TaskData*) extraStale,
+		void delegate(PreparationOutcome) settle)
 	{
 		auto task = host.lookup(tid);
-		const resume = task.firstSubmissionAccepted;
-		try
-		{
-			if (!resume)
-				host.bindTaskAgent(tid);
-			else if (!task.agentSessionId.length)
-				throw new Exception("This task has no saved session to resume");
-			host.runner().preflightRetryableTaskLaunch(tid);
-			if (!resume)
+		auto entry = preparationEntry(task);
+		if (entry is null)
+			return false;
+
+		const stopEpoch = task.outboxLifecycle.stopEpoch;
+		const mode = entry.worktree;
+		const targetType = entry.resolvedType();
+		auto allocator = host.allocator();
+		auto attempt = allocator.reserve(tid, {
+			auto current = host.lookup(tid);
+			assert(current !is null, "A reserved first-send task cannot disappear");
+			alias Cause = PreparationCause;
+			if (current.outboxLifecycle.stopEpoch != stopEpoch)
+				return nullable(PreparationCancellation(Cause.stop, "The task was stopped before it started"));
+			if (extraStale !is null)
 			{
-				if (!task.overrides.prompt_template.isNull)
-					host.prompts().validateFirstMessageOverride(task);
-				host.materialize(tid);
+				auto extra = extraStale(current);
+				if (!extra.isNull)
+					return extra;
 			}
-		}
-		catch (Exception failure)
+			if (!needsWorktree(current))
+				return nullable(PreparationCancellation(Cause.invalid, "Task no longer accepts this first message"));
+			for (auto ancestor = current; ancestor !is null;
+				ancestor = ancestor.parentTid > 0 ? host.lookup(ancestor.parentTid) : null)
+				if (ancestor.archived)
+					return nullable(PreparationCancellation(Cause.invalid, "Task is archived"));
+			if (auto refusal = host.refusal(tid).reason)
+				return nullable(PreparationCancellation(Cause.invalid, refusal));
+			auto currentEntry = host.entryPoint(current);
+			if (currentEntry is null || !currentEntry.enabled || currentEntry.worktree != mode
+				|| currentEntry.resolvedType() != targetType)
+				return nullable(PreparationCancellation(Cause.invalid, "The task entry point changed while preparing its worktree"));
+			return Nullable!PreparationCancellation.init;
+		});
+		if (attempt is null)
 		{
-			host.runner().reportLaunchFailure(tid, failure);
-			return reject!void(failure);
+			settle(PreparationOutcome(PreparationOutcome.Kind.cancelled, cancellation:
+				PreparationCancellation(PreparationCause.invalid, "Task worktree preparation is already in progress")));
+			return true;
 		}
-		return host.runner().startTask(tid, {
-			if (auto current = host.lookup(tid))
-				if (resume && current.status != TaskStatus.sleeping)
-					host.resumeGranted(tid);
-			onGrant();
-		}, userReopen: true, allowSleeping: true);
+
+		auto request = PreparationRequest(tid, task.parentTid, task.workspace, task.projectPath, mode);
+		allocator.prepareAttempt(attempt, request, (PreparationOutcome outcome) {
+			if (outcome.kind == PreparationOutcome.Kind.prepared)
+				allocator.assign(tid, outcome.ownerTid);
+			settle(outcome);
+		}).except(host.failFast).ignoreResult();
+		return true;
 	}
 
 	private Promise!SubmissionOutcome submitOutboxItem(int tid, AgentSession owner, const OutboxItem item)
@@ -430,7 +614,7 @@ final class Outbox
 		if (task.resource.isVirtual)
 			return host.sendRoute(tid, item.id, blocks);
 
-		auto prepared = prepareUserPrompt(task, blocks, item.text, materialize: false);
+		auto prepared = prepareUserPrompt(task, blocks, item.text);
 		if (prepared.outcome.rejection !is null)
 			return resolve(prepared.outcome);
 		auto claim = host.runner().claimTurn(tid, TurnPurpose.mainWork);
@@ -473,8 +657,7 @@ final class Outbox
 		}
 	}
 
-	PreparedSubmission prepareUserPrompt(TaskData* td, ContentBlock[] blocks, string textContent,
-		bool materialize = true)
+	PreparedSubmission prepareUserPrompt(TaskData* td, ContentBlock[] blocks, string textContent)
 	{
 		auto prepared = PreparedSubmission(message: blocks);
 		if (td.firstSubmissionAccepted)
@@ -497,13 +680,7 @@ final class Outbox
 			errorf("Failed to prepare prompt for task %d: %s", tid, e.toString());
 			prepared.outcome = SubmissionOutcome(e);
 		}
-		if (prepared.outcome.rejection is null && materialize)
-		{
-			try
-				host.materialize(tid);
-			catch (WorktreePreparationFailure e)
-				prepared.outcome = SubmissionOutcome(e);
-		}
+
 		return prepared;
 	}
 

@@ -12354,6 +12354,8 @@ version (unittest) private final class LaunchProbeFixture
 @("A pending Git probe leaves the loop responsive and installs the inline launch grants")
 unittest
 {
+	import cydo.workflow.workspace.archive_manager : archiveTaskSnapshot;
+
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "launch-probe-pending", (GitMetadataLaunchFixture git) {
 		auto fixture = new LaunchProbeFixture(git);
@@ -12366,6 +12368,7 @@ unittest
 		assert(fixture.lifecycle.agent.sessions.length == 0);
 		assert(fixture.runner.sessionForTask(fixture.task.tid) is null);
 		assert(fixture.task.processQueue.alivePending);
+		assert(archiveTaskSnapshot(*fixture.task, false).running);
 		assert(fixture.runner.pauseUnavailable(fixture.task, "") == "Task is starting");
 
 		fixture.release();
@@ -12377,6 +12380,39 @@ unittest
 		scope (exit) launchSandbox.cleanup(inlineLaunch.processLaunch.sandbox);
 		assert(paths.snapshot() == inlineLaunch.processLaunch.sandbox.paths.snapshot());
 		assert(!paths.exact(git.commonGitDir).isNull && !paths.exact(git.linkedGitDir).isNull);
+	});
+}
+
+@("Unpause records a recovery wake before the Git probe installs a session")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "unpause-probe", (GitMetadataLaunchFixture git) {
+		auto fixture = new LaunchProbeFixture(git);
+		auto runner = fixture.runner;
+		auto task = fixture.task;
+		task.paused = true;
+		runner.host_.persistTaskPaused = (int tid, bool paused) {};
+		runner.host_.hasOutstandingWork = (int tid) => false;
+		runner.host_.unparkMailbox = (int tid) {};
+		bool nudged;
+		runner.host_.sendSystemRestartNudge = (int tid, AgentSession target, TurnClaim claim, bool retry) {
+			assert(retry && target is runner.sessionForTask(tid));
+			task.acceptTurn(claim);
+			nudged = true;
+			return resolve(SubmissionOutcome());
+		};
+		const generation = task.processQueue.wakeGeneration;
+		const incarnation = task.sessionIncarnation;
+		auto refusal = runner.unpauseTask(task.tid);
+		assert(refusal is null && task.processQueue.wakeGeneration == generation + 1);
+		drainNextTicks();
+		assert(fixture.job !is null && task.processQueue.alivePending && !nudged);
+		assert(!task.currentUserWakePending && task.sessionIncarnation == incarnation);
+		assert(runner.sessionForTask(task.tid) is null);
+
+		fixture.release();
+		assert(nudged && runner.sessionForTask(task.tid) !is null);
 	});
 }
 

@@ -20,7 +20,7 @@ import std.exception : enforce;
 import std.format : format;
 import std.logger : errorf, infof, tracef, warningf;
 import std.string : strip;
-import std.typecons : Nullable;
+import std.typecons : Nullable, nullable;
 
 import ae.sys.timing : TimerTask, setTimeout;
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
@@ -75,7 +75,8 @@ version (unittest) import cydo.workflow.tools.live_calls : LiveToolCallsHost;
 import cydo.workflow.workspace.worktree : worktreeBranchName;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.worktree_allocator : PreparedWorktree, WorktreeAllocator, WorktreeAllocatorHost, WorktreePlan,
-	WorktreePreparationFailure, createWorktreeUnavailableReason;
+	WorktreePreparationFailure, createWorktreeUnavailableReason, PreparationAttempt, PreparationCancellation,
+	PreparationCause, PreparationOutcome, PreparationRequest;
 
 package(cydo):
 
@@ -151,7 +152,13 @@ struct WorkflowToolsHost
 	string delegate(const TaskData* td) outputPath;
 	string delegate(const TaskData* td) worktreePath;
 	bool delegate(string projectPath, string taskTypeName) taskProducesCommitOutput;
-	void delegate(int childTid, int parentTid, WorktreeMode mode) setupWorktreeForEdge;
+	Promise!void delegate(PreparationAttempt, PreparationRequest, void delegate(PreparationOutcome)) prepareAttempt;
+	PreparationAttempt delegate(int tid, Nullable!PreparationCancellation delegate()) reservePreparation;
+	bool delegate(int tid) preparationReserved;
+	void delegate(int tid) discardReservedTask;
+	void delegate(int tid, string agentName) persistReservedAgent;
+	void delegate(int tid, TaskStatus[] expectedFrom, TaskStatus to, TaskNotificationChange notification)
+		applyUnpublishedTaskTransition;
 	void delegate(const TaskData* td) linkWorktreeFiles;
 	Promise!void delegate(int tid, TaskWakeWrite write) wakeSession;
 	AgentSession delegate(int tid) sessionForTask;
@@ -297,7 +304,6 @@ unittest
 		outputPath: (const TaskData* td) => buildPath(root, "tasks", td.tid.to!string, "output.md"),
 		worktreePath: (const TaskData* td) => buildPath(root, "tasks", td.tid.to!string, "worktree"),
 		taskProducesCommitOutput: (string projectPath, string taskTypeName) => false,
-		setupWorktreeForEdge: (int childTid, int parentTid, WorktreeMode mode) {},
 		linkWorktreeFiles: (const TaskData* td) {},
 		shuttingDown: () => false,
 		wakeSession: (int tid, TaskWakeWrite write) {
@@ -426,6 +432,12 @@ private:
 	SubtaskResultDelivery subtaskResultDelivery_;
 	Vec!TerminalProcess activeTerminals_;
 	private ulong nextUnsandboxedCommandPromptId_;
+	private struct HandoffCompletion
+	{
+		int tid;
+		ulong queuedBeforeReservation;
+	}
+	private HandoffCompletion completingHandoff_;
 
 public:
 	this(WorkflowToolsHost host)
@@ -438,6 +450,22 @@ public:
 			import ae.net.asockets : onNextTick, socketManager;
 			if (host_.onNextTick is null)
 				host_.onNextTick = (void delegate() cb) { onNextTick(socketManager, cb); };
+			if (host_.prepareAttempt is null)
+				host_.prepareAttempt = (PreparationAttempt attempt, PreparationRequest request,
+					void delegate(PreparationOutcome) settle) {
+					settle(PreparationOutcome.init);
+					return resolve();
+				};
+			if (host_.reservePreparation is null)
+				host_.reservePreparation = (int tid, Nullable!PreparationCancellation delegate() stale) =>
+					new PreparationAttempt(tid, stale, () => false);
+			if (host_.preparationReserved is null)
+				host_.preparationReserved = (int tid) => false;
+			if (host_.applyUnpublishedTaskTransition is null)
+				host_.applyUnpublishedTaskTransition = host_.transitionTaskFrom;
+			if (host_.assignWorktree is null)
+				host_.assignWorktree = (int childTid, int ownerTid) { assert(ownerTid == 0); };
+
 			if (host_.resettleIdle is null) host_.resettleIdle = (int) {};
 		}
 		subtaskResultDelivery_ = new SubtaskResultDelivery(
@@ -2617,7 +2645,10 @@ public:
 			task.setIdleWaitingOnCydo(false);
 			++task.mailboxTerminalGeneration;
 		}
-		auto askers = settleTerminalQuestions(tid);
+		Nullable!ulong preserveAfter;
+		if (!deleting && completingHandoff_.tid == tid)
+			preserveAfter = nullable(completingHandoff_.queuedBeforeReservation);
+		auto askers = settleTerminalQuestions(tid, preserveAfter);
 		releaseTaskCarriers(tid, new Exception(sessionEnded));
 		foreach (askerTid; askers)
 			pump(askerTid);
@@ -2630,10 +2661,10 @@ public:
 			pump(tid);
 	}
 
-	private int[] settleTerminalQuestions(int tid)
+	private int[] settleTerminalQuestions(int tid, Nullable!ulong preserveAfter = Nullable!ulong.init)
 	{
-		cleanUpAskedQuestions(tid);
-		return failQuestionsForAnswerer(tid, sessionEnded);
+		cleanUpAskedQuestions(tid, preserveAfter);
+		return failQuestionsForAnswerer(tid, sessionEnded, preserveAfter: preserveAfter);
 	}
 
 	void spawnContinuation(int tid)
@@ -2690,7 +2721,7 @@ public:
 			format!"Task %d has no on_yield continuation"(tid));
 
 		executeContinuation(tid, onYieldDef.on_yield, td.resultText,
-			"on_yield");
+			"on_yield", onYield: true);
 	}
 
 	// Recover the recorded outcome even if a follow-up revived the child
@@ -2825,7 +2856,7 @@ private:
 				mailbox(batch.parentTid).push(MailboxEvent(MailboxEvent.Kind.batch, batch.batchId));
 	}
 
-	void cleanUpAskedQuestions(int tid)
+	void cleanUpAskedQuestions(int tid, Nullable!ulong preserveAfter = Nullable!ulong.init)
 	{
 		int[] removeQids;
 		foreach (qid, q; questions_)
@@ -2847,6 +2878,8 @@ private:
 			case QuestionState.answered:
 			case QuestionState.failed:
 				auto kind = q.state == QuestionState.answered ? MailboxEvent.Kind.answer : MailboxEvent.Kind.failed;
+				if (!preserveAfter.isNull && hasEvent(tid, kind, qid, after: preserveAfter))
+					break;
 				removeQuestionEvent(tid, kind, qid);
 				removeQids ~= qid;
 				break;
@@ -2913,11 +2946,11 @@ private:
 	}
 
 	bool hasEvent(int tid, MailboxEvent.Kind kind, int qid = 0,
-		ulong batchId = 0)
+		ulong batchId = 0, Nullable!ulong after = Nullable!ulong.init)
 	{
 		foreach (event; mailbox(tid).events)
-			if (event.kind == kind && event.qid == qid
-				&& event.batchId == batchId)
+			if (event.kind == kind && event.qid == qid && event.batchId == batchId
+				&& (after.isNull || event.seq > after.get))
 				return true;
 		return false;
 	}
@@ -3209,7 +3242,8 @@ private:
 		};
 	}
 
-	int[] failQuestionsForAnswerer(int tid, string reason, bool presentedOnly = false)
+	int[] failQuestionsForAnswerer(int tid, string reason, bool presentedOnly = false,
+		Nullable!ulong preserveAfter = Nullable!ulong.init)
 	{
 		int[] askers, removeQids;
 		foreach (qid, ref q; questions_)
@@ -3221,6 +3255,8 @@ private:
 			final switch (q.state)
 			{
 			case QuestionState.open:
+				if (!preserveAfter.isNull && hasEvent(tid, MailboxEvent.Kind.question, qid, after: preserveAfter))
+					break;
 				askers ~= failQuestion(qid, format!"Question %d: %s"(qid, reason));
 				break;
 			case QuestionState.cancelled:
@@ -3263,7 +3299,7 @@ public:
 		import std.array : join;
 		import std.conv : to;
 
-		if (host_.shuttingDown())
+		if (host_.shuttingDown() || host_.preparationReserved(tid))
 			return false;
 		auto td = host_.getTask(tid);
 		if (td is null || td.treeKilled || !td.firstSubmissionAccepted)
@@ -3762,10 +3798,11 @@ private:
 		return true;
 	}
 
-	void failLaunch(int childTid, TaskData* child, string message)
+	void failLaunch(int childTid, TaskData* child, string message, bool publish = true)
 	{
 		child.recordFailure(message, "Task launch failed");
-		host_.transitionTaskFrom(childTid,
+		auto transition = publish ? host_.transitionTaskFrom : host_.applyUnpublishedTaskTransition;
+		transition(childTid,
 			[TaskStatus.pending, TaskStatus.active], TaskStatus.failed,
 			TaskNotificationChange.preserve);
 	}
@@ -3829,7 +3866,7 @@ private:
 	/// this continuation, when the agent's session ended without receiving it.
 	void executeContinuation(int tid, ContinuationDef contDef,
 		string handoffPrompt, string edgeName,
-		string acceptedSwitchMode = null)
+		string acceptedSwitchMode = null, bool onYield = false)
 	{
 		auto td = requireTask(tid,
 			"Continuation execution requires a live task");
@@ -3934,74 +3971,169 @@ private:
 			auto successorPrompt = handoffPrompt.length > 0
 				? handoffPrompt
 				: td.description;
-			auto childTid = host_.createTask(td.workspace, td.projectPath,
-				contAgent);
-			auto childTd = requireTask(childTid,
-				"Created continuation task must exist");
-			childTd.taskType = contDef.task_type;
-			childTd.description = successorPrompt;
-			childTd.firstSubmissionAccepted = true;
-			childTd.parentTid = tid;
-			childTd.relationType = "continuation";
-			childTd.title = td.title;
-
-			host_.persistTaskType(childTid, contDef.task_type);
-			host_.persistWorkflowAssignment(childTid, successorPrompt);
-			host_.persistParentTid(childTid, tid);
-			host_.persistRelationType(childTid, "continuation");
-			host_.persistTitle(childTid, childTd.title);
-
-			host_.broadcastTaskCreated(TaskCreatedMessage("task_created",
-				childTid, td.workspace, td.projectPath, tid, "continuation"));
-			host_.broadcastTaskUpdate(childTid);
-			host_.broadcastFocusHint(tid, childTid);
-
-			try
-				host_.setupWorktreeForEdge(childTid, tid, contDef.worktree);
-			catch (WorktreePreparationFailure e)
+			auto workspace = td.workspace;
+			auto projectPath = td.projectPath;
+			auto sourceType = td.taskType;
+			auto sourceStatus = td.status;
+			auto sourceIncarnation = td.sessionIncarnation;
+			auto sourceWake = td.processQueue.wakeGeneration;
+			auto queuedBeforeReservation = mailbox(tid).pushes;
+			auto title = td.title;
+			const(ContinuationDef)* currentEdge(const(TaskData)* current, out const(TaskTypeDef)* targetType)
 			{
-				failLaunch(childTid, childTd, e.msg);
-				failContinuation(tid, "Handoff failed", e.msg);
-				return;
+				auto currentTypes = host_.taskTypesForProject(projectPath);
+				auto currentType = currentTypes.byName(current.taskType);
+				const(ContinuationDef)* edge;
+				if (currentType !is null)
+					edge = onYield ? &currentType.on_yield : edgeName in currentType.continuations;
+				targetType = currentTypes.byName(contDef.task_type);
+				if (current.taskType != sourceType || edge is null || !edge.enabled || edge.keep_context
+					|| edge.task_type != contDef.task_type || edge.worktree != contDef.worktree || targetType is null)
+					return null;
+				return edge;
 			}
 
-			string renderedSuccessorPrompt;
-			try
-			{
-				host_.bindTaskAgent(childTid);
-				renderedSuccessorPrompt = frameChildPrompt(childTid, childTd,
-					newTypeDef, successorPrompt, contDef.prompt_template,
-					["result_text": resultText]);
-			}
-			catch (Exception e)
-			{
-				failLaunch(childTid, childTd, e.msg);
-				failContinuation(tid, "Handoff failed", e.msg);
-				return;
-			}
-			auto handoffMsgSubject = handoffSubject(td.taskType, edgeName);
-			auto handoffMeta = host_.buildKnownSystemMessageMeta(
-				KnownSystemMessageKind.handoff,
-				handoffMsgSubject,
-				["task_description": successorPrompt],
-				"task_description", 0);
-			submitInitialTaskMessage(childTid, KnownSystemMessageKind.handoff,
-				renderedSuccessorPrompt, handoffMsgSubject, [handoffMeta],
-				(Exception e) { failContinuation(childTid, "Handoff failed", e.msg); });
+			auto attempt = host_.reservePreparation(tid, {
+				auto current = requireTask(tid, "Handoff origin must exist until preparation settles");
+				alias Cause = PreparationCause;
+				if (current.sessionIncarnation != sourceIncarnation || current.processQueue.wakeGeneration != sourceWake
+					|| current.currentUserWakePending
+					|| (onYield && current.turns.userOwned))
+					return nullable(PreparationCancellation(Cause.resume));
+				if (current.treeKilled || current.status != sourceStatus)
+					return nullable(PreparationCancellation(Cause.stop));
+				if (current.paused)
+					return nullable(PreparationCancellation(Cause.hold));
+				for (auto ancestor = current; ancestor !is null;
+					ancestor = ancestor.parentTid > 0 ? host_.getTask(ancestor.parentTid) : null)
+					if (ancestor.archived)
+						return nullable(PreparationCancellation(Cause.invalid, "Task is archived"));
+				const(TaskTypeDef)* targetType;
+				if (currentEdge(current, targetType) is null)
+					return nullable(PreparationCancellation(Cause.invalid,
+						"The originating continuation changed while preparing its worktree"));
+				return Nullable!PreparationCancellation.init;
+			});
+			assert(attempt !is null, "A live handoff reservation cannot have a second handoff");
+			auto childTid = host_.reserveTask(workspace, projectPath, contAgent);
 
-			BatchHandle owner;
-			size_t slot;
-			if (batchRegistry_.findOwnerOfChild(tid, owner, slot))
+			void settle(PreparationOutcome outcome)
 			{
-				batchRegistry_.replaceChild(tid, childTid);
-				host_.persistReplaceTaskDepChild(owner.batchId, tid, childTid);
+				scope (success) pump(tid);
+				if (outcome.kind == PreparationOutcome.Kind.cancelled)
+				{
+					assert(host_.getTask(childTid) is null, "Cannot discard a registered handoff child");
+					host_.discardReservedTask(childTid);
+					if (outcome.cancellation.cause == PreparationCause.invalid)
+						failContinuation(tid, "Handoff failed", outcome.cancellation.reason);
+					return;
+				}
+				string launchError;
+				const(TaskTypeDef)* targetType;
+				const(ContinuationDef)* edge;
+				if (outcome.failure is null)
+				{
+					auto current = requireTask(tid, "Handoff origin must exist until preparation settles");
+					edge = currentEdge(current, targetType);
+					assert(edge !is null, "A prepared handoff requires its checked edge");
+					string agent;
+					try
+						agent = resolveAllowedTaskAgent(targetType, current.agentName, workspace);
+					catch (Exception failure)
+						launchError = failure.msg;
+					if (launchError is null && agent != contAgent)
+					{
+						host_.persistReservedAgent(childTid, agent);
+						contAgent = agent;
+					}
+				}
+				host_.registerReservedTask(childTid, workspace, projectPath, contAgent);
+				auto childTd = requireTask(childTid, "Registered continuation task must exist");
+				childTd.taskType = contDef.task_type;
+				childTd.description = successorPrompt;
+				childTd.firstSubmissionAccepted = true;
+				childTd.parentTid = tid;
+				childTd.relationType = "continuation";
+				childTd.title = title;
+
+				host_.persistTaskType(childTid, contDef.task_type);
+				host_.persistWorkflowAssignment(childTid, successorPrompt);
+				host_.persistParentTid(childTid, tid);
+				host_.persistRelationType(childTid, "continuation");
+				host_.persistTitle(childTid, title);
+
+				if (outcome.failure is null)
+					host_.assignWorktree(childTid, outcome.ownerTid);
+				if (outcome.failure !is null)
+					launchError = outcome.failure.msg;
+				if (launchError is null)
+				{
+					try
+						host_.bindTaskAgent(childTid);
+					catch (Exception failure)
+					{
+						launchError = failure.msg;
+						if (outcome.declineCreatedWorktree !is null)
+							outcome.declineCreatedWorktree();
+					}
+				}
+				if (launchError !is null)
+					failLaunch(childTid, childTd, launchError, false);
+				host_.broadcastTaskCreated(TaskCreatedMessage("task_created",
+					childTid, workspace, projectPath, tid, "continuation"));
+				host_.broadcastTaskUpdate(childTid);
+				host_.broadcastFocusHint(tid, childTid);
+
+				if (launchError !is null)
+				{
+					failContinuation(tid, "Handoff failed", launchError);
+					return;
+				}
+
+				string renderedSuccessorPrompt;
+				try
+					renderedSuccessorPrompt = frameChildPrompt(childTid, childTd,
+						targetType, successorPrompt, edge.prompt_template,
+						["result_text": resultText]);
+				catch (Exception e)
+				{
+					failLaunch(childTid, childTd, e.msg);
+					failContinuation(tid, "Handoff failed", e.msg);
+					return;
+				}
+				auto handoffMsgSubject = handoffSubject(sourceType, edgeName);
+				auto handoffMeta = host_.buildKnownSystemMessageMeta(
+					KnownSystemMessageKind.handoff,
+					handoffMsgSubject,
+					["task_description": successorPrompt],
+					"task_description", 0);
+				submitInitialTaskMessage(childTid, KnownSystemMessageKind.handoff,
+					renderedSuccessorPrompt, handoffMsgSubject, [handoffMeta],
+					(Exception e) { failContinuation(childTid, "Handoff failed", e.msg); });
+
+				BatchHandle owner;
+				size_t slot;
+				if (batchRegistry_.findOwnerOfChild(tid, owner, slot))
+				{
+					batchRegistry_.replaceChild(tid, childTid);
+					host_.persistReplaceTaskDepChild(owner.batchId, tid, childTid);
+				}
+
+				{
+					// Queued mailbox work has yet to reach the origin's next session.
+					auto previousHandoff = completingHandoff_;
+					completingHandoff_ = HandoffCompletion(tid, queuedBeforeReservation);
+					scope (exit) completingHandoff_ = previousHandoff;
+					host_.transitionTaskFrom(tid,
+						[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
+							TaskStatus.waiting, TaskStatus.failed], TaskStatus.completed,
+						TaskNotificationChange.preserve);
+				}
+				host_.emitTaskReload(tid, TaskReloadReason.continuation);
 			}
 
-			host_.transitionTaskFrom(tid,
-				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
-					TaskStatus.waiting, TaskStatus.failed], TaskStatus.completed,
-				TaskNotificationChange.preserve);
-			host_.emitTaskReload(tid, TaskReloadReason.continuation);
+			host_.prepareAttempt(attempt, PreparationRequest(childTid, tid, workspace, projectPath, contDef.worktree),
+				&settle).except(&failFast).ignoreResult();
 		}
 	}
 }
@@ -4021,7 +4153,7 @@ unittest
 	import std.path : buildPath;
 	import std.process : execute;
 	import std.string : strip;
-import std.typecons : Nullable;
+import std.typecons : Nullable, nullable;
 
 	import cydo.foundation.testing : drainNextTicks;
 
@@ -4528,8 +4660,6 @@ version (unittest)
 				outputPath: (const TaskData* task) => "",
 				worktreePath: (const TaskData* task) => "",
 				taskProducesCommitOutput: (string projectPath, string taskType) => false,
-				setupWorktreeForEdge: (int childTid, int parentTid,
-					WorktreeMode mode) {},
 				linkWorktreeFiles: (const TaskData* td) {},
 				shuttingDown: () => shuttingDown,
 				workDirectory: (const TaskData* task) => task.projectPath,
@@ -8795,7 +8925,7 @@ unittest
 	import std.file : readLink;
 	import std.path : buildPath;
 	import std.string : strip;
-import std.typecons : Nullable;
+import std.typecons : Nullable, nullable;
 
 	auto gitEnv = testGitEnvironment();
 
@@ -11926,25 +12056,34 @@ unittest
 @("Handoff prepares the successor before replacing the source slot")
 unittest
 {
+	import ae.net.asockets : onNextTick, socketManager;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.domain.tasks.model : ArchiveState, ProcessState, TaskProcessQueue;
+	import cydo.foundation.client : Client;
+	import cydo.workflow.workspace.archive_manager :
+		ArchiveExecutionPlan, ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot, archiveTaskSnapshot;
 	import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost;
 	import std.conv : to;
+	import std.traits : EnumMembers;
 	import std.exception : collectException;
-	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+	import std.file : exists, mkdirRecurse, write;
 	import std.path : buildPath;
 
 	auto scratch = TestDir("wb");
 	auto root = scratch.path;
-	auto repo = buildPath(root, "repo");
-	mkdirRecurse(repo);
 	auto gitEnv = testGitEnvironment();
-	initTestRepo(gitEnv, repo);
-	checkedTestGit(["-C", repo, "commit", "--allow-empty", "-qm", "init"]);
 
-	enum Failure { systemPrompt, worktree, ownership }
-	foreach (failure; [Failure.systemPrompt, Failure.worktree, Failure.ownership])
+	enum Case { success, queuedBefore, systemPrompt, worktree, bindingFailure, ownership, resumed, wakePending, stopped, paused, shutdown,
+		archived, restoredEdge, discardFailure }
+	foreach (scenario; [EnumMembers!Case])
 	{
+		const succeeds = scenario == Case.success || scenario == Case.queuedBefore;
 		auto batchScratch = TestDir("bi");
 		auto f = new BatchInvariantFixture(batchScratch.path);
+		auto repo = buildPath(batchScratch.path, "repo");
+		mkdirRecurse(repo);
+		initTestRepo(gitEnv, repo);
+		checkedTestGit(["-C", repo, "commit", "--allow-empty", "-qm", "init"]);
 		f.tasks[2].projectPath = repo;
 		auto b = restoreContinuationBatch(f, PendingContinuation(
 			PendingContinuation.Kind.handoff, "continue", "successor prompt"));
@@ -11953,16 +12092,52 @@ unittest
 			replacements++;
 			f.persistence.replaceTaskDepChild(batchId, source, successor);
 		};
+		size_t published;
+		auto parentRow = f.persistence.createTask();
+		auto sourceRow = f.persistence.createTask();
+		assert(parentRow == 1 && sourceRow == 2);
+		b.host_.reserveTask = (string workspace, string project, string agent) =>
+			f.persistence.createTask(workspace, project, agent);
+		b.host_.discardReservedTask = (int tid) {
+			assert(tid == 3);
+			auto deleted = f.persistence.deleteTask(tid);
+			assert(!deleted.isNull);
+		};
+		enum discardError = "injected reserved task delete failure";
+		if (scenario == Case.discardFailure)
+			f.persistence.db.db.exec("CREATE TEMP TRIGGER fail_reservation_delete BEFORE DELETE ON tasks "
+				~ "WHEN OLD.tid = 3 BEGIN SELECT RAISE(ABORT, '" ~ discardError ~ "'); END;");
+		const rollbackExpected = scenario == Case.resumed || scenario == Case.wakePending || scenario == Case.stopped
+			|| scenario == Case.paused || scenario == Case.shutdown || scenario == Case.restoredEdge;
+		const originalEdge = f.taskTypes[0].continuations["continue"];
+		auto turns = new TreeTurns;
+		PreparedWorktree delegate() prepareJob;
+		Promise!PreparedWorktree preparation;
+		Exception delegate() rollbackJob;
+		Promise!Exception rollback;
+		string[] archiveErrors;
+		ArchiveManager archive;
+		auto probe = new Promise!ProcessState;
+		auto recoveryProbe = new Promise!ProcessState;
+		bool probingSuccessor, probingRecovery, resumedOrigin;
+		McpResult[] askResults;
+		int deferredQid;
 		auto ownerError = new Exception("Handoff worktree ownership write failed");
-		if (failure == Failure.systemPrompt)
+		enum bindingError = "Handoff pool binding failed";
+		if (scenario == Case.bindingFailure)
+			b.host_.bindTaskAgent = (int tid) {
+				assert(tid == 3 && f.tasks[3].worktreeTid == 3 && published == 0);
+				throw new Exception(bindingError);
+			};
+		if (scenario == Case.systemPrompt)
 			b.host_.taskSystemPromptForMessage = (const TaskData* task, const(TaskTypeDef)* type, Nullable!string) {
 				assert(task.tid == 3);
 				throw new Exception("successor system prompt unavailable");
 			};
 		else
 		{
-			auto taskRoot = buildPath(root, failure.to!string);
-			if (failure == Failure.worktree)
+			auto taskRoot = buildPath(root, scenario.to!string);
+			if (scenario == Case.worktree)
 			{
 				auto destination = buildPath(taskRoot, "3", "worktree");
 				mkdirRecurse(destination);
@@ -11971,36 +12146,308 @@ unittest
 			f.taskTypes[0].continuations["continue"].worktree = WorktreeMode.fork;
 			auto allocator = new WorktreeAllocator(WorktreeAllocatorHost(
 				getTask: b.host_.getTask,
+				findRootTid: (int tid) => 1,
+				shuttingDown: b.host_.shuttingDown,
 				taskDirFor: (int tid, string workspace, string projectPath) => buildPath(taskRoot, tid.to!string),
 				persistWorktreeTid: (int tid, int ownerTid) {
-					assert(failure == Failure.ownership && tid == 3 && ownerTid == 3);
-					throw ownerError;
+					assert(tid == 3 && (ownerTid == 3 || (scenario == Case.bindingFailure && ownerTid == 0)));
+					if (scenario == Case.ownership)
+						throw ownerError;
+					f.persistence.setWorktreeTid(tid, ownerTid);
 				},
-			), new TreeTurns);
-			b.host_.setupWorktreeForEdge = &allocator.setupForEdge;
+			), turns, (PreparedWorktree delegate() job) {
+				prepareJob = job;
+				preparation = new Promise!PreparedWorktree;
+				return preparation;
+			}, null, (Exception delegate() job) {
+				rollbackJob = job;
+				rollback = new Promise!Exception;
+				return rollback;
+			});
+			b.host_.prepareAttempt = &allocator.prepareAttempt;
+			b.host_.reservePreparation = &allocator.reserve;
+			b.host_.preparationReserved = &allocator.reserved;
+			b.host_.assignWorktree = &allocator.assign;
+			b.host_.broadcastTaskCreated = (TaskCreatedMessage message) {
+				const expected = scenario == Case.worktree || scenario == Case.bindingFailure
+					? TaskStatus.failed : TaskStatus.pending;
+				assert(message.tid == 3 && f.tasks[3].status == expected);
+				if (scenario == Case.bindingFailure)
+				{
+					assert(f.tasks[3].worktreeTid == 0);
+					assert(f.persistence.loadTasks().any!(row => row.tid == 3 && row.worktreeTid == 0));
+				}
+				if (succeeds)
+					assert(f.tasks[3].worktreeTid == 3 && exists(buildPath(taskRoot, "3", "worktree")));
+				++published;
+			};
 		}
 
-		if (failure == Failure.ownership)
+		Exception surfaced;
+		if (scenario == Case.ownership || scenario == Case.discardFailure)
+			b.host_.onNextTick = (void delegate() callback) {
+				onNextTick(socketManager, {
+					if (auto failure = collectException(callback()))
+					{
+						assert(surfaced is null);
+						surfaced = failure;
+					}
+				});
+			};
+
+		if (succeeds)
 		{
-			b.host_.onNextTick(() { b.spawnContinuation(2); });
-			assert(collectException(drainNextTicks()) is ownerError);
+			turns.acquire(1);
+			archive = new ArchiveManager(ArchiveManagerHost(
+				tryGetTask: (int tid, out ArchiveTaskSnapshot snapshot) {
+					auto task = tid in f.tasks;
+					if (task is null)
+						return false;
+					snapshot = archiveTaskSnapshot(*task, b.host_.preparationReserved(tid));
+					return true;
+				},
+				snapshotTasks: () {
+					ArchiveTaskSnapshot[int] snapshots;
+					foreach (tid, ref task; f.tasks)
+						snapshots[tid] = archiveTaskSnapshot(task, b.host_.preparationReserved(tid));
+					return snapshots;
+				},
+				tryTaskDir: (int tid, string workspace, string projectPath) => "",
+				updateTaskState: (int tid, bool archived, bool archiving) {
+					f.tasks[tid].archived = archived;
+					f.tasks[tid].archiving = archiving;
+					return true;
+				},
+				broadcastTaskUpdate: (int tid) {},
+				sendAsyncError: (Client ws, int tid, string message) { archiveErrors ~= message; },
+				markArchiveQueued: (int tid, bool goal) { f.tasks[tid].archiving = true; },
+				pendingBatchParent: &b.pendingBatchParent,
+			), turns, delegate Promise!ArchiveState(ArchiveExecutionPlan plan) {
+				assert(false, "Queued archive should be refused while a handoff is reserved");
+			});
+			archive.handleSetArchived(null, 2, true);
+			assert(f.tasks[2].archiving && archiveErrors.length == 0);
+
+			auto lifecycle = new TaskLifecycle(
+				getTask: b.host_.getTask,
+				persistStatus: &f.persistence.setLifecycleStatus,
+				persistNeedsAttention: &f.persistence.setNeedsAttention,
+				publishSnapshot: b.host_.broadcastTaskUpdate,
+				onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
+			);
+			b.host_.transitionTaskFrom = &lifecycle.transitionTask;
+			auto register = b.host_.registerReservedTask;
+			b.host_.registerReservedTask = (int tid, string workspace, string project, string agent) {
+				register(tid, workspace, project, agent);
+				f.tasks[tid].installProcessQueue(new TaskProcessQueue((ProcessState state) {
+					assert(state == ProcessState.Alive);
+					probingSuccessor = true;
+					return probe;
+				}));
+			};
+			auto wake = b.host_.wakeSession;
+			b.host_.wakeSession = (int tid, TaskWakeWrite write) {
+				if (tid != 3)
+					return wake(tid, write);
+				return f.tasks[tid].processQueue.requestAlive(() => wake(tid, write));
+			};
+		}
+		if (scenario == Case.queuedBefore)
+		{
+			auto closingTurn = f.tasks[2].claimTurn(TurnPurpose.mainWork);
+			b.handleAsk("1", new RecordingEnricher, "a question behind the closing session", 2, new ToolCallCancellation)
+				.then((McpResult result) { askResults ~= result; }).ignoreResult();
+			drainNextTicks();
+			assert(b.mailbox(2).events.length == 1 && f.wakeCalls == 0 && askResults.length == 0);
+			f.tasks[2].releaseTurn(closingTurn);
+		}
+		if (scenario == Case.wakePending)
+			f.tasks[2].installProcessQueue(new TaskProcessQueue((ProcessState state) {
+				assert(state == ProcessState.Alive);
+				probingRecovery = true;
+				return recoveryProbe;
+			}));
+		if (scenario == Case.archived)
+			f.tasks[1].archived = true;
+		b.spawnContinuation(2);
+		if (succeeds)
+			turns.release(1);
+		if (scenario == Case.archived)
+		{
+			drainNextTicks();
+			assert(prepareJob is null && published == 0);
+			assert(!f.persistence.loadTasks().any!(row => row.tid == 3));
+			assertContinuationFailureDelivered(f, "Task is archived");
+			continue;
+		}
+		if (scenario != Case.systemPrompt)
+		{
+			drainNextTicks();
+			assert(prepareJob !is null && turns.held(1));
+			assert(3 !in f.tasks && f.sendCalls == 0 && published == 0);
+
+			if (succeeds)
+			{
+
+				assert(archiveErrors.length == 1 && archiveErrors[0].canFind("task 2 is still running"));
+				auto wakes = f.wakeCalls;
+				auto incarnation = f.tasks[2].sessionIncarnation;
+				if (scenario != Case.queuedBefore)
+					b.handleAsk("1", new RecordingEnricher, "a question during handoff", 2, new ToolCallCancellation)
+						.then((McpResult result) { askResults ~= result; }).ignoreResult();
+				drainNextTicks();
+				assert(b.mailbox(2).events.length == 1 && f.wakeCalls == wakes
+					&& f.tasks[2].sessionIncarnation == incarnation && askResults.length == 0);
+				deferredQid = b.mailbox(2).events[0].qid;
+				f.taskTypes[0].continuations["continue"].prompt_template = "refreshed.md";
+				write(buildPath(root, "refreshed.md"), "refreshed handoff template");
+				b.host_.promptSearchPath = (string project) => [root];
+				auto send = b.host_.sendTaskMessage;
+				b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim,
+					const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent,
+					const(CydoMeta)[] meta, string nonce, void delegate(TaskData*) commit) {
+					if (tid == 3)
+						assert(content.length == 1 && content[0].text.canFind("refreshed handoff template"));
+					return send(tid, target, claim, content, broadcastContent, meta, nonce, commit);
+				};
+			}
+			else if (scenario == Case.restoredEdge || scenario == Case.discardFailure)
+				f.taskTypes[0].continuations.remove("continue");
+			else if (scenario == Case.resumed)
+				++f.tasks[2].sessionIncarnation;
+			else if (scenario == Case.wakePending)
+			{
+				auto origin = 2 in f.tasks;
+				const incarnation = origin.sessionIncarnation;
+				// Recovery uses a regular wake, with no user-reopen generation.
+				origin.processQueue.requestAlive({
+					resumedOrigin = true;
+					return resolve();
+				}).ignoreResult();
+				drainNextTicks();
+				assert(probingRecovery && origin.processQueue.alivePending && !resumedOrigin);
+				assert(!origin.currentUserWakePending && origin.sessionIncarnation == incarnation);
+			}
+			else if (scenario == Case.stopped)
+			{
+				f.tasks[2].fenceTree();
+				f.tasks[2].status = TaskStatus.failed;
+			}
+			else if (scenario == Case.paused)
+				f.tasks[2].paused = true;
+			else if (scenario == Case.shutdown)
+				f.shuttingDown = true;
+
+			preparation.fulfill(prepareJob());
+			socketManager.loop();
+		}
+		if (scenario == Case.bindingFailure)
+		{
+			assert(published == 1 && rollbackJob !is null && turns.held(1));
+			assert(f.tasks[3].status == TaskStatus.failed && f.tasks[3].worktreeTid == 0);
+			assertContinuationFailureDelivered(f, bindingError);
+			rollback.fulfill(rollbackJob());
+			drainNextTicks();
+			assert(!turns.held(1) && !exists(buildPath(root, scenario.to!string, "3", "worktree")));
+			assert(checkedTestGit(["-C", repo, "branch", "--list", "cydo/3"]).length == 0);
+			continue;
+		}
+		if (rollbackExpected)
+		{
+			assert(rollbackJob !is null && turns.held(1));
+			assert(!f.persistence.loadTasks().any!(row => row.tid == 3));
+			if (scenario == Case.restoredEdge)
+			{
+				assertContinuationFailureDelivered(f, "The originating continuation changed while preparing its worktree");
+				f.taskTypes[0].continuations["continue"] = originalEdge;
+				f.taskTypes[0].continuations["continue"].worktree = WorktreeMode.fork;
+			}
+			else
+			{
+				assert(f.tasks[2].status == (scenario == Case.stopped ? TaskStatus.failed : TaskStatus.active));
+				assert(f.tasks[2].paused == (scenario == Case.paused));
+				assert(f.tasks[2].pendingContinuation is null && !b.hasOutstandingWork(2));
+				assert(b.hasBatchChild(2) && f.sendCalls == 0 && f.diagnosticBodies.length == 0);
+			}
+			if (scenario == Case.wakePending)
+			{
+				assert(!resumedOrigin && published == 0 && f.tasks[2].status == TaskStatus.active);
+				recoveryProbe.fulfill(ProcessState.Alive);
+				drainNextTicks();
+				assert(resumedOrigin && published == 0 && 3 !in f.tasks);
+			}
+			rollback.fulfill(rollbackJob());
+			drainNextTicks();
+			assert(!turns.held(1) && !exists(buildPath(root, scenario.to!string, "3", "worktree")));
+			assert(3 !in f.tasks && published == 0);
+			continue;
+		}
+		if (scenario == Case.discardFailure)
+		{
+			assert(surfaced !is null && surfaced.msg.canFind(discardError));
+			assert(rollbackJob is null && !turns.held(1));
+			assert(f.persistence.loadTasks().any!(row => row.tid == 3));
+			assert(f.tasks[2].status == TaskStatus.active && b.hasBatchChild(2));
+			continue;
+		}
+
+		if (scenario == Case.ownership)
+		{
+			assert(surfaced is ownerError);
 			assert(f.tasks[2].status == TaskStatus.active && b.hasBatchChild(2));
 			assert(f.tasks[3].status == TaskStatus.pending && f.sendCalls == 0);
 		}
 		else
 		{
-			b.spawnContinuation(2);
+			if (succeeds)
+			{
+				assert(published == 1 && f.tasks[2].status == TaskStatus.completed);
+				assert(!f.tasks[2].archived && !f.tasks[2].archiving && archiveErrors.length == 1);
+				assert(probingSuccessor && !b.host_.preparationReserved(2) && !turns.held(1));
+				assert(f.tasks[3].processQueue.alivePending && f.tasks[3].status == TaskStatus.pending);
+				archive.handleSetArchived(null, 3, true);
+				drainNextTicks();
+				assert(!f.tasks[3].archived && !f.tasks[3].archiving && archiveErrors.length == 2);
+				assert(archiveErrors[1].canFind("task 3 is still running"));
+				assert(exists(buildPath(root, scenario.to!string, "3", "worktree")));
+				probe.fulfill(ProcessState.Alive);
+				drainNextTicks();
+				assert(f.tasks[3].worktreeTid == 3 && replacements == 1 && b.hasBatchChild(3));
+				assert(b.mailbox(2).empty);
+				if (scenario == Case.queuedBefore)
+				{
+					assert(askResults.length == 1 && askResults[0].isError);
+					assert(askResults[0].text.canFind("Session ended while waiting for Ask response")
+						|| askResults[0].structuredContent.json.canFind("Session ended while waiting for Ask response"));
+					assert(b.presentedQuestionFor(2, 1) == 0 && f.sentTids.length == 0);
+					continue;
+				}
+				assert(b.presentedQuestionFor(2, 1) == deferredQid);
+				assert(f.sentTids == [2] && f.sentBodies[0].canFind("a question during handoff"));
+				assert(askResults.length == 0 && f.tasks[2].status == TaskStatus.completed);
+				b.handleAnswer("2", new RecordingEnricher, deferredQid, "answer after handoff").ignoreResult();
+				drainNextTicks();
+				assert(askResults.length == 1 && !askResults[0].isError);
+				assert(askResults[0].structuredContent.json.canFind("answer after handoff"));
+				continue;
+			}
 			assert(f.tasks[3].status == TaskStatus.failed);
 			advanceSubtaskResultToDelivery();
 		}
 		assert(replacements == 0 && !b.hasBatchChild(3));
-		auto deps = f.persistence.loadTaskDeps();
-		assert(deps.length == 1 && deps[0].parentTid == 1 && deps[0].batchId == 2
-			&& deps[0].childTids == [2]);
-		assert((deps[0].results[0].length == 0) == (failure == Failure.ownership));
-		if (failure != Failure.ownership)
-			assertContinuationFailureDelivered(f, failure == Failure.systemPrompt
-				? "successor system prompt unavailable" : "already exists");
+		if (scenario == Case.ownership)
+		{
+			auto deps = f.persistence.loadTaskDeps();
+			assert(deps.length == 1 && deps[0].parentTid == 1 && deps[0].batchId == 2
+				&& deps[0].childTids == [2] && deps[0].results[0].length == 0);
+		}
+		else
+		{
+			auto message = scenario == Case.systemPrompt
+				? "successor system prompt unavailable" : "already exists";
+			assert(f.tasks[3].failureText.canFind(message));
+			assertContinuationFailureDelivered(f, message);
+		}
 	}
 }
 

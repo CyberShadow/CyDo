@@ -428,7 +428,10 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 	private bool[int] launched_;
 	size_t[int] sessionForTaskLookups;
 	void delegate(int) onLaunch;
+	/// Synchronous admission, before the launch is enqueued.
 	void delegate(int) onPreflight;
+	/// A gate inside the process queue transition, before session installation.
+	Promise!void delegate(int) beforeLaunch;
 	/// When set, replaces the default `noSession()` resolution — used by
 	/// tests that need `resolveTaskHistory` to resolve some other kind.
 	TaskHistoryResolution delegate(int tid) resolveTaskHistoryOverride;
@@ -496,12 +499,16 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 				return resolve(state);
 			}
 			assert(state == ProcessState.Alive);
-			if (deferSessionUntilAlive_ && tid !in launched_)
-				binding.agent = launchAgent(tid);
-			if (onLaunch !is null)
-				onLaunch(tid);
-			launched_[tid] = true;
-			return resolve(state);
+			ProcessState install()
+			{
+				if (deferSessionUntilAlive_ && tid !in launched_)
+					binding.agent = launchAgent(tid);
+				if (onLaunch !is null)
+					onLaunch(tid);
+				launched_[tid] = true;
+				return state;
+			}
+			return beforeLaunch is null ? resolve(install()) : beforeLaunch(tid).then(&install);
 		};
 	}
 }

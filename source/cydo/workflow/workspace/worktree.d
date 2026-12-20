@@ -209,6 +209,14 @@ private void runGitWithInput(string context, int tid, string[] cmd, string input
         throwGitFailure(context, tid, cmd, result.output);
 }
 
+private string runGit(string context, int tid, string[] cmd)
+{
+    auto result = executeDetached(cmd);
+    if (result.status != 0)
+        throwGitFailure(context, tid, cmd, result.output);
+    return result.output;
+}
+
 /// Create a worktree on a new branch `cydo/<tid>` with a registration id
 /// derived from its host task.
 void addWorktree(string repoDir, int tid, string worktreePath, string commitish = null)
@@ -228,47 +236,39 @@ void addWorktree(string repoDir, int tid, string worktreePath, string commitish 
             throw new Exception(format!"addWorktree: worktree path '%s' already exists for tid=%d"(
                 path, tid));
 
-    string runGit(string context, string[] cmd)
-    {
-        auto result = executeDetached(cmd);
-        if (result.status != 0)
-            throwGitFailure(context, tid, cmd, result.output);
-        return result.output;
-    }
-
     auto addCmd = ["git", "-C", repoDir, "worktree", "add", "--no-checkout",
         "-b", worktreeBranchName(tid), temporaryPath];
     if (commitish !is null)
         addCmd ~= commitish;
-    runGit("addWorktree: worktree add", addCmd);
+    runGit("addWorktree: worktree add", tid, addCmd);
 
     string registrationDir;
     try
     {
-        registrationDir = runGit("addWorktree: resolve temporary registration",
+        registrationDir = runGit("addWorktree: resolve temporary registration", tid,
             ["git", "-C", temporaryPath, "rev-parse", "--absolute-git-dir"]).strip();
         auto actualId = baseName(registrationDir);
         if (actualId != expectedId)
             throw new Exception(format!"addWorktree: expected registration '%s' for tid=%d in repo '%s', got '%s'"(
                 expectedId, tid, repoDir, actualId));
 
-        runGit("addWorktree: worktree move",
+        runGit("addWorktree: worktree move", tid,
             ["git", "-C", repoDir, "worktree", "move", temporaryPath, worktreePath]);
         // Git may move inside a destination created after our existence check.
-        auto destinationRegistration = runGit("addWorktree: resolve destination registration",
+        auto destinationRegistration = runGit("addWorktree: resolve destination registration", tid,
             ["git", "-C", worktreePath, "rev-parse", "--absolute-git-dir"]).strip();
         if (destinationRegistration != registrationDir)
             throw new Exception(format!"addWorktree: checkout '%s' for tid=%d resolves to '%s', expected '%s'"(
                 worktreePath, tid, destinationRegistration, registrationDir));
 
         // Populate after the move so the initial hook can initialize submodules.
-        runGit("addWorktree: reset",
+        runGit("addWorktree: reset", tid,
             ["git", "-C", worktreePath, "reset", "--hard", "--no-recurse-submodules"]);
-        auto head = runGit("addWorktree: rev-parse HEAD",
+        auto head = runGit("addWorktree: rev-parse HEAD", tid,
             ["git", "-C", worktreePath, "rev-parse", "HEAD"]).strip();
         // Requires Git 2.36. Unlike worktree add, hook run resolves relative
         // hooks from the new checkout and uses Git's normal hook environment.
-        runGit("addWorktree: post-checkout hook",
+        runGit("addWorktree: post-checkout hook", tid,
             ["git", "-C", worktreePath, "hook", "run", "--ignore-missing", "post-checkout",
                 "--", "0".replicate(head.length), head, "1"]);
     }
@@ -283,15 +283,20 @@ void addWorktree(string repoDir, int tid, string worktreePath, string commitish 
                 // Git writes links between canonical paths, even if the checkout is now gone.
                 registeredPath = dirName(buildNormalizedPath(absolutePath(gitFile, registrationDir)));
             }
-            runGit("addWorktree: rollback",
-                ["git", "-C", repoDir, "worktree", "remove", "-f", "-f", registeredPath]);
-            runGit("addWorktree: rollback branch",
-                ["git", "-C", repoDir, "branch", "-D", worktreeBranchName(tid)]);
+            rollbackWorktree(repoDir, tid, registeredPath);
         }
         catch (Exception rollbackFailure)
             throw new Exception(failure.msg ~ "\n" ~ rollbackFailure.msg, __FILE__, __LINE__, failure);
         throw failure;
     }
+}
+
+package(cydo) void rollbackWorktree(string repoDir, int tid, string worktreePath)
+{
+    runGit("worktree rollback", tid,
+        ["git", "-C", repoDir, "worktree", "remove", "-f", "-f", worktreePath]);
+    runGit("worktree rollback branch", tid,
+        ["git", "-C", repoDir, "branch", "-D", worktreeBranchName(tid)]);
 }
 
 /// Save dirty worktree state into a custom ref chain and remove the worktree.

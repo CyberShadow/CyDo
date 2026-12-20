@@ -7,10 +7,12 @@ version (unittest) import cydo.foundation.testing : initTestRepo, checkedTestGit
 
 import std.file : exists, mkdirRecurse;
 import std.format : format;
-import std.logger : infof;
+import std.logger : errorf, infof;
 import std.string : strip;
+import std.typecons : Nullable, nullable;
 
 import ae.utils.promise : Promise, resolve;
+import ae.utils.promise.await : async, await;
 import ae.utils.promise.concurrency : threadAsync;
 
 import cydo.foundation.process : executeDetached;
@@ -18,7 +20,7 @@ import cydo.workflow.workspace.tree_turns : TreeTurns;
 
 import cydo.domain.task_types.definition : TaskTypeDef, WorktreeMode, computeReachesRequiredWorktree;
 import cydo.domain.tasks.model : TaskData, TaskTable, worktreePathForTaskDir;
-import cydo.workflow.workspace.worktree : addWorktree;
+import cydo.workflow.workspace.worktree : addWorktree, rollbackWorktree;
 import cydo.workflow.workspace.worktree_dedup : automaticallyDedupWorktree;
 
 package(cydo):
@@ -43,6 +45,8 @@ struct WorktreeAllocatorHost
 	int delegate(int tid) findRootTid;
 	string delegate(int tid, string workspace, string projectPath) taskDirFor;
 	string delegate(const TaskData* td) worktreePath;
+	bool delegate() shuttingDown;
+	void delegate(int tid, string message) preparationCleanupFailed;
 }
 
 final class WorktreePreparationFailure : Exception
@@ -71,22 +75,82 @@ struct PreparedWorktree
 	Exception headFailure;
 }
 
+enum PreparationCause { shutdown, stop, resume, hold, recall, invalid }
+
+struct PreparationCancellation
+{
+	PreparationCause cause;
+	string reason;
+}
+
+struct PreparationOutcome
+{
+	enum Kind { prepared, failed, cancelled }
+	Kind kind;
+	int ownerTid;
+	WorktreePreparationFailure failure;
+	PreparationCancellation cancellation;
+	void delegate() declineCreatedWorktree;
+}
+
+struct PreparationRequest
+{
+	int childTid, parentTid;
+	string workspace, projectPath;
+	WorktreeMode mode;
+}
+
+final class PreparationAttempt
+{
+	immutable int tid;
+	private Nullable!PreparationCancellation decided_;
+	private Nullable!PreparationCancellation delegate() stale_;
+	private bool delegate() shuttingDown_;
+	private bool settled_;
+
+	this(int tid, Nullable!PreparationCancellation delegate() stale, bool delegate() shuttingDown)
+	{
+		this.tid = tid;
+		stale_ = stale;
+		shuttingDown_ = shuttingDown;
+	}
+
+	private Nullable!PreparationCancellation check()
+	{
+		if (decided_.isNull)
+			decided_ = shuttingDown_()
+				? nullable(PreparationCancellation(PreparationCause.shutdown, "CyDo is shutting down"))
+				: stale_();
+		return decided_;
+	}
+}
+
 class WorktreeAllocator
 {
 	alias HeadReader = string delegate(string path);
 	alias Runner = Promise!PreparedWorktree delegate(PreparedWorktree delegate());
+	alias RollbackRunner = Promise!Exception delegate(Exception delegate());
 
 	private WorktreeAllocatorHost host_;
 	private TreeTurns turns_;
 	private Runner run_;
+	private RollbackRunner rollBack_;
 	private HeadReader readHead_;
+	private PreparationAttempt[int] attempts_;
 
-	this(WorktreeAllocatorHost host, TreeTurns turns, Runner run = null, HeadReader readHead = null)
+	this(WorktreeAllocatorHost host, TreeTurns turns, Runner run = null, HeadReader readHead = null,
+		RollbackRunner rollBack = null)
 	{
 		host_ = host;
+		version (unittest)
+		{
+			if (host_.shuttingDown is null)
+				host_.shuttingDown = () => false;
+		}
 		readHead_ = readHead !is null ? readHead : (string path) => readWorktreeHead(path);
 		turns_ = turns;
 		run_ = run !is null ? run : (PreparedWorktree delegate() job) => threadAsync(job);
+		rollBack_ = rollBack !is null ? rollBack : (Exception delegate() job) => threadAsync(job);
 	}
 
 	WorktreePlan plan(int parentTid, int childTid, string workspace, string projectPath, WorktreeMode mode)
@@ -126,10 +190,7 @@ class WorktreeAllocator
 
 	Promise!PreparedWorktree prepare(WorktreePlan plan, bool captureHead)
 	{
-		if (!plan.create && (!captureHead || plan.ownerTid == 0))
-			return resolve(PreparedWorktree(plan.ownerTid));
-
-		return run_(makeJob(plan, captureHead, readHead_)).then((PreparedWorktree result) {
+		return prepareJob(plan, captureHead).then((PreparedWorktree result) {
 			if (plan.create && result.failure is null)
 				finishCreation(plan);
 			return result;
@@ -146,39 +207,116 @@ class WorktreeAllocator
 		child.worktreeTid = ownerTid;
 	}
 
-	void setupForEdge(int childTid, int parentTid, WorktreeMode mode)
+	PreparationAttempt reserve(int tid, Nullable!PreparationCancellation delegate() stale)
 	{
-		auto child = host_.getTask(childTid);
-		assert(child !is null, "Worktree setup requires an existing child");
-		if (mode == WorktreeMode.fork && child.worktreeTid > 0)
-			return;
+		if (auto previous = tid in attempts_)
+			if ((*previous).check().isNull)
+				return null;
+		auto attempt = new PreparationAttempt(tid, stale, host_.shuttingDown);
+		attempts_[tid] = attempt;
+		return attempt;
+	}
 
-		WorktreePlan planned;
-		try
+	bool reserved(int tid)
+	{
+		auto attempt = tid in attempts_;
+		return attempt !is null && (*attempt).decided_.isNull;
+	}
+
+	Promise!void prepareAttempt(PreparationAttempt attempt, PreparationRequest request,
+		void delegate(PreparationOutcome) settle)
+	{
+		void settleOnce(PreparationOutcome outcome)
 		{
-			auto source = mode == WorktreeMode.require && parentTid > 0
-				? host_.getTask(parentTid) : child;
-			assert(source !is null, "Required worktree needs an existing parent task");
-			planned = plan(parentTid, childTid, source.workspace, source.projectPath, mode);
-			if (mode == WorktreeMode.require)
+			assert(!attempt.settled_, "Worktree preparation settled twice");
+			attempt.settled_ = true;
+			if (auto current = attempt.tid in attempts_)
+				if (*current is attempt)
+					attempts_.remove(attempt.tid);
+			settle(outcome);
+		}
+
+		void rollback(WorktreePlan planned)
+		{
+			if (auto failure = rollBack_(makeRollbackJob(planned)).await())
 			{
-				auto root = host_.findRootTid(parentTid > 0 ? parentTid : childTid);
-				if (planned.ownerTid == root && turns_.held(root))
-					throw new Exception(format!"Worktrees of task tree %d are being changed; try again"(root));
-			}
-			if (planned.create)
-			{
-				createWorktree(planned);
-				finishCreation(planned);
+				errorf("Failed to remove a prepared worktree for task %d: %s", attempt.tid, failure.msg);
+				host_.preparationCleanupFailed(attempt.tid, failure.msg);
 			}
 		}
-		catch (Exception e)
-			throw new WorktreePreparationFailure(e);
 
-		assign(childTid, planned.ownerTid);
+		alias Kind = PreparationOutcome.Kind;
+		return async({
+			auto rootTid = host_.findRootTid(attempt.tid);
+			turns_.acquire(rootTid).await();
+			scope (exit) turns_.release(rootTid);
+
+			auto cancellation = attempt.check();
+			if (!cancellation.isNull)
+			{
+				settleOnce(PreparationOutcome(Kind.cancelled, cancellation: cancellation.get));
+				return;
+			}
+
+			WorktreePlan planned;
+			try
+				planned = plan(request.parentTid, request.childTid, request.workspace, request.projectPath, request.mode);
+			catch (Exception failure)
+			{
+				settleOnce(PreparationOutcome(Kind.failed, failure: new WorktreePreparationFailure(failure)));
+				return;
+			}
+			auto prepared = prepareJob(planned, false).await();
+			cancellation = attempt.check();
+			if (!cancellation.isNull)
+			{
+				settleOnce(PreparationOutcome(Kind.cancelled, cancellation: cancellation.get));
+				if (planned.create && prepared.failure is null)
+					rollback(planned);
+				return;
+			}
+			if (prepared.failure !is null)
+			{
+				settleOnce(PreparationOutcome(Kind.failed, failure: prepared.failure));
+				return;
+			}
+			auto outcome = PreparationOutcome(Kind.prepared, prepared.ownerTid);
+			bool declined;
+			if (planned.create)
+				outcome.declineCreatedWorktree = {
+					auto child = host_.getTask(request.childTid);
+					assert(!declined && child !is null && child.worktreeTid == prepared.ownerTid);
+					host_.persistWorktreeTid(request.childTid, 0);
+					child.worktreeTid = 0;
+					declined = true;
+				};
+			settleOnce(outcome);
+			if (declined)
+				rollback(planned);
+			else if (planned.create)
+				finishCreation(planned);
+		});
 	}
 
 private:
+	Promise!PreparedWorktree prepareJob(WorktreePlan plan, bool captureHead)
+	{
+		if (!plan.create && (!captureHead || plan.ownerTid == 0))
+			return resolve(PreparedWorktree(plan.ownerTid));
+		return run_(makeJob(plan, captureHead, readHead_));
+	}
+
+	static Exception delegate() makeRollbackJob(WorktreePlan plan)
+	{
+		return () {
+			try
+				rollbackWorktree(plan.repoDir, plan.ownerTid, plan.path);
+			catch (Exception failure)
+				return failure;
+			return null;
+		};
+	}
+
 	static PreparedWorktree delegate() makeJob(WorktreePlan plan, bool captureHead, HeadReader readHead)
 	{
 		return () {
@@ -317,9 +455,17 @@ version (unittest) private void testRequiredRootWorktree(scope ref const(ScopedE
 	), new TreeTurns);
 
 	auto worktree = buildPath(scratchDir, "task-1", "worktree");
+	import ae.utils.promise.await : awaitSync;
+
 	if (adopt)
 	{
-		allocator.setupForEdge(2, 1, WorktreeMode.require);
+		auto attempt = allocator.reserve(2, () => Nullable!PreparationCancellation.init);
+		allocator.prepareAttempt(attempt, PreparationRequest(2, 1, "ws", repoDir, WorktreeMode.require),
+		(PreparationOutcome prepared) {
+			if (prepared.failure !is null)
+				throw prepared.failure;
+			allocator.assign(2, prepared.ownerTid);
+		}).awaitSync();
 		assert(tasks[1].worktreeTid == 0);
 		assert(tasks[2].worktreeTid == 1);
 		assert(1 !in persisted);
@@ -327,7 +473,13 @@ version (unittest) private void testRequiredRootWorktree(scope ref const(ScopedE
 		assert(exists(worktree));
 	}
 
-	allocator.setupForEdge(1, 0, WorktreeMode.require);
+	auto attempt = allocator.reserve(1, () => Nullable!PreparationCancellation.init);
+	allocator.prepareAttempt(attempt, PreparationRequest(1, 0, "ws", repoDir, WorktreeMode.require),
+		(PreparationOutcome prepared) {
+			if (prepared.failure !is null)
+				throw prepared.failure;
+			allocator.assign(1, prepared.ownerTid);
+		}).awaitSync();
 	assert(tasks[1].worktreeTid == 1);
 	assert(persisted[1] == 1);
 	assert(exists(worktree));
@@ -396,9 +548,11 @@ version (unittest) private final class WorktreeAllocatorFixture
 	TaskTable tasks;
 	int[] persistedOwners;
 	WorktreeAllocator allocator;
+	Exception planFailure;
+	string[] cleanupFailures;
 
 	this(scope ref const(ScopedEnv) gitEnv, string scratch, WorktreeAllocator.Runner runner = null,
-		WorktreeAllocator.HeadReader readHead = null)
+		WorktreeAllocator.HeadReader readHead = null, WorktreeAllocator.RollbackRunner rollback = null)
 	{
 		repo = setupWorktreeAllocatorTestRepo(gitEnv, buildPath(scratch, "repo"));
 		tasks[root] = TaskData(root, "ws", repo);
@@ -412,9 +566,17 @@ version (unittest) private final class WorktreeAllocatorFixture
 				persistedOwners ~= ownerTid;
 			},
 			findRootTid: (int tid) => findRootTid(tasks, tid),
-			taskDirFor: (int tid, string workspace, string projectPath) => taskDir(tid),
+			taskDirFor: (int tid, string workspace, string projectPath) {
+				if (planFailure !is null)
+					throw planFailure;
+				return taskDir(tid);
+			},
 			worktreePath: (const TaskData* td) => worktreePath(td.worktreeTid),
-		), turns, runner, readHead);
+			preparationCleanupFailed: (int tid, string message) {
+				assert(tid == child);
+				cleanupFailures ~= message;
+			},
+		), turns, runner, readHead, rollback);
 	}
 
 	string taskDir(int tid)
@@ -430,50 +592,138 @@ version (unittest) private final class WorktreeAllocatorFixture
 	}
 }
 
-unittest // Synchronous require refuses to create the root worktree while its turn is held.
+@("Validated require and fork wait for the tree turn")
+unittest
 {
-	import std.algorithm.searching : canFind;
-	import std.exception : collectException;
+	import cydo.foundation.testing : drainNextTicks;
+	import ae.utils.promise.await : awaitSync;
 
 	alias Fixture = WorktreeAllocatorFixture;
 	auto gitEnv = testGitEnvironment();
-	auto scratch = TestDir("wa-held-require");
-	auto fixture = new Fixture(gitEnv, scratch.path);
-	fixture.turns.acquire(Fixture.root);
-	scope(exit) fixture.turns.release(Fixture.root);
-
-	auto failure = collectException!WorktreePreparationFailure(
-		fixture.allocator.setupForEdge(Fixture.child, Fixture.root, WorktreeMode.require));
-	assert(failure !is null);
-	assert(failure.msg.canFind("Worktrees of task tree 1 are being changed; try again"));
-	assert(!exists(fixture.worktreePath(Fixture.root)));
-	assert(checkedTestGit(["-C", fixture.repo, "branch", "--list", "cydo/1"]).strip.length == 0);
-	assert(fixture.tasks[Fixture.child].worktreeTid == 0);
-	assert(fixture.persistedOwners.length == 0);
+	foreach (mode; [WorktreeMode.require, WorktreeMode.fork])
+	{
+		auto scratch = TestDir("wa-held");
+		auto fixture = new Fixture(gitEnv, scratch.path);
+		auto owner = mode == WorktreeMode.require ? Fixture.root : Fixture.child;
+		fixture.turns.acquire(Fixture.root);
+		size_t validations;
+		auto attempt = fixture.allocator.reserve(Fixture.child, {
+			++validations;
+			return Nullable!PreparationCancellation.init;
+		});
+		auto prepared = fixture.allocator.prepareAttempt(attempt,
+			PreparationRequest(Fixture.child, Fixture.root, "ws", fixture.repo, mode), (PreparationOutcome result) {
+				if (result.failure !is null)
+					throw result.failure;
+				fixture.allocator.assign(Fixture.child, result.ownerTid);
+			});
+		drainNextTicks();
+		assert(validations == 0 && !exists(fixture.worktreePath(owner)));
+		assert(fixture.tasks[Fixture.child].worktreeTid == 0);
+		fixture.turns.release(Fixture.root);
+		prepared.awaitSync();
+		assert(validations == 2 && !fixture.turns.held(Fixture.root));
+		assert(fixture.tasks[Fixture.child].worktreeTid == owner);
+		assert(fixture.persistedOwners == [owner]);
+		assert(checkedTestGit(["-C", fixture.worktreePath(owner), "branch", "--show-current"]).strip
+			== format!"cydo/%d"(owner));
+	}
 }
 
-unittest // A synchronous fork can run during a held turn and repeating it is a no-op.
+@("Preparation reserves once and settles before rollback")
+unittest
 {
-	import ae.net.asockets : socketManager;
+	import ae.utils.promise.await : awaitSync;
+	import cydo.foundation.testing : drainNextTicks;
 
 	alias Fixture = WorktreeAllocatorFixture;
 	auto gitEnv = testGitEnvironment();
-	auto scratch = TestDir("wa-held-fork");
-	auto fixture = new Fixture(gitEnv, scratch.path);
-	fixture.turns.acquire(Fixture.root);
-	scope(exit) fixture.turns.release(Fixture.root);
+	foreach (beforeTurn; [true, false])
+	{
+		auto scratch = TestDir("wa-attempt");
+		auto job = new Promise!PreparedWorktree;
+		auto rollback = new Promise!Exception;
+		string[] events;
+		auto fixture = new Fixture(gitEnv, scratch.path, (PreparedWorktree delegate() run) {
+			events ~= "prepare";
+			return job;
+		}, null, (Exception delegate() run) {
+			events ~= "rollback";
+			return rollback;
+		});
+		auto allocator = fixture.allocator;
+		fixture.turns.acquire(Fixture.root);
+		Nullable!PreparationCancellation stale;
+		auto attempt = allocator.reserve(Fixture.child, () => stale);
+		assert(allocator.reserve(Fixture.child, () => stale) is null);
+		auto prepared = allocator.prepareAttempt(attempt, PreparationRequest(Fixture.child, Fixture.root,
+			"ws", fixture.repo, WorktreeMode.fork), (PreparationOutcome result) {
+				assert(result.kind == PreparationOutcome.Kind.cancelled);
+				assert(result.cancellation == PreparationCancellation(PreparationCause.stop, "test stop"));
+				assert(allocator.reserved(Fixture.child) != beforeTurn);
+				events ~= "settle";
+			});
+		if (beforeTurn)
+			stale = nullable(PreparationCancellation(PreparationCause.stop, "test stop"));
+		fixture.turns.release(Fixture.root);
+		drainNextTicks();
+		if (beforeTurn)
+			assert(events == ["settle"]);
+		else
+		{
+			assert(events == ["prepare"]);
+			stale = nullable(PreparationCancellation(PreparationCause.stop, "test stop"));
+			auto replacement = allocator.reserve(Fixture.child, () => Nullable!PreparationCancellation.init);
+			assert(replacement !is null && replacement !is attempt);
+			stale.nullify();
+			job.fulfill(PreparedWorktree(Fixture.child));
+			drainNextTicks();
+			assert(events == ["prepare", "settle", "rollback"] && fixture.turns.held(Fixture.root));
+			rollback.fulfill(new Exception("cleanup failed"));
+		}
+		prepared.awaitSync();
+		assert(!fixture.turns.held(Fixture.root));
+		assert(fixture.cleanupFailures == (beforeTurn ? [] : ["cleanup failed"]));
+	}
+}
 
-	fixture.allocator.setupForEdge(Fixture.child, Fixture.root, WorktreeMode.fork);
-	socketManager.loop();
-	auto path = fixture.worktreePath(Fixture.child);
-	assert(checkedTestGit(["-C", path, "branch", "--show-current"]).strip == "cydo/2");
-	assert(fixture.tasks[Fixture.child].worktreeTid == Fixture.child);
-	assert(fixture.persistedOwners == [Fixture.child]);
+@("Preparation classifies worker results without catching runner or settlement exceptions")
+unittest
+{
+	import ae.utils.promise.await : awaitSync;
+	import std.exception : collectException;
+	import std.traits : EnumMembers;
 
-	fixture.allocator.setupForEdge(Fixture.child, Fixture.root, WorktreeMode.fork);
-	assert(fixture.tasks[Fixture.child].worktreeTid == Fixture.child);
-	assert(fixture.persistedOwners == [Fixture.child]);
-	assert(checkedTestGit(["-C", path, "branch", "--show-current"]).strip == "cydo/2");
+	alias Fixture = WorktreeAllocatorFixture;
+	auto gitEnv = testGitEnvironment();
+	enum Case { planFailure, workerFailure, runnerException, settlementException }
+	foreach (scenario; [EnumMembers!Case])
+	{
+		auto scratch = TestDir("wa-outcome");
+		auto fault = new Exception("injected attempt failure");
+		size_t runs, settlements;
+		auto fixture = new Fixture(gitEnv, scratch.path, (PreparedWorktree delegate() run) {
+			++runs;
+			if (scenario == Case.runnerException)
+				throw fault;
+			return resolve(PreparedWorktree(failure: new WorktreePreparationFailure(fault)));
+		});
+		if (scenario == Case.planFailure)
+			fixture.planFailure = fault;
+		auto attempt = fixture.allocator.reserve(Fixture.child, () => Nullable!PreparationCancellation.init);
+		auto prepared = fixture.allocator.prepareAttempt(attempt, PreparationRequest(Fixture.child, Fixture.root,
+			"ws", fixture.repo, WorktreeMode.fork), (PreparationOutcome result) {
+				++settlements;
+				assert(result.kind == PreparationOutcome.Kind.failed && result.failure.next is fault);
+				if (scenario == Case.settlementException)
+					throw fault;
+			});
+		auto escaped = collectException(prepared.awaitSync());
+		assert(escaped is (scenario == Case.runnerException || scenario == Case.settlementException ? fault : null));
+		assert(runs == (scenario == Case.planFailure ? 0 : 1));
+		assert(settlements == (scenario == Case.runnerException ? 0 : 1));
+		assert(!fixture.turns.held(Fixture.root));
+	}
 }
 
 unittest // An outstanding creation leaves the event loop free to run other callbacks.

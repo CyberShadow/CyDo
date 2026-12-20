@@ -1,2 +1,2 @@
-max-lines 3672
+max-lines 3660
 max-test-seams 4

@@ -146,10 +146,10 @@ version (unittest)
 	import std.json : parseJSON;
 	import configy.attributes : SetInfo;
 	import core.exception : AssertError;
-	import std.algorithm : canFind, count, countUntil;
+	import std.algorithm : any, canFind, count, countUntil;
 	import std.conv : to;
 	import std.exception : assertThrown;
-	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, tempDir, write;
+	import std.file : exists, mkdirRecurse, readText, remove, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.process : environment, execute;
 	import ae.net.asockets : ConnectionState, IConnection;
@@ -278,76 +278,692 @@ unittest
 	}
 }
 
-@("A sealed first message returns when a required worktree cannot be created")
+private final class FirstSendWorktreeFixture
+{
+	import cydo.domain.tasks.model : ArchiveState;
+	import cydo.workflow.workspace.archive_manager : ArchiveExecutionPlan;
+	import cydo.workflow.workspace.worktree_allocator : PreparedWorktree;
+
+	App app;
+	GatedSubmissionFixture fixture;
+	int tid;
+	string definitions;
+	TreeTurns turns;
+	size_t launches;
+	string launchCwd;
+	size_t preparations;
+	Exception ownershipFailure;
+	ArchiveExecutionPlan[] archives;
+	Promise!ArchiveState archiveGate;
+	private PreparedWorktree delegate() preparation;
+	private Promise!PreparedWorktree gate;
+	private Exception delegate() rollbackJob;
+	private Promise!Exception rollbackGate;
+
+	bool rollingBack() const { return rollbackJob !is null; }
+
+	this(string root, scope ref const(ScopedEnv) gitEnv, bool unborn = false, bool holdRollback = false)
+	{
+		auto project = buildPath(root, "project");
+		mkdirRecurse(project);
+		initTestRepo(gitEnv, project);
+		if (!unborn)
+			checkedTestGit(["-C", project, "commit", "--allow-empty", "-qm", "initial"]);
+
+		turns = new TreeTurns;
+		definitions = buildPath(root, "task-types.yaml");
+		write(definitions,
+			"user_entry_points:\n"
+			~ "  isolated:\n"
+			~ "    task_type: direct_test\n"
+			~ "    description: Isolated\n"
+			~ "    prompt_template: prompts/blank.md\n"
+			~ "    worktree: require\n"
+			~ "task_types:\n"
+			~ "  direct_test: {}\n");
+
+		fixture = new GatedSubmissionFixture(":memory:", root);
+		fixture.configureInitialSubmission(root);
+		app = fixture.app;
+		app.runtimeState.testConfig.system_keyword = "SYSTEM";
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
+			definitions, (string name) => [name]);
+		app.taskTypeCatalog.reloadGlobal();
+		auto runner = new GatedSubmissionRunner(app, fixture.session, true,
+			TaskSessionRunnerHost(
+				persistFailureText: &app.persistence.setFailureText,
+				appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
+				recordChildTerminal: (int) => false,
+			));
+		app.taskSessionRunner = runner;
+		app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
+			getTask: (int tid) => tid in app.tasks,
+			shuttingDown: () => app.shuttingDown,
+			persistWorktreeTid: (int tid, int ownerTid) {
+				if (ownershipFailure !is null)
+					throw ownershipFailure;
+				app.persistence.setWorktreeTid(tid, ownerTid);
+			},
+			findRootTid: &app.findRootTid,
+			taskDirFor: &app.taskPathResolver.resolveTaskDirForTask,
+			worktreePath: &app.taskPathResolver.worktreePath,
+		), turns, (PreparedWorktree delegate() job) {
+			++preparations;
+			assert(preparation is null);
+			preparation = job;
+			gate = new Promise!PreparedWorktree;
+			return gate;
+		}, null, holdRollback ? (Exception delegate() job) {
+			rollbackJob = job;
+			rollbackGate = new Promise!Exception;
+			return rollbackGate;
+		} : null);
+
+		app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+			sharedTmpBase: root,
+			tryGetTask: &app.tryGetArchiveTask,
+			snapshotTasks: &app.snapshotArchiveTasks,
+			tryTaskDir: &app.taskPathResolver.tryResolveTaskDir,
+			updateTaskState: &app.updateArchiveTaskState,
+			persistArchived: &app.persistence.setArchived,
+			broadcastTaskUpdate: &app.taskList.broadcastTaskUpdate,
+			sendError: &app.sendAsyncArchiveError,
+			sendAsyncError: &app.sendAsyncArchiveError,
+			markArchiveQueued: &app.markArchiveQueued,
+			pendingBatchParent: (int) => 0,
+		), turns, (ArchiveExecutionPlan plan) {
+			archives ~= plan;
+			return archiveGate is null ? resolve(plan.goal) : archiveGate;
+		});
+		runner.onLaunch = (int launchTid) {
+			assert(launchTid == tid);
+			launchCwd = app.taskPathResolver.effectiveCwd(tid in app.tasks);
+			if (app.taskTypeCatalog.getEntryPointsForProject(app.tasks[tid].projectPath)
+				.byName(app.tasks[tid].entryPoint).worktree != WorktreeMode.inherit)
+			{
+				assert(app.tasks[tid].worktreeTid == tid);
+				assert(exists(app.taskPathResolver.worktreePath(tid in app.tasks)));
+			}
+			++launches;
+		};
+		auto create = WsMessage(type: "create_task", workspace: "local", project_path: project,
+			entry_point: "isolated", agent_name: "claude", correlation_id: "worktree-draft");
+		app.handleWsMessage(fixture.socket.client, toJson(create));
+		assert(fixture.socket.sent.length > 0);
+		auto created = jsonParse!TaskCreatedMessage(fixture.socket.sent[0]);
+		assert(created.type == "task_created" && created.correlation_id == create.correlation_id);
+		app.handleWsMessage(fixture.socket.client, toJson(RequestHistory(tid: created.tid)));
+		drainNextTicks();
+		fixture.socket.sent = null;
+
+		tid = created.tid;
+
+	}
+
+	void completePreparation()
+	{
+		assert(preparation !is null);
+		auto result = preparation();
+		preparation = null;
+		gate.fulfill(result);
+		drainNextTicks();
+	}
+
+	void completeRollback()
+	{
+		assert(rollingBack());
+		auto failure = rollbackJob();
+		rollbackJob = null;
+		rollbackGate.fulfill(failure);
+		drainNextTicks();
+	}
+
+	/// Wait for rollback to reach the checkpoint while the event loop services Git I/O.
+	void waitForRollback(bool delegate() finished)
+	{
+		import core.time : msecs;
+		import cydo.foundation.testing : HangGuard;
+
+		static final class RollbackObserved : Exception
+		{
+			this() { super("Worktree rollback observed"); }
+		}
+
+		auto guard = HangGuard("first-send worktree rollback", {
+			assert(false, "First-send rollback did not reach its checkpoint");
+		});
+		scope (exit) guard.cancel();
+		auto poll = setInterval({
+			if (finished())
+				onNextTick(socketManager, { throw new RollbackObserved; });
+		}, 1.msecs);
+		scope (exit) poll.cancel();
+		try
+			socketManager.loop();
+		catch (RollbackObserved)
+		{
+			return;
+		}
+		assert(false, "Event loop exited before observing first-send rollback");
+	}
+
+	void send(WsMessage request)
+	{
+		app.handleWsMessage(fixture.socket.client, toJson(request));
+		drainNextTicks();
+	}
+
+	string worktreePath()
+	{
+		import cydo.domain.tasks.model : worktreePathForTaskDir;
+
+		auto task = tid in app.tasks;
+		return worktreePathForTaskDir(
+			app.taskPathResolver.resolveTaskDirForTask(tid, task.workspace, task.projectPath));
+	}
+
+	void assertWaiting()
+	{
+		assert(preparations == 1 && launches == 0 && fixture.session.sendCalls == 0);
+		assert(!app.taskAlive(tid) && app.tasks[tid].worktreeTid == 0);
+	}
+}
+
+@("Sealed first messages return together when a required worktree cannot be created")
 unittest
 {
-	import cydo.protocol : RequestHistory;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("a");
+	auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv, true);
+	scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+
+	auto message = testSealDraft(f.app, f.tid, "First message in an unborn repository",
+		"00000000-0000-4000-8000-00000000005f");
+	f.send(message);
+	auto second = testSealDraft(f.app, f.tid, "Second message in an unborn repository",
+		"00000000-0000-4000-8000-000000000070");
+	f.send(second);
+	f.assertWaiting();
+	f.completePreparation();
+
+	auto returns = testOutboxReturns(f.fixture.socket.sent);
+	assert(returns.length == 1 && returns[0].reason.canFind("Failed to create required worktree"));
+	auto task = f.tid in f.app.tasks;
+	assert(task.status == TaskStatus.pending && task.worktreeTid == 0);
+	assert(task.sending.isNull && task.draft == message.text ~ "\n\n" ~ second.text);
+	assert(f.app.persistence.loadOutbox().length == 0);
+	f.assertWaiting();
+	assert(f.fixture.socket.state == ConnectionState.connected);
+}
+
+@("Direct first sends report an expected preparation failure")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("a");
+	auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv, true);
+	scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	Exception failure;
+	f.app.startUserTask(f.tid, "First direct message in an unborn repository").then((SubmissionOutcome outcome) {
+		failure = outcome.rejection;
+	}).ignoreResult();
+	drainNextTicks();
+	f.assertWaiting();
+	f.completePreparation();
+
+	assert(failure !is null && failure.msg.canFind("Failed to create required worktree"));
+	assert(f.app.tasks[f.tid].status == TaskStatus.failed && f.app.tasks[f.tid].failureText == failure.msg);
+	assert(f.launches == 0);
+}
+
+@("Seals received during first-send worktree preparation drain once in FIFO order")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("a");
+	auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv);
+	scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto session = f.fixture.session;
+
+	auto first = testSealDraft(f.app, f.tid, "First sealed prompt",
+		"00000000-0000-4000-8000-000000000061");
+	f.send(first);
+	f.assertWaiting();
+
+	f.send(testSealDraft(f.app, f.tid, first.text, first.item_id));
+	auto second = testSealDraft(f.app, f.tid, "Second sealed prompt",
+		"00000000-0000-4000-8000-000000000062");
+	f.send(second);
+	f.assertWaiting();
+	assert(f.app.persistence.loadOutbox().get(f.tid, null).length == 2);
+	f.completePreparation();
+
+	assert(session.correlations == [first.item_id]);
+	assert(session.contents[0][0].text.canFind(first.text));
+	session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(session.correlations == [first.item_id, second.item_id]);
+	assert(session.contents[1][0].text == second.text);
+	session.accept(1, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+
+	assert(f.preparations == 1 && f.launches == 1 && session.sendCalls == 2);
+	assert(f.app.persistence.loadOutbox().length == 0);
+	assert(testOutboxReturns(f.fixture.socket.sent).length == 0);
+}
+
+@("A queued archive does not cancel first-send preparation")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("a");
+	auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv);
+	scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto task = f.tid in f.app.tasks;
+
+	auto first = testSealDraft(f.app, f.tid, "Send once despite the pending archive",
+		"00000000-0000-4000-8000-000000000063");
+	f.send(first);
+	f.assertWaiting();
+	f.send(WsMessage(type: "set_archived", tid: f.tid, content: JSONFragment(toJson("true"))));
+	assert(task.archiving && !task.archived && f.archives.length == 0);
+	f.completePreparation();
+
+	assert(!task.archived && !task.archiving && f.archives.length == 0);
+	assert(f.launches == 1 && f.fixture.session.correlations == [first.item_id]);
+	assert(task.worktreeTid == f.tid && exists(f.worktreePath()));
+	assert(testOutboxReturns(f.fixture.socket.sent).length == 0);
+	f.fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(f.app.persistence.loadOutbox().length == 0);
+}
+
+@("A first-send reservation blocks archive ahead of its turn and draft deletion")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("a");
+	auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv);
+	scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	f.turns.acquire(f.tid);
+	auto first = testSealDraft(f.app, f.tid, "Archive before the worktree turn",
+		"00000000-0000-4000-8000-000000000067");
+	f.app.handleWsMessage(f.fixture.socket.client, toJson(first));
+	f.send(WsMessage(type: "set_archived", tid: f.tid, content: JSONFragment(toJson("true"))));
+	assert(f.app.worktreeAllocator.reserved(f.tid) && f.archives.length == 0);
+
+	f.turns.release(f.tid);
+	drainNextTicks();
+	f.assertWaiting();
+	assert(!f.app.tasks[f.tid].archived && !f.app.tasks[f.tid].archiving && f.archives.length == 0);
+	assert(f.fixture.socket.sent.any!(frame => frame.canFind("is still running")));
+	f.app.handleDeleteTaskMsg(WsMessage(type: "delete_task", tid: f.tid));
+	assert(f.tid in f.app.tasks);
+	f.completePreparation();
+	assert(f.fixture.session.correlations == [first.item_id]);
+	f.fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(f.app.persistence.loadOutbox().length == 0);
+}
+
+@("Archive refuses first-send tasks during the launch probe")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	foreach (sealed; [true, false])
+	{
+		auto scratch = TestDir("a");
+		auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv);
+		scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto launched = new Promise!void;
+		bool probing;
+		auto runner = cast(GatedSubmissionRunner) f.app.taskSessionRunner;
+		runner.beforeLaunch = (int tid) {
+			assert(tid == f.tid);
+			probing = true;
+			return launched;
+		};
+		if (sealed)
+			f.send(testSealDraft(f.app, f.tid, "Sealed first message with a pending launch",
+				"00000000-0000-4000-8000-00000000006e"));
+		else
+		{
+			f.app.startUserTask(f.tid, "Direct first message with a pending launch")
+				.then((SubmissionOutcome outcome) { assert(outcome.rejection is null); }).ignoreResult();
+			drainNextTicks();
+		}
+		f.assertWaiting();
+		f.send(WsMessage(type: "set_archived", tid: f.tid, content: JSONFragment(toJson("true"))));
+		assert(f.app.tasks[f.tid].archiving && f.archives.length == 0);
+
+		f.completePreparation();
+		assert(probing && f.launches == 0 && runner.sessionForTask(f.tid) is null);
+		assert(!f.turns.held(f.tid) && !f.app.worktreeAllocator.reserved(f.tid));
+		assert(f.app.tasks[f.tid].processQueue.alivePending && exists(f.worktreePath()));
+		assert(!f.app.tasks[f.tid].archived && !f.app.tasks[f.tid].archiving && f.archives.length == 0);
+		assert(f.fixture.socket.sent.any!(frame => frame.canFind("is still running")));
+
+		launched.fulfill();
+		drainNextTicks();
+		assert(f.launches == 1 && f.fixture.session.sendCalls == 1);
+		f.fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+	}
+}
+
+@("Recalling preparation admits a reseal with or without switching the entry point")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	foreach (switchEntryPoint; [false, true])
+	{
+		auto scratch = TestDir("a");
+		auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv, holdRollback: true);
+		scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto first = testSealDraft(f.app, f.tid, "Recall before worktree creation finishes",
+			"00000000-0000-4000-8000-000000000068");
+		f.send(first);
+		f.assertWaiting();
+		f.send(WsMessage(type: "recall_outbox_item", tid: f.tid, item_id: first.item_id));
+		auto second = testSealDraft(f.app, f.tid, "Send once after rollback",
+			"00000000-0000-4000-8000-000000000069");
+		if (switchEntryPoint)
+		{
+			assert(f.app.worktreeAllocator.reserved(f.tid));
+			f.send(WsMessage(type: "set_draft_selection", tid: f.tid, entry_point: "blank",
+				correlation_id: "replace-recalled-entry-point"));
+			assert(f.app.tasks[f.tid].entryPoint == "blank");
+			second = testSealDraft(f.app, f.tid, second.text, second.item_id);
+			f.send(second);
+			f.assertWaiting();
+		}
+		f.completePreparation();
+		assert(f.rollingBack() && f.turns.held(f.tid));
+		assert(!f.app.worktreeAllocator.reserved(f.tid));
+		if (!switchEntryPoint)
+		{
+			f.assertWaiting();
+			f.send(second);
+			assert(f.launches == 0 && f.preparations == 1);
+		}
+		else
+			assert(f.launches == 1 && f.preparations == 1);
+
+		f.completeRollback();
+		if (!switchEntryPoint)
+		{
+			assert(f.preparations == 2 && f.launches == 0);
+			f.completePreparation();
+		}
+		else
+		{
+			auto task = f.tid in f.app.tasks;
+			assert(f.preparations == 1 && task.worktreeTid == 0 && !exists(f.worktreePath()));
+			assert(f.launchCwd == task.projectPath);
+		}
+
+		assert(f.launches == 1 && f.fixture.session.correlations == [second.item_id]);
+		assert(testOutboxReturns(f.fixture.socket.sent).length == 0);
+		f.fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(f.fixture.session.sendCalls == 1 && f.app.persistence.loadOutbox().length == 0);
+	}
+}
+
+@("Failure to persist first-send worktree failure settlement reaches failFast")
+unittest
+{
+	import std.exception : collectException;
+
+	enum Path { sealedReport, sealedReturn, directReport }
+	auto gitEnv = testGitEnvironment();
+	foreach (path; [Path.sealedReport, Path.sealedReturn, Path.directReport])
+	{
+		auto scratch = TestDir("a");
+		auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv, true);
+		scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		if (path == Path.directReport)
+		{
+			f.app.startUserTask(f.tid, "Direct first message").then((SubmissionOutcome) {
+				assert(false, "Unexpected settlement failure was reported as a submission outcome");
+			}).ignoreResult();
+			drainNextTicks();
+		}
+		else
+			f.send(testSealDraft(f.app, f.tid, "Sealed first message",
+				"00000000-0000-4000-8000-00000000006a"));
+		f.assertWaiting();
+
+		enum failure = "injected first-send settlement write failure";
+		auto write = path == Path.sealedReturn ? "DELETE ON outbox_items"
+			: path == Path.sealedReport ? "UPDATE OF failure_text ON tasks" : "UPDATE OF status ON tasks";
+		f.app.persistence.db.db.exec("CREATE TEMP TRIGGER fail_settlement BEFORE " ~ write
+			~ " BEGIN SELECT RAISE(ABORT, '" ~ failure ~ "'); END;");
+		auto surfaced = collectException(f.completePreparation());
+		assert(surfaced !is null && surfaced.msg.canFind(failure));
+		assert(f.launches == 0 && testOutboxReturns(f.fixture.socket.sent).length == 0);
+	}
+}
+
+@("First-send worktree ownership persistence failures reach failFast")
+unittest
+{
+	import std.exception : collectException;
+
+	auto gitEnv = testGitEnvironment();
+	foreach (sealed; [true, false])
+	{
+		auto scratch = TestDir("a");
+		auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv);
+		scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		f.ownershipFailure = new Exception("injected first-send ownership failure");
+		if (sealed)
+			f.send(testSealDraft(f.app, f.tid, "Sealed first message",
+				"00000000-0000-4000-8000-000000000064"));
+		else
+		{
+			f.app.startUserTask(f.tid, "Direct first message").then((SubmissionOutcome) {
+				assert(false, "Unexpected ownership failure was reported as a submission outcome");
+			}).ignoreResult();
+			drainNextTicks();
+		}
+		f.assertWaiting();
+		assert(collectException(f.completePreparation()) is f.ownershipFailure);
+		f.assertWaiting();
+		assert(f.app.tasks[f.tid].status == TaskStatus.pending);
+		assert(testOutboxReturns(f.fixture.socket.sent).length == 0);
+	}
+}
+
+@("A sealed first send waits for an unarchive in the same task tree")
+unittest
+{
+	import cydo.domain.tasks.model : ArchiveState;
 
 	auto gitEnv = testGitEnvironment();
 	auto scratch = TestDir("a");
-	auto root = scratch.path;
-	auto project = buildPath(root, "unborn");
-	mkdirRecurse(project);
-	initTestRepo(gitEnv, project);
+	auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv);
+	scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = f.app;
+	auto childTid = app.createTask("local", app.tasks[f.tid].projectPath, "claude");
+	app.tasks[childTid].parentTid = f.tid;
+	app.persistence.setParentTid(childTid, f.tid);
+	f.send(WsMessage(type: "set_archived", tid: childTid, content: JSONFragment(toJson("true"))));
+	assert(app.tasks[childTid].archived && !app.tasks[childTid].archiving);
 
-	auto definitions = buildPath(root, "task-types.yaml");
-	write(definitions,
-		"user_entry_points:\n"
-		~ "  isolated:\n"
-		~ "    task_type: direct_test\n"
-		~ "    description: Isolated\n"
-		~ "    prompt_template: prompts/blank.md\n"
-		~ "    worktree: require\n"
-		~ "task_types:\n"
-		~ "  direct_test: {}\n");
+	f.archiveGate = new Promise!ArchiveState;
+	f.send(WsMessage(type: "set_archived", tid: childTid, content: JSONFragment(toJson("false"))));
+	assert(app.tasks[childTid].archiving && f.archives.length == 2);
+	auto first = testSealDraft(app, f.tid, "Wait for the tree to become available",
+		"00000000-0000-4000-8000-000000000066");
+	f.send(first);
+	assert(f.preparations == 0 && f.launches == 0);
+	assert(app.persistence.loadOutbox().get(f.tid, null).length == 1);
 
-	auto fixture = new GatedSubmissionFixture(":memory:", root);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.configureInitialSubmission(root);
-	auto app = fixture.app;
-	app.runtimeState.testConfig.system_keyword = "SYSTEM";
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
-		definitions, (string name) => [name]);
-	app.taskTypeCatalog.reloadGlobal();
-	app.taskSessionRunner = new GatedSubmissionRunner(app, fixture.session, true,
-		TaskSessionRunnerHost(
-			persistResultText: &app.persistence.setResultText,
-			appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
-			recordChildTerminal: (int) => false,
-		));
-	app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
-		getTask: (int tid) => tid in app.tasks,
-		persistWorktreeTid: &app.persistence.setWorktreeTid,
-		findRootTid: (int tid) {
-			assert(app.tasks[tid].parentTid == 0);
-			return tid;
-		},
-		taskDirFor: &app.taskPathResolver.resolveTaskDirForTask,
-		worktreePath: &app.taskPathResolver.worktreePath,
-	), new TreeTurns);
-
-	auto create = WsMessage(type: "create_task", workspace: "local", project_path: project,
-		entry_point: "isolated", agent_name: "claude", correlation_id: "unborn-worktree-draft");
-	app.handleWsMessage(fixture.socket.client, toJson(create));
-	assert(fixture.socket.sent.length > 0);
-	auto created = jsonParse!TaskCreatedMessage(fixture.socket.sent[0]);
-	assert(created.type == "task_created" && created.correlation_id == create.correlation_id);
-	app.handleWsMessage(fixture.socket.client, toJson(RequestHistory(tid: created.tid)));
+	f.archiveGate.fulfill(ArchiveState.Unarchived);
 	drainNextTicks();
-	fixture.socket.sent = null;
-
-	assert(!app.taskAlive(created.tid));
-	enum nonce = "00000000-0000-4000-8000-00000000005f";
-	auto message = testSealDraft(app, created.tid, "First message in an unborn repository", nonce);
-	app.handleWsMessage(fixture.socket.client, toJson(message));
+	assert(!app.tasks[childTid].archived && !app.tasks[childTid].archiving);
+	f.assertWaiting();
+	f.completePreparation();
+	assert(f.launches == 1 && f.fixture.session.correlations == [first.item_id]);
+	f.fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
+	assert(app.persistence.loadOutbox().length == 0);
+}
 
-	auto returns = testOutboxReturns(fixture.socket.sent);
-	assert(returns.length == 1 && returns[0].reason.canFind("Failed to create required worktree"));
-	auto task = &app.tasks[created.tid];
-	assert(task.status == TaskStatus.pending && task.worktreeTid == 0);
-	assert(task.sending.isNull && task.draft == message.text && fixture.session.sendCalls == 0);
-	assert(fixture.socket.state == ConnectionState.connected);
+@("A queued send waits during unarchive only when it reserves worktree preparation")
+unittest
+{
+	import cydo.domain.tasks.model : ArchiveState;
+	import std.traits : EnumMembers;
+
+	enum Path { prepare, assigned, resume }
+	auto gitEnv = testGitEnvironment();
+	foreach (path; [EnumMembers!Path])
+	{
+		auto scratch = TestDir("a");
+		auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv);
+		scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto task = f.tid in f.app.tasks;
+		if (path != Path.prepare)
+			task.worktreeTid = f.tid;
+		if (path == Path.resume)
+		{
+			task.firstSubmissionAccepted = true;
+			task.agentSessionId = "saved-test-session";
+			task.status = TaskStatus.completed;
+		}
+		f.send(WsMessage(type: "set_archived", tid: f.tid, content: JSONFragment(toJson("true"))));
+		f.archiveGate = new Promise!ArchiveState;
+		f.send(WsMessage(type: "set_archived", tid: f.tid, content: JSONFragment(toJson("false"))));
+		assert(!task.archived && task.archiving && f.turns.held(f.tid));
+
+		// Drive the drain of an already sealed item independently of seal admission.
+		auto first = testSealDraft(f.app, f.tid, "Send after my worktree is available",
+			"00000000-0000-4000-8000-00000000006f");
+		auto error = f.app.outbox.seal(*task, first);
+		assert(error is null);
+		f.app.outbox.schedule(f.tid);
+		drainNextTicks();
+		assert(f.preparations == 0 && f.launches == 0);
+		assert(f.app.worktreeAllocator.reserved(f.tid) == (path == Path.prepare));
+		auto returns = testOutboxReturns(f.fixture.socket.sent);
+		if (path == Path.prepare)
+			assert(returns.length == 0);
+		else
+			assert(returns.length == 1 && returns[0].reason == "Task is being archived"
+				&& f.app.persistence.loadOutbox().length == 0);
+
+		f.archiveGate.fulfill(ArchiveState.Unarchived);
+		drainNextTicks();
+		if (path != Path.prepare)
+		{
+			assert(f.preparations == 0 && f.launches == 0 && task.draft == first.text);
+			continue;
+		}
+		f.assertWaiting();
+		f.completePreparation();
+		assert(f.launches == 1 && f.fixture.session.correlations == [first.item_id]);
+		f.fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(f.app.persistence.loadOutbox().length == 0);
+	}
+}
+
+@("First-send worktree preparation settles Stop, entry-point invalidation, and shutdown")
+unittest
+{
+	import cydo.agent.process : withAgentProcessRegistryForTest;
+	import std.array : replace;
+	import std.traits : EnumMembers;
+
+	enum Change { stop, invalid, shutdown }
+	auto gitEnv = testGitEnvironment();
+	foreach (sealed; [true, false])
+	foreach (change; [EnumMembers!Change])
+	withAgentProcessRegistryForTest({
+		auto scratch = TestDir("a");
+		auto f = new FirstSendWorktreeFixture(scratch.path, gitEnv, holdRollback: true);
+		scope (exit) f.fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto first = testSealDraft(f.app, f.tid, "First message before preparation cancellation",
+			"00000000-0000-4000-8000-00000000006b");
+		Exception cancellation;
+		if (sealed)
+			f.send(first);
+		else
+		{
+			f.app.startUserTask(f.tid, first.text).then((SubmissionOutcome outcome) {
+				cancellation = outcome.rejection;
+			}).ignoreResult();
+			drainNextTicks();
+		}
+		f.assertWaiting();
+		string reason;
+		ulong shutdownRev;
+		enum laterText = "Second sealed before shutdown";
+		final switch (change)
+		{
+		case Change.stop:
+			f.send(WsMessage(type: "close_stdin", tid: f.tid));
+			reason = sealed ? "The agent stopped" : "The task was stopped before it started";
+			break;
+		case Change.invalid:
+			write(f.definitions, readText(f.definitions).replace("worktree: require", "worktree: inherit"));
+			f.app.taskTypeCatalog.reloadGlobal();
+			auto project = f.app.tasks[f.tid].projectPath;
+			f.app.taskTypeCatalog.reloadProject(project);
+			assert(f.app.taskTypeCatalog.getEntryPointsForProject(project).byName("isolated").worktree == WorktreeMode.inherit);
+			reason = "The task entry point changed while preparing its worktree";
+			break;
+		case Change.shutdown:
+			if (sealed)
+			{
+				f.send(testSealDraft(f.app, f.tid, laterText, "00000000-0000-4000-8000-00000000006d"));
+				shutdownRev = f.app.tasks[f.tid].draftRev;
+			}
+			f.app.shutdown();
+			drainNextTicks();
+			reason = "CyDo is shutting down";
+			break;
+		}
+		auto next = testSealDraft(f.app, f.tid, "Newer sealed item",
+			"00000000-0000-4000-8000-00000000006c");
+		if (sealed && change == Change.invalid)
+			f.send(next);
+
+		f.completePreparation();
+		assert(f.rollingBack() && f.turns.held(f.tid));
+		if (sealed)
+		{
+			if (change == Change.shutdown)
+			{
+				auto task = f.tid in f.app.tasks;
+				assert(task.draft == first.text ~ "\n\n" ~ laterText && f.app.persistence.loadOutbox().length == 0);
+				assert(task.draftRev == shutdownRev + 1);
+			}
+			else
+			{
+				auto returns = testOutboxReturns(f.fixture.socket.sent);
+				assert(returns.length == 1 && returns[0].reason == reason);
+			}
+		}
+		else
+			assert(cast(SessionSubmissionCancelled) cancellation && cancellation.msg == reason);
+
+		f.completeRollback();
+		assert(!exists(f.worktreePath()));
+		auto project = f.app.tasks[f.tid].projectPath;
+		assert(checkedTestGit(["-C", project, "branch", "--list", format!"cydo/%d"(f.tid)]).length == 0);
+		if (sealed && change == Change.invalid)
+		{
+			assert(f.preparations == 1 && f.launches == 1 && f.fixture.session.correlations == [next.item_id]);
+			f.fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+		}
+		else
+			f.assertWaiting();
+		assert(f.app.persistence.loadOutbox().length == 0);
+	});
 }
 
 unittest
@@ -427,6 +1043,8 @@ unittest
 		},
 		entryPointsForProject: &fixture.app.taskTypeCatalog.getEntryPointsForProject,
 	));
+	import cydo.workflow.workspace.worktree_allocator : PreparedWorktree;
+	auto turns = new TreeTurns;
 	fixture.app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
 		getTask: (int lookupTid) {
 			auto task = lookupTid in fixture.app.tasks;
@@ -440,7 +1058,7 @@ unittest
 		},
 		taskDirFor: &fixture.app.taskPathResolver.resolveTaskDirForTask,
 		worktreePath: (const TaskData* task) => fixture.app.taskPathResolver.worktreePath(task),
-	), new TreeTurns);
+	), turns, (PreparedWorktree delegate() job) => resolve(job()));
 	fixture.app.taskLifecycle = TaskLifecycle(
 		getTask: (int lookupTid) {
 			auto task = lookupTid in fixture.app.tasks;
@@ -500,7 +1118,7 @@ unittest
 				);
 			return snapshots;
 		},
-	), new TreeTurns);
+	), turns);
 	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
 	auto runner = new GatedSubmissionRunner(fixture.app, fixture.session, true,
 		TaskSessionRunnerHost(

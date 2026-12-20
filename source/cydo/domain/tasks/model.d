@@ -1476,6 +1476,9 @@ final class TaskProcessQueue
 	}
 	private bool taskDeleted_;
 	private bool closed_;
+	private ulong wakeGeneration_;
+
+	@property ulong wakeGeneration() const { return wakeGeneration_; }
 
 	void markTaskDeleted() { taskDeleted_ = true; }
 	@property bool taskDeleted() const { return taskDeleted_; }
@@ -1578,6 +1581,7 @@ final class TaskProcessQueue
 			wake.reject(new TaskWakeFailed(new Exception("Shutting down")));
 		else
 		{
+			++wakeGeneration_;
 			const wasAlivePending = alivePending;
 			const hadUserWake = userWakePending(reopenGeneration);
 			wake.granted = granted;
