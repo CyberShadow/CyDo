@@ -2,7 +2,7 @@ module cydo.workflow.discovery.service;
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
-import std.algorithm : any, filter, map;
+import std.algorithm : any, filter, joiner, map;
 import std.array : array;
 import std.conv : to;
 import std.exception : enforce;
@@ -86,6 +86,7 @@ struct ImportFailure
 
 struct DiscoveryServiceHost
 {
+	Promise!void delegate(const(string)[] paths) admitProjects;
 	RuntimeDirBase runtimeBase;
 	DiscoveryTaskSnapshot[int] delegate() snapshotTasks;
 	NativeSessionOwners delegate(const ref NativeSessionCandidates) snapshotNativeSessionOwners;
@@ -271,6 +272,9 @@ class DiscoveryService
 		}
 
 		runDiscovery_(jobs).then((WorkspaceDiscoveryOutcome[] outcomes) {
+			auto paths = outcomes.map!(outcome => outcome.projects).joiner.map!(project => project.path).array;
+			return host_.admitProjects(paths).then(() => outcomes);
+		}).then((WorkspaceDiscoveryOutcome[] outcomes) {
 			foreach (ref sandbox; sandboxes)
 				cleanup(sandbox);
 			if (generation != discoveryGeneration_)
@@ -485,6 +489,11 @@ class DiscoveryService
 			return generation == scanGeneration_ ? enrichSessionMetadata(groups, output) : resolve(output);
 		}).then((DiscoveryScanOutput output) {
 			if (generation != scanGeneration_)
+				return resolve(output);
+			auto paths = output.records.map!(record => record.projectPath).filter!(path => path.length > 0).array;
+			return host_.admitProjects(paths).then(() => output);
+		}).then((DiscoveryScanOutput output) {
+			if (generation != scanGeneration_)
 				return;
 			ScannedSessionRecord[] results;
 			bool[string] currentByDiscoveredKey;
@@ -535,14 +544,12 @@ class DiscoveryService
 					if (key in currentKnownSessions)
 						continue;
 
-					string finalProjectPath = bestEffortProjectPathIdentity(r.projectPath);
-
 					if (!r.hasMessages)
 					{
 						if (!r.fromCache && !r.metaReadFailed)
 							host_.upsertSessionMetaCache(to!string(r.scanRecord.key.driver),
 								r.scanRecord.key.profileRoot, r.scanRecord.key.sessionId,
-								r.mtime, finalProjectPath, r.title, false, r.ownerSessionId);
+								r.mtime, r.projectPath, r.title, false, r.ownerSessionId);
 						continue;
 					}
 
@@ -551,12 +558,12 @@ class DiscoveryService
 					if (!r.fromCache && !r.metaReadFailed)
 						host_.upsertSessionMetaCache(to!string(r.scanRecord.key.driver),
 							r.scanRecord.key.profileRoot, r.scanRecord.key.sessionId,
-							r.mtime, finalProjectPath, r.title, true, r.ownerSessionId);
+							r.mtime, r.projectPath, r.title, true, r.ownerSessionId);
 					if (r.ownerSessionId.length)
 						continue;
 
 					desired ~= ImportableTaskSpec(
-						finalProjectPath,
+						r.projectPath,
 						r.scanRecord.agentName,
 						r.nativeTitle.length ? r.nativeTitle : r.title,
 						r.mtime,
@@ -627,7 +634,7 @@ class DiscoveryService
 						auto record = &output.records[index];
 						if (auto native = record.scanRecord.key.sessionId in metadata)
 						{
-							record.projectPath = native.projectPath;
+							record.projectPath = bestEffortProjectPathIdentity(native.projectPath);
 							if (native.title.length)
 								record.title = native.title;
 							record.fromCache = false;
@@ -1041,6 +1048,7 @@ version (unittest)
 					return completion;
 				};
 			service = new DiscoveryService(DiscoveryServiceHost(
+				admitProjects: paths => resolve(),
 				snapshotTasks: () => tasks,
 				snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 				snapshotNativeHistoryContexts: () => (ConfiguredNativeHistoryContext[]).init,
@@ -1361,14 +1369,19 @@ unittest
 	assert(lookups == 0);
 
 	auto oldProject = ProjectInfo("repo", buildPath(workspace.root, "repo"), false, true);
-	test.discoveries[0].fulfill([WorkspaceDiscoveryOutcome("ws", true, "", [oldProject])]);
 	// Run after the first scan publishes its results but before the lookup continuation.
-	onNextTick(socketManager, {
-		assert(test.service.workspacesInfo[0].discovery == WorkspaceDiscoveryState.ready);
-		workspace.root = buildPath(scratch.path, "replacement");
-		auto updatedConfig = testDiscoveryConfig([workspace]);
-		test.service.discoverWorkspaces(updatedConfig);
-	});
+	auto workspacesDiscovered = test.service.host_.workspacesDiscovered;
+	test.service.host_.workspacesDiscovered = () {
+		workspacesDiscovered();
+		test.service.host_.workspacesDiscovered = workspacesDiscovered;
+		onNextTick(socketManager, {
+			assert(test.service.workspacesInfo[0].discovery == WorkspaceDiscoveryState.ready);
+			workspace.root = buildPath(scratch.path, "replacement");
+			auto updatedConfig = testDiscoveryConfig([workspace]);
+			test.service.discoverWorkspaces(updatedConfig);
+		});
+	};
+	test.discoveries[0].fulfill([WorkspaceDiscoveryOutcome("ws", true, "", [oldProject])]);
 	socketManager.loop();
 	assert(test.service.workspacesInfo[0].discovery == WorkspaceDiscoveryState.pending);
 	assert(lookups == 0, "Lookup started while the replacement scan was pending");
@@ -1449,6 +1462,7 @@ SH");
 	size_t reports;
 	DiscoveryTaskSnapshot[int] tasks;
 	auto service = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: paths => resolve(),
 		snapshotTasks: () => tasks,
 		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 		broadcastWorkspaces: (WorkspaceInfo[]) {},
@@ -1600,6 +1614,7 @@ unittest
 		auto key = scanned.scanRecord.key;
 		auto service = new DiscoveryService(
 			DiscoveryServiceHost(
+				admitProjects: paths => resolve(),
 				snapshotNativeSessionOwners: (const ref NativeSessionCandidates) {
 					snapshotCount++;
 					return !ownedAtStart && snapshotCount == 1 ? NativeSessionOwners.init : owners;
@@ -1679,6 +1694,7 @@ unittest
 	auto sessionRoot = sessionScratch.path;
 	auto service = new DiscoveryService(
 		DiscoveryServiceHost(
+			admitProjects: paths => resolve(),
 			snapshotTasks: () => tasks,
 			snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 			snapshotNativeHistoryContexts: () => ConfiguredNativeHistoryContext[].init,
@@ -1704,7 +1720,8 @@ unittest
 				bool hasMessages, string ownerSessionId) { cachedPaths ~= projectPath; },
 		),
 		(DiscoveryScanInput input) => resolve(testScanOutput([
-			testScannedSession(sessionRoot, agent, "claude", "existing", 1, "Existing", projectLink),
+			testScannedSession(sessionRoot, agent, "claude", "existing", 1, "Existing",
+				bestEffortProjectPathIdentity(projectLink)),
 			testScannedSession(sessionRoot, agent, "claude", "missing", 1, "Missing", missing),
 		])),
 	);
@@ -1771,6 +1788,7 @@ unittest
 	auto sessionRoot = sessionScratch.path;
 	auto service = new DiscoveryService(
 		DiscoveryServiceHost(
+			admitProjects: paths => resolve(),
 			snapshotTasks: () => (DiscoveryTaskSnapshot[int]).init,
 			snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => owners,
 			snapshotNativeHistoryContexts: () => ConfiguredNativeHistoryContext[].init,
@@ -1921,6 +1939,7 @@ unittest
 	DiscoveryTaskSnapshot[int] tasks;
 	Persistence.CacheRow[] cache;
 	auto service = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: paths => resolve(),
 		snapshotTasks: () => tasks,
 		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 		snapshotNativeHistoryContexts: () => [context],
@@ -2017,6 +2036,7 @@ unittest
 	auto profile = NativeHistoryProfile(agent.driver, scratch.path, true);
 	auto context = ConfiguredNativeHistoryContext("claude", "", "", false);
 	auto service = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: paths => resolve(),
 		resolveCurrentNativeHistoryContext: (Agent actual, const ref ConfiguredNativeHistoryContext) {
 			ResolvedSandbox sandbox;
 			sandbox.env["HOME"] = scratch.path;
@@ -2077,6 +2097,7 @@ unittest
 	bool firstUnavailable = true;
 	ImportFailure[][] reports;
 	auto service = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: paths => resolve(),
 		snapshotTasks: () => (DiscoveryTaskSnapshot[int]).init,
 		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 		snapshotNativeHistoryContexts: () => [second, first],
@@ -2144,6 +2165,7 @@ unittest
 	DiscoveryTaskSnapshot[int] tasks;
 	int upsertCount;
 	auto service = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: paths => resolve(),
 		snapshotTasks: () => tasks,
 		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 		snapshotNativeHistoryContexts: () => [context],
@@ -2186,6 +2208,7 @@ unittest
 	auto context = ConfiguredNativeHistoryContext("claude", "", "", false);
 	auto service = new DiscoveryService(
 		DiscoveryServiceHost(
+			admitProjects: paths => resolve(),
 			snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 			snapshotTasks: () {
 				DiscoveryTaskSnapshot[int] snapshot;
@@ -2298,6 +2321,7 @@ unittest
 	int reconciliations;
 	int cacheWrites;
 	auto service = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: paths => resolve(),
 		snapshotTasks: () => (DiscoveryTaskSnapshot[int]).init,
 		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 		snapshotNativeHistoryContexts: () => [context],
@@ -2349,4 +2373,111 @@ unittest
 	assert(reconciliations == 2);
 	assert(desired.length == 1 && desired[0].scanRecord.key.sessionId == rootId);
 	assert(cacheWrites == 3, "The second scan must reuse all three cached rows");
+}
+
+@("Discovery publishes projects and releases workspace lookups after admission")
+unittest
+{
+	auto scratch = TestDir("discovery-admission");
+	auto test = new WorkspaceDiscoveryTest;
+	auto admission = new Promise!void;
+	string[][] admitted;
+	test.service.host_.admitProjects = (const(string)[] paths) {
+		admitted ~= paths.dup;
+		return admission;
+	};
+	auto project = ProjectInfo("repo", scratch.sub("repo"), false, true);
+	auto config = testDiscoveryConfig([WorkspaceConfig(name: "ws", root: scratch.path)]);
+	test.service.discoverWorkspaces(config);
+	ProjectInfo[][] lookups;
+	test.service.afterWorkspacesSettled!void(() {
+		lookups ~= test.service.workspacesInfo[0].projects.dup;
+		return resolve();
+	}).ignoreResult();
+
+	test.discoveries[0].fulfill([WorkspaceDiscoveryOutcome("ws", true, "", [project])]);
+	socketManager.loop();
+	assert(admitted == [[project.path]]);
+	assert(test.service.workspacesInfo[0].discovery == WorkspaceDiscoveryState.pending);
+	assert(test.broadcasts.length == 0 && lookups.length == 0);
+
+	admission.fulfill();
+	socketManager.loop();
+	assert(test.service.workspacesInfo[0].discovery == WorkspaceDiscoveryState.ready);
+	assert(test.broadcasts.length == 1 && test.broadcasts[0][0].projects == [project]);
+	assert(lookups == [[project]]);
+}
+
+@("Import admission receives the final scanned and enriched project paths before reconciliation")
+unittest
+{
+	import std.file : symlink, write;
+
+	auto scratch = TestDir("import-admission");
+	auto enriched = canonicalProjectPath(scratch.sub("enriched"));
+	auto scanned = canonicalProjectPath(scratch.sub("scanned"));
+	auto aliasPath = buildPath(scratch.path, "link");
+	symlink(enriched, aliasPath);
+
+	auto agent = new MetadataAgent;
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path, true);
+	auto context = ConfiguredNativeHistoryContext("claude", "", "", false);
+	auto scan = new Promise!DiscoveryScanOutput;
+	auto admission = new Promise!void;
+	string[][] admitted;
+	ImportableTaskSpec[][] reconciled;
+	auto service = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: (const(string)[] paths) {
+			admitted ~= paths.dup;
+			return admission;
+		},
+		snapshotTasks: () => (DiscoveryTaskSnapshot[int]).init,
+		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
+		snapshotNativeHistoryContexts: () => [context],
+		tryConfiguredAgent: (string) => agent,
+		resolveCurrentNativeHistoryContext: (Agent actual, const ref ConfiguredNativeHistoryContext) {
+			auto rule = actual.nativeHistoryRule;
+			ResolvedSandbox sandbox;
+			sandbox.env["HOME"] = scratch.path;
+			sandbox.env[rule.profileEnvName] = profile.root;
+			return ResolvedNativeHistoryContext(actual, sandbox, rule, profile);
+		},
+		loadSessionMetaCache: () => Persistence.CacheRow[].init,
+		withMutationTransaction: (scope void delegate() work) => work(),
+		reconcileImportableTasks: (ulong, ImportableTaskSpec[] specs) {
+			reconciled ~= specs;
+			return ImportableReconciliationCommit.init;
+		},
+		broadcastWorkspaces: (WorkspaceInfo[]) {},
+		broadcastScanStatus: (bool) {},
+		reportImportFailures: (ImportFailure[] failures) { assert(failures.length == 0); },
+		upsertSessionMetaCache: (string driver, string profile, string session, long mtime,
+			string project, string title, bool hasMessages, string owner) {},
+	), (DiscoveryScanInput) => scan);
+
+	ScannedSessionRecord record(string id, string path)
+	{
+		auto history = buildPath(scratch.path, id ~ ".jsonl");
+		write(history, "{}\n");
+		return ScannedSessionRecord(ImportableScanRecord(
+			NativeSessionKey(agent.driver, profile.root, id),
+			DiscoveredSession(id, 1, history), "claude", [context], 1),
+			1, id, path, false, true);
+	}
+
+	service.enumerateSessions();
+	scan.fulfill(testScanOutput([record("enriched", ""), record("scanned", scanned)]));
+	socketManager.loop();
+	assert(agent.calls == 1 && admitted.length == 0 && reconciled.length == 0);
+
+	agent.listing.fulfill(["enriched": SessionMeta("Native title", aliasPath)]);
+	socketManager.loop();
+	assert(admitted == [[enriched, scanned]]);
+	assert(reconciled.length == 0 && service.scanInProgress);
+
+	admission.fulfill();
+	socketManager.loop();
+	assert(reconciled.length == 1);
+	assert(reconciled[0].map!(spec => spec.projectPath).array == admitted[0]);
+	assert(!service.scanInProgress);
 }

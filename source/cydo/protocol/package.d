@@ -1750,6 +1750,7 @@ enum WsRequestType : string
 	permission_prompt_cancel_timeout = "permission_prompt_cancel_timeout",
 	@WireSemantics("A delivery failure is reported only to the requesting socket.")
 	approve_retry = "approve_retry",
+	@WireSemantics("Workspace discovery stays pending until the discovered project paths have been admitted. Discovered projects are published after admission.")
 	refresh_workspaces = "refresh_workspaces",
 	promote_task = "promote_task",
 	@WireSemantics(`Requires correlation_id. The settings write reports its result with task_write_result.`)
@@ -1925,6 +1926,7 @@ unittest
 }
 
 @WireSemantics("The task is created with this composer draft before publication. A failed correlated create sends task_write_result with tid -1 because no task was created, the request correlation_id, error, and optional error_field. A failed uncorrelated create sends error; success sends task_created.")
+@WireSemantics("Creation may wait for project repository admission while the socket continues serving other requests, so their replies can precede task publication and the correlated create reply. Once admission finishes, creation uses the current workspace configuration and sends task_write_result with tid -1 if the workspace was removed during the wait.")
 @JSONPartial struct CreateTaskRequest
 {
 	@JSONRequired string type = "create_task";
@@ -2335,6 +2337,7 @@ struct AgentsListMessage
 	string default_agent;
 }
 
+@WireSemantics("A native session scan stays active during project repository admission. Importable tasks are reconciled after admission.")
 struct ScanStatusMessage
 {
 	string type = "scan_status";

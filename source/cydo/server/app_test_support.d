@@ -1480,7 +1480,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	message.agent_name = agentName;
 	message.correlation_id = "00000000-0000-4000-8000-00000000003b";
 	message.entry_point = "direct";
+	fixture.app.projectRepos.admitBeforeLoop([canonicalProjectPath(projectPath)]);
 	fixture.app.taskCreation.createTask(fixture.socket.client, message);
+	drainNextTicks();
 
 	int createdTid;
 	foreach (row; fixture.app.persistence.loadTasks())
@@ -4072,6 +4074,7 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 		app.runtimeState.testAgentsByName[name] = app.runtimeState.createConfiguredAppAgent(app.runtimeState.testConfig, name);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: (const(string)[] paths) { app.projectRepos.admitBeforeLoop(paths); return resolve(); },
 		snapshotTasks: &app.snapshotDiscoveryTasks,
 		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
 		broadcastWorkspaces: &app.broadcastDiscoveryWorkspaces,
@@ -5012,6 +5015,7 @@ version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure()
 
 	auto create = WsMessage(type: "create_task", agent_name: "test", workspace: "local",
 		project_path: scratch.path, entry_point: "direct", correlation_id: "create");
+	app.projectRepos.admitBeforeLoop([canonicalProjectPath(scratch.path)]);
 	app.handleWsMessage(fixture.socket.client, toJson(create));
 	drainNextTicks();
 

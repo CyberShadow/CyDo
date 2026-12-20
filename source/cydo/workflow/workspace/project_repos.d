@@ -1,6 +1,6 @@
 module cydo.workflow.workspace.project_repos;
 
-import ae.utils.promise : Promise;
+import ae.utils.promise : Promise, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
 import cydo.foundation.process : executeDetached;
@@ -43,6 +43,41 @@ public:
 	{
 		runProbe_ = runProbe is null ? paths => threadAsync(() => probeProjectRepos(paths)) : runProbe;
 		entries_[""] = ProjectRepoResolution("", false);
+	}
+
+	Promise!void admit(const(string)[] paths)
+	{
+		auto unknown = unpublished(paths);
+		if (unknown.length == 0)
+			return resolve();
+		return runProbe_(unknown.idup).then(&publish);
+	}
+
+	/// Synchronous startup admission before the event loop starts.
+	void admitBeforeLoop(const(string)[] paths)
+	{
+		publish(probeProjectRepos(unpublished(paths).idup));
+	}
+
+	private string[] unpublished(const(string)[] paths)
+	{
+		bool[string] seen;
+		string[] unknown;
+		foreach (path; paths)
+		{
+			if (path !in entries_ && path !in seen)
+			{
+				seen[path] = true;
+				unknown ~= path;
+			}
+		}
+		return unknown;
+	}
+
+	private void publish(ProjectRepoResolution[string] results)
+	{
+		foreach (path, resolution; results)
+			entries_.require(path, resolution);
 	}
 
 	ProjectRepoResolution lookup(string projectPath)
@@ -183,4 +218,153 @@ unittest // Git's record terminator is separate from whitespace in the path.
 
 	initTestRepo(gitEnv, repo);
 	assert(probeProjectRepo(project) == ProjectRepoResolution(repo, true));
+}
+
+@("The empty project is immediately available without probing")
+unittest
+{
+	size_t probes;
+	auto registry = new ProjectRepoRegistry((immutable(string)[]) {
+		++probes;
+		return resolve((ProjectRepoResolution[string]).init);
+	});
+	assert(registry.lookup("") == ProjectRepoResolution("", false));
+	assert(probes == 0);
+}
+
+@("Admission probes only distinct unpublished paths")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	string[][] probes;
+	auto registry = new ProjectRepoRegistry((immutable(string)[] paths) {
+		probes ~= paths.dup;
+		ProjectRepoResolution[string] result;
+		foreach (path; paths)
+			result[path] = ProjectRepoResolution(path ~ "-root", true);
+		return resolve(result);
+	});
+	registry.admit(["/b"]).ignoreResult();
+	drainNextTicks();
+	assert(probes == [["/b"]]);
+
+	registry.admit(["/a", "/b", "/a", ""]).ignoreResult();
+	drainNextTicks();
+	assert(probes == [["/b"], ["/a"]]);
+	assert(registry.lookup("/a") == ProjectRepoResolution("/a-root", true));
+	registry.admit(["/a", "", "/b"]).ignoreResult();
+	drainNextTicks();
+	assert(probes == [["/b"], ["/a"]]);
+}
+
+@("Overlapping admissions retain the first published result")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	Promise!(ProjectRepoResolution[string])[] probes;
+	auto registry = new ProjectRepoRegistry((immutable(string)[] paths) {
+		assert(paths == ["/a"]);
+		probes ~= new Promise!(ProjectRepoResolution[string]);
+		return probes[$ - 1];
+	});
+	auto earlier = registry.admit(["/a"]);
+	auto later = registry.admit(["/a"]);
+	assert(probes.length == 2);
+
+	size_t completed;
+	earlier.then({ ++completed; }).ignoreResult();
+	later.then({ ++completed; }).ignoreResult();
+	auto winner = ProjectRepoResolution("/first-published", true);
+	probes[1].fulfill(["/a": winner]);
+	drainNextTicks();
+	assert(completed == 1 && registry.lookup("/a") == winner);
+	probes[0].fulfill(["/a": ProjectRepoResolution("/later-published", true)]);
+	drainNextTicks();
+	assert(completed == 2 && registry.lookup("/a") == winner);
+}
+
+@("A rejected admission can be retried")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	Promise!(ProjectRepoResolution[string])[] probes;
+	auto registry = new ProjectRepoRegistry((immutable(string)[] paths) {
+		assert(paths == ["/a"]);
+		probes ~= new Promise!(ProjectRepoResolution[string]);
+		return probes[$ - 1];
+	});
+	auto failure = new Exception("probe failed");
+	Exception rejection;
+	registry.admit(["/a"]).then({
+		assert(false, "Rejected probe fulfilled admission");
+	}, (Exception error) { rejection = error; }).ignoreResult();
+	probes[0].reject(failure);
+	drainNextTicks();
+	assert(rejection is failure);
+
+	registry.admit(["/a"]).ignoreResult();
+	assert(probes.length == 2);
+	auto resolution = ProjectRepoResolution("/retry-root", true);
+	probes[1].fulfill(["/a": resolution]);
+	drainNextTicks();
+	assert(registry.lookup("/a") == resolution);
+}
+
+@("Startup admission resolves projects synchronously and skips published paths")
+unittest
+{
+	import std.file : mkdirRecurse;
+	import std.path : buildPath;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("repo-startup");
+	auto plain = buildPath(scratch.path, "plain");
+	auto repo = buildPath(scratch.path, "repo");
+	auto nested = buildPath(repo, "nested");
+	mkdirRecurse(plain);
+	mkdirRecurse(nested);
+	initTestRepo(gitEnv, repo);
+
+	auto registry = new ProjectRepoRegistry((immutable(string)[]) {
+		assert(false, "Startup admission used the asynchronous probe");
+		return Promise!(ProjectRepoResolution[string]).init;
+	});
+	registry.admitBeforeLoop([plain, nested, ""]);
+	{
+		auto env = ScopedEnv(["PATH": buildPath(scratch.path, "without-git")]);
+		registry.admitBeforeLoop([plain, nested, ""]);
+		assert(registry.lookup(plain) == ProjectRepoResolution(plain, false));
+		assert(registry.lookup(nested) == ProjectRepoResolution(repo, true));
+		assert(registry.lookup("") == ProjectRepoResolution("", false));
+	}
+}
+
+@("Startup probe failure propagates and leaves the path eligible for admission")
+unittest
+{
+	import std.exception : assertThrown;
+	import std.path : buildPath;
+	import std.process : ProcessException;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("repo-startup-failure");
+	auto project = scratch.path;
+	string[][] probes;
+	auto resolution = ProjectRepoResolution(project, false);
+	auto registry = new ProjectRepoRegistry((immutable(string)[] paths) {
+		probes ~= paths.dup;
+		return resolve([project: resolution]);
+	});
+	{
+		auto env = ScopedEnv(["PATH": buildPath(project, "without-git")]);
+		assertThrown!ProcessException(registry.admitBeforeLoop([project]));
+	}
+	registry.admit([project]).ignoreResult();
+	drainNextTicks();
+	assert(probes == [[project]]);
+	assert(registry.lookup(project) == resolution);
 }

@@ -673,6 +673,14 @@ struct Persistence
 		string failureText;
 	}
 
+	string[] loadTaskProjectPaths()
+	{
+		string[] paths;
+		foreach (string projectPath; db.stmt!"SELECT DISTINCT project_path FROM tasks".iterate())
+			paths ~= projectPath;
+		return paths;
+	}
+
 	TaskRow[] loadTasks()
 	{
 		TaskRow[] result;
@@ -2622,4 +2630,21 @@ unittest
 	assert(migrated.loadTasks()[0].failureText == "launch error");
 	migrated.setFailureText(tid, null);
 	assert(migrated.loadTasks()[0].failureText == "");
+}
+
+@("Startup project paths include every distinct path from persisted tasks")
+unittest
+{
+	import std.algorithm : sort;
+
+	auto persistence = Persistence(":memory:", Durability.fast);
+	persistence.createTask();
+	persistence.createTask("main", "/active");
+	persistence.createTask("main", "/active");
+	persistence.setArchived(persistence.createTask("old-workspace", "/archived"), true);
+	persistence.createImportableTask("/imported", "test", "codex",
+		"/profile", "session", "Import", 12, 34);
+
+	auto paths = persistence.loadTaskProjectPaths();
+	assert(paths.sort.release == ["", "/active", "/archived", "/imported"]);
 }

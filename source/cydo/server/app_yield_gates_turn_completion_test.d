@@ -2641,6 +2641,7 @@ unittest
 
 			app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
 			app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
+				admitProjects: (const(string)[] paths) { app.projectRepos.admitBeforeLoop(paths); return resolve(); },
 				snapshotTasks: &app.snapshotDiscoveryTasks,
 				snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
 				broadcastScanStatus: (bool) {},

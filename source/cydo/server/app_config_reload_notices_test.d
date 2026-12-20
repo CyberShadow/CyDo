@@ -247,6 +247,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 	app.runtimeState.testConfig = loadRuntimeConfig(app.configDir);
 	app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost.init);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: (const(string)[] paths) { app.projectRepos.admitBeforeLoop(paths); return resolve(); },
 		snapshotTasks: &app.snapshotDiscoveryTasks,
 		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
 		broadcastScanStatus: (bool active) {},
@@ -905,11 +906,13 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	auto message = WsMessage(type: "create_task", workspace: "local",
 		project_path: fixture.project, agent_name: "claude", entry_point: "start",
 		correlation_id: "create-with-broken-task-types");
+	app.projectRepos.admitBeforeLoop([canonicalProjectPath(fixture.project)]);
 	{
 		auto socket = new TestWebSocket;
 		scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		registerTestWebSocket(app, socket);
 		app.taskCreation.createTask(socket.client, message);
+		drainNextTicks();
 		fixture.assertSubmissionRefused(socket, "create-with-broken-task-types", -1);
 	}
 	assert(app.persistence.loadTasks().length == 0);
@@ -921,6 +924,7 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	registerTestWebSocket(app, socket);
 	message.correlation_id = "create-after-repair";
 	app.taskCreation.createTask(socket.client, message);
+	drainNextTicks();
 	assert(socket.sent[0].canFind(`"type":"task_created"`)
 		&& socket.sent[0].canFind(`"correlation_id":"create-after-repair"`));
 	auto rows = app.persistence.loadTasks();

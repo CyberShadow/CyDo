@@ -1198,6 +1198,7 @@ unittest
 	app.runtimeState.testAgentsByName["claude"] = new TestClaudePromptAgent;
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: (const(string)[] paths) { app.projectRepos.admitBeforeLoop(paths); return resolve(); },
 		snapshotTasks: &app.snapshotDiscoveryTasks,
 		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
 		broadcastWorkspaces: (WorkspaceInfo[]) {},

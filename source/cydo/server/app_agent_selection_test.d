@@ -1292,9 +1292,11 @@ EOS");
 	auto before = app.persistence.loadTasks();
 	auto request = WsMessage(type: "create_task", workspace: "local", project_path: scratch.path,
 		entry_point: "start", agent_name: "pool", correlation_id: "pool-draft");
+	app.projectRepos.admitBeforeLoop([canonicalProjectPath(scratch.path)]);
 	request.overrides.effort = "high";
 	fixture.base.socket.sent = null;
 	fixture.send(request);
+	drainNextTicks();
 	assert(fixture.base.socket.sent.length == 1);
 	auto rejection = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
 	assert(rejection.type == "task_write_result" && rejection.tid == -1);
@@ -1304,6 +1306,7 @@ EOS");
 
 	request.overrides = TaskOverrides.init;
 	fixture.send(request);
+	drainNextTicks();
 	auto rows = app.persistence.loadTasks();
 	assert(rows.length == before.length + 1 && rows[$ - 1].agentName == "pool");
 	auto browserTid = rows[$ - 1].tid;

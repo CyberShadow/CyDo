@@ -32,6 +32,8 @@ package(cydo):
 
 struct TaskCreationHost
 {
+	Promise!void delegate(const(string)[] paths) admitProjects;
+	void delegate(Exception e) failFast;
 	RuntimeState runtimeState;
 	TaskList taskList;
 	TaskSettings taskSettings;
@@ -86,25 +88,28 @@ final class TaskCreation
 				return;
 			}
 		}
-		if (auto refusal = taskCreationRefusal(config, json.workspace, projectPath))
-		{
-			rejectBrowserTaskCreation(ws, json.correlation_id, refusal);
-			return;
-		}
+		host.admitProjects([projectPath]).then({
+			if (auto refusal = taskCreationRefusal(config, json.workspace, projectPath))
+			{
+				rejectBrowserTaskCreation(ws, json.correlation_id, refusal);
+				return;
+			}
 
-		// Top-level user task creation must always come through a concrete entry point.
-		// Internal tasks (subtasks, continuations, imports) are created through other paths.
-		if (json.entry_point.length == 0)
-		{
-			auto reason = "Top-level task creation requires an entry point";
-			rejectBrowserTaskCreation(ws, json.correlation_id, reason);
-			return;
-		}
-		auto ep = validateBrowserEntryPoint(ws, projectPath, json.entry_point, json.correlation_id);
-		if (ep is null)
-			return;
+			// Top-level user task creation must always come through a concrete entry point.
+			// Internal tasks (subtasks, continuations, imports) are created through other paths.
+			if (json.entry_point.length == 0)
+			{
+				auto reason = "Top-level task creation requires an entry point";
+				rejectBrowserTaskCreation(ws, json.correlation_id, reason);
+				return;
+			}
+			auto ep = validateBrowserEntryPoint(ws, projectPath, json.entry_point, json.correlation_id);
+			if (ep is null)
+				return;
 
-		createBrowserTask(ws, json, projectPath, ep);
+			createBrowserTask(ws, json, projectPath, ep);
+		}, (Exception e) => rejectBrowserTaskCreation(ws, json.correlation_id, e.msg))
+			.except(host.failFast).ignoreResult();
 	}
 
 	private const(UserEntryPointDef)* validateBrowserEntryPoint(Client ws,
@@ -406,6 +411,7 @@ unittest // Reuse an existing singleton and refuse creation outside configured w
 
 unittest // Browser creation refusals report the error without creating a task.
 {
+	import cydo.foundation.testing : drainNextTicks;
 	import cydo.foundation.client : TestClient;
 	import cydo.runtime.config : WorkspaceConfig;
 	import cydo.server.runtime_state : RuntimeStateHost;
@@ -415,6 +421,8 @@ unittest // Browser creation refusals report the error without creating a task.
 	auto socket = new TestClient;
 	scope (exit) socket.disconnect();
 	auto creation = new TaskCreation(TaskCreationHost(
+		admitProjects: paths => resolve(),
+		failFast: e => assert(false, e.msg),
 		runtimeState: state,
 		createTask: delegate int(string workspace, string project, string agent, string entryPoint, string draft, string draftSite) {
 			assert(false, "Unexpected browser task creation");
@@ -428,6 +436,7 @@ unittest // Browser creation refusals report the error without creating a task.
 	));
 
 	creation.createTask(socket, WsMessage(type: "create_task", workspace: "main"));
+	drainNextTicks();
 	assert(socket.sent.length == 1);
 	auto error = jsonParse!ErrorMessage(socket.sent[0]);
 	assert(error.type == "error");
@@ -435,6 +444,7 @@ unittest // Browser creation refusals report the error without creating a task.
 
 	creation.createTask(socket, WsMessage(type: "create_task", workspace: "main",
 		entry_point: "x", correlation_id: "unknown"));
+	drainNextTicks();
 	assert(socket.sent.length == 2);
 	auto result = jsonParse!TaskWriteResultMessage(socket.sent[1]);
 	assert(result.type == "task_write_result" && result.tid == -1);
@@ -506,3 +516,108 @@ unittest
 	creation.singletonForTask(1, "service").ignoreResult();
 	assert(attempts.length == 2);
 }
+
+version (unittest) private void testBrowserProjectAdmission(bool failAdmission)
+{
+	import cydo.agent.contract : Agent;
+	import cydo.foundation.client : TestClient;
+	import cydo.foundation.testing : drainNextTicks, TestDir;
+	import cydo.protocol : TaskCapabilities;
+	import cydo.runtime.config : AgentConfig, WorkspaceConfig;
+	import cydo.server.runtime_state : RuntimeStateHost;
+	import cydo.domain.storage.persistence : Durability;
+	import cydo.server.task_list : TaskLaunchAvailability, TaskListHost;
+	import cydo.server.task_settings : TaskSettingsHost;
+	import cydo.workflow.discovery.service : NativeSessionOwners;
+	import cydo.workflow.workspace.project_repos : ProjectRepoRegistry;
+
+	auto scratch = TestDir("browser-project-admission");
+	auto root = canonicalProjectPath(scratch.path);
+	auto project = canonicalProjectPath(scratch.sub("project"));
+	auto resolution = ProjectRepoResolution(root, true);
+	auto probe = new Promise!(ProjectRepoResolution[string]);
+	string[][] admitted;
+	auto registry = new ProjectRepoRegistry((immutable(string)[] paths) {
+		admitted ~= paths.dup;
+		return probe;
+	});
+	auto state = new RuntimeState(null, RuntimeStateHost.init);
+	state.testConfig.workspaces = [WorkspaceConfig(name: "main", root: root)];
+	state.testConfig.agents = ["claude": AgentConfig.init];
+	state.testConfig.default_agent = "claude";
+
+	auto persistence = Persistence(":memory:", Durability.fast);
+	TaskTable tasks;
+	auto list = new TaskList(TaskListHost(
+		getTask: tid => tid in tasks,
+		capabilities: (ref TaskData, Agent*, Agent*) => TaskCapabilities.init,
+		launchAvailability: (ref const TaskData, scope const(NativeSessionOwners)*) =>
+			TaskLaunchAvailability.init,
+	));
+	auto socket = new TestClient;
+	scope (exit) socket.disconnect();
+	auto creation = new TaskCreation(TaskCreationHost(
+		admitProjects: &registry.admit,
+		failFast: e => assert(false, e.msg),
+		runtimeState: state,
+		taskSettings: new TaskSettings(TaskSettingsHost(runtimeState: state)),
+		taskList: list,
+		persistence: () => &persistence,
+		getTask: tid => tid in tasks,
+		createTask: (string workspace, string path, string agent, string entryPoint,
+			string draft, string draftSite) {
+			assert(path == project && registry.lookup(path) == resolution);
+			auto tid = persistence.createTask(workspace, path, agent, entryPoint, draft);
+			tasks[tid] = TaskData(tid, workspace, path);
+			tasks[tid].agentName = agent;
+			return tid;
+		},
+		entryPointsForProject: (string) => [UserEntryPointDef("start", "blank")],
+		taskTypesForProject: (string) => [TaskTypeDef(name: "blank")],
+		taskTypeLoadRefusal: (string) => string.init,
+		sendTo: (Client ws, Data payload) {
+			assert(ws is socket);
+			socket.sendForTest(payload);
+		},
+		unicastFocusHint: (Client, int, int) {},
+	));
+
+	creation.createTask(socket, WsMessage(type: "create_task", workspace: "main",
+		project_path: project, entry_point: "start", correlation_id: "admission"));
+	drainNextTicks();
+	assert(admitted == [[project]]);
+	assert(persistence.loadTasks().length == 0 && socket.sent.length == 0);
+
+	if (failAdmission)
+		probe.reject(new Exception("repository probe failed"));
+	else
+		probe.fulfill([project: resolution]);
+
+	// The task-list service collects updates during mutations. The reply is
+	// still delivered to the requesting client.
+	auto updates = list.collectTaskUpdates({ drainNextTicks(); });
+	assert(socket.sent.length == 1);
+	auto rows = persistence.loadTasks();
+	if (failAdmission)
+	{
+		assert(rows.length == 0 && updates.length == 0);
+		auto result = jsonParse!TaskWriteResultMessage(socket.sent[0]);
+		assert(result.type == "task_write_result" && result.tid == -1);
+		assert(result.correlation_id == "admission" && result.error == "repository probe failed");
+	}
+	else
+	{
+		assert(rows.length == 1 && rows[0].projectPath == project);
+		assert(rows[0].tid in updates);
+		assert(registry.lookup(project) == resolution);
+		auto result = jsonParse!TaskCreatedMessage(socket.sent[0]);
+		assert(result.type == "task_created" && result.tid == rows[0].tid);
+		assert(result.correlation_id == "admission" && result.project_path == project);
+	}
+}
+
+@("Browser task creation waits for project admission")
+unittest { testBrowserProjectAdmission(false); }
+
+@("Browser task creation returns a correlated admission error")
+unittest { testBrowserProjectAdmission(true); }

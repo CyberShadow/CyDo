@@ -388,7 +388,9 @@ private final class FirstSendWorktreeFixture
 		};
 		auto create = WsMessage(type: "create_task", workspace: "local", project_path: project,
 			entry_point: "isolated", agent_name: "claude", correlation_id: "worktree-draft");
+		app.projectRepos.admitBeforeLoop([canonicalProjectPath(project)]);
 		app.handleWsMessage(fixture.socket.client, toJson(create));
+		drainNextTicks();
 		assert(fixture.socket.sent.length > 0);
 		auto created = jsonParse!TaskCreatedMessage(fixture.socket.sent[0]);
 		assert(created.type == "task_created" && created.correlation_id == create.correlation_id);
@@ -1167,11 +1169,14 @@ unittest
 		return message;
 	}
 
+	fixture.app.projectRepos.admitBeforeLoop([projectPath]);
+
 	void assertCreateValidationRejected(WsMessage message, string reason, string field = null)
 	{
 		auto previousTid = latestTid();
 		fixture.socket.sent = null;
 		fixture.app.taskCreation.createTask(fixture.socket.client, message);
+		drainNextTicks();
 		assert(fixture.socket.sent.length == 1);
 		if (message.correlation_id.length == 0)
 		{
@@ -1231,6 +1236,7 @@ unittest
 	mkdirRecurse(buildPath(outsideProject.path, ".cydo"));
 	write(buildPath(outsideProject.path, ".cydo", "task-types.yaml"), "task_types: [");
 	invalid.project_path = outsideProject.path;
+	fixture.app.projectRepos.admitBeforeLoop([canonicalProjectPath(outsideProject.path)]);
 
 	assertCreateValidationRejected(invalid, outsideWorkspaceReason);
 
@@ -1451,6 +1457,7 @@ unittest
 		auto beforeCreate = latestTid();
 		fixture.socket.sent = null;
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(draft));
+		drainNextTicks();
 		assert(latestTid() == beforeCreate && fixture.socket.sent.length == 1);
 		auto createRejection = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
 		assert(createRejection.type == "task_write_result" && createRejection.tid == -1
@@ -1460,6 +1467,7 @@ unittest
 
 		*gate = SetInfo!bool(true);
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(draft));
+		drainNextTicks();
 		auto tid = latestTid();
 		assert(tid > beforeCreate && jsonParse!TaskOverrides(rowFor(tid).overrides) == replacement);
 
@@ -1524,6 +1532,7 @@ unittest
 	auto beforeInvalid = latestTid();
 	fixture.socket.sent = null;
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(invalidTemplate));
+	drainNextTicks();
 	assert(latestTid() == beforeInvalid && fixture.socket.sent.length == 1);
 	auto rejection = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
 	assert(rejection.type == "task_write_result" && rejection.tid == -1
@@ -1540,6 +1549,7 @@ unittest
 	auto presetSendIndex = fixture.session.sendCalls;
 	auto titleReadsBeforePreset = fixture.titlePromptReads;
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(preset));
+	drainNextTicks();
 	auto presetTid = latestTid();
 	assert(presetTid > beforeInvalid);
 	assert(rowFor(presetTid).title == "Preset title"
@@ -1563,6 +1573,7 @@ unittest
 
 		create.draft = JSONFragment(toJson("seeded by the browser"));
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(create));
+		drainNextTicks();
 		auto tid = latestTid();
 		assert(rowFor(tid).draft == "seeded by the browser" && rowFor(tid).draftRev == 1);
 		assert(fixture.app.tasks[tid].draft == "seeded by the browser" && fixture.app.tasks[tid].draftRev == 1);
@@ -1632,6 +1643,7 @@ unittest
 	auto draft = createMessage("", "override-draft-nonce");
 
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(draft));
+	drainNextTicks();
 	auto draftTid = latestTid();
 	auto taskTypes = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath);
 	auto memoryType = copyTaskTypeDefinition(*taskTypes.byName("direct_test"));
@@ -1945,6 +1957,7 @@ unittest
 	// Keep replacements for unchanged defaults and drop the first-message replacement when its default changes.
 	draft.correlation_id = "entry-point-draft-nonce";
 	fixture.app.handleWsMessage(fixture.socket.client, toJson(draft));
+	drainNextTicks();
 	auto switchTid = latestTid();
 	auto switchOverrides = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: switchTid);
 	switchOverrides.overrides.model_class = "small";
@@ -1970,6 +1983,7 @@ unittest
 	{
 		draft.correlation_id = "amendment-destination-nonce";
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(draft));
+		drainNextTicks();
 		auto amendmentTid = latestTid();
 		auto amendment = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: amendmentTid);
 		amendment.overrides.prompt_template =
@@ -2066,6 +2080,7 @@ unittest
 	{
 		draft.correlation_id = "same-type-entry-point-removal";
 		fixture.app.handleWsMessage(fixture.socket.client, toJson(draft));
+		drainNextTicks();
 		auto tid = latestTid();
 		assert(rowFor(tid).entryPoint == "isolated" && rowFor(tid).taskType == "direct_test");
 		auto amendment = WsMessage(type: "set_task_overrides", correlation_id: "settings-test", tid: tid);
@@ -2514,9 +2529,10 @@ unittest
 		auto previousTid = latestTid();
 		auto sends = fixture.session.sendCalls;
 		fixture.socket.sent = null;
-		auto synchronous = collectException(fixture.app.taskCreation.createTask(fixture.socket.client,
-			createMessage("cannot insert text task", "00000000-0000-4000-8000-00000000005c")));
-		assert(synchronous !is null && synchronous.msg.canFind(insertFailure));
+		fixture.app.taskCreation.createTask(fixture.socket.client,
+			createMessage("cannot insert text task", "00000000-0000-4000-8000-00000000005c"));
+		auto failure = collectException(drainNextTicks());
+		assert(failure !is null && failure.msg.canFind(insertFailure));
 		assert(fixture.socket.sent.length == 0 && latestTid() == previousTid
 			&& fixture.app.tasks.length == taskCount && fixture.session.sendCalls == sends);
 	}

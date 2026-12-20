@@ -94,6 +94,7 @@ struct UserTaskSpec
 
 struct WorkflowToolsHost
 {
+	Promise!void delegate(const(string)[] paths) admitProjects;
 	ProjectRepoResolution delegate(string projectPath) projectRepo;
 	TaskSessionRunner delegate() taskSessionRunner;
 	ConditionWaits delegate() conditionWaits;
@@ -1682,49 +1683,53 @@ public:
 		catch (Exception)
 			return resolve(McpResult("Project path must be an existing directory: " ~ project, true));
 
-		return host_.afterWorkspacesSettled(() {
-			if (cancellation.cancelled)
-				return resolve(McpResult(cancelled, true));
-			auto currentCaller = host_.getTask(callerTid);
-			if (currentCaller is null)
-				return resolve(McpResult("Task not found", true));
-			auto workspace = currentCaller.workspace;
-			auto names = host_.workspacesWithProject(projectPath);
-			if (names.length == 0)
-			{
-				if (auto refusal = host_.unresolvedProjectRefusal(projectPath))
-					return resolve(McpResult(refusal, true));
-				return resolve(McpResult(projectPath ~ " is not a known CyDo project. "
-					~ "Pass a project's main checkout path, or omit `project` for your current project", true));
-			}
-			if (names.canFind(workspace))
-			{
-				if (auto refusal = host_.taskCreationRefusal(workspace, projectPath))
-					return resolve(McpResult(refusal, true));
-			}
-			else
-			{
-				string firstRefusal;
-				string[] eligible;
-				foreach (candidate; names)
+		if (cancellation.cancelled)
+			return resolve(McpResult(cancelled, true));
+		return host_.admitProjects([projectPath]).then(() {
+			return host_.afterWorkspacesSettled(() {
+				if (cancellation.cancelled)
+					return resolve(McpResult(cancelled, true));
+				auto currentCaller = host_.getTask(callerTid);
+				if (currentCaller is null)
+					return resolve(McpResult("Task not found", true));
+				auto workspace = currentCaller.workspace;
+				auto names = host_.workspacesWithProject(projectPath);
+				if (names.length == 0)
 				{
-					if (auto refusal = host_.taskCreationRefusal(candidate, projectPath))
-					{
-						if (firstRefusal is null)
-							firstRefusal = refusal;
-					}
-					else
-						eligible ~= candidate;
+					if (auto refusal = host_.unresolvedProjectRefusal(projectPath))
+						return resolve(McpResult(refusal, true));
+					return resolve(McpResult(projectPath ~ " is not a known CyDo project. "
+						~ "Pass a project's main checkout path, or omit `project` for your current project", true));
 				}
-				if (eligible.length == 0)
-					return resolve(McpResult(firstRefusal, true));
-				if (eligible.length > 1)
-					return resolve(McpResult(projectPath ~ " belongs to several workspaces ("
-						~ eligible.join(", ") ~ "), none of them yours", true));
-				workspace = eligible[0];
-			}
-			return create(currentCaller, projectPath, workspace);
-		});
+				if (names.canFind(workspace))
+				{
+					if (auto refusal = host_.taskCreationRefusal(workspace, projectPath))
+						return resolve(McpResult(refusal, true));
+				}
+				else
+				{
+					string firstRefusal;
+					string[] eligible;
+					foreach (candidate; names)
+					{
+						if (auto refusal = host_.taskCreationRefusal(candidate, projectPath))
+						{
+							if (firstRefusal is null)
+								firstRefusal = refusal;
+						}
+						else
+							eligible ~= candidate;
+					}
+					if (eligible.length == 0)
+						return resolve(McpResult(firstRefusal, true));
+					if (eligible.length > 1)
+						return resolve(McpResult(projectPath ~ " belongs to several workspaces ("
+							~ eligible.join(", ") ~ "), none of them yours", true));
+					workspace = eligible[0];
+				}
+				return create(currentCaller, projectPath, workspace);
+			});
+		}, (Exception e) => resolve(McpResult(e.msg, true)));
 	}
 
 	/// Decide a tool call the agent of `tid` asks about after the policy's
@@ -4784,6 +4789,8 @@ version (unittest)
 
 version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToolsHost host)
 {
+	if (host.admitProjects is null)
+		host.admitProjects = paths => resolve();
 	if (host.projectRepo is null)
 		host.projectRepo = path => path.length ? probeProjectRepo(path) : ProjectRepoResolution("", false);
 	if (host.liveToolCalls is null)
@@ -19373,4 +19380,104 @@ unittest
 			assert(backgrounded.note == prefix);
 		v.assertSettled();
 	}
+}
+
+version (unittest) private enum CreateProjectAdmissionCase { fulfilled, callerDeleted, cancelled }
+
+version (unittest) private void testCreateProjectAdmission(CreateProjectAdmissionCase scenario)
+{
+	import std.path : buildPath;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("create-project-admission");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.offerUserEntryPoint();
+	auto backend = f.makeBackend();
+	auto project = canonicalProjectPath(scratch.path);
+	f.projectWorkspaces[project] = ["remote"];
+	f.entryPointsByProject[project] = [UserEntryPointDef("review", "child", "Review")];
+
+	auto admission = new Promise!void;
+	auto workspacesSettled = resolve();
+	backend.host_.afterWorkspacesSettled = lookup => workspacesSettled.then(lookup);
+	string[][] admitted;
+	backend.host_.admitProjects = (const(string)[] paths) {
+		admitted ~= paths.dup;
+		return admission;
+	};
+	auto cancellation = new ToolCallCancellation;
+	McpResult[] results;
+	auto tid = f.nextTid;
+	backend.handleCreateUserTask("1", "Review this", "", "", buildPath(scratch.path, "."),
+		false, cancellation).then((McpResult result) { results ~= result; }).ignoreResult();
+	drainNextTicks();
+	assert(admitted == [[project]]);
+	assert(results.length == 0 && f.createdUserTasks.length == 0);
+
+	final switch (scenario)
+	{
+		case CreateProjectAdmissionCase.fulfilled:
+			workspacesSettled = new Promise!void;
+			f.projectWorkspaces.remove(project);
+			break;
+		case CreateProjectAdmissionCase.callerDeleted: f.tasks.remove(1); break;
+		case CreateProjectAdmissionCase.cancelled: cancellation.cancel(); break;
+	}
+	admission.fulfill();
+	drainNextTicks();
+	if (scenario == CreateProjectAdmissionCase.fulfilled)
+	{
+		assert(results.length == 0 && f.createdUserTasks.length == 0);
+		f.projectWorkspaces[project] = ["remote"];
+		workspacesSettled.fulfill();
+		drainNextTicks();
+	}
+	assert(results.length == 1);
+	final switch (scenario)
+	{
+		case CreateProjectAdmissionCase.fulfilled:
+			assert(f.createdUserTasks.length == 1 && f.createdUserTasks[0].projectPath == project);
+			assertCreatedTaskResult(results[0], tid, "remote", project, "draft");
+			break;
+		case CreateProjectAdmissionCase.callerDeleted:
+			assert(f.createdUserTasks.length == 0);
+			assert(results[0].isError && results[0].text == "Task not found");
+			break;
+		case CreateProjectAdmissionCase.cancelled:
+			assert(f.createdUserTasks.length == 0);
+			assert(results[0].isError && results[0].text == "Cancelled by the agent");
+			break;
+	}
+}
+
+@("Explicit-project CreateTask waits for discovery restarted during admission")
+unittest { testCreateProjectAdmission(CreateProjectAdmissionCase.fulfilled); }
+
+@("Explicit-project CreateTask rechecks caller existence after admission")
+unittest { testCreateProjectAdmission(CreateProjectAdmissionCase.callerDeleted); }
+
+@("Explicit-project CreateTask rechecks cancellation after admission")
+unittest { testCreateProjectAdmission(CreateProjectAdmissionCase.cancelled); }
+
+@("Explicit-project CreateTask returns probe failures through MCP dispatch")
+unittest
+{
+	auto scratch = TestDir("create-project-admission-error");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.offerUserEntryPoint();
+	auto backend = f.makeBackend();
+	backend.host_.liveToolCalls.openTask(1);
+	auto project = canonicalProjectPath(scratch.path);
+	f.projectWorkspaces[project] = ["remote"];
+
+	enum message = "Git could not be spawned";
+	backend.host_.admitProjects = (const(string)[] paths) {
+		assert(paths == [project]);
+		return reject!void(new Exception(message));
+	};
+	auto args = JSONFragment(`{"prompt":"Review this","project":` ~ toJson(project) ~ "}");
+	auto result = awaitCreateTaskResult(backend.dispatchTool("CreateTask", "1",
+		"create-with-failed-admission", args, new ToolCallCancellation));
+	assert(result.isError && result.text == message, result.text);
+	assert(f.createdUserTasks.length == 0 && f.tasks.length == 2);
 }

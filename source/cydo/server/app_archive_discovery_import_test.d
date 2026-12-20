@@ -1610,6 +1610,7 @@ unittest
 	app.importableScanRecords_[tid].producingContexts ~=
 		ConfiguredNativeHistoryContext("test", "retained", "", false);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
+		admitProjects: (const(string)[] paths) { app.projectRepos.admitBeforeLoop(paths); return resolve(); },
 		snapshotTasks: &app.snapshotDiscoveryTasks,
 		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
 		broadcastScanStatus: (bool) {},

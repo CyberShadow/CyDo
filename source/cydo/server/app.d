@@ -334,8 +334,7 @@ class App
 				commitTaskSelection(task, type, entry, agent, overrides),
 		));
 		taskPrompts = new TaskPrompts(TaskPromptsHost(
-			projectRepo: path => projectRepos.lookup(path),
-			reply: &clientHub.reply,
+			projectRepo: path => projectRepos.lookup(path), reply: &clientHub.reply,
 			runtimeState: runtimeState,
 			taskSettings: taskSettings,
 			getTask: tid => tid in tasks,
@@ -350,6 +349,7 @@ class App
 				systemMessageNormalizer.buildKnownSystemMessageMeta(kind, subject, vars, bodyVar),
 		));
 		taskCreation = new TaskCreation(TaskCreationHost(
+			admitProjects: &projectRepos.admit, failFast: &failFast,
 			runtimeState: runtimeState,
 			taskList: taskList,
 			taskSettings: taskSettings,
@@ -603,7 +603,7 @@ class App
 		), treeTurns);
 
 		discoveryService = new DiscoveryService(DiscoveryServiceHost(
-			runtimeBase: runtimeBase,
+			admitProjects: &projectRepos.admit, runtimeBase: runtimeBase,
 			snapshotTasks: &snapshotDiscoveryTasks,
 			snapshotNativeSessionOwners: &snapshotNativeSessionOwners,
 			snapshotNativeHistoryContexts: &snapshotNativeHistoryContexts,
@@ -658,7 +658,7 @@ class App
 			));
 		auto clientPrompts = new ClientPrompts(clientHub);
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
-			projectRepo: path => projectRepos.lookup(path),
+			admitProjects: &projectRepos.admit, projectRepo: path => projectRepos.lookup(path),
 			conditionWaits: () => conditionWaits,
 			taskSessionRunner: () => taskSessionRunner,
 			liveToolCalls: liveToolCalls,
@@ -1121,8 +1121,8 @@ class App
 		jsonlTracker.onUndoHistoryAppended = &historyOperationsPublisher.scheduleUndoHistoryAppended;
 		// Watch config file for hot-reload
 		configWatcher.start(config.ui.custom_css.path);
-
 		taskLifecycle.onSleepEnded = &conditionWaits.onSleepEnded;
+		projectRepos.admitBeforeLoop(persistence.loadTaskProjectPaths());
 		restorePersistedTasks({
 			loadPersistedTasks();
 			conditionWaits.restore();
