@@ -1874,6 +1874,13 @@ function hasToolResult(messages) {
   return false;
 }
 
+function pendingUserTextBlocks(messages) {
+  return messages
+    .slice(messages.findLastIndex((message) => message.role === "assistant") + 1)
+    .filter((message) => message.role === "user")
+    .flatMap((message) => messageTextBlocks(message.content));
+}
+
 // Find the original (first) user text in the conversation — used to detect
 // multi-step sequences when the last user message is a tool_result.
 function findOriginalUserText(messages) {
@@ -2158,10 +2165,7 @@ function handleMessages(req, res) {
     });
 
     if (parsed.tools?.length) {
-      const currentTurn = messages
-        .slice(messages.findLastIndex((message) => message.role === "assistant") + 1)
-        .filter((message) => message.role === "user")
-        .flatMap((message) => messageTextBlocks(message.content));
+      const currentTurn = pendingUserTextBlocks(messages);
       const trigger = currentTurn
         .map((text) => /^Reply text-only with tool_use stop \((short|long)\)$/.exec(text.trim()))
         .find(Boolean);
@@ -2413,14 +2417,9 @@ function handleMessages(req, res) {
     }
 
     if (isOpencodeRequest(res)) {
-      const lastUser = messages.findLast((m) => m.role === "user");
-      const rawBlocks =
-        typeof lastUser?.content === "string"
-          ? [{ type: "text", text: lastUser.content }]
-          : Array.isArray(lastUser?.content)
-            ? lastUser.content
-            : [];
-      const lastText = messageTextBlocks(lastUser?.content).at(-1)?.trim();
+      const lastText = pendingUserTextBlocks(messages)
+        .map((text) => text.trim())
+        .findLast((text) => !text.startsWith("[SYSTEM: Background work still running]"));
       if (/^<background-result kind="subagent"(?:\s|>)/.test(lastText ?? "")) {
         streamTextResponse(res, "parent wake reply", model);
         return;
@@ -2441,21 +2440,16 @@ function handleMessages(req, res) {
         }, model);
         return;
       }
-      const bgDoneNotice =
-        rawBlocks.length === 1 &&
-        rawBlocks[0]?.type === "text" &&
-        typeof rawBlocks[0].text === "string" &&
-        (() => {
-          const trimmed = rawBlocks[0].text.trim();
-          const open = /^<background-result(?=\s|>)([^>]*)>/.exec(trimmed);
-          if (!open || !trimmed.endsWith("</background-result>")) return false;
-          if (!/(?:^|\s)kind="shell"(?=\s|$)/.test(open[1])) return false;
-          const inner = trimmed.slice(open[0].length, -"</background-result>".length);
-          if (inner.includes("<background-result") || inner.includes("</background-result>")) {
-            return false;
-          }
-          return inner.split("\n").some((line) => line.trim() === "bg-done");
-        })();
+      const bgDoneNotice = lastText !== undefined && (() => {
+        const open = /^<background-result(?=\s|>)([^>]*)>/.exec(lastText);
+        if (!open || !lastText.endsWith("</background-result>")) return false;
+        if (!/(?:^|\s)kind="shell"(?=\s|$)/.test(open[1])) return false;
+        const inner = lastText.slice(open[0].length, -"</background-result>".length);
+        if (inner.includes("<background-result") || inner.includes("</background-result>")) {
+          return false;
+        }
+        return inner.split("\n").some((line) => line.trim() === "bg-done");
+      })();
       if (bgDoneNotice) {
         const finish = () =>
           streamTextResponse(res, "Background command finished: bg-done", model);
