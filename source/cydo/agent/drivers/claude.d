@@ -120,6 +120,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		caps.edit_message = true;
 		caps.edit_raw_event = true;
 		caps.unsend = true;
+		caps.send_now = state.ownerAlive;
 		caps.file_revert = true;
 		caps.mcp_status = caps.mcp_reconnect = caps.mcp_toggle = state.ownerAlive;
 		return caps;

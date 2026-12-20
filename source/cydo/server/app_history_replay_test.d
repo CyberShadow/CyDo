@@ -1400,6 +1400,137 @@ unittest
 	assert(td.history.length == 0 && fixture.socket.sent.length == frames);
 }
 
+@("Send now acknowledges Claude outcomes without consuming the submission or appending history")
+unittest
+{
+	import cydo.agent.drivers.claude : SendNowOutcome, killAndAwaitExit;
+	import cydo.protocol : SendNowRequest;
+
+	static class SendNowSession : ClaudeCodeSession
+	{
+		Promise!SendNowOutcome pending;
+		string[] requestedUuids;
+		this() { super("true"); }
+
+		override Promise!SendNowOutcome sendQueuedNow(string uuid)
+		{
+			requestedUuids ~= uuid;
+			pending = new Promise!SendNowOutcome;
+			return pending;
+		}
+	}
+
+	auto scratch = TestDir("send-now");
+	auto session = new SendNowSession;
+	scope (exit) killAndAwaitExit(session);
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "claude";
+	auto runner = new GatedSubmissionRunner(app, session);
+	runner.binding.agent = app.runtimeState.registeredAgent("claude");
+	app.taskSessionRunner = runner;
+
+	enum uuid = "00000000-0000-4000-8000-000000000091";
+	enum itemId = "00000000-0000-4000-8000-000000000092";
+	enum unknownItemId = "00000000-0000-4000-8000-000000000093";
+	enum deliveredNotice = "The message is already being delivered.";
+	const generation = task.history.generation;
+	task.reserveNativeSubmission(uuid, true, generation, itemId);
+	task.publishNativeSubmissionReceipt(uuid, generation);
+	const historyLength = task.history.length;
+	void submit(string id)
+	{
+		app.handleWsMessage(fixture.socket.client, toJson(SendNowRequest(tid: tid,
+			item_id: id, correlation_id: "send-now-request")));
+	}
+	void assertReply(size_t before, string error = null, string notice = null)
+	{
+		drainNextTicks();
+		assert(fixture.socket.sent.length == before + 1);
+		auto payload = fixture.socket.sent[before];
+		auto reply = jsonParse!TaskWriteResultMessage(payload);
+		assert(reply.type == "task_write_result" && reply.tid == tid
+			&& reply.correlation_id == "send-now-request", payload);
+		assert(reply.error == error && reply.notice == notice && !reply.error_field.length, payload);
+		assert(task.history.length == historyLength && task.history.generation == generation);
+	}
+
+	assert(app.currentTaskCapabilities(*task).send_now);
+	foreach (outcome; [SendNowOutcome.delivering, SendNowOutcome.stopped, SendNowOutcome.nothing_waiting])
+	{
+		auto before = fixture.socket.sent.length;
+		auto calls = session.requestedUuids.length;
+		submit(itemId);
+		assert(fixture.socket.sent.length == before);
+		assert(session.requestedUuids[calls .. $] == [uuid]);
+		session.pending.fulfill(outcome);
+		assertReply(before, null, outcome == SendNowOutcome.nothing_waiting ? deliveredNotice : null);
+		assert(task.unconsumedBrowserNativeSubmission(itemId) == uuid);
+	}
+
+	auto before = fixture.socket.sent.length;
+	auto calls = session.requestedUuids.length;
+	submit(itemId);
+	assert(fixture.socket.sent.length == before);
+	assert(session.requestedUuids[calls .. $] == [uuid]);
+	session.pending.reject(new Exception("control request refused"));
+	assertReply(before, "Send now failed: control request refused");
+	assert(task.unconsumedBrowserNativeSubmission(itemId) == uuid);
+
+	calls = session.requestedUuids.length;
+	before = fixture.socket.sent.length;
+	submit(unknownItemId);
+	assertReply(before, null, deliveredNotice);
+	assert(session.requestedUuids.length == calls);
+	assert(task.unconsumedBrowserNativeSubmission(itemId) == uuid);
+
+	task.paused = true;
+	const paused = app.currentTaskCapabilities(*task);
+	assert(paused.actions_paused && !paused.send_now);
+	before = fixture.socket.sent.length;
+	submit(itemId);
+	assertReply(before, "Task is paused");
+	assert(session.requestedUuids.length == calls);
+	assert(task.unconsumedBrowserNativeSubmission(itemId) == uuid);
+	task.paused = false;
+
+	task.observeNativeStdout(uuid, generation);
+	before = fixture.socket.sent.length;
+	submit(itemId);
+	assertReply(before, null, deliveredNotice);
+	assert(session.requestedUuids.length == calls);
+	assert(!task.unconsumedBrowserNativeSubmission(itemId).length);
+}
+
+@("Send now is refused for a live Codex task")
+unittest
+{
+	import cydo.protocol : SendNowRequest;
+
+	auto scratch = TestDir("send-now-codex");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.agentName = "test";
+	assert(app.taskAlive(tid) && !app.currentTaskCapabilities(*task).send_now);
+
+	auto before = fixture.socket.sent.length;
+	app.handleWsMessage(fixture.socket.client, toJson(SendNowRequest(tid: tid,
+		item_id: "00000000-0000-4000-8000-000000000092", correlation_id: "send-now-request")));
+	drainNextTicks();
+	assert(fixture.socket.sent.length == before + 1);
+	auto payload = fixture.socket.sent[before];
+	auto reply = jsonParse!TaskWriteResultMessage(payload);
+	assert(reply.type == "task_write_result" && reply.tid == tid
+		&& reply.correlation_id == "send-now-request", payload);
+	assert(reply.error == "This task does not support send_now" && !reply.notice.length, payload);
+}
+
 @("The disk scan uses fork accounting for a root hosting its child's worktree")
 unittest
 {

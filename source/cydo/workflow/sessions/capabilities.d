@@ -129,7 +129,7 @@ unittest
 	assert(taskCapabilities(task, null) == TaskCapabilities(manage: true, configure: true));
 }
 
-@("MCP capabilities require a supported live whole session")
+@("Live whole-session capabilities for Send now and MCP")
 unittest
 {
 	import cydo.agent.drivers.agy : AgyAgent;
@@ -147,11 +147,12 @@ unittest
 		Kind[] children;
 		bool supportsMcpStatus;
 		bool supportsMcpActions;
+		bool supportsSendNow;
 	}
 	TaskData task;
 	task.status = TaskStatus.completed;
 	foreach (driver; [
-		Driver(new ClaudeCodeAgent, [Kind.claude_subagent, Kind.claude_pre_undo], true, true),
+		Driver(new ClaudeCodeAgent, [Kind.claude_subagent, Kind.claude_pre_undo], true, true, true),
 		Driver(new CodexAgent, [Kind.codex_thread], true),
 		Driver(new CopilotAgent, [Kind.copilot_subagent], true, true),
 		Driver(new OpencodeAgent, [Kind.opencode_session], true),
@@ -164,6 +165,7 @@ unittest
 				task.resource = typeof(task.resource)(kind, task.resource.id);
 				const caps = taskCapabilities(task, driver.agent, alive);
 				const liveWhole = kind == Kind.whole_session && alive;
+				assert(caps.send_now == (driver.supportsSendNow && liveWhole));
 				assert(caps.mcp_status == (driver.supportsMcpStatus && liveWhole));
 				const actions = driver.supportsMcpActions && liveWhole;
 				assert(caps.mcp_reconnect == actions && caps.mcp_toggle == actions);

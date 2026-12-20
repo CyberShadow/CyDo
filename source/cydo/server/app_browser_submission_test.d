@@ -823,6 +823,7 @@ unittest
 		auto caps = app.currentTaskCapabilities(*td);
 		assert(caps.send == (mode != 0) && !caps.fork);
 		assert(caps.respond == (mode != 0) && caps.unsend == (mode == 1));
+		assert(caps.send_now == (mode == 1));
 		enum nonce = "00000000-0000-4000-8000-000000000077";
 		app.handleWsMessage(fixture.socket.client, toJson(testSealDraft(app, tid, "bound agent send", nonce)));
 		drainNextTicks();
@@ -2477,15 +2478,15 @@ unittest
 	auto caps = app.currentTaskCapabilities(app.tasks[tid]);
 	assert(caps.actions_paused && !caps.send && !caps.stop && !caps.interrupt && !caps.resume
 		&& !caps.fork && !caps.undo && !caps.edit_message && !caps.edit_raw_event
-		&& !caps.unsend && !caps.background_tool_call && !caps.approve_retry);
+		&& !caps.unsend && !caps.send_now && !caps.background_tool_call && !caps.approve_retry);
 	enum reason = "Task is paused";
 	enum nonce = "00000000-0000-4000-8000-000000000022";
 
-	foreach (type; ["seal_draft", "resume", "interrupt", "close_stdin", "unsend_message",
+	foreach (type; ["seal_draft", "resume", "interrupt", "close_stdin", "unsend_message", "send_now",
 		"background_tool_call", "compact_task", "undo_task", "fork_task", "edit_message", "edit_raw_event",
 		"set_archived", "set_task_overrides", "approve_retry"])
 	{
-		auto request = WsMessage(type: type, tid: tid, correlation_id: nonce);
+		auto request = WsMessage(type: type, tid: tid, correlation_id: nonce, item_id: nonce);
 		if (type == "seal_draft")
 			request = testSealDraft(app, tid, "paused prompt", nonce);
 		auto before = fixture.socket.sent.length;
@@ -2497,7 +2498,7 @@ unittest
 			case "seal_draft":
 				assertTaskWriteResult(reply, request, "paused");
 				break;
-			case "resume", "set_task_overrides":
+			case "resume", "send_now", "set_task_overrides":
 				assertTaskWriteResult(reply, request, reason);
 				break;
 			default:

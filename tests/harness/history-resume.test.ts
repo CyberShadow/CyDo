@@ -1,4 +1,3 @@
-import { fieldsOfClass } from "../../web/src/taskStateFields";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
@@ -6,11 +5,12 @@ import { join } from "node:path";
 import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
-import type { HistoryCheckpoint, TaskState } from "../../web/src/types";
+import type { HistoryCheckpoint } from "../../web/src/types";
 import type { AgentType } from "../lib/agent";
 import { waitForSettledTurnHistory } from "../lib/settled-history";
 import { harnessTest } from "../lib/harness";
 import { enableClaudePromptSnapshots } from "../lib/history";
+import { projection } from "../lib/history-projection";
 import { activeStatusBand, assistantText } from "../lib/rendered-fixtures";
 import {
   confirmConversationUndo,
@@ -54,54 +54,6 @@ async function resume(client: HarnessClient, tid: number) {
   assert.ok(header);
   assert.ok(frames.some((frame) => frame.type === "task_history_end"));
   return { header, frames };
-}
-
-const projectionFields = fieldsOfClass("history", "snapshot");
-
-function projection(task: TaskState) {
-  const blockIds = [...task.blocks.keys()];
-  return {
-    ...Object.fromEntries(
-      projectionFields.map((field) => [field, task[field]]),
-    ),
-    messages: task.messages.map(({ id: _id, blockIds: ids, ...row }) => {
-      const sequences = Array.isArray(row.seq) ? row.seq : [row.seq];
-      const effectiveEvent = (raw: unknown, index: number) => {
-        const seq = sequences[index];
-        return seq === undefined
-          ? raw
-          : (task.replacementEvents.get(seq) ?? raw);
-      };
-      return {
-        ...row,
-        rawSource: Array.isArray(row.rawSource)
-          ? row.rawSource.map(effectiveEvent)
-          : effectiveEvent(row.rawSource, 0),
-        originalUserEvent: row.originalUserEvent
-          ? effectiveEvent(row.originalUserEvent, 0)
-          : undefined,
-        blockIds: ids?.map((id) => blockIds.indexOf(id)),
-      };
-    }),
-    blocks: [...task.blocks.values()].map(({ itemId: _id, ...block }) => block),
-    itemIdMap: new Map(
-      [...task.itemIdMap].map(([id, key]) => [id, blockIds.indexOf(key)]),
-    ),
-    itemEnrichments: new Map(
-      [...task.itemEnrichments].map(([key, event]) => [
-        blockIds.indexOf(key),
-        event,
-      ]),
-    ),
-    lastStderrRowId: task.messages.findIndex(
-      ({ id }) => id === task.lastStderrRowId,
-    ),
-    alive: task.alive,
-    isProcessing: task.isProcessing,
-    ending: task.ending,
-    canKill: task.canKill,
-    killScope: task.killScope,
-  };
 }
 
 function markup(client: HarnessClient, tid: number) {

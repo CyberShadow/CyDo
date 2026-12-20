@@ -10,6 +10,7 @@ export const testTaskCapabilities: TaskCapabilities = {
   edit_message: true,
   edit_raw_event: true,
   unsend: true,
+  send_now: true,
   draft: true,
   configure: true,
   respond: true,

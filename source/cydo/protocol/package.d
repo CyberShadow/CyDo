@@ -379,6 +379,8 @@ struct TaskCapabilities
 	bool edit_message;
 	bool edit_raw_event;
 	bool unsend;
+	@WireSemantics("Only live Claude whole-session tasks. The user may ask the agent to deliver its waiting queued messages now, in queue order; the running reply or tool may be interrupted or moved to the background. Refused with an error, without contacting the agent, when the running CLI did not advertise support.")
+	bool send_now;
 	bool draft;
 	bool configure;
 	bool respond;
@@ -390,7 +392,7 @@ struct TaskCapabilities
 	@WireSemantics("The user may move an eligible running tool call to the background, including a correlated CyDo call waiting for mailbox results.")
 	bool background_tool_call;
 	bool mcp_status, mcp_reconnect, mcp_toggle;
-	@WireSemantics("Effective pause state. Virtual resources inherit it from their owner. Pause disables send, interrupt, stop, resume, fork, undo, message and raw-event editing, unsend, background tool calls, retry approval, file reverts, MCP status, reconnect and toggle.")
+	@WireSemantics("Effective pause state. Virtual resources inherit it from their owner. Pause disables send, interrupt, stop, resume, fork, undo, message and raw-event editing, unsend, Send now, background tool calls, retry approval, file reverts, MCP status, reconnect and toggle.")
 	@JSONOptional bool actions_paused;
 }
 
@@ -1768,6 +1770,8 @@ enum WsRequestType : string
 	interrupt = "interrupt",
 	@WireSemantics("A successful withdrawal sends user_message/consumed with consumed_as cancelled and the submission correlation_id. A refusal sends a directed error with operation unsend_message and the same correlation_id. Task reload or deletion cancels a withdrawal tied to the previous history.")
 	unsend_message = "unsend_message",
+	@WireSemantics("Requires item_id (a native-queued submission's outbox item ID) and correlation_id. Replies with one task_write_result: success when the agent accepted it, success with notice when nothing was waiting, error otherwise. Success is an acknowledgment only; delivery and turn end arrive through the task's events.")
+	send_now = "send_now",
 	@WireSemantics("Uses tool_use_id to target a blocked correlated CyDo call or a native foreground tool call. A matching live CyDo call takes precedence. For a Copilot task call, the running sync subagent moves to the background and the owner can continue.")
 	background_tool_call = "background_tool_call",
 	@WireSemantics("For Codex, Compact leaves any task-mode reminder pending for steering into the next turn started by another submission.")
@@ -1854,7 +1858,7 @@ enum KillScope : string
 	subtree = "subtree",
 }
 
-@WireSemantics("For an effectively paused task, interrupt, close_stdin, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived, compact_task and check_condition_wait return error with message Task is paused. Seal, correlated Resume, Undo and override writes have their own refusal replies. Uncorrelated Resume returns error. End still settles a sleeping task or closes a session with an armed WaitUntil.")
+@WireSemantics("For an effectively paused task, interrupt, close_stdin, fork_task, edit_message, edit_raw_event, unsend_message, background_tool_call, approve_retry, set_archived, compact_task and check_condition_wait return error with message Task is paused. Seal, correlated Resume, Undo and override writes have their own refusal replies. Send now returns task_write_result with error Task is paused. Uncorrelated Resume returns error. End still settles a sleeping task or closes a session with an armed WaitUntil.")
 @WireSemantics(`A malformed request_history with a 32-bit integer tid receives a history error. A malformed undo_task with a nonempty string correlation_id receives an undo rejection. Other malformed requests fail.`)
 struct WsMessage
 {
@@ -2044,6 +2048,14 @@ unittest
 @JSONPartial struct RecallOutboxItemRequest
 {
 	@JSONRequired string type = "recall_outbox_item";
+	@JSONRequired int tid;
+	@JSONRequired string item_id;
+	@JSONRequired string correlation_id;
+}
+
+@JSONPartial struct SendNowRequest
+{
+	@JSONRequired string type = "send_now";
 	@JSONRequired int tid;
 	@JSONRequired string item_id;
 	@JSONRequired string correlation_id;

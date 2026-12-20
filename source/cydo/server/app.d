@@ -443,7 +443,7 @@ class App
 			transitionTaskFrom: &transitionTask,
 			pumpWorkflow: (tid) { workflowTools.pump(tid); },
 			taskCanStop: (ref TaskData task) => currentTaskCapabilities(task).stop,
-			finishTaskWrite: (ws, json, error) => clientHub.finishTaskWrite(ws, json, error, asynchronous: true),
+			finishTaskWrite: (ws, json, error, notice) => clientHub.finishTaskWrite(ws, json, error, notice: notice, asynchronous: true),
 			taskLaunchRefusal: &taskLaunchRefusal,
 		));
 		taskResources = new TaskResources(TaskResourcesHost(
@@ -1611,6 +1611,7 @@ class App
 			case WsRequestType.resume:            sessionSteering.resumeTask(ws, json); break;
 			case WsRequestType.interrupt:         handleInterruptMsg(ws, json); break;
 			case WsRequestType.unsend_message:    sessionSteering.unsendMessage(ws, json); break;
+			case WsRequestType.send_now:          sessionSteering.sendQueuedNow(ws, json); break;
 			case WsRequestType.background_tool_call: handleBackgroundToolCallMsg(ws, json); break;
 			case WsRequestType.compact_task:      sessionSteering.compactTask(ws, json); break;
 			case WsRequestType.close_stdin:       sessionSteering.closeStdin(json, ws); break;

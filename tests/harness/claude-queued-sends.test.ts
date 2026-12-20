@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { HarnessClient } from "../../web/src/headless/client";
+import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
+import type { TaskState } from "../../web/src/types";
+import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { harnessTest } from "../lib/harness";
 import { claudeHasEnqueued } from "../lib/history";
+import { projection } from "../lib/history-projection";
 import { assistantText } from "../lib/rendered-fixtures";
+import { waitForSettledTurnHistory } from "../lib/settled-history";
 
 type CapturedBlock = {
   type: string;
@@ -55,11 +59,12 @@ function queuedPrompts(request: CapturedRequest) {
 }
 
 async function queueThree(client: HarnessClient, tid: number) {
-  for (const prompt of prompts) client.sendMessage(tid, prompt);
+  const items = prompts.map((prompt) => client.sendMessage(tid, prompt));
   // Wait for Claude to read the sends before releasing the held turn.
   await client.waitFor("Claude enqueues all three sends", () =>
     claudeHasEnqueued(tid, ...prompts),
   );
+  return items;
 }
 
 // Claude drains its native message queue alongside a foreground tool result.
@@ -165,5 +170,168 @@ harnessTest(
     } finally {
       rmSync(release, { force: true });
     }
+  },
+);
+
+function taskEventsSince(client: HarnessClient, tid: number, offset: number) {
+  return client.frames
+    .slice(offset)
+    .flatMap((frame) =>
+      "event" in frame && frame.tid === tid ? [frame.event] : [],
+    );
+}
+
+function assertDeliveredRows(task: TaskState) {
+  assert.ok(task.messages.every((row) => !row.isProvisional));
+  assert.deepEqual(
+    task.messages
+      .filter((row) => row.type === "user")
+      .map(canonicalUserTextFromDisplayMessage)
+      .filter((text) => prompts.includes(text)),
+    prompts,
+  );
+}
+
+async function assertQueueDelivery(
+  client: HarnessClient,
+  tid: number,
+  offset: number,
+  capture: ReturnType<typeof conversationCapture>,
+  requestOffset: number,
+) {
+  const view = taskView(client, tid);
+  for (const reply of replies)
+    await expect(assistantText(view, reply)).toBeVisible();
+  await client.waitForTurnIdle(tid);
+
+  const events = taskEventsSince(client, tid, offset);
+  const interrupted = events.findIndex(
+    (event) =>
+      event.type === "turn/result" && event.end_reason === "interrupted",
+  );
+  const firstReply = events.findIndex(
+    (event) =>
+      event.type === "item/delta" && event.content?.includes(replies[0]!),
+  );
+  assert.ok(
+    interrupted >= 0 && firstReply > interrupted,
+    "the interrupted turn ends before the first queued reply",
+  );
+  assert.deepEqual(
+    capture().slice(requestOffset).map(queuedPrompts),
+    prompts.map((prompt) => [prompt]),
+  );
+  assertDeliveredRows(client.tasks.get(tid)!);
+}
+
+async function assertReloadParity(client: HarnessClient, tid: number) {
+  await waitForSettledTurnHistory(client, tid, "claude");
+  const live = projection(client.tasks.get(tid)!);
+  const fresh = new HarnessClient();
+  try {
+    await fresh.waitForTaskList();
+    const reloaded = await fresh.reloadHistory(tid);
+    assertDeliveredRows(reloaded);
+    assert.ok(
+      taskEventsSince(fresh, tid, 0).some(
+        (event) =>
+          event.type === "turn/result" && event.end_reason === "interrupted",
+      ),
+      "replay includes the interrupted turn result",
+    );
+    assert.deepEqual(projection(reloaded), live);
+  } finally {
+    fresh.close();
+  }
+}
+
+// Send now targets Claude's native queue while its text response is streaming.
+harnessTest(
+  "Send now aborts a streaming reply and delivers the queue in order",
+  {
+    only: ["claude"],
+    because: "Uses Claude's native queue and streaming abort",
+  },
+  async ({ client, agentType, backend }) => {
+    const release = join(backend.wsDir, "send-now-stream.release");
+    const initialPrompt = "send-now streaming hold";
+    const prefix = "send-now-streaming-prefix";
+    const capture = conversationCapture(initialPrompt);
+    // The held-response fixture matches prompts from the blank task type.
+    const tid = await client.createTask(agentType, initialPrompt, "blank");
+    const view = taskView(client, tid);
+
+    try {
+      await expect(assistantText(view, prefix)).toBeVisible();
+      const items = await queueThree(client, tid);
+      const requests = capture();
+      assert.deepEqual(requests.flatMap(queuedPrompts), []);
+
+      const offset = client.frames.length;
+      const result = await client.sendNow(tid, items[2]!);
+      assert.equal(result.error, undefined);
+      assert.equal(result.notice, undefined);
+
+      await assertQueueDelivery(client, tid, offset, capture, requests.length);
+      await expect(assistantText(view, prefix)).toBeVisible();
+      await assertReloadParity(client, tid);
+    } finally {
+      writeFileSync(release, "");
+    }
+  },
+);
+
+// Send now interrupts Claude while it waits on a native Bash permission prompt.
+harnessTest(
+  "Send now withdraws a pending permission and delivers the queue in order",
+  {
+    only: ["claude"],
+    because: "Uses Claude's native queue and Bash permission prompt",
+    cydoConfig: `default_agent: claude
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+    permissions: {policy: ask, prompt_timeout: 3600}
+agents:
+  claude: {driver: claude}
+`,
+  },
+  async ({ client, agentType, backend }) => {
+    const marker = join(backend.wsDir, "send-now-permission-marker");
+    const initialPrompt = 'reply with "send-now-permission-warmup"';
+    const capture = conversationCapture(initialPrompt);
+    const tid = await client.createTask(agentType, initialPrompt);
+    const view = taskView(client, tid);
+    await expect(
+      assistantText(view, "send-now-permission-warmup"),
+    ).toBeVisible();
+    await client.waitForTurnIdle(tid);
+
+    client.sendMessage(tid, `run command echo allowed > ${marker}`);
+    const permission = await client.waitFor(
+      "Claude's pending Bash permission",
+      () => client.tasks.get(tid)?.pendingPermission ?? undefined,
+    );
+    assert.equal(existsSync(marker), false);
+    const items = await queueThree(client, tid);
+    const requests = capture();
+    assert.deepEqual(requests.flatMap(queuedPrompts), []);
+
+    const offset = client.frames.length;
+    const result = await client.sendNow(tid, items[2]!);
+    assert.equal(result.error, undefined);
+    assert.equal(result.notice, undefined);
+
+    await client.waitFor(
+      "Claude withdraws the Bash permission prompt",
+      () => client.tasks.get(tid)?.pendingPermission === null,
+    );
+    await assertQueueDelivery(client, tid, offset, capture, requests.length);
+    assert.equal(existsSync(marker), false);
+    const tool = client
+      .toolBlocks(tid, "claude/Bash")
+      .find((block) => block.itemId === permission.toolUseId);
+    assert.equal(tool?.result?.isError, true);
+    await assertReloadParity(client, tid);
   },
 );

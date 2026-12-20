@@ -395,7 +395,7 @@ bool undoRequiresHistoryChild(const ref TaskData task, AgentSession session)
 enum TaskAction
 {
 	send, interrupt, stop, resume, fork, undo, edit_message, edit_raw_event,
-	unsend, draft, configure, respond, approve_retry, manage, promote, ask_target, background_tool_call,
+	unsend, send_now, draft, configure, respond, approve_retry, manage, promote, ask_target, background_tool_call,
 	mcp_status, mcp_reconnect, mcp_toggle,
 }
 
@@ -1704,7 +1704,7 @@ class TaskSessionRunner
 				return refuse(TaskRefusal.Kind.destination, copilotHistoryCompactionRefusal);
 
 			enum family = [TaskAction.send, TaskAction.respond, TaskAction.approve_retry, TaskAction.ask_target,
-				TaskAction.resume, TaskAction.unsend, TaskAction.background_tool_call, TaskAction.fork,
+				TaskAction.resume, TaskAction.unsend, TaskAction.send_now, TaskAction.background_tool_call, TaskAction.fork,
 				TaskAction.undo, TaskAction.edit_message, TaskAction.edit_raw_event];
 			if (!supported && (agent !is null || !family.canFind(action)))
 				return refuse(TaskRefusal.Kind.unsupported);

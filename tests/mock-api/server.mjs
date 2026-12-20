@@ -74,6 +74,7 @@ function streamTextResponse(
   model = "claude-sonnet-4-20250514",
   stopReason = "end_turn",
   hold = false,
+  releaseFile,
 ) {
   const msgId = nextMsgId();
   sseEvent(res, "message_start", {
@@ -126,7 +127,8 @@ function streamTextResponse(
       );
     else {
       writeDelta(index, text);
-      finish(index);
+      if (releaseFile) holdResponseUntilFile(res, releaseFile, () => finish(index));
+      else finish(index);
     }
   };
   if (
@@ -1817,6 +1819,14 @@ function userPromptText(content) {
     )
     .map((block) => block.text);
   let index = 0;
+  if (texts.length > 1) {
+    while (
+      index + 1 < texts.length &&
+      /^\[Request interrupted by user(?: for tool use)?\]$/.test(texts[index].trim())
+    ) {
+      index++;
+    }
+  }
   while (
     /^<local-command-caveat>[\s\S]*<\/local-command-caveat>$/.test(
       texts[index]?.trim() ?? "",
@@ -2195,6 +2205,13 @@ function handleMessages(req, res) {
         }
         return;
       }
+    }
+
+    if (fixturePrompt === "send-now streaming hold" && parsed.tools?.length) {
+      streamTextResponse(
+        res, "send-now-streaming-prefix", model, "end_turn", false, "send-now-stream.release",
+      );
+      return;
     }
 
     if (fixturePrompt === "Claude joined Undo fixture" && parsed.tools?.length) {

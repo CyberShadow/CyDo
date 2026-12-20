@@ -551,7 +551,7 @@ unittest
 
 	const supported = TaskCapabilities(
 		send: true, interrupt: true, stop: true, resume: true, fork: true,
-		undo: true, edit_message: true, edit_raw_event: true, unsend: true, draft: true, configure: true,
+		undo: true, edit_message: true, edit_raw_event: true, unsend: true, send_now: true, draft: true, configure: true,
 		respond: true, manage: true, promote: true, ask_target: true,
 		file_revert: true, background_tool_call: true,
 	);
@@ -561,10 +561,11 @@ unittest
 		import std.algorithm : canFind;
 
 		const correlatedWrite = ["set_entry_point", "set_agent_name", "set_task_title",
-			"set_task_type", "set_task_overrides", "ask_user_response", "permission_prompt_response"].canFind(command);
+			"set_task_type", "set_task_overrides", "ask_user_response", "permission_prompt_response", "send_now"].canFind(command);
 		auto message = WsMessage(type: command, tid: tid, workspace: "local",
 			scope_: command == "kill" ? Nullable!KillScope(KillScope.task) : Nullable!KillScope.init,
 			title: "new title", content: JSONFragment(`"new draft"`),
+			item_id: "00000000-0000-4000-8000-000000000093",
 			dry_run: preview, correlation_id: preview ? "capability-preview"
 				: correlatedWrite ? "capability-write" : null);
 		auto before = socket.sent.length;
@@ -610,6 +611,7 @@ unittest
 	assertDenied!"edit_message"(["edit_message"]);
 	assertDenied!"edit_raw_event"(["edit_raw_event"]);
 	assertDenied!"unsend"(["unsend_message"]);
+	assertDenied!"send_now"(["send_now"]);
 	assertDenied!"draft"(["set_draft"]);
 	assertDenied!"configure"(["set_task_type", "set_entry_point", "set_agent_name",
 		"set_task_overrides"]);
@@ -1429,7 +1431,7 @@ unittest
 	app.handleWsMessage(socket.client, toJson(send));
 	assert(socket.sent.length == beforeSend + 1);
 	assertTaskWriteResult(socket.sent[$ - 1], send, "Import this session before using task commands");
-	foreach (command; ["create_task", "resume", "interrupt", "unsend_message",
+	foreach (command; ["create_task", "resume", "interrupt", "unsend_message", "send_now",
 		"background_tool_call", "compact_task", "close_stdin", "kill", "dismiss_attention", "fork_task", "undo_task",
 		"edit_message", "edit_raw_event", "set_archived", "set_draft", "delete_task",
 		"ask_user_response", "set_ask_user_draft", "set_permission_draft", "permission_prompt_response", "permission_prompt_cancel_timeout",
@@ -1442,10 +1444,17 @@ unittest
 		foreach (dryRun; command == "undo_task" ? [false, true] : [false])
 		{
 			message.dry_run = dryRun;
-			message.correlation_id = command == "undo_task" ? "offer-undo" : null;
+			message.correlation_id = command == "undo_task" ? "offer-undo"
+				: command == "send_now" ? "offer-send-now" : null;
+			message.item_id = command == "send_now" ? sendNonce : null;
 			auto before = socket.sent.length;
 			app.handleWsMessage(socket.client, toJson(message));
 			assert(socket.sent.length == before + 1, command);
+			if (command == "send_now")
+			{
+				assertTaskWriteResult(socket.sent[$ - 1], message, "Import this session before using task commands");
+				continue;
+			}
 			auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 			const correlatedWrite = command == "set_entry_point" || command == "set_agent_name"
 				|| command == "set_task_title" || command == "set_task_type"

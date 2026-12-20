@@ -7,6 +7,7 @@ import std.meta : AliasSeq;
 import std.typecons : Nullable;
 import cydo.workflow.tasks.mutations : TaskMutationService;
 import std.array : join;
+import std.exception : enforce;
 import std.logger : errorf;
 import std.string : representation;
 
@@ -17,7 +18,7 @@ import cydo.foundation.json : JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
 import cydo.agent.contract : Agent, TaskHistoryResolution, TaskHistoryResolutionKind;
-import cydo.agent.drivers.claude : ClaudeCodeSession;
+import cydo.agent.drivers.claude : ClaudeCodeSession, SendNowOutcome;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.copilot : CopilotSession, CopilotSubagentHistoryRefused;
 import cydo.agent.drivers.pi.session : PiSession;
@@ -42,7 +43,7 @@ package(cydo):
 
 alias PausedActions = AliasSeq!(TaskAction.send, TaskAction.interrupt,
 	TaskAction.stop, TaskAction.resume, TaskAction.fork, TaskAction.undo,
-	TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.unsend,
+	TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.unsend, TaskAction.send_now,
 	TaskAction.background_tool_call, TaskAction.approve_retry,
 	TaskAction.mcp_status, TaskAction.mcp_reconnect, TaskAction.mcp_toggle);
 
@@ -68,6 +69,8 @@ Nullable!TaskAction commandAction(string command)
 		return Nullable!TaskAction(TaskAction.edit_raw_event);
 	case WsRequestType.unsend_message:
 		return Nullable!TaskAction(TaskAction.unsend);
+	case WsRequestType.send_now:
+		return Nullable!TaskAction(TaskAction.send_now);
 	case WsRequestType.set_draft, WsRequestType.remove_draft_images:
 		return Nullable!TaskAction(TaskAction.draft);
 	case WsRequestType.set_task_type, WsRequestType.set_entry_point, WsRequestType.set_agent_name, WsRequestType.set_task_overrides, WsRequestType.set_draft_selection:
@@ -100,7 +103,8 @@ bool requiresCorrelation(string command)
 	return command == WsRequestType.set_entry_point || command == WsRequestType.set_agent_name
 		|| command == WsRequestType.set_task_title || command == WsRequestType.set_task_overrides
 		|| command == WsRequestType.set_task_type || command == WsRequestType.set_draft_selection
-		|| command == WsRequestType.ask_user_response || command == WsRequestType.permission_prompt_response;
+		|| command == WsRequestType.ask_user_response || command == WsRequestType.permission_prompt_response
+		|| command == WsRequestType.send_now;
 }
 
 bool hasOptionalWriteResult(string command)
@@ -179,7 +183,7 @@ bool rejectPausedTaskRequest(Client ws, WsMessage json, Nullable!TaskAction acti
 			if (!json.correlation_id.length)
 				goto default;
 			goto case;
-		case WsRequestType.set_task_overrides:
+		case WsRequestType.send_now, WsRequestType.set_task_overrides:
 			finishTaskWrite(ws, json, reason);
 			return true;
 		case WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
@@ -238,7 +242,7 @@ struct SessionSteeringHost
 	void delegate(int tid, TaskStatus[] expectedFrom, TaskStatus to, TaskNotificationChange) transitionTaskFrom;
 	void delegate(int tid) pumpWorkflow;
 	bool delegate(ref TaskData task) taskCanStop;
-	void delegate(Client ws, WsMessage json, string error) finishTaskWrite;
+	void delegate(Client ws, WsMessage json, string error, string notice) finishTaskWrite;
 	string delegate(ref const TaskData td) taskLaunchRefusal;
 }
 
@@ -289,7 +293,7 @@ final class SessionSteering
 		void reply(string reason = null)
 		{
 			if (json.correlation_id.length)
-				host.finishTaskWrite(ws, json, reason);
+				host.finishTaskWrite(ws, json, reason, null);
 			else if (reason.length)
 				host.sendTo(ws, Data(toJson(ErrorMessage("error", reason, tid)).representation));
 		}
@@ -407,6 +411,26 @@ final class SessionSteering
 			if (auto current = host.getTask(tid))
 				if (current.history.generation == generation)
 					refuse("Un-send failed: " ~ e.msg);
+		}).ignoreResult();
+	}
+
+	void sendQueuedNow(Client ws, WsMessage json)
+	{
+		enforce(json.item_id.length, "send_now requires item_id");
+
+		auto claude = cast(ClaudeCodeSession) host.taskSessionRunner().writableSession(json.tid);
+		if (claude is null)
+			return host.finishTaskWrite(ws, json, "Only messages queued in a running Claude session can be sent now", null);
+
+		enum deliveredNotice = "The message is already being delivered.";
+		auto uuid = host.getTask(json.tid).unconsumedBrowserNativeSubmission(json.item_id);
+		if (!uuid.length)
+			return host.finishTaskWrite(ws, json, null, deliveredNotice);
+
+		claude.sendQueuedNow(uuid).then((SendNowOutcome outcome) {
+			host.finishTaskWrite(ws, json, null, outcome == SendNowOutcome.nothing_waiting ? deliveredNotice : null);
+		}, (Exception e) {
+			host.finishTaskWrite(ws, json, "Send now failed: " ~ e.msg, null);
 		}).ignoreResult();
 	}
 

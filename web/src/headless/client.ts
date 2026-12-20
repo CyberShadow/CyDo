@@ -22,6 +22,7 @@ import type {
   LocateQuestionEventRequest,
   QuestionEventLocationMessage,
   QuestionEventRef,
+  SendNowRequest,
 } from "../generated/protocol";
 import {
   canonicalUserTextFromDisplayMessage,
@@ -830,6 +831,27 @@ export class HarnessClient {
       correlation_id,
     } satisfies RecallOutboxItemRequest);
     return correlation_id;
+  }
+
+  sendNow(tid: number, item_id: string) {
+    const correlation_id = crypto.randomUUID();
+    this.send({
+      type: "send_now",
+      tid,
+      item_id,
+      correlation_id,
+    } satisfies SendNowRequest);
+    return this.waitFor("Send now reply", () =>
+      this.frames.find(
+        (
+          frame,
+        ): frame is Extract<ControlMessage, { type: "task_write_result" }> =>
+          "type" in frame &&
+          frame.type === "task_write_result" &&
+          frame.tid === tid &&
+          frame.correlation_id === correlation_id,
+      ),
+    );
   }
 
   interrupt(tid: number) {

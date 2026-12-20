@@ -2972,6 +2972,7 @@ unittest
 		"seal_draft": A.send, "interrupt": A.interrupt, "close_stdin": A.stop,
 		"resume": A.resume, "check_condition_wait": A.resume, "fork_task": A.fork, "undo_task": A.undo,
 		"edit_message": A.edit_message, "edit_raw_event": A.edit_raw_event, "unsend_message": A.unsend,
+		"send_now": A.send_now,
 		"set_draft": A.draft, "remove_draft_images": A.draft,
 		"set_task_type": A.configure, "set_entry_point": A.configure,
 		"set_agent_name": A.configure, "set_task_overrides": A.configure, "set_draft_selection": A.configure,
@@ -3019,12 +3020,12 @@ unittest
 	foreach (command; globals ~ separatelyAdmitted)
 		assert(commandAction(command).isNull, command);
 
-	enum family = [A.send, A.respond, A.approve_retry, A.ask_target, A.resume, A.unsend,
+	enum family = [A.send, A.respond, A.approve_retry, A.ask_target, A.resume, A.unsend, A.send_now,
 		A.background_tool_call, A.fork, A.undo, A.edit_message, A.edit_raw_event];
 	enum common = [A.send, A.interrupt, A.stop, A.resume, A.fork, A.undo,
 		A.draft, A.configure, A.respond, A.approve_retry, A.manage, A.ask_target, A.background_tool_call];
 	enum claudeExtra = [A.edit_message, A.edit_raw_event, A.unsend];
-	enum claudeLive = [A.mcp_status, A.mcp_reconnect, A.mcp_toggle];
+	enum claudeLive = [A.send_now, A.mcp_status, A.mcp_reconnect, A.mcp_toggle];
 	enum fallback = [A.manage, A.configure];
 
 	void verify(AgentDriver driver, Mapping mapping, Alias change)
@@ -3160,10 +3161,10 @@ unittest
 		assert(displayed is (available ? configured : null), cell);
 		if (driver == AgentDriver.claude && mapping == Mapping.idle && change == Alias.available)
 		{
-			assert(caps.mcp_status && caps.mcp_reconnect && caps.mcp_toggle);
+			assert(caps.send_now && caps.mcp_status && caps.mcp_reconnect && caps.mcp_toggle);
 			task.paused = true;
 			const paused = app.currentTaskCapabilities(*task);
-			assert(paused.actions_paused && !paused.mcp_status
+			assert(paused.actions_paused && !paused.send_now && !paused.mcp_status
 				&& !paused.mcp_reconnect && !paused.mcp_toggle);
 			task.paused = false;
 		}
@@ -3298,6 +3299,7 @@ unittest
 			auto request = WsMessage(type: command, tid: tid,
 				correlation_id: action == A.send ? "00000000-0000-4000-8000-000000000001" : "matrix",
 				dry_run: true, anchor: action == A.fork ? "through:matrix" : "before:matrix",
+				item_id: "00000000-0000-4000-8000-000000000002",
 				content: JSONFragment(toJson("matrix message")), seq: 0);
 			entries = null;
 			handlerDecisions = null;
