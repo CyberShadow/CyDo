@@ -1903,6 +1903,8 @@ it("renders only the permission form and its host on a deny-reason keystroke", a
       type: "permission_prompt",
       tid,
       tool_use_id: "permission",
+      allow_for_session: false,
+      deny_reason: true,
       tool_name: "Bash",
       name: "Bash",
       input: { command: "pwd" },

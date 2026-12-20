@@ -377,6 +377,8 @@ export type UndoPending =
   | (UndoPendingBase & { kind: "stale"; shown?: UndoPreview });
 
 export interface PermissionPromptState {
+  allowForSession: boolean;
+  denyReason: boolean;
   draft: PermissionPromptDraft;
   pendingDraftEdit?: string;
   toolUseId: string;

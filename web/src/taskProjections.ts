@@ -540,6 +540,8 @@ export function composer(task: TaskState) {
     permissionInput: permission?.input,
     permissionReason: permission?.reason,
     permissionExpiresAt: permission?.expiresAt,
+    permissionAllowForSession: permission?.allowForSession,
+    permissionDenyReason: permission?.denyReason,
     permissionSending: permission !== undefined && !task.pendingPermission,
   };
 }

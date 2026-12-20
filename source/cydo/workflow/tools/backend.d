@@ -1236,7 +1236,7 @@ public:
 		auto prompt = PermissionPrompt(id, "UnsandboxedCommand",
 			JSONFragment(toJson(Input(command, description, cwd, timeout))),
 			format("Runs outside the sandbox with CyDo's environment · %s", shell),
-			"cydo", "mcp");
+			"cydo", "mcp", allowForSession: false, denyReason: true);
 
 		auto result = new Promise!McpResult;
 		TerminalProcess terminal;
@@ -1706,7 +1706,7 @@ public:
 		{
 			return promptUserForPermission(tid, prompt, settings.promptTimeout)
 				.then((PermissionDecision decision) => decision.allow
-					? makePermissionAllowJson(prompt.input.json)
+					? makePermissionAllowJson(prompt.input.json, decision.forSession)
 					: makePermissionDenyJson(decision.message));
 		}
 		final switch (escalation)
@@ -2064,9 +2064,19 @@ public:
 		try
 		{
 			auto response = jsonParse!PermissionPromptResponse(jsonParse!string(json.content.json));
-			decision = response.behavior == PermissionPromptBehavior.allow
-				? PermissionDecision(true)
-				: PermissionDecision(false, response.message.length ? response.message : "User denied permission");
+			final switch (response.behavior)
+			{
+			case PermissionPromptBehavior.allow:
+				decision = PermissionDecision(true);
+				break;
+			case PermissionPromptBehavior.deny:
+				decision = PermissionDecision(false, response.message.length ? response.message : "User denied permission");
+				break;
+			case PermissionPromptBehavior.allow_for_session:
+				enforce((*queue)[0].prompt.allowForSession, "Session approval is not offered");
+				decision = PermissionDecision(true, null, forSession: true);
+				break;
+			}
 		}
 		catch (Exception)
 			decision = PermissionDecision(false, "Invalid response");
@@ -7921,7 +7931,8 @@ unittest
 	auto backend = makeTestWorkflowToolsBackend(host);
 
 	auto prompt = PermissionPrompt("toolu_1", "Bash",
-		JSONFragment(`{"command":"rm -rf /"}`), "Dangerous rm operation");
+		JSONFragment(`{"command":"rm -rf /"}`), "Dangerous rm operation",
+		allowForSession: false, denyReason: true);
 	string[int] decisions;
 	foreach (tid; [1, 2])
 		backend.decideToolPermission(tid, prompt, PermissionEscalation.safetyCheck)
@@ -9287,11 +9298,11 @@ package(cydo) final class PermissionQueueTest
 				request(id);
 	}
 
-	package(cydo) void request(string id, string reason = "")
+	package(cydo) void request(string id, string reason = "", bool allowForSession = false)
 	{
 		auto prompt = PermissionPrompt(id, "Bash", JSONFragment(toJson([
 			"command": "echo " ~ id,
-		])), reason);
+		])), reason, allowForSession: allowForSession, denyReason: !allowForSession);
 		backend.decideToolPermission(tid, prompt, PermissionEscalation.policyAsk)
 			.then((string decision) { decisions[id] = decision; });
 	}
@@ -9344,6 +9355,23 @@ unittest // Answering permission prompts advances the queue in FIFO order.
 	assert(t.clears == 1);
 }
 
+unittest // Session approval is forwarded for a prompt that offers it.
+{
+	import ae.net.asockets : socketManager;
+	import cydo.protocol : PermissionAllow;
+
+	auto t = new PermissionQueueTest(enqueueExamples: false);
+	t.request("command", allowForSession: true);
+	socketManager.loop();
+	t.respond("command", `{"behavior":"allow_for_session"}`);
+	socketManager.loop();
+
+	auto decision = jsonParse!PermissionAllow(t.decisions["command"]);
+	assert(decision.behavior == "allow" && decision.forSession);
+	assert(decision.updatedInput.json == `{"command":"echo command"}`);
+	assert(t.clears == 1);
+}
+
 unittest // Invalid responses deny the head and advance the queue.
 {
 	import ae.net.asockets : socketManager;
@@ -9353,6 +9381,7 @@ unittest // Invalid responses deny the head and advance the queue.
 		"{}",
 		`{"behavior":"allow","extra":true}`,
 		`{"behavior":"unknown","message":"declined"}`,
+		`{"behavior":"allow_for_session"}`,
 	])
 	{
 		auto t = new PermissionQueueTest;
@@ -9688,6 +9717,8 @@ version (linux) unittest // Approval runs the exact command with the host enviro
 	assert(t.queue.prompts.length == 1);
 	auto prompt = t.queue.prompts[0];
 	assert(prompt.toolName == "UnsandboxedCommand");
+	auto payload = t.queue.backend.pendingClientPrompts(t.queue.tid).permissionPrompt.get;
+	assert(!payload.allow_for_session && payload.deny_reason);
 	assert(prompt.reason.length > 0);
 	assert(parseJSON(prompt.input.json) == parseJSON(format(
 		`{"command":%s,"description":%s,"cwd":%s,"timeout":10}`,
@@ -10212,7 +10243,8 @@ unittest // Only CyDo's exact MCP tool skips Claude's policy-ask control prompt.
 	assert(t.backend.decidePreToolUse(t.tid, tool, input).decision == ToolCallDecision.ask);
 
 	string decision;
-	t.backend.decideToolPermission(t.tid, PermissionPrompt("exact", tool, input, ""),
+	t.backend.decideToolPermission(t.tid, PermissionPrompt("exact", tool, input, "",
+		allowForSession: false, denyReason: true),
 		PermissionEscalation.policyAsk).then((string answer) { decision = answer; });
 	socketManager.loop();
 	assert(decision == makePermissionAllowJson(input.json));
@@ -10222,7 +10254,8 @@ unittest // Only CyDo's exact MCP tool skips Claude's policy-ask control prompt.
 		"mcp__cydo__UnsandboxedCommandExtra"])
 	{
 		decision = null;
-		t.backend.decideToolPermission(t.tid, PermissionPrompt(name, name, input, ""),
+		t.backend.decideToolPermission(t.tid, PermissionPrompt(name, name, input, "",
+			allowForSession: false, denyReason: true),
 			PermissionEscalation.policyAsk).then((string answer) { decision = answer; });
 		socketManager.loop();
 		assert(decision is null);
@@ -10242,7 +10275,8 @@ unittest // Under `yes`, CyDo does not prompt, so Claude's policy-ask prompt sta
 	enum tool = "mcp__cydo__UnsandboxedCommand";
 	auto input = JSONFragment(`{"command":"pwd","cwd":"/tmp","timeout":1}`);
 	string decision;
-	t.backend.decideToolPermission(t.tid, PermissionPrompt("trusted", tool, input, ""),
+	t.backend.decideToolPermission(t.tid, PermissionPrompt("trusted", tool, input, "",
+		allowForSession: false, denyReason: true),
 		PermissionEscalation.policyAsk).then((string answer) { decision = answer; });
 	socketManager.loop();
 	assert(decision is null);
@@ -10259,7 +10293,8 @@ unittest // A Claude classifier referral for the CyDo tool still prompts.
 	auto t = new PermissionQueueTest(Duration.zero, false);
 	string decision;
 	auto prompt = PermissionPrompt("classifier", "mcp__cydo__UnsandboxedCommand",
-		JSONFragment(`{"command":"pwd","cwd":"/tmp","timeout":1}`), "");
+		JSONFragment(`{"command":"pwd","cwd":"/tmp","timeout":1}`), "",
+		allowForSession: false, denyReason: true);
 	t.backend.decideToolPermission(t.tid, prompt, PermissionEscalation.classifier)
 		.then((string answer) { decision = answer; });
 	socketManager.loop();
@@ -13193,7 +13228,8 @@ unittest
 	auto backend = unavailablePermissionBackend(&task, diagnostics);
 	string decision;
 	backend.decideToolPermission(task.tid, PermissionPrompt("call", "Bash",
-		JSONFragment(`{"command":"pwd"}`), ""), PermissionEscalation.policyAsk)
+		JSONFragment(`{"command":"pwd"}`), "",
+		allowForSession: false, denyReason: true), PermissionEscalation.policyAsk)
 		.then((string answer) { decision = answer; }).ignoreResult();
 	drainNextTicks();
 	assert(decision == makePermissionDenyJson(unavailablePermissionReason));
@@ -15354,9 +15390,12 @@ unittest
 	f.tasks[tid].status = TaskStatus.active;
 	auto b = f.makeBackend();
 
-	b.promptUserForPermission(tid, PermissionPrompt("tool-1", "Bash", JSONFragment(`{"cmd":"large"}`)), Duration.zero).ignoreResult();
-	b.promptUserForPermission(tid, PermissionPrompt("tool-2", "Bash", JSONFragment(`{"cmd":"second"}`)), Duration.zero).ignoreResult();
-	b.promptUserForPermission(tid, PermissionPrompt("tool-3", "Bash", JSONFragment(`{"cmd":"third"}`)), Duration.zero).ignoreResult();
+	b.promptUserForPermission(tid, PermissionPrompt("tool-1", "Bash", JSONFragment(`{"cmd":"large"}`),
+		allowForSession: false, denyReason: true), Duration.zero).ignoreResult();
+	b.promptUserForPermission(tid, PermissionPrompt("tool-2", "Bash", JSONFragment(`{"cmd":"second"}`),
+		allowForSession: false, denyReason: true), Duration.zero).ignoreResult();
+	b.promptUserForPermission(tid, PermissionPrompt("tool-3", "Bash", JSONFragment(`{"cmd":"third"}`),
+		allowForSession: false, denyReason: true), Duration.zero).ignoreResult();
 
 	auto backing = b.permissionPromptQueues_[tid][];
 	assert(backing.length == 3 && backing[0].promise !is null && backing[2].promise !is null);

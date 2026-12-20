@@ -96,7 +96,8 @@ unittest
 	auto question = AskUserQuestionPayload("ask", [AskQuestion(question: "Where?")],
 		AskUserQuestionDraft([AskUserQuestionDraftAnswer(["Here"])]));
 	auto permission = PendingPermission(
-		PermissionPrompt("permission", "Bash", JSONFragment(`{"command":"pwd"}`), null),
+		PermissionPrompt("permission", "Bash", JSONFragment(`{"command":"pwd"}`), null,
+			allowForSession: false, denyReason: true),
 		SysTime(unixTimeToStdTime(1_700_000_000), UTC()),
 		PermissionPromptDraft(true, ""));
 	host.taskState = (int t) => TaskStateMessage(tid: t,

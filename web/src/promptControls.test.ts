@@ -96,6 +96,8 @@ const permissionPrompt: PermissionPromptMessage = {
   type: "permission_prompt",
   tid: prompt.tid,
   tool_use_id: "permission-current",
+  allow_for_session: false,
+  deny_reason: true,
   tool_name: "Bash",
   name: "Bash",
   input: { command: "ls" },

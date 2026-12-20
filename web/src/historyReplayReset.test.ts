@@ -135,6 +135,8 @@ function makeRichState(): TaskState {
       draft: { answers: [], comment: "" },
     },
     pendingPermission: {
+      allowForSession: false,
+      denyReason: true,
       draft: { reasonOpen: false, reason: "" },
       toolUseId: "perm-1",
       toolName: "Read",

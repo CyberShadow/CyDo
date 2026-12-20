@@ -690,6 +690,9 @@ workspaces: {}
 ##   still uses its own host prompt when configured to ask.
 ##   CyDo overrides Codex’s native approvals reviewer to route requests to CyDo.
 ##   Prompts appear in the task’s pane or in the attached native child’s pane.
+##   Allow for session lets matching later commands or patch paths skip CyDo’s
+##   policy and prompt while Codex keeps the thread loaded. Resuming after End
+##   or a backend restart can prompt again.
 ##   Native children without an attached pane use the owner’s policy and
 ##   decline requests that would require a prompt.
 # permissions:

@@ -20,7 +20,13 @@ beforeAll(() => {
 warmHighlighting("bash");
 
 const emptyDraft = { reasonOpen: false, reason: "" };
+const claudeOptions = {
+  allowForSession: false,
+  denyReason: true,
+  onAllowForSession: () => {},
+};
 const draftProps = {
+  ...claudeOptions,
   draft: emptyDraft,
   onDraftEdit: () => {},
   onDraftSave: () => {},
@@ -288,12 +294,13 @@ it("lets the user cancel the timeout only while the timed prompt accepts input",
 function renderPermissionDraftForm(
   props: Pick<
     Partial<ComponentProps<typeof PermissionPromptForm>>,
-    "draft" | "expiresAt" | "sending"
+    "draft" | "expiresAt" | "sending" | "allowForSession" | "denyReason"
   > = {},
 ) {
   const root = roots.create();
   const insertTextRef = createRef<(text: string) => void>();
   const onDeny = vi.fn();
+  const onAllowForSession = vi.fn();
   const onDraftSave = vi.fn<(draft: PermissionPromptDraft) => void>();
   const onCancelTimeout = vi.fn();
 
@@ -313,6 +320,9 @@ function renderPermissionDraftForm(
         driver="claude"
         input={{ file_path: "/sample/read.txt" }}
         onAllow={() => {}}
+        allowForSession={props.allowForSession ?? false}
+        denyReason={props.denyReason ?? true}
+        onAllowForSession={onAllowForSession}
         onDeny={onDeny}
         onCancelTimeout={onCancelTimeout}
         onDraftSave={onDraftSave}
@@ -348,6 +358,7 @@ function renderPermissionDraftForm(
     root,
     insertTextRef,
     onDeny,
+    onAllowForSession,
     onDraftSave,
     onCancelTimeout,
     render,
@@ -356,11 +367,42 @@ function renderPermissionDraftForm(
   };
 }
 
+it("denies immediately without a reason editor when reasons are disabled", async () => {
+  const { root, deny, onDeny, onDraftSave } = renderPermissionDraftForm({
+    denyReason: false,
+  });
+
+  await deny();
+
+  expect(onDeny).toHaveBeenCalledExactlyOnceWith();
+  expect(root.querySelector("textarea")).toBeNull();
+  expect(onDraftSave).not.toHaveBeenCalled();
+});
+
+it("submits a session approval when the prompt offers it", async () => {
+  const { root, onAllowForSession } = renderPermissionDraftForm({
+    allowForSession: true,
+    denyReason: false,
+  });
+  const button = [...root.querySelectorAll("button")].find(
+    (button) => button.textContent.trim() === "Allow for session",
+  );
+  expect(button).toBeDefined();
+
+  await act(() => {
+    button!.click();
+  });
+
+  expect(onAllowForSession).toHaveBeenCalledExactlyOnceWith();
+});
+
 it("registers the reason inserter when Deny is opened", async () => {
-  const { insertTextRef, deny } = renderPermissionDraftForm();
+  const { root, insertTextRef, deny, onDeny } = renderPermissionDraftForm();
+  expect(root.textContent).not.toContain("Allow for session");
   expect(insertTextRef.current).toBeNull();
   await deny();
   expect(insertTextRef.current).toBeTypeOf("function");
+  expect(onDeny).not.toHaveBeenCalled();
 });
 
 it("appends the exact quote to the submitted denial reason", async () => {

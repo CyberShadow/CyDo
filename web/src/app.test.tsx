@@ -735,6 +735,8 @@ describe("permission prompt responses", () => {
       ...makeTaskState(tid, true, false, "Permission task", true),
       status: "active" as const,
       pendingPermission: {
+        allowForSession: false,
+        denyReason: true,
         draft: { reasonOpen: false, reason: "" },
         toolUseId,
         toolName: "Bash",
@@ -760,6 +762,8 @@ describe("permission prompt responses", () => {
         status: "active" as const,
         pendingPermission: null,
         submittedPermission: {
+          allowForSession: false,
+          denyReason: true,
           draft: { reasonOpen: false, reason: "" },
           toolUseId,
           toolName: hasBlock ? "Bash" : "UnsandboxedCommand",

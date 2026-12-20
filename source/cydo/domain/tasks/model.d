@@ -3888,7 +3888,7 @@ PermissionPromptPayload permissionPromptPayload(const PendingPermission pending)
 	string source = prompt.toolSource;
 	if (server is null)
 		decomposeToolName(prompt.toolName, name, server, source);
-	return PermissionPromptPayload(prompt.toolUseId,
+	return PermissionPromptPayload(prompt.allowForSession, prompt.denyReason, prompt.toolUseId,
 		prompt.toolName, name, server, source, prompt.input, prompt.reason,
 		pending.deadline == SysTime.init ? 0
 			: (pending.deadline - SysTime(unixTimeToStdTime(0))).total!"msecs",
@@ -3907,7 +3907,8 @@ unittest
 	import core.time : msecs;
 	import std.datetime.timezone : UTC;
 
-	auto prompt = PermissionPrompt("toolu_1", "Bash", JSONFragment("{}"), "");
+	auto prompt = PermissionPrompt("toolu_1", "Bash", JSONFragment("{}"), "",
+		allowForSession: false, denyReason: true);
 	assert(permissionPromptMessage(1, PendingPermission(prompt)).expires_at == 0);
 	auto deadline = SysTime(unixTimeToStdTime(1_700_000_000), UTC()) + 250.msecs;
 	assert(permissionPromptMessage(1, PendingPermission(prompt, deadline)).expires_at

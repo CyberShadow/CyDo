@@ -2260,16 +2260,22 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 		auto reply = new Promise!ApprovalDecision;
 		pending_[request.key] = PendingApproval(request.itemId, tool.toolUseId, request.raw, reply);
 		emitApprovalStage(request.itemId, ItemPermissionStage.asked, request.raw);
-		auto prompt = PermissionPrompt(tool.toolUseId, tool.toolName, tool.input, request.reason);
+		auto prompt = PermissionPrompt(tool.toolUseId, tool.toolName, tool.input, request.reason,
+			allowForSession: true, denyReason: false);
 		requestPermission_(prompt, PermissionEscalation.policyAsk).then((string decision) {
 			auto pending = request.key in pending_;
 			if (!pending || pending.reply !is reply)
 				return;
-			@JSONPartial static struct Response { string behavior; }
-			auto allow = jsonParse!Response(decision).behavior == "allow";
+			@JSONPartial static struct Response
+			{
+				string behavior;
+				@JSONOptional bool forSession;
+			}
+			auto response = jsonParse!Response(decision);
 			pending.reply = null;
 			emitApprovalStage(request.itemId, ItemPermissionStage.answered, request.raw);
-			reply.fulfill(ApprovalDecision(allow ? "accept" : "decline"));
+			reply.fulfill(ApprovalDecision(response.behavior == "allow"
+				? (response.forSession ? "acceptForSession" : "accept") : "decline"));
 		}).ignoreResult();
 		return reply;
 	}
@@ -9413,6 +9419,22 @@ unittest
 		f.resolved(37, "task");
 		assert(stages == [ItemPermissionStage.asked, ItemPermissionStage.answered, ItemPermissionStage.accepted]);
 	}
+}
+
+@("Codex forwards workflow session approval to the app-server")
+unittest
+{
+	auto f = new CodexApprovalFixture;
+	auto task = f.task(1, "task");
+	auto answer = new Promise!string;
+	task.onPreToolUse = (ToolPermissionRequest tool) => ToolCallRuling(ToolCallDecision.ask);
+	task.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation escalation) {
+		assert(prompt.allowForSession && !prompt.denyReason);
+		return answer;
+	};
+	f.request(37, "task");
+	answer.fulfill(`{"behavior":"allow","updatedInput":{"command":"printf x"},"forSession":true}`);
+	f.expectReply(37, "acceptForSession");
 }
 
 @("Codex patch prompts use the started item's changes and reject missing items")

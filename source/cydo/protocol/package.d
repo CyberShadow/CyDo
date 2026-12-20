@@ -1820,7 +1820,13 @@ struct AskUserQuestionResponse
 	@JSONOptional string error;
 }
 
-enum PermissionPromptBehavior { allow, deny }
+enum PermissionPromptBehavior
+{
+	allow,
+	deny,
+	@WireSemantics("Allows this call and grants matching later calls while Codex keeps the thread loaded. Resuming after End or a backend restart can prompt again. Rejected unless the head prompt offers it.")
+	allow_for_session,
+}
 
 struct PermissionPromptResponse
 {
@@ -1867,6 +1873,8 @@ unittest
 
 	auto allowed = jsonParse!PermissionPromptResponse(`{"behavior":"allow"}`);
 	assert(allowed.behavior == PermissionPromptBehavior.allow && allowed.message is null);
+	auto session = jsonParse!PermissionPromptResponse(`{"behavior":"allow_for_session"}`);
+	assert(session.behavior == PermissionPromptBehavior.allow_for_session);
 	auto denied = jsonParse!PermissionPromptResponse(`{"behavior":"deny","message":"User declined"}`);
 	assert(denied.behavior == PermissionPromptBehavior.deny && denied.message == "User declined");
 	assertThrown(jsonParse!PermissionPromptResponse(`{"message":"User declined"}`));
@@ -2506,6 +2514,10 @@ struct AskUserQuestionMessage
 
 private mixin template PermissionPromptFields()
 {
+	@WireSemantics("Whether this prompt accepts the allow_for_session response.")
+	bool allow_for_session;
+	@WireSemantics("Whether the agent receives a user-supplied denial reason.")
+	bool deny_reason;
 	string tool_use_id;
 	string tool_name;
 	string name;
@@ -2918,6 +2930,7 @@ struct PermissionAllow
 {
 	string behavior = "allow";
 	JSONFragment updatedInput;
+	@JSONOptional bool forSession;
 }
 
 /// Permission deny response sent to the agent.

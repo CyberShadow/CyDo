@@ -208,6 +208,8 @@ export function applyPromptControl(
             input: message.input,
             reason: message.reason,
             expiresAt: message.expires_at,
+            allowForSession: message.allow_for_session,
+            denyReason: message.deny_reason,
             ...retainPromptDraft(
               task.pendingPermission,
               tool_use_id,

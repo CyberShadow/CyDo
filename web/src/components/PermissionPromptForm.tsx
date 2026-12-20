@@ -22,7 +22,10 @@ interface Props {
   onDraftEdit: (draft: PermissionPromptDraft) => void;
   onDraftSave: (draft: PermissionPromptDraft) => void;
   onCancelTimeout: () => void;
+  allowForSession: boolean;
+  denyReason: boolean;
   onAllow: () => void;
+  onAllowForSession: () => void;
   onDeny: (message?: string) => void;
 }
 
@@ -63,7 +66,10 @@ export function PermissionPromptForm({
   onDraftEdit,
   onDraftSave,
   onCancelTimeout,
+  allowForSession,
+  denyReason,
   onAllow,
+  onAllowForSession,
   onDeny,
 }: Props) {
   const view = toolInputView(toolName, tool_server, driver, input, {
@@ -86,7 +92,7 @@ export function PermissionPromptForm({
       focusOnOpen.current = false;
     }
 
-    if (!insertTextRef || !draft.reasonOpen || sending) return;
+    if (!insertTextRef || !denyReason || !draft.reasonOpen || sending) return;
     insertTextRef.current = (quoted) => {
       const textarea = textareaRef.current!;
       const previous = textarea.value;
@@ -146,7 +152,7 @@ export function PermissionPromptForm({
         {reason && <div class="permission-prompt-reason">{reason}</div>}
       </div>
       <div class="permission-prompt-actions">
-        {draft.reasonOpen ? (
+        {denyReason && draft.reasonOpen ? (
           <>
             <textarea
               ref={textareaRef}
@@ -173,6 +179,10 @@ export function PermissionPromptForm({
           <button
             class="btn permission-deny-btn"
             onClick={() => {
+              if (!denyReason) {
+                onDeny();
+                return;
+              }
               const next = { ...draft, reasonOpen: true };
               focusOnOpen.current = true;
               onDraftEdit(next);
@@ -181,6 +191,18 @@ export function PermissionPromptForm({
             disabled={sending}
           >
             Deny
+          </button>
+        )}
+        {allowForSession && (
+          <button
+            class="btn"
+            onClick={() => {
+              save.cancel();
+              onAllowForSession();
+            }}
+            disabled={sending}
+          >
+            Allow for session
           </button>
         )}
         <button

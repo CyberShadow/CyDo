@@ -693,7 +693,7 @@ package mixin template OpencodeRouteIo()
 		case ToolCallDecision.ask:
 		case ToolCallDecision.classifier:
 			auto prompt = PermissionPrompt(callId, tool.name, tool.input,
-				request.message, tool.toolServer, tool.toolSource);
+				request.message, tool.toolServer, tool.toolSource, allowForSession: false, denyReason: false);
 			resolve().then(() => id in permissions_
 				? requestPermission_(prompt, PermissionEscalation.policyAsk) : resolve(cast(string) null))
 				.then((decisionJson) {
@@ -2563,7 +2563,11 @@ unittest
 	{
 		auto session = testSession();
 		session.fold_.onPermissionAsked = &session.askPermission;
-		session.onPreToolUse = (request) => ToolCallRuling(ToolCallDecision.allow);
+		session.onPreToolUse = (request) => ToolCallRuling(ToolCallDecision.ask);
+		session.onToolPermissionRequest = (prompt, escalation) {
+			assert(!prompt.allowForSession && !prompt.denyReason);
+			return resolve(`{"behavior":"allow"}`);
+		};
 		HttpServerConnection waitConnection;
 		int replies, terminals;
 		bool lost;

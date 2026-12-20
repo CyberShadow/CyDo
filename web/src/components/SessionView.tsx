@@ -1509,6 +1509,8 @@ const ComposerArea = memo(function ComposerArea({
         input={task.permissionInput!}
         reason={task.permissionReason}
         expiresAt={task.permissionExpiresAt}
+        allowForSession={task.permissionAllowForSession!}
+        denyReason={task.permissionDenyReason!}
         sending={task.permissionSending}
         driver={task.driver}
         insertTextRef={insertTextRef}
@@ -1674,6 +1676,8 @@ type PermissionPromptFormHostProps = Pick<
   input: Record<string, unknown>;
   reason?: string;
   expiresAt?: number;
+  allowForSession: boolean;
+  denyReason: boolean;
   sending: boolean;
   driver?: string;
   insertTextRef: RefObject<((text: string) => void) | null>;
@@ -1692,16 +1696,18 @@ const PermissionPromptFormHost = memo(function PermissionPromptFormHost({
   input,
   reason,
   expiresAt,
+  allowForSession,
+  denyReason,
   sending,
   driver,
   insertTextRef,
 }: PermissionPromptFormHostProps) {
   const { draft } = useTaskProjection(uuid, permissionDraft)!;
-  const handlePermissionAllow = (toolUseId: string) => {
+  const handlePermissionAllow = (behavior: "allow" | "allow_for_session") => {
     onPermissionPromptResponse(
       tid,
       toolUseId,
-      JSON.stringify({ behavior: "allow" } satisfies PermissionPromptResponse),
+      JSON.stringify({ behavior } satisfies PermissionPromptResponse),
     );
   };
 
@@ -1732,12 +1738,17 @@ const PermissionPromptFormHost = memo(function PermissionPromptFormHost({
       input={input}
       reason={reason}
       expiresAt={expiresAt}
+      allowForSession={allowForSession}
+      denyReason={denyReason}
       sending={sending}
       onCancelTimeout={() => {
         onPermissionPromptCancelTimeout(tid, toolUseId);
       }}
       onAllow={() => {
-        handlePermissionAllow(toolUseId);
+        handlePermissionAllow("allow");
+      }}
+      onAllowForSession={() => {
+        handlePermissionAllow("allow_for_session");
       }}
       onDeny={(message) => {
         handlePermissionDeny(toolUseId, message);

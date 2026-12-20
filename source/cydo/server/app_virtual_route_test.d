@@ -154,7 +154,8 @@ private final class FakeRouteSession : RouteOutputSession, PermissionPromptSessi
 
 	Promise!string raisePermission(string id)
 	{
-		return requestPermission(PermissionPrompt(id, "Bash", JSONFragment(`{"command":"pwd"}`)),
+		return requestPermission(PermissionPrompt(id, "Bash", JSONFragment(`{"command":"pwd"}`),
+			allowForSession: false, denyReason: true),
 			PermissionEscalation.policyAsk);
 	}
 }

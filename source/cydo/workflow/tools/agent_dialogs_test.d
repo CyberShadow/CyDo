@@ -189,7 +189,8 @@ unittest
 	auto test = new DialogTest;
 	test.session.request(AgentDialog("confirm", AgentDialogKind.confirm, "Confirm"));
 	test.backend.decideToolPermission(test.tid,
-		PermissionPrompt("permission", "Bash", JSONFragment(`{"command":"echo hello"}`)),
+		PermissionPrompt("permission", "Bash", JSONFragment(`{"command":"echo hello"}`),
+			allowForSession: false, denyReason: true),
 		PermissionEscalation.policyAsk).ignoreResult();
 	test.respond("confirm", AgentDialogResult.confirmed);
 	assert(test.frames.length == 2 && test.frames[$ - 1].dialog_id == "");

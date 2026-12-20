@@ -51,7 +51,7 @@ async function pendingPrompt(client: HarnessClient, tid: number) {
 function answer(
   client: HarnessClient,
   prompt: Awaited<ReturnType<typeof pendingPrompt>>,
-  behavior: "allow" | "deny"
+  behavior: "allow" | "allow_for_session" | "deny"
 ) {
   client.send({
     type: "permission_prompt_response",
@@ -125,6 +125,55 @@ harnessTest(
     );
     assertCleared(client, tid, block.itemId);
   }
+);
+
+// Codex caches session approvals for matching commands.
+harnessTest(
+  "reuses a Codex session approval on the next turn",
+  options("untrusted", "ask"),
+  async ({ client, agentType }) => {
+    const tid = await client.createTask(agentType, runCommand, "blank");
+    const prompt = await pendingPrompt(client, tid);
+    assert.equal(prompt.input.command, command);
+    assert.equal(prompt.allow_for_session, true);
+    assert.equal(prompt.deny_reason, false);
+
+    answer(client, prompt, "allow_for_session");
+    assert.equal((await waitForResult(client, tid)).is_error, false);
+    await client.waitForTurnIdle(tid, () =>
+      commandResults(client, tid, command).includes(marker),
+    );
+    assertCleared(client, tid, prompt.tool_use_id);
+
+    const cursor = client.frames.length;
+    client.sendMessage(tid, runCommand);
+    const outcome = await client.waitFor(
+      "repeated command result or prompt",
+      () =>
+        prompts(client, cursor)[0] ??
+        client.frames
+          .slice(cursor)
+          .find(
+            (frame) =>
+              "event" in frame &&
+              frame.tid === tid &&
+              frame.event.type === "turn/result",
+          ),
+    );
+    assert.ok(
+      "event" in outcome,
+      "The repeated command requested approval again",
+    );
+    assert.equal((await waitForResult(client, tid, cursor)).is_error, false);
+    await client.waitForTurnIdle(
+      tid,
+      () =>
+        commandResults(client, tid, command).filter(
+          (output) => output === marker,
+        ).length === 2,
+    );
+    assert.deepEqual(prompts(client, cursor), []);
+  },
 );
 
 // Codex native children issue their own app-server approval requests.

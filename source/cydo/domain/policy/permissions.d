@@ -10,9 +10,9 @@ import cydo.runtime.config : CodexApprovalPolicy;
 
 import uninode.node : UniNode;
 
-string makePermissionAllowJson(const(char)[] inputJson)
+string makePermissionAllowJson(const(char)[] inputJson, bool forSession = false)
 {
-	return toJson(PermissionAllow("allow", JSONFragment(inputJson)));
+	return toJson(PermissionAllow("allow", JSONFragment(inputJson), forSession));
 }
 
 string makePermissionDenyJson(string message)
@@ -90,12 +90,15 @@ struct PermissionPrompt
 	string reason;
 	string toolServer;
 	string toolSource;
+	bool allowForSession;
+	bool denyReason;
 }
 
 struct PermissionDecision
 {
 	bool allow;
 	string message;
+	bool forSession;
 }
 
 /// What a permission policy rules for one tool call.

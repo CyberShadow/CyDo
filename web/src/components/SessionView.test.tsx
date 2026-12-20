@@ -1830,6 +1830,8 @@ it.each([
   {
     prompt: {
       pendingPermission: {
+        allowForSession: false,
+        denyReason: true,
         draft: { reasonOpen: false, reason: "" },
         toolUseId: "permission",
         toolName: "Bash",

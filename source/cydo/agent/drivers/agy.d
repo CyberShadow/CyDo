@@ -738,7 +738,7 @@ package AgyPermissionTool agyPermissionPrompt(string toolUseId, AcpPermissionReq
 	}
 	auto policyName = toolSource == "mcp" ? "mcp__" ~ toolServer ~ "__" ~ toolName : rawToolName;
 	return AgyPermissionTool(PermissionPrompt(toolUseId, toolName, input,
-		params.toolCall.title, toolServer, toolSource), policyName);
+		params.toolCall.title, toolServer, toolSource, allowForSession: false, denyReason: false), policyName);
 }
 
 package bool agyPermissionAllowed(string decision)
@@ -4924,6 +4924,7 @@ unittest
 	string[] requested, withdrawn;
 	permissions.onToolPermissionRequest = (PermissionPrompt prompt, PermissionEscalation) {
 		requested ~= prompt.toolUseId;
+		assert(!prompt.allowForSession && !prompt.denyReason);
 		return decision;
 	};
 	permissions.onToolPermissionRequestWithdrawn = (string id) { withdrawn ~= id; };

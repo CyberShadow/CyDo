@@ -871,16 +871,20 @@ it.each<{
       draft: { reasonOpen: false, reason: "" },
       tid,
       tool_use_id: "permission",
-      tool_name: "Bash",
-      name: "Bash",
+      allow_for_session: true,
+      deny_reason: false,
+      tool_name: "commandExecution",
+      name: "commandExecution",
       input: { command: "pwd" },
       reason: "Requires approval",
     },
     field: "pendingPermission",
     expected: {
       toolUseId: "permission",
+      allowForSession: true,
+      denyReason: false,
       draft: { reasonOpen: false, reason: "" },
-      toolName: "Bash",
+      toolName: "commandExecution",
       input: { command: "pwd" },
       reason: "Requires approval",
     },
@@ -1113,6 +1117,8 @@ it.each(["idle", "turn:changed"] as const)(
 
 const snapshotPermission = {
   tool_use_id: "permission",
+  allow_for_session: false,
+  deny_reason: true,
   tool_name: "Bash",
   name: "Bash",
   input: { command: "pwd" },
@@ -1254,6 +1260,8 @@ it.each([
       pendingDraftEdit,
     },
     pendingPermission: {
+      allowForSession: false,
+      denyReason: true,
       toolUseId: snapshotPermission.tool_use_id,
       toolName: snapshotPermission.name,
       input: snapshotPermission.input,
@@ -1297,6 +1305,8 @@ it.each([
     draft: retainsEdit ? askDraft : snapshotQuestion.draft,
   });
   expect(finished.pendingPermission).toMatchObject({
+    allowForSession: snapshotPermission.allow_for_session,
+    denyReason: snapshotPermission.deny_reason,
     toolUseId:
       prompts === "new" ? "new-permission" : snapshotPermission.tool_use_id,
     draft: retainsEdit ? permissionDraft : snapshotPermission.draft,
@@ -1320,6 +1330,8 @@ it("acknowledges only the prompt draft edit with the matching correlation ID", (
       pendingDraftEdit: "ask-edit",
     },
     pendingPermission: {
+      allowForSession: false,
+      denyReason: true,
       toolUseId: snapshotPermission.tool_use_id,
       toolName: snapshotPermission.name,
       input: snapshotPermission.input,
@@ -1347,6 +1359,8 @@ it.each([
   "reconciles a submitted permission against snapshot prompt $pendingId",
   ({ pendingId, actionable }) => {
     const submittedPermission = {
+      allowForSession: false,
+      denyReason: true,
       draft: snapshotPermission.draft,
       toolUseId: "submitted",
       toolName: "Bash",

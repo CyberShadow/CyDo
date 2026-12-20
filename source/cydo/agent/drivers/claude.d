@@ -3469,7 +3469,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		}
 		auto prompt = PermissionPrompt(envelope.request.tool_use_id,
 			envelope.request.tool_name, envelope.request.input,
-			escalation == PermissionEscalation.policyAsk ? null : envelope.request.decision_reason);
+			escalation == PermissionEscalation.policyAsk ? null : envelope.request.decision_reason,
+			allowForSession: false, denyReason: true);
 		permissionRequestHandler_(prompt, escalation).then((string decision) {
 			// Withdrawn or process exited while the decision was pending.
 			auto toolUseId = requestId in pendingPermissionRequests_;
@@ -5912,6 +5913,7 @@ unittest
 	assert(requests.length == 1);
 	assert(requests[0].toolUseId == "toolu_1");
 	assert(requests[0].toolName == "Bash");
+	assert(!requests[0].allowForSession && requests[0].denyReason);
 	assert(requests[0].input.json == `{"command":"touch x"}`);
 	assert(escalations == [PermissionEscalation.safetyCheck]);
 
