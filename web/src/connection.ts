@@ -11,6 +11,7 @@ import type {
   RemoveDraftImagesRequest,
   RequestHistory,
   RecallOutboxItemRequest,
+  SendNowRequest,
   SealDraftRequest,
   SetAskUserDraftRequest,
   SetDraftRequest,
@@ -431,6 +432,15 @@ export class Connection {
         input: input as DeniedCall["input"],
       } satisfies DeniedCall,
     });
+  }
+
+  sendNow(tid: number, item_id: string, correlation_id: string) {
+    return this.send({
+      type: "send_now",
+      tid,
+      item_id,
+      correlation_id,
+    } satisfies SendNowRequest);
   }
 
   unsendMessage(tid: number, nonce: string) {

@@ -855,6 +855,113 @@ it("requires the unsend capability to remove a live Claude message from the queu
   expect(onUnsend).toHaveBeenCalledExactlyOnceWith(7, nonce);
 });
 
+describe("Send now", () => {
+  const nonce = "native-queued-item";
+  const queuedTask: Partial<TaskState> = {
+    alive: true,
+    historyLoaded: true,
+    driver: "claude",
+    capabilities: { ...testTaskCapabilities, send_now: true },
+    messages: [
+      {
+        id: nonce,
+        type: "user",
+        content: [{ type: "text", text: "Native queued prompt" }],
+        nonce,
+        isProvisional: true,
+        ackState: 3,
+      },
+    ],
+  };
+
+  function showSendNow() {
+    const root = roots.create();
+    const onSendNow = vi.fn();
+    const display = (
+      state: Partial<TaskState> = {},
+      pendingSendNow = new Set<string>(),
+    ) => {
+      roots.render(
+        session(
+          { ...queuedTask, ...state },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          { onSendNow, pendingSendNow },
+        ),
+        root,
+      );
+    };
+    const button = () =>
+      root.querySelector<HTMLButtonElement>("button.send-now-btn");
+    return { root, display, button, onSendNow };
+  }
+
+  it.each<{ state: Partial<TaskState>; reason: string; prompt: string }>([
+    {
+      reason: "the capability is unavailable",
+      state: { capabilities: { ...testTaskCapabilities, send_now: false } },
+      prompt: "Native queued prompt",
+    },
+    {
+      reason: "actions are paused",
+      state: {
+        capabilities: { ...testTaskCapabilities, actions_paused: true },
+      },
+      prompt: "Native queued prompt",
+    },
+    {
+      reason: "the task has stopped",
+      state: { alive: false },
+      prompt: "Native queued prompt",
+    },
+    {
+      reason: "the message is still in the server outbox",
+      state: {
+        messages: [],
+        outbox: [
+          { id: nonce, text: "Outbox prompt", images: [], state: "queued" },
+        ],
+      },
+      prompt: "Outbox prompt",
+    },
+  ])("hides Send now when $reason", ({ state, prompt }) => {
+    const { display, root, button } = showSendNow();
+    display(state);
+    expect(root.textContent).toContain(prompt);
+    expect(button()).toBeNull();
+  });
+
+  it("sends the task ID and queued row nonce on click", async () => {
+    const { display, button, onSendNow } = showSendNow();
+    display();
+    expect(button()).not.toBeNull();
+    await act(() => {
+      button()!.click();
+    });
+    expect(onSendNow).toHaveBeenCalledExactlyOnceWith(7, nonce);
+  });
+
+  it("disables the queued row action while Send now is pending", async () => {
+    const { display, button, onSendNow } = showSendNow();
+    display();
+    expect(button()?.disabled).toBe(false);
+
+    display({}, new Set([`7:${nonce}`]));
+    expect(button()?.disabled).toBe(true);
+    expect(button()?.getAttribute("aria-busy")).toBe("true");
+    await act(() => {
+      button()!.click();
+    });
+    expect(onSendNow).not.toHaveBeenCalled();
+
+    display();
+    expect(button()?.disabled).toBe(false);
+    expect(button()?.getAttribute("aria-busy")).toBeNull();
+  });
+});
+
 const deniedReadId = "denied-read";
 const deniedReadTask: Partial<TaskState> = {
   alive: true,

@@ -500,6 +500,7 @@ export function transcriptFrame(task: TaskState) {
     canEditMessage: !!caps?.edit_message,
     canEditRawEvent: !!caps?.edit_raw_event,
     canUnsend: !!caps?.unsend,
+    canSendNow: !!caps?.send_now && !caps.actions_paused,
     canApproveRetry: !!caps?.approve_retry,
   };
 }

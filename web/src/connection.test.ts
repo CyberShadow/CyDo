@@ -1428,6 +1428,22 @@ describe("Connection client behavior", () => {
     );
   });
 
+  it("serializes the Send now request with separate item and correlation IDs", () => {
+    const conn = new Connection();
+    conn.connect();
+    const ws = completeHandshake(MockWebSocket.instances[0]!);
+    ws.send.mockClear();
+
+    expect(conn.sendNow(7, "queued-item", "send-now-request")).toBe(true);
+    expect(ws.send).toHaveBeenCalledOnce();
+    expect(JSON.parse(ws.send.mock.calls[0]![0] as string)).toEqual({
+      type: "send_now",
+      tid: 7,
+      item_id: "queued-item",
+      correlation_id: "send-now-request",
+    });
+  });
+
   describe("undo request serialization", () => {
     function lastSentJson(ws: MockWebSocket): Record<string, unknown> {
       const call = ws.send.mock.calls.at(-1);

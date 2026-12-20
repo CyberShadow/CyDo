@@ -267,6 +267,8 @@ export function useExportedTaskManager(): TaskManager {
     loadMoreHistory: noop,
     loadAllHistory: noop,
     unsendMessage: noop,
+    sendNow: noop,
+    pendingSendNow: new Set<string>(),
     recallOutboxItem: noop,
     backgroundToolCall: noop,
     compactTask: noop,

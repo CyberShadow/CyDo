@@ -94,6 +94,7 @@ const MockConnection = vi.hoisted(
         Connection["sendPermissionPromptResponse"]
       >(() => true);
       readonly unsendMessage = vi.fn<Connection["unsendMessage"]>(() => true);
+      readonly sendNow = vi.fn<Connection["sendNow"]>(() => true);
       readonly undoTask = vi.fn<Connection["undoTask"]>();
       readonly resumeTask = vi.fn<Connection["resumeTask"]>(() => true);
       readonly requestHistory = vi.fn<Connection["requestHistory"]>(() => true);
@@ -1783,6 +1784,92 @@ describe("task event batches", () => {
     );
     expect(manager.ordinaryDraftStore.read(currentTask().uuid)).toBe(draft);
     expect(connection.writeComposer).not.toHaveBeenCalled();
+  });
+
+  describe("Send now", () => {
+    const nonce = "native-queued-item";
+    const pendingKey = `${tid}:${nonce}`;
+
+    async function sendNow() {
+      await act(() => {
+        manager.sendNow(tid, nonce);
+      });
+      return connection.sendNow.mock.calls[0]![2];
+    }
+
+    beforeEach(() => {
+      addToast.mockClear();
+    });
+
+    it("sends the queued item ID and tracks it as pending", async () => {
+      const correlation = await sendNow();
+      expect(correlation).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      expect(connection.sendNow).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        nonce,
+        correlation,
+      );
+      expect(manager.pendingSendNow).toEqual(new Set([pendingKey]));
+    });
+
+    it.each([
+      { label: "success", notice: undefined },
+      { label: "a notice", notice: "The message is already being delivered." },
+    ])("clears pending on $label", async ({ notice }) => {
+      const correlation_id = await sendNow();
+      expect(manager.pendingSendNow.has(pendingKey)).toBe(true);
+      await act(() => {
+        connection.onControlMessage({
+          type: "task_write_result",
+          tid,
+          correlation_id,
+          ...(notice === undefined ? {} : { notice }),
+        });
+      });
+      expect(manager.pendingSendNow.has(pendingKey)).toBe(false);
+      if (notice === undefined) expect(addToast).not.toHaveBeenCalled();
+      else expect(addToast).toHaveBeenCalledExactlyOnceWith("info", notice);
+      expect(manager.serverError).toBeNull();
+    });
+
+    it("reports the server error and clears pending", async () => {
+      const correlation_id = await sendNow();
+      const error = "Send now failed: control request failed";
+      await act(() => {
+        connection.onControlMessage({
+          type: "task_write_result",
+          tid,
+          correlation_id,
+          error,
+        });
+      });
+      expect(manager.serverError).toEqual({ tid, message: error });
+      expect(manager.pendingSendNow.has(pendingKey)).toBe(false);
+      expect(addToast).not.toHaveBeenCalled();
+    });
+
+    it("clears pending on disconnect", async () => {
+      await sendNow();
+      expect(manager.pendingSendNow.has(pendingKey)).toBe(true);
+      await act(() => {
+        connection.disconnect();
+      });
+      expect(manager.pendingSendNow.size).toBe(0);
+    });
+
+    it("rejects a reply with an unknown correlation while Send now is pending", async () => {
+      await sendNow();
+      expect(() => {
+        connection.onControlMessage({
+          type: "task_write_result",
+          tid,
+          correlation_id: "unknown-correlation",
+        });
+      }).toThrow("Unknown task write result: unknown-correlation");
+      expect(manager.pendingSendNow.has(pendingKey)).toBe(true);
+    });
   });
 
   it("counts a persisted agent-acked envelope during initial replay", async () => {

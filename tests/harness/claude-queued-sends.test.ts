@@ -264,6 +264,7 @@ harnessTest(
     try {
       await expect(assistantText(view, prefix)).toBeVisible();
       const items = await queueThree(client, tid);
+      await expect(view.locator(".send-now-btn")).toHaveCount(3);
       const requests = capture();
       assert.deepEqual(requests.flatMap(queuedPrompts), []);
 

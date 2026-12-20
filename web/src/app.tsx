@@ -374,6 +374,8 @@ function AppContent() {
     questionEventSearch,
     consumeQuestionEvent,
     unsendMessage,
+    sendNow,
+    pendingSendNow,
     recallOutboxItem,
     backgroundToolCall,
     compactTask,
@@ -1032,6 +1034,8 @@ function AppContent() {
                           onLoadMoreHistory={loadMoreHistory}
                           onLoadAllHistory={loadAllHistory}
                           onUnsend={unsendMessage}
+                          onSendNow={sendNow}
+                          pendingSendNow={pendingSendNow}
                           onRecall={recallOutboxItem}
                           onBackgroundToolCall={backgroundToolCall}
                           onCompactTask={compactTask}

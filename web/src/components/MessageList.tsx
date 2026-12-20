@@ -86,6 +86,7 @@ import { UndoMenu, type UndoSelection } from "./UndoMenu";
 import editIcon from "../icons/edit-14.svg?raw";
 import viewSourceIcon from "../icons/view-source-14.svg?raw";
 import forkIcon from "../icons/fork-14.svg?raw";
+import sendNowIcon from "../icons/send-now.svg?raw";
 import undoIcon from "../icons/undo-14.svg?raw";
 import undoFileRevertIcon from "../icons/undo-file-revert-14.svg?raw";
 import sunIcon from "../icons/sun.svg?raw";
@@ -130,6 +131,8 @@ interface Props {
   onUndoDismiss?: (tid: number) => void;
   /** Withdraw a queued, not yet consumed message (by its send nonce). */
   onUnsend?: (tid: number, nonce: string) => void;
+  onSendNow?: (tid: number, nonce: string) => void;
+  pendingSendNow?: ReadonlySet<string>;
   onRecall?: (tid: number, id: string) => void;
   taskEnding?: boolean;
   onBackgroundToolCall?: (tid: number, toolUseId: string) => void;
@@ -932,6 +935,8 @@ const MessageView = memo(
     onUndoSelect,
     onUndoDismiss,
     onUnsend,
+    onSendNow,
+    sendNowPending,
     onRecall,
     taskEnding,
     onBackgroundToolCall,
@@ -954,6 +959,8 @@ const MessageView = memo(
     onUndoSelect?: UndoSelection;
     onUndoDismiss?: () => void;
     onUnsend?: (nonce: string) => void;
+    onSendNow?: (nonce: string) => void;
+    sendNowPending?: boolean;
     onRecall?: (tid: number, id: string) => void;
     taskEnding?: boolean;
     onBackgroundToolCall?: (toolUseId: string) => void;
@@ -1017,6 +1024,9 @@ const MessageView = memo(
 
     const unsendLabel =
       "Un-send this queued message, restoring it to the composer";
+
+    const sendNowLabel =
+      "Send now: deliver queued messages now; the current reply or tool may be interrupted";
 
     if (msg.subtype === "metadata" && !devMode) return null;
 
@@ -1168,6 +1178,23 @@ const MessageView = memo(
               />
             </button>
           )}
+          {onSendNow && msg.nonce && (
+            <button
+              class="msg-action-btn send-now-btn"
+              onClick={() => {
+                onSendNow(msg.nonce!);
+              }}
+              aria-label={sendNowLabel}
+              title={sendNowLabel}
+              disabled={sendNowPending}
+              aria-busy={sendNowPending || undefined}
+            >
+              <span
+                class="action-icon"
+                dangerouslySetInnerHTML={{ __html: sendNowIcon }}
+              />
+            </button>
+          )}
           {uuid && onUndo && (
             <button
               ref={undoButtonRef}
@@ -1292,6 +1319,8 @@ const MessageView = memo(
     prev.onUndoSelect === next.onUndoSelect &&
     prev.onUndoDismiss === next.onUndoDismiss &&
     prev.onUnsend === next.onUnsend &&
+    prev.onSendNow === next.onSendNow &&
+    prev.sendNowPending === next.sendNowPending &&
     prev.onRecall === next.onRecall &&
     prev.taskEnding === next.taskEnding &&
     prev.onBackgroundToolCall === next.onBackgroundToolCall &&
@@ -1370,6 +1399,8 @@ export function MessageList({
   onUndoConfirm,
   onUndoDismiss,
   onUnsend,
+  onSendNow,
+  pendingSendNow,
   onRecall,
   taskEnding,
   onBackgroundToolCall,
@@ -1463,6 +1494,14 @@ export function MessageList({
     [onUndoDismiss, taskTid],
   );
 
+  const handleSendNow = useMemo(
+    () =>
+      onSendNow &&
+      ((nonce: string) => {
+        onSendNow(taskTid, nonce);
+      }),
+    [onSendNow, taskTid],
+  );
   const handleUnsend = useMemo(
     () =>
       onUnsend
@@ -1651,6 +1690,11 @@ export function MessageList({
                         onUndoSelect={handleUndoSelect}
                         onUndoDismiss={handleUndoDismiss}
                         onUnsend={isUnsendable ? handleUnsend : undefined}
+                        onSendNow={isUnsendable ? handleSendNow : undefined}
+                        sendNowPending={
+                          isUnsendable &&
+                          pendingSendNow?.has(`${taskTid}:${msg.nonce}`)
+                        }
                         onRecall={onRecall}
                         taskEnding={taskEnding}
                         onBackgroundToolCall={handleBackgroundToolCall}

@@ -279,6 +279,7 @@ function HeadlessSession({
       onFork={unexpectedInteraction}
       onUndo={unexpectedInteraction}
       onUnsend={unexpectedInteraction}
+      onSendNow={unexpectedInteraction}
       onBackgroundToolCall={unexpectedInteraction}
       onApproveRetry={unexpectedInteraction}
       onUndoConfirm={unexpectedInteraction}

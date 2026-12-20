@@ -141,6 +141,8 @@ interface SessionViewProps {
   onToggleOutline?: () => void;
   onCloseOutline?: () => void;
   onUnsend?: (tid: number, nonce: string) => void;
+  onSendNow?: (tid: number, nonce: string) => void;
+  pendingSendNow?: ReadonlySet<string>;
   onRecall?: (tid: number, id: string) => void;
   onCompactTask?: (tid: number, instructions: string) => void;
   onBackgroundToolCall?: (tid: number, toolUseId: string) => void;
@@ -309,6 +311,8 @@ function SessionViewInner({
   onToggleOutline,
   onCloseOutline,
   onUnsend,
+  onSendNow,
+  pendingSendNow,
   onRecall,
   onCompactTask,
   onBackgroundToolCall,
@@ -1018,6 +1022,8 @@ function SessionViewInner({
             onUndoConfirm={onUndoConfirm}
             onUndoDismiss={onUndoDismiss}
             onUnsend={onUnsend}
+            onSendNow={onSendNow}
+            pendingSendNow={pendingSendNow}
             onRecall={onRecall}
             onBackgroundToolCall={onBackgroundToolCall}
             onApproveRetry={onApproveRetry}
@@ -1398,6 +1404,8 @@ type TranscriptHostProps = Pick<
   | "onUndoConfirm"
   | "onUndoDismiss"
   | "onUnsend"
+  | "onSendNow"
+  | "pendingSendNow"
   | "onRecall"
   | "onBackgroundToolCall"
   | "onApproveRetry"
@@ -1423,6 +1431,8 @@ const TranscriptHost = memo(function TranscriptHost({
   onUndoConfirm,
   onUndoDismiss,
   onUnsend,
+  onSendNow,
+  pendingSendNow,
   onRecall,
   onBackgroundToolCall,
   onApproveRetry,
@@ -1484,6 +1494,8 @@ const TranscriptHost = memo(function TranscriptHost({
       onUndoConfirm={onUndoConfirm}
       onUndoDismiss={onUndoDismiss}
       onUnsend={task.alive && task.canUnsend ? onUnsend : undefined}
+      onSendNow={task.alive && task.canSendNow ? onSendNow : undefined}
+      pendingSendNow={pendingSendNow}
       onRecall={onRecall}
       taskEnding={task.ending}
       onBackgroundToolCall={

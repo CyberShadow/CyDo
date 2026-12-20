@@ -1422,6 +1422,11 @@ button.task-bar-title {
   border-color: var(--warn);
 }
 
+.send-now-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 /* Icons in this slot must use a 14-unit canvas (*-14.svg). */
 .action-icon {
   display: block;

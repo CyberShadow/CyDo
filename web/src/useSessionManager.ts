@@ -355,6 +355,8 @@ export interface TaskManager {
   loadMoreHistory: (tid: number) => void;
   loadAllHistory: (tid: number) => void;
   unsendMessage: (tid: number, nonce: string) => void;
+  sendNow: (tid: number, nonce: string) => void;
+  pendingSendNow: ReadonlySet<string>;
   backgroundToolCall: (tid: number, toolUseId: string) => void;
   compactTask: (tid: number, instructions?: string) => void;
   /** Overrule the auto mode classifier's denial of a tool call and let the
@@ -1607,6 +1609,9 @@ export function useTaskManager(
     [expandHistory],
   );
 
+  const [pendingSendNow, setPendingSendNow] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [pendingTitleSaves, setPendingTitleSaves] = useState<
     ReadonlySet<number>
   >(() => new Set());
@@ -1635,6 +1640,7 @@ export function useTaskManager(
       string,
       | { kind: "prompt-draft"; tid: number }
       | { kind: "resume"; tid: number }
+      | { kind: "send-now"; tid: number; nonce: string }
       | { kind: "mcp"; tid: number; onResult: (error?: string) => void }
       | { kind: "composer" | "recall"; tid: number }
       | {
@@ -2510,6 +2516,16 @@ export function useTaskManager(
             throw new Error(`Unknown task write result: ${msg.correlation_id}`);
           writeOwnersRef.current.delete(msg.correlation_id);
           switch (owner.kind) {
+            case "send-now":
+              setPendingSendNow((pending) => {
+                const next = new Set(pending);
+                next.delete(`${owner.tid}:${owner.nonce}`);
+                return next;
+              });
+              if (msg.error !== undefined) showServerError(msg.error, msg.tid);
+              else if (msg.notice !== undefined)
+                addToastRef.current("info", msg.notice);
+              break;
             case "prompt-draft": {
               const task = findByTid(msg.tid);
               if (task) {
@@ -3508,6 +3524,7 @@ export function useTaskManager(
           if (owner.kind === "prompt-answer") owner.onSettled();
         }
         writeOwnersRef.current.clear();
+        setPendingSendNow(new Set());
         setPendingTitleSaves(new Set());
         taskSettingsRef.current = new Map();
         setTaskSettings(taskSettingsRef.current);
@@ -4363,6 +4380,16 @@ export function useTaskManager(
     connRef.current?.dismissAttention(tid);
   }, []);
 
+  const sendNow = useCallback((tid: number, nonce: string) => {
+    const correlationId = crypto.randomUUID();
+    writeOwnersRef.current.set(correlationId, { kind: "send-now", tid, nonce });
+    if (!connRef.current?.sendNow(tid, nonce, correlationId)) {
+      writeOwnersRef.current.delete(correlationId);
+      return;
+    }
+    setPendingSendNow((pending) => new Set(pending).add(`${tid}:${nonce}`));
+  }, []);
+
   const unsendMessage = useCallback((tid: number, nonce: string) => {
     const message = findByTid(tid)?.messages.find(
       (m) => m.type === "user" && submissionIdentities(m).includes(nonce),
@@ -5022,6 +5049,8 @@ export function useTaskManager(
     questionEventSearch: location.search,
     consumeQuestionEvent,
     unsendMessage,
+    sendNow,
+    pendingSendNow,
     backgroundToolCall,
     compactTask,
     approveRetry,
