@@ -4,10 +4,9 @@ import { test, expect, enterSession, sendMessage } from "./fixtures";
 // Codex excluded: the original Codex lane lacked worktree support
 // (6d8c3e54).
 // Pi and agy do not support conversation forks.
-// OpenCode does not support conversation forks.
 test(
   "forked worktree spike task appears in sidebar",
-  { tag: ["@no-codex", "@no-pi", "@no-agy", "@no-opencode"] },
+  { tag: ["@no-codex", "@no-pi", "@no-agy"] },
   async ({ page }) => {
     // Track WebSocket events to reliably detect task creation/completion.
     const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
@@ -56,9 +55,7 @@ test(
     //    The first task_updated broadcast has alive: false (initial state before
     //    the process starts), so we must wait for alive: true followed by
     //    alive: false to confirm the process has actually run and exited.
-    //    The JSONL file is only fully written after the process exits, so we must
-    //    wait for completion before navigating — otherwise canonical history
-    //    boundaries may not be available yet.
+    //    Wait for completion so the assistant turn has a canonical fork boundary.
     await expect(async () => {
       const spikeEvents = taskUpdatedEvents.filter((e) => e.tid === spikeTid);
       let seenAlive = false;

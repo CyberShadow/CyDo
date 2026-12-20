@@ -365,13 +365,12 @@ harnessTest(
 // Pi lacks conversation undo. See session_integration_test.d:1622–1652 and
 // tools/backend.d:2620. End makes the child terminal and the ensuing follow-up
 // reload clears the preview, so use a real parent Ask against the reopened idle child.
-// Pi, Antigravity, and OpenCode expose no Undo history operation.
+// Pi and Antigravity do not support conversation undo.
 harnessTest(
   "undo scope includes the parent follow-up turn",
   {
-    except: ["pi", "agy", "opencode"],
-    because:
-      "Pi, Antigravity, and OpenCode do not offer conversation undo.",
+    except: ["pi", "agy"],
+    because: "Pi and Antigravity do not support conversation undo.",
   },
   async ({ client, agentType }) => {
     const initial = "undo-initial-result";
@@ -380,6 +379,7 @@ harnessTest(
     const { parent, child } = await completedChild(client, agentType, initial);
     const view = messageListView(client, child);
     await client.reloadHistory(child);
+    await client.waitForTurnIdle(child);
     client.sendMessage(child, `reply with "${selected}"`);
     const anchor = await waitForUserHistoryAnchor(client, child, selected);
     await expect(assistantText(view, selected)).toBeVisible();

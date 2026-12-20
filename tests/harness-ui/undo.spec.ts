@@ -72,10 +72,9 @@ function appendedRewindMarker(path: string, before: Buffer) {
   return markers[0];
 }
 // Pi and agy do not support conversation undo.
-// OpenCode does not support conversation undo.
 test(
   "undo moves user message text to input box",
-  { tag: ["@no-pi", "@no-agy", "@no-opencode"] },
+  { tag: ["@no-pi", "@no-agy"] },
   async ({ page, agentType }) => {
     const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
     const taskUpdates: TaskUpdatedMessage[] = [];
@@ -95,21 +94,21 @@ test(
 
     await enterSession(page);
 
-    await sendMessage(page, 'Please reply with "reply-one"');
-    await expect(assistantText(page, "reply-one")).toBeVisible();
+    const stop = page.locator(".btn-stop:visible");
+    const markers = [
+      "reply-one",
+      "reply-two",
+      "reply-three",
+      "reply-four",
+      "reply-five",
+    ];
+    for (const [index, marker] of markers.entries()) {
+      if (index > 0) await expect(stop).toHaveCount(0);
+      await sendMessage(page, `Please reply with "${marker}"`);
+      await expect(assistantText(page, marker)).toBeVisible();
+    }
 
-    await sendMessage(page, 'Please reply with "reply-two"');
-    await expect(assistantText(page, "reply-two")).toBeVisible();
-
-    await sendMessage(page, 'Please reply with "reply-three"');
-    await expect(assistantText(page, "reply-three")).toBeVisible();
-
-    await sendMessage(page, 'Please reply with "reply-four"');
-    await expect(assistantText(page, "reply-four")).toBeVisible();
-
-    await sendMessage(page, 'Please reply with "reply-five"');
-    await expect(assistantText(page, "reply-five")).toBeVisible();
-
+    if (agentType === "opencode") await expect(stop).toHaveCount(0);
     await killSession(page, agentType);
     const tid = currentTaskTid(page);
     const path = agentType === "claude" ? historyPathForTask(tid) : undefined;
@@ -292,9 +291,9 @@ test(
 );
 
 // Codex does not support undo at an assistant boundary (15d7792c).
-// Pi does not support conversation undo.
 // Pi and agy do not support conversation undo.
-// OpenCode does not support conversation undo.
+// The follow-up is sent as soon as reply text appears. OpenCode can deliver
+// both prompts in one execution, leaving the follow-up without an undo boundary.
 test(
   "offline assistant undo retains its prompt",
   { tag: ["@no-codex", "@no-pi", "@no-agy", "@no-opencode"] },

@@ -13,15 +13,16 @@ import {
   waitForUserHistoryAnchor,
 } from "./history-actions";
 
-// Codex excluded: checks the non-Codex JSONL undo path rather than Codex
-// native rollback (15d7792c).
-// Offline assistant undo uses file-backed conversation history edits, which Antigravity and OpenCode lack.
+// Codex does not support undo at an assistant boundary (15d7792c).
+// Pi and Antigravity lack conversation undo.
+// The follow-up is sent as soon as reply text appears. OpenCode can deliver
+// both prompts in one execution, leaving the follow-up without an undo boundary.
 harnessTest(
   "offline assistant undo retains its prompt",
   {
     except: ["codex", "pi", "agy", "opencode"],
     because:
-      "Requires offline JSONL conversation undo, which Codex, Pi, Antigravity, and OpenCode lack.",
+      "OpenCode can deliver the follow-up in the same execution when it is sent as soon as reply text appears, leaving it without an undo boundary.",
   },
   async ({ client, agentType }) => {
     const prompt = "ASSISTANT_UNDO_PROMPT";
@@ -86,13 +87,12 @@ harnessTest(
   },
 );
 
-// Pi, Antigravity, and OpenCode expose no Undo history operation.
+// Pi and Antigravity do not support conversation undo.
 harnessTest(
   "refuses a stale undo preview and accepts a fresh scope",
   {
-    except: ["pi", "agy", "opencode"],
-    because:
-      "Pi, Antigravity, and OpenCode do not offer conversation undo.",
+    except: ["pi", "agy"],
+    because: "Pi and Antigravity do not support conversation undo.",
   },
   async ({ client, agentType }) => {
     const first = "UNDO_SCOPE_FIRST";

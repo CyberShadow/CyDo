@@ -454,12 +454,12 @@ harnessTest(
   },
 );
 
-// Pi, Antigravity, and OpenCode expose no Undo history operation.
+// Pi and Antigravity do not support conversation undo.
 harnessTest(
   "replays a new generation after another client undoes while disconnected",
   {
-    except: ["pi", "agy", "opencode"],
-    because: "Requires the agent's conversation Undo operation.",
+    except: ["pi", "agy"],
+    because: "Pi and Antigravity do not support conversation undo.",
   },
   async ({ client, agentType }) => {
     const tid = await seed(client, agentType);
@@ -490,12 +490,12 @@ harnessTest(
   },
 );
 
-// Pi, Antigravity, and OpenCode expose no Undo history operation.
+// Pi and Antigravity do not support conversation undo.
 harnessTest(
   "restores history when a peer reloads before the resume header",
   {
-    except: ["pi", "agy", "opencode"],
-    because: "Requires the agent's conversation Undo operation.",
+    except: ["pi", "agy"],
+    because: "Pi and Antigravity do not support conversation undo.",
   },
   async ({ client, agentType }) => {
     const tid = await seed(client, agentType);

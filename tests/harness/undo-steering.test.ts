@@ -10,12 +10,12 @@ import {
 
 // Codex excluded: the assertion targets queue-operation history, while
 // Codex uses a different steering protocol (1e61bd05).
-// This test requires undo to remove queued steering history. Antigravity and OpenCode have no JSONL undo.
+// Pi and Antigravity lack undo. OpenCode does not give mid-turn steers undo boundaries.
 harnessTest(
   "undo removes preceding queue-operation lines from steering message",
   {
     except: ["codex", "pi", "agy", "opencode"],
-    because: "Requires steering history undo, which Codex, Pi, Antigravity, and OpenCode lack.",
+    because: "Requires queue-operation history and an undo boundary on a mid-turn steer. OpenCode has neither.",
   },
   async ({ client, agentType }) => {
     // master undo-steering.spec.ts:15

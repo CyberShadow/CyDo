@@ -133,7 +133,9 @@ async function assertChild(
 
 // Codex native fork boundaries are covered separately (40647c8e).
 // Copilot native user forks cut before the selected prompt and restore it as a draft.
-// Pi and OpenCode do not support conversation forks.
+// Pi and agy do not support conversation forks.
+// The user-fork assertion for OpenCode would need to expect a draft, as it
+// does for Copilot. OpenCode cuts before the selected prompt.
 test(
   "non-Codex fork boundaries retain the expected prefix and isolate parents",
   { tag: ["@no-codex", "@no-pi", "@no-agy", "@no-opencode"] },

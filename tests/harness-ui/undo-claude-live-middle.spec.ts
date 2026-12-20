@@ -539,9 +539,9 @@ test(
 );
 
 // Codex does not support assistant-boundary undo (40647c8e).
-// Pi does not support conversation undo.
 // Pi and agy do not support conversation undo.
-// OpenCode does not support conversation undo.
+// Follow-ups are sent as soon as reply text appears. OpenCode can deliver
+// both prompts in one execution, leaving the follow-up without an undo boundary.
 test(
   "non-Codex live idle undo removes selected user or assistant history",
   { tag: ["@no-codex", "@no-pi", "@no-agy", "@no-opencode"] },

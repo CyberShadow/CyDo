@@ -149,7 +149,8 @@ Recalling a queued message is currently unavailable.
 | Interrupt for a running child with an attached route | ✔ |
 | Native background shells and wakeups | ✔ |
 | View file opens the Live file | ✔ |
-| Fork, undo and standalone session import | ✘ |
+| Fork and undo, including child tasks while the owner runs; file revert in Git workspaces | ✔ |
+| Standalone session import | ✘ |
 | Message editing, raw event editing and manual compaction | ✘ |
 | Live shell output streaming and moving active tool calls to the background | ✘ |
 | Files-panel and file-viewer history tracking for OpenCode write, edit and patch tools | ✘ |
@@ -157,6 +158,26 @@ Recalling a queued message is currently unavailable.
 
 ## Known limits
 
+- CyDo gives a prompt a fork and undo point when OpenCode receives it
+  before an execution's first step. A steer delivered mid-turn has no
+  boundary. A queued prompt that stays parked until a later execution
+  starts, such as after Interrupt, can get a boundary. A turn cut off by
+  server shutdown leaves no idle record, so the first prompt that follows
+  it in history has no boundary.
+- File revert requires a Git workspace. It is offered when undoing a message
+  if none of the undone turns started subagents. Undoing an assistant turn
+  only changes conversation history. Revert can overwrite manual edits on
+  affected paths.
+- Every undo first creates a `(pre-undo)` fork task.
+- Child histories are read-only for fork and undo after the owner exits.
+  Resume the owner to use these operations on its children.
+- If the OpenCode worker exits or another OpenCode execution intervenes
+  (HTTP 409) between staging and committing a revert, CyDo reports a failed
+  undo. Files may already have been restored, and the pre-undo backup task
+  holds the full history. The next message makes OpenCode commit the staged
+  revert. The message reaches the provider and is saved in OpenCode history,
+  and CyDo ends the session. After Resume, history is cut at the undo point
+  and includes that message.
 - A child's or shell's terminal event clears its background work before
   the owner's wake starts. A wake that starts after End's final idle
   check may be cut short. An autonomous wake can also race a live

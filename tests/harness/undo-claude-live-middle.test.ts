@@ -61,10 +61,10 @@ function userPrompt(turn: string) {
   return `Please reply with "${turn}"`;
 }
 
-// These tests require conversation undo and canonical undo boundaries; Antigravity and OpenCode lack JSONL undo.
+// Pi and Antigravity do not support conversation undo.
 harnessTest(
   "all agents publish canonical boundary patches without duplicate transcript messages",
-  { except: ["pi", "agy", "opencode"], because: "Pi, Antigravity, and OpenCode lack conversation undo." },
+  { except: ["pi", "agy"], because: "Pi and Antigravity do not support conversation undo." },
   async ({ client, agentType }) => {
     const bootstrap = "boundary-bootstrap";
     // master undo-claude-live-middle.spec.ts:197
@@ -82,6 +82,7 @@ harnessTest(
     client.sendMessage(tid, targetPrompt);
     // master undo-claude-live-middle.spec.ts:206
     await expect(assistantText(view, turn)).toBeVisible();
+    if (agentType === "opencode") await client.waitForTurnIdle(tid);
     if (agentType === "claude") {
       const liveUser = await waitForUserHistoryAnchor(client, tid, turn);
       const liveReply = await assistantUndoAnchor(client, tid, view, turn);
@@ -263,15 +264,14 @@ async function assertTurnPresence(
   }
 }
 
-// Codex excluded: the generic JSONL undo coverage excludes native Codex
-// rollback, tested separately (40647c8e).
-// These tests require conversation undo and canonical undo boundaries; Antigravity and OpenCode lack JSONL undo.
+// Codex does not support undo at an assistant boundary (40647c8e).
+// Pi and Antigravity do not support conversation undo.
 harnessTest(
   "non-Codex live idle undo removes selected user or assistant history",
   {
-    except: ["codex", "pi", "agy", "opencode"],
+    except: ["codex", "pi", "agy"],
     because:
-      "Requires live conversation undo through the file-backed path, which Codex, Pi, Antigravity, and OpenCode lack.",
+      "Requires live assistant-boundary undo, which Codex, Pi, and Antigravity lack.",
   },
   async ({ client, agentType }) => {
     const turns = [
@@ -286,7 +286,10 @@ harnessTest(
     const view = messageListView(client, tid);
     for (const [index, turn] of turns.entries()) {
       // master undo-claude-live-middle.spec.ts:381
-      if (index > 0) client.sendMessage(tid, userPrompt(turn));
+      if (index > 0) {
+        await client.waitForTurnIdle(tid);
+        client.sendMessage(tid, userPrompt(turn));
+      }
       // master undo-claude-live-middle.spec.ts:382
       await expect(assistantText(view, turn)).toBeVisible();
     }
@@ -338,6 +341,7 @@ harnessTest(
     await expect(
       assistantText(assistantView, "assistant-undo-prefix"),
     ).toBeVisible();
+    await client.waitForTurnIdle(assistantTid);
     // master undo-claude-live-middle.spec.ts:422
     client.sendMessage(
       assistantTid,
@@ -347,6 +351,7 @@ harnessTest(
     await expect(
       assistantText(assistantView, "assistant-undo-selected"),
     ).toBeVisible();
+    await client.waitForTurnIdle(assistantTid);
     // master undo-claude-live-middle.spec.ts:426
     client.sendMessage(
       assistantTid,

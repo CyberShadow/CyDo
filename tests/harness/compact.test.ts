@@ -759,7 +759,7 @@ harnessTest(
   "rejects compaction while an agent waits for an answer",
   {
     except: ["copilot", "pi", "agy", "opencode"],
-    because: "Only Claude and Codex expose this manual compaction readiness transition",
+    because: "Requires Claude or Codex manual compaction readiness. OpenCode has no manual compaction.",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
