@@ -7,6 +7,7 @@ import {
   enterSession,
   openUndoMenu,
   chooseUndo,
+  expectReturnedPrompts,
   sendMessage,
   killSession,
   endSession,
@@ -271,6 +272,10 @@ test(
       explicit: true,
       leafUuid: null,
     });
+    await expectReturnedPrompts(page, [
+      'Please reply with "first-undo-removed"',
+      'Please reply with "second-undo-removed"',
+    ]);
 
     const prompt = 'Please reply with "after-first-undo"';
     await sendMessage(page, prompt);
@@ -380,6 +385,10 @@ test.describe("Copilot busy undo", () => {
     await chooseUndo(page, "Undo conversation");
     await expect(assistantText(page, "keep-busy-owner")).toBeVisible();
     await expect(assistantText(page, "cut-busy-owner")).toHaveCount(0);
+    await expectReturnedPrompts(page, [
+      'Please reply with "cut-busy-owner"',
+      "stall session",
+    ]);
     await expect.poll(() => backups.length).toBe(1);
     await page.locator(`.sidebar-item[data-tid="${backups[0]}"]`).click();
     await expect(assistantText(page, "cut-busy-owner")).toBeVisible();

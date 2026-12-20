@@ -83,6 +83,10 @@ test(
       frames.slice(frameStart).filter((frame) => frame?.type === "error"),
     ).toEqual([]);
 
+    // Recovery currently also returns the post-compaction task-mode reminder.
+    await expect(page.locator(".input-textarea:visible").first()).toHaveValue(
+      /^reply with "After compaction\."/,
+    );
     await sendMessage(page, 'Please reply with "compact-final"');
     await expect(assistantText(page, "compact-final")).toBeVisible({
       timeout,

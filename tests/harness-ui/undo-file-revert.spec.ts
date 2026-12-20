@@ -4,6 +4,7 @@ import {
   enterSession,
   openUndoMenu,
   chooseUndo,
+  expectReturnedPrompts,
   sendMessage,
   killSession,
   assistantText,
@@ -431,6 +432,10 @@ test(
       .toBe(firstContent);
     await expect(secondCheckpointUser).toHaveCount(0);
     await expect(thirdCheckpointUser).toHaveCount(0);
+    await expectReturnedPrompts(page, [
+      `create file ${testFile} with content ${secondContent}`,
+      `create file ${testFile} with content ${thirdContent}`,
+    ]);
 
     await sendMessage(
       page,
@@ -455,6 +460,9 @@ test(
       }),
     ).toHaveCount(0);
     expect(readFileSync(testFile, "utf8").trimEnd()).toBe(fourthContent);
+    await expectReturnedPrompts(page, [
+      `create file ${testFile} with content ${fourthContent}`,
+    ]);
   },
 );
 

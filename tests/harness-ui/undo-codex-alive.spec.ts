@@ -17,6 +17,7 @@ import {
   expect,
   enterSession,
   chooseUndo,
+  expectReturnedPrompts,
   sendMessage,
   assistantText,
   killSession,
@@ -287,6 +288,9 @@ test(
       ),
     ).toHaveCount(2);
 
+    await expectReturnedPrompts(page, [
+      'Please reply with "rolled-count-three"',
+    ]);
     await sendMessage(page, 'Please reply with "rolled-count-four"');
     await expect(assistantText(page, "rolled-count-four")).toBeVisible();
 
@@ -564,6 +568,9 @@ test(
 
     const retainedContextProbe =
       "check context contains aW50ZXJydXB0LXVuZG8tb25l";
+    await expectReturnedPrompts(page, [
+      'Please reply with "interrupt-undo-three"',
+    ]);
     await sendMessage(page, retainedContextProbe);
     await expect(
       assistantText(page, "context-check-passed").last(),
@@ -603,6 +610,11 @@ test(
       }),
     ).toBeVisible();
     await expect(assistantText(page, "interrupt-undo-one")).toBeVisible();
+    await expectReturnedPrompts(page, [
+      'Please reply with "interrupt-undo-two"',
+      retainedContextProbe,
+      interrupted,
+    ]);
 
     await sendMessage(page, retainedContextProbe);
     const contextProbe = assistantText(
@@ -703,6 +715,7 @@ test(
     ).toBeVisible();
     await expect(assistantText(page, "dup-first")).toBeVisible();
 
+    await expectReturnedPrompts(page, ['Please reply with "dup-marker"']);
     const probeMarker = Buffer.from("dup-first").toString("base64");
     await sendMessage(page, `check context contains ${probeMarker}`);
     await expect(
@@ -1121,6 +1134,7 @@ codexProfileTest(
     // follow-up turn lands in a rollout of the same thread under B, never
     // under A or C.
     await expect(page.locator(".input-textarea:visible").first()).toBeEnabled();
+    await expectReturnedPrompts(page, [`Please reply with "${marker3}"`]);
     await sendMessage(page, `Please reply with "${followup}"`);
     await expect(assistantText(page, followup)).toBeVisible({ timeout });
     const followupRollout = await findRolloutJsonlContaining(

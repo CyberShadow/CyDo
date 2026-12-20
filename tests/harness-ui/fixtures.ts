@@ -96,6 +96,16 @@ export async function chooseUndo(
     .click();
 }
 
+/** Wait for the replacement history to return the undone prompts to the composer. */
+export async function expectReturnedPrompts(
+  scope: Page | Locator,
+  prompts: readonly string[],
+) {
+  await expect(scope.locator(".input-textarea:visible").first()).toHaveValue(
+    prompts.join("\n\n"),
+  );
+}
+
 /** Locate top-level assistant text blocks by content (excludes nested tool markdown). */
 export function assistantText(
   page: Page,
