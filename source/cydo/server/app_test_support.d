@@ -1,5 +1,7 @@
 module cydo.server.app_test_support;
 
+version (unittest) import cydo.server.runtime_state : waitForConfigReload;
+
 version (unittest):
 
 import cydo.workflow.history.jsonl_tracker : ClaudeLaunchBaseline;
@@ -4067,13 +4069,13 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 
 	auto app = new App(configDir);
 	app.runtimeState.testConfig = loadRuntimeConfig(configDir);
-	app.configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost.init);
+	app.configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost(
+		onConfigChanged: () {}, onProjectConfigChanged: (string path) {}));
 	app.configWatcher.start(app.config.ui.custom_css.path);
 	app.taskTypeCatalog = new TaskTypeCatalog(configDir, root, definitions,
 		name => agentLeaves(app.config, name), &app.notices.reportProjectTaskTypeLoad,
 		&app.configWatcher.ensureProjectWatch);
-	foreach (name; app.config.agents.keys)
-		app.runtimeState.testAgentsByName[name] = app.runtimeState.createConfiguredAppAgent(app.runtimeState.testConfig, name);
+	app.runtimeState.createAgents();
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost.init);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
 		admitProjects: (const(string)[] paths) { app.projectRepos.admitBeforeLoop(paths); return resolve(); },
@@ -4135,10 +4137,13 @@ YAML";
 		app = setupProjectConfigReloadTest(configDir, root, definitions);
 	}
 
-	void reload(string config)
+	void reload(string config, bool accepted = true)
 	{
 		write(configFile, config);
-		app.runtimeState.requestReload();
+		if (accepted)
+			reloadConfigAndWaitForCommit(app);
+		else
+			app.runtimeState.requestReload();
 		drainNextTicks();
 	}
 }
@@ -5566,6 +5571,21 @@ version (unittest) package(cydo.server) void registerTestWebSocket(App app, Test
 		app.draftSync.connectionOpened(ws.client, frontendBuildId);
 		app.clientHub.add(ws.client);
 	}
+}
+
+version (unittest) package(cydo.server) void reloadConfigAndWaitForCommit(App app)
+{
+	scope (failure) app.runtimeState.closeReloads();
+	TestWebSocket observer;
+	scope (exit) observer.disconnectIfConnected();
+	waitForConfigReload((void delegate() committed) {
+		observer = new TestWebSocket((string payload) {
+			if (jsonParse!TestPublicationProbe(payload).type == "server_status")
+				committed();
+		});
+		registerTestWebSocket(app, observer);
+		app.runtimeState.requestReload();
+	});
 }
 
 package(cydo.server) string defaultAgentName(App app, string workspace)

@@ -1654,7 +1654,7 @@ unittest
 		~ "sandbox: {isolate_filesystem: false, isolate_processes: false, isolate_environment: false}\n"
 		~ "workspaces:\n  retained: {root: " ~ toJson(scratch.path) ~ "}\n");
 	socket.sent = null;
-	app.runtimeState.requestReload();
+	reloadConfigAndWaitForCommit(app);
 	drainNextTicks();
 	bool updated;
 	foreach (payload; socket.sent)

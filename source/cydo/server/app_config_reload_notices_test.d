@@ -267,11 +267,14 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 	app.tasks[1].status = TaskStatus.completed;
 	app.tasks[2].status = TaskStatus.completed;
 
-	void assertReload(string config, bool[] expected)
+	void assertReload(string config, bool[] expected, bool accepted = true)
 	{
 		socket.sent = null;
 		write(configFile, config);
-		app.runtimeState.requestReload();
+		if (accepted)
+			reloadConfigAndWaitForCommit(app);
+		else
+			app.runtimeState.requestReload();
 		drainNextTicks();
 		bool[] updates;
 		foreach (payload; socket.sent)
@@ -288,7 +291,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 
 	assertReload(configHeader ~ workspaceB, [true]);
 	assertReload(fullConfig, [false]);
-	assertReload(configHeader ~ "  a: {root: ~}\n", []);
+	assertReload(configHeader ~ "  a: {root: ~}\n", [], false);
 
 	auto runner = new GatedSubmissionRunner(app, fixture.session);
 	runner.binding.agent = app.runtimeState.tryAgentByName("claude");
@@ -333,14 +336,13 @@ import cydo.protocol : AuthMethod;
 	write(definitions, "task_types:\n  worker:\n    agent: work-claude\n");
 	auto app = new App(configDir);
 	app.runtimeState.testConfig = loadRuntimeConfig(configDir);
-	app.configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost.init);
+	app.configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost(onConfigChanged: () {}));
 	app.configWatcher.start(app.config.ui.custom_css.path);
 	scope (exit) app.configWatcher.stop();
 	app.taskTypeCatalog = new TaskTypeCatalog(configDir, root, definitions,
 		name => agentLeaves(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
-	foreach (agentName; app.config.agents.keys)
-		app.runtimeState.testAgentsByName[agentName] = app.runtimeState.createConfiguredAppAgent(app.runtimeState.testConfig, agentName);
+	app.runtimeState.createAgents();
 
 	auto acceptedConfig = app.config;
 	auto acceptedAgents = app.runtimeState.testAgentsByName.dup;
@@ -506,8 +508,7 @@ unittest
 
 	socket.sent = null;
 	writeConfig("After reload");
-	app.runtimeState.requestReload();
-	drainNextTicks();
+	reloadConfigAndWaitForCommit(app);
 	auto reload = socket.sent.find!(frame => jsonParse!TestPublicationProbe(frame).type == "agents_list");
 	assert(!reload.empty, "Reload should broadcast the agent catalog");
 	assertCatalog(reload.front, "After reload");
@@ -549,8 +550,7 @@ unittest
 	assert(catalog.getTaskTypesForProject(project).byName("worker").allowed_agents.value == allowed);
 
 	write(configFile, remaining);
-	app.runtimeState.requestReload();
-	drainNextTicks();
+	reloadConfigAndWaitForCommit(app);
 	assert("retired" !in app.config.agents && "retired" !in app.runtimeState.testAgentsByName,
 		"The global config reload should remove retired");
 	assert("config" !in app.notices);
@@ -579,7 +579,7 @@ unittest
 	auto originalConfig = app.config;
 
 	fixture.reload(Fixture.matchingPools.replace("p: {pool: {members: [b, c]",
-		"p: {pool: {members: [b]"));
+		"p: {pool: {members: [b]"), false);
 
 	auto notice = "config" in app.notices;
 	assert(notice !is null && notice.level == NoticeLevel.alert);
@@ -610,7 +610,7 @@ unittest
 	assert(originalTypes.byName("successor") !is null);
 	auto originalConfig = app.config;
 
-	fixture.reload(config.replace(inner, inner.replace("[b, c]", "[b]")));
+	fixture.reload(config.replace(inner, inner.replace("[b, c]", "[b]")), false);
 
 	auto notice = "config" in app.notices;
 	assert(notice !is null && notice.level == NoticeLevel.alert);
@@ -1767,8 +1767,7 @@ unittest
 	assert(notice.action.canFind("review-claude"));
 
 	write(configFile, initialConfig ~ "  review-claude: {driver: claude}\n");
-	app.runtimeState.requestReload();
-	drainNextTicks();
+	reloadConfigAndWaitForCommit(app);
 	assert(catalog.getTaskTypesForProject("").byName("reviewer") !is null);
 	assert("task-types" !in app.notices);
 }

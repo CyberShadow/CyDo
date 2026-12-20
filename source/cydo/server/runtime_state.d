@@ -22,7 +22,7 @@ import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv
 import cydo.runtime.launch.types : AgentScopeHost, ResolvedSandbox, RuntimeDirBase, TaskIsolationOverrides;
 import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.web.snapshots : buildServerStatus;
-import cydo.workflow.history.native_history : PreparedNativeHistoryEnv, historyIndexTargets, prepareHistoryIndexesNow;
+import cydo.workflow.history.native_history : HistoryIndexScans, PreparedNativeHistoryEnv, historyIndexTargets, prepareHistoryIndexesNow;
 
 version (unittest) import cydo.foundation.testing : drainNextTicks;
 version (linux) import ae.utils.promise.concurrency : threadAsync;
@@ -73,6 +73,7 @@ final class RuntimeState
 	private HeicConverter heicConverter_;
 	private ulong requestedGeneration_;
 	private StateQueue!ulong reloads_;
+	private HistoryIndexScans historyIndexScans_;
 	private bool reloadsClosed_;
 	version (linux)
 	{
@@ -99,6 +100,7 @@ final class RuntimeState
 		this.configDir = configDir;
 		this.host = host;
 		reloads_ = StateQueue!ulong(&reloadTo, 0);
+		historyIndexScans_ = new HistoryIndexScans;
 		version (linux)
 		{
 			version (unittest)
@@ -237,11 +239,7 @@ final class RuntimeState
 			return resolve(generation);
 		// A synchronous throw from the next transition can be lost in StateQueue.onComplete.
 		try
-			return prepareReload().then((PreparedReload prepared) {
-				if (!reloadsClosed_)
-					host.applyReload(() => commitReload(prepared));
-				return generation;
-			}).except((Exception e) {
+			return prepareReload(host.applyReload).then(() => generation).except((Exception e) {
 				onNextTick(socketManager, { throw e; });
 				return generation;
 			});
@@ -273,7 +271,7 @@ final class RuntimeState
 				&& isPoolName(config, name) == isPoolName(candidate, name));
 	}
 
-	private Promise!PreparedReload prepareReload()
+	private Promise!PreparedReload prepareReloadInputs()
 	{
 		infof("Config file changed, reloading...");
 		PreparedReload prepared;
@@ -302,7 +300,74 @@ final class RuntimeState
 		return resolve(prepared);
 	}
 
-	private ConfigReload commitReload(PreparedReload prepared)
+	private struct ReloadAgents
+	{
+		Agent[string] planned;
+		string[] reused;
+	}
+
+	private ReloadAgents selectReloadAgents(ref CydoConfig candidate, ref Agent[string] replacements)
+	{
+		ReloadAgents selected;
+		foreach (name, ref ac; candidate.agents)
+		{
+			auto existing = name in agentsByName;
+			auto old = name in config.agents;
+			if (existing && old && old.driver.value == ac.driver.value
+				&& old.sandbox.env == ac.sandbox.env)
+			{
+				selected.planned[name] = *existing;
+				selected.reused ~= name;
+			}
+			else
+			{
+				auto replacement = replacements.get(name, null);
+				if (replacement is null)
+					replacements[name] = replacement = createConfiguredAppAgent(candidate, name);
+				selected.planned[name] = replacement;
+			}
+		}
+
+		return selected;
+	}
+
+	private Promise!void prepareReload(void delegate(ConfigReload delegate()) apply)
+	{
+		return prepareReloadInputs().then((PreparedReload prepared) {
+			if (reloadsClosed_)
+				return resolve();
+			if (prepared.rejection !is null || prepared.probe.rejection !is null)
+			{
+				apply(() => commitReload(prepared));
+				return resolve();
+			}
+
+			Agent[string] replacements;
+			auto selected = selectReloadAgents(prepared.candidate, replacements);
+			auto historyEnv = PreparedNativeHistoryEnv(prepared.candidate, selected.planned);
+			Promise!void applyWhenHistoryReady(ReloadAgents agents)
+			{
+				auto targets = historyIndexTargets(prepared.candidate, agents.planned, historyEnv);
+				if (historyIndexScans_.ready(targets))
+				{
+					apply(() => commitReload(prepared, agents, historyEnv));
+					return resolve();
+				}
+
+				return historyIndexScans_.prepare(targets).then({
+					if (reloadsClosed_)
+						return resolve();
+					// A live lookup can adopt an instance before the scan completes.
+					return applyWhenHistoryReady(selectReloadAgents(prepared.candidate, replacements));
+				});
+			}
+
+			return applyWhenHistoryReady(selected);
+		});
+	}
+
+	private ConfigReload commitReload(PreparedReload prepared, ReloadAgents selected = ReloadAgents.init,
+		PreparedNativeHistoryEnv historyEnv = PreparedNativeHistoryEnv.init)
 	{
 		if (prepared.rejection !is null)
 			return rejectReload(prepared.rejection);
@@ -316,27 +381,9 @@ final class RuntimeState
 		catch (ConfigFileException e)
 			return rejectReload(e.msg);
 
-		Agent[string] planned;
-		string[] reused;
-		foreach (name, ref ac; candidate.agents)
-		{
-			auto existing = name in agentsByName;
-			auto old = name in config.agents;
-			if (existing && old && old.driver.value == ac.driver.value
-				&& old.sandbox.env == ac.sandbox.env)
-			{
-				planned[name] = *existing;
-				reused ~= name;
-			}
-			else
-				planned[name] = createConfiguredAppAgent(candidate, name);
-		}
-
 		const jailChanged = globalUsesBwrap(config.sandbox) != globalUsesBwrap(candidate.sandbox);
 		auto result = ConfigReload(
 			authLifetimeChanged: candidate.auth.lifetimeSeconds() != config.auth.lifetimeSeconds());
-		auto historyEnv = PreparedNativeHistoryEnv(candidate, planned);
-		prepareHistoryIndexesNow(historyIndexTargets(candidate, planned, historyEnv));
 		config = candidate;
 		nativeHistoryEnv = historyEnv;
 		poolAllocator.commit(prepared.pools);
@@ -355,12 +402,12 @@ final class RuntimeState
 				result.pauseUnavailableReasonChanged = true;
 			}
 		}
-		foreach (name; reused)
+		foreach (name; selected.reused)
 		{
-			planned[name].setModelAliases(config.agents[name].model_aliases);
-			planned[name].setSystemKeyword(config.system_keyword);
+			selected.planned[name].setModelAliases(config.agents[name].model_aliases);
+			selected.planned[name].setSystemKeyword(config.system_keyword);
 		}
-		agentsByName = planned;
+		agentsByName = selected.planned;
 		return result;
 	}
 
@@ -525,17 +572,54 @@ final class RuntimeState
 
 		ConfigReload testReload()
 		{
-			Nullable!PreparedReload prepared;
-			prepareReload().then((PreparedReload result) { prepared = result; },
-				(Exception e) { onNextTick(socketManager, { throw e; }); }).ignoreResult();
-			drainNextTicks();
-			return commitReload(prepared.get);
+			ConfigReload result;
+			waitForConfigReload((void delegate() finished) {
+				prepareReload((ConfigReload delegate() commit) {
+					result = commit();
+					finished();
+				}).except((Exception e) { onNextTick(socketManager, { throw e; }); }).ignoreResult();
+				drainNextTicks();
+			});
+			return result;
 		}
 
 		ref HeicConverter testHeicConverter() return => heicConverter_;
 		ref CydoConfig testConfig() return => config;
 		ref Agent[string] testAgentsByName() return => agentsByName;
 	}
+}
+
+version (unittest) void waitForConfigReload(void delegate(void delegate()) startReload)
+{
+	import cydo.foundation.testing : HangGuard;
+	import std.exception : collectException;
+
+	bool committed;
+	bool waiting;
+	auto stop = new Exception("Stop waiting for config reload");
+	void leaveLoop()
+	{
+		onNextTick(socketManager, { throw stop; });
+	}
+
+	startReload({
+		assert(!committed);
+		committed = true;
+		if (waiting)
+			leaveLoop();
+	});
+	if (committed)
+		return;
+
+	auto guard = HangGuard("config reload commit", &leaveLoop);
+	scope (exit) guard.cancel();
+	waiting = true;
+	// Leave on a next tick so the commit finishes before the test resumes.
+	auto escaped = collectException(socketManager.loop());
+	if (escaped !is null && escaped !is stop)
+		throw escaped;
+	guard.assertNotFired();
+	assert(committed);
 }
 
 @("An unavailable Pi executable is disabled in the picker")
@@ -1084,7 +1168,69 @@ version (linux) version (unittest)
 		assert(replacement !is state.registeredAgent("worker"));
 		state.adoptAgent("worker", replacement);
 		probe.settle(0);
+		assert(commits == 0);
+		socketManager.loop();
 		assert(commits == 1 && state.registeredAgent("worker") is replacement);
+	}
+
+	@("Reload waits for new history indexes and rechecks adoption before committing")
+	unittest
+	{
+		import cydo.foundation.testing : TestDir;
+		import cydo.runtime.config : AgentDriver;
+		import cydo.runtime.launch.types : NativeHistoryProfile;
+		import std.file : write;
+		import std.path : buildPath;
+
+		foreach (scenario; ["replace", "adopt", "close"])
+		{
+			auto scratch = TestDir("reload-history-index");
+			auto probe = new HoldingReloadProbe;
+			size_t commits;
+			auto state = makeQueuedReloadState(scratch.path, probe, (ConfigReload delegate() commit) {
+				assert(commit().rejection is null);
+				++commits;
+			});
+			auto original = state.registeredAgent("worker");
+			auto root = scratch.sub("profile");
+			auto project = scratch.sub("profile/projects/project");
+			auto transcript = buildPath(project, "history-session.jsonl");
+			write(transcript, "");
+			auto profile = NativeHistoryProfile(AgentDriver.claude, root);
+			auto source = scenario == "replace"
+				? "workspaces: {}\ndefault_agent: worker\nagents: {worker: {driver: claude,"
+					~ " sandbox: {env: {CLAUDE_CONFIG_DIR: '" ~ root ~ "'}}}}\n"
+				: reloadTestConfig ~ "sandbox: {env: {CLAUDE_CONFIG_DIR: '" ~ root ~ "'}}\n";
+			write(configPath(scratch.path), source);
+			state.requestReload();
+			drainNextTicks();
+			assert(probe.requests.length == 1 && commits == 0);
+			probe.settle(0);
+			assert(commits == 0 && state.registeredAgent("worker") is original);
+
+			Agent adopted;
+			if (scenario == "adopt")
+			{
+				adopted = state.createConfiguredAppAgent(state.config, "worker");
+				state.adoptAgent("worker", adopted);
+				assert(!adopted.historyLocatorIndex.installed(root));
+			}
+			else if (scenario == "close")
+				state.closeReloads();
+
+			socketManager.loop();
+			if (scenario == "close")
+			{
+				assert(commits == 0 && state.registeredAgent("worker") is original);
+				continue;
+			}
+			assert(commits == 1);
+			auto installed = state.registeredAgent("worker");
+			assert(installed !is original);
+			if (scenario == "adopt")
+				assert(installed is adopted);
+			assert(installed.historyPath("history-session", profile) == transcript);
+		}
 	}
 
 	@("Reload rechecks catalog compatibility after the probe")
@@ -1116,6 +1262,7 @@ version (linux) version (unittest)
 		assert(validations == 1 && probe.requests.length == 1 && result.rejection is null);
 		probe.settle(0, AgentScopeProbeOutcome(
 			host: Nullable!AgentScopeHost(AgentScopeHost("candidate.slice", "cydo.service"))));
+		socketManager.loop();
 		assert(validations == 2 && result.rejection == new ConfigFileException(ConfigErrorKind.invalid, path, message).msg);
 		assert(state.config == accepted);
 		assert(state.registeredAgent("worker") is worker && state.registeredAgent("candidate") is null);

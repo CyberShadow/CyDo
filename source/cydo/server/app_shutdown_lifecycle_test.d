@@ -1315,7 +1315,7 @@ unittest
 	{
 		auto start = ws.sent.length;
 		write(configFile, configWithWorkspace(workspace, root));
-		app.runtimeState.requestReload();
+		reloadConfigAndWaitForCommit(app);
 		drainNextTicks();
 		TaskListEntry[] updates;
 		foreach (frame; ws.sent[start .. $])

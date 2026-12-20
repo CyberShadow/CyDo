@@ -2663,7 +2663,7 @@ unittest
 				reportImportFailures: (ImportFailure[]) {},
 			), null, (WorkspaceDiscoveryJob[] jobs) =>
 				resolve(jobs.map!(job => WorkspaceDiscoveryOutcome(job.workspace, true)).array));
-			app.runtimeState.requestReload();
+			reloadConfigAndWaitForCommit(app);
 			drainNextTicks();
 			assert(fixture.socket.sent[first .. $].count!(frame =>
 				jsonParse!TestPublicationProbe(frame).type == "task_updated"
