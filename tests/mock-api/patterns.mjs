@@ -1009,6 +1009,9 @@ export function matchPattern(userText, messageBlocks, usageFixture = matchUsageH
   if (/fail with usage limit/i.test(userText))
     return { type: "usage_limit_error" };
 
+  if (/\bprovider-http-400\b/i.test(userText))
+    return { type: "provider_http_400" };
+
   // "reply with "<text>""
   match = userText.match(/reply with "([^"]*)"/i);
   if (match) return { type: "text", text: match[1] };

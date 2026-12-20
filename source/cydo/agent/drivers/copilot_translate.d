@@ -739,6 +739,7 @@ TranslatedEvent[] ignored(SdkEvent event)
 		case "instruction.update":
 		case "system.message":
 		case "model.call_start":
+		case "model.call_failure":
 		case "model.model_call_started":
 		case "model.call_finished":
 		case "model.call_final_result":

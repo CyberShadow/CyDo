@@ -1372,6 +1372,15 @@ function handleResponses(req, res) {
       return;
     }
 
+    if (intent?.type === "provider_http_400") {
+      log("[responses] fixture returning HTTP 400");
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        error: { type: "invalid_request_error", message: "mock provider failure" },
+      }));
+      return;
+    }
+
     // Terminal usage-limit failure: Codex maps a 429 with
     // {"error":{"type":"usage_limit_reached"}} to a fatal UsageLimitReached
     // turn error (no retries).
@@ -1994,18 +2003,18 @@ function handlePiFixture(res, prompt, model) {
       streamTextResponse(res, "Pi retry succeeded", model);
     } else {
       piRetriedPrompts.add(text);
-      piProviderError(res, 500, "api_error", "Pi fixture HTTP 500");
+      messagesProviderError(res, 500, "api_error", "Pi fixture HTTP 500");
     }
     return true;
   }
   if (text?.endsWith("pi rate limit")) {
-    piProviderError(res, 429, "rate_limit_error", "Pi fixture HTTP 429");
+    messagesProviderError(res, 429, "rate_limit_error", "Pi fixture HTTP 429");
     return true;
   }
   return false;
 }
 
-function piProviderError(res, status, type, message) {
+function messagesProviderError(res, status, type, message) {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ type: "error", error: { type, message } }));
 }
@@ -2028,7 +2037,11 @@ function handleMessages(req, res) {
     // listings) into the conversation. Step-sequencing gates below count
     // conversational messages only, so strip system turns up front.
     const messages = rawMessages.filter((m) => m.role !== "system");
-    const { userText, messageBlocks } = selectUserPrompt(messages);
+    let { userText, messageBlocks } = selectUserPrompt(messages);
+    // Claude may merge consecutive user prompts after an API error. In
+    // that request the last prompt block controls this fixture.
+    if (userText !== null && matchPattern(userText, messageBlocks).type === "provider_http_400")
+      userText = messageBlocks.findLast((text) => !text.trimStart().startsWith("<system-reminder>"));
     if (process.env.MOCK_ANTHROPIC_CAPTURE) {
       const users = messages.filter((message) => message.role === "user");
       appendFileSync(
@@ -2082,7 +2095,7 @@ function handleMessages(req, res) {
       userText.includes("Create a structured context checkpoint summary")
     ) {
       if (userText.includes("COMPACT_FAILURE_FIXTURE")) {
-        piProviderError(res, 400, "invalid_request_error", "COMPACT_PROBE_REFUSED");
+        messagesProviderError(res, 400, "invalid_request_error", "COMPACT_PROBE_REFUSED");
       } else {
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         streamTextResponse(res, "Pi compaction summary", model);
@@ -2143,6 +2156,11 @@ function handleMessages(req, res) {
       return;
     }
     const usageTestHeaders = usageTestHeadersForText(userText);
+    if (userText !== null && matchPattern(userText, messageBlocks).type === "provider_http_400") {
+      log("[messages] fixture returning HTTP 400");
+      messagesProviderError(res, 400, "invalid_request_error", "mock provider failure");
+      return;
+    }
     if (userText === "usage-model-overload-probe") {
       log(`[usage-model-overload-probe] ${model}`);
       if (model.startsWith("claude-opus")) {
@@ -2970,6 +2988,14 @@ function handleGeminiGenerateContent(req, res) {
 
     const { blocks: messageBlocks, images = [] } = prompt;
     const sharedIntent = matchPattern(userText, messageBlocks);
+    if (sharedIntent.type === "provider_http_400") {
+      log("[gemini] fixture returning HTTP 400");
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        error: { code: 400, status: "INVALID_ARGUMENT", message: "mock provider failure" },
+      }));
+      return;
+    }
     if (sharedIntent.type === "spawn_child") {
       if (!declaredTools.has("invoke_subagent")) {
         throw new Error(

@@ -231,6 +231,14 @@ function handleChatCompletions(socket, body) {
 }
 
 function respondToIntent(socket, intent, parsed, userText) {
+  if (intent.type === "provider_http_400") {
+    log("chat completions fixture returning HTTP 400");
+    sendJson(socket, 400, "Bad Request", {
+      error: { type: "invalid_request_error", message: "mock provider failure" },
+    });
+    return;
+  }
+
   const chatId = nextChatId();
 
   if (intent.type === "history_resume") {

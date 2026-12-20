@@ -6174,6 +6174,7 @@ unittest
 		"instruction.update",
 		"system.message",
 		"model.call_start",
+		"model.call_failure",
 		"model.model_call_started",
 		"model.call_finished",
 		"model.call_final_result",
