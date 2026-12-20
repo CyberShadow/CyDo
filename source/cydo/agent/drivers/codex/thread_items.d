@@ -746,12 +746,12 @@ string extractCommandExecutionInput(JSONFragment commandActions, JSONFragment ac
 	if (command.length > 0)
 	{
 		if (actionType == "unknown" && actionCommand.length > 0)
-			return toJson(CommandInput(actionCommand, ""));
-		return toJson(CommandInput(command, ""));
+			return toJson(CommandInput(actionCommand));
+		return toJson(CommandInput(command));
 	}
 
 	if (actionCommand.length > 0)
-		return toJson(CommandInput(actionCommand, ""));
+		return toJson(CommandInput(actionCommand));
 
 	return extractCommandInput(action);
 }
@@ -765,7 +765,7 @@ string extractCommandActionsInput(JSONFragment commandActions)
 		return null;
 
 	import cydo.protocol : CommandInput;
-	return toJson(CommandInput(command, ""));
+	return toJson(CommandInput(command));
 }
 
 /// Extract a single user-level command from Codex commandActions.
@@ -1038,7 +1038,7 @@ unittest
 	auto command = itemEvents("call_mock_00002");
 	assert(command.length == 3);
 	assert(command[0].input.json
-		== `{"command":"printf failure-marker \u0026\u0026 exit 7","description":""}`,
+		== `{"command":"printf failure-marker \u0026\u0026 exit 7"}`,
 		command[0].input.json);
 	assert(command[1].output == "failure-marker");
 	assert(command[2].type == "item/result"

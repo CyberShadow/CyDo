@@ -1409,11 +1409,11 @@ struct TurnDeltaEvent
 	@JSONOptional JSONFragment extras;
 }
 
-/// Command input for Bash tool_use blocks (Codex agent).
+/// Shell command input translated from Codex items.
+@WireSemantics("Codex command items and approval prompts carry the command text only.")
 struct CommandInput
 {
 	string command;
-	string description;
 }
 
 struct CollabAgentInput

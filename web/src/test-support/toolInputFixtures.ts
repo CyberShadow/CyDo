@@ -96,8 +96,9 @@ export const opencodeMultiFilePatch = {
   patchText: `*** Begin Patch\n${opencodeAddSection}\n${opencodeMoveSection}\n*** End Patch`,
 };
 
+const shellCommand = { command: "echo sample-command" };
 const shell = {
-  command: "echo sample-command",
+  ...shellCommand,
   description: "Sample shell description",
 };
 const search = {
@@ -273,17 +274,17 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
   "codex/commandExecution": {
     name: "commandExecution",
     driver: "codex",
-    sample: shell,
+    sample: shellCommand,
   },
   "codex/local_shell_call": {
     name: "local_shell_call",
     driver: "codex",
-    sample: shell,
+    sample: shellCommand,
   },
   "codex/exec_command": {
     name: "exec_command",
     driver: "codex",
-    sample: shell,
+    sample: shellCommand,
   },
   "claude/Edit": {
     name: "Edit",

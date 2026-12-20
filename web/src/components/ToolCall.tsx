@@ -255,11 +255,7 @@ function defineInputDecoders<Fields>() {
 
 const defineCommandInputDecoders = defineInputDecoders<CommandInput>();
 
-const shellInputDecoders = defineInputDecoders<Pick<CommandInput, "command">>()(
-  {
-    command: string,
-  },
-);
+const shellInputDecoders = defineCommandInputDecoders({ command: string });
 
 function extractShellInputCommand(
   input: Record<string, unknown>,
@@ -1995,7 +1991,6 @@ const shellView =
     };
     const commandDecoders = defineCommandInputDecoders({
       command: commandDecoder,
-      description: text,
     });
     const commands = fields.withDecoders({
       ...commandDecoders,
@@ -2004,7 +1999,7 @@ const shellView =
     const command = commands.take("command") ?? commands.take("cmd");
     const displayCommand = command ?? action?.command;
     if (displayCommand === undefined) return null;
-    const description = commands.take("description");
+    const description = fields.take("description", text);
     const timeout =
       variant === undefined ? undefined : fields.take("timeout", number);
     const interval =

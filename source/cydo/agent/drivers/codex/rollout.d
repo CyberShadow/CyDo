@@ -1419,7 +1419,7 @@ string extractCommandInput(JSONFragment action)
 			cmd = act.command.join(" ");
 		}
 		import cydo.protocol : CommandInput;
-		return toJson(CommandInput(cmd, ""));
+		return toJson(CommandInput(cmd));
 	}
 	catch (Exception e)
 	{ tracef("extractBashInput: parse error: %s", e.msg); return null; }

@@ -4641,13 +4641,6 @@ unittest
 		@JSONOptional JSONFragment input;
 	}
 
-	@JSONPartial
-	struct ParsedCommandInput
-	{
-		string command;
-		string description;
-	}
-
 	enum userCommand =
 		`/run/current-system/sw/bin/zsh -lc "python - <<'PY'\nprint(\"wrapped\")\nPY"`;
 	enum wrappedCommand =
@@ -4670,13 +4663,8 @@ unittest
 	auto startedEvent = jsonParse!EmittedStartedEvent(emitted[0]);
 	assert(startedEvent.type == "item/started");
 	assert(startedEvent.name == "commandExecution");
-	assert(startedEvent.input.json !is null);
-
-	auto input = jsonParse!ParsedCommandInput(startedEvent.input.json);
-	assert(
-		input.command == userCommand && input.description == "",
-		"expected multiline commandAction to preserve semantic command; actual=" ~ input.command,
-	);
+	auto input = startedEvent.input.json;
+	assert(input == `{"command":` ~ toJson(userCommand) ~ "}", input);
 }
 
 unittest
@@ -4853,24 +4841,13 @@ unittest
 
 unittest
 {
-	@JSONPartial
-	struct ParsedCommandInput
-	{
-		string command;
-		string description;
-	}
-
 	enum multiActions =
 		`[{"type":"read","command":"sed -n '1,1p' file"},{"type":"read","command":"sed -n '2,2p' file"}]`;
 	enum wrappedCommand =
 		`/nix/store/bash/bin/bash -lc "sed -n '1,1p' file\nprintf '\n--- section ---\n'\nsed -n '2,2p' file"`;
 
-	auto input = jsonParse!ParsedCommandInput(
-		extractCommandExecutionInput(JSONFragment(multiActions), JSONFragment.init, wrappedCommand));
-	assert(
-		input.command == wrappedCommand && input.description == "",
-		"expected multi-action commandExecution input to preserve wrapper; actual=" ~ input.command,
-	);
+	auto input = extractCommandExecutionInput(JSONFragment(multiActions), JSONFragment.init, wrappedCommand);
+	assert(input == `{"command":` ~ toJson(wrappedCommand) ~ "}", input);
 }
 
 unittest
@@ -9608,7 +9585,7 @@ unittest
 		f.request(37, "task");
 		assert(f.connection.sentMessages.length == 0 && prompts.length == 1);
 		assert(prompts[0].toolUseId == "command" && prompts[0].toolName == "commandExecution");
-		assert(jsonParse!SO(prompts[0].input.json)["command"] == SO.from("printf x"));
+		assert(prompts[0].input.json == `{"command":"printf x"}`, prompts[0].input.json);
 		assert(stages == [ItemPermissionStage.asked]);
 		answer.fulfill(dangerous ? `{"behavior":"deny"}` : `{"behavior":"allow"}`);
 		f.expectReply(37, dangerous ? "decline" : "accept");
