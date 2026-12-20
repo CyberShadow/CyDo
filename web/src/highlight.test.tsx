@@ -129,6 +129,76 @@ describe("useHighlight", () => {
     }
   });
 
+  it.each(["gate close", "unmount", "code change"])(
+    "aborts pending highlighting on %s without another render",
+    async (change) => {
+      const { useHighlight, HighlightGateContext } = await importHighlight();
+      const backend = await import("./highlightBackend");
+      const tokenize = vi.spyOn(backend, "tokenize").mockImplementation(
+        (_code, _lang, _theme, signal) =>
+          new Promise((_resolve, reject) => {
+            signal!.addEventListener(
+              "abort",
+              () => {
+                reject(new Error("tokenization aborted"));
+              },
+              {
+                once: true,
+              },
+            );
+          }),
+      );
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const renders: Array<ReturnType<typeof useHighlight>> = [];
+
+      function Probe({ code }: { code: string }) {
+        renders.push(useHighlight(code, "typescript"));
+        return null;
+      }
+
+      function view(code: string, gate = true) {
+        return h(
+          HighlightGateContext.Provider,
+          { value: gate },
+          h(Probe, { code }),
+        );
+      }
+
+      try {
+        await act(() => {
+          render(view("let x = 1;"), container);
+        });
+        expect(tokenize).toHaveBeenCalledTimes(1);
+        const signal = tokenize.mock.calls[0]![3]!;
+        expect(signal.aborted).toBe(false);
+
+        const expectedRenderCount =
+          renders.length + (change === "unmount" ? 0 : 1);
+        await act(() => {
+          render(
+            change === "unmount"
+              ? null
+              : view(
+                  change === "code change" ? "let x = 2;" : "let x = 1;",
+                  change !== "gate close",
+                ),
+            container,
+          );
+        });
+        expect(signal.aborted).toBe(true);
+        await actStep();
+        expect(renders).toHaveLength(expectedRenderCount);
+        expect(renders.at(-1)).toEqual({ tokens: null, pending: true });
+      } finally {
+        await act(() => {
+          render(null, container);
+        });
+        container.remove();
+      }
+    },
+  );
+
   it("does not render a completion after unmount", async () => {
     const language = deferred<undefined>();
     const highlighter = {

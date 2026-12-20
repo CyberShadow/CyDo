@@ -266,7 +266,9 @@ Before changing anything visible, read the UI style guide in `docs/ui-style.md`.
 - **Inspectable source.** Every event that changes what the UI shows must be reachable from some message's View source (its `rawSource` and sequence), so any rendered state traces back to the agent output that produced it. The only exemption is a transient status value the model never sees and the next measurement supersedes, such as the context-window meter (`session/context_usage`). Such an event is still a sequenced task event that carries the native reply or push as its raw source. It attaches to no message, and dev mode exposes its source next to the value it drives. Do not apply the exemption to anything rendered in the conversation or anything that reaches the model.
 - `connection.ts` — WebSocket client class
 - `ansi.ts` — ANSI escape sequence parser for colored Bash output
-- `highlight.ts` — Shiki-based syntax highlighting for code blocks
+- `highlight.ts` — Syntax highlighting for code blocks. Shiki runs in
+  `highlight.worker.ts` in the live app. Export and Vitest use the
+  in-process engine.
 - Components: `SessionView`, `Sidebar`, `MessageList`, `InputBox`, `AssistantMessage`, `UserMessage`, `ToolCall`, `Markdown`, `SystemBanner`
 
 ### Message Flow

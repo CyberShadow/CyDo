@@ -3,6 +3,7 @@ import { render } from "preact";
 import { act } from "preact/test-utils";
 import { beforeEach, expect, it, vi } from "vitest";
 import { HighlightGateContext } from "../highlight";
+import * as highlightBackend from "../highlightBackend.inProcess";
 import { buildFlowSourceTree } from "../lib/contentFlow";
 import { analyzeEmbedded, toolProgram } from "../lib/embeddedFlow";
 import type { SourceNode } from "../lib/sourceTree";
@@ -88,7 +89,7 @@ function sourceView() {
   const container = roots.create();
 
   function view(
-    sources: string[],
+    sources: string[] | SourceNode,
     {
       language = "python",
       theme = "dark",
@@ -101,7 +102,9 @@ function sourceView() {
       suffix?: string;
     } = {},
   ) {
-    const root = shellTree(sources, language, suffix);
+    const root = Array.isArray(sources)
+      ? shellTree(sources, language, suffix)
+      : sources;
     return (
       <ThemeContext.Provider value={theme}>
         <HighlightGateContext.Provider value={gate}>
@@ -246,6 +249,65 @@ it("does not tokenize an embed until the highlight gate opens", async () => {
   await source.settled();
   expect(source.colors()).toEqual([{ text: "print(1)", color: red }]);
 });
+
+it.each(["gate close", "unmount", "code change"])(
+  "aborts pending embed highlighting on %s and leaves the view unchanged",
+  async (change) => {
+    const tokenize = vi.spyOn(highlightBackend, "tokenize").mockImplementation(
+      (_code, _lang, _theme, signal) =>
+        new Promise((_resolve, reject) => {
+          signal!.addEventListener(
+            "abort",
+            () => {
+              reject(new Error("tokenization aborted"));
+            },
+            {
+              once: true,
+            },
+          );
+        }),
+    );
+    const source = sourceView();
+    const root = shellTree(["print(1)"], "python", "#");
+
+    try {
+      await act(() => {
+        render(source.view(root), source.container);
+      });
+      expect(tokenize).toHaveBeenCalledTimes(1);
+      const signal = tokenize.mock.calls[0]![3]!;
+      expect(signal.aborted).toBe(false);
+      expect(source.pending()).toBe(true);
+
+      const markup = source.container.innerHTML;
+      const expectedMarkup =
+        change === "unmount"
+          ? ""
+          : markup.replaceAll(
+              "print(1)",
+              change === "code change" ? "print(2)" : "print(1)",
+            );
+      await act(() => {
+        render(
+          change === "unmount"
+            ? null
+            : source.view(change === "code change" ? ["print(2)"] : root, {
+                gate: change !== "gate close",
+              }),
+          source.container,
+        );
+      });
+      expect(signal.aborted).toBe(true);
+      await actStep();
+      expect(source.container.innerHTML).toBe(expectedMarkup);
+    } finally {
+      await act(() => {
+        render(null, source.container);
+      });
+      tokenize.mockRestore();
+    }
+  },
+);
 
 it.each([
   ["print", "print(1"],

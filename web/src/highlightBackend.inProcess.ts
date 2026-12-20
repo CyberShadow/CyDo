@@ -1,5 +1,7 @@
 import { tokenizeInProcess, type ShikiTheme } from "./highlightEngine";
 
+export { startInProcess as startHighlighter } from "./highlightEngine";
+
 export async function tokenize(
   code: string,
   lang: string,

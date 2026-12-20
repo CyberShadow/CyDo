@@ -506,7 +506,7 @@ class TransportAdapter
 			"default-src 'self'; " ~
 			"script-src 'self' 'wasm-unsafe-eval'; " ~
 			"style-src 'self' 'unsafe-inline'; " ~
-			"worker-src blob:; " ~
+			"worker-src 'self' blob:; " ~
 			"connect-src 'self' ws: wss:; " ~
 			"img-src 'self' data:; " ~
 			"object-src 'none'; " ~
@@ -2162,6 +2162,18 @@ unittest
 	assert(response.status == HttpStatusCode.OK, response.status.to!string);
 	auto policy = response.headers.get("Content-Security-Policy", null);
 	assert(policy.split(";").map!(directive => directive.strip()).canFind("form-action 'self'"), policy);
+}
+
+// The application index allows same-origin and blob workers.
+unittest
+{
+	import std.algorithm : canFind, map;
+	import std.string : split, strip;
+
+	auto response = requestOverUnixSocket(false, "/", "localhost:3940");
+	assert(response.status == HttpStatusCode.OK, response.status.to!string);
+	auto policy = response.headers.get("Content-Security-Policy", null);
+	assert(policy.split(";").map!(directive => directive.strip()).canFind("worker-src 'self' blob:"), policy);
 }
 
 // The no-auth Host check runs before serving the public manifest.

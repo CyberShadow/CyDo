@@ -20,6 +20,11 @@ function getHighlighter(): Promise<Highlighter> {
   return highlighterPromise;
 }
 
+export function startInProcess() {
+  // Tokenization reports initialization failures when a request needs the engine.
+  void getHighlighter().catch(() => {});
+}
+
 const customLanguages: Readonly<Record<string, typeof jqGrammar>> = {
   jq: jqGrammar,
 };

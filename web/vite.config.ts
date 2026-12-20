@@ -22,6 +22,7 @@ const https: ServerOptions | undefined =
     : undefined;
 
 export default defineConfig({
+  worker: { format: "es" },
   plugins: [
     preact(),
     {

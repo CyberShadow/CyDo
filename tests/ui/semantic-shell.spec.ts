@@ -57,6 +57,13 @@ test("semantic shell: heredoc script renders with syntax-highlighted body", asyn
 
   // The script content should be visible
   await expect(semanticScript).toContainText("import json");
+  await expect(
+    semanticScript
+      .locator("pre")
+      .filter({ hasText: "import json" })
+      .locator('span[style*="color"]')
+      .filter({ hasText: /^import$/ }),
+  ).toBeVisible({ timeout });
 
   // The terminator should be visible as the footer
   await expect(semanticScript).toContainText("PY");
