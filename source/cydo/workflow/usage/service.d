@@ -16,6 +16,8 @@ private struct RefreshSchedule
 	AgentDriver driver;
 	bool inFlight;
 	uint turnsSinceRefresh;
+	// When set, this tid is registered in sessions_ for this schedule's agent.
+	Nullable!int turnSourceTid;
 	MonoTime lastRefreshSentAt;
 	Duration armedPeriod;
 	void delegate() cancelTimer;
@@ -25,11 +27,24 @@ private struct RefreshSchedule
 		return !inFlight && period.turns.set && turnsSinceRefresh >= period.turns.value;
 	}
 
+	void turnCompleted(int tid) pure
+	{
+		turnsSinceRefresh++;
+		turnSourceTid = tid;
+	}
+
+	void sessionClosed(int tid) pure
+	{
+		if (!turnSourceTid.isNull && turnSourceTid.get == tid)
+			turnSourceTid.nullify();
+	}
+
 	void sent(MonoTime sentAt) pure
 	{
 		assert(!inFlight);
 		inFlight = true;
 		turnsSinceRefresh = 0;
+		turnSourceTid.nullify();
 		lastRefreshSentAt = sentAt;
 	}
 }
@@ -99,11 +114,12 @@ class PlanUsageService
 		if (registration is null)
 			return;
 		auto agentName = registration.agentName;
+		auto schedule = schedules_[agentName];
+		schedule.sessionClosed(tid);
 		sessions_.remove(tid);
 		if (catalogChanged)
 			catalogChanged(tid);
 
-		auto schedule = schedules_[agentName];
 		foreach (ref session; sessions_)
 		{
 			if (session.agentName != agentName)
@@ -136,14 +152,8 @@ class PlanUsageService
 		auto period = periodForAgent(schedule.agentName, schedule.driver);
 		if (period.disabled)
 			return;
-		schedule.turnsSinceRefresh++;
-		if (schedule.turnRefreshDue(period))
-		{
-			auto source = registration.source.planUsageAvailable
-				? registration.source : latestAliveSource(registration.agentName);
-			if (source !is null)
-				send(registration.agentName, schedule, source, period);
-		}
+		schedule.turnCompleted(tid);
+		sendDueTurnRefresh(registration.agentName, schedule, period);
 	}
 
 	void observeReport(int tid, PlanUsageReport report)
@@ -195,14 +205,38 @@ class PlanUsageService
 		}
 	}
 
+	private static bool usable(ref Registration session)
+	{
+		return session.pollable && session.source.planUsageAvailable;
+	}
+
 	private PlanUsageSource latestAliveSource(string agentName)
 	{
 		Registration* latest;
 		foreach (ref session; sessions_)
-			if (session.agentName == agentName && session.pollable && session.source.planUsageAvailable
+			if (session.agentName == agentName && usable(session)
 				&& (latest is null || session.registeredAt >= latest.registeredAt))
 				latest = &session;
 		return latest is null ? null : latest.source;
+	}
+
+	private PlanUsageSource turnRefreshSource(string agentName, RefreshSchedule* schedule)
+	{
+		if (!schedule.turnSourceTid.isNull)
+		{
+			auto registration = &sessions_[schedule.turnSourceTid.get];
+			assert(registration.agentName == agentName);
+			if (usable(*registration))
+				return registration.source;
+		}
+		return latestAliveSource(agentName);
+	}
+
+	private void sendDueTurnRefresh(string agentName, RefreshSchedule* schedule, UsagePollingPeriod period)
+	{
+		if (schedule.turnRefreshDue(period))
+			if (auto source = turnRefreshSource(agentName, schedule))
+				send(agentName, schedule, source, period);
 	}
 
 	private void updateTimer(string agentName, RefreshSchedule* schedule, UsagePollingPeriod period)
@@ -282,9 +316,7 @@ class PlanUsageService
 			return;
 		schedule.inFlight = false;
 		auto period = periodForAgent(schedule.agentName, schedule.driver);
-		if (schedule.turnRefreshDue(period))
-			if (auto source = latestAliveSource(agentName))
-				send(agentName, schedule, source, period);
+		sendDueTurnRefresh(agentName, schedule, period);
 	}
 
 	private void publishObservation(string payload, long nowUnix)
@@ -1001,6 +1033,87 @@ unittest
 		assert(source.requests == 2);
 		assert(fixture.timer is null);
 	}
+}
+
+unittest // A deferred refresh goes to the session that completed the turn.
+{
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
+	auto older = new TestUsageSource;
+	auto newer = new TestUsageSource;
+	fixture.service.sessionStarted(1, older, "claude", AgentDriver.claude);
+	older.settle();
+	fixture.now += 1.seconds;
+	fixture.service.sessionStarted(2, newer, "claude", AgentDriver.claude);
+
+	fixture.service.observeEvent(1, `{"type":"turn/result"}`);
+	assert(older.requests == 1);
+	assert(newer.requests == 1);
+
+	newer.settle();
+	assert(older.requests == 2);
+	assert(newer.requests == 1);
+	older.settle();
+}
+
+unittest // A deferred refresh falls back when the completing session cannot poll.
+{
+	foreach (ended; [false, true])
+	{
+		auto fixture = new UsageTestFixture;
+		fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
+		auto older = new TestUsageSource;
+		auto newer = new TestUsageSource;
+		fixture.service.sessionStarted(1, older, "claude", AgentDriver.claude);
+		older.settle();
+		fixture.now += 1.seconds;
+		fixture.service.sessionStarted(2, newer, "claude", AgentDriver.claude);
+
+		fixture.service.observeEvent(1, `{"type":"turn/result"}`);
+		assert(older.requests == 1);
+		assert(newer.requests == 1);
+		if (ended)
+			fixture.service.sessionEnded(1);
+		else
+			older.running = false;
+
+		newer.settle();
+		assert(older.requests == 1);
+		assert(newer.requests == 2);
+		newer.settle();
+	}
+}
+
+unittest // Overlapping turns produce one refresh for the last session to complete a turn.
+{
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
+	auto oldest = new TestUsageSource;
+	auto middle = new TestUsageSource;
+	auto newest = new TestUsageSource;
+	fixture.service.sessionStarted(1, oldest, "claude", AgentDriver.claude);
+	oldest.settle();
+	fixture.now += 1.seconds;
+	fixture.service.sessionStarted(2, middle, "claude", AgentDriver.claude);
+	middle.settle();
+	fixture.now += 1.seconds;
+	fixture.service.sessionStarted(3, newest, "claude", AgentDriver.claude);
+
+	fixture.service.observeEvent(2, `{"type":"turn/result"}`);
+	fixture.service.observeEvent(1, `{"type":"turn/result"}`);
+	assert(oldest.requests == 1);
+	assert(middle.requests == 1);
+	assert(newest.requests == 1);
+
+	newest.settle();
+	assert(oldest.requests == 2);
+	assert(middle.requests == 1);
+	assert(newest.requests == 1);
+
+	oldest.settle();
+	assert(oldest.requests == 2);
+	assert(middle.requests == 1);
+	assert(newest.requests == 1);
 }
 
 unittest
