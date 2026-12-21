@@ -1858,8 +1858,10 @@
 
               ${lib.optionalString (agentType == "copilot") ''
               ln -sf ${copilotForTests}/bin/copilot /tmp/fake-bin/copilot
-              ${lib.optionalString (stem == "ask-answer"
-                && lib.hasPrefix "Ask/Answer: Copilot " title) ''
+              ${lib.optionalString ((stem == "ask-answer"
+                && lib.hasPrefix "Ask/Answer: Copilot " title)
+                || (stem == "copilot-subagent-virtual-task"
+                && title == "steers a running subagent at its next turn boundary")) ''
                 rm /tmp/fake-bin/copilot
                 cat > /tmp/fake-bin/copilot <<COPILOT_GATE
               #!${pkgs.runtimeShell}
