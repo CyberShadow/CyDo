@@ -2,9 +2,11 @@ import editIcon from "../icons/edit-14.svg?raw";
 
 export function EditButton({
   title,
+  disabled,
   onClick,
 }: {
   title: string;
+  disabled?: boolean;
   onClick: () => void;
 }) {
   return (
@@ -13,6 +15,7 @@ export function EditButton({
       class="msg-action-btn edit-btn corner-button"
       title={title}
       aria-label={title}
+      disabled={disabled}
       onClick={onClick}
     >
       <span

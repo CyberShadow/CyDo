@@ -6690,7 +6690,8 @@ a.task-link:hover,
   color: inherit;
 }
 
-.task-settings-modified .msg-action-btn:disabled {
+.task-settings-modified .msg-action-btn:disabled,
+.settings-dialog .edit-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }
@@ -6837,6 +6838,10 @@ a.task-link:hover,
   background: var(--bg);
 }
 
-.settings-dialog > .input-box {
+.settings-composer {
+  display: contents;
+}
+
+.settings-composer > .input-box {
   padding-inline: 0;
 }

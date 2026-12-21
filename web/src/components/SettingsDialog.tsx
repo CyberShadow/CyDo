@@ -32,11 +32,12 @@ interface SettingsEdit {
   height?: number;
   saving?: boolean;
   error?: string;
+  previewRevision?: symbol;
 }
 
 export type SettingsFileEdit =
   | SettingsEdit
-  | { kind: "saved"; tid: number; file: string };
+  | { kind: "saved"; tid: number; file: string; previewRevision: symbol };
 
 interface Props {
   config: ServerAgenticConfigUi;
@@ -231,18 +232,65 @@ function SettingsContent({
     (fileChoice && config.files.includes(fileChoice)
       ? fileChoice
       : config.files[0]);
-  const url =
-    target && file
-      ? liveFileUrl(target.tid, `${config.project_path}/${file}`)
-      : undefined;
+  const filePath = file && `${config.project_path}/${file}`;
   const noticeKey = configNoticeKey(file);
   const notice = notices[noticeKey];
+  const lastTarget = useRef<typeof target>();
+  if (!edit && target) lastTarget.current = target;
+  const previous = lastTarget.current;
+  const composerTarget =
+    previous && tasks.has(previous.uuid) ? previous : undefined;
+  const readyComposerTarget =
+    target &&
+    !settingsCreatePending &&
+    !taskSettings.get(target.tid)?.edit.agent.pending.length
+      ? target
+      : undefined;
+  // The target supplies a sandbox for the read. The file and reload triggers
+  // determine when to read, even if a different sandbox becomes available.
+  const recoveryUrl = edit?.previewRevision ? edit.url : undefined;
+  const canRead = previous !== undefined || recoveryUrl !== undefined;
+  const lastPreviewRevision = useRef<symbol>();
+  if (fileEdit?.previewRevision)
+    lastPreviewRevision.current = fileEdit.previewRevision;
+  const previewRevision = lastPreviewRevision.current;
+  const [fileRead, setFileRead] = useState<{
+    path: string;
+    previewRevision: symbol | undefined;
+    result: SettingsFileResult;
+  }>();
+  useEffect(() => {
+    const transport = lastTarget.current;
+    if (!filePath) return;
+    const url =
+      recoveryUrl ?? (transport && liveFileUrl(transport.tid, filePath));
+    if (!url) return;
+    const controller = new AbortController();
+    void readSettingsFile(url, controller.signal).then(
+      (result) => {
+        if (!controller.signal.aborted)
+          setFileRead({ path: filePath, previewRevision, result });
+      },
+      (error: unknown) => {
+        if (!controller.signal.aborted)
+          setFileRead({
+            path: filePath,
+            previewRevision,
+            result: { error: String(error) },
+          });
+      },
+    );
+    return () => {
+      controller.abort();
+    };
+  }, [canRead, filePath, config, notice, previewRevision]);
+  const result = fileRead?.path === filePath ? fileRead?.result : undefined;
   const error = createError ?? retargetError ?? settingsEntryPoint?.agent_error;
   const saveConfirmation = fileEdit?.kind === "saved" &&
     !notices[configNoticeKey(fileEdit.file)] && (
       <p class="task-settings-note" role="status">
         Saved. CyDo reloads it automatically; problems appear here.
-        {(fileEdit.tid !== target?.tid || fileEdit.file !== file) && (
+        {(fileEdit.tid !== composerTarget?.tid || fileEdit.file !== file) && (
           <>
             {" "}
             <code>{fileEdit.file}</code>{" "}
@@ -271,6 +319,7 @@ function SettingsContent({
     const pending = { ...edit, saving: true, error: undefined };
     onEdit(pending);
     let outcome: SettingsFileEdit;
+    let revision = edit.previewRevision;
     try {
       const headers = new Headers();
       if (edit.etag) headers.set("If-Match", edit.etag);
@@ -280,12 +329,19 @@ function SettingsContent({
         headers,
         body: edit.text,
       });
+      if (response.status === 412) revision = Symbol();
       if (!response.ok) throw new Error(await settingsHttpError(response));
-      outcome = { kind: "saved", tid: edit.tid, file: edit.file };
+      outcome = {
+        kind: "saved",
+        tid: edit.tid,
+        file: edit.file,
+        previewRevision: Symbol(),
+      };
     } catch (error) {
       outcome = {
         ...edit,
         saving: false,
+        previewRevision: revision,
         error: error instanceof Error ? error.message : String(error),
       };
     }
@@ -332,26 +388,27 @@ function SettingsContent({
             }
           }}
         />
-      ) : url && file && usable ? (
-        <SettingsFile
-          key={JSON.stringify([url, usable.target.agentName])}
-          url={url}
-          config={config}
-          notice={notice}
-          onEdit={(text, etag, height) => {
-            onEdit({
-              kind: "edit",
-              url,
-              file,
-              text,
-              etag,
-              height,
-              tid: usable.target.tid,
-            });
-          }}
-        />
       ) : (
-        !error && <p role="status">Preparing…</p>
+        <SettingsFile
+          result={result}
+          preparing={!error}
+          editPending={fileRead?.previewRevision !== previewRevision}
+          onEdit={
+            file && filePath && composerTarget
+              ? (text, etag, height) => {
+                  onEdit({
+                    kind: "edit",
+                    url: liveFileUrl(composerTarget.tid, filePath),
+                    file,
+                    text,
+                    etag,
+                    height,
+                    tid: composerTarget.tid,
+                  });
+                }
+              : undefined
+          }
+        />
       )}
       {edit ? (
         <div class="edit-actions">
@@ -392,23 +449,26 @@ function SettingsContent({
               onAgentChoice(name);
             }}
           />
-          {target && (
-            <TaskInputBox
-              key={target.uuid}
-              uuid={target.uuid}
-              tid={target.tid}
-              heicConversion={heicConversion}
-              getHeicConversion={getHeicConversion}
-              ordinaryDraftStore={ordinaryDraftStore}
-              draftImageUploads={draftImageUploads}
-              onSaveDraft={saveDraft}
-              onSend={(uuid, text, images) => {
-                if (!send(uuid, text, images)) return false;
-                onClose();
-                onNavigateToTask(target.tid);
-                return true;
-              }}
-            />
+          {composerTarget && (
+            <div class="settings-composer" inert={!readyComposerTarget}>
+              <TaskInputBox
+                key={composerTarget.uuid}
+                uuid={composerTarget.uuid}
+                tid={composerTarget.tid}
+                heicConversion={heicConversion}
+                getHeicConversion={getHeicConversion}
+                ordinaryDraftStore={ordinaryDraftStore}
+                draftImageUploads={draftImageUploads}
+                onSaveDraft={saveDraft}
+                onSend={(uuid, text, images) => {
+                  if (!readyComposerTarget || !send(uuid, text, images))
+                    return false;
+                  onClose();
+                  onNavigateToTask(readyComposerTarget.tid);
+                  return true;
+                }}
+              />
+            </div>
           )}
         </>
       )}
@@ -421,65 +481,57 @@ function SettingsContent({
   );
 }
 
+type SettingsFileResult =
+  | { text: string; etag: string }
+  | { missing: true }
+  | { error: string };
+
+async function readSettingsFile(
+  url: string,
+  signal: AbortSignal,
+): Promise<SettingsFileResult> {
+  const response = await fetch(url, { signal, cache: "no-store" });
+  if (response.status === 404) return { missing: true };
+  if (!response.ok) return { error: await settingsHttpError(response) };
+  const text = await response.text();
+  const etag = response.headers.get("ETag");
+  if (!etag)
+    return { error: "The configuration file could not be opened as text." };
+  return { text, etag };
+}
+
 function SettingsFile({
-  url,
-  config,
-  notice,
+  result,
+  preparing,
+  editPending,
   onEdit,
 }: {
-  url: string;
-  config: ServerAgenticConfigUi;
-  notice?: Notice;
-  onEdit: (text: string, etag: string | null, height?: number) => void;
+  result: SettingsFileResult | undefined;
+  preparing: boolean;
+  editPending: boolean;
+  onEdit?: (text: string, etag: string | null, height?: number) => void;
 }) {
-  const [result, setResult] = useState<
-    { text: string; etag: string } | { missing: true } | { error: string }
-  >();
   const previewRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    async function read() {
-      const response = await fetch(url, {
-        signal: controller.signal,
-        cache: "no-store",
-      });
-      if (response.status === 404) return { missing: true } as const;
-      if (!response.ok) return { error: await settingsHttpError(response) };
-      const text = await response.text();
-      const etag = response.headers.get("ETag");
-      if (!etag)
-        return { error: "The configuration file could not be opened as text." };
-      return { text, etag };
-    }
-    void read().then(
-      (value) => {
-        if (!controller.signal.aborted) setResult(value);
-      },
-      (error: unknown) => {
-        if (!controller.signal.aborted) setResult({ error: String(error) });
-      },
-    );
-    return () => {
-      controller.abort();
-    };
-  }, [url, config, notice]);
   const text = result && "text" in result ? result.text : "";
   const { tokens, pending } = useHighlight(text, "yaml");
-  if (!result) return <p role="status">Preparing…</p>;
+  if (!result) return preparing ? <p role="status">Preparing…</p> : null;
   if ("error" in result) return <p>{result.error}</p>;
   return (
     <div class="code-pre-wrap" ref={previewRef}>
       {"text" in result && <CopyButton text={text} />}
-      <EditButton
-        title="Edit configuration file"
-        onClick={() => {
-          onEdit(
-            text,
-            "etag" in result ? result.etag : null,
-            "text" in result ? previewRef.current?.offsetHeight : undefined,
-          );
-        }}
-      />
+      {onEdit && (
+        <EditButton
+          title="Edit configuration file"
+          disabled={editPending}
+          onClick={() => {
+            onEdit(
+              text,
+              "etag" in result ? result.etag : null,
+              "text" in result ? previewRef.current?.offsetHeight : undefined,
+            );
+          }}
+        />
+      )}
       {"missing" in result ? (
         <p>Not created yet</p>
       ) : (

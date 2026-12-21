@@ -88,6 +88,7 @@ function openSettings({
       agentName,
       entryPoint: "configure",
       firstSubmissionAccepted: started,
+      detailsLoaded: started,
     };
     store.publish([[task.uuid, task]], "always");
   }
@@ -99,11 +100,11 @@ function openSettings({
 
   const createSettingsDraft = vi.fn();
   const onExistingAgentChange = vi.fn(() => "retarget");
-  const onAgentChoice = vi.fn();
+  const onAgentChoice = vi.fn<(agent: string) => void>();
   const retargetAttempt: Props["retargetAttempt"] = { current: null };
   const onClose = vi.fn();
   const onNavigateToTask = vi.fn();
-  const send = vi.fn(() => false);
+  const send = vi.fn<Props["manager"]["send"]>(() => false);
   const draftImageUploads = createDraftImageUploads(vi.fn());
   const drafts = new Map<string, string>();
   const ordinaryDraftStore = createOrdinaryDraftStore(
@@ -144,6 +145,7 @@ function openSettings({
     files: ["config.yaml", "task-types.yaml"],
   };
   function Dialog({ open }: { open: boolean }) {
+    const [selectedAgent, setSelectedAgent] = useState(agentChoice);
     const [fileChoice, setFileChoice] = useState<string>();
     const [edit, setEdit] = useState<Props["fileEdit"]>();
     return (
@@ -160,9 +162,12 @@ function openSettings({
               <HighlightGateContext.Provider value={highlight}>
                 <SettingsDialog
                   config={config}
-                  agentChoice={agentChoice}
+                  agentChoice={selectedAgent}
                   retargetAttempt={retargetAttempt}
-                  onAgentChoice={onAgentChoice}
+                  onAgentChoice={(agent) => {
+                    onAgentChoice(agent);
+                    setSelectedAgent(agent);
+                  }}
                   fileChoice={fileChoice}
                   onFileChoice={setFileChoice}
                   fileEdit={edit}
@@ -192,6 +197,8 @@ function openSettings({
     onClose,
     onNavigateToTask,
     send,
+    publishTask,
+    taskUuid: (tid: number) => store.getByTid(tid)!.uuid,
     setAgent: (agentName: string) => {
       const task = store.getByTid(42)!;
       store.publish([[task.uuid, { ...task, agentName }]], "always");
@@ -230,7 +237,11 @@ it("keeps the dialog open with the draft when the composer declines to send", as
   await act(() => {
     settings.root.querySelector<HTMLButtonElement>(".btn-send")!.click();
   });
-  expect(settings.send).toHaveBeenCalledTimes(1);
+  expect(settings.send).toHaveBeenCalledExactlyOnceWith(
+    settings.taskUuid(42),
+    "Keep this request",
+    [],
+  );
   expect(input.value).toBe("Keep this request");
   expect(settings.onClose).not.toHaveBeenCalled();
   expect(settings.onNavigateToTask).not.toHaveBeenCalled();
@@ -337,10 +348,19 @@ it.each([
   { status: 401, body: null, message: "Settings request failed (HTTP 401)." },
 ])("keeps edits on HTTP $status", async ({ status, body, message }) => {
   const settings = openSettings({ target: "draft", highlight: false });
+  const configuration = heldResponse(configResponse());
+  const failedSave = heldResponse(new Response(body, { status }));
+  const refreshedText = "default_agent: updated\n";
+  const refreshedTag = `"sha256-${"b".repeat(64)}"`;
+  const recovery = heldResponse(
+    new Response(refreshedText, { headers: { ETag: refreshedTag } }),
+  );
+  const retrySave = heldResponse(new Response(null, { status: 204 }));
   settings.fetchFile
-    .mockResolvedValueOnce(configResponse())
-    .mockResolvedValueOnce(new Response(body, { status }))
-    .mockResolvedValueOnce(configResponse());
+    .mockReturnValueOnce(configuration.pending)
+    .mockReturnValueOnce(failedSave.pending)
+    .mockReturnValueOnce(recovery.pending)
+    .mockReturnValueOnce(retrySave.pending);
   settings.render();
 
   const { root } = settings;
@@ -359,9 +379,8 @@ it.each([
       (candidate) => candidate.textContent === label,
     );
 
-  await actWaitFor("configuration viewer", () => {
-    expect(viewer()?.textContent).toBe(configText);
-  });
+  await configuration.deliver();
+  expect(viewer()?.textContent).toBe(configText);
   expect(composer()).not.toBeNull();
   await act(() => {
     edit()!.click();
@@ -381,9 +400,9 @@ it.each([
   await act(() => {
     button("Save")!.click();
   });
-  await actWaitFor("save error", () => {
-    expect(root.querySelector('[role="alert"]')?.textContent).toBe(message);
-  });
+  expect(settings.fetchFile).toHaveBeenCalledTimes(2);
+  await failedSave.deliver();
+  expect(root.querySelector('[role="alert"]')?.textContent).toBe(message);
   const [readUrl] = settings.fetchFile.mock.calls[0]!;
   const [writeUrl, writeOptions] = settings.fetchFile.mock.calls[1]!;
   expect(writeUrl).toBe(readUrl);
@@ -392,15 +411,116 @@ it.each([
   expect(writeOptions?.body).toBe(changedText);
   expect(editor()?.value).toBe(changedText);
 
-  await act(() => {
+  const conflict = status === 412;
+  expect(settings.fetchFile).toHaveBeenCalledTimes(conflict ? 3 : 2);
+  if (conflict) {
+    const [recoveryUrl, recoveryOptions] = settings.fetchFile.mock.calls[2]!;
+    expect(recoveryUrl).toBe(readUrl);
+    expect(recoveryOptions?.method ?? "GET").toBe("GET");
+  }
+
+  await actStep(() => {
     button("Cancel")!.click();
   });
-  await actWaitFor("restored configuration viewer", () => {
-    expect(viewer()?.textContent).toBe(configText);
-  });
+  expect(viewer()?.textContent).toBe(configText);
   expect(editor()).toBeNull();
   expect(composer()).not.toBeNull();
   expect(root.textContent).not.toContain(message);
+  expect(edit()?.disabled).toBe(conflict);
+  expect(settings.fetchFile).toHaveBeenCalledTimes(conflict ? 3 : 2);
+
+  if (conflict) {
+    await recovery.deliver();
+    expect(viewer()?.textContent).toBe(refreshedText);
+    expect(edit()?.disabled).toBe(false);
+    await actStep(() => {
+      edit()!.click();
+    });
+    expect(editor()?.value).toBe(refreshedText);
+    await actStep(() => {
+      button("Save")!.click();
+    });
+    expect(settings.fetchFile).toHaveBeenCalledTimes(4);
+    const [retryUrl, retryOptions] = settings.fetchFile.mock.calls[3]!;
+    expect(retryUrl).toBe(readUrl);
+    expect(retryOptions?.method).toBe("PUT");
+    expect(new Headers(retryOptions?.headers).get("If-Match")).toBe(
+      refreshedTag,
+    );
+    expect(retryOptions?.body).toBe(refreshedText);
+  }
+});
+
+it("refreshes a conflicted save through the retained editor URL after reopening", async () => {
+  const { root, fetchFile, manager, render } = openSettings({
+    target: "started",
+    knownAgents: ["agent", "alias"],
+    alternateTarget: true,
+    highlight: false,
+  });
+  const configuration = heldResponse(configResponse());
+  const message = "The file changed since you opened it";
+  const failedSave = heldResponse(new Response(message, { status: 412 }));
+  const refreshedText = "default_agent: updated\n";
+  const recovery = heldResponse(
+    new Response(refreshedText, { headers: { ETag: configTag } }),
+  );
+  fetchFile
+    .mockReturnValueOnce(configuration.pending)
+    .mockReturnValueOnce(failedSave.pending)
+    .mockReturnValueOnce(recovery.pending);
+  const editor = () =>
+    root.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Edit config.yaml"]',
+    );
+  const button = (label: string) =>
+    [...root.querySelectorAll("button")].find(
+      (candidate) => candidate.textContent === label,
+    );
+
+  render();
+  await configuration.deliver();
+  await actStep(() => {
+    root.querySelector<HTMLButtonElement>(".edit-btn")!.click();
+  });
+  const changedText = "default_agent: changed\n";
+  await actStep(() => {
+    editor()!.value = changedText;
+    editor()!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await actStep(() => {
+    button("Save")!.click();
+  });
+  const editorUrl = liveFileUrl(42, "/config/config.yaml");
+  expect(fetchFile).toHaveBeenCalledTimes(2);
+  expect(fetchFile).toHaveBeenLastCalledWith(
+    editorUrl,
+    expect.objectContaining({ method: "PUT", body: changedText }),
+  );
+
+  render(false);
+  manager.settingsEntryPoint = {
+    ...manager.settingsEntryPoint!,
+    default_agent: "alias",
+  };
+  render();
+  expect(editor()?.value).toBe(changedText);
+  expect(button("Save")?.disabled).toBe(true);
+  expect(fetchFile).toHaveBeenCalledTimes(2);
+
+  await failedSave.deliver();
+  expect(root.querySelector('[role="alert"]')?.textContent).toBe(message);
+  expect(editor()?.value).toBe(changedText);
+  expect(fetchFile).toHaveBeenCalledTimes(3);
+  const [recoveryUrl, recoveryOptions] = fetchFile.mock.calls[2]!;
+  expect(recoveryUrl).toBe(editorUrl);
+  expect(recoveryOptions?.method ?? "GET").toBe("GET");
+
+  await recovery.deliver();
+  await actStep(() => {
+    button("Cancel")!.click();
+  });
+  expect(editor()).toBeNull();
 });
 
 it("reports a completed save after remounting and selecting a different task", async () => {
@@ -410,11 +530,19 @@ it("reports a completed save after remounting and selecting a different task", a
     alternateTarget: true,
     highlight: false,
   });
+  const refreshedText = "default_agent: alias\n";
+  const refreshedTag = `"sha256-${"b".repeat(64)}"`;
+  const configuration = heldResponse(configResponse());
   const heldSave = heldResponse(new Response(null, { status: 204 }));
+  const reread = heldResponse(
+    new Response(refreshedText, { headers: { ETag: refreshedTag } }),
+  );
+  const secondSave = heldResponse(new Response(null, { status: 204 }));
   settings.fetchFile
-    .mockResolvedValueOnce(configResponse())
+    .mockReturnValueOnce(configuration.pending)
     .mockReturnValueOnce(heldSave.pending)
-    .mockResolvedValue(configResponse());
+    .mockReturnValueOnce(reread.pending)
+    .mockReturnValueOnce(secondSave.pending);
   settings.render();
 
   const { root } = settings;
@@ -423,9 +551,8 @@ it("reports a completed save after remounting and selecting a different task", a
     [...root.querySelectorAll("button")].find(
       (button) => button.textContent === "Save",
     );
-  await actWaitFor("configuration viewer", () => {
-    expect(edit()).not.toBeNull();
-  });
+  await configuration.deliver();
+  expect(edit()?.disabled).toBe(false);
   await act(() => {
     edit()!.click();
   });
@@ -442,19 +569,152 @@ it("reports a completed save after remounting and selecting a different task", a
   expect(save()?.disabled).toBe(true);
 
   await heldSave.deliver();
-  await actWaitFor("post-save confirmation", () => {
-    expect(root.textContent).toContain(saveConfirmation);
-    const saved = root.querySelector(
-      '[data-testid="settings-saved-task-link"]',
-    );
-    expect(saved?.getAttribute("href")).toBe("/task/42");
-    expect(saved?.parentElement?.textContent).toContain("config.yaml");
-    expect(settings.fetchFile).toHaveBeenLastCalledWith(
-      liveFileUrl(43, "/config/config.yaml"),
-      expect.objectContaining({ cache: "no-store" }),
-    );
-    expect(root.querySelector("pre")?.textContent).toBe(configText);
+  await reread.deliver();
+  expect(settings.fetchFile).toHaveBeenCalledTimes(3);
+  expect(root.textContent).toContain(saveConfirmation);
+  const saved = root.querySelector('[data-testid="settings-saved-task-link"]');
+  expect(saved?.getAttribute("href")).toBe("/task/42");
+  expect(saved?.parentElement?.textContent).toContain("config.yaml");
+  expect(settings.fetchFile).toHaveBeenLastCalledWith(
+    liveFileUrl(43, "/config/config.yaml"),
+    expect.objectContaining({ cache: "no-store" }),
+  );
+  expect(root.querySelector("pre")?.textContent).toBe(refreshedText);
+
+  await actStep(() => {
+    edit()!.click();
   });
+  const editor = root.querySelector<HTMLTextAreaElement>(
+    'textarea[aria-label="Edit config.yaml"]',
+  );
+  expect(editor?.value).toBe(refreshedText);
+  await actStep(() => {
+    save()!.click();
+  });
+  const [url, options] = settings.fetchFile.mock.calls[3]!;
+  expect(url).toBe(liveFileUrl(43, "/config/config.yaml"));
+  expect(options?.method).toBe("PUT");
+  expect(new Headers(options?.headers).get("If-Match")).toBe(refreshedTag);
+});
+
+it("disables editing while refreshing the saved file's preview", async () => {
+  const { root, fetchFile, render } = openSettings({
+    target: "started",
+    highlight: false,
+  });
+  const configuration = heldResponse(configResponse());
+  const heldSave = heldResponse(new Response(null, { status: 204 }));
+  const refreshedText = "default_agent: updated\n";
+  const reread = heldResponse(
+    new Response(refreshedText, {
+      headers: { ETag: `"sha256-${"b".repeat(64)}"` },
+    }),
+  );
+  fetchFile
+    .mockReturnValueOnce(configuration.pending)
+    .mockReturnValueOnce(heldSave.pending)
+    .mockReturnValueOnce(reread.pending);
+
+  const edit = () => root.querySelector<HTMLButtonElement>(".edit-btn");
+  const viewer = () => root.querySelector("pre");
+  render();
+  await configuration.deliver();
+  await actStep(() => {
+    edit()!.click();
+  });
+  await actStep(() => {
+    [...root.querySelectorAll("button")]
+      .find((button) => button.textContent === "Save")!
+      .click();
+  });
+
+  await heldSave.deliver();
+  expect(fetchFile).toHaveBeenCalledTimes(3);
+  expect(viewer()?.textContent).toBe(configText);
+  expect(edit()?.disabled).toBe(true);
+  await actStep(() => {
+    edit()!.click();
+  });
+  expect(
+    root.querySelector('textarea[aria-label="Edit config.yaml"]'),
+  ).toBeNull();
+
+  await reread.deliver();
+  expect(viewer()?.textContent).toBe(refreshedText);
+  expect(edit()?.disabled).toBe(false);
+});
+
+it("keeps the save confirmation unchanged when retargeting the same draft", async () => {
+  const settings = openSettings({
+    target: "draft",
+    knownAgents: ["agent", "alias"],
+    highlight: false,
+  });
+  const { root, fetchFile, manager } = settings;
+  const configuration = heldResponse(configResponse());
+  const heldSave = heldResponse(new Response(null, { status: 204 }));
+  const reread = heldResponse(configResponse());
+  fetchFile
+    .mockReturnValueOnce(configuration.pending)
+    .mockReturnValueOnce(heldSave.pending)
+    .mockReturnValueOnce(reread.pending);
+
+  settings.render();
+  await configuration.deliver();
+  await actStep(() => {
+    root.querySelector<HTMLButtonElement>(".edit-btn")!.click();
+  });
+  await actStep(() => {
+    [...root.querySelectorAll("button")]
+      .find((button) => button.textContent === "Save")!
+      .click();
+  });
+  await heldSave.deliver();
+
+  const expectConfirmation = () => {
+    expect(root.querySelector(".task-settings-note")?.textContent).toBe(
+      saveConfirmation,
+    );
+    expect(
+      root.querySelector('[data-testid="settings-saved-task-link"]'),
+    ).toBeNull();
+  };
+  const composer = () => root.querySelector("textarea.input-textarea");
+  expectConfirmation();
+  await actStep(() => {
+    const picker = root.querySelector<HTMLSelectElement>("#settings-agent")!;
+    picker.value = "alias";
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(settings.onExistingAgentChange).toHaveBeenCalledExactlyOnceWith(
+    42,
+    "alias",
+  );
+  expect(composer()?.closest("[inert]")).not.toBeNull();
+  expectConfirmation();
+
+  const pending = changeAgent(
+    existingTaskSettings({}, "agent", "configure"),
+    "alias",
+    "retarget",
+  ).state;
+  manager.taskSettings = new Map([[42, { edit: pending }]]);
+  await actStep(() => {
+    settings.render();
+  });
+  expect(composer()?.closest("[inert]")).not.toBeNull();
+  expectConfirmation();
+
+  manager.taskSettings = new Map([
+    [42, { edit: settleAgent(observeAgent(pending, "alias"), "retarget") }],
+  ]);
+  await actStep(() => {
+    settings.setAgent("alias");
+  });
+  expect(composer()?.closest("[inert]")).toBeNull();
+  expectConfirmation();
+  await reread.deliver();
+  expectConfirmation();
 });
 
 it.each(["config", "task-types"] as const)(
@@ -580,6 +840,180 @@ it.each(["started", "draft"] as const)(
     expect(settings.createSettingsDraft).not.toHaveBeenCalled();
   },
 );
+
+it.each([
+  { transition: "creating a draft", target: "started", alternateTarget: false },
+  {
+    transition: "retargeting a draft",
+    target: "draft",
+    alternateTarget: false,
+  },
+  {
+    transition: "using an existing task",
+    target: "started",
+    alternateTarget: true,
+  },
+] as const)(
+  "keeps the config preview when changing agents and $transition",
+  async ({ target, alternateTarget }) => {
+    const settings = openSettings({
+      target,
+      knownAgents: ["agent", "alias"],
+      alternateTarget,
+      highlight: false,
+    });
+    const { root, fetchFile, manager } = settings;
+    fetchFile
+      .mockImplementation(() => new Promise(() => {}))
+      .mockResolvedValueOnce(configResponse());
+    settings.render();
+
+    const expectPreview = () => {
+      expect(root.querySelector("pre code")?.textContent).toBe(configText);
+      expect(fetchFile).toHaveBeenCalledExactlyOnceWith(
+        liveFileUrl(42, "/config/config.yaml"),
+        expect.objectContaining({ cache: "no-store" }),
+      );
+    };
+    const composer = () =>
+      root.querySelector<HTMLTextAreaElement>("textarea.input-textarea");
+    await actWaitFor("configuration viewer", expectPreview);
+    expect(composer()).not.toBeNull();
+
+    const picker = root.querySelector<HTMLSelectElement>("#settings-agent")!;
+    await actStep(() => {
+      picker.value = "alias";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(settings.onAgentChoice).toHaveBeenCalledExactlyOnceWith("alias");
+    expect(picker.value).toBe("alias");
+
+    if (!alternateTarget) {
+      expect(composer()?.closest("[inert]")).not.toBeNull();
+      expectPreview();
+      if (target === "started") {
+        expect(settings.createSettingsDraft).toHaveBeenCalledExactlyOnceWith(
+          "alias",
+        );
+        await actStep(() => {
+          settings.publishTask(43, "alias", false);
+        });
+      } else {
+        expect(settings.onExistingAgentChange).toHaveBeenCalledExactlyOnceWith(
+          42,
+          "alias",
+        );
+        const pending = changeAgent(
+          existingTaskSettings({}, "agent", "configure"),
+          "alias",
+          "retarget",
+        ).state;
+        manager.taskSettings = new Map([[42, { edit: pending }]]);
+        settings.render();
+        expectPreview();
+        expect(composer()?.closest("[inert]")).not.toBeNull();
+
+        manager.taskSettings = new Map([
+          [
+            42,
+            { edit: settleAgent(observeAgent(pending, "alias"), "retarget") },
+          ],
+        ]);
+        await actStep(() => {
+          settings.setAgent("alias");
+        });
+      }
+    }
+
+    expect(composer()?.closest("[inert]")).toBeNull();
+    expectPreview();
+    settings.send.mockReturnValue(true);
+    await actStep(() => {
+      const input = composer()!;
+      input.value = "Update the configuration";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await actStep(() => {
+      root.querySelector<HTMLButtonElement>(".btn-send")!.click();
+    });
+    const expectedTid = target === "draft" ? 42 : 43;
+    expect(settings.send).toHaveBeenCalledExactlyOnceWith(
+      settings.taskUuid(expectedTid),
+      "Update the configuration",
+      [],
+    );
+    expect(settings.onNavigateToTask).toHaveBeenCalledExactlyOnceWith(
+      expectedTid,
+    );
+  },
+);
+
+it("keeps the composer inert when switching back during a draft retarget", async () => {
+  const settings = openSettings({
+    target: "draft",
+    knownAgents: ["agent", "alias"],
+    highlight: false,
+  });
+  const { root, fetchFile, manager } = settings;
+  const configuration = heldResponse(configResponse());
+  fetchFile.mockReturnValueOnce(configuration.pending);
+  settings.onExistingAgentChange
+    .mockReturnValueOnce("retarget")
+    .mockReturnValueOnce("return");
+  settings.render();
+  await configuration.deliver();
+
+  const composer = () => root.querySelector("textarea.input-textarea");
+  const picker = root.querySelector<HTMLSelectElement>("#settings-agent")!;
+  const choose = (agent: string) =>
+    actStep(() => {
+      picker.value = agent;
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  const expectInert = () => {
+    expect(composer()?.closest("[inert]")).toBeInstanceOf(HTMLElement);
+  };
+  expect(composer()?.closest("[inert]")).toBeNull();
+
+  const initial = existingTaskSettings({}, "agent", "configure");
+  await choose("alias");
+  expect(settings.onExistingAgentChange).toHaveBeenCalledExactlyOnceWith(
+    42,
+    "alias",
+  );
+  const pending = changeAgent(initial, "alias", "retarget").state;
+  manager.taskSettings = new Map([[42, { edit: pending }]]);
+  settings.render();
+  expectInert();
+
+  await choose("agent");
+  expect(picker.value).toBe("agent");
+  expectInert();
+  expect(settings.onExistingAgentChange).toHaveBeenCalledTimes(1);
+
+  const alias = settleAgent(observeAgent(pending, "alias"), "retarget");
+  manager.taskSettings = new Map([[42, { edit: alias }]]);
+  await actStep(() => {
+    settings.setAgent("alias");
+  });
+  expectInert();
+  expect(settings.onExistingAgentChange.mock.calls).toEqual([
+    [42, "alias"],
+    [42, "agent"],
+  ]);
+
+  const returning = changeAgent(alias, "agent", "return").state;
+  manager.taskSettings = new Map([[42, { edit: returning }]]);
+  settings.render();
+  expectInert();
+
+  const restored = settleAgent(observeAgent(returning, "agent"), "return");
+  manager.taskSettings = new Map([[42, { edit: restored }]]);
+  await actStep(() => {
+    settings.setAgent("agent");
+  });
+  expect(composer()?.closest("[inert]")).toBeNull();
+});
 
 it("shows a refused agent change without writing it again", () => {
   const settings = openSettings({
