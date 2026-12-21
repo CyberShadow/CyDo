@@ -5575,6 +5575,8 @@ unittest
 
 // ---- Session create/resume param structs ----
 
+private enum nativeSubagentTools = ["task", "read_agent", "write_agent", "list_agents"];
+
 private struct SystemMessageParam
 {
 	string mode;
@@ -5590,6 +5592,7 @@ private struct SessionCreateParams
 	string workingDirectory;
 	bool streaming;
 	bool requestPermission;
+	@JSONOptional string[] excludedTools;
 	@JSONOptional JSONFragment mcpServers;
 	@JSONOptional JSONFragment systemMessage;
 }
@@ -5600,6 +5603,7 @@ private struct SessionResumeParams
 	@JSONOptional string model;
 	bool streaming;
 	bool requestPermission;
+	@JSONOptional string[] excludedTools;
 	@JSONOptional JSONFragment mcpServers;
 	@JSONOptional JSONFragment systemMessage;
 }
@@ -5617,6 +5621,8 @@ string buildSessionCreateParams(string sessionId, string model, string workDir,
 	p.streaming         = true;
 	p.requestPermission = true;
 	p.mcpServers        = mcpServers;
+	if (!config.allowNativeSubagents)
+		p.excludedTools = nativeSubagentTools;
 	if (config.appendSystemPrompt.length > 0)
 	{
 		SystemMessageParam sm;
@@ -5636,6 +5642,8 @@ string buildSessionResumeParams(string sessionId, string model, SessionConfig co
 	p.streaming         = true;
 	p.requestPermission = true;
 	p.mcpServers        = mcpServers;
+	if (!config.allowNativeSubagents)
+		p.excludedTools = nativeSubagentTools;
 	if (config.appendSystemPrompt.length > 0)
 	{
 		SystemMessageParam sm;
@@ -5644,6 +5652,33 @@ string buildSessionResumeParams(string sessionId, string model, SessionConfig co
 		p.systemMessage = JSONFragment(toJson(sm));
 	}
 	return toJson(p);
+}
+
+@("Copilot excludes native subagent tools on create and resume unless enabled")
+unittest
+{
+	import std.algorithm.sorting : sort;
+	import std.json : parseJSON;
+
+	foreach (allow; [false, true])
+	{
+		auto config = SessionConfig(allowNativeSubagents: allow);
+		auto create = buildSessionCreateParams("session", "model", "/work", config);
+		auto resume_ = buildSessionResumeParams("session", "model", config, JSONFragment.init);
+		foreach (payload; [create, resume_])
+		{
+			auto params = parseJSON(payload).object;
+			auto exclusions = "excludedTools" in params;
+			assert((exclusions is null) == allow, payload);
+			if (!allow)
+			{
+				string[] names;
+				foreach (tool; exclusions.array)
+					names ~= tool.str;
+				assert(names.sort().release == ["list_agents", "read_agent", "task", "write_agent"], payload);
+			}
+		}
+	}
 }
 
 private struct CopilotMcpConfigEnv

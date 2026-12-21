@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { HarnessClient } from "../../web/src/headless/client";
+import { readCopilotProxyLog } from "../../web/src/test-support/appendLogs";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import { readBackendLog } from "../lib/backend";
@@ -12,6 +13,47 @@ const copilotOnly = {
   only: ["copilot"] as ["copilot"],
   because: "Drives native Copilot subagents through their virtual tasks",
 };
+
+// Copilot advertises its native task tool in the model request captured by the proxy.
+harnessTest(
+  "advertises the Copilot task tool only when the task type allows native subagents",
+  {
+    only: ["copilot"],
+    because: "Checks Copilot's native task tool in its chat completions request",
+  },
+  async ({ client, agentType }) => {
+    for (const [entryPoint, allowed] of [
+      ["direct", false],
+      ["blank", true],
+    ] as const) {
+      const marker = `copilot-native-tools-${entryPoint}`;
+      const tid = await client.createTask(
+        agentType,
+        `Please reply with "${marker}"`,
+        entryPoint,
+      );
+      await expectReply(client, tid, marker);
+      await client.waitForTurnIdle(tid);
+
+      const request = readCopilotProxyLog()
+        .join("\n")
+        .split("chat completions model: ")
+        .find((entry) =>
+          entry
+            .split("\n")
+            .some(
+              (line) =>
+                line.includes("chat completions userText=") &&
+                line.includes(marker),
+            ),
+        );
+      assert.ok(request, `Missing Copilot model request for ${entryPoint}`);
+      const tools = /chat completions tools: \[(.*)\]/.exec(request)?.[1];
+      assert.ok(tools, `Missing advertised tools for ${entryPoint}`);
+      assert.equal(tools.split(", ").includes("task"), allowed, entryPoint);
+    }
+  },
+);
 
 async function subagentTask(client: HarnessClient, parentTid: number) {
   const child = await client.waitForOne(
