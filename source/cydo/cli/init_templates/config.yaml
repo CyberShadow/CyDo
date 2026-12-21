@@ -948,6 +948,17 @@ workspaces: {}
 #     driver: claude
 #     display_name: Claude with auto mode
 
+## provider_account_label
+## Purpose: Identifies the provider account used by an agent configuration.
+##   Configurations sharing an account label share one usage history.
+##   Currently used only for usage tracking. Pools use their members' labels.
+## Type: Non-empty string.
+## Default: The configured agent name.
+# agents:
+#   claude-auto:
+#     driver: claude
+#     provider_account_label: claude-personal
+
 ## usage_polling_period
 ## Purpose: Refreshes the plan usage shown in the sidebar through running
 ##   sessions. Claude, Codex signed in with ChatGPT in the agent's

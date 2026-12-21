@@ -487,16 +487,7 @@ class App : CatalogObserver
 			},
 			historyGeneration: (int tid) => tasks[tid].history.generation,
 		));
-		import core.time : MonoTime;
-		import std.datetime : Clock;
-		import ae.sys.timing : Timer, TimerTask, mainTimer;
-		planUsageService = new PlanUsageService(&clientHub.broadcast,
-			(MonoTime when, void delegate() callback) {
-				auto timer = new TimerTask((Timer, TimerTask) { callback(); });
-				timer.daemon = true;
-				mainTimer.add(timer, when);
-				return &timer.cancel;
-			}, () => MonoTime.currTime, () => Clock.currTime.toUnixTime);
+		planUsageService = runtimeState.createPlanUsageService(&persistence, &clientHub.broadcast);
 	}
 
 	package(cydo.server) void installSubscriptionHooks()

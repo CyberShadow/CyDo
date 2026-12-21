@@ -6,6 +6,7 @@ import std.typecons : Nullable;
 
 import ae.sys.database : Database;
 import ae.sys.dataset : DataVec;
+import ae.sys.sqlite3 : SQLite;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 import cydo.protocol : DraftImage, TaskStatus;
 
@@ -87,6 +88,27 @@ package(cydo) struct OutboxItem
 	string text;
 	DraftImage[] images;
 	long seq;
+}
+
+// ae 0.0.4190's Nullable binder omits the parameter index for non-null values.
+private void bindPlanUsageNullable(T)(SQLite.PreparedStatement stmt, int index, Nullable!T value)
+{
+	if (value.isNull)
+		stmt.bind(index, cast(void*) null);
+	else
+		stmt.bind(index, value.get);
+}
+
+struct PlanUsageRun
+{
+	long id;
+	string rowId;
+	int origin;
+	long firstObservedAt;
+	long lastObservedAt;
+	Nullable!double utilization;
+	Nullable!long resetsAt;
+	Nullable!long periodSeconds;
 }
 
 struct Persistence
@@ -327,6 +349,14 @@ struct Persistence
 			"ALTER TABLE tasks ADD COLUMN failure_text TEXT NOT NULL DEFAULT '';",
 			// Migration 49: condition waits whose command waits by itself.
 			"ALTER TABLE condition_waits ADD COLUMN blocking INTEGER NOT NULL DEFAULT 0;",
+			// Migration 50: plan usage observations and row metadata.
+			"CREATE TABLE plan_usage_runs (" ~
+				"id INTEGER PRIMARY KEY, account TEXT NOT NULL, row_id TEXT NOT NULL, origin INTEGER NOT NULL, " ~
+				"first_observed_at INTEGER NOT NULL, last_observed_at INTEGER NOT NULL, " ~
+				"utilization REAL, resets_at INTEGER, period_s INTEGER);" ~
+			"CREATE INDEX plan_usage_runs_by_row ON plan_usage_runs (account, row_id, origin, last_observed_at);" ~
+			"CREATE TABLE plan_usage_rows (account TEXT NOT NULL, row_id TEXT NOT NULL, label TEXT NOT NULL, " ~
+				"models TEXT, measure_kind TEXT NOT NULL, period_s INTEGER, PRIMARY KEY (account, row_id)) WITHOUT ROWID;",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -770,6 +800,63 @@ struct Persistence
 		db.db.exec("COMMIT");
 	}
 
+	Nullable!PlanUsageRun latestLivePlanUsageRun(string account, string rowId)
+	{
+		foreach (long id, string rowIdResult, int origin, long first, long last,
+			Nullable!double utilization, Nullable!long resetsAt, Nullable!long periodSeconds; db.stmt!(
+			"SELECT id, row_id, origin, first_observed_at, last_observed_at, utilization, resets_at, period_s " ~
+			"FROM plan_usage_runs WHERE account = ? AND row_id = ? AND origin = 0 " ~
+			"ORDER BY last_observed_at DESC, id DESC LIMIT 1").iterate(account, rowId))
+			return Nullable!PlanUsageRun(PlanUsageRun(id, rowIdResult, origin, first, last,
+				utilization, resetsAt, periodSeconds));
+		return Nullable!PlanUsageRun.init;
+	}
+
+	void extendPlanUsageRun(long id, long observedAt)
+	{
+		db.stmt!"UPDATE plan_usage_runs SET last_observed_at = ? WHERE id = ?".exec(observedAt, id);
+	}
+
+	void insertLivePlanUsageRun(string account, string rowId, long observedAt, Nullable!double utilization,
+		Nullable!long resetsAt, Nullable!long periodSeconds)
+	{
+		auto stmt = db.stmt!("INSERT INTO plan_usage_runs " ~
+			"(account, row_id, origin, first_observed_at, last_observed_at, utilization, resets_at, period_s) " ~
+			"VALUES (?, ?, 0, ?, ?, ?, ?, ?)");
+		stmt.bindAll(account, rowId, observedAt, observedAt);
+		bindPlanUsageNullable(stmt, 5, utilization);
+		bindPlanUsageNullable(stmt, 6, resetsAt);
+		bindPlanUsageNullable(stmt, 7, periodSeconds);
+		stmt.exec();
+	}
+
+	void upsertPlanUsageRow(string account, string rowId, string label, Nullable!string models,
+		string measureKind, Nullable!long periodSeconds, bool complete)
+	{
+		auto stmt = db.stmt!("INSERT INTO plan_usage_rows (account, row_id, label, models, measure_kind, period_s) " ~
+			"VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (account, row_id) DO UPDATE SET " ~
+			"label = excluded.label, models = excluded.models, measure_kind = excluded.measure_kind, " ~
+			"period_s = excluded.period_s WHERE ?");
+		stmt.bindAll(account, rowId, label);
+		bindPlanUsageNullable(stmt, 4, models);
+		stmt.bind(5, measureKind);
+		bindPlanUsageNullable(stmt, 6, periodSeconds);
+		stmt.bind(7, cast(int) complete);
+		stmt.exec();
+	}
+
+	PlanUsageRun[] listPlanUsageRuns(string account, long from, long to)
+	{
+		PlanUsageRun[] runs;
+		foreach (long id, string rowIdResult, int origin, long first, long last,
+			Nullable!double utilization, Nullable!long resetsAt, Nullable!long periodSeconds; db.stmt!(
+			"SELECT id, row_id, origin, first_observed_at, last_observed_at, utilization, resets_at, period_s " ~
+			"FROM plan_usage_runs WHERE account = ? AND last_observed_at >= ? AND first_observed_at <= ? " ~
+			"ORDER BY first_observed_at, id").iterate(account, from, to))
+			runs ~= PlanUsageRun(id, rowIdResult, origin, first, last, utilization, resetsAt, periodSeconds);
+		return runs;
+	}
+
 	bool hasOutboxItem(string id)
 	{
 		foreach (int present; db.stmt!"SELECT 1 FROM outbox_items WHERE id = ?".iterate(id))
@@ -1012,8 +1099,15 @@ struct Persistence
 }
 
 version (unittest)
+private void dropPlanUsageSchema(ref Persistence persistence)
+{
+	persistence.db.db.exec("DROP INDEX plan_usage_runs_by_row; DROP TABLE plan_usage_runs; DROP TABLE plan_usage_rows;");
+}
+
+version (unittest)
 private void removeOutboxSchema(ref Persistence persistence)
 {
+	dropPlanUsageSchema(persistence);
 	persistence.db.db.exec("DROP TRIGGER outbox_items_task_delete;" ~
 		"DROP TABLE outbox_items;" ~
 		"ALTER TABLE tasks DROP COLUMN draft_rev;" ~
@@ -1228,7 +1322,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 50);
+	assert(userVersion == 51);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -1342,7 +1436,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 50);
+	assert(userVersion == 51);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1383,7 +1477,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 50);
+	assert(userVersion == 51);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
@@ -1414,7 +1508,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 50);
+	assert(userVersion == 51);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 4, "/workspace", "Other title", true)]);
 }
@@ -1446,7 +1540,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 50);
+	assert(userVersion == 51);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
@@ -1560,7 +1654,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 50);
+	assert(userVersion == 51);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1976,7 +2070,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 50);
+		assert(userVersion == 51);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -2090,7 +2184,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [50]);
+	assert(versions == [51]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -2249,7 +2343,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 50);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
 	auto tasks = migrated.loadTasks();
 	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
 	assert(migrated.loadDraftImageMetadata().length == 0);
@@ -2291,7 +2385,7 @@ unittest
 	}
 	{
 		auto migrated = Persistence(path, Durability.fast);
-		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 50);
+		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
 		auto taskType = migrated.db.stmt!"SELECT task_type FROM tasks WHERE tid = ?";
 		assert(taskType.iterate(importableTid).selectValue!string == "blank");
 		assert(taskType.iterate(conversationTid).selectValue!string == "conversation");
@@ -2418,7 +2512,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 50);
+	assert(userVersion == 51);
 
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
@@ -2499,7 +2593,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 50);
+	assert(userVersion == 51);
 
 	auto rows = persistence.loadTasks();
 	auto ownerRow = rows.find!(r => r.tid == owner)[0];
@@ -2580,7 +2674,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 50);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
 	auto row = migrated.loadTasks()[0];
 	assert(row.tid == tid && row.draft == "Draft before upgrade" && row.draftRev == 0);
 	assert(migrated.loadDraftImageMetadata() == [tid: [image]]);
@@ -2619,11 +2713,12 @@ unittest
 		previous.setStatus(tid, "active");
 		previous.insertConditionWait(tid, "marker", "test -e marker", 60, Nullable!long.init, 1000, false);
 		previous.setStatus(tid, "sleeping");
+		dropPlanUsageSchema(previous);
 		previous.db.db.exec("ALTER TABLE condition_waits DROP COLUMN blocking; PRAGMA user_version = 49;");
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 50);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
 	assert(migrated.loadTasks()[0].status == "sleeping");
 	auto rows = migrated.loadConditionWaits();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].command == "test -e marker" && !rows[0].blocking);
@@ -2644,12 +2739,13 @@ unittest
 		tid = previous.createTask("local");
 		previous.setStatus(tid, "failed");
 		previous.setResultText(tid, "legacy report");
+		dropPlanUsageSchema(previous);
 		previous.db.db.exec("ALTER TABLE tasks DROP COLUMN failure_text;" ~
 			"ALTER TABLE condition_waits DROP COLUMN blocking; PRAGMA user_version = 48;");
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 50);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
 	auto row = migrated.loadTasks()[0];
 	assert(row.status == "failed" && row.resultText == "legacy report" && row.failureText == "");
 	migrated.setLifecycleStatus(tid, "failed", "partial output", "agent error");
@@ -2662,6 +2758,32 @@ unittest
 	assert(migrated.loadTasks()[0].failureText == "launch error");
 	migrated.setFailureText(tid, null);
 	assert(migrated.loadTasks()[0].failureText == "");
+}
+
+@("migration 50 adds empty plan usage history and preserves existing tasks")
+unittest
+{
+	import ae.sys.database : selectValue;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("plan-usage-migration");
+	auto path = buildPath(scratch.path, "cydo.sqlite");
+	int tid;
+	{
+		auto previous = Persistence(path, Durability.fast);
+		tid = previous.createTask("local", "/project");
+		dropPlanUsageSchema(previous);
+		previous.db.db.exec("PRAGMA user_version = 50;");
+	}
+
+	auto migrated = Persistence(path, Durability.fast);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
+	assert(migrated.db.stmt!"SELECT count(*) FROM plan_usage_runs".iterate().selectValue!int == 0);
+	assert(migrated.db.stmt!"SELECT count(*) FROM plan_usage_rows".iterate().selectValue!int == 0);
+	assert(migrated.db.stmt!"SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'plan_usage_runs_by_row'"
+		.iterate().selectValue!int == 1);
+	auto tasks = migrated.loadTasks();
+	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].projectPath == "/project");
 }
 
 @("Startup project paths include every distinct path from persisted tasks")

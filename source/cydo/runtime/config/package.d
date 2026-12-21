@@ -230,6 +230,7 @@ struct AgentConfig
 	@Optional ModelSpec[string] model_aliases;
 	@Optional string display_name;
 	@Optional SetInfo!UsagePollingPeriod usage_polling_period;
+	@Optional SetInfo!string provider_account_label;
 	@Optional SetInfo!bool native_titles;
 	@Optional bool hidden;
 
@@ -540,6 +541,8 @@ struct CydoConfig
 		foreach (name, ref ac; agents)
 		{
 			validateSandbox(ac.sandbox, format("agents['%s'].sandbox", name));
+			if (ac.provider_account_label.set && !ac.provider_account_label.value.length)
+				throw new Exception(format("agents['%s'].provider_account_label must be non-empty", name));
 			auto driver = effectiveDriver(name, ac);
 			// An unresolvable driver is resolveConfig's error to report.
 			if (driver.isNull)

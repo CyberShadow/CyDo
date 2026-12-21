@@ -12,6 +12,7 @@ import ae.utils.statequeue : StateQueue;
 import cydo.agent.contract : Agent;
 import cydo.agent.resolver : agentLeaves, createConfiguredAgent, displayNameForDriver, isConfiguredAgentName, isPoolName, tryCreateConfiguredAgent;
 import cydo.domain.agents.pool_selection : PoolAllocator;
+import cydo.domain.storage.persistence : Persistence;
 import cydo.protocol : AgentAvailability, AgentInfoEntry, ModelChoice, PoolStrategy;
 import cydo.runtime.config : AgentConfig, CydoConfig, ModelSpec, SandboxConfig, configPath, driverSupportsEffort, agentLimitsConfigured;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
@@ -23,6 +24,8 @@ import cydo.runtime.launch.types : AgentScopeHost, ResolvedSandbox, RuntimeDirBa
 import cydo.server.config_resolution : loadRuntimeConfig, prepareRuntimePools;
 import cydo.web.snapshots : buildServerStatus;
 import cydo.workflow.history.native_history : HistoryIndexScans, PreparedNativeHistoryEnv, historyIndexTargets, prepareHistoryIndexesNow;
+import cydo.workflow.usage.history : UsageHistory;
+import cydo.workflow.usage.service : PlanUsageService;
 
 version (unittest) import cydo.foundation.testing : drainNextTicks;
 version (linux) import ae.utils.promise.concurrency : threadAsync;
@@ -72,6 +75,7 @@ final class RuntimeState
 	private RuntimeStateHost host;
 	private Agent[string] agentsByName;
 	private HeicConverter heicConverter_;
+	private string[string] removedAccountLabels_;
 	private ulong requestedGeneration_;
 	private StateQueue!ulong reloads_;
 	private HistoryIndexScans historyIndexScans_;
@@ -109,6 +113,33 @@ final class RuntimeState
 			else
 				runProbe_ = request => threadAsync(makeProbeJob(request));
 		}
+	}
+
+	PlanUsageService createPlanUsageService(Persistence* persistence, void delegate(string) broadcast)
+	{
+		import core.time : MonoTime;
+		import std.datetime : Clock;
+
+		import ae.sys.timing : Timer, TimerTask, mainTimer;
+
+		long delegate() nowUnix = () => Clock.currTime.toUnixTime;
+		auto history = new UsageHistory(persistence, nowUnix);
+		return new PlanUsageService(broadcast,
+			(MonoTime when, void delegate() callback) {
+				auto timer = new TimerTask((Timer, TimerTask) { callback(); });
+				timer.daemon = true;
+				mainTimer.add(timer, when);
+				return &timer.cancel;
+			}, () => MonoTime.currTime, nowUnix,
+			(name, report, observedAt) => history.recordPlanReport(
+				providerAccountLabel(name), report, observedAt));
+	}
+
+	private string providerAccountLabel(string name)
+	{
+		if (auto agent = name in config.agents)
+			return agent.provider_account_label.set ? agent.provider_account_label.value : name;
+		return removedAccountLabels_.get(name, name);
 	}
 
 	Agent registeredAgent(string name)
@@ -387,6 +418,11 @@ final class RuntimeState
 		const jailChanged = globalUsesBwrap(config.sandbox) != globalUsesBwrap(candidate.sandbox);
 		auto result = ConfigReload(
 			authLifetimeChanged: candidate.auth.lifetimeSeconds() != config.auth.lifetimeSeconds());
+		foreach (name; config.agents.keys)
+			if (name !in candidate.agents)
+				removedAccountLabels_[name] = providerAccountLabel(name);
+		foreach (name; candidate.agents.keys)
+			removedAccountLabels_.remove(name);
 		config = candidate;
 		nativeHistoryEnv = historyEnv;
 		poolAllocator.commit(prepared.pools);
@@ -874,6 +910,100 @@ unittest // Reload reuses, replaces, removes, and adds agents according to the c
 	auto added = state.registeredAgent("added");
 	assert(added !is null);
 	assert("removed" !in state.agentsByName);
+}
+
+@("plan observations use concrete pool members and follow account labels across reload")
+unittest
+{
+	import core.time : seconds;
+	import std.algorithm : canFind;
+	import std.file : write;
+	import std.typecons : nullable;
+	import cydo.domain.agents.pool_selection : MemberFacts;
+	import cydo.domain.storage.persistence : Durability;
+	import cydo.domain.usage.plan_usage :
+		PlanUsageMeasure, PlanUsageMeasureKind, PlanUsageReport, PlanUsageRow, PlanUsageSource;
+	import cydo.foundation.testing : TestDir;
+	import cydo.runtime.config : AgentDriver;
+
+	final class PushSource : PlanUsageSource
+	{
+		@property void onPlanUsage(void delegate(PlanUsageReport) callback) {}
+		@property void onPlanUsageRejected(void delegate(string) callback) {}
+		@property bool planUsageAvailable() { return false; }
+		@property string planUsageUnsupportedReason() { return null; }
+		Promise!PlanUsageReport requestPlanUsage() { assert(0, "push-only test source"); }
+	}
+
+	enum configHead = "workspaces: {}\ndefault_agent: fallback\nagents:\n"
+		~ "  fallback: {driver: claude, usage_polling_period: never}\n";
+	enum initial = configHead
+		~ "  interactive: {driver: claude, provider_account_label: shared, usage_polling_period: never}\n"
+		~ "  automatic: {driver: claude, provider_account_label: shared, usage_polling_period: never}\n"
+		~ "  rotation: {pool: {members: [interactive, automatic, fallback], strategy: round_robin}}\n";
+	enum relabeled = configHead
+		~ "  interactive: {driver: claude, provider_account_label: renamed, usage_polling_period: never}\n";
+	auto scratch = TestDir("plan-account-reload");
+	auto path = configPath(scratch.path);
+	write(path, initial);
+	auto state = new RuntimeState(scratch.path, RuntimeStateHost(
+		watchCustomCss: (string cssPath) {},
+		checkTaskTypeAgents: (const(string)[] delegate(string) members, bool delegate(string) keepsAgentKind) {}));
+	state.loadConfig();
+	auto pools = state.preparePools(state.config);
+	state.poolAllocator.commit(pools);
+	auto persistence = Persistence(":memory:", Durability.fast);
+	auto service = state.createPlanUsageService(&persistence, (string payload) {});
+	service.configChanged(state.config);
+
+	foreach (tid, expected; ["interactive", "automatic", "fallback"])
+	{
+		auto member = state.poolAllocator.allocate("rotation", name => MemberFacts(member: name), 0);
+		assert(member == expected);
+		service.sessionStarted(cast(int) tid + 1, new PushSource, member, AgentDriver.claude);
+	}
+	scope (exit)
+		foreach (tid; 1 .. 4)
+			service.sessionEnded(tid);
+
+	void observe(int tid, double used)
+	{
+		auto row = PlanUsageRow(id: "five_hour", label: "5h",
+			measure: PlanUsageMeasure(PlanUsageMeasureKind.percent, nullable(used)),
+			period: nullable(18_000.seconds));
+		service.observeReport(tid, PlanUsageReport([row], true));
+	}
+
+	auto sharedRuns() { return persistence.listPlanUsageRuns("shared", 0, long.max); }
+
+	observe(1, 25);
+	observe(2, 25);
+	observe(3, 10);
+	auto before = sharedRuns();
+	assert(before.length == 1 && before[0].utilization.get == 25);
+	assert(persistence.listPlanUsageRuns("fallback", 0, long.max)[0].utilization.get == 10);
+	foreach (name; ["rotation", "interactive", "automatic"])
+		assert(persistence.listPlanUsageRuns(name, 0, long.max).length == 0);
+
+	write(path, relabeled);
+	auto result = state.testReload();
+	assert(result.rejection is null, result.rejection);
+	service.configChanged(state.config);
+	observe(1, 35);
+	observe(2, 45);
+
+	auto renamed = persistence.listPlanUsageRuns("renamed", 0, long.max);
+	assert(renamed.length == 1 && renamed[0].utilization.get == 35);
+	auto after = sharedRuns();
+	assert(after.length == 2 && after[0].utilization.get == 25 && after[1].utilization.get == 45);
+	assert(persistence.listPlanUsageRuns("automatic", 0, long.max).length == 0);
+
+	write(path, configHead
+		~ "  interactive: {driver: claude, provider_account_label: \"\"}\n");
+	result = state.testReload();
+	assert(result.rejection.canFind("agents['interactive'].provider_account_label must be non-empty"),
+		result.rejection);
+	assert(state.providerAccountLabel("interactive") == "renamed");
 }
 
 unittest // Reload reports changes to effective auth lifetime.

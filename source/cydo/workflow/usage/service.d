@@ -71,15 +71,18 @@ class PlanUsageService
 	private Nullable!long rolloverDeadline_;
 	private AgentUsageTracker tracker_;
 	private void delegate(string) broadcast_;
+	private void delegate(string, PlanUsageReport, long) recordPlanReport_;
 
 	this(void delegate(string) broadcast, void delegate() delegate(MonoTime, void delegate()) arm,
-		MonoTime delegate() now, long delegate() nowUnix)
+		MonoTime delegate() now, long delegate() nowUnix,
+		void delegate(string, PlanUsageReport, long) recordPlanReport)
 	{
 		tracker_ = new AgentUsageTracker();
 		broadcast_ = broadcast;
 		arm_ = arm;
 		now_ = now;
 		nowUnix_ = nowUnix;
+		recordPlanReport_ = recordPlanReport;
 	}
 
 	void delegate(int) catalogChanged;
@@ -165,7 +168,9 @@ class PlanUsageService
 			return;
 		string payload;
 		auto nowUnix = nowUnix_();
-		tracker_.applyReport(registration.agentName, report, now_(), nowUnix, payload, PlanUsageObservation.push);
+		auto receivedAt = now_();
+		recordPlanReport_(registration.agentName, report, nowUnix);
+		tracker_.applyReport(registration.agentName, report, receivedAt, nowUnix, payload, PlanUsageObservation.push);
 		publishObservation(payload, nowUnix);
 	}
 
@@ -283,6 +288,7 @@ class PlanUsageService
 	private void send(string agentName, RefreshSchedule* schedule, PlanUsageSource source, UsagePollingPeriod period)
 	{
 		auto sentAt = now_();
+		auto sentUnix = nowUnix_();
 		schedule.sent(sentAt);
 		if (period.timespan.set)
 			armTimer(agentName, schedule, period.timespan.value, period.timespan.value);
@@ -293,7 +299,10 @@ class PlanUsageService
 			string payload;
 			auto nowUnix = nowUnix_();
 			if (schedules_.get(agentName, null) is schedule)
+			{
+				recordPlanReport_(agentName, report, sentUnix);
 				tracker_.applyReport(agentName, report, sentAt, nowUnix, payload);
+			}
 			publishObservation(payload, nowUnix);
 			finishRefresh(agentName, schedule);
 		}).except((Exception e) {
@@ -431,11 +440,22 @@ version (unittest)
 		uint cancels;
 		string[] broadcasts;
 
+		struct RecordedReport
+		{
+			string agent;
+			PlanUsageReport report;
+			long observedAt;
+		}
+
+		RecordedReport[] reports;
+
 		this(bool disablePolling = true)
 		{
 			service = new PlanUsageService((string payload) {
 				broadcasts ~= payload;
-			}, &arm, () => now, () => nowUnix);
+			}, &arm, () => now, () => nowUnix, (string agent, PlanUsageReport report, long observedAt) {
+				reports ~= RecordedReport(agent, report, observedAt);
+			});
 			if (disablePolling)
 				configure("{claude: {usage_polling_period: never}, "
 					~ "personal: {driver: claude, usage_polling_period: never}}");
@@ -473,6 +493,62 @@ version (unittest)
 			service.configChanged(config);
 		}
 	}
+}
+
+@("plan usage polls record the send time")
+unittest
+{
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{personal: {driver: claude, usage_polling_period: {turns: 1}}}");
+	auto source = new TestUsageSource;
+	fixture.service.sessionStarted(1, source, "personal", AgentDriver.claude);
+	const sentAt = fixture.nowUnix;
+	assert(source.requests == 1 && fixture.reports.length == 0);
+
+	fixture.nowUnix += 10;
+	source.settle();
+	assert(fixture.reports.length == 1);
+	auto record = fixture.reports[0];
+	assert(record.agent == "personal" && record.observedAt == sentAt);
+	assert(record.report.rows.length == 1 && record.report.rows[0].id == "five_hour");
+	assert(record.report.rows[0].measure.utilization.get == 25);
+}
+
+@("a poll from a replaced schedule leaves no plan usage history")
+unittest
+{
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
+	auto oldSource = new TestUsageSource;
+	fixture.service.sessionStarted(1, oldSource, "claude", AgentDriver.claude);
+	assert(oldSource.requests == 1);
+	fixture.service.sessionEnded(1);
+
+	auto newSource = new TestUsageSource;
+	fixture.service.sessionStarted(2, newSource, "claude", AgentDriver.claude);
+	assert(newSource.requests == 1);
+	oldSource.settle();
+	assert(fixture.reports.length == 0);
+	newSource.settle("seven_day");
+	assert(fixture.reports.length == 1 && fixture.reports[0].report.rows[0].id == "seven_day");
+}
+
+@("registered plan usage pushes record the receipt time")
+unittest
+{
+	auto fixture = new UsageTestFixture;
+	auto report = toPlanUsageReport(jsonParse!RateLimitInfo(
+		`{"rateLimitType":"five_hour","utilization":0.42}`));
+	fixture.service.observeReport(1, report);
+	assert(fixture.reports.length == 0);
+
+	fixture.service.sessionStarted(1, new TestUsageSource, "personal", AgentDriver.claude);
+	fixture.nowUnix += 20;
+	fixture.service.observeReport(1, report);
+	assert(fixture.reports.length == 1);
+	auto record = fixture.reports[0];
+	assert(record.agent == "personal" && record.observedAt == fixture.nowUnix);
+	assert(record.report.rows == report.rows && record.report.complete == report.complete);
 }
 
 unittest
@@ -1192,6 +1268,7 @@ unittest // A poll failure publishes an error even for an agent without rows.
 	source.pending.reject(new Exception("Usage request failed"));
 	drainNextTicks();
 
+	assert(fixture.reports.length == 0);
 	assert(fixture.broadcasts.length == 1);
 	auto message = parseJSON(fixture.broadcasts[0]);
 	assert(message["agent"].str == "claude");

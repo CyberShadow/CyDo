@@ -1,0 +1,90 @@
+{
+  "plan_runs": [
+    {
+      "name": "first observation",
+      "observations": [{"t": 0, "utilization": 40}],
+      "runs": [{"first": 0, "last": 0, "utilization": 40}]
+    },
+    {
+      "name": "identical observations extend a run",
+      "observations": [
+        {"t": 0, "utilization": 40},
+        {"t": 600, "utilization": 40}
+      ],
+      "runs": [{"first": 0, "last": 600, "utilization": 40}]
+    },
+    {
+      "name": "utilization change splits a run",
+      "observations": [
+        {"t": 0, "utilization": 40},
+        {"t": 600, "utilization": 40},
+        {"t": 1200, "utilization": 41}
+      ],
+      "runs": [
+        {"first": 0, "last": 600, "utilization": 40},
+        {"first": 1200, "last": 1200, "utilization": 41}
+      ]
+    },
+    {
+      "name": "gap is measured from the last observation",
+      "observations": [
+        {"t": 0, "utilization": 41},
+        {"t": 3600, "utilization": 41},
+        {"t": 7200, "utilization": 41},
+        {"t": 10801, "utilization": 41}
+      ],
+      "runs": [
+        {"first": 0, "last": 7200, "utilization": 41},
+        {"first": 10801, "last": 10801, "utilization": 41}
+      ]
+    },
+    {
+      "name": "reset jitter preserves the original reset and rollover splits",
+      "observations": [
+        {"t": 0, "utilization": 40, "resets_at": 2000, "period_s": 18000},
+        {"t": 600, "utilization": 40, "resets_at": 2060, "period_s": 18000},
+        {"t": 1200, "utilization": 40, "resets_at": 2120, "period_s": 18000},
+        {"t": 2400, "utilization": 40, "resets_at": 20000, "period_s": 18000}
+      ],
+      "runs": [
+        {"first": 0, "last": 1200, "utilization": 40, "resets_at": 2000, "period_s": 18000},
+        {"first": 2400, "last": 2400, "utilization": 40, "resets_at": 20000, "period_s": 18000}
+      ]
+    },
+    {
+      "name": "late observations leave newer history intact",
+      "observations": [
+        {"t": 0, "utilization": 40},
+        {"t": 600, "utilization": 40},
+        {"t": 500, "utilization": 39}
+      ],
+      "runs": [{"first": 0, "last": 600, "utilization": 40}]
+    },
+    {
+      "name": "interleaved agents sharing an account extend runs and discard late observations",
+      "observations": [
+        {"agent": "interactive", "t": 100, "utilization": 40},
+        {"agent": "automatic", "t": 200, "utilization": 40},
+        {"agent": "interactive", "t": 199, "utilization": 95},
+        {"agent": "interactive", "t": 300, "utilization": 41},
+        {"agent": "automatic", "t": 400, "utilization": 41}
+      ],
+      "runs": [
+        {"first": 100, "last": 200, "utilization": 40},
+        {"first": 300, "last": 400, "utilization": 41}
+      ]
+    },
+    {
+      "name": "period changes split a run with null utilization",
+      "observations": [
+        {"t": 0, "resets_at": 2000, "period_s": 18000},
+        {"t": 600, "resets_at": 2000, "period_s": 18000},
+        {"t": 1200, "resets_at": 2000, "period_s": 604800}
+      ],
+      "runs": [
+        {"first": 0, "last": 600, "resets_at": 2000, "period_s": 18000},
+        {"first": 1200, "last": 1200, "resets_at": 2000, "period_s": 604800}
+      ]
+    }
+  ]
+}

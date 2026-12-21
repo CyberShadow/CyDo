@@ -2619,6 +2619,7 @@
                 ./tests/data/codex-child
                 ./tests/data/copilot-subagents
                 ./tests/data/agy-subagents
+                ./tests/data/usage-history/vectors.json
                 ./web/public/manifest.json
                 ./web/src/components/TaskTypeIcon.tsx
                 ./web/src/testing/ask-user-question-vectors.json
