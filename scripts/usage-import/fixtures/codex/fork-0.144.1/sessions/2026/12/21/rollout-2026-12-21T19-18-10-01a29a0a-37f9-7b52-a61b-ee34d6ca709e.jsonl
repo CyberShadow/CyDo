@@ -1,0 +1,9 @@
+{"timestamp":"2026-12-21T19:18:10.742Z","type":"session_meta","payload":{"id":"01a29a0a-37f9-7b52-a61b-ee34d6ca709e","history_mode":"legacy","cli_version":"0.144.1","timestamp":"2026-12-21T19:18:10.681Z"}}
+{"timestamp":"2026-12-21T19:18:10.743Z","type":"event_msg","payload":{"type":"task_started","turn_id":"01a29a0a-382d-7f71-9d6c-1d48b0a12685"}}
+{"timestamp":"2026-12-21T19:18:10.755Z","type":"turn_context","payload":{"turn_id":"01a29a0a-382d-7f71-9d6c-1d48b0a12685","model":"codex-mini-latest"}}
+{"timestamp":"2026-12-21T19:18:10.814Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":23,"reasoning_output_tokens":0,"total_tokens":33},"last_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":23,"reasoning_output_tokens":0,"total_tokens":33},"model_context_window":258400}}}
+{"timestamp":"2026-12-21T19:18:10.821Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"01a29a0a-382d-7f71-9d6c-1d48b0a12685"}}
+{"timestamp":"2026-12-21T19:18:10.830Z","type":"event_msg","payload":{"type":"task_started","turn_id":"01a29a0a-388a-7fd2-a2f2-a0aff10b765d"}}
+{"timestamp":"2026-12-21T19:18:10.836Z","type":"turn_context","payload":{"turn_id":"01a29a0a-388a-7fd2-a2f2-a0aff10b765d","model":"codex-mini-latest"}}
+{"timestamp":"2026-12-21T19:18:10.882Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"cached_input_tokens":0,"output_tokens":47,"reasoning_output_tokens":0,"total_tokens":67},"last_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":24,"reasoning_output_tokens":0,"total_tokens":34},"model_context_window":258400}}}
+{"timestamp":"2026-12-21T19:18:10.888Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"01a29a0a-388a-7fd2-a2f2-a0aff10b765d"}}

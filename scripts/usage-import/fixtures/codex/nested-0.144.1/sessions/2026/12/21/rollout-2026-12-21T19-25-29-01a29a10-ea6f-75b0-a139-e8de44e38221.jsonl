@@ -1,0 +1,10 @@
+{"timestamp":"2026-12-21T19:25:29.633Z","type":"session_meta","payload":{"id":"01a29a10-ea6f-75b0-a139-e8de44e38221","forked_from_id":"01a29a10-e907-7ae2-a932-d617b85f38c6","history_mode":"legacy","cli_version":"0.144.1","timestamp":"2026-12-21T19:25:29.584Z"}}
+{"timestamp":"2026-12-21T19:25:29.633Z","type":"session_meta","payload":{"id":"01a29a10-e907-7ae2-a932-d617b85f38c6","history_mode":"legacy","cli_version":"0.144.1","timestamp":"2026-12-21T19:25:29.223Z"}}
+{"timestamp":"2026-12-21T19:25:29.634Z","type":"event_msg","payload":{"type":"task_started","turn_id":"01a29a10-e965-7f23-a82e-01270b8f20b4"}}
+{"timestamp":"2026-12-21T19:25:29.635Z","type":"turn_context","payload":{"turn_id":"01a29a10-e965-7f23-a82e-01270b8f20b4","model":"codex-mini-latest"}}
+{"timestamp":"2026-12-21T19:25:29.636Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":21,"reasoning_output_tokens":0,"total_tokens":31},"last_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":21,"reasoning_output_tokens":0,"total_tokens":31},"model_context_window":258400}}}
+{"timestamp":"2026-12-21T19:25:29.636Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"01a29a10-e965-7f23-a82e-01270b8f20b4"}}
+{"timestamp":"2026-12-21T19:25:29.746Z","type":"event_msg","payload":{"type":"task_started","turn_id":"01a29a10-eb0b-7f81-97d3-bd81b512ca89"}}
+{"timestamp":"2026-12-21T19:25:29.763Z","type":"turn_context","payload":{"turn_id":"01a29a10-eb0b-7f81-97d3-bd81b512ca89","model":"codex-mini-latest"}}
+{"timestamp":"2026-12-21T19:25:29.839Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"cached_input_tokens":0,"output_tokens":35,"reasoning_output_tokens":0,"total_tokens":55},"last_token_usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":14,"reasoning_output_tokens":0,"total_tokens":24},"model_context_window":258400}}}
+{"timestamp":"2026-12-21T19:25:29.854Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"01a29a10-eb0b-7f81-97d3-bd81b512ca89"}}

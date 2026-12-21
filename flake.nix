@@ -2547,6 +2547,50 @@
             touch "$out"
           '';
 
+          usage-import = pkgs.runCommand "cydo-usage-import" {
+            nativeBuildInputs = [ pkgs.curl pkgs.python3 ];
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./scripts/usage-import
+                ./tests/data/usage-history/vectors.json
+              ];
+            };
+          } ''
+            export HOME="$PWD/home"
+            export XDG_CONFIG_HOME="$HOME/.config"
+            export XDG_DATA_HOME="$HOME/.local/share"
+            export CYDO_LISTEN_ADDRESS=127.0.0.1
+            export CYDO_LISTEN_PORT=3950
+            mkdir -p "$XDG_CONFIG_HOME/cydo"
+            echo 'workspaces: {}' > "$XDG_CONFIG_HOME/cydo/config.yaml"
+            cydo=${cydoDebug}/bin/cydo
+            printf usage-import | "$cydo" passwd
+            "$cydo" > server.log 2>&1 &
+            pid=$!
+            trap 'kill "$pid" 2>/dev/null || true' EXIT
+            ready=
+            for attempt in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:3950/_/auth/login >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              if ! kill -0 "$pid" 2>/dev/null; then break; fi
+              sleep 1
+            done
+            if [ -z "$ready" ]; then
+              cat server.log
+              exit 1
+            fi
+            kill "$pid"
+            wait "$pid" || true
+            trap - EXIT
+
+            export CYDO_USAGE_IMPORT_TEST_DB="$XDG_DATA_HOME/cydo/cydo.db"
+            python3 "$src/scripts/usage-import/test_usage_import.py"
+            touch "$out"
+          '';
+
           layering = pkgs.runCommand "cydo-layering" {
             nativeBuildInputs = [ pkgs.nodejs_22 ];
             src = lib.fileset.toSource {
