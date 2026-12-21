@@ -769,7 +769,6 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			},
 			resolveTaskHistory: &app.resolveTaskHistory,
 			reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
-			injectAgentNameIntoSessionInit: (string event, string) => event,
 			makeTaskDiagnosticEventJson: (string subject, string body) {
 				TaskDiagnosticEvent event;
 				event.severity = TaskDiagnosticSeverity.error;
@@ -4363,7 +4362,6 @@ version (unittest) package(cydo.server) final class DriverHistoryTurnFixture
 			clientConnected: &app.clientHub.isConnected,
 			getTask: (int tid) => tid in app.tasks,
 			resolveTaskHistory: (int tid) => TaskHistoryResolution.access(access),
-			injectAgentNameIntoSessionInit: (string translated, string agentName) => translated,
 			broadcastHistoryOperations: (int tid) {},
 			loadDriverHistory: (int tid, HistoryAccess resolved) {
 				auto read = new Promise!DriverHistory;
@@ -4450,7 +4448,6 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			sendBufferedHistory: &app.clientHub.sendToSubscribedExcept,
 			taskState: (int tid) => TaskStateMessage(tid: tid),
 			subscribe: (Client ws, int taskId, Nullable!HistoryOperations, ulong generation) {},
-			injectAgentNameIntoSessionInit: (string event, string agentName) => event,
 			broadcastHistoryOperations: (int taskId) {},
 			loadDriverHistory: (int taskId, HistoryAccess access) {
 				assert(taskId == tid && access.sessionId == sessionId);
@@ -5192,7 +5189,6 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 		resolveTaskHistory: &app.resolveTaskHistory,
 		discoverResources: &app.taskResources.discoverFromHistory,
 		resourceHistoryInvalidated: &app.publishResourceHistoryReset,
-		injectAgentNameIntoSessionInit: &app.injectAgentNameIntoSessionInit,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		historyOperations: (int, Agent) => HistoryOperations.init,
 		taskState: (int tid) => TaskStateMessage(tid: tid),

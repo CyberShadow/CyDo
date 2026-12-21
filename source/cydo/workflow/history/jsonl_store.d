@@ -12,10 +12,10 @@ import std.format : format;
 import std.string : representation;
 
 import ae.sys.data : Data;
-import cydo.foundation.json : JSONFragment, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl;
-import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TaskEventEnvelope, TranslatedEvent;
+import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TaskEventEnvelope, TranslatedEvent, translatedEventAs;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.agent.contract : InterruptedToolCallRepair;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, createForkTask, noSourceLine;
@@ -70,6 +70,20 @@ struct HistorySnapshot
 	}
 }
 
+package(cydo)
+/// Inject agent_name into session/init events whose translation pipeline
+/// didn't have per-task agent name (history replay paths).
+string injectAgentNameIntoSessionInit(string translated, string agentName)
+{
+	if (agentName.length == 0)
+		return translated;
+	@JSONPartial static struct InitHead { string type; @JSONOptional string agent_name; }
+	auto head = translatedEventAs!InitHead(translated);
+	if (head.type != "session/init" || head.agent_name.length > 0)
+		return translated;
+	return translated[0 .. $ - 1] ~ `,"agent_name":` ~ toJson(agentName) ~ `}`;
+}
+
 /// Load task history from a JSONL file.
 /// Returns events wrapped in file-event envelopes paired with raw source lines.
 /// translateLine is called for each line to allow agent-specific translation.
@@ -113,7 +127,8 @@ package(cydo) LoadedHistory toLoadedHistory(StagedHistory staged)
 
 package(cydo) StagedHistory loadTaskHistoryContent(int tid, string content,
 	TranslatedEvent[] delegate(string, int) translateLine,
-	TranslatedEvent[] delegate() finishReplay = null)
+	TranslatedEvent[] delegate() finishReplay = null,
+	scope void delegate(size_t, string) onStaged = null)
 {
 	StagedHistory result;
 	ContextOrder contextOrder;
@@ -124,6 +139,8 @@ package(cydo) StagedHistory loadTaskHistoryContent(int tid, string content,
 		{
 			auto injected = toJson(TaskEventEnvelope(tid, t.ts.stdTime,
 				JSONFragment(t.translated)));
+			if (onStaged !is null)
+				onStaged(result.envelopes.length, t.translated);
 			result.envelopes ~= injected;
 			result.rawSource ~= t.raw;
 			result.sourceLine ~= t.raw is null

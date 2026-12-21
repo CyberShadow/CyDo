@@ -229,6 +229,7 @@ unittest
 @("agent name injection uses the outer session init type")
 unittest
 {
+	import cydo.workflow.history.jsonl_store : injectAgentNameIntoSessionInit;
 	import core.exception : AssertError;
 	import std.exception : assertThrown;
 	import cydo.protocol : SessionInitEvent;
@@ -236,27 +237,25 @@ unittest
 	import cydo.protocol : translatedEventParses;
 	import std.algorithm : canFind;
 
-	auto configScratch = TestDir("a");
-	auto app = new App(configScratch.path);
 	enum tool = `{"item_type":"tool_use","input":{"type":"session/init"},"type":"item/started"}`;
 	auto before = translatedEventParses;
-	assert(app.injectAgentNameIntoSessionInit(tool, "configured-agent") is tool);
+	assert(injectAgentNameIntoSessionInit(tool, "configured-agent") is tool);
 	assert(translatedEventParses == before + 1);
 	before = translatedEventParses;
-	assert(app.injectAgentNameIntoSessionInit(tool, "") is tool);
+	assert(injectAgentNameIntoSessionInit(tool, "") is tool);
 	assert(translatedEventParses == before);
-	assertThrown!AssertError(app.injectAgentNameIntoSessionInit(
+	assertThrown!AssertError(injectAgentNameIntoSessionInit(
 		`{"type":"session/init","session_id":"session-id"`, "configured-agent"));
 
 	auto init = SessionInitEvent.init;
 	auto original = toJson(init);
 	assert(!original.canFind(`"agent_name"`));
 	before = translatedEventParses;
-	auto translated = app.injectAgentNameIntoSessionInit(original, "configured-agent");
+	auto translated = injectAgentNameIntoSessionInit(original, "configured-agent");
 	assert(translatedEventParses == before + 1);
 	init.agent_name = "configured-agent";
 	assert(translatedEventAs!SessionInitEvent(translated) == init);
-	assert(app.injectAgentNameIntoSessionInit(translated, "other-agent") is translated);
+	assert(injectAgentNameIntoSessionInit(translated, "other-agent") is translated);
 }
 
 @("Native undo returns sealed sends and refuses internal delivery")
@@ -1065,7 +1064,6 @@ unittest
 		sendTo: &app.clientHub.sendTo,
 		clientConnected: &app.clientHub.isConnected,
 		getTask: (int taskId) => taskId in app.tasks,
-		injectAgentNameIntoSessionInit: (string event, string agentName) => event,
 		resolveTaskHistory: (int taskId) => task.history.isDriverServed
 			? TaskHistoryResolution.access(access) : TaskHistoryResolution.noSession(),
 		loadDriverHistory: (int taskId, HistoryAccess resolved) => read,

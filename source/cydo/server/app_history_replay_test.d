@@ -1509,7 +1509,6 @@ version (unittest)
 				resolveTaskHistory: &app.resolveTaskHistory,
 				reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
 				makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
-				injectAgentNameIntoSessionInit: (string event, string) => event,
 				normalizeKnownSystemMessageMeta: (string event, int) => event,
 				planBroadcast: (int, TranslatedEvent event) => HistoryBroadcastPlan(currentEvent: event),
 				historyOperations: (int, Agent) => HistoryOperations.init,

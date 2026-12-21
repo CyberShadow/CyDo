@@ -5,14 +5,16 @@ import std.algorithm : min;
 import std.file : FileException, read;
 import std.typecons : Nullable;
 
-import cydo.agent.contract : Agent, HistoryAccess, HistoryTarget, ResourceDiscovery;
+import cydo.agent.contract : Agent, HistoryAccess, HistoryTarget, PersistedHistoryBoundary, ResourceDiscovery;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.drivers.claude_branches : ClaudeRewindMarker, claudeRewindMarkers;
 import cydo.agent.drivers.claude_queue : ClaudeHistoryError;
+import cydo.domain.tasks.model : ResourceHistoryReplay;
 import cydo.foundation.platform.fs : exists = pathExists, getSize = pathSize, isMissingPathError;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
 import cydo.protocol : TaskResourceKind;
 import cydo.runtime.config : AgentDriver;
+import cydo.workflow.history.jsonl_store : StagedHistory;
 
 package(cydo):
 
@@ -27,6 +29,8 @@ struct FileHistoryJob
 	bool discover;
 	bool resource;
 	bool rethrowHistoryErrors;
+	int tid;
+	string agentName;
 }
 
 final class FileHistoryRead
@@ -41,6 +45,17 @@ final class FileHistoryRead
 	bool discovered;
 	bool missing;
 	string historyLoadError;
+	StagedHistory staged;
+	Nullable!PersistedHistoryBoundary[] persistedBoundaries;
+	size_t[] enqueueIndices;
+	ClaudeCodeAgent.HistoryPromptUuids claudePromptUuids;
+	string[] ambiguousClaudePrompts;
+	bool hasQueueOps;
+	int userMsgFromJsonl;
+	bool[int] ineligible;
+	int[int] firstByLastLine;
+	bool lastUserAnchorAmbiguous;
+	ResourceHistoryReplay replay;
 }
 
 FileHistoryRead runFileHistoryJob(FileHistoryJob job)

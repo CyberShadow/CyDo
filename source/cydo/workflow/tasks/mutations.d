@@ -2795,7 +2795,6 @@ unittest
 	HistoryEventPipelineHost pipelineHost;
 	pipelineHost.getTask = (int value) => value == tid ? &task : null;
 	pipelineHost.resolveTaskHistory = (int) => TaskHistoryResolution.access(access);
-	pipelineHost.injectAgentNameIntoSessionInit = (string translated, string) => translated;
 	auto pipeline = new HistoryEventPipeline(pipelineHost);
 
 	TaskMutationServiceHost host;
@@ -2879,7 +2878,7 @@ unittest
 	task.agentSessionId = access.sessionId;
 	host.resolveTaskHistory = (int) => TaskHistoryResolution.access(access);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: host.getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+		getTask: host.getTask));
 	host.readHistorySnapshot = &pipeline.readHistorySnapshot;
 	auto live = new RewindSession;
 	scope(exit)
@@ -3218,7 +3217,7 @@ unittest
 		host.nativeSessionState = (int) => live ? NativeSessionState.liveBusy : NativeSessionState.dead;
 		host.resolveTaskHistory = (int) => TaskHistoryResolution.access(access);
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-			getTask: host.getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+			getTask: host.getTask));
 		host.readHistorySnapshot = &pipeline.readHistorySnapshot;
 		host.requestTaskDead = (int, void delegate() granted, EndMode) =>
 			failed ? reject!void(new Exception("test stop failure")) : task.processQueue.requestDead(granted);
@@ -4930,7 +4929,7 @@ unittest
 	TaskData backup;
 	TaskData* getTask(int id) { return id == tid ? &task : id == backup.tid ? &backup : null; }
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: &getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+		getTask: &getTask));
 	int stopRequests;
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
@@ -5106,7 +5105,6 @@ unittest
 	HistoryEventPipelineHost pipelineHost;
 	pipelineHost.getTask = (int value) => value == tid ? &task : null;
 	pipelineHost.resolveTaskHistory = (int) => TaskHistoryResolution.access(access);
-	pipelineHost.injectAgentNameIntoSessionInit = (string translated, string) => translated;
 	auto pipeline = new HistoryEventPipeline(pipelineHost);
 
 	TaskMutationServiceHost host;
@@ -5199,7 +5197,7 @@ unittest
 	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
 	auto access = HistoryAccess(agent, profile, task.agentSessionId, path);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string event, string) => event));
+		getTask: (int) => &task));
 	bool live = true;
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int) => &task,
@@ -5323,7 +5321,7 @@ unittest
 	host.requestTaskDead = (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
 	host.emitTaskReload = (int, TaskReloadReason, string) {};
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: host.getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+		getTask: host.getTask));
 	host.readHistorySnapshot = &pipeline.readHistorySnapshot;
 	string[] replies;
 	auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
@@ -5397,7 +5395,7 @@ unittest
 			assert(false, "Undo attempted to back up history after the target changed");
 		};
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-			getTask: host.getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+			getTask: host.getTask));
 		host.readHistorySnapshot = &pipeline.readHistorySnapshot;
 		string[] replies;
 		auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
@@ -5452,7 +5450,7 @@ unittest
 
 	auto getTask = (int id) => id in tasks;
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+		getTask: getTask));
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 		getTask: getTask,
@@ -5526,7 +5524,7 @@ unittest
 
 		auto getTask = (int id) => id in tasks;
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-			getTask: getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+			getTask: getTask));
 		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 			historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 			getTask: getTask,
@@ -5605,7 +5603,7 @@ unittest
 		auto getTask = (int id) => id == tid ? &task : &backup;
 		auto resolveHistory = (int) => TaskHistoryResolution.access(access);
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-			getTask: getTask, injectAgentNameIntoSessionInit: (string translated, string name) => translated));
+			getTask: getTask));
 		auto invalid = collectException!ClaudeHistoryError(pipeline.validateHistorySnapshot(tid, access,
 			rootPrompt ~ `{"type":"user","uuid":` ~ "\n"));
 		assert(invalid !is null && invalid.sessionPath == path && invalid.physicalLine.get == 2);
@@ -5692,7 +5690,7 @@ unittest
 	auto agent = new ClaudeCodeAgent;
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), "source", path);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string translated, string name) => translated));
+		getTask: (int) => &task));
 	auto snapshot = pipeline.readHistorySnapshot(task.tid, access);
 	assert(3 in snapshot.ineligible && 5 in snapshot.ineligible);
 
@@ -5727,7 +5725,7 @@ unittest
 	auto agent = new ClaudeCodeAgent;
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), "legacy", path);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string text, string name) => text));
+		getTask: (int) => &task));
 	auto snapshot = pipeline.readHistorySnapshot(task.tid, access);
 	assert(6 in snapshot.ineligible && 7 in snapshot.ineligible && 8 in snapshot.ineligible);
 
@@ -5776,7 +5774,7 @@ unittest
 		auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), "source-session", path);
 		auto getTask = (int id) => id in tasks;
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-			getTask: getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+			getTask: getTask));
 		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 			getTask: getTask,
 			historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
@@ -5861,7 +5859,7 @@ unittest
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path),
 		task.agentSessionId, path);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string event, string) => event));
+		getTask: (int) => &task));
 	CydoConfig config;
 	string[] diagnostics, replies;
 	NativeUndoState[] publishedUndoStates;
@@ -6158,7 +6156,7 @@ version (unittest) private void checkClaudeUndoAfterStop(bool opening, ClaudeSto
 	TaskData backup;
 	TaskData* getTask(int id) { return id == tid ? &task : id == backup.tid ? &backup : null; }
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: &getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+		getTask: &getTask));
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: &getTask,
 		putTask: (int, TaskData data) { move(data, backup); },
@@ -6961,7 +6959,6 @@ version (unittest) private void testCopilotStandaloneOverlap(bool suppressedRoot
 		loadDriverHistory: (int, HistoryAccess resolved) =>
 			agent.loadHistory(resolved.sessionId, resolved.profile,
 				() => cast(AgentSession) test.session, () => task.history.liveNativeTurnIds, null),
-		injectAgentNameIntoSessionInit: (string translated, string) => translated,
 		broadcastHistoryOperations: (int) {},
 	));
 	test.session.onLiveHistoryEvent = &task.history.noteLiveNativeTurn;
@@ -7150,7 +7147,6 @@ unittest
 		loadDriverHistory: (int, HistoryAccess resolved) =>
 			agent.loadHistory(resolved.sessionId, resolved.profile,
 				() => cast(AgentSession) test.session, () => task.history.liveNativeTurnIds, null),
-		injectAgentNameIntoSessionInit: (string translated, string) => translated,
 		sendToSubscribed: (int, Data, Nullable!ulong, scope void delegate()) {},
 		broadcastHistoryOperations: (int) {},
 	));

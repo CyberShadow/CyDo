@@ -2548,7 +2548,6 @@ unittest
 			publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 			reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
 			makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
-			injectAgentNameIntoSessionInit: (string event, string) => event,
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			sendToSubscribed: &app.clientHub.sendToSubscribed,
 			subscribe: (Client ws, int tid, Nullable!HistoryOperations ops, ulong generation) =>
@@ -3156,7 +3155,6 @@ unittest
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: (int) => &reference,
 			resolveTaskHistory: (int) => TaskHistoryResolution.access(referenceAccess),
-			injectAgentNameIntoSessionInit: &app.injectAgentNameIntoSessionInit,
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			broadcastHistoryOperations: (int) {},
 		));
@@ -3216,7 +3214,6 @@ unittest
 		discoverResources: (int, ResourceDiscovery[]) {
 			assert(false, "Importable previews must not discover resources");
 		},
-		injectAgentNameIntoSessionInit: &app.injectAgentNameIntoSessionInit,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		broadcastHistoryOperations: (int) {},
 		historyOperations: (int, Agent) => HistoryOperations.init,
@@ -3723,7 +3720,6 @@ unittest
 		resolveTaskHistory: &app.resolveTaskHistory,
 		discoverResources: &app.taskResources.discoverFromHistory,
 		resourceHistoryInvalidated: &app.publishResourceHistoryReset,
-		injectAgentNameIntoSessionInit: &app.injectAgentNameIntoSessionInit,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		historyOperations: (int, Agent) => HistoryOperations.init,
 		broadcastHistoryOperations: (int) {},
@@ -3843,7 +3839,6 @@ unittest
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		discoverResources: &app.taskResources.discoverFromHistory,
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 		broadcastHistoryOperations: (int) {},
@@ -3931,7 +3926,6 @@ unittest
 			app.taskResources.discoverFromHistory(tid, discoveries);
 			replayedChild = discoveries.canFind!(entry => entry.resource == child);
 		},
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
@@ -4015,7 +4009,6 @@ unittest
 		getTask: &app.lookupTask,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		discoverResources: &app.taskResources.discoverFromHistory,
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 		broadcastHistoryOperations: (int) {},
@@ -4403,7 +4396,6 @@ unittest
 		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
 		reportUnavailableHistory: &app.historyLineage.reportUnavailableHistory,
 		makeTaskDiagnosticEventJson: &app.makeTaskDiagnosticEventJson,
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		sendToSubscribed: &app.clientHub.sendToSubscribed,
 		subscribe: (Client ws, int tid, Nullable!HistoryOperations ops, ulong generation) =>

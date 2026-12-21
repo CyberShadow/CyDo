@@ -2538,7 +2538,6 @@ unittest
 		getTask: (int) => &replayTask,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(
 			HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "session", path)),
-		injectAgentNameIntoSessionInit: (string translated, string) => translated,
 		normalizeKnownSystemMessageMeta: (string translated, int) => translated,
 		broadcastHistoryOperations: (int) {},
 		makeTaskDiagnosticEventJson: delegate string(string subject, string body) {

@@ -217,7 +217,7 @@ unittest
 
 		import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-			getTask: &getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+			getTask: &getTask));
 		int reloads;
 		string[] replies;
 		auto service = makeTestTaskMutationService(TaskMutationServiceHost(

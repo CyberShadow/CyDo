@@ -3185,7 +3185,6 @@ private void testIdleWaitLifecycle(IdleWaitScenario scenario)
 		string[] replies;
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: (int tid) => tid in fixture.tasks,
-			injectAgentNameIntoSessionInit: (string event, string) => event,
 		));
 		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 			getTask: (int tid) => tid in fixture.tasks,

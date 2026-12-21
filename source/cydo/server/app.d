@@ -847,7 +847,6 @@ class App
 			reloadResourceSubscriber: &clientHub.reloadResourceSubscriber,
 			publishTaskSnapshot: &taskList.broadcastTaskUpdate,
 			reportUnavailableHistory: &historyLineage.reportUnavailableHistory,
-			injectAgentNameIntoSessionInit: &injectAgentNameIntoSessionInit,
 			normalizeKnownSystemMessageMeta: &systemMessageNormalizer.normalizeKnownSystemMessageMeta,
 			replayMetaJson: &systemMessageNormalizer.replayMetaJson,
 			configuredAgentNames: () {
@@ -2482,19 +2481,6 @@ class App
 	{
 		if (!taskAlive(tid))
 			taskSessionRunner.reportLaunchFailure(tid, failure);
-	}
-
-	/// Inject agent_name into session/init events whose translation pipeline
-	/// didn't have per-task agent name (history replay paths).
-	package(cydo.server) string injectAgentNameIntoSessionInit(string translated, string agentName)
-	{
-		if (agentName.length == 0)
-			return translated;
-		@JSONPartial static struct InitHead { string type; @JSONOptional string agent_name; }
-		auto head = translatedEventAs!InitHead(translated);
-		if (head.type != "session/init" || head.agent_name.length > 0)
-			return translated;
-		return translated[0 .. $ - 1] ~ `,"agent_name":` ~ toJson(agentName) ~ `}`;
 	}
 
 	package(cydo.server) bool tryGetArchiveTask(int tid, out ArchiveTaskSnapshot task)

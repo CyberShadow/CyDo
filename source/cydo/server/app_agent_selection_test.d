@@ -3388,7 +3388,6 @@ unittest
 		getTask: &app.lookupTask,
 		resolveTaskHistory: (int tid) => TaskHistoryResolution.access(
 			HistoryAccess(agent, profile, app.tasks[owner].agentSessionId, path)),
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		publishTaskSnapshot: (int) {},
 		broadcastHistoryOperations: (int) {},

@@ -53,7 +53,7 @@ import cydo.workflow.history.native_history : unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
 import cydo.workflow.history.file_load : FileHistoryJob, FileHistoryRead, runFileHistoryJob;
-import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, StagedHistory, loadTaskHistoryContent, toLoadedHistory;
+import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, StagedHistory, injectAgentNameIntoSessionInit, loadTaskHistoryContent, toLoadedHistory;
 
 import cydo.workflow.history.operations : HistoryBoundaryEvent,
 	UnjournaledHistoryRecovery, unjournaledHistoryRecovery;
@@ -96,7 +96,6 @@ struct HistoryEventPipelineHost
 	TaskHistoryResolution delegate(int tid) resolveTaskHistory;
 	void delegate(int tid, const ref TaskHistoryResolution resolution)
 		reportUnavailableHistory;
-	string delegate(string translated, string agentName) injectAgentNameIntoSessionInit;
 	string delegate(string translated, int tid) normalizeKnownSystemMessageMeta;
 	string delegate(ref const UserEventInput event, int tid) replayMetaJson;
 	string[] delegate() configuredAgentNames;
@@ -836,7 +835,7 @@ class HistoryEventPipeline
 				foreach (event; filterTransientStatusEvents(value.events))
 				{
 					prefixHasInit = prefixHasInit || isSessionInit(event.translated);
-					auto translated = host_.injectAgentNameIntoSessionInit(event.translated,
+					auto translated = injectAgentNameIntoSessionInit(event.translated,
 						td.agentName);
 					loaded.history ~= Data(toJson(TaskEventEnvelope(tid,
 						event.ts.stdTime, JSONFragment(translated))).representation);
@@ -1111,7 +1110,7 @@ class HistoryEventPipeline
 		LoadedHistory loaded;
 		foreach (event; filterTransientStatusEvents(value.events))
 		{
-			auto translated = host_.injectAgentNameIntoSessionInit(event.translated,
+			auto translated = injectAgentNameIntoSessionInit(event.translated,
 				agentName);
 			loaded.history ~= Data(toJson(TaskEventEnvelope(tid,
 				event.ts.stdTime, JSONFragment(translated))).representation);
@@ -1150,8 +1149,8 @@ class HistoryEventPipeline
 		}
 	}
 
-	private void retainRewindMarker(int tid, ref StagedHistory loaded, const ref ClaudeRewindMarker marker,
-		ref Nullable!PersistedHistoryBoundary[] boundaries)
+	private static void retainRewindMarker(int tid, ref StagedHistory loaded, const ref ClaudeRewindMarker marker,
+		ref Nullable!PersistedHistoryBoundary[] boundaries, size_t[] enqueueIndices)
 	{
 		import std.datetime : Clock;
 
@@ -1189,6 +1188,9 @@ class HistoryEventPipeline
 		auto notice = TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.info,
 			subject: "Conversation rewound", body: marker.title);
 		auto envelope = toJson(TaskEventEnvelope(tid, Clock.currStdTime, JSONFragment(toJson(notice))));
+		foreach (ref index; enqueueIndices)
+			if (index >= insertion)
+				++index;
 		loaded.envelopes = loaded.envelopes[0 .. insertion] ~ envelope ~ loaded.envelopes[insertion .. $];
 		boundaries = boundaries[0 .. insertion] ~ Nullable!PersistedHistoryBoundary.init ~ boundaries[insertion .. $];
 		auto source = toJson(RawHistorySource(cydo_attached: [JSONFragment(marker.source)]));
@@ -1202,49 +1204,17 @@ class HistoryEventPipeline
 		return FileHistoryJob(access.agent, access, access.path, access.target, maxBytes, access.byteLimit,
 			!snapshot && access.target.isSession && task.status != TaskStatus.importable
 				&& host_.discoverResources !is null,
-			resource, snapshot);
+			resource, snapshot, task.tid, task.agentName);
 	}
 
-	private bool loadFileHistory(int tid, TaskData* td,
-		TaskHistoryResolution resolution, bool reportUnavailable, ResourceLoad resourceLoad = null,
-		HistorySnapshot* scratch = null, HistoryAccess scratchAccess = HistoryAccess.init,
-		FileLoad fileLoad = null, FileHistoryRead completedRead = null, Exception readFailure = null)
+	private static void replayFileHistory(FileHistoryJob job, FileHistoryRead result)
 	{
-		bool orphan = resolution.kind == TaskHistoryResolutionKind.orphanAgent;
-		string jsonlPath;
-		Agent ta;
-		HistoryAccess access;
-		HistoryTarget target;
-		ResourceDiscovery[] discoveries;
-		bool discoveredResources;
-		if (scratch !is null)
-		{
-			ta = scratchAccess.agent;
-			jsonlPath = scratchAccess.path;
-			target = scratchAccess.target;
-		}
-		else if (resolution.kind == TaskHistoryResolutionKind.access)
-		{
-			access = resolution.requireAccess();
-			ta = access.agent;
-			jsonlPath = access.path;
-			target = access.target;
-		}
-		else if (resourceLoad is null && resolution.kind == TaskHistoryResolutionKind.unavailable)
-		{
-			if (reportUnavailable)
-			{
-				host_.reportUnavailableHistory(tid, resolution);
-				assert(td.history.isLoaded, "Unavailable history reporter must install history");
-				return true;
-			}
-			return td.history.load((ulong) => LoadedHistory.init);
-		}
-
-		const recoverHistoryRows = ta !is null
-			&& unjournaledHistoryRecovery(ta.driver) == UnjournaledHistoryRecovery.historyRows;
-		bool hasQueueOps = false;
-		int userMsgFromJsonl = 0;
+		auto ta = job.agent;
+		auto tid = job.tid;
+		auto target = job.target;
+		auto jsonlPath = job.path;
+		auto content = result.content;
+		const recoverHistoryRows = unjournaledHistoryRecovery(ta.driver) == UnjournaledHistoryRecovery.historyRows;
 		// Queue rows close the open API message before queue events (Rule E).
 		// The enqueue record is the authoritative "user
 		// sent this" fact and emits the message immediately (pending
@@ -1260,234 +1230,259 @@ class HistoryEventPipeline
 		string[][int] queueOutcomeTargets;
 		auto stripTransientStatus = (TranslatedEvent[] events) {
 			foreach (ref e; events)
-				e.translated = host_.injectAgentNameIntoSessionInit(e.translated, td.agentName);
+				e.translated = injectAgentNameIntoSessionInit(e.translated, job.agentName);
 			return filterTransientStatusEvents(events);
 		};
 
-		auto installStart = MonoTime.currTime;
-		Nullable!PersistedHistoryBoundary[] persistedBoundaries;
-		int[int] firstByLastLine;
-		string completeClaudeVerdictContent;
-		size_t claudeObservedBytes;
-		ClaudeCodeAgent.HistoryPromptUuids claudePromptUuids;
-		string[] ambiguousClaudePrompts;
-		bool readClaudeFile;
-		auto replayContent = (string content, string claudeVerdictContent) {
-			auto claude = cast(ClaudeCodeAgent) ta;
-			bool[string] reentered;
-			auto replay = claude !is null && target.kind != TaskResourceKind.claude_subagent
-				? claude.createHistoryReplay((int first, int last) {
-					if (scratch !is null)
-						firstByLastLine[last] = first;
-				}, (string id) { reentered[id] = true; })
-				: ta.createHistoryReplay(target);
-			if (replay.flushHistoryReplay !is null)
-			{
-				assert(!target.isSession, "Continuing replay requires a resource target");
-				auto feed = new ResourceHistoryReplay(replay);
-				resourceLoad.replay = feed;
-				return loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string row, int lineNum) {
-					feed.lineNum = lineNum;
-					feed.recordRow(row);
-					return stripTransientStatus(feed.replay.translateHistoryLine(row, lineNum));
-				});
-			}
-			auto inactiveLines = ta.inactiveHistoryLines(content, jsonlPath, target);
-			queueClassification = ClaudeQueueClassification.init;
-			queueOutcomeTargets = null;
-			TranslatedEvent[][int] queueOriginUpdates;
-			if (ta.driver == AgentDriver.claude && (readClaudeFile || content.length > 0))
-			{
-				auto verdictContent = readClaudeFile ? claudeVerdictContent : completeJsonlPrefix(content);
-				claudePromptUuids = ClaudeCodeAgent.historyPromptUuids(verdictContent,
-					(string uuid) { ambiguousClaudePrompts ~= uuid; });
-				completeClaudeVerdictContent = verdictContent;
-			}
-			if (ta.driver == AgentDriver.claude && content.length > 0)
-			{
-				queueClassification = classifyClaudeQueueRecords(content, inactiveLines, jsonlPath);
-				foreach (enqueueLine, outcome; queueClassification.outcomes)
-					if (outcome.kind != ClaudeQueueOutcomeKind.queued)
-					{
-						auto enqueueUuid = format!"enqueue-%d"(enqueueLine);
-						queueOutcomeTargets[outcome.line] ~= enqueueUuid;
-						// Claude 2.1.330 sends no live user echo for native task notifications.
-						if (outcome.originLine > outcome.line)
-							queueOriginUpdates[outcome.originLine] ~= TranslatedEvent(
-								toJson(UserMessageOriginEvent(uuid: enqueueUuid, native_uuid: outcome.nativeUuid,
-									native_origin: outcome.nativeOrigin)), null, AbsTime.init, outcome.originLine);
-					}
-			}
+		auto claude = cast(ClaudeCodeAgent) ta;
+		bool[string] reentered;
+		auto replay = claude !is null && target.kind != TaskResourceKind.claude_subagent
+			? claude.createHistoryReplay((int first, int last) {
+				if (job.rethrowHistoryErrors)
+					result.firstByLastLine[last] = first;
+			}, (string id) { reentered[id] = true; })
+			: ta.createHistoryReplay(target);
+		if (replay.flushHistoryReplay !is null)
+		{
+			assert(!target.isSession, "Continuing replay requires a resource target");
+			auto feed = new ResourceHistoryReplay(replay);
+			result.replay = feed;
+			result.staged = loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string row, int lineNum) {
+				feed.lineNum = lineNum;
+				feed.recordRow(row);
+				return stripTransientStatus(feed.replay.translateHistoryLine(row, lineNum));
+			});
+			return;
+		}
+		auto inactiveLines = ta.inactiveHistoryLines(content, jsonlPath, target);
+		TranslatedEvent[][int] queueOriginUpdates;
+		if (ta.driver == AgentDriver.claude && (result.readClaudeFile || content.length > 0))
+		{
+			auto verdictContent = result.readClaudeFile ? result.claudeVerdictContent : completeJsonlPrefix(content);
+			result.claudePromptUuids = ClaudeCodeAgent.historyPromptUuids(verdictContent,
+				(string uuid) { result.ambiguousClaudePrompts ~= uuid; });
+			result.claudeVerdictContent = verdictContent;
+		}
+		if (ta.driver == AgentDriver.claude && content.length > 0)
+		{
+			queueClassification = classifyClaudeQueueRecords(content, inactiveLines, jsonlPath);
+			foreach (enqueueLine, outcome; queueClassification.outcomes)
+				if (outcome.kind != ClaudeQueueOutcomeKind.queued)
+				{
+					auto enqueueUuid = format!"enqueue-%d"(enqueueLine);
+					queueOutcomeTargets[outcome.line] ~= enqueueUuid;
+					// Claude 2.1.330 sends no live user echo for native task notifications.
+					if (outcome.originLine > outcome.line)
+						queueOriginUpdates[outcome.originLine] ~= TranslatedEvent(
+							toJson(UserMessageOriginEvent(uuid: enqueueUuid, native_uuid: outcome.nativeUuid,
+								native_origin: outcome.nativeOrigin)), null, AbsTime.init, outcome.originLine);
+				}
+		}
 
-			if (scratch !is null)
+		if (job.rethrowHistoryErrors)
+		{
+			result.ineligible = inactiveLines.dup;
+			foreach (line, _; queueClassification.duplicateRows)
+				result.ineligible[line] = true;
+		}
+		string enqueueEvent;
+		auto loaded = loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string line, int lineNum) {
+			if (!replayHistoryRowEligible(line, (lineNum in inactiveLines) !is null,
+				(lineNum in queueClassification.duplicateRows) !is null))
+				return [];
+			auto confirmations = queueConfirmations(queueClassification.outcomes,
+				queueOutcomeTargets, lineNum);
+			QueueOperationProbe op;
+			if (parseQueueOperation(line, op))
 			{
-				scratch.ineligible = inactiveLines.dup;
-				foreach (line, _; queueClassification.duplicateRows)
-					scratch.ineligible[line] = true;
+				TranslatedEvent[] closed;
+				try closed = replay.translateHistoryLine(line, lineNum);
+				catch (Exception error)
+					throw new ClaudeHistoryError("Failed to translate Claude queue operation: " ~ error.msg,
+						lineNum, "timestamp");
+				if (op.operation == "enqueue")
+				{
+					result.hasQueueOps = true;
+					auto enqueueUuid = format!"enqueue-%d"(lineNum);
+					auto synEv = buildSyntheticUserEvent(op.content, false, true);
+					synEv.uuid = enqueueUuid;
+					enqueueEvent = toJson(synEv);
+					return stripTransientStatus(closed ~ [TranslatedEvent(
+						enqueueEvent,
+						line, AbsTime.init, lineNum)]);
+				}
+				return stripTransientStatus(closed ~ confirmations);
 			}
-			auto loaded = loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string line, int lineNum) {
-				if (!replayHistoryRowEligible(line, (lineNum in inactiveLines) !is null,
-					(lineNum in queueClassification.duplicateRows) !is null))
-					return [];
-				auto confirmations = queueConfirmations(queueClassification.outcomes,
-					queueOutcomeTargets, lineNum);
-				QueueOperationProbe op;
-				if (parseQueueOperation(line, op))
-				{
-					TranslatedEvent[] closed;
-					try closed = replay.translateHistoryLine(line, lineNum);
-					catch (Exception error)
-						throw new ClaudeHistoryError("Failed to translate Claude queue operation: " ~ error.msg,
-							lineNum, "timestamp");
-					if (op.operation == "enqueue")
-					{
-						hasQueueOps = true;
-						auto enqueueUuid = format!"enqueue-%d"(lineNum);
-						auto synEv = buildSyntheticUserEvent(op.content, false, true);
-						synEv.uuid = enqueueUuid;
-						return stripTransientStatus(closed ~ [TranslatedEvent(
-							toJsonWithSyntheticUserMeta(op.content, synEv, tid),
-							line, AbsTime.init, lineNum)]);
-					}
-					return stripTransientStatus(closed ~ confirmations);
-				}
-				if (confirmations.length > 0)
-				{
-					// The consumption echo is the canonical message record:
-					// emit it exactly as the pre-queue-primary pipeline did
-					// (anchors, checkpoints and truncation semantics attach to
-					// it), preceded by the confirmation that tells the UI to
-					// drop the provisional enqueue-emitted bubble.
-					TranslatedEvent[] events;
-					try
-						events = replay.translateHistoryLine(line, lineNum);
-					catch (Exception error)
-						throw new ClaudeHistoryError("Failed to translate Claude queue echo: " ~ error.msg, lineNum, "timestamp");
-					auto merged = lineNum in queueClassification.mergedSendUuids;
-					assert(confirmations.length == 1 + (merged is null ? 0 : (*merged).length),
-						"one confirmation is required per consumed send");
-					@JSONPartial static struct EchoProbe
-					{
-						string type;
-						@JSONOptional string item_type;
-						@JSONOptional string uuid;
-					}
-					foreach (i, ref event; events)
-					{
-						auto echo = translatedEventAs!EchoProbe(event.translated);
-						if (echo.type != "item/started" || echo.item_type != "user_message")
-							continue;
-						foreach (ref confirmation; confirmations)
-						{
-							auto consumed = translatedEventAs!UserMessageConsumedEvent(confirmation.translated);
-							assert(consumed.consumed_as == "turn_start",
-								"queue echo can only confirm turn starts");
-							import cydo.agent.drivers.claude_history_user : isCanonicalClaudeQueueUuid;
-							if (isCanonicalClaudeQueueUuid(echo.uuid))
-							{
-								consumed.native_uuid = echo.uuid;
-								confirmation.translated = toJson(consumed);
-							}
-						}
-						// Legacy echoes need the enqueue identity for reload matching,
-						// without advertising an editable UUID for the persisted row.
-						if (echo.uuid.length == 0)
-						{
-							assert(confirmations.length == 1);
-							auto consumed = translatedEventAs!UserMessageConsumedEvent(confirmations[0].translated);
-							event.translated = event.translated[0 .. $ - 1]
-								~ `,"native_submission_uuid":` ~ toJson(consumed.uuid) ~ "}";
-						}
-						return stripTransientStatus(events[0 .. i] ~ confirmations ~ events[i .. $]);
-					}
-					throw new ClaudeHistoryError("Claude queue echo did not translate to a user message", lineNum, "message.content");
-				}
-				if (recoverHistoryRows && ta.isHistoryPrompt(line))
-					userMsgFromJsonl++;
-				return stripTransientStatus(replay.translateHistoryLine(line, lineNum)
-					~ queueOriginUpdates.get(lineNum, null));
-			}, replay.finishHistoryReplay);
-			persistedBoundaries.length = loaded.rawSource.length;
-			bool[string] claudeAnchors;
-			foreach (i, raw; loaded.rawSource)
+			if (confirmations.length > 0)
 			{
-				auto line = loaded.sourceLine[i];
-				if (raw.length == 0 || line == 0)
-					continue;
-				auto boundaries = ta.extractPersistedHistoryBoundaries(raw, line - 1);
-				if (boundaries.length != 1)
-					continue;
-				auto boundary = boundaries[0];
-				auto view = parseTaskEnvelope!HistoryBoundaryEvent(loaded.envelopes[i]);
-				if (view.isUnconfirmed)
-					continue;
-				auto probe = view.event;
-				// A turn opener's boundary belongs to its canonical echo; a
-				// withdrawn message has left the conversation.
-				if (boundary.kind == PersistedHistoryBoundaryKind.provisional_user
-					&& boundary.sourceLine in queueClassification.outcomes
-					&& (queueClassification.outcomes[boundary.sourceLine].kind == ClaudeQueueOutcomeKind.turnStart
-						|| queueClassification.outcomes[boundary.sourceLine].kind == ClaudeQueueOutcomeKind.cancelled))
+				// The consumption echo is the canonical message record:
+				// emit it exactly as the pre-queue-primary pipeline did
+				// (anchors, checkpoints and truncation semantics attach to
+				// it), preceded by the confirmation that tells the UI to
+				// drop the provisional enqueue-emitted bubble.
+				TranslatedEvent[] events;
+				try
+					events = replay.translateHistoryLine(line, lineNum);
+				catch (Exception error)
+					throw new ClaudeHistoryError("Failed to translate Claude queue echo: " ~ error.msg, lineNum, "timestamp");
+				auto merged = lineNum in queueClassification.mergedSendUuids;
+				assert(confirmations.length == 1 + (merged is null ? 0 : (*merged).length),
+					"one confirmation is required per consumed send");
+				@JSONPartial static struct EchoProbe
 				{
-					tracef("queue replay: suppressing boundary %s", boundary.anchor);
-					continue;
+					string type;
+					@JSONOptional string item_type;
+					@JSONOptional string uuid;
 				}
-				auto isProvisionalUser = probe.type == "item/started"
-					&& probe.item_type == "user_message" && probe.pending
-					&& !probe.is_meta && !probe.is_synthetic && !probe.is_sidechain
-					&& probe.parent_tool_use_id.length == 0
-					&& boundary.anchor.startsWith("enqueue-");
-				auto isTurn = probe.type == "turn/stop" && !probe.is_sidechain
-					&& probe.parent_tool_use_id.length == 0;
-				if ((boundary.kind == PersistedHistoryBoundaryKind.user && !probe.isConversationUser)
-					|| (boundary.kind == PersistedHistoryBoundaryKind.provisional_user
-						&& !isProvisionalUser)
-					|| (boundary.kind == PersistedHistoryBoundaryKind.agent_turn && !isTurn))
-					continue;
-				validateReplayNativeIdentity(ta.driver,
-					probe.uuid.length > 0 ? probe.uuid : probe.item_id, boundary);
-				if (ta.driver == AgentDriver.claude)
+				foreach (i, ref event; events)
 				{
-					if (boundary.kind == PersistedHistoryBoundaryKind.user)
-					{
-						auto ambiguous = claudePromptUuids.ambiguous(boundary.anchor);
-						if (scratch !is null)
-							scratch.lastUserAnchorAmbiguous = ambiguous;
-						if (ambiguous)
-						{
-							auto rawView = parseRawTaskEnvelope(loaded.envelopes[i]);
-							auto event = markAmbiguousClaudePrompt(rawView.event, probe);
-							loaded.envelopes[i] = toJson(TaskEventEnvelope(tid, rawView.ts, event));
-							continue;
-						}
-					}
-					// Reentered messages span other branches and have no sound suffix cut.
-					if (boundary.kind == PersistedHistoryBoundaryKind.agent_turn && boundary.anchor in reentered)
+					auto echo = translatedEventAs!EchoProbe(event.translated);
+					if (echo.type != "item/started" || echo.item_type != "user_message")
 						continue;
-					if (boundary.anchor in claudeAnchors)
-						throw new ClaudeHistoryError("Claude persisted history boundary anchor must be unique",
-							line, claudeBoundaryField(boundary.kind));
-					claudeAnchors[boundary.anchor] = true;
+					foreach (ref confirmation; confirmations)
+					{
+						auto consumed = translatedEventAs!UserMessageConsumedEvent(confirmation.translated);
+						assert(consumed.consumed_as == "turn_start",
+							"queue echo can only confirm turn starts");
+						import cydo.agent.drivers.claude_history_user : isCanonicalClaudeQueueUuid;
+						if (isCanonicalClaudeQueueUuid(echo.uuid))
+						{
+							consumed.native_uuid = echo.uuid;
+							confirmation.translated = toJson(consumed);
+						}
+					}
+					// Legacy echoes need the enqueue identity for reload matching,
+					// without advertising an editable UUID for the persisted row.
+					if (echo.uuid.length == 0)
+					{
+						assert(confirmations.length == 1);
+						auto consumed = translatedEventAs!UserMessageConsumedEvent(confirmations[0].translated);
+						event.translated = event.translated[0 .. $ - 1]
+							~ `,"native_submission_uuid":` ~ toJson(consumed.uuid) ~ "}";
+					}
+					return stripTransientStatus(events[0 .. i] ~ confirmations ~ events[i .. $]);
 				}
-				persistedBoundaries[i] = boundary;
+				throw new ClaudeHistoryError("Claude queue echo did not translate to a user message", lineNum, "message.content");
 			}
-			return loaded;
-		};
+			if (recoverHistoryRows && ta.isHistoryPrompt(line))
+				result.userMsgFromJsonl++;
+			return stripTransientStatus(replay.translateHistoryLine(line, lineNum)
+				~ queueOriginUpdates.get(lineNum, null));
+		}, replay.finishHistoryReplay, (size_t index, string translated) {
+			if (translated is enqueueEvent)
+				result.enqueueIndices ~= index;
+		});
+		result.persistedBoundaries.length = loaded.rawSource.length;
+		bool[string] claudeAnchors;
+		foreach (i, raw; loaded.rawSource)
+		{
+			auto line = loaded.sourceLine[i];
+			if (raw.length == 0 || line == 0)
+				continue;
+			auto boundaries = ta.extractPersistedHistoryBoundaries(raw, line - 1);
+			if (boundaries.length != 1)
+				continue;
+			auto boundary = boundaries[0];
+			auto view = parseTaskEnvelope!HistoryBoundaryEvent(loaded.envelopes[i]);
+			if (view.isUnconfirmed)
+				continue;
+			auto probe = view.event;
+			// A turn opener's boundary belongs to its canonical echo; a
+			// withdrawn message has left the conversation.
+			if (boundary.kind == PersistedHistoryBoundaryKind.provisional_user
+				&& boundary.sourceLine in queueClassification.outcomes
+				&& (queueClassification.outcomes[boundary.sourceLine].kind == ClaudeQueueOutcomeKind.turnStart
+					|| queueClassification.outcomes[boundary.sourceLine].kind == ClaudeQueueOutcomeKind.cancelled))
+			{
+				tracef("queue replay: suppressing boundary %s", boundary.anchor);
+				continue;
+			}
+			auto isProvisionalUser = probe.type == "item/started"
+				&& probe.item_type == "user_message" && probe.pending
+				&& !probe.is_meta && !probe.is_synthetic && !probe.is_sidechain
+				&& probe.parent_tool_use_id.length == 0
+				&& boundary.anchor.startsWith("enqueue-");
+			auto isTurn = probe.type == "turn/stop" && !probe.is_sidechain
+				&& probe.parent_tool_use_id.length == 0;
+			if ((boundary.kind == PersistedHistoryBoundaryKind.user && !probe.isConversationUser)
+				|| (boundary.kind == PersistedHistoryBoundaryKind.provisional_user
+					&& !isProvisionalUser)
+				|| (boundary.kind == PersistedHistoryBoundaryKind.agent_turn && !isTurn))
+				continue;
+			validateReplayNativeIdentity(ta.driver,
+				probe.uuid.length > 0 ? probe.uuid : probe.item_id, boundary);
+			if (ta.driver == AgentDriver.claude)
+			{
+				if (boundary.kind == PersistedHistoryBoundaryKind.user)
+				{
+					auto ambiguous = result.claudePromptUuids.ambiguous(boundary.anchor);
+					if (job.rethrowHistoryErrors)
+						result.lastUserAnchorAmbiguous = ambiguous;
+					if (ambiguous)
+					{
+						auto rawView = parseRawTaskEnvelope(loaded.envelopes[i]);
+						auto event = markAmbiguousClaudePrompt(rawView.event, probe);
+						loaded.envelopes[i] = toJson(TaskEventEnvelope(tid, rawView.ts, event));
+						continue;
+					}
+				}
+				// Reentered messages span other branches and have no sound suffix cut.
+				if (boundary.kind == PersistedHistoryBoundaryKind.agent_turn && boundary.anchor in reentered)
+					continue;
+				if (boundary.anchor in claudeAnchors)
+					throw new ClaudeHistoryError("Claude persisted history boundary anchor must be unique",
+						line, claudeBoundaryField(boundary.kind));
+				claudeAnchors[boundary.anchor] = true;
+			}
+			result.persistedBoundaries[i] = boundary;
+		}
+		result.staged = loaded;
+	}
+
+	private bool loadFileHistory(int tid, TaskData* td,
+		TaskHistoryResolution resolution, bool reportUnavailable, ResourceLoad resourceLoad = null,
+		HistoryAccess snapshotAccess = HistoryAccess.init,
+		FileLoad fileLoad = null, FileHistoryRead completedRead = null, Exception readFailure = null)
+	{
+		bool orphan = resolution.kind == TaskHistoryResolutionKind.orphanAgent;
+		const snapshot = snapshotAccess.agent !is null;
+		HistoryAccess access = snapshotAccess;
+		if (resolution.kind == TaskHistoryResolutionKind.access)
+		{
+			access = resolution.requireAccess();
+		}
+		else if (resourceLoad is null && resolution.kind == TaskHistoryResolutionKind.unavailable)
+		{
+			if (reportUnavailable)
+			{
+				host_.reportUnavailableHistory(tid, resolution);
+				assert(td.history.isLoaded, "Unavailable history reporter must install history");
+				return true;
+			}
+			return td.history.load((ulong) => LoadedHistory.init);
+		}
+
+		auto ta = access.agent;
+		const recoverHistoryRows = ta !is null
+			&& unjournaledHistoryRecovery(ta.driver) == UnjournaledHistoryRecovery.historyRows;
+		auto installStart = MonoTime.currTime;
+
 		JsonlTracker.ClaudePromptSeed seedClaudePromptVerdict;
-		if (resourceLoad is null && scratch is null && ta !is null)
+		if (resourceLoad is null && !snapshot && ta !is null)
 			seedClaudePromptVerdict = fileLoad is null ? captureFilePromptSeed(tid, access)
 				: fileLoad.seedClaudePromptVerdict;
-		auto job = fileHistoryJob(td, scratch is null ? access : scratchAccess,
-			0, resourceLoad !is null, scratch !is null);
+		auto job = fileHistoryJob(td, access, 0, resourceLoad !is null, snapshot);
 		auto translate = (FileHistoryRead result) {
-			discoveries = result.discoveries;
-			discoveredResources = result.discovered;
-			claudeObservedBytes = result.claudeObservedBytes;
-			readClaudeFile = result.readClaudeFile;
-			auto loaded = replayContent(result.content, result.claudeVerdictContent);
+			replayFileHistory(job, result);
 			foreach (ref marker; result.markers)
-				retainRewindMarker(tid, loaded, marker, persistedBoundaries);
-			return toLoadedHistory(loaded);
+				retainRewindMarker(tid, result.staged, marker, result.persistedBoundaries, result.enqueueIndices);
+			foreach (index; result.enqueueIndices)
+			{
+				auto view = parseRawTaskEnvelope(result.staged.envelopes[index]);
+				auto event = host_.normalizeKnownSystemMessageMeta(view.event, tid);
+				result.staged.envelopes[index] = toJson(TaskEventEnvelope(tid, view.ts, JSONFragment(event)));
+			}
+			return toLoadedHistory(result.staged);
 		};
 		string historyLoadError;
 		auto result = completedRead;
@@ -1497,7 +1492,7 @@ class HistoryEventPipeline
 			if (result is null)
 			{
 				job.maxBytes = maxBytes;
-				result = scratch is null ? runFileHistoryJob(job) : runFileHistoryJob(job, scratch.content);
+				result = runFileHistoryJob(job);
 				installStart = MonoTime.currTime;
 			}
 			historyLoadError = result.historyLoadError;
@@ -1507,7 +1502,7 @@ class HistoryEventPipeline
 				return translate(result);
 			catch (ClaudeHistoryError error)
 			{
-				if (scratch !is null)
+				if (snapshot)
 					throw error;
 				historyLoadError = error.msg;
 				return LoadedHistory.init;
@@ -1517,7 +1512,9 @@ class HistoryEventPipeline
 			scope const(Data)* delegate(size_t) entryAt,
 			scope void delegate(size_t, long, JSONFragment) replace)
 		{
-			foreach (i, candidate; persistedBoundaries)
+			if (result is null)
+				return;
+			foreach (i, candidate; result.persistedBoundaries)
 				if (!candidate.isNull)
 					replayHistoryBoundary(*entryAt(i), anchorSource, candidate.get, ta.driver,
 						(long ts, JSONFragment event) { replace(i, ts, event); });
@@ -1544,7 +1541,7 @@ class HistoryEventPipeline
 					td.history.foldBoundaryBeforeDelivery(i, Data(toJson(TaskEventEnvelope(tid, ts, event)).representation));
 				});
 
-			if (readClaudeFile && seedClaudePromptVerdict.newerVerdict !is null)
+			if (result !is null && result.readClaudeFile && seedClaudePromptVerdict.newerVerdict !is null)
 			{
 				auto current = seedClaudePromptVerdict.newerVerdict();
 				if (!current.isNull)
@@ -1564,23 +1561,24 @@ class HistoryEventPipeline
 					}
 			}
 
-			if (discoveredResources)
-				host_.discoverResources(tid, discoveries);
+			if (result !is null && result.discovered)
+				host_.discoverResources(tid, result.discoveries);
 
 			// Replay already withheld boundaries for ambiguous rows in its own verdict.
-			if (readClaudeFile && seedClaudePromptVerdict.seed !is null)
-				seedClaudePromptVerdict.seed(completeClaudeVerdictContent, claudeObservedBytes,
-					claudePromptUuids, ambiguousClaudePrompts);
+			if (result !is null && result.readClaudeFile && seedClaudePromptVerdict.seed !is null)
+				seedClaudePromptVerdict.seed(result.claudeVerdictContent, result.claudeObservedBytes,
+					result.claudePromptUuids, result.ambiguousClaudePrompts);
 
 			if (orphan)
 				appendLoadDiagnostic(tid, "Failed to load session history",
 					buildOrphanAgentBody(td.agentName,
 						host_.configuredAgentNames is null ? null : host_.configuredAgentNames()));
 
-			if (scratch is null && recoverHistoryRows && !hasQueueOps && td.pendingSubmissions.length > userMsgFromJsonl)
+			auto delivered = result is null ? 0 : cast(size_t) result.userMsgFromJsonl;
+			if (!snapshot && recoverHistoryRows && !result.hasQueueOps && td.pendingSubmissions.length > delivered)
 			{
 				import std.datetime : Clock;
-				foreach (submission; td.pendingSubmissions[][cast(size_t) userMsgFromJsonl .. $])
+				foreach (submission; td.pendingSubmissions[][delivered .. $])
 				{
 					// Claude already assigned an identity before delivery.
 					auto uuid = submission.nativeUuid.length > 0
@@ -1599,9 +1597,7 @@ class HistoryEventPipeline
 				}
 			}
 			publishReadyHistoryContext(td);
-			if (scratch !is null)
-				collectSnapshotBoundaries(*scratch, td.history, firstByLastLine);
-			else if (ta !is null)
+			if (!snapshot && ta !is null)
 				host_.broadcastHistoryOperations(tid);
 			return;
 		}
@@ -1622,6 +1618,7 @@ class HistoryEventPipeline
 					if (result.historyLoadError.length > 0)
 						throw new Exception(result.historyLoadError);
 					outcome.history = translate(result);
+					resourceLoad.replay = result.replay;
 					if (resourceLoad.replay is null)
 					{
 						auto staged = &outcome.history;
@@ -1736,7 +1733,13 @@ class HistoryEventPipeline
 		snapshotHost.broadcastHistoryOperations = (int) {};
 		snapshotHost.captureClaudePromptSeed = null;
 		auto pipeline = new HistoryEventPipeline(snapshotHost);
-		pipeline.loadFileHistory(tid, &scratch, TaskHistoryResolution.noSession(), false, null, &result, access);
+		auto job = fileHistoryJob(&scratch, access, 0, false, true);
+		auto replay = runFileHistoryJob(job, result.content);
+		pipeline.loadFileHistory(tid, &scratch, TaskHistoryResolution.noSession(), false,
+			snapshotAccess: access, completedRead: replay);
+		result.ineligible = replay.ineligible;
+		result.lastUserAnchorAmbiguous = replay.lastUserAnchorAmbiguous;
+		collectSnapshotBoundaries(result, scratch.history, replay.firstByLastLine);
 		return result;
 	}
 
@@ -3353,7 +3356,6 @@ unittest
 	host.getTask = (int t) => t == tid ? &td : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, td.agentSessionId, jsonlPath));
-	host.injectAgentNameIntoSessionInit = (string translated, string agentName) => translated;
 	host.normalizeKnownSystemMessageMeta = (string translated, int t) => translated;
 	host.makeTaskDiagnosticEventJson = (string subject, string body) => "";
 	host.sendToSubscribed = (int t, Data d, Nullable!ulong generation, scope void delegate() onEnqueued) {};
@@ -3443,7 +3445,6 @@ unittest
 	auto host = HistoryEventPipelineHost(
 		getTask: (int id) => id == tid ? &task : null,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		broadcastHistoryOperations: (int) {},
 		makeTaskDiagnosticEventJson: delegate string(string subject, string body) {
@@ -3557,7 +3558,6 @@ unittest
 	host.getTask = (int t) => t == tid ? &td : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, td.agentSessionId, jsonlPath));
-	host.injectAgentNameIntoSessionInit = (string translated, string agentName) => translated;
 	host.normalizeKnownSystemMessageMeta = (string translated, int t) => translated;
 	host.makeTaskDiagnosticEventJson = (string subject, string body) => "";
 	host.sendToSubscribed = (int t, Data d, Nullable!ulong generation, scope void delegate() onEnqueued) {};
@@ -3875,7 +3875,6 @@ unittest
 	host.getTask = (int t) => t == tid ? &td : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, td.agentSessionId, jsonlPath));
-	host.injectAgentNameIntoSessionInit = (string translated, string agentName) => translated;
 	host.normalizeKnownSystemMessageMeta = (string translated, int t) => translated;
 	host.makeTaskDiagnosticEventJson = (string subject, string body) => "";
 	host.sendToSubscribed = (int t, Data d, Nullable!ulong generation, scope void delegate() onEnqueued) {};
@@ -4105,7 +4104,6 @@ unittest
 	host.getTask = (int t) => t == tid ? &td : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, td.agentSessionId, path));
-	host.injectAgentNameIntoSessionInit = (string translated, string agentName) => translated;
 	host.normalizeKnownSystemMessageMeta = (string translated, int t) => translated;
 	host.makeTaskDiagnosticEventJson = (string subject, string body) => "";
 	host.broadcastHistoryOperations = (int t) {};
@@ -4221,7 +4219,6 @@ version (unittest) private final class FileHistoryPipelineFixture
 			getTask: &getTask,
 			resolveTaskHistory: &resolve,
 			runFileHistoryJob: runner is null ? &jobs.dispatch : runner,
-			injectAgentNameIntoSessionInit: (string event, string) => event,
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			historyOperations: (int, Agent) => HistoryOperations.init,
 			taskState: (int id) => TaskStateMessage(tid: id),
@@ -5041,7 +5038,6 @@ version (unittest) private void assertPiJournalPrompts(string journal, string[] 
 		getTask: (int id) => &task,
 		resolveTaskHistory: (int id) => TaskHistoryResolution.access(access),
 		broadcastHistoryOperations: (int id) {},
-		injectAgentNameIntoSessionInit: (string event, string agentName) => event,
 		normalizeKnownSystemMessageMeta: (string event, int id) => event,
 	));
 
@@ -5135,7 +5131,6 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 			reads ~= pending;
 			return pending;
 		};
-		host.injectAgentNameIntoSessionInit = (string translated, string agentName) => translated;
 		host.broadcastHistoryOperations = (int t) {};
 		host.normalizeKnownSystemMessageMeta = (string event, int) => event;
 		host.reportUnavailableHistory = (int t, const ref TaskHistoryResolution resolution) {
@@ -6341,7 +6336,6 @@ unittest
 	host.getTask = (int t) => t == tid ? &task : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, sessionId, jsonlPath));
-	host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
 	host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
 	host.broadcastHistoryOperations = (int) {};
 	host.makeTaskDiagnosticEventJson = (string subject, string body) {
@@ -6512,7 +6506,6 @@ JSONL");
 	host.getTask = (int t) => t == tid ? &task : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, sessionId, path));
-	host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
 	@JSONPartial static struct Diagnostic { string type, subject, body; }
 	host.makeTaskDiagnosticEventJson = (string subject, string body) =>
 		toJson(Diagnostic("cydo/task_diagnostic", subject, body));
@@ -6605,7 +6598,6 @@ unittest
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: tracker.getTask,
 			resolveTaskHistory: tracker.resolveTaskHistory,
-			injectAgentNameIntoSessionInit: (string translated, string) => translated,
 			latchClaudeHistoryRejection: &tracker.latchClaudeHistoryRejection,
 			broadcastHistoryOperations: (int) {},
 			sendToSubscribed: (int, Data, Nullable!ulong generation, scope void delegate() onEnqueued) {},
@@ -6692,7 +6684,6 @@ JSONL");
 	host.getTask = (int t) => t == tid ? &task : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, sessionId, path));
-	host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
 	host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
 	host.broadcastHistoryOperations = (int) {};
 	host.makeTaskDiagnosticEventJson = (string subject, string body) {
@@ -6784,7 +6775,6 @@ unittest
 		host.getTask = (int t) => t == tid ? &task : null;
 		host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 			HistoryAccess(agent, profile, sessionId, path));
-		host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
 		host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
 		host.broadcastHistoryOperations = (int) {};
 		host.makeTaskDiagnosticEventJson = (string subject, string body) =>
@@ -7159,7 +7149,6 @@ unittest
 		host.getTask = (int t) => t == tid ? &task : null;
 		host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 			HistoryAccess(agent, profile, sessionId, path));
-		host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
 		host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
 		host.broadcastHistoryOperations = (int) {};
 		host.makeTaskDiagnosticEventJson = (string subject, string body) {
@@ -7269,7 +7258,6 @@ unittest
 		subscribers: (int) => cast(Client[]) null,
 		getTask: (int) => &task,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		broadcastHistoryOperations: (int) {},
 	));
 	pipeline.ensureHistoryLoaded(1);
@@ -7302,7 +7290,6 @@ unittest
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int) => &task,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		broadcastHistoryOperations: (int) {},
 	));
 	pipeline.ensureHistoryLoaded(1);
@@ -7413,7 +7400,6 @@ version (unittest) package(cydo) final class ResourceFeedPipelineFixture
 			getTask: (int id) => id == tid ? &task : null,
 			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 			resourceHistoryInvalidated: (int, Client[], TaskReloadReason, string) { invalidations++; },
-			injectAgentNameIntoSessionInit: (string event, string) => event,
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			historyOperations: (int, Agent) => HistoryOperations.init,
 			taskState: (int tid) => TaskStateMessage(tid: tid),
@@ -7490,7 +7476,6 @@ unittest
 		subscribers: (int) => cast(Client[]) null,
 		getTask: (int) => &task,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		resourceFeedActivity: (int) {},
 		sendToSubscribed: (int, Data frame, Nullable!ulong, scope void delegate()) {
 			published ~= cast(string) frame.toGC();
@@ -7831,7 +7816,6 @@ unittest
 		host.getTask = (int) => &task;
 		host.resolveTaskHistory = (int) => TaskHistoryResolution.access(
 			HistoryAccess(agent, profile, "verify", path));
-		host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
 		host.normalizeKnownSystemMessageMeta = (string translated, int) => translated;
 		host.broadcastHistoryOperations = (int) {};
 		host.makeTaskDiagnosticEventJson = delegate string(string subject, string body) {
@@ -8423,7 +8407,6 @@ unittest
 	host.getTask = (int t) => t == tid ? &task : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.access(
 		HistoryAccess(agent, profile, sessionId, path));
-	host.injectAgentNameIntoSessionInit = (string translated, string) => translated;
 	@JSONPartial static struct Diagnostic { string type, subject, body; }
 	host.makeTaskDiagnosticEventJson = (string subject, string body) =>
 		toJson(Diagnostic("cydo/task_diagnostic", subject, body));
@@ -8457,7 +8440,7 @@ unittest
 	auto agent = new ClaudeCodeAgent;
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, "/tmp"), "session", null);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string event, string) => event));
+		getTask: (int) => &task));
 	enum row = `{"type":"assistant","uuid":"bad","apiBlockIndex":0,"message":{"id":"Bad","content":{}}}`;
 	enum content = row ~ "\n";
 
@@ -8527,10 +8510,13 @@ unittest
 	task.history.reset(Watermark.atBytes(snapshot.content.length));
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int) => &task,
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		normalizeKnownSystemMessageMeta: (string event, int) => event));
+	auto job = pipeline.fileHistoryJob(&task, access, 0, false, true);
+	auto read = runFileHistoryJob(job, snapshot.content);
 	assert(pipeline.loadFileHistory(task.tid, &task, TaskHistoryResolution.noSession(),
-		false, null, &snapshot, access));
+		false, snapshotAccess: access, completedRead: read));
+	snapshot.ineligible = read.ineligible;
+	HistoryEventPipeline.collectSnapshotBoundaries(snapshot, task.history, read.firstByLastLine);
 
 	// Replay eligible rows to recover the native message spans independently
 	// of the snapshot's boundary list.
@@ -8915,7 +8901,6 @@ unittest
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId, path);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int) => &task, resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		broadcastHistoryOperations: (int) {},
 		makeTaskDiagnosticEventJson: delegate string(string subject, string body) { assert(false, subject ~ ": " ~ body); },
@@ -8952,7 +8937,7 @@ unittest
 	auto agent = new ClaudeCodeAgent;
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), "legacy-resume", path);
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string event, string) => event));
+		getTask: (int) => &task));
 
 	auto copy = legacyResumeRows[legacyResumePrefixLength];
 	foreach (row; [
@@ -8998,7 +8983,6 @@ private void withLoadedLegacyClaudeHistory(string content,
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: (int) => &task,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		sendToSubscribed: (int, Data, Nullable!ulong, scope void delegate()) {},
 		broadcastHistoryOperations: (int) {},
 		makeTaskDiagnosticEventJson: (string subject, string body) =>

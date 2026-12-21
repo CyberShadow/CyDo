@@ -195,7 +195,6 @@ unittest
 	host.clientConnected = &hub.isConnected;
 	host.getTask = (int t) => t == tid ? &td : null;
 	host.resolveTaskHistory = (int t) => TaskHistoryResolution.noSession();
-	host.injectAgentNameIntoSessionInit = (string translated, string agentName) => translated;
 	host.normalizeKnownSystemMessageMeta = (string translated, int t) => translated;
 	host.makeTaskDiagnosticEventJson = (string actualSubject, string actualBody) {
 		assert(actualSubject == subject);
@@ -720,7 +719,6 @@ unittest
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(
 			HistoryAccess(agent, profile, "session", path, target)),
 		resourceHistoryInvalidated: (int tid, Client[], TaskReloadReason, string) => hub.unsubscribeAll(tid),
-		injectAgentNameIntoSessionInit: (string event, string) => event,
 		broadcastHistoryOperations: (int) {},
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		historyOperations: (int, Agent) => HistoryOperations.init,
@@ -741,7 +739,8 @@ unittest
 		{
 			auto frame = jsonParse!TaskEventSeqEnvelope(ws.sent[i + 1]);
 			assert(frame.seq == (i == 0 ? 0 : start + i - 1));
-			assert(frame.event.json == event);
+			enum namedInit = `{"type":"session/init","agent_name":"claude"}`;
+			assert(frame.event.json == (i == 0 ? namedInit : event));
 		}
 		assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]).type == "task_history_end");
 		ws.sent = null;
@@ -998,38 +997,26 @@ unittest
 unittest
 {
 	enum diagnostic = `{"type":"turn/stop","uuid":"diagnostic"}`;
-	enum row = `{"type":"turn/stop","uuid":"untranslatable"}`;
-	foreach (translationFails; [false, true])
-	{
-		auto f = new DriverHistoryPipelineFixture(true);
-		auto pipeline = f.pipeline;
-		auto tabs = new ResourceHistoryTabs(pipeline);
-		scope (exit) tabs.close();
-		openProvisionalResourceTabs(f, tabs);
-		pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string detail) {
-			assert(detail.canFind("child history fault"));
-			return diagnostic;
-		};
-		pipeline.handleRequestHistory(tabs.requester.client, f.tid);
-		assert(f.reads.length == 3);
-		if (translationFails)
-		{
-			pipeline.host_.injectAgentNameIntoSessionInit = (string event, string agentName) {
-				throw new Exception("child history fault");
-			};
-			f.reads[2].fulfill(DriverHistory([TranslatedEvent(row, row)]));
-		}
-		else
-			f.reads[2].reject(new Exception("child history fault"));
-		drainNextTicks();
+	auto f = new DriverHistoryPipelineFixture(true);
+	auto pipeline = f.pipeline;
+	auto tabs = new ResourceHistoryTabs(pipeline);
+	scope (exit) tabs.close();
+	openProvisionalResourceTabs(f, tabs);
+	pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string detail) {
+		assert(detail.canFind("child history fault"));
+		return diagnostic;
+	};
+	pipeline.handleRequestHistory(tabs.requester.client, f.tid);
+	assert(f.reads.length == 3);
+	f.reads[2].reject(new Exception("child history fault"));
+	drainNextTicks();
 
-		auto reload = resourceHistoryReloadFrame(f.tid);
-		assert(tabs.survivor.sent == [reload]);
-		assert(!tabs.hub.isSubscribed(tabs.survivor.client, f.tid));
-		tabs.assertReply(f.tid, tabs.requester.sent, [diagnostic]);
-		pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
-		tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [diagnostic]);
-	}
+	auto reload = resourceHistoryReloadFrame(f.tid);
+	assert(tabs.survivor.sent == [reload]);
+	assert(!tabs.hub.isSubscribed(tabs.survivor.client, f.tid));
+	tabs.assertReply(f.tid, tabs.requester.sent, [diagnostic]);
+	pipeline.handleRequestHistory(tabs.survivor.client, f.tid);
+	tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [diagnostic]);
 }
 
 @("A definitive child recheck settles queued replays and reloads the passive tab")
