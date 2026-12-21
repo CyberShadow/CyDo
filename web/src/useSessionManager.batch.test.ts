@@ -3,6 +3,7 @@ import { taskListEntry } from "./testFixtures/controlMessages";
 
 import {
   deliverTaskList,
+  tasksListFixture,
   taskUpdateFixture,
   type TaskSnapshotFixture,
 } from "./test-support/taskSnapshots";
@@ -293,6 +294,64 @@ describe("task event batches", () => {
     restoreDocumentHidden();
     vi.unstubAllGlobals();
   });
+
+  it.each(["completion", "disconnect"] as const)(
+    "publishes the first catalog packet immediately and batches later packets until %s",
+    async (end) => {
+      await act(() => {
+        connection.onStatusChange("disconnected");
+        connection.onStatusChange("connected");
+      });
+      const { store } = manager;
+      const sidebar = vi.fn(() =>
+        [...store.index("sidebar").values()].map((row) => row.tid),
+      );
+      const byTid = vi.fn(() => store.getByTid(tid + 1));
+      const stopSidebar = store.subscribeIndex("sidebar")(sidebar);
+      const stopTid = store.subscribeTid(tid + 1)(byTid);
+      const sendPacket = (tids: number[], complete = false) =>
+        flush(() => {
+          connection.onControlMessage(
+            tasksListFixture(
+              tids.map((tid) => ({ ...listedTask(), tid })),
+              complete,
+            ),
+          );
+        });
+
+      try {
+        await sendPacket([tid]);
+        expect(sidebar).toHaveBeenCalledOnce();
+        expect(sidebar).toHaveReturnedWith([tid]);
+
+        await sendPacket([tid + 1]);
+        expect(byTid).toHaveBeenCalledOnce();
+        expect(byTid).toHaveReturnedWith(
+          expect.objectContaining({ tid: tid + 1 }),
+        );
+        await sendPacket([tid + 2]);
+        expect(sidebar).toHaveBeenCalledOnce();
+
+        if (end === "completion") {
+          await sendPacket([], true);
+          expect(sidebar).toHaveNthReturnedWith(2, [tid, tid + 1, tid + 2]);
+        } else {
+          await act(() => {
+            connection.onStatusChange("disconnected");
+          });
+          expect(sidebar).toHaveNthReturnedWith(2, []);
+          await act(() => {
+            connection.onStatusChange("connected");
+          });
+          await sendPacket([], true);
+        }
+        expect(sidebar).toHaveBeenCalledTimes(2);
+      } finally {
+        stopSidebar();
+        stopTid();
+      }
+    },
+  );
 
   it("reports a correlated Resume error and waits for server task state", async () => {
     await flush(() => {
@@ -902,6 +961,162 @@ describe("task event batches", () => {
   function endHistory() {
     connection.onControlMessage({ type: "task_history_end", tid });
   }
+
+  describe("with a held catalog packet", () => {
+    const sidebar = vi.fn(() =>
+      [...manager.store.index("sidebar").values()].map(({ tid }) => ({
+        tid,
+        title: manager.store.projectTid(tid, sidebarRow)?.title,
+      })),
+    );
+    let stopSidebar: () => void;
+
+    beforeEach(async () => {
+      await act(() => {
+        connection.onStatusChange("disconnected");
+        connection.onStatusChange("connected");
+      });
+      sidebar.mockClear();
+      stopSidebar = manager.store.subscribeIndex("sidebar")(sidebar);
+      await flush(() => {
+        connection.onControlMessage({
+          type: "workspaces_list",
+          workspaces: [],
+        });
+        deliverTaskList(connection.onControlMessage, [listedTask()], false);
+      });
+      await flush(() => {
+        connection.onControlMessage(
+          tasksListFixture([{ ...listedTask(), tid: tid + 1 }], false),
+        );
+      });
+      expect(sidebar).toHaveBeenCalledOnce();
+      expect(sidebar).toHaveReturnedWith([expect.objectContaining({ tid })]);
+    });
+
+    afterEach(() => {
+      stopSidebar();
+    });
+
+    it("publishes the held sidebar rows with the new title when the key stays equal", async () => {
+      const before = manager.store.index("sidebar");
+      await flush(() => {
+        connection.onControlMessage({
+          type: "title_update",
+          tid: tid + 1,
+          title: "Renamed during catalog delivery",
+        });
+      });
+
+      expect(manager.store.index("sidebar")).toBe(before);
+      expect(sidebar).toHaveBeenCalledTimes(2);
+      expect(sidebar).toHaveNthReturnedWith(2, [
+        expect.objectContaining({ tid }),
+        { tid: tid + 1, title: "Renamed during catalog delivery" },
+      ]);
+    });
+
+    it("keeps later rows held after a release and releases an empty final packet", async () => {
+      await flush(() => {
+        connection.onControlMessage({
+          type: "title_update",
+          tid: tid + 1,
+          title: "Released row",
+        });
+      });
+      const anotherTid = tid + 2;
+      await flush(() => {
+        connection.onControlMessage(
+          tasksListFixture([{ ...listedTask(), tid: anotherTid }], false),
+        );
+      });
+      expect(manager.getByTid(anotherTid)).toBeDefined();
+      expect(sidebar).toHaveBeenCalledTimes(2);
+
+      await flush(() => {
+        connection.onControlMessage(tasksListFixture([], true));
+      });
+      expect(sidebar).toHaveBeenCalledTimes(3);
+      expect(sidebar).toHaveNthReturnedWith(3, [
+        expect.objectContaining({ tid }),
+        expect.objectContaining({ tid: tid + 1 }),
+        expect.objectContaining({ tid: anotherTid }),
+      ]);
+    });
+
+    it("keeps the sidebar notification held through a history reply and live output", async () => {
+      const before = manager.store.index("sidebar");
+      await requestInitialHistory(3);
+      await flush(() => {
+        startHistory(1);
+        deliverFixtureEvent(
+          connection.onTaskMessage,
+          tid,
+          {
+            type: "item/started",
+            item_type: "text",
+            item_id: "assistant",
+            text: "Replayed",
+          },
+          0,
+          undefined,
+          { rowBase: 0 },
+        );
+        endHistory();
+      });
+      expect(currentTask().historyLoaded).toBe(true);
+      expect(manager.store.index("sidebar")).toBe(before);
+      expect(sidebar).toHaveBeenCalledOnce();
+
+      await flush(() => {
+        deliverFixtureEvent(
+          connection.onTaskMessage,
+          tid,
+          {
+            type: "item/delta",
+            delta_type: "text_delta",
+            item_id: "assistant",
+            content: " and streamed",
+          },
+          1,
+          undefined,
+          { base: 0 },
+        );
+      });
+      const task = currentTask();
+      expect(task.blocks.get(task.itemIdMap.get("assistant")!)).toMatchObject({
+        text: "Replayed and streamed",
+      });
+      expect(manager.store.index("sidebar")).toBe(before);
+      expect(sidebar).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ["edit", 2],
+      ["history_lineage", 1],
+      ["history_unavailable", 1],
+    ] as const)(
+      "handles reload reason %s with an unchanged sidebar key and %i sidebar notifications in total",
+      async (reason, notifications) => {
+        await requestInitialHistory(3);
+        await flush(() => {
+          startHistory(0);
+          endHistory();
+        });
+        expect(currentTask().historyLoaded).toBe(true);
+        expect(sidebar).toHaveBeenCalledOnce();
+        const before = manager.store.index("sidebar");
+
+        await flush(() => {
+          connection.onControlMessage({ type: "task_reload", tid, reason });
+        });
+
+        expect(currentTask().historyLoaded).toBe(false);
+        expect(manager.store.index("sidebar")).toBe(before);
+        expect(sidebar).toHaveBeenCalledTimes(notifications);
+      },
+    );
+  });
 
   it("ignores deleted history replies while the next selected task loads", async () => {
     const survivorTid = tid + 1;

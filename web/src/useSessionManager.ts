@@ -29,6 +29,7 @@ import {
 import {
   canTaskActivateSuggestion,
   ordinaryDraftIndicatorPresent,
+  sidebarRow,
 } from "./taskProjections";
 import type { TaskTypeChangeChoice } from "./protocol";
 import type { WorkspaceInfo } from "./generated/protocol";
@@ -745,6 +746,28 @@ function persistedDraft(task: TaskState):
 
 const subscribeNothing = () => () => {};
 
+function liveCatalogTid(message: ControlMessage): number | undefined {
+  switch (message.type) {
+    case "task_updated":
+    case "task_catalog_updated":
+      return message.task.tid;
+    case "task_created":
+    case "task_deleted":
+    case "title_update":
+    case "draft_updated":
+    case "draft_images_updated":
+      return message.tid;
+    case "task_reload":
+      // These reloads are part of answering a history request.
+      return message.reason === "history_lineage" ||
+        message.reason === "history_unavailable"
+        ? undefined
+        : message.tid;
+    default:
+      return undefined;
+  }
+}
+
 function useTaskPublication() {
   const [store] = useState(() => new TaskStore());
   const operations = useMemo(() => {
@@ -810,6 +833,7 @@ function useTaskPublication() {
     const commitTasks = (
       entries: Map<string, TaskState>,
       firstInsert: boolean,
+      holdIndexes: boolean,
     ) => {
       for (const [uuid, state] of entries) {
         assertHistorySync(state);
@@ -820,8 +844,8 @@ function useTaskPublication() {
         entries,
         ([uuid, state]): [string, TaskState] => [uuid, publishState(state)],
       );
-      if (firstInsert) store.insertCatalog(published);
-      else store.publish(published, "always");
+      if (firstInsert) store.insertCatalog(published, holdIndexes);
+      else store.publish(published, "always", holdIndexes);
     };
 
     const publishDirtyTasks = (dirty: Set<string>) => {
@@ -3017,9 +3041,14 @@ export function useTaskManager(
             updates.set(updated.uuid, updated);
             effects.push(...result.effects);
           }
-          commitTasks(updates, firstInsert);
+          commitTasks(
+            updates,
+            firstInsert,
+            !msg.complete && tasksListPhaseRef.current === "receiving",
+          );
           executeDraftEffects(effects);
           if (msg.complete) {
+            store.releaseIndexes();
             stashedHistoryRef.current.clear();
             tasksListPhaseRef.current = "complete";
             tasksListEpochRef.current = epoch;
@@ -3457,6 +3486,7 @@ export function useTaskManager(
       isCurrentOpenEpoch,
       commitTask,
       commitTasks,
+      store,
       commitObservedPromptEdits,
       requestDiskUsage,
     ],
@@ -3552,13 +3582,30 @@ export function useTaskManager(
         if (!isCurrentOpenEpoch(item.epoch)) continue;
         if ("tid" in item && deletedHistoryRequestsRef.current.has(item.tid))
           continue;
-        if (item.kind === "draftUpdated") {
-          handleDraftUpdatedMessage(item.msg);
-          historyTids.add(item.msg.tid);
-        } else if (item.kind === "control") {
+        if (item.kind === "draftUpdated" || item.kind === "control") {
           const { msg } = item;
-          handleControlMessage(dirty, msg);
-          if ("tid" in msg && msg.tid >= 0) historyTids.add(msg.tid);
+          const receiving = tasksListPhaseRef.current === "receiving";
+          const catalogTid = receiving ? liveCatalogTid(msg) : undefined;
+          const previousTask =
+            catalogTid === undefined ? undefined : findByTid(catalogTid);
+          // A refused composer write can restore a local draft or its title.
+          const writeTid =
+            receiving && msg.type === "task_write_result" ? msg.tid : undefined;
+          const previousRow =
+            writeTid === undefined
+              ? undefined
+              : store.projectTid(writeTid, sidebarRow);
+          if (msg.type === "draft_updated") handleDraftUpdatedMessage(msg);
+          else handleControlMessage(dirty, msg);
+          if (
+            (catalogTid !== undefined &&
+              previousTask !== findByTid(catalogTid)) ||
+            (writeTid !== undefined &&
+              previousRow !== store.projectTid(writeTid, sidebarRow))
+          )
+            store.releaseIndexes();
+          if (msg.type === "draft_updated") historyTids.add(msg.tid);
+          else if ("tid" in msg && msg.tid >= 0) historyTids.add(msg.tid);
           if (msg.type === "tasks_list")
             for (const entry of msg.tasks) historyTids.add(entry.tid);
           else if (msg.type === "task_updated") historyTids.add(msg.task.tid);
@@ -3929,6 +3976,7 @@ export function useTaskManager(
     isCurrentOpenEpoch,
     publishDirtyTasks,
     ordinaryDraftStore,
+    store,
   ]);
 
   const activeTid = parseTaskId(activeTaskId);

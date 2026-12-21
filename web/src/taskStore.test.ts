@@ -65,6 +65,65 @@ it("inserts new catalog rows with the same snapshots and notifications as publis
   }
 });
 
+it("keeps task subscriptions live while holding index notifications", () => {
+  const store = new TaskStore();
+  const first = makeTaskState(1);
+  const second = makeTaskState(2);
+  const byUuid = vi.fn(() => store.getTask(first.uuid));
+  const byTid = vi.fn(() => store.getByTid(2));
+  const sidebarRows = () => [...store.index("sidebar").values()];
+  const sidebar = vi.fn(sidebarRows);
+  const panes = vi.fn(() => [...store.index("panes").values()]);
+  store.subscribeTask(first.uuid)(byUuid);
+  store.subscribeTid(2)(byTid);
+  store.subscribeIndex("sidebar")(sidebar);
+  store.subscribeIndex("panes")(panes);
+  expect(sidebarRows()).toEqual([]);
+
+  store.insertCatalog([entry(first)], true);
+  store.publish([entry(second)], "always", true);
+
+  expect(byUuid).toHaveBeenCalledOnce();
+  expect(byUuid).toHaveReturnedWith(first);
+  expect(byTid).toHaveBeenCalledOnce();
+  expect(byTid).toHaveReturnedWith(second);
+  expect(sidebarRows().map((row) => row.tid)).toEqual([1, 2]);
+  expect(sidebar).not.toHaveBeenCalled();
+  expect(panes).not.toHaveBeenCalled();
+
+  store.publish([entry({ ...first, historyLoaded: true })], "if-present");
+
+  expect(panes).toHaveBeenCalledOnce();
+  expect(panes).toHaveReturnedWith([
+    expect.objectContaining({ tid: 1, historyLoaded: true }),
+    expect.objectContaining({ tid: 2 }),
+  ]);
+  expect(sidebar).not.toHaveBeenCalled();
+
+  store.releaseIndexes();
+  expect(sidebar).toHaveBeenCalledOnce();
+  expect(sidebar).toHaveReturnedWith(sidebarRows());
+
+  store.releaseIndexes();
+  expect(sidebar).toHaveBeenCalledOnce();
+  expect(panes).toHaveBeenCalledOnce();
+});
+
+it("notifies an index once with empty rows when clear drains a held update", () => {
+  const store = new TaskStore();
+  const sidebar = vi.fn(() => [...store.index("sidebar").values()]);
+  store.subscribeIndex("sidebar")(sidebar);
+  store.insertCatalog([entry(makeTaskState(1))], true);
+  expect(sidebar).not.toHaveBeenCalled();
+
+  store.clear();
+  expect(sidebar).toHaveBeenCalledOnce();
+  expect(sidebar).toHaveReturnedWith([]);
+
+  store.releaseIndexes();
+  expect(sidebar).toHaveBeenCalledOnce();
+});
+
 it("publishes all three snapshots before notifying each affected listener once", () => {
   const store = new TaskStore();
   const previous = [1, 2, 3].map((tid) => makeTaskState(tid));

@@ -161,6 +161,7 @@ export class TaskStore implements TaskReader {
 
   private revision = 0;
   private readonly pending = new Set<Channel>();
+  private readonly heldIndexes = new Set<Channel>();
   private notifying = false;
 
   get version(): number {
@@ -238,6 +239,7 @@ export class TaskStore implements TaskReader {
   publish(
     entries: Iterable<[string, TaskState]>,
     mode: "always" | "if-present",
+    holdIndexes = false,
   ): void {
     const updates = new Map<string, TaskState>();
     for (const [uuid, task] of entries) {
@@ -260,17 +262,28 @@ export class TaskStore implements TaskReader {
     }
 
     for (const uuid of updates.keys()) this.removeTid(uuid);
-    this.installRows(updates, false);
+    this.installRows(updates, false, holdIndexes);
   }
 
   /** The caller supplies fresh UUIDs and unique, unbound tids. */
-  insertCatalog(updates: readonly [string, TaskState][]): void {
-    if (updates.length) this.installRows(updates, true);
+  insertCatalog(
+    updates: readonly [string, TaskState][],
+    holdIndexes = false,
+  ): void {
+    if (updates.length) this.installRows(updates, true, holdIndexes);
+  }
+
+  releaseIndexes(): void {
+    if (!this.heldIndexes.size) return;
+    for (const channel of this.heldIndexes) this.queue(channel);
+    this.heldIndexes.clear();
+    this.notify();
   }
 
   private installRows(
     updates: Iterable<[string, TaskState]>,
     firstInsert: boolean,
+    holdIndexes: boolean,
   ): void {
     const changedIndexes = new Set<TaskIndex<unknown>>();
     const indexes = Object.values(this.indexes);
@@ -287,7 +300,7 @@ export class TaskStore implements TaskReader {
     }
     for (const index of changedIndexes) {
       index.invalidate();
-      this.queue(index.channel);
+      this.queueIndex(index.channel, holdIndexes);
     }
     this.notify();
   }
@@ -301,7 +314,7 @@ export class TaskStore implements TaskReader {
     for (const index of Object.values(this.indexes)) {
       if (index.remove(uuid)) {
         index.invalidate();
-        this.queue(index.channel);
+        this.queueIndex(index.channel);
       }
     }
     this.notify();
@@ -317,7 +330,7 @@ export class TaskStore implements TaskReader {
     for (const index of Object.values(this.indexes)) {
       index.clear();
       index.invalidate();
-      this.queue(index.channel);
+      this.queueIndex(index.channel);
     }
     this.notify();
   }
@@ -327,6 +340,15 @@ export class TaskStore implements TaskReader {
     if (tid == null) return;
     this.byTid.delete(tid);
     this.queue(this.tidChannels.get(tid));
+  }
+
+  private queueIndex(channel: Channel, hold = false): void {
+    if (hold) {
+      this.heldIndexes.add(channel);
+    } else {
+      this.heldIndexes.delete(channel);
+      this.queue(channel);
+    }
   }
 
   private queue(channel: Channel | undefined): void {
