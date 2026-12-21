@@ -54,6 +54,7 @@ interface CommonProps {
 }
 
 interface OrdinaryProps extends CommonProps {
+  supportsSteering?: boolean;
   mode?: "ordinary";
   onSend: (text: string, images?: readonly DraftImage[]) => boolean;
   suggestionSendAllowed?: boolean;
@@ -517,13 +518,13 @@ function ImagePreviews({
 function inputPlaceholder({
   ending,
   disabled,
-  isProcessing,
-}: Pick<CommonProps, "ending" | "disabled" | "isProcessing">) {
+  steering = false,
+}: Pick<CommonProps, "ending" | "disabled"> & { steering?: boolean }) {
   return ending
     ? "Session ending..."
     : disabled
       ? "Connecting..."
-      : isProcessing
+      : steering
         ? "Type a steering message..."
         : "Type a message...";
 }
@@ -594,6 +595,7 @@ function OrdinaryInputBox({
   interrupt,
   sendRefusal,
   isProcessing,
+  supportsSteering = false,
   ending,
   disabled,
   imageInputUnavailable,
@@ -929,7 +931,7 @@ function OrdinaryInputBox({
         placeholder={inputPlaceholder({
           ending,
           disabled,
-          isProcessing,
+          steering: isProcessing && supportsSteering,
         })}
         disabled={disabled}
         rows={1}
@@ -980,7 +982,6 @@ function ControlledInputBox({
   onInterrupt,
   interrupt,
   sendRefusal,
-  isProcessing,
   ending,
   disabled,
   imageInputUnavailable,
@@ -1192,7 +1193,7 @@ function ControlledInputBox({
         onBlur={onBlur}
         onKeyDown={handleKeyDown}
         onPaste={onPaste}
-        placeholder={inputPlaceholder({ ending, disabled, isProcessing })}
+        placeholder={inputPlaceholder({ ending, disabled })}
         disabled={disabled}
         rows={1}
       />

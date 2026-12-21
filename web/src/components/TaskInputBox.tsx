@@ -14,6 +14,7 @@ interface Props {
   uuid: string;
   tid: number;
   disabled?: boolean;
+  supportsSteering?: boolean;
   heicConversion: HeicConversionStatus;
   getHeicConversion: () => HeicConversionStatus;
   ordinaryDraftStore: OrdinaryDraftStore;
@@ -36,6 +37,7 @@ export function TaskInputBox({
   uuid,
   tid,
   disabled = false,
+  supportsSteering,
   heicConversion,
   getHeicConversion,
   ordinaryDraftStore,
@@ -87,6 +89,7 @@ export function TaskInputBox({
       interrupt={onInterrupt ? interruptControl(task) : { shown: false }}
       onInterrupt={() => onInterrupt?.(task.uuid)}
       isProcessing={task.isProcessing}
+      supportsSteering={supportsSteering}
       ending={task.ending}
       disabled={disabled}
       imageInputUnavailable={task.imageInputUnavailable}

@@ -492,6 +492,60 @@ it("keeps Send available during a Copilot turn", async () => {
   );
 });
 
+it.each([
+  {
+    scenario: "a turn on an agent with steering",
+    isProcessing: true,
+    supportsSteering: true,
+    placeholder: "Type a steering message...",
+  },
+  {
+    scenario: "a turn on an agent without steering",
+    isProcessing: true,
+    supportsSteering: false,
+    placeholder: "Type a message...",
+  },
+  {
+    scenario: "an idle agent with steering",
+    isProcessing: false,
+    supportsSteering: true,
+    placeholder: "Type a message...",
+  },
+])(
+  "shows the expected composer placeholder for $scenario",
+  ({ isProcessing, supportsSteering, placeholder }) => {
+    const root = roots.create();
+    const agent = agentInfoEntry({
+      name: "work",
+      driver: "claude",
+      availability: "available",
+      supports_steering: supportsSteering,
+    });
+    roots.render(
+      session(
+        {
+          agentName: agent.name,
+          driver: agent.driver,
+          alive: true,
+          isProcessing,
+          turnWorking: isProcessing,
+          historyLoaded: true,
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        { settingsAgent: agent },
+      ),
+      root,
+    );
+
+    expect(
+      root.querySelector<HTMLTextAreaElement>(".input-textarea")?.placeholder,
+    ).toBe(placeholder);
+  },
+);
+
 it("shows a paused status band during an in-flight turn", () => {
   const root = roots.create();
   roots.render(

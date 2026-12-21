@@ -1106,6 +1106,7 @@ function SessionViewInner({
       )}
       <QuoteSelectionButton isActive={isActive} onQuote={quoteSelection} />
       <ComposerArea
+        supportsSteering={settingsAgent?.supports_steering}
         draftImageUploads={draftImageUploads}
         uuid={uuid}
         isActive={isActive}
@@ -1611,12 +1612,14 @@ type ComposerAreaProps = Pick<
   | "onPermissionPromptResponse"
 > & {
   tid: number;
+  supportsSteering?: boolean;
   insertTextRef: RefObject<((text: string) => void) | null>;
   quoteSelection: (event?: KeyboardEvent) => boolean;
 };
 
 const ComposerArea = memo(function ComposerArea({
   uuid,
+  supportsSteering,
   isActive,
   exportMode,
   connectionStatus,
@@ -1831,6 +1834,7 @@ const ComposerArea = memo(function ComposerArea({
           onInterrupt={onInterrupt}
           suggestionsActive={isActive}
           canActivateSuggestion={canActivateSuggestion}
+          supportsSteering={supportsSteering}
           disabled={connectionStatus !== "connected"}
           inputRef={inputRef}
           insertTextRef={insertTextRef}
