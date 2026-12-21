@@ -2,12 +2,15 @@ import { EventEmitter, once } from "node:events";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { loadavg } from "node:os";
+import { resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 
 import { preview } from "../../web/node_modules/vite/dist/node/index.js";
 import { WebSocketServer } from "../../web/node_modules/ws/wrapper.mjs";
 
 import config from "./catalog.config.mjs";
+import { makeCatalogFixture } from "./catalog-fixture.mjs";
 import { launchChromium, makeProxy, networkOptions } from "./task-list.mjs";
 import {
   symbolize,
@@ -25,147 +28,7 @@ const fingerprint = (
   await readFile("web/src/generated/protocol.ts", "utf8")
 ).match(/PROTOCOL_FINGERPRINT = "([^"]+)"/)[1];
 
-const buckets = [[], [], [], []];
-const projects = ["frontend", "runtime", "cli", "storage"].map((name) => ({
-  name,
-  path: `/home/bench/work/acme-platform/${name}`,
-  exists: true,
-  virtual: false,
-}));
-const workspace = "platform";
-const secondWorkspace = "systems";
-const importCapabilities = {
-  send: false,
-  interrupt: false,
-  stop: false,
-  resume: false,
-  fork: false,
-  undo: false,
-  edit_message: false,
-  edit_raw_event: false,
-  unsend: false,
-  draft: false,
-  configure: false,
-  respond: false,
-  approve_retry: false,
-  manage: false,
-  promote: true,
-  ask_target: false,
-  file_revert: false,
-  background_tool_call: false,
-};
-const sessionCapabilities = {
-  ...importCapabilities,
-  send: true,
-  interrupt: true,
-  stop: true,
-  resume: true,
-  fork: true,
-  undo: true,
-  draft: true,
-  configure: true,
-  respond: true,
-  approve_retry: true,
-  manage: true,
-  promote: false,
-  ask_target: true,
-};
-for (let tid = 1; tid <= 60000; tid++) {
-  const parent =
-    tid <= 1600 || tid > 59600
-      ? 0
-      : tid <= 28900
-        ? 1 + ((tid - 1601) % 1600)
-        : 1 + ((tid - 28901) % 1600);
-  const project = projects[((parent || tid) - 1) % projects.length];
-  const bucket =
-    tid <= 1600
-      ? 0
-      : tid > 28900 && tid <= 59600
-        ? 3
-        : parent <= 8 && parent
-          ? 1
-          : 2;
-  const status =
-    tid > 59600
-      ? "importable"
-      : tid % 31 === 0
-        ? "failed"
-        : tid % 11 === 0
-          ? "pending"
-          : "completed";
-  buckets[bucket].push({
-    tid,
-    ...(tid <= 8 ? { alive: true } : {}),
-    ...(status !== "pending" && status !== "importable"
-      ? { resumable: true }
-      : {}),
-    ...(tid <= 8 ? { isProcessing: true, canKill: true } : {}),
-    capabilities:
-      status === "importable" ? importCapabilities : sessionCapabilities,
-    title: `${["Review", "Investigate", "Implement", "Verify"][tid % 4]} ${project.name} regression in asynchronous task lifecycle (#${tid})`,
-    workspace: projects.indexOf(project) < 2 ? workspace : secondWorkspace,
-    project_path: project.path,
-    ...(parent ? { parent_tid: parent } : {}),
-    child_count: 0,
-    ...(tid % 13 === 0
-      ? { effective_cwd: `${project.path}/worktrees/${tid}` }
-      : {}),
-    ...(parent ? { relation_type: "spawned" } : {}),
-    status,
-    task_type: parent ? "quick_research" : "plan",
-    agent_name: tid % 7 ? "codex" : "claude",
-    driver: tid % 7 ? "codex" : "claude",
-    ...(bucket === 3 ? { archived: true } : {}),
-    ...(tid % 151 === 0
-      ? {
-          draft:
-            "Follow up with the reproduction and confirm the failing case.",
-        }
-      : {}),
-    last_active: 1700000000000 + tid * 195,
-  });
-}
-for (const row of buckets.flat())
-  if (row.parent_tid) buckets[0][row.parent_tid - 1].child_count++;
-for (const bucket of buckets)
-  bucket.sort(
-    (a, b) => (a.parent_tid ?? 0) - (b.parent_tid ?? 0) || a.tid - b.tid,
-  );
-const rowsByTid = new Map(buckets.flat().map((row) => [row.tid, row]));
-function* packets(focus) {
-  const closure = new Set();
-  if (rowsByTid.has(focus)) {
-    for (
-      let row = rowsByTid.get(focus);
-      row;
-      row = rowsByTid.get(row.parent_tid)
-    )
-      closure.add(row.tid);
-    for (const row of rowsByTid.values())
-      if (row.parent_tid === focus) closure.add(row.tid);
-  }
-  for (const [index, bucket] of buckets.entries()) {
-    const tasks =
-      index === 0
-        ? bucket.concat(
-            [...closure]
-              .map((tid) => rowsByTid.get(tid))
-              .filter((row) => !bucket.includes(row)),
-          )
-        : bucket.filter(({ tid }) => !closure.has(tid));
-    yield {
-      count: tasks.length,
-      payload: JSON.stringify({
-        type: "tasks_list",
-        complete: index === buckets.length - 1,
-        ...(index === buckets.length - 1 ? { catalog_rev: 0, catalog_epoch: "synthetic" } : {}),
-        draft_images_seq: 0,
-        tasks,
-      }),
-    };
-  }
-}
+const { packets, rowsByTid, workspaces } = makeCatalogFixture();
 const hello = JSON.stringify({
   type: "server_status",
   protocol_fingerprint: fingerprint,
@@ -179,15 +42,6 @@ const hello = JSON.stringify({
     usage: { coloring: "percent", remaining: true },
   },
 });
-const workspaces = JSON.stringify({
-  type: "workspaces_list",
-  workspaces: [workspace, secondWorkspace].map((name, index) => ({
-    name,
-    projects: projects.slice(index * 2, index * 2 + 2),
-    default_agent: "codex",
-    default_task_type: "plan",
-  })),
-});
 const route = process.env.BENCH_ROUTE ?? "/platform/frontend";
 assert(
   route.startsWith("/") && !route.startsWith("//"),
@@ -196,57 +50,89 @@ assert(
 const search = process.env.BENCH_SEARCH ?? "0";
 assert(search === "0" || search === "1", "BENCH_SEARCH must be 0 or 1");
 const network = networkOptions();
-const server = await preview(config);
-const upstream = new URL(
-  `http://127.0.0.1:${server.httpServer.address().port}`,
-);
-const proxy = await makeProxy(upstream, undefined, network);
-const proxyOrigin = `http://127.0.0.1:${proxy.address().port}`;
-const wss = new WebSocketServer({ server: server.httpServer, path: "/_/ws" });
-const connections = new EventEmitter();
-wss.on("connection", (socket, request) => {
-  socket.on("error", (error) => console.error(error));
-  const query = new URL(request.url, upstream).searchParams;
-  if (query.get("feed") === "attention") {
-    socket.send(JSON.stringify({ type: "attention_snapshot", tids: [] }));
-    return;
-  }
-  socket.on("message", (payload) => {
-    const { type, tid } = JSON.parse(payload);
-    if (type !== "request_history" || !rowsByTid.has(tid)) return;
-    socket.send(
-      JSON.stringify({
-        type: "task_details",
-        tid,
-        details: {
-          ...(tid <= 8 ? { input_state: "ready", killScope: "session" } : {}),
-        },
-      }),
-    );
-    socket.send(
-      JSON.stringify({
-        type: "task_history_start",
-        tid,
-        total: 0,
-        window_start: 0,
-        history_length: 0,
-      }),
-    );
-    socket.send(JSON.stringify({ type: "task_history_end", tid }));
+const cpu = Number(process.env.BENCH_CPU ?? 1);
+assert(Number.isFinite(cpu) && cpu >= 1, "BENCH_CPU must be at least 1");
+const baselineDist = process.env.BENCH_BASELINE_DIST;
+if (baselineDist)
+  assert(
+    existsSync(resolve(baselineDist, "index.html")),
+    "missing baseline build",
+  );
+
+async function serve(dist) {
+  const server = await preview({
+    ...config,
+    build: { outDir: dist },
   });
-  socket.send(hello);
-  socket.send(workspaces);
-  connections.emit("app", socket, Number(query.get("focus")));
-});
+  const upstream = new URL(
+    `http://127.0.0.1:${server.httpServer.address().port}`,
+  );
+  const proxy = await makeProxy(upstream, undefined, network);
+  const proxyOrigin = `http://127.0.0.1:${proxy.address().port}`;
+  const wss = new WebSocketServer({
+    server: server.httpServer,
+    path: "/_/ws",
+    perMessageDeflate: { zlibDeflateOptions: { level: 1 } },
+  });
+  const connections = new EventEmitter();
+  wss.on("connection", (socket, request) => {
+    socket.on("error", (error) => console.error(error));
+    const query = new URL(request.url, upstream).searchParams;
+    if (query.get("feed") === "attention") {
+      socket.send(JSON.stringify({ type: "attention_snapshot", tids: [] }));
+      return;
+    }
+    socket.on("message", (payload) => {
+      const { type, tid } = JSON.parse(payload);
+      if (type !== "request_history" || !rowsByTid.has(tid)) return;
+      socket.send(
+        JSON.stringify({
+          type: "task_details",
+          tid,
+          details: {
+            ...(tid <= 8 ? { input_state: "ready", killScope: "session" } : {}),
+          },
+        }),
+      );
+      socket.send(
+        JSON.stringify({
+          type: "task_history_start",
+          tid,
+          total: 0,
+          window_start: 0,
+          history_length: 0,
+        }),
+      );
+      socket.send(JSON.stringify({ type: "task_history_end", tid }));
+    });
+    socket.send(hello);
+    socket.send(workspaces);
+    connections.emit("app", socket, Number(query.get("focus")));
+  });
+  return {
+    proxyOrigin,
+    connections,
+    async close() {
+      wss.close();
+      proxy.close();
+      await server.close();
+    },
+  };
+}
+
+const variant = await serve(resolve("web/dist"));
+const baseline = baselineDist ? await serve(resolve(baselineDist)) : undefined;
 const browser = await launchChromium();
 
-async function sample(profile = false) {
+async function sample({ proxyOrigin, connections }, profile = false) {
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
     serviceWorkers: "block",
   });
   try {
     const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+    await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu });
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("console", (message) => {
@@ -269,7 +155,17 @@ async function sample(profile = false) {
       await page.locator(".search-popup").waitFor();
       await page.locator(".search-popup .search-input").fill("regression");
     }
-    const cdp = await context.newCDPSession(page);
+    const packetSizes = { counts: [], bytes: [] };
+    const catalog = Array.from(packets(focus));
+    for (const { count, payload } of catalog) {
+      packetSizes.counts.push(count);
+      packetSizes.bytes.push(Buffer.byteLength(payload));
+    }
+    assert.equal(
+      packetSizes.counts.reduce((sum, count) => sum + count, 0),
+      60000,
+    );
+
     let navigationStart;
     if (profile) {
       await cdp.send("Performance.enable");
@@ -281,10 +177,32 @@ async function sample(profile = false) {
       await cdp.send("Profiler.setSamplingInterval", { interval: 250 });
       await cdp.send("Profiler.start");
     }
-    const packetSizes = { counts: [], bytes: [] };
-    for (const { count, payload } of packets(focus)) {
-      packetSizes.counts.push(count);
-      packetSizes.bytes.push(Buffer.byteLength(payload));
+    const trace = [];
+    const traceComplete = new Promise((resolve) =>
+      cdp.once("Tracing.tracingComplete", resolve),
+    );
+    cdp.on("Tracing.dataCollected", ({ value }) => trace.push(...value));
+    await cdp.send("Tracing.start", {
+      categories: "blink.user_timing,devtools.timeline",
+    });
+    const traceStart = await page.evaluate(() => {
+      const sidebar = document.querySelector(".sidebar");
+      if (sidebar) {
+        const observer = new MutationObserver(() => {
+          if (!sidebar.querySelector(".sidebar-item[data-tid]")) return;
+          performance.mark("catalog-bench:first-row-dom");
+          observer.disconnect();
+        });
+        observer.observe(sidebar, { childList: true, subtree: true });
+      }
+      const { startTime } = performance.mark("catalog-bench:start");
+      return performance.timeOrigin + startTime;
+    });
+
+    assert.equal(socket.extensions, "permessage-deflate");
+    const loadBefore = loadavg();
+    const sentAt = performance.timeOrigin + performance.now();
+    for (const { payload } of catalog) {
       socket.send(payload, { binary: true });
       await setImmediate();
     }
@@ -304,6 +222,7 @@ async function sample(profile = false) {
         requestAnimationFrame(() => requestAnimationFrame(resolve)),
       );
       return {
+        timeOrigin: performance.timeOrigin,
         marks: performance
           .getEntriesByType("mark")
           .filter(({ name }) => name === "cydo:tasks-list:complete")
@@ -320,6 +239,30 @@ async function sample(profile = false) {
         welcomeMounted: !!document.querySelector(".welcome-page"),
       };
     });
+    const loadAfter = loadavg();
+    await cdp.send("Tracing.end");
+    await traceComplete;
+    const start = trace.find(({ name }) => name === "catalog-bench:start");
+    assert(start, "missing catalog start trace mark");
+    if (route !== "/") {
+      const renderer = trace.filter(
+        ({ pid, tid }) => pid === start.pid && tid === start.tid,
+      );
+      const insertion = renderer.find(
+        ({ name }) => name === "catalog-bench:first-row-dom",
+      );
+      assert(insertion, "missing sidebar insertion trace mark");
+      const paint = renderer
+        .filter(({ name, ts }) => name === "Paint" && ts >= insertion.ts)
+        .sort((a, b) => a.ts - b.ts)[0];
+      assert(paint, "missing renderer paint after sidebar insertion");
+      result.firstSidebarPaint =
+        traceStart + (paint.ts - start.ts) / 1000 - sentAt;
+    }
+    result.sentAt = sentAt;
+    result.elapsed = result.timeOrigin + result.marks[0][1] - sentAt;
+    result.loadBefore = loadBefore;
+    result.loadAfter = loadAfter;
     validateCatalogTrial(result, packetSizes.counts.length, route);
     assert(!errors.length, JSON.stringify(errors));
 
@@ -337,9 +280,16 @@ async function sample(profile = false) {
 
 try {
   const trials = [];
-  for (let round = 0; round < runs; round++) trials.push(await sample());
-  const { trial, profileData, packetSizes } = await sample(true);
-  trial.symbols = await symbolize(profileData, proxyOrigin);
+  const baselineTrials = [];
+  for (let round = 0; round < runs; round++) {
+    if (baseline && round % 2 === 0)
+      baselineTrials.push(await sample(baseline));
+    trials.push(await sample(variant));
+    if (baseline && round % 2 !== 0)
+      baselineTrials.push(await sample(baseline));
+  }
+  const { trial, profileData, packetSizes } = await sample(variant, true);
+  trial.symbols = await symbolize(profileData, variant.proxyOrigin);
   await writeCatalogRun(
     output,
     {
@@ -347,6 +297,8 @@ try {
       route,
       search: search === "1",
       network,
+      cpu,
+      ...(baseline && { baselineDist, baselineTrials }),
       runs,
       packets: packetSizes,
       trials,
@@ -356,7 +308,5 @@ try {
   );
 } finally {
   await browser.close();
-  wss.close();
-  proxy.close();
-  await server.close();
+  await Promise.all([variant.close(), baseline?.close()]);
 }

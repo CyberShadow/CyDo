@@ -147,7 +147,8 @@ The runner prints the lines only after all runs succeed.
 
 Use the same normal frontend build. The loopback Vite preview supplies the
 bundle and a synthetic WebSocket peer sends the handshake, workspace list and
-four binary snapshot packets totaling 60,000 entries across event-loop turns.
+four permessage-deflate binary snapshot packets totaling 60,000 entries across
+event-loop turns.
 It honors the focus query by placing the task, ancestors and direct children
 in the first packet. The browser runs the
 real connection, buffering, task manager, store and UI. The fixture contains
@@ -171,6 +172,35 @@ render work after publication. Use `BENCH_ROUTE=/` to benchmark the welcome
 page and `BENCH_SEARCH=1` to open Search before sending the packets. Pass
 these options through `nix develop -ic env` as shown above. A run count of
 zero collects the profile trial and leaves the timed trial list empty.
+
+For a paired comparison, build the baseline commit in a separate worktree.
+Run the build commands from each worktree so each gets its own generated
+protocol and dependencies. For Stage 0, the base is `c965694d1`.
+
+```sh
+git worktree add --detach /tmp/cydo-catalog-baseline c965694d1
+(cd /tmp/cydo-catalog-baseline && nix develop -ic npm --prefix web ci &&
+  nix develop -ic npm --prefix web run build)
+nix develop -ic npm --prefix web ci
+nix develop -ic npm --prefix web run build
+for cpu in 1 4; do
+  nix develop -ic env BENCH_CPU="$cpu" \
+    BENCH_BASELINE_DIST=/tmp/cydo-catalog-baseline/web/dist \
+    node scripts/benchmarks/catalog.mjs "tmp/bench/catalog-paired-$cpu" 5
+done
+```
+
+`BENCH_CPU` sets page CPU throttling via CDP and defaults to 1. Both builds
+use the same 60K fixture, connection options and protocol fingerprint. On
+odd-numbered rounds the baseline runs first, and on even-numbered rounds
+the variant runs first. The runner opens a fresh browser context for each
+trial. In `run.json`, `trials` and `baselineTrials` use the same round order.
+Each trial records host load averages before send and after completion,
+elapsed milliseconds from the first packet send to the complete mark,
+and the time to the first renderer paint after a sidebar row appears in
+the DOM. The paint metric applies to sidebar routes. Compare paired
+ingest, elapsed and paint times from the raw trials. The extra CPU profile
+uses only the variant build and is separate from the timed rounds.
 
 ## Before and after each change
 
