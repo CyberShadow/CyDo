@@ -170,8 +170,13 @@ including completed children for follow-up.
 
 - Parent wakes a completed child to ask follow-up questions
 - Child asks parent for clarification of its prompt
-- Events can arrive through any blocked Task, Ask, or Answer call, or as a
-  system message when the receiving task is idle
+- Each task has an inbox for batch results, questions and replies.
+- An inbox delivery returns all waiting Task, Ask, Answer and Request calls
+  together. Results go to the matching call when it is still waiting, and
+  other events go to the oldest waiting call. An idle task receives one
+  system message with all the events.
+- A task answers a delivered question before sending a question back to that
+  task. It can ask a third task while preparing an answer.
 - Longer-term goal: clarification requests can escalate up the task tree,
   ultimately reaching the user if no ancestor can answer
 

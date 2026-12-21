@@ -82,27 +82,37 @@ test(
   );
   expect(cydoTools.length).toBeGreaterThan(0);
 
+  // Allow for the approved Unit 2 text while measuring Claude's outgoing payload.
+  const descriptionReserve: Record<string, number> = {
+    mcp__cydo__Task: 363,
+    mcp__cydo__Ask: 143,
+    mcp__cydo__Answer: 270,
+  };
   for (const tool of cydoTools) {
     expect(tool.description, `${tool.name} description should be present`).not.toBeNull();
     expect(tool.description!.trim(), `${tool.name} description should not be empty`).not.toBe("");
     expect(tool.description!).not.toContain("[truncated]");
     expect(tool.description!).not.toContain("...[truncated]");
-    expect(tool.description!.length).toBeLessThanOrEqual(2000);
+    const length = tool.description!.length;
+    const reserve = descriptionReserve[tool.name] ?? 0;
+    console.log(`CyDo description ${tool.name} length=${length} free=${2000 - length}`);
+    expect(length, `${tool.name} description with ${reserve} characters reserved`)
+      .toBeLessThanOrEqual(2000 - reserve);
   }
 
   const taskTool = cydoTools.find((tool) => tool.name === "mcp__cydo__Task");
   expect(taskTool, "Expected mcp__cydo__Task in captured CyDo tool list").toBeDefined();
   expect(taskTool!.description).toContain(
-    "Each created child appears in the CyDo task tree; the returned `tid` opens that child session.",
+    "appears in the task tree and its `tid` opens it.",
   );
   expect(taskTool!.description).toContain(
-    "After a restart, CyDo resumes in-flight children and keeps unfinished batches grouped. Unanswered questions and recovered results are queued again and delivered like any other event.",
+    "After restart, in-flight children resume, unfinished batches stay grouped, and unanswered questions and recovered results return to the inbox.",
   );
   expect(taskTool!.description).toContain(
-    "Accepted multi-task batches launch every child before waiting, so the children run concurrently.",
+    "All children in a batch start before the call waits.",
   );
   expect(taskTool!.description).toContain(
-    "Once every child settles, the batch result contains one item per requested task in request order, regardless of completion order.",
+    "one result per child in request order, with its `tid` and output path when available.",
   );
   expect(taskTool!.input_schema?.properties?.tasks?.items?.properties?.prompt?.description).toBe(
     "The child task prompt; see the session's Create Sub-Tasks guidance for context requirements",
@@ -111,26 +121,21 @@ test(
   const askTool = cydoTools.find((tool) => tool.name === "mcp__cydo__Ask");
   const answerTool = cydoTools.find((tool) => tool.name === "mcp__cydo__Answer");
   expect(askTool?.description).toContain(
-    "The answer to your question may arrive through a later call.",
+    "Answer that question first and put any clarification you need in the Answer.",
+  );
+  expect(askTool?.description).toContain(
+    "Answer 41 returns `delivered` because you still owe 42.",
   );
   expect(answerTool?.description).toContain(
-    'After a successful Answer, the call returns `status: "delivered"` immediately unless you are still waiting for a Task batch result or for a reply or failure to your own question. In that case, it waits for the next event. It returns `delivered` instead when another of your calls is already waiting, or when a task you are waiting on (such as one of your sub-tasks) needs your answer to another question you received.',
+    'If you still wait for a Task batch or a reply to your own question and owe no other question you have received, Answer waits like Ask. Otherwise it returns `status: "delivered"` at once.',
   );
   for (const tool of [taskTool!, askTool!, answerTool!]) {
     expect(tool.description).toContain(
-      "Any blocked Task, Ask, or Answer call returns the next event in arrival order.",
+      "All waiting Task, Ask, Answer and Request calls return together with inbox entries in `events`",
     );
     expect(tool.description).toContain(
-      "A Task call returns only its own batch's result. Other batches arrive through a blocked Ask or Answer call or as a system message.",
+      "Batches match their Task, and replies match their Ask or Request by qid. Events go to that call if it is still waiting, or to the oldest waiting call.",
     );
-    expect(tool.description).toContain(
-      "`interruption` explains an early return, such as when a task you wait on needs your reply.",
-    );
-    expect(tool.description).toContain(
-      "A separate `result` shows what the call did, its `status` (`in_progress` or `complete`), and a delivery `note`.",
-    );
-    expect(tool.description).toContain("the child `tid`s in the `tasks` list for batch results.");
-    expect(tool.description).not.toContain("returns early with a `qid`");
-    expect(tool.description).not.toContain("pauses your task until the target responds");
+    expect(tool.description).toContain("`result` has status `in_progress`");
   }
 });

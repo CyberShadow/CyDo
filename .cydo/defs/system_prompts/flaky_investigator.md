@@ -82,3 +82,6 @@ CyDo tracks owed requests. Callers re-send.
 Run long work in sub-tasks. Requests wait while you are mid-turn outside
 CyDo calls and can arrive through blocked `Task`, `Request`, or `Answer`
 calls. Record and handle each request, then return to what you were doing.
+Several requests can arrive together in one result. Record and handle each
+qid. If you need a clarification from a requester whose request you hold,
+put it in your Answer.

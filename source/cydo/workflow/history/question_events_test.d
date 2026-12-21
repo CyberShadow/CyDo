@@ -145,13 +145,26 @@ unittest
 	f.finds(51, Event.question_sent, pending);
 
 	auto complete = f.start("complete-ask", "Ask");
-	f.result("complete-ask", `"content":"","tool_result":{"result":{"status":"complete","qid":52,"tid":7,"note":"Answer arrived."},"incoming_event":{"status":"question","qid":53,"tid":8}}`);
+	f.result("complete-ask", `"content":"","tool_result":{"interruption":"Returned early.","result":{"status":"complete","qid":52,"tid":7,"note":"Answer arrived."},"incoming_event":{"status":"question","qid":53,"tid":8}}`);
 	f.finds(52, Event.question_sent, complete);
 	f.finds(53, Event.question_received, complete);
 
 	auto answer = f.start("answer-carrier", "Answer", 53);
 	f.result("answer-carrier", `"content":"","tool_result":{"result":{"status":"complete","qid":53,"tid":8,"note":"Answer delivered."}}`);
 	f.finds(53, Event.answer_sent, answer);
+}
+
+@("Question locator finds events after other entries in a carrier result")
+unittest
+{
+	alias Event = QuestionEvent;
+	Fixture f;
+	f.initialize();
+	auto call = f.start("mixed", "Ask");
+	f.result("mixed", `"content":"display text","tool_result":{"structuredContent":{"result":{"status":"in_progress","qid":40},"events":[{"tasks":[{"tid":7,"status":"completed"}]},{"status":"question","qid":41},{"status":"answered","qid":42}]}}`);
+	f.finds(40, Event.question_sent, call);
+	f.finds(41, Event.question_received, call);
+	f.finds(42, Event.answer_received, call);
 }
 
 @("Question locator finds pending calls and excludes unrelated scopes and rejected Answers")
@@ -229,4 +242,55 @@ unittest
 	f.result("real-ask", `"content":"{\"incoming_event\":{\"status\":\"answered\",\"qid\":43}}"`);
 	f.finds(43, Event.question_sent, ask);
 	f.finds(43, Event.answer_received, ask);
+}
+
+@("Question locator prefers an explicit owner to single-event inference")
+unittest
+{
+	foreach (explicitFirst; [false, true])
+	foreach (enriched; [false, true])
+	{
+		Fixture f;
+		f.initialize();
+		int owner, inferred;
+		if (explicitFirst)
+		{
+			owner = f.start("owner", "Request");
+			inferred = f.start("inferred", "Ask");
+		}
+		else
+		{
+			inferred = f.start("inferred", "Ask");
+			owner = f.start("owner", "Request");
+		}
+		f.result("inferred", `"content":"","tool_result":{"events":[{"status":"answered","qid":51}]}`);
+		if (enriched)
+			f.append(`{"type":"cydo/item_enriched","item_id":"owner","qid":51}`);
+		else
+			f.result("owner", `"content":"","tool_result":{"result":{"status":"in_progress","qid":51},"events":[]}`);
+		f.finds(51, QuestionEvent.question_sent, owner);
+		f.finds(51, QuestionEvent.answer_received, inferred);
+	}
+}
+
+@("An explicit owner never infers a different sent question from its events")
+unittest
+{
+	foreach (enriched; [false, true])
+	{
+		Fixture f;
+		f.initialize();
+		auto owner = f.start("owner", "Ask");
+		if (enriched)
+		{
+			f.append(`{"type":"cydo/item_enriched","item_id":"owner","qid":51}`);
+			f.result("owner", `"content":"","tool_result":{"events":[{"status":"answered","qid":52}]}`);
+		}
+		else
+			f.result("owner", `"content":"","tool_result":{"result":{"status":"in_progress","qid":51},"events":[{"status":"answered","qid":52}]}`);
+		f.finds(51, QuestionEvent.question_sent, owner);
+		f.finds(52, QuestionEvent.answer_received, owner);
+		assert(locateQuestionEvent(f.history, QuestionEventRef(52, QuestionEvent.question_sent),
+			delegate string(ref const UserEventInput input) { return null; }).isNull);
+	}
 }

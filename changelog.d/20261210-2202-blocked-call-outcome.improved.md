@@ -1,3 +1,3 @@
 Blocking CyDo tools explain why they returned and what is pending
 
-Blocking Task, Ask, Request and Answer calls identify the event that woke them under `incoming_event`. A separate `result` describes the call's own work with an `in_progress` or `complete` status and a `note` about any pending delivery. When a call is backgrounded or returns early to let you answer a question, `interruption` explains why. The UI shows the interruption and call outcome before any incoming event.
+Waiting Task, Ask, Request and Answer calls return together when inbox entries arrive. Each call lists the entries routed to it under `events`. A separate `result` describes its work and includes a delivery note. Work still in progress has status `in_progress`, and an Answer that waited reports `complete`. When a call was backgrounded or a parallel call received the events, `interruption` explains why it returned.

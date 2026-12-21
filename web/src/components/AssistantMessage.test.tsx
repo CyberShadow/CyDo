@@ -731,7 +731,6 @@ describe("backgrounding a blocked CyDo Task call", () => {
           waiting: {
             batches: [{ running: [2], finished: 0, batch_id: 1 }],
             questions: [],
-            queued_events: 0,
           },
         },
       ],

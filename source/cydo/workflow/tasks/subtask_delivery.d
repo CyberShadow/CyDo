@@ -151,7 +151,9 @@ public:
 				~ "Continue from where you left off. "
 				~ (retryToolCall
 					? "If you had a tool call in progress (Task, Handoff, SwitchMode, or any other tool), retry it. "
-					: "Your recorded CyDo work is still in progress or awaiting delivery. ")
+					: "Sub-tasks, questions and answers you created through CyDo are recorded and still in progress. "
+					~ "Do not create or send them again. Their outcomes arrive as messages, several at once when "
+					~ "several are ready. Handle each one. ")
 				~ "Background commands and monitors you had started are gone and will not report: "
 				~ "start again the ones you still need.";
 		return sendRecoveryMessage(tid, target, claim, KnownSystemMessageKind.restartNudge,
@@ -707,6 +709,37 @@ unittest
 			worktree: worktree, note: note ~ talkNote, status: "success",
 			commits: commitOutput ? ["(not available - check git log)"] : null));
 	}
+}
+
+@("Restart nudge distinguishes interrupted calls from restored CyDo work")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	string[] bodies;
+	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
+		taskAlive: (int tid) => true,
+		canWrite: (int tid, AgentSession target) => true,
+		onNextTick: (void delegate() callback) { callback(); },
+		sendKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, KnownSystemMessageKind kind, string body) {
+			assert(kind == KnownSystemMessageKind.restartNudge);
+			bodies ~= body;
+			return resolve(SubmissionOutcome());
+		},
+	));
+	foreach (retryToolCall; [true, false])
+		delivery.sendSystemRestartNudge(1, null, TurnClaim.init, retryToolCall).ignoreResult();
+	drainNextTicks();
+	assert(bodies == [
+		"Your session was interrupted by a harness restart. Continue from where you left off. "
+		~ "If you had a tool call in progress (Task, Handoff, SwitchMode, or any other tool), retry it. "
+		~ "Background commands and monitors you had started are gone and will not report: start again the ones you still need.",
+		"Your session was interrupted by a harness restart. Continue from where you left off. "
+		~ "Sub-tasks, questions and answers you created through CyDo are recorded and still in progress. "
+		~ "Do not create or send them again. Their outcomes arrive as messages, several at once when several are ready. Handle each one. "
+		~ "Background commands and monitors you had started are gone and will not report: start again the ones you still need.",
+	]);
 }
 
 @("restart nudge skips the write when its target closes before the next tick")

@@ -10,6 +10,10 @@ Every request gets exactly one answer. Never answer with a progress note
 
 ## Answering
 
+Several requests can arrive together in one result. Record and handle each
+qid. If you need a clarification from a requester whose request you hold,
+put it in your Answer.
+
 Lead every answer with one verdict:
 
 - **`approve`** — fits your domain with no issues.

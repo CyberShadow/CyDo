@@ -7,9 +7,10 @@ const cydoCarrierResultFields = new Set([
   ...Object.keys({
     interruption: true,
     result: true,
-    incoming_event: true,
+    events: true,
     note: true,
   } satisfies Record<keyof CarrierResult, true>),
+  "incoming_event", // Legacy recorded carrier results.
   "tasks",
   "content",
   "structuredContent",
@@ -413,6 +414,7 @@ export function parseCydoTaskResultPayload(payload: unknown): unknown[] | null {
     if (structuredItems) return structuredItems;
   }
   if (
+    Array.isArray(parsedObj?.events) ||
     parsedObj?.incoming_event !== undefined ||
     parsedObj?.result !== undefined ||
     parsedObj?.interruption !== undefined
@@ -420,8 +422,10 @@ export function parseCydoTaskResultPayload(payload: unknown): unknown[] | null {
     const wrapped = parsedObj as Omit<CarrierResult, "result"> & {
       result?: Partial<NonNullable<CarrierResult["result"]>>;
     };
-    const { interruption, incoming_event, result, note } = wrapped;
-    const incoming = parseCydoTaskResultPayload(incoming_event);
+    const { interruption, events, result, note } = wrapped;
+    const incoming = Array.isArray(events)
+      ? events.flatMap((event) => parseCydoTaskResultPayload(event) ?? [])
+      : parseCydoTaskResultPayload(parsedObj.incoming_event);
     const items = [
       ...(interruption ? [{ interruption }] : []),
       ...(result != null && typeof result === "object"

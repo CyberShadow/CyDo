@@ -34,8 +34,7 @@ function isNonemptyWait(event: ReturnType<typeof events>[number]) {
   return (
     event.type === "cydo/task_waiting" &&
     (event.waiting.batches.length > 0 ||
-      event.waiting.questions.length > 0 ||
-      event.waiting.queued_events > 0)
+      event.waiting.questions.length > 0)
   );
 }
 
@@ -509,14 +508,14 @@ harnessTest(
           tasks: [child],
           status: "in_progress",
           note:
-            `Sub-task ${child} has started. Its result will be returned by a later blocking Ask or Answer call, ` +
+            `Sub-task ${child} has started. Its result will be returned by a later waiting CyDo call, ` +
             "or delivered to you as a system message when you end your turn. " +
             "Ending your turn does not end your task while it is pending.",
         },
       ]);
       const raw = extractResultText(result.content);
       assert.ok(raw);
-      assert.doesNotMatch(raw, /"incoming_event"/);
+      assert.deepEqual(JSON.parse(raw).events, []);
       await expect(buttons).toHaveCount(0);
 
       await client.waitFor(

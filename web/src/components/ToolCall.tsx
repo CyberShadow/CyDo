@@ -3832,8 +3832,7 @@ function addsCarrierWaitDetails(
   waiting: CarrierWait,
   { spawnedTids, targetTid }: ItemEnrichment,
 ): boolean {
-  const { batches, questions, queued_events } = waiting;
-  if (queued_events > 0) return true;
+  const { batches, questions } = waiting;
   switch (toolKey) {
     case "cydo:Task": {
       if (batches.length !== 1 || questions.length !== 0) return true;
@@ -3882,7 +3881,7 @@ export function CarrierWaitSection({
   waiting: CarrierWait;
   caller: "call" | "answer" | "task";
 }) {
-  const { batches, questions, queued_events } = waiting;
+  const { batches, questions } = waiting;
   return (
     <div class="tool-result-section tool-waiting" data-testid="cydo-waiting">
       {caller !== "task" && (
@@ -3923,20 +3922,12 @@ export function CarrierWaitSection({
             </TaskLinkCaption>
           </div>
         ))}
-        {queued_events > 0 && (
-          <div class="tool-waiting-note" data-testid="cydo-waiting-queued">
-            {queued_events} queued {queued_events === 1 ? "event" : "events"}
-            {caller !== "task" && " this call does not take"}
+        {batches.length === 0 && questions.length === 0 && (
+          <div class="tool-waiting-note">
+            No outstanding sub-tasks or questions; waiting for incoming
+            questions
           </div>
         )}
-        {batches.length === 0 &&
-          questions.length === 0 &&
-          queued_events === 0 && (
-            <div class="tool-waiting-note">
-              No outstanding sub-tasks or questions; waiting for incoming
-              questions
-            </div>
-          )}
       </div>
     </div>
   );

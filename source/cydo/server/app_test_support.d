@@ -2235,7 +2235,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				old.reject(2, "second question refused");
 				drainNextTicks();
 				assert(task.status == TaskStatus.waiting && task.turns.quiescent && !task.turns.owed.isNull);
-				assert(app.workflowTools.describeWait(createdTid).queued_events == 1);
+				assert(app.workflowTools.mailbox(createdTid).events.length == 1);
 
 				if (!withdrawFirst)
 				{
@@ -2322,6 +2322,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				app.tasks[peer].status = TaskStatus.active;
 				app.tasks[peer].firstSubmissionAccepted = true;
 				app.tasks[peer].observeTurn();
+					import cydo.workflow.sessions.task_runner : YieldGateTestSession;
+					runner.mapTestSession(peer, new YieldGateTestSession);
 				app.liveToolCalls.openTask(createdTid);
 				McpResult[] replies;
 				app.workflowTools.dispatchTool("Ask", createdTid.to!string, "first-tool-of-native-turn",
@@ -2628,13 +2630,13 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(old.sendCalls == 2 && task.turns.busy && !task.turns.turnOpen);
 				old.reject(1, "mailbox send refused");
 				drainNextTicks();
-				assert(task.turns.quiescent && app.workflowTools.describeWait(createdTid).queued_events == 1);
+				assert(task.turns.quiescent && app.workflowTools.mailbox(createdTid).events.length == 1);
 				assert(task.status == TaskStatus.waiting && task.turns.owed.isNull);
 				void withdrawQuestion()
 				{
 					app.transitionTask(asker, TaskStatus.waiting, TaskStatus.completed, TaskNotificationChange.preserve);
 					drainNextTicks();
-					assert(app.workflowTools.describeWait(createdTid).queued_events == 0);
+					assert(app.workflowTools.mailbox(createdTid).events.length == 0);
 				}
 				if (scenario.endsWith("without a later turn"))
 				{
@@ -2648,7 +2650,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(task.turns.turnOpen);
 				result();
 				assert(task.status == TaskStatus.waiting && task.turns.quiescent && !task.turns.owed.isNull);
-				assert(app.workflowTools.describeWait(createdTid).queued_events == 1);
+				assert(app.workflowTools.mailbox(createdTid).events.length == 1);
 
 				enum itemId = "00000000-0000-4000-8000-000000000291";
 				seal("pending browser prompt", itemId);
@@ -3076,6 +3078,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				auto asker = app.persistence.createTask();
 				app.tasks[asker] = TaskData(asker, "test", projectPath);
 				app.tasks[asker].status = TaskStatus.active;
+				import cydo.workflow.sessions.task_runner : YieldGateTestSession;
+				runner.mapTestSession(asker, new YieldGateTestSession);
+				app.tasks[asker].observeTurn();
 				auto pending = backend.handleAsk(asker.to!string, new RecordingEnricher, question, createdTid, new ToolCallCancellation);
 				if (receive !is null)
 					pending.then(receive).ignoreResult();
@@ -3368,6 +3373,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			auto askerTid = fixture.app.persistence.createTask();
 			fixture.app.tasks[askerTid] = TaskData(askerTid, "test", projectPath);
 			fixture.app.tasks[askerTid].status = TaskStatus.active;
+			import cydo.workflow.sessions.task_runner : YieldGateTestSession;
+			runner.mapTestSession(askerTid, new YieldGateTestSession);
+			fixture.app.tasks[askerTid].observeTurn();
 			auto asker = askerTid.to!string;
 			auto backend = fixture.app.workflowTools;
 			enum batchId = 1;
@@ -3393,6 +3401,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				auto nextAsker = fixture.app.persistence.createTask();
 				fixture.app.tasks[nextAsker] = TaskData(nextAsker, "test", projectPath);
 				fixture.app.tasks[nextAsker].status = TaskStatus.active;
+				runner.mapTestSession(nextAsker, new YieldGateTestSession);
+				fixture.app.tasks[nextAsker].observeTurn();
 				asker = nextAsker.to!string;
 			}
 			else
@@ -3670,6 +3680,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			fixture.app.tasks[parentTid] = TaskData(parentTid, "test", projectPath);
 			fixture.app.tasks[parentTid].status = TaskStatus.active;
 			fixture.app.tasks[parentTid].observeTurn();
+			import cydo.workflow.sessions.task_runner : YieldGateTestSession;
+			runner.mapTestSession(parentTid, new YieldGateTestSession);
 			task.parentTid = parentTid;
 			fixture.app.persistence.setParentTid(createdTid, parentTid);
 			McpResult parentResult;
@@ -3723,7 +3735,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			fixture.app.persistence.setTaskDepResult(1, childTid, toJson(TaskResult(tid: childTid, status: "error")));
 			auto backend = fixture.app.workflowTools;
 			backend.rebuildWaits();
-			assert(backend.describeWait(createdTid).queued_events == 1 && old.sendCalls == 1);
+			assert(backend.mailbox(createdTid).events.length == 1 && old.sendCalls == 1);
 			if (mailboxRetry)
 			{
 				task.closeTurnForTest();

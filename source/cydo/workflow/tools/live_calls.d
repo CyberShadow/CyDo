@@ -539,7 +539,7 @@ unittest
 	auto f = new LiveToolCallsFixture;
 	f.calls.openTask(1);
 	f.calls.toolStarted(1, "x", f.generation);
-	auto waiting = Nullable!CarrierWait(CarrierWait([WaitingBatch(2, [2, 3], 0)], null, 0));
+	auto waiting = Nullable!CarrierWait(CarrierWait([WaitingBatch(2, [2, 3], 0)], null));
 	f.registerX().enrich(CydoItemEnrichedEvent(waiting: waiting));
 	assert(f.events[1] == [CydoItemEnrichedEvent(item_id: "x", waiting: waiting)]);
 }

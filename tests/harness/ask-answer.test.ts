@@ -106,7 +106,7 @@ function waitForItem(
             ([key, value]) => item[key as keyof ResultItem] === value,
           ),
         );
-        if (match) return { match, result };
+        if (match) return { match, result, raw: block.result };
       }
     },
   );
@@ -224,12 +224,13 @@ async function pendingQuestion(
   parent: number,
   message: string,
 ) {
-  const { match } = await waitForItem(client, parent, "cydo:Task", {
+  const { match, raw } = await waitForItem(client, parent, "cydo:Task", {
     status: "question",
     message,
   });
   assert.equal(typeof match.qid, "number");
   assert.equal(typeof match.tid, "number");
+  assert.match(extractResultText(raw?.content) ?? "", /"events"\s*:\s*\[/);
   await waitForText(client, parent, "Done.");
   return { qid: match.qid!, child: match.tid! };
 }
@@ -305,11 +306,8 @@ harnessTest(
       answer.event.item_id,
       answer.index + 1,
     );
-    assert.match(resultFrameText(askResult.event), /"incoming_event"\s*:/);
-    assert.doesNotMatch(
-      resultFrameText(answerResult.event),
-      /"incoming_event"\s*:/,
-    );
+    assert.match(resultFrameText(askResult.event), /"events"\s*:\s*\[/);
+    assert.doesNotMatch(resultFrameText(answerResult.event), /"events"\s*:/);
     assert.ok(
       frameItems(askResult.event).some(
         (item) =>
@@ -499,7 +497,6 @@ harnessTest(
       assert.deepEqual(waiting, {
         batches: [],
         questions: [{ qid, target_tid: parent }],
-        queued_events: 0,
       });
       await expect(ask.locator('[data-testid="cydo-waiting"]')).toHaveCount(0);
     } else {
@@ -510,10 +507,11 @@ harnessTest(
       await expect(ask.locator('[data-testid="tool-result"]')).toHaveCount(0);
     }
     client.sendMessage(parent, `call answer ${qid} use approach A`);
-    await waitForItem(client, parent, "cydo:Answer", {
+    const later = await waitForItem(client, parent, "cydo:Answer", {
       status: "success",
       tid: child,
     });
+    assert.match(extractResultText(later.raw?.content) ?? "", /"events"\s*:\s*\[/);
     await expect(toolResult(view, "Answer")).toBeVisible();
     // ACP toolCallId is not propagated to MCP, so agy has no child-task link.
     if (supportsMcpCallCorrelation(agentType)) {

@@ -4271,7 +4271,7 @@ describe("CyDo task result headers", () => {
     ["Ask", { status: "answered", tid: 99, qid: 5 }, "Answered by"],
     ["Task", { tasks: [{ status: "success", tid: 99 }] }, null],
   ] as const)(
-    "preserves the task link and caption for a wrapped %s result",
+    "preserves the task link and caption for a legacy wrapped %s result",
     (name, incomingEvent, caption) => {
       const container = document.createElement("div");
       container.innerHTML = renderCydoResultPayload(name, {
@@ -4307,7 +4307,7 @@ describe("CyDo task result headers", () => {
           qid: 5,
           message: "Proceed?",
         },
-        ...(legacy ? { note } : {}),
+        ...(legacy ? { note } : { interruption: "Returned early." }),
       });
       const result = container.querySelector('[data-testid="tool-result"]')!;
       expect(result.textContent).toContain(note);
@@ -4317,6 +4317,24 @@ describe("CyDo task result headers", () => {
       );
     },
   );
+  it("shows the delivery note with an unrelated incoming question", () => {
+    const note =
+      "Results for these will be returned by a later blocking Ask or Answer call.";
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoResultPayload("Task", {
+      result: { tasks: [42], status: "in_progress", note },
+      events: [
+        { status: "question", tid: 99, qid: 5, message: "Proceed?" },
+        { status: "answered", tid: 4, qid: 6, message: "Go ahead." },
+      ],
+    });
+    const result = container.querySelector('[data-testid="tool-result"]')!;
+    expect(result.textContent).toContain(note);
+    expect(result.textContent).toContain("Proceed?");
+    expect(result.textContent).toContain("Go ahead.");
+    expect(result.querySelector('a[href="/task/99"]')).not.toBeNull();
+    expect(result.querySelector('a[href="/task/4"]')).not.toBeNull();
+  });
 
   it("shows both the last output and failure reason in a failed child card", () => {
     const container = document.createElement("div");
@@ -7538,19 +7556,14 @@ describe("CyDo result event links", () => {
     [
       "Task",
       {
-        incoming_event: {
-          status: "question",
-          tid: 7,
-          qid: 42,
-          message: "Ready?",
-        },
+        events: [{ status: "question", tid: 7, qid: 42, message: "Ready?" }],
       },
       "/task/7?qid=42&event=question_sent",
     ],
     [
       "Ask",
       {
-        incoming_event: { status: "answered", tid: 7, qid: 42, message: "Yes" },
+        events: [{ status: "answered", tid: 7, qid: 42, message: "Yes" }],
       },
       "/task/7?qid=42&event=answer_sent",
     ],
@@ -7692,7 +7705,7 @@ describe("CyDo carrier wait", () => {
   const runningGroup = '[data-testid="cydo-waiting-running"]';
   const waitTaskLink = '[data-testid="cydo-waiting-task-link"]';
   const rowLink = `a.task-link-row${waitTaskLink}`;
-  const empty = { batches: [], questions: [], queued_events: 0 };
+  const empty = { batches: [], questions: [] };
   const batches = [{ batch_id: 2, running: [3, 4], finished: 1 }];
   const questions = [{ qid: 42, target_tid: 7 }];
   const calls = {
@@ -7819,13 +7832,6 @@ describe("CyDo carrier wait", () => {
     expect(renderWait({ ...empty, questions }, "Ask")).toBeNull();
   });
 
-  it("shows the wait when Task or Ask has queued events alongside its own request", () => {
-    expect(renderWait({ ...empty, batches, queued_events: 1 })).not.toBeNull();
-    expect(
-      renderWait({ ...empty, questions, queued_events: 1 }, "Ask"),
-    ).not.toBeNull();
-  });
-
   it("shows the wait when Ask has one question targeting another task", () => {
     expect(
       renderWait({ ...empty, questions: [{ qid: 42, target_tid: 8 }] }, "Ask"),
@@ -7863,13 +7869,6 @@ describe("CyDo carrier wait", () => {
     expect(links[0]?.getAttribute("href")).toBe("/task/7");
   });
 
-  it("counts queued events", () => {
-    const row = renderWait({ ...empty, queued_events: 2 })?.querySelector(
-      '[data-testid="cydo-waiting-queued"]',
-    );
-    expect(row?.textContent).toBe("2 queued events this call does not take");
-  });
-
   it("describes an empty wait", () => {
     expect(renderWait(empty)?.textContent).toContain(
       "No outstanding sub-tasks or questions; waiting for incoming questions",
@@ -7896,7 +7895,6 @@ describe("Idle task wait", () => {
           waiting: {
             batches: [{ batch_id: 2, running: [3, 4], finished: 1 }],
             questions: [{ qid: 42, target_tid: 7 }],
-            queued_events: 2,
           },
         }),
       ),
@@ -7918,13 +7916,6 @@ describe("Idle task wait", () => {
     ).toBe("Waiting on");
     expect(waiting.querySelector(".tool-result-label")).toBeNull();
     expect(waiting.textContent.match(/Waiting on/g)).toHaveLength(1);
-  });
-
-  it("shows the queued event count", () => {
-    expect(
-      renderWait().querySelector('[data-testid="cydo-waiting-queued"]')
-        ?.textContent,
-    ).toBe("2 queued events");
   });
 
   it("links to running sub-tasks and question targets in rows", () => {

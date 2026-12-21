@@ -2770,8 +2770,8 @@ function reduceEvent(
       t.messages = b.adopt(
         s.messages.filter((m) => m.subtype !== "task_waiting"),
       );
-      const { batches, questions, queued_events } = msg.waiting;
-      if (batches.length || questions.length || queued_events)
+      const { batches, questions } = msg.waiting;
+      if (batches.length || questions.length)
         t.messages.push(
           b.adopt<DisplayMessage>({
             id: "task-waiting",

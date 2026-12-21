@@ -47,7 +47,7 @@ import std.process : execute;
 import std.string : strip;
 import cydo.workflow.sessions.task_runner : DeferredExitTestAgent, DeferredExitTestSession,
 	FollowUpExitRunner, GitMetadataLaunchFixture, TaskSessionRunner, TaskSessionRunnerHost,
-	UnattachedExitTestCodexAgent, YieldGateTestAgent, configureControllableSessionHost,
+	UnattachedExitTestCodexAgent, YieldGateTestAgent, YieldGateTestSession, configureControllableSessionHost,
 	gitMetadataTaskCatalog, gitMetadataTestRunner, unrestrictedLaunchTestSandbox, withGitMetadataLaunchFixture;
 
 version (unittest) private enum RecordedYieldEnd
@@ -141,6 +141,18 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 		string[] restoredDeliveries;
 		WorkflowToolsBackend backend;
 		FollowUpExitRunner runner;
+		auto parentSession = new YieldGateTestSession;
+		auto askerSession = new YieldGateTestSession;
+		AgentSession sessionForTask(int tid)
+		{
+			switch (tid)
+			{
+			case 1: return parentSession;
+			case 2: return runner.sessionForTask(tid);
+			case 3: return askerSession;
+			default: assert(0, "Unexpected task in recorded-yield fixture");
+			}
+		}
 		void delegate() wakeFailedChild;
 		auto catalog = gitMetadataTaskCatalog(fixture,
 			"task_types:\n  runner:\n    model_class: large\n    disk_cleanup: {threshold_bytes: 1}\n"
@@ -167,6 +179,9 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 		WorkflowToolsBackend makeBackend()
 		{
 			return makeTestWorkflowToolsBackend(WorkflowToolsHost(
+				sessionForTask: &sessionForTask,
+				canWrite: (int tid, AgentSession target) => tid == 2
+					? runner.canWrite(tid, target) : target is sessionForTask(tid) && !target.inputClosed,
 				canReceiveAsk: (int tid) => true,
 				getTask: (int tid) => withTestProcessQueue(tid in tasks),
 				afterWorkspacesSettled: lookup => resolve().then(lookup),
@@ -224,7 +239,7 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 				wakeSession: (int tid, TaskWakeWrite write) {
 					if (tid == 2 && child.status == TaskStatus.failed && !probe.nestedBatch)
 						wakeFailedChild();
-					return resolve().then(() => write(runner.sessionForTask(tid)));
+					return resolve().then(() => write(sessionForTask(tid)));
 				},
 				buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
 					string subject, string[string] vars, string bodyVar, int tid) => CydoMeta.init,
@@ -246,7 +261,7 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 					restoredDeliveries ~= blocks[0].text;
 					return parentSend.then((SubmissionOutcome outcome) =>
 						receiveForTest(&tasks[tid], claim, outcome,
-							runner.sessionForTask(tid) is target && !runner.sessionEnding(tid), commit));
+							sessionForTask(tid) is target && !target.inputClosed, commit));
 				},
 			));
 		}
@@ -261,8 +276,11 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 			backend.rebuildWaits();
 		}
 		else
+		{
+			tasks[1].observeTurn();
 			backend.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(2)], new ToolCallCancellation)
 				.then((McpResult result) { delivered ~= result; }).ignoreResult();
+		}
 
 		void queueNestedResult()
 		{
@@ -273,7 +291,7 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 			{
 				advanceSubtaskResultToDelivery();
 				child.closeTurnForTest();
-				assert(child.turns.quiescent && backend.describeWait(2).queued_events == 1);
+				assert(child.turns.quiescent && backend.mailbox(2).events.length == 1);
 			}
 			assert(childSubmissions.length == 0);
 		}
@@ -415,6 +433,7 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 		wakeFailedChild = &spawn;
 		void reload()
 		{
+			tasks[1].closeTurnForTest();
 			persistence = Persistence(dbPath, Durability.fast);
 			auto row = persistence.loadTasks()[1];
 			assert(row.tid == 2);
@@ -432,7 +451,7 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 			if (probe.nestedBatch)
 			{
 				assert(child.turns.busy && !child.turns.turnOpen);
-				assert(backend.describeWait(2).queued_events == 1);
+				assert(backend.mailbox(2).events.length == 1);
 				assert(runner.sessionForTask(2) is agent.session && !agent.session.stdinClosed);
 				assert(!child.processQueue.deadPending);
 			}
@@ -474,6 +493,7 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 		void queueAskDuringTurn()
 		{
 			assert(child.turns.turnOpen);
+			tasks[3].observeTurn();
 			backend.handleAsk("3", new RecordingEnricher, "question for child", 2, new ToolCallCancellation)
 				.then((McpResult answer) { probeAnswers ~= answer; }).ignoreResult();
 			drainNextTicks();
@@ -532,6 +552,7 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 		else if (probe.deferredFirstFailure)
 		{
 			McpResult answer;
+			tasks[3].observeTurn();
 			backend.handleAsk("3", new RecordingEnricher, "question for child", 2, new ToolCallCancellation)
 				.then((McpResult result) { answer = result; }).ignoreResult();
 			drainNextTicks();
@@ -690,7 +711,7 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 				drainNextTicks();
 				auto backfilled = persistence.loadTaskDeps()[0].results[0].jsonParse!TaskResult;
 				assert(backfilled.tid == 2 && backfilled.status == "error" && backfilled.summary == expected);
-				assert(tasks[1].turns.quiescent && backend.describeWait(1).queued_events == 1);
+				assert(tasks[1].turns.quiescent && backend.mailbox(1).events.length == 1);
 				assert(restoredDeliveries.length == 0);
 				holdBackfillDelivery = false;
 				backend.pumpRestoredMailboxes();
@@ -704,6 +725,7 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 			{
 				if (probe.queuedAsk)
 					child.observeTurn();
+				tasks[3].observeTurn();
 				backend.handleAsk("3", new RecordingEnricher, "question for child", 2, new ToolCallCancellation)
 					.then((McpResult answer) { answers ~= answer; }).ignoreResult();
 				drainNextTicks();
@@ -719,6 +741,7 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 			{
 				McpResult question;
 				awaitTestMailboxEvent(backend, 2).then((McpResult result) { question = result; }).ignoreResult();
+				tasks[3].observeTurn();
 				backend.handleAsk("3", new RecordingEnricher, switchQuestion, 2, new ToolCallCancellation)
 					.then((McpResult answer) { probeAnswers ~= answer; }).ignoreResult();
 				drainNextTicks();
@@ -924,6 +947,7 @@ version (unittest) private void assertRecordedYield(string[] gates, string[] not
 			enum reply = "follow-up answer";
 			auto failedSession = agent.session;
 			McpResult[] answers;
+			tasks[3].observeTurn();
 			backend.handleAsk("3", new RecordingEnricher, question, 2, new ToolCallCancellation)
 				.then((McpResult answer) { answers ~= answer; }).ignoreResult();
 			drainNextTicks();

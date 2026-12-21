@@ -703,7 +703,14 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					tasks[3].status = TaskStatus.active;
 					persistence.addTaskDep(1, 3, 1, 0);
 				}
+				import cydo.workflow.sessions.task_runner : YieldGateTestSession;
+
+				auto askerSession = new YieldGateTestSession;
+				tasks[2].observeTurn();
 				backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+					sessionForTask: (int tid) => tid == 2 ? askerSession : runner.sessionForTask(tid),
+					canWrite: (int tid, AgentSession target) => tid == 2
+						? target is askerSession && !target.inputClosed : runner.canWrite(tid, target),
 					canReceiveAsk: (int tid) => true,
 					getTask: (int tid) => withTestProcessQueue(tid in tasks),
 					shuttingDown: () => false,
@@ -2547,7 +2554,7 @@ private void assertHeldClosedInputBatch(HeldClosedInput path)
 	assert(backend.recordChildTerminal(2));
 	drainNextTicks();
 	assert(wakes == 0 && cancelled == 0 && deliveries == 0 && removals == 0);
-	assert(backend.describeWait(1).queued_events == 1);
+	assert(backend.mailbox(1).events.length == 1);
 
 	assert(runner.unpauseTask(1) is null && !fixture.task.paused && !original.frozen);
 	assertReleasePending();
@@ -2564,7 +2571,7 @@ private void assertHeldClosedInputBatch(HeldClosedInput path)
 	{
 		assert(fixture.task.ending && fixture.exitCodes.length == 0);
 		assert(wakes == 0 && deliveries == 0 && removals == 0);
-		assert(backend.describeWait(1).queued_events == 1);
+		assert(backend.mailbox(1).events.length == 1);
 		fixture.exit();
 	}
 
@@ -3267,7 +3274,7 @@ private void testIdleWaitLifecycle(IdleWaitScenario scenario)
 	foreach (tid; [2, 3])
 		fixture.tasks[tid] = TaskData(tid, "local", scratch.path);
 	auto task = fixture.task;
-	auto initial = CydoTaskWaitingEvent(waiting: CarrierWait([WaitingBatch(1, [2, 3], 0)]));
+	auto initial = CydoTaskWaitingEvent(waiting: CarrierWait([WaitingBatch(1, [2, 3])]));
 	auto progress = CydoTaskWaitingEvent(waiting: CarrierWait([WaitingBatch(1, [3], 1)]));
 	enum cleared = CydoTaskWaitingEvent.init;
 	CydoTaskWaitingEvent[] events;

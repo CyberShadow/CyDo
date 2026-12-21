@@ -1892,7 +1892,7 @@ function parseToolResultJson(text) {
   }
 }
 
-// A result with an `incoming_event` comes from a call that worked: its error
+// A result carrying inbox events comes from a call that worked: its error
 // describes a killed child or an unanswered question.
 function carriesIncomingEvent(content, openCode) {
   const text = Array.isArray(content)
@@ -1901,7 +1901,7 @@ function carriesIncomingEvent(content, openCode) {
   let payload = parseToolResultJson(text);
   if (openCode && typeof payload?.error?.message === "string")
     payload = parseToolResultJson(payload.error.message);
-  return payload !== null && typeof payload === "object" && Object.hasOwn(payload, "incoming_event");
+  return Array.isArray(payload?.events) && payload.events.length > 0;
 }
 
 function pendingUserTextBlocks(messages) {

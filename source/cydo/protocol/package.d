@@ -1707,8 +1707,6 @@ struct CarrierWait
 	WaitingBatch[] batches;
 	@WireSemantics(`open questions, by qid`)
 	WaitingQuestion[] questions;
-	@WireSemantics("Number of pending mailbox events.")
-	int queued_events;
 }
 
 enum ConditionCheckOutcome : string
@@ -3594,7 +3592,7 @@ struct CallOutcome
 	@JSONOptional int[] tasks;
 	@JSONOptional int qid;
 	@JSONOptional int tid;
-	@WireSemantics("The call's own work is in_progress or complete. Complete means an Ask or Task result is ready for delivery or an Answer was sent.")
+	@WireSemantics("The call's own work is in_progress or complete. Complete means an Answer was sent or a backgrounded call has an outcome ready for delivery.")
 	string status;
 	@WireSemantics("Describes what the call did and how pending results will arrive.")
 	string note;
@@ -3602,12 +3600,12 @@ struct CallOutcome
 
 struct CarrierResult
 {
-	@WireSemantics("Why the call returned early without an incoming event. Present when manually backgrounded, or released to let the task reply to a pending question.")
+	@WireSemantics("Why the call returned without events. Present when manually backgrounded or a parallel call received the events.")
 	@JSONOptional string interruption;
-	@WireSemantics("The call's own outcome and delivery note, when separate from the incoming event and not already carried by another call.")
+	@WireSemantics("The call's own outstanding work or the work completed by a waiting Answer, with its delivery note.")
 	@JSONOptional Nullable!CallOutcome result;
-	@WireSemantics("The mailbox event that woke the carrier. Omitted on interruption. A Task call only carries its own batch result.")
-	@JSONOptional JSONFragment incoming_event;
+	@WireSemantics("Inbox entries routed to this call. One delivery returns all waiting calls together. A batch or reply goes to its matching waiting call when present. Other entries go to the oldest waiting call.")
+	JSONFragment[] events;
 	@WireSemantics("How other outstanding results will arrive when interruption is present and result is absent.")
 	@JSONOptional string note;
 }

@@ -573,7 +573,6 @@ export function* replayStream(
           },
         ],
         questions: [],
-        queued_events: 0,
       },
     });
     yield* emit({ type: "task/started", task_id: task, tool_use_id: task });

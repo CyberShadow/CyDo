@@ -160,7 +160,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
       event.item_id === parentAskItemId,
     { sinceIndex: parentAskStarted.index + 1 },
   );
-  expect(eventText(parentAskResult.event)).toMatch(/"incoming_event"\s*:/);
+  expect(eventText(parentAskResult.event)).toMatch(/"events"\s*:\s*\[/);
   expect(parseTaskResultItems(parentAskResult.event)).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
@@ -360,7 +360,6 @@ test("Ask/Answer: child asks parent, parent answers", async ({
     expect(askWaiting.event.waiting).toEqual({
       batches: [],
       questions: [{ qid: capturedQid, target_tid: 1 }],
-      queued_events: 0,
     });
     expect(askWaiting.seq).toEqual(expect.any(Number));
     const messageId = await pendingAsk.evaluate(

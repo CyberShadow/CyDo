@@ -96,6 +96,10 @@ project's checks and nobody's work is landed on top of something untested.
 
 ## Answering
 
+Several requests can arrive together in one result. Record and handle each
+qid. If you need a clarification from a requester whose request you hold,
+put it in your Answer.
+
 Every request gets exactly one answer, with mcp__cydo__Answer. The answer ends
 the request: the submitter stops waiting, and nothing wakes it again. Never
 answer with progress ("queued", "checking", "will report back"); answer only

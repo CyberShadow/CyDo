@@ -18,7 +18,7 @@ import {
   waitForTaskResultItem,
 } from "../harness-ui/ask-answer-helpers";
 
-test("Ask/Answer: two children asking simultaneously are queued", async ({
+test("Ask/Answer: simultaneous questions from two children both arrive", async ({
   page,
   agentType,
 }) => {
@@ -29,8 +29,8 @@ test("Ask/Answer: two children asking simultaneously are queued", async ({
   await enterSession(page);
 
   // Create two sub-tasks that both call Ask(question) with no tid (ask parent).
-  // The first child's question is the next event returned by the parent's Task call.
-  // The second question is queued and delivered after the first is answered.
+  // The first question arrives in the Task call. The other arrives in the
+  // same inbox drain or in a system message while the parent is idle.
   await sendMessage(page, "call 2 tasks research call ask what approach?");
 
   let secondChildTid: number | null = null;
@@ -72,25 +72,29 @@ test("Ask/Answer: two children asking simultaneously are queued", async ({
   );
   await expect(
     currentMessageList(page).getByText(
-      /Sub-tasks \d+ and \d+ have started\. Their results arrive together/,
+      /will be returned by a later waiting CyDo call/,
     ),
   ).toBeVisible();
   const firstQid = firstQuestion["qid"] as number;
-  const secondQuestion = await waitForTaskEvent(
-    events,
-    ({ tid, event }) =>
-      tid === 1 &&
-      event.type === "item/started" &&
-      event.item_type === "user_message" &&
+  const secondQuestion = await waitForTaskEvent(events, ({ tid, event }) => {
+    if (tid !== 1) return false;
+    if (event.type === "item/result")
+      return parseTaskResultItems(event)?.some(
+        (item) => item.status === "question" && item.tid !== firstQuestion.tid &&
+          item.message === "what approach?",
+      ) ?? false;
+    return event.type === "item/started" && event.item_type === "user_message" &&
       eventText(event).includes("[SYSTEM: Question from task ") &&
-      eventText(event).includes("what approach?"),
-  );
-  const secondQid = Number(
-    eventText(secondQuestion.event).match(/qid=(\d+)/)?.[1],
-  );
+      eventText(event).includes("what approach?");
+  });
+  const secondQid = secondQuestion.event.type === "item/result"
+    ? Number(parseTaskResultItems(secondQuestion.event)?.find(
+        (item) => item.status === "question" && item.tid !== firstQuestion.tid &&
+          item.message === "what approach?",
+      )?.qid)
+    : Number(eventText(secondQuestion.event).match(/qid=(\d+)/)?.[1]);
   expect(secondQid).toBeGreaterThan(firstQid);
 
-  // The queued question anchors the next parent turn result.
   await waitForTaskEvent(
     events,
     ({ tid, event }) => tid === 1 && event.type === "turn/result",

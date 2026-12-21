@@ -1,5 +1,6 @@
 module cydo.workflow.history.question_events;
 
+import std.algorithm : any, filter;
 import std.array : appender;
 import std.json : JSONException, JSONType, JSONValue, parseJSON;
 import std.typecons : Nullable, nullable;
@@ -22,12 +23,13 @@ private struct Outcome
 
 private struct Result
 {
-	Nullable!Outcome own, incoming;
+	Nullable!Outcome own;
+	Outcome[] incoming;
 	Outcome direct;
 
 	bool hasOutcome() const
 	{
-		return !own.isNull || !incoming.isNull || direct.status == "delivered";
+		return !own.isNull || incoming.length != 0 || direct.status == "delivered";
 	}
 }
 
@@ -71,12 +73,23 @@ private Nullable!Outcome readOutcome(JSONValue value)
 
 private Result readResult(JSONValue value)
 {
-	auto incoming = field(value, "incoming_event");
-	auto event = readOutcome(incoming);
-	if (event.isNull && field(incoming, "tasks").type == JSONType.array)
-		event = nullable(Outcome.init);
-	return Result(readOutcome(field(value, "result")), event,
+	auto result = Result(readOutcome(field(value, "result")), null,
 		readOutcome(value).get(Outcome.init));
+	void addEvent(JSONValue incoming)
+	{
+		auto event = readOutcome(incoming);
+		if (!event.isNull)
+			result.incoming ~= event.get;
+		else if (field(incoming, "tasks").type == JSONType.array)
+			result.incoming ~= Outcome.init;
+	}
+	auto events = field(value, "events");
+	if (events.type == JSONType.array)
+		foreach (event; events.array)
+			addEvent(event);
+	else
+		addEvent(field(value, "incoming_event"));
+	return result;
 }
 
 private Result resultPayload(ToolResult payload)
@@ -105,7 +118,7 @@ private Result resultPayload(ToolResult payload)
 Nullable!int locateQuestionEvent(ref HistoryStore history, QuestionEventRef target,
 	scope string delegate(ref const UserEventInput) replayUserMeta)
 {
-	Nullable!int found;
+	Nullable!int found, inferred;
 	void match(int seq)
 	{
 		if (found.isNull || seq < found.get)
@@ -206,25 +219,37 @@ Nullable!int locateQuestionEvent(ref HistoryStore history, QuestionEventRef targ
 		final switch (target.event)
 		{
 		case QuestionEvent.question_sent:
-			if ((call.name == CarrierTool.ask || call.name == CarrierTool.request) &&
-				(call.enrichedQid == target.qid || (!outcome.isNull && outcome.get.qid == target.qid) ||
-					(outcome.isNull && !incoming.isNull && incoming.get.qid == target.qid &&
-						(incoming.get.status == "answered" || incoming.get.status == "failed"))))
-				match(origin);
+		{
+			if (call.name != CarrierTool.ask && call.name != CarrierTool.request)
+				break;
+			auto ownQid = call.enrichedQid ? call.enrichedQid : outcome.get(Outcome.init).qid;
+			if (ownQid)
+			{
+				if (ownQid == target.qid) match(origin);
+				break;
+			}
+			auto replies = incoming.filter!(event => event.status == "answered" || event.status == "failed");
+			if (!replies.empty && replies.front.qid == target.qid)
+			{
+				replies.popFront();
+				if (replies.empty && (inferred.isNull || origin < inferred.get))
+					inferred = nullable(origin);
+			}
 			break;
+		}
 		case QuestionEvent.answer_sent:
 			if (call.answerQid == target.qid &&
-				(!call.settled || !outcome.isNull || !incoming.isNull ||
+				(!call.settled || !outcome.isNull || incoming.length != 0 ||
 					(call.payload.direct.status == "delivered" && call.payload.direct.qid == target.qid)))
 				match(origin);
 			break;
 		case QuestionEvent.question_received:
 		case QuestionEvent.answer_received:
-			if (!incoming.isNull && incoming.get.qid == target.qid &&
-				incoming.get.status == (target.event == QuestionEvent.question_received ? "question" : "answered"))
+			if (incoming.any!(event => event.qid == target.qid &&
+				event.status == (target.event == QuestionEvent.question_received ? "question" : "answered")))
 				match(origin);
 			break;
 		}
 	}
-	return found;
+	return found.isNull ? inferred : found;
 }

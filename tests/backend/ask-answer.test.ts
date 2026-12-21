@@ -8,7 +8,7 @@ import {
 } from "../../web/src/toolResultFields";
 import { isTaskWaiting } from "../../web/src/taskStatus";
 import type { TaskState } from "../../web/src/types";
-import { harnessTest, waitForTurnAfterSystemMessage } from "../lib/harness";
+import { harnessTest } from "../lib/harness";
 import { killTask } from "../lib/session-lifecycle";
 import { currentMessageList, toolResult } from "../lib/rendered-fixtures";
 
@@ -398,7 +398,7 @@ harnessTest(
 );
 
 harnessTest(
-  "Ask/Answer: two children asking simultaneously are queued",
+  "Ask/Answer: simultaneous questions from two children both arrive",
   {},
   async ({ client, agentType }) => {
     const parent = await client.createTask(
@@ -423,11 +423,8 @@ harnessTest(
     );
     assert.ok(
       toolResults(client, parent, "cydo:Task").some((result) =>
-        /"incoming_event"\s*:\s*\{\s*"status"\s*:\s*"question"/.test(
-          [
-            extractResultText(result.content),
-            JSON.stringify(result.toolResult),
-          ].join("\n"),
+        /"events"\s*:\s*\[/.test(
+          [extractResultText(result.content), JSON.stringify(result.toolResult)].join("\n"),
         ),
       ),
     );
@@ -441,13 +438,13 @@ harnessTest(
         ),
       );
     const [firstLaunched, lastLaunched] = [...children].sort((a, b) => a - b);
-    assert.deepEqual(carrierItems, [
+    assert.deepEqual(carrierItems?.slice(0, 2), [
       {
         tasks: [firstLaunched, lastLaunched],
         status: "in_progress",
         note:
           `Sub-tasks ${firstLaunched} and ${lastLaunched} have started. Their results arrive together once all of them have finished, and ` +
-          "will be returned by a later blocking Ask or Answer call, " +
+          "will be returned by a later waiting CyDo call, " +
           "or delivered to you as a system message when you end your turn. " +
           "Ending your turn does not end your task while they are pending.",
       },
@@ -456,14 +453,17 @@ harnessTest(
     const { qid: firstQid, tid: firstChild } = first;
     assert.ok(typeof firstQid === "number" && typeof firstChild === "number");
     const secondChild = children.find((child) => child !== firstChild)!;
-    const secondQid = await client.waitFor(
-      "queued question delivered to parent",
-      () => questionQid(client.tasks.get(parent), secondChild, "what approach?"),
-    );
+    const secondQid = await client.waitFor("second question delivered to parent", () => {
+      const row = toolResults(client, parent, "cydo:Task")
+        .flatMap((result) => (getCydoTaskResultItems(result) ?? []) as ResultItem[])
+        .find((item) => item.status === "question" && item.tid === secondChild &&
+          item.message === "what approach?");
+      return row
+        ? row.qid
+        : questionQid(client.tasks.get(parent), secondChild, "what approach?");
+    });
     assert.ok(secondQid > firstQid);
-
-    // Only the queued question is a system message, and secondQid ties it to the second child.
-    await waitForTurnAfterSystemMessage(client, parent, "Question from task");
+    await client.waitForTurnIdle(parent);
 
     client.sendMessage(parent, `call answer ${firstQid} answer one`);
     await waitForResultItem(

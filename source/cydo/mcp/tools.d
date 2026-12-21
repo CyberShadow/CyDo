@@ -8,17 +8,16 @@ import cydo.mcp : McpName, McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : TaskResult;
 
 private enum string mailboxDescription =
-	"Any blocked Task, Ask, or Answer call returns the next event in arrival order. "
-	~ "A Task call returns only its own batch's result. "
-	~ "Other batches arrive through a blocked Ask or Answer call or as a system message. "
-	~ "`interruption` explains an early return, such as when a task you wait on needs your reply. "
-	~ "In the incoming event, check `status` (`question` or `answered`) "
-	~ "and `qid` for questions and replies, or the child `tid`s in the `tasks` list for batch results. "
-	~ "A blocking call returns `incoming_event`, the event that woke it. "
-	~ "A separate `result` shows what the call did, its `status` (`in_progress` or `complete`), and a delivery `note`. "
-	~ "Question failures returned by a call are tool errors. "
-	~ "When you go idle, queued events arrive as system messages. "
-	~ "Ending your turn with your sub-tasks or questions outstanding does not end your task; it waits for them.";
+	"Your inbox holds sub-task results, replies and questions. All waiting Task, Ask, Answer and Request calls "
+	~ "return together with inbox entries in `events`. Batches match their Task, and replies match their Ask or Request by qid. "
+	~ "Events go to that call if it is still waiting, or to the oldest waiting call. `result` has status `in_progress` when a call's "
+	~ "own work continues. `interruption` explains Background or when a parallel call got the events. Handle every event, keep batch tids and qids, and never resend pending work. "
+	~ "Question failures are tool errors. When idle you get one system message. Ending your turn with work "
+	~ "outstanding leaves the task waiting for it.";
+
+private enum string owedQuestionDescription =
+	"If you owe the target an answer to a question it sent you, this call is refused. "
+	~ "Answer that question first and put any clarification you need in the Answer.";
 
 // These public MCP tools can return a carrier from WorkflowToolsBackend.awaitEvent.
 package(cydo) enum CarrierTool : string
@@ -38,38 +37,34 @@ package(cydo) bool isCarrierTool(string name)
 }
 
 enum string taskToolDescription =
-	"Create sub-tasks that run autonomously and return their output.\n\n"
-	~ "Use this when work can stand alone in its own session. Detailed task-type guidance "
-	~ "lives in the session instructions.\n\n"
-	~ "Each created child appears in the CyDo task tree; the returned `tid` opens that "
-	~ "child session.\n\n"
-	~ "Accepted multi-task batches launch every child before waiting, so the children run "
-	~ "concurrently. Once every child settles, the batch result contains one item per requested "
-	~ "task in request order, regardless of completion order. Each item includes the child's "
-	~ "output file path and `tid` when available. Use Ask with the child's `tid` to follow up.\n\n"
+	"Start autonomous sub-tasks and get their output. Session instructions describe task types. Each child "
+	~ "appears in the task tree and its `tid` opens it. Use Ask with that `tid` to follow up.\n\n"
+	~ "All children in a batch start before the call waits. After all finish, the batch gives one result per "
+	~ "child in request order, with its `tid` and output path when available. Task is refused if your running "
+	~ "background work would overlap another writer in the same worktree.\n\n"
 	~ mailboxDescription ~ "\n\n"
-	~ "After a restart, CyDo resumes in-flight children and keeps unfinished batches grouped. "
-	~ "Unanswered questions and recovered results are queued again and delivered like any other event.";
+	~ "After restart, in-flight children resume, unfinished batches stay grouped, and unanswered questions "
+	~ "and recovered results return to the inbox.";
 
 enum string askToolDescription =
-	"Ask a question to another task in your workspace. Omit `tid` to ask your parent, or pass "
-	~ "a task's `tid` to ask that task. If that task is your child and you have received a question "
-	~ "from it that you have not answered, use Answer with that `qid` instead. "
-	~ "Ask waits for the next event.\n\n"
-	~ "Use Ask when you need information to continue. Your final message and output "
-	~ "are delivered to your parent automatically when your task ends.\n\n"
-	~ mailboxDescription ~ " The answer to your question may arrive through a later call.";
+	"Ask another task in your workspace. Omit `tid` to ask your parent. "
+	~ "Use Ask when you need information to continue. Your final message and output are delivered to your parent "
+	~ "automatically when your task ends. " ~ owedQuestionDescription ~ "\n\n"
+	~ mailboxDescription ~ "\n\n"
+	~ "Example: you wait in Task for tasks 12 and 13 and in a parallel Ask (qid=40) to task 9. "
+	~ "Task 13 asks you two questions and task 9 replies. Both calls return together. Task has "
+	~ "`result: {tasks: [12, 13], status: \"in_progress\"}` and questions 41 and 42 in `events`. Ask has the reply to "
+	~ "qid=40. Do not create tasks 12 and 13 again. Answer 41 returns `delivered` because you still owe 42. "
+	~ "Answer 42 waits for tasks 12 and 13 and returns with the next event.";
 
 enum string answerToolDescription =
 	"Answer a question from a related task using the `qid` you received. "
-	~ "A cancelled question returns an error. If answering requires work, finish it "
-	~ "before calling Answer.\n\n"
-	~ "After a successful Answer, the call returns `status: \"delivered\"` immediately unless "
-	~ "you are still waiting for a Task batch result "
-	~ "or for a reply or failure to your own question. In that case, it waits for the next event. "
-	~ "It returns `delivered` instead when another of your calls is already waiting, or when a task "
-	~ "you are waiting on (such as one of your sub-tasks) needs your answer to another question "
-	~ "you received.\n\n"
+	~ "A cancelled question returns an error. If answering requires work, finish it before calling Answer.\n\n"
+	~ "If you still wait for a Task batch or a reply to your own question and owe no other question you have "
+	~ "received, Answer waits like Ask. Otherwise it returns `status: \"delivered\"` at once. "
+	~ "A waiting Answer reports `result` with status `complete` alongside its events. "
+	~ "While background work you started is running and other tasks share your worktree, Answer is refused "
+	~ "like Task and Ask.\n\n"
 	~ mailboxDescription;
 
 /// Static Handoff description shared by MCP-backed agents and Copilot's SDK tools.
@@ -110,7 +105,8 @@ enum string unsandboxedCommandToolDescription =
 	~ "returns an error. A command that exceeds the timeout returns its output so far.";
 
 enum string requestToolDescription =
-	"Send a request to a singleton. Results follow the same delivery rules as Ask.\n\nAvailable singletons:\n\n";
+	"Send a request to a singleton. Results follow the same inbox delivery rules as Ask. "
+	~ owedQuestionDescription ~ "\n\nAvailable singletons:\n\n";
 
 enum string createWorktreeToolDescription =
 	"Create or reuse this task's Git worktree on branch `cydo/<tid>` and return its path. "
@@ -314,7 +310,7 @@ interface ToolsBackend
 	ValidatedTask handleCreateTask(string callerTid, ToolCallEnricher call, int specIndex,
 		string description, string taskType, string prompt);
 	bool wouldBeWriter(string callerTid, string taskType);
-	McpResult backgroundTaskRefusal(string callerTid, bool wouldCreateSharer);
+	McpResult backgroundTaskRefusal(string callerTid, ToolCallEnricher call, bool wouldCreateSharer);
 	McpResult handleSwitchMode(string callerTid, string continuation);
 	Promise!McpResult handleCreateWorktree(string callerTid);
 	McpResult handleHandoff(string callerTid, string continuation, string prompt);
@@ -467,7 +463,7 @@ class CydoToolsImpl : CydoTools
 					true);
 			import std.algorithm : any;
 			bool wouldCreateSharer = validated.any!(spec => spec.wouldCreateSharer());
-			auto backgroundRefusal = app.backgroundTaskRefusal(callerTid, wouldCreateSharer);
+			auto backgroundRefusal = app.backgroundTaskRefusal(callerTid, call, wouldCreateSharer);
 			if (backgroundRefusal.isError)
 				return backgroundRefusal;
 			TaskLaunch[] launches;
@@ -562,7 +558,7 @@ unittest
 			)), true));
 		}
 
-		McpResult backgroundTaskRefusal(string callerTid, bool wouldCreateSharer) { return McpResult.init; }
+		McpResult backgroundTaskRefusal(string callerTid, ToolCallEnricher call, bool wouldCreateSharer) { return McpResult.init; }
 
 		bool wouldBeWriter(string callerTid, string taskType)
 		{

@@ -3257,7 +3257,6 @@ describe("spawned child enrichment", () => {
       waiting: {
         batches: [{ batch_id: 3, running: [3, 4], finished: 0 }],
         questions: [],
-        queued_events: 0,
       },
     };
     const update = {

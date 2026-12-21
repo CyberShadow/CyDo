@@ -447,7 +447,7 @@ test(
           if (data.tid === 1 && data.event?.type === "item/result") {
             if (data.event.is_error) {
               const match = JSON.stringify(data.event.content)?.match(
-                /Sub-task has a pending question \(qid=(\d+)\)\. Use Answer/,
+                /Ask refused: you have not answered question qid=(\d+) from task \d+\. Answer that question first/,
               );
               if (match) {
                 refusedQuestionId = match[1];

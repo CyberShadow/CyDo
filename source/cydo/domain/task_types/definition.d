@@ -3692,7 +3692,12 @@ private enum string createSubTasksPolicy =
 	~ "Do not redo or reassign work already covered by a live child; give intentionally "
 	~ "overlapping children distinct purposes. Use child results without repeating their "
 	~ "work by default; review or independently verify them when the workflow, uncertainty, "
-	~ "or risk warrants it.\n\n";
+	~ "or risk warrants it.\n\n"
+	~ "Example: you wait in Task for tasks 12 and 13 and in a parallel Ask (qid=40) to task 9. "
+	~ "Task 13 asks you two questions and task 9 replies. Both calls return together. Task has "
+	~ "`result: {tasks: [12, 13], status: \"in_progress\"}` and questions 41 and 42 in `events`. Ask has the reply to "
+	~ "qid=40. Do not create tasks 12 and 13 again. Answer 41 returns `delivered` because you still owe 42. "
+	~ "Answer 42 waits for tasks 12 and 13 and returns with the next event." ~ "\n\n";
 
 private string audienceNote(ref const SingletonDef singleton, const TaskTypeDef* def)
 {
@@ -3928,7 +3933,12 @@ unittest
 		~ "Do not redo or reassign work already covered by a live child; give intentionally "
 		~ "overlapping children distinct purposes. Use child results without repeating their "
 		~ "work by default; review or independently verify them when the workflow, uncertainty, "
-		~ "or risk warrants it.\n\n";
+		~ "or risk warrants it.\n\n"
+		~ "Example: you wait in Task for tasks 12 and 13 and in a parallel Ask (qid=40) to task 9. "
+		~ "Task 13 asks you two questions and task 9 replies. Both calls return together. Task has "
+		~ "`result: {tasks: [12, 13], status: \"in_progress\"}` and questions 41 and 42 in `events`. Ask has the reply to "
+		~ "qid=40. Do not create tasks 12 and 13 again. Answer 41 returns `delivered` because you still owe 42. "
+		~ "Answer 42 waits for tasks 12 and 13 and returns with the next event." ~ "\n\n";
 
 	TaskTypeDef parent;
 	parent.name = "parent";

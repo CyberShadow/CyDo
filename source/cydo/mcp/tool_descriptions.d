@@ -410,8 +410,7 @@ unittest
 	assert(toolsList.tools[$ - 2].name == "Ask");
 	assert(toolsList.tools[$ - 1].name == "Answer");
 
-	enum waitingSentence = "Ending your turn with your sub-tasks or questions outstanding "
-		~ "does not end your task; it waits for them.";
+	enum waitingSentence = "Ending your turn with work outstanding leaves the task waiting for it.";
 	assert(toolsList.tools[$ - 2].description.canFind(waitingSentence));
 	assert(toolsList.tools[$ - 1].description.canFind(waitingSentence));
 
@@ -445,19 +444,15 @@ unittest
 	assert(handoffTool.description == handoffToolDescription ~ handoffSuffix,
 		handoffTool.description);
 
+	assert(taskTool.description.canFind("appears in the task tree and its `tid` opens it."), taskTool.description);
 	assert(taskTool.description.canFind(
-		"Each created child appears in the CyDo task tree; the returned `tid` opens that "
-		~ "child session."), taskTool.description);
-	assert(taskTool.description.canFind(
-		"After a restart, CyDo resumes in-flight children and keeps unfinished batches grouped. "
-		~ "Unanswered questions and recovered results are queued again and delivered like any other event."),
+		"After restart, in-flight children resume, unfinished batches stay grouped, and unanswered questions "
+		~ "and recovered results return to the inbox."), taskTool.description);
+	assert(taskTool.description.canFind("All children in a batch start before the call waits."),
 		taskTool.description);
 	assert(taskTool.description.canFind(
-		"Accepted multi-task batches launch every child before waiting, so the children run "
-		~ "concurrently."), taskTool.description);
-	assert(taskTool.description.canFind(
-		"Once every child settles, the batch result contains one item per requested "
-		~ "task in request order, regardless of completion order."), taskTool.description);
+		"one result per child in request order, with its `tid` and output path when available."),
+		taskTool.description);
 	assert(!taskTool.description.canFind(
 		"Every child starts a fresh session and does not inherit this conversation"),
 		taskTool.description);
@@ -469,29 +464,19 @@ unittest
 	foreach (description; [taskTool.description, askDescription, answerDescription])
 	{
 		assert(description.canFind(
-			"Any blocked Task, Ask, or Answer call returns the next event in arrival order."),
+			"All waiting Task, Ask, Answer and Request calls return together with inbox entries in `events`"),
 			description);
 		assert(description.canFind(
-			"A Task call returns only its own batch's result. Other batches arrive through a blocked Ask or Answer "
-			~ "call or as a system message."), description);
-		assert(description.canFind(
-			"`interruption` explains an early return, such as when a task you wait on needs your reply."), description);
-		assert(description.canFind(
-			"A separate `result` shows what the call did, its `status` (`in_progress` or `complete`), and a delivery `note`."), description);
-		assert(description.canFind(
-			"the child `tid`s in the `tasks` list for batch results."), description);
-		assert(!description.canFind("returns early with a `qid`"), description);
-		assert(!description.canFind("pauses your task until the target responds"), description);
+			"Batches match their Task, and replies match their Ask or Request by qid. "
+			~ "Events go to that call if it is still waiting, or to the oldest waiting call."), description);
+		assert(description.canFind("`result` has status `in_progress`"), description);
 	}
-	assert(askDescription.canFind(
-		"The answer to your question may arrive through a later call."), askDescription);
+	assert(askDescription.canFind("Answer that question first and put any clarification you need in the Answer."),
+		askDescription);
+	assert(askDescription.canFind("Answer 41 returns `delivered` because you still owe 42."), askDescription);
 	assert(answerDescription.canFind(
-		"After a successful Answer, the call returns `status: \"delivered\"` immediately unless "
-		~ "you are still waiting for a Task batch result "
-		~ "or for a reply or failure to your own question. In that case, it waits for the next event. "
-		~ "It returns `delivered` instead when another of your calls is already waiting, or when a task "
-		~ "you are waiting on (such as one of your sub-tasks) needs your answer to another question "
-		~ "you received."),
+		"If you still wait for a Task batch or a reply to your own question and owe no other question you have "
+		~ "received, Answer waits like Ask. Otherwise it returns `status: \"delivered\"` at once."),
 		answerDescription);
 
 	assert(handoffTool.description.canFind(

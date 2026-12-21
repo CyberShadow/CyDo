@@ -473,6 +473,7 @@ unittest
 		}
 		auto aside = scenario[1] ? parent.claimTurn(TurnPurpose.aside) : null;
 
+		bool writable;
 		int earlierChild;
 		if (origin == TaskStatus.alive && aside is null)
 		{
@@ -483,6 +484,9 @@ unittest
 		}
 		int child;
 		app.workflowTools = makeAppDispatchTestBackend(app, WorkflowToolsHost(
+			sessionForTask: (int id) => id == tid ? fixture.session : null,
+			canWrite: (int id, AgentSession target) => id == tid && target is fixture.session
+				&& !target.inputClosed && writable,
 			getTask: (int id) => id in app.tasks,
 			reserveTask: (string workspace, string project, string agent) {
 				assert(parent.turns.busy, "The caller must be busy before the handler creates a child");
@@ -556,14 +560,16 @@ unittest
 		assert(parent.turns.turnPurpose == (aside is null ? TurnPurpose.mainWork : TurnPurpose.aside));
 
 		assert(results.length == 0);
-		assert(app.workflowTools.describeWait(tid).queued_events == (earlierChild ? 1 : 0));
+		assert(app.workflowTools.mailbox(tid).events.length == (earlierChild ? 1 : 0));
+		writable = true;
 		app.tasks[child].status = TaskStatus.completed;
 		app.tasks[child].resultText = "Child result";
 		assert(app.workflowTools.recordChildTerminal(child));
 		drainNextTicks();
 		assert(results.length == 1 && !results[0].isError);
 		assert(results[0].text.canFind("Child result"));
-		assert(app.workflowTools.describeWait(tid).queued_events == (earlierChild ? 1 : 0));
+		assert(results[0].text.canFind("Earlier child result") == (earlierChild != 0));
+		assert(app.workflowTools.mailbox(tid).empty);
 		app.workflowTools.onToolCallDelivered(tid.to!string, results[0]);
 	}
 }
@@ -1713,8 +1719,13 @@ unittest
 		taskAgent: &app.taskAgent,
 		taskTypeCatalog: app.taskTypeCatalog,
 	));
-	auto agent = new ClaudeCodeAgent;
+	import cydo.workflow.sessions.task_runner : YieldGateTestSession;
+
+	auto askerSession = new YieldGateTestSession;
+	app.tasks[asker].observeTurn();
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		sessionForTask: (int tid) => tid == asker ? askerSession : null,
+		canWrite: (int tid, AgentSession target) => tid == asker && target is askerSession && !target.inputClosed,
 		validateContinuationLaunch: &app.taskSettings.validateContinuationLaunch,
 		validateStoredTemplateOverrides: &app.taskSettings.validateStoredTemplateOverrides,
 		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),

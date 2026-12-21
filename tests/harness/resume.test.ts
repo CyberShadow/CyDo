@@ -551,7 +551,7 @@ harnessTest(
         if (event.type !== "item/result" || !event.is_error) continue;
         const text = extractResultText(event.content as ToolResultContent);
         const match = text?.match(
-          /Sub-task has a pending question \(qid=(\d+)\)\. Use Answer/,
+          /Ask refused: you have not answered question qid=(\d+) from task \d+\. Answer that question first/,
         );
         if (match) return match[1];
       }
