@@ -34,13 +34,14 @@ function ActionParts({ parts }: { parts: NoticePart[] }) {
 
 interface Props {
   notices: Record<string, Notice>;
+  role?: "alert";
 }
 
-export function NoticeBar({ notices }: Props) {
+export function NoticeBar({ notices, role }: Props) {
   const entries = Object.entries(notices);
   if (entries.length === 0) return null;
   return (
-    <div class="notice-bar">
+    <div class="notice-bar" role={role}>
       {entries.map(([id, n]) => (
         <div key={id} class={`notice-item notice-${n.level}`}>
           <strong>{n.description}</strong>

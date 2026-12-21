@@ -279,7 +279,7 @@ describe("DraftSessionView draft availability", () => {
     },
   );
 
-  it("shows a startup error beside the returned prompt", () => {
+  it("shows one startup failure notice beside the returned prompt", () => {
     const returned: DraftViewSnapshot = {
       kind: "resolved",
       editorId: "task:5",
@@ -320,9 +320,17 @@ describe("DraftSessionView draft availability", () => {
       taskError: "The agent could not start",
     });
     expect(controls().textarea.value).toBe("First prompt returned");
-    expect(container.querySelector("[role='alert']")?.textContent).toBe(
-      "The agent could not start",
+    const alerts = container.querySelectorAll('[role="alert"]');
+    expect(alerts).toHaveLength(1);
+    const notice = alerts[0]!;
+    expect(notice.matches(".notice-bar")).toBe(true);
+    expect(notice.querySelector("strong")?.textContent).toBe(
+      "Agent startup failed",
     );
+    expect(notice.textContent).toBe(
+      "Agent startup failed The agent could not start",
+    );
+    expect(container.querySelector(".task-settings-error")).toBeNull();
   });
 
   it("discards a pending image read from the retired editor after clear", async () => {
@@ -1204,10 +1212,11 @@ describe("DraftSessionView draft availability", () => {
       const composer = controls().textarea.closest(".welcome-prompt")!;
       expect(
         Array.from(
-          composer.querySelectorAll('[role="alert"]'),
+          composer.querySelectorAll('.task-settings-error[role="alert"]'),
           (alert) => alert.textContent,
         ),
-      ).toContain(error.message);
+      ).toEqual([error.message]);
+      expect(composer.querySelector(".notice-bar")).toBeNull();
     },
   );
 

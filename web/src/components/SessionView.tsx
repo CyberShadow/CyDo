@@ -2429,9 +2429,16 @@ export function DraftSessionView({
           </div>
           {notices && <NoticeBar notices={notices} />}
           {taskError && (
-            <p class="task-settings-error" role="alert">
-              {taskError}
-            </p>
+            <NoticeBar
+              role="alert"
+              notices={{
+                startup: {
+                  level: "alert",
+                  description: "Agent startup failed",
+                  impact: taskError,
+                },
+              }}
+            />
           )}
           <SessionConfig
             entryPoints={entryPoints}
