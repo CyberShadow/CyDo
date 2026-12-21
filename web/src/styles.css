@@ -5732,9 +5732,11 @@ a.task-link:hover,
 .task-link-chevron {
   flex: none;
   margin-left: 6px;
-  font-size: 16px;
-  line-height: 1;
   color: var(--text-dim);
+}
+
+.task-link-chevron > svg {
+  display: block;
 }
 
 .task-link-chip {

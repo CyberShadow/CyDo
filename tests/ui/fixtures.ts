@@ -38,7 +38,8 @@ export async function expectNativeIcons(scope: Locator) {
     .locator(
       ":is(svg.action-icon, .action-icon > svg, .cydo-tool-logo > svg, " +
         ".tool-icon > svg, .sidebar-search-btn > svg, .btn-attach > svg, " +
-        ".disclosure-icon > svg, .task-type-icon, .relation-icon):visible",
+        ".disclosure-icon > svg, .task-link-chevron > svg, .task-type-icon, " +
+        ".relation-icon):visible",
     )
     .evaluateAll((elements) => {
       function resolvedTranslate(element: Element, translate: string) {

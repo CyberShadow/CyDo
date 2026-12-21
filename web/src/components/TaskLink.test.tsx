@@ -158,7 +158,9 @@ describe("TaskLink", () => {
     expect(anchor.querySelector(".task-link-status")?.textContent).toBe(
       "Running",
     );
-    expect(anchor.querySelector(".task-link-chevron")?.textContent).toBe("›");
+    const chevron = anchor.querySelector(".task-link-chevron");
+    expect(chevron?.textContent).toBe("");
+    expect(chevron?.querySelector("svg")).toBeTruthy();
   });
 
   it.each([undefined, "flaky_investigator"])(

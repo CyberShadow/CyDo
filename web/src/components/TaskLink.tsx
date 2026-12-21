@@ -1,6 +1,8 @@
 import type { TaskState } from "../types";
 import { createContext, type ComponentChildren } from "preact";
 import { useContext } from "preact/hooks";
+import chevronRightIcon from "../icons/chevron-right.svg?raw";
+import { iconHtml } from "../icons/iconHtml";
 import type { TaskHref, TaskRouteFields } from "../routing";
 import type { QuestionEventRef } from "../generated/protocol";
 import type { TaskManager, TypeInfo } from "../useSessionManager";
@@ -128,9 +130,11 @@ export function TaskIdentity({
         </span>
       )}
       {chevron && (
-        <span class="task-link-chevron" aria-hidden="true">
-          ›
-        </span>
+        <span
+          class="task-link-chevron"
+          aria-hidden="true"
+          dangerouslySetInnerHTML={iconHtml(chevronRightIcon)}
+        />
       )}
     </>
   );
