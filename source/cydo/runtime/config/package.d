@@ -602,6 +602,7 @@ CydoConfig loadConfig(string configDir, scope void delegate(string) onCustomCssP
 	import std.algorithm : canFind;
 	import std.traits : EnumMembers;
 	import std.format : format;
+	import std.path : isValidFilename;
 	import std.logger : infof;
 	import std.utf : UTFException, validate;
 
@@ -616,13 +617,23 @@ CydoConfig loadConfig(string configDir, scope void delegate(string) onCustomCssP
 			auto workspaces = "workspaces" in root;
 			if (workspaces !is null && workspaces.nodeID == NodeID.mapping)
 				foreach (pair; workspaces.mapping())
-					if (pair.key.tag == "tag:yaml.org,2002:str" && [EnumMembers!WorkspaceRouteSegment].canFind(pair.key.as!string))
+				{
+					if (pair.key.tag != "tag:yaml.org,2002:str")
+						continue;
+					auto name = pair.key.as!string;
+					string error;
+					if ([EnumMembers!WorkspaceRouteSegment].canFind(name))
+						error = "workspace name is reserved for routing";
+					else if (!isValidFilename(name))
+						error = "workspace name must be a valid directory name";
+					if (error.length)
 					{
 						auto mark = pair.key.startMark;
 						throw new ConfigFileException(ConfigErrorKind.invalid, path,
-							format("%s(%s:%s): workspaces.%s: workspace name is reserved for routing",
-								path, mark.line + 1, mark.column + 1, pair.key.as!string));
+							format("%s(%s:%s): workspaces.%s: %s",
+								path, mark.line + 1, mark.column + 1, name, error));
 					}
+				}
 		}
 		config = parseConfigNode!CydoConfig(root, path);
 	}
@@ -933,6 +944,31 @@ version (unittest)
 				assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
 				assert(error.msg.canFind("workspaces." ~ name ~ ": workspace name is reserved for routing"),
 					error.msg);
+			}
+		});
+	}
+
+	unittest // Explicit workspace names must be valid directory names.
+	{
+		import std.exception : collectException;
+
+		withConfigFileFixture((string configDir, string path)
+		{
+			import std.format : format;
+
+			enum yaml = "workspaces:\n  '%s': {root: '%s'}\n";
+			write(path, format(yaml, "a/b", configDir));
+			auto error = collectException!ConfigFileException(loadConfig(configDir));
+			assert(error !is null, "expected invalid workspace name rejection for a/b");
+			assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
+			assert(error.msg.canFind(path ~ "(2:3): workspaces.a/b: workspace name must be a valid directory name"),
+				error.msg);
+
+			foreach (name; ["local", "my-ws", "ws.1"])
+			{
+				write(path, format(yaml, name, configDir));
+				auto config = loadConfig(configDir);
+				assert(config.workspaces.length == 1 && config.workspaces[0].name == name, name);
 			}
 		});
 	}
