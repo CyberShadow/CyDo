@@ -311,7 +311,12 @@ static:
 		app.start(databaseDurability(), noResumeTasks.value, shutdown);
 
 		onShutdownRequested(shutdown);
+		version (Windows) scope (exit)
+		{
+			import cydo.foundation.platform.signals : removeShutdownConsoleHandler;
 
+			removeShutdownConsoleHandler();
+		}
 		socketManager.loop();
 	}
 

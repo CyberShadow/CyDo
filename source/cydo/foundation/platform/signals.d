@@ -466,6 +466,89 @@ version (linux)
 }
 else version (Windows)
 {
-	void initializeProcessSignals();
-	void onShutdownRequested(ShutdownController shutdown);
+	import ae.net.sync : ThreadAnchor, thisThread;
+	import ae.sys.windows.exception : wenforce;
+	import core.atomic : atomicLoad, atomicOp, atomicStore;
+	import core.sys.windows.windows : BOOL, DWORD, CTRL_BREAK_EVENT, CTRL_C_EVENT,
+		FALSE, TRUE, SetConsoleCtrlHandler, Sleep;
+	import std.exception : assumeWontThrow;
+
+	void initializeProcessSignals() {}
+
+	private __gshared ThreadAnchor.Wake shutdownWake;
+	private shared bool acceptingConsoleEvents;
+	private shared uint consoleDeliveries, handlersInFlight;
+
+	version (CydoShutdownSmoke)
+	{
+		shared uint shutdownSmokeEntries;
+		__gshared void function() nothrow @nogc shutdownSmokeAfterWake;
+		void delegate() shutdownSmokeWaiting;
+
+		uint shutdownSmokeInFlight()
+		{
+			return atomicLoad(handlersInFlight);
+		}
+	}
+
+	private extern(Windows) BOOL shutdownConsoleHandler(DWORD kind) nothrow @nogc
+	{
+		if (kind != CTRL_C_EVENT && kind != CTRL_BREAK_EVENT)
+			return FALSE;
+
+		version (CydoShutdownSmoke) atomicOp!"+="(shutdownSmokeEntries, 1);
+		atomicOp!"+="(handlersInFlight, 1);
+		scope (exit) atomicOp!"-="(handlersInFlight, 1);
+		if (!atomicLoad(acceptingConsoleEvents))
+			return FALSE;
+		if (atomicOp!"+="(consoleDeliveries, 1) > 2)
+			return FALSE;
+		shutdownWake.fire();
+		version (CydoShutdownSmoke)
+			if (shutdownSmokeAfterWake)
+				shutdownSmokeAfterWake();
+		return TRUE;
+	}
+
+	void onShutdownRequested(ShutdownController shutdown)
+	{
+		assert(shutdownWake is null, "Console shutdown is registered once per process");
+		uint dispatched;
+		shutdownWake = thisThread.addWake(() nothrow {
+			const deliveries = atomicLoad(consoleDeliveries);
+			// Wake can coalesce native notifications. Dispatch both deliveries in order.
+			if (dispatched == 0 && deliveries >= 1)
+			{
+				++dispatched;
+				assumeWontThrow(shutdown.requestGraceful());
+			}
+			if (dispatched == 1 && deliveries >= 2)
+			{
+				++dispatched;
+				assumeWontThrow(shutdown.requestForce());
+			}
+		});
+		atomicStore(acceptingConsoleEvents, true);
+		SetConsoleCtrlHandler(&shutdownConsoleHandler, TRUE).wenforce("Install console shutdown handler");
+	}
+
+	void removeShutdownConsoleHandler()
+	{
+		// A callback scheduled before unregistration can enter after the drain.
+		// Closing admission first prevents it from touching the wake.
+		atomicStore(acceptingConsoleEvents, false);
+		// In the smoke fallback case, model unregistration returning while a
+		// handler is still running. Windows can itself wait for the handler.
+		version (CydoShutdownSmoke) const unregister = shutdownSmokeWaiting is null;
+		else enum unregister = true;
+		if (unregister)
+			SetConsoleCtrlHandler(&shutdownConsoleHandler, FALSE).wenforce("Remove console shutdown handler");
+		while (atomicLoad(handlersInFlight) != 0)
+		{
+			version (CydoShutdownSmoke)
+				if (shutdownSmokeWaiting)
+					shutdownSmokeWaiting();
+			Sleep(1);
+		}
+	}
 }
