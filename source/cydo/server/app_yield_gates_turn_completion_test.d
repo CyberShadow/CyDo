@@ -646,8 +646,7 @@ unittest
 				fixture.session.gates[0].reject(error);
 				drainNextTicks();
 				assert(td.status == TaskStatus.active);
-				assert(td.compactionReminder.sendable == (sender == Sender.compaction)
-					&& td.compactionReminder.outstanding is null);
+				assert(!td.compactionReminder.owed && td.compactionReminder.outstanding is null);
 				final switch (sender)
 				{
 				case Sender.approveRetry:

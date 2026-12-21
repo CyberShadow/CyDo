@@ -157,21 +157,6 @@ interface AbortedToolCallCorrection
 	Promise!void correctAbortedToolCall(string correction);
 }
 
-/// A session that can add input to its running turn without ever starting one.
-interface ActiveTurnInput
-{
-	/// Rejects with NoActiveTurn if the current turn cannot receive the steer.
-	Promise!AgentSubmissionReceipt steerActiveTurn(const(ContentBlock)[] content, string correlationId);
-}
-
-final class NoActiveTurn : Exception
-{
-	this(string reason)
-	{
-		super(reason);
-	}
-}
-
 enum EndMode
 {
 	finishTurn,
@@ -422,10 +407,11 @@ interface AgentSession
 	///
 	/// Fulfills at the driver's earliest definitive submission boundary:
 	/// Claude fulfills after input serialization and enqueue to a live local
-	/// stdin connection. Codex fulfills a start at turn/started or at the
-	/// matching successful turn/start response, whichever is handled first.
-	/// Codex steers and Copilot sends fulfill at their matching successful RPC
-	/// response.
+	/// stdin connection. Codex accepts ordinary input through turn/start and
+	/// chooses whether it steers the active turn or opens a new one. The driver
+	/// fulfills after the native reply or matching user echo, or turn/started
+	/// for an idle submission. A fresh turn's receipt follows the carrier result.
+	/// Copilot sends fulfill at their matching successful RPC response.
 	/// OpenCode fulfills on HTTP 200 with the matching admission, subject to the
 	/// App's receipt decision. On loss after an echo it rejects and publishes the
 	/// native row without correlation.

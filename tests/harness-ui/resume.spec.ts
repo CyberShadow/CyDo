@@ -18,7 +18,7 @@ import {
 } from "./fixtures";
 import { readBackendLog } from "../lib/backend";
 
-const rejectedSteerTest = test.extend({
+const delayedSubmissionTest = test.extend({
   cydoConfig: async ({ agentType }, use) => {
     const relay = "/tmp/cydo-backend/codex-steer-relay.mjs";
     mkdirSync("/tmp/cydo-backend", { recursive: true });
@@ -42,14 +42,15 @@ agents:
       env:
         CYDO_CODEX_BIN: ${relay}
         CYDO_REAL_CODEX_BIN: ${realCodexBin}
+        CYDO_DELAYED_START_PREFIX: rejected steer follow-up
 `,
     );
   },
 });
 
-// Codex-only: the relay rejects Codex's native turn/steer request.
-rejectedSteerTest(
-  "restores the composer and waits for a manual resend after reload",
+// Codex-only: the relay delivers the follow-up after the carrier completes.
+delayedSubmissionTest(
+  "delivers a follow-up once when the carrier completes before submission",
   { tag: "@codex-only" },
   async ({ page }) => {
     const carrier = "hold turn for rejected steer";
@@ -59,13 +60,17 @@ rejectedSteerTest(
     const deliveries = () =>
       captured().filter(({ userText }) => userText === followUp).length;
     const outbound: string[] = [];
+    const rejections: unknown[] = [];
     page.on("websocket", (ws) => {
+      ws.on("framereceived", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (frame.type === "draft_updated" && frame.op === "return") {
+          rejections.push(frame);
+        }
+      });
       ws.on("framesent", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
-        if (
-          frame.type === "seal_draft" &&
-          frame.text === followUp
-        ) {
+        if (frame.type === "seal_draft" && frame.text === followUp) {
           outbound.push(frame.item_id);
         }
       });
@@ -87,9 +92,7 @@ rejectedSteerTest(
 
     await sendMessage(page, carrier);
     await expect
-      .poll(() =>
-        captured().some(({ userText }) => userText === carrier),
-      )
+      .poll(() => captured().some(({ userText }) => userText === carrier))
       .toBe(true);
     await expect(fork).toHaveCount(0);
     await sendMessage(page, followUp);
@@ -100,40 +103,34 @@ rejectedSteerTest(
     const reply = transcript.getByText("manual steer retry reached model", {
       exact: true,
     });
-    await expect(
-      transcript.getByText("no active turn to steer", { exact: true }),
-    ).toBeVisible();
-    await expect(composer).toHaveValue(followUp);
-    await expect(submitted).toHaveCount(0);
-    await expect.poll(() => outbound.length).toBe(1);
-
-    await expect(
-      transcript.getByText("original steer turn completed", { exact: true }),
-    ).toBeVisible();
-    await expect(fork).toHaveCount(1);
-
-    await page.reload();
-    await expect(
-      transcript.getByText("original steer turn completed", { exact: true }),
-    ).toBeVisible();
-    await expect(composer).toHaveValue(followUp);
-    await expect(submitted).toHaveCount(0);
-    expect(deliveries()).toBe(0);
+    const carrierReply = transcript.getByText("original steer turn completed", {
+      exact: true,
+    });
+    await expect(reply).toBeVisible();
+    await expect(carrierReply).toBeVisible();
+    await expect(submitted).toHaveCount(1);
+    await expect(composer).toHaveValue("");
+    const expectTranscriptOrder = async () => {
+      const text = await transcript.innerText();
+      const carrierIndex = text.indexOf("original steer turn completed");
+      const followUpIndex = text.indexOf(followUp);
+      const replyIndex = text.indexOf("manual steer retry reached model");
+      expect(carrierIndex).toBeGreaterThanOrEqual(0);
+      expect(followUpIndex).toBeGreaterThan(carrierIndex);
+      expect(replyIndex).toBeGreaterThan(followUpIndex);
+    };
+    await expectTranscriptOrder();
+    expect(deliveries()).toBe(1);
     expect(outbound).toHaveLength(1);
 
-    await expect(page.locator(".btn-send:visible").first()).toBeEnabled();
-    await composer.press("Enter");
-    await expect(reply).toBeVisible();
-    await expect(submitted).toHaveCount(1);
-    expect(deliveries()).toBe(1);
-    await expect.poll(() => outbound.length).toBe(2);
-    expect(outbound[1]).not.toBe(outbound[0]);
-
     await page.reload();
     await expect(reply).toBeVisible();
+    await expect(submitted).toHaveCount(1);
     await expect(composer).toHaveValue("");
+    await expectTranscriptOrder();
     expect(deliveries()).toBe(1);
-    expect(outbound).toHaveLength(2);
+    expect(outbound).toHaveLength(1);
+    expect(rejections).toHaveLength(0);
   },
 );
 

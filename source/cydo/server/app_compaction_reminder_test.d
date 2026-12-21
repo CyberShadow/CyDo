@@ -10,11 +10,11 @@ import std.path : buildPath;
 import std.uuid : randomUUID;
 
 import cydo.agent.contract : Agent;
-import cydo.agent.session : AgentSession, AgentSubmissionReceipt, NoActiveTurn, SessionSubmissionCancelled;
+import cydo.agent.session : AgentSession, AgentSubmissionReceipt, SessionSubmissionCancelled;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.task_types.definition : parsePromptTemplateText;
 import cydo.domain.tasks.model : ProcessState, TaskData, TaskProcessQueue, TurnPurpose, TurnResult;
-import cydo.foundation.json : toJson;
+import cydo.foundation.json : jsonParse, toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks, drainNextTicksAndDueTimers, testGitEnvironment;
 import cydo.protocol : ContentBlock, SessionCompactedEvent, TaskOverrides, TaskStatus, TranslatedEvent;
 import cydo.runtime.config : WorkspaceConfig;
@@ -123,10 +123,9 @@ private final class ReminderFixture
 			session.nativeUserEcho(session.contents[index][0].text, session.correlations[index]));
 	}
 
-	void turnResult(bool interrupted = false)
+	void turnResult()
 	{
-		task.compactionReminder.turnEnded();
-		task.recordTurnResult(TurnResult.init, interrupted);
+		task.recordTurnResult(TurnResult.init, false);
 	}
 
 	@property size_t diagnostics()
@@ -168,53 +167,9 @@ unittest
 	f.session = new GatedSubmissionSession;
 	f.install(f.session, agent);
 	auto carrier = f.carrier();
-	assert(f.session.sendCalls == 2 && f.session.activeTurnSteerCalls == 1);
+	assert(f.session.sendCalls == 2);
 	auto nonce = f.session.correlations[1];
 	assert(nonce.length && nonce != carrier && f.task.compactionReminder.outstanding == nonce);
-}
-
-@("A previous turn's reminder refusal leaves the current reminder outstanding")
-unittest
-{
-	auto gitEnv = testGitEnvironment();
-	auto scratch = TestDir("a");
-	auto f = new ReminderFixture(scratch.path);
-	scope (exit) f.close();
-
-	f.trigger();
-	auto first = f.session.correlations[0];
-	f.turnResult();
-	assert(f.task.compactionReminder.sendable);
-	f.carrier();
-	auto second = f.session.correlations[2];
-	assert(first.length && second.length && first != second);
-
-	f.session.gates[0].reject(new NoActiveTurn("no active turn"));
-	drainNextTicks();
-	// The old refusal callback re-armed whichever attempt was submitted.
-	assert(f.task.compactionReminder.outstanding == second);
-	assert(f.diagnostics == 0);
-	f.carrier();
-	assert(f.session.activeTurnSteerCalls == 2 && f.session.sendCalls == 4);
-}
-
-@("A turn result re-arms a reminder accepted without a native echo")
-unittest
-{
-	auto gitEnv = testGitEnvironment();
-	auto scratch = TestDir("a");
-	auto f = new ReminderFixture(scratch.path);
-	scope (exit) f.close();
-
-	f.trigger();
-	f.accept(0);
-	// Discharging on acceptance or clearing owed at turn end loses the resend.
-	assert(f.task.compactionReminder.outstanding == f.session.correlations[0]);
-	f.turnResult();
-	assert(f.task.compactionReminder.sendable);
-	f.carrier();
-	assert(f.session.activeTurnSteerCalls == 2 && f.session.sendCalls == 3);
-	assert(f.session.correlations[2].length && f.session.correlations[2] != f.session.correlations[0]);
 }
 
 @("Session exit re-arms a reminder accepted without a native echo")
@@ -250,87 +205,107 @@ unittest
 	}
 
 	f.carrier();
-	assert(f.session.activeTurnSteerCalls == 1 && f.session.sendCalls == 2);
+	assert(f.session.sendCalls == 2);
 	assert(f.session.correlations[1].length && f.session.correlations[1] != first);
 }
 
-@("An interrupted Codex turn settles idle after a late reminder steer receipt")
+@("A Codex reminder settles as an aside across a completed or interrupted carrier")
 unittest
 {
 	import ae.utils.jsonrpc : JsonRpcResponse;
 	import cydo.agent.drivers.codex : CodexAgent, RouteOwnerKind, SO, TestCodexConnection;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
-	import cydo.agent.drivers.codex.rpc : SessionThreadStartResult, Sourced, TurnRef, TurnStartResult;
+	import cydo.agent.drivers.codex.rpc : SessionThreadStartResult, Sourced, TurnRef, TurnStartParams, TurnStartResult;
 	import cydo.agent.contract : SessionConfig;
 	import cydo.agent.session : SubmissionOutcome;
 
-	auto gitEnv = testGitEnvironment();
-	auto scratch = TestDir("a");
-	auto f = new ReminderFixture(scratch.path);
-	scope (exit) f.close();
-	auto agent = cast(CodexAgent) f.app.runtimeState.registeredAgent("test");
-	agent.setSystemKeyword("SYSTEM");
-	f.useControllableRunner(agent);
-	auto connection = new TestCodexConnection;
-	auto server = makeTestAppServerProcess(connection);
-	auto session = agent.makeSession(server, f.tid, SessionConfig.init, RouteOwnerKind.task);
-	f.task.agentSessionId = "submission-thread";
-	f.install(session, agent);
-	scope (exit)
+	foreach (fresh; [false, true])
 	{
-		f.app.shuttingDown = true;
-		connection.peerDisconnected("test complete");
-		server.confirmedExit(0);
-		drainNextTicksAndDueTimers();
-	}
+		auto gitEnv = testGitEnvironment();
+		auto scratch = TestDir("a");
+		auto f = new ReminderFixture(scratch.path);
+		scope (exit) f.close();
+		auto agent = cast(CodexAgent) f.app.runtimeState.registeredAgent("test");
+		agent.setSystemKeyword("SYSTEM");
+		f.useControllableRunner(agent);
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		auto session = agent.makeSession(server, f.tid, SessionConfig.init, RouteOwnerKind.task);
+		f.task.agentSessionId = "submission-thread";
+		f.install(session, agent);
+		scope (exit)
+		{
+			f.app.shuttingDown = true;
+			connection.peerDisconnected("test complete");
+			server.confirmedExit(0);
+			drainNextTicksAndDueTimers();
+		}
 
-	SessionThreadStartResult started;
-	started.thread.id = f.task.agentSessionId;
-	started.model = "model";
-	session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, scratch.path);
+		SessionThreadStartResult started;
+		started.thread.id = f.task.agentSessionId;
+		started.model = "model";
+		session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, scratch.path);
 
-	void startCarrier(string text, string turn)
-	{
-		auto claim = f.runner.claimTurn(f.tid, TurnPurpose.mainWork);
-		auto nonce = randomUUID().toString();
-		f.app.sendPreparedTaskMessage(f.tid, session, claim, [ContentBlock("text", text)],
-			nonce: nonce).then((SubmissionOutcome outcome) {
-			assert(outcome.rejection is null);
-			f.runner.settleClaim(f.tid, claim, outcome);
-		}).ignoreResult();
+		void startCarrier(string text, string turn)
+		{
+			auto claim = f.runner.claimTurn(f.tid, TurnPurpose.mainWork);
+			auto nonce = randomUUID().toString();
+			f.app.sendPreparedTaskMessage(f.tid, session, claim, [ContentBlock("text", text)],
+				nonce: nonce).then((SubmissionOutcome outcome) {
+				assert(outcome.rejection is null);
+				f.runner.settleClaim(f.tid, claim, outcome);
+			}).ignoreResult();
+			JsonRpcResponse reply;
+			reply.result = SO.from(TurnStartResult(TurnRef(turn)));
+			connection.respond(connection.takeRequest("turn/start"), reply);
+			connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"submission-thread","turn":{"id":`
+				~ toJson(turn) ~ `,"rootTurnId":` ~ toJson(turn) ~ `}}}`);
+			drainNextTicks();
+			connection.receiveNotification(`{"method":"item/started","params":{"threadId":"submission-thread","turnId":`
+				~ toJson(turn) ~ `,"item":{"id":` ~ toJson("user-" ~ turn)
+				~ `,"type":"userMessage","clientId":` ~ toJson(nonce)
+				~ `,"content":[{"type":"text","text":` ~ toJson(text) ~ `}]}}}`);
+			drainNextTicks();
+		}
+
+		startCarrier("first carrier", "first-turn");
+		connection.receiveNotification(`{"method":"item/started","params":{"threadId":"submission-thread","turnId":"first-turn","item":{"id":"carrier-reply","type":"agentMessage","text":"Carrier report"}}}`);
+		f.trigger();
+		auto request = connection.takeRequest("turn/start");
+		auto status = fresh ? "completed" : "interrupted";
+		connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"submission-thread","turn":{"id":"first-turn","status":` ~ toJson(status) ~ "}}}");
+		drainNextTicks();
+		assert(!f.task.hadTurnResult, "The unresolved receipt still needs classification");
 		JsonRpcResponse reply;
-		reply.result = SO.from(TurnStartResult(TurnRef(turn)));
-		connection.respond(connection.takeRequest("turn/start"), reply);
-		connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"submission-thread","turn":{"id":`
-			~ toJson(turn) ~ `,"rootTurnId":` ~ toJson(turn) ~ `}}}`);
+		reply.result = SO.from(TurnStartResult(TurnRef(fresh ? "reminder-turn" : "first-turn")));
+		connection.respond(request, reply);
 		drainNextTicks();
-		connection.receiveNotification(`{"method":"item/started","params":{"threadId":"submission-thread","turnId":`
-			~ toJson(turn) ~ `,"item":{"id":` ~ toJson("user-" ~ turn)
-			~ `,"type":"userMessage","clientId":` ~ toJson(nonce)
-			~ `,"content":[{"type":"text","text":` ~ toJson(text) ~ `}]}}}`);
-		drainNextTicks();
+
+		assert(f.task.hadTurnResult, "The carrier result must reach the App");
+		if (fresh)
+		{
+			assert(f.task.turns.resultPurpose == TurnPurpose.aside);
+			connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"submission-thread","turn":{"id":"reminder-turn","rootTurnId":"reminder-turn"}}}`);
+			const params = jsonParse!TurnStartParams(toJson(request.params));
+			connection.receiveNotification(`{"method":"item/started","params":{"threadId":"submission-thread","turnId":"reminder-turn","item":{"id":"reminder-echo","type":"userMessage","clientId":`
+				~ toJson(params.clientUserMessageId) ~ `,"content":[{"type":"text","text":`
+				~ toJson(params.input[0].text) ~ "}]}}}");
+			connection.receiveNotification(`{"method":"item/started","params":{"threadId":"submission-thread","turnId":"reminder-turn","item":{"id":"aside-reply","type":"agentMessage","text":"Aside reply"}}}`);
+			connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"submission-thread","turn":{"id":"reminder-turn","status":"completed"}}}`);
+			drainNextTicks();
+			assert(f.task.resultText == "Carrier report" && !f.task.compactionReminder.owed);
+			assert(f.task.turns.quiescent && connection.sentMessages.length == 0);
+		}
+		else
+		{
+			assert(f.task.status == TaskStatus.alive);
+			assert(f.task.turns.quiescent, "The late steer receipt must not reopen the interrupted turn");
+			assert(f.task.compactionReminder.sendable);
+			startCarrier("second carrier", "second-turn");
+			connection.takeRequest("turn/start");
+			assert(connection.sentMessages.length == 0);
+		}
 	}
-
-	startCarrier("first carrier", "first-turn");
-	f.trigger();
-	auto steer = connection.takeRequest("turn/steer");
-	connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"submission-thread","turn":{"id":"first-turn","status":"interrupted"}}}`);
-	drainNextTicks();
-	const resultBeforeReceipt = f.task.hadTurnResult;
-	JsonRpcResponse reply;
-	reply.result = SO.from(TurnRef("first-turn"));
-	connection.respond(steer, reply);
-	drainNextTicks();
-
-	assert(f.task.hadTurnResult, "The runner must receive the buffered result after the steer receipt");
-	// Without the driver's hold, this receipt reopens the finished turn.
-	assert(f.task.turns.quiescent, "The late steer receipt must not reopen the interrupted turn");
-	assert(!resultBeforeReceipt, "The runner must not receive the result before the steer receipt");
-	assert(f.task.status == TaskStatus.alive);
-	assert(f.task.compactionReminder.sendable);
-	startCarrier("second carrier", "second-turn");
-	connection.takeRequest("turn/steer");
-	assert(connection.sentMessages.length == 0);
 }
 
 @("A carrier echo with reminder text leaves the reminder outstanding")
@@ -350,10 +325,12 @@ unittest
 	// The old heading match treated this unrelated echo as delivery.
 	assert(f.task.compactionReminder.outstanding == nonce);
 
-	f.turnResult(true);
-	assert(f.task.compactionReminder.sendable);
+	f.turnResult();
+	assert(f.task.compactionReminder.outstanding == nonce);
+	f.echo(0);
+	assert(!f.task.compactionReminder.owed);
 	f.carrier();
-	assert(f.session.activeTurnSteerCalls == 2 && f.session.sendCalls == 4);
+	assert(f.session.sendCalls == 3);
 }
 
 @("A later compaction in the same turn sends a new reminder after an echo")
@@ -370,15 +347,15 @@ unittest
 	assert(!f.task.compactionReminder.owed);
 	f.trigger();
 	// The old echoed state suppressed all triggers through turn end.
-	assert(f.session.activeTurnSteerCalls == 2);
+	assert(f.session.sendCalls == 2);
 	f.trigger();
-	assert(f.session.activeTurnSteerCalls == 2);
+	assert(f.session.sendCalls == 2);
 	f.accept(1);
 	f.echo(1);
 	assert(!f.task.compactionReminder.owed);
 	f.turnResult();
 	f.carrier();
-	assert(f.session.activeTurnSteerCalls == 2 && f.session.sendCalls == 3);
+	assert(f.session.sendCalls == 3);
 }
 
 @("An outstanding reminder echo satisfies compactions observed before it")
@@ -394,12 +371,12 @@ unittest
 	f.trigger();
 	// An implementation that clears or supersedes the outstanding nonce on
 	// each trigger either sends twice here or fails to discharge on the echo.
-	assert(f.session.activeTurnSteerCalls == 1);
+	assert(f.session.sendCalls == 1);
 	f.echo(0);
 	assert(!f.task.compactionReminder.owed);
 	f.turnResult();
 	f.carrier();
-	assert(f.session.activeTurnSteerCalls == 1 && f.session.sendCalls == 2);
+	assert(f.session.sendCalls == 2);
 }
 
 @("Manual compaction waits to steer the reminder into the next carrier turn")
@@ -429,16 +406,15 @@ unittest
 
 	binding.manualClaudeCompaction = false;
 	f.carrier();
-	// Dispatching the reminder as ordinary input would bypass active-turn steering.
-	assert(f.session.activeTurnSteerCalls == 1 && f.session.sendCalls == 2);
+	assert(f.session.sendCalls == 2);
 }
 
 @("Only an unexpected rejection of the current reminder emits a diagnostic")
 unittest
 {
 	auto gitEnv = testGitEnvironment();
-	foreach (error; [cast(Exception) new NoActiveTurn("no active turn"),
-		new SessionSubmissionCancelled("cancelled"), new Exception("steer failed")])
+	foreach (error; [cast(Exception) new SessionSubmissionCancelled("cancelled"),
+		new Exception("submission failed")])
 	{
 		auto scratch = TestDir("a");
 		auto f = new ReminderFixture(scratch.path);
@@ -447,12 +423,11 @@ unittest
 		f.trigger();
 		f.session.gates[0].reject(error);
 		drainNextTicks();
-		assert(f.task.compactionReminder.sendable);
-		// Dropping either expected-error filter logs a spurious diagnostic.
-		const expected = !cast(NoActiveTurn) error && !cast(SessionSubmissionCancelled) error;
-		assert(f.diagnostics == (expected ? 1 : 0));
-		f.trigger();
-		assert(f.session.activeTurnSteerCalls == 2);
+		const cancelled = cast(SessionSubmissionCancelled) error !is null;
+		assert(f.task.compactionReminder.sendable == cancelled);
+		assert(f.diagnostics == (cancelled ? 0 : 1));
+		f.carrier();
+		assert(f.session.sendCalls == (cancelled ? 3 : 2));
 	}
 }
 
@@ -465,12 +440,12 @@ unittest
 	scope (exit) f.close();
 
 	f.trigger();
-	f.turnResult();
-	f.carrier();
-	f.session.reject(0, "late steer failure");
+	f.task.compactionReminder.sessionEnded();
+	f.trigger();
+	f.session.reject(0, "late submission failure");
 	drainNextTicks();
 	// Reporting the error before checking the nonce logs a stale failure.
-	assert(f.diagnostics == 0 && f.task.compactionReminder.outstanding == f.session.correlations[2]);
+	assert(f.diagnostics == 0 && f.task.compactionReminder.outstanding == f.session.correlations[1]);
 }
 
 @("Compaction reminder preparation failure reports the vanished task role once")
@@ -492,5 +467,5 @@ unittest
 	assert(f.diagnostics == 1 && !f.task.compactionReminder.owed && f.session.sendCalls == 0);
 	assert(f.socket.sent.canFind!(payload => payload.canFind("nothing further down the prompt search path")));
 	f.carrier();
-	assert(f.diagnostics == 1 && f.session.activeTurnSteerCalls == 0);
+	assert(f.diagnostics == 1);
 }

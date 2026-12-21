@@ -206,7 +206,7 @@ unittest
 
 	auto body = `{"uuid":"native-user","pending":false,"text":` ~ toJson(reminder);
 	td.compactionReminder.compacted();
-	td.compactionReminder.submitted("reminder-nonce");
+	td.compactionReminder.submitted("reminder-nonce", new TurnClaim);
 	auto tool = TranslatedEvent(body
 		~ `,"item_type":"tool_use","input":{"type":"item/started","item_type":"user_message"},`
 		~ `"type":"item/started"}`, null);

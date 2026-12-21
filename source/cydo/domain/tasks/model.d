@@ -2413,7 +2413,8 @@ enum TurnPurpose
 
 final class TurnClaim
 {
-	private bool settled_, accepted_, questionDelivery_;
+	private bool settled_, questionDelivery_;
+	private ulong acceptedGeneration_;
 	private TurnPurpose purpose_;
 	private void delegate() submissionStateChanged_;
 
@@ -2429,7 +2430,7 @@ final class TurnClaim
 		questionDelivery_ = true;
 	}
 
-	@property bool accepted() const { return accepted_; }
+	@property bool accepted() const { return acceptedGeneration_ != 0; }
 }
 
 struct TurnResult
@@ -2520,10 +2521,10 @@ struct TurnLedger
 	void accept(TurnClaim claim)
 	{
 		release(claim);
-		claim.accepted_ = true;
 		userOwned_ |= claim.purpose_ == TurnPurpose.userWork;
 		if (!turnOpen_)
 			++generation_;
+		claim.acceptedGeneration_ = generation_;
 		if (!turnOpen_ || claim.purpose_ > turnPurpose_)
 			turnPurpose_ = claim.purpose_;
 		turnOpen_ = true;
@@ -2996,6 +2997,7 @@ struct CompactionReminder
 {
 	private bool owed_;
 	private string outstanding_;
+	private TurnClaim claim_;
 
 	@property bool sendable() const { return owed_ && outstanding_ is null; }
 	@property bool owed() const { return owed_; }
@@ -3003,10 +3005,11 @@ struct CompactionReminder
 
 	void compacted() { owed_ = true; }
 
-	void submitted(string nonce)
+	void submitted(string nonce, TurnClaim claim)
 	{
-		assert(sendable && nonce.length);
+		assert(sendable && nonce.length && claim !is null);
 		outstanding_ = nonce;
+		claim_ = claim;
 	}
 
 	void echoed(string correlationId)
@@ -3014,24 +3017,37 @@ struct CompactionReminder
 		if (outstanding_ is null || correlationId != outstanding_)
 			return;
 		owed_ = false;
-		outstanding_ = null;
+		clearOutstanding();
 	}
 
-	bool failed(string nonce)
+	bool failed(string nonce, bool cancelled)
 	{
 		assert(nonce.length);
 		if (nonce != outstanding_)
 			return false;
-		outstanding_ = null;
+		owed_ = cancelled;
+		clearOutstanding();
 		return true;
 	}
 
-	void turnEnded()
+	void interrupted(ulong generation)
+	{
+		if (claim_ !is null && claim_.accepted && claim_.acceptedGeneration_ == generation)
+			clearOutstanding();
+	}
+
+	void sessionEnded()
 	{
 		// If a session dies after ingestion but before we see the echo,
 		// retrying the unconfirmed reminder can deliver it twice.
-		outstanding_ = null;
+		clearOutstanding();
 	}
+	private void clearOutstanding()
+	{
+		outstanding_ = null;
+		claim_ = null;
+	}
+
 }
 
 @("A compaction reminder is discharged only by its outstanding nonce")
@@ -3043,22 +3059,56 @@ unittest
 	CompactionReminder reminder;
 	reminder.compacted();
 	assert(reminder.sendable);
-	reminder.submitted("a");
+	reminder.submitted("a", new TurnClaim);
 	assert(reminder.owed && !reminder.sendable);
 	reminder.echoed("b");
 	reminder.echoed(null);
-	assert(!reminder.failed("b") && reminder.outstanding == "a");
-	reminder.turnEnded();
+	assert(!reminder.failed("b", false) && reminder.outstanding == "a");
+	reminder.sessionEnded();
 	assert(reminder.sendable);
-	reminder.submitted("c");
+	reminder.submitted("c", new TurnClaim);
 	reminder.echoed("c");
 	assert(!reminder.owed);
 
 	reminder.compacted();
-	reminder.submitted("d");
+	reminder.submitted("d", new TurnClaim);
 	reminder.compacted();
 	assert(reminder.owed && reminder.outstanding == "d");
-	assertThrown!AssertError(reminder.submitted("e"));
+	assertThrown!AssertError(reminder.submitted("e", new TurnClaim));
+}
+
+@("An interrupted carrier only releases a reminder admitted to that turn")
+unittest
+{
+	CompactionReminder reminder;
+	TurnLedger turns;
+	auto claim = turns.claim(TurnPurpose.aside);
+	reminder.compacted();
+	reminder.submitted("reminder", claim);
+	reminder.interrupted(turns.generation);
+	assert(reminder.outstanding == "reminder" && !reminder.sendable);
+	turns.accept(claim);
+	reminder.interrupted(turns.generation);
+	assert(reminder.sendable);
+}
+
+@("An unrelated interruption does not rearm an earlier turn's reminder")
+unittest
+{
+	CompactionReminder reminder;
+	TurnLedger turns;
+	auto claim = turns.claim(TurnPurpose.aside);
+	reminder.compacted();
+	reminder.submitted("reminder", claim);
+	turns.accept(claim);
+	const admittingTurn = turns.generation;
+	turns.turnResult(TurnResult.init);
+
+	turns.observeTurn();
+	assert(turns.generation != admittingTurn);
+	reminder.interrupted(turns.generation);
+	turns.turnResult(TurnResult.init, true);
+	assert(reminder.owed && reminder.outstanding == "reminder" && !reminder.sendable);
 }
 
 interface CatalogObserver

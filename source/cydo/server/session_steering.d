@@ -22,7 +22,7 @@ import cydo.agent.drivers.claude : ClaudeCodeSession, SendNowOutcome;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.copilot : CopilotSession, CopilotSubagentHistoryRefused;
 import cydo.agent.drivers.pi.session : PiSession;
-import cydo.agent.session : AgentSession, NoActiveTurn, MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome;
+import cydo.agent.session : AgentSession, MessageSource, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome;
 import cydo.domain.task_types.definition : TaskTypeDef, byName;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
@@ -199,7 +199,7 @@ bool rejectPausedTaskRequest(Client ws, WsMessage json, Nullable!TaskAction acti
 	}
 }
 
-enum PreparedMessageDispatch { message, manualClaudeCompact, activeTurnOnly }
+enum PreparedMessageDispatch { message, manualClaudeCompact }
 
 /// The decision runs within the driver's receipt handler and must not re-enter it.
 Exception decideInlineReceipt(bool historyChanged, Exception delegate() commit, ref Exception commitFailure)
@@ -640,12 +640,12 @@ final class SessionSteering
 
 		auto nonce = randomUUID().toString();
 		auto claim = runner.claimTurn(tid, TurnPurpose.aside);
-		td.compactionReminder.submitted(nonce);
+		td.compactionReminder.submitted(nonce, claim);
 		auto reminder = buildPostCompactionReminder(td.taskType, systemPrompt);
 		auto reminderMeta = host.buildKnownSystemMessageMeta(
 			KnownSystemMessageKind.postCompactionTaskModeReminder);
 		auto submission = host.sendPreparedTaskMessage(tid, target, claim, [ContentBlock("text", reminder)],
-			[reminderMeta], nonce, null, PreparedMessageDispatch.activeTurnOnly, null, MessageSource.harness);
+			[reminderMeta], nonce, null, PreparedMessageDispatch.message, null, MessageSource.harness);
 		submission.then((SubmissionOutcome outcome) {
 				scope(success) host.taskSessionRunner().settleClaim(tid, claim, outcome);
 				auto e = outcome.rejection;
@@ -654,9 +654,9 @@ final class SessionSteering
 				auto rejected = host.getTask(tid);
 				assert(rejected !is null,
 					"Compaction reminder task disappeared during submission");
-				if (!rejected.compactionReminder.failed(nonce))
+				if (!rejected.compactionReminder.failed(nonce, outcome.cancelled))
 					return;
-				if (!outcome.cancelled && !cast(NoActiveTurn) e)
+				if (!outcome.cancelled)
 				{
 					host.reportUnavailableAgent(tid, "Failed to deliver post-compaction reminder", e.msg);
 					host.taskList.catalogChanged(tid);
@@ -837,7 +837,7 @@ unittest
 	TaskTable tasks;
 	tasks[1] = TaskData(1, "main", "/workspace/project");
 	tasks[1].compactionReminder.compacted();
-	tasks[1].compactionReminder.submitted("reminder");
+	tasks[1].compactionReminder.submitted("reminder", new TurnClaim);
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: tid => tid in tasks));
 	withTestProcessQueue(&tasks[1]);
 	runner.mapTestSession(1, new YieldGateTestSession);

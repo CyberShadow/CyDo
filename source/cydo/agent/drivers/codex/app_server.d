@@ -1,19 +1,22 @@
 module cydo.agent.drivers.codex.app_server;
 
+import std.conv : to;
 import std.exception : enforce;
+import std.typecons : Nullable;
 import std.logger : warningf;
 
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher, RPCName, RPCNamedParams;
 import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
-import ae.utils.jsonrpc : JsonRpcRequest, JsonRpcResponse;
+import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.session : EndingCause;
 import cydo.agent.drivers.codex.rpc;
+import cydo.agent.drivers.codex.turn_sequencer : TurnFrameKind, TurnSequencer;
 import cydo.domain.usage.codex_usage : codexPushReport;
 import cydo.domain.usage.plan_usage : PlanUsageReport;
 import cydo.protocol : SessionCompactedEvent, TaskDiagnosticEvent,
-	TaskDiagnosticSeverity, TranslatedEvent;
+	TaskDiagnosticSeverity, TranslatedEvent, markdownLiteral;
 
 package enum agentMessageHandlingFailedSubject = "Agent message handling failed";
 
@@ -50,6 +53,10 @@ package struct CodexSessionRouteTarget
 	JSONFragment delegate(string) startedPatchInput;
 	bool delegate(string, string) rejectDuplicateApproval;
 
+	TurnSequencer sequencer;
+	bool child;
+	void delegate(ThreadItem, string) validateUserEcho;
+
 	@property bool valid() const
 	{
 		return emitTranslatedEvent !is null;
@@ -67,6 +74,8 @@ package struct CodexServerOwner
 	void delegate() settleStoppedTrees;
 	void delegate(ThreadIdParams) noteThreadClosed;
 	Promise!ApprovalDecision delegate(CodexApprovalRequest) approve;
+	void delegate(string, string, TurnFrameKind, Nullable!string, void delegate()) routeFrame;
+	bool delegate() canReply;
 }
 
 // ---------------------------------------------------------------------------
@@ -104,7 +113,7 @@ package interface ICodexServer
 	Promise!void turnCompleted(TurnCompletedParams params);
 
 	@RPCName("thread/compacted")
-	Promise!void threadCompacted(ThreadIdParams params);
+	Promise!void threadCompacted(ThreadCompactedParams params);
 
 	@RPCName("thread/closed")
 	Promise!void threadClosed(ThreadIdParams params);
@@ -295,7 +304,7 @@ package class CodexServerRouter : ICodexServer
 {
 	private CodexServerOwner owner;
 	private JsonRpcDispatcher!ICodexServer dispatcher;
-	private string dispatchSource;
+	private JsonRpcRequest dispatchRequest;
 	private string dispatchRequestKey;
 
 	this(CodexServerOwner owner)
@@ -306,12 +315,12 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!JsonRpcResponse dispatch(JsonRpcRequest request)
 	{
-		assert(dispatchSource is null && request.source !is null);
-		dispatchSource = request.source;
+		assert(dispatchRequest.source is null && request.source !is null);
+		dispatchRequest = request;
 		dispatchRequestKey = codexApprovalRequestKey(request.id);
 		scope (exit)
 		{
-			dispatchSource = null;
+			dispatchRequest = JsonRpcRequest.init;
 			dispatchRequestKey = null;
 		}
 		return dispatcher.dispatch(request);
@@ -319,22 +328,39 @@ package class CodexServerRouter : ICodexServer
 
 	private string source()
 	{
-		assert(dispatchSource !is null);
-		return dispatchSource.idup;
+		assert(dispatchRequest.source !is null);
+		return dispatchRequest.source.idup;
 	}
 
-	private void routeToSession(string threadId,
-		scope void delegate(CodexSessionRouteTarget) handler)
+	private void routeToSession(string threadId, string turnId,
+		void delegate(CodexSessionRouteTarget) handler, TurnFrameKind kind = TurnFrameKind.other,
+		Nullable!string echo = Nullable!string.init, bool childNeedsTurn = false)
 	{
-		auto session = owner.sessionForThread(threadId);
-		if (session.valid)
-			handler(session);
+		enforce(threadId.length, "Codex frame has no threadId");
+		if (childNeedsTurn && !turnId.length)
+			enforce(!owner.sessionForThread(threadId).child, "Codex child notification has no turnId");
+		auto request = dispatchRequest;
+		void publish()
+		{
+			auto session = owner.sessionForThread(threadId);
+			if (!session.valid)
+				return;
+			try
+				handler(session);
+			catch (Exception error)
+				session.emitTranslatedEvent(makeDispatchFailureEvent(request,
+					JsonRpcError.fromCode(JsonRpcErrorCode.internalError, error.msg)));
+		}
+		if (owner.routeFrame)
+			owner.routeFrame(threadId, turnId, kind, echo, &publish);
+		else
+			publish();
 	}
 
 	private void emitToThreadOrAll(string threadId, TranslatedEvent tev, string turnId = null)
 	{
 		if (threadId.length > 0)
-			routeToSession(threadId, (session) {
+			routeToSession(threadId, turnId, (session) {
 				if (session.admitsDiagnostic(turnId))
 					session.emitTranslatedEvent(tev);
 			});
@@ -346,79 +372,104 @@ package class CodexServerRouter : ICodexServer
 	Promise!void itemStarted(ItemStartedParams params)
 	{
 		auto raw = source();
-		routeToSession(params.threadId, (session) => session.handleItemStarted(params, raw));
+		enforce(params.threadId.length && params.turnId.length, "Codex item/started requires thread and turn IDs");
+		enforce(params.item.id.length && params.item.type.length, "Codex item/started requires item ID and type");
+		if (params.item.type == "subAgentActivity" && params.item.kind == "started")
+			enforce(params.item.agentThreadId.length, "Codex child start has no agent thread ID");
+		Nullable!string echo;
+		if (params.item.type == "userMessage")
+		{
+			enforce(params.item.content.type == SO.Type.array, "Codex user message has no content array");
+			auto route = owner.sessionForThread(params.threadId);
+			enforce(route.sequencer is null || !route.sequencer.hasQueuedCompletion(params.turnId),
+				"Codex user echo arrived after its turn/completed");
+			if (route.validateUserEcho)
+				route.validateUserEcho(params.item, params.turnId);
+			echo = Nullable!string(params.item.clientId);
+		}
+		routeToSession(params.threadId, params.turnId,
+			(session) => session.handleItemStarted(params, raw), TurnFrameKind.other, echo);
 		return resolve();
 	}
 
 	Promise!void itemAgentMessageDelta(DeltaParams params)
 	{
 		auto raw = source();
-		routeToSession(params.threadId,
-			(session) => session.handleDelta(params, "text_delta", raw));
+		routeToSession(params.threadId, params.turnId,
+			(session) => session.handleDelta(params, "text_delta", raw), childNeedsTurn: true);
 		return resolve();
 	}
 
 	Promise!void itemReasoningTextDelta(DeltaParams params)
 	{
 		auto raw = source();
-		routeToSession(params.threadId,
-			(session) => session.handleDelta(params, "thinking_delta", raw));
+		routeToSession(params.threadId, params.turnId,
+			(session) => session.handleDelta(params, "thinking_delta", raw), childNeedsTurn: true);
 		return resolve();
 	}
 
 	Promise!void itemReasoningSummaryTextDelta(DeltaParams params)
 	{
 		auto raw = source();
-		routeToSession(params.threadId,
-			(session) => session.handleDelta(params, "thinking_delta", raw));
+		routeToSession(params.threadId, params.turnId,
+			(session) => session.handleDelta(params, "thinking_delta", raw), childNeedsTurn: true);
 		return resolve();
 	}
 
 	Promise!void itemCommandExecutionOutputDelta(DeltaParams params)
 	{
 		auto raw = source();
-		routeToSession(params.threadId,
-			(session) => session.handleDelta(params, "output_delta", raw));
+		routeToSession(params.threadId, params.turnId,
+			(session) => session.handleDelta(params, "output_delta", raw), childNeedsTurn: true);
 		return resolve();
 	}
 
 	Promise!void itemFileChangeOutputDelta(DeltaParams params)
 	{
 		auto raw = source();
-		routeToSession(params.threadId,
-			(session) => session.handleDelta(params, "output_delta", raw));
+		routeToSession(params.threadId, params.turnId,
+			(session) => session.handleDelta(params, "output_delta", raw), childNeedsTurn: true);
 		return resolve();
 	}
 
 	Promise!void itemCommandExecutionTerminalInteraction(TerminalInteractionParams params)
 	{
+		enforce(params.turnId.length, "Codex terminal interaction has no turnId");
 		auto raw = source();
-		routeToSession(params.threadId,
+		routeToSession(params.threadId, params.turnId,
 			(session) => session.handleTerminalInteraction(params, raw));
 		return resolve();
 	}
 
 	Promise!void itemCompleted(ItemCompletedParams params)
 	{
+		enforce(params.item.id.length && params.item.type.length, "Codex item/completed requires item ID and type");
+		if (params.item.type == "collabAgentToolCall" && params.item.tool == "spawnAgent")
+			foreach (threadId; params.item.receiverThreadIds)
+				enforce(threadId.length, "Codex child spawn has an empty receiver thread ID");
 		auto raw = source();
-		routeToSession(params.threadId,
-			(session) => session.handleItemCompleted(params, raw));
+		routeToSession(params.threadId, params.turnId,
+			(session) => session.handleItemCompleted(params, raw), childNeedsTurn: true);
 		return resolve();
 	}
 
 	Promise!void turnCompleted(TurnCompletedParams params)
 	{
 		auto raw = source();
+		enforce(params.threadId.length && params.turn.id.length, "Codex turn/completed requires thread and turn IDs");
+		enforce(params.turn.status == "completed" || params.turn.status == "interrupted" || params.turn.status == "failed",
+			"Invalid Codex turn/completed status: " ~ params.turn.status);
 		if (!owner.noteTurnCompleted(params))
 			return resolve();
-		routeToSession(params.threadId,
-			(session) => session.handleTurnCompleted(params, raw));
+		routeToSession(params.threadId, params.turn.id,
+			(session) => session.handleTurnCompleted(params, raw), TurnFrameKind.completed);
 		owner.settleStoppedTrees();
 		return resolve();
 	}
 
 	Promise!void threadClosed(ThreadIdParams params)
 	{
+		enforce(params.threadId.length, "Codex thread/closed has no threadId");
 		owner.noteThreadClosed(params);
 		return resolve();
 	}
@@ -426,6 +477,7 @@ package class CodexServerRouter : ICodexServer
 	Promise!void threadStarted(IgnoredParams params) { return resolve(); }
 	Promise!void threadStatusChanged(ThreadStatusChangedParams params)
 	{
+		enforce(params.threadId.length, "Codex thread/status/changed has no threadId");
 		owner.noteThreadStatus(params);
 		return resolve();
 	}
@@ -433,21 +485,26 @@ package class CodexServerRouter : ICodexServer
 	Promise!void turnStarted(TurnStartedParams params)
 	{
 		auto raw = source();
+		enforce(params.threadId.length && params.turn.id.length, "Codex turn/started requires thread and turn IDs");
 		enforce(params.turn.rootTurnId.length, "Codex turn/started has no rootTurnId");
+		auto route = owner.sessionForThread(params.threadId);
+		enforce(route.sequencer is null || !route.sequencer.hasQueuedCompletion(params.turn.id),
+			"Codex turn/started arrived after its turn/completed");
 		owner.noteTurnStarted(params);
-		routeToSession(params.threadId,
-			(session) => session.handleTurnStarted(TurnRef(params.turn.id), raw));
+		routeToSession(params.threadId, params.turn.id,
+			(session) => session.handleTurnStarted(TurnRef(params.turn.id), raw), TurnFrameKind.started);
 		owner.settleStoppedTrees();
 		return resolve();
 	}
 
 	Promise!void itemReasoningSummaryPartAdded(ReasoningSummaryPartAddedParams params)
 	{
+		enforce(params.threadId.length && params.turnId.length, "Codex reasoning summary requires thread and turn IDs");
 		if (params.summaryIndex > 0)
 		{
 			auto raw = source();
 			auto delta = DeltaParams(params.threadId, params.itemId, params.turnId, "\n\n");
-			routeToSession(params.threadId,
+			routeToSession(params.threadId, params.turnId,
 				(session) => session.handleDelta(delta, "thinking_delta", raw));
 		}
 		return resolve();
@@ -457,15 +514,16 @@ package class CodexServerRouter : ICodexServer
 	Promise!void threadTokenUsageUpdated(TokenUsageUpdatedParams params)
 	{
 		auto raw = source();
-		routeToSession(params.threadId,
-			(session) => session.handleTokenUsageUpdated(params, raw));
+		routeToSession(params.threadId, params.turnId,
+			(session) => session.handleTokenUsageUpdated(params, raw), childNeedsTurn: true);
 		return resolve();
 	}
 
 	Promise!void modelRerouted(ModelReroutedParams params)
 	{
+		enforce(params.turnId.length, "Codex model/rerouted has no turnId");
 		auto raw = source();
-		routeToSession(params.threadId, (session) {
+		routeToSession(params.threadId, params.turnId, (session) {
 			if (session.handleModelRerouted)
 				session.handleModelRerouted(params, raw);
 		});
@@ -480,7 +538,7 @@ package class CodexServerRouter : ICodexServer
 				session.mcpStatusChanged();
 		}
 		if (params.threadId !is null)
-			routeToSession(params.threadId, &invalidate);
+			routeToSession(params.threadId, null, &invalidate);
 		else
 			foreach (session; owner.allSessions())
 				invalidate(session);
@@ -531,10 +589,10 @@ package class CodexServerRouter : ICodexServer
 		return resolve();
 	}
 
-	Promise!void threadCompacted(ThreadIdParams params)
+	Promise!void threadCompacted(ThreadCompactedParams params)
 	{
 		auto raw = source();
-		routeToSession(params.threadId, (session) {
+		routeToSession(params.threadId, params.turnId, (session) {
 			session.emitTranslatedEvent(TranslatedEvent(toJson(SessionCompactedEvent()), raw));
 		});
 		return resolve();
@@ -548,28 +606,69 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!ApprovalDecision commandExecutionApproval(CommandApprovalParams params)
 	{
-		return owner.approve(CodexApprovalRequest(dispatchRequestKey, params.threadId,
+		return routeApproval(CodexApprovalRequest(dispatchRequestKey, params.threadId,
 			params.turnId, params.itemId, CodexApprovalRequest.Kind.commandExecution, source(),
 			params.approvalId, params.reason, params.kind, params.command, params.cwd, params.commandActions));
 	}
 
 	Promise!ApprovalDecision fileChangeApproval(FileChangeApprovalParams params)
 	{
-		return owner.approve(CodexApprovalRequest(dispatchRequestKey, params.threadId,
+		return routeApproval(CodexApprovalRequest(dispatchRequestKey, params.threadId,
 			params.turnId, params.itemId, CodexApprovalRequest.Kind.fileChange, source(),
 			reason: params.reason));
 	}
 
+	private Promise!ApprovalDecision routeApproval(CodexApprovalRequest approval)
+	{
+		enforce(approval.threadId.length && approval.turnId.length && approval.itemId.length,
+			"Codex approval requires thread, turn and item IDs");
+		auto response = new Promise!ApprovalDecision;
+		auto request = dispatchRequest;
+		void publish()
+		{
+			try
+				owner.approve(approval).then(
+					(ApprovalDecision decision) {
+						if (!owner.canReply || owner.canReply())
+							response.fulfill(decision);
+					},
+					(Exception error) {
+						if (!owner.canReply || owner.canReply())
+							response.reject(error);
+					}).ignoreResult();
+			catch (Exception error)
+			{
+				auto canReply = !owner.canReply || owner.canReply();
+				auto route = owner.sessionForThread(approval.threadId);
+				if (route.valid)
+					route.emitTranslatedEvent(makeDispatchFailureEvent(request,
+						JsonRpcError.fromCode(JsonRpcErrorCode.internalError, error.msg),
+						canReply ? "CyDo declined the approval request."
+							: "CyDo did not reply because the transport was closed."));
+				if (canReply)
+					response.fulfill(ApprovalDecision("decline"));
+			}
+		}
+		if (owner.routeFrame)
+			owner.routeFrame(approval.threadId, approval.turnId, TurnFrameKind.other, Nullable!string.init, &publish);
+		else
+			publish();
+		return response;
+	}
+
 	Promise!void approvalResolved(ServerRequestResolvedParams params)
 	{
-		auto route = owner.sessionForThread(params.threadId);
+		auto raw = source();
 		auto key = codexApprovalRequestKey(params.requestId);
-		if (route.valid && !key.length)
-			route.emitTranslatedEvent(codexApprovalDiagnostic("Invalid resolved approval request ID", source()));
-		else if (route.valid && route.approvalResolved)
-			route.approvalResolved(key, source());
+		routeToSession(params.threadId, null, (route) {
+			if (!key.length)
+				route.emitTranslatedEvent(codexApprovalDiagnostic("Invalid resolved approval request ID", raw));
+			else if (route.approvalResolved)
+				route.approvalResolved(key, raw);
+		});
 		return resolve();
 	}
+
 }
 
 package TranslatedEvent codexApprovalDiagnostic(string message, string raw)
@@ -697,4 +796,19 @@ unittest
 	assert(first == 1 && second == 0);
 	deliver(`{"method":"mcpServer/startupStatus/updated","params":{"threadId":null,"name":"cydo","status":"connected"}}`);
 	assert(first == 2 && second == 1);
+}
+
+package TranslatedEvent makeDispatchFailureEvent(JsonRpcRequest request, JsonRpcError error,
+	string requestOutcome = "CyDo returned this error to Codex.")
+{
+	TaskDiagnosticEvent event;
+	event.severity = TaskDiagnosticSeverity.error;
+	event.subject = agentMessageHandlingFailedSubject;
+	event.body = (request.isNotification ? "Codex notification " : "Codex request ")
+		~ markdownLiteral(request.method) ~ " could not be handled: "
+		~ markdownLiteral((cast(JsonRpcErrorCode) error.code).to!string) ~ " (" ~ error.code.to!string
+		~ "): " ~ markdownLiteral(error.message);
+	if (!request.isNotification)
+		event.body ~= "\n\n" ~ requestOutcome;
+	return TranslatedEvent(toJson(event), request.source.idup);
 }

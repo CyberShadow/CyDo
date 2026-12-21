@@ -157,6 +157,13 @@ Cases listed under "Must be handled" are real and in scope.
 
 ## Codex
 
+- **Native start-or-steer.** CyDo sends ordinary input with `turn/start`.
+  Codex steers an active regular turn or opens a new turn if it has ended.
+  A root turn starts only after the previous root turn ends. Each root turn
+  emits `turn/completed` while the app-server lives, although a successor's
+  start notification can arrive before the carrier's completion notification.
+  An empty turn ID in `turn/interrupt` targets whichever turn is active.
+
 - **Thread release happens before `thread/closed`.** Codex releases a
   thread's writer lock before emitting `thread/closed`.
 - **App-server exit releases all locks.** Once `codex app-server` exits, all

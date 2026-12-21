@@ -110,7 +110,7 @@ import cydo.protocol : BatchResultEnvelope,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
-import cydo.agent.session : unsupportedImageInput, InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, ActiveTurnInput, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
+import cydo.agent.session : unsupportedImageInput, InputState, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
@@ -255,7 +255,7 @@ version (unittest) package(cydo.server) final class TestCodexPromptAgent : Codex
 	}
 }
 
-version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSession, AbortedToolCallCorrection, ActiveTurnInput
+version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSession, AbortedToolCallCorrection
 {
 	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
@@ -285,13 +285,6 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 		auto gate = new Promise!AgentSubmissionReceipt;
 		gates ~= gate;
 		return gate;
-	}
-
-	size_t activeTurnSteerCalls;
-	Promise!AgentSubmissionReceipt steerActiveTurn(const(ContentBlock)[] content, string correlationId)
-	{
-		activeTurnSteerCalls++;
-		return sendMessage(content, correlationId);
 	}
 
 	string[] corrections;

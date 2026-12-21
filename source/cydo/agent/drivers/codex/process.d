@@ -6,27 +6,28 @@ import cydo.runtime.launch.types : MemoryKill;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
-import core.exception : AssertError;
 import std.conv : to;
 import std.exception : enforce;
 import std.logger : tracef, warningf;
 import std.typecons : Nullable;
 
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
-import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
+import ae.utils.jsonrpc : JsonRpcErrorCode, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 
 import ae.net.asockets : DisconnectType, socketManager;
 version (unittest) import ae.net.asockets : IConnection, onNextTick;
+version (unittest) import ae.utils.jsonrpc : JsonRpcError;
 
 import cydo.foundation.version_info : cydoVersion;
 import cydo.agent.session : EndingCause, StartupEndingHold;
 import cydo.agent.drivers.codex.app_server;
 import cydo.agent.drivers.codex.rpc;
+import cydo.agent.drivers.codex.turn_sequencer : TurnFrameKind, TurnSequencer;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ProcessEnding, ReadinessQueue,
 	InteractiveLaunch, ProcessSpec, SandboxInitLaunch, invocationArgv, scheduleOwnerExit, withArgv;
-import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TranslatedEvent,
-	makeUnrecognizedEvent, markdownLiteral;
+import cydo.protocol : TranslatedEvent, makeUnrecognizedEvent;
+version (unittest) import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, markdownLiteral;
 import cydo.agent.session : NativeRunHost, NativeRunOutcome, NativeRunView, NativeRunWatch;
 
 // ---------------------------------------------------------------------------
@@ -253,6 +254,21 @@ class AppServerProcess : NativeRunHost
 	{
 		if (state_ == State.dead)
 			return;
+		auto existing = params.threadId in threads_;
+		auto root = existing is null ? null : existing.root;
+		if (root is null)
+		{
+			if (params.turn.rootTurnId == params.turn.id)
+				root = params.threadId;
+			else
+			{
+				auto rootThread = params.turn.rootTurnId in turnThreads_;
+				enforce(rootThread !is null && threads_[*rootThread].root.length,
+					"Codex started a turn with an unknown root turn: " ~ params.turn.rootTurnId);
+				root = threads_[*rootThread].root;
+			}
+		}
+
 		auto run = &threads_.require(params.threadId);
 		auto previous = run.view;
 		// An interrupt sent on the initial active notification already covers
@@ -260,19 +276,8 @@ class AppServerProcess : NativeRunHost
 		if (run.turnId.length && run.turnId != params.turn.id)
 			run.requestedInterrupt = null;
 		run.turnId = params.turn.id;
+		run.root = root;
 		turnThreads_[params.turn.id] = params.threadId;
-		if (run.root is null)
-		{
-			if (params.turn.rootTurnId == params.turn.id)
-				run.root = params.threadId;
-			else
-			{
-				auto rootThread = params.turn.rootTurnId in turnThreads_;
-				if (rootThread is null || threads_[*rootThread].root is null)
-					throw new AssertError("Codex started a turn with an unknown root turn: " ~ params.turn.rootTurnId);
-				run.root = threads_[*rootThread].root;
-			}
-		}
 		run.outcome = NativeRunOutcome.none;
 		publishThreadRun(params.threadId, previous);
 		if (run.active)
@@ -286,6 +291,9 @@ class AppServerProcess : NativeRunHost
 		auto run = params.threadId in threads_;
 		if (run is null || run.turnId != params.turn.id)
 		{
+			auto route = sessionForThread(params.threadId);
+			if (route.sequencer !is null)
+				return true;
 			tracef("Ignoring completion of non-current Codex turn %s on thread %s",
 				params.turn.id, params.threadId);
 			return false;
@@ -295,6 +303,32 @@ class AppServerProcess : NativeRunHost
 			? NativeRunOutcome.failed : NativeRunOutcome.completed;
 		publishThreadRun(params.threadId, previous);
 		return true;
+	}
+
+	private void routeFrame(string threadId, string turnId, TurnFrameKind kind,
+		Nullable!string echo, void delegate() deliver)
+	{
+		auto route = sessionForThread(threadId);
+		if (route.sequencer !is null)
+		{
+			if (route.sequencer.hasExited)
+				return;
+			if (!echo.isNull)
+				route.sequencer.echo(turnId, echo.get);
+			route.sequencer.push(kind, turnId, deliver);
+			return;
+		}
+		if (auto run = threadId in threads_)
+		{
+			auto root = sessionForThread(run.root);
+			if (root.sequencer !is null)
+			{
+				if (!root.sequencer.hasExited)
+					root.sequencer.push(TurnFrameKind.other, null, deliver);
+				return;
+			}
+		}
+		deliver();
 	}
 
 	Promise!void interruptThread(string threadId)
@@ -526,20 +560,21 @@ class AppServerProcess : NativeRunHost
 
 	package CodexServerRouter makeRouter()
 	{
-		return new CodexServerRouter(CodexServerOwner(&sessionForThread, &allSessions,
+		return new CodexServerRouter(CodexServerOwner(&routeForPublication, &allSessions,
 			&onLoginCompleted, &noteThreadStatus, &noteTurnStarted,
-			&noteTurnCompleted, &settleStoppedTrees, &noteThreadClosed, &approve));
+			&noteTurnCompleted, &settleStoppedTrees, &noteThreadClosed, &approve, &routeFrame, () => !inputClosed));
 	}
 
 	private Promise!ApprovalDecision approve(CodexApprovalRequest request)
 	{
-		if (inputClosed)
-			return resolve(ApprovalDecision("decline"));
-		auto route = sessionForThread(request.threadId);
-		if (!request.key.length || !request.itemId.length)
+		auto route = routeForPublication(request.threadId);
+		if (request.key.length)
+			foreach (target; state_ == State.dead ? exitRoutes_.values : routeSnapshot())
+				if (target.rejectDuplicateApproval && target.rejectDuplicateApproval(request.key, request.raw))
+					return new Promise!ApprovalDecision;
+		if (!request.key.length)
 		{
-			auto message = !request.key.length ? "Invalid approval request ID" : "Missing approval item ID";
-			auto event = codexApprovalDiagnostic(message, request.raw);
+			auto event = codexApprovalDiagnostic("Invalid approval request ID", request.raw);
 			if (route.valid)
 				route.emitTranslatedEvent(event);
 			else
@@ -548,12 +583,12 @@ class AppServerProcess : NativeRunHost
 						taskRoute.emitTranslatedEvent(event);
 			return resolve(ApprovalDecision("decline"));
 		}
-		if (route.valid && route.requestApproval && !route.ending())
+		if (route.valid && route.requestApproval && (inputClosed || !route.ending()))
 			return route.requestApproval(request);
 		if (auto run = request.threadId in threads_)
 		{
-			auto root = sessionForThread(run.root);
-			if (root.valid && root.ruleUnattachedApproval && !root.ending())
+			auto root = routeForPublication(run.root);
+			if (root.valid && root.ruleUnattachedApproval && (inputClosed || !root.ending()))
 			{
 				auto patch = request.kind == CodexApprovalRequest.Kind.fileChange && route.startedPatchInput
 					? route.startedPatchInput(request.itemId) : JSONFragment.init;
@@ -567,11 +602,12 @@ class AppServerProcess : NativeRunHost
 	{
 		if (isSilentlyIgnoredCodexNotificationMethod(request.method))
 			return resolve(JsonRpcResponse.init);
-		if (auto key = codexApprovalRequestKey(request.id))
-			foreach (route; routeSnapshot())
-				if (route.rejectDuplicateApproval && route.rejectDuplicateApproval(key, request.source))
-					// Resolving this promise would send a response on the original request's ID.
-					return new Promise!JsonRpcResponse;
+
+		return dispatchServerRequest(request);
+	}
+
+	private Promise!JsonRpcResponse dispatchServerRequest(JsonRpcRequest request)
+	{
 		return router.dispatch(request).then((JsonRpcResponse resp) {
 			if (resp.isError)
 			{
@@ -597,49 +633,33 @@ class AppServerProcess : NativeRunHost
 
 	private void emitForRequest(JsonRpcRequest request, TranslatedEvent tev)
 	{
-		string routedId;
-		if (request.params.type == SO.Type.object)
+		static string stringField(SO object, string key)
 		{
-			foreach (key; ["threadId", "conversationId"])
-			{
-				if (key in request.params)
-				{
-					auto value = request.params[key];
-					if (value.type == SO.Type.string_)
-					{
-						routedId = value.deserializeTo!string;
-						if (routedId.length > 0)
-							break;
-					}
-				}
-			}
+			if (object.type == SO.Type.object && key in object && object[key].type == SO.Type.string_)
+				return object[key].deserializeTo!string;
+			return null;
 		}
-		if (routedId.length > 0)
+
+		auto threadId = stringField(request.params, "threadId");
+		if (!threadId.length)
+			threadId = stringField(request.params, "conversationId");
+		if (threadId.length)
 		{
-			auto session = sessionForThread(routedId);
-			if (session.valid)
-				session.emitTranslatedEvent(tev);
+			auto turnId = stringField(request.params, "turnId");
+			if (!turnId.length && "turn" in request.params)
+				turnId = stringField(request.params["turn"], "id");
+			if (state_ != State.dead)
+				routeFrame(threadId, turnId, TurnFrameKind.other, Nullable!string.init, () {
+					auto route = routeForPublication(threadId);
+					if (route.valid)
+						route.emitTranslatedEvent(tev);
+				});
 		}
 		else
-		{
 			foreach (session; allSessions())
 				session.emitTranslatedEvent(tev);
-		}
 	}
 
-	private static TranslatedEvent makeDispatchFailureEvent(JsonRpcRequest request, JsonRpcError error)
-	{
-		TaskDiagnosticEvent event;
-		event.severity = TaskDiagnosticSeverity.error;
-		event.subject = agentMessageHandlingFailedSubject;
-		event.body = (request.isNotification ? "Codex notification " : "Codex request ")
-			~ markdownLiteral(request.method) ~ " could not be handled: "
-			~ markdownLiteral((cast(JsonRpcErrorCode) error.code).to!string) ~ " (" ~ error.code.to!string
-			~ "): " ~ markdownLiteral(error.message);
-		if (!request.isNotification)
-			event.body ~= "\n\nCyDo returned this error to Codex.";
-		return TranslatedEvent(toJson(event), request.source.idup);
-	}
 
 	package(cydo) void confirmedExit(int status)
 	{
@@ -1096,14 +1116,24 @@ class AppServerProcess : NativeRunHost
 			closeReadiness();
 		auto targets = routeSnapshot();
 		auto taskRouteIds = taskRoutes_.takeActive().keys;
+		TurnSequencer[void delegate(int)] childRoots;
+		foreach (threadId, route; sessions)
+			if (auto run = threadId in threads_)
+				if (run.root != threadId)
+					if (auto root = sessionForThread(run.root).sequencer)
+						childRoots[route.onServerExit] = root;
+		exitRoutes_ = sessions;
 		sessions = null;
 		foreach (tid; taskRouteIds)
 			if (tid < firstNonOperationRouteTid)
 				enforce(operationRouteReservations_.remove(tid),
 					"Exiting Codex operation route lost its reservation");
 		foreach (session; targets)
-			if (session.onServerExit !is null)
+			if (session.onServerExit !is null && session.onServerExit !in childRoots)
 				session.onServerExit(status);
+		foreach (exitChild, root; childRoots)
+			root.afterExit(() { scheduleOwnerExit(() { exitChild(status); }); });
+		scheduleOwnerExit({ exitRoutes_ = null; });
 		if (killed)
 			closeReadiness();
 		auto releases = releases_;
@@ -1112,6 +1142,14 @@ class AppServerProcess : NativeRunHost
 			? ThreadRelease.Cause.shutdown : ThreadRelease.Cause.serverExit;
 		foreach (release; releases)
 			release.fulfill(ThreadRelease(cause, status));
+	}
+
+	private CodexSessionRouteTarget[string] exitRoutes_;
+
+	private CodexSessionRouteTarget routeForPublication(string threadId)
+	{
+		return state_ == State.dead ? exitRoutes_.get(threadId, CodexSessionRouteTarget.init)
+			: sessionForThread(threadId);
 	}
 
 	package CodexSessionRouteTarget sessionForThread(string threadId)
@@ -1468,7 +1506,7 @@ unittest
 	assert(mineEvents.length == 0 && otherEvents.length == 0);
 
 	response = dispatch(valid);
-	assert(response.isError && response.error.get.code == JsonRpcErrorCode.internalError);
+	assert(!response.isError);
 	assert(diagnostic(mineEvents).body.canFind("boom"));
 	assert(otherEvents.length == 0);
 

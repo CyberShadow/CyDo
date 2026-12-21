@@ -107,7 +107,7 @@ import cydo.protocol : BatchResultEnvelope,
 	CydoTaskWaitingEvent, TaskOverrides, TranslatedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure;
-import cydo.agent.session : refuseUnacceptedImages, ActiveTurnInput, NativeUndoSubmissionRefusal, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
+import cydo.agent.session : refuseUnacceptedImages, NativeUndoSubmissionRefusal, ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt,
 	MessageSource, ReceiptDecisionSession, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
@@ -2298,12 +2298,6 @@ class App
 				auto claudeSession = cast(ClaudeCodeSession) target;
 				assert(claudeSession !is null);
 				submission = claudeSession.sendCompactCommand(content, nativeSubmissionUuid);
-			}
-			else if (dispatch == PreparedMessageDispatch.activeTurnOnly)
-			{
-				auto activeTurn = cast(ActiveTurnInput) target;
-				assert(activeTurn !is null);
-				submission = activeTurn.steerActiveTurn(content, nonce);
 			}
 			else if (receiptSession)
 			{

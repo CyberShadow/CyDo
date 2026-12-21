@@ -3134,7 +3134,7 @@ struct EventPatchEvent
 	@JSONOptional bool isCompactSummary;
 }
 
-@WireSemantics("For Codex, an accepted steer's receipt is published before the live turn/result for the turn it targeted.")
+@WireSemantics("For Codex, a submission admitted into an active turn receives its receipt before that turn's live turn/result. If Codex opens a new turn for input sent during an active turn, the carrier's complete output and live turn/result precede the new submission's receipt and turn output.")
 @WireSemantics("Pi's started reply accepts the opening submission; if the opener's echo is rewritten, CyDo retains that acceptance and records the rewrite as a cydo/task_diagnostic. Pi's handled reply accepts the submission, publishes its correlated user_message row live, and emits turn/result only when idle.")
 @WireSemantics("OpenCode offers the receipt only on HTTP 200 with a matching admission. The canonical echo follows receipt settlement and carries correlation only when accepted. Inbox delivery confirms consumption. Parked native inbox rows appear when OpenCode delivers them after resume. End waits for the current execution and leaves the native inbox intact.")
 @WireSemantics("For virtual routes, an accepted submission's matching canonical user echo can settle the outbox receipt before the send promise continuation runs. The receipt is appended before that echo in the receiving history generation. A superseding replay can publish a durable echo before a retained receipt.")

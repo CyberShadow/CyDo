@@ -472,6 +472,7 @@
 
       # Keys and dependency paths are relative to tests/.
       e2eSpecInputs = {
+        "backend/wait-until.test.ts" = [ "codex-steer-relay.mjs" ];
         "harness/codex-compaction-reminder.test.ts" = [ "codex-steer-relay.mjs" ];
         "harness/mcp-status.test.ts" = [ "mcp-status-fixture.mjs" "third-party-mcp-fixture.mjs" ];
         "harness-ui/mcp-controls.spec.ts" = [ "mcp-status-fixture.mjs" "third-party-mcp-fixture.mjs" ];

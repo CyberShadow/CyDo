@@ -259,15 +259,6 @@ struct TurnStartParams
 }
 
 @RPCFlatten @JSONPartial
-struct TurnSteerParams
-{
-	string threadId;
-	@JSONOptional string clientUserMessageId;
-	TurnStartInput[] input;
-	string expectedTurnId;
-}
-
-@RPCFlatten @JSONPartial
 struct TurnInterruptParams
 {
 	string threadId;
@@ -385,6 +376,13 @@ struct TerminalInteractionParams
 struct ThreadIdParams
 {
 	string threadId;
+}
+
+@RPCFlatten @JSONPartial
+struct ThreadCompactedParams
+{
+	string threadId;
+	@JSONOptional string turnId;
 }
 
 @JSONPartial

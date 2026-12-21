@@ -319,21 +319,25 @@ unittest
 			auto completedUndo = undo;
 			completedUndo.correlation_id = "completed-undo";
 			onNextTick(socketManager, {
-				running = preview();
-				assert(running.messages_removed == 2 && running.scope_ != original.scope_);
-				app.handleUndoTaskMsg(fixture.socket.client, pendingUndo);
-
-				connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"submission-thread",`
-					~ `"turn":{"id":"internal","rootTurnId":"internal"}}}`);
-				deliverCodexUserEchoForTest(session, prompt, "internal");
-				enum item = `"threadId":"submission-thread","turnId":"internal","item":{"id":"reply","type":"agentMessage","text":"Done"}`;
-				connection.receiveNotification(`{"method":"item/started","params":{` ~ item ~ "}}");
-				connection.receiveNotification(`{"method":"item/completed","params":{` ~ item ~ "}}");
-				connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"submission-thread",`
-					~ `"turn":{"id":"internal","status":"completed"}}}`);
 				assert(!session.openNativeTurn(openTurn));
 				assert(preview().scope_.length == 0);
-				app.handleUndoTaskMsg(fixture.socket.client, completedUndo);
+				onNextTick(socketManager, {
+					running = preview();
+					assert(running.messages_removed == 2 && running.scope_ != original.scope_);
+					app.handleUndoTaskMsg(fixture.socket.client, pendingUndo);
+
+					connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"submission-thread",`
+						~ `"turn":{"id":"internal","rootTurnId":"internal"}}}`);
+					deliverCodexUserEchoForTest(session, prompt, "internal");
+					enum item = `"threadId":"submission-thread","turnId":"internal","item":{"id":"reply","type":"agentMessage","text":"Done"}`;
+					connection.receiveNotification(`{"method":"item/started","params":{` ~ item ~ "}}");
+					connection.receiveNotification(`{"method":"item/completed","params":{` ~ item ~ "}}");
+					connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"submission-thread",`
+						~ `"turn":{"id":"internal","status":"completed"}}}`);
+					assert(session.openNativeTurn(openTurn) && openTurn is null);
+					assert(preview().scope_ == running.scope_);
+					app.handleUndoTaskMsg(fixture.socket.client, completedUndo);
+				});
 			});
 			drainNextTicksAndDueTimers();
 			string[] refused;

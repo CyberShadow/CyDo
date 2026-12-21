@@ -1575,6 +1575,14 @@ function handleResponses(req, res) {
       return;
     }
 
+    if (
+      isModeAReminderText(userText) &&
+      (intentText === "hold turn for rejected steer" || isModeAReminderText(intentText))
+    ) {
+      oaiStreamTextResponse(res, "boundary-compaction-reminder-observed");
+      return;
+    }
+
     if (intentText === "hold turn for rejected steer") {
       if (rejectedSteerReleaseRequested) {
         rejectedSteerReleaseRequested = false;
