@@ -55,7 +55,7 @@ private struct OutlineFixture
 	{
 		int origin;
 		string kind, text, label;
-		bool label_is_preview, steering, synthetic;
+		bool label_is_preview, markdown, steering, synthetic;
 		int question_count;
 		@JSONOptional Nullable!int row;
 		@JSONOptional string native_origin;
@@ -137,7 +137,7 @@ unittest
 		foreach (i, entry; actual)
 		{
 			auto captured = OutlineFixture.Entry(entry.origin, entry.kind.to!string, entry.text,
-				entry.label, entry.label_is_preview, entry.steering, entry.synthetic,
+				entry.label, entry.label_is_preview, entry.markdown, entry.steering, entry.synthetic,
 				entry.question_count, entry.row, entry.native_origin);
 			assert(captured == fixture.entries[i],
 				format("%s, entry %s: got %s, expected %s",

@@ -91,7 +91,11 @@ export function plainText(markdown: string): string {
   const { ast } = parser.append(source);
   const definitions = new Map<string, Definition>();
   for (const node of ast.children) collectDefinitions(node, definitions);
-  const text = textContent(ast, definitions).trim().replace(/\s+/gu, " ");
+  return singleLinePreview(textContent(ast, definitions));
+}
+
+export function singleLinePreview(source: string): string {
+  const text = source.trim().replace(/\s+/gu, " ");
   let preview = "";
   let points = 0;
   for (const point of text) {

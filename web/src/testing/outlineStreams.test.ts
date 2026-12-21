@@ -89,10 +89,11 @@ function captureStream({ name, driver, operations, stored }: Stream) {
           : "answer";
     const ask = block && readAskUserQuestion(block);
     const label = entry.cydoLabel ?? "";
+    const userBody = outlineUserBody(row);
     const text = !block
       ? entry.cydoLabelIsPreview
         ? label
-        : outlineUserBody(row)
+        : userBody.text
       : block.type === "text"
         ? block.text
         : entry.questionCount
@@ -106,6 +107,10 @@ function captureStream({ name, driver, operations, stored }: Stream) {
         text: outlineTextPrefix(text),
         label,
         label_is_preview: entry.cydoLabelIsPreview ?? false,
+        markdown:
+          kind === "agent" ||
+          kind === "question" ||
+          (kind === "user" && !entry.cydoLabelIsPreview && userBody.markdown),
         steering: kind === "user" && !!row.isSteering,
         synthetic: kind === "user" && !!row.isSynthetic,
         native_origin: kind === "user" ? row.nativeOrigin : undefined,

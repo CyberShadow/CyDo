@@ -89,7 +89,7 @@ harnessTest(
   async ({ client, agentType }) => {
     const tid = await client.createTask(
       agentType,
-      'reply with "outline-opening"',
+      'reply with "outline-opening" **word** [x](y)  a\nb',
     );
     await waitForText(client, tid, "outline-opening");
     client.sendMessage(tid, "text before tool");
@@ -97,6 +97,10 @@ harnessTest(
     await addTail(client, tid);
 
     const full = await expectWindowParity(client, tid, agentType);
+    assert.equal(
+      full.find(({ kind }) => kind === "user")?.preview,
+      'reply with "outline-opening" **word** [x](y) a b',
+    );
     assert.deepEqual(
       full.filter(({ kind }) => kind === "agent").map(({ preview }) => preview),
       ["outline-opening", "pre-tool-visible-text", "Done.", "outline-tail"],

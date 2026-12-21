@@ -18,6 +18,7 @@ function prefixEntry(
     kind,
     text: `Entry ${origin}`,
     label_is_preview: false,
+    markdown: kind === "agent" || kind === "question",
     steering: false,
     synthetic: false,
     ...(row === undefined ? {} : { row }),
@@ -86,6 +87,7 @@ describe("windowed conversation overview", () => {
     const prefix = replayStart(makeTaskState(1), 20, [
       {
         ...prefixEntry(2, "user"),
+        markdown: true,
         steering: true,
         synthetic: true,
         native_origin: "peer",

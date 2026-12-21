@@ -439,6 +439,7 @@ it.each([
     kind: "user" as const,
     text: message.content[0]!.text,
     label_is_preview: false,
+    markdown: false,
     steering: false,
     synthetic: false,
   }));

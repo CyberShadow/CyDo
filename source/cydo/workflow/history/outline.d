@@ -375,7 +375,8 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 		auto body = selectVisibleUser!(body => body.hasMeta)(history, origin,
 			(size_t seq) => selectUserOrigin(history, seq, replayUserMeta));
 		entries ~= OrderedEntry(user.order, HistoryOutlineEntry(origin, HistoryOutlineKind.user,
-			body.text, body.label, body.labelIsPreview, user.steering, user.synthetic,
+			body.text, body.label, body.labelIsPreview, body.hasMeta ? body.markdown : user.synthetic,
+			user.steering, user.synthetic,
 			native_origin: user.nativeOrigin));
 	}
 	foreach (origin, block; blocks)
@@ -385,14 +386,14 @@ HistoryOutlineEntry[] historyOutline(ref HistoryStore history, size_t windowStar
 		{
 			if (!block.questionCount) continue;
 			entries ~= OrderedEntry(order, HistoryOutlineEntry(origin, HistoryOutlineKind.question,
-				block.text.text, question_count: block.questionCount, row: nullable(block.row)));
+				block.text.text, markdown: true, question_count: block.questionCount, row: nullable(block.row)));
 			if (!block.denied && block.hasAnswer)
 				entries ~= OrderedEntry(order, HistoryOutlineEntry(origin, HistoryOutlineKind.answer,
 					block.answer, row: nullable(block.row)));
 		}
 		else if (block.hasText)
 			entries ~= OrderedEntry(order, HistoryOutlineEntry(origin, HistoryOutlineKind.agent,
-				block.text.text, row: nullable(block.row)));
+				block.text.text, markdown: true, row: nullable(block.row)));
 	}
 	sort!((ref a, ref b) => a.before(b))(entries);
 	auto result = new HistoryOutlineEntry[entries.length];

@@ -2168,6 +2168,8 @@ struct HistoryOutlineEntry
 	string text;
 	@JSONOptional string label;
 	bool label_is_preview;
+	@WireSemantics("Whether to project the raw text as Markdown. Agent text and questions use Markdown. Answers and fallback labels use literal text. Framed user bodies follow their body format, and unframed user bodies use Markdown only when synthetic.")
+	bool markdown;
 	bool steering;
 	bool synthetic;
 	@JSONOptional int question_count;

@@ -1,4 +1,4 @@
-import { plainText } from "./lib/plainText";
+import { plainText, singleLinePreview } from "./lib/plainText";
 import type {
   HistoryOutlineEntry,
   HistoryOutlineKind,
@@ -7,10 +7,10 @@ import { messageBadges } from "./components/MessageBadges";
 import { readAskUserQuestion } from "./askUserQuestion";
 import type { Block, DisplayMessage, TaskState } from "./types";
 import {
-  canonicalUserTextFromContentAndMeta,
   systemMessageLabel,
   canonicalUserTextFromDisplayMessage,
 } from "./userText";
+import { selectSystemUserMessageDisplay } from "./systemUserMessageDisplay";
 
 export interface ConversationOutlineEntry {
   kind: "user" | "agent";
@@ -48,10 +48,17 @@ export function isOutlineWhitespaceOnly(text: string): boolean {
   return !/\S/u.test(text);
 }
 
-export function outlineUserBody(msg: DisplayMessage): string {
-  return msg.cydoMetas
-    ? canonicalUserTextFromContentAndMeta(undefined, msg.cydoMetas)
-    : canonicalUserTextFromDisplayMessage(msg);
+export function outlineUserBody(msg: DisplayMessage) {
+  const firstPart = msg.cydoMetas?.[0];
+  return firstPart
+    ? (selectSystemUserMessageDisplay(firstPart)?.body ?? {
+        text: "",
+        markdown: false,
+      })
+    : {
+        text: canonicalUserTextFromDisplayMessage(msg),
+        markdown: !!msg.isSynthetic,
+      };
 }
 
 function outlineAnswerParts({
@@ -139,8 +146,8 @@ export function conversationOutline({
 
       const firstPart = msg.cydoMetas?.[0];
       const cydoLabel = firstPart && systemMessageLabel(firstPart);
-      const body = outlineUserBody(msg);
-      const labelIsPreview = !!cydoLabel && isOutlineWhitespaceOnly(body);
+      const { text, markdown } = outlineUserBody(msg);
+      const labelIsPreview = !!cydoLabel && isOutlineWhitespaceOnly(text);
       entries.push({
         kind: "user",
         origin: msg.originSeq ?? seq,
@@ -148,7 +155,12 @@ export function conversationOutline({
         badge: outlineUserBadge(msg),
         cydoLabel,
         cydoLabelIsPreview: labelIsPreview,
-        preview: outlinePreview(labelIsPreview ? cydoLabel : body),
+        preview:
+          markdown && !labelIsPreview
+            ? outlinePreview(text)
+            : singleLinePreview(
+                outlineTextPrefix(labelIsPreview ? cydoLabel : text),
+              ),
         key: msg.id,
         messageKey: msg.id,
         final: false,
@@ -178,7 +190,9 @@ export function conversationOutline({
             kind: "user",
             origin: block.originSeq!,
             originKind: "answer",
-            preview: outlinePreview(outlineAnswerText(ask)),
+            preview: singleLinePreview(
+              outlineTextPrefix(outlineAnswerText(ask)),
+            ),
             key: `${key}:answer`,
             messageKey: msg.id,
             blockKey: key,
@@ -221,7 +235,9 @@ const prefixEntryProjections = new WeakMap<
 function projectPrefixEntry(entry: HistoryOutlineEntry) {
   const cached = prefixEntryProjections.get(entry);
   if (cached !== undefined) return cached;
-  const preview = plainText(entry.text);
+  const preview = entry.markdown
+    ? plainText(entry.text)
+    : singleLinePreview(entry.text);
   const projected: ConversationOutlineEntry | null =
     entry.kind === "agent" && !preview
       ? null

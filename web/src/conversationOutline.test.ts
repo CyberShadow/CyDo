@@ -12,6 +12,70 @@ describe("conversation overview", () => {
     content: [{ type: "text", text: "Question" }],
   };
 
+  const formattedText = "**word** [x](y)  a\nb &amp;";
+  const literalPreview = "**word** [x](y) a b &amp;";
+  const markdownPreview = "word x a b &";
+
+  it.each<{
+    label: string;
+    flags: Partial<DisplayMessage>;
+    preview: string;
+  }>([
+    { label: "a human prompt", flags: {}, preview: literalPreview },
+    {
+      label: "a framed first prompt",
+      flags: {
+        isSynthetic: true,
+        cydoMetas: [
+          {
+            label: "Session start: agentic",
+            bodyVar: "prompt",
+            bodyMarkdown: false,
+            vars: { prompt: formattedText },
+          },
+        ],
+      },
+      preview: literalPreview,
+    },
+    {
+      label: "a synthetic message",
+      flags: { isSynthetic: true },
+      preview: markdownPreview,
+    },
+    {
+      label: "a framed task prompt",
+      flags: {
+        isSynthetic: true,
+        cydoMetas: [
+          {
+            label: "Task prompt: parent -> child",
+            bodyVar: "prompt",
+            bodyMarkdown: true,
+            vars: { prompt: formattedText },
+          },
+        ],
+      },
+      preview: markdownPreview,
+    },
+  ])("previews $label using its text format", ({ flags, preview }) => {
+    const entries = conversationOutline({
+      messages: [
+        {
+          ...prompt,
+          content: [
+            {
+              type: "text",
+              text: flags.cydoMetas ? "Framed message" : formattedText,
+            },
+          ],
+          ...flags,
+        },
+      ],
+      blocks: new Map(),
+    });
+    expect(entries).toMatchObject([{ kind: "user", preview }]);
+  });
+
   it.each([
     ["steering", { isSteering: true, isSynthetic: true }],
     ["synthetic", { isSynthetic: true }],
@@ -86,13 +150,17 @@ describe("conversation overview", () => {
   });
 
   it("marks the preview as a fallback to the original CyDo label", () => {
-    const label = "Task   result";
+    const label = "**Task**   result";
     const entries = conversationOutline({
       messages: [{ ...prompt, cydoMetas: [{ label }] }],
       blocks: new Map(),
     });
     expect(entries).toMatchObject([
-      { preview: "Task result", cydoLabel: label, cydoLabelIsPreview: true },
+      {
+        preview: "**Task** result",
+        cydoLabel: label,
+        cydoLabelIsPreview: true,
+      },
     ]);
   });
 
@@ -377,6 +445,42 @@ describe("conversation overview", () => {
           ({ blockKey, kind }) => blockKey === key && kind === "user",
         ),
       ).toMatchObject([{ preview }]);
+    },
+  );
+
+  it.each([
+    ["free-text", { customText: formattedText }],
+    ["legacy joined", { joined: formattedText }],
+  ] as const)(
+    "preserves a %s answer and comment literally",
+    (_label, answer) => {
+      let task = replayInitialState("codex");
+      for (const op of replayStream("codex", 1, {
+        askUserQuestion: "structured",
+      })) {
+        if (op.kind !== "event") continue;
+        task = reduceMessage(task, op.event, op.seq, op.ts, op.refs);
+      }
+
+      const key = task.itemIdMap.get("overview-question")!;
+      const block = task.blocks.get(key)!;
+      const blocks = new Map(task.blocks);
+      blocks.set(key, {
+        ...block,
+        ask: {
+          questions: block.ask?.questions,
+          answers: [{ question: "Which regions?", ...answer }],
+          comment: "See [notes](url)  &amp;\n**later**",
+        },
+      });
+
+      expect(
+        conversationOutline({ ...task, blocks }).filter(
+          ({ originKind }) => originKind === "answer",
+        ),
+      ).toMatchObject([
+        { preview: `${literalPreview} · See [notes](url) &amp; **later**` },
+      ]);
     },
   );
 

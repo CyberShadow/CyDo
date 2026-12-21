@@ -55,13 +55,14 @@ bool isOutlineWhitespaceOnly(string text)
 {
 	string label, bodyVar;
 	int tid;
+	bool bodyMarkdown;
 	string[string] vars;
 }
 
 struct OutlineUserBody
 {
 	string text, label;
-	bool hasMeta, labelIsPreview;
+	bool hasMeta, labelIsPreview, markdown;
 }
 
 OutlineUserBody selectOutlineUser(ref const UserEventInput event, JSONFragment meta, bool receipt = false)
@@ -74,7 +75,7 @@ OutlineUserBody selectOutlineUser(ref const UserEventInput event, JSONFragment m
 	auto fields = jsonParse!(Nullable!(OutlineUserMeta[]))(meta.json is null ? "null" : meta.json);
 	TextPrefix prefix;
 	string label;
-	bool hasBody;
+	bool hasBody, markdown;
 	if (!fields.isNull)
 	{
 		const data = fields.get[0];
@@ -84,6 +85,7 @@ OutlineUserBody selectOutlineUser(ref const UserEventInput event, JSONFragment m
 			auto body = data.vars.get(data.bodyVar, null);
 			prefix.append(body);
 			hasBody = !isOutlineWhitespaceOnly(body);
+			markdown = data.bodyMarkdown;
 		}
 	}
 	else if (event.content.json.length && event.content.json[0] == '[')
@@ -102,5 +104,5 @@ OutlineUserBody selectOutlineUser(ref const UserEventInput event, JSONFragment m
 
 	const labelIsPreview = label.length != 0 && !hasBody;
 	return OutlineUserBody(labelIsPreview ? outlineTextPrefix(label) : prefix.text,
-		label, !fields.isNull, labelIsPreview);
+		label, !fields.isNull, labelIsPreview, markdown && !labelIsPreview);
 }
