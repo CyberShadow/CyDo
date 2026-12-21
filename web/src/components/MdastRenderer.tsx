@@ -51,6 +51,7 @@ import { GitCommitCard } from "./git/GitCommitCard";
 import { DetachedGitCommitToggle, GitCommitChip } from "./git/GitCommitChip";
 import { GitSubjectBatchProvider } from "./git/GitSubjectBatch";
 import { OpenInFileViewerButton } from "./file-preview/OpenInFileViewerButton";
+import { ExpandableCard } from "./file-preview/ExpandableCard";
 import { LiveFilePreview, fileTabUrl } from "./file-preview/LiveFilePreview";
 import {
   collectHostedLinks,
@@ -908,14 +909,14 @@ function useLinkHost(
         } else {
           const { path } = target;
           panels.push(
-            <figure key={key} class="local-file-expansion" data-markdown="">
-              <figcaption class="local-file-expansion-caption" title={path}>
-                <PathDisplay path={path} />
-              </figcaption>
-              <div class="local-file-expansion-body">
-                <LiveFilePreview path={path} linkImage />
-              </div>
-            </figure>,
+            <ExpandableCard
+              key={key}
+              description={path}
+              label={<PathDisplay path={path} />}
+              collapseHostedPreview={toggle}
+            >
+              <LiveFilePreview path={path} linkImage />
+            </ExpandableCard>,
           );
         }
       }

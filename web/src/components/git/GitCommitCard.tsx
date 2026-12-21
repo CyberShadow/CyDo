@@ -12,7 +12,7 @@ import { useVisibleFetch } from "../../useVisibleFetch";
 import { CopyButton } from "../CopyButton";
 import { useLocalFileAccess } from "../LocalFileContext";
 import { PathDisplay } from "../PathDisplay";
-import { ExpandableRow } from "../file-preview/ExpandableRow";
+import { ExpandableCard } from "../file-preview/ExpandableCard";
 import { GitCommitChip } from "./GitCommitChip";
 import { GitFileDiff } from "./GitFileDiff";
 import { GitSubjectBatchProvider } from "./GitSubjectBatch";
@@ -254,7 +254,7 @@ function ChangedFile({
   view: GitCommitView;
 }) {
   return (
-    <ExpandableRow
+    <ExpandableCard
       description={file.path}
       copyPath={
         file.path_lossy
@@ -285,6 +285,6 @@ function ChangedFile({
           file={file}
         />
       )}
-    </ExpandableRow>
+    </ExpandableCard>
   );
 }

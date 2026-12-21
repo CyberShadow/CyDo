@@ -55,7 +55,7 @@ test(
     await expect(metadata.locator(".btn-copy")).toHaveCount(0);
 
     const files = card.locator(".git-commit-files");
-    const file = files.locator(".expandable-row").filter({
+    const file = files.locator(".expandable-card").filter({
       has: page.getByText("README.md", { exact: true }),
     });
     await expect(file.getByText("README.md", { exact: true })).toBeVisible();
@@ -64,7 +64,7 @@ test(
     await file
       .getByRole("button", { name: "Expand README.md", exact: true })
       .click();
-    await file.locator(".expandable-row-frame").scrollIntoViewIfNeeded();
+    await file.locator(".expandable-card-body").scrollIntoViewIfNeeded();
     await expect(diffLine).toBeVisible();
     await expect(diffLine).toContainText("test");
 
@@ -87,11 +87,11 @@ test(
     const editReply = assistantText(page, editDescription);
     await editReply.locator(".git-commit-chip .task-link-title").click();
     await editReply.locator(cardBodySelector).scrollIntoViewIfNeeded();
-    const guide = editReply.locator(".git-commit-card .expandable-row").filter({
+    const guide = editReply.locator(".git-commit-card .expandable-card").filter({
       has: page.getByText(documentPath, { exact: true }),
     });
     await guide.getByRole("button", { name: "Expand guide.md", exact: true }).click();
-    await guide.locator(".expandable-row-frame").scrollIntoViewIfNeeded();
+    await guide.locator(".expandable-card-body").scrollIntoViewIfNeeded();
     const lineDiff = guide.locator(".diff-view");
     await expect(lineDiff.locator(".diff-added")).toContainText("Changed paragraph.");
     await expect(lineDiff).not.toContainText("Guide introduction");

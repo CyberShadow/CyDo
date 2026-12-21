@@ -176,7 +176,7 @@ describe("Markdown directory links", () => {
 
     async function expandRow(listing: Element, path: string) {
       const toggle = button(listing, `Expand ${path}`)!;
-      const header = toggle.closest(".expandable-row-header")!;
+      const header = toggle.closest(".expandable-card-header")!;
       expect(header.parentElement?.parentElement).toBe(listing);
       await click(toggle);
       const panel = header.nextElementSibling;
@@ -233,16 +233,16 @@ describe("Markdown directory links", () => {
       ready: () =>
         directory.textContent.includes("Contents of the hidden file"),
     });
-    const preview = directory.querySelector(".expandable-row-frame");
-    expect(preview?.querySelector("figcaption")).toBeNull();
+    const preview = directory.querySelector(".expandable-card-body");
+    expect(preview?.previousElementSibling?.matches("figcaption")).toBe(true);
     expect(
       preview?.previousElementSibling?.querySelector(
-        ".expandable-row-label > a + .btn-copy",
+        ".expandable-card-label > a + .btn-copy",
       ),
     ).not.toBeNull();
     const annotatedRows = Array.from(
       directory.querySelectorAll(
-        ".expandable-row-label > .directory-entry-target",
+        ".expandable-card-label > .directory-entry-target",
       ),
       (target) => {
         const copy = target.previousElementSibling!;

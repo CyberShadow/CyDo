@@ -2,9 +2,9 @@
 import { render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ExpandableRow } from "./ExpandableRow";
+import { ExpandableCard } from "./ExpandableCard";
 
-describe("ExpandableRow", () => {
+describe("ExpandableCard", () => {
   let container: HTMLDivElement;
   const preview = "Preview contents";
 
@@ -38,12 +38,12 @@ describe("ExpandableRow", () => {
   it("expands and collapses when the row label is clicked with a collapsed selection", async () => {
     await act(() => {
       render(
-        <ExpandableRow
+        <ExpandableCard
           description="README.md"
           label={<span id="row-label">README.md</span>}
         >
           {preview}
-        </ExpandableRow>,
+        </ExpandableCard>,
         container,
       );
     });
@@ -67,12 +67,12 @@ describe("ExpandableRow", () => {
   it("keeps the preview open when the row label is clicked with text selected", async () => {
     await act(() => {
       render(
-        <ExpandableRow
+        <ExpandableCard
           description="README.md"
           label={<span id="row-label">README.md</span>}
         >
           {preview}
-        </ExpandableRow>,
+        </ExpandableCard>,
         container,
       );
     });
@@ -95,12 +95,12 @@ describe("ExpandableRow", () => {
   it("keeps a keyboard-focusable toggle button that expands and collapses", async () => {
     await act(() => {
       render(
-        <ExpandableRow
+        <ExpandableCard
           description="README.md"
           label={<span id="row-label">README.md</span>}
         >
           {preview}
-        </ExpandableRow>,
+        </ExpandableCard>,
         container,
       );
     });
@@ -132,7 +132,7 @@ describe("ExpandableRow", () => {
       const content = <span id="inner-action">Open README.md</span>;
       await act(() => {
         render(
-          <ExpandableRow
+          <ExpandableCard
             description="README.md"
             label="README.md"
             controls={
@@ -148,7 +148,7 @@ describe("ExpandableRow", () => {
             }
           >
             {preview}
-          </ExpandableRow>,
+          </ExpandableCard>,
           container,
         );
       });

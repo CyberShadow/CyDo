@@ -4,7 +4,7 @@ import { CopyButton } from "../CopyButton";
 import { ExpandToggle } from "./ExpandToggle";
 import { isPlainLinkClick } from "./linkClick";
 
-export function ExpandableRow({
+export function ExpandableCard({
   description,
   label,
   labelHref,
@@ -13,6 +13,7 @@ export function ExpandableRow({
   controls,
   copyPath,
   children,
+  collapseHostedPreview,
 }: {
   description: string;
   label: ComponentChildren;
@@ -22,12 +23,16 @@ export function ExpandableRow({
   controls?: ComponentChildren;
   copyPath?: string;
   children?: ComponentChildren;
+  collapseHostedPreview?: () => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [localExpanded, setExpanded] = useState(false);
 
-  function toggle() {
+  const hosted = collapseHostedPreview !== undefined;
+  const expanded = hosted || localExpanded;
+  function toggleLocal() {
     setExpanded((previous) => !previous);
   }
+  const toggle = collapseHostedPreview ?? toggleLocal;
 
   function onRowClick(event: MouseEvent) {
     if (
@@ -40,12 +45,19 @@ export function ExpandableRow({
   }
 
   return (
-    <div class="expandable-row">
-      <div
-        class="tool-path-wrap expandable-row-header"
+    <figure
+      class={
+        hosted ? "expandable-card local-file-expansion" : "expandable-card"
+      }
+      data-expanded={expanded}
+      data-markdown={hosted ? "" : undefined}
+    >
+      <figcaption
+        title={hosted ? description : undefined}
+        class="tool-path-wrap expandable-card-header"
         onClick={children ? onRowClick : undefined}
       >
-        <span class="expandable-row-label">
+        <span class="expandable-card-label">
           {labelHref === undefined ? (
             label
           ) : (
@@ -65,9 +77,9 @@ export function ExpandableRow({
           {copyPath !== undefined && <CopyButton text={copyPath} />}
           {annotation}
         </span>
-        <span class="expandable-row-summary">{summary}</span>
+        <span class="expandable-card-summary">{summary}</span>
         <span class="local-file-link-controls">
-          {children && (
+          {children && !hosted && (
             <ExpandToggle
               label={description}
               expanded={expanded}
@@ -76,12 +88,12 @@ export function ExpandableRow({
           )}
           {controls}
         </span>
-      </div>
+      </figcaption>
       {expanded && children && (
-        <figure class="local-file-expansion expandable-row-frame">
-          <div class="local-file-expansion-body">{children}</div>
-        </figure>
+        <div class="local-file-expansion-body expandable-card-body">
+          {children}
+        </div>
       )}
-    </div>
+    </figure>
   );
 }

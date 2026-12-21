@@ -124,7 +124,8 @@ test(
 
     writeFileSync(notesPath, "# Second heading\n");
     await viewer.getByRole("button", { name: "Close", exact: true }).click();
-    await collapseNotes.click();
+    await notesPanel.locator("figcaption").click();
+    await expect(expandNotes).toHaveAttribute("aria-expanded", "false");
     await expect(notesPanel).toHaveCount(0);
     await expandNotes.click();
     await notesPanel.scrollIntoViewIfNeeded();

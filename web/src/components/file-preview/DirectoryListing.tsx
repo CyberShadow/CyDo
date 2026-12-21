@@ -2,7 +2,7 @@ import type { DirectoryListing as DirectoryListingData } from "../../generated/p
 import { formatBytes } from "../../lib/formatBytes";
 import { resolvePosixPath } from "../../lib/localFileLinks";
 import type { LocalFileAccess } from "../LocalFileContext";
-import { ExpandableRow } from "./ExpandableRow";
+import { ExpandableCard } from "./ExpandableCard";
 import { fileTabUrl, LiveFilePreview } from "./LiveFilePreview";
 import { OpenInFileViewerButton } from "./OpenInFileViewerButton";
 
@@ -23,7 +23,7 @@ export function DirectoryListing({
         const isDirectory = entry.kind === "directory";
         const isFile = entry.kind === "file";
         return (
-          <ExpandableRow
+          <ExpandableCard
             summary={entry.size == null ? undefined : formatBytes(entry.size)}
             key={entry.name_lossy ? index : entryPath}
             description={entryPath}
@@ -64,7 +64,7 @@ export function DirectoryListing({
             {!entry.name_lossy && (isDirectory || isFile) && (
               <LiveFilePreview path={entryPath} linkImage />
             )}
-          </ExpandableRow>
+          </ExpandableCard>
         );
       })}
       {remaining > 0 && <div>… and {remaining} more</div>}
