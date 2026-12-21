@@ -3247,14 +3247,21 @@ struct CallOutcome
 	@JSONOptional int[] tasks;
 	@JSONOptional int qid;
 	@JSONOptional int tid;
+	@WireSemantics("The call's own work is in_progress or complete. Complete means an Ask or Task result is ready for delivery or an Answer was sent.")
 	string status;
+	@WireSemantics("Describes what the call did and how pending results will arrive.")
+	string note;
 }
 
 struct CarrierResult
 {
+	@WireSemantics("Why the call returned early without an incoming event. Present when manually backgrounded, or released to let the task reply to a pending question.")
+	@JSONOptional string interruption;
+	@WireSemantics("The call's own outcome and delivery note, when separate from the incoming event and not already carried by another call.")
 	@JSONOptional Nullable!CallOutcome result;
-	@WireSemantics("The mailbox event that woke the carrier. Omitted when the user manually backgrounds the call, or when CyDo returns it early because the task owes a reply that a task this call waits on needs, leaving outstanding results available for later delivery. A Task call only carries its own batch result.")
+	@WireSemantics("The mailbox event that woke the carrier. Omitted on interruption. A Task call only carries its own batch result.")
 	@JSONOptional JSONFragment incoming_event;
+	@WireSemantics("How other outstanding results will arrive when interruption is present and result is absent.")
 	@JSONOptional string note;
 }
 

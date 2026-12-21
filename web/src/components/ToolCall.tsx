@@ -1301,13 +1301,16 @@ export function formatCydoTaskResultItem(item: Record<string, unknown>): {
             ? item.result
             : typeof item.note === "string"
               ? item.note
-              : null;
+              : typeof item.interruption === "string"
+                ? item.interruption
+                : null;
   const {
     error: _error,
     message: _message,
     summary: _summary,
     result: _result,
     note: _note,
+    interruption: _interruption,
     ...rest
   } = item;
   return { fields: rest, text };
@@ -3729,6 +3732,7 @@ export function resultTaskCaption(
 }
 
 export function resultQuestionEvent(
+  tool: string,
   status: unknown,
   qid: unknown,
 ): QuestionEventRef | undefined {
@@ -3743,6 +3747,16 @@ export function resultQuestionEvent(
     case "open":
     case "ready":
       return { qid, event: "question_received" };
+    case "in_progress":
+    case "complete":
+      switch (tool) {
+        case "cydo:Answer":
+          return { qid, event: "answer_received" };
+        case "cydo:Ask":
+        case "cydo:Request":
+          return { qid, event: "question_received" };
+      }
+      return undefined;
     default:
       return undefined;
   }
@@ -4609,7 +4623,7 @@ export function toolResultView(
               <TaskLink
                 layout="row"
                 tid={tidVal}
-                event={resultQuestionEvent(fields.status, fields.qid)}
+                event={resultQuestionEvent(qKey, fields.status, fields.qid)}
                 testId="cydo-task-spec-open"
               />
             ) : null;

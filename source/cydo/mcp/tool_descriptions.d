@@ -475,7 +475,9 @@ unittest
 			"A Task call returns only its own batch's result. Other batches arrive through a blocked Ask or Answer "
 			~ "call or as a system message."), description);
 		assert(description.canFind(
-			"A call also returns early when a task it waits on needs your reply."), description);
+			"`interruption` explains an early return, such as when a task you wait on needs your reply."), description);
+		assert(description.canFind(
+			"A separate `result` shows what the call did, its `status` (`in_progress` or `complete`), and a delivery `note`."), description);
 		assert(description.canFind(
 			"the child `tid`s in the `tasks` list for batch results."), description);
 		assert(!description.canFind("returns early with a `qid`"), description);

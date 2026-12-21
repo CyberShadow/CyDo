@@ -5,6 +5,7 @@ import type { ToolResult, ToolResultContent } from "./types";
 // Map qualified tool key → set of known (ignored + consumed) toolResult field names.
 const cydoCarrierResultFields = new Set([
   ...Object.keys({
+    interruption: true,
     result: true,
     incoming_event: true,
     note: true,
@@ -413,14 +414,24 @@ export function parseCydoTaskResultPayload(payload: unknown): unknown[] | null {
   }
   if (
     parsedObj?.incoming_event !== undefined ||
-    parsedObj?.result !== undefined
+    parsedObj?.result !== undefined ||
+    parsedObj?.interruption !== undefined
   ) {
-    const wrapped = parsedObj as typeof parsedObj & CarrierResult;
-    const { incoming_event, result, note } = wrapped;
+    const wrapped = parsedObj as Omit<CarrierResult, "result"> & {
+      result?: Partial<NonNullable<CarrierResult["result"]>>;
+    };
+    const { interruption, incoming_event, result, note } = wrapped;
     const incoming = parseCydoTaskResultPayload(incoming_event);
-    return result != null && typeof result === "object"
-      ? [...(incoming ?? []), { ...result, note }]
-      : incoming;
+    const items = [
+      ...(interruption ? [{ interruption }] : []),
+      ...(result != null && typeof result === "object"
+        ? [{ ...result, note: result.note ?? note }]
+        : note
+          ? [{ note }]
+          : []),
+      ...(incoming ?? []),
+    ];
+    return items.length > 0 ? items : null;
   }
   const arr: unknown[] | null = Array.isArray(payload)
     ? payload

@@ -134,6 +134,26 @@ unittest
 	f.finds(46, Event.answer_received, carrier);
 }
 
+@("Question locator resolves Ask and Answer outcomes with unified statuses")
+unittest
+{
+	alias Event = QuestionEvent;
+	Fixture f;
+	f.initialize();
+	auto pending = f.start("pending-ask", "Ask");
+	f.result("pending-ask", `"content":"","tool_result":{"interruption":"Returned early.","result":{"status":"in_progress","qid":51,"tid":7,"note":"Question sent."}}`);
+	f.finds(51, Event.question_sent, pending);
+
+	auto complete = f.start("complete-ask", "Ask");
+	f.result("complete-ask", `"content":"","tool_result":{"result":{"status":"complete","qid":52,"tid":7,"note":"Answer arrived."},"incoming_event":{"status":"question","qid":53,"tid":8}}`);
+	f.finds(52, Event.question_sent, complete);
+	f.finds(53, Event.question_received, complete);
+
+	auto answer = f.start("answer-carrier", "Answer", 53);
+	f.result("answer-carrier", `"content":"","tool_result":{"result":{"status":"complete","qid":53,"tid":8,"note":"Answer delivered."}}`);
+	f.finds(53, Event.answer_sent, answer);
+}
+
 @("Question locator finds pending calls and excludes unrelated scopes and rejected Answers")
 unittest
 {

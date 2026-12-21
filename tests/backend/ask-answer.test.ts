@@ -431,6 +431,28 @@ harnessTest(
         ),
       ),
     );
+    const carrierItems = toolResults(client, parent, "cydo:Task")
+      .map(getCydoTaskResultItems)
+      .find((items) =>
+        items?.some(
+          (item) =>
+            (item as ResultItem).status === "question" &&
+            (item as ResultItem).qid === first.qid,
+        ),
+      );
+    const [firstLaunched, lastLaunched] = [...children].sort((a, b) => a - b);
+    assert.deepEqual(carrierItems, [
+      {
+        tasks: [firstLaunched, lastLaunched],
+        status: "in_progress",
+        note:
+          `Sub-tasks ${firstLaunched} and ${lastLaunched} have started. Their results arrive together once all of them have finished, and ` +
+          "will be returned by a later blocking Ask or Answer call, " +
+          "or delivered to you as a system message when you end your turn. " +
+          "Ending your turn does not end your task while they are pending.",
+      },
+      first,
+    ]);
     const { qid: firstQid, tid: firstChild } = first;
     assert.ok(typeof firstQid === "number" && typeof firstChild === "number");
     const secondChild = children.find((child) => child !== firstChild)!;

@@ -747,12 +747,14 @@ harnessTest(
       tid: 3,
     });
     assert.deepEqual(
-      result.map(({ status, tid }) => ({ status, tid })),
+      result.map(({ status, tid, qid }) => ({ status, tid, qid })),
       [
-        { status: "success", tid: 2 },
-        { status: "success", tid: 3 },
+        { status: "complete", tid: 3, qid },
+        { status: "success", tid: 2, qid: undefined },
+        { status: "success", tid: 3, qid: undefined },
       ],
     );
+    assert.equal(result[0]?.note, "Your answer was delivered to task 3.");
     await waitForFrame(
       client,
       beforeAnswer,
@@ -762,7 +764,7 @@ harnessTest(
         frame.from_tid === child &&
         frame.to_tid === parent,
     );
-    assert.equal(result[0]?.summary, "normal-child-done");
+    assert.equal(result[1]?.summary, "normal-child-done");
     assert.deepEqual(
       client.childTids(parent, "subtask").sort((a, b) => a - b),
       [2, 3],

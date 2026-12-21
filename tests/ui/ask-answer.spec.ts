@@ -72,7 +72,7 @@ test("Ask/Answer: two children asking simultaneously are queued", async ({
   );
   await expect(
     currentMessageList(page).getByText(
-      /Results for these will be returned by a later blocking Ask or Answer/,
+      /Sub-tasks \d+ and \d+ have started\. Their results arrive together/,
     ),
   ).toBeVisible();
   const firstQid = firstQuestion["qid"] as number;

@@ -226,6 +226,39 @@ describe("CyDo task result helpers", () => {
     ).toEqual([{ ...result, note }]);
   });
 
+  it("puts the interruption before the nested outcome", () => {
+    const interruption = "This call was manually backgrounded by the user.";
+    const result = {
+      tasks: [3],
+      status: "in_progress",
+      note: "Sub-task 3 has started.",
+    };
+    expect(
+      getCydoTaskResultItems(
+        makeResult({ toolResult: { result, interruption } }),
+      ),
+    ).toEqual([{ interruption }, result]);
+  });
+
+  it("keeps the interruption when there is no remaining outcome", () => {
+    const interruption = "This call was manually backgrounded by the user.";
+    expect(
+      getCydoTaskResultItems(makeResult({ toolResult: { interruption } })),
+    ).toEqual([{ interruption }]);
+  });
+
+  it("shows a delivery note for outstanding work without an own outcome", () => {
+    const interruption =
+      "This call returned early so you can reply to a pending question that a task you are waiting on needs.";
+    const note =
+      "Results of your outstanding sub-tasks and questions will be returned by a later blocking Ask or Answer call.";
+    expect(
+      getCydoTaskResultItems(
+        makeResult({ toolResult: { interruption, note } }),
+      ),
+    ).toEqual([{ interruption }, { note }]);
+  });
+
   it("prefers structured tool results over content text", () => {
     const items = getCydoTaskResultItems(
       makeResult(
@@ -4254,24 +4287,34 @@ describe("CyDo task result headers", () => {
     },
   );
 
-  it("shows the delivery note with an unrelated incoming question", () => {
-    const note =
-      "Results for these will be returned by a later blocking Ask or Answer call.";
-    const container = document.createElement("div");
-    container.innerHTML = renderCydoResultPayload("Task", {
-      result: { tasks: [42], status: "running" },
-      incoming_event: {
-        status: "question",
-        tid: 99,
-        qid: 5,
-        message: "Proceed?",
-      },
-      note,
-    });
-    const result = container.querySelector('[data-testid="tool-result"]')!;
-    expect(result.textContent).toContain(note);
-    expect(result.textContent).toContain("Proceed?");
-  });
+  it.each([
+    { status: "running", legacy: true },
+    { status: "in_progress", legacy: false },
+  ])(
+    "shows the $status outcome note before the incoming question",
+    ({ status, legacy }) => {
+      const note = legacy
+        ? "Results for these will be returned by a later blocking Ask or Answer call."
+        : "Sub-task 42 has started. Its result will be returned by a later blocking Ask or Answer call.";
+      const container = document.createElement("div");
+      container.innerHTML = renderCydoResultPayload("Task", {
+        result: { tasks: [42], status, ...(legacy ? {} : { note }) },
+        incoming_event: {
+          status: "question",
+          tid: 99,
+          qid: 5,
+          message: "Proceed?",
+        },
+        ...(legacy ? { note } : {}),
+      });
+      const result = container.querySelector('[data-testid="tool-result"]')!;
+      expect(result.textContent).toContain(note);
+      expect(result.textContent).toContain("Proceed?");
+      expect(result.textContent.indexOf(note)).toBeLessThan(
+        result.textContent.indexOf("Proceed?"),
+      );
+    },
+  );
 
   it("shows both the last output and failure reason in a failed child card", () => {
     const container = document.createElement("div");
@@ -7523,6 +7566,42 @@ describe("CyDo result event links", () => {
       "Ask",
       { result: { status: "ready", tid: 7, qid: 42 } },
       "/task/7?qid=42&event=question_received",
+    ],
+    [
+      "Ask",
+      {
+        result: {
+          status: "in_progress",
+          tid: 7,
+          qid: 42,
+          note: "Question sent.",
+        },
+      },
+      "/task/7?qid=42&event=question_received",
+    ],
+    [
+      "Ask",
+      {
+        result: {
+          status: "complete",
+          tid: 7,
+          qid: 42,
+          note: "Answer arrived.",
+        },
+      },
+      "/task/7?qid=42&event=question_received",
+    ],
+    [
+      "Answer",
+      {
+        result: {
+          status: "complete",
+          tid: 7,
+          qid: 42,
+          note: "Answer delivered.",
+        },
+      },
+      "/task/7?qid=42&event=answer_received",
     ],
     [
       "Task",

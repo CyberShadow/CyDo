@@ -503,19 +503,17 @@ harnessTest(
       assert.ok(!result.isError);
       const items = getCydoTaskResultItems(result);
       assert.ok(items);
-      assert.equal(items.length, 1);
-      const [outcome] = items;
-      assert.ok(outcome && typeof outcome === "object" && "note" in outcome);
-      assert.deepEqual(outcome, {
-        tasks: [child],
-        status: "running",
-        note: outcome.note,
-      });
-      assert.equal(typeof outcome.note, "string");
-      assert.match(
-        String(outcome.note),
-        /^This call was manually backgrounded by the user\./
-      );
+      assert.deepEqual(items, [
+        { interruption: "This call was manually backgrounded by the user." },
+        {
+          tasks: [child],
+          status: "in_progress",
+          note:
+            `Sub-task ${child} has started. Its result will be returned by a later blocking Ask or Answer call, ` +
+            "or delivered to you as a system message when you end your turn. " +
+            "Ending your turn does not end your task while it is pending.",
+        },
+      ]);
       const raw = extractResultText(result.content);
       assert.ok(raw);
       assert.doesNotMatch(raw, /"incoming_event"/);

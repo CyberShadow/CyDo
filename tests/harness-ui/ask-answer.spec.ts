@@ -481,13 +481,22 @@ test("Ask/Answer: batch with one completing child and one asking child", async (
     )
     .last()
     .locator(".cydo-task-spec");
-  await expect(finalSpecs).toHaveCount(2);
+  await expect(finalSpecs).toHaveCount(3);
   await expect(
     finalSpecs.nth(0).locator('[data-testid="cydo-task-spec-open"]'),
-  ).toHaveAttribute("href", /\/task\/2$/);
-  await expect(finalSpecs.nth(0)).toContainText("normal-child-done");
+  ).toHaveAttribute(
+    "href",
+    new RegExp(`/task/3[?]qid=${capturedQid}&event=answer_received$`),
+  );
+  await expect(finalSpecs.nth(0)).toContainText(
+    "Your answer was delivered to task 3.",
+  );
   await expect(
     finalSpecs.nth(1).locator('[data-testid="cydo-task-spec-open"]'),
+  ).toHaveAttribute("href", /\/task\/2$/);
+  await expect(finalSpecs.nth(1)).toContainText("normal-child-done");
+  await expect(
+    finalSpecs.nth(2).locator('[data-testid="cydo-task-spec-open"]'),
   ).toHaveAttribute("href", /\/task\/3$/);
 });
 

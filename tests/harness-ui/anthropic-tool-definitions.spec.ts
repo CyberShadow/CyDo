@@ -124,7 +124,10 @@ test(
       "A Task call returns only its own batch's result. Other batches arrive through a blocked Ask or Answer call or as a system message.",
     );
     expect(tool.description).toContain(
-      "A call also returns early when a task it waits on needs your reply.",
+      "`interruption` explains an early return, such as when a task you wait on needs your reply.",
+    );
+    expect(tool.description).toContain(
+      "A separate `result` shows what the call did, its `status` (`in_progress` or `complete`), and a delivery `note`.",
     );
     expect(tool.description).toContain("the child `tid`s in the `tasks` list for batch results.");
     expect(tool.description).not.toContain("returns early with a `qid`");
