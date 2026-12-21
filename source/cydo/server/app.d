@@ -592,7 +592,7 @@ class App : CatalogObserver
 			auth,
 			ContentRoutes(serverEnv.contentHost, &unavailableShownTaskReason, &sandboxFiles.lookupContentFile),
 			GitRoutes(&sandboxFiles.lookupGitCommit, &sandboxFiles.lookupGitCommitFile, &sandboxFiles.lookupGitCommitSubjects),
-			&draftImages.load, &uploadDraftImage, &sandboxFiles.writeLiveFile,
+			&draftImages.load, &uploadDraftImage, &sandboxFiles.writeLiveFile, runtimeState.usageHistoryQuery(),
 		);
 		discoveryService = new DiscoveryService(DiscoveryServiceHost(
 			admitProjects: &projectRepos.admit, runtimeBase: runtimeBase,

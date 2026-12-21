@@ -308,3 +308,95 @@ unittest
 	}
 	assert(rows == 1);
 }
+
+@("usage query preserves pace and exposes connected context across range cuts")
+unittest
+{
+	auto persistence = Persistence(":memory:", Durability.fast);
+	auto history = new UsageHistory(&persistence, () => 0L);
+	auto row = PlanUsageRow(id: "five_hour", label: "5h",
+		measure: PlanUsageMeasure(PlanUsageMeasureKind.percent, nullable(30.0)),
+		period: nullable(18_000.seconds), resetsAt: nullable(18_000L));
+	history.recordPlanReport("claude", PlanUsageReport([row], true), 2_900);
+	history.recordPlanReport("claude", PlanUsageReport([row], true), 3_000);
+	row.measure.utilization = nullable(50.0);
+	history.recordPlanReport("claude", PlanUsageReport([row], true), 3_900);
+	history.recordPlanReport("claude", PlanUsageReport([row], true), 4_000);
+
+	foreach (bounds; [[3_000L, 4_000], [3_600L, 4_000], [3_000L, 3_800], [3_300L, 3_800]])
+	{
+		const response = history.query("claude", bounds[0], bounds[1]);
+		assert(response.rows.length == 1);
+		const historyRow = response.rows[0];
+		assert(historyRow.runs.length == 2 && historyRow.runs[1].connectedToPrevious);
+		assert(historyRow.runs[0].first == (bounds[0] > 3_000 ? 2_900 : 3_000));
+		assert(historyRow.runs[1].first == 3_900 && historyRow.runs[1].last == 4_000);
+		bool found;
+		foreach (point; historyRow.pace)
+		{
+			if (point.t == 3_600)
+			{
+				assert(point.value.get == 150);
+				found = true;
+			}
+		}
+		assert(found);
+	}
+}
+
+@("usage query keeps plan metadata in ranges without runs or connected holds")
+unittest
+{
+	auto persistence = Persistence(":memory:", Durability.fast);
+	auto history = new UsageHistory(&persistence, () => 0L);
+	auto row = PlanUsageRow(id: "five_hour", label: "5h",
+		models: nullable(cast(immutable(string)[]) ["fable"]),
+		measure: PlanUsageMeasure(PlanUsageMeasureKind.percent, nullable(30.0)),
+		period: nullable(18_000.seconds), resetsAt: nullable(18_000L));
+	history.recordPlanReport("claude", PlanUsageReport([row], true), 1_000);
+	history.recordPlanReport("claude", PlanUsageReport([row], true), 6_000);
+
+	foreach (bounds; [[1_200L, 3_000], [5_700L, 6_000], [6_001L, 7_000]])
+	{
+		const response = history.query("claude", bounds[0], bounds[1]);
+		assert(response.rows.length == 1);
+		const historyRow = response.rows[0];
+		assert(historyRow.id == "five_hour" && historyRow.label == "5h");
+		assert(historyRow.models.get == ["fable"] && historyRow.periodSeconds.get == 18_000);
+		assert(historyRow.runs.length == 0 && historyRow.pace.length == 0);
+	}
+	assert(history.query("unknown", 1_200, 3_000).rows.length == 0);
+}
+
+@("pace uses each held run's stored period even when the row's period changes")
+unittest
+{
+	import core.time : hours, days;
+	import std.math : isClose;
+
+	auto persistence = Persistence(":memory:", Durability.fast);
+	auto history = new UsageHistory(&persistence, () => 0L);
+	auto row = PlanUsageRow(id: "codex:primary", label: "Primary",
+		measure: PlanUsageMeasure(PlanUsageMeasureKind.percent, nullable(40.0)),
+		period: nullable(5.hours), resetsAt: nullable(18_000L));
+	history.recordPlanReport("codex", PlanUsageReport([row], true), 9_000);
+	row.period = nullable(7.days);
+	row.resetsAt = nullable(9_900L + 302_400);
+	history.recordPlanReport("codex", PlanUsageReport([row], true), 9_900);
+
+	auto series = history.query("codex", 9_000, 10_200).rows[0];
+	assert(series.periodSeconds.get == 604_800);
+	assert(series.runs[1].connectedToPrevious);
+	assert(series.pace[0].t == 9_000 && series.pace[0].value.get == 80);
+	assert(series.pace[$ - 1].t == 9_900 && series.pace[$ - 1].value.get == 80);
+
+	series = history.query("codex", 9_300, 9_900).rows[0];
+	assert(series.pace[0].t == 9_300);
+	assert(isClose(series.pace[0].value.get, 40.0 * 18_000 / 9_300));
+
+	row.period.nullify();
+	history.recordPlanReport("codex", PlanUsageReport([row], true), 10_200);
+	series = history.query("codex", 9_900, 10_500).rows[0];
+	assert(series.pace[0].value.get == 80);
+	assert(series.pace[$ - 1].t == 10_200 && series.pace[$ - 1].value.isNull);
+}

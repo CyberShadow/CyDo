@@ -358,6 +358,63 @@ struct AgentUsageMessage
 	@JSONOptional string credential_expires_at;
 }
 
+struct UsageHistoryRun
+{
+	long first;
+	long last;
+	@JSONOptional Nullable!double utilization;
+	@JSONOptional Nullable!long resetsAt;
+	@WireSemantics("A run is connected to its predecessor when the intervening silence is at most 3600 seconds. A gap stays disconnected through downsampling.")
+	bool connectedToPrevious;
+}
+
+struct UsageHistoryPacePoint
+{
+	long t;
+	@WireSemantics("Pace samples only timestamps in [from, to), at grid points from + i * step, run endpoints, and gap markers. Runs outside the range can determine holds and gaps. Pre-range episode observations can also establish the start of a shortened reset window. Between connected runs, hold the earlier run until the next run starts. For rows with a run or connected hold intersecting [from, to), and for consecutive disconnected runs with endpoints a = earlier.last and b = later.first, a null-value point lies in [max(a + 1, from), min(b - 1, to - 1)] when that interval contains an integer timestamp. If no grid point or run endpoint already lies there, add the null point at its lower bound. Pace is the held run's utilization divided by the elapsed fraction, (t - start) / (resetsAt - start), using the held run's stored reset. The start is resetsAt - periodSeconds except after a detected early reset that keeps the same reset time, when it is the last observation before the drop. The row's periodSeconds reports its latest metadata. Pace is null when elapsed is at most 0.05, t is at or after resetsAt, or any input is unknown.")
+	@JSONOptional Nullable!double value;
+}
+
+struct UsageHistoryRow
+{
+	string id;
+	string label;
+	@JSONOptional Nullable!(string[]) models;
+	@JSONOptional Nullable!long periodSeconds;
+	@WireSemantics("Every known plan row for the requested account is returned. Its runs and pace are empty when neither a run nor a connected hold intersects [from, to). Runs overlapping the requested interval are clipped to its bounds. A connected pair may include the nearest predecessor or successor outside the interval with both original endpoints intact. Hold the predecessor until the successor starts and render only within the requested interval. A downsampled run uses the maximum utilization of its merged runs and holds that maximum until the next connected run starts. Held utilization is therefore approximate after downsampling. Pace always uses the unmerged runs.")
+	UsageHistoryRun[] runs;
+	UsageHistoryPacePoint[] pace;
+}
+
+enum UsageTokenKind : string
+{
+	input = "input",
+	cacheRead = "cacheRead",
+	cacheWrite = "cacheWrite",
+	output = "output",
+	reasoning = "reasoning",
+}
+
+struct UsageTokenSeries
+{
+	string model;
+	UsageTokenKind kind;
+	@WireSemantics("Values[i] sums live and imported stored five-minute buckets whose starts lie in [from + i * step, min(from + (i + 1) * step, to)).")
+	long[] values;
+}
+
+struct UsageHistoryResponse
+{
+	@WireSemantics("Lists all provider account labels with stored plan or token history, regardless of origin and requested range. An unknown requested account has empty rows and tokens.")
+	string[] accounts;
+	string account;
+	long from;
+	long to;
+	long step;
+	UsageHistoryRow[] rows;
+	UsageTokenSeries[] tokens;
+}
+
 enum TaskResourceKind : string
 {
 	whole_session = "whole_session",

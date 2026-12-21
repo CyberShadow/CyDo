@@ -144,6 +144,11 @@ final class RuntimeState
 		return removedAccountLabels_.get(name, name);
 	}
 
+	auto usageHistoryQuery()
+	{
+		return &usageHistory_.query;
+	}
+
 	Agent registeredAgent(string name)
 	{
 		return agentsByName.get(name, null);

@@ -1,17 +1,22 @@
 module cydo.workflow.usage.history;
 
+import std.algorithm : map;
+import std.array : array;
 import std.conv : to;
+import std.traits : EnumMembers;
 import std.math : abs;
 import std.typecons : Nullable, nullable;
 
 import cydo.domain.storage.persistence : Persistence;
+import cydo.domain.usage.history_derivation :
+	HistoryRun, RUN_GAP, clipReturnedRuns, connectUsageRuns, derivePace, mergeUsageRuns, resetTolerance, usageEpisodes, usageHistoryStep;
 import cydo.domain.usage.plan_usage : PlanUsageReport;
 import cydo.domain.usage.token_usage : TokenCounts, TokenUsageObservation, accountCumulative;
-import cydo.foundation.json : toJson;
+import cydo.foundation.json : jsonParse, toJson;
+import cydo.protocol : UsageHistoryResponse, UsageHistoryRow, UsageHistoryRun, UsageTokenKind, UsageTokenSeries;
 
 final class UsageHistory
 {
-	private enum RUN_GAP = 3600;
 	private enum RESET_JITTER = 120;
 
 	private Persistence* persistence_;
@@ -21,6 +26,60 @@ final class UsageHistory
 	{
 		persistence_ = persistence;
 		nowUnix_ = nowUnix;
+	}
+
+	UsageHistoryResponse query(string account, long from, long to)
+	{
+		const step = usageHistoryStep(to - from);
+		auto result = UsageHistoryResponse(persistence_.usageHistoryAccounts(), account, from, to, step);
+
+		HistoryRun[][string] episodeRunsByRow;
+		foreach (ref run; persistence_.listPlanUsageEpisodeRuns(account, from - resetTolerance, to))
+			episodeRunsByRow[run.rowId] ~= HistoryRun(UsageHistoryRun(run.firstObservedAt,
+				run.lastObservedAt, run.utilization, run.resetsAt), run.periodSeconds, Nullable!long.init, run.id);
+		long[long] earlyStarts;
+		foreach (ref episodeRuns; episodeRunsByRow)
+			foreach (episode; usageEpisodes(episodeRuns))
+				foreach (ref run; episode)
+					if (!run.earlyStart.isNull)
+						earlyStarts[run.id] = run.earlyStart.get;
+
+		HistoryRun[][string] runsByRow;
+		foreach (ref run; persistence_.listPlanUsageRuns(account, from, to, true))
+		{
+			auto earlyStart = run.id in earlyStarts;
+			runsByRow[run.rowId] ~= HistoryRun(UsageHistoryRun(run.firstObservedAt, run.lastObservedAt,
+				run.utilization, run.resetsAt), run.periodSeconds,
+				earlyStart ? nullable(*earlyStart) : Nullable!long.init);
+		}
+		foreach (ref metadata; persistence_.listPlanUsageRows(account))
+		{
+			auto runsWithNeighbours = runsByRow.get(metadata.id, null);
+			connectUsageRuns(runsWithNeighbours);
+			auto runs = clipReturnedRuns(runsWithNeighbours, from, to);
+			auto pace = runs.length ? derivePace(runsWithNeighbours, from, to, step) : null;
+			auto models = metadata.models.isNull ? Nullable!(string[]).init
+				: nullable(jsonParse!(string[])(metadata.models.get));
+			result.rows ~= UsageHistoryRow(metadata.id, metadata.label, models, metadata.periodSeconds,
+				mergeUsageRuns(runs, from, to, step).map!(run => run.wire).array, pace);
+		}
+
+		alias kinds = EnumMembers!UsageTokenKind;
+		const bucketCount = cast(size_t) ((to - from - 1) / step + 1);
+		UsageTokenSeries[] modelSeries;
+		foreach (ref bucket; persistence_.listUsageTokenBuckets(account, from, to, step))
+		{
+			if (!modelSeries.length || modelSeries[0].model != bucket.model)
+			{
+				const start = result.tokens.length;
+				foreach (kind; kinds)
+					result.tokens ~= UsageTokenSeries(bucket.model, kind, new long[bucketCount]);
+				modelSeries = result.tokens[start .. $];
+			}
+			foreach (i, ref series; modelSeries)
+				series.values[bucket.index] = bucket.counts[i];
+		}
+		return result;
 	}
 
 	void recordTokenUsage(string account, TokenUsageObservation observation)

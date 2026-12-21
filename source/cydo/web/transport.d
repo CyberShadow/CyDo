@@ -35,7 +35,7 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult, WaitTaskRequest;
 import cydo.protocol : CatalogBase, TaskStatus, GitCommitSubjectsRequest;
 import cydo.domain.storage.persistence : Persistence;
-import cydo.protocol : DraftImage, DraftImageUploadResponse, WebSocketAttemptStatus;
+import cydo.protocol : DraftImage, DraftImageUploadResponse, UsageHistoryResponse, WebSocketAttemptStatus;
 import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, validateGitReference, validateGitCommitFile,
 	buildSubjectsCommand, maxGitSubjectsBodyBytes;
 import cydo.workflow.show : showMaxBytes;
@@ -225,6 +225,7 @@ class TransportAdapter
 	private void delegate(int tid, size_t seq, RawSourceReady ready) rawSourceLookup_;
 	private void delegate(int tid, string path, SandboxReadReady ready) liveFileLookup_;
 	private LiveFileWrite liveFileWrite_;
+	private UsageHistoryResponse delegate(string account, long from, long to) usageHistoryQuery_;
 	private McpCallbacks mcpCallbacks_;
 	private ContentRoutes content_;
 	private GitRoutes git_;
@@ -244,6 +245,7 @@ class TransportAdapter
 		Nullable!(Persistence.StoredDraftImage) delegate(int tid, string id) loadDraftImage = null,
 		void delegate(int, string, string, string, immutable(ubyte)[], DraftImageUploadReady) uploadDraftImage = null,
 		LiveFileWrite liveFileWrite = null,
+		UsageHistoryResponse delegate(string account, long from, long to) usageHistoryQuery = null,
 	)
 	{
 		webDistDir_ = webDistDir;
@@ -251,6 +253,7 @@ class TransportAdapter
 		rawSourceLookup_ = rawSourceLookup;
 		liveFileLookup_ = liveFileLookup;
 		liveFileWrite_ = liveFileWrite;
+		usageHistoryQuery_ = usageHistoryQuery;
 		mcpCallbacks_ = mcpCallbacks;
 		auth_ = auth;
 		content_ = content;
@@ -504,6 +507,9 @@ class TransportAdapter
 					return;
 				case liveFile:
 					handleLiveFileRequest(request, conn, response);
+					return;
+				case usageHistory:
+					handleUsageHistoryRequest(request, conn, response);
 					return;
 				case gitCommit, gitCommitFile:
 					handleGitRequest(request, conn, response, endpoint.kind == gitCommit);
@@ -877,6 +883,39 @@ class TransportAdapter
 			content_.clock());
 		auto contentHost = formatAuthority(authority.get);
 		reply(contentHost, renderWrapper(contentHost, token, path));
+	}
+
+	private void handleUsageHistoryRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
+	{
+		import std.datetime : Clock;
+		import std.exception : enforce;
+
+		enum day = 86_400;
+		string account;
+		long from, toTime;
+		response.headers["Cache-Control"] = "no-store";
+		try
+		{
+			auto params = request.urlParameters;
+			auto accounts = params.valuesOf("account");
+			auto fromValues = params.valuesOf("from");
+			auto toValues = params.valuesOf("to");
+			enforce!ConvException(accounts.length == 1 && fromValues.length == 1 && toValues.length == 1,
+				"Expected one account, from and to");
+			account = accounts[0];
+			from = fromValues[0].to!long;
+			toTime = toValues[0].to!long;
+			enforce!ConvException(from < toTime && cast(ulong) toTime - cast(ulong) from <= 400 * day
+				&& toTime <= Clock.currTime.toUnixTime + day, "Invalid usage history range");
+		}
+		catch (ConvException e)
+		{
+			response.setStatus(HttpStatusCode.BadRequest);
+			conn.sendResponse(response.serveText(e.msg));
+			return;
+		}
+
+		conn.sendResponse(response.serveData(toJson(usageHistoryQuery_(account, from, toTime)), "application/json"));
 	}
 
 	private void handleLiveFileRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
@@ -3065,7 +3104,8 @@ unittest // Protected routes reject unauthenticated subresource and upgrade requ
 	assert(home.status == HttpStatusCode.SeeOther);
 	assert(home.headers.get("Location", "") == "/_/auth/login?next=%2F");
 	foreach (resource; ["/_/assets/x.js", "/_/api/raw-source?tid=1&seq=1", "/_/api/live-file?tid=1&path=/file",
-		"/_/api/git-commit", "/_/api/git-commit-file", "/_/api/git-commit-subjects", "/_/ws"])
+		"/_/api/git-commit", "/_/api/git-commit-file", "/_/api/git-commit-subjects",
+		"/_/api/usage-history?account=shared-account&from=1&to=2", "/_/ws"])
 		assert(auth.get(resource).status == HttpStatusCode.Unauthorized, resource);
 }
 

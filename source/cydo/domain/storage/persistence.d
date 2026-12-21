@@ -878,16 +878,83 @@ struct Persistence
 		stmt.exec();
 	}
 
-	PlanUsageRun[] listPlanUsageRuns(string account, long from, long to)
+	PlanUsageRun[] listPlanUsageRuns(string account, long from, long to, bool includeContext = false)
 	{
 		PlanUsageRun[] runs;
 		foreach (long id, string rowIdResult, int origin, long first, long last,
 			Nullable!double utilization, Nullable!long resetsAt, Nullable!long periodSeconds; db.stmt!(
+			"WITH selected(id) AS (" ~
+				"SELECT id FROM plan_usage_runs WHERE account = ?1 AND last_observed_at >= ?2 " ~
+					"AND first_observed_at <= ?3 AND (first_observed_at < ?3 OR NOT ?4) " ~
+				"UNION ALL SELECT (SELECT id FROM plan_usage_runs WHERE account = ?1 AND row_id = rows.row_id " ~
+					"AND last_observed_at < ?2 ORDER BY last_observed_at DESC, id DESC LIMIT 1) " ~
+					"FROM plan_usage_rows AS rows WHERE account = ?1 AND ?4 " ~
+				"UNION ALL SELECT (SELECT id FROM plan_usage_runs WHERE account = ?1 AND row_id = rows.row_id " ~
+					"AND first_observed_at >= ?3 ORDER BY first_observed_at, id LIMIT 1) " ~
+					"FROM plan_usage_rows AS rows WHERE account = ?1 AND ?4) " ~
 			"SELECT id, row_id, origin, first_observed_at, last_observed_at, utilization, resets_at, period_s " ~
-			"FROM plan_usage_runs WHERE account = ? AND last_observed_at >= ? AND first_observed_at <= ? " ~
-			"ORDER BY first_observed_at, id").iterate(account, from, to))
+			"FROM plan_usage_runs WHERE id IN selected ORDER BY first_observed_at, id")
+			.iterate(account, from, to, cast(int) includeContext))
 			runs ~= PlanUsageRun(id, rowIdResult, origin, first, last, utilization, resetsAt, periodSeconds);
 		return runs;
+	}
+
+	PlanUsageRun[] listPlanUsageEpisodeRuns(string account, long earliestReset, long to)
+	{
+		PlanUsageRun[] runs;
+		foreach (long id, string rowId, int origin, long first, long last,
+			Nullable!double utilization, Nullable!long resetsAt, Nullable!long periodSeconds;
+			db.stmt!("SELECT id, row_id, origin, first_observed_at, last_observed_at, utilization, resets_at, period_s " ~
+				"FROM plan_usage_runs WHERE account = ? AND resets_at > ? AND first_observed_at < ? " ~
+				"AND utilization IS NOT NULL ORDER BY first_observed_at, id").iterate(account, earliestReset, to))
+			runs ~= PlanUsageRun(id, rowId, origin, first, last, utilization, resetsAt, periodSeconds);
+		return runs;
+	}
+
+	string[] usageHistoryAccounts()
+	{
+		string[] accounts;
+		foreach (string account; db.stmt!("SELECT account FROM plan_usage_runs UNION " ~
+			"SELECT account FROM token_usage_buckets ORDER BY account").iterate())
+			accounts ~= account;
+		return accounts;
+	}
+
+	struct PlanUsageRow
+	{
+		string id;
+		string label;
+		Nullable!string models;
+		Nullable!long periodSeconds;
+	}
+
+	PlanUsageRow[] listPlanUsageRows(string account)
+	{
+		PlanUsageRow[] rows;
+		foreach (string id, string label, Nullable!string models, Nullable!long periodSeconds;
+			db.stmt!("SELECT row_id, label, models, period_s FROM plan_usage_rows " ~
+				"WHERE account = ? ORDER BY row_id").iterate(account))
+			rows ~= PlanUsageRow(id, label, models, periodSeconds);
+		return rows;
+	}
+
+	struct UsageTokenBucket
+	{
+		string model;
+		long index;
+		long[5] counts;
+	}
+
+	UsageTokenBucket[] listUsageTokenBuckets(string account, long from, long to, long step)
+	{
+		UsageTokenBucket[] buckets;
+		foreach (string model, long index, long input, long cacheRead, long cacheWrite, long output, long reasoning;
+			db.stmt!("SELECT model, (bucket - ?) / ? AS bucket_index, SUM(input), SUM(cache_read), " ~
+				"SUM(cache_write), SUM(output), SUM(reasoning) FROM token_usage_buckets " ~
+				"WHERE account = ? AND bucket >= ? AND bucket < ? " ~
+				"GROUP BY model, bucket_index ORDER BY model, bucket_index").iterate(from, step, account, from, to))
+			buckets ~= UsageTokenBucket(model, index, [input, cacheRead, cacheWrite, output, reasoning]);
+		return buckets;
 	}
 
 	bool hasOutboxItem(string id)
