@@ -2080,6 +2080,8 @@ unittest
 		request.resource = webSocketResource ~ "?" ~ query ~ "&build_id=frontend-test";
 		request.headers["Host"] = "localhost:3940";
 		request.headers["Origin"] = "http://localhost:3940";
+		string clientDisconnectReason;
+		DisconnectType clientDisconnectType;
 		auto client = new WebSocketClient(Duration.zero, connector);
 		client.handleResponse = (HttpResponse response, string reason) {
 			assert(0, reason);
@@ -2087,9 +2089,12 @@ unittest
 		client.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response) {
 			assert(response.status == HttpStatusCode.SwitchingProtocols);
 			connection = ws;
+			ws.handleReadData = (Data) { assert(0, "Unexpected WebSocket data"); };
 			ws.handleDisconnect = (string reason, DisconnectType type) {
 				if (guard.fired)
 					return;
+				clientDisconnectReason = reason;
+				clientDisconnectType = type;
 				guard.cancel();
 				adapter.stopAuthSweep();
 				server.close();
@@ -2100,6 +2105,8 @@ unittest
 		socketManager.loop();
 		guard.assertNotFired();
 		assert(accepted == 1 && disconnected == 1);
+		assert(clientDisconnectType == DisconnectType.requested &&
+			clientDisconnectReason == "Received close frame", clientDisconnectReason);
 	}
 }
 
