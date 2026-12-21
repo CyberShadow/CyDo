@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { requestPromptReader } from "../lib/outbox-requests";
 import {
   test,
@@ -74,13 +75,8 @@ function observeSends(page: Page) {
 }
 
 function deliveredPrompts(...prompts: string[]) {
-  const capture = process.env.MOCK_OPENAI_CAPTURE;
-  if (!capture) throw new Error("MOCK_OPENAI_CAPTURE is unset");
   const readPrompts = requestPromptReader(prompts);
-  return readFileSync(capture, "utf8")
-    .split("\n")
-    .slice(0, -1)
-    .flatMap((line) => readPrompts(JSON.parse(line)));
+  return readMockCapture("openai").flatMap(readPrompts);
 }
 
 async function openPendingInPeer(page: Page, text: string) {
@@ -487,10 +483,6 @@ startingTest(
     const newer = "newer queued prompt before restart";
     const previous = "different saved composer before restart";
     const expected = older + "\n\n" + newer;
-    const capture = process.env.MOCK_OPENAI_CAPTURE;
-    if (!capture) throw new Error("MOCK_OPENAI_CAPTURE is unset");
-    // The mock server creates the capture lazily on its first request.
-    writeFileSync(capture, "", { flag: "a" });
     let afterRestart = false;
     let restartSnapshot: string | undefined;
     await page.routeWebSocket(

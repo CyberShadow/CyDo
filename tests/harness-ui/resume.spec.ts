@@ -1,16 +1,11 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
 import type { ToolResultContent } from "../../web/src/types";
 import { requestPromptReader } from "../lib/outbox-requests";
 import type { TaskUpdatedMessage, TaskListEntry, TaskEventEnvelope, AgnosticEvent, ItemResultEvent } from "../../web/src/protocol";
 import type { Locator, Page } from "@playwright/test";
 import { execFileSync, execSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
   test,
   expect,
@@ -59,15 +54,8 @@ rejectedSteerTest(
   async ({ page }) => {
     const carrier = "hold turn for rejected steer";
     const followUp = "rejected steer follow-up";
-    const capture = process.env.MOCK_OPENAI_CAPTURE;
-    if (!capture) throw new Error("MOCK_OPENAI_CAPTURE is unset");
     const captured = () =>
-      existsSync(capture)
-        ? readFileSync(capture, "utf8")
-            .split("\n")
-            .filter(Boolean)
-            .map((line) => JSON.parse(line) as { userText: string | null })
-        : [];
+      readMockCapture<{ userText: string | null }>("openai");
     const deliveries = () =>
       captured().filter(({ userText }) => userText === followUp).length;
     const outbound: string[] = [];
@@ -581,8 +569,6 @@ test(
   { tag: "@claude-only" },
   async ({ page, backend }) => {
     const prompt = 'reply with "restart-dedup-reply"';
-    const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
-    if (!capture) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
 
     await enterSession(page);
     await sendMessage(page, prompt);
@@ -609,10 +595,7 @@ test(
     expect(sends).toEqual([]);
 
     const readPrompts = requestPromptReader([prompt]);
-    const deliveries = readFileSync(capture, "utf8")
-      .trimEnd()
-      .split("\n")
-      .flatMap((line) => readPrompts(JSON.parse(line)));
+    const deliveries = readMockCapture("anthropic").flatMap(readPrompts);
     expect(deliveries).toEqual([prompt]);
   },
 );
@@ -790,22 +773,14 @@ gracefulRestartTest(
       .toEqual([2, 3]);
     const reply = assistantText(page, "Done.");
     await expect(reply).toBeVisible();
-    const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
-    if (!capture) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
-    const resumedRequest = readFileSync(capture, "utf8")
-      .trimEnd()
-      .split("\n")
-      .map(
-        (
-          line,
-        ): { priorUserTextBlocks: string[]; lastUserTextBlocks: string[] } =>
-          JSON.parse(line),
-      )
-      .find((request) =>
-        request.lastUserTextBlocks.some((text) =>
-          text.includes("Sub-task results"),
-        ),
-      );
+    const resumedRequest = readMockCapture<{
+      priorUserTextBlocks: string[];
+      lastUserTextBlocks: string[];
+    }>("anthropic").find((request) =>
+      request.lastUserTextBlocks.some((text) =>
+        text.includes("Sub-task results"),
+      ),
+    );
     expect(resumedRequest).toBeDefined();
     expect(
       [

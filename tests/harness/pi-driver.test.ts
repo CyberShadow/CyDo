@@ -1,3 +1,4 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
 import {
   existsSync,
@@ -40,21 +41,14 @@ type PiRequest = {
 };
 
 function providerRequests(prompt: string) {
-  const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
-  assert.ok(capture, "MOCK_ANTHROPIC_CAPTURE is required");
-  if (!existsSync(capture)) return [];
-  return readFileSync(capture, "utf8")
-    .split("\n")
-    .slice(0, -1)
-    .map((line): PiRequest => JSON.parse(line))
-    .filter(
-      (request) =>
-        request.tools.length > 0 &&
-        request.userText
-          ?.replace(/\n+\[\/SYSTEM\]\s*$/, "")
-          .trimEnd()
-          .endsWith(prompt),
-    );
+  return readMockCapture<PiRequest>("anthropic").filter(
+    (request) =>
+      request.tools.length > 0 &&
+      request.userText
+        ?.replace(/\n+\[\/SYSTEM\]\s*$/, "")
+        .trimEnd()
+        .endsWith(prompt),
+  );
 }
 
 function providerRequest(client: HarnessClient, prompt: string) {

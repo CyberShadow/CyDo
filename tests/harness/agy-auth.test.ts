@@ -1,11 +1,5 @@
 import assert from "node:assert/strict";
-import {
-  appendFileSync,
-  copyFileSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-} from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
@@ -74,9 +68,6 @@ workspaces:
     assert.match(agent.unavailable_reason, /Google account sign-in/);
     assert.match(agent.unavailable_reason, /AGY_ADC_AUTH/);
 
-    const capture = process.env.MOCK_GEMINI_CAPTURE;
-    assert.ok(capture);
-    appendFileSync(capture, "");
     const before = readGeminiRequests().length;
 
     const tid = await client.createTask(agentType);

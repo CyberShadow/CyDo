@@ -1,5 +1,5 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 
 type GeminiRequest = {
   route: "cloud-code";
@@ -9,14 +9,7 @@ type GeminiRequest = {
 };
 
 export function readGeminiRequests(): GeminiRequest[] {
-  const path = process.env.MOCK_GEMINI_CAPTURE;
-  assert.ok(path, "Gemini request capture is required");
-  const capture = readFileSync(path, "utf8");
-  return capture
-    .trimEnd()
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as GeminiRequest);
+  return readMockCapture<GeminiRequest>("gemini");
 }
 
 export function originalGeminiPrompt(prompt: string, fromOffset = 0) {

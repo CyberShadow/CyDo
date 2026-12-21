@@ -1,5 +1,5 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import type { WsMessage } from "../../web/src/protocol";
-import { readFileSync } from "node:fs";
 import { expect } from "@playwright/test";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
@@ -436,15 +436,12 @@ export function anthropicPromptRequest(matches: (text: string) => boolean): {
   userText: string;
   systemTextBlocks: string[];
 } {
-  const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
-  if (!capture) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
-  const request = readFileSync(capture, "utf8")
-    .trimEnd()
-    .split("\n")
-    .map((line) => JSON.parse(line))
-    .findLast(
-      (record) => typeof record.userText === "string" && matches(record.userText),
-    );
+  const request = readMockCapture<{
+    userText: string;
+    systemTextBlocks: string[];
+  }>("anthropic").findLast(
+    (record) => typeof record.userText === "string" && matches(record.userText),
+  );
   if (!request) throw new Error("No matching Anthropic provider request");
   return request;
 }

@@ -1,5 +1,6 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
@@ -28,27 +29,16 @@ const replies = ["queue-reply-1", "queue-reply-2", "queue-reply-3"];
 const prompts = replies.map((reply) => `reply with "${reply}"`);
 
 function conversationCapture(initialPrompt: string) {
-  const path = process.env.MOCK_ANTHROPIC_CAPTURE;
-  assert.ok(path, "MOCK_ANTHROPIC_CAPTURE is unset");
   return (): CapturedRequest[] =>
-    existsSync(path)
-      ? readFileSync(path, "utf8")
-          .split("\n")
-          .slice(0, -1)
-          .map((line): CapturedRequest => JSON.parse(line))
-          .filter(
-            (request) =>
-              request.stream &&
-              [
-                ...request.lastUserTextBlocks,
-                ...request.priorUserTextBlocks,
-              ].some(
-                (block) =>
-                  block.startsWith("[SYSTEM: Session start:") &&
-                  block.includes(initialPrompt),
-              ),
-          )
-      : [];
+    readMockCapture<CapturedRequest>("anthropic").filter(
+      (request) =>
+        request.stream &&
+        [...request.lastUserTextBlocks, ...request.priorUserTextBlocks].some(
+          (block) =>
+            block.startsWith("[SYSTEM: Session start:") &&
+            block.includes(initialPrompt),
+        ),
+    );
 }
 
 function queuedPrompts(request: CapturedRequest) {

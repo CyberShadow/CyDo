@@ -1,6 +1,7 @@
 {
   "extends": "../../web/tsconfig.json",
   "compilerOptions": {
+    "allowImportingTsExtensions": true,
     "types": ["node"],
     "typeRoots": ["../../web/node_modules/@types"]
   },

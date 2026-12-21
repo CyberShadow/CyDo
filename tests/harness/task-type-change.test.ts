@@ -1,5 +1,5 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
@@ -39,12 +39,7 @@ function capturedRequest(
   turn: string,
   matches: (request: AnthropicRequest) => boolean,
 ): AnthropicRequest {
-  const path = process.env.MOCK_ANTHROPIC_CAPTURE;
-  assert.ok(path, "MOCK_ANTHROPIC_CAPTURE is unset");
-  const requests = readFileSync(path, "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as AnthropicRequest);
+  const requests = readMockCapture<AnthropicRequest>("anthropic");
   const request = requests.find((entry) => entry.stream && matches(entry));
   assert.ok(request, `Missing Anthropic conversation request for ${turn}`);
   return request;

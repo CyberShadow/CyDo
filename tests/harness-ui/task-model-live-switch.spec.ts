@@ -1,4 +1,8 @@
-import { existsSync, readFileSync, writeFileSync } from "fs";
+import {
+  readMockCapture,
+  type MockCaptureApi,
+} from "../../web/src/test-support/appendLogs";
+import { readFileSync, writeFileSync } from "fs";
 import {
   assistantText,
   enterSession,
@@ -20,14 +24,6 @@ type CaptureRecord = {
   reasoningEffort?: string | null;
 };
 
-function readRequests(path: string): CaptureRecord[] {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as CaptureRecord);
-}
-
 // Copilot cannot switch models in a running session.
 test(
   "uses the live model and effort on subsequent turns and after resume",
@@ -47,13 +43,11 @@ test(
     }[agentType as "claude" | "codex" | "pi" | "agy" | "opencode"];
     const modelSetting = pi || opencode ? `anthropic/${model}` : model;
     const effort = "low";
-    const captureEnv = anthropic
-      ? "MOCK_ANTHROPIC_CAPTURE"
+    const captureApi: MockCaptureApi = anthropic
+      ? "anthropic"
       : agy
-        ? "MOCK_GEMINI_CAPTURE"
-        : "MOCK_OPENAI_CAPTURE";
-    const capturePath = process.env[captureEnv];
-    if (!capturePath) throw new Error(`${captureEnv} is unset`);
+        ? "gemini"
+        : "openai";
     const timeout = responseTimeout(agentType);
     const bar = page.locator(".task-bar:visible");
     const bannerModel = bar.locator(".banner-model");
@@ -74,10 +68,10 @@ test(
       expectedModel = model,
       expectedEffort: string | null = effort,
     ) => {
-      const offset = readRequests(capturePath).length;
+      const offset = readMockCapture<CaptureRecord>(captureApi).length;
       await sendAndWait(prompt);
       // Title one-shots quote prompts inside their instructions.
-      const request = readRequests(capturePath)
+      const request = readMockCapture<CaptureRecord>(captureApi)
         .slice(offset)
         .find((record) => {
           if (pi) {
@@ -102,7 +96,7 @@ test(
     };
 
     const first = "Live switch baseline turn A";
-    const offset = readRequests(capturePath).length;
+    const offset = readMockCapture<CaptureRecord>(captureApi).length;
     await enterSession(page);
     await toggle.click();
     if (opencode) {
@@ -116,7 +110,7 @@ test(
     await panel.getByLabel("Effort", { exact: true }).fill("high");
     await toggle.click();
     await sendAndWait(first);
-    const baseline = readRequests(capturePath)
+    const baseline = readMockCapture<CaptureRecord>(captureApi)
       .slice(offset)
       .find(
         ({ userText, stream }) =>
@@ -194,7 +188,7 @@ test(
       const sentinel = "Literal user text sentinel";
       const literal =
         "<local-command-stdout>" + sentinel + "</local-command-stdout>";
-      const literalOffset = readRequests(capturePath).length;
+      const literalOffset = readMockCapture<CaptureRecord>(captureApi).length;
       const prompts = page.locator(".user-message:visible");
       const literalPrompt = prompts.filter({ hasText: literal });
       const literalOutput = page.locator(".command-output:visible").filter({
@@ -204,7 +198,7 @@ test(
       await expect
         .poll(
           () =>
-            readRequests(capturePath)
+            readMockCapture<CaptureRecord>(captureApi)
               .slice(literalOffset)
               .some(
                 (record) =>
@@ -269,9 +263,8 @@ test(
   { tag: "@pi-only" },
   async ({ page, agentType }) => {
     const profile = process.env.PI_CODING_AGENT_DIR;
-    const capturePath = process.env.MOCK_ANTHROPIC_CAPTURE;
-    if (!profile || !capturePath)
-      throw new Error("Pi test environment is unset");
+    const captureApi = "anthropic";
+    if (!profile) throw new Error("Pi test environment is unset");
     const settingsPath = profile + "/settings.json";
     const original = readFileSync(settingsPath, "utf8");
     const sonnet = "claude-sonnet-4-6";
@@ -295,13 +288,13 @@ test(
       await toggle.click();
     };
     const expectTurn = async (prompt: string, model: string) => {
-      const offset = readRequests(capturePath).length;
+      const offset = readMockCapture<CaptureRecord>(captureApi).length;
       await sendMessage(page, prompt);
       await expect(assistantText(page, prompt)).toBeVisible({ timeout });
       await expect(page.locator(".btn-stop:visible")).toHaveCount(0, {
         timeout,
       });
-      const request = readRequests(capturePath)
+      const request = readMockCapture<CaptureRecord>(captureApi)
         .slice(offset)
         .find(
           (record) =>
@@ -361,8 +354,7 @@ test(
   "restores the live model and effort when the new model rejects the saved effort",
   { tag: "@agy-only" },
   async ({ page, agentType }) => {
-    const capturePath = process.env.MOCK_GEMINI_CAPTURE;
-    if (!capturePath) throw new Error("MOCK_GEMINI_CAPTURE is unset");
+    const captureApi = "gemini";
     const timeout = responseTimeout(agentType);
     const model = "gemini-4-neon";
     const effort = "xhigh";
@@ -410,12 +402,12 @@ test(
     await expect(effortInput).toHaveValue(effort);
     await toggle.click();
 
-    const offset = readRequests(capturePath).length;
+    const offset = readMockCapture<CaptureRecord>(captureApi).length;
     const prompt = "Live restored model turn";
     await sendMessage(page, prompt);
     await expect(assistantText(page, prompt)).toBeVisible({ timeout });
     expect(
-      readRequests(capturePath)
+      readMockCapture<CaptureRecord>(captureApi)
         .slice(offset)
         .find((record) => record.userText === prompt),
     ).toMatchObject({ model, effort });

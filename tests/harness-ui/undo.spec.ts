@@ -1,3 +1,4 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import type { TaskCreatedMessage } from "../../web/src/protocol";
 import { readFileSync } from "node:fs";
 import type { TaskUpdatedMessage } from "../../web/src/protocol";
@@ -23,16 +24,11 @@ type AnthropicMessage = {
 };
 
 function capturedConversation(prompt: string) {
-  const capturePath = process.env.MOCK_ANTHROPIC_CAPTURE;
-  if (!capturePath) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
-  const requests: {
+  const requests = readMockCapture<{
     stream: boolean;
     userText: string;
     messages: AnthropicMessage[];
-  }[] = readFileSync(capturePath, "utf8")
-    .trimEnd()
-    .split("\n")
-    .map((line) => JSON.parse(line));
+  }>("anthropic");
   const request = requests.findLast(
     (entry) => entry.stream && entry.userText === prompt
   );

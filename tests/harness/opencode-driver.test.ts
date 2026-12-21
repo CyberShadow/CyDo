@@ -1,3 +1,4 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -50,18 +51,10 @@ type Request = {
 };
 
 function providerRequest(client: HarnessClient, prompt: string) {
-  const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
-  assert.ok(capture, "MOCK_ANTHROPIC_CAPTURE is required");
   return client.waitFor(`OpenCode provider request for ${prompt}`, () => {
-    if (!existsSync(capture)) return;
-    return readFileSync(capture, "utf8")
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((line): Request => JSON.parse(line))
-      .find(
-        (request) => request.tools.length && request.userText?.includes(prompt),
-      );
+    return readMockCapture<Request>("anthropic").find(
+      (request) => request.tools.length && request.userText?.includes(prompt),
+    );
   });
 }
 

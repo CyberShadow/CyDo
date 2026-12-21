@@ -1,3 +1,4 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -122,23 +123,14 @@ function initGit(directory: string) {
 }
 
 function providerMessages(client: HarnessClient, prompt: string) {
-  const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
-  assert.ok(capture, "MOCK_ANTHROPIC_CAPTURE is required");
   return client.waitFor("provider request from the fork", () => {
-    if (!existsSync(capture)) return;
-    const request = readFileSync(capture, "utf8")
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map(
-        (
-          line,
-        ): { userText: string | null; tools: unknown[]; messages: unknown[] } =>
-          JSON.parse(line),
-      )
-      .find(
-        ({ userText, tools }) => tools.length && userText?.includes(prompt),
-      );
+    const request = readMockCapture<{
+      userText: string | null;
+      tools: unknown[];
+      messages: unknown[];
+    }>("anthropic").find(
+      ({ userText, tools }) => tools.length && userText?.includes(prompt),
+    );
     if (request) return JSON.stringify(request.messages);
   });
 }

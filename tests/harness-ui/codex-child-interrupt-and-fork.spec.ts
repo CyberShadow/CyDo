@@ -1,5 +1,6 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import { randomUUID } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import {
@@ -174,19 +175,20 @@ codex(
     await fork.getByRole("button", { name: "Resume", exact: true }).click();
     const followUp = `fork follow-up ${randomUUID()}`;
     await sendMessage(page, followUp);
-    const capture = process.env.MOCK_OPENAI_CAPTURE;
-    if (!capture) throw new Error("MOCK_OPENAI_CAPTURE is unset");
     await expect
-      .poll(() => {
-        const requests: CapturedRequest[] = readFileSync(capture, "utf8")
-          .split("\n")
-          .filter(Boolean)
-          .map((line) => JSON.parse(line));
-        return requests
-          .find((request) => request.userText === followUp)
-          ?.input.filter((item) => item.role === "assistant")
-          .flatMap((item) => item.content?.flatMap(({ text }) => text ?? []) ?? []);
-      }, { timeout })
+      .poll(
+        () => {
+          const requests =
+            readMockCapture<CapturedRequest>("openai");
+          return requests
+            .find((request) => request.userText === followUp)
+            ?.input.filter((item) => item.role === "assistant")
+            .flatMap(
+              (item) => item.content?.flatMap(({ text }) => text ?? []) ?? [],
+            );
+        },
+        { timeout },
+      )
       .toEqual([reply]);
   },
 );

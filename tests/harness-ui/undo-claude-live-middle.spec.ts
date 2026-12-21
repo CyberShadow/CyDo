@@ -1,4 +1,5 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
+import { readdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { TaskUpdatedMessage } from "../../web/src/protocol";
 import { liveEventPatches } from "../lib/history-wire";
@@ -271,8 +272,6 @@ test(
     expect(currentTaskTid(page)).not.toBe(tid);
     await expect(assistantText(page, "alert-two")).toBeVisible({ timeout });
 
-    const capturePath = process.env.MOCK_ANTHROPIC_CAPTURE;
-    if (!capturePath) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
     const forkPrompt = userPrompt("alert-fork");
     await page.locator(".btn-banner-resume:visible").click();
     await sendMessage(page, forkPrompt);
@@ -283,10 +282,8 @@ test(
       userText: string;
       messages: { role: string; content: MessageContent }[];
     };
-    const requests: CapturedRequest[] = readFileSync(capturePath, "utf8")
-      .trimEnd()
-      .split("\n")
-      .map((line) => JSON.parse(line));
+    const requests =
+      readMockCapture<CapturedRequest>("anthropic");
     const request = requests.findLast(
       (entry) => entry.stream && entry.userText === forkPrompt,
     );

@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readCopilotProxyLog } from "../../web/src/test-support/appendLogs";
+import { existsSync } from "node:fs";
 import { blockedCommand } from "../lib/blocked-command";
 import { requestPromptReader } from "../lib/outbox-requests";
 import {
@@ -19,17 +20,12 @@ test(
     const prompt = 'reply with "outbox-after-reload"';
     const delivered = () => {
       const readPrompts = requestPromptReader([prompt]);
-      return readFileSync("/tmp/copilot-proxy.log", "utf8")
-        .split("\n")
-        .slice(0, -1)
-        .flatMap((line) => {
-          const messages = /chat completions requestMessages=(.+)$/.exec(
-            line,
-          )?.[1];
-          return messages
-            ? readPrompts({ messages: JSON.parse(messages) })
-            : [];
-        });
+      return readCopilotProxyLog().flatMap((line) => {
+        const messages = /chat completions requestMessages=(.+)$/.exec(
+          line,
+        )?.[1];
+        return messages ? readPrompts({ messages: JSON.parse(messages) }) : [];
+      });
     };
 
     await enterSession(page);

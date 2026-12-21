@@ -1,5 +1,6 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "../../web/src/headless/locator";
 import type { HarnessClient } from "../../web/src/headless/client";
@@ -106,13 +107,10 @@ harnessTest(
     const release = join(backend.wsDir, "status-band-tool.release");
     const prompt = "stall session";
     const command = `while [ ! -f ${release} ]; do sleep 0.1; done`;
-    const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
-    assert.ok(capture, "MOCK_ANTHROPIC_CAPTURE is unset");
-    const requests = (): { stream: boolean; lastUserTextBlocks: string[] }[] =>
-      readFileSync(capture, "utf8")
-        .split("\n")
-        .slice(0, -1)
-        .map((line) => JSON.parse(line));
+    const requests = () =>
+      readMockCapture<{ stream: boolean; lastUserTextBlocks: string[] }>(
+        "anthropic",
+      );
     const tid = await client.createTask(agentType, `run command ${command}`);
     const view = taskView(client, tid);
     const band = activeStatusBand(view);

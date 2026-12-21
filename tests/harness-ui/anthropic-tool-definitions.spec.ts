@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "fs";
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import {
   test,
   expect,
@@ -31,27 +31,14 @@ type AnthropicCaptureRecord = {
 
 // Claude-only: asserts the tool definitions the Claude CLI sends to the
 // Anthropic API.
-test("Claude forwards compact CyDo MCP descriptions to the Anthropic boundary", { tag: "@claude-only" }, async ({
-  page,
-  agentType,
-}) => {
-  const probeText = "anthropic tool definitions boundary check";
-  const capturePath = process.env.MOCK_ANTHROPIC_CAPTURE;
-  if (!capturePath) {
-    throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
-  }
-
-  const readCaptureRecords = (startLine = 0): AnthropicCaptureRecord[] => {
-    if (!existsSync(capturePath)) {
-      return [];
-    }
-    return readFileSync(capturePath, "utf8")
-      .split("\n")
-      .filter((line) => line.trim().length > 0)
-      .slice(startLine)
-      .map((line) => JSON.parse(line) as AnthropicCaptureRecord);
-  };
-  const initialCaptureLineCount = readCaptureRecords().length;
+test(
+  "Claude forwards compact CyDo MCP descriptions to the Anthropic boundary",
+  { tag: "@claude-only" },
+  async ({ page, agentType }) => {
+    const probeText = "anthropic tool definitions boundary check";
+    const readCaptureRecords = (startLine = 0) =>
+      readMockCapture<AnthropicCaptureRecord>("anthropic").slice(startLine);
+    const initialCaptureLineCount = readCaptureRecords().length;
 
   await enterSession(page);
   await sendMessage(page, probeText);
@@ -84,7 +71,10 @@ test("Claude forwards compact CyDo MCP descriptions to the Anthropic boundary", 
     )
     .at(-1);
 
-  expect(cydoRecord, `No CyDo MCP tools captured in ${capturePath}`).toBeDefined();
+    expect(
+      cydoRecord,
+      "No CyDo MCP tools captured by the Anthropic mock",
+    ).toBeDefined();
 
   const cydoTools = cydoRecord!.tools.filter(
     (tool): tool is AnthropicCaptureTool & { name: string } =>

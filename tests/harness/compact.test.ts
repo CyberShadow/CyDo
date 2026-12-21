@@ -1,3 +1,7 @@
+import {
+  readCopilotProxyLog,
+  readMockCapture,
+} from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -581,8 +585,6 @@ harnessTest(
   "sends slash prompts literally and compacts the same Claude session",
   { only: ["claude"], because: "Claude parses native slash commands" },
   async ({ client, agentType, backend }) => {
-    const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
-    assert.ok(capture, "MOCK_ANTHROPIC_CAPTURE is unset");
     const isSessionStart = (block: string) =>
       block.startsWith("[SYSTEM: Session start:") &&
       block.includes(`Please reply with "${initialReply}"`);
@@ -593,16 +595,12 @@ harnessTest(
       priorUserTextBlocks: string[];
     };
     const conversationRequests = () =>
-      readFileSync(capture, "utf8")
-        .split("\n")
-        .slice(0, -1)
-        .map((line): CapturedRequest => JSON.parse(line))
-        .filter(
-          (request) =>
-            request.stream &&
-            (request.lastUserTextBlocks.some(isSessionStart) ||
-              request.priorUserTextBlocks.some(isSessionStart)),
-        );
+      readMockCapture<CapturedRequest>("anthropic").filter(
+        (request) =>
+          request.stream &&
+          (request.lastUserTextBlocks.some(isSessionStart) ||
+            request.priorUserTextBlocks.some(isSessionStart)),
+      );
 
     const tid = await startIdleTask(client, agentType);
     const { sessionId } = lookupTaskSession(tid);
@@ -717,12 +715,7 @@ harnessTest(
     await waitForCompactReady(client, tid, true);
     assert.deepEqual(taskErrors(client, tid, cursor), []);
 
-    const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
-    assert.ok(capture, "MOCK_ANTHROPIC_CAPTURE is required");
-    const requests = readFileSync(capture, "utf8")
-      .trimEnd()
-      .split("\n")
-      .map((line): { userText: string | null } => JSON.parse(line));
+    const requests = readMockCapture<{ userText: string | null }>("anthropic");
     const summaries = requests.filter(({ userText }) =>
       userText?.includes("Create a structured context checkpoint summary"),
     );
@@ -1238,8 +1231,7 @@ harnessTest(
     const tid = await startIdleTask(client, agentType);
     await waitForCompactReady(client, tid, true);
 
-    const logPath = "/tmp/copilot-proxy.log";
-    const logStart = readFileSync(logPath, "utf8").length;
+    const logStart = readCopilotProxyLog().length;
     const cursor = client.frames.length;
     const focus = "Keep COPILOT_COMPACT_FOCUS_MARKER";
     client.compactTask(tid, focus);
@@ -1247,9 +1239,8 @@ harnessTest(
     await client.waitForTurnIdle(tid);
     await waitForCompactReady(client, tid, true);
 
-    const requests = readFileSync(logPath, "utf8")
+    const requests = readCopilotProxyLog()
       .slice(logStart)
-      .split("\n")
       .flatMap((line) => {
         const match = line.match(/\] \S+ compaction summary request focus=(.*)$/);
         return match ? [JSON.parse(match[1]!)] : [];

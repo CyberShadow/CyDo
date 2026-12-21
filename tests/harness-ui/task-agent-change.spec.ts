@@ -1,4 +1,7 @@
-import { readFileSync } from "node:fs";
+import {
+  readMockCapture,
+  type MockCaptureApi,
+} from "../../web/src/test-support/appendLogs";
 import {
   assistantText,
   enterSession,
@@ -61,19 +64,10 @@ test(
     const agy = agentType === "agy";
     const opencode = agentType === "opencode";
     const [original, replacement] = aliases(agentType);
-    const captureEnv = claude || opencode
-      ? "MOCK_ANTHROPIC_CAPTURE"
-      : agy
-        ? "MOCK_GEMINI_CAPTURE"
-        : "MOCK_OPENAI_CAPTURE";
-    const capturePath = process.env[captureEnv];
-    if (!capturePath) throw new Error(`${captureEnv} is unset`);
+    const captureApi: MockCaptureApi =
+      claude || opencode ? "anthropic" : agy ? "gemini" : "openai";
 
-    const records = () =>
-      readFileSync(capturePath, "utf8")
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => JSON.parse(line) as CaptureRecord);
+    const records = () => readMockCapture<CaptureRecord>(captureApi);
 
     const timeout = responseTimeout(agentType);
     const first = "Agent change initial turn";

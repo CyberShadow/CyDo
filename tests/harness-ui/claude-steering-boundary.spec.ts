@@ -1,3 +1,4 @@
+import { readCompleteJsonLines } from "../../web/src/test-support/appendLogs";
 import { liveEventPatches } from "../lib/history-wire";
 import {
   test,
@@ -36,26 +37,24 @@ function lines(path: string): string[] {
 }
 
 function captureRecords(stream: "stdin" | "stdout", finished = false): any[] {
-  return readdirSync(captureDir).sort().flatMap((pid) => {
-    const path = join(captureDir, pid, stream + ".ndjson");
-    if (!finished && !existsSync(path)) return [];
-    const bytes = readFileSync(path);
-    // Live assertions read a snapshot while tee may be writing the next line.
-    // The final read checks that tail after both writers have finished.
-    const end = bytes.lastIndexOf(10) + 1;
-    if (finished && end !== bytes.length)
-      throw new Error(`Unterminated capture record in ${path}`);
-    const lines = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
-      .decode(bytes.subarray(0, end))
-      .split("\n")
-      .slice(0, -1);
-    return lines.map((line, index) => {
-      const record = JSON.parse(line);
-      if (!record || typeof record !== "object" || Array.isArray(record))
-        throw new Error(`Expected JSON object in ${path} at line ${index + 1}`);
-      return record;
+  return readdirSync(captureDir)
+    .sort()
+    .flatMap((pid) => {
+      const path = join(captureDir, pid, stream + ".ndjson");
+      // Check the final tail after both tee writers have finished.
+      if (finished) {
+        const bytes = readFileSync(path);
+        if (bytes.length && bytes.at(-1) !== 0x0a)
+          throw new Error(`Unterminated capture record in ${path}`);
+      }
+      return readCompleteJsonLines(path).map((record, index) => {
+        if (!record || typeof record !== "object" || Array.isArray(record))
+          throw new Error(
+            `Expected JSON object in ${path} at line ${index + 1}`,
+          );
+        return record;
+      });
     });
-  });
 }
 
 function queuedUser(page: import("@playwright/test").Page, text: string) {

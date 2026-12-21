@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "fs";
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import {
   test,
   expect,
@@ -37,15 +37,6 @@ type OpenAICaptureRecord = {
   reasoningEffort: string | null;
 };
 
-function readCaptureRecords<T>(capturePath: string, startLine = 0): T[] {
-  if (!existsSync(capturePath)) return [];
-  return readFileSync(capturePath, "utf8")
-    .split("\n")
-    .filter((line) => line.trim().length > 0)
-    .slice(startLine)
-    .map((line) => JSON.parse(line) as T);
-}
-
 function isSessionTurnRecord(userText: string | null): boolean {
   return userText?.startsWith("[SYSTEM: Session start:") ?? false;
 }
@@ -55,12 +46,8 @@ test(
   "Codex per-model-class effort reaches the outbound Responses API request",
   { tag: "@codex-only" },
   async ({ page, agentType }) => {
-    const capturePath = process.env.MOCK_OPENAI_CAPTURE;
-    if (!capturePath) {
-      throw new Error("MOCK_OPENAI_CAPTURE is unset");
-    }
     const probeText = "model effort e2e probe codex";
-    const initialCount = readCaptureRecords<OpenAICaptureRecord>(capturePath).length;
+    const initialCount = readMockCapture<OpenAICaptureRecord>("openai").length;
 
     await enterSession(page);
     await sendMessage(page, probeText);
@@ -71,9 +58,10 @@ test(
     await expect
       .poll(
         () =>
-          readCaptureRecords<OpenAICaptureRecord>(capturePath, initialCount).find((record) =>
-            isSessionTurnRecord(record.userText),
-          )?.reasoningEffort ?? null,
+          readMockCapture<OpenAICaptureRecord>("openai")
+            .slice(initialCount)
+            .find((record) => isSessionTurnRecord(record.userText))
+            ?.reasoningEffort ?? null,
         { timeout: responseTimeout(agentType) },
       )
       .toBe("high");
@@ -86,12 +74,9 @@ test(
   "Claude per-model-class effort reaches the outbound Messages API request",
   { tag: "@claude-only" },
   async ({ page, agentType }) => {
-    const capturePath = process.env.MOCK_ANTHROPIC_CAPTURE;
-    if (!capturePath) {
-      throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
-    }
     const probeText = "model effort e2e probe claude";
-    const initialCount = readCaptureRecords<AnthropicCaptureRecord>(capturePath).length;
+    const initialCount =
+      readMockCapture<AnthropicCaptureRecord>("anthropic").length;
 
     await enterSession(page);
     await sendMessage(page, probeText);
@@ -102,9 +87,10 @@ test(
     await expect
       .poll(
         () =>
-          readCaptureRecords<AnthropicCaptureRecord>(capturePath, initialCount).find((record) =>
-            isSessionTurnRecord(record.userText),
-          )?.effort ?? null,
+          readMockCapture<AnthropicCaptureRecord>("anthropic")
+            .slice(initialCount)
+            .find((record) => isSessionTurnRecord(record.userText))?.effort ??
+          null,
         { timeout: responseTimeout(agentType) },
       )
       .toBe("low");

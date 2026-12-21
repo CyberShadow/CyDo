@@ -1,3 +1,4 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
@@ -43,15 +44,7 @@ type ResponsesRequest = {
 };
 
 function responsesCapture() {
-  const path = process.env.MOCK_OPENAI_CAPTURE;
-  if (!path) throw new Error("MOCK_OPENAI_CAPTURE is unset");
-  const read = (): ResponsesRequest[] =>
-    existsSync(path)
-      ? readFileSync(path, "utf8")
-          .split("\n")
-          .filter(Boolean)
-          .map((line) => JSON.parse(line))
-      : [];
+  const read = () => readMockCapture<ResponsesRequest>("openai");
   const start = read().length;
   return () => read().slice(start);
 }
@@ -69,13 +62,7 @@ type AnthropicRequest = {
 };
 
 function anthropicCapture() {
-  const path = process.env.MOCK_ANTHROPIC_CAPTURE;
-  if (!path) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
-  return (): AnthropicRequest[] =>
-    readFileSync(path, "utf8")
-      .split("\n")
-      .slice(0, -1)
-      .map((line) => JSON.parse(line));
+  return () => readMockCapture<AnthropicRequest>("anthropic");
 }
 
 type ContinuationTool = "SwitchMode" | "Handoff";

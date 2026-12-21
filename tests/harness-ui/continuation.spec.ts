@@ -1,6 +1,6 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import type { TaskCreatedMessage, TaskListEntry, TaskReloadMessage } from "../../web/src/protocol";
 import { assertPiContinuationHistory, lookupTaskSession } from "../lib/history";
-import { existsSync, readFileSync } from "node:fs";
 import {
   test,
   expect,
@@ -33,15 +33,7 @@ type ResponsesRequest = {
 };
 
 function responsesCapture() {
-  const path = process.env.MOCK_OPENAI_CAPTURE;
-  if (!path) throw new Error("MOCK_OPENAI_CAPTURE is unset");
-  const read = (): ResponsesRequest[] =>
-    existsSync(path)
-      ? readFileSync(path, "utf8")
-          .split("\n")
-          .filter(Boolean)
-          .map((line) => JSON.parse(line))
-      : [];
+  const read = () => readMockCapture<ResponsesRequest>("openai");
   const start = read().length;
   return () => read().slice(start);
 }

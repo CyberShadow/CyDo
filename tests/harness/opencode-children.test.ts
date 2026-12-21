@@ -1,3 +1,4 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import type { ItemStartedEvent } from "../../web/src/protocol";
@@ -315,36 +316,32 @@ for (const sender of ["user", "parent"] as const) {
             exact: true,
           }),
         ).toBeVisible();
-        const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
-        assert.ok(capture);
         type ProviderRequest = {
           messages: {
             role: string;
             content: string | { type: string; text?: string }[];
           }[];
         };
-        const followedToolResult = readFileSync(capture, "utf8")
-          .trim()
-          .split("\n")
-          .map((line): ProviderRequest => JSON.parse(line))
-          .some(({ messages }) => {
-            const blocks = messages.flatMap(({ role, content }) =>
-              role === "user"
-                ? typeof content === "string"
-                  ? [{ type: "text", text: content }]
-                  : content
-                : [],
-            );
-            const toolResult = blocks.findIndex(
-              (block) => block.type === "tool_result",
-            );
-            return (
-              toolResult >= 0 &&
-              blocks
-                .slice(toolResult + 1)
-                .some((block) => block.type === "text" && block.text === prompt)
-            );
-          });
+        const followedToolResult = readMockCapture<ProviderRequest>(
+          "anthropic",
+        ).some(({ messages }) => {
+          const blocks = messages.flatMap(({ role, content }) =>
+            role === "user"
+              ? typeof content === "string"
+                ? [{ type: "text", text: content }]
+                : content
+              : [],
+          );
+          const toolResult = blocks.findIndex(
+            (block) => block.type === "tool_result",
+          );
+          return (
+            toolResult >= 0 &&
+            blocks
+              .slice(toolResult + 1)
+              .some((block) => block.type === "text" && block.text === prompt)
+          );
+        });
         assert.ok(
           followedToolResult,
           "the native provider receives the steer after the tool result",

@@ -1,11 +1,6 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
@@ -83,16 +78,11 @@ harnessTest(
     const prompt = 'reply with "catalog-confirmed"';
     const tid = await client.createTask("pi", prompt);
     await waitForReply(client, tid, "catalog-confirmed");
-    const path = process.env.MOCK_ANTHROPIC_CAPTURE;
-    assert.ok(path, "MOCK_ANTHROPIC_CAPTURE is unset");
-    const requests: {
+    const requests = readMockCapture<{
       userText: string | null;
       systemText: string[];
       stream: boolean;
-    }[] = readFileSync(path, "utf8")
-      .trimEnd()
-      .split("\n")
-      .map((line) => JSON.parse(line));
+    }>("anthropic");
     const request = requests.find(
       ({ userText, stream }) => stream && userText?.includes(prompt)
     );
@@ -303,16 +293,11 @@ harnessTest(
     );
     assert.ok(guardNotice, "Expected collision guard warning notice");
 
-    const path = process.env.MOCK_ANTHROPIC_CAPTURE;
-    assert.ok(path, "MOCK_ANTHROPIC_CAPTURE is unset");
-    const requests: {
+    const requests = readMockCapture<{
       userText: string | null;
       stream: boolean;
       tools: { name: string | null }[];
-    }[] = readFileSync(path, "utf8")
-      .trimEnd()
-      .split("\n")
-      .map((line) => JSON.parse(line));
+    }>("anthropic");
     const turn = requests.find(
       ({ userText, stream }) =>
         stream && userText?.includes("call tool mcp__direct__ping")

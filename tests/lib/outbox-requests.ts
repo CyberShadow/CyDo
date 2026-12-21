@@ -1,5 +1,8 @@
-import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import {
+  readCopilotProxyLog,
+  readMockCapture,
+  type MockCaptureApi,
+} from "../../web/src/test-support/appendLogs.ts";
 import type { AgentType } from "./agent";
 
 type ProviderPart = {
@@ -102,34 +105,35 @@ export function requestPromptReader(prompts: readonly string[]) {
 }
 
 export function requestPrompts(agentType: AgentType, ...prompts: string[]) {
-  const capture = {
-    agy: process.env.MOCK_GEMINI_CAPTURE,
-    claude: process.env.MOCK_ANTHROPIC_CAPTURE,
-    codex: process.env.MOCK_OPENAI_CAPTURE,
-    copilot: "/tmp/copilot-proxy.log",
-    opencode: process.env.MOCK_ANTHROPIC_CAPTURE,
-    pi: process.env.MOCK_ANTHROPIC_CAPTURE,
-  }[agentType];
-  assert.ok(capture, `Missing mock API request log for ${agentType}`);
-  const read = () =>
-    existsSync(capture)
-      ? readFileSync(capture, "utf8").split("\n").slice(0, -1)
-      : [];
-  const offset = read().length;
+  const api = {
+    agy: "gemini",
+    claude: "anthropic",
+    codex: "openai",
+    copilot: null,
+    opencode: "anthropic",
+    pi: "anthropic",
+  } satisfies Record<AgentType, MockCaptureApi | null>;
+  const captureApi = api[agentType];
+  const offset = captureApi
+    ? readMockCapture<ProviderRequest>(captureApi).length
+    : readCopilotProxyLog().length;
   return () => {
     const readPrompts = requestPromptReader(prompts);
-    return read()
-      .slice(offset)
-      .flatMap((line): string[] => {
-        if (agentType === "copilot") {
+    if (captureApi === null) {
+      return readCopilotProxyLog()
+        .slice(offset)
+        .flatMap((line) => {
           const captured = /chat completions requestMessages=(.+)$/.exec(
             line,
           )?.[1];
           return captured
             ? readPrompts({ messages: JSON.parse(captured) })
             : [];
-        }
-        const request: ProviderRequest = JSON.parse(line);
+        });
+    }
+    return readMockCapture<ProviderRequest>(captureApi)
+      .slice(offset)
+      .flatMap((request): string[] => {
         // OpenCode's title worker quotes the prompt in a separate request.
         if (
           agentType === "opencode" &&

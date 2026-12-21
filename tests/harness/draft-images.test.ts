@@ -1,5 +1,5 @@
+import { readCopilotProxyLog } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView } from "../../web/src/headless/render";
@@ -183,8 +183,7 @@ for (const mode of ["image-only", "sealed"] as const) {
       assert.equal(client.tasks.get(tid)!.imageInputUnavailable, undefined);
       const image = await uploadImage(client, tid);
       const prompt = mode === "image-only" ? "" : "Describe this image";
-      const logPath = "/tmp/copilot-proxy.log";
-      const offset = readFileSync(logPath, "utf8").length;
+      const offset = readCopilotProxyLog().length;
 
       client.sendMessage(tid, prompt, [{ type: "draft_image", id: image.id }]);
       const view = messageListView(client, tid);
@@ -194,9 +193,8 @@ for (const mode of ["image-only", "sealed"] as const) {
       const dataUrl = `data:image/png;base64,${Buffer.from(png).toString(
         "base64",
       )}`;
-      const lastUsers = readFileSync(logPath, "utf8")
+      const lastUsers = readCopilotProxyLog()
         .slice(offset)
-        .split("\n")
         .flatMap((line) => {
           const captured = /chat completions requestMessages=(.+)$/.exec(
             line,

@@ -1,3 +1,4 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -118,8 +119,6 @@ harnessTest(
     );
     assert.equal(client.tasks.get(tid)?.model, "gpt-5.6-terra");
 
-    const capturePath = process.env.MOCK_OPENAI_CAPTURE;
-    assert.ok(capturePath, "the harness must capture Codex's upstream requests");
     const nextPrompt = "codex model after reroute";
     const nextCursor = client.frames.length;
     client.sendMessage(tid, nextPrompt);
@@ -134,10 +133,9 @@ harnessTest(
             !frame.event.is_error,
         ),
     );
-    const requests = readFileSync(capturePath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { userText: string; model: string });
+    const requests = readMockCapture<{ userText: string; model: string }>(
+      "openai",
+    );
     assert.equal(
       requests.find(({ userText }) => userText === nextPrompt)?.model,
       initialModel,

@@ -1,4 +1,7 @@
-import { existsSync, readFileSync } from "fs";
+import {
+  readMockCapture,
+  type MockCaptureApi,
+} from "../../web/src/test-support/appendLogs";
 import {
   assistantText,
   enterSession,
@@ -14,13 +17,6 @@ import {
 } from "./fixtures";
 
 type CaptureRecord = { model: string; userText: string | null };
-function captureRecords(path: string): CaptureRecord[] {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as CaptureRecord);
-}
 
 function detailsPanel(page: Page) {
   return page.getByRole("region", { name: "Task details", exact: true });
@@ -55,32 +51,31 @@ test("a new task keeps its preset title and custom model across resume", async (
   } as const;
   const timeout = responseTimeout(agentType);
   const model = models[agentType];
-  const capturePath =
+  const captureApi: MockCaptureApi | null =
     agentType === "codex"
-      ? process.env.MOCK_OPENAI_CAPTURE
+      ? "openai"
       : agentType === "agy"
-        ? process.env.MOCK_GEMINI_CAPTURE
+        ? "gemini"
         : agentType === "copilot"
-          ? undefined
-          : process.env.MOCK_ANTHROPIC_CAPTURE;
-  if (agentType !== "copilot" && !capturePath) {
-    throw new Error(`API request capture is unset for ${agentType}`);
-  }
-  const start = capturePath ? captureRecords(capturePath).length : 0;
+          ? null
+          : "anthropic";
+  const start = captureApi
+    ? readMockCapture<CaptureRecord>(captureApi).length
+    : 0;
   const bar = page.locator(".task-bar:visible");
   const expectModel = async (
     probe: string,
     since: number,
     sessionStart: boolean,
   ) => {
-    if (!capturePath) {
+    if (!captureApi) {
       await expect(bar.locator(".banner-model")).toHaveText(model, { timeout });
       return;
     }
     await expect
       .poll(
         () =>
-          captureRecords(capturePath)
+          readMockCapture<CaptureRecord>(captureApi)
             .slice(since)
             .find(({ userText }) =>
               sessionStart
@@ -108,7 +103,9 @@ test("a new task keeps its preset title and custom model across resume", async (
 
   await killResumableTask(bar, currentTaskTid(page));
   await bar.getByRole("button", { name: "Resume", exact: true }).click();
-  const resumeStart = capturePath ? captureRecords(capturePath).length : 0;
+  const resumeStart = captureApi
+    ? readMockCapture<CaptureRecord>(captureApi).length
+    : 0;
   await sendMessage(page, resumed);
   await expect(assistantText(page, resumed)).toBeVisible({ timeout });
   await expectModel(resumed, resumeStart, false);
@@ -131,16 +128,14 @@ test(
     if (agentType === "copilot") throw new Error("Copilot has no API capture");
     const model = models[agentType];
     const requestedModel = model.replace(/^anthropic\//, "");
-    const capturePath =
+    const captureApi: MockCaptureApi =
       agentType === "codex"
-        ? process.env.MOCK_OPENAI_CAPTURE
+        ? "openai"
         : agentType === "agy"
-          ? process.env.MOCK_GEMINI_CAPTURE
-          : process.env.MOCK_ANTHROPIC_CAPTURE;
-    if (!capturePath)
-      throw new Error(`API request capture is unset for ${agentType}`);
+          ? "gemini"
+          : "anthropic";
     const timeout = responseTimeout(agentType);
-    const start = captureRecords(capturePath).length;
+    const start = readMockCapture<CaptureRecord>(captureApi).length;
 
     let saved = false;
     page.on("websocket", (socket) => {
@@ -157,7 +152,7 @@ test(
     await enterSession(page);
     await sendMessage(page, first);
     await expect(assistantText(page, first)).toBeVisible({ timeout });
-    const initialRequest = captureRecords(capturePath)
+    const initialRequest = readMockCapture<CaptureRecord>(captureApi)
       .slice(start)
       .find(
         ({ userText }) =>
@@ -185,14 +180,14 @@ test(
     ).toBeVisible();
     await taskDetailsToggle(page).click();
 
-    const resumeStart = captureRecords(capturePath).length;
+    const resumeStart = readMockCapture<CaptureRecord>(captureApi).length;
     await resume.click();
     await sendMessage(page, resumed);
     await expect(assistantText(page, resumed)).toBeVisible({ timeout });
     await expect
       .poll(
         () =>
-          captureRecords(capturePath)
+          readMockCapture<CaptureRecord>(captureApi)
             .slice(resumeStart)
             .find(({ userText }) => userText === resumed)?.model,
         { timeout },

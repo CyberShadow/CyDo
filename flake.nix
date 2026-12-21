@@ -1446,6 +1446,7 @@
               ./web/src/headless/webSocket.ts
               ./web/src/serverEndpoints.ts
               ./web/src/test-support/hangTimeout.ts
+              ./web/src/test-support/appendLogs.ts
               ./web/src/toolIdentity.ts
             ];
           };

@@ -1,5 +1,5 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { harnessTest } from "../lib/harness";
 
 interface CapturedItem {
@@ -37,12 +37,6 @@ harnessTest(
   async ({ client, agentType }) => {
     const zone = process.env.CYDO_TEST_ROLLOVER_ZONE;
     assert.ok(zone, "the rollover cell must provide a replacement time zone");
-    const capturePath = process.env.MOCK_OPENAI_CAPTURE;
-    assert.ok(
-      capturePath,
-      "the harness must capture Codex's upstream requests",
-    );
-
     // UTC−12 and UTC+14 always give different dates. Give chrono time to
     // re-read /etc/localtime before Codex sends the tool follow-up.
     const tid = await client.createTask(
@@ -53,10 +47,7 @@ harnessTest(
       task.messages.some((message) => message.type === "result"),
     );
 
-    const requests = readFileSync(capturePath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as CapturedRequest);
+    const requests = readMockCapture<CapturedRequest>("openai");
     const datePattern = /<current_date>(\d{4}-\d{2}-\d{2})<\/current_date>/;
     const rollover = requests.find(
       ({ input }) =>

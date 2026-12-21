@@ -1,5 +1,6 @@
+import { readMockCapture } from "../../web/src/test-support/appendLogs";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { harnessTest } from "../lib/harness";
 
@@ -57,16 +58,11 @@ async function createAndSeal(client: HarnessClient, agentType: string) {
 }
 
 function assertNoModelRequests() {
-  for (const capture of [
-    process.env.MOCK_ANTHROPIC_CAPTURE,
-    process.env.MOCK_OPENAI_CAPTURE,
-    process.env.MOCK_GEMINI_CAPTURE,
-  ]) {
-    assert.ok(capture, "Missing mock API request capture path");
-    assert.equal(
-      existsSync(capture) ? readFileSync(capture, "utf8") : "",
-      "",
-      `Unexpected model request in ${capture}`,
+  for (const api of ["anthropic", "openai", "gemini"] as const) {
+    assert.deepEqual(
+      readMockCapture(api),
+      [],
+      `Unexpected model request for ${api}`,
     );
   }
 }
