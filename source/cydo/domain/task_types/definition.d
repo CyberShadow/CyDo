@@ -2343,6 +2343,55 @@ unittest // Exactly the shipped types whose workflows can require a worktree.
 		eligible.to!string);
 }
 
+@("Shipped task edges never create a writable child in main")
+unittest
+{
+	auto config = loadTaskTypes(packagedTaskTypesPath());
+	// Each type can be reached in main and in a worktree through different edges.
+	struct Placement
+	{
+		string taskType;
+		bool hasWorktree;
+	}
+	Placement[] pending;
+	foreach (ref entry; config.entryPoints)
+		if (entry.enabled)
+			pending ~= Placement(entry.resolvedType, entry.worktree != WorktreeMode.inherit);
+	foreach (ref singleton; config.singletons)
+		pending ~= Placement(singleton.task_type, false);
+
+	bool[Placement] seen;
+	while (pending.length > 0)
+	{
+		auto placement = pending[$ - 1];
+		pending.length--;
+		if (placement in seen)
+			continue;
+		seen[placement] = true;
+		auto type = config.types.byName(placement.taskType);
+		assert(type !is null, placement.taskType);
+
+		void follow(string edge, string target, WorktreeMode mode, bool keepContext)
+		{
+			auto hasWorktree = placement.hasWorktree || (!keepContext && mode != WorktreeMode.inherit);
+			auto child = config.types.byName(target);
+			assert(child !is null, target);
+			assert(keepContext || hasWorktree || child.read_only,
+				format!"%s → %s creates writable %s in main"(type.name, edge, target));
+			pending ~= Placement(target, hasWorktree);
+		}
+
+		foreach (ref edge; type.creatable_tasks)
+			if (edge.enabled)
+				follow(edge.name, edge.resolvedType, edge.worktree, false);
+		foreach (name, ref edge; type.continuations)
+			if (edge.enabled)
+				follow(name, edge.task_type, edge.worktree, edge.keep_context);
+		if (type.on_yield.enabled && type.on_yield.task_type.length > 0)
+			follow("on_yield", type.on_yield.task_type, type.on_yield.worktree, type.on_yield.keep_context);
+	}
+}
+
 /// Compute which task types can transitively reach a worktree (require or fork)
 /// via any edge (creatable_tasks, continuations, on_yield). Types that reach a
 /// worktree need writable git dirs in their sandbox so they can integrate

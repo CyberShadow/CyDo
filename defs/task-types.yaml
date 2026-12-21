@@ -334,9 +334,6 @@ task_types:
       bug:
         prompt_template: prompts/bug.md
         result_note: "Read the output file for the full investigation report."
-      work:
-        prompt_template: prompts/work.md
-        result_note: "The changes are in the main checkout; review them before continuing."
     continuations:
       back:
         task_type: conversation

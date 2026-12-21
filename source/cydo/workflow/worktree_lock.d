@@ -12,7 +12,12 @@ int lockKey(const TaskData* task) pure
 bool writesWorktree(const TaskData* task, bool readOnly) pure
 {
 	const key = lockKey(task);
-	return key > 0 && !task.resource.isVirtual && (!readOnly || key == task.tid);
+	return key > 0 && !task.resource.isVirtual && writesCheckout(readOnly, key == task.tid);
+}
+
+bool writesCheckout(bool readOnly, bool ownsCheckout) pure
+{
+	return !readOnly || ownsCheckout;
 }
 
 bool sharesKey(const TaskData* first, const TaskData* second) pure

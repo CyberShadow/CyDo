@@ -291,6 +291,7 @@ struct ValidatedTask
 	McpResult error;
 	Promise!TaskLaunch delegate() prepare;
 	bool delegate() wouldCreateSharer;
+	McpResult delegate() checkPlacement;
 }
 
 /// Backend interface — methods that CydoToolsImpl needs from the application.
@@ -317,9 +318,9 @@ interface ToolsBackend
 	Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
 		string description, string cwd, int timeout, ToolCallCancellation cancellation);
 	bool callerTreeKilled(string callerTid);
-	Promise!void acquireTreeTurn(string callerTid);
+	/// Validate the caller and its eligibility. An error leaves no tree turn held.
+	Promise!McpResult acquireTreeTurn(string callerTid);
 	void releaseTreeTurn(string callerTid);
-	string worktreeCallerArchiveError(string callerTid);
 	McpResult subtaskBatchEligibility(string callerTid);
 	Promise!McpResult registerBatchAndAwait(string callerTid, ToolCallEnricher call,
 		LaunchedTask[] launchedTasks, ToolCallCancellation cancellation);
@@ -431,28 +432,31 @@ class CydoToolsImpl : CydoTools
 			)), true);
 		}
 
-		// Pre-flight: reject batches with multiple writers to avoid worktree conflicts.
-		int writerCount;
-		foreach (ref spec; tasks)
-			if (app.wouldBeWriter(callerTid, spec.task_type))
-				writerCount++;
-		if (writerCount > 1)
-			return McpResult(
-				"Cannot run multiple non-read-only tasks in parallel: they would share the same worktree. Run them sequentially, or use task types which work in their own worktrees.",
-				true);
-
 		// Prepare every child before starting any child or registering the batch.
 		Promise!McpResult batch;
 		{
-			app.acquireTreeTurn(callerTid).await();
+			auto turn = app.acquireTreeTurn(callerTid).await();
+			if (turn.isError)
+				return turn;
 			scope (exit) app.releaseTreeTurn(callerTid);
-			if (app.callerTreeKilled(callerTid))
-				return McpResult("Task was killed", true);
-			if (auto error = app.worktreeCallerArchiveError(callerTid))
-				return McpResult(error, true);
 			auto eligibility = app.subtaskBatchEligibility(callerTid);
 			if (eligibility.isError)
 				return eligibility;
+			foreach (ref spec; validated)
+			{
+				auto placement = spec.checkPlacement();
+				if (placement.isError)
+					return placement;
+			}
+			// Reject batches with multiple writers to avoid worktree conflicts.
+			int writerCount;
+			foreach (ref spec; tasks)
+				if (app.wouldBeWriter(callerTid, spec.task_type))
+					writerCount++;
+			if (writerCount > 1)
+				return McpResult(
+					"Cannot run multiple non-read-only tasks in parallel: they would share the same worktree. Run them sequentially, or use task types which work in their own worktrees.",
+					true);
 			import std.algorithm : any;
 			bool wouldCreateSharer = validated.any!(spec => spec.wouldCreateSharer());
 			auto backgroundRefusal = app.backgroundTaskRefusal(callerTid, wouldCreateSharer);
@@ -487,6 +491,14 @@ class CydoToolsImpl : CydoTools
 
 	McpResult handoff(string continuation, string prompt)
 	{
+		import ae.utils.promise.await : await;
+
+		auto turn = app.acquireTreeTurn(callerTid).await();
+		if (turn.isError)
+			return turn;
+		scope (exit) app.releaseTreeTurn(callerTid);
+		if (cancellation.cancelled)
+			return McpResult("Handoff was cancelled", true);
 		return app.handleHandoff(callerTid, continuation, prompt);
 	}
 
@@ -587,9 +599,8 @@ unittest
 		}
 
 		bool callerTreeKilled(string callerTid) { assert(0, "unexpected call"); }
-		Promise!void acquireTreeTurn(string callerTid) { assert(0, "unexpected call"); }
+		Promise!McpResult acquireTreeTurn(string callerTid) { assert(0, "unexpected call"); }
 		void releaseTreeTurn(string callerTid) { assert(0, "unexpected call"); }
-		string worktreeCallerArchiveError(string callerTid) { assert(0, "unexpected call"); }
 		McpResult subtaskBatchEligibility(string callerTid) { assert(0, "unexpected call"); }
 
 		Promise!McpResult registerBatchAndAwait(string callerTid, ToolCallEnricher call,

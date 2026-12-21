@@ -486,7 +486,7 @@ unittest
 			persistParentTid: &app.persistence.setParentTid,
 			persistRelationType: &app.persistence.setRelationType,
 			persistTitle: &app.persistence.setTitle,
-			taskTypesForProject: (string) => [TaskTypeDef(name: "worker")],
+			taskTypesForProject: (string) => [TaskTypeDef(name: "worker", read_only: true)],
 			promptSearchPath: (string) => [scratch.path],
 			resolveTaskAgent: (DjinjaTemplate, string agent, string) => agent,
 			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,

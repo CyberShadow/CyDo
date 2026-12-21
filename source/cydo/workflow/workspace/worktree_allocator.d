@@ -67,6 +67,11 @@ struct WorktreePlan
 	bool create;
 }
 
+bool inheritsMainCheckout(const TaskData* parent, WorktreeMode mode) pure
+{
+	return mode == WorktreeMode.inherit && (parent is null || parent.worktreeTid == 0);
+}
+
 struct PreparedWorktree
 {
 	int ownerTid;
@@ -115,7 +120,7 @@ final class PreparationAttempt
 		shuttingDown_ = shuttingDown;
 	}
 
-	private Nullable!PreparationCancellation check()
+	Nullable!PreparationCancellation check()
 	{
 		if (decided_.isNull)
 			decided_ = shuttingDown_()
@@ -156,11 +161,11 @@ class WorktreeAllocator
 	WorktreePlan plan(int parentTid, int childTid, string workspace, string projectPath, WorktreeMode mode)
 	{
 		auto parent = parentTid > 0 ? host_.getTask(parentTid) : null;
+		if (inheritsMainCheckout(parent, mode))
+			return WorktreePlan.init;
 		final switch (mode)
 		{
 		case WorktreeMode.inherit:
-			if (parent is null || parent.worktreeTid == 0)
-				return WorktreePlan.init;
 			return WorktreePlan(parent.worktreeTid, host_.worktreePath(parent));
 		case WorktreeMode.require:
 			for (auto ancestor = parent; ancestor !is null;
@@ -223,7 +228,7 @@ class WorktreeAllocator
 		return attempt !is null && (*attempt).decided_.isNull;
 	}
 
-	Promise!void prepareAttempt(PreparationAttempt attempt, PreparationRequest request,
+	Promise!void prepareAttempt(PreparationAttempt attempt, lazy PreparationRequest makeRequest,
 		void delegate(PreparationOutcome) settle)
 	{
 		void settleOnce(PreparationOutcome outcome)
@@ -258,6 +263,7 @@ class WorktreeAllocator
 				return;
 			}
 
+			auto request = makeRequest;
 			WorktreePlan planned;
 			try
 				planned = plan(request.parentTid, request.childTid, request.workspace, request.projectPath, request.mode);
@@ -589,6 +595,39 @@ version (unittest) private final class WorktreeAllocatorFixture
 	string worktreePath(int tid)
 	{
 		return worktreePathForTaskDir(taskDir(tid));
+	}
+}
+
+@("Child placement preflight agrees with the allocator for every edge mode")
+unittest
+{
+	import std.traits : EnumMembers;
+
+	alias Fixture = WorktreeAllocatorFixture;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("wa-placement");
+	auto fixture = new Fixture(gitEnv, scratch.path);
+	foreach (parentOwner; [0, Fixture.root])
+	{
+		fixture.tasks[Fixture.root].worktreeTid = parentOwner;
+		auto parent = &fixture.tasks[Fixture.root];
+		foreach (mode; [EnumMembers!WorktreeMode])
+		{
+			auto plan = fixture.allocator.plan(Fixture.root, Fixture.child, "ws", fixture.repo, mode);
+			assert(inheritsMainCheckout(parent, mode) == (plan == WorktreePlan.init));
+			final switch (mode)
+			{
+			case WorktreeMode.inherit:
+				assert(plan.ownerTid == parentOwner);
+				break;
+			case WorktreeMode.require:
+				assert(plan.ownerTid == Fixture.root);
+				break;
+			case WorktreeMode.fork:
+				assert(plan.ownerTid == Fixture.child);
+				break;
+			}
+		}
 	}
 }
 

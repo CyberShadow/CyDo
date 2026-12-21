@@ -1247,6 +1247,8 @@ unittest
 		~ "  direct_test:\n"
 		~ "    model_class: \"{{ 'small' if agent == 'copilot' else 'large' }}\"\n"
 		~ "    creatable_entry_points: { isolated: {} }\n"
+		~ "  child_test:\n"
+		~ "    read_only: true\n"
 		~ "singletons:\n"
 		~ "  internal:\n"
 		~ "    task_type: direct_test\n"
@@ -2739,7 +2741,7 @@ unittest
 			auto reason = taskCreationRefusal(app.config, "create", projectPath);
 			assert(reason.length > 0);
 			auto refused = workflow.handleCreateTask(parentTid.to!string, enricher, 0,
-				"Child title", "direct_test", assignment);
+				"Child title", "child_test", assignment);
 			assert(refused.prepare is null && refused.error.isError && refused.error.text.canFind(reason));
 			string singletonError;
 			app.taskCreation.singletonForTask(parentTid, "internal").then((int) {
@@ -2751,7 +2753,7 @@ unittest
 			assert(singletonError == reason && latestTid() == previousTid);
 		}
 		auto validated = workflow.handleCreateTask(parentTid.to!string, enricher, 0,
-			"Child title", "direct_test", assignment);
+			"Child title", "child_test", assignment);
 		assert(validated.prepare !is null && !validated.error.isError);
 		auto sends = fixture.session.sendCalls;
 		import cydo.workflow.tools.backend : prepareTestTask;
@@ -2776,7 +2778,7 @@ unittest
 
 		{
 			auto batchChild = workflow.handleCreateTask(parentTid.to!string, enricher, 0,
-				"Batch child", "direct_test", "Run the batch assignment");
+				"Batch child", "child_test", "Run the batch assignment");
 			assert(batchChild.prepare !is null && !batchChild.error.isError);
 			auto launch = prepareTestTask(batchChild);
 			auto sendIndex = fixture.session.sendCalls;

@@ -67,7 +67,7 @@ import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
 import cydo.workflow.questions.router : makeQuestionMessage;
 import cydo.workflow.sessions.task_runner : TaskSessionRunner, effectiveReadOnly, observedBackgroundWork;
-import cydo.workflow.worktree_lock : sharesKey, writesWorktree;
+import cydo.workflow.worktree_lock : sharesKey, writesCheckout, writesWorktree;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding;
 import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
@@ -79,7 +79,7 @@ import cydo.workflow.workspace.worktree : worktreeBranchName;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.worktree_allocator : PreparedWorktree, WorktreeAllocator, WorktreeAllocatorHost, WorktreePlan,
 	WorktreePreparationFailure, createWorktreeUnavailableReason, PreparationAttempt, PreparationCancellation,
-	PreparationCause, PreparationOutcome, PreparationRequest;
+	PreparationCause, PreparationOutcome, PreparationRequest, inheritsMainCheckout;
 
 package(cydo):
 
@@ -158,7 +158,7 @@ struct WorkflowToolsHost
 	string delegate(const TaskData* td) outputPath;
 	string delegate(const TaskData* td) worktreePath;
 	bool delegate(string projectPath, string taskTypeName) taskProducesCommitOutput;
-	Promise!void delegate(PreparationAttempt, PreparationRequest, void delegate(PreparationOutcome)) prepareAttempt;
+	Promise!void delegate(PreparationAttempt, lazy PreparationRequest, void delegate(PreparationOutcome)) prepareAttempt;
 	PreparationAttempt delegate(int tid, Nullable!PreparationCancellation delegate()) reservePreparation;
 	bool delegate(int tid) preparationReserved;
 	void delegate(int tid) discardReservedTask;
@@ -251,6 +251,7 @@ unittest
 	TaskTypeDef childType;
 	childType.name = "child";
 	childType.agent = "fake";
+	childType.read_only = true;
 	ContinuationDef continuation;
 	continuation.task_type = "child";
 	parentType.continuations["continue"] = continuation;
@@ -458,9 +459,17 @@ public:
 			if (host_.onNextTick is null)
 				host_.onNextTick = (void delegate() cb) { onNextTick(socketManager, cb); };
 			if (host_.prepareAttempt is null)
-				host_.prepareAttempt = (PreparationAttempt attempt, PreparationRequest request,
+				host_.prepareAttempt = (PreparationAttempt attempt, lazy PreparationRequest makeRequest,
 					void delegate(PreparationOutcome) settle) {
-					settle(PreparationOutcome.init);
+					auto cancellation = attempt.check();
+					if (cancellation.isNull)
+					{
+						auto request = makeRequest;
+						assert(request.childTid > 0);
+						settle(PreparationOutcome.init);
+					}
+					else
+						settle(PreparationOutcome(PreparationOutcome.Kind.cancelled, cancellation: cancellation.get));
 					return resolve();
 				};
 			if (host_.reservePreparation is null)
@@ -509,6 +518,20 @@ public:
 		auto agent = host_.resolveTaskAgentChoice(type, workspace,
 			host_.resolveTaskAgent(type.agent, parentAgent, workspace), TaskAgentCheck.choice);
 		return agent;
+	}
+
+	private string mainCheckoutChildRefusal(const TaskData* parent, string edgeName,
+		const TaskTypeDef* childType, const WorktreeMode* mode)
+	{
+		if ((mode !is null && !inheritsMainCheckout(parent, *mode))
+			|| !writesCheckout(effectiveReadOnly(*childType, TaskOverrides.init), false))
+			return null;
+		auto message = format!("Edge '%s → %s' would create a writable child in the main checkout. "
+			~ "Set worktree to 'fork' or 'require'.")
+			(parent.taskType, edgeName);
+		if (mode !is null && unavailableWorktreeReason(parent) is null)
+			message ~= " You can also call CreateWorktree before using 'inherit'.";
+		return message;
 	}
 
 	ValidatedTask handleCreateTask(string callerTid, ToolCallEnricher call, int specIndex,
@@ -683,7 +706,11 @@ public:
 				};
 				return launch;
 			});
-		}, &wouldCreateSharer);
+		}, &wouldCreateSharer, () {
+			auto parent = requireTask(parentTid, "Parent task must exist before checking sub-task placement");
+			auto refusal = mainCheckoutChildRefusal(parent, taskType, childTypeDef, edge is null ? null : &edge.worktree);
+			return refusal is null ? McpResult.init : structuredTaskError(refusal);
+		});
 	}
 
 	McpResult subtaskBatchEligibility(string callerTid)
@@ -702,23 +729,39 @@ public:
 		return requireTask(callerTid.to!int, "Calling task must exist").treeKilled;
 	}
 
-	Promise!void acquireTreeTurn(string callerTid)
+	Promise!McpResult acquireTreeTurn(string callerTid)
 	{
 		import std.conv : to;
-		return host_.acquireTreeTurn(callerTid.to!int);
+
+		int tid;
+		try
+			tid = to!int(callerTid);
+		catch (Exception)
+			return resolve(McpResult("Invalid calling task ID", true));
+		if (host_.getTask(tid) is null)
+			return resolve(McpResult("Calling task not found", true));
+		return acquireTreeTurn(tid, "");
+	}
+
+	private Promise!McpResult acquireTreeTurn(int tid, string archivePrefix)
+	{
+		return host_.acquireTreeTurn(tid).then(() {
+			auto task = requireTask(tid, "Calling task must exist after acquiring the tree turn");
+			auto error = terminalToolError(task);
+			if (error is null)
+				if (auto archived = worktreeCallerArchiveError(task))
+					error = archivePrefix ~ archived;
+			if (error is null)
+				return McpResult.init;
+			host_.releaseTreeTurn(tid);
+			return McpResult(error, true);
+		});
 	}
 
 	void releaseTreeTurn(string callerTid)
 	{
 		import std.conv : to;
 		host_.releaseTreeTurn(callerTid.to!int);
-	}
-
-	string worktreeCallerArchiveError(string callerTid)
-	{
-		import std.conv : to;
-		return worktreeCallerArchiveError(requireTask(callerTid.to!int,
-			"Calling task must exist after acquiring the tree turn"));
 	}
 
 	private string worktreeCallerArchiveError(const TaskData* caller)
@@ -844,12 +887,12 @@ public:
 		auto workspace = td.workspace;
 		auto projectPath = td.projectPath;
 		return async({
-			host_.acquireTreeTurn(tid).await();
+			auto turn = acquireTreeTurn(tid, "CreateWorktree: ").await();
+			if (turn.isError)
+				return turn;
 			scope (exit) host_.releaseTreeTurn(tid);
 
 			auto task = requireTask(tid, "Calling task must exist before preparing a worktree");
-			if (auto error = worktreeCallerArchiveError(task))
-				return McpResult("CreateWorktree: " ~ error, true);
 			if (task.worktreeTid != 0)
 				return McpResult("CreateWorktree: " ~ assignedWorktreeReason(task), true);
 
@@ -968,8 +1011,8 @@ public:
 		if (auto refusal = host_.taskCreationRefusal(td.workspace, td.projectPath))
 			return McpResult(refusal, true);
 
-		auto typeDef = host_.taskTypesForProject(td.projectPath)
-			.byName(td.taskType);
+		auto types = host_.taskTypesForProject(td.projectPath);
+		auto typeDef = types.byName(td.taskType);
 		if (typeDef is null)
 			return McpResult("Unknown task type: " ~ td.taskType, true);
 
@@ -993,6 +1036,12 @@ public:
 		if (auto refusal = outstandingWorkRefusal(tid, "Handoff"))
 			return McpResult(refusal, true);
 
+		auto successor = types.byName(contDef.task_type);
+		if (successor is null)
+			return McpResult("Unknown successor task type: " ~ contDef.task_type, true);
+		if (auto refusal = mainCheckoutChildRefusal(td, continuation, successor, &contDef.worktree))
+			return McpResult(refusal, true);
+
 		auto result = McpResult(
 			"Handoff to '" ~ contDef.task_type
 			~ "' accepted. Yield your turn IMMEDIATELY — do not call any more tools or generate output. "
@@ -1007,6 +1056,13 @@ public:
 
 	private enum terminalToolRefusal = "Tool call rejected: you already called SwitchMode, Handoff or WaitUntil. " ~
 		"Yield your turn immediately — do not make any more tool calls.";
+
+	private static string terminalToolError(const TaskData* task)
+	{
+		if (task.treeKilled)
+			return "Task was killed";
+		return task.pendingContinuation is null ? null : terminalToolRefusal;
+	}
 
 	private string outstandingWorkRefusal(int tid, string toolName)
 	{
@@ -2392,12 +2448,8 @@ public:
 
 		auto task = hasParsedTid ? host_.getTask(parsedTid) : null;
 		if (task !is null)
-		{
-			if (task.treeKilled)
-				return resolve(McpResult("Task was killed", true));
-			if (task.pendingContinuation !is null)
-				return resolve(McpResult(terminalToolRefusal, true));
-		}
+			if (auto error = terminalToolError(task))
+				return resolve(McpResult(error, true));
 
 		// Handlers reject an unparsable tid before attempting to enrich the call.
 		auto call = hasParsedTid ? host_.liveToolCalls.register(parsedTid, itemId, cancellation,
@@ -4120,21 +4172,33 @@ private:
 					if (ancestor.archived)
 						return nullable(PreparationCancellation(Cause.invalid, "Task is archived"));
 				const(TaskTypeDef)* targetType;
-				if (currentEdge(current, targetType) is null)
+				auto edge = currentEdge(current, targetType);
+				if (edge is null)
 					return nullable(PreparationCancellation(Cause.invalid,
 						"The originating continuation changed while preparing its worktree"));
+				if (auto refusal = mainCheckoutChildRefusal(current, edgeName, targetType, &edge.worktree))
+					return nullable(PreparationCancellation(Cause.invalid, refusal));
 				return Nullable!PreparationCancellation.init;
 			});
 			assert(attempt !is null, "A live handoff reservation cannot have a second handoff");
-			auto childTid = host_.reserveTask(workspace, projectPath, contAgent);
+			int childTid;
+
+			PreparationRequest reserveSuccessor()
+			{
+				childTid = host_.reserveTask(workspace, projectPath, contAgent);
+				return PreparationRequest(childTid, tid, workspace, projectPath, contDef.worktree);
+			}
 
 			void settle(PreparationOutcome outcome)
 			{
 				scope (success) pump(tid);
 				if (outcome.kind == PreparationOutcome.Kind.cancelled)
 				{
-					assert(host_.getTask(childTid) is null, "Cannot discard a registered handoff child");
-					host_.discardReservedTask(childTid);
+					if (childTid != 0)
+					{
+						assert(host_.getTask(childTid) is null, "Cannot discard a registered handoff child");
+						host_.discardReservedTask(childTid);
+					}
 					if (outcome.cancellation.cause == PreparationCause.invalid)
 						failContinuation(tid, "Handoff failed", outcome.cancellation.reason);
 					return;
@@ -4244,7 +4308,7 @@ private:
 				host_.emitTaskReload(tid, TaskReloadReason.continuation);
 			}
 
-			host_.prepareAttempt(attempt, PreparationRequest(childTid, tid, workspace, projectPath, contDef.worktree),
+			host_.prepareAttempt(attempt, reserveSuccessor(),
 				&settle).except(&failFast).ignoreResult();
 		}
 	}
@@ -4537,6 +4601,7 @@ unittest
 	child.name = "child";
 	child.model_class = "large";
 	child.agent = "{{ parent_agent_type }}";
+	child.read_only = true;
 	child.allowed_agents = typeof(child.allowed_agents)(["work-claude"], true);
 
 	WorkflowToolsHost host;
@@ -4666,6 +4731,7 @@ version (unittest)
 			TaskTypeDef childType;
 			childType.name = "child";
 			childType.agent = "fake";
+			childType.read_only = true;
 			taskTypes = [parentType, childType];
 
 			tasks[1] = TaskData(1, "local", projectPath);
@@ -11407,6 +11473,7 @@ unittest
 		auto f = new BatchInvariantFixture(scratch.path);
 		f.tasks[1].worktreeTid = 1;
 		f.tasks[2].worktreeTid = 1;
+		f.taskTypes[1].read_only = false;
 		f.tasks[1].observeTurn();
 		f.tasks[2].observeTurn();
 		f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
@@ -11462,6 +11529,7 @@ unittest
 	auto f = new BatchInvariantFixture(scratch.path);
 	f.tasks[1].worktreeTid = 1;
 	f.tasks[2].worktreeTid = 1;
+	f.taskTypes[1].read_only = false;
 	f.tasks[1].observeTurn();
 	f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
 	assert(f.persistence.createTask("local", f.projectPath) == 1);
@@ -11490,6 +11558,7 @@ unittest
 	auto f = new BatchInvariantFixture(scratch.path);
 	f.tasks[1].worktreeTid = 1;
 	f.tasks[2].worktreeTid = 1;
+	f.taskTypes[1].read_only = false;
 	f.tasks[1].observeTurn();
 	f.tasks[2].observeTurn();
 	auto backend = f.makeBackend();
@@ -11523,6 +11592,7 @@ unittest
 	auto f = new BatchInvariantFixture(scratch.path);
 	f.tasks[1].worktreeTid = 1;
 	f.tasks[2].worktreeTid = 1;
+	f.taskTypes[1].read_only = false;
 	f.tasks[1].observeTurn();
 	f.tasks[2].observeTurn();
 	f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
@@ -11630,8 +11700,11 @@ unittest
 		}
 		f.taskTypes[1].read_only = scenario == Case.readOnlyChild;
 		if (scenario == Case.existing || scenario == Case.forkedChild
-			|| scenario == Case.writableForkPeer || scenario == Case.readOnlyForkPeer)
+			|| scenario == Case.writableForkPeer || scenario == Case.readOnlyForkPeer
+			|| scenario == Case.nonsharing || scenario == Case.mainCheckout)
 			f.taskTypes[0].creatable_tasks[0].worktree = WorktreeMode.fork;
+		if (scenario == Case.readOnlyOwner)
+			f.taskTypes[0].creatable_tasks[0].worktree = WorktreeMode.require;
 		f.tasks[1].observeTurn();
 		auto backend = f.makeBackend();
 		assert(f.persistence.createTask("local", f.projectPath) == 1);
@@ -13691,6 +13764,7 @@ private final class GatedTaskWorktreeFixture
 		checkedTestGit(["-C", repo, "add", "tracked"]);
 		checkedTestGit(["-C", repo, "commit", "-m", "init"]);
 		batch.taskTypes[0].creatable_tasks[0].worktree = mode;
+		batch.taskTypes[1].read_only = false;
 		backend = batch.makeBackend();
 		foreach (tid; 1 .. batch.nextTid)
 		{
@@ -13722,6 +13796,8 @@ private final class GatedTaskWorktreeFixture
 			string projectPath, WorktreeMode edgeMode, bool captureHead) =>
 			allocator.prepare(allocator.plan(parentTid, childTid, workspace, projectPath, edgeMode), captureHead);
 		backend.host_.assignWorktree = &allocator.assign;
+		backend.host_.reservePreparation = &allocator.reserve;
+		backend.host_.prepareAttempt = &allocator.prepareAttempt;
 		backend.host_.broadcastTaskCreated = (TaskCreatedMessage message) { created ~= message.tid; };
 		backend.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim,
 			const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent,
@@ -13824,6 +13900,90 @@ unittest
 	assertBackgroundRefusal(f.results[1], "Task");
 	assert(f.submitted.length == 0 && f.batch.persistence.loadTasks().length == 2);
 	assert(f.batch.persistence.loadTaskDeps().length == 0);
+}
+
+@("Handoff and on_yield queued behind CreateWorktree use the assigned worktree")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	foreach (onYield; [false, true])
+	{
+		auto scratch = TestDir("bwt-successor");
+		auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.inherit);
+		f.batch.taskTypes[0].creatable_tasks ~= CreatableTaskDef("required", "child", WorktreeMode.require);
+		f.batch.taskTypes[0].on_yield = ContinuationDef(task_type: "child");
+		f.backend.host_.worktreePath = (const TaskData* task) => f.checkout(task.worktreeTid);
+		auto worktree = f.backend.handleCreateWorktree("1");
+		drainNextTicks();
+		assert(f.jobs == 1 && f.batch.tasks[1].worktreeTid == 0);
+
+		McpResult[] handoffResults;
+		if (onYield)
+			f.backend.spawnOnYieldContinuation(1);
+		else
+		{
+			auto tools = new CydoToolsImpl(f.backend, "1", new RecordingEnricher, new ToolCallCancellation);
+			async(() => tools.handoff("continue", "Do the work")).then((McpResult result) {
+				handoffResults ~= result;
+				if (!result.isError)
+					f.backend.spawnContinuation(1);
+			}).ignoreResult();
+		}
+		drainNextTicks();
+		assert(f.batch.nextTid == 3 && handoffResults.length == 0);
+
+		f.gate.fulfill();
+		auto createdWorktree = awaitCreateTaskResult(worktree);
+		assert(!createdWorktree.isError, createdWorktree.text);
+		drainNextTicks();
+		if (!onYield)
+			assert(handoffResults.length == 1 && !handoffResults[0].isError);
+		assert(f.created == [3] && f.submitted == [3]);
+		assert(f.batch.tasks[3].worktreeTid == 1);
+	}
+}
+
+@("Task and CreateWorktree recheck terminal eligibility behind an accepted Handoff")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt-terminal");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.inherit);
+	f.batch.taskTypes[0].creatable_tasks ~= CreatableTaskDef("required", "child", WorktreeMode.require);
+	f.backend.host_.worktreePath = (const TaskData* task) => f.checkout(task.worktreeTid);
+
+	f.backend.host_.liveToolCalls.openTask(1);
+	auto worktree = f.backend.dispatchTool("CreateWorktree", "1", "worktree", JSONFragment("{}"),
+		new ToolCallCancellation);
+	drainNextTicks();
+	assert(f.jobs == 1 && f.batch.tasks[1].worktreeTid == 0);
+
+	auto handoff = f.backend.dispatchTool("Handoff", "1", "handoff",
+		JSONFragment(`{"continuation":"continue","prompt":"Do the work"}`), new ToolCallCancellation);
+	auto task = f.backend.dispatchTool("Task", "1", "task",
+		JSONFragment(`{"tasks":[{"description":"Child","task_type":"child","prompt":"Do the work"}]}`),
+		new ToolCallCancellation);
+	auto nextWorktree = f.backend.dispatchTool("CreateWorktree", "1", "next-worktree", JSONFragment("{}"),
+		new ToolCallCancellation);
+	drainNextTicks();
+	assert(f.batch.tasks[1].pendingContinuation is null && f.batch.nextTid == 3);
+
+	f.gate.fulfill();
+	assert(!awaitCreateTaskResult(worktree).isError);
+	assert(!awaitCreateTaskResult(handoff).isError);
+	foreach (pending; [task, nextWorktree])
+	{
+		auto result = awaitCreateTaskResult(pending);
+		assert(result.isError && result.text == f.backend.terminalToolRefusal, result.text);
+	}
+	assert(f.batch.tasks[1].pendingContinuation.kind == PendingContinuation.Kind.handoff);
+	assert(f.batch.nextTid == 3 && f.batch.persistence.loadTasks().length == 2);
+	assert(!f.batch.persistence.loadTaskDeps().length);
+
+	f.backend.spawnContinuation(1);
+	drainNextTicks();
+	assert(f.created == [3] && f.submitted == [3]);
+	assert(f.batch.tasks[3].relationType == "continuation");
 }
 
 @("Task refuses a queued batch before reserving a child when its workspace root is removed")
@@ -14912,6 +15072,182 @@ unittest
 		question.qid, "landed"));
 	assert(!delivery.isError && !answer.isError && parseMailboxIncomingEvent!AnswerResult(answer).message == "landed");
 	backend.onToolCallDelivered("1", answer);
+}
+
+version (unittest) private void assertMainCheckoutRefusal(string message, string edge, bool canCreateWorktree = false)
+{
+	foreach (part; [edge, "writable child in the main checkout", "'fork'", "'require'"])
+		assert(message.canFind(part), message);
+	assert(message.canFind("CreateWorktree") == canCreateWorktree, message);
+}
+
+@("Task rejects a writable child in main before reserving it")
+unittest
+{
+	import cydo.mcp.tools : CydoToolsImpl, TaskSpec;
+
+	foreach (scenario; 0 .. 3)
+	{
+		const hasEdge = scenario != 0;
+		const canCreateWorktree = scenario == 2;
+		auto scratch = TestDir("main-child");
+		auto fixture = new BatchInvariantFixture(scratch.path);
+		fixture.taskTypes[1].read_only = false;
+		string edgeName = hasEdge ? "delegate" : "child";
+		if (hasEdge)
+			fixture.taskTypes[0].creatable_tasks = [CreatableTaskDef(edgeName, "child")];
+		else
+			fixture.taskTypes[0].creatable_tasks = [];
+		if (canCreateWorktree)
+			fixture.taskTypes[0].creatable_tasks ~= CreatableTaskDef("required", "child", WorktreeMode.require);
+		auto backend = fixture.makeBackend();
+		backend.host_.projectRepo = path => ProjectRepoResolution(path, true);
+		auto tools = new CydoToolsImpl(backend, "1", new RecordingEnricher, new ToolCallCancellation);
+		const nextTid = fixture.nextTid;
+		auto result = awaitCreateTaskResult(async(() => tools.createTasks(
+			[TaskSpec("Child task", edgeName, "Do the work")])));
+		assert(result.isError && result.structuredContent, result.text);
+		assertMainCheckoutRefusal(result.text, "parent → " ~ edgeName, canCreateWorktree);
+		assert(fixture.nextTid == nextTid && fixture.tasks.length == 2);
+		assert(fixture.persistence.loadTaskDeps().length == 0);
+	}
+}
+
+@("Task rejects a mixed batch before reserving even the permitted child")
+unittest
+{
+	auto scratch = TestDir("main-mixed");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.taskTypes ~= TaskTypeDef(name: "writer");
+	f.taskTypes[0].creatable_tasks ~= CreatableTaskDef("writer");
+	foreach (tid; 1 .. f.nextTid)
+		assert(f.persistence.createTask("local", f.projectPath) == tid);
+	auto backend = f.makeBackend();
+	backend.host_.reserveTask = (string workspace, string project, string agent) {
+		auto tid = f.persistence.createTask(workspace, project, agent);
+		assert(f.nextTid++ == tid);
+		return tid;
+	};
+	backend.host_.liveToolCalls.openTask(1);
+	auto result = awaitCreateTaskResult(backend.dispatchTool("Task", "1", "task",
+		JSONFragment(`{"tasks":[
+			{"description":"Review","task_type":"child","prompt":"Review the changes"},
+			{"description":"Edit","task_type":"writer","prompt":"Edit the checkout"}
+		]}`), new ToolCallCancellation));
+	assert(result.isError && result.structuredContent, result.text);
+	assertMainCheckoutRefusal(result.text, "parent → writer");
+	assert(f.nextTid == 3 && f.tasks.length == 2);
+	assert(f.persistence.loadTasks().length == 2 && !f.persistence.loadTaskDeps().length);
+}
+
+@("Handoff dispatch rejects an invalid or unknown caller before acquiring a tree turn")
+unittest
+{
+	auto scratch = TestDir("handoff-caller");
+	auto f = new BatchInvariantFixture(scratch.path);
+	auto backend = f.makeBackend();
+	backend.host_.acquireTreeTurn = (int) {
+		assert(false, "An invalid caller cannot acquire a tree turn");
+	};
+	foreach (caller, message; ["invalid": "Invalid calling task ID", "123": "Calling task not found"])
+	{
+		auto result = awaitCreateTaskResult(backend.dispatchTool("Handoff", caller, "handoff",
+			JSONFragment(`{"continuation":"continue","prompt":"Do the work"}`), new ToolCallCancellation));
+		assert(result.isError && result.text == message, result.text);
+	}
+}
+
+@("Task can start a read-only child in main")
+unittest
+{
+	auto scratch = TestDir("main-reader");
+	auto fixture = new BatchInvariantFixture(scratch.path);
+	auto backend = fixture.makeBackend();
+	auto tid = fixture.nextTid;
+	backend.host_.liveToolCalls.openTask(1);
+	auto pending = backend.dispatchTool("Task", "1", "task",
+		JSONFragment(`{"tasks":[{"description":"Review","task_type":"child","prompt":"Review the changes"}]}`),
+		new ToolCallCancellation);
+	drainNextTicks();
+	assert(tid in fixture.tasks, "Task did not create the read-only child");
+	assert(fixture.tasks[tid].status == TaskStatus.active, fixture.tasks[tid].failureText);
+	assert(fixture.tasks[tid].worktreeTid == 0);
+	fixture.tasks[tid].resultText = "Reviewed";
+	assert(backend.finalizeCompletedSubTask(tid));
+	assert(!awaitCreateTaskResult(pending).isError);
+}
+
+@("Shipped isolated and implement edges can start writers in their assigned worktree")
+unittest
+{
+	import cydo.domain.task_types.definition : loadTaskTypes, packagedTaskTypesPath;
+	import cydo.mcp.tools : TaskSpec;
+	import std.path : dirName;
+
+	auto definitions = packagedTaskTypesPath();
+	foreach (parentType, childType; ["isolated": "work", "implement": "test"])
+	{
+		auto scratch = TestDir("isolated-child");
+		auto fixture = new BatchInvariantFixture(scratch.path);
+		fixture.taskTypes = loadTaskTypes(definitions).types;
+		fixture.tasks[1].taskType = parentType;
+		fixture.tasks[1].worktreeTid = 1;
+		auto backend = fixture.makeBackend();
+		backend.host_.promptSearchPath = (string project) => [dirName(definitions)];
+		backend.host_.prepareWorktreeForEdge = (int child, int parent, string workspace,
+			string project, WorktreeMode mode, bool captureHead) {
+			assert(mode == WorktreeMode.inherit);
+			return resolve(PreparedWorktree(ownerTid: fixture.tasks[parent].worktreeTid));
+		};
+		backend.host_.assignWorktree = (int tid, int ownerTid) {
+			fixture.tasks[tid].worktreeTid = ownerTid;
+		};
+		backend.host_.liveToolCalls.openTask(1);
+		auto tid = fixture.nextTid;
+		auto cancellation = new ToolCallCancellation;
+		auto pending = backend.dispatchTool("Task", "1", childType,
+			JSONFragment(toJson(["tasks": [TaskSpec("Child task", childType, "Do the work")]])),
+			cancellation);
+		drainNextTicks();
+		assert(tid in fixture.tasks, "Task did not create the shipped child");
+		assert(fixture.tasks[tid].status == TaskStatus.active, fixture.tasks[tid].failureText);
+		assert(fixture.tasks[tid].taskType == childType);
+		assert(fixture.tasks[tid].worktreeTid == 1);
+		cancellation.cancel();
+		awaitCreateTaskResult(pending);
+	}
+}
+
+@("Handoff and on_yield refuse a writable successor in main before reserving it")
+unittest
+{
+	foreach (onYield; [false, true])
+	{
+		auto scratch = TestDir("main-successor");
+		auto fixture = new BatchInvariantFixture(scratch.path);
+		fixture.taskTypes[1].read_only = false;
+		fixture.taskTypes[0].on_yield = ContinuationDef(task_type: "child");
+		auto backend = fixture.makeBackend();
+		const nextTid = fixture.nextTid;
+		if (onYield)
+		{
+			backend.spawnOnYieldContinuation(1);
+			drainNextTicks();
+			assert(fixture.tasks[1].status == TaskStatus.failed);
+			assert(fixture.diagnosticBodies.length == 1);
+			assertMainCheckoutRefusal(fixture.diagnosticBodies[0], "parent → on_yield");
+		}
+		else
+		{
+			auto tools = new CydoToolsImpl(backend, "1", new RecordingEnricher, new ToolCallCancellation);
+			auto result = awaitCreateTaskResult(async(() => tools.handoff("continue", "Do the work")));
+			assert(result.isError, result.text);
+			assertMainCheckoutRefusal(result.text, "parent → continue");
+			assert(fixture.tasks[1].pendingContinuation is null);
+			assert(fixture.tasks[1].status == TaskStatus.active && fixture.diagnosticBodies.length == 0);
+		}
+		assert(fixture.nextTid == nextTid && fixture.tasks.length == 2);
+	}
 }
 
 @("Handoff refuses an ineligible workspace before looking up its continuation")

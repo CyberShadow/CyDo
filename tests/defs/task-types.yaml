@@ -80,6 +80,16 @@ task_types:
         keep_context: true
         prompt_template: prompts/enter_plan_mode.md
 
+  test_blank_child:
+    model_class: large
+    read_only: true
+    output_type: []
+    continuations:
+      plan:
+        task_type: plan_mode
+        keep_context: true
+        prompt_template: prompts/enter_plan_mode.md
+
   conversation:
     icon: conversation
     model_class: large
@@ -95,6 +105,7 @@ task_types:
         prompt_template: prompts/spike.md
         result_note: "Read the output file for findings."
       blank:
+        task_type: test_blank_child
         prompt_template: prompts/blank.md
       test_handoff:
         prompt_template: prompts/blank.md
@@ -208,21 +219,24 @@ task_types:
 
   test_handoff:
     model_class: small
+    read_only: true
     output_type: []
     continuations:
       done:
-        task_type: blank
+        task_type: test_blank_child
         prompt_template: prompts/blank.md
 
   test_on_yield:
     model_class: small
+    read_only: true
     output_type: []
     on_yield:
-      task_type: blank
+      task_type: test_blank_child
       prompt_template: prompts/blank.md
 
   test_system_prompt:
     model_class: small
+    read_only: true
     output_type: []
     system_prompt_template: prompts/test_system_prompt.md
     creatable_tasks:
@@ -232,11 +246,13 @@ task_types:
 
   test_system_prompt_guidance_target:
     model_class: small
+    read_only: true
     output_type: []
     agent_description: "CYDO_TEST_GENERATED_GUIDANCE_MARKER"
 
   test_memory_check:
     model_class: small
+    read_only: true
     memory: true
     output_type: []
 
@@ -251,6 +267,7 @@ task_types:
 
   test_memory_off:
     model_class: small
+    read_only: true
     output_type: []
     memory: false
 
@@ -260,6 +277,7 @@ task_types:
 
   test_sysprompt_mode_a:
     model_class: small
+    read_only: true
     output_type: []
     system_prompt_template: prompts/test_system_prompt_a.md
     creatable_tasks:
@@ -286,11 +304,13 @@ task_types:
 
   test_sysprompt_mode_a_guidance_target:
     model_class: small
+    read_only: true
     output_type: []
     agent_description: "CYDO_TEST_MODE_A_GUIDANCE_MARKER"
 
   test_sysprompt_mode_b:
     model_class: small
+    read_only: true
     output_type: []
     system_prompt_template: prompts/test_system_prompt_b.md
     creatable_tasks:
@@ -300,18 +320,20 @@ task_types:
 
   test_sysprompt_mode_b_guidance_target:
     model_class: small
+    read_only: true
     output_type: []
     agent_description: "CYDO_TEST_MODE_B_GUIDANCE_MARKER"
 
   test_handoff_with_children:
     model_class: small
+    read_only: true
     output_type: []
     creatable_tasks:
       research:
         prompt_template: prompts/blank.md
     continuations:
       done:
-        task_type: blank
+        task_type: test_blank_child
         prompt_template: prompts/blank.md
 
   test_commit_child:

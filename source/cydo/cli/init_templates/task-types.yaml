@@ -390,6 +390,9 @@ task_types: {}
 ##   require reuses an ancestor’s or requests a shared root-task worktree.
 ##   fork requests a task-owned worktree, starting from the parent’s
 ##   worktree when present. Git allocation can fail.
+##   Writable children need a worktree. Use require or fork, or call
+##   CreateWorktree from a top-level Git checkout task whose workflow
+##   can reach a require edge before using inherit.
 # task_types:
 #   coordinator:
 #     creatable_tasks:
@@ -477,6 +480,10 @@ task_types: {}
 ##   require reuses an ancestor’s or requests a shared root-task worktree.
 ##   fork requests a task-owned worktree, starting from the parent’s
 ##   worktree when present. Git allocation can fail.
+##   Writable successors created without keep_context need a worktree.
+##   Use require or fork, or call CreateWorktree from a top-level Git
+##   checkout task whose workflow can reach a require edge before using
+##   inherit.
 # task_types:
 #   coordinator:
 #     continuations:
