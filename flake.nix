@@ -2450,6 +2450,22 @@
             touch "$out"
           '';
 
+          capture-reader-guard = pkgs.runCommand "cydo-capture-reader-guard" {
+            nativeBuildInputs = [ pkgs.nodejs_22 ];
+            src = lib.fileset.toSource {
+              root = ./tests;
+              fileset = lib.fileset.unions (
+                [ ./tests/check-capture-readers.mjs ]
+                ++ map (lib.fileset.fileFilter (f: f.hasExt "ts" || f.hasExt "mjs"))
+                  [ ./tests/lib ./tests/harness ./tests/harness-ui ./tests/ui ./tests/backend ./tests/failure ]
+              );
+            };
+          } ''
+            cd "$src"
+            node ./check-capture-readers.mjs $(find lib harness harness-ui ui backend failure -type f)
+            touch "$out"
+          '';
+
           layering = pkgs.runCommand "cydo-layering" {
             nativeBuildInputs = [ pkgs.nodejs_22 ];
             src = lib.fileset.toSource {
