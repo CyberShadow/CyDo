@@ -1243,6 +1243,11 @@ button.task-bar-title {
   --message-opacity: 0.5;
 }
 
+/* Delivery badges retain their standard contrast over a dimmed pending message. */
+.message-wrapper > .message-meta:has(> .meta-badge.pending) {
+  --message-opacity: 1;
+}
+
 /* User-message stages: 4 in outbox, 3 written, 2 acknowledged. */
 .message-wrapper:has(> .user-message.ack-3) {
   --message-opacity: 0.5;

@@ -71,7 +71,6 @@ export function UserMessage({ message, tid }: Props) {
         message.isCompactSummary;
       const segments: Segment[] = [];
       if (message.outboxRow) {
-        segments.push({ kind: "fixed", px: 24 });
         if (tid !== undefined && message.outboxRow.images.length) {
           segments.push({
             kind: "fixed",
@@ -121,25 +120,20 @@ export function UserMessage({ message, tid }: Props) {
         message.removed ? " removed-message" : ""
       }`}
     >
-      {message.outboxRow && (
-        <>
-          <div class="message-badges">
-            <span>{message.outboxRow.label}</span>
+      {tid !== undefined &&
+        message.outboxRow &&
+        message.outboxRow.images.length > 0 && (
+          <div class="user-images">
+            {message.outboxRow.images.map((image) => (
+              <img
+                key={image.id}
+                class="user-image"
+                src={draftImageUrl(tid, image.id)}
+                alt={image.name}
+              />
+            ))}
           </div>
-          {tid !== undefined && message.outboxRow.images.length > 0 && (
-            <div class="user-images">
-              {message.outboxRow.images.map((image) => (
-                <img
-                  key={image.id}
-                  class="user-image"
-                  src={draftImageUrl(tid, image.id)}
-                  alt={image.name}
-                />
-              ))}
-            </div>
-          )}
-        </>
-      )}
+        )}
       {imageBlocks.length > 0 && (
         <div class="user-images">
           {imageBlocks.map((img, i) => (

@@ -1381,13 +1381,15 @@ function outboxPlaceholder(
   inputState: TaskInputState,
 ): DisplayMessage {
   const label =
-    entry.state === "sending"
-      ? "Sending…"
-      : inputState === "stopped" || inputState === "starting"
-        ? "Starting…"
-        : "Queued";
+    entry.state === "sealing"
+      ? undefined
+      : entry.state === "sending"
+        ? "Sending…"
+        : inputState === "stopped" || inputState === "starting"
+          ? "Starting…"
+          : "Queued";
   const cached = outboxPlaceholders.get(entry);
-  if (cached?.outboxRow?.label === label) return cached;
+  if (cached && cached.outboxRow?.label === label) return cached;
   const placeholder: DisplayMessage = {
     id: browserSubmissionMessageId(entry.id),
     type: "user",

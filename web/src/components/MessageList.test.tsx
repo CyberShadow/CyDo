@@ -204,6 +204,7 @@ type TestMessageListProps = Omit<
 > & {
   blocks: Map<string, Block>;
   outbox?: TaskState["outbox"];
+  pendingSeals?: TaskState["pendingSeals"];
   inputState?: TaskState["inputState"];
   store?: TaskStore;
   getTaskEventHref?: NonNullable<
@@ -214,6 +215,7 @@ type TestMessageListProps = Omit<
 function MessageListWithTaskLinks({
   blocks,
   outbox = [],
+  pendingSeals = [],
   inputState = "stopped",
   store,
   getTaskEventHref,
@@ -224,6 +226,7 @@ function MessageListWithTaskLinks({
     messages: props.messages,
     blocks,
     outbox,
+    pendingSeals,
     inputState,
   };
   return withTaskLinks(
@@ -751,7 +754,7 @@ it.each([
   { inputState: "busy", state: "queued", label: "Queued" },
   { inputState: "ready", state: "sending", label: "Sending…" },
 ] as const)(
-  "shows $label for a $state outbox item when input is $inputState",
+  "shows $label in message metadata for a $state outbox item when input is $inputState",
   ({ inputState, state, label }) => {
     const root = roots.create();
     roots.render(
@@ -764,10 +767,37 @@ it.each([
     );
 
     const row = root.querySelector(".user-message");
-    expect(row?.textContent).toContain("Review the plan");
-    expect(row?.querySelector("span")?.textContent).toBe(label);
+    expect(row?.textContent).toBe("Review the plan");
+    expect(
+      row?.previousElementSibling?.querySelector(
+        ".message-meta > .meta-badge.pending",
+      )?.textContent,
+    ).toBe(label);
   },
 );
+
+it("renders local sealing text without the outbox status badge", () => {
+  const root = roots.create();
+  roots.render(
+    nestedTranscript({
+      ...makeTaskState(7),
+      inputState: "ready",
+      pendingSeals: [
+        {
+          id: "local-seal",
+          text: "Review the plan",
+          images: [],
+        },
+      ],
+    }),
+    root,
+  );
+
+  expect(root.querySelector(".user-message")?.textContent).toBe(
+    "Review the plan",
+  );
+  expect(root.querySelector(".message-meta > .meta-badge.pending")).toBeNull();
+});
 
 it("hides an outbox row when history arrives with its browser nonce", () => {
   const root = roots.create();
@@ -779,9 +809,9 @@ it("hides an outbox row when history arrives with its browser nonce", () => {
     outbox: [{ id, text, images: [], state: "sending" }],
   };
   roots.render(nestedTranscript(pending), root);
-  expect(root.querySelector(".user-message")?.textContent).toContain(
-    "Sending…",
-  );
+  expect(
+    root.querySelector(".message-meta > .meta-badge.pending")?.textContent,
+  ).toBe("Sending…");
 
   const history = reduceMessage(
     pending,
@@ -801,6 +831,7 @@ it("hides an outbox row when history arrives with its browser nonce", () => {
   const rows = root.querySelectorAll(".user-message");
   expect(rows).toHaveLength(1);
   expect(rows[0]?.textContent).toBe(text);
+  expect(root.querySelector(".message-meta > .meta-badge.pending")).toBeNull();
 });
 
 it.each(["hi", ""])("renders an outbox attachment with text %j", (text) => {
@@ -2360,6 +2391,7 @@ function nestedTranscript(task: TaskState, store?: TaskStore) {
       messages={task.messages}
       blocks={task.blocks}
       outbox={task.outbox}
+      pendingSeals={task.pendingSeals}
       inputState={task.inputState}
       store={store}
       replacementEvents={task.replacementEvents}

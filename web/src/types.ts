@@ -98,7 +98,7 @@ export interface DisplayMessage {
   /** Nonce correlating the message to a send, including on receipts with ackState ≥ 2. */
   nonce?: string;
   outboxRow?: {
-    label: "Starting…" | "Queued" | "Sending…";
+    label?: "Starting…" | "Queued" | "Sending…";
     images: OutboxEntry["images"];
     recallable: boolean;
   };

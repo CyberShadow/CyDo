@@ -11,7 +11,15 @@ import {
   steerMessage,
   assistantText,
   responseTimeout,
+  type Page,
 } from "./fixtures";
+
+function queuedBadge(page: Page, prompt: string) {
+  return page
+    .locator(".user-message:visible", { hasText: prompt })
+    .locator("..")
+    .locator(".message-meta .meta-badge.pending", { hasText: /^Queued$/ });
+}
 
 // Copilot holds the item in the queue until the active turn ends.
 test(
@@ -34,7 +42,7 @@ test(
     await sendMessage(page, gate.prompt);
     await expect.poll(() => existsSync(gate.started)).toBe(true);
     const row = page.locator(".user-message:visible", { hasText: prompt });
-    const queued = row.filter({ hasText: "Queued" });
+    const queued = queuedBadge(page, prompt);
     try {
       await steerMessage(page, prompt);
       await expect(queued).toBeVisible();
@@ -42,11 +50,7 @@ test(
       // A fresh tab can only render this item after the server has sealed it.
       const peer = await page.context().newPage();
       await peer.goto(page.url());
-      await expect(
-        peer
-          .locator(".user-message:visible", { hasText: prompt })
-          .filter({ hasText: "Queued" }),
-      ).toBeVisible();
+      await expect(queuedBadge(peer, prompt)).toBeVisible();
       await peer.close();
 
       await page.reload();
@@ -133,11 +137,7 @@ test(
       await page.clock.resume();
 
       await expect.poll(() => sealed, { timeout: 5_000 }).toEqual([prompt]);
-      await expect(
-        page
-          .locator(".user-message:visible", { hasText: prompt })
-          .filter({ hasText: "Queued" }),
-      ).toBeVisible({ timeout: 5_000 });
+      await expect(queuedBadge(page, prompt)).toBeVisible({ timeout: 5_000 });
     } finally {
       gate.release();
     }
@@ -223,7 +223,8 @@ test(
       await expect.poll(() => holding).toBe(true);
       await page.locator(".btn-send:visible").click();
       const row = page.locator(".user-message:visible", { hasText: prompt });
-      await expect(row.filter({ hasText: "Queued" })).toBeVisible();
+      await expect(row).toBeVisible();
+      await expect(queuedBadge(page, prompt)).toHaveCount(0);
 
       await page.getByRole("button", { name: "End", exact: true }).click();
       await expect.poll(() => endSent).toBe(true);

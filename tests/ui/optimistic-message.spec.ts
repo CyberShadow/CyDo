@@ -59,7 +59,16 @@ function composer(page: Page) {
 }
 
 function startingRow(page: Page, text: string) {
-  return userRow(page, text).filter({ hasText: "Starting…" });
+  return userRow(page, text).and(
+    page
+      .locator(".message-wrapper")
+      .filter({
+        has: page.locator(".message-meta .meta-badge.pending", {
+          hasText: /^Starting…$/,
+        }),
+      })
+      .locator("> .user-message"),
+  );
 }
 
 function recallButton(row: ReturnType<typeof userRow>) {

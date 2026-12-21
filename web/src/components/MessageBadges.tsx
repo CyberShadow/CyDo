@@ -35,6 +35,7 @@ export function messageBadges(
     | "isSidechain"
     | "model"
     | "retracted"
+    | "outboxRow"
   >,
 ): MessageBadge[] {
   const badges: MessageBadge[] = [];
@@ -59,6 +60,9 @@ export function messageBadges(
       }
     } else if (msg.isSteering) {
       badges.push({ class: "steering", label: "steering" });
+    }
+    if (msg.outboxRow?.label) {
+      badges.push({ class: "pending", label: msg.outboxRow.label });
     }
     if (msg.removed) {
       badges.push({ class: "removed", label: "not delivered" });
