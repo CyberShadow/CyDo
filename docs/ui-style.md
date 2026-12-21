@@ -22,6 +22,10 @@ Read this before changing anything visible in the web UI.
 
 ## Overall look
 
+- Draw UI glyphs (button labels, status marks, disclosure markers,
+  decorations) as SVG icons from `web/src/icons`, never as Unicode or
+  ASCII characters. Typographic characters in text (ellipses, dashes,
+  quotes, arrows in prose) stay text.
 - Draw icons on a canvas the size of their slot. A 16-unit icon shown in a
   14 px slot gets a hand-drawn `<name>-14.svg` beside the original. Keep both
   the artwork and the slot at their native sizes.

@@ -947,9 +947,11 @@ describe("WelcomePage", () => {
   it("links the new-task control to the project", () => {
     mount(new Map(), true);
 
-    expect(
-      container.querySelector("a.sidebar-new-btn")?.getAttribute("href"),
-    ).toBe("/workspace/project");
+    const control = container.querySelector("a.sidebar-new-btn");
+    expect(control?.getAttribute("href")).toBe("/workspace/project");
+    expect(control?.getAttribute("title")).toBe("New task");
+    expect(control?.textContent).toBe("");
+    expect(control?.querySelector(".action-icon > svg")).toBeTruthy();
   });
 
   it("disables the new-task control only in Other locations", () => {
@@ -979,13 +981,23 @@ describe("WelcomePage", () => {
       (card) =>
         card.querySelector(".project-card-title")?.textContent === "Project",
     )!;
-    expect(
-      outside
-        .querySelector('span.sidebar-new-btn[aria-disabled="true"]')
-        ?.getAttribute("title"),
-    ).toBe(BROWSE_ONLY_REASON);
+    const control = outside.querySelector(
+      'span.sidebar-new-btn[aria-disabled="true"]',
+    );
+    expect(control?.getAttribute("title")).toBe(BROWSE_ONLY_REASON);
+    expect(control?.textContent).toBe("");
+    expect(control?.querySelector(".action-icon > svg")).toBeTruthy();
     expect(outside.querySelector("a.sidebar-new-btn")).toBeNull();
     expect(named.querySelector("a.sidebar-new-btn")).not.toBeNull();
+  });
+
+  it("renders a labeled SVG button to refresh the project list", () => {
+    mount(new Map(), true);
+
+    const button = container.querySelector("button.refresh-workspaces-btn");
+    expect(button?.getAttribute("aria-label")).toBe("Refresh project list");
+    expect(button?.textContent).toBe("");
+    expect(button?.querySelector(".action-icon > svg")).toBeTruthy();
   });
 
   it("renders no new-task link for a missing project directory", () => {

@@ -1,4 +1,6 @@
 import closeIcon from "../icons/close-14.svg?raw";
+import { iconHtml } from "../icons/iconHtml";
+import plusIcon from "../icons/plus.svg?raw";
 import type { TaskHref } from "../routing";
 import { BROWSE_ONLY_REASON, workspaceAcceptsTasks } from "../browseOnly";
 import { useOverlayOpen } from "../overlay";
@@ -601,7 +603,11 @@ export function WelcomePage({
                             aria-disabled="true"
                             title={disabledReason}
                           >
-                            +
+                            <span
+                              class="action-icon"
+                              aria-hidden="true"
+                              dangerouslySetInnerHTML={iconHtml(plusIcon)}
+                            />
                           </span>
                         ) : (
                           <a
@@ -609,7 +615,11 @@ export function WelcomePage({
                             href={getProjectHref(ws.name, proj.name)}
                             title="New task"
                           >
-                            +
+                            <span
+                              class="action-icon"
+                              aria-hidden="true"
+                              dangerouslySetInnerHTML={iconHtml(plusIcon)}
+                            />
                           </a>
                         )}
                       </div>
