@@ -1,7 +1,8 @@
 import { toolResult } from "../../web/src/headless/renderedTools";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   expect,
   rescope,
@@ -1250,6 +1251,25 @@ harnessTest(
   "reopening a task killed right after session init answers the follow-up",
   {},
   async ({ client, agentType }) => {
+    let piTurnGate: string | undefined;
+    if (agentType === "pi") {
+      const agentDir = process.env.PI_CODING_AGENT_DIR;
+      assert.ok(agentDir, "PI_CODING_AGENT_DIR is required");
+      piTurnGate = join(agentDir, "early-kill-turn-started");
+      const extensions = join(agentDir, "extensions");
+      mkdirSync(extensions, { recursive: true });
+      writeFileSync(join(extensions, "early-kill.ts"), `
+        import { existsSync, writeFileSync } from "node:fs";
+        export default function (pi) {
+          pi.on("turn_start", () => {
+            const gate = ${JSON.stringify(piTurnGate)};
+            if (existsSync(gate)) return;
+            writeFileSync(gate, "");
+            return new Promise(() => {});
+          });
+        }
+      `);
+    }
     const tid = await client.createTask(
       agentType,
       "stall session before response headers",
@@ -1262,6 +1282,15 @@ harnessTest(
           frame.event.type === "session/init",
       ),
     );
+
+    if (piTurnGate !== undefined) {
+      const gate = piTurnGate;
+      // The hook holds Pi's first turn after RPC acceptance and before journaling.
+      // Wait for CyDo to record acceptance so Kill leaves an accepted, unsaved task.
+      await client.waitFor("Pi first turn and recorded prompt acceptance", () =>
+        existsSync(gate) && client.tasks.get(tid)?.firstSubmissionAccepted === true,
+      );
+    }
 
     const killCursor = client.frames.length;
     client.killTask(tid, "task");
@@ -1276,6 +1305,8 @@ harnessTest(
           : [],
       )[0],
     );
+
+    if (agentType === "pi") assert.equal(deadTask.resumable, false);
 
     const view = messageListView(client, tid);
     // The terminal task update can arrive before the history replay containing
@@ -1307,8 +1338,20 @@ harnessTest(
           ? [frame.event]
           : [],
       )[0];
-    await client.waitFor("follow-up reply or process exit", async () =>
+    const returnedFollowUp = () =>
+      client.frames.slice(reopenCursor).flatMap(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "draft_updated" &&
+          frame.tid === tid &&
+          frame.op === "return" &&
+          frame.prefix === followUp
+            ? [frame]
+            : [],
+      )[0];
+    await client.waitFor("follow-up reply, composer return, or process exit", async () =>
       (await assistantText(view, /^follow-up-replied$/).count()) > 0 ||
+      returnedFollowUp() !== undefined ||
       reopenedExit() !== undefined,
     );
     // Capture the refused session ID from each agent's diagnostic.
@@ -1318,8 +1361,12 @@ harnessTest(
       copilot: /Session (\S+) has no saved events/,
     };
     const refusal = resumeRefusals[agentType];
-    if (reopenedExit() && refusal) {
-      assert.equal(deadTask.resumable, true, "only a stored session ID is refused");
+    if ((reopenedExit() || returnedFollowUp()) && refusal) {
+      assert.equal(
+        deadTask.resumable,
+        true,
+        `only a stored session ID is refused: ${returnedFollowUp()?.reason}`,
+      );
       assert.ok(sessionId, "expected a stored native session ID before reopening");
       const matchesRefusal = (message: string) => {
         const match = refusal.exec(message);
@@ -1356,6 +1403,11 @@ harnessTest(
       );
       return;
     }
+    assert.equal(
+      returnedFollowUp(),
+      undefined,
+      `follow-up returned to the composer: ${returnedFollowUp()?.reason}`,
+    );
     assert.equal(reopenedExit(), undefined, "process exited before replying");
     await expect(assistantText(view, /^follow-up-replied$/)).toBeVisible();
 

@@ -11273,6 +11273,45 @@ unittest
 	}
 }
 
+@("A user reopen after an unsaved Kill launches fresh and persists the replacement native ID")
+unittest
+{
+	import std.algorithm : startsWith;
+
+	auto scratch = TestDir("unsaved-kill-reopen");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "");
+	auto runner = fixture.runner;
+	auto task = fixture.task;
+	const tid = task.tid;
+	string[] persisted;
+	runner.host_.startClaudeFeed = (int tid, ClaudeLaunchBaseline) {};
+	runner.host_.startJsonlWatch = (int tid) {};
+	runner.host_.setAgentSessionId = (int persistedTid, string id) {
+		assert(persistedTid == tid);
+		persisted ~= id;
+	};
+
+	task.firstSubmissionAccepted = true;
+	task.sessionKilled = true;
+	task.wasKilledByUser = true;
+	fixture.exit(false);
+	assert(task.status == TaskStatus.failed && task.agentSessionId == "");
+	assert(fixture.diagnostics.length == 1 && fixture.diagnostics[0].startsWith("Conversation not saved\n"));
+	assert(fixture.agent.sessions.length == 1);
+
+	bool started;
+	runner.startTask(tid, userReopen: true).then({ started = true; }).ignoreResult();
+	drainNextTicks();
+	assert(started && fixture.agent.sessions.length == 2 && fixture.agent.resumeId == "");
+
+	enum replacementId = "fresh-id";
+	auto replacement = fixture.agent.sessions[1];
+	replacement.nativeSessionStarted(replacementId);
+	assert(task.agentSessionId == "" && persisted.length == 0);
+	replacement.emitNativeSessionPersisted(replacementId);
+	assert(task.agentSessionId == replacementId && persisted == [replacementId]);
+}
+
 @("A memory-killed user-reopened subtask resumes and stays open")
 unittest
 {

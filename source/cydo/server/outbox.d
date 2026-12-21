@@ -77,6 +77,11 @@ final class Outbox
 		this.host = host;
 	}
 
+	version (unittest) package(cydo.server) void setBindTaskAgentForTest(void delegate(int) bindTaskAgent)
+	{
+		host.bindTaskAgent = bindTaskAgent;
+	}
+
 	string seal(ref TaskData task, WsMessage request)
 	{
 		auto composerImages = task.draftImages;
@@ -347,7 +352,7 @@ final class Outbox
 	private void start(int tid, ref TaskData task)
 	{
 		task.outboxLifecycle.starting = true;
-		const resume = task.firstSubmissionAccepted;
+		const accepted = task.firstSubmissionAccepted;
 		const stopEpoch = task.outboxLifecycle.stopEpoch;
 		const firstSeq = task.outbox[0].seq;
 		const lastSeq = task.outbox[$ - 1].seq;
@@ -372,7 +377,7 @@ final class Outbox
 			host.runner().startTask(tid, {
 				if (auto current = host.lookup(tid))
 				{
-					if (resume && current.status != TaskStatus.sleeping)
+					if (accepted && current.status != TaskStatus.sleeping)
 						host.resumeGranted(tid);
 					auto observed = observe(*current);
 					if (!current.firstSubmissionAccepted || current.status == TaskStatus.sleeping)
@@ -386,12 +391,10 @@ final class Outbox
 		Exception preflightFailure;
 		try
 		{
-			if (!resume)
+			if (!accepted)
 				host.bindTaskAgent(tid);
-			else if (!task.agentSessionId.length)
-				throw new Exception("This task has no saved session to resume");
 			host.runner().preflightRetryableTaskLaunch(tid);
-			if (!resume && !task.overrides.prompt_template.isNull)
+			if (!accepted && !task.overrides.prompt_template.isNull)
 				host.prompts().validateFirstMessageOverride(&task);
 		}
 		catch (Exception failure)
@@ -443,7 +446,7 @@ final class Outbox
 			schedule(tid);
 		}
 
-		if (resume || !materialize(tid, &recalled, &settle))
+		if (accepted || !materialize(tid, &recalled, &settle))
 			launch();
 	}
 

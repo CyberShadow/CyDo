@@ -487,6 +487,110 @@ private auto outboxTestRunner(GatedSubmissionFixture fixture, Agent agent,
 	return makeTestTaskSessionRunner(host);
 }
 
+@("A seal on an accepted task without a saved native ID reopens it fresh instead of returning")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import ae.utils.promise : resolve;
+	import cydo.agent.session : AgentSubmissionReceipt;
+	import cydo.domain.tasks.model : ProcessState, TaskProcessQueue;
+	import cydo.foundation.json : toJson;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ContentBlock, TaskDiagnosticEvent, TaskStatus;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.tools.backend : makeTestWorkflowToolsBackend, WorkflowToolsHost;
+
+	foreach (relation; ["", "subtask"])
+	{
+		auto scratch = TestDir("outbox-unsaved-reopen");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		const tid = fixture.tid;
+		auto task = tid in app.tasks;
+		enum description = "earlier prompt";
+		enum agentName = "test";
+		enum followUp = "follow-up";
+		task.relationType = relation;
+		task.agentName = agentName;
+		task.firstSubmissionAccepted = true;
+		task.agentSessionId = "";
+		task.status = TaskStatus.failed;
+		task.recordFailure("Killed by the user", "Session ended");
+		task.description = description;
+		task.worktreeTid = tid;
+		app.persistence.recordFirstSubmission(tid, description, "", "failed");
+		app.persistence.setFailureText(tid, task.failureText);
+		app.persistence.setWorktreeTid(tid, tid);
+		app.persistence.setAgentName(tid, agentName);
+
+		size_t bindCalls;
+		app.outbox.setBindTaskAgentForTest((int bindTid) {
+			++bindCalls;
+			app.bindTaskAgent(bindTid);
+		});
+		auto agent = new TestCodexPromptAgent;
+		auto runner = outboxTestRunner(fixture, agent);
+		app.taskSessionRunner = runner;
+		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			getTask: id => id in app.tasks,
+			shuttingDown: () => false,
+		));
+		size_t launches;
+		task.installProcessQueue(new TaskProcessQueue((ProcessState state) {
+			assert(state == ProcessState.Alive);
+			++launches;
+			runner.installControllableSession(tid, fixture.session, agent,
+				NativeHistoryProfile(agent.driver, scratch.path), null);
+			return resolve(ProcessState.Alive);
+		}, ProcessState.Dead));
+
+		auto checkedFrames = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket.client, toJson(WsMessage(
+			type: "seal_draft", tid: tid, item_id: firstId, text: followUp,
+			base_rev: nullable(task.draftRev))));
+		drainNextTicks();
+		bool sent;
+		void checkNoReturn()
+		{
+			foreach (frame; fixture.socket.sent[checkedFrames .. $])
+			{
+				auto head = jsonParse!TestPublicationProbe(frame);
+				if (head.type == "draft_updated")
+				{
+					auto update = jsonParse!DraftUpdatedMessage(frame);
+					assert(update.op.json != `"return"`, update.reason);
+					sent |= update.op.json == `"sent"`;
+				}
+				if (head.event.json.length
+					&& jsonParse!TestPublicationProbe(head.event.json).type == "cydo/task_diagnostic")
+					assert(jsonParse!TaskDiagnosticEvent(head.event.json).subject
+						!= "Message returned to the composer");
+			}
+			checkedFrames = fixture.socket.sent.length;
+		}
+		checkNoReturn();
+		assert(!sent);
+		assert(launches == 1);
+		assert(task.status == TaskStatus.alive && app.persistence.loadTasks()[0].status == "alive");
+		assert(fixture.session.correlations == [firstId]);
+		assert(fixture.session.contents == [[ContentBlock("text", followUp)]]);
+
+		fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		checkNoReturn();
+		assert(sent);
+		assert(launches == 1);
+		assert(bindCalls == 0, "An accepted task must reopen without binding its agent again");
+		assert(task.outboxEntries().length == 0 && !app.persistence.loadOutbox().length);
+		assert(app.outbox.recall(*task, WsMessage(item_id: firstId)) == "already_sent");
+		assert(task.firstSubmissionAccepted && task.description == description && task.worktreeTid == tid);
+		auto row = app.persistence.loadTasks()[0];
+		assert(row.firstSubmissionAccepted && row.description == description && row.worktreeTid == tid);
+		assert(task.agentName == agentName && row.agentName == agentName);
+	}
+}
+
 @("A failed Resume returns a seal deferred during startup without launching again")
 unittest
 {
