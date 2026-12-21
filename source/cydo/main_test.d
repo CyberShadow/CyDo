@@ -800,3 +800,53 @@ unittest // Interrupting passwd at either prompt restores terminal echo.
 		}
 	});
 }
+
+@("An explicit task directory suppresses the migration notice at startup")
+unittest
+{
+	if (!externalTestsEnabled("Legacy task directory notice at startup"))
+		return;
+	import std.file : symlink, write;
+
+	import cydo.domain.storage.persistence : Durability, openDatabase;
+
+	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
+	auto defs = repositoryTestPath("defs");
+	auto gitEnv = testGitEnvironment();
+	foreach (pinned; [false, true])
+		withInitCliFixture((string root) {
+			symlink(defs, "defs");
+			auto workspace = buildPath(root, "ws");
+			{
+				auto persistence = openDatabase(Durability.fast);
+				auto tid = persistence.createTask("local", workspace);
+				mkdirRecurse(buildPath(workspace, ".cydo", "tasks", tid.to!string));
+			}
+			auto configDir = buildPath(root, ".config", "cydo");
+			mkdirRecurse(configDir);
+			auto config = "workspaces:\n  local: {root: " ~ workspace ~ "}\n"
+				~ "sandbox: {isolate_filesystem: false, isolate_processes: false}\n";
+			if (pinned)
+				config ~= `task_dir: "{{ workspace_root }}/.cydo/tasks/{{ tid }}"` ~ "\n";
+			write(configPath(configDir), config);
+
+			auto env = startupEnvironment();
+			env["CYDO_LISTEN_SOCKET"] = "http.sock";
+			env["TMPDIR"] = root;
+			enum launch = `
+				set -e
+				"$1" server 2>&1 &
+				pid=$!
+				trap 'kill "$pid" 2>/dev/null; wait "$pid"' EXIT
+				until [[ -S "$2" ]]; do
+					kill -0 "$pid" 2>/dev/null || exit 1
+					sleep 0.05
+				done
+			`;
+			auto result = execute(["timeout", hangTimeout.total!"seconds".to!string,
+				"bash", "-c", launch, "cydo", cli, buildPath(root, "cydo", "control", "control.sock")],
+				env, Config.newEnv);
+			assert(result.status == 0, result.output);
+			assert(result.output.canFind("NOTICE [legacy_task_dirs]") == !pinned, result.output);
+		});
+}

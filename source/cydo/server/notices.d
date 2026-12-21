@@ -7,6 +7,7 @@ import std.logger : infof, warningf;
 import std.typecons : Nullable;
 
 import cydo.protocol : Notice, NoticeLevel, NoticePart, NoticePartKind;
+import cydo.server.legacy_task_dirs : LegacyTaskDirs;
 import cydo.mcp.tool_descriptions : ToolDescriptionViolation, mcpToolDescriptionMaxChars;
 import cydo.web.snapshots : buildNoticesList;
 import cydo.workflow.discovery.service : DiscoveryService, ImportFailure;
@@ -134,6 +135,60 @@ final class NoticeBoard
 				NoticePart(NoticePartKind.code, "cydo passwd"),
 				NoticePart(NoticePartKind.text, " to enable authentication."),
 			])));
+	}
+
+	void reportLegacyTaskDirs(LegacyTaskDirs[] legacyDirs)
+	{
+		enum id = "legacy_task_dirs";
+		if (legacyDirs.length == 0)
+		{
+			set(id, Nullable!Notice.init);
+			return;
+		}
+
+		size_t count;
+		NoticePart[] action;
+		foreach (ref dir; legacyDirs)
+		{
+			count += dir.count;
+			if (action.length)
+				action ~= NoticePart(NoticePartKind.text, " ");
+			version (Posix)
+			{
+				if (dir.command.length)
+					action ~= [
+						NoticePart(NoticePartKind.text,
+							"Migrate before creating tasks. Stop CyDo, then for workspace "
+							~ dir.workspace ~ " run: "),
+						NoticePart(NoticePartKind.code, dir.command),
+					];
+				else
+					action ~= [
+						NoticePart(NoticePartKind.text, "For workspace " ~ dir.workspace ~ ", both "),
+						NoticePart(NoticePartKind.code, dir.legacyRoot),
+						NoticePart(NoticePartKind.text, " and "),
+						NoticePart(NoticePartKind.code, dir.conflictingRoot),
+						NoticePart(NoticePartKind.text,
+							" hold tasks. Merge them by hand into one directory and symlink the other path to it, or keep the old layout."),
+					];
+			}
+			else
+				action ~= [
+					NoticePart(NoticePartKind.text, "Legacy task directories for workspace " ~ dir.workspace ~ ": "),
+					NoticePart(NoticePartKind.code, dir.legacyRoot),
+				];
+		}
+		action ~= [
+			NoticePart(NoticePartKind.text, " To keep the old layout instead, set "),
+			NoticePart(NoticePartKind.code, `task_dir: "{{ workspace_root }}/.cydo/tasks/{{ tid }}"`),
+			NoticePart(NoticePartKind.text, " in config.yaml."),
+		];
+		set(id, Nullable!Notice(Notice(
+			level: NoticeLevel.warning,
+			description: format!"Task directories for %d tasks are still in the previous default location."(count),
+			impact: "Until they are moved, those tasks cannot see their earlier notes, outputs or worktrees.",
+			action_parts: action,
+		)));
 	}
 
 	void reportDiscoveryFailures(string[string] errorsByWorkspace)

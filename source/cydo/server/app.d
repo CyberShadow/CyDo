@@ -45,6 +45,7 @@ import cydo.server.task_prompts : TaskPrompts, TaskPromptsHost, preparePrompt;
 import cydo.server.client_prompts : ClientPrompts;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
 import cydo.server.outbox : Outbox, OutboxHost, OutboxRefusal, restorePersistedTasks;
+import cydo.server.legacy_task_dirs : findLegacyTaskDirs;
 import cydo.server.notices : NoticeBoard, NoticeBoardHost;
 import cydo.mcp.tools;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
@@ -1114,12 +1115,12 @@ class App
 		jsonlTracker.admitClaudeQueueRow = &jsonlTracker.admitClaudeQueueRowForTask;
 		jsonlTracker.onClaudeTranscriptRow = &onClaudeTranscriptRow;
 		jsonlTracker.onUndoHistoryAppended = &historyOperationsPublisher.scheduleUndoHistoryAppended;
-		// Watch config file for hot-reload
 		configWatcher.start(config.ui.custom_css.path);
 		taskLifecycle.onSleepEnded = &conditionWaits.onSleepEnded;
 		projectRepos.admitBeforeLoop(persistence.loadTaskProjectPaths());
 		restorePersistedTasks({
 			loadPersistedTasks();
+			if (config.task_dir.length == 0) notices.reportLegacyTaskDirs(findLegacyTaskDirs(config.workspaces, dataDir, tid => (tid in tasks) !is null));
 			conditionWaits.restore();
 		}, {
 			discoveryService.refresh(config);
@@ -1128,7 +1129,6 @@ class App
 			recoverLastActive();
 			seedCatalog();
 		}, () => resumeInFlightTasks(noResumeTasks));
-
 		transport.startHttpServer(serverEnv.tlsIdentity, serverEnv.tlsKeyOrPassword);
 		auto listenSocket = serverEnv.listenSocket;
 		auto listenAddress = serverEnv.listenAddressOrDefault;

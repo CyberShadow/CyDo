@@ -134,6 +134,7 @@ cydo.server.client_prompts
 cydo.server.config_resolution
 cydo.server.drafts
 cydo.server.environment
+cydo.server.legacy_task_dirs
 cydo.server.notices
 cydo.server.runtime_state
 cydo.server.task_list
