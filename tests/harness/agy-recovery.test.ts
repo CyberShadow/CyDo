@@ -45,6 +45,23 @@ function waitForReply(client: HarnessClient, tid: number, reply: string) {
   );
 }
 
+function waitForAsyncToolOutput(
+  client: HarnessClient,
+  label: string,
+  original: string,
+  fromOffset: number,
+) {
+  return client.waitFor(label, () =>
+    readGeminiRequests()
+      .slice(fromOffset)
+      .some(
+        (request) =>
+          request.isToolOutput &&
+          belongsToGeminiConversation(request, original),
+      ),
+  );
+}
+
 // Checks Antigravity's recovery after a backend crash.
 harnessTest(
   "crashed task waits for the restart nudge before making a model request",
@@ -436,16 +453,24 @@ harnessTest(
         .toolBlocks(b, "agy/run_command")
         .find((block) => block.itemId === runningCommand.itemId);
     await bGate.waitForStart(client);
-    const { original: bOriginal } = originalGeminiPrompt(bPrompt);
+    const { original: bOriginal, afterInitial: bAfterInitial } =
+      originalGeminiPrompt(bPrompt);
     const bRunningOffset = readGeminiRequests().length;
 
     const aGate = blockedCommand(backend.wsDir, "agy-killed");
     const a = await client.createTask(agentType, aGate.prompt);
     await waitForRunningCommand(client, a);
     await aGate.waitForStart(client);
-    const { original: aOriginal } = originalGeminiPrompt(aGate.prompt);
+    const { original: aOriginal, afterInitial: aAfterInitial } =
+      originalGeminiPrompt(aGate.prompt);
 
-    const aRestartOffset = readGeminiRequests().length;
+    // The pinned CLI caps WaitMsBeforeAsync at 10 s, so Kill follows the old worker's async model request.
+    await waitForAsyncToolOutput(
+      client,
+      "killed worker sends its native async tool output",
+      aOriginal,
+      aAfterInitial,
+    );
     const beforeKill = client.frames.length;
     await killTask(client, a);
     await client.waitFor("worker exited from Kill", () =>
@@ -459,20 +484,18 @@ harnessTest(
             frame.event.code === -9,
         ),
     );
+    const aRestartOffset = readGeminiRequests().length;
     const prompt = 'reply with "killed task recovered"';
     client.sendMessage(a, prompt);
     await waitForReply(client, a, "killed task recovered");
     assertFirstPrompt(aOriginal, aRestartOffset, prompt);
 
     // Let the pinned CLI report the async command while the gate is still closed.
-    await client.waitFor("survivor sends its native async tool output", () =>
-      readGeminiRequests()
-        .slice(bRunningOffset)
-        .some(
-          (request) =>
-            request.isToolOutput &&
-            belongsToGeminiConversation(request, bOriginal),
-        ),
+    await waitForAsyncToolOutput(
+      client,
+      "survivor sends its native async tool output",
+      bOriginal,
+      bAfterInitial,
     );
 
     assert.equal(
