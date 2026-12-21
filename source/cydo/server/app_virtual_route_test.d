@@ -755,7 +755,7 @@ unittest
 	f.assertReceipt(events[1], 1);
 }
 
-@("A resource read diagnostic preserves the deferred receipt")
+@("A resource read diagnostic preserves the deferred receipt and native echo")
 unittest
 {
 	auto scratch = TestDir("vr");
@@ -768,13 +768,14 @@ unittest
 	f.reads[0].reject(new Exception("driver read failed"));
 	drainNextTicks();
 
-	f.assertInstalled(2);
-	assert(f.historyFrames.length == 2);
+	f.assertInstalled(3);
+	assert(f.historyFrames.length == 3);
 	auto envelope = jsonParse!TaskEventSeqEnvelope(f.historyFrames[0]);
 	assert(envelope.tid == f.task.tid && envelope.seq == 0);
 	auto diagnostic = jsonParse!TaskDiagnosticEvent(envelope.event.json);
 	assert(diagnostic.body.canFind("driver read failed"));
 	f.assertReceipt(f.historyFrames[1], 1);
+	f.assertEcho(f.historyFrames[2], 2, 1);
 }
 
 @("A missing resource still publishes the deferred receipt")
@@ -1458,12 +1459,13 @@ unittest
 			case Install.diagnostic:
 				f.reads[1].reject(new Exception("reload failed"));
 				drainNextTicks();
-				f.assertInstalled(2);
-				assert(f.historyFrames.length == 2);
+				f.assertInstalled(3);
+				assert(f.historyFrames.length == 3);
 				auto envelope = jsonParse!TaskEventSeqEnvelope(f.historyFrames[0]);
 				assert(envelope.tid == f.task.tid && envelope.seq == 0);
 				assert(jsonParse!TaskDiagnosticEvent(envelope.event.json).body.canFind("reload failed"));
 				f.assertReceipt(f.historyFrames[1], 1);
+				f.assertEcho(f.historyFrames[2], 2, 1);
 				break;
 			case Install.missing:
 				f.task.resourceMarkerAbsent = true;

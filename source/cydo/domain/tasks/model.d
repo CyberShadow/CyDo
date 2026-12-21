@@ -1171,14 +1171,16 @@ public:
         return installCurrent(generation, loaded);
     }
 
+    /// A diagnostic prefix keeps the generation's buffered live rows.
+    /// A missing resource discards them except for retained receipts.
     package(cydo) bool installResource(ulong generation, ref LoadedHistory loaded,
-        ResourceHistoryReplay replay, ubyte mode, bool diagnostic,
+        ResourceHistoryReplay replay, ubyte mode,
         ref LoadedHistory feeds, bool missing = false, bool recheck = false)
     {
         if (generation != generation_)
             return false;
         assert(state_ == State.resourceDeferred);
-        if (diagnostic || missing)
+        if (missing)
         {
             auto receipts = takeRetainedReceipts();
             pendingEvents_ = DataVec();
@@ -4462,7 +4464,7 @@ unittest
     auto resolution = TaskHistoryResolution.unavailableResourceLookup("test resource");
     store.resetResource(resolution);
     LoadedHistory loaded, feeds;
-    auto installed = store.installResource(store.generation, loaded, null, 0, false, feeds);
+    auto installed = store.installResource(store.generation, loaded, null, 0, feeds);
     assert(installed);
 
     auto generation = store.generation;
@@ -4494,7 +4496,7 @@ unittest
         store.resetResource(TaskHistoryResolution.unavailableResourceLookup("test resource"));
         LoadedHistory loaded, feeds;
         loaded.history ~= Data("resource prefix");
-        auto installed = store.installResource(store.generation, loaded, null, 0, false, feeds, recheck: recheck);
+        auto installed = store.installResource(store.generation, loaded, null, 0, feeds, recheck: recheck);
         assert(installed && store.needsResourceRecheck == recheck);
         assert(store.length == 1);
         assert(cast(string) store.replayFrameAt(0).unsafeContents == "resource prefix");
@@ -5002,6 +5004,35 @@ unittest
     assert(!buffered.hasSessionInit && !clean.hasSessionInit);
 }
 
+@("Resource history preserves buffered prompts when the prefix read fails")
+unittest
+{
+    import cydo.agent.contract : TaskHistoryResolution;
+
+    auto diagnostic = Data(`{"event":{"type":"cydo/task_diagnostic","subject":"Failed to load session history"}}`);
+    auto prompt = Data(`{"event":{"type":"item/started","item_type":"user_message","uuid":"opening-prompt"}}`);
+    enum raw = `{"message":"Opening prompt"}`;
+    auto resolution = TaskHistoryResolution.unavailableResourceLookup("test resource");
+    HistoryStore history;
+    history.resetResource(resolution);
+    assert(history.appendLive(prompt, raw) == size_t.max);
+
+    LoadedHistory failed, feeds;
+    failed.history ~= diagnostic;
+    assert(history.installResource(history.generation, failed, null, 0, feeds));
+    assert(history.length == 2);
+    assert(history[0] == diagnostic && history[1] == prompt);
+    assert(history.rawAt(1) == raw);
+
+    history.resetResource(resolution);
+    LoadedHistory reread;
+    reread.history ~= prompt;
+    reread.rawSource = [raw];
+    assert(history.installResource(history.generation, reread, null, 0, feeds));
+    assert(history.length == 1 && history[0] == prompt);
+    assert(history.rawAt(0) == raw);
+}
+
 @("Resource history indexes installed feeds and retained diagnostics across resets")
 unittest
 {
@@ -5018,56 +5049,50 @@ unittest
     enum liveDiagnostic = `{"event":{"type":"cydo/task_diagnostic","subject":"mirror"}}`;
     auto resolution = TaskHistoryResolution.unavailableResourceLookup("test resource");
 
-    foreach (discardPending; [false, true])
-    {
-        HistoryStore history;
-        history.resetResource(resolution);
-        auto generation = history.generation;
-        assert(history.appendLive(Data(initEvent.representation), null) == size_t.max);
-        assert(history.appendLive(Data(pendingUser.representation), null) == size_t.max);
-        history.amendPending((ref Data event) {
-            event = Data(user.representation);
-            return true;
-        });
-        assert(history.hasSessionInit && history.facts_.length == 0);
+    HistoryStore history;
+    history.resetResource(resolution);
+    auto generation = history.generation;
+    assert(history.appendLive(Data(initEvent.representation), null) == size_t.max);
+    assert(history.appendLive(Data(pendingUser.representation), null) == size_t.max);
+    history.amendPending((ref Data event) {
+        event = Data(user.representation);
+        return true;
+    });
+    assert(history.hasSessionInit && history.facts_.length == 0);
 
-        size_t seq;
-        assert(history.retainResourceDiagnostic(new Object, Data(diagnostic.representation), null, seq));
-        assert(seq == size_t.max && history.facts_.length == 0);
-        LoadedHistory loaded, feeds;
-        loaded.history ~= Data(metadata.representation);
-        feeds.history ~= Data(close.representation);
-        assert(history.installResource(generation, loaded, null, 0, discardPending, feeds,
-            recheck: !discardPending));
-        assert(history.needsResourceRecheck == !discardPending);
-        assert(history.hasSessionInit == !discardPending);
+    size_t seq;
+    assert(history.retainResourceDiagnostic(new Object, Data(diagnostic.representation), null, seq));
+    assert(seq == size_t.max && history.facts_.length == 0);
+    LoadedHistory loaded, feeds;
+    loaded.history ~= Data(metadata.representation);
+    feeds.history ~= Data(close.representation);
+    assert(history.installResource(generation, loaded, null, 0, feeds, recheck: true));
+    assert(history.needsResourceRecheck);
+    assert(history.hasSessionInit);
 
-        assert(history.retainResourceDiagnostic(new Object, Data(liveDiagnostic.representation), null, seq));
-        assert(seq == history.length - 1);
-        auto expected = discardPending
-            ? [metadata, close, diagnostic, liveDiagnostic]
-            : [metadata, initEvent, user, close, diagnostic, liveDiagnostic];
-        assert(history.length == expected.length);
-        foreach (i, event; expected)
-            assert(history.factsAt(i) == ReferenceIndex.classify(event));
+    assert(history.retainResourceDiagnostic(new Object, Data(liveDiagnostic.representation), null, seq));
+    assert(seq == history.length - 1);
+    auto expected = [metadata, initEvent, user, close, diagnostic, liveDiagnostic];
+    assert(history.length == expected.length);
+    foreach (i, event; expected)
+        assert(history.factsAt(i) == ReferenceIndex.classify(event));
 
-        history.replaceAt(0, Data(metadata.representation));
-        history.replaceLastEvent(Data(liveDiagnostic.representation));
-        assertThrown(history.replaceAt(0, Data(initEvent.representation)));
-        assertThrown(history.replaceLastEvent(Data(close.representation)));
-        assert(history.factsAt(0).kind == EventKind.sessionMetadata);
-        assert(history.factsAt(seq).kind == EventKind.other);
+    history.replaceAt(0, Data(metadata.representation));
+    history.replaceLastEvent(Data(liveDiagnostic.representation));
+    assertThrown(history.replaceAt(0, Data(initEvent.representation)));
+    assertThrown(history.replaceLastEvent(Data(close.representation)));
+    assert(history.factsAt(0).kind == EventKind.sessionMetadata);
+    assert(history.factsAt(seq).kind == EventKind.other);
 
-        history.resetResource(resolution, recheck: !discardPending);
-        assert(!history.isLoaded && !history.hasSessionInit && history.facts_.length == 0);
-        assert(!history.installResource(generation, loaded, null, 0, false, feeds));
-        assert(history.facts_.length == 0);
-        LoadedHistory empty;
-        assert(history.installResource(history.generation, empty, null, 0, false, empty));
-        assert(history.length == 2 && !history.hasSessionInit);
-        assert(history.factsAt(0) == ReferenceIndex.classify(diagnostic));
-        assert(history.factsAt(1) == ReferenceIndex.classify(liveDiagnostic));
-    }
+    history.resetResource(resolution, recheck: true);
+    assert(!history.isLoaded && !history.hasSessionInit && history.facts_.length == 0);
+    assert(!history.installResource(generation, loaded, null, 0, feeds));
+    assert(history.facts_.length == 0);
+    LoadedHistory empty;
+    assert(history.installResource(history.generation, empty, null, 0, empty));
+    assert(history.length == 2 && !history.hasSessionInit);
+    assert(history.factsAt(0) == ReferenceIndex.classify(diagnostic));
+    assert(history.factsAt(1) == ReferenceIndex.classify(liveDiagnostic));
 }
 
 @("History reload rebuilds facts for retained receipts and diagnostics")

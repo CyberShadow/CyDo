@@ -2053,7 +2053,7 @@ unittest
 			test.task.history.resetResource(test.resolution);
 			LoadedHistory loaded, feeds;
 			assert(test.task.history.installResource(test.task.history.generation, loaded,
-				null, 0, false, feeds));
+				null, 0, feeds));
 		}
 		else
 		{

@@ -865,7 +865,6 @@ class HistoryEventPipeline
 		LoadedHistory history;
 		TranslatedEvent[] feeds;
 		LoadedHistory feedHistory;
-		bool diagnostic;
 		bool missing;
 		import cydo.domain.tasks.model : VisibleTurnAnchors;
 		VisibleTurnAnchors anchors;
@@ -909,7 +908,6 @@ class HistoryEventPipeline
 				: *failureContext;
 			unavailable.detail = error.msg;
 			addUnavailableDiagnostic(tid, outcome.history, unavailable);
-			outcome.diagnostic = true;
 		}
 		return move(outcome);
 	}
@@ -980,7 +978,7 @@ class HistoryEventPipeline
 		auto outcome = buildResourceOutcome(task, load, build, failureContext);
 		resolveDeferredTurnBoundary(task, outcome.history);
 		if (!task.history.installResource(load.generation, outcome.history, load.replay, mode,
-			outcome.diagnostic, outcome.feedHistory, missing: outcome.missing, recheck: recheck))
+			outcome.feedHistory, missing: outcome.missing, recheck: recheck))
 			return false;
 		task.visibleTurnAnchors = move(outcome.anchors);
 		if (outcome.missing)
@@ -1320,7 +1318,6 @@ class HistoryEventPipeline
 					break;
 				case TaskHistoryResolutionKind.unavailable:
 					addUnavailableDiagnostic(tid, outcome.history, resolution.requireUnavailable());
-					outcome.diagnostic = true;
 					break;
 				case TaskHistoryResolutionKind.missingResource:
 					break;
@@ -4835,12 +4832,15 @@ unittest
 	f.resourceMissingChanged = {
 		assert(f.task.resourceMissing);
 		assert(f.task.history.isLoaded && f.task.history.length == 0);
+		assert(!f.task.history.hasSessionInit);
 		published ~= f.tid;
 	};
 
 	bool loaded;
 	f.pipeline.whenHistoryLoaded(f.tid, () { loaded = true; });
 	assert(f.reads.length == 1 && !loaded);
+	assert(f.task.history.appendLive(Data(`{"event":{"type":"session/init"}}`), null) == size_t.max);
+	assert(f.task.history.hasSessionInit);
 	f.reads[0].fulfill(DriverHistory(missingResource: true));
 	drainNextTicks();
 
