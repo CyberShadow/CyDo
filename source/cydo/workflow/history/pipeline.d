@@ -31,9 +31,8 @@ import ae.utils.time.types : AbsTime;
 
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.contract : Agent, DriverHistory, HistoryTarget, PersistedHistoryBoundary, PersistedHistoryBoundaryKind;
-import cydo.agent.drivers.claude_branches : ClaudeRewindMarker;
-import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
-	classifyClaudeQueueRecords, replayHistoryRowEligible;
+import cydo.agent.drivers.claude_queue : ClaudeHistoryError;
+version (unittest) import cydo.agent.drivers.claude_queue : replayHistoryRowEligible;
 import cydo.protocol.references : EventKind;
 import cydo.protocol : CydoMeta, HistoryOutlineEntry, TaskReloadReason, ResumePoint, TaskHistoryResumeMessage, TaskStateMessage;
 import cydo.foundation.server_epoch : serverEpoch;
@@ -45,15 +44,16 @@ import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.protocol.user_event : UserEventInput;
 import cydo.domain.storage.persistence : LoadedHistory;
-import cydo.agent.queue_operation : QueueOperationProbe, parseQueueOperation;
 import cydo.domain.tasks.model : SendOrderingViolation, PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, TaskData, Watermark, buildSyntheticUserEvent, TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, ownerTid, runStateFromOwnerHost, watermarkFromPath;
 import cydo.protocol : RawHistorySource;
 import cydo.agent.contract : ResourceDiscovery, ResourceRunState;
 import cydo.workflow.history.native_history : unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
-import cydo.workflow.history.file_load : FileHistoryJob, FileHistoryRead, runFileHistoryJob;
-import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, StagedHistory, injectAgentNameIntoSessionInit, loadTaskHistoryContent, toLoadedHistory;
+import cydo.workflow.history.file_load : FileHistoryJob, FileHistoryRead,
+	filterTransientStatusEvents, markAmbiguousClaudePrompt, runFileHistoryJob;
+version (unittest) import cydo.workflow.history.file_load : validateReplayNativeIdentity;
+import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, injectAgentNameIntoSessionInit, toLoadedHistory;
 
 import cydo.workflow.history.operations : HistoryBoundaryEvent,
 	UnjournaledHistoryRecovery, unjournaledHistoryRecovery;
@@ -124,38 +124,6 @@ struct HistoryEventPipelineHost
 	void delegate(int tid, ResourceDiscovery[] discoveries) discoverResources;
 	void delegate(int tid) resourceFeedActivity;
 	bool delegate() shuttingDown;
-}
-
-/// The user_message/consumed confirmations recorded at `lineNum`.
-private TranslatedEvent[] queueConfirmations(const ClaudeQueueOutcome[int] outcomes,
-	const string[][int] targets, int lineNum)
-{
-	auto here = lineNum in targets;
-	if (here is null)
-		return null;
-	TranslatedEvent[] result;
-	foreach (enqueueUuid; *here)
-	{
-		import std.conv : to;
-		auto enqueueLine = enqueueUuid["enqueue-".length .. $].to!int;
-		string consumedAs;
-		auto outcome = outcomes[enqueueLine];
-		final switch (outcome.kind)
-		{
-			case ClaudeQueueOutcomeKind.queued:
-				assert(false, "a queued message records no outcome");
-			case ClaudeQueueOutcomeKind.turnStart: consumedAs = "turn_start"; break;
-			case ClaudeQueueOutcomeKind.steering: consumedAs = "steering"; break;
-			case ClaudeQueueOutcomeKind.removed: consumedAs = "removed"; break;
-			case ClaudeQueueOutcomeKind.cancelled: consumedAs = "cancelled"; break;
-		}
-		result ~= TranslatedEvent(toJson(UserMessageConsumedEvent(
-			uuid: enqueueUuid, consumed_as: consumedAs,
-			native_uuid: outcome.kind == ClaudeQueueOutcomeKind.steering ? outcome.nativeUuid : null,
-			native_origin: outcome.originLine <= lineNum ? outcome.nativeOrigin : null)),
-			null, AbsTime.init, lineNum);
-	}
-	return result;
 }
 
 package(cydo) string withBrowserNonce(string translated, string nonce)
@@ -1149,55 +1117,6 @@ class HistoryEventPipeline
 		}
 	}
 
-	private static void retainRewindMarker(int tid, ref StagedHistory loaded, const ref ClaudeRewindMarker marker,
-		ref Nullable!PersistedHistoryBoundary[] boundaries, size_t[] enqueueIndices)
-	{
-		import std.datetime : Clock;
-
-		size_t host = size_t.max;
-		size_t insertion = loaded.envelopes.length;
-		int latestLine;
-		foreach (i, line; loaded.sourceLine)
-		{
-			if (line > marker.line)
-			{
-				insertion = i;
-				break;
-			}
-			if (line <= latestLine || line > marker.retainedLine || !loaded.rawSource[i].length)
-				continue;
-			auto event = parseTaskEnvelope!HistoryBoundaryEvent(loaded.envelopes[i]).event;
-			if (event.isConversationUser || (event.type == "turn/stop"
-				&& !event.is_sidechain && !event.parent_tool_use_id.length))
-			{
-				host = i;
-				latestLine = line;
-			}
-		}
-		if (host != size_t.max)
-		{
-			auto raw = loaded.rawSource[host];
-			auto source = jsonParse!RawHistorySource(raw);
-			if (!source.cydo_primary.json.length)
-				source.cydo_primary = JSONFragment(raw);
-			source.cydo_attached ~= JSONFragment(marker.source);
-			loaded.rawSource[host] = toJson(source);
-			return;
-		}
-
-		auto notice = TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.info,
-			subject: "Conversation rewound", body: marker.title);
-		auto envelope = toJson(TaskEventEnvelope(tid, Clock.currStdTime, JSONFragment(toJson(notice))));
-		foreach (ref index; enqueueIndices)
-			if (index >= insertion)
-				++index;
-		loaded.envelopes = loaded.envelopes[0 .. insertion] ~ envelope ~ loaded.envelopes[insertion .. $];
-		boundaries = boundaries[0 .. insertion] ~ Nullable!PersistedHistoryBoundary.init ~ boundaries[insertion .. $];
-		auto source = toJson(RawHistorySource(cydo_attached: [JSONFragment(marker.source)]));
-		loaded.rawSource = loaded.rawSource[0 .. insertion] ~ source ~ loaded.rawSource[insertion .. $];
-		loaded.sourceLine = loaded.sourceLine[0 .. insertion] ~ marker.line ~ loaded.sourceLine[insertion .. $];
-	}
-
 	private FileHistoryJob fileHistoryJob(TaskData* task, HistoryAccess access, ulong maxBytes,
 		bool resource, bool snapshot)
 	{
@@ -1205,238 +1124,6 @@ class HistoryEventPipeline
 			!snapshot && access.target.isSession && task.status != TaskStatus.importable
 				&& host_.discoverResources !is null,
 			resource, snapshot, task.tid, task.agentName);
-	}
-
-	private static void replayFileHistory(FileHistoryJob job, FileHistoryRead result)
-	{
-		auto ta = job.agent;
-		auto tid = job.tid;
-		auto target = job.target;
-		auto jsonlPath = job.path;
-		auto content = result.content;
-		const recoverHistoryRows = unjournaledHistoryRecovery(ta.driver) == UnjournaledHistoryRecovery.historyRows;
-		// Queue rows close the open API message before queue events (Rule E).
-		// The enqueue record is the authoritative "user
-		// sent this" fact and emits the message immediately (pending
-		// presentation, identity enqueue-N). Its outcome, classified up front
-		// from the whole file (classifyClaudeQueueRecords), is reported where
-		// it is recorded by a user_message/consumed confirmation: the echo of
-		// a turn opener is swallowed and re-emitted after its confirmation;
-		// steering, legacy removal and withdrawal confirm in place. Entries
-		// still queued at EOF stay pending — a killed session's unconsumed
-		// steer remains visible.
-		ClaudeQueueClassification queueClassification;
-		// Outcome line → the enqueue identities whose outcome it records.
-		string[][int] queueOutcomeTargets;
-		auto stripTransientStatus = (TranslatedEvent[] events) {
-			foreach (ref e; events)
-				e.translated = injectAgentNameIntoSessionInit(e.translated, job.agentName);
-			return filterTransientStatusEvents(events);
-		};
-
-		auto claude = cast(ClaudeCodeAgent) ta;
-		bool[string] reentered;
-		auto replay = claude !is null && target.kind != TaskResourceKind.claude_subagent
-			? claude.createHistoryReplay((int first, int last) {
-				if (job.rethrowHistoryErrors)
-					result.firstByLastLine[last] = first;
-			}, (string id) { reentered[id] = true; })
-			: ta.createHistoryReplay(target);
-		if (replay.flushHistoryReplay !is null)
-		{
-			assert(!target.isSession, "Continuing replay requires a resource target");
-			auto feed = new ResourceHistoryReplay(replay);
-			result.replay = feed;
-			result.staged = loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string row, int lineNum) {
-				feed.lineNum = lineNum;
-				feed.recordRow(row);
-				return stripTransientStatus(feed.replay.translateHistoryLine(row, lineNum));
-			});
-			return;
-		}
-		auto inactiveLines = ta.inactiveHistoryLines(content, jsonlPath, target);
-		TranslatedEvent[][int] queueOriginUpdates;
-		if (ta.driver == AgentDriver.claude && (result.readClaudeFile || content.length > 0))
-		{
-			auto verdictContent = result.readClaudeFile ? result.claudeVerdictContent : completeJsonlPrefix(content);
-			result.claudePromptUuids = ClaudeCodeAgent.historyPromptUuids(verdictContent,
-				(string uuid) { result.ambiguousClaudePrompts ~= uuid; });
-			result.claudeVerdictContent = verdictContent;
-		}
-		if (ta.driver == AgentDriver.claude && content.length > 0)
-		{
-			queueClassification = classifyClaudeQueueRecords(content, inactiveLines, jsonlPath);
-			foreach (enqueueLine, outcome; queueClassification.outcomes)
-				if (outcome.kind != ClaudeQueueOutcomeKind.queued)
-				{
-					auto enqueueUuid = format!"enqueue-%d"(enqueueLine);
-					queueOutcomeTargets[outcome.line] ~= enqueueUuid;
-					// Claude 2.1.330 sends no live user echo for native task notifications.
-					if (outcome.originLine > outcome.line)
-						queueOriginUpdates[outcome.originLine] ~= TranslatedEvent(
-							toJson(UserMessageOriginEvent(uuid: enqueueUuid, native_uuid: outcome.nativeUuid,
-								native_origin: outcome.nativeOrigin)), null, AbsTime.init, outcome.originLine);
-				}
-		}
-
-		if (job.rethrowHistoryErrors)
-		{
-			result.ineligible = inactiveLines.dup;
-			foreach (line, _; queueClassification.duplicateRows)
-				result.ineligible[line] = true;
-		}
-		string enqueueEvent;
-		auto loaded = loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string line, int lineNum) {
-			if (!replayHistoryRowEligible(line, (lineNum in inactiveLines) !is null,
-				(lineNum in queueClassification.duplicateRows) !is null))
-				return [];
-			auto confirmations = queueConfirmations(queueClassification.outcomes,
-				queueOutcomeTargets, lineNum);
-			QueueOperationProbe op;
-			if (parseQueueOperation(line, op))
-			{
-				TranslatedEvent[] closed;
-				try closed = replay.translateHistoryLine(line, lineNum);
-				catch (Exception error)
-					throw new ClaudeHistoryError("Failed to translate Claude queue operation: " ~ error.msg,
-						lineNum, "timestamp");
-				if (op.operation == "enqueue")
-				{
-					result.hasQueueOps = true;
-					auto enqueueUuid = format!"enqueue-%d"(lineNum);
-					auto synEv = buildSyntheticUserEvent(op.content, false, true);
-					synEv.uuid = enqueueUuid;
-					enqueueEvent = toJson(synEv);
-					return stripTransientStatus(closed ~ [TranslatedEvent(
-						enqueueEvent,
-						line, AbsTime.init, lineNum)]);
-				}
-				return stripTransientStatus(closed ~ confirmations);
-			}
-			if (confirmations.length > 0)
-			{
-				// The consumption echo is the canonical message record:
-				// emit it exactly as the pre-queue-primary pipeline did
-				// (anchors, checkpoints and truncation semantics attach to
-				// it), preceded by the confirmation that tells the UI to
-				// drop the provisional enqueue-emitted bubble.
-				TranslatedEvent[] events;
-				try
-					events = replay.translateHistoryLine(line, lineNum);
-				catch (Exception error)
-					throw new ClaudeHistoryError("Failed to translate Claude queue echo: " ~ error.msg, lineNum, "timestamp");
-				auto merged = lineNum in queueClassification.mergedSendUuids;
-				assert(confirmations.length == 1 + (merged is null ? 0 : (*merged).length),
-					"one confirmation is required per consumed send");
-				@JSONPartial static struct EchoProbe
-				{
-					string type;
-					@JSONOptional string item_type;
-					@JSONOptional string uuid;
-				}
-				foreach (i, ref event; events)
-				{
-					auto echo = translatedEventAs!EchoProbe(event.translated);
-					if (echo.type != "item/started" || echo.item_type != "user_message")
-						continue;
-					foreach (ref confirmation; confirmations)
-					{
-						auto consumed = translatedEventAs!UserMessageConsumedEvent(confirmation.translated);
-						assert(consumed.consumed_as == "turn_start",
-							"queue echo can only confirm turn starts");
-						import cydo.agent.drivers.claude_history_user : isCanonicalClaudeQueueUuid;
-						if (isCanonicalClaudeQueueUuid(echo.uuid))
-						{
-							consumed.native_uuid = echo.uuid;
-							confirmation.translated = toJson(consumed);
-						}
-					}
-					// Legacy echoes need the enqueue identity for reload matching,
-					// without advertising an editable UUID for the persisted row.
-					if (echo.uuid.length == 0)
-					{
-						assert(confirmations.length == 1);
-						auto consumed = translatedEventAs!UserMessageConsumedEvent(confirmations[0].translated);
-						event.translated = event.translated[0 .. $ - 1]
-							~ `,"native_submission_uuid":` ~ toJson(consumed.uuid) ~ "}";
-					}
-					return stripTransientStatus(events[0 .. i] ~ confirmations ~ events[i .. $]);
-				}
-				throw new ClaudeHistoryError("Claude queue echo did not translate to a user message", lineNum, "message.content");
-			}
-			if (recoverHistoryRows && ta.isHistoryPrompt(line))
-				result.userMsgFromJsonl++;
-			return stripTransientStatus(replay.translateHistoryLine(line, lineNum)
-				~ queueOriginUpdates.get(lineNum, null));
-		}, replay.finishHistoryReplay, (size_t index, string translated) {
-			if (translated is enqueueEvent)
-				result.enqueueIndices ~= index;
-		});
-		result.persistedBoundaries.length = loaded.rawSource.length;
-		bool[string] claudeAnchors;
-		foreach (i, raw; loaded.rawSource)
-		{
-			auto line = loaded.sourceLine[i];
-			if (raw.length == 0 || line == 0)
-				continue;
-			auto boundaries = ta.extractPersistedHistoryBoundaries(raw, line - 1);
-			if (boundaries.length != 1)
-				continue;
-			auto boundary = boundaries[0];
-			auto view = parseTaskEnvelope!HistoryBoundaryEvent(loaded.envelopes[i]);
-			if (view.isUnconfirmed)
-				continue;
-			auto probe = view.event;
-			// A turn opener's boundary belongs to its canonical echo; a
-			// withdrawn message has left the conversation.
-			if (boundary.kind == PersistedHistoryBoundaryKind.provisional_user
-				&& boundary.sourceLine in queueClassification.outcomes
-				&& (queueClassification.outcomes[boundary.sourceLine].kind == ClaudeQueueOutcomeKind.turnStart
-					|| queueClassification.outcomes[boundary.sourceLine].kind == ClaudeQueueOutcomeKind.cancelled))
-			{
-				tracef("queue replay: suppressing boundary %s", boundary.anchor);
-				continue;
-			}
-			auto isProvisionalUser = probe.type == "item/started"
-				&& probe.item_type == "user_message" && probe.pending
-				&& !probe.is_meta && !probe.is_synthetic && !probe.is_sidechain
-				&& probe.parent_tool_use_id.length == 0
-				&& boundary.anchor.startsWith("enqueue-");
-			auto isTurn = probe.type == "turn/stop" && !probe.is_sidechain
-				&& probe.parent_tool_use_id.length == 0;
-			if ((boundary.kind == PersistedHistoryBoundaryKind.user && !probe.isConversationUser)
-				|| (boundary.kind == PersistedHistoryBoundaryKind.provisional_user
-					&& !isProvisionalUser)
-				|| (boundary.kind == PersistedHistoryBoundaryKind.agent_turn && !isTurn))
-				continue;
-			validateReplayNativeIdentity(ta.driver,
-				probe.uuid.length > 0 ? probe.uuid : probe.item_id, boundary);
-			if (ta.driver == AgentDriver.claude)
-			{
-				if (boundary.kind == PersistedHistoryBoundaryKind.user)
-				{
-					auto ambiguous = result.claudePromptUuids.ambiguous(boundary.anchor);
-					if (job.rethrowHistoryErrors)
-						result.lastUserAnchorAmbiguous = ambiguous;
-					if (ambiguous)
-					{
-						auto rawView = parseRawTaskEnvelope(loaded.envelopes[i]);
-						auto event = markAmbiguousClaudePrompt(rawView.event, probe);
-						loaded.envelopes[i] = toJson(TaskEventEnvelope(tid, rawView.ts, event));
-						continue;
-					}
-				}
-				// Reentered messages span other branches and have no sound suffix cut.
-				if (boundary.kind == PersistedHistoryBoundaryKind.agent_turn && boundary.anchor in reentered)
-					continue;
-				if (boundary.anchor in claudeAnchors)
-					throw new ClaudeHistoryError("Claude persisted history boundary anchor must be unique",
-						line, claudeBoundaryField(boundary.kind));
-				claudeAnchors[boundary.anchor] = true;
-			}
-			result.persistedBoundaries[i] = boundary;
-		}
-		result.staged = loaded;
 	}
 
 	private bool loadFileHistory(int tid, TaskData* td,
@@ -1472,10 +1159,7 @@ class HistoryEventPipeline
 			seedClaudePromptVerdict = fileLoad is null ? captureFilePromptSeed(tid, access)
 				: fileLoad.seedClaudePromptVerdict;
 		auto job = fileHistoryJob(td, access, 0, resourceLoad !is null, snapshot);
-		auto translate = (FileHistoryRead result) {
-			replayFileHistory(job, result);
-			foreach (ref marker; result.markers)
-				retainRewindMarker(tid, result.staged, marker, result.persistedBoundaries, result.enqueueIndices);
+		auto materialize = (FileHistoryRead result) {
 			foreach (index; result.enqueueIndices)
 			{
 				auto view = parseRawTaskEnvelope(result.staged.envelopes[index]);
@@ -1499,7 +1183,7 @@ class HistoryEventPipeline
 			if (historyLoadError.length > 0)
 				return LoadedHistory.init;
 			try
-				return translate(result);
+				return materialize(result);
 			catch (ClaudeHistoryError error)
 			{
 				if (snapshot)
@@ -1523,7 +1207,7 @@ class HistoryEventPipeline
 		{
 			scope(exit)
 				if (td.history.isLoaded)
-					infof("Loaded history for task %d (%d events, %d ms read, %d ms install)",
+					infof("Loaded history for task %d (%d events, %d ms worker, %d ms install)",
 						tid, td.history.length, result is null ? 0 : result.elapsed.total!"msecs",
 						(MonoTime.currTime - installStart).total!"msecs");
 
@@ -1617,7 +1301,7 @@ class HistoryEventPipeline
 					}
 					if (result.historyLoadError.length > 0)
 						throw new Exception(result.historyLoadError);
-					outcome.history = translate(result);
+					outcome.history = materialize(result);
 					resourceLoad.replay = result.replay;
 					if (resourceLoad.replay is null)
 					{
@@ -1799,25 +1483,6 @@ class HistoryEventPipeline
 	{
 		assert(snapshot.boundaries == collectSnapshotBoundariesByParse(history, firstByLastLine));
 	}
-
-	private static string claudeBoundaryField(PersistedHistoryBoundaryKind kind)
-	{
-		return kind == PersistedHistoryBoundaryKind.agent_turn ? "message.id"
-			: kind == PersistedHistoryBoundaryKind.provisional_user ? "operation" : "uuid";
-	}
-
-	private static void validateReplayNativeIdentity(AgentDriver driver, string identity,
-		PersistedHistoryBoundary boundary)
-	{
-		import std.algorithm : startsWith;
-		auto anchor = boundary.anchor;
-		if (identity.length == 0 || anchor.startsWith("line:") || anchor.startsWith("enqueue-"))
-			return;
-		if (driver == AgentDriver.claude && identity != anchor)
-			throw new ClaudeHistoryError("Replayed native history identity does not match its persisted boundary",
-				boundary.sourceLine, claudeBoundaryField(boundary.kind));
-	}
-
 
 	void handleRequestHistory(Client ws, int tid,
 		size_t maxEvents = 0, size_t startBefore = 0,
@@ -2829,17 +2494,6 @@ class HistoryEventPipeline
 		}
 	}
 
-	private static JSONFragment markAmbiguousClaudePrompt(string event, const ref HistoryBoundaryEvent probe)
-	{
-		assert(probe.isConversationUser, "An ambiguous Claude prompt must be a conversation user event");
-		if (probe.native_uuid_ambiguous && probe.history_boundary.anchor.length == 0)
-			return JSONFragment.init;
-		auto fields = jsonParse!(JSONFragment[string])(event);
-		fields.remove("history_boundary");
-		fields["native_uuid_ambiguous"] = JSONFragment("true");
-		return JSONFragment(toJson(fields));
-	}
-
 	private static JSONFragment validatedHistoryBoundary(scope const(char)[] event,
 		const ref HistoryBoundaryEvent probe, HistoryBoundary boundary)
 	{
@@ -3032,21 +2686,6 @@ private:
 			return;
 		}
 		td.setLastSessionStatus(translated, ts);
-	}
-
-	static TranslatedEvent[] filterTransientStatusEvents(TranslatedEvent[] events)
-	{
-		if (events.length == 0)
-			return events;
-
-		TranslatedEvent[] filtered;
-		foreach (ev; events)
-		{
-			auto type = translatedEventAs!HistoryBoundaryEvent(ev.translated).type;
-			if (type != "session/status" && type != "turn/working")
-				filtered ~= ev;
-		}
-		return filtered;
 	}
 
 	private static string jsonString(string content)
@@ -3796,11 +3435,11 @@ unittest
 	import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
 
-	assertThrown!ClaudeHistoryError(HistoryEventPipeline.validateReplayNativeIdentity(
+	assertThrown!ClaudeHistoryError(validateReplayNativeIdentity(
 		AgentDriver.claude, "canonical-uuid", PersistedHistoryBoundary("persisted-uuid")));
-	HistoryEventPipeline.validateReplayNativeIdentity(
+	validateReplayNativeIdentity(
 		AgentDriver.claude, "same-uuid", PersistedHistoryBoundary("same-uuid"));
-	HistoryEventPipeline.validateReplayNativeIdentity(
+	validateReplayNativeIdentity(
 		AgentDriver.claude, "", PersistedHistoryBoundary("line:2"));
 }
 
@@ -5979,7 +5618,7 @@ unittest
 		TranslatedEvent(`{"type":"session/status","status":"compacting"}`, "native status"),
 		TranslatedEvent(result, "native turn result"),
 	];
-	assert(HistoryEventPipeline.filterTransientStatusEvents(events) == [events[1], events[3]]);
+	assert(filterTransientStatusEvents(events) == [events[1], events[3]]);
 }
 
 version (unittest) private DriverHistoryPipelineFixture loadedReplayFixture()
@@ -8175,7 +7814,7 @@ unittest
 	auto pipeline = new HistoryEventPipeline(host);
 	foreach (bad; [`{"type":"turn/stop","uuid":"stop-1"`, `{"type":"item/delta"`])
 		assertThrown!AssertError(pipeline.appendAndBroadcastTaskEvent(tid, TranslatedEvent(bad, null)));
-	assertThrown!AssertError(HistoryEventPipeline.filterTransientStatusEvents(
+	assertThrown!AssertError(filterTransientStatusEvents(
 		[TranslatedEvent(`{"type":"session/status"`, null)]));
 }
 
@@ -8773,7 +8412,7 @@ unittest
 		{
 			auto probe = translatedEventAs!HistoryBoundaryEvent(event);
 			return patch.native_uuid_ambiguous
-				? HistoryEventPipeline.markAmbiguousClaudePrompt(event, probe)
+				? markAmbiguousClaudePrompt(event, probe)
 				: HistoryEventPipeline.validatedHistoryBoundary(event, probe, patch.boundary.get);
 		}
 		prefix[target] = apply(prefix[target]).json.idup;
@@ -9364,4 +9003,229 @@ unittest
 				foreach (seq, ref row; replay)
 					assert(historyEvent(f.task.history[seq]) == row.translated);
 			}
+}
+
+version (unittest) private FileHistoryRunner phase2ThreadedRunner()
+{
+	import core.thread : Thread;
+	auto loopThread = Thread.getThis();
+	return (job, done) {
+		HistoryEventPipeline.runThreadedFileHistoryJob(() {
+			assert(Thread.getThis() !is loopThread);
+			return job();
+		}, (result, failure) {
+			assert(Thread.getThis() is loopThread);
+			done(result, failure);
+		});
+	};
+}
+
+@("Claude and Pi file-history captures produce byte-identical inline and threaded history")
+unittest
+{
+	import cydo.agent.contract : Agent;
+	import cydo.agent.drivers.claude_transcript_fixtures :
+		nativeRewind, mirrorCombined, manualCompaction, manualCompactionLive,
+		malformedToolRetryLive, refusalRetryLive;
+	import cydo.agent.drivers.pi : PiAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.algorithm : map;
+	import std.array : join;
+	import std.file : write;
+	import std.string : splitLines;
+
+	@JSONPartial static struct Mirror { JSONFragment[] entries; }
+	auto scratch = TestDir("phase2-captures");
+
+	void check(string name, Agent agent, string content)
+	{
+		auto path = buildPath(scratch.path, name ~ ".jsonl");
+		FileHistoryRead inlineRead, threadedRead;
+		FileHistoryPipelineFixture load(bool threaded, ref FileHistoryRead read)
+		{
+			// Only read or update this cell on the loop, before installation
+			// normalizes the enqueue rows and attaches boundaries.
+			FileHistoryRead completed;
+			auto runThreaded = phase2ThreadedRunner();
+			auto f = new FileHistoryPipelineFixture(scratch.path, (job, done) {
+				void complete(FileHistoryRead result, Exception failure)
+				{
+					assert(failure is null, failure is null ? "" : failure.msg);
+					assert(result.historyLoadError.length == 0, name ~ ": " ~ result.historyLoadError);
+					assert(result.staged.envelopes.length > 0, name ~ ": runner staged no history");
+					completed = result;
+					done(result, failure);
+				}
+				if (threaded)
+					runThreaded(job, &complete);
+				else
+					HistoryEventPipeline.runInlineFileHistoryJob(job, &complete);
+			});
+			f.session.agentName = "capture-agent";
+			f.sessionAccess = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path),
+				f.session.agentSessionId, path);
+			f.session.history.reset(Watermark.atBytes(content.length));
+			f.request();
+			if (threaded)
+			{
+				assert(f.session.history.isLoading && f.client.sent.length == 0, name);
+				socketManager.loop();
+			}
+			assert(f.assertReply().length > 0, name);
+			read = completed;
+			return f;
+		}
+
+		write(path, content);
+		auto expected = load(false, inlineRead);
+		auto actual = load(true, threadedRead);
+		assert(threadedRead.persistedBoundaries == inlineRead.persistedBoundaries, name ~ ": persisted boundaries");
+		assert(actual.session.history.length == expected.session.history.length, name ~ ": stored history length");
+		assert(actual.discoveries == expected.discoveries, name ~ ": discoveries");
+		foreach (i; 0 .. expected.session.history.length)
+		{
+			assert(actual.session.history[i].toGC() == expected.session.history[i].toGC(), name ~ ": stored envelope and boundary");
+			assert(actual.session.history.rawAt(i) == expected.session.history.rawAt(i), name ~ ": raw source");
+			assert(actual.session.history.sourceLineAt(i) == expected.session.history.sourceLineAt(i), name ~ ": source line");
+		}
+		auto expectedAnchors = &expected.session.visibleTurnAnchors;
+		auto actualAnchors = &actual.session.visibleTurnAnchors;
+		auto visible = expectedAnchors.resolvedVisibleAnchors();
+		auto enqueued = expectedAnchors.resolvedEnqueueAnchors();
+		assert(actualAnchors.resolvedVisibleAnchors() == visible, name ~ ": visible anchors");
+		assert(actualAnchors.resolvedEnqueueAnchors() == enqueued, name ~ ": enqueue anchors");
+		foreach (anchor; visible ~ enqueued)
+			assert(actualAnchors.checkpointUuidForAnchor(anchor) ==
+				expectedAnchors.checkpointUuidForAnchor(anchor), name ~ ": checkpoint identity");
+	}
+
+	auto claude = new ClaudeCodeAgent;
+	check("native-rewind", claude, nativeRewind);
+	check("mirror-combined", claude, mirrorCombined);
+	check("manual-compaction", claude, manualCompaction);
+	auto mirror = jsonParse!Mirror(manualCompactionLive.splitLines[$ - 1]);
+	check("manual-compaction-mirror", claude, mirror.entries.map!(entry => entry.json.idup).join("\n") ~ "\n");
+	check("malformed-tool-retry", claude, malformedToolRetryLive.splitLines[$ - 1] ~ "\n");
+	check("refusal-retry", claude, refusalRetryLive.splitLines[$ - 1] ~ "\n");
+
+	auto pi = new PiAgent;
+	static foreach (name; ["aborted-tool.jsonl", "branched.jsonl", "retries.jsonl",
+		"rpc-custom-display.session.jsonl", "rpc-custom-opener-fresh.session.jsonl",
+		"rpc-retained-fresh-abort.session.jsonl", "rpc-retained-redrive.session.jsonl"])
+		check(name, pi, import("pi/" ~ name));
+}
+
+@("Claude threaded history preserves pre-change enqueue metadata bytes")
+unittest
+{
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind, wrapKnownSystemMessage;
+	import cydo.workflow.system_message_normalizer : SystemMessageNormalizer, SystemMessageNormalizerHost;
+	import std.file : write;
+
+	auto scratch = TestDir("phase2-enqueue");
+	auto threaded = phase2ThreadedRunner();
+	auto f = new FileHistoryPipelineFixture(scratch.path, (job, done) {
+		threaded(job, (result, failure) {
+			assert(failure is null, failure is null ? "" : failure.msg);
+			assert(result.enqueueIndices.length == 1);
+			auto envelope = parseRawTaskEnvelope(result.staged.envelopes[result.enqueueIndices[0]]);
+			assert(jsonParse!UserEventInput(envelope.event).meta.json is null);
+			done(result, failure);
+		});
+	});
+	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
+		systemKeyword: () => "SYSTEM",
+		parentTid: (int) => 0));
+	auto body = wrapKnownSystemMessage("SYSTEM",
+		KnownSystemMessageKind.postCompactionTaskModeReminder, "Private fixture");
+	auto before = buildSyntheticUserEvent(body, false, true);
+	before.uuid = "enqueue-1";
+	// Before worker staging, the enqueue translation ran this normalizer
+	// on the serialized synthetic event before enveloping it.
+	auto baseline = jsonParse!UserEventInput(
+		normalizer.normalizeKnownSystemMessageMeta(toJson(before), f.owner)).meta;
+	assert(baseline.json.length != 0);
+
+	import core.thread : Thread;
+	auto loopThread = Thread.getThis();
+	f.pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int tid) {
+		assert(Thread.getThis() is loopThread);
+		return normalizer.normalizeKnownSystemMessageMeta(event, tid);
+	};
+	auto journal = `{"type":"queue-operation","operation":"enqueue","content":` ~ toJson(body) ~ "}\n";
+	write(f.sessionAccess.path, journal);
+	f.session.history.reset(Watermark.atBytes(journal.length));
+	f.request();
+	socketManager.loop();
+	assert(f.session.history.length == 1);
+	auto stored = historyEvent(f.session.history[0]);
+	assert(jsonParse!ItemStartedEvent(stored).uuid == before.uuid);
+	assert(jsonParse!UserEventInput(stored).meta.json == baseline.json,
+		"Installed enqueue metadata differs from the pre-change baseline");
+}
+
+@("Claude subagent file history hands one worker replay to buffered and live rows")
+unittest
+{
+	import std.file : write;
+	import std.stdio : File;
+	import std.algorithm : find;
+	import std.range : front;
+	import std.string : splitLines;
+
+	auto scratch = TestDir("phase2-subagent");
+	FileHistoryRead completed;
+	FileHistoryDone release;
+	auto threaded = phase2ThreadedRunner();
+	auto f = new FileHistoryPipelineFixture(scratch.path, (job, done) {
+		threaded(job, (result, failure) {
+			assert(failure is null, failure is null ? "" : failure.msg);
+			completed = result;
+			release = done;
+		});
+	});
+	auto path = buildPath(scratch.path, "agent-child.jsonl");
+	// Keep the two captured prompts and the response to the second prompt.
+	enum capture = import("claude-virtual/revived.jsonl");
+	auto rows = capture.splitLines;
+	auto prefix = rows.find!(row => row.canFind(`"uuid":"6cfb5cb5-006b-4de7-8dcd-3984cc493d8a"`)).front;
+	auto buffered = rows.find!(row => row.canFind(`"uuid":"e864caa7-1887-434b-9326-786a278ca858"`)).front;
+	auto live = rows.find!(row => row.canFind(`"uuid":"ec7b0149-4338-4993-9739-76c0935dac47"`)).front;
+	write(path, prefix ~ "\n");
+	f.addResource(TaskResourceKind.claude_subagent, path);
+	f.pipeline.host_.resourceFeedActivity = (int id) { assert(id == f.child); };
+	f.pipeline.observeResourceRun(f.child, "run", ResourceRunState.running);
+	f.request(f.child);
+	socketManager.loop();
+
+	assert(release !is null && completed.replay !is null);
+	auto replay = completed.replay;
+	assert(replay.lineNum == 1);
+	assert(!f.resource.history.isLoaded && f.client.sent.length == 0);
+	void append(string row)
+	{
+		auto file = File(path, "a");
+		file.writeln(row);
+		file.close();
+		assert(f.pipeline.appendResourceRows(f.child, [row]));
+	}
+
+	// The watcher can overlap the prefix the worker already read.
+	assert(f.pipeline.appendResourceRows(f.child, [prefix]));
+	append(buffered);
+	assert(replay.lineNum == 1 && f.client.sent.length == 0);
+	release(completed, null);
+	assert(f.resource.history.resourceReplay is replay && replay.lineNum == 2);
+	assert(f.resource.history.length == 2);
+	assert(historyEvent(f.resource.history[0]).canFind("run command echo hello"));
+	assert(historyEvent(f.resource.history[1]).canFind("continue-marker"));
+	assert(f.resource.history.rawAt(1) == buffered);
+
+	append(live);
+	assert(f.resource.history.resourceReplay is replay && replay.lineNum == 3);
+	bool publishedLive;
+	foreach (i; 2 .. f.resource.history.length)
+		if (f.resource.history.rawAt(i) == live)
+			publishedLive = publishedLive || historyEvent(f.resource.history[i]).canFind("continue-marker");
+	assert(publishedLive);
 }
