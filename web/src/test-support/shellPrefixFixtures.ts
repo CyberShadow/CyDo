@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { afterAll, expect } from "vitest";
+import { afterAll, afterEach, expect } from "vitest";
 import {
   buildFlowSourceTree,
   clipFlowSources,
@@ -23,7 +23,8 @@ import baseline from "./fixtures/shellPrefixBaseline.json";
 
 // Each source hash maps to the digest of its ordered final prefix results
 // before changes to streaming analysis. The initial entries were captured
-// at 65682ccc1 and the nested-streaming additions at 71b3d6dfd.
+// at 65682ccc1 and the nested-streaming additions at 71b3d6dfd. The
+// 17-line stacked assignment entry was also captured at 65682ccc1.
 
 export function expectSourceBounds(flow: FlowDocument, prefix: string) {
   for (const { span, value, child } of flow.sources) {
@@ -160,29 +161,45 @@ function canonical(_key: string, value: unknown): unknown {
     : value;
 }
 
+async function expectPrefixDigest(
+  source: string,
+  digests: Readonly<Record<string, string>>,
+) {
+  const program = toolProgram("bash");
+  const digest = createHash("sha256");
+  for (let end = 0; end <= source.length; end++) {
+    const prefix = source.slice(0, end);
+    const flow = await analyzeEmbedded(program, prefix, "streaming");
+    const final = await analyzeEmbedded(program, prefix, "final");
+    if (flow !== null) {
+      expect(flow.text, JSON.stringify(prefix)).toBe(prefix);
+      expectSourceBounds(flow, prefix);
+      await expectStreamingProjection(flow, program, "streaming", prefix);
+    }
+    digest.update(JSON.stringify(final, canonical) + "\n");
+  }
+  const key = createHash("sha256").update(source).digest("hex");
+  expect(digest.digest("hex"), JSON.stringify(source)).toBe(digests[key]);
+}
+
+// Each test sweeps its own captured sources, which bound its hook's work.
 export function captureShellFixtures(suite: keyof typeof baseline) {
-  const sources = new Set<string>();
-  afterAll(async () => {
-    const program = toolProgram("bash");
-    const digests: Readonly<Record<string, string>> = baseline[suite];
+  const digests: Readonly<Record<string, string>> = baseline[suite];
+  const captured = new Set<string>();
+  const pending = new Set<string>();
+  afterEach(async () => {
+    const sources = [...pending];
+    pending.clear();
     for (const source of sources) {
-      const digest = createHash("sha256");
-      for (let end = 0; end <= source.length; end++) {
-        const prefix = source.slice(0, end);
-        const flow = await analyzeEmbedded(program, prefix, "streaming");
-        const final = await analyzeEmbedded(program, prefix, "final");
-        if (flow !== null) {
-          expect(flow.text, JSON.stringify(prefix)).toBe(prefix);
-          expectSourceBounds(flow, prefix);
-          await expectStreamingProjection(flow, program, "streaming", prefix);
-        }
-        digest.update(JSON.stringify(final, canonical) + "\n");
-      }
-      const key = createHash("sha256").update(source).digest("hex");
-      expect(digest.digest("hex"), JSON.stringify(source)).toBe(digests[key]);
+      await expectPrefixDigest(source, digests);
+      captured.add(source);
     }
   });
+  afterAll(() => {
+    expect([...pending]).toEqual([]);
+  });
   return (source: string) => {
-    sources.add(source);
+    if (captured.has(source) || pending.has(source)) return;
+    pending.add(source);
   };
 }

@@ -3362,13 +3362,21 @@ describe("shell parser service", { concurrent: false }, () => {
 
   it.each([
     ["17 pipeline folds", "a|b|c\nd>e\n".repeat(17), 5, true],
-    // Sweeping the generated 200-fold pipeline takes about three minutes.
+    // The 200-fold rows are not swept. Each prefix runs every re-parse
+    // round, so sweeping them takes minutes. The 17-fold rows sweep the
+    // same capped state.
     ["200 pipeline folds", "a|b|c\nd>e\n".repeat(200), 5, false],
     [
-      "stacked assignment folds",
-      "A=0 B=0\n" + "A=1 B=2 >f\n".repeat(200) + "z>g",
+      "17 stacked assignment folds",
+      "A=0 B=0\n" + "A=1 B=2 >f\n".repeat(17) + "z>g",
       7,
       true,
+    ],
+    [
+      "200 stacked assignment folds",
+      "A=0 B=0\n" + "A=1 B=2 >f\n".repeat(200) + "z>g",
+      7,
+      false,
     ],
   ])(
     "keeps the base rejection beyond the round limit for %s",
