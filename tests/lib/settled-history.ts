@@ -8,8 +8,10 @@ const trailingContextUsage: ReadonlySet<AgentType> = new Set([
   "opencode",
 ]);
 
-// Wait before capturing root-task history after a completed turn. Use the
-// wire event so a measurement with unknown occupancy also settles history.
+// Wait for the task to go idle and, for agents with trailing context usage,
+// for some context measurement to be sequenced after the latest turn/result.
+// The wire carries no correlation, so an earlier turn's reply can qualify.
+// Use alignedCapture when comparing state across clients.
 export async function waitForSettledTurnHistory(
   client: HarnessClient,
   tid: number,

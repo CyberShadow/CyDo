@@ -8,9 +8,8 @@ import type { TaskState } from "../../web/src/types";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { harnessTest } from "../lib/harness";
 import { claudeHasEnqueued } from "../lib/history";
-import { projection } from "../lib/history-projection";
+import { alignedCapture, projection } from "../lib/history-projection";
 import { assistantText } from "../lib/rendered-fixtures";
-import { waitForSettledTurnHistory } from "../lib/settled-history";
 
 type CapturedBlock = {
   type: string;
@@ -225,13 +224,10 @@ async function assertQueueDelivery(
 }
 
 async function assertReloadParity(client: HarnessClient, tid: number) {
-  await waitForSettledTurnHistory(client, tid, "claude");
-  const live = projection(client.tasks.get(tid)!);
   const fresh = new HarnessClient();
   try {
     await fresh.waitForTaskList();
-    const reloaded = await fresh.reloadHistory(tid);
-    assertDeliveredRows(reloaded);
+    assertDeliveredRows(await fresh.reloadHistory(tid));
     assert.ok(
       taskEventsSince(fresh, tid, 0).some(
         (event) =>
@@ -239,7 +235,13 @@ async function assertReloadParity(client: HarnessClient, tid: number) {
       ),
       "replay includes the interrupted turn result",
     );
-    assert.deepEqual(projection(reloaded), live);
+    const { a: live, b: reloaded } = await alignedCapture(
+      client,
+      fresh,
+      tid,
+      (_, task) => projection(task),
+    );
+    assert.deepEqual(reloaded, live);
   } finally {
     fresh.close();
   }

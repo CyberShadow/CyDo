@@ -10,7 +10,7 @@ import type { AgentType } from "../lib/agent";
 import { waitForSettledTurnHistory } from "../lib/settled-history";
 import { harnessTest } from "../lib/harness";
 import { enableClaudePromptSnapshots } from "../lib/history";
-import { projection } from "../lib/history-projection";
+import { alignedCapture, projection } from "../lib/history-projection";
 import { activeStatusBand, assistantText } from "../lib/rendered-fixtures";
 import {
   confirmConversationUndo,
@@ -177,11 +177,17 @@ for (const mode of ["reconnect", "reconnect-tail", "unsubscribe"] as const) {
         try {
           await fresh.waitForTaskList();
           await fresh.reloadHistory(tid);
-          assert.deepEqual(
-            projection(client.tasks.get(tid)!),
-            projection(fresh.tasks.get(tid)!),
+          const { a: resumed, b: replayed } = await alignedCapture(
+            client,
+            fresh,
+            tid,
+            (c, task) => ({
+              projection: projection(task),
+              markup: markup(c, tid),
+            }),
           );
-          assert.equal(markup(client, tid), markup(fresh, tid));
+          assert.deepEqual(resumed.projection, replayed.projection);
+          assert.equal(resumed.markup, replayed.markup);
           if (detach)
             await expect(
               assistantText(taskView(client, tid), "second line"),
@@ -890,11 +896,17 @@ agents:
       try {
         await fresh.waitForTaskList();
         await fresh.reloadHistory(childTid);
-        assert.deepEqual(
-          projection(client.tasks.get(childTid)!),
-          projection(fresh.tasks.get(childTid)!),
+        const { a: resumed, b: replayed } = await alignedCapture(
+          client,
+          fresh,
+          childTid,
+          (c, task) => ({
+            projection: projection(task),
+            markup: markup(c, childTid),
+          }),
         );
-        assert.equal(markup(client, childTid), markup(fresh, childTid));
+        assert.deepEqual(resumed.projection, replayed.projection);
+        assert.equal(resumed.markup, replayed.markup);
       } finally {
         fresh.close();
       }

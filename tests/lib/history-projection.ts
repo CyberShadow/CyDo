@@ -1,14 +1,71 @@
+import { inspect, isDeepStrictEqual } from "node:util";
+import type { HarnessClient } from "../../web/src/headless/client";
 import { fieldsOfClass } from "../../web/src/taskStateFields";
 import type { TaskState } from "../../web/src/types";
 
-const projectionFields = fieldsOfClass("history", "snapshot");
+const historyFields = fieldsOfClass("history");
+const liveStateFields = [
+  ...fieldsOfClass("snapshot"),
+  "alive",
+  "isProcessing",
+  "ending",
+  "canKill",
+  "killScope",
+] as const;
+
+export function alignedCapture<T>(
+  a: HarnessClient,
+  b: HarnessClient,
+  tid: number,
+  capture: (client: HarnessClient, task: TaskState) => T,
+): Promise<{ a: T; b: T }> {
+  return a.waitFor(
+    () => {
+      const first = a.tasks.get(tid);
+      const second = b.tasks.get(tid);
+      const differences = liveStateFields.flatMap((field) => {
+        const a = first?.[field];
+        const b = second?.[field];
+        return isDeepStrictEqual(a, b) ? [] : [{ field, a, b }];
+      });
+      return `task ${tid} reload parity alignment
+${inspect(
+        {
+          checkpoints: [first?.historyCheckpoint, second?.historyCheckpoint],
+          liveStateDifferences: differences,
+        },
+        { depth: null },
+      )}`;
+    },
+    () => {
+      const first = a.tasks.get(tid);
+      const second = b.tasks.get(tid);
+      const from = first?.historyCheckpoint;
+      const to = second?.historyCheckpoint;
+      if (
+        !first ||
+        !second ||
+        !from ||
+        !to ||
+        from.epoch !== to.epoch ||
+        from.generation !== to.generation ||
+        from.length !== to.length ||
+        from.cursor !== to.cursor ||
+        !liveStateFields.every((field) =>
+          isDeepStrictEqual(first[field], second[field]),
+        )
+      )
+        return false;
+      return { a: capture(a, first), b: capture(b, second) };
+    },
+  );
+}
 
 export function projection(task: TaskState) {
   const blockIds = [...task.blocks.keys()];
   return {
-    ...Object.fromEntries(
-      projectionFields.map((field) => [field, task[field]]),
-    ),
+    ...Object.fromEntries(historyFields.map((field) => [field, task[field]])),
+    ...Object.fromEntries(liveStateFields.map((field) => [field, task[field]])),
     messages: task.messages.map(({ id: _id, blockIds: ids, ...row }) => {
       const sequences = Array.isArray(row.seq) ? row.seq : [row.seq];
       const effectiveEvent = (raw: unknown, index: number) => {
@@ -41,10 +98,5 @@ export function projection(task: TaskState) {
     lastStderrRowId: task.messages.findIndex(
       ({ id }) => id === task.lastStderrRowId,
     ),
-    alive: task.alive,
-    isProcessing: task.isProcessing,
-    ending: task.ending,
-    canKill: task.canKill,
-    killScope: task.killScope,
   };
 }
