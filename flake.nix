@@ -2725,6 +2725,7 @@
               runHook preBuild
               install -Dm644 ${./tests/fixtures/suggestion-tags.json} ../tests/fixtures/suggestion-tags.json
               export CYDO_REFERENCE_STREAMS_OUT=$(mktemp -d)
+              node scripts/vitest-hang-budget.mjs
               npx vitest run
               reference-parity "$CYDO_REFERENCE_STREAMS_OUT"
               diff -u src/testing/outline-streams.jsonl "$CYDO_REFERENCE_STREAMS_OUT/outline-streams.jsonl"
