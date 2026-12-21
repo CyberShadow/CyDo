@@ -9,6 +9,7 @@ import {
   enterSession,
   openUndoMenu,
   chooseUndo,
+  expectReturnedPrompts,
   sendMessage,
   endSession,
   responseTimeout,
@@ -646,10 +647,10 @@ test(
       );
       await assertTurnPresence(page, ["assistant-undo-later"], false);
     }).toPass();
+    await expectReturnedPrompts(page, [
+      'Please reply with "assistant-undo-later"',
+    ]);
     if (agentType === "copilot") {
-      await expect(page.locator(".input-textarea:visible")).toHaveValue(
-        'Please reply with "assistant-undo-later"',
-      );
       const marker = Buffer.from("assistant-undo-selected").toString("base64");
       await sendMessage(page, [
         `check context contains user ${marker}`,
