@@ -1,4 +1,4 @@
-import { hasNonblankText, trimD, trimEndD } from "../composerModel";
+import { hasNonblankText, trimEndD } from "../composerModel";
 import { SuggestionChipContext } from "./SuggestionChip";
 import closeIcon from "../icons/close-14.svg?raw";
 import { debounce } from "../debounce";
@@ -852,17 +852,17 @@ function OrdinaryInputBox({
   const send = () => {
     const { persisted: images, pending } = imageView();
     if (!draftActive.current || composerBlocked(pending)) return;
-    const trimmed = trimD(textRef.current);
-    if (!trimmed && images.length === 0) return;
-    const accepted = sendMessage(trimmed, images);
+    const text = textRef.current;
+    if (text === "" && images.length === 0) return;
+    const accepted = sendMessage(text, images);
     if (accepted) saveDraftDebounced.cancel();
     textareaRef.current?.focus();
   };
 
   const handleKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Enter" && !event.shiftKey) {
-      if (disabled || ending) return;
       event.preventDefault();
+      if (disabled || ending) return;
       send();
     } else if (event.key === "Escape" && onEscape) {
       event.preventDefault();
@@ -943,8 +943,7 @@ function OrdinaryInputBox({
         }}
         onClick={send}
         disabled={
-          composerBlocked(pending) ||
-          (!hasNonblankText(text) && images.length === 0)
+          composerBlocked(pending) || (text === "" && images.length === 0)
         }
       >
         Send
@@ -1096,9 +1095,7 @@ function ControlledInputBox({
     const { persisted, pending } = imageView();
     if (
       sendBlocked(pending) ||
-      (!hasNonblankText(valueRef.current) &&
-        !persisted.length &&
-        !staged.length)
+      (valueRef.current === "" && !persisted.length && !staged.length)
     )
       return;
     onSubmit(persisted);
@@ -1108,8 +1105,8 @@ function ControlledInputBox({
 
   const handleKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Enter" && !event.shiftKey) {
-      if (disabled || submitDisabled || ending) return;
       event.preventDefault();
+      if (disabled || submitDisabled || ending) return;
       submit();
     } else if (event.key === "Escape" && onEscape) {
       event.preventDefault();
@@ -1193,9 +1190,7 @@ function ControlledInputBox({
         onClick={submit}
         disabled={
           sendBlocked(pending) ||
-          (!hasNonblankText(value) &&
-            images.length === 0 &&
-            staged.length === 0)
+          (value === "" && images.length === 0 && staged.length === 0)
         }
       >
         Send

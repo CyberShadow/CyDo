@@ -4064,9 +4064,9 @@ describe("inline suggestions in the live transcript", () => {
           payload,
         );
       }
-      const edited = payload + " again";
+      const edited = "  " + payload + " again  ";
       await act(() => {
-        enterText("  " + edited + "  ", "insertText");
+        enterText(edited, "insertText");
       });
       expect(onSend).not.toHaveBeenCalled();
       await act(() => {
@@ -4123,7 +4123,7 @@ describe("inline suggestions in the live transcript", () => {
       await act(() => {
         root.querySelector<HTMLButtonElement>(".btn-send")!.click();
       });
-      expect(onSend.mock.calls.map(([, text]) => text)).toEqual([draft.trim()]);
+      expect(onSend.mock.calls.map(([, text]) => text)).toEqual([draft]);
     },
   );
 

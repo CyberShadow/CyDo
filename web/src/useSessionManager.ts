@@ -2,7 +2,6 @@ import { configureEntryPoint } from "./settingsTarget";
 import {
   composerAcceptsPress,
   pendingSeal,
-  hasNonblankText,
   trimD,
   makeComposer,
   normalizeTextareaValue,
@@ -1997,10 +1996,10 @@ export function useTaskManager(
       const attachments = taskAttachmentView(task.tid);
       if (attachments.pending.length) return false;
       const settled = images ?? [];
-      if (!hasNonblankText(text) && !settled.length) return false;
+      if (text === "" && !settled.length) return false;
       dispatchComposer(task.tid, {
         type: "press",
-        item: { id: crypto.randomUUID(), text: trimD(text), images: settled },
+        item: { id: crypto.randomUUID(), text, images: settled },
       });
       requestTaskHistory(task.tid);
       return true;

@@ -2787,6 +2787,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 	private bool sendNowAdvertised_;
 	private void delegate() idleOperationsChangedHandler_;
 	private void delegate(string uuid, string rawLine) submissionQueuedHandler_;
+	private void delegate(string uuid, string rawLine) submissionCompletedHandler_;
 	private void delegate(const(string)[]) transcriptRowsHandler_;
 	private struct SubagentRuns
 	{
@@ -3818,6 +3819,11 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		submissionQueuedHandler_ = dg;
 	}
 
+	@property void onSubmissionCompleted(void delegate(string uuid, string rawLine) dg)
+	{
+		submissionCompletedHandler_ = dg;
+	}
+
 	version (unittest) private void delegate(const(char)[]) observeMirrorEntriesForTest;
 
 	@property void onTranscriptRows(void delegate(const(string)[]) dg)
@@ -4256,6 +4262,8 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		if (lifecycle.state == "queued" && unacknowledgedWrites_.remove(lifecycle.command_uuid)
 			&& submissionQueuedHandler_)
 			submissionQueuedHandler_(lifecycle.command_uuid, rawLine);
+		if (lifecycle.state == "completed" && submissionCompletedHandler_)
+			submissionCompletedHandler_(lifecycle.command_uuid, rawLine);
 	}
 
 	/// Whether the CLI replayed this user message into a turn already in

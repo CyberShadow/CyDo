@@ -15,7 +15,7 @@ import cydo.domain.storage.persistence : OutboxItem, Persistence;
 import cydo.domain.task_types.definition : UserEntryPointDef, WorktreeMode;
 import cydo.domain.tasks.model : TaskData, TurnClaim, TurnPurpose;
 import cydo.protocol : CydoMeta, ContentBlock, DraftImageList, DraftOperation, DraftUpdatedMessage, TaskStatus,
-	WsMessage;
+	TranslatedEvent, UserMessageConsumedEvent, WsMessage;
 import cydo.server.draft_images : draftImageSubmissionBlock, validDraftId;
 import cydo.server.task_prompts : TaskPrompts;
 import cydo.workflow.sessions.task_runner : TaskRefusal, TaskSessionRunner;
@@ -42,7 +42,7 @@ struct OutboxHost
 {
 	Persistence* persistence;
 	void delegate(string payload) broadcast;
-	void delegate(int tid, string subject, string body, bool publish) diagnostic;
+	void delegate(int tid, string subject, string body, bool publish, string raw) diagnostic;
 	TaskData* delegate(int tid) lookup;
 	void delegate(void delegate()) nextTick;
 	OutboxRefusal delegate(int tid) refusal;
@@ -66,6 +66,7 @@ struct OutboxHost
 	Promise!SubmissionOutcome delegate(int tid, string itemId, ContentBlock[] blocks) sendRoute;
 	void delegate(int tid, TaskAgentUnavailable) reportUnavailable;
 	bool delegate() shuttingDown;
+	void delegate(int tid, TranslatedEvent event) appendTaskEvent;
 }
 
 final class Outbox
@@ -90,7 +91,7 @@ final class Outbox
 			|| host.persistence.hasOutboxItem(request.item_id)
 			|| request.image_ids.any!(id => !composerImages.any!(image => image.id == id)))
 			return "draft_conflict";
-		if (!request.text.strip.length && !request.image_ids.length)
+		if (!request.text.length && !request.image_ids.length)
 			return "validation";
 
 		auto images = composerImages.filter!(image => request.image_ids.canFind(image.id)).array.dup;
@@ -128,6 +129,24 @@ final class Outbox
 		return request.item_id in task.drainedOutboxIds ? "already_sent" : "already_returned";
 	}
 
+	void returnUnadmitted(int tid, string uuid, string raw)
+	{
+		auto task = host.lookup(tid);
+		if (task is null)
+			return;
+		auto submission = task.takeUnadmittedBrowserSubmission(uuid);
+		if (submission.isNull)
+			return;
+
+		host.appendTaskEvent(tid, TranslatedEvent(toJson(UserMessageConsumedEvent(
+			uuid: uuid, consumed_as: "cancelled", correlation_id: submission.get.nonce)), raw));
+		auto prefix = normalizeNewlines(submission.get.text);
+		enum reason = "Claude Code finished the command without adding the message to the conversation";
+		returnItems(*task, [], prefix, "unadmitted-return");
+		publish(*task, DraftOperation.returned, null, prefix, reason);
+		host.diagnostic(tid, "Message returned to the composer", reason, true, raw);
+	}
+
 	void returnAll(ref TaskData task, string reason, bool startup = false)
 	{
 		returnOutbox(task, reason, includeSending: true, startup: startup);
@@ -157,7 +176,7 @@ final class Outbox
 		});
 		if (!startup)
 			publish(task, DraftOperation.returned, null, prefix, reason);
-		host.diagnostic(task.tid, "Message returned to the composer", reason, !startup);
+		host.diagnostic(task.tid, "Message returned to the composer", reason, !startup, null);
 		if (!startup)
 			schedule(task.tid);
 	}
@@ -698,6 +717,7 @@ final class Outbox
 
 	void recordAcceptedDescription(TaskData* task, string text, AgentSession outboxOwner = null)
 	{
+		text = text.strip;
 		if (!task.firstSubmissionAccepted)
 			recordFirstSubmission(task, task.description.length == 0 ? text : task.description, outboxOwner);
 		else if (task.description.length == 0 && text.length > 0)

@@ -434,7 +434,7 @@ export class HarnessClient {
       entry_point: entryPoint,
       draft: text,
     });
-    if (text?.trim()) {
+    if (text) {
       const cursor = this.frames.length;
       const itemId = crypto.randomUUID();
       await this.sealMessage(tid, itemId, text, [], true);

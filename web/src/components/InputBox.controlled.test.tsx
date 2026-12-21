@@ -185,17 +185,20 @@ describe("controlled InputBox", () => {
     container.remove();
   });
 
-  it("treats U+0085 alone as blank on controlled Send", async () => {
-    mount("\u0085");
+  it.each(["  \n ", "\u0085"])(
+    "enables controlled Send for whitespace (%j)",
+    async (text) => {
+      mount(text);
 
-    expect(send().disabled).toBe(true);
-    await updateInput(() => {
-      textarea().dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
-      );
-    });
-    expect(submits).toEqual([]);
-  });
+      expect(send().disabled).toBe(false);
+      await updateInput(() => {
+        textarea().dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+        );
+      });
+      expect(submits).toEqual([[]]);
+    },
+  );
 
   it("allows U+FEFF alone as content on controlled Send", async () => {
     mount("\uFEFF");

@@ -270,14 +270,13 @@ class App
 			&reportOutboxDiagnostic, tid => tid in tasks, cb => onNextTick(socketManager, cb),
 			&outboxRefusal, () => taskSessionRunner, &bindTaskAgent, () => worktreeAllocator, tid => sessionSteering.onResumeGranted(tid),
 			&prepareTaskLaunchPrompt, td => taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint),
-			() => taskPrompts,
-			(tid, target, claim, content, broadcast, meta, itemId, isContextBootstrap, accepted, releaseSessionStart) =>
+			() => taskPrompts, (tid, target, claim, content, broadcast, meta, itemId, isContextBootstrap, accepted, releaseSessionStart) =>
 				sendTaskMessage(tid, target, claim, content, broadcast, meta, itemId,
 					isContextBootstrap, accepted, MessageSource.user, true, releaseSessionStart),
-			&activateRunningTurn,
-			(tid, text) => derivedTextJobs.titleAcceptedSubmission(tid, text), &taskList.catalogChanged,
+			&activateRunningTurn, (tid, text) => derivedTextJobs.titleAcceptedSubmission(tid, text), &taskList.catalogChanged,
 			(tid, settled) => historyPipeline.afterSubmissionHistory(tid, settled),
-			&reopensForUser, &failFast, (tid, itemId, blocks) => routeSubmissions.submit(tid, itemId, blocks), &reportUnavailableTaskLaunch, () => shuttingDown));
+			&reopensForUser, &failFast, (tid, itemId, blocks) => routeSubmissions.submit(tid, itemId, blocks), &reportUnavailableTaskLaunch, () => shuttingDown,
+			(tid, event) { historyPipeline.appendAndBroadcastTaskEvent(tid, event); }));
 		conditionWaits = new ConditionWaits(ConditionWaitsHost(
 			getTask: tid => tid in tasks,
 			snapshotTaskIds: &snapshotTaskIdsForResume,
@@ -985,6 +984,7 @@ class App
 			spawnContinuation: &workflowTools.spawnContinuation,
 			spawnOnYieldContinuation: &workflowTools.spawnOnYieldContinuation,
 			acknowledgeNativeSubmission: &historyPipeline.appendHarnessAcknowledgement,
+			completeNativeSubmission: (tid, uuid, raw) => outbox.returnUnadmitted(tid, uuid, raw),
 			ingestTranscriptRows: (tid, rows) => jsonlTracker.ingestMirrorRows(tid, rows),
 			startClaudeFeed: &jsonlTracker.startClaudeFeed,
 			startJsonlWatch: (int tid) {
@@ -1913,10 +1913,10 @@ class App
 		td.cancelUnobservedNativeSubmission(nativeUuid, generation);
 	}
 
-	private void reportOutboxDiagnostic(int tid, string subject, string body, bool publish)
+	private void reportOutboxDiagnostic(int tid, string subject, string body, bool publish, string raw)
 	{
 		if (publish)
-			historyPipeline.appendTaskDiagnostic(tid, subject, body);
+			historyPipeline.appendTaskDiagnosticWithSource(tid, subject, body, raw);
 		else
 			historyPipeline.retainTaskDiagnostic(tid, subject, body);
 	}

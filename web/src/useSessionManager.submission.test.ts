@@ -2193,6 +2193,27 @@ describe("submission acknowledgement routing", () => {
     expect(testState.navigate).not.toHaveBeenCalled();
   });
 
+  it.each(["  x  ", "  "])(
+    "seals ordinary composer text verbatim (%j)",
+    async (text) => {
+      const { connection, task } = await seedOrdinaryTask(42, text);
+      await act(() => {
+        expect(manager!.send(task.uuid, text, [])).toBe(true);
+      });
+      expect(sealRequests(connection)).toEqual([
+        expect.objectContaining({ tid: 42, text, image_ids: [] }),
+      ]);
+    },
+  );
+
+  it("does not seal an empty ordinary composer without images", async () => {
+    const { connection, task } = await seedOrdinaryTask(42, "");
+    await act(() => {
+      expect(manager!.send(task.uuid, "", [])).toBe(false);
+    });
+    expect(sealRequests(connection)).toEqual([]);
+  });
+
   it("requests history again for a quick send before the history error drains", async () => {
     const tid = 42;
     const { connection, task } = await seedOrdinaryTask(tid);

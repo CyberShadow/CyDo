@@ -39,7 +39,7 @@ import std.exception : enforce;
 import std.format : format;
 import std.path : buildPath, isAbsolute;
 import cydo.foundation.platform.path : expandTilde;
-import std.typecons : Nullable, Tuple;
+import std.typecons : Nullable, Tuple, nullable;
 
 enum defaultTaskDirTemplate = "{{ data_dir }}/tasks/{{ workspace }}/{{ tid }}";
 
@@ -2395,6 +2395,12 @@ private struct NativeSubmission
 	void delegate() onConfirmed;
 }
 
+struct UnadmittedSubmission
+{
+	string nonce;
+	string text;
+}
+
 struct PendingSubmission
 {
 	string text;
@@ -3748,6 +3754,23 @@ struct TaskData
 		return null;
 	}
 
+	Nullable!UnadmittedSubmission takeUnadmittedBrowserSubmission(string uuid)
+	{
+		import std.algorithm : countUntil;
+
+		if (!unconsumedNativeSubmission(uuid))
+			return Nullable!UnadmittedSubmission.init;
+		auto submission = nativeSubmissions[uuid];
+		if (submission.generation != history.generation)
+			return Nullable!UnadmittedSubmission.init;
+
+		auto index = pendingSubmissions[].countUntil!(entry => entry.nativeUuid == uuid);
+		assert(index >= 0, "completed submission must have a pending receipt");
+		auto result = UnadmittedSubmission(submission.correlationId, pendingSubmissions[index].text);
+		withdrawNativeSubmission(uuid, submission.generation);
+		return nullable(result);
+	}
+
 	/// Forget the withdrawn submission and its pending history entry.
 	void withdrawNativeSubmission(string uuid, ulong generation)
 	{
@@ -4604,6 +4627,29 @@ unittest
 	task.publishNativeSubmissionReceipt("withdrawn", 4);
 	task.withdrawNativeSubmission("withdrawn", 4);
 	assert(!task.observeNativeQueued("withdrawn", 4).found);
+}
+
+@("Completion takes only current, unadmitted browser submissions")
+unittest
+{
+	auto task = TaskData(1, "local", "/tmp");
+	auto generation = task.history.generation;
+	foreach (uuid; ["refused", "echoed", "mirrored", "internal", "stale"])
+	{
+		auto reservationGeneration = uuid == "stale" ? generation + 1 : generation;
+		task.reserveNativeSubmission(uuid, uuid != "internal", reservationGeneration, "nonce");
+		task.publishNativeSubmissionReceipt(uuid, reservationGeneration);
+		task.pendingSubmissions ~= PendingSubmission(" \n ", uuid);
+	}
+	task.observeNativeStdout("echoed", generation);
+	task.observeNativeTail("mirrored", SubmissionTailState.canonical, generation);
+	foreach (uuid; ["echoed", "mirrored", "internal", "stale", "unknown"])
+		assert(task.takeUnadmittedBrowserSubmission(uuid).isNull);
+
+	auto returned = task.takeUnadmittedBrowserSubmission("refused");
+	assert(returned.get == UnadmittedSubmission("nonce", " \n "));
+	assert(task.takeUnadmittedBrowserSubmission("refused").isNull);
+	assert(task.pendingSubmissions[].length == 4 && task.nativeSubmissionCount == 4);
 }
 
 @("Native queue reports before receipt publication carry an ordering timeline")

@@ -10,10 +10,10 @@ import cydo.foundation.client : Client;
 import cydo.foundation.json : JSONFragment, jsonParse;
 
 import cydo.agent.contract : Agent;
-import cydo.domain.storage.persistence : Durability, OutboxItem, Persistence;
-import cydo.domain.tasks.model : TaskData;
+import cydo.domain.storage.persistence : Durability, Persistence;
+import cydo.domain.tasks.model : PendingSubmission, TaskData;
 import cydo.foundation.testing : TestDir;
-import cydo.protocol : DraftImage, DraftUpdatedMessage, OutboxEntry, OutboxItemState, WsMessage, WsRequestType;
+import cydo.protocol : DraftImage, DraftUpdatedMessage, OutboxEntry, OutboxItemState, TranslatedEvent, UserMessageConsumedEvent, WsMessage, WsRequestType;
 import cydo.server.app_test_support : GatedSubmissionFixture, TestCodexPromptAgent, TestPublicationProbe;
 import cydo.server.draft_images : DraftImageService;
 import cydo.server.drafts : DraftSync, DraftSyncHost;
@@ -33,6 +33,8 @@ private final class Fixture
 	DraftUpdatedMessage[] updates;
 	string lastPayload;
 	string[] diagnostics;
+	string diagnosticRaw;
+	TranslatedEvent[] events;
 
 	this(string path)
 	{
@@ -40,12 +42,17 @@ private final class Fixture
 		reader = Persistence(path, Durability.fast);
 		task = TaskData(store.createTask(), "", "");
 		outbox = new Outbox(OutboxHost(&store, &recordUpdate,
-			(int tid, string subject, string reason, bool publish) {
+			(int tid, string subject, string reason, bool publish, string raw) {
 				assert(publish);
 				assert(tid == task.tid);
 				assert(subject == "Message returned to the composer");
 				diagnostics ~= reason;
-			}, (int tid) => &task, (void delegate()) {}));
+				diagnosticRaw = raw;
+			}, (int tid) => &task, (void delegate()) {},
+			appendTaskEvent: (int tid, TranslatedEvent event) {
+				assert(tid == task.tid);
+				events ~= event;
+			}));
 	}
 
 	void addImage(DraftImage image)
@@ -117,7 +124,7 @@ unittest
 	assert(fixture.outbox.seal(fixture.task,
 		fixture.request(secondId, "second", "overwrite", [photo.id])) == "draft_conflict");
 	assert(fixture.outbox.seal(fixture.task,
-		fixture.request(secondId, " \n ", "overwrite")) == "validation");
+		fixture.request(secondId, "", "overwrite")) == "validation");
 
 	auto otherTask = TaskData(fixture.store.createTask(), "", "");
 	auto duplicate = WsMessage(tid: otherTask.tid, item_id: firstId, text: "duplicate",
@@ -183,19 +190,12 @@ unittest
 		auto scratch = TestDir("outbox-recall-whitespace");
 		auto fixture = new Fixture(scratch.path ~ "/tasks.sqlite");
 		enum prefix = " \n ";
-		long seq;
-		fixture.store.transaction({
-			seq = fixture.store.insertOutboxItem(fixture.task.tid, firstId, prefix);
-			fixture.store.writeDraft(fixture.task.tid, composer);
-		});
-		fixture.task.mutateOutbox((ref queued, ref sending) {
-			queued ~= OutboxItem(firstId, prefix, [], seq);
-		});
-		fixture.task.updateComposer(composer, "test");
+		assert(fixture.outbox.seal(fixture.task, fixture.request(firstId, prefix, composer)) is null);
+		assert(fixture.reader.loadOutbox()[fixture.task.tid][0].text == prefix);
 
 		assert(fixture.outbox.recall(fixture.task, WsMessage(item_id: firstId)) is null);
-		assert(fixture.updates.length == 1);
-		auto update = fixture.updates[0];
+		assert(fixture.updates.length == 2);
+		auto update = fixture.updates[1];
 		assert(update.op.json == `"recall"` && update.prefix == prefix);
 		assert(update.text == prefix ~ composer);
 		assert(update.outbox.get.length == 0);
@@ -222,7 +222,63 @@ unittest
 	assert(update.op.json == `"return"` && update.reason == "agent stopped");
 	assert(update.rev == 4 && update.prefix == "a\n\nb" && update.text == "a\n\nb\n\nc");
 	assert(update.outbox.get.length == 0 && update.draft_images.get.images == [photo, otherPhoto]);
-	assert(fixture.diagnostics == ["agent stopped"]);
+	assert(fixture.diagnostics == ["agent stopped"] && fixture.diagnosticRaw is null);
+}
+
+@("Returning the outbox restores a whitespace-only queued item")
+unittest
+{
+	auto scratch = TestDir("outbox-return-whitespace");
+	auto fixture = new Fixture(scratch.path ~ "/tasks.sqlite");
+	enum blank = " \n ";
+	assert(fixture.outbox.seal(fixture.task, fixture.request(firstId, blank, "draft")) is null);
+	fixture.outbox.returnAll(fixture.task, "agent stopped");
+	assert(fixture.task.draft == blank ~ "draft");
+	assert(fixture.updates[$ - 1].prefix == blank);
+	assert(fixture.task.outbox.length == 0);
+}
+
+@("Returning an unadmitted submission cancels its pending row with the completion source")
+unittest
+{
+	auto scratch = TestDir("outbox-unadmitted");
+	auto fixture = new Fixture(scratch.path ~ "/tasks.sqlite");
+	auto task = &fixture.task;
+	auto generation = task.history.generation;
+	task.reserveNativeSubmission("refused", true, generation, firstId);
+	task.publishNativeSubmissionReceipt("refused", generation);
+	task.pendingSubmissions ~= PendingSubmission(" \r\n ", "refused");
+	task.reserveNativeSubmission("echoed", true, generation, secondId);
+	task.publishNativeSubmissionReceipt("echoed", generation);
+	task.pendingSubmissions ~= PendingSubmission("admitted", "echoed");
+	task.observeNativeStdout("echoed", generation);
+
+	fixture.outbox.returnUnadmitted(task.tid, "echoed", "echoed completion");
+	fixture.outbox.returnUnadmitted(task.tid, "unknown", "unknown completion");
+	assert(fixture.events.length == 0 && fixture.updates.length == 0);
+	enum raw = `{"type":"command_lifecycle","state":"completed","command_uuid":"refused"}`;
+	fixture.outbox.returnUnadmitted(task.tid, "refused", raw);
+	assert(fixture.events.length == 1 && fixture.events[0].raw == raw);
+	assert(fixture.diagnosticRaw == raw);
+	auto event = jsonParse!UserMessageConsumedEvent(fixture.events[0].translated);
+	assert(event.uuid == "refused" && event.consumed_as == "cancelled" && event.correlation_id == firstId);
+	assert(fixture.updates.length == 1 && fixture.updates[0].op.json == `"return"`);
+	assert(fixture.updates[0].prefix == " \n " && task.draft == " \n ");
+	assert(fixture.diagnostics == ["Claude Code finished the command without adding the message to the conversation"]);
+	assert(task.pendingSubmissions[].length == 1 && task.pendingSubmissions[0].nativeUuid == "echoed");
+}
+
+@("Accepted descriptions strip padding and skip whitespace-only submissions")
+unittest
+{
+	auto scratch = TestDir("outbox-description");
+	auto fixture = new Fixture(scratch.path ~ "/tasks.sqlite");
+	auto task = &fixture.task;
+	task.firstSubmissionAccepted = true;
+	fixture.outbox.recordAcceptedDescription(task, " \n ");
+	assert(task.description == "" && fixture.reader.loadTasks()[0].description == "");
+	fixture.outbox.recordAcceptedDescription(task, "  prompt  \n");
+	assert(task.description == "prompt" && fixture.reader.loadTasks()[0].description == "prompt");
 }
 
 @("Returning image-only items sends an empty JSON string prefix")

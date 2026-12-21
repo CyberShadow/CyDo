@@ -140,20 +140,23 @@ describe("recovered input draft vs. a concurrently typed message", () => {
     container.remove();
   });
 
-  it("treats U+0085 alone as blank on ordinary Send", () => {
-    actSync(mount);
-    actSync(() => {
-      fill(textarea(), "\u0085");
-    });
+  it.each(["  \n ", "\u0085"])(
+    "enables ordinary Send for whitespace (%j)",
+    (text) => {
+      actSync(mount);
+      actSync(() => {
+        fill(textarea(), text);
+      });
 
-    expect(sendButton().disabled).toBe(true);
-    actSync(() => {
-      textarea().dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
-      );
-    });
-    expect(sent).toEqual([]);
-  });
+      expect(sendButton().disabled).toBe(false);
+      actSync(() => {
+        textarea().dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+        );
+      });
+      expect(sent).toEqual([text]);
+    },
+  );
 
   it("preserves U+FEFF alone as content on ordinary Send", () => {
     actSync(mount);

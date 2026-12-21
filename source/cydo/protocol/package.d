@@ -1437,6 +1437,7 @@ struct ItemPermissionEvent
 
 @WireSemantics("Updates the disposition of a user message previously shown as pending.")
 @WireSemantics("A durable Copilot child cancellation or failure cancels its accepted submissions that never echoed.")
+@WireSemantics("Claude: cancelled also when the CLI completes a browser submission it never admitted (no echo or transcript row). The backend then returns the text to the composer with draft_updated op return.")
 struct UserMessageConsumedEvent
 {
 	string type = "user_message/consumed";
@@ -2090,7 +2091,7 @@ unittest
 	@JSONOptional @TSType("DraftSaveTrigger") JSONFragment trigger;
 }
 
-@WireSemantics("Uses send admission without requiring a history subscription. Effectively paused tasks return paused and archived or archiving tasks return archived. On success, atomically queues the item, moves the listed images, replaces the composer and increments its revision. Blank text without images returns validation.")
+@WireSemantics("Uses send admission without requiring a history subscription. Effectively paused tasks return paused and archived or archiving tasks return archived. On success, atomically queues the item, moves the listed images, replaces the composer and increments its revision. Empty text without images returns validation. Text is queued and delivered verbatim, including whitespace-only content.")
 @WireSemantics("On the first launch from a pool draft, the outbox binds a concrete member and broadcasts its agent_name in task_updated before launch preflight and before the first alive update. If binding fails, the sealed item returns to the composer with the error and the task retains the pool name.")
 @JSONPartial struct SealDraftRequest
 {
@@ -2676,7 +2677,7 @@ struct DraftUpdatedMessage
 	string text;
 	@WireSemantics("The exact text prepended on recall or return, which can be whitespace-only. An image-only operation uses an empty string.")
 	@JSONOptional string prefix;
-	@WireSemantics("The cause on return.")
+	@WireSemantics("The cause on return. A return can follow an agent's refusal of an already sent message.")
 	@JSONOptional string reason;
 	@WireSemantics("The full list whenever the operation changes the outbox.")
 	@JSONOptional Nullable!(OutboxEntry[]) outbox;

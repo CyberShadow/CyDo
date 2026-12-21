@@ -3,6 +3,7 @@ import type { HarnessClient } from "../../web/src/headless/client";
 import { readCopilotProxyLog } from "../../web/src/test-support/appendLogs";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
+import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { readBackendLog } from "../lib/backend";
 import { harnessTest } from "../lib/harness";
 import { historyRecordsIfPresent } from "../lib/history";
@@ -444,12 +445,35 @@ harnessTest(
     await waitForChildInput(client, child);
     await client.waitForTurnIdle(owner);
 
-    const prompt = 'reply with "followup-ok"';
+    const prompt = '  reply with "followup-ok"  \n';
     const cursor = client.frames.length;
     const correlation = client.sendMessage(child, prompt);
-    await expectChildEcho(client, child, prompt, correlation);
     await expectReply(client, child, "followup-ok");
+    await waitForChildInput(client, child);
     await expectOwnerNotification(client, owner, cursor);
+
+    const events = client.frames
+      .slice(cursor)
+      .flatMap((frame) =>
+        "event" in frame && frame.tid === child ? [frame.event] : [],
+      );
+    assert.ok(
+      !events.some(
+        (event) =>
+          event.type === "user_message/consumed" &&
+          event.correlation_id === correlation &&
+          event.consumed_as === "cancelled",
+      ),
+    );
+    const row = client.tasks
+      .get(child)!
+      .messages.find(
+        (message) =>
+          message.type === "user" && message.correlationId === correlation,
+      );
+    assert.ok(row);
+    assert.ok(!row.pending);
+    assert.equal(canonicalUserTextFromDisplayMessage(row), prompt);
   },
 );
 

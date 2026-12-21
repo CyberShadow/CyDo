@@ -66,6 +66,7 @@ public:
 	{
 		auto td = host_.getTask(tid);
 		assert(td !is null);
+		userMessage = userMessage.strip;
 		if (td.title.length != 0 || userMessage.length == 0)
 			return;
 		td.title = truncateTitle(userMessage, 80);
@@ -335,7 +336,7 @@ unittest
 			broadcastTitleUpdate: (int tid, string title) { broadcast ~= title; },
 		));
 
-		jobs.titleAcceptedSubmission(1, "First prompt");
+		jobs.titleAcceptedSubmission(1, "  First prompt  \n");
 		assert(task.title == "First prompt");
 		assert(task.nativeTitlePending && !task.titleGenDone && task.titleGenHandle is null);
 		assert(agent.oneShotCalls == 0);
@@ -491,7 +492,7 @@ unittest
 
 		jobs.titleAcceptedSubmission(1, "Ignored prompt");
 		assert(preset.title == "Preset" && !preset.nativeTitlePending && preset.titleGenHandle is null);
-		jobs.titleAcceptedSubmission(2, "");
+		jobs.titleAcceptedSubmission(2, " \n ");
 		assert(emptyMsg.title.length == 0 && !emptyMsg.nativeTitlePending && emptyMsg.titleGenHandle is null);
 		assert(agent.oneShotCalls == 0);
 	}

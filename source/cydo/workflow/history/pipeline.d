@@ -1864,7 +1864,12 @@ class HistoryEventPipeline
 
 	void appendTaskDiagnostic(int tid, string subject, string body)
 	{
-		appendDiagnostic(tid, subject, body, HistoryEventRetention.task);
+		appendTaskDiagnosticWithSource(tid, subject, body, null);
+	}
+
+	void appendTaskDiagnosticWithSource(int tid, string subject, string body, string raw)
+	{
+		appendDiagnostic(tid, subject, body, HistoryEventRetention.task, raw: raw);
 	}
 
 	void retainTaskDiagnostic(int tid, string subject, string body)
@@ -1877,14 +1882,14 @@ class HistoryEventPipeline
 		appendDiagnostic(tid, subject, body, HistoryEventRetention.generation);
 	}
 
-	private void appendDiagnostic(int tid, string subject, string body, HistoryEventRetention retention, bool publish = true)
+	private void appendDiagnostic(int tid, string subject, string body, HistoryEventRetention retention, bool publish = true, string raw = null)
 	{
 		import std.datetime : Clock;
 
 		if (host_.getTask(tid) is null)
 			return;
 		appendAndBroadcastTaskEvent(tid, TranslatedEvent(
-			host_.makeTaskDiagnosticEventJson(subject, body), null, AbsTime(Clock.currStdTime)),
+			host_.makeTaskDiagnosticEventJson(subject, body), raw, AbsTime(Clock.currStdTime)),
 			retention: retention, publish: publish);
 	}
 

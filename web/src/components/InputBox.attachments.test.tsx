@@ -478,6 +478,51 @@ it.each(["ordinary", "controlled"] as const)(
   },
 );
 
+it.each([
+  { mode: "ordinary", reason: "ending", blocked: { ending: true } },
+  { mode: "controlled", reason: "ending", blocked: { ending: true } },
+  {
+    mode: "controlled",
+    reason: "submit disabled",
+    blocked: { submitDisabled: true },
+  },
+] as const)(
+  "cancels Enter and preserves Shift+Enter in the $mode composer when $reason",
+  async ({ mode, blocked }) => {
+    const onSend = vi.fn(() => true);
+    const onSubmit = vi.fn();
+    mount(mode, {
+      controlledTid: tid,
+      serverDraftImages: { images: [draftImage], seq: 1 },
+      onSend,
+      onSubmit,
+      ...blocked,
+    });
+
+    const textarea = container.querySelector<HTMLTextAreaElement>("textarea")!;
+    const enter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    const shiftEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+      shiftKey: true,
+    });
+    await act(() => {
+      textarea.dispatchEvent(enter);
+      textarea.dispatchEvent(shiftEnter);
+    });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(shiftEnter.defaultPrevented).toBe(false);
+    expect(enter.defaultPrevented).toBe(true);
+  },
+);
+
 it("keeps an upload pending across composer remount until the image is published", async () => {
   const uploader = holdUpload();
   const onSend = vi.fn();
