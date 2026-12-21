@@ -4531,7 +4531,8 @@ PEER", "pi-peer", gate, state, unknownStatsReply]);
 			else
 			{
 				if (terminal == Terminal.rewrite)
-					test.replay(opener[0 .. 6].join("\n"));
+					foreach (receipt; test.replay(opener[0 .. 6].join("\n")))
+						receipt.ignoreResult();
 				else
 					test.start("active prompt");
 				writes = test.writes.length;
