@@ -3740,6 +3740,112 @@ unittest
 	assert(app.historyLineage.pendingTimer(owner) is null);
 }
 
+@("Owner history discovery preserves a Claude subagent created while its read is in flight")
+unittest
+{
+	import std.algorithm : canFind, filter;
+	import std.array : array;
+	import cydo.workflow.history.file_load : FileHistoryRead;
+	import cydo.workflow.history.pipeline : FileHistoryDone;
+
+	auto scratch = TestDir("owner-live-discovery");
+	auto root = scratch.path;
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	enum sessionId = "a2da1062-38b2-432a-8b54-f39ce9259971";
+	enum parentId = "a1d9b13e52d65fce9";
+	enum childId = "a3663792fbd53334f";
+	const child = TaskResource(TaskResourceKind.claude_subagent, childId);
+	app.tasks[owner].agentName = "claude";
+	app.tasks[owner].agentSessionId = sessionId;
+	auto agent = new ResourceSnapshotPathTestAgent;
+	app.runtimeState.testAgentsByName["claude"] = agent;
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+	));
+	auto profile = NativeHistoryProfile(AgentDriver.claude, root);
+	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent, profile);
+
+	auto ownerPath = buildPath(root, sessionId ~ "-.jsonl");
+	write(ownerPath,
+		`{"type":"user","uuid":"prompt","parentUuid":null,"message":{"role":"user","content":"Start the subagent"}}` ~ "\n");
+	auto sidecars = buildPath(root, sessionId ~ "-", "subagents");
+	mkdirRecurse(sidecars);
+	write(buildPath(sidecars, "agent-" ~ childId ~ ".meta.json"),
+		`{"parentAgentId":"` ~ parentId ~ `","description":"Child","agentType":"general-purpose","toolUseId":"child-launch"}`);
+	write(buildPath(root, sessionId ~ "-" ~ childId ~ ".jsonl"), "");
+
+	void delegate() releaseRead;
+	bool replayedChild;
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: &app.clientHub.subscribers,
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		discoverResources: (int tid, ResourceDiscovery[] discoveries) {
+			app.taskResources.discoverFromHistory(tid, discoveries);
+			replayedChild = discoveries.canFind!(entry => entry.resource == child);
+		},
+		injectAgentNameIntoSessionInit: (string event, string) => event,
+		normalizeKnownSystemMessageMeta: (string event, int) => event,
+		sendToSubscribed: &app.clientHub.sendToSubscribed,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		broadcastHistoryOperations: (int) {},
+		runFileHistoryJob: (FileHistoryRead delegate() job, FileHistoryDone done) {
+			assert(releaseRead is null);
+			auto result = job();
+			releaseRead = () => done(result, null);
+		},
+	));
+	auto parent = ResourceDiscovery(
+		resource: TaskResource(TaskResourceKind.claude_subagent, parentId),
+		title: "Parent", toolUseId: "parent-launch",
+	);
+	assert(app.taskResources.discoverLive(owner, parent));
+	const parentTid = app.taskResources.testIndex[owner][parent.resource];
+
+	app.clientHub.unsubscribeAll(owner);
+	app.tasks[owner].history.reset(watermarkFromPath(ownerPath));
+	bool completed;
+	app.historyPipeline.whenHistoryLoaded(owner, () { completed = true; });
+	assert(releaseRead !is null && !completed);
+	assert(child !in app.taskResources.testIndex[owner]);
+
+	auto liveChild = ResourceDiscovery(resource: child, parentId: parentId, title: "Child",
+		runState: ResourceRunState.running, toolUseId: "child-launch", runId: "run-1");
+	assert(app.taskResources.discoverLive(owner, liveChild));
+	const childTid = app.taskResources.testIndex[owner][child];
+	assert(app.tasks[childTid].parentTid == parentTid);
+	assert(app.tasks[childTid].resourceToolUseId == "child-launch");
+	assert(!completed);
+
+	releaseRead();
+	assert(completed && replayedChild);
+	assert(app.tasks[owner].history.isLoaded);
+	assert(app.taskResources.testIndex[owner][child] == childTid);
+	assert(app.tasks[childTid].parentTid == parentTid);
+	assert(app.tasks[childTid].resourceToolUseId == "child-launch");
+	auto rows = app.persistence.loadTasks().filter!(row => row.resourceId == childId).array;
+	assert(rows.length == 1 && rows[0].tid == childTid);
+	assert(rows[0].parentTid == parentTid && rows[0].resourceToolUseId == "child-launch");
+
+	// Discovery failures for indexed resources are retained on the child.
+	app.historyPipeline.ensureHistoryLoaded(childTid);
+	foreach (tid; [owner, childTid])
+	{
+		@JSONPartial static struct DiagnosticProbe { string type, subject, body; }
+		assert(app.tasks[tid].history.isLoaded);
+		foreach (ref frame; app.tasks[tid].history)
+		{
+			auto diagnostic = jsonParse!DiagnosticProbe(extractEventFromEnvelope(cast(string) frame.toGC()));
+			assert(diagnostic.type != "cydo/task_diagnostic"
+				|| diagnostic.subject != "Claude subagent discovery failed", diagnostic.body);
+		}
+	}
+}
+
 @("A live Claude discovery with missing sidecars retains one diagnostic and its native row across reloads")
 unittest
 {

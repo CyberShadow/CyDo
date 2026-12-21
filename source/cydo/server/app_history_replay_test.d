@@ -895,6 +895,58 @@ unittest
 	verifyClaudeRewindCatchUp(true);
 }
 
+@("Raw source reports a deferred file read failure once")
+unittest
+{
+	import cydo.web.transport : RawSourceLookupResult, RawSourceLookupStatus;
+	import cydo.workflow.history.file_load : FileHistoryRead;
+	import cydo.workflow.history.pipeline : FileHistoryDone;
+	import std.file : mkdir;
+
+	auto scratch = TestDir("raw-source");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "claude";
+	task.agentSessionId = "raw-source";
+	auto agent = app.runtimeState.registeredAgent("claude");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	write(path, "{}\n");
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId, path);
+	auto resolution = TaskHistoryResolution.access(access);
+	task.history.reset(historyWatermark(access));
+	remove(path);
+	mkdir(path);
+
+	void delegate() completeRead;
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: &app.lookupTask,
+		resolveTaskHistory: (int id) {
+			assert(id == tid);
+			return resolution;
+		},
+		runFileHistoryJob: (FileHistoryRead delegate() job, FileHistoryDone done) {
+			assert(completeRead is null);
+			FileException failure;
+			try job();
+			catch (FileException error) failure = error;
+			assert(failure !is null);
+			completeRead = () => done(null, failure);
+		},
+	));
+
+	RawSourceLookupResult[] replies;
+	app.lookupRawSource(tid, 0, (RawSourceLookupResult result) { replies ~= result; });
+	assert(completeRead !is null && replies.length == 0);
+	completeRead();
+	drainNextTicks();
+	assert(replies.length == 1 && replies[0].status == RawSourceLookupStatus.historyLoadFailed);
+	assert(replies[0].raw is null);
+	assert(!task.history.isLoaded && !task.history.isLoading);
+}
+
 @("Claude exit after continuation reload retains deferred context in the history pipeline")
 unittest
 {

@@ -778,7 +778,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 				return toJson(event);
 			},
 			latchClaudeHistoryRejection: &app.jsonlTracker.latchClaudeHistoryRejection,
-			seedClaudePromptVerdict: &app.jsonlTracker.seedClaudePromptVerdict,
+			captureClaudePromptSeed: &app.jsonlTracker.captureClaudePromptSeed,
 			sendToSubscribed: (int id, Data data, Nullable!ulong generation, scope void delegate() onEnqueued) {
 				if (deliverHistoryToSocket)
 				{

@@ -1,5 +1,6 @@
 module cydo.workflow.history.file_load;
 
+import core.time : Duration, MonoTime;
 import std.algorithm : min;
 import std.file : FileException, read;
 import std.typecons : Nullable;
@@ -30,6 +31,7 @@ struct FileHistoryJob
 
 final class FileHistoryRead
 {
+	Duration elapsed;
 	string content;
 	string claudeVerdictContent;
 	size_t claudeObservedBytes;
@@ -43,7 +45,9 @@ final class FileHistoryRead
 
 FileHistoryRead runFileHistoryJob(FileHistoryJob job)
 {
+	auto start = MonoTime.currTime;
 	auto result = new FileHistoryRead;
+	scope(exit) result.elapsed = MonoTime.currTime - start;
 	if (job.resource)
 	{
 		try
@@ -85,7 +89,9 @@ FileHistoryRead runFileHistoryJob(FileHistoryJob job)
 
 FileHistoryRead runFileHistoryJob(FileHistoryJob job, string content)
 {
+	auto start = MonoTime.currTime;
 	auto result = new FileHistoryRead;
+	scope(exit) result.elapsed = MonoTime.currTime - start;
 	result.content = content;
 	scanFileHistory(job, result);
 	return result;

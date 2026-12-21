@@ -94,6 +94,7 @@ enum RawSourceLookupStatus
 	taskNotFound,
 	seqOutOfRange,
 	historyNotLoaded,
+	historyLoadFailed,
 	importOfferOwned,
 }
 
@@ -678,6 +679,10 @@ class TransportAdapter
 				case RawSourceLookupStatus.historyNotLoaded:
 					response.setStatus(HttpStatusCode.Conflict);
 					conn.sendResponse(response.serveData("History is not loaded. Preview the session first."));
+					return;
+				case RawSourceLookupStatus.historyLoadFailed:
+					response.setStatus(HttpStatusCode.InternalServerError);
+					conn.sendResponse(response.serveData("Failed to load task history"));
 					return;
 				case RawSourceLookupStatus.importOfferOwned:
 					response.setStatus(HttpStatusCode.Conflict);
@@ -1626,7 +1631,8 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	string contentType = "application/x-www-form-urlencoded", string fixtureParent = null,
 	bool webSocketUpgrade = false, string webSocketPayload = null,
 	PerMessageDeflate deflateMode = PerMessageDeflate.negotiate,
-	WebSocketTestObserver observer = WebSocketTestObserver.init, int* acceptedFocusTid = null)
+	WebSocketTestObserver observer = WebSocketTestObserver.init, int* acceptedFocusTid = null,
+	RawSourceLookupStatus rawSourceStatus = RawSourceLookupStatus.ok)
 {
 	import std.file : mkdir, mkdirRecurse, rmdirRecurse, write;
 	import cydo.foundation.testing : TestDir;
@@ -1688,7 +1694,7 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	auto adapter = new TransportAdapter(webDistDir ~ "/", callbacks,
 		(int tid, size_t seq, RawSourceReady ready) {
 			assert(tid == 17 && seq == 0);
-			ready(RawSourceLookupResult(RawSourceLookupStatus.ok, `{"event":true}`));
+			ready(RawSourceLookupResult(rawSourceStatus, rawSourceStatus == RawSourceLookupStatus.ok ? `{"event":true}` : null));
 		},
 		(int tid, string path, SandboxReadReady ready) {
 			assert(tid == 17 && path == "/missing");
@@ -2904,6 +2910,15 @@ unittest // Protected static assets must not be cached.
 unittest // Raw source must not be cached.
 {
 	assertAuthenticatedCachePolicy("/_/api/raw-source?tid=17&seq=0", HttpStatusCode.OK, `{"event":true}`);
+}
+
+@("Raw source history read failures return HTTP 500")
+unittest
+{
+	auto response = requestOverUnixSocket(false, "/_/api/raw-source?tid=17&seq=0", AuthHttpFixture.host,
+		rawSourceStatus: RawSourceLookupStatus.historyLoadFailed);
+	assert(response.status == HttpStatusCode.InternalServerError);
+	assert(responseBody(response) == "Failed to load task history");
 }
 
 unittest // Live-file lookup failures must not be cached.

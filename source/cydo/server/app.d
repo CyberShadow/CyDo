@@ -857,7 +857,7 @@ class App
 			makeTaskDiagnosticEventJson: &makeTaskDiagnosticEventJson,
 			latchClaudeHistoryRejection: &jsonlTracker.latchClaudeHistoryRejection,
 			onHistoryQueueDrained: &historyLineage.schedule,
-			seedClaudePromptVerdict: &jsonlTracker.seedClaudePromptVerdict,
+			captureClaudePromptSeed: &jsonlTracker.captureClaudePromptSeed,
 			sendToSubscribed: &clientHub.sendToSubscribed,
 			isSubscribed: &clientHub.isSubscribed,
 			subscribers: &clientHub.subscribers,
@@ -1438,7 +1438,7 @@ class App
 				ready(RawSourceLookupResult(RawSourceLookupStatus.seqOutOfRange, null));
 			else
 				ready(RawSourceLookupResult(RawSourceLookupStatus.ok, td.history.rawAt(seq)));
-		});
+		}, (string) => ready(RawSourceLookupResult(RawSourceLookupStatus.historyLoadFailed, null)));
 	}
 
 	package(cydo.server) TaskActionDecision admitTaskAction(int tid, TaskAction action)

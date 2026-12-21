@@ -202,9 +202,12 @@ struct JsonlTracker
 	// CyDo edits and truncations reset HistoryStore's lineage. A live verdict
 	// verifies its scanned prefix before reusing the cursor. A settled verdict
 	// can reuse it directly because no process has rewritten that prefix.
-	alias ClaudePromptSeed = Nullable!(ClaudeCodeAgent.HistoryPromptUuids) delegate(
-		string completeContent, size_t observedBytes, ClaudeCodeAgent.HistoryPromptUuids uuids,
-		const(string)[] ambiguous);
+	struct ClaudePromptSeed
+	{
+		Nullable!(ClaudeCodeAgent.HistoryPromptUuids) delegate() newerVerdict;
+		void delegate(string completeContent, size_t observedBytes, ClaudeCodeAgent.HistoryPromptUuids uuids,
+			const(string)[] ambiguous) seed;
+	}
 
 	private struct ClaudePromptVerdict
 	{
@@ -225,14 +228,18 @@ struct JsonlTracker
 		auto previous = claudePromptVerdict(tid, path);
 		const revision = previous is null ? 0 : previous.revision;
 		const lineage = getTask(tid).history.lineage;
-		return (content, observedBytes, uuids, ambiguous) {
-			auto current = claudePromptVerdict(tid, path);
-			if (current !is null && current.revision != revision)
-				return Nullable!(ClaudeCodeAgent.HistoryPromptUuids)(current.uuids);
-			if (getTask(tid).history.lineage == lineage && (current !is null || revision == 0))
-				seedClaudePromptVerdict(tid, path, lineage, content, observedBytes, uuids, ambiguous);
-			return Nullable!(ClaudeCodeAgent.HistoryPromptUuids).init;
-		};
+		return ClaudePromptSeed(
+			() {
+				auto current = claudePromptVerdict(tid, path);
+				return current !is null && current.revision != revision
+					? Nullable!(ClaudeCodeAgent.HistoryPromptUuids)(current.uuids)
+					: Nullable!(ClaudeCodeAgent.HistoryPromptUuids).init;
+			},
+			(content, observedBytes, uuids, ambiguous) {
+				auto current = claudePromptVerdict(tid, path);
+				if (getTask(tid).history.lineage == lineage && (current is null ? 0 : current.revision) == revision)
+					seedClaudePromptVerdict(tid, path, lineage, content, observedBytes, uuids, ambiguous);
+			});
 	}
 
 	void seedClaudePromptVerdict(int tid, string path, ulong lineage, string completeContent, size_t observedBytes,
@@ -6128,7 +6135,8 @@ unittest
 	tracker.seedClaudePromptVerdict(1, path, lineage, newer, newer.length, newerUuids, ["shared"]);
 	assert(notifications == ["shared"]);
 
-	assert(stale(older, newer.length, olderUuids, null).get.ambiguous("shared"));
+	assert(stale.newerVerdict().get.ambiguous("shared"));
+	stale.seed(older, newer.length, olderUuids, null);
 	assert(tracker.claudePromptVerdict(1, path).observedBytes == newer.length);
 	auto refreshed = tracker.refreshClaudePromptUuidVerdict(1, path, null);
 	assert(refreshed.ambiguous("shared"));
