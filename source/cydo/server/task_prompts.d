@@ -364,10 +364,12 @@ unittest
 	import std.path : dirName;
 	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
 	import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity;
-	import cydo.workflow.sessions.yield_gates : checkDiskCleanupGate;
+	import cydo.workflow.sessions.yield_gates : DiskCleanupTrigger, checkDiskCleanupGate, diskCleanupVars;
 	import cydo.runtime.storage.disk_usage : DiskCategory, DiskSymlink, DiskTopPath, DiskUnmeasured;
 	import cydo.runtime.storage.nix_roots : NixClosureEntry, nixClosureLabel;
 	import std.array : replace;
+	import std.algorithm : endsWith;
+	import std.typecons : Nullable;
 
 	auto rootScratch = TestDir("a");
 	auto root = buildPath(rootScratch.path, "cydo-app-disk-cleanup-template");
@@ -387,6 +389,31 @@ unittest
 	auto minimalVars = checkDiskCleanupGate(minimal, 10,
 		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
 	auto minimalBody = prompts.readPromptFile("gates/disk_cleanup.md", project, minimalVars);
+	auto manualVars = diskCleanupVars(minimal, DiskCleanupTrigger.manual,
+		"/task", "/tmp/task", "", "/host-tmp/task", Nullable!SharedTmpExclusivity.init);
+	auto manualBody = prompts.readPromptFile("gates/disk_cleanup.md", project, manualVars);
+	enum common =
+		"\n" ~
+		"Task directory /task: 12 bytes\n" ~
+		"Signed total: 12 bytes\n" ~
+		"\n" ~
+		"No untracked files, unmeasured paths or Nix store links were found in these\n" ~
+		"directories. Check for other scratch output this task created, if any.\n" ~
+		"\n" ~
+		"Apparent size overstates physical use of sparse files.\n" ~
+		"\n" ~
+		"Please remove files that are neither deliverables nor needed for further work\n" ~
+		"toward the end goal. Retain required outputs, shared inputs, and needed build\n" ~
+		"outputs. This request asks for your judgment; it does not demand deletion.\n";
+	assert(minimalBody == ("Please review this task’s disk usage.\n" ~ common ~
+		"Other independent requirements, such as missing outputs, still apply.\n\n" ~
+		"Your earlier final message stays your result. End this turn with a one-line\n" ~
+		"note about what you did in response to this check."), minimalBody);
+	assert(manualBody == ("The user asked you to review this task’s disk usage.\n" ~ common ~
+		"\nThis request does not change your task’s result or instructions. When you are\n" ~
+		"done, end this turn with a one-line note about what you removed or kept, then\n" ~
+		"continue as you were."), manualBody);
+	assert(!minimalBody.endsWith("\n") && !manualBody.endsWith("\n"));
 	enum managedWorktreeSentence = "CyDo manages this worktree directory, so leave it in place and clean up only stray files inside it.";
 	assert(!minimalBody.replace("\n", " ").canFind(managedWorktreeSentence), minimalBody);
 	assert(minimalBody.canFind("Task directory /task: 12 bytes"));

@@ -8,6 +8,7 @@ import cydo.runtime.storage.disk_usage : DiskCategory, maxDiskNixClosures,
 	maxDiskNixLinksPerClosure, maxDiskUnmeasuredPaths;
 import cydo.runtime.storage.nix_roots : nixClosureLabel;
 import cydo.workflow.workspace.worktree : WorktreeHeadStatus, worktreeBranchName;
+import std.typecons : Nullable;
 import std.algorithm : sort, startsWith;
 import std.conv : to;
 import std.array : join;
@@ -155,11 +156,28 @@ YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 	string taskDir, string temporaryDir, string sharedTmpDir, string hostTemporaryDir,
 	SharedTmpExclusivity sharedTmpExclusivity)
 {
+	return diskCleanupWarranted(evaluation, threshold)
+		? YieldGateFinding(YieldGate.diskCleanup, "disk cleanup requested",
+			diskCleanupVars(evaluation, DiskCleanupTrigger.pre_yield,
+				taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir,
+				Nullable!SharedTmpExclusivity(sharedTmpExclusivity)))
+		: YieldGateFinding(YieldGate.diskCleanup);
+}
+
+enum DiskCleanupTrigger { pre_yield, manual }
+
+bool diskCleanupWarranted(DiskEvaluation evaluation, long threshold)
+{
 	bool over = evaluation.usage.totalBytes >= threshold;
 	foreach (entry; evaluation.nix.entries)
 		over = over || entry.closureSize >= threshold;
-	if (!over && evaluation.usage.unmeasured.length == 0)
-		return YieldGateFinding(YieldGate.diskCleanup);
+	return over || evaluation.usage.unmeasured.length > 0;
+}
+
+string[string] diskCleanupVars(DiskEvaluation evaluation, DiskCleanupTrigger trigger,
+	string taskDir, string temporaryDir, string sharedTmpDir, string hostTemporaryDir,
+	Nullable!SharedTmpExclusivity sharedTmpExclusivity)
+{
 	string pathLabel(DiskCategory category, string relativePath)
 	{
 		return category.to!string ~ " " ~ (category == DiskCategory.sharedTemporary
@@ -222,7 +240,7 @@ YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 		closures ~= "... and "
 			~ to!string(evaluation.nix.entries.length - maxDiskNixClosures) ~ " more closures";
 	string attribution;
-	final switch (sharedTmpExclusivity)
+	if (!sharedTmpExclusivity.isNull) final switch (sharedTmpExclusivity.get)
 	{
 		case SharedTmpExclusivity.alone:
 			attribution = "own";
@@ -234,7 +252,7 @@ YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 			attribution = "shared";
 			break;
 	}
-	string[string] vars = [
+	return [
 		"shared_tmp_attribution": attribution,
 		"task_dir": taskDir,
 		"task_bytes": to!string(evaluation.usage.taskBytes),
@@ -245,7 +263,7 @@ YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 		"shared_tmp_has_paths": DiskCategory.sharedTemporary in listedCategories ? "true" : "",
 		"shared_tmp_bytes": to!string(evaluation.usage.sharedTemporaryBytes),
 		"total_bytes": to!string(evaluation.usage.totalBytes),
-		"threshold_bytes": to!string(threshold),
+		"trigger": trigger.to!string,
 		"top_paths": paths.join("\n"),
 		"remaining_file_count": evaluation.usage.remainingFileCount
 			? to!string(evaluation.usage.remainingFileCount) : "",
@@ -254,7 +272,6 @@ YieldGateFinding checkDiskCleanupGate(DiskEvaluation evaluation, long threshold,
 		"nix_closures": closures.length ? nixClosureLabel ~ "\n" ~ closures.join("\n") : "",
 		"has_fork_worktree": evaluation.hasForkWorktree ? "true" : "",
 	];
-	return YieldGateFinding(YieldGate.diskCleanup, "disk cleanup requested", vars);
 }
 
 unittest
@@ -511,4 +528,19 @@ unittest
     auto finding = evaluateWorktreeBranchGate(status, wtDir, 130);
     assert(finding.found && finding.gate == YieldGate.worktreeBranch);
     assert(finding.vars["head"] == "branch `scratch`");
+}
+
+@("manual disk cleanup builds variables below the automatic gate threshold")
+unittest
+{
+	DiskEvaluation evaluation;
+	auto manual = diskCleanupVars(evaluation, DiskCleanupTrigger.manual,
+		"/task", "/tmp/task", "", "/host-tmp/task", Nullable!SharedTmpExclusivity.init);
+	assert(manual["trigger"] == "manual" && "threshold_bytes" !in manual);
+	auto finding = checkDiskCleanupGate(evaluation, 1, "/task", "/tmp/task", "/tmp",
+		"/host-tmp/task", SharedTmpExclusivity.alone);
+	assert(!finding.found);
+	finding = checkDiskCleanupGate(evaluation, 0, "/task", "/tmp/task", "/tmp",
+		"/host-tmp/task", SharedTmpExclusivity.alone);
+	assert(finding.vars["trigger"] == "pre_yield" && "threshold_bytes" !in finding.vars);
 }

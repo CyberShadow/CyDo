@@ -1,4 +1,8 @@
-Please review this task’s disk usage. The cleanup threshold is {{threshold_bytes}} apparent bytes.
+{% if trigger == "manual" -%}
+The user asked you to review this task’s disk usage.
+{%- else -%}
+Please review this task’s disk usage.
+{%- endif %}
 
 Task directory {{task_dir}}: {{task_bytes}} bytes
 {%- if temporary_bytes != "0" or temporary_has_paths %}
@@ -46,6 +50,11 @@ you created in the shared directory.
 
 {{nix_closures}}
 {%- endif %}
+{%- if not top_paths and not remaining_file_count and not unmeasured_paths and not nix_closures %}
+
+No untracked files, unmeasured paths or Nix store links were found in these
+directories. Check for other scratch output this task created, if any.
+{%- endif %}
 
 {% if has_fork_worktree -%}
 Inside this task's fork worktree, bytes are current apparent size minus the
@@ -57,14 +66,21 @@ Apparent size overstates physical use of sparse files.
 
 Please remove files that are neither deliverables nor needed for further work
 toward the end goal. Retain required outputs, shared inputs, and needed build
-outputs. Crossing the threshold requests your judgment; it does not demand
-deletion.
+outputs. This request asks for your judgment; it does not demand deletion.
+{%- if trigger == "pre_yield" %}
 Other independent requirements, such as missing outputs, still apply.
+{%- endif %}
 {%- if nix_closures %}
 
 Removing a Nix store link does not guarantee reclamation: closures can overlap
 and other roots may pin them.
 {%- endif %}
 
+{% if trigger == "pre_yield" -%}
 Your earlier final message stays your result. End this turn with a one-line
 note about what you did in response to this check.
+{%- else -%}
+This request does not change your task’s result or instructions. When you are
+done, end this turn with a one-line note about what you removed or kept, then
+continue as you were.
+{%- endif -%}

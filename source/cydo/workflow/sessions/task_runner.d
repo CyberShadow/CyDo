@@ -1234,6 +1234,23 @@ class TaskSessionRunner
 		}, &probeFailed).except(&failFast).ignoreResult();
 	}
 
+	struct DiskDisplayPaths
+	{
+		string taskDir;
+		string temporaryDir;
+		string sharedTmpDir;
+		string hostTemporaryDir;
+	}
+
+	DiskDisplayPaths diskDisplayPaths(TaskData* task, bool isolateFilesystem)
+	{
+		auto sharedTmpPath = host_.resolveSharedTmpPath(task.tid);
+		return DiskDisplayPaths(host_.taskDir(task),
+			taskTmpAgentPath(sharedTmpPath, task.tid, isolateFilesystem),
+			isolateFilesystem ? "/tmp" : sharedTmpPath,
+			taskTmpHostPath(sharedTmpPath, task.tid));
+	}
+
 	private void runDiskCleanupGate(TaskData* task, bool isolateFilesystem, immutable(SharedTmpBaseline) baseline,
 		void delegate(void delegate() ready) acceptResult,
 		SharedTmpExclusivity delegate() finishChecks,
@@ -1241,16 +1258,12 @@ class TaskSessionRunner
 	{
 		auto tid = task.tid;
 		long threshold;
-		string taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir;
+		DiskDisplayPaths paths;
 		Promise!DiskEvaluation evaluationPromise;
 		try
 		{
 			threshold = host_.currentConfig().disk_cleanup_threshold_bytes;
-			taskDir = host_.taskDir(task);
-			auto sharedTmpPath = host_.resolveSharedTmpPath(tid);
-			temporaryDir = taskTmpAgentPath(sharedTmpPath, tid, isolateFilesystem);
-			sharedTmpDir = isolateFilesystem ? "/tmp" : sharedTmpPath;
-			hostTemporaryDir = taskTmpHostPath(sharedTmpPath, tid);
+			paths = diskDisplayPaths(task, isolateFilesystem);
 			evaluationPromise = host_.evaluateDiskUsage(tid, baseline);
 		}
 		catch (Exception e)
@@ -1263,7 +1276,7 @@ class TaskSessionRunner
 			acceptResult({
 				auto exclusivity = finishChecks();
 				auto diskFinding = checkDiskCleanupGate(evaluation, threshold,
-					taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir, exclusivity);
+					paths.taskDir, paths.temporaryDir, paths.sharedTmpDir, paths.hostTemporaryDir, exclusivity);
 				if (shouldRetryYieldGate(host_.getTask(tid).naggedYieldGates, diskFinding))
 					refuseYield(tid, diskFinding);
 				else
