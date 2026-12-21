@@ -390,20 +390,21 @@ describe("FileViewer Live view", () => {
       ...body.querySelectorAll(".source-line .source-gutter"),
     ];
     expect(sourceGutters.map((gutter) => gutter.textContent)).toEqual(["", ""]);
-    expect(
-      [...body.querySelectorAll(".source-gap")].map((gap) =>
-        gap.textContent.trim(),
-      ),
-    ).toEqual(["⋮", "⋮", "⋮"]);
+    const expectGapIcons = () => {
+      const gaps = [...body.querySelectorAll(".source-gap")];
+      expect(gaps.map((gap) => gap.textContent.trim())).toEqual(["", "", ""]);
+      for (const gap of gaps) {
+        expect(gap.getAttribute("role")).toBe("img");
+        expect(gap.getAttribute("aria-label")).toBe("Lines not available");
+        expect(gap.querySelector(".source-gap-icon svg")).not.toBeNull();
+      }
+    };
+    expectGapIcons();
     await selectTab("Rendered");
     expect(
       [...body.querySelectorAll("h1")].map((heading) => heading.textContent),
     ).toEqual(["New first", "New second"]);
-    expect(
-      [...body.querySelectorAll(".source-gap")].map((gap) =>
-        gap.textContent.trim(),
-      ),
-    ).toEqual(["⋮", "⋮", "⋮"]);
+    expectGapIcons();
   });
 
   it("keeps an unresolved Codex edit selectable and blocks later cumulative diffs", async () => {

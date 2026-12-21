@@ -342,7 +342,7 @@ describe("ToolCall context footer", () => {
     const header = result.querySelector<HTMLElement>(".tool-result-header")!;
     const stdout = () => result.querySelector(".tool-result-container");
     expect(footer.querySelector("summary")?.textContent).toBe(
-      "+ file, hook_additional_context",
+      "file, hook_additional_context",
     );
     expect(footer.previousElementSibling).toBe(result);
     expect(tool.lastElementChild).toBe(footer);
@@ -404,6 +404,6 @@ describe("ToolCall context footer", () => {
     draw([...records, context("2", "date", "Today")]);
     expect(
       root.querySelector(".context-disclosure-footer summary")?.textContent,
-    ).toBe("+ file, date");
+    ).toBe("file, date");
   });
 });

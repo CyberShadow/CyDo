@@ -2280,7 +2280,7 @@ const taskCreateView: ToolInputView = (fields, { result }) => {
         <Fragment>
           {activeForm && (
             <div class="tool-input-field">
-              <span class="field-label">→</span>{" "}
+              <span class="field-label">activeForm:</span>{" "}
               <span class="field-value">{activeForm}</span>
             </div>
           )}
@@ -2317,7 +2317,7 @@ const taskUpdateView: ToolInputView = (fields) => {
           )}
           {activeForm && (
             <div class="tool-input-field">
-              <span class="field-label">→</span>{" "}
+              <span class="field-label">activeForm:</span>{" "}
               <span class="field-value">{activeForm}</span>
             </div>
           )}

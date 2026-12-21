@@ -7,6 +7,8 @@ import { memo } from "preact/compat";
 import { useMemo, useRef, useState } from "preact/hooks";
 import { structuredPatch } from "diff";
 import closeIcon from "../icons/close-14.svg?raw";
+import { iconHtml } from "../icons/iconHtml";
+import linesOmittedIcon from "../icons/lines-omitted.svg?raw";
 import type { Block, FileEdit, TrackedFile } from "../types";
 import {
   highlightClass,
@@ -571,6 +573,16 @@ function FileTreeNode({
 // Content viewer
 // ---------------------------------------------------------------------------
 
+function SourceGapIcon() {
+  return (
+    <span
+      class="source-gap-icon"
+      aria-hidden="true"
+      dangerouslySetInnerHTML={iconHtml(linesOmittedIcon)}
+    />
+  );
+}
+
 function gapElement(
   key: string,
   gapStart: number,
@@ -583,7 +595,8 @@ function gapElement(
         {gapStart === gapEnd ? `${gapStart}` : `${gapStart}-${gapEnd}`}
       </span>
       <span class="source-gap-label">
-        ⋮ {gapEnd - gapStart + 1} lines not available
+        <SourceGapIcon />
+        {gapEnd - gapStart + 1} lines not available
       </span>
     </div>
   );
@@ -634,9 +647,17 @@ function FragmentSourceView({
     // Gap indicator before this fragment
     if (frag.startLine === null) {
       elements.push(
-        <div key={`gap-${fi}`} class="source-gap">
+        <div
+          key={`gap-${fi}`}
+          class="source-gap source-gap-standalone"
+          role="img"
+          aria-label="Lines not available"
+          title="Lines not available"
+        >
           <span class="source-gutter" style={{ minWidth: gutterWidth }} />
-          <span class="source-gap-label">⋮</span>
+          <span class="source-gap-label">
+            <SourceGapIcon />
+          </span>
         </div>,
       );
     } else if (fi === 0 && frag.startLine > 1) {
@@ -670,9 +691,17 @@ function FragmentSourceView({
   // Trailing gap indicator when content is incomplete
   if (!complete) {
     elements.push(
-      <div key="gap-end" class="source-gap">
+      <div
+        key="gap-end"
+        class="source-gap source-gap-standalone"
+        role="img"
+        aria-label="Lines not available"
+        title="Lines not available"
+      >
         <span class="source-gutter" style={{ minWidth: gutterWidth }} />
-        <span class="source-gap-label">⋮</span>
+        <span class="source-gap-label">
+          <SourceGapIcon />
+        </span>
       </div>,
     );
   }
@@ -715,20 +744,32 @@ function FragmentMarkdownView({
 
     if (frag.startLine === null) {
       elements.push(
-        <div key={`gap-${fi}`} class="source-gap">
-          ⋮
+        <div
+          key={`gap-${fi}`}
+          class="source-gap source-gap-standalone"
+          role="img"
+          aria-label="Lines not available"
+          title="Lines not available"
+        >
+          <SourceGapIcon />
         </div>,
       );
     } else if (fi === 0 && frag.startLine > 1) {
       elements.push(
         <div key="gap-start" class="source-gap">
-          ⋮ Lines 1-{frag.startLine - 1} not available
+          <span class="source-gap-rendered-label">
+            <SourceGapIcon />
+            Lines 1-{frag.startLine - 1} not available
+          </span>
         </div>,
       );
     } else if (fi > 0 && frag.startLine > prevEnd + 1) {
       elements.push(
         <div key={`gap-${fi}`} class="source-gap">
-          ⋮ {frag.startLine - prevEnd - 1} lines not available
+          <span class="source-gap-rendered-label">
+            <SourceGapIcon />
+            {frag.startLine - prevEnd - 1} lines not available
+          </span>
         </div>,
       );
     }
@@ -748,8 +789,14 @@ function FragmentMarkdownView({
   // Trailing gap indicator when content is incomplete
   if (!complete) {
     elements.push(
-      <div key="gap-end" class="source-gap">
-        ⋮
+      <div
+        key="gap-end"
+        class="source-gap source-gap-standalone"
+        role="img"
+        aria-label="Lines not available"
+        title="Lines not available"
+      >
+        <SourceGapIcon />
       </div>,
     );
   }

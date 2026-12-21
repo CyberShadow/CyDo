@@ -3091,6 +3091,29 @@ button.task-bar-title {
   font-size: 11px;
 }
 
+.source-gap-icon {
+  display: inline-block;
+  vertical-align: -2px;
+}
+
+.source-gap-icon > svg {
+  display: block;
+}
+
+.source-gap:not(.source-gap-standalone) .source-gap-label .source-gap-icon {
+  margin-right: 2px;
+}
+
+.source-gap-rendered-label > .source-gap-icon {
+  margin-right: 7px;
+}
+
+.source-gap-standalone .source-gap-icon {
+  display: flex;
+  align-items: center;
+  min-height: 1lh;
+}
+
 /* File tree items */
 .file-tree-item {
   padding: 2px 8px 2px calc(8px + var(--depth, 0) * 16px);

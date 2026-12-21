@@ -1850,12 +1850,17 @@ describe("tool input views", () => {
     root: HTMLElement,
     sample: Record<string, unknown>,
     remainder: readonly string[] = [],
+    specializedLabels: readonly string[] = [],
   ) {
-    const labels = fieldLabels(root);
     for (const key of Object.keys(sample)) {
-      expect(labels.filter((label) => label === key + ":")).toHaveLength(
-        remainder.includes(key) ? 1 : 0,
-      );
+      const rows = fieldRows(root, key);
+      const specialized = specializedLabels.includes(key);
+      expect(rows).toHaveLength(specialized || remainder.includes(key) ? 1 : 0);
+      if (specialized) {
+        expect(
+          rows[0]?.querySelector(":scope > .field-value")?.textContent,
+        ).toBe(sample[key]);
+      }
     }
   }
 
@@ -1918,7 +1923,12 @@ describe("tool input views", () => {
     it("shows the sample in the specialized view", async () => {
       const root = roots.create();
       renderInput(root, fixture);
-      expectSpecialized(root, sample, fixture.remainder);
+      expectSpecialized(
+        root,
+        sample,
+        fixture.remainder,
+        fixture.specializedLabels,
+      );
       for (const [path, value] of leaves) {
         const expectation = derived[path.join(".")];
         if (expectation) {
@@ -1947,7 +1957,12 @@ describe("tool input views", () => {
     it("shows an unknown field without falling back", () => {
       const root = roots.create();
       renderInput(root, fixture, { ...sample, zz_unknown: "zz-sentinel" });
-      expectSpecialized(root, sample, fixture.remainder);
+      expectSpecialized(
+        root,
+        sample,
+        fixture.remainder,
+        fixture.specializedLabels,
+      );
       expect(
         fieldRows(root, "zz_unknown").map((row) => row.textContent),
       ).toEqual(["zz_unknown: zz-sentinel"]);
@@ -6652,6 +6667,14 @@ describe("Claude task identity rendering", () => {
       root.querySelector(".tool-header")?.getAttribute("aria-expanded"),
     ).toBe("false");
     expect(root.querySelector(".tool-input-formatted")).toBeNull();
+  });
+
+  it("labels the TaskCreate active form field", () => {
+    const root = renderTask("TaskCreate", {
+      subject: "Inspect startup",
+      activeForm: "Inspecting startup",
+    });
+    expect(fieldLabels(root)).toContain("activeForm:");
   });
 
   it("shows TaskCreate details without repeating the task identity", () => {

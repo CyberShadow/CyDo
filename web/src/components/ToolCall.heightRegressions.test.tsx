@@ -359,7 +359,7 @@ it("counts the closed tool context summary without counting its hidden payload",
   );
   expect(disclosure?.hasAttribute("open")).toBe(false);
   expect(disclosure?.querySelector("summary")?.textContent).toBe(
-    `+ ${toolContextRecord.category}`,
+    toolContextRecord.category,
   );
   expect(disclosure?.textContent).not.toContain("hidden context marker");
   expect(height(withContext) - height(noContext)).toBe(23);

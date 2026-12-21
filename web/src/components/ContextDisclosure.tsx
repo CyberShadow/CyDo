@@ -43,7 +43,7 @@ export function ContextDisclosure({
             <span class="context-disclosure-size">{` (${records.length} · ${size})`}</span>
           </>
         ) : (
-          `${variant === "line" ? "Context: " : "+ "}${names}`
+          `${variant === "line" ? "Context: " : ""}${names}`
         )}
       </summary>
       {open && (

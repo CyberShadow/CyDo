@@ -8,6 +8,7 @@ export interface ToolInputFixture {
   sample: Record<string, unknown>;
   nested?: string[];
   remainder?: string[];
+  specializedLabels?: string[];
   emptyDefaults?: string[];
   derived?: Record<string, (value: unknown) => DerivedRendering | undefined>;
   ctx?: Parameters<typeof toolInputView>[4];
@@ -409,6 +410,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
   "claude/TaskCreate": {
     name: "TaskCreate",
     driver: "claude",
+    specializedLabels: ["activeForm"],
     sample: {
       subject: "Sample subject",
       description: "Sample description",
@@ -418,6 +420,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
   "claude/TaskUpdate": {
     name: "TaskUpdate",
     driver: "claude",
+    specializedLabels: ["activeForm"],
     sample: {
       taskId: "sample-task-id",
       status: "in_progress",
