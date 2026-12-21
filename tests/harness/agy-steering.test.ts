@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { messageListView } from "../../web/src/headless/render";
 import { serverEndpoints } from "../../web/src/serverEndpoints";
 import { blockedCommand } from "../lib/blocked-command";
 import { harnessTest } from "../lib/harness";
+import { queryLiveBackendDb } from "../lib/history";
 import { endTask } from "../lib/session-lifecycle";
 
 function waitForRunningCommand(client: HarnessClient, tid: number) {
@@ -96,6 +98,7 @@ function readAcpLog(log: string, tid: number, offset = 0) {
       const rpc: {
         method?: string;
         id?: number;
+        result?: { usage?: { outputTokens: number } };
         params?: {
           update?: {
             sessionUpdate: string;
@@ -109,14 +112,25 @@ function readAcpLog(log: string, tid: number, offset = 0) {
     });
 }
 
+const steerHistoryLog = "/tmp/cydo-agy-steer-history.log";
+
 // Exercises native agy steering and both driver-served history paths.
 harnessTest(
   "agy reload restores a steer during a blocked command",
   {
     only: ["agy"],
     because: "Antigravity hands a running turn to an overlapping ACP prompt",
+    backendLogPath: steerHistoryLog,
   },
   async ({ client, agentType, backend }) => {
+    const db = join(backend.workDir, "data/cydo/cydo.db");
+    const recordedOutput = () =>
+      queryLiveBackendDb<{ output: number }>(
+        db,
+        "SELECT coalesce(sum(output), 0) AS output FROM token_usage_buckets WHERE account = 'agy' AND origin = 0",
+      )[0]!.output;
+    let previousOutput = recordedOutput();
+    let logOffset = 0;
     const freshGate = blockedCommand(backend.wsDir, "agy-steer-history");
     const tid = await client.createTask(agentType, freshGate.prompt);
     const expectedPrompts: string[] = [];
@@ -137,6 +151,27 @@ harnessTest(
         await waitForPromptEcho(client, tid, offset, correlation, true);
         gate.release();
         await waitForReply(client, tid, reply);
+
+        const acp = readAcpLog(steerHistoryLog, tid, logOffset);
+        const promptIds = new Set(
+          acp
+            .filter(({ sent, rpc }) => sent && rpc.method === "session/prompt")
+            .map(({ rpc }) => rpc.id),
+        );
+        assert.equal(promptIds.size, 2);
+        const outputs = acp.flatMap(({ sent, rpc }) =>
+          !sent && promptIds.has(rpc.id) && rpc.result?.usage
+            ? [rpc.result.usage.outputTokens]
+            : [],
+        );
+        assert.equal(outputs.length, 2);
+        assert.ok(outputs.every((output) => output > 0));
+        const totalOutput = recordedOutput();
+        assert.equal(
+          totalOutput - previousOutput,
+          outputs.reduce((total, output) => total + output, 0),
+        );
+        previousOutput = totalOutput;
 
         await expect(
           (await messageListView(client, tid)).locator(".message.user-message", {
@@ -186,6 +221,7 @@ harnessTest(
             }),
           ).toHaveCount(1);
         }
+        logOffset = readFileSync(steerHistoryLog, "utf8").length;
       } finally {
         gate.release();
       }

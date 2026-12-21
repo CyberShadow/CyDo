@@ -46,6 +46,7 @@ import cydo.agent.session : ImageInputCapability, UnsupportedModelEffort, InputS
 import cydo.agent.session_output : SessionOutput;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
+import cydo.domain.usage.token_usage : TokenCounts, TokenUsageObservation, TokenUsageProducer, TokenUsageSink, tokenCountForDisplay;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed,
 	PlanUsageMeasure, PlanUsageMeasureKind, PlanUsageRow;
 import cydo.foundation.platform.path : existingPathAttributes;
@@ -1114,6 +1115,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 {
 	mixin OpenedModelReport;
 
+	private TokenUsageSink tokenUsageSink_;
 	mixin ResourceSessionCallbacks;
 	private struct QueuedPrompt
 	{
@@ -1206,8 +1208,9 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private void delegate()[string] pendingPermissions_;
 
 	private this(int tid, string resumeSessionId, ProcessLaunch launch, SessionConfig config, string systemKeyword,
-		AcpProcess delegate(AcpWorkerHandler) spawnWorker)
+		AcpProcess delegate(AcpWorkerHandler) spawnWorker, TokenUsageSink tokenUsageSink = null)
 	{
+		tokenUsageSink_ = tokenUsageSink;
 		tid_ = tid;
 		resumeSessionId_ = resumeSessionId;
 		launch_ = launch;
@@ -1774,6 +1777,13 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			break;
 		}
 
+		if (tokenUsageSink_ !is null && !decoded.isNull && !decoded.get.usage.isNull)
+		{
+			const usage = decoded.get.usage.get;
+			tokenUsageSink_(TokenUsageObservation.delta(translator_.model, TokenCounts(usage.inputTokens,
+				usage.cachedReadTokens, usage.cachedWriteTokens, usage.outputTokens, usage.thoughtTokens)));
+		}
+
 		auto outcome = lifecycle_.promptReplied(request.sent.id, kind);
 		if (outcome.verdict == AgyPromptVerdict.outOfOrder)
 			failure = new Exception(format("Antigravity completed session/prompt %s before %s",
@@ -1827,8 +1837,9 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		if (subagents_ !is null)
 			subagents_.clearPermissionDecisions();
 		TurnResultEvent result;
-		auto stopUsage = failure is null
-			? UsageInfo(decoded.get.usage.inputTokens, decoded.get.usage.outputTokens)
+		auto stopUsage = failure is null && !decoded.get.usage.isNull
+			? UsageInfo(tokenCountForDisplay(decoded.get.usage.get.inputTokens),
+				tokenCountForDisplay(decoded.get.usage.get.outputTokens))
 			: UsageInfo.init;
 		foreach (event; translator_.flushOpenItems(stopUsage, rawResponse))
 			output_.publish(event);
@@ -1848,12 +1859,12 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			result.is_error = false;
 			result.num_turns = 1;
 			result.result = translator_.takeTurnResultText();
-			result.usage = UsageInfo(pr.usage.inputTokens, pr.usage.outputTokens);
+			result.usage = stopUsage;
 			if (translator_.model.length > 0)
 			{
 				ModelUsageInfo mu;
-				mu.input_tokens = pr.usage.inputTokens;
-				mu.output_tokens = pr.usage.outputTokens;
+				mu.input_tokens = stopUsage.input_tokens;
+				mu.output_tokens = stopUsage.output_tokens;
 				result.model_usage[translator_.model] = mu;
 			}
 			result.stop_reason = pr.stopReason;
@@ -2772,8 +2783,15 @@ private final class AgyOneShotHandler : AgyPassiveSessionHandler
 // AgyAgent — Agent + DriverServedHistoryAgent for Google Antigravity (`agy`).
 // ---------------------------------------------------------------------------
 
-final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, UncorrelatedMcpAgent, NativeTitleAgent
+final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, UncorrelatedMcpAgent, NativeTitleAgent, TokenUsageProducer
 {
+	private TokenUsageSink tokenUsageSink_;
+
+	void onTokenUsage(TokenUsageSink sink)
+	{
+		tokenUsageSink_ = sink;
+	}
+
 	@property HistoryLocatorIndex historyLocatorIndex() { return null; }
 
 	private ModelSpec[string] modelAliases_;
@@ -2890,7 +2908,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 			return spawnAgyAcp(launch, handler, format("agy-%d", tid), "Antigravity ACP",
 				bypassPermissions: config.permissions.policy == "allow",
 				memoryScopeSlice: launch.sandbox.agentScope.isNull ? null : launch.sandbox.agentScope.get.host.slice);
-		});
+		}, tokenUsageSink_);
 	}
 
 	string extractResultText(string line)
@@ -8746,6 +8764,8 @@ unittest
 		auto dir = TestDir("agy-child-history");
 		auto f = new AgyLifecycleFixture(dir.path);
 		scope (exit) f.assertWritesComplete();
+		bool recordedUsage;
+		f.agent.onTokenUsage((_) { recordedUsage = true; });
 		restoreAgyDepthFixture(f.launch.nativeHistoryProfile.root);
 		if (stale)
 			rmdirRecurse(buildPath(f.launch.nativeHistoryProfile.root, "brain", depthGrandchild));
@@ -8767,7 +8787,7 @@ unittest
 		agyBoundaryUpdate(f.historyConn, target.id, agyBoundaryChunk("user", "next child prompt"));
 		agyBoundaryUpdate(f.historyConn, target.id, agyBoundaryChunk("agent", "next child reply", "step-3"));
 		f.reply("{}", f.historyConn);
-		assert(!history.missingResource);
+		assert(!history.missingResource && !recordedUsage);
 		assert(history.events.length > 1 && translatedEventHead(history.events[0].translated).type == "item/started");
 		assert(translatedEventAs!ItemStartedEvent(history.events[0].translated).text == (stale ? "WIRE_CHILD A" : "WIRE_GRAND"));
 		assert(history.events[1 .. $].canFind!(e => e.translated.canFind("old child reply")));
@@ -11451,4 +11471,71 @@ unittest
 		f.finish();
 		assert(!f.session.modelChangeReady && ready == 1);
 	}
+}
+
+@("Antigravity records native prompt usage with uncached input and inclusive output")
+unittest
+{
+	import cydo.foundation.json : SerializedObject;
+
+	auto dir = TestDir("agy-token-usage");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	TokenUsageObservation[] observations;
+	f.agent.onTokenUsage((observation) { observations ~= observation; });
+	f.start();
+	socketManager.loop();
+	enum model = "gemini-4-neon";
+	f.reply(`{"sessionId":"X","configOptions":[{"id":"model","currentValue":"` ~ model ~ `"}]}`);
+
+	foreach (i, captured; [import("usage-history/agy-nonzero-cache-reply.json"),
+		import("usage-history/agy-nonzero-thought-reply.json")])
+	{
+		auto reply = jsonParse!(SerializedObject!(immutable char))(captured);
+		sendAgy(f, "measure token usage").ignoreResult();
+		socketManager.loop();
+		assert(f.methods[$ - 1] == "session/prompt");
+		f.reply(reply["result"].toJson());
+		assert(observations.length == i + 1);
+	}
+
+	sendAgy(f, "reply without usage").ignoreResult();
+	socketManager.loop();
+	assert(f.methods[$ - 1] == "session/prompt");
+	f.reply(`{"stopReason":"end_turn"}`);
+	assert(observations == [
+		TokenUsageObservation.delta(model, TokenCounts(6, 4, 0, 2, 0)),
+		TokenUsageObservation.delta(model, TokenCounts(6, 4, 0, 5, 3)),
+	]);
+	f.session.end(EndMode.finishTurn);
+	f.finish();
+}
+
+@("Antigravity records no usage from one-shot and history-fork workers")
+unittest
+{
+	auto dir = TestDir("agy-token-usage-workers");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	bool recordedUsage;
+	f.agent.onTokenUsage((_) { recordedUsage = true; });
+
+	bool completed;
+	f.agent.completeOneShot("test", "", f.launch, f.launch.workDir).then(
+		(string) { completed = true; },
+		(Exception error) { assert(false, error.msg); }).ignoreResult();
+	socketManager.loop();
+	f.reply(`{"sessionId":"R"}`, f.oneShotConn);
+	f.reply(`{"stopReason":"end_turn","usage":{"inputTokens":6,"outputTokens":2}}`, f.oneShotConn);
+	socketManager.loop();
+	assert(completed && f.methods(f.oneShotConn) == ["session/new", "session/prompt"]);
+
+	string forked;
+	f.agent.coldForkHistory("source", HistoryBoundary("through:step-7", HistoryBoundaryKind.agent_turn),
+		f.launch).then((string id) { forked = id; },
+		(Exception error) { assert(false, error.msg); }).ignoreResult();
+	socketManager.loop();
+	f.reply(`{"sessionId":"forked"}`, f.forkConn);
+	assert(forked == "forked");
+	assert(!recordedUsage);
 }

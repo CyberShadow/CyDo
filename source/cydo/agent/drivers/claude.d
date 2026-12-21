@@ -34,6 +34,7 @@ import cydo.agent.contract : HistoryAccess, ShutdownToolResultRepair;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair, PersistedHistoryBoundary, PersistedHistoryBoundaryKind, FileRewind, RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
 import cydo.protocol;
 import cydo.domain.usage.claude_usage : ClaudePushWindows, parseClaudeUsageReport, toPlanUsageReport;
+import cydo.domain.usage.token_usage : TokenCounts, TokenUsageObservation, TokenUsageProducer, TokenUsageSink, tokenCountForDisplay;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
@@ -90,8 +91,15 @@ version (unittest)
 	}
 }
 
-class ClaudeCodeAgent : ShutdownToolResultRepair
+class ClaudeCodeAgent : ShutdownToolResultRepair, TokenUsageProducer
 {
+	package(cydo) TokenUsageSink tokenUsageSink_;
+
+	void onTokenUsage(TokenUsageSink sink)
+	{
+		tokenUsageSink_ = sink;
+	}
+
 	private HistoryLocatorIndex locator;
 	this() { locator = new HistoryLocatorIndex(&scanHistory); }
 	@property HistoryLocatorIndex historyLocatorIndex() { return locator; }
@@ -191,7 +199,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 			(string sessionId, string cwd) {
 				registerLiveHistoryPath(sessionId, cwd, profile);
 			}, launch.sandbox.agentScope.isNull
-				? null : launch.sandbox.agentScope.get.host.slice);
+				? null : launch.sandbox.agentScope.get.host.slice, tokenUsageSink_);
 		lastMcpConfigPath_ = mcpConfig;
 		return session;
 	}
@@ -2711,6 +2719,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 {
 	mixin OpenedModelReport;
 
+	private TokenUsageSink tokenUsageSink_;
 	private string togglePersistence_;
 	private void delegate() mcpStatusChanged_;
 	private string lastRequestedEffort_;
@@ -3026,8 +3035,10 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 
 	this(string executablePath, string resumeSessionId, ProcessLaunch launch,
 		string mcpConfigPath, SessionConfig config,
-		void delegate(string sessionId, string cwd) historyPathRegistrar, string memoryScopeSlice)
+		void delegate(string sessionId, string cwd) historyPathRegistrar, string memoryScopeSlice,
+		TokenUsageSink tokenUsageSink = null)
 	{
+		tokenUsageSink_ = tokenUsageSink;
 		executablePath_ = executablePath;
 		agentName_ = config.agentName;
 		historyPathRegistrar_ = historyPathRegistrar;
@@ -4774,7 +4785,8 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 
 			turnProcessing_ = false;
 			string credentialExpiry;
-			auto translated = normalizeTurnResult(rawLine, credentialExpiry);
+			ClaudeNativeModelUsage[string] modelUsageDelta;
+			auto translated = normalizeTurnResult(rawLine, credentialExpiry, modelUsageDelta);
 			StartupResultProbe result;
 			try
 				result = jsonParse!StartupResultProbe(rawLine);
@@ -4799,6 +4811,10 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 				beginEnding(EndingCause.startupFailed, startupFailure_);
 				return;
 			}
+			if (tokenUsageSink_ !is null)
+				foreach (model, usage; modelUsageDelta)
+					tokenUsageSink_(TokenUsageObservation.delta(model, TokenCounts(usage.inputTokens,
+						usage.cacheReadInputTokens, usage.cacheCreationInputTokens, usage.outputTokens, usage.thinkingTokens)));
 			if (planUsageHandler_ !is null && credentialExpiry.length != 0)
 				planUsageHandler_(PlanUsageReport(null, false, credentialExpiry));
 			emitEvent(TranslatedEvent(translated, rawLine));
@@ -12090,11 +12106,11 @@ unittest
 
 private struct ClaudeUsage
 {
-	@JSONOptional int input_tokens;
-	@JSONOptional int output_tokens;
+	@JSONOptional long input_tokens;
+	@JSONOptional long output_tokens;
 	// Known Claude usage fields — listed so they are not captured as extras.
-	@JSONOptional int cache_creation_input_tokens;
-	@JSONOptional int cache_read_input_tokens;
+	@JSONOptional long cache_creation_input_tokens;
+	@JSONOptional long cache_read_input_tokens;
 	@JSONOptional JSONFragment server_tool_use;
 	@JSONOptional string service_tier;
 	@JSONOptional JSONFragment cache_creation;
@@ -12114,6 +12130,29 @@ private struct ClaudeDeferredToolUse
 	JSONExtras _extras;
 }
 
+private struct ClaudeNativeModelUsage
+{
+	@JSONOptional long inputTokens;
+	@JSONOptional long outputTokens;
+	@JSONOptional long cacheReadInputTokens;
+	@JSONOptional long cacheCreationInputTokens;
+	@JSONOptional long thinkingTokens;
+	@JSONOptional JSONFragment webSearchRequests;
+	@JSONOptional JSONFragment costUSD;
+	@JSONOptional JSONFragment contextWindow;
+	@JSONOptional JSONFragment maxOutputTokens;
+	@JSONOptional JSONFragment cacheCreationEphemeral5mInputTokens;
+	@JSONOptional JSONFragment cacheCreationEphemeral1hInputTokens;
+	JSONExtras extras;
+}
+
+private struct ClaudeResultModelUsage
+{
+	@JSONOptional long input_tokens;
+	@JSONOptional long output_tokens;
+	JSONExtras extras;
+}
+
 package(cydo) struct ClaudeResult
 {
 	string subtype;
@@ -12124,8 +12163,8 @@ package(cydo) struct ClaudeResult
 	@JSONOptional Nullable!int duration_api_ms;
 	@JSONOptional double total_cost_usd;
 	@JSONOptional ClaudeUsage usage;
-	@JSONOptional ModelUsageInfo[string] modelUsage;
-	@JSONOptional ModelUsageInfo[string] model_usage;
+	@JSONOptional ClaudeResultModelUsage[string] modelUsage;
+	@JSONOptional ClaudeResultModelUsage[string] model_usage;
 	@JSONOptional JSONFragment[] permission_denials;
 	@JSONOptional string stop_reason;
 	@JSONOptional string[] errors;
@@ -12149,7 +12188,7 @@ package(cydo) struct ClaudeResult
 	@JSONOptional JSONFragment queued_turn_count;
 	@JSONOptional string fast_mode_state;
 	@JSONOptional string fast_mode_disabled_reason;
-	@JSONOptional JSONFragment model_usage_since_last_result;
+	@JSONOptional ClaudeNativeModelUsage[string] model_usage_since_last_result;
 	@JSONOptional JSONFragment safety_stops;
 	@JSONOptional JSONFragment api_error_status;
 	@JSONOptional JSONFragment ttft_ms;
@@ -12289,10 +12328,12 @@ package(cydo) struct ClaudeResult
 private string normalizeTurnResult(string rawLine)
 {
 	string credentialExpiry;
-	return normalizeTurnResult(rawLine, credentialExpiry);
+	ClaudeNativeModelUsage[string] modelUsageDelta;
+	return normalizeTurnResult(rawLine, credentialExpiry, modelUsageDelta);
 }
 
-private string normalizeTurnResult(string rawLine, out string credentialExpiry)
+private string normalizeTurnResult(string rawLine, out string credentialExpiry,
+	out ClaudeNativeModelUsage[string] modelUsageDelta)
 {
 	import std.math.traits : isFinite;
 
@@ -12319,11 +12360,11 @@ private string normalizeTurnResult(string rawLine, out string credentialExpiry)
 		&& raw.duration_api_ms == Nullable!int(0);
 	if (raw.total_cost_usd.isFinite && !placeholderCost)
 		ev.total_cost_usd = raw.total_cost_usd;
-	ev.usage              = UsageInfo(raw.usage.input_tokens, raw.usage.output_tokens);
-	if (raw.modelUsage.length > 0)
-		ev.model_usage = raw.modelUsage;
-	else if (raw.model_usage.length > 0)
-		ev.model_usage = raw.model_usage;
+	ev.usage              = UsageInfo(tokenCountForDisplay(raw.usage.input_tokens),
+		tokenCountForDisplay(raw.usage.output_tokens));
+	foreach (model, usage; raw.modelUsage.length > 0 ? raw.modelUsage : raw.model_usage)
+		ev.model_usage[model] = ModelUsageInfo(tokenCountForDisplay(usage.input_tokens),
+			tokenCountForDisplay(usage.output_tokens), usage.extras);
 	ev.permission_denials = raw.permission_denials;
 	ev.stop_reason        = raw.stop_reason;
 	ev.errors             = raw.errors;
@@ -12349,6 +12390,7 @@ private string normalizeTurnResult(string rawLine, out string credentialExpiry)
 	ev.extras = extrasToFragment(collectAllExtras(raw));
 	auto translated = toJson(ev);
 	credentialExpiry = ev.credential_expires_at;
+	modelUsageDelta = raw.model_usage_since_last_result;
 	return translated;
 }
 
@@ -17253,4 +17295,55 @@ unittest
 		answerUsageTestRequest(session, `"subtype":"success","response":{"model":"replacement"}`);
 		assert(applied && session.modelChangeReady && ready == 2);
 	}
+}
+
+@("Claude records the captured per-result model deltas only on live results")
+unittest
+{
+	import std.string : lineSplitter;
+
+	auto test = ClaudeUndoTestSession("token-usage");
+	scope (exit) test.close();
+	TokenUsageObservation[] observed;
+	test.session.tokenUsageSink_ = (observation) { observed ~= observation; };
+	enum model = "claude-opus-5-5";
+	// Pinned Claude results from the fields, multi-turn and resume captures.
+	enum expected = [
+		TokenCounts(10, 11, 13, 23, 7), TokenCounts(10, 0, 0, 5519, 0),
+		TokenCounts(10, 0, 0, 3, 0), TokenCounts(10, 0, 0, 13, 0), TokenCounts(10, 0, 0, 5, 0),
+		TokenCounts(10, 0, 0, 7, 0), TokenCounts(10, 0, 0, 14, 0),
+	];
+	size_t index;
+	foreach (line; lineSplitter(import("usage-history/claude-result-frames.jsonl")))
+	{
+		auto projected = translateClaudeEvent(line, "claude");
+		assert(translatedEventHead(projected.translated).type == "turn/result");
+		assert(observed.length == index);
+
+		test.line(line);
+		assert(observed.length == index + 1);
+		assert(observed[index] == TokenUsageObservation.delta(model, expected[index]));
+		index++;
+	}
+	assert(index == expected.length);
+}
+
+@("Claude records each model delta from a live error result")
+unittest
+{
+	auto test = ClaudeUndoTestSession("token-usage-error");
+	scope (exit) test.close();
+	TokenCounts[string] observed;
+	size_t count;
+	test.session.tokenUsageSink_ = (observation) {
+		assert(observation.kind == TokenUsageObservation.Kind.delta);
+		observed[observation.model] = observation.counts;
+		count++;
+	};
+	test.line(`{"type":"result","subtype":"error_during_execution","is_error":true,` ~
+		`"session_id":"token-usage-error","errors":["execution failed"],` ~
+		`"model_usage_since_last_result":{"primary":{"inputTokens":10,"outputTokens":12,"thinkingTokens":3},` ~
+		`"helper":{"inputTokens":2,"outputTokens":4,"cacheReadInputTokens":9,"cacheCreationInputTokens":1}}}`);
+	assert(count == 2);
+	assert(observed == ["primary": TokenCounts(10, 0, 0, 12, 3), "helper": TokenCounts(2, 9, 1, 4, 0)]);
 }

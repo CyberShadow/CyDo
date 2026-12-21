@@ -14,6 +14,7 @@ package final class TurnSequencer
 		private bool anonymous;
 		private string turnId;
 		private void delegate(string, string, Exception) settle;
+		private void delegate() onNativeAdmission;
 		package @property string admittedTurn() const { return turnId; }
 	}
 
@@ -59,13 +60,15 @@ package final class TurnSequencer
 		return turn !is null && turn.completions != 0;
 	}
 
-	Admission begin(string wireId, bool anonymous, void delegate(string, string, Exception) settle)
+	Admission begin(string wireId, bool anonymous, void delegate(string, string, Exception) settle,
+		void delegate() onNativeAdmission = null)
 	{
 		assert(pending is null && !exited && !settling);
 		pending = new Admission;
 		pending.wireId = wireId;
 		pending.anonymous = anonymous;
 		pending.settle = settle;
+		pending.onNativeAdmission = onNativeAdmission;
 		return pending;
 	}
 
@@ -88,6 +91,9 @@ package final class TurnSequencer
 		assert(pending is admission);
 		admission.turnId = turnId;
 		pending = null;
+		// Native accounting follows admission even while App publication is held.
+		if (admission.onNativeAdmission)
+			admission.onNativeAdmission();
 
 		auto receipt = new Frame(TurnFrameKind.receipt, turnId, () => admission.settle(turnId, source, null));
 		if (turnId == open)

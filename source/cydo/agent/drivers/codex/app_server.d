@@ -11,6 +11,7 @@ import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcRequest, JsonRp
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.session : EndingCause;
+import cydo.agent.drivers.codex.thread_items : childSpawn;
 import cydo.agent.drivers.codex.rpc;
 import cydo.agent.drivers.codex.turn_sequencer : TurnFrameKind, TurnSequencer;
 import cydo.domain.usage.codex_usage : codexPushReport;
@@ -76,6 +77,9 @@ package struct CodexServerOwner
 	Promise!ApprovalDecision delegate(CodexApprovalRequest) approve;
 	void delegate(string, string, TurnFrameKind, Nullable!string, void delegate(), string) routeFrame;
 	bool delegate() canReply;
+	void delegate(TokenUsageUpdatedParams) noteTokenUsage;
+	void delegate(string, string) setThreadModel;
+	void delegate(ModelReroutedParams) noteModelRerouted;
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +123,7 @@ package interface ICodexServer
 	Promise!void threadClosed(ThreadIdParams params);
 
 	@RPCName("thread/started")
-	Promise!void threadStarted(IgnoredParams params);
+	Promise!void threadStarted(ThreadStartedParams params);
 
 	@RPCName("thread/status/changed")
 	Promise!void threadStatusChanged(ThreadStatusChangedParams params);
@@ -373,6 +377,9 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void itemStarted(ItemStartedParams params)
 	{
+		if (owner.setThreadModel && params.item.model.length)
+			foreach (child; childSpawn(params))
+				owner.setThreadModel(child.threadId, params.item.model);
 		auto raw = source();
 		enforce(params.threadId.length && params.turnId.length, "Codex item/started requires thread and turn IDs");
 		enforce(params.item.id.length && params.item.type.length, "Codex item/started requires item ID and type");
@@ -449,6 +456,9 @@ package class CodexServerRouter : ICodexServer
 		if (params.item.type == "collabAgentToolCall" && params.item.tool == "spawnAgent")
 			foreach (threadId; params.item.receiverThreadIds)
 				enforce(threadId.length, "Codex child spawn has an empty receiver thread ID");
+		if (owner.setThreadModel && params.item.model.length)
+			foreach (child; childSpawn(params))
+				owner.setThreadModel(child.threadId, params.item.model);
 		auto raw = source();
 		routeToSession(params.threadId, params.turnId,
 			(session) => session.handleItemCompleted(params, raw), childNeedsTurn: true);
@@ -476,7 +486,12 @@ package class CodexServerRouter : ICodexServer
 		return resolve();
 	}
 
-	Promise!void threadStarted(IgnoredParams params) { return resolve(); }
+	Promise!void threadStarted(ThreadStartedParams params)
+	{
+		if (owner.setThreadModel && params.thread.model.length)
+			owner.setThreadModel(params.thread.id, params.thread.model);
+		return resolve();
+	}
 	Promise!void threadStatusChanged(ThreadStatusChangedParams params)
 	{
 		enforce(params.threadId.length, "Codex thread/status/changed has no threadId");
@@ -515,6 +530,8 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void threadTokenUsageUpdated(TokenUsageUpdatedParams params)
 	{
+		if (owner.noteTokenUsage)
+			owner.noteTokenUsage(params);
 		auto raw = source();
 		routeToSession(params.threadId, params.turnId,
 			(session) => session.handleTokenUsageUpdated(params, raw), childNeedsTurn: true);
@@ -524,6 +541,8 @@ package class CodexServerRouter : ICodexServer
 	Promise!void modelRerouted(ModelReroutedParams params)
 	{
 		enforce(params.turnId.length, "Codex model/rerouted has no turnId");
+		if (owner.noteModelRerouted)
+			owner.noteModelRerouted(params);
 		auto raw = source();
 		routeToSession(params.threadId, params.turnId, (session) {
 			if (session.handleModelRerouted)

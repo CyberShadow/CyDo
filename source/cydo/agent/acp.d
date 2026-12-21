@@ -320,19 +320,19 @@ struct AcpSessionPromptParams
 @JSONPartial
 struct AcpUsage
 {
-	@JSONOptional int inputTokens;
-	@JSONOptional int outputTokens;
-	@JSONOptional int cachedReadTokens;
-	@JSONOptional int cachedWriteTokens;
-	@JSONOptional int thoughtTokens;
-	@JSONOptional int totalTokens;
+	@JSONOptional long inputTokens;
+	@JSONOptional long outputTokens;
+	@JSONOptional long cachedReadTokens;
+	@JSONOptional long cachedWriteTokens;
+	@JSONOptional long thoughtTokens;
+	@JSONOptional long totalTokens;
 }
 
 @JSONPartial
 struct AcpPromptResult
 {
 	string stopReason;
-	@JSONOptional AcpUsage usage;
+	@JSONOptional Nullable!AcpUsage usage;
 }
 
 // ---- Session updates (server -> client notifications) ----
@@ -1680,7 +1680,7 @@ unittest
 	auto promptRes = jsonParse!AcpPromptResult(
 		`{"stopReason":"end_turn","usage":{"inputTokens":18579,"outputTokens":205,"cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":157,"totalTokens":18784}}`);
 	assert(promptRes.stopReason == "end_turn");
-	assert(promptRes.usage.inputTokens == 18579 && promptRes.usage.thoughtTokens == 157);
+	assert(promptRes.usage.get.inputTokens == 18579 && promptRes.usage.get.thoughtTokens == 157);
 }
 
 @("ACP dispatches an opening reply and buffered updates in receive order")

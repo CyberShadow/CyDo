@@ -9,9 +9,10 @@ version (unittest) import cydo.runtime.launch.types : testLaunch;
 
 import std.conv : to;
 import std.exception : enforce;
-import std.logger : tracef, warningf;
+import std.logger : errorf, tracef, warningf;
 import std.typecons : Nullable;
 
+import cydo.domain.usage.token_usage : TokenCounts, TokenUsageObservation, TokenUsageSink;
 import cydo.foundation.json : JSONFragment, OwnedJSONFragment, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcErrorCode, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
@@ -54,6 +55,14 @@ class AppServerProcess : NativeRunHost
 	private Observed!AgentProcess process;
 	private AgentRpcCodec codec;
 	private CodexServerRouter router;
+	private struct ThreadModel
+	{
+		string applied;
+		string reroutedTurn;
+		string reroutedModel;
+	}
+	private ThreadModel[string] threadModels_;
+	package TokenUsageSink tokenUsageSink;
 	private enum Retirement { transport, startupFailure, shutdown, terminate, kill }
 	private Retirement retirement_;
 	private bool exitQueued_;
@@ -562,7 +571,51 @@ class AppServerProcess : NativeRunHost
 	{
 		return new CodexServerRouter(CodexServerOwner(&routeForPublication, &allSessions,
 			&onLoginCompleted, &noteThreadStatus, &noteTurnStarted,
-			&noteTurnCompleted, &settleStoppedTrees, &noteThreadClosed, &approve, &routeFrame, () => !inputClosed));
+			&noteTurnCompleted, &settleStoppedTrees, &noteThreadClosed, &approve, &routeFrame, () => !inputClosed,
+			&noteTokenUsage, &setThreadModel, &noteModelRerouted));
+	}
+
+	package void setThreadModel(string threadId, string model)
+	{
+		threadModels_.require(threadId).applied = model;
+	}
+
+	private void noteModelRerouted(ModelReroutedParams params)
+	{
+		auto model = &threadModels_.require(params.threadId);
+		model.reroutedTurn = params.turnId;
+		model.reroutedModel = params.toModel;
+	}
+
+	private void noteTokenUsage(TokenUsageUpdatedParams params)
+	{
+		if (!tokenUsageSink || params.tokenUsage.total.isNull)
+			return;
+
+		static TokenCounts normalized(TokenUsageBreakdown usage)
+		{
+			return TokenCounts(usage.inputTokens - usage.cachedInputTokens - usage.cacheWriteInputTokens,
+				usage.cachedInputTokens, usage.cacheWriteInputTokens, usage.outputTokens, usage.reasoningOutputTokens);
+		}
+
+		const total = normalized(params.tokenUsage.total.get);
+		const last = normalized(params.tokenUsage.last);
+		if (total.input < 0 || last.input < 0)
+		{
+			errorf("Codex token usage for %s has negative uncached input", params.threadId);
+			return;
+		}
+
+		// Codex Undo (thread/revert) rewinds the totals without a usage push.
+		// The stale watermark can drop or undercount the first reply after Undo.
+		//
+		// Codex reports at most one model/rerouted notice per turn, and usage
+		// pushes carry no model. After the notice, usage for that turn is credited
+		// to the rerouted model even if a later response uses the original model.
+		const model = threadModels_.get(params.threadId, ThreadModel.init);
+		tokenUsageSink(TokenUsageObservation.cumulative("codex:" ~ params.threadId,
+			model.reroutedTurn.length && model.reroutedTurn == params.turnId ? model.reroutedModel : model.applied,
+			total, last));
 	}
 
 	private Promise!ApprovalDecision approve(CodexApprovalRequest request)
@@ -1228,10 +1281,13 @@ version (unittest) package(cydo) void observeCodexRequestSourceForTest(
 }
 
 version (unittest) package(cydo) AppServerProcess makeTestAppServerProcess(
-	IConnection connection, bool startHandshake = false, AppServerProcess server = null)
+	IConnection connection, bool startHandshake = false, AppServerProcess server = null,
+	TokenUsageSink tokenUsageSink = null)
 {
 	if (server is null)
 		server = new AppServerProcess;
+	if (tokenUsageSink !is null)
+		server.tokenUsageSink = tokenUsageSink;
 	server.codec = new AgentRpcCodec(connection, &server.onTransportDisconnect);
 	server.installDispatcher();
 	if (startHandshake)
@@ -1965,4 +2021,97 @@ unittest
 	server.confirmedExit(0);
 	drainNextTicksAndDueTimers();
 	assert(childExits == [0]);
+}
+
+@("Codex observes usage on an unrouted child and tracks its spawn and rerouted model")
+unittest
+{
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	TokenUsageObservation[] observed;
+	server.tokenUsageSink = (observation) { observed ~= observation; };
+
+	enum usage = `{"method":"thread/tokenUsage/updated","params":{"threadId":"child","turnId":"turn","tokenUsage":{` ~
+		`"total":{"totalTokens":81,"inputTokens":60,"cachedInputTokens":30,"cacheWriteInputTokens":10,"outputTokens":21,"reasoningOutputTokens":7},` ~
+		`"last":{"totalTokens":27,"inputTokens":20,"cachedInputTokens":10,"cacheWriteInputTokens":3,"outputTokens":7,"reasoningOutputTokens":2}}}}`;
+	connection.receiveNotification(usage);
+	drainNextTicks();
+	enum total = TokenCounts(20, 30, 10, 21, 7);
+	enum last = TokenCounts(7, 10, 3, 7, 2);
+	assert(observed == [TokenUsageObservation.cumulative("codex:child", "", total, last)]);
+
+	connection.receiveNotification(`{"method":"item/completed","params":{"threadId":"parent","turnId":"turn","item":{` ~
+		`"type":"collabAgentToolCall","id":"spawn","status":"completed","tool":"spawnAgent","model":"small",` ~
+		`"senderThreadId":"parent","receiverThreadIds":["child"]}}}`);
+	connection.receiveNotification(usage);
+	drainNextTicks();
+	assert(observed.length == 2);
+	assert(observed[$ - 1] == TokenUsageObservation.cumulative("codex:child", "small", total, last));
+
+	connection.receiveNotification(`{"method":"model/rerouted","params":{"threadId":"child","turnId":"turn",` ~
+		`"fromModel":"small","toModel":"large","reason":"highRiskCyberActivity"}}`);
+	connection.receiveNotification(usage);
+	drainNextTicks();
+	assert(observed.length == 3);
+	assert(observed[$ - 1] == TokenUsageObservation.cumulative("codex:child", "large", total, last));
+
+	import std.array : replace;
+	connection.receiveNotification(usage.replace(`"turnId":"turn"`, `"turnId":"next"`));
+	drainNextTicks();
+	assert(observed.length == 4);
+	assert(observed[$ - 1] == TokenUsageObservation.cumulative("codex:child", "small", total, last));
+}
+
+@("Codex credits unrouted root and V2 child usage to models in native notifications")
+unittest
+{
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.foundation.testing : drainNextTicks;
+	import std.range : enumerate;
+	import std.string : lineSplitter;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	TokenUsageObservation[] observed;
+	server.tokenUsageSink = (observation) { observed ~= observation; };
+	enum capture = import("codex-child/v2.jsonl");
+	foreach (index, line; capture.lineSplitter.enumerate)
+		if (index == 0 || index == 5 || index == 10 || index == 22)
+			connection.receiveNotification(line.idup);
+	drainNextTicks();
+	assert(observed.length == 2);
+	assert(observed[0].stream == "codex:01a22d90-2e6d-7ea2-9ee1-b3c5847cf777");
+	assert(observed[0].model == "gpt-5.6-sol" && observed[0].last.output == 20);
+	assert(observed[1].stream == "codex:01a22d90-2ed2-7dc2-bc9b-79149dde99b8");
+	assert(observed[1].model == "gpt-5.6-sol" && observed[1].last.output == 17);
+}
+
+@("Codex discards token usage with negative uncached input")
+unittest
+{
+	import std.array : replace;
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	size_t observed;
+	server.tokenUsageSink = (_) { observed++; };
+	enum total = `{"totalTokens":27,"inputTokens":20,"cachedInputTokens":10,"cacheWriteInputTokens":3,"outputTokens":7}`;
+	enum last = `{"totalTokens":13,"inputTokens":9,"cachedInputTokens":5,"cacheWriteInputTokens":2,"outputTokens":4}`;
+	void push(string totalCounts, string lastCounts)
+	{
+		connection.receiveNotification(`{"method":"thread/tokenUsage/updated","params":{"threadId":"thread",` ~
+			`"turnId":"turn","tokenUsage":{"total":` ~ totalCounts ~ `,"last":` ~ lastCounts ~ "}}}");
+		drainNextTicks();
+	}
+
+	push(total.replace(`"inputTokens":20`, `"inputTokens":12`), last);
+	push(total, last.replace(`"inputTokens":9`, `"inputTokens":6`));
+	assert(observed == 0);
+	push(total, last);
+	assert(observed == 1);
 }

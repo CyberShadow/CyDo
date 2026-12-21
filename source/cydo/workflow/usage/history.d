@@ -6,6 +6,7 @@ import std.typecons : Nullable, nullable;
 
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.usage.plan_usage : PlanUsageReport;
+import cydo.domain.usage.token_usage : TokenCounts, TokenUsageObservation, accountCumulative;
 import cydo.foundation.json : toJson;
 
 final class UsageHistory
@@ -20,6 +21,29 @@ final class UsageHistory
 	{
 		persistence_ = persistence;
 		nowUnix_ = nowUnix;
+	}
+
+	void recordTokenUsage(string account, TokenUsageObservation observation)
+	{
+		const now = nowUnix_();
+		const bucket = now - (now % 300 + 300) % 300;
+		persistence_.transaction({
+			auto counts = observation.counts;
+			if (observation.kind == TokenUsageObservation.Kind.cumulative)
+			{
+				auto stored = persistence_.tokenUsageWatermark(observation.stream);
+				Nullable!TokenCounts watermark;
+				if (!stored.isNull)
+				{
+					const values = stored.get;
+					watermark = TokenCounts(values[0], values[1], values[2], values[3], values[4]);
+				}
+				counts = accountCumulative(watermark, observation.total, observation.last);
+				persistence_.setTokenUsageWatermark(observation.stream, observation.total.tupleof);
+			}
+			if (counts != TokenCounts.init)
+				persistence_.addLiveTokenUsage(account, observation.model, bucket, counts.tupleof);
+		});
 	}
 
 	void recordPlanReport(string account, PlanUsageReport report)

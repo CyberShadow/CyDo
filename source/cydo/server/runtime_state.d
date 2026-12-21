@@ -24,6 +24,7 @@ import cydo.runtime.launch.types : AgentScopeHost, ResolvedSandbox, RuntimeDirBa
 import cydo.server.config_resolution : loadRuntimeConfig, prepareRuntimePools;
 import cydo.web.snapshots : buildServerStatus;
 import cydo.workflow.history.native_history : HistoryIndexScans, PreparedNativeHistoryEnv, historyIndexTargets, prepareHistoryIndexesNow;
+import cydo.domain.usage.token_usage : TokenUsageProducer, TokenUsageObservation;
 import cydo.workflow.usage.history : UsageHistory;
 import cydo.workflow.usage.service : PlanUsageService;
 
@@ -75,6 +76,7 @@ final class RuntimeState
 	private RuntimeStateHost host;
 	private Agent[string] agentsByName;
 	private HeicConverter heicConverter_;
+	private UsageHistory usageHistory_;
 	private string[string] removedAccountLabels_;
 	private ulong requestedGeneration_;
 	private StateQueue!ulong reloads_;
@@ -123,7 +125,7 @@ final class RuntimeState
 		import ae.sys.timing : Timer, TimerTask, mainTimer;
 
 		long delegate() nowUnix = () => Clock.currTime.toUnixTime;
-		auto history = new UsageHistory(persistence, nowUnix);
+		usageHistory_ = new UsageHistory(persistence, nowUnix);
 		return new PlanUsageService(broadcast,
 			(MonoTime when, void delegate() callback) {
 				auto timer = new TimerTask((Timer, TimerTask) { callback(); });
@@ -131,7 +133,7 @@ final class RuntimeState
 				mainTimer.add(timer, when);
 				return &timer.cancel;
 			}, () => MonoTime.currTime, nowUnix,
-			(name, report, observedAt) => history.recordPlanReport(
+			(name, report, observedAt) => usageHistory_.recordPlanReport(
 				providerAccountLabel(name), report, observedAt));
 	}
 
@@ -478,7 +480,13 @@ final class RuntimeState
 	{
 		auto ac = agentName in config.agents;
 		assert(ac !is null);
-		return decorateConfiguredAgent(createConfiguredAgent(config, agentName), *ac);
+		auto agent = decorateConfiguredAgent(createConfiguredAgent(config, agentName), *ac);
+		if (auto producer = cast(TokenUsageProducer) agent)
+			producer.onTokenUsage((TokenUsageObservation obs) {
+				if (usageHistory_ !is null)
+					usageHistory_.recordTokenUsage(providerAccountLabel(agentName), obs);
+			});
+		return agent;
 	}
 
 	/// Create an Agent by user-chosen agent name (config.agents key).
@@ -1004,6 +1012,62 @@ unittest
 	assert(result.rejection.canFind("agents['interactive'].provider_account_label must be non-empty"),
 		result.rejection);
 	assert(state.providerAccountLabel("interactive") == "renamed");
+}
+
+@("saved token usage sink follows account relabeling and removal")
+unittest
+{
+	import std.file : write;
+	import ae.sys.database : selectValue;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.domain.storage.persistence : Durability;
+	import cydo.domain.usage.token_usage : TokenCounts;
+	import cydo.foundation.testing : TestDir;
+
+	enum configHead = "workspaces: {}\ndefault_agent: fallback\nagents:\n"
+		~ "  fallback: {driver: claude, usage_polling_period: never}\n";
+	enum worker = "  worker: {driver: claude, usage_polling_period: never, provider_account_label: ";
+	auto scratch = TestDir("token-account-reload");
+	auto path = configPath(scratch.path);
+	write(path, configHead ~ worker ~ "original}\n");
+	auto state = new RuntimeState(scratch.path, RuntimeStateHost(
+		watchCustomCss: (string cssPath) {},
+		checkTaskTypeAgents: (const(string)[] delegate(string) members, bool delegate(string) keepsAgentKind) {}));
+	state.loadConfig();
+	auto pools = state.preparePools(state.config);
+	state.poolAllocator.commit(pools);
+	auto persistence = Persistence(":memory:", Durability.fast);
+	state.createPlanUsageService(&persistence, (string payload) {});
+	state.createAgents();
+
+	auto agent = cast(ClaudeCodeAgent) state.registeredAgent("worker");
+	assert(agent !is null, "Expected a registered Claude worker");
+	auto sink = agent.tokenUsageSink_;
+	assert(sink !is null, "Expected the worker to have a token usage sink");
+
+	long outputFor(string account)
+	{
+		return persistence.db.stmt!
+			"SELECT COALESCE(SUM(output), 0) FROM token_usage_buckets WHERE account = ?"
+			.iterate(account).selectValue!long;
+	}
+
+	sink(TokenUsageObservation.delta("claude-sonnet-4-6", TokenCounts(output: 5)));
+	assert(outputFor("original") == 5, "The initial observation should use the original account label");
+
+	write(path, configHead ~ worker ~ "renamed}\n");
+	auto result = state.testReload();
+	assert(result.rejection is null, result.rejection);
+	sink(TokenUsageObservation.delta("claude-sonnet-4-6", TokenCounts(output: 7)));
+	assert(outputFor("original") == 5, "Relabeling should preserve the original account total");
+	assert(outputFor("renamed") == 7, "The saved sink should use the new account label after relabeling");
+
+	write(path, configHead);
+	result = state.testReload();
+	assert(result.rejection is null, result.rejection);
+	assert(state.registeredAgent("worker") is null, "The removed worker should be unregistered");
+	sink(TokenUsageObservation.delta("claude-sonnet-4-6", TokenCounts(output: 11)));
+	assert(outputFor("renamed") == 18, "The saved sink should keep using the last account label after removal");
 }
 
 unittest // Reload reports changes to effective auth lifetime.

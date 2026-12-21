@@ -38,6 +38,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import ae.net.asockets : onNextTick, socketManager;
 import cydo.domain.usage.codex_usage : CodexAccountRead, CodexAccountRateLimits,
 	toPlanUsageReport, usesPlanUsage;
+import cydo.domain.usage.token_usage : TokenUsageProducer, TokenUsageSink, tokenCountForDisplay;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;
 import cydo.agent.session_output : SessionOutput;
 
@@ -210,8 +211,15 @@ private:
 
 package(cydo) enum RouteOwnerKind { task, forkOperation, child }
 
-class CodexAgent : DriverServedHistoryAgent
+class CodexAgent : DriverServedHistoryAgent, TokenUsageProducer
 {
+	private TokenUsageSink tokenUsageSink_;
+
+	void onTokenUsage(TokenUsageSink sink)
+	{
+		tokenUsageSink_ = sink;
+	}
+
 	@property HistoryLocatorIndex historyLocatorIndex() { return null; }
 
 	private AppServerProcess[string] serverPool; // keyed by workspace+sandbox signature
@@ -642,6 +650,9 @@ class CodexAgent : DriverServedHistoryAgent
 							"thread/fork returned empty thread id"));
 						return;
 					}
+					auto appliedModel = result.model.length ? result.model : result.thread.model;
+					if (appliedModel.length)
+						server.setThreadModel(result.thread.id, appliedModel);
 					void failRelease(string detail)
 					{
 						outcome.fulfill(ThreadForkOutcome(false, "",
@@ -737,6 +748,7 @@ class CodexAgent : DriverServedHistoryAgent
 
 		auto codexHome = launch.nativeHistoryProfile.root;
 		auto server = new AppServerProcess(invocation, poolKey, launch);
+		server.tokenUsageSink = tokenUsageSink_;
 		serverPool[poolKey] = server;
 		AppServerStartupRequest startupRequest;
 		server.onShutdown_ = {
@@ -2711,6 +2723,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 			return;
 		}
 
+		server.setThreadModel(loadedThreadId, result.model);
 		server.registerSession(loadedThreadId, asRouteTarget(), root: true,
 			resumesTask: ownerKind_ == RouteOwnerKind.task);
 		reportOpenedModel(launchedWithoutModel ? null : currentModel, currentEffort);
@@ -3234,6 +3247,9 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 						});
 					});
 				});
+			}, {
+				if (selectedModel.length)
+					server.setThreadModel(threadId, selectedModel);
 			});
 		try
 		{
@@ -4146,9 +4162,9 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		{
 			SessionContextUsageEvent event;
 			if (params.tokenUsage.last.totalTokens > 0)
-				event.used_tokens = params.tokenUsage.last.totalTokens;
+				event.used_tokens = tokenCountForDisplay(params.tokenUsage.last.totalTokens);
 			if (params.tokenUsage.modelContextWindow.get(0) > 0)
-				event.context_window = params.tokenUsage.modelContextWindow;
+				event.context_window = tokenCountForDisplay(params.tokenUsage.modelContextWindow.get);
 			output_.publish(TranslatedEvent(toJson(event), rawNotification));
 		}
 		if (!openRowTurn_.length || openRowTurn_ != params.turnId)
@@ -4157,8 +4173,8 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		auto usage = UsageInfo(0, 0);
 		if (params.tokenUsage != TokenUsagePayload.init
 			&& params.tokenUsage.last != TokenUsageBreakdown.init)
-			usage = UsageInfo(params.tokenUsage.last.inputTokens,
-				params.tokenUsage.last.outputTokens);
+			usage = UsageInfo(tokenCountForDisplay(params.tokenUsage.last.inputTokens),
+				tokenCountForDisplay(params.tokenUsage.last.outputTokens));
 		publishRowStop(rawNotification, usage);
 	}
 }
@@ -11172,6 +11188,100 @@ unittest
 		}
 	}
 
+}
+
+@("Codex credits manual compaction to the applied model until a turn accepts the override")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.domain.usage.token_usage : TokenUsageObservation;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	auto agent = new CodexAgent;
+	agent.setSystemKeyword("SYSTEM");
+	auto session = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+	session.onLiveTurn = (string) {};
+	enum thread = "thread";
+	SessionThreadStartResult started;
+	started.thread.id = thread;
+	started.model = "model-a";
+	session.onThreadStarted(Sourced!SessionThreadStartResult(started, ""), null, "/work");
+	TokenUsageObservation[] observed;
+	server.tokenUsageSink = (observation) { observed ~= observation; };
+
+	int total;
+	void usage(string turn, int output)
+	{
+		total += output;
+		connection.receiveNotification(`{"method":"thread/tokenUsage/updated","params":{"threadId":"thread"`
+			~ `,"turnId":` ~ toJson(turn) ~ `,"tokenUsage":{"total":{"outputTokens":` ~ total.to!string
+			~ `},"last":{"outputTokens":` ~ output.to!string ~ `}}}}`);
+	}
+
+	void begin(string turn)
+	{
+		connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"thread","turn":{"id":`
+			~ toJson(turn) ~ `,"rootTurnId":` ~ toJson(turn) ~ `}}}`);
+	}
+
+	void complete(string turn)
+	{
+		connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"thread",`
+			~ `"turn":{"id":` ~ toJson(turn) ~ `,"status":"completed"}}}`);
+		drainNextTicks();
+		assert(session.threadIdle);
+	}
+
+	void ordinaryTurn(string turn, string correlation, string model, int outputBeforeReply = 0)
+	{
+		session.sendMessage([ContentBlock("text", turn)], correlation).ignoreResult();
+		auto request = connection.takeRequest!TurnStartParams("turn/start", turn);
+		assert(jsonParse!TurnStartParams(toJson(request.params)).model == model);
+		if (outputBeforeReply)
+		{
+			begin(turn);
+			usage(turn, outputBeforeReply);
+		}
+		connection.respond(request, jsonParse!JsonRpcResponse(
+			`{"result":{"turn":{"id":` ~ toJson(turn) ~ `}}}`));
+		if (!outputBeforeReply)
+			begin(turn);
+		drainNextTicks();
+		connection.receiveNotification(`{"method":"item/started","params":{"threadId":"thread","turnId":`
+			~ toJson(turn) ~ `,"item":{"id":` ~ toJson(correlation) ~ `,"type":"userMessage","clientId":`
+			~ toJson(correlation) ~ `,"content":[{"type":"text","text":` ~ toJson(turn) ~ `}]}}}`);
+	}
+
+	void compact(string turn)
+	{
+		session.compactThread().ignoreResult();
+		auto request = connection.takeRequest("thread/compact/start");
+		assert(toJson(request.params) == `{"threadId":"thread"}`);
+		connection.respond(request, jsonParse!JsonRpcResponse(`{"result":{}}`));
+		begin(turn);
+		usage(turn, 49);
+		complete(turn);
+	}
+
+	ordinaryTurn("first", "first-message", "model-a");
+	connection.receiveNotification(`{"method":"model/rerouted","params":{"threadId":"thread",`
+		~ `"turnId":"first","fromModel":"model-a","toModel":"rerouted","reason":"highRiskCyberActivity"}}`);
+	usage("first", 26);
+	complete("first");
+
+	session.setModel(ModelChange(model: Nullable!string("model-b"))).ignoreResult();
+	drainNextTicks();
+	compact("first-compact");
+	assert(observed.length == 2 && observed[0].model == "rerouted");
+	assert(observed[1].model == "model-a" && observed[1].last.output == 49);
+
+	ordinaryTurn("next", "next-message", "model-b", 17);
+	complete("next");
+	compact("next-compact");
+	assert(observed.length == 4 && observed[2].model == "model-b");
+	assert(observed[3].model == "model-b" && observed[3].last.output == 49);
 }
 
 @("Codex compaction settles before held output and exit across close windows")

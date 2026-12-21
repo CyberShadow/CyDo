@@ -41,7 +41,6 @@ private final class CodexOneShotOperation
 		route.handleItemStarted = (ItemStartedParams params, string raw) {};
 		route.handleDelta = (DeltaParams params, string method, string raw) {};
 		route.handleTerminalInteraction = (TerminalInteractionParams params, string raw) {};
-		route.handleTurnStarted = (TurnRef turn, string raw) {};
 		route.handleTokenUsageUpdated = (TokenUsageUpdatedParams params, string raw) {};
 		route.emitTranslatedEvent = (TranslatedEvent event) {};
 		// One-shots take their result from the completed turn.
@@ -66,8 +65,18 @@ private final class CodexOneShotOperation
 			params.config = JSONFragment(`{"thread_unload_delay_secs":0}`);
 			params.ephemeral = true;
 			send("thread/start", toJson(params), (JsonRpcResponse response) {
-				auto id = response.getResult!ThreadStartResult().thread.id;
+				auto started = response.getResult!ThreadStartResult();
+				auto id = started.thread.id;
 				enforce(id.length, "empty thread ID");
+				auto appliedModel = started.model.length ? started.model : started.thread.model;
+				if (appliedModel.length)
+					server.setThreadModel(id, appliedModel);
+				void applyTurnModel()
+				{
+					if (model.length)
+						server.setThreadModel(id, model);
+				}
+				route.handleTurnStarted = (TurnRef turn, string raw) { applyTurnModel(); };
 				server.registerSession(id, route, root: true);
 				threadId = id;
 
@@ -79,7 +88,7 @@ private final class CodexOneShotOperation
 				turn.effort = effort;
 				turn.input = [TurnStartInput("text", prompt)];
 				turn.sandboxPolicy = SandboxPolicy("externalSandbox", "enabled");
-				send("turn/start", toJson(turn), (JsonRpcResponse response) {});
+				send("turn/start", toJson(turn), (JsonRpcResponse response) { applyTurnModel(); });
 			});
 		}, (Exception error) {
 			finish(oneShotFailure("codex app-server is unavailable", error.msg));
@@ -279,6 +288,30 @@ unittest
 	assert(test.connection.sentMessages.length == 0);
 	test.server.unregisterSessionByTid(1, task.onServerExit);
 	test.expectRetirement();
+}
+
+@("Codex credits ephemeral usage to the thread/start reply model when no model was requested")
+unittest
+{
+	import cydo.domain.usage.token_usage : TokenUsageObservation;
+
+	auto test = new TestOneShot;
+	TokenUsageObservation[] observed;
+	test.server.tokenUsageSink = (observation) { observed ~= observation; };
+	runCodexOneShot(test.server, "prompt", null, null, "/work").ignoreResult();
+	drainNextTicks();
+	test.connection.respond(test.connection.takeRequest("thread/start"),
+		oneShotResult(`{"thread":{"id":"thread"},"model":"server-default"}`));
+	drainNextTicks();
+	auto turn = test.connection.takeRequest("turn/start");
+	test.connection.respond(turn, oneShotResult(`{"turn":{"id":"turn"}}`));
+	test.connection.receiveNotification(`{"method":"thread/tokenUsage/updated","params":{"threadId":"thread",`
+		~ `"turnId":"turn","tokenUsage":{"total":{"outputTokens":2},"last":{"outputTokens":2}}}}`);
+	drainNextTicks();
+	assert(observed.length == 1);
+	assert(observed[0].stream == "codex:thread" && observed[0].model == "server-default");
+	test.complete();
+	test.expectRetirement("thread");
 }
 
 @("Codex one-shot ignores retry notifications and reports the final auth diagnostic")

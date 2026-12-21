@@ -357,6 +357,12 @@ struct Persistence
 			"CREATE INDEX plan_usage_runs_by_row ON plan_usage_runs (account, row_id, origin, last_observed_at);" ~
 			"CREATE TABLE plan_usage_rows (account TEXT NOT NULL, row_id TEXT NOT NULL, label TEXT NOT NULL, " ~
 				"models TEXT, measure_kind TEXT NOT NULL, period_s INTEGER, PRIMARY KEY (account, row_id)) WITHOUT ROWID;",
+			// Migration 51: live and imported token totals and live stream watermarks.
+			"CREATE TABLE token_usage_buckets (account TEXT NOT NULL, model TEXT NOT NULL, bucket INTEGER NOT NULL, " ~
+				"origin INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, " ~
+				"output INTEGER NOT NULL, reasoning INTEGER NOT NULL, PRIMARY KEY (account, bucket, model, origin)) WITHOUT ROWID;" ~
+			"CREATE TABLE token_usage_watermarks (stream TEXT PRIMARY KEY, input INTEGER NOT NULL, " ~
+				"cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, reasoning INTEGER NOT NULL) WITHOUT ROWID;",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -800,6 +806,33 @@ struct Persistence
 		db.db.exec("COMMIT");
 	}
 
+	Nullable!(long[5]) tokenUsageWatermark(string stream)
+	{
+		foreach (long input, long cacheRead, long cacheWrite, long output, long reasoning;
+			db.stmt!("SELECT input, cache_read, cache_write, output, reasoning " ~
+				"FROM token_usage_watermarks WHERE stream = coalesce(?, '')").iterate(stream))
+			return Nullable!(long[5])([input, cacheRead, cacheWrite, output, reasoning]);
+		return Nullable!(long[5]).init;
+	}
+
+	void setTokenUsageWatermark(string stream, long input, long cacheRead, long cacheWrite, long output, long reasoning)
+	{
+		db.stmt!("INSERT INTO token_usage_watermarks (stream, input, cache_read, cache_write, output, reasoning) " ~
+			"VALUES (coalesce(?, ''), ?, ?, ?, ?, ?) ON CONFLICT (stream) DO UPDATE SET input = excluded.input, " ~
+			"cache_read = excluded.cache_read, cache_write = excluded.cache_write, " ~
+			"output = excluded.output, reasoning = excluded.reasoning").exec(stream, input, cacheRead, cacheWrite, output, reasoning);
+	}
+
+	void addLiveTokenUsage(string account, string model, long bucket, long input, long cacheRead, long cacheWrite,
+		long output, long reasoning)
+	{
+		db.stmt!("INSERT INTO token_usage_buckets (account, model, bucket, origin, input, cache_read, cache_write, output, reasoning) " ~
+			"VALUES (coalesce(?, ''), coalesce(?, ''), ?, 0, ?, ?, ?, ?, ?) ON CONFLICT (account, bucket, model, origin) DO UPDATE SET " ~
+			"input = input + excluded.input, cache_read = cache_read + excluded.cache_read, cache_write = cache_write + excluded.cache_write, " ~
+			"output = output + excluded.output, reasoning = reasoning + excluded.reasoning")
+			.exec(account, model, bucket, input, cacheRead, cacheWrite, output, reasoning);
+	}
+
 	Nullable!PlanUsageRun latestLivePlanUsageRun(string account, string rowId)
 	{
 		foreach (long id, string rowIdResult, int origin, long first, long last,
@@ -1101,7 +1134,8 @@ struct Persistence
 version (unittest)
 private void dropPlanUsageSchema(ref Persistence persistence)
 {
-	persistence.db.db.exec("DROP INDEX plan_usage_runs_by_row; DROP TABLE plan_usage_runs; DROP TABLE plan_usage_rows;");
+	persistence.db.db.exec("DROP TABLE token_usage_buckets; DROP TABLE token_usage_watermarks;" ~
+		"DROP INDEX plan_usage_runs_by_row; DROP TABLE plan_usage_runs; DROP TABLE plan_usage_rows;");
 }
 
 version (unittest)
@@ -1322,7 +1356,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 51);
+	assert(userVersion == 52);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -1436,7 +1470,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 51);
+	assert(userVersion == 52);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1477,7 +1511,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 51);
+	assert(userVersion == 52);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
@@ -1508,7 +1542,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 51);
+	assert(userVersion == 52);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 4, "/workspace", "Other title", true)]);
 }
@@ -1540,7 +1574,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 51);
+	assert(userVersion == 52);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
@@ -1654,7 +1688,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 51);
+	assert(userVersion == 52);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -2070,7 +2104,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 51);
+		assert(userVersion == 52);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -2184,7 +2218,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [51]);
+	assert(versions == [52]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -2343,7 +2377,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
 	auto tasks = migrated.loadTasks();
 	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
 	assert(migrated.loadDraftImageMetadata().length == 0);
@@ -2385,7 +2419,7 @@ unittest
 	}
 	{
 		auto migrated = Persistence(path, Durability.fast);
-		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
+		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
 		auto taskType = migrated.db.stmt!"SELECT task_type FROM tasks WHERE tid = ?";
 		assert(taskType.iterate(importableTid).selectValue!string == "blank");
 		assert(taskType.iterate(conversationTid).selectValue!string == "conversation");
@@ -2512,7 +2546,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 51);
+	assert(userVersion == 52);
 
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
@@ -2593,7 +2627,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 51);
+	assert(userVersion == 52);
 
 	auto rows = persistence.loadTasks();
 	auto ownerRow = rows.find!(r => r.tid == owner)[0];
@@ -2674,7 +2708,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
 	auto row = migrated.loadTasks()[0];
 	assert(row.tid == tid && row.draft == "Draft before upgrade" && row.draftRev == 0);
 	assert(migrated.loadDraftImageMetadata() == [tid: [image]]);
@@ -2718,7 +2752,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
 	assert(migrated.loadTasks()[0].status == "sleeping");
 	auto rows = migrated.loadConditionWaits();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].command == "test -e marker" && !rows[0].blocking);
@@ -2745,7 +2779,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
 	auto row = migrated.loadTasks()[0];
 	assert(row.status == "failed" && row.resultText == "legacy report" && row.failureText == "");
 	migrated.setLifecycleStatus(tid, "failed", "partial output", "agent error");
@@ -2777,7 +2811,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 51);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
 	assert(migrated.db.stmt!"SELECT count(*) FROM plan_usage_runs".iterate().selectValue!int == 0);
 	assert(migrated.db.stmt!"SELECT count(*) FROM plan_usage_rows".iterate().selectValue!int == 0);
 	assert(migrated.db.stmt!"SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'plan_usage_runs_by_row'"
@@ -2801,4 +2835,32 @@ unittest
 
 	auto paths = persistence.loadTaskProjectPaths();
 	assert(paths.sort.release == ["", "/active", "/archived", "/imported"]);
+}
+
+@("migration 51 adds token usage tables and preserves plan usage history")
+unittest
+{
+	import ae.sys.database : selectValue;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("token-usage-migration");
+	auto path = buildPath(scratch.path, "cydo.sqlite");
+	{
+		auto previous = Persistence(path, Durability.fast);
+		previous.db.db.exec("DROP TABLE token_usage_buckets; DROP TABLE token_usage_watermarks;" ~
+			"INSERT INTO plan_usage_rows VALUES ('claude', 'five_hour', '5h', NULL, 'percent', 18000);" ~
+			"INSERT INTO plan_usage_runs VALUES (1, 'claude', 'five_hour', 0, 300, 600, 40, 1800, 18000);" ~
+			"PRAGMA user_version = 51;");
+	}
+
+	auto migrated = Persistence(path, Durability.fast);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 52);
+	assert(migrated.db.stmt!"SELECT count(*) FROM token_usage_buckets".iterate().selectValue!int == 0);
+	assert(migrated.db.stmt!"SELECT count(*) FROM token_usage_watermarks".iterate().selectValue!int == 0);
+	assert(migrated.db.stmt!"SELECT label FROM plan_usage_rows WHERE row_id = 'five_hour'"
+		.iterate().selectValue!string == "5h");
+	auto runs = migrated.listPlanUsageRuns("claude", 0, 1000);
+	assert(runs.length == 1 && runs[0].rowId == "five_hour");
+	assert(runs[0].firstObservedAt == 300 && runs[0].lastObservedAt == 600);
+	assert(runs[0].utilization.get == 40);
 }

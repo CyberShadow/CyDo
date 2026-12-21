@@ -510,15 +510,19 @@ static assert(isOwnedJson!TokenUsageUpdatedParams);
 struct TokenUsagePayload
 {
 	@JSONOptional TokenUsageBreakdown last;
-	@JSONOptional Nullable!int modelContextWindow;
+	@JSONOptional Nullable!TokenUsageBreakdown total;
+	@JSONOptional Nullable!long modelContextWindow;
 }
 
 @JSONPartial
 struct TokenUsageBreakdown
 {
-	@JSONOptional int totalTokens;
-	@JSONOptional int inputTokens;
-	@JSONOptional int outputTokens;
+	@JSONOptional long totalTokens;
+	@JSONOptional long inputTokens;
+	@JSONOptional long outputTokens;
+	@JSONOptional long cachedInputTokens;
+	@JSONOptional long cacheWriteInputTokens;
+	@JSONOptional long reasoningOutputTokens;
 }
 
 @RPCFlatten @JSONPartial
@@ -540,8 +544,16 @@ struct ThreadStartResult
 	static struct Thread
 	{
 		string id;
+		@JSONOptional string model;
 	}
 	Thread thread;
+	@JSONOptional string model;
+}
+
+@RPCFlatten @JSONPartial
+struct ThreadStartedParams
+{
+	ThreadStartResult.Thread thread;
 }
 
 @JSONPartial

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"inputTokens":6,"outputTokens":5,"cachedReadTokens":4,"cachedWriteTokens":0,"thoughtTokens":3,"totalTokens":15}},"id":7}
