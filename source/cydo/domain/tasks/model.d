@@ -3217,7 +3217,7 @@ struct TaskData
 	}
 
 	private int tid_;
-	@property int tid() const { return tid_; }
+	@property int tid() const pure { return tid_; }
 	private string agentSessionId_;
 	@property string agentSessionId() const { return agentSessionId_; }
 	@property void agentSessionId(string value) { agentSessionId_ = value; catalogChanged(); }
@@ -3252,7 +3252,7 @@ struct TaskData
 	@property string agentName() const { return agentName_; }
 	@property void agentName(string value) { agentName_ = value; catalogChanged(); }
 	private int parentTid_;
-	@property int parentTid() const { return parentTid_; }
+	@property int parentTid() const pure { return parentTid_; }
 	@property void parentTid(int value) { parentTid_ = value; catalogChanged(); }
 	private string relationType_;
 	@property string relationType() const { return relationType_; }
@@ -3267,7 +3267,7 @@ struct TaskData
 	@property string projectPath() const { return projectPath_; }
 	@property void projectPath(string value) { assert(!ownsWorktree); projectPath_ = value; catalogChanged(); }
 	private int worktreeTid_;  // 0 = no worktree; own tid = owns worktree; other tid = shares worktree
-	@property int worktreeTid() const { return worktreeTid_; }
+	@property int worktreeTid() const pure { return worktreeTid_; }
 	@property void worktreeTid(int value) { worktreeTid_ = value; catalogChanged(); }
 	private bool paused_;
 	@property bool paused() const pure { return paused_; }

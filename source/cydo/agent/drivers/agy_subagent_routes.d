@@ -538,5 +538,6 @@ package final class AgySubagentRoute : AgentSession, PermissionPromptSession, Ac
 	@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
 	@property void onToolCallsAbandoned(void delegate()) {}
 	@property bool toolCallsSurviveStdinClose() { return false; }
+	@property bool backgroundWorkObservable() { return false; }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 }

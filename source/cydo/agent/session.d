@@ -555,6 +555,10 @@ interface AgentSession
 	/// The work the agent started that is still running outside its turns.
 	/// The agent starts a turn of its own when that work reports, so a
 	/// turn ending meanwhile need not mean the agent is done.
+	/// Whether backgroundWork reports native jobs that outlive their tool call or turn.
+	/// Callers may only read backgroundWork when this capability is true.
+	@property bool backgroundWorkObservable();
+
 	@property const(BackgroundWork)[] backgroundWork();
 }
 

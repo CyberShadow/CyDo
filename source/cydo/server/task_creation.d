@@ -233,11 +233,11 @@ final class TaskCreation
 		return found;
 	}
 
-	Promise!int singletonForTask(int callerTid, string name)
+	Promise!int singletonForTask(int callerTid, string name, Exception delegate() beforeWrite = null)
 	{
 		if (auto found = findExistingSingleton(callerTid, name))
 			return startSingletonForRequest(found, name, host.taskPrompts.readPromptFile(
-				"prompts/singleton_started_by_request.md", host.getTask(found).projectPath, null));
+				"prompts/singleton_started_by_request.md", host.getTask(found).projectPath, null), beforeWrite);
 		auto caller = host.getTask(callerTid);
 		if (auto refusal = taskCreationRefusal(config, caller.workspace, caller.projectPath))
 			return reject!int(new Exception(refusal));
@@ -263,6 +263,9 @@ final class TaskCreation
 		}
 		catch (Exception e)
 			return reject!int(e);
+		if (beforeWrite !is null)
+			if (auto refusal = beforeWrite())
+				return reject!int(refusal);
 		// `caller` dangles from here on: creating a task grows `tasks`.
 		auto tid = createEntryPointTask(workspace, projectPath, agentName, ep);
 		host.getTask(tid).title = singleton.title;
@@ -273,7 +276,8 @@ final class TaskCreation
 		return startSingletonForRequest(tid, name, prompt);
 	}
 
-	private Promise!int startSingletonForRequest(int tid, string name, lazy string prompt)
+	private Promise!int startSingletonForRequest(int tid, string name, lazy string prompt,
+		Exception delegate() beforeWrite = null)
 	{
 		if (auto starting = tid in singletonStarts)
 			return *starting;
@@ -282,7 +286,13 @@ final class TaskCreation
 
 		Promise!SubmissionOutcome submission;
 		try
-			submission = host.submitInitialMessage(tid, [ContentBlock("text", prompt)]);
+		{
+			auto blocks = [ContentBlock("text", prompt)];
+			if (beforeWrite !is null)
+				if (auto refusal = beforeWrite())
+					return reject!int(refusal);
+			submission = host.submitInitialMessage(tid, blocks);
+		}
 		catch (Exception e)
 			return reject!int(e);
 		auto start = submission.then((SubmissionOutcome outcome) {
@@ -485,8 +495,12 @@ unittest
 		},
 	));
 	string[] errors;
-	auto first = creation.singletonForTask(1, "service");
-	auto second = creation.singletonForTask(1, "service");
+	auto first = creation.singletonForTask(1, "service", delegate Exception() {
+		assert(attempts.length == 0);
+		return null;
+	});
+	auto second = creation.singletonForTask(1, "service",
+		delegate Exception() { assert(false, "Joining startup must defer validation until the question write"); });
 	assert(first is second && attempts.length == 1);
 	foreach (start; [first, second])
 		start.except((Exception error) { errors ~= error.msg; return 0; }).ignoreResult();
@@ -502,7 +516,8 @@ unittest
 	attempts[1].fulfill(SubmissionOutcome());
 	drainNextTicks();
 	assert(started == 2);
-	creation.singletonForTask(1, "service").ignoreResult();
+	creation.singletonForTask(1, "service",
+		delegate Exception() { assert(false, "A started singleton needs no write before the question"); }).ignoreResult();
 	assert(attempts.length == 2);
 }
 

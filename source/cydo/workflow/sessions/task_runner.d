@@ -120,6 +120,12 @@ struct TaskSandboxPolicy
 	bool loosens;
 }
 
+const(BackgroundWork)[] observedBackgroundWork(AgentSession session)
+{
+	assert(session.backgroundWorkObservable);
+	return session.backgroundWork;
+}
+
 bool effectiveReadOnly(const TaskTypeDef inherited, const TaskOverrides overrides) pure
 {
 	return overrides.read_only.isNull ? inherited.read_only : overrides.read_only.get;
@@ -5113,7 +5119,7 @@ public:
 
 		// Native background work can need a reminder. CyDo work resumes
 		// through the mailbox when results arrive.
-		auto running = session.backgroundWork;
+		auto running = session.backgroundWorkObservable ? observedBackgroundWork(session) : null;
 		bool stoppedWithoutEnd = current.turns.interrupted && !current.turns.endRequested;
 		const waitingOnCydo = !stoppedWithoutEnd && host_.hasOutstandingWork(tid);
 		if (current.pendingContinuation is null && !failed
@@ -9007,7 +9013,9 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property InputState inputState() { return inputClosed ? InputState.busy : InputState.ready; }
 	@property InputState publishedInputState() { return inputState; }
 	@property void onPublishedStateChanged(void delegate() callback) {}
-	@property const(BackgroundWork)[] backgroundWork() { return runningBackgroundWork; }
+	bool observesBackgroundWork = true;
+	@property bool backgroundWorkObservable() { return observesBackgroundWork; }
+	@property const(BackgroundWork)[] backgroundWork() { assert(backgroundWorkObservable); return runningBackgroundWork; }
 
 	void result(bool failed = false, string text = "done",
 		string errorFields = `"subtype":"error","is_error":true,"errors":["first detail","π second detail"]`)

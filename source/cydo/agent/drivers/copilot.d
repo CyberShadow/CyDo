@@ -2171,6 +2171,7 @@ class CopilotSession : NativeHistoryMutationSession, McpStatusSession, SdkSessio
 	@property string killScope() const { return "SIGKILL the Copilot process"; }
 
 	// Not tracked.
+	@property bool backgroundWorkObservable() { return false; }
 	@property const(BackgroundWork)[] backgroundWork()
 	{
 		return null;

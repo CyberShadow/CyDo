@@ -290,6 +290,7 @@ struct ValidatedTask
 {
 	McpResult error;
 	Promise!TaskLaunch delegate() prepare;
+	bool delegate() wouldCreateSharer;
 }
 
 /// Backend interface — methods that CydoToolsImpl needs from the application.
@@ -305,6 +306,7 @@ interface ToolsBackend
 	ValidatedTask handleCreateTask(string callerTid, ToolCallEnricher call, int specIndex,
 		string description, string taskType, string prompt);
 	bool wouldBeWriter(string callerTid, string taskType);
+	McpResult backgroundTaskRefusal(string callerTid, bool wouldCreateSharer);
 	McpResult handleSwitchMode(string callerTid, string continuation);
 	Promise!McpResult handleCreateWorktree(string callerTid);
 	McpResult handleHandoff(string callerTid, string continuation, string prompt);
@@ -451,6 +453,11 @@ class CydoToolsImpl : CydoTools
 			auto eligibility = app.subtaskBatchEligibility(callerTid);
 			if (eligibility.isError)
 				return eligibility;
+			import std.algorithm : any;
+			bool wouldCreateSharer = validated.any!(spec => spec.wouldCreateSharer());
+			auto backgroundRefusal = app.backgroundTaskRefusal(callerTid, wouldCreateSharer);
+			if (backgroundRefusal.isError)
+				return backgroundRefusal;
 			TaskLaunch[] launches;
 			foreach (ref vt; validated)
 			{
@@ -534,6 +541,8 @@ unittest
 				status: "error",
 			)), true));
 		}
+
+		McpResult backgroundTaskRefusal(string callerTid, bool wouldCreateSharer) { return McpResult.init; }
 
 		bool wouldBeWriter(string callerTid, string taskType)
 		{

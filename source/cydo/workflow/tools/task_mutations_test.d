@@ -114,7 +114,8 @@ unittest
 		@property InputState publishedInputState() { return inputState; }
 		@property void onPublishedStateChanged(void delegate() callback) {}
 		@property bool alive() { return true; }
-		@property const(BackgroundWork)[] backgroundWork() { return null; }
+		@property bool backgroundWorkObservable() { return false; }
+	@property const(BackgroundWork)[] backgroundWork() { return null; }
 	}
 
 	static class TestAgent : ClaudeCodeAgent

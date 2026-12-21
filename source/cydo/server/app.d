@@ -601,7 +601,6 @@ class App
 			markArchiveQueued: &markArchiveQueued,
 			pendingBatchParent: (int childTid) => workflowTools.pendingBatchParent(childTid),
 		), treeTurns);
-
 		discoveryService = new DiscoveryService(DiscoveryServiceHost(
 			admitProjects: &projectRepos.admit, runtimeBase: runtimeBase,
 			snapshotTasks: &snapshotDiscoveryTasks,
@@ -671,6 +670,7 @@ class App
 			validateContinuationLaunch: (t, d, o) => taskSettings.validateContinuationLaunch(t, d, o),
 			validateStoredTemplateOverrides: (t, o, p) => taskSettings.validateStoredTemplateOverrides(t, o, p),
 			getTask: (int tid) => (tid in tasks) ? &tasks[tid] : null,
+			taskTable: () => &tasks,
 			taskCreationRefusal: (w, p) => taskCreationRefusal(config, w, p),
 			unresolvedProjectRefusal: p => unresolvedProjectRefusal(config, p),
 			createTask: (string workspace, string projectPath, string agentName) {

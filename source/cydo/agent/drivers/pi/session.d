@@ -1898,6 +1898,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 
 	@property bool inputClosed() { return connection.inputClosed(); }
 	@property bool toolCallsSurviveStdinClose() { return false; }
+	@property bool backgroundWorkObservable() { return false; }
 	@property const(BackgroundWork)[] backgroundWork() { return []; }
 	@property string startupFailure() { return startupError; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }

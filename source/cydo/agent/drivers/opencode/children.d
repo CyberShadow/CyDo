@@ -440,6 +440,7 @@ package(cydo) final class OpencodeChildRoute : NativeHistoryMutationSession, Per
 	@property bool alive() { return !detached_; }
 	@property bool inputClosed() { return ending_.begun || ownerInputClosed_(); }
 	@property bool toolCallsSurviveStdinClose() { return true; }
+	@property bool backgroundWorkObservable() { return true; }
 	@property const(BackgroundWork)[] backgroundWork() { return fold_.backgroundWork(); }
 	@property void onLiveTurn(void delegate(string) callback) { liveTurn_ = callback; }
 }

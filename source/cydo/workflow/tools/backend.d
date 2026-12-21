@@ -66,7 +66,8 @@ import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
 import cydo.workflow.questions.router : makeQuestionMessage;
-import cydo.workflow.sessions.task_runner : TaskSessionRunner;
+import cydo.workflow.sessions.task_runner : TaskSessionRunner, effectiveReadOnly, observedBackgroundWork;
+import cydo.workflow.worktree_lock : sharesKey, writesWorktree;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding;
 import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
@@ -109,6 +110,7 @@ struct WorkflowToolsHost
 	void delegate(const TaskData* task, const TaskTypeDef destination, const TaskOverrides overrides) validateContinuationLaunch;
 	void delegate(const TaskData* task, const TaskOverrides overrides, bool usesPromptTemplate) validateStoredTemplateOverrides;
 	TaskData* delegate(int tid) getTask;
+	TaskTable* delegate() taskTable;
 	int delegate(string workspace, string projectPath, string agentName) createTask;
 	int delegate(string workspace, string projectPath, string agentName) reserveTask;
 	void delegate(int tid, string workspace, string projectPath, string agentName) registerReservedTask;
@@ -183,7 +185,7 @@ struct WorkflowToolsHost
 	bool delegate(int tid) taskAlive;
 	/// Find or start the named singleton.
 	int delegate(int callerTid, string name) findExistingSingleton;
-	Promise!int delegate(int callerTid, string name) singletonForTask;
+	Promise!int delegate(int callerTid, string name, Exception delegate() beforeWrite) singletonForTask;
 	Promise!McpResult delegate(Promise!McpResult delegate() lookup) afterWorkspacesSettled;
 	string[] delegate(string projectPath) workspacesWithProject;
 	int delegate(UserTaskSpec spec) createUserTask;
@@ -471,6 +473,7 @@ public:
 			if (host_.assignWorktree is null)
 				host_.assignWorktree = (int childTid, int ownerTid) { assert(ownerTid == 0); };
 
+			if (host_.taskTable is null) host_.taskTable = () => null;
 			if (host_.resettleIdle is null) host_.resettleIdle = (int) {};
 		}
 		subtaskResultDelivery_ = new SubtaskResultDelivery(
@@ -567,6 +570,14 @@ public:
 
 		bool captureHead = childTypeDef.output_type.canFind(OutputType.commit);
 		auto taskPromptMsgSubject = taskPromptSubject(edge !is null ? parentType : "", taskType);
+		const writableChild = !childTypeDef.read_only;
+		bool wouldCreateSharer()
+		{
+			return writableChild && edge !is null
+				&& (edge.worktree == WorktreeMode.require
+					|| (edge.worktree == WorktreeMode.inherit
+						&& requireTask(parentTid, "Parent task must exist before preparing sub-task").worktreeTid > 0));
+		}
 		return ValidatedTask(McpResult.init, () {
 			requireTask(parentTid, "Parent task must exist before preparing sub-task");
 			auto childTid = host_.reserveTask(workspace, projectPath, childAgent);
@@ -672,7 +683,7 @@ public:
 				};
 				return launch;
 			});
-		});
+		}, &wouldCreateSharer);
 	}
 
 	McpResult subtaskBatchEligibility(string callerTid)
@@ -720,6 +731,63 @@ public:
 				return format!"Task %d was archived while this call was waiting"(caller.tid);
 		}
 		return null;
+	}
+
+	private bool taskWritesWorktree(const TaskData* task)
+	{
+		auto type = host_.taskTypesForProject(task.projectPath).byName(task.taskType);
+		return writesWorktree(task, effectiveReadOnly(type is null ? TaskTypeDef.init : *type, task.overrides));
+	}
+
+	private bool sharesWorktreeWithWriter(const TaskData* task)
+	{
+		auto table = host_.taskTable();
+		version (unittest)
+			if (table is null)
+				return false;
+		foreach (ref other; *table)
+			if (other.tid != task.tid && sharesKey(task, &other)
+				&& other.status != TaskStatus.completed && other.status != TaskStatus.failed
+				&& !other.archived && !other.treeKilled && taskWritesWorktree(&other))
+				return true;
+		return false;
+	}
+
+	private const(BackgroundWork)[] backgroundBlocksRelease(int tid, bool wouldCreateSharer = false)
+	{
+		version (unittest)
+			if (host_.sessionForTask is null)
+				return null;
+		auto session = host_.sessionForTask(tid);
+		if (session is null || !session.backgroundWorkObservable)
+			return null;
+		auto running = observedBackgroundWork(session);
+		if (!running.length)
+			return null;
+		auto task = requireTask(tid, "Background release check requires a live task");
+		return taskWritesWorktree(task) && (wouldCreateSharer || sharesWorktreeWithWriter(task)) ? running : null;
+	}
+
+	private string renderBackgroundReleaseRefusal(int tid, string tool, const(BackgroundWork)[] running)
+	{
+		import std.algorithm : map;
+
+		return host_.readPromptFile("prompts/background_blocks_wait.md", requireTask(tid,
+			"Background refusal requires a live task").projectPath, [
+			"tool": tool,
+			"background_work": running.map!(work => work.description ~ " (task ID: " ~ work.id ~ ")").join(", "),
+		]);
+	}
+
+	McpResult backgroundTaskRefusal(string callerTid, bool wouldCreateSharer)
+	{
+		import std.conv : to;
+
+		auto tid = callerTid.to!int;
+		auto running = backgroundBlocksRelease(tid, wouldCreateSharer);
+		if (running.length)
+			return structuredTaskError(renderBackgroundReleaseRefusal(tid, "Task", running));
+		return McpResult.init;
 	}
 
 	bool wouldBeWriter(string callerTid, string taskType)
@@ -1427,11 +1495,12 @@ public:
 	Promise!McpResult handleAsk(string callerTidStr, ToolCallEnricher call, string message,
 		int targetTid, ToolCallCancellation cancellation)
 	{
-		return ask(callerTidStr, call, message, targetTid, targetTid == -1, cancellation);
+		return ask(callerTidStr, call, message, targetTid, targetTid == -1, cancellation, "Ask");
 	}
 
 	private Promise!McpResult ask(string callerTidStr, ToolCallEnricher call, string message,
-		int targetTid, bool announceTarget, ToolCallCancellation cancellation)
+		int targetTid, bool announceTarget, ToolCallCancellation cancellation, string tool,
+		bool checkBackground = true)
 	{
 		import std.conv : to;
 		int askerTid;
@@ -1480,6 +1549,12 @@ public:
 						"Sub-task has a pending question (qid=" ~ to!string(pendingQid)
 						~ "). Use Answer(qid, message) instead.", true));
 			}
+			if (checkBackground)
+			{
+				auto running = backgroundBlocksRelease(askerTid);
+				if (running.length)
+					return resolve(McpResult(renderBackgroundReleaseRefusal(askerTid, tool, running), true));
+			}
 			auto qid = host_.persistInsertQuestion(askerTid, targetTid, message);
 			storeQuestion(QuestionRecord(qid, askerTid, targetTid, message));
 			mailbox(targetTid).push(MailboxEvent(MailboxEvent.Kind.question, 0, qid));
@@ -1523,6 +1598,9 @@ public:
 		case QuestionState.cancelled:
 			return resolve(McpResult(format!"Question %s was cancelled: the asking task has ended"(qid), true));
 		}
+		auto running = backgroundBlocksRelease(answererTid);
+		if (running.length)
+			return resolve(McpResult(renderBackgroundReleaseRefusal(answererTid, "Answer", running), true));
 		host_.persistAnswerQuestion(qid, message);
 		auto answered = *q;
 		answered.state = QuestionState.answered;
@@ -1584,11 +1662,17 @@ public:
 			request = host_.readPromptFile("prompts/singleton_request.md", projectPath, vars);
 		catch (Exception e)
 			return resolve(McpResult(e.msg, true));
-		return host_.singletonForTask(callerTid, target).then(
+		bool checkBackground = true;
+		return host_.singletonForTask(callerTid, target, () {
+			checkBackground = false;
+			auto running = backgroundBlocksRelease(callerTid);
+			return running.length
+				? new Exception(renderBackgroundReleaseRefusal(callerTid, "Request", running)) : null;
+		}).then(
 			(int targetTid) {
 				if (cancellation.cancelled)
 					return resolve(McpResult(cancelled, true));
-				return ask(callerTidStr, call, request, targetTid, true, cancellation);
+				return ask(callerTidStr, call, request, targetTid, true, cancellation, "Request", checkBackground);
 			},
 			(Exception e) => resolve(McpResult(e.msg, true)));
 	}
@@ -2379,7 +2463,9 @@ public:
 		import std.algorithm : map;
 		import std.array : join;
 
-		auto text = host_.readPromptFile("prompts/background_work_reminder.md", requireTask(tid, "Background reminder requires a live task").projectPath, [
+		auto task = requireTask(tid, "Background reminder requires a live task");
+		auto text = host_.readPromptFile("prompts/background_work_reminder.md", task.projectPath, [
+			"shares_worktree": sharesWorktreeWithWriter(task) && taskWritesWorktree(task) ? "yes" : "",
 			"background_work": running
 				.map!(work => "- " ~ work.description ~ " (task ID: " ~ work.id ~ ")")
 				.join("\n"),
@@ -2986,7 +3072,7 @@ private:
 
 		// A human driver can answer questions while the task is waiting.
 		auto task = requireTask(tid, "Cycle detection requires a live task");
-		if (isHumanDriven(task))
+		if (isHumanDriven(task) || backgroundBlocksRelease(tid).length)
 			return false;
 
 		auto wait = describeWait(tid);
@@ -4606,6 +4692,7 @@ version (unittest)
 				canReceiveAsk: (int tid) => tasks[tid].status != TaskStatus.importable,
 				validateContinuationLaunch: (const TaskData*, const TaskTypeDef, const TaskOverrides) {},
 				validateStoredTemplateOverrides: (const TaskData*, const TaskOverrides, bool) {},
+				taskTable: () => taskTable,
 				getTask: (int tid) {
 					auto task = tid in tasks;
 					return withTestProcessQueue(task);
@@ -4668,7 +4755,7 @@ version (unittest)
 				linkWorktreeFiles: (const TaskData* td) {},
 				shuttingDown: () => shuttingDown,
 				workDirectory: (const TaskData* task) => task.projectPath,
-				singletonForTask: (int tid, string name) {
+				singletonForTask: (int tid, string name, Exception delegate() beforeWrite) {
 					singletonForTaskCalls++;
 					assert(tid == 1 && name == "integrator");
 					return resolve(integratorTid);
@@ -7090,7 +7177,7 @@ unittest
 		f.tasks[2].observeTurn();
 		auto b = f.makeBackend();
 		auto singleton = new Promise!int;
-		b.host_.singletonForTask = (int tid, string name) => singleton;
+		b.host_.singletonForTask = (int tid, string name, Exception delegate() beforeWrite) => singleton;
 		auto call = new RecordingEnricher;
 		b.handleRequest("1", call, "integrator", "land this", new ToolCallCancellation).ignoreResult();
 		drainNextTicks();
@@ -7116,7 +7203,7 @@ unittest
 		f.tasks[2].observeTurn();
 		auto b = f.makeBackend();
 		auto singleton = new Promise!int;
-		b.host_.singletonForTask = (int tid, string name) => singleton;
+		b.host_.singletonForTask = (int tid, string name, Exception delegate() beforeWrite) => singleton;
 		int[] appendedTids;
 		auto calls = new LiveToolCalls(LiveToolCallsHost(
 			appendTaskEvent: (int tid, TranslatedEvent event) { appendedTids ~= tid; },
@@ -11262,6 +11349,296 @@ version (unittest) private Promise!McpResult dispatchBatchFixtureTool(
 	return dispatched;
 }
 
+version (unittest) private auto installBackgroundReleaseFixture(
+	WorkflowToolsBackend backend)
+{
+	import cydo.workflow.sessions.task_runner : YieldGateTestSession;
+
+	auto session = new YieldGateTestSession;
+	session.runningBackgroundWork = [
+		BackgroundWork("job-1", "build package"),
+		BackgroundWork("job-2", "watch generated files"),
+	];
+	backend.host_.sessionForTask = (int tid) => tid == 1 ? session : null;
+	auto readPrompt = backend.host_.readPromptFile;
+	backend.host_.readPromptFile = (string path, string project, string[string] vars) {
+		if (path == "prompts/background_blocks_wait.md")
+			return vars["tool"] ~ " refused: " ~ vars["background_work"];
+		return readPrompt(path, project, vars);
+	};
+	return session;
+}
+
+version (unittest) private void assertBackgroundRefusal(McpResult result, string tool)
+{
+	assert(result.isError && result.text.canFind(tool ~ " refused"), result.text);
+	assert(result.text.canFind("build package (task ID: job-1)"), result.text);
+	assert(result.text.canFind("watch generated files (task ID: job-2)"), result.text);
+}
+
+@("A sharing writer cannot Ask or Request with running jobs and can retry when they clear")
+unittest
+{
+	import cydo.domain.task_types.definition : SingletonAudience;
+
+	foreach (tool; ["Ask", "Request"])
+	{
+		auto scratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(scratch.path);
+		f.tasks[1].worktreeTid = 1;
+		f.tasks[2].worktreeTid = 1;
+		f.tasks[1].observeTurn();
+		f.tasks[2].observeTurn();
+		f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+		assert(f.persistence.createTask("local", f.projectPath) == 1);
+		assert(f.persistence.createTask("local", f.projectPath) == 2);
+		auto backend = f.makeBackend();
+		auto singletonStarted = new Promise!int;
+		backend.host_.singletonForTask = (int tid, string name, Exception delegate() beforeWrite) {
+			if (auto refusal = beforeWrite())
+				return reject!int(refusal);
+			auto singleton = f.persistence.createTask("local", f.projectPath);
+			f.persistence.setTaskType(singleton, "child");
+			f.tasks[singleton] = TaskData(singleton, "local", f.projectPath);
+			f.tasks[singleton].status = TaskStatus.active;
+			f.tasks[singleton].firstSubmissionAccepted = true;
+			f.tasks[singleton].observeTurn();
+			return singletonStarted;
+		};
+		auto session = installBackgroundReleaseFixture(backend);
+		auto args = tool == "Ask" ? `{"tid":2,"message":"review this"}`
+			: `{"to":"integrator","message":"review this"}`;
+		auto refusal = awaitCreateTaskResult(dispatchBatchFixtureTool(backend, tool, args,
+			new ToolCallCancellation));
+		assertBackgroundRefusal(refusal, tool);
+		assert(f.persistence.loadTasks().length == 2, "Request persisted a singleton");
+		assert(f.persistence.loadQuestions().length == 0);
+		assert(f.tasks[1].status == TaskStatus.active);
+
+		session.runningBackgroundWork = [];
+		dispatchBatchFixtureTool(backend, tool, args, new ToolCallCancellation).ignoreResult();
+		drainNextTicks();
+		const target = tool == "Ask" ? 2 : 3;
+		assert(f.persistence.loadTasks().length == target);
+		if (tool == "Request")
+		{
+			assert(f.persistence.loadQuestions().length == 0);
+			session.runningBackgroundWork = [BackgroundWork("late-job", "started during singleton startup")];
+			singletonStarted.fulfill(target);
+			drainNextTicks();
+		}
+		auto questions = f.persistence.loadQuestions();
+		assert(questions.length == 1 && questions[0].answererTid == target);
+		assert(f.tasks[1].status == TaskStatus.waiting);
+	}
+}
+
+@("Request joining a singleton startup checks background work at question insertion")
+unittest
+{
+	import cydo.domain.task_types.definition : SingletonAudience;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].worktreeTid = 1;
+	f.tasks[2].worktreeTid = 1;
+	f.tasks[1].observeTurn();
+	f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+	assert(f.persistence.createTask("local", f.projectPath) == 1);
+	assert(f.persistence.createTask("local", f.projectPath) == 2);
+	auto backend = f.makeBackend();
+	auto singletonStarted = new Promise!int;
+	backend.host_.singletonForTask = (int tid, string name, Exception delegate() beforeWrite) =>
+		singletonStarted;
+	auto session = installBackgroundReleaseFixture(backend);
+	auto running = session.runningBackgroundWork;
+	session.runningBackgroundWork = [];
+	auto pending = dispatchBatchFixtureTool(backend, "Request",
+		q{{"to":"integrator","message":"review this"}}, new ToolCallCancellation);
+	drainNextTicks();
+	assert(f.persistence.loadQuestions().length == 0);
+	session.runningBackgroundWork = running;
+	singletonStarted.fulfill(2);
+	assertBackgroundRefusal(awaitCreateTaskResult(pending), "Request");
+	assert(f.persistence.loadTasks().length == 2 && f.persistence.loadQuestions().length == 0);
+}
+
+@("A sharing writer cannot Answer with running jobs and can deliver the answer after they clear")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].worktreeTid = 1;
+	f.tasks[2].worktreeTid = 1;
+	f.tasks[1].observeTurn();
+	f.tasks[2].observeTurn();
+	auto backend = f.makeBackend();
+	McpResult[] replies;
+	backend.handleAsk("2", new RecordingEnricher, "review this", 1, new ToolCallCancellation)
+		.then((McpResult result) { replies ~= result; }).ignoreResult();
+	auto presented = awaitCreateTaskResult(backend.awaitEvent(1, new RecordingEnricher));
+	backend.onToolCallDelivered("1", presented);
+	auto qid = parseMailboxIncomingEvent!QuestionResult(presented).qid;
+	auto before = f.persistence.loadQuestions();
+	assert(before.length == 1 && before[0].state == QuestionState.open);
+
+	auto session = installBackgroundReleaseFixture(backend);
+	assertBackgroundRefusal(awaitCreateTaskResult(
+		backend.handleAnswer("1", new RecordingEnricher, qid, "reviewed")), "Answer");
+	assert(f.persistence.loadQuestions() == before && replies.length == 0);
+	assert(f.tasks[2].status == TaskStatus.waiting);
+
+	session.runningBackgroundWork = [];
+	auto accepted = awaitCreateTaskResult(backend.handleAnswer("1", new RecordingEnricher, qid, "reviewed"));
+	assert(!accepted.isError, accepted.text);
+	assert(replies.length == 1 && parseMailboxIncomingEvent!AnswerResult(replies[0]).message == "reviewed");
+}
+
+@("A blank background refusal override still blocks all four calls before persistence")
+unittest
+{
+	import cydo.domain.task_types.definition : SingletonAudience;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].worktreeTid = 1;
+	f.tasks[2].worktreeTid = 1;
+	f.tasks[1].observeTurn();
+	f.tasks[2].observeTurn();
+	f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+	assert(f.persistence.createTask("local", f.projectPath) == 1);
+	assert(f.persistence.createTask("local", f.projectPath) == 2);
+	auto backend = f.makeBackend();
+	backend.host_.canWrite = (int tid, AgentSession recipient) => true;
+	backend.host_.reserveTask = (workspace, project, agent) =>
+		f.persistence.createTask(workspace, project);
+	backend.host_.singletonForTask = (int tid, string name, Exception delegate() beforeWrite) {
+		if (auto refusal = beforeWrite())
+			return reject!int(refusal);
+		return resolve(f.persistence.createTask("local", f.projectPath));
+	};
+	installBackgroundReleaseFixture(backend);
+	auto readPrompt = backend.host_.readPromptFile;
+	backend.host_.readPromptFile = (path, project, vars) => path == "prompts/background_blocks_wait.md"
+		? "" : readPrompt(path, project, vars);
+
+	foreach (tool, args; [
+		"Task": q{{"tasks":[{"description":"child","task_type":"child","prompt":"do work"}]}},
+		"Ask": q{{"tid":2,"message":"review this"}},
+		"Request": q{{"to":"integrator","message":"review this"}},
+	])
+	{
+		auto refusal = awaitCreateTaskResult(dispatchBatchFixtureTool(backend, tool, args,
+			new ToolCallCancellation));
+		assert(refusal.isError);
+		if (tool == "Task")
+			assert(refusal.text.jsonParse!TaskResult.error.length == 0);
+		else
+			assert(refusal.text.length == 0);
+		assert(f.persistence.loadTasks().length == 2 && f.persistence.loadTaskDeps().length == 0
+			&& f.persistence.loadQuestions().length == 0);
+	}
+
+	backend.handleAsk("2", new RecordingEnricher, "review this", 1, new ToolCallCancellation)
+		.ignoreResult();
+	auto presented = awaitCreateTaskResult(backend.awaitEvent(1, new RecordingEnricher));
+	backend.onToolCallDelivered("1", presented);
+	auto qid = parseMailboxIncomingEvent!QuestionResult(presented).qid;
+	auto before = f.persistence.loadQuestions();
+	assert(before.length == 1 && before[0].state == QuestionState.open);
+	auto refusal = awaitCreateTaskResult(backend.handleAnswer("1", new RecordingEnricher, qid, "reviewed"));
+	assert(refusal.isError && refusal.text.length == 0);
+	assert(f.persistence.loadQuestions() == before && f.tasks[2].status == TaskStatus.waiting);
+}
+
+@("Task with running jobs refuses an existing or prospective sharing writer only")
+unittest
+{
+	import cydo.agent.contract : TaskResource;
+	import cydo.protocol : TaskResourceKind;
+	import cydo.workflow.worktree_lock : lockKey;
+	import std.traits : EnumMembers;
+
+	enum Case { existing, prospective, nonsharing, readOnlyChild, forkedChild, exempt, unobservable,
+		mainCheckout, readOnlyOwner, writableForkCaller, readOnlyForkCaller, writableForkPeer, readOnlyForkPeer }
+	foreach (scenario; [EnumMembers!Case])
+	{
+		auto scratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(scratch.path);
+		f.tasks[1].worktreeTid = scenario == Case.nonsharing ? 0 : 1;
+		if (scenario == Case.existing || scenario == Case.exempt || scenario == Case.unobservable)
+			f.tasks[2].worktreeTid = 1;
+		if (scenario == Case.exempt)
+		{
+			f.tasks[1].parentTid = 2;
+			f.tasks[2].parentTid = 0;
+			f.tasks[1].worktreeTid = 2;
+			f.tasks[2].worktreeTid = 2;
+			f.tasks[1].resource = TaskResource(TaskResourceKind.claude_subagent, "native-child");
+		}
+		if (scenario == Case.mainCheckout)
+		{
+			f.tasks[1].parentTid = 2;
+			f.tasks[2].parentTid = 0;
+			f.tasks[1].worktreeTid = 0;
+			assert(lockKey(&f.tasks[1]) == 0);
+		}
+		if (scenario == Case.readOnlyOwner)
+		{
+			f.taskTypes[0].read_only = true;
+			f.tasks[1].worktreeTid = 0;
+			f.tasks[2].worktreeTid = 1;
+			assert(lockKey(&f.tasks[1]) == f.tasks[1].tid);
+		}
+		if (scenario == Case.writableForkCaller || scenario == Case.readOnlyForkCaller)
+		{
+			f.tasks[1].parentTid = 2;
+			f.tasks[1].relationType = "fork";
+			f.tasks[1].worktreeTid = 2;
+			f.tasks[2].worktreeTid = 2;
+			f.tasks[2].parentTid = 0;
+			f.tasks[2].taskType = f.tasks[1].taskType;
+			f.tasks[1].overrides = TaskOverrides(read_only: nullable(scenario == Case.readOnlyForkCaller));
+		}
+		if (scenario == Case.writableForkPeer || scenario == Case.readOnlyForkPeer)
+		{
+			f.tasks[2].relationType = "fork";
+			f.tasks[2].worktreeTid = 1;
+			f.tasks[2].taskType = f.tasks[1].taskType;
+			f.tasks[2].overrides = TaskOverrides(read_only: nullable(scenario == Case.readOnlyForkPeer));
+			f.tasks[2].observeTurn();
+		}
+		f.taskTypes[1].read_only = scenario == Case.readOnlyChild;
+		if (scenario == Case.existing || scenario == Case.forkedChild
+			|| scenario == Case.writableForkPeer || scenario == Case.readOnlyForkPeer)
+			f.taskTypes[0].creatable_tasks[0].worktree = WorktreeMode.fork;
+		f.tasks[1].observeTurn();
+		auto backend = f.makeBackend();
+		assert(f.persistence.createTask("local", f.projectPath) == 1);
+		assert(f.persistence.createTask("local", f.projectPath) == 2);
+		backend.host_.reserveTask = (string workspace, string project, string agent) =>
+			f.persistence.createTask(workspace, project);
+		auto session = installBackgroundReleaseFixture(backend);
+		session.observesBackgroundWork = scenario != Case.unobservable;
+		enum args = `{"tasks":[{"description":"child","task_type":"child","prompt":"do work"}]}`;
+		if (scenario == Case.existing || scenario == Case.prospective || scenario == Case.readOnlyOwner
+			|| scenario == Case.writableForkCaller || scenario == Case.writableForkPeer)
+		{
+			assertBackgroundRefusal(awaitCreateTaskResult(dispatchBatchFixtureTool(backend, "Task", args,
+				new ToolCallCancellation)), "Task");
+			assert((3 in f.tasks) is null && f.persistence.loadTasks().length == 2);
+			assert(f.persistence.loadTaskDeps().length == 0 && f.persistence.loadQuestions().length == 0);
+			assert(f.tasks[1].status == TaskStatus.active);
+			session.runningBackgroundWork = [];
+		}
+		dispatchBatchFixtureTool(backend, "Task", args, new ToolCallCancellation).ignoreResult();
+		drainNextTicks();
+		assert((3 in f.tasks) !is null && f.persistence.loadTasks().length == 3
+			&& f.persistence.loadTaskDeps().length == 1,
+			format!"Task did not create its child in case %s"(scenario));
+	}
+}
+
 unittest
 {
 	import std.exception : collectException;
@@ -13403,6 +13780,32 @@ unittest
 	f.assertSuccessfulResult(2);
 }
 
+@("An inherited writer queued behind CreateWorktree checks the assigned worktree")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bi");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.inherit);
+	f.batch.taskTypes[0].creatable_tasks ~= CreatableTaskDef("required", "child", WorktreeMode.require);
+	f.backend.host_.worktreePath = (const TaskData* task) => f.checkout(task.worktreeTid);
+	installBackgroundReleaseFixture(f.backend);
+	McpResult[] worktreeResults;
+	f.backend.handleCreateWorktree("1")
+		.then((McpResult result) { worktreeResults ~= result; }).ignoreResult();
+	drainNextTicks();
+	assert(f.jobs == 1 && worktreeResults.length == 0 && f.batch.tasks[1].worktreeTid == 0);
+
+	f.start(1);
+	assert(f.created.length == 0 && f.batch.persistence.loadTasks().length == 2);
+	f.gate.fulfill();
+	socketManager.loop();
+	assert(worktreeResults.length == 1 && !worktreeResults[0].isError);
+	assert(f.batch.tasks[1].worktreeTid == 1);
+	assertBackgroundRefusal(f.results[1], "Task");
+	assert(f.submitted.length == 0 && f.batch.persistence.loadTasks().length == 2);
+	assert(f.batch.persistence.loadTaskDeps().length == 0);
+}
+
 @("Task refuses a queued batch before reserving a child when its workspace root is removed")
 unittest
 {
@@ -14932,7 +15335,7 @@ unittest
 	assert(f.tasks[1].pendingContinuation !is null);
 }
 
-version (unittest) private enum OutstandingTurnCase { interactive, batchChild, askOnly, twoObligations, heldEnd, forceEnd, failed, background, unrelated, cycles, interactiveCycles, userOwnedCycles, continuationCycle, switchMode, stopAsk, claudeStopAsk, stopInteractive, reciprocalAsk, staleEndBatch, staleEndNative, staleEndMcp, unacceptedEndClaim, parkedEnd, lateEndBatch, pendingMcpEnd, withdrawnYield, withdrawnAlive, stoppedEnd, claudeStoppedEnd, stoppedForceEnd, stoppedCycle, lateBatch, lateAnswer, lateFailure, latePresentation, lateNonCarrier }
+version (unittest) private enum OutstandingTurnCase { backgroundCycle, unobservableBackground, interactive, batchChild, askOnly, twoObligations, heldEnd, forceEnd, failed, background, unrelated, cycles, interactiveCycles, userOwnedCycles, continuationCycle, switchMode, stopAsk, claudeStopAsk, stopInteractive, reciprocalAsk, staleEndBatch, staleEndNative, staleEndMcp, unacceptedEndClaim, parkedEnd, lateEndBatch, pendingMcpEnd, withdrawnYield, withdrawnAlive, stoppedEnd, claudeStoppedEnd, stoppedForceEnd, stoppedCycle, lateBatch, lateAnswer, lateFailure, latePresentation, lateNonCarrier }
 
 version (unittest) private enum StaleEndScan { pass, retry, fail }
 
@@ -14972,12 +15375,13 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 	bool askOnly = scenario == Case.askOnly || stopAsk || reciprocalAsk;
 	bool batchChild = scenario == Case.batchChild || askOnly
 		|| scenario == Case.twoObligations || scenario == Case.failed || scenario == Case.cycles
+		|| scenario == Case.backgroundCycle
 		|| scenario == Case.continuationCycle || scenario == Case.interactiveCycles
 		|| scenario == Case.unrelated || scenario == Case.withdrawnYield || scenario == Case.latePresentation
 		|| late == LateSettlement.yield;
 	bool userOwned = scenario == Case.heldEnd || scenario == Case.forceEnd || scenario == Case.userOwnedCycles || staleEnd || late == LateSettlement.end;
 	bool leaveAskOpen = askOnly || scenario == Case.twoObligations;
-	bool cycles = scenario == Case.cycles || scenario == Case.interactiveCycles || scenario == Case.userOwnedCycles
+	bool cycles = scenario == Case.cycles || scenario == Case.backgroundCycle || scenario == Case.interactiveCycles || scenario == Case.userOwnedCycles
 		|| scenario == Case.continuationCycle || stoppedCycle;
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-carrierless-idle", (GitMetadataLaunchFixture git) {
@@ -15739,7 +16143,15 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		assert(t !in b.carriers_ && task.status == TaskStatus.active);
 		assert(b.describeWait(t).batches.length == (askOnly ? 0 : 1));
 		assert(b.describeWait(t).questions.length == (leaveAskOpen ? 1 : 0));
-		if (scenario == Case.background)
+		if (scenario == Case.backgroundCycle)
+		{
+			task.worktreeTid = t;
+			f.tasks[child].worktreeTid = t;
+			originalSession.runningBackgroundWork = [BackgroundWork("native", "running command")];
+		}
+		if (scenario == Case.unobservableBackground)
+			originalSession.observesBackgroundWork = false;
+		if (scenario == Case.background || scenario == Case.unobservableBackground)
 			originalSession.runningBackgroundWork = [BackgroundWork("native", "running command")];
 		if (scenario == Case.switchMode)
 			assert(!b.handleSwitchMode("2", "keep").isError);
@@ -15755,6 +16167,8 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		else
 			originalSession.result(scenario == Case.failed, "first report");
 		drainNextTicks();
+		if (scenario == Case.unobservableBackground)
+			assert(backgroundReminders == 0);
 
 		if (stoppedCycle)
 		{
@@ -15860,6 +16274,30 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			originalSession.result(false, "native work finished");
 			drainNextTicks();
 			assert(backgroundReminders == 1);
+		}
+		if (scenario == Case.backgroundCycle)
+		{
+			foreach (settlement; 0 .. 2)
+			{
+				assert(backgroundReminders == 1 && reminders.length == 0);
+				assert(childAnswers.length == 0 && secondChildAnswers.length == 0);
+				assert(f.tasks[child].status == TaskStatus.waiting);
+				auto openQuestions = f.persistence.loadQuestions();
+				foreach (childQuestionId; [childQid, secondChildQid])
+					assert(openQuestions.any!(q => q.qid == childQuestionId && q.state == QuestionState.open && !q.reminded));
+				if (settlement == 0)
+				{
+					originalSession.result(false, "job still running");
+					drainNextTicks();
+				}
+			}
+			originalSession.runningBackgroundWork = [];
+			task.acceptTurn(task.claimTurn(TurnPurpose.mainWork));
+			b.handleAnswer("2", new RecordingEnricher, childQid, "resume your work").ignoreResult();
+			drainNextTicks();
+			assert(childAnswers.length == 1 && !childAnswers[0].isError);
+			assert(parseMailboxIncomingEvent!AnswerResult(childAnswers[0]).message == "resume your work");
+			return;
 		}
 		if (scenario == Case.cycles || scenario == Case.continuationCycle || stoppedCycle)
 		{
@@ -16060,11 +16498,17 @@ unittest { testCarrierlessTurn(OutstandingTurnCase.failed); }
 @("Native background work gets one reminder alongside outstanding CyDo work")
 unittest { testCarrierlessTurn(OutstandingTurnCase.background); }
 
+@("Idle settlement does not read background work from a session without the capability")
+unittest { testCarrierlessTurn(OutstandingTurnCase.unobservableBackground); }
+
 @("An unrelated presented question stays open while a task waits")
 unittest { testCarrierlessTurn(OutstandingTurnCase.unrelated); }
 
 @("Two direct cycles each get one reminder while an older unrelated question stays open")
 unittest { testCarrierlessTurn(OutstandingTurnCase.cycles); }
+
+@("Two idle settlements with a running job leave the child's question open for a later answer")
+unittest { testCarrierlessTurn(OutstandingTurnCase.backgroundCycle); }
 
 @("End after Stop reminds both children and releases their blocked Asks")
 unittest { testCarrierlessTurn(OutstandingTurnCase.stoppedCycle); }

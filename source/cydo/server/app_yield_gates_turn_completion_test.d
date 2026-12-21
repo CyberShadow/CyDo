@@ -4365,7 +4365,7 @@ unittest
 				app.persistence.setLifecycleStatus(id, TaskStatus.active, "", null);
 				return resolve(SubmissionOutcome());
 			},
-			singletonForTask: (int id, string name) {
+			singletonForTask: (int id, string name, Exception delegate() beforeWrite) {
 				assert(id == tid && name == "worker");
 				++singletonAttempts;
 				return reject!(int, Exception)(new Exception("Singleton startup refused by fixture"));

@@ -389,7 +389,9 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	void signalScopeKill() {}
 	@property string killScope() const { return "test process"; }
 	BackgroundWork[] runningWork;
-	@property const(BackgroundWork)[] backgroundWork() { return runningWork; }
+	bool observesBackgroundWork = true;
+	@property bool backgroundWorkObservable() { return observesBackgroundWork; }
+	@property const(BackgroundWork)[] backgroundWork() { assert(backgroundWorkObservable); return runningWork; }
 	@property void onNativeSessionStarted(void delegate(string) dg)
 	{
 		nativeSessionStartedHandler_ = dg;
@@ -865,6 +867,8 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		return makeAppDispatchTestBackend(app, WorkflowToolsHost(
 			canReceiveAsk: (int tid) => canReceiveAsk,
 			getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
+			taskTable: () => &app.tasks,
+			taskTypesForProject: path => app.taskTypeCatalog.getTaskTypesForProject(path),
 			taskSessionRunner: () => app.taskSessionRunner,
 			persistYieldGatesNagged: &app.persistence.setYieldGatesNagged,
 			isSingletonTask: &app.taskCreation.isSingletonTask,

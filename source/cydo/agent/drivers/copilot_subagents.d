@@ -519,6 +519,7 @@ private final class CopilotSubagentRoute : AgentSession, LiveTurnSession
 	@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
 	@property void onToolCallsAbandoned(void delegate() callback) {}
 	@property bool toolCallsSurviveStdinClose() { return true; }
+	@property bool backgroundWorkObservable() { return false; }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 }
 

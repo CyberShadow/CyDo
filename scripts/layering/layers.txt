@@ -40,6 +40,7 @@ layer workflow-support
   usage: cydo.workflow.usage*
   batch: cydo.workflow.batch*
   mailbox: cydo.workflow.mailbox
+  worktree_lock: cydo.workflow.worktree_lock
   questions: cydo.workflow.questions*
 
 layer history

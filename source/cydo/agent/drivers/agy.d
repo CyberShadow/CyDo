@@ -2025,6 +2025,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		return lifecycle_.endRequested || lifecycle_.phase >= AgyPhase.draining ||
 			(server_ !is null && server_.inputClosed);
 	}
+	@property bool backgroundWorkObservable() { return false; }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 
 	// ---- PermissionPromptSession implementation ----

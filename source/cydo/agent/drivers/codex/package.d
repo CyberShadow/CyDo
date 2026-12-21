@@ -3737,6 +3737,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Ac
 	@property string killScope() const { return server.killScope(tid); }
 
 	// Not tracked: a command outliving its turn reports to the UI only.
+	@property bool backgroundWorkObservable() { return false; }
 	@property const(BackgroundWork)[] backgroundWork()
 	{
 		return null;

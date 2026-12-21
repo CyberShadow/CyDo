@@ -2024,6 +2024,7 @@ final class OpencodeSession : McpStatusSession, NativeHistoryMutationSession, De
 	@property bool alive() { return server_.lease.alive; }
 	@property bool toolCallsSurviveStdinClose() { return true; }
 	@property bool inputClosed() { return ending_.begun; }
+	@property bool backgroundWorkObservable() { return true; }
 	@property const(BackgroundWork)[] backgroundWork()
 	{
 		auto running = fold_ ? fold_.backgroundWork() : null;

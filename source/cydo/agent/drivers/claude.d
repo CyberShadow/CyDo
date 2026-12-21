@@ -3542,6 +3542,7 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		return !process.exited;
 	}
 
+	@property bool backgroundWorkObservable() { return true; }
 	@property const(BackgroundWork)[] backgroundWork()
 	{
 		return liveBackgroundTasks_;
