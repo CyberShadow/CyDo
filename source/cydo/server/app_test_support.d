@@ -584,14 +584,17 @@ version (unittest) private final class GatedSubmissionCopilotAgent : CopilotAgen
 version (unittest) private final class PreparedSubmissionExitRunner : TaskSessionRunner
 {
 	private string sharedTmpPath_;
+	private bool isolateFilesystem_;
 	private void delegate(int) checkWorkspace_;
 
-	this(string fixtureRoot, TaskSessionRunnerHost host, void delegate(int) checkWorkspace = null)
+	this(string fixtureRoot, TaskSessionRunnerHost host, void delegate(int) checkWorkspace = null,
+		bool isolateFilesystem = false)
 	{
 		import std.file : mkdirRecurse;
 
 		super(withTestAdmissionDefaults(host));
 		checkWorkspace_ = checkWorkspace;
+		isolateFilesystem_ = isolateFilesystem;
 		sharedTmpPath_ = buildPath(fixtureRoot, "shared-tmp");
 		mkdirRecurse(sharedTmpPath_);
 	}
@@ -603,6 +606,7 @@ version (unittest) private final class PreparedSubmissionExitRunner : TaskSessio
 			checkWorkspace_(tid);
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;
+		launch.processLaunch.sandbox.isolate_filesystem = isolateFilesystem_;
 		launch.processLaunch.nativeHistoryProfile = NativeHistoryProfile(taskAgent.require().driver, sharedTmpPath_);
 		host_.getTask(tid).installLaunch(launch.processLaunch);
 		return launch;
@@ -852,6 +856,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		app.workflowTools = makeSubmissionWorkflowTools(false);
 		session = new GatedSubmissionSession;
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session);
+		installDiskInspectionFixture(app);
 		app.seedCatalog();
 	}
 
@@ -882,6 +887,22 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		));
 	}
 
+}
+
+version (unittest) package(cydo.server) void installDiskInspectionFixture(App app)
+{
+	import cydo.server.disk_inspection_requests : DiskInspectionRequests, DiskInspectionRequestsHost;
+
+	app.diskInspections = new DiskInspectionRequests(DiskInspectionRequestsHost(
+		lookupTask: &app.lookupTask,
+		recordUnavailableAgentRefusal: (int, const ref TaskActionDecision decision, string) {
+			assert(decision.refusal.get.kind != TaskRefusal.Kind.unavailableAgent);
+		},
+		failFast: (Exception error) { throw error; },
+		runner: app.taskSessionRunner,
+		workflow: app.workflowTools,
+		clients: app.clientHub,
+	));
 }
 
 version (unittest) package(cydo.server) WorkflowToolsBackend makeAppDispatchTestBackend(App app, WorkflowToolsHost host)
@@ -1040,6 +1061,7 @@ version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 			outputPath: (const TaskData* td) => "",
 			taskProducesCommitOutput: (string path, string typ) => false,
 		));
+		installDiskInspectionFixture(app);
 	}
 
 	private void addChild(int tid, size_t ordinal)
@@ -1156,6 +1178,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		|| scenario == "accepted successor supersedes the deferred result";
 	bool deliveryRefusal = scenario.startsWith("refused") && scenario.endsWith("mailbox delivery");
 	bool awaitedDeliveryRefusal = scenario == "refused awaited mailbox delivery";
+	const manualCleanup = scenario.startsWith("manual disk cleanup");
+	const endedRootCleanup = scenario == "manual disk cleanup wakes ended root";
+	const diskGateAfterManual = scenario == "manual disk cleanup before automatic gate";
 	bool senderPurpose = scenario.startsWith("purpose: ");
 	bool gatePurpose = scenario == "purpose: gate retry";
 	bool liveSubtaskSteering = scenario == "live subtask steering";
@@ -1169,7 +1194,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	bool historyCancelledGate = scenario == "held End gate history cancelled after send";
 	bool undoIdleAfterRefusal = scenario == "held End gate refused before undo becomes idle";
 	bool mootGateRefusal = historyCancelledGate || undoIdleAfterRefusal;
-	bool missingOutputs = (!heldEnd && !liveSubtaskSteering) || heldEndGate;
+	bool missingOutputs = (!heldEnd && !liveSubtaskSteering && !manualCleanup) || heldEndGate;
 	bool answerReminder = scenario.canFind("answer reminder");
 	bool emptyMailboxAtGrant = scenario == "empty mailbox at grant";
 	bool questionAutoEnd = consumerAutoEnd || scenario == "question during auto-end"
@@ -1198,6 +1223,11 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	write(buildPath(defs, "gates", "missing_outputs.md"), "{{missing_outputs}}\n");
 	if (endDiskProbe)
 		write(buildPath(defs, "gates", "disk_cleanup.md"), "Clean disk now\n");
+	if (manualCleanup)
+	{
+		import std.file : copy;
+		copy(repositoryTestPath("defs/gates/disk_cleanup.md"), buildPath(defs, "gates", "disk_cleanup.md"));
+	}
 	write(buildPath(defs, "prompts", "start.md"), "{{task_description}}\n");
 	write(buildPath(defs, "task-types.yaml"),
 		"user_entry_points:\n"
@@ -1224,7 +1254,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	scope (exit)
 		fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.runtimeState.testConfig.system_keyword = "SYSTEM";
-	if (endDiskProbe)
+	if (endDiskProbe || diskGateAfterManual)
 		fixture.app.runtimeState.testConfig.disk_cleanup_threshold_bytes = 1;
 	fixture.app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "test", root: root)];
 	fixture.app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
@@ -1361,7 +1391,9 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		},
 		sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
 			const(ContentBlock)[] blocks, const(CydoMeta)[] meta, string correlationId, void delegate(TaskData*) commit) =>
-			fixture.app.sendTaskMessage(tid, target, claim, blocks, null, meta, correlationId, acceptedSubmissionMutation: commit),
+			manualCleanup
+				? fixture.app.sendPreparedKnownSystemMessage(tid, target, claim, blocks, meta, correlationId, commit: commit)
+				: fixture.app.sendTaskMessage(tid, target, claim, blocks, null, meta, correlationId, acceptedSubmissionMutation: commit),
 	));
 
 	auto codexAgent = new GatedSubmissionCodexAgent;
@@ -1403,7 +1435,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		sessionRemoving: &fixture.app.outbox.sessionRemoving,
 		pump: (int tid) => fixture.app.workflowTools.pump(tid),
 		hasOutstandingWork: (int tid) => (endDiskProbe || mailboxWithdrawal) && fixture.app.workflowTools.hasOutstandingWork(tid),
-		hasLiveBatchOwner: (int tid) => ((gatePurpose || liveSubtaskSteering) && fixture.app.workflowTools.hasLiveBatchOwner(tid))
+		hasLiveBatchOwner: (int tid) => ((gatePurpose || liveSubtaskSteering || diskGateAfterManual) && fixture.app.workflowTools.hasLiveBatchOwner(tid))
 			|| scenario == "yield retry wake" || consumerAutoEnd || answerReminder
 			|| emptyMailboxAtGrant || awaitedDeliveryRefusal,
 		runYieldProbe: (YieldProbeInput input, YieldGitProbes delegate() job) {
@@ -1419,6 +1451,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			++diskScans;
 			if (endDiskProbe)
 				return diskScans == 1 ? firstDiskScan : secondDiskScan;
+			if (diskGateAfterManual)
+			{
+				DiskEvaluation high;
+				high.usage.totalBytes = 1;
+				return resolve(high);
+			}
 			return mootGateRefusal
 				? reject!DiskEvaluation(new Exception("Unexpected disk scan after moot End gate refusal"))
 				: resolve(DiskEvaluation.init);
@@ -1437,7 +1475,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		sendBackgroundWorkReminder: (tid, target, running) => fixture.app.workflowTools.sendBackgroundWorkReminder(tid, target, running),
 		onTaskTurnCompletedAlive: (int tid) {
 			++completedTurns;
-			if (completionScenario || mailboxWithdrawal)
+			if (completionScenario || mailboxWithdrawal || manualCleanup)
 				fixture.app.workflowTools.onTaskTurnCompletedAlive(tid);
 		},
 		recordChildTerminal: (int tid) => false,
@@ -1499,7 +1537,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	), scenario == "manual resume loses workspace" ? (int tid) {
 		auto current = &fixture.app.tasks[tid];
 		fixture.app.taskPathResolver.workspaceForTask(tid, current.workspace, current.projectPath);
-	} : null);
+	} : null, isolateFilesystem: endedRootCleanup);
 	fixture.app.taskSessionRunner = runner;
 	fixture.app.taskList.catalogChanged(fixture.tid);
 	fixture.app.taskList.publisher.flush();
@@ -1722,6 +1760,107 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			auto nativeId = heldEnd ? "held-end-session" : "saved-session";
 			old.emitNativeSessionStarted(nativeId);
 			old.emitNativeSessionPersisted(nativeId);
+		}
+		if (manualCleanup)
+		{
+			auto app = fixture.app;
+			old.outputHandler_(TranslatedEvent(
+				`{"type":"turn/result","subtype":"success","result":"main report"}`, null));
+			drainNextTicks();
+			assert(task.status == TaskStatus.alive && task.resultText == "main report");
+			const completedChild = scenario == "manual disk cleanup wakes completed child";
+			const stopped = completedChild || endedRootCleanup;
+			if (stopped)
+			{
+				runner.endTask(createdTid);
+				drainNextTicks();
+				assert(old.inputClosed);
+				old.deliverServerExit(0);
+				drainNextTicks();
+				assert(runner.sessionForTask(createdTid) is null && task.status == TaskStatus.completed);
+				if (completedChild)
+				{
+					auto parent = app.persistence.createTask();
+					app.tasks[parent] = TaskData(parent, "test", projectPath);
+					task.parentTid = parent;
+					task.relationType = "subtask";
+					task.taskType = "worker";
+				}
+			}
+			installDiskInspectionFixture(app);
+			app.diskInspections.setScanForTest((int tid) {
+				assert(tid == createdTid);
+				DiskEvaluation evaluation;
+				if (endedRootCleanup)
+					evaluation.usage.totalBytes = evaluation.usage.temporaryBytes = 5;
+				return resolve(evaluation);
+			});
+
+			const nagged = task.naggedYieldGates;
+			auto request = WsMessage(type: WsRequestType.request_disk_cleanup, tid: createdTid, correlation_id: "manual-disk");
+			const before = fixture.socket.sent.length;
+			app.handleWsMessage(fixture.socket.client, toJson(request));
+			drainNextTicks();
+			auto cleanupSession = latestSession;
+			const index = stopped ? 0 : 1;
+			assert((cleanupSession !is old) == stopped);
+			assert(cleanupSession.sendCalls == index + 1);
+			assert(cleanupSession.contents[index][0].text.canFind("The user asked you"));
+			if (endedRootCleanup)
+				assert(cleanupSession.contents[index][0].text.canFind(
+					"Temporary directory /tmp/cydo-task-" ~ createdTid.to!string ~ ": 5 bytes"));
+			assert(resumeReplies(fixture.socket.sent[before .. $]).length == 0);
+			cleanupSession.accept(index, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+			auto replies = resumeReplies(fixture.socket.sent[before .. $]);
+			assert(replies.length == 1);
+			assertTaskWriteResult(replies[0], request);
+			assert(task.turns.resultPurpose == TurnPurpose.aside);
+			cleanupSession.outputHandler_(TranslatedEvent(
+				`{"type":"turn/result","subtype":"success","result":"cleanup reply"}`, null));
+			drainNextTicks();
+			assert(cleanupSession.sendCalls == index + 1);
+			assert(task.resultText == "main report" && task.failureText.length == 0
+				&& task.naggedYieldGates == nagged);
+
+			if (completedChild)
+			{
+				assert(task.status == TaskStatus.completed && cleanupSession.inputClosed);
+				cleanupSession.deliverServerExit(0);
+				drainNextTicks();
+				assert(runner.sessionForTask(createdTid) is null);
+				assert(task.status == TaskStatus.completed && task.resultText == "main report");
+			}
+			else
+			{
+				assert(task.status == TaskStatus.alive && !cleanupSession.inputClosed
+					&& runner.sessionForTask(createdTid) is cleanupSession);
+				if (diskGateAfterManual)
+				{
+					auto parent = app.persistence.createTask();
+					app.tasks[parent] = TaskData(parent, "test", projectPath);
+					app.tasks[parent].status = TaskStatus.active;
+					app.tasks[parent].observeTurn();
+					task.parentTid = parent;
+					task.relationType = "subtask";
+					task.taskType = "worker";
+					app.persistence.setParentTid(createdTid, parent);
+					app.workflowTools.registerBatchAndAwait(parent.to!string, new RecordingEnricher,
+						[LaunchedTask(createdTid)], new ToolCallCancellation).ignoreResult();
+					assert(app.workflowTools.hasLiveBatchOwner(createdTid));
+					runner.requestDead(createdTid).ignoreResult();
+					drainNextTicks();
+					assert(cleanupSession.inputClosed);
+					cleanupSession.deliverServerExit(0);
+					drainNextTicks();
+					auto automatic = latestSession;
+					assert(diskScans == 1 && yieldWakes == 1);
+					assert(automatic !is cleanupSession && automatic.sendCalls == 1);
+					assert(automatic.contents[0][0].text.canFind("Your earlier final message stays your result"));
+					assert(task.naggedYieldGates.contains(YieldGate.diskCleanup));
+				}
+			}
+			return;
 		}
 		if (heldEnd)
 		{

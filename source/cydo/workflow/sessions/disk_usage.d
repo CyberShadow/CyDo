@@ -5,6 +5,8 @@ import cydo.foundation.platform.features : Feature, supportsFeature;
 version (unittest) import cydo.foundation.testing : initTestRepo, requireUnprivilegedTestRunner, testGitEnvironment, TestDir;
 
 import ae.utils.promise : Promise;
+import std.datetime.systime : Clock;
+import cydo.domain.tasks.model : stdTimeToUnixMillis;
 import ae.utils.promise.concurrency : threadAsync;
 import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath, taskTmpHostPath;
 import cydo.runtime.storage.nix_roots : NixClosureReport, reportNixClosures;
@@ -16,6 +18,8 @@ struct DiskEvaluation
 	DiskUsageResult usage;
 	NixClosureReport nix;
 	bool hasForkWorktree;
+	string taskDir, temporaryDir, sharedTmpDir;
+	long measuredAt;
 }
 
 struct DiskUsageHost
@@ -58,11 +62,16 @@ Promise!DiskEvaluation measureDiskUsageAsync(DiskScanInput input,
 	NixClosureReport delegate(DiskSymlink[]) reporter)
 {
 	auto workerInput = input;
+	auto measuredAt = stdTimeToUnixMillis(Clock.currTime.stdTime);
 	return threadAsync({
 		DiskEvaluation result;
 		result.usage = measureDiskUsage(workerInput, list);
 		result.nix = reporter(result.usage.symlinks);
 		result.hasForkWorktree = workerInput.forkWorktree.length != 0;
+		result.taskDir = workerInput.taskDir;
+		result.temporaryDir = workerInput.temporaryDir;
+		result.sharedTmpDir = workerInput.sharedTmpDir;
+		result.measuredAt = measuredAt;
 		return result;
 	});
 }

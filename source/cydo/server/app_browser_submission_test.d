@@ -1613,6 +1613,7 @@ unittest
 	import std.conv : to;
 
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.server.app_test_support : installDiskInspectionFixture;
 
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
@@ -1665,6 +1666,7 @@ unittest
 	assert(questions[0].text == "question for stopped task");
 	assert(results.length == 0);
 
+	installDiskInspectionFixture(app);
 	app.deleteWorkflowTask(target);
 	drainNextTicks();
 

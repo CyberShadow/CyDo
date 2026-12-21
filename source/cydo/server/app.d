@@ -30,6 +30,7 @@ import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
 import cydo.agent.process : closeAgentProcesses, killAllAgentProcesses, liveAgentProcesses, LiveAgentProcess;
 import cydo.mcp : McpResult;
+import cydo.server.disk_inspection_requests : DiskInspectionRequests, DiskInspectionRequestsHost;
 import cydo.server.task_list : TaskList, TaskListHost, TaskLaunchAvailability;
 import cydo.server.task_type_subscriptions : TaskTypeSubscriptions, TaskTypeSubscriptionsHost;
 import cydo.server.task_settings : TaskSettings, TaskSettingsHost;
@@ -165,6 +166,7 @@ class App
 	package(cydo.server) DraftSync draftSync;
 	package(cydo.server) TaskSettings taskSettings;
 	private SessionMcp sessionMcp;
+	package(cydo.server) DiskInspectionRequests diskInspections;
 	package(cydo.server) TaskPrompts taskPrompts;
 	package(cydo.server) TaskCreation taskCreation;
 	package(cydo.server) SessionSteering sessionSteering;
@@ -1009,6 +1011,8 @@ class App
 			shuttingDown: () => shuttingDown,
 			taskTypeCatalog: taskTypeCatalog,
 		));
+		diskInspections = new DiskInspectionRequests(DiskInspectionRequestsHost(
+			&lookupTask, &recordUnavailableAgentRefusal, &failFast, taskSessionRunner, workflowTools, clientHub));
 		installSubscriptionHooks();
 		taskMutationService = new TaskMutationService(TaskMutationServiceHost(
 			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
@@ -1361,9 +1365,7 @@ class App
 	}
 
 	package(cydo.server) TaskActionDecision admitTaskAction(int tid, TaskAction action)
-	{
-		return taskSessionRunner.admitTask(tasks[tid]).decide(action);
-	}
+		{ return taskSessionRunner.admitTask(tasks[tid]).decide(action); }
 
 	package(cydo.server) void reportTaskRefusal(MutationReplySocket reply, int tid,
 		const ref TaskActionDecision decision, string command)
@@ -1386,9 +1388,7 @@ class App
 	version (unittest) package(cydo.server) bool delegate(string command, Nullable!TaskActionDecision) interceptTaskCommand;
 
 	private bool effectivelyPaused(ref const TaskData task)
-	{
-		return task.resource.isVirtual ? tasks[ownerTid(task, &lookupTask)].paused : task.paused;
-	}
+		{ return task.resource.isVirtual ? tasks[ownerTid(task, &lookupTask)].paused : task.paused; }
 	package(cydo.server) void handleWsMessage(Client ws, string text)
 	{
 		auto json = jsonParse!WsMessage(text);
@@ -1452,7 +1452,7 @@ class App
 			}
 		}
 		else if (task !is null && json.type != WsRequestType.request_history && json.type != WsRequestType.locate_question_event
-			&& json.type != WsRequestType.recall_outbox_item && json.type != WsRequestType.unsubscribe_history)
+			&& json.type != WsRequestType.recall_outbox_item && json.type != WsRequestType.unsubscribe_history && !DiskInspectionRequests.handles(json.type))
 		{
 			auto action = commandAction(json.type);
 			if (!action.isNull)
@@ -1489,9 +1489,8 @@ class App
 
 		final switch (json.type)
 		{
-			case WsRequestType.request_mcp_status, WsRequestType.mcp_reconnect, WsRequestType.mcp_toggle:
-				sessionMcp.handle(ws, json, mcpEnabled);
-				break;
+			case WsRequestType.request_disk_usage, WsRequestType.request_disk_cleanup: return diskInspections.handle(ws, json);
+			case WsRequestType.request_mcp_status, WsRequestType.mcp_reconnect, WsRequestType.mcp_toggle: return sessionMcp.handle(ws, json, mcpEnabled);
 			case WsRequestType.pause, WsRequestType.unpause:
 				auto reason = task is null ? "Task does not exist"
 					: json.type == WsRequestType.pause ? taskSessionRunner.pauseTask(json.tid)
@@ -2087,6 +2086,7 @@ class App
 		if (!deleted.isNull)
 			logDraftWrite(tid, deleted.get.status, "task-delete", deleted.get.draft, "");
 		taskSessionRunner.discardPendingExit(tid);
+		diskInspections.forget(tid);
 		if (auto task = tid in tasks)
 		{
 			const sessionId = taskSessionRunner.nativeSessionIdForOwnership(*task);

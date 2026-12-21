@@ -2,6 +2,7 @@ import type { TaskCapabilities } from "../protocol";
 
 export const testTaskCapabilities: TaskCapabilities = {
   send: true,
+  disk_cleanup: true,
   interrupt: true,
   stop: true,
   resume: true,

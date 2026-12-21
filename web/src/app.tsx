@@ -409,6 +409,8 @@ function AppContent() {
     taskSettings,
     taskPrompts,
     requestTaskSettings,
+    requestDiskUsage,
+    requestDiskCleanup,
     requestMcpStatus,
     mcpReconnect,
     mcpToggle,
@@ -1108,6 +1110,8 @@ function AppContent() {
                           settings={taskSettings.get(pane.tid)}
                           settingsPrompts={taskPrompts[pane.tid]}
                           requestTaskSettings={requestTaskSettings}
+                          requestDiskUsage={requestDiskUsage}
+                          requestDiskCleanup={requestDiskCleanup}
                           requestMcpStatus={requestMcpStatus}
                           mcpReconnect={mcpReconnect}
                           mcpToggle={mcpToggle}

@@ -870,6 +870,35 @@ export class HarnessClient {
     );
   }
 
+  requestDiskUsage(tid: number) {
+    const correlation_id = crypto.randomUUID();
+    this.model.requestDiskUsage(tid, correlation_id);
+    this.send({ type: "request_disk_usage", tid, correlation_id });
+    return this.waitFor("Disk usage reply", () => {
+      const usage = this.tasks.get(tid)?.diskUsage;
+      return usage?.requestId === correlation_id && !usage.pending
+        ? usage
+        : undefined;
+    });
+  }
+
+  requestDiskCleanup(tid: number) {
+    const correlation_id = crypto.randomUUID();
+    this.model.requestDiskCleanup(tid, correlation_id);
+    this.send({ type: "request_disk_cleanup", tid, correlation_id });
+    return this.waitFor("Disk cleanup reply", () =>
+      this.frames.find(
+        (
+          frame,
+        ): frame is Extract<ControlMessage, { type: "task_write_result" }> =>
+          "type" in frame &&
+          frame.type === "task_write_result" &&
+          frame.tid === tid &&
+          frame.correlation_id === correlation_id,
+      ),
+    );
+  }
+
   interrupt(tid: number) {
     this.send({ type: "interrupt", tid });
   }

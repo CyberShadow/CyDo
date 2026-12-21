@@ -402,7 +402,7 @@ enum TaskAction
 {
 	send, interrupt, stop, resume, fork, undo, edit_message, edit_raw_event,
 	unsend, send_now, draft, configure, respond, approve_retry, manage, promote, ask_target, background_tool_call,
-	mcp_status, mcp_reconnect, mcp_toggle,
+	mcp_status, mcp_reconnect, mcp_toggle, disk_cleanup,
 }
 
 struct TaskRefusal
@@ -860,6 +860,8 @@ version (unittest) private immutable emptyNativeHistoryEnv = PreparedNativeHisto
 
 version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults(TaskSessionRunnerHost host)
 {
+	if (host.catalogChanged is null)
+		host.catalogChanged = (int tid) {};
 	if (host.runYieldProbe is null)
 		host.runYieldProbe = (YieldProbeInput, YieldGitProbes delegate() job) => resolve(job());
 	if (host.projectRepo is null)
@@ -1133,6 +1135,12 @@ class TaskSessionRunner
 		host_.requestYieldGateRetry(tid, finding);
 	}
 
+	private void removeEndScan(int tid)
+	{
+		if (endScans_.remove(tid))
+			host_.catalogChanged(tid);
+	}
+
 	private void runEndGates(int tid)
 	{
 		auto task = requireTask(tid, "End gates require a live task");
@@ -1150,6 +1158,7 @@ class TaskSessionRunner
 		const token = ++nextDiskGateToken_;
 		const incarnation = task.sessionIncarnation;
 		endScans_[tid] = EndScan(token);
+		host_.catalogChanged(tid);
 		bool stillCurrent()
 		{
 			auto scan = tid in endScans_;
@@ -1160,7 +1169,7 @@ class TaskSessionRunner
 					&& !current.archived && !current.sessionKilled
 					&& !current.treeKilled && !current.turns.turnOpen && !sessionEnding(tid))
 					return true;
-				endScans_.remove(tid);
+				removeEndScan(tid);
 			}
 			tracef("Discarding stale End gate evaluation for tid=%d token=%s", tid, token);
 			return false;
@@ -1178,7 +1187,7 @@ class TaskSessionRunner
 		auto sharedTmpPath = task.launch.sandbox.sharedTmpPath;
 		runYieldGates(task, task.launch.sandbox.isolate_filesystem, sharedTmpBaseline(tid), &acceptResult,
 			{
-				endScans_.remove(tid);
+				removeEndScan(tid);
 				return sharedTmpRuns_.exclusivity(sharedTmpPath, tid);
 			}, () => endTask(tid), (Exception e, string subject) {
 			failDiskGateEvaluation(tid, e, subject);
@@ -1250,6 +1259,12 @@ class TaskSessionRunner
 			taskTmpAgentPath(sharedTmpPath, task.tid, isolateFilesystem),
 			isolateFilesystem ? "/tmp" : sharedTmpPath,
 			taskTmpHostPath(sharedTmpPath, task.tid));
+	}
+
+	DiskDisplayPaths diskDisplayPaths(int tid)
+	{
+		auto task = requireTask(tid, "Disk display paths require an existing task");
+		return diskDisplayPaths(task, task.launch.sandbox.isolate_filesystem);
 	}
 
 	private void runDiskCleanupGate(TaskData* task, bool isolateFilesystem, immutable(SharedTmpBaseline) baseline,
@@ -1697,6 +1712,7 @@ class TaskSessionRunner
 
 		base.stop |= task.hasPendingWait || task.status == TaskStatus.sleeping;
 		base.approve_retry = !task.resource.isVirtual && base.respond;
+		base.disk_cleanup = base.send && selected.name.state == TaskAgentState.configured;
 		string launchFailure;
 		const needsLaunch = !task.resource.isVirtual && (base.send || base.resume)
 			&& (!alive || task.ending || task.processQueue.deadPending);
@@ -1723,9 +1739,21 @@ class TaskSessionRunner
 			if (compacting && (action == TaskAction.undo || action == TaskAction.fork))
 				return refuse(TaskRefusal.Kind.destination, copilotHistoryCompactionRefusal);
 
+			if (action == TaskAction.disk_cleanup)
+			{
+				if (task.resource.isVirtual || !task.firstSubmissionAccepted || task.archived
+					|| task.archiving || task.status == TaskStatus.sleeping)
+					return refuse(TaskRefusal.Kind.unsupported);
+				if (task.paused)
+					return refuse(TaskRefusal.Kind.destination, "Task is paused");
+				if (task.turns.busy || task.ending || task.turns.endRequested
+					|| task.tid in pendingDiskExits_ || task.tid in endScans_)
+					return refuse(TaskRefusal.Kind.destination, "Task is busy");
+			}
+
 			enum family = [TaskAction.send, TaskAction.respond, TaskAction.approve_retry, TaskAction.ask_target,
 				TaskAction.resume, TaskAction.unsend, TaskAction.send_now, TaskAction.background_tool_call, TaskAction.fork,
-				TaskAction.undo, TaskAction.edit_message, TaskAction.edit_raw_event];
+				TaskAction.undo, TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.disk_cleanup];
 			if (!supported && (agent !is null || !family.canFind(action)))
 				return refuse(TaskRefusal.Kind.unsupported);
 			if (family.canFind(action) && (selected.name.state == TaskAgentState.unconfigured
@@ -1735,7 +1763,7 @@ class TaskSessionRunner
 				return refuse(TaskRefusal.Kind.unsupported);
 
 			if (launchFailure.length && (action == TaskAction.approve_retry
-				|| (needsLaunch && (action == TaskAction.send || action == TaskAction.resume))))
+				|| (needsLaunch && (action == TaskAction.send || action == TaskAction.resume || action == TaskAction.disk_cleanup))))
 				return refuse(TaskRefusal.Kind.launch, launchFailure);
 
 			if (action == TaskAction.edit_message && !supportsMessageEditing(agent)
@@ -4127,7 +4155,7 @@ public:
 				? turnFailureReason(ev.translated, outcome.end_reason) : null;
 			bool failedYield = inYieldGateWindow(current) && failed && awaited;
 			bool wasBusy = current.turns.busy;
-			endScans_.remove(tid);
+			removeEndScan(tid);
 			current.recordTurnResult(TurnResult(failureReason, failedYield, batchWaiting),
 				interrupted);
 			if (wasBusy && current.turns.quiescent)
@@ -4342,7 +4370,7 @@ public:
 				enforce((*binding).owner is session,
 					"Exiting session does not own its live history binding");
 			auto current = host_.getTask(tid);
-			endScans_.remove(tid);
+			removeEndScan(tid);
 			if (current !is null)
 			{
 				if (current.detachTurn())
@@ -14050,6 +14078,7 @@ version (unittest) package(cydo) final class SleepingExitFixture
 		lifecycle.onSleepEnded = &waits.onSleepEnded;
 		runner.host_.transitionTaskFrom = &lifecycle.transitionTask;
 		runner.host_.transitionTask = (id, from, to, change) => lifecycle.transitionTask(id, [from], to, change);
+		runner.host_.broadcastHistoryOperations = (int) {};
 		runner.host_.persistTaskPaused = &database.setTaskPaused;
 		runner.host_.conditionWaits = () => waits;
 		waits.restore();
@@ -14786,4 +14815,61 @@ unittest
 	TaskData task = TaskData(1, "local", "/project");
 	static assert(!__traits(compiles, task.title_ = ""));
 	static assert(!__traits(compiles, task.turns.observeTurn()));
+}
+
+@("Manual disk cleanup admission follows task lifecycle and outstanding turn work")
+unittest
+{
+	auto task = TaskData(1, "local", "/tmp");
+	task.agentName = "codex";
+	task.firstSubmissionAccepted = true;
+	task.status = TaskStatus.alive;
+	auto owner = TaskData(2, "local", "/tmp");
+	auto agent = new CodexAgent;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid == task.tid ? &task : &owner,
+		taskAgent: (const TaskData* task) => testTaskAgent("codex", agent),
+	));
+	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid)));
+	owner.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(owner.tid)));
+	auto admitted = () => runner.admitTask(task).decide(TaskAction.disk_cleanup).admitted;
+
+	runner.sessions_[task.tid] = TaskSessionRunner.SessionBinding(new YieldGateTestSession, agent);
+	assert(admitted(), "idle live task");
+	auto claim = task.claimTurn(TurnPurpose.userWork);
+	assert(!admitted(), "busy turn");
+	task.releaseTurn(claim);
+	assert(admitted());
+
+	runner.sessions_.remove(task.tid);
+	assert(admitted(), "stopped root");
+	runner.pendingDiskExits_[task.tid] = TaskSessionRunner.PendingDiskExit.init;
+	assert(!admitted(), "pending disk exit");
+	runner.pendingDiskExits_.remove(task.tid);
+	runner.endScans_[task.tid] = TaskSessionRunner.EndScan.init;
+	assert(!admitted(), "End scan");
+	runner.endScans_.remove(task.tid);
+	assert(admitted());
+
+	task.firstSubmissionAccepted = false;
+	assert(!admitted(), "unaccepted draft");
+	task.firstSubmissionAccepted = true;
+	task.archived = true;
+	assert(!admitted(), "archived task");
+	task.archived = false;
+	task.archiving = true;
+	assert(!admitted(), "archiving task");
+	task.archiving = false;
+	task.status = TaskStatus.sleeping;
+	assert(!admitted(), "sleeping task");
+
+	task.status = TaskStatus.completed;
+	task.parentTid = owner.tid;
+	task.relationType = "subtask";
+	assert(admitted(), "completed child");
+	task.paused = true;
+	assert(!admitted(), "paused task");
+	task.paused = false;
+	task.resource = TaskResource(TaskResourceKind.codex_thread, "virtual-task");
+	assert(!admitted(), "virtual task");
 }

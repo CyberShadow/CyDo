@@ -13,6 +13,7 @@ import type { CompactOperation, TaskCatalogRow } from "../protocol";
 import { McpServerList, type McpControls } from "./McpServerList";
 import type { McpStatusSnapshot } from "../generated/protocol";
 import { CompactAction } from "./CompactAction";
+import { formatBytes } from "../lib/formatBytes";
 import { useCopyFeedback } from "./CopyButton";
 
 export function TaskId({ tid }: { tid: number }) {
@@ -70,6 +71,10 @@ interface Props {
   entryPoint?: string;
   sessionInfo?: SessionInfo | null;
   model?: string | null;
+  diskUsage?: TaskState["diskUsage"];
+  diskCleanup?: TaskState["diskCleanup"];
+  canRequestCleanup?: boolean;
+  onRequestCleanup?: () => void;
   mcpStatus?: McpStatusSnapshot | null;
   mcpControls?: McpControls;
   agent_session_id?: TaskCatalogRow["agent_session_id"];
@@ -107,6 +112,10 @@ export function TaskPanel({
   entryPoint,
   sessionInfo,
   model,
+  diskUsage,
+  diskCleanup,
+  canRequestCleanup,
+  onRequestCleanup,
   mcpStatus,
   mcpControls,
   agent_session_id,
@@ -129,6 +138,7 @@ export function TaskPanel({
   const compactStripId = useId();
   const devMode = useDevMode();
   const [sourceOpen, setSourceOpen] = useState(false);
+  const disk = diskUsage?.view;
   const usage = alive && tid !== undefined ? contextUsage : undefined;
   const [focusOpen, setFocusOpen] = useState(false);
   const [focusDraft, setFocusDraft] = useState("");
@@ -173,6 +183,7 @@ export function TaskPanel({
             {compact && submitCompact && (
               <button
                 type="button"
+                class="task-panel-compact-button"
                 disabled={!compactReady}
                 title={compactReady ? undefined : compactReason}
                 aria-expanded={compact.instructions ? focusOpen : undefined}
@@ -359,6 +370,136 @@ export function TaskPanel({
               <div class="task-panel-row">
                 <dt>Last active</dt>
                 <dd>{new Date(lastActive).toLocaleString()}</dd>
+              </div>
+            )}
+            {onRequestCleanup && (
+              <div class="task-panel-row">
+                <dt>Disk usage</dt>
+                <dd>
+                  {diskUsage?.error ? (
+                    <p class="task-settings-note">{diskUsage.error}</p>
+                  ) : disk ? (
+                    <>
+                      <div class="task-panel-disk-summary">
+                        <span>{formatBytes(disk.total_bytes)}</span>
+                        <button
+                          type="button"
+                          class="task-panel-compact-button"
+                          disabled={!canRequestCleanup || diskCleanup?.pending}
+                          title={
+                            canRequestCleanup
+                              ? undefined
+                              : paused
+                                ? "Task is paused"
+                                : "Available when the task can accept a cleanup turn"
+                          }
+                          onClick={onRequestCleanup}
+                        >
+                          {diskCleanup?.pending
+                            ? "Requesting…"
+                            : "Request cleanup"}
+                        </button>
+                      </div>
+                      <details class="task-panel-disk-breakdown">
+                        <summary>Breakdown</summary>
+                        <table>
+                          <thead>
+                            <tr>
+                              <th scope="col">Category</th>
+                              <th scope="col">Size</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr>
+                              <th scope="row">
+                                Task directory
+                                {disk.absent.includes("task") && " · absent"}
+                                <small>{disk.task_dir}</small>
+                              </th>
+                              <td>{formatBytes(disk.task_bytes)}</td>
+                            </tr>
+                            <tr>
+                              <th scope="row">
+                                Task temp
+                                {disk.absent.includes("temporary") &&
+                                  " · absent"}
+                                <small>{disk.temporary_dir}</small>
+                              </th>
+                              <td>{formatBytes(disk.temporary_bytes)}</td>
+                            </tr>
+                            <tr>
+                              <th scope="row">
+                                Shared temp
+                                {disk.shared_temporary_bytes === null && (
+                                  <small>
+                                    Measured only while the task runs
+                                  </small>
+                                )}
+                              </th>
+                              <td>
+                                {disk.shared_temporary_bytes === null
+                                  ? "—"
+                                  : formatBytes(disk.shared_temporary_bytes)}
+                              </td>
+                            </tr>
+                            <tr>
+                              <th scope="row">
+                                Cleanup candidates{" "}
+                                <small>
+                                  {disk.candidate_count}{" "}
+                                  {disk.candidate_count === 1
+                                    ? "path"
+                                    : "paths"}
+                                </small>
+                              </th>
+                              <td>{formatBytes(disk.candidate_bytes)}</td>
+                            </tr>
+                            {disk.largest_closure && (
+                              <tr>
+                                <th scope="row">
+                                  Largest Nix closure
+                                  <small>
+                                    {disk.largest_closure.store_path}
+                                  </small>
+                                  <small>
+                                    {disk.largest_closure.link_count}{" "}
+                                    {disk.largest_closure.link_count === 1
+                                      ? "link"
+                                      : "links"}
+                                    {disk.closure_count > 1 &&
+                                      ` and ${disk.closure_count - 1} more closures`}
+                                  </small>
+                                </th>
+                                <td>
+                                  {formatBytes(disk.largest_closure.bytes)}
+                                </td>
+                              </tr>
+                            )}
+                            {disk.unmeasured_count > 0 && (
+                              <tr>
+                                <th scope="row">
+                                  Unmeasured paths{" "}
+                                  <small>
+                                    {disk.unmeasured_count}{" "}
+                                    {disk.unmeasured_count === 1
+                                      ? "path"
+                                      : "paths"}
+                                  </small>
+                                </th>
+                                <td>—</td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </details>
+                    </>
+                  ) : (
+                    "Measuring…"
+                  )}
+                  {diskCleanup?.error && (
+                    <p class="task-settings-note">{diskCleanup.error}</p>
+                  )}
+                </dd>
               </div>
             )}
           </dl>

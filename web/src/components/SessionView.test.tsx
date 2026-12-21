@@ -7,6 +7,7 @@ import { serverEndpoints } from "../serverEndpoints";
 import { createDraftImageUploads } from "../draftImageUploads";
 import { BROWSE_ONLY_REASON } from "../browseOnly";
 import { OverlayProvider } from "../overlay";
+import { diskUsageView } from "../testFixtures/diskUsage";
 import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
 import { options, type ComponentProps } from "preact";
 import { act } from "preact/test-utils";
@@ -3405,6 +3406,147 @@ describe("existing task details", () => {
       root,
     );
     expect(form()?.querySelector("select")?.disabled).toBe(true);
+  });
+
+  it("refreshes disk usage when a turn ends with the task panel open", async () => {
+    const root = roots.create();
+    const requestDiskUsage = vi.fn();
+    const render = (isProcessing: boolean) => {
+      roots.render(
+        session(
+          { firstSubmissionAccepted: true, isProcessing },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          { requestDiskUsage },
+        ),
+        root,
+      );
+    };
+
+    render(false);
+    expect(requestDiskUsage).not.toHaveBeenCalled();
+    await clickDetails(root);
+    expect(requestDiskUsage).toHaveBeenCalledExactlyOnceWith(7);
+    render(true);
+    expect(requestDiskUsage).toHaveBeenCalledTimes(1);
+    render(false);
+    expect(requestDiskUsage.mock.calls).toEqual([[7], [7]]);
+    render(false);
+    await clickDetails(root);
+    render(true);
+    render(false);
+    expect(requestDiskUsage).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes the open disk reading when an idle session stops", async () => {
+    const root = roots.create();
+    const requestDiskUsage = vi.fn();
+    const render = (alive: boolean) => {
+      roots.render(
+        session(
+          { firstSubmissionAccepted: true, isProcessing: false, alive },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          { requestDiskUsage },
+        ),
+        root,
+      );
+    };
+
+    render(true);
+    await clickDetails(root);
+    expect(requestDiskUsage.mock.calls).toEqual([[7]]);
+    render(false);
+    expect(requestDiskUsage.mock.calls).toEqual([[7], [7]]);
+  });
+
+  it("refreshes the open disk reading after archive and unarchive complete", async () => {
+    const root = roots.create();
+    const requestDiskUsage = vi.fn();
+    const render = (archived: boolean, archiving: boolean) => {
+      roots.render(
+        session(
+          { firstSubmissionAccepted: true, archived, archiving },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          { requestDiskUsage },
+        ),
+        root,
+      );
+    };
+
+    render(false, false);
+    await clickDetails(root);
+    expect(requestDiskUsage.mock.calls).toEqual([[7]]);
+    render(false, true);
+    expect(requestDiskUsage.mock.calls).toEqual([[7]]);
+    render(true, false);
+    expect(requestDiskUsage.mock.calls).toEqual([[7], [7]]);
+    render(true, true);
+    expect(requestDiskUsage.mock.calls).toEqual([[7], [7]]);
+    render(false, false);
+    expect(requestDiskUsage.mock.calls).toEqual([[7], [7], [7]]);
+  });
+
+  it("shows the same pending cleanup after closing and reopening the panel", async () => {
+    const root = roots.create();
+    let diskCleanup: TaskState["diskCleanup"] = null;
+    const render = () => {
+      roots.render(
+        session(
+          {
+            firstSubmissionAccepted: true,
+            capabilities: { ...testTaskCapabilities, disk_cleanup: true },
+            diskUsage: {
+              requestId: "reading",
+              pending: false,
+              queued: false,
+              view: diskUsageView,
+            },
+            diskCleanup,
+          },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          { requestDiskCleanup },
+        ),
+        root,
+      );
+    };
+    const requestDiskCleanup = vi.fn(() => {
+      diskCleanup = { pending: true };
+    });
+    const button = () =>
+      [...root.querySelectorAll<HTMLButtonElement>(".task-panel button")].find(
+        (element) => /Request cleanup|Requesting…/.test(element.textContent),
+      );
+
+    render();
+    await clickDetails(root);
+    await act(() => {
+      button()!.click();
+    });
+    render();
+    await clickDetails(root);
+    expect(button()).toBeUndefined();
+    await clickDetails(root);
+    expect(button()?.textContent).toBe("Requesting…");
+    expect(button()?.disabled).toBe(true);
+    expect(requestDiskCleanup).toHaveBeenCalledExactlyOnceWith(7);
+
+    diskCleanup = { pending: false, error: "Task is busy" };
+    render();
+    expect(button()?.disabled).toBe(false);
+    expect(
+      root.querySelector(".task-panel .task-settings-note")?.textContent,
+    ).toBe("Task is busy");
   });
 
   it("requests settings on open and on task updates while open", async () => {

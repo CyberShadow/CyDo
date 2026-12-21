@@ -3086,7 +3086,7 @@ unittest
 	string[] globals = ["create_task", "request_history", "locate_question_event", "unsubscribe_history", "recall_outbox_item", "compact_task", "pause", "unpause",
 		"request_task_settings", "request_task_prompts", "refresh_workspaces", "request_task_types"];
 	// Kill uses the same dedicated predicate as the published Kill capability.
-	string[] separatelyAdmitted = ["kill"];
+	string[] separatelyAdmitted = ["kill", "request_disk_usage", "request_disk_cleanup"];
 	import cydo.server.session_steering : commandAction;
 	string[] commandCases(string file, string signature, string switchHead, string switchEndMarker)
 	{
@@ -3108,13 +3108,16 @@ unittest
 		return result.sort().release;
 	}
 	assert(commandCases("session_steering.d", "Nullable!TaskAction commandAction", "switch (command)", "default:")
-		== commands.keys.sort().release);
+		== (commands.keys ~ ["request_disk_cleanup"]).sort().release);
 	assert(commandCases("app.d", "void handleWsMessage(", "switch (json.type)", "\n\t\t}")
 		== (commands.keys ~ globals ~ separatelyAdmitted).sort().release);
 	foreach (command, action; commands)
 		assert(commandAction(command).get == action, command);
-	foreach (command; globals ~ separatelyAdmitted)
+	foreach (command; globals ~ ["kill", "request_disk_usage"])
 		assert(commandAction(command).isNull, command);
+
+	// Disk inspection owns its admission and correlated replies.
+	assert(commandAction("request_disk_cleanup").get == A.disk_cleanup);
 
 	enum family = [A.send, A.respond, A.approve_retry, A.ask_target, A.resume, A.unsend, A.send_now,
 		A.background_tool_call, A.fork, A.undo, A.edit_message, A.edit_raw_event];
@@ -3265,6 +3268,7 @@ unittest
 			task.paused = false;
 		}
 		static foreach (name; __traits(allMembers, TaskAction))
+		static if (name != "disk_cleanup")
 		{{
 			enum action = __traits(getMember, A, name);
 			auto decision = admission.decide(action);
@@ -3324,6 +3328,7 @@ unittest
 				}
 			}
 		}}
+		assert(caps.disk_cleanup == admission.decide(A.disk_cleanup).admitted, cell);
 		auto undo = admission.decide(A.undo);
 		assert(caps.file_revert == undo.fileRevert, cell);
 		assert(caps.file_revert == (undo.admitted && effectiveDriver == AgentDriver.claude), cell);

@@ -312,6 +312,8 @@ export interface TaskManager {
   taskSettings: ReadonlyMap<number, TaskPanelSettings>;
   taskPrompts: Readonly<Record<number, TaskPromptsMessage>>;
   requestTaskSettings: (tid: number) => void;
+  requestDiskUsage: (tid: number) => void;
+  requestDiskCleanup: (tid: number) => void;
   requestMcpStatus: (tid: number) => Promise<string | undefined>;
   mcpReconnect: (tid: number, server: string) => Promise<string | undefined>;
   mcpToggle: (
@@ -1654,7 +1656,11 @@ export function useTaskManager(
       | { kind: "prompt-draft"; tid: number }
       | { kind: "resume"; tid: number }
       | { kind: "send-now"; tid: number; nonce: string }
-      | { kind: "mcp"; tid: number; onResult: (error?: string) => void }
+      | {
+          kind: "mcp" | "disk_cleanup";
+          tid: number;
+          onResult: (error?: string) => void;
+        }
       | { kind: "composer" | "recall"; tid: number }
       | {
           kind: "draft";
@@ -1673,6 +1679,69 @@ export function useTaskManager(
           onResult: (success: boolean) => void;
         }
     >(),
+  );
+  const requestDiskUsage = useCallback(
+    (tid: number) => {
+      const task = findByTid(tid);
+      if (!task) return;
+      if (task.diskUsage?.pending) {
+        if (!task.diskUsage.queued)
+          commitTask(
+            task.uuid,
+            { ...task, diskUsage: { ...task.diskUsage, queued: true } },
+            "if-present",
+          );
+        return;
+      }
+      const requestId = crypto.randomUUID();
+      const sent = connRef.current?.requestDiskUsage(tid, requestId) === true;
+      commitTask(
+        task.uuid,
+        {
+          ...task,
+          diskUsage: {
+            requestId,
+            pending: sent,
+            queued: false,
+            view: task.diskUsage?.view,
+            error: sent ? undefined : "Connection closed",
+          },
+        },
+        "if-present",
+      );
+    },
+    [commitTask],
+  );
+  const requestDiskCleanup = useCallback(
+    (tid: number) => {
+      const task = findByTid(tid);
+      if (!task || task.diskCleanup?.pending) return;
+      commitTask(
+        task.uuid,
+        { ...task, diskCleanup: { pending: true } },
+        "if-present",
+      );
+      const onResult = (error?: string) => {
+        const current = findByTid(tid);
+        if (current)
+          commitTask(
+            current.uuid,
+            {
+              ...current,
+              diskCleanup:
+                error === undefined ? null : { pending: false, error },
+            },
+            "if-present",
+          );
+      };
+      const id = crypto.randomUUID();
+      writeOwnersRef.current.set(id, { kind: "disk_cleanup", tid, onResult });
+      if (!connRef.current?.requestDiskCleanup(tid, id)) {
+        writeOwnersRef.current.delete(id);
+        onResult("Connection closed");
+      }
+    },
+    [commitTask],
   );
   const sendPromptDraft = useCallback(
     (tid: number, write: PromptDraftWrite) => {
@@ -2600,6 +2669,7 @@ export function useTaskManager(
                 );
               publishComposerReadiness(owner.tid);
               break;
+            case "disk_cleanup":
             case "mcp":
               owner.onResult(msg.error);
               break;
@@ -3134,6 +3204,15 @@ export function useTaskManager(
             executeDraftEffects(observeTaskMessage(tid));
           break;
         }
+        case "task_disk_usage": {
+          const task = findByTid(msg.tid);
+          if (!task) break;
+          const updated = applyTaskControl(task, msg);
+          if (updated === task) break;
+          commitTask(task.uuid, updated, "if-present");
+          if (task.diskUsage?.queued) requestDiskUsage(msg.tid);
+          break;
+        }
         case "task_mcp_status":
         case "history_operations": {
           const { tid } = msg;
@@ -3332,6 +3411,7 @@ export function useTaskManager(
       commitTask,
       commitTasks,
       commitObservedPromptEdits,
+      requestDiskUsage,
     ],
   );
 
@@ -3615,10 +3695,27 @@ export function useTaskManager(
         for (const tid of unsendRequestsRef.current.keys())
           endUnsendDelivery(tid);
         for (const owner of writeOwnersRef.current.values()) {
-          if (owner.kind === "mcp") owner.onResult("Connection closed");
+          if (owner.kind === "mcp" || owner.kind === "disk_cleanup")
+            owner.onResult("Connection closed");
           if (owner.kind === "prompt-answer") owner.onSettled();
         }
         writeOwnersRef.current.clear();
+        for (const task of liveStates.values()) {
+          if (task.diskUsage?.pending)
+            commitTask(
+              task.uuid,
+              {
+                ...task,
+                diskUsage: {
+                  ...task.diskUsage,
+                  pending: false,
+                  queued: false,
+                  error: "Connection closed",
+                },
+              },
+              "if-present",
+            );
+        }
         setPendingSendNow(new Set());
         setPendingTitleSaves(new Set());
         taskSettingsRef.current = new Map();
@@ -5226,6 +5323,8 @@ export function useTaskManager(
     taskSettings,
     taskPrompts,
     requestTaskSettings,
+    requestDiskUsage,
+    requestDiskCleanup,
     requestMcpStatus,
     mcpReconnect,
     mcpToggle,

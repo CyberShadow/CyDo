@@ -27,6 +27,7 @@ const controlMessageTypes = {
   question_event_location: true,
   task_state: true,
   task_mcp_status: true,
+  task_disk_usage: true,
   task_status_file: true,
   workspaces_list: true,
   task_types_list: true,

@@ -1317,6 +1317,7 @@ workspaces: {}
 ##   and task-temp bytes triggers cleanup at or above the threshold.
 ##   Any one referenced Nix closure can independently reach the threshold.
 ##   A task-owned worktree contributes its byte delta from its fork base.
+##   Request cleanup in the task panel to ask for a review at any size.
 # disk_cleanup_threshold_bytes: 10485760
 
 ## wait_until

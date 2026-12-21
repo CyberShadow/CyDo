@@ -41,6 +41,10 @@ interface Props {
   isActive?: boolean;
   sessionInfo?: SessionInfo | null;
   model?: string | null;
+  diskUsage?: TaskState["diskUsage"];
+  diskCleanup?: TaskState["diskCleanup"];
+  canRequestCleanup?: boolean;
+  onRequestCleanup?: () => void;
   mcpStatus?: McpStatusSnapshot | null;
   mcpControls?: McpControls;
   agent_session_id?: TaskState["agent_session_id"];
@@ -121,6 +125,10 @@ export const SystemBanner = memo(function SystemBanner({
   isActive = true,
   sessionInfo,
   model,
+  diskUsage,
+  diskCleanup,
+  canRequestCleanup,
+  onRequestCleanup,
   mcpStatus,
   mcpControls,
   agent_session_id,
@@ -524,6 +532,10 @@ export const SystemBanner = memo(function SystemBanner({
           poolAgentLabel={poolAgentLabel}
           sessionInfo={sessionInfo}
           model={model}
+          diskUsage={diskUsage}
+          diskCleanup={diskCleanup}
+          canRequestCleanup={canRequestCleanup}
+          onRequestCleanup={onRequestCleanup}
           mcpStatus={mcpStatus}
           mcpControls={mcpControls}
           agent_session_id={agent_session_id}

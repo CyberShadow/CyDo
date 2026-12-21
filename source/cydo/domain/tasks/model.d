@@ -2439,6 +2439,7 @@ struct TurnResult
 struct TurnLedger
 {
 	private size_t pending_;
+	private ulong generation_;
 	private bool idleWaitingOnCydo_;
 	void delegate() onIdleWaitChanged;
 	private bool turnOpen_, questionDelivered_;
@@ -2483,6 +2484,7 @@ struct TurnLedger
 	void reopenForUser() { userOwned_ = true; }
 	void endUserOwnership() { userOwned_ = false; }
 	@property bool turnOpen() const { return turnOpen_; }
+	@property ulong generation() const { return generation_; }
 
 	version (unittest) @property TurnPurpose turnPurpose() const
 	{
@@ -2518,6 +2520,8 @@ struct TurnLedger
 		release(claim);
 		claim.accepted_ = true;
 		userOwned_ |= claim.purpose_ == TurnPurpose.userWork;
+		if (!turnOpen_)
+			++generation_;
 		if (!turnOpen_ || claim.purpose_ > turnPurpose_)
 			turnPurpose_ = claim.purpose_;
 		turnOpen_ = true;
@@ -2540,7 +2544,10 @@ struct TurnLedger
 		bool wasClosed = !turnOpen_;
 		setIdleWaitingOnCydo(false);
 		if (wasClosed)
+		{
+			++generation_;
 			turnPurpose_ = TurnPurpose.mainWork;
+		}
 		turnOpen_ = true;
 		return wasClosed;
 	}

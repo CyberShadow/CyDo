@@ -2527,15 +2527,7 @@ public:
 		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
 			runner.wakeSession(wakeTid, write, owner: owner),
 			tid, (AgentSession target) {
-			string body;
-			try
-				body = host_.readPromptFile(templatePath, requireTask(tid, "Gate retry task disappeared before submission").projectPath, vars);
-			catch (Exception e)
-				return resolve(SubmissionOutcome(e));
-			auto msg = wrapKnownSystemMessage(host_.systemKeyword(), kind, body);
-			auto outputsMeta = host_.buildKnownSystemMessageMeta(kind, null, null, null, 0);
-			return host_.sendTaskMessage(tid, target, claim, [ContentBlock("text", msg)], null,
-				[outputsMeta], null, null);
+			return sendGateMessage(tid, target, claim, kind, templatePath, vars);
 		}).then((SubmissionOutcome outcome) {
 			scope(success)
 				if (owner is null || host_.sessionForTask(tid) is owner)
@@ -2558,6 +2550,34 @@ public:
 			runner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
 			host_.appendTaskDiagnostic(tid, failureDiagnostic, failed.failureText);
 		}).except(&failFast).ignoreResult();
+	}
+
+	Promise!SubmissionOutcome requestDiskCleanup(int tid, string[string] delegate() buildVars)
+	{
+		auto runner = host_.taskSessionRunner();
+		auto claim = runner.claimTurn(tid, TurnPurpose.aside);
+		return submitThroughWake(host_.wakeSession, tid, (AgentSession target) =>
+			sendGateMessage(tid, target, claim, KnownSystemMessageKind.diskCleanupRequest,
+				"gates/disk_cleanup.md", buildVars(), activateTurn: true))
+			.then((SubmissionOutcome outcome) {
+				runner.settleClaim(tid, claim, outcome);
+				return outcome;
+			});
+	}
+
+	private Promise!SubmissionOutcome sendGateMessage(int tid, AgentSession target, TurnClaim claim,
+		KnownSystemMessageKind kind, string templatePath, lazy string[string] vars, bool activateTurn = false)
+	{
+		string body;
+		try
+			body = host_.readPromptFile(templatePath, requireTask(tid, "Gate message requires a live task").projectPath, vars);
+		catch (Exception e)
+			return resolve(SubmissionOutcome(e));
+		auto blocks = [ContentBlock("text", wrapKnownSystemMessage(host_.systemKeyword(), kind, body))];
+		auto meta = [host_.buildKnownSystemMessageMeta(kind, null, null, null, 0)];
+		if (activateTurn)
+			return host_.sendPreparedKnownSystemMessage(tid, target, claim, blocks, meta, null, null);
+		return host_.sendTaskMessage(tid, target, claim, blocks, null, meta, null, null);
 	}
 
 	bool sendPendingChildAnswerReminder(int tid, AgentSession target)

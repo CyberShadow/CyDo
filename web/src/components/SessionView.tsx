@@ -205,6 +205,8 @@ interface SessionViewProps {
   settings?: TaskPanelSettings;
   settingsPrompts?: TaskPromptsMessage;
   requestTaskSettings?: (tid: number) => void;
+  requestDiskUsage?: (tid: number) => void;
+  requestDiskCleanup?: (tid: number) => void;
   requestMcpStatus?: (tid: number) => Promise<string | undefined>;
   mcpReconnect?: (tid: number, server: string) => Promise<string | undefined>;
   mcpToggle?: (
@@ -345,6 +347,8 @@ function SessionViewInner({
   settings,
   settingsPrompts,
   requestTaskSettings,
+  requestDiskUsage,
+  requestDiskCleanup,
   requestMcpStatus,
   mcpReconnect,
   mcpToggle,
@@ -398,6 +402,42 @@ function SessionViewInner({
     if (settingsOpen && isActive && canRequestMcp && task.tid !== null)
       void requestMcpStatus?.(task.tid);
   }, [settingsOpen, isActive, canRequestMcp, task.tid, requestMcpStatus]);
+  const { diskUsageEligible } = task;
+  const diskUsageTid =
+    settingsOpen && isActive && diskUsageEligible ? task.tid : null;
+  const previousDiskUsage = useRef<{
+    tid: number | null;
+    alive: boolean;
+    archived: typeof task.archived;
+    status: typeof task.status;
+    processing: boolean;
+  }>();
+  useEffect(() => {
+    const previous = previousDiskUsage.current;
+    previousDiskUsage.current = {
+      tid: diskUsageTid,
+      alive: task.alive,
+      archived: task.archived,
+      status: task.status,
+      processing: task.isProcessing,
+    };
+    if (
+      diskUsageTid !== null &&
+      (previous?.tid !== diskUsageTid ||
+        previous.alive !== task.alive ||
+        previous.archived !== task.archived ||
+        previous.status !== task.status ||
+        (previous.processing && !task.isProcessing))
+    )
+      requestDiskUsage?.(diskUsageTid);
+  }, [
+    diskUsageTid,
+    task.alive,
+    task.archived,
+    task.status,
+    task.isProcessing,
+    requestDiskUsage,
+  ]);
   const orphan =
     canConfigure && requestTaskSettings !== undefined && !settingsAgent;
   useEffect(() => {
@@ -872,6 +912,16 @@ function SessionViewInner({
         agentDriver={boundPoolName ? undefined : task.driver}
         sessionInfo={task.sessionInfo}
         model={task.model}
+        diskUsage={task.diskUsage}
+        diskCleanup={task.diskCleanup}
+        canRequestCleanup={task.canRequestCleanup}
+        onRequestCleanup={
+          diskUsageEligible && !exportMode && requestDiskCleanup
+            ? () => {
+                requestDiskCleanup(tid);
+              }
+            : undefined
+        }
         mcpStatus={task.mcpStatus}
         mcpControls={{
           rowWrites: task.mcpRowWrites,

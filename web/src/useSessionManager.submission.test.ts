@@ -5,6 +5,7 @@ import {
 } from "./testFixtures/controlMessages";
 import { reduceTaskEvent } from "./taskFrames";
 import { deliverFixtureEvent } from "./testing/isolatedEventFixtures";
+import { diskUsageView } from "./testFixtures/diskUsage";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import {
   deliverTaskList,
@@ -119,6 +120,12 @@ const testState = vi.hoisted(() => {
       setTaskOverrides: ReturnType<typeof vi.fn>;
       setDraftSelection: ReturnType<typeof vi.fn>;
       requestTaskPrompts: ReturnType<typeof vi.fn>;
+      requestDiskCleanup: ReturnType<
+        typeof vi.fn<Connection["requestDiskCleanup"]>
+      >;
+      requestDiskUsage: ReturnType<
+        typeof vi.fn<Connection["requestDiskUsage"]>
+      >;
       requestTaskSettings: ReturnType<typeof vi.fn>;
       setEntryPoint: ReturnType<typeof vi.fn>;
       setAgentName: ReturnType<typeof vi.fn>;
@@ -218,6 +225,12 @@ vi.mock("./connection", () => {
     readonly setTaskOverrides = vi.fn();
     readonly setDraftSelection = vi.fn();
     readonly requestTaskPrompts = vi.fn();
+    readonly requestDiskCleanup = vi.fn<Connection["requestDiskCleanup"]>(
+      () => true,
+    );
+    readonly requestDiskUsage = vi.fn<Connection["requestDiskUsage"]>(
+      () => true,
+    );
     readonly requestTaskSettings = vi.fn();
     readonly setEntryPoint = vi.fn();
     readonly setAgentName = vi.fn();
@@ -6484,6 +6497,88 @@ describe("submission acknowledgement routing", () => {
       await flushAnimationFrames();
       expect(publishedView()).toEqual({ persisted: [image], pending: [] });
     });
+  });
+
+  it("keeps the cleanup write pending until its correlated result", async () => {
+    const manager = await renderManager();
+    const connection = testState.connection!;
+    const tid = 900;
+    await act(() => {
+      connection.onControlMessage?.(taskUpdateFixture(activeSnapshot(tid)));
+      manager.requestDiskCleanup(tid);
+      manager.requestDiskCleanup(tid);
+    });
+
+    expect(connection.requestDiskCleanup).toHaveBeenCalledTimes(1);
+    expect(manager.getByTid(tid)?.diskCleanup).toEqual({ pending: true });
+    const [, correlation_id] = connection.requestDiskCleanup.mock.calls[0]!;
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid,
+        correlation_id,
+        error: "Task is busy",
+      });
+    });
+    expect(manager.getByTid(tid)?.diskCleanup).toEqual({
+      pending: false,
+      error: "Task is busy",
+    });
+  });
+
+  it("ignores stale disk replies and sends one queued refresh after the current reply", async () => {
+    const manager = await renderManager();
+    const connection = testState.connection!;
+    const tid = 901;
+    const reply = (correlation_id: string, usage = diskUsageView) =>
+      act(() =>
+        connection.onControlMessage?.({
+          type: "task_disk_usage",
+          tid,
+          correlation_id,
+          usage,
+          error: null,
+        }),
+      );
+    await act(() => {
+      connection.onControlMessage?.(taskUpdateFixture(activeSnapshot(tid)));
+      manager.requestDiskUsage(tid);
+      manager.requestDiskUsage(tid);
+      manager.requestDiskUsage(tid);
+    });
+
+    expect(connection.requestDiskUsage).toHaveBeenCalledTimes(1);
+    const [, first] = connection.requestDiskUsage.mock.calls[0]!;
+    expect(manager.getByTid(tid)?.diskUsage).toMatchObject({
+      requestId: first,
+      pending: true,
+      queued: true,
+    });
+    await reply("stale");
+    expect(connection.requestDiskUsage).toHaveBeenCalledTimes(1);
+    expect(manager.getByTid(tid)?.diskUsage?.view).toBeUndefined();
+
+    await reply(first);
+    expect(connection.requestDiskUsage).toHaveBeenCalledTimes(2);
+    const [, second] = connection.requestDiskUsage.mock.calls[1]!;
+    expect(second).not.toBe(first);
+    expect(manager.getByTid(tid)?.diskUsage).toMatchObject({
+      requestId: second,
+      pending: true,
+      queued: false,
+      view: diskUsageView,
+    });
+    const updated = {
+      ...diskUsageView,
+      measured_at: diskUsageView.measured_at + 1,
+    };
+    await reply(second, updated);
+    await reply(first);
+    expect(manager.getByTid(tid)?.diskUsage).toMatchObject({
+      pending: false,
+      view: updated,
+    });
+    expect(connection.requestDiskUsage).toHaveBeenCalledTimes(2);
   });
 
   it("requests panel settings only after an import preview is promoted", async () => {

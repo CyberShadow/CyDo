@@ -785,7 +785,8 @@ button.task-bar-title {
 .btn-banner-stop,
 .btn-banner-archive,
 .btn-banner-resume,
-.task-panel-header-actions > button {
+.task-panel-header-actions > button,
+.task-panel-compact-button {
   background: none;
   border: 1px solid var(--border);
   color: var(--text-dim);
@@ -806,6 +807,7 @@ button.task-bar-title {
 .task-bar-panel-toggle:hover,
 .task-bar-panel-toggle[aria-expanded="true"],
 .task-panel-header-actions > button:enabled:hover,
+.task-panel-compact-button:enabled:hover,
 .btn-banner-pause:enabled:hover,
 .btn-banner-end:enabled:hover,
 .btn-banner-archive:enabled:hover,
@@ -4422,17 +4424,20 @@ dialog.modal::backdrop {
 }
 
 :is(.task-panel-header-row, .task-panel-header-actions)
-  > button:not(.close-btn) {
+  > button:not(.close-btn),
+.task-panel-compact-button {
   height: var(--icon-btn-size);
   font: inherit;
 }
 
 :is(.task-panel-header-row, .task-panel-header-actions)
-  > button:not(.close-btn, .msg-action-btn) {
+  > button:not(.close-btn, .msg-action-btn),
+.task-panel-compact-button {
   padding: 0 6px;
 }
 
 .task-panel-header-actions > button:disabled,
+.task-panel-compact-button:disabled,
 .btn-banner-pause:disabled,
 .btn-banner-end:disabled,
 .btn-banner-stop:disabled,
@@ -4541,6 +4546,47 @@ div.task-panel-title .task-panel-title-control {
 
 .task-panel-details {
   padding-top: var(--task-panel-row-gap);
+}
+
+.task-panel-disk-summary {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--task-panel-row-gap);
+}
+
+.task-panel-disk-breakdown {
+  margin-block: var(--task-panel-row-gap);
+}
+
+.task-panel-disk-breakdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-block-start: var(--task-panel-row-gap);
+}
+
+.task-panel-disk-breakdown :is(th, td) {
+  padding-block: 3px;
+  vertical-align: top;
+}
+
+.task-panel-disk-breakdown th {
+  text-align: start;
+}
+
+.task-panel-disk-breakdown tbody th {
+  font-weight: inherit;
+}
+
+.task-panel-disk-breakdown small {
+  display: block;
+  color: var(--text-dim);
+}
+
+.task-panel-disk-breakdown :is(td, th:last-child) {
+  padding-inline-start: var(--task-panel-row-gap);
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .detail-json {

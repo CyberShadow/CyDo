@@ -95,6 +95,7 @@ export type {
   PermissionDraftUpdatedMessage,
   PermissionPromptDraft,
   PermissionPromptTimeoutCancelledMessage,
+  DiskUsageView,
   TaskCapabilities,
   TaskResourceKind,
   HeicConversionStatus,

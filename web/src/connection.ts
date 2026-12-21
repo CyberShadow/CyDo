@@ -354,6 +354,14 @@ export class Connection {
     this.send({ type: "request_task_prompts", tid, content });
   }
 
+  requestDiskUsage(tid: number, correlation_id: string) {
+    return this.send({ type: "request_disk_usage", tid, correlation_id });
+  }
+
+  requestDiskCleanup(tid: number, correlation_id: string) {
+    return this.send({ type: "request_disk_cleanup", tid, correlation_id });
+  }
+
   requestMcpStatus(tid: number, correlation_id: string) {
     return this.send({ type: "request_mcp_status", tid, correlation_id });
   }

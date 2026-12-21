@@ -280,6 +280,8 @@ export function useExportedTaskManager(): TaskManager {
     taskSettings: new Map(),
     taskPrompts: {},
     requestTaskSettings: () => {},
+    requestDiskUsage: () => {},
+    requestDiskCleanup: () => {},
     requestMcpStatus: () => Promise.resolve(undefined),
     mcpReconnect: () => Promise.resolve(undefined),
     mcpToggle: () => Promise.resolve(undefined),

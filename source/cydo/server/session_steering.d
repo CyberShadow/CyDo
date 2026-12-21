@@ -45,7 +45,7 @@ alias PausedActions = AliasSeq!(TaskAction.send, TaskAction.interrupt,
 	TaskAction.stop, TaskAction.resume, TaskAction.fork, TaskAction.undo,
 	TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.unsend, TaskAction.send_now,
 	TaskAction.background_tool_call, TaskAction.approve_retry,
-	TaskAction.mcp_status, TaskAction.mcp_reconnect, TaskAction.mcp_toggle);
+	TaskAction.mcp_status, TaskAction.mcp_reconnect, TaskAction.mcp_toggle, TaskAction.disk_cleanup);
 
 Nullable!TaskAction commandAction(string command)
 {
@@ -85,6 +85,8 @@ Nullable!TaskAction commandAction(string command)
 		return Nullable!TaskAction(TaskAction.manage);
 	case WsRequestType.promote_task:
 		return Nullable!TaskAction(TaskAction.promote);
+	case WsRequestType.request_disk_cleanup:
+		return Nullable!TaskAction(TaskAction.disk_cleanup);
 	case WsRequestType.request_mcp_status:
 		return Nullable!TaskAction(TaskAction.mcp_status);
 	case WsRequestType.mcp_reconnect:
@@ -104,7 +106,8 @@ bool requiresCorrelation(string command)
 		|| command == WsRequestType.set_task_title || command == WsRequestType.set_task_overrides
 		|| command == WsRequestType.set_task_type || command == WsRequestType.set_draft_selection
 		|| command == WsRequestType.ask_user_response || command == WsRequestType.permission_prompt_response
-		|| command == WsRequestType.send_now;
+		|| command == WsRequestType.send_now || command == WsRequestType.request_disk_usage
+		|| command == WsRequestType.request_disk_cleanup;
 }
 
 bool hasOptionalWriteResult(string command)

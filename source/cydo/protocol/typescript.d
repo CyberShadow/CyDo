@@ -285,7 +285,7 @@ alias ServerControlMessages = AliasSeq!(
 	AgentDialogMessage,
 	TaskStateMessage, TaskStatusFileMessage, AskUserQuestionClearedMessage, PermissionPromptClearedMessage, AskUserQuestionMessage, AskUserDraftUpdatedMessage, PermissionPromptMessage,
 	PermissionPromptTimeoutCancelledMessage, PermissionDraftUpdatedMessage,
-	DraftUpdatedMessage, DraftImagesUpdatedMessage, TaskWriteResultMessage, TaskMcpStatusMessage,
+	DraftUpdatedMessage, DraftImagesUpdatedMessage, TaskWriteResultMessage, TaskMcpStatusMessage, TaskDiskUsageMessage,
 	ServerStatusMessage, TaskDeletedMessage, NoticesListMessage, AgentUsageMessage, ScanStatusMessage, QuestionEventLocationMessage);
 alias BrowserRequests = AliasSeq!(AgentDialogResponseRequest, RequestHistory, LocateQuestionEventRequest, UnsubscribeHistory, CreateTaskRequest, SetDraftRequest, SealDraftRequest, RecallOutboxItemRequest, SendNowRequest, RemoveDraftImagesRequest,
 	SetAskUserDraftRequest, SetPermissionDraftRequest, WsMessage, DeniedCall, RetryCommandInput,

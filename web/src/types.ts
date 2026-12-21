@@ -33,6 +33,7 @@ import type {
   SessionContextUsageEvent,
   TaskOverrides,
   TaskCapabilities,
+  DiskUsageView,
   TaskResourceKind,
   SystemTaskStartedMessage,
   SystemTaskNotificationMessage,
@@ -432,6 +433,14 @@ export interface TaskState {
   replacementEvents: Map<number, import("./protocol").AgnosticEvent>;
   sessionInfo: SessionInfo | null;
   model: string | null;
+  diskCleanup: { pending: boolean; error?: string } | null;
+  diskUsage: {
+    requestId: string;
+    pending: boolean;
+    queued: boolean;
+    view?: DiskUsageView;
+    error?: string;
+  } | null;
   mcpStatus: McpStatusSnapshot | null;
   mcpRowWrites: ReadonlyMap<string, { error?: string }>;
   sessionStatus?: string | null;
@@ -627,6 +636,8 @@ export function makeTaskState(
     replacementEvents: sharedEmptyMap,
     sessionInfo: null,
     model: null,
+    diskCleanup: null,
+    diskUsage: null,
     mcpStatus: null,
     mcpRowWrites: new Map(),
     agent_session_id: "",

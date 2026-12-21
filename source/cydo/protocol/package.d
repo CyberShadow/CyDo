@@ -392,7 +392,8 @@ struct TaskCapabilities
 	@WireSemantics("The user may move an eligible running tool call to the background, including a correlated CyDo call waiting for mailbox results.")
 	bool background_tool_call;
 	bool mcp_status, mcp_reconnect, mcp_toggle;
-	@WireSemantics("Effective pause state. Virtual resources inherit it from their owner. Pause disables send, interrupt, stop, resume, fork, undo, message and raw-event editing, unsend, Send now, background tool calls, retry approval, file reverts, MCP status, reconnect and toggle.")
+	bool disk_cleanup;
+	@WireSemantics("Effective pause state. Virtual resources inherit it from their owner. Pause disables send, interrupt, stop, resume, fork, undo, message and raw-event editing, unsend, Send now, background tool calls, retry approval, file reverts, disk cleanup, MCP status, reconnect and toggle.")
 	@JSONOptional bool actions_paused;
 }
 
@@ -812,6 +813,46 @@ struct TaskMcpStatusMessage
 	string type = "task_mcp_status";
 	int tid;
 	McpStatusSnapshot snapshot;
+}
+
+struct DiskNixClosureView
+{
+	string store_path;
+	long bytes;
+	size_t link_count;
+}
+
+@WireSemantics("Apparent bytes as the disk cleanup gate counts them: inside a task-owned fork worktree, current size minus fork-base blob size; elsewhere full size. Signed: deleted tracked files count negatively. Paths are host paths.")
+struct DiskUsageView
+{
+	long total_bytes;
+	long task_bytes;
+	long temporary_bytes;
+	@WireSemantics("Null when the task has no live session: shared-temp entries are attributed to a run, so they are measured only while one runs.")
+	Nullable!long shared_temporary_bytes;
+	string task_dir;
+	string temporary_dir;
+	Nullable!string shared_tmp_dir;
+	@WireSemantics("Categories whose root directory does not exist; they count as zero.")
+	string[] absent;
+	bool has_fork_worktree;
+	size_t candidate_count;
+	long candidate_bytes;
+	size_t unmeasured_count;
+	size_t closure_count;
+	Nullable!DiskNixClosureView largest_closure;
+	@WireSemantics("Unix milliseconds when the scan started.")
+	long measured_at;
+}
+
+@WireSemantics("Sent only to the socket that sent request_disk_usage with this correlation_id. Exactly one of usage and error is non-null. This is a CyDo-side panel reading outside the task event stream; it never enters the conversation or reaches the model.")
+struct TaskDiskUsageMessage
+{
+	string type = "task_disk_usage";
+	int tid;
+	string correlation_id;
+	Nullable!DiskUsageView usage;
+	Nullable!string error;
 }
 
 /// session/init
@@ -1755,6 +1796,10 @@ struct WebSocketAttemptStatus
 
 enum WsRequestType : string
 {
+	@WireSemantics("Missing required fields (correlation_id) close the connection. A well-formed request returns one task_disk_usage to the sender, including on refusal. Scans coalesce per task; the reply reflects a scan started at or after the request. Refused with an error reply for virtual resource tasks and unaccepted drafts.")
+	request_disk_usage = "request_disk_usage",
+	@WireSemantics("Missing required fields (correlation_id) close the connection. A well-formed request returns one task_write_result after the session accepts the message, or with the refusal or failure. Requires the disk_cleanup capability. Scans the task, then sends a system message on a turn that preserves the task’s result, waking the task if needed. Does not mark the automatic gate as nagged.")
+	request_disk_cleanup = "request_disk_cleanup",
 	@WireSemantics("Missing required fields (correlation_id) close the connection. A well-formed request returns one task_write_result, including on refusal. A settled query publishes task_mcp_status only if its reply is current and its session has not begun ending. A query that settles during or after End still returns its correlated result to the requester.")
 	request_mcp_status = "request_mcp_status",
 	@WireSemantics("Missing required fields (correlation_id and mcp_server) close the connection. A well-formed request returns one task_write_result, including on refusal. Refuses CyDo's reserved server. A settled driver action triggers a refresh if its session is still current and has not begun ending. The refresh can publish task_mcp_status under the same conditions as request_mcp_status. After End begins, the action settlement only acknowledges the requester.")

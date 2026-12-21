@@ -68,6 +68,7 @@ export const controlDisposition = {
   history_operations: "task",
   task_state: "task",
   task_mcp_status: "task",
+  task_disk_usage: "task",
   task_status_file: "task",
   task_details: "task",
   undo_preview: "task",
@@ -122,6 +123,7 @@ export const subscriberOnlyControl = {
   history_operations: true,
   task_state: true,
   task_mcp_status: true,
+  task_disk_usage: false,
   task_status_file: true,
   task_details: false,
   undo_preview: false,
@@ -423,6 +425,22 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         msg.history_operations,
         msg.undo_history_appended,
       );
+    case "task_disk_usage":
+      if (
+        !task.diskUsage?.pending ||
+        msg.correlation_id !== task.diskUsage.requestId
+      )
+        return task;
+      return {
+        ...task,
+        diskUsage: {
+          requestId: msg.correlation_id,
+          queued: false,
+          pending: false,
+          view: msg.usage ?? undefined,
+          error: msg.error ?? undefined,
+        },
+      };
     case "task_mcp_status":
       return { ...task, ...mcpSnapshotFields(task, msg.snapshot) };
     case "task_status_file":

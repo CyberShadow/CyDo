@@ -137,6 +137,27 @@ export class TaskModel {
       );
   }
 
+  private readonly diskCleanupWrites = new Map<number, string>();
+
+  requestDiskCleanup(tid: number, requestId: string) {
+    if (this.diskCleanupWrites.has(tid))
+      throw new Error(`Disk cleanup already requested for task ${tid}`);
+    this.diskCleanupWrites.set(tid, requestId);
+    this.update(tid, (task) => ({ ...task, diskCleanup: { pending: true } }));
+  }
+
+  requestDiskUsage(tid: number, requestId: string) {
+    this.update(tid, (task) => ({
+      ...task,
+      diskUsage: {
+        requestId,
+        pending: true,
+        queued: false,
+        view: task.diskUsage?.view,
+      },
+    }));
+  }
+
   hasStashedHistory(tid: number) {
     return this.stashedHistory.has(tid);
   }
@@ -213,6 +234,7 @@ export class TaskModel {
         this.set(msg.tid, taskStateFromCreated(msg));
         break;
       case "task_deleted": {
+        this.diskCleanupWrites.delete(msg.tid);
         const task = this.tasks.get(msg.tid);
         if (task) {
           this.draftStore.retire(task.uuid);
@@ -230,6 +252,7 @@ export class TaskModel {
       case "task_history_resume":
       case "task_history_start":
       case "task_history_end":
+      case "task_disk_usage":
       case "task_mcp_status":
       case "task_state":
       case "task_status_file":
@@ -259,6 +282,17 @@ export class TaskModel {
         this.agentUsage = applyAgentUsage(this.agentUsage, msg);
         break;
       case "task_write_result":
+        if (this.diskCleanupWrites.get(msg.tid) === msg.correlation_id) {
+          this.diskCleanupWrites.delete(msg.tid);
+          this.update(msg.tid, (task) => ({
+            ...task,
+            diskCleanup:
+              msg.error === undefined
+                ? null
+                : { pending: false, error: msg.error },
+          }));
+          break;
+        }
         if (this.tasks.has(msg.tid))
           this.update(msg.tid, (task) =>
             settlePromptDraft(task, msg.correlation_id),
