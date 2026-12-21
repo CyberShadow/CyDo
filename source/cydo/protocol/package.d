@@ -2674,7 +2674,7 @@ struct DraftUpdatedMessage
 	JSONFragment op = JSONFragment('"' ~ cast(string) DraftOperation.set ~ '"');
 	@WireSemantics("Composer text after the operation.")
 	string text;
-	@WireSemantics("The prepended text on recall or return. An image-only operation uses an empty string.")
+	@WireSemantics("The exact text prepended on recall or return, which can be whitespace-only. An image-only operation uses an empty string.")
 	@JSONOptional string prefix;
 	@WireSemantics("The cause on return.")
 	@JSONOptional string reason;

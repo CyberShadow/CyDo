@@ -101,7 +101,8 @@ export const trimD = (text: string) => trimEndD(trimStartD(text));
 export function prepend(prefix: string, local: string) {
   prefix = normalizeTextareaValue(prefix);
   local = normalizeTextareaValue(local);
-  if (!trimD(prefix)) return local;
+  if (prefix === "") return local;
+  if (!hasNonblankText(prefix)) return prefix + local;
   const tail = trimStartD(local);
   return tail ? trimEndD(prefix) + "\n\n" + tail : prefix;
 }
@@ -130,7 +131,11 @@ export function pendingSeal(
 // `from` to produce `to`, or undefined if they cannot have produced it.
 function prependedTo(from: string, to: string) {
   if (to === from) return "";
-  if (!hasNonblankText(from)) return to;
+  if (to.endsWith(from)) {
+    const prefix = to.slice(0, to.length - from.length);
+    if (!hasNonblankText(prefix) && prepend(prefix, from) === to) return prefix;
+  }
+  if (!hasNonblankText(from)) return prepend(to, from) === to ? to : undefined;
   const suffix = "\n\n" + trimStartD(from);
   if (!to.endsWith(suffix)) return undefined;
   const prefix = to.slice(0, -suffix.length);

@@ -10,7 +10,7 @@ import cydo.foundation.client : Client;
 import cydo.foundation.json : JSONFragment, jsonParse;
 
 import cydo.agent.contract : Agent;
-import cydo.domain.storage.persistence : Durability, Persistence;
+import cydo.domain.storage.persistence : Durability, OutboxItem, Persistence;
 import cydo.domain.tasks.model : TaskData;
 import cydo.foundation.testing : TestDir;
 import cydo.protocol : DraftImage, DraftUpdatedMessage, OutboxEntry, OutboxItemState, WsMessage, WsRequestType;
@@ -173,6 +173,33 @@ unittest
 	assert(fixture.outbox.recall(fixture.task, request) == "already_returned");
 	assert(fixture.updates.length == 3 && fixture.task.draftRev == 3);
 	fixture.checkStoredState();
+}
+
+@("Recall restores whitespace-only text to the composer and publishes the exact prefix")
+unittest
+{
+	foreach (composer; ["", "tail"])
+	{
+		auto scratch = TestDir("outbox-recall-whitespace");
+		auto fixture = new Fixture(scratch.path ~ "/tasks.sqlite");
+		enum prefix = " \n ";
+		long seq;
+		fixture.store.transaction({
+			seq = fixture.store.insertOutboxItem(fixture.task.tid, firstId, prefix);
+			fixture.store.writeDraft(fixture.task.tid, composer);
+		});
+		fixture.task.mutateOutbox((ref queued, ref sending) {
+			queued ~= OutboxItem(firstId, prefix, [], seq);
+		});
+		fixture.task.updateComposer(composer, "test");
+
+		assert(fixture.outbox.recall(fixture.task, WsMessage(item_id: firstId)) is null);
+		assert(fixture.updates.length == 1);
+		auto update = fixture.updates[0];
+		assert(update.op.json == `"recall"` && update.prefix == prefix);
+		assert(update.text == prefix ~ composer);
+		assert(update.outbox.get.length == 0);
+	}
 }
 
 @("Returning the outbox prepends FIFO text and restores images in one revision")

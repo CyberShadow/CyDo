@@ -1106,7 +1106,7 @@ it("restores context when a suffix replay expands to include its owner", () => {
   ]);
 });
 
-it("snapshots only nonblank unconfirmed input when history is unavailable", () => {
+it("snapshots only unconfirmed input when history is unavailable", () => {
   const user = (
     id: string,
     flags: Partial<DisplayMessage> = {},
@@ -1145,10 +1145,82 @@ it("snapshots only nonblank unconfirmed input when history is unavailable", () =
           historyWindowStart,
           historyUserBeforeWindow: historyWindowStart > 0,
         }),
-      ).toBe("p2");
+      ).toBe("p2\n\n \t\r\n");
     }
   }
   expect(snapshotUserDrafts(task, { reason: "edit" })).toBeUndefined();
+});
+
+const whitespaceDraft = "  \n ";
+const whitespaceSubmission: DisplayMessage = {
+  id: "local",
+  type: "user",
+  correlationId: "submission",
+  pending: true,
+  content: [{ type: "text", text: whitespaceDraft }],
+};
+
+it.each([
+  {
+    replay: "without the submission identity",
+    confirmed: false,
+    recovered: whitespaceDraft,
+  },
+  {
+    replay: "with different text under the same identity",
+    confirmed: true,
+    recovered: undefined,
+  },
+])(
+  "reconciles an unconfirmed whitespace-only Codex send $replay",
+  ({ confirmed, recovered }) => {
+    const task: TaskState = {
+      ...makeTaskState(1),
+      driver: "codex",
+      messages: [whitespaceSubmission],
+    };
+    const preReloadDrafts = snapshotUserDrafts(task);
+    expect(preReloadDrafts?.map((draft) => draft.text)).toEqual([
+      whitespaceDraft,
+    ]);
+    const replayed = {
+      ...whitespaceSubmission,
+      id: "native",
+      pending: false,
+      content: [{ type: "text" as const, text: "Replayed text" }],
+    };
+    expect(
+      reconcileInputDraft({
+        ...task,
+        messages: confirmed ? [replayed] : [],
+        preReloadDrafts,
+      }),
+    ).toBe(recovered);
+  },
+);
+
+it("recovers a whitespace-only prompt removed by anchored undo", () => {
+  const task: TaskState = {
+    ...makeTaskState(1, true, true),
+    driver: "codex",
+    messages: [{ ...whitespaceSubmission, pending: false, seq: 1 }],
+    replacementEvents: new Map([
+      [
+        1,
+        asEvent({
+          type: "item/started",
+          history_boundary: { kind: "user", anchor: "undo-here" },
+        }),
+      ],
+    ]),
+  };
+  const preReloadDrafts = snapshotUserDrafts(task, {
+    reason: "undo",
+    undo_anchor: "undo-here",
+  });
+  expect(reconcileInputDraft({ ...task, messages: [], preReloadDrafts })).toBe(
+    whitespaceDraft,
+  );
 });
 
 it("snapshots the suffix from the undo boundary", () => {

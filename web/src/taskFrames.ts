@@ -286,8 +286,7 @@ export function taskStateFromCreated(msg: TaskCreatedMessage): TaskState {
 }
 
 export function appendRecoveredDraft(task: TaskState, text: string): TaskState {
-  if (text.trim() === "")
-    throw new Error("Cannot enqueue a blank recovered draft");
+  if (text === "") throw new Error("Cannot enqueue an empty recovered draft");
   const seq = task.recoveredDraftSeq + 1;
   return {
     ...task,

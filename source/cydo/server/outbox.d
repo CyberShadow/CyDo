@@ -1,7 +1,7 @@
 module cydo.server.outbox;
 
 import std.algorithm : any, canFind, filter, map;
-import std.array : array, join, replace;
+import std.array : array, replace;
 import std.logger : errorf;
 import std.string : strip, stripLeft, stripRight;
 import std.typecons : Nullable, nullable;
@@ -148,8 +148,7 @@ final class Outbox
 		auto items = returnSending ? [task.sending.get] ~ queuedItems : queuedItems;
 		if (!items.length)
 			return;
-		auto prefix = items.map!(item => normalizeNewlines(item.text).strip)
-			.filter!(text => text.length).join("\n\n");
+		auto prefix = returnedPrefix(items);
 		returnItems(task, items, prefix, startup ? "startup-return" : "return");
 		task.mutateOutbox((ref queued, ref sending) {
 			if (returnSending)
@@ -753,7 +752,7 @@ final class Outbox
 			draft_images: nullable(DraftImageList(task.draftImages.dup, host.persistence.draftImageSequence())),
 			correlation_id: correlation);
 		if (op == DraftOperation.recall || op == DraftOperation.returned)
-			message.prefix = prefix.strip.length ? prefix : "";
+			message.prefix = prefix;
 		host.broadcast(toJson(message));
 	}
 }
@@ -765,12 +764,27 @@ private string normalizeNewlines(string text)
 
 private string prepend(string prefix, string composer)
 {
+	prefix = normalizeNewlines(prefix);
 	composer = normalizeNewlines(composer);
-	if (!prefix.strip.length)
+	if (!prefix.length)
 		return composer;
+	if (!prefix.strip.length)
+		return prefix ~ composer;
 	if (!composer.strip.length)
 		return prefix;
 	return prefix.stripRight ~ "\n\n" ~ composer.stripLeft;
+}
+
+private string returnedPrefix(const(OutboxItem)[] items)
+{
+	string prefix;
+	foreach (ref item; items)
+	{
+		auto text = normalizeNewlines(item.text);
+		auto stripped = text.strip;
+		prefix = prepend(prefix, stripped.length ? stripped : text);
+	}
+	return prefix;
 }
 
 unittest
@@ -796,5 +810,16 @@ unittest
 		auto scalar = [cast(dchar) value.integer].toUTF8;
 		assert(prepend("prefix" ~ scalar, scalar ~ "tail") ==
 			"prefix" ~ scalar ~ "\n\n" ~ scalar ~ "tail");
+	}
+	foreach (entry; table["prepend"].array)
+	{
+		auto prefix = entry["prefix"].str;
+		auto composer = entry["composer"].str;
+		assert(prepend(prefix, composer) == entry["result"].str, entry.toString);
+	}
+	foreach (entry; table["returned"].array)
+	{
+		auto items = entry["items"].array.map!(text => OutboxItem(text: text.str)).array;
+		assert(returnedPrefix(items) == entry["prefix"].str, entry.toString);
 	}
 }

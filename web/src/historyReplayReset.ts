@@ -151,7 +151,7 @@ export function snapshotUserDrafts(
       if (identities.length === 0) return [];
       return [{ text, identities }];
     }),
-  ].filter((draft) => draft.text.trim() !== "");
+  ].filter((draft) => draft.text !== "");
   return drafts.length > 0 ? drafts : undefined;
 }
 

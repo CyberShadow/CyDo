@@ -240,6 +240,55 @@ describe("recovered input draft vs. a concurrently typed message", () => {
     ]);
   });
 
+  it("keeps the caret inside leading whitespace after a whitespace-only return", () => {
+    actSync(() => {
+      mount();
+    });
+    textarea().focus();
+    actSync(() => {
+      fill(textarea(), " \tDraft");
+    });
+    textarea().setSelectionRange(1, 1);
+    actSync(() => {
+      model.publish(SESSION, " \n  \tDraft", true);
+    });
+    expect(textarea().value).toBe(" \n  \tDraft");
+    expect([textarea().selectionStart, textarea().selectionEnd]).toEqual([
+      4, 4,
+    ]);
+  });
+
+  it.each([
+    { draft: "\nDraft", caret: 0, prefix: "First", tail: "Draft", expected: 7 },
+    {
+      draft: "\n\ntail",
+      caret: 1,
+      prefix: "normal queued prompt",
+      tail: "tail",
+      expected: 22,
+    },
+  ])(
+    "moves the caret past the separator after prepending $prefix",
+    ({ draft, caret, prefix, tail, expected }) => {
+      actSync(() => {
+        mount();
+      });
+      textarea().focus();
+      actSync(() => {
+        fill(textarea(), draft);
+      });
+      textarea().setSelectionRange(caret, caret);
+      actSync(() => {
+        model.addPrefix(prefix);
+      });
+      expect(textarea().value).toBe(prefix + "\n\n" + tail);
+      expect([textarea().selectionStart, textarea().selectionEnd]).toEqual([
+        expected,
+        expected,
+      ]);
+    },
+  );
+
   it("leaves focus and native selection behavior alone for an unfocused draft", () => {
     actSync(() => {
       mount();

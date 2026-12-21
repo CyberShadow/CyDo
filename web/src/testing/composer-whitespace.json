@@ -3,5 +3,83 @@
     9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197,
     8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288
   ],
-  "nonwhite": [0, 28, 8203, 6158, 65279]
+  "nonwhite": [0, 28, 8203, 6158, 65279],
+  "prepend": [
+    {
+      "prefix": "",
+      "composer": "",
+      "result": ""
+    },
+    {
+      "prefix": "",
+      "composer": " \n ",
+      "result": " \n "
+    },
+    {
+      "prefix": "",
+      "composer": "  tail",
+      "result": "  tail"
+    },
+    {
+      "prefix": " \n ",
+      "composer": "",
+      "result": " \n "
+    },
+    {
+      "prefix": " \n ",
+      "composer": "\t ",
+      "result": " \n \t "
+    },
+    {
+      "prefix": " \n ",
+      "composer": "  tail",
+      "result": " \n   tail"
+    },
+    {
+      "prefix": "word  ",
+      "composer": "",
+      "result": "word  "
+    },
+    {
+      "prefix": "word  ",
+      "composer": " \n ",
+      "result": "word  "
+    },
+    {
+      "prefix": "  word  ",
+      "composer": "  tail  ",
+      "result": "  word\n\ntail  "
+    },
+    {
+      "prefix": " \r\n ",
+      "composer": "\r\ntail\r\n",
+      "result": " \n \ntail\n"
+    }
+  ],
+  "returned": [
+    {
+      "items": [" \n ", "\t "],
+      "prefix": " \n \t "
+    },
+    {
+      "items": [" \n ", " one ", " two "],
+      "prefix": " \n one\n\ntwo"
+    },
+    {
+      "items": ["word", " \n "],
+      "prefix": "word"
+    },
+    {
+      "items": ["  first  ", "\r\nsecond\r\n"],
+      "prefix": "first\n\nsecond"
+    },
+    {
+      "items": [" \r\n "],
+      "prefix": " \n "
+    },
+    {
+      "items": ["", ""],
+      "prefix": ""
+    }
+  ]
 }

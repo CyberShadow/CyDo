@@ -630,9 +630,13 @@ function OrdinaryInputBox({
         textarea === document.activeElement &&
         textarea
       ) {
-        const trimmed = trimStartD(previous);
-        const removedLead = previous.length - trimmed.length;
-        const prefix = next.length - trimmed.length;
+        const suffix =
+          next.endsWith(previous) &&
+          !hasNonblankText(next.slice(0, next.length - previous.length))
+            ? previous
+            : trimStartD(previous);
+        const removedLead = previous.length - suffix.length;
+        const prefix = next.length - suffix.length;
         recoverySelection.current = {
           start: prefix + Math.max(0, textarea.selectionStart - removedLead),
           end: prefix + Math.max(0, textarea.selectionEnd - removedLead),

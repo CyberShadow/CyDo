@@ -87,9 +87,15 @@ it("acknowledges recoveries through a sequence without reusing it", () => {
   expect(fourth.recoveredDrafts).toEqual([{ seq: 4, text: "Fourth" }]);
 });
 
-it.each(["", " \t\n", "\r\n"])("rejects a blank recovered draft %j", (text) => {
-  expect(() => appendRecoveredDraft(makeTaskState(), text)).toThrow(
-    "Cannot enqueue a blank recovered draft",
+it("enqueues a whitespace-only recovered draft verbatim", () => {
+  expect(appendRecoveredDraft(makeTaskState(), " ").recoveredDrafts).toEqual([
+    { seq: 1, text: " " },
+  ]);
+});
+
+it("rejects an empty recovered draft", () => {
+  expect(() => appendRecoveredDraft(makeTaskState(), "")).toThrow(
+    "Cannot enqueue an empty recovered draft",
   );
 });
 

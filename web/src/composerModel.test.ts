@@ -468,6 +468,15 @@ describe("composer recovery", () => {
     expect(view.model.base?.text).toBe("returned prompt\n\nlater typing");
   });
 
+  it("recovers a whitespace-only return after an unacknowledged set", () => {
+    const view = bound(server(4, "old", ["item"]));
+    view.edit("  committed edit");
+    view.flush([set(4, "  committed edit")]);
+    view.edit("local");
+    reconnect(view, server(6, " \n   committed edit"), " \n local");
+    view.echo(7);
+  });
+
   it("keeps newer typing when the snapshot already contains its outstanding set", () => {
     const view = bound(server(4, ""));
     view.edit("committed edit");
@@ -580,18 +589,30 @@ describe("composer recovery", () => {
       expect(view.model.op).toBeUndefined();
     },
   );
-  it("restores a queued suggestion once when a whitespace-only save never landed", () => {
-    const view = bound(server(4, "run the tests"));
-    view.edit(" \t\u00a0");
-    view.flush([set(4, " \t\u00a0")]);
-    view.press(item("send", "run the tests"));
-    view.edit("later typing");
-    reconnect(
-      view,
-      server(4, "run the tests"),
-      "run the tests\n\nlater typing",
-    );
-  });
+  it.each([
+    {
+      scenario: "the server was unchanged",
+      base: server(4, "run the tests"),
+      snapshot: server(4, "run the tests"),
+      expected: "run the tests\n\nlater typing",
+    },
+    {
+      scenario: "a return intervened",
+      base: server(4, "run the tests", ["item"]),
+      snapshot: server(5, " \n run the tests"),
+      expected: " \n run the tests\n\nlater typing",
+    },
+  ])(
+    "restores a queued suggestion once when a whitespace-only save never landed and $scenario",
+    ({ base, snapshot, expected }) => {
+      const view = bound(base);
+      view.edit(" \t\u00a0");
+      view.flush([set(4, " \t\u00a0")]);
+      view.press(item("send", "run the tests"));
+      view.edit("later typing");
+      reconnect(view, snapshot, expected);
+    },
+  );
 
   it.each([
     { scenario: "and Send was queued", press: true },

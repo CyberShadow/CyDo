@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { hasNonblankText, prepend, trimD } from "./composerModel";
 import table from "./testing/composer-whitespace.json";
 
-it("matches the D server whitespace table for prepends and returned items", () => {
+it("matches the D server whitespace code points", () => {
   for (const codePoint of table.white) {
     const space = String.fromCodePoint(codePoint);
     expect(prepend("prefix" + space, space + "tail")).toBe("prefix\n\ntail");
@@ -15,6 +15,21 @@ it("matches the D server whitespace table for prepends and returned items", () =
     );
     expect(trimD(scalar + "item" + scalar)).toBe(scalar + "item" + scalar);
   }
+});
+
+it.each(table.prepend)(
+  "prepends $prefix to $composer",
+  ({ prefix, composer, result }) => {
+    expect(prepend(prefix, composer)).toBe(result);
+  },
+);
+
+it.each(table.returned)("joins returned items $items", ({ items, prefix }) => {
+  expect(
+    items
+      .map((text) => (hasNonblankText(text) ? trimD(text) : text))
+      .reduce(prepend, ""),
+  ).toBe(prefix);
 });
 
 it("scans long whitespace runs without backtracking", () => {
