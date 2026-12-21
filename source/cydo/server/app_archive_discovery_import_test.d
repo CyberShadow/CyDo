@@ -537,7 +537,11 @@ unittest
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto agent = new CapabilityTestAgent;
-	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid in app.tasks,
+		taskAgent: &app.taskAgent,
+		taskTypeCatalog: app.taskTypeCatalog,
+	));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		sendTo: &app.clientHub.sendTo,
 		sendTaskDetails: (Client socket, int tid) => app.clientHub.sendTo(socket, taskDetailsFrameForTest(tid)),

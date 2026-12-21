@@ -211,7 +211,6 @@ unittest
 	auto fixture = new AgentChangeFixture(scratch.path);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
-	app.taskSessionRunner.host_.usageAgentForSession = (int) => string.init;
 	app.taskSessionRunner.host_.agentForTask = &app.agentForTask;
 
 	app.runtimeState.testAgentsByName["target"] = app.runtimeState.registeredAgent("claude");
@@ -1681,7 +1680,6 @@ unittest
 		taskAgent: &app.taskAgent,
 		currentConfig: () => &app.runtimeState.testConfig(),
 		currentAgentScopeHost: () => app.runtimeState.agentScopeHost,
-		usageAgentForSession: (int tid) => string.init,
 	));
 	assert(usageRunner.usageAgentForTask(fixture.tid) is null);
 	fixture.task.agentName = "claude";

@@ -588,7 +588,6 @@ struct TaskSessionRunnerHost
 	Nullable!(string[]) bwrapCandidates;
 	void delegate(int, PlanUsageSource, string, AgentDriver) usageSessionStarted;
 	void delegate(int) usageSessionEnded;
-	string delegate(int) usageAgentForSession;
 	void delegate(int, string) observeUsageEvent;
 	void delegate(int, PlanUsageReport) observeUsageReport;
 	void delegate(int, string) observeUsageRejection;
@@ -727,6 +726,7 @@ package(cydo) struct LiveHistoryBinding
 
 private struct LiveUsageBinding
 {
+	string agentName;
 	AgentDriver driver;
 	string model;
 }
@@ -862,6 +862,12 @@ version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults
 {
 	if (host.catalogChanged is null)
 		host.catalogChanged = (int tid) {};
+	if (host.agentForTask is null && host.getTask !is null && host.taskAgent !is null)
+	{
+		auto getTask = host.getTask;
+		auto taskAgent = host.taskAgent;
+		host.agentForTask = (int tid) => taskAgent(getTask(tid)).require();
+	}
 	if (host.runYieldProbe is null)
 		host.runYieldProbe = (YieldProbeInput, YieldGitProbes delegate() job) => resolve(job());
 	if (host.projectRepo is null)
@@ -876,6 +882,10 @@ version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults
 		host.taskCreationRefusal = (const TaskData*) => null;
 	if (host.permissionSettings is null)
 		host.permissionSettings = (const TaskData*) => PermissionSettings.init;
+	if (host.catalogChanged is null)
+		host.catalogChanged = (int tid) {};
+	if (host.shuttingDown is null)
+		host.shuttingDown = () => false;
 	if (host.resourceTids is null)
 		host.resourceTids = delegate int[](int) { return null; };
 	if (host.persistFailureText is null)
@@ -1839,13 +1849,14 @@ class TaskSessionRunner
 
 	string usageAgentForTask(int tid)
 	{
-		if (host_.usageAgentForSession is null)
-			return null;
 		auto td = host_.getTask(tid);
 		if (td !is null && td.resource.isVirtual)
 			return usageAgentForTask(ownerTid(*td, host_.getTask));
 		if (tid in sessions_)
-			return host_.usageAgentForSession(tid);
+		{
+			auto live = tid in liveUsageBindings_;
+			return live is null ? null : live.agentName;
+		}
 		auto selected = host_.taskAgent(td);
 		auto agent = selected.agent;
 		if (selected.name.state != TaskAgentState.configured || !driverSupportsPlanUsage(agent.driver))
@@ -1914,6 +1925,8 @@ class TaskSessionRunner
 					&& host_.mcpStatusChanged !is null && !host_.shuttingDown())
 					host_.mcpStatusChanged(tid);
 			};
+		if (!host_.shuttingDown())
+			host_.catalogChanged(tid);
 	}
 
 	private static void detachSessionCallbacks(AgentSession session)
@@ -1927,6 +1940,9 @@ class TaskSessionRunner
 	{
 		detachSessionCallbacks(sessions_[tid].session);
 		sessions_.remove(tid);
+		liveUsageBindings_.remove(tid);
+		if (!host_.shuttingDown() && host_.getTask(tid) !is null)
+			host_.catalogChanged(tid);
 	}
 
 	private void removeSession(int tid, bool resourcesReleased = false, string startupStderr = null)
@@ -1949,7 +1965,6 @@ class TaskSessionRunner
 			host_.mcpStatusChanged(tid);
 		if (binding.provisionalWake && task !is null && task.status == TaskStatus.sleeping)
 			host_.conditionWaits().abandonWake(tid);
-		liveUsageBindings_.remove(tid);
 		if (!resourcesReleased)
 			releaseSessionResources(tid);
 		pauseAvailabilityChanged(tid);
@@ -1961,7 +1976,6 @@ class TaskSessionRunner
 		if (host_.resourceOwnerBindingChanged !is null)
 			host_.resourceOwnerBindingChanged(tid);
 		bool changed = previous != admitTask(*task).capabilities;
-		host_.catalogChanged(tid);
 		if (changed || cast(NativeHistoryMutationSession) binding.session !is null
 			|| cast(ClaudeCodeSession) binding.session !is null)
 			host_.broadcastHistoryOperations(tid);
@@ -3963,11 +3977,11 @@ public:
 		}
 		if (tid in sessions_)
 			releaseSessionResources(tid);
-		mapSession(tid, SessionBinding(session, taskAgent, launch.processLaunch.nativeHistoryProfile,
-			launch.sessionConfig, provisionalWake: provisionalWake));
 		liveUsageBindings_.remove(tid);
 		if (cast(PlanUsageSource) session !is null)
-			liveUsageBindings_[tid] = LiveUsageBinding(taskAgent.driver, launch.sessionConfig.model);
+			liveUsageBindings_[tid] = LiveUsageBinding(td.agentName, taskAgent.driver, launch.sessionConfig.model);
+		mapSession(tid, SessionBinding(session, taskAgent, launch.processLaunch.nativeHistoryProfile,
+			launch.sessionConfig, provisionalWake: provisionalWake));
 		bindRunHost(tid, session.resourceRunHost);
 		if (host_.resourceOwnerBindingChanged !is null && !host_.shuttingDown())
 			host_.resourceOwnerBindingChanged(tid);
@@ -8941,6 +8955,7 @@ unittest
 	));
 	task.installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(task.tid)));
 	runner.mapTestSession(task.tid, new YieldGateTestSession, claude);
+	assert(snapshots == 1);
 	assert(runner.taskAgent(task.tid) is claude);
 	assertThrown!Exception(runner.launchAgent(task.tid));
 	assert(taskCapabilities(task, runner.taskAgent(task.tid)).background_tool_call);
@@ -8948,7 +8963,7 @@ unittest
 	runner.removeSession(task.tid);
 	assert(runner.taskAgent(task.tid) is codex);
 	assert(taskCapabilities(task, codex).background_tool_call);
-	assert(snapshots == 1 && historyUpdates == 1);
+	assert(snapshots == 2 && historyUpdates == 1);
 }
 
 @("Stopped tasks use the configured agent's image acceptance")
@@ -10494,6 +10509,7 @@ unittest
 				auto agent = new DeferredExitTestAgent;
 				auto failure = new Exception("unexpected launch transition exception");
 				bool failsDuringFinalization = site == Site.finalizeAfterDead;
+				bool failsOnPublish = site == Site.publish || site == Site.publishAfterDead;
 				if (failsDuringFinalization)
 					agent.createFailure = "session creation failed";
 				int terminalCalls, activateCalls, publishCalls, failedTransitions;
@@ -10510,7 +10526,7 @@ unittest
 					};
 					catalogChanged = (int tid) {
 						publishCalls++;
-						if (site == Site.publish || site == Site.publishAfterDead)
+						if (failsOnPublish && publishCalls == 2)
 							throw failure;
 					};
 					persistResultText = (int tid, string result) {
@@ -10553,13 +10569,16 @@ unittest
 				}
 				assert(collectException(drainNextTicks()) is failure);
 				assert(activateCalls == (site == Site.activate ? 1 : 0));
-				assert(publishCalls == (site == Site.publish || site == Site.publishAfterDead ? 1 : 0));
+				assert(publishCalls == (failsOnPublish ? 2 : site == Site.activate ? 1 : 0));
 				assert(failedTransitions == (failsDuringFinalization ? 1 : 0));
 				assert(task.status == initialStatus && terminalCalls == 0);
 				if (failsDuringFinalization)
 					assert(agent.sessions.length == 0 && runner.sessionForTask(1) is null);
 				else
+				{
 					assert(agent.sessions.length == 1 && runner.sessionForTask(1) is agent.sessions[0]);
+					assert(agent.sessions[0].publishedStateChanged !is null);
+				}
 			});
 }
 
@@ -11004,7 +11023,6 @@ unittest // Before the driver reports a model, usage follows the resolved model 
 		auto agent = new LinkedWorktreeSandboxTestAgent;
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 			unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout, lookupAgent: (int) => agent);
-		runner.host_.usageAgentForSession = (int) => string.init;
 		runner.host_.taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 
 		assert(runner.usageModelForTask(1) == "opus");
@@ -11025,7 +11043,6 @@ unittest // Launch and draft usage agree when no model is passed.
 		auto agent = new LinkedWorktreeSandboxTestAgent;
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 			unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout, lookupAgent: (int) => agent);
-		runner.host_.usageAgentForSession = (int) => string.init;
 
 		auto types = catalog.getTaskTypesForProject(fixture.linkedCheckout);
 		assert(TaskSessionRunner.launchModelSpec("local", "claude", agent, types.byName("worker"),
@@ -11056,6 +11073,8 @@ unittest // Launch and draft usage agree when no model is passed.
 
 unittest // An empty live launch model stays unset until the driver reports one.
 {
+	import cydo.runtime.config : ModelSpecFields;
+
 	static class UsageTestSession : YieldGateTestSession, PlanUsageSource
 	{
 		@property void onPlanUsage(void delegate(PlanUsageReport) callback) {}
@@ -11079,7 +11098,6 @@ unittest // An empty live launch model stays unset until the driver reports one.
 		unrestrictedLaunchTestSandbox(), "", scratch.path);
 	configureControllableSessionHost(runner.host_, agent);
 	tasks[tid].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
-	runner.host_.usageAgentForSession = (int) => "claude";
 	string[] publishedModels;
 	runner.host_.catalogChanged = (int id) {
 		assert(id == tid);
@@ -11090,15 +11108,82 @@ unittest // An empty live launch model stays unset until the driver reports one.
 	runner.installControllableSession(tid, session, agent,
 		NativeHistoryProfile(AgentDriver.claude, scratch.path), "");
 	assert(runner.usageModelForTask(tid) is null);
-	assert(publishedModels == [null]);
+	assert(publishedModels == [null, null]);
 
 	session.outputCallback(TranslatedEvent(toJson(SessionInitEvent(model: "claude-sonnet-5-5")), null));
 	assert(runner.usageModelForTask(tid) == "sonnet");
-	assert(publishedModels == [null, "sonnet"]);
+	assert(publishedModels == [null, null, "sonnet"]);
 
 	session.outputCallback(TranslatedEvent(toJson(SessionMetadataEvent(model: "claude-opus-4-8")), null));
 	assert(runner.usageModelForTask(tid) == "opus");
-	assert(publishedModels == [null, "sonnet", "opus"]);
+	assert(publishedModels == [null, null, "sonnet", "opus"]);
+
+	agent.setModelAliases(["large": ModelSpec(ModelSpecFields("fable"))]);
+	assert(runner.usageModelForTask(tid) == "opus");
+	publishedModels = null;
+	runner.removeSession(tid);
+	assert(runner.sessionForTask(tid) is null);
+	assert(publishedModels.length && publishedModels[0] == "fable",
+		"The first stopped publication must use the current configured model");
+}
+
+@("Mapped session usage is complete at the first possible catalog flush")
+unittest
+{
+	import core.time : MonoTime;
+	import std.typecons : Tuple;
+	import cydo.workflow.usage.service : PlanUsageService;
+
+	static class UsageTestSession : YieldGateTestSession, PlanUsageSource
+	{
+		@property void onPlanUsage(void delegate(PlanUsageReport) callback) {}
+		@property void onPlanUsageRejected(void delegate(string) callback) {}
+		Promise!PlanUsageReport requestPlanUsage() { assert(0, "Unexpected usage poll"); }
+		@property bool planUsageAvailable() { return false; }
+		@property string planUsageUnsupportedReason() { return "test"; }
+	}
+
+	enum tid = 1;
+	auto scratch = TestDir("cydo-map-usage-publication");
+	auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
+	auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {model_class: large}}");
+	TaskTable tasks;
+	tasks[tid] = TaskData(tid, "local", scratch.path);
+	tasks[tid].agentName = "claude";
+	tasks[tid].taskType = "worker";
+	tasks[tid].status = TaskStatus.active;
+	auto agent = new LinkedWorktreeSandboxTestAgent;
+	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+		unrestrictedLaunchTestSandbox(), "", scratch.path);
+	configureControllableSessionHost(runner.host_, agent);
+	tasks[tid].installProcessQueue(new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive));
+
+	alias Usage = Tuple!(string, string);
+	Usage[] observations;
+	void observe()
+	{
+		if (runner.sessionForTask(tid) !is null)
+			observations ~= Usage(runner.usageAgentForTask(tid), runner.usageModelForTask(tid));
+	}
+	auto service = new PlanUsageService((string) { observe(); },
+		delegate void delegate()(MonoTime, void delegate()) { return () {}; },
+		() => MonoTime(1), () => 100L);
+	runner.host_.usageSessionStarted = &service.sessionStarted;
+	runner.host_.usageSessionEnded = &service.sessionEnded;
+	runner.host_.catalogChanged = (int) { observe(); };
+	runner.host_.resourceOwnerBindingChanged = (int) { observe(); };
+	runner.host_.broadcastHistoryOperations = (int) { observe(); };
+	service.catalogChanged = runner.host_.catalogChanged;
+
+	auto session = new UsageTestSession;
+	runner.installResourceTestOwner(tid, session, agent, NativeHistoryProfile(AgentDriver.claude, scratch.path),
+		SessionConfig(model: "claude-opus-4-8"));
+	assert(observations.length >= 2);
+	foreach (index, usage; observations)
+		assert(usage == Usage("claude", "opus"),
+			"Mapped catalog observation " ~ index.to!string ~ " has incomplete usage");
+	runner.removeSession(tid);
+	assert(runner.usageAgentForTask(tid) == "claude");
 }
 
 @("Antigravity Resume waits for the input observer after launch has settled")
@@ -11115,7 +11200,7 @@ unittest
 		runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: tid => &task,
 			catalogChanged: (int tid) {
-				if (session.inputState == InputState.ready)
+				if (session.inputState == InputState.ready && tid in runner.sessions_)
 				{
 					publications ~= session.publishedInputState;
 					pending ~= runner.sessions_[1].startup !is null;
@@ -12345,18 +12430,17 @@ unittest
 	child.resource = TaskResource(TaskResourceKind.opencode_session, "child");
 	auto route = new DeferredExitTestSession;
 	bool[] writable;
-	TaskSessionRunner runner;
-	runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => tid == child.tid ? &child : &owner,
 		shuttingDown: () => false,
 		failPendingPermissionPromptOnExit: (int) {},
-		catalogChanged: (int tid) {
-			assert(tid == child.tid);
-			writable ~= !runner.writableResourceRoute(child).isNull;
-		},
 	));
 	runner.bindResourceTestOwner(owner.tid, new DeferredExitTestSession, new OpencodeAgent,
 		NativeHistoryProfile(AgentDriver.opencode, "/profile"));
+	runner.host_.catalogChanged = (int tid) {
+		assert(tid == child.tid);
+		writable ~= !runner.writableResourceRoute(child).isNull;
+	};
 	runner.registerResourceSession(owner.tid, child.tid, route);
 	auto publish = route.publishedStateChanged;
 	route.running = false;
@@ -12393,6 +12477,7 @@ unittest
 	));
 	runner.bindResourceTestOwner(owner.tid, f.owner, f.agent,
 		NativeHistoryProfile(AgentDriver.codex, "/profile"));
+	snapshots = null;
 	f.server.confirmedExit(1);
 	assert(runner.sessionForTask(owner.tid) is f.owner);
 	assert(snapshots.length > 0 && snapshots.all!(tid => tid == owner.tid));
@@ -12537,11 +12622,11 @@ unittest
 		},
 		failPendingPermissionPromptOnExit: (int tid) {},
 		closeToolCalls: (int tid) {},
-		catalogChanged: &observePublication,
 	));
 	task.installProcessQueue(new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive));
 	auto session = new PausedKillSession;
 	runner.mapTestSession(1, session, new ClaudeCodeAgent);
+	runner.host_.catalogChanged = &observePublication;
 
 	assertKillOffer(runner, 1, TaskSessionRunner.KillAction.killProcess, false, true);
 	assert(runner.killTask(1, false) is null);

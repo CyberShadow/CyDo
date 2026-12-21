@@ -131,7 +131,7 @@ class PlanUsageService
 		schedules_.remove(agentName);
 	}
 
-	string agentForSession(int tid)
+	private string agentForSession(int tid)
 	{
 		return sessions_.get(tid, Registration.init).agentName;
 	}

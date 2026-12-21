@@ -1630,7 +1630,11 @@ unittest
 		clientConnected: &app.clientHub.isConnected,
 		getTask: (int tid) => tid in app.tasks,
 	));
-	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid in app.tasks,
+		taskAgent: &app.taskAgent,
+		taskTypeCatalog: app.taskTypeCatalog,
+	));
 	auto agent = new ClaudeCodeAgent;
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		validateContinuationLaunch: &app.taskSettings.validateContinuationLaunch,
@@ -2220,6 +2224,7 @@ unittest
 		string[] transitionFailures;
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: &app.lookupTask,
+			taskTypeCatalog: app.taskTypeCatalog,
 			taskAgent: &app.taskAgent,
 			shuttingDown: () => false,
 			catalogChanged: (int) {},
@@ -3171,6 +3176,7 @@ unittest
 	task.status = TaskStatus.active;
 	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int id) => id in app.tasks,
+		taskTypeCatalog: app.taskTypeCatalog,
 		taskAgent: &app.taskAgent,
 		shuttingDown: delegate bool() { assert(false, "Kill must cancel the wake before launch"); },
 		catalogChanged: &app.taskList.catalogChanged,

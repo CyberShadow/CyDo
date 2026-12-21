@@ -546,11 +546,38 @@ harnessTest(
     configure(agentType, { [healthy]: stdio(healthy, "ok").registration });
     const tid = await start(client, agentType);
     await snapshot(client, tid, healthy, "connected");
+    const beforeEnd = client.frames.length;
     await endTask(client, tid);
     const after = await client.waitFor("last known MCP snapshot", () => {
       const current = client.tasks.get(tid)?.mcpStatus;
       return current?.live === false ? current : undefined;
     });
+    const frames = client.frames.slice(beforeEnd);
+    const exited = frames.findIndex(
+      (frame) =>
+        "event" in frame &&
+        frame.tid === tid &&
+        frame.event.type === "process/exit",
+    );
+    const stopped = frames.findIndex(
+      (frame) =>
+        "type" in frame &&
+        frame.type === "task_updated" &&
+        frame.task.tid === tid &&
+        (frame.details.input_state ?? "stopped") === "stopped",
+    );
+    const offline = frames.findIndex(
+      (frame) =>
+        "type" in frame &&
+        frame.type === "task_mcp_status" &&
+        frame.tid === tid &&
+        !frame.snapshot.live,
+    );
+    // The process exit frame drains pending catalog marks while the session is mapped.
+    assert.ok(
+      exited >= 0 && exited < stopped && stopped < offline,
+      `Expected process exit, stopped details, then MCP offline (indices: ${exited}, ${stopped}, ${offline})`,
+    );
     const lastLiveFrame = client.frames
       .filter(
         (frame): frame is TaskMcpStatusMessage =>

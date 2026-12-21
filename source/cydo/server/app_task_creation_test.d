@@ -2090,6 +2090,8 @@ unittest
 	{
 		fixture.app.taskTypeCatalog.installTaskTypeForTest(projectPath, settingsType);
 		taskTypes = fixture.app.taskTypeCatalog.getTaskTypesForProject(projectPath);
+		fixture.app.taskList.publisher.taskChangedAll();
+		fixture.app.taskList.publisher.flush();
 	}
 	auto entryPoints = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath);
 	auto dirs = fixture.app.taskTypeCatalog.promptSearchPath(projectPath);

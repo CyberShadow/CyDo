@@ -898,7 +898,6 @@ class App
 			runtimeBase: runtimeBase,
 			usageSessionStarted: &planUsageService.sessionStarted,
 			usageSessionEnded: &planUsageService.sessionEnded,
-			usageAgentForSession: &planUsageService.agentForSession,
 			observeUsageEvent: &planUsageService.observeEvent,
 			observeUsageReport: &planUsageService.observeReport,
 			observeUsageRejection: &planUsageService.observeRejection,
