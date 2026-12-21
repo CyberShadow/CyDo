@@ -3643,6 +3643,12 @@ private:
 		this() { super("Carrier released"); }
 	}
 
+	bool hasBatchResult(int tid, ulong batchId)
+	{
+		return mailbox(tid).events.any!(event => event.kind == MailboxEvent.Kind.batch
+			&& event.batchId == batchId);
+	}
+
 	bool hasAskResult(int tid, int qid)
 	{
 		return mailbox(tid).events.any!(event => event.qid == qid
@@ -3723,7 +3729,8 @@ private:
 		auto question = qid in questions_;
 		auto handle = BatchHandle(tid, batchId);
 		bool pendingBatch = batchId && (noEvent || ev.batchId != batchId)
-			&& batchRegistry_.exists(handle);
+			&& batchRegistry_.exists(handle)
+			&& (!batchRegistry_.complete(handle) || hasBatchResult(tid, batchId));
 		bool pendingQuestion = question !is null
 			&& (question.state == QuestionState.open || hasAskResult(tid, qid))
 			&& (noEvent || !(ev.qid == qid
@@ -9714,32 +9721,55 @@ unittest
 @("Backgrounding an offered batch leaves it ready for the next call")
 unittest
 {
-	auto scratch = TestDir("bi");
-	auto f = new BatchInvariantFixture(scratch.path);
-	f.tasks[1].observeTurn();
-	auto b = f.makeBackend();
-	b.host_.sessionForTask = (int tid) => null;
-	b.host_.canWrite = (int tid, AgentSession target) => true;
-	auto call = new RecordingEnricher;
-	McpResult result;
-	b.registerBatchAndAwait("1", call, [LaunchedTask(2)], new ToolCallCancellation)
-		.then((McpResult r) { result = r; }).ignoreResult();
-	drainNextTicks();
-	assert(b.mailbox(1).hasWaiter);
+	foreach (siblingTakesBatch; [false, true])
+	{
+		auto scratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(scratch.path);
+		f.tasks[1].observeTurn();
+		auto b = f.makeBackend();
+		b.host_.sessionForTask = (int tid) => null;
+		b.host_.canWrite = (int tid, AgentSession target) => true;
+		auto call = new RecordingEnricher;
+		McpResult result;
+		b.registerBatchAndAwait("1", call, [LaunchedTask(2)], new ToolCallCancellation)
+			.then((McpResult r) { result = r; }).ignoreResult();
+		drainNextTicks();
+		assert(b.mailbox(1).hasWaiter);
 
-	f.tasks[2].resultText = "child finished first";
-	assert(b.finalizeCompletedSubTask(2));
-	advanceSubtaskResultToDelivery();
-	assert(result.text.length == 0 && b.mailbox(1).hasWaiter && b.mailbox(1).freeCount == 0);
-	assert(b.backgroundCarrier(1, call) is null);
-	assert(1 !in b.carriers_ && !b.mailbox(1).hasWaiter && b.mailbox(1).freeCount == 1);
-	McpResult next;
-	b.awaitEvent(1, new RecordingEnricher).then((McpResult r) { next = r; }).ignoreResult();
-	drainNextTicks();
-	assert(!result.isError && result.settleDelivery is null && result.text.canFind("manually backgrounded"));
-	assert(!next.isError && next.settleDelivery !is null);
-	assert(mailboxIncomingEvent(next).toString().canFind("child finished first"));
-	b.onToolCallDelivered("1", next);
+		f.tasks[2].resultText = "child finished first";
+		assert(b.finalizeCompletedSubTask(2));
+		advanceSubtaskResultToDelivery();
+		assert(result.text.length == 0 && b.mailbox(1).hasWaiter && b.mailbox(1).freeCount == 0);
+		assert(b.backgroundCarrier(1, call) is null);
+		assert(1 !in b.carriers_ && !b.mailbox(1).hasWaiter && b.mailbox(1).freeCount == 1);
+		McpResult next;
+		void takeBatch()
+		{
+			b.awaitEvent(1, new RecordingEnricher).then((McpResult r) { next = r; }).ignoreResult();
+		}
+		if (siblingTakesBatch)
+			takeBatch();
+		drainNextTicks();
+		assert(!result.isError && result.settleDelivery is null);
+		auto carrier = result.text.jsonParse!CarrierResult;
+		assert(carrier.incoming_event.json is null);
+		assert(carrier.note.canFind("This call was manually backgrounded by the user."));
+		if (siblingTakesBatch)
+		{
+			assert(carrier.result.isNull, result.text);
+			assert(!carrier.note.canFind("Results for these"), carrier.note);
+		}
+		else
+		{
+			auto outcome = carrier.result.get;
+			assert(outcome.tasks == [2] && outcome.status == "ready");
+			takeBatch();
+			drainNextTicks();
+		}
+		assert(!next.isError && next.settleDelivery !is null);
+		assert(mailboxIncomingEvent(next).toString().canFind("child finished first"));
+		b.onToolCallDelivered("1", next);
+	}
 }
 
 @("Refused background requests leave a pending carrier blocked")
