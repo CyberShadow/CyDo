@@ -17,9 +17,9 @@ buildType "release-checked" {
 	buildOptions "optimize" "inline" "debugInfo"
 }
 
-dependency "ae" version="~>0.0.4180"
-dependency "ae:sqlite" version="~>0.0.4180"
-dependency "ae:zlib" version="~>0.0.4180"
+dependency "ae" version="~>0.0.4189"
+dependency "ae:sqlite" version="~>0.0.4189"
+dependency "ae:zlib" version="~>0.0.4189"
 dependency "configy" path=".deps/configy"
 dependency "djinja" repository="git+https://github.com/CyberShadow/djinja.git" version="~master"
 
@@ -27,13 +27,13 @@ dependency "cydo:workflow" version="*"
 
 configuration "application" {
 	platforms "posix"
-	dependency "ae:openssl" version="~>0.0.4180"
+	dependency "ae:openssl" version="~>0.0.4189"
 	subConfiguration "cydo:workflow" "library"
 }
 
 configuration "unittest" {
 	platforms "posix"
-	dependency "ae:openssl" version="~>0.0.4180"
+	dependency "ae:openssl" version="~>0.0.4189"
 	targetName "cydo-test-application"
 	subConfiguration "cydo:workflow" "library-unittest"
 }
@@ -58,8 +58,8 @@ subPackage {
 	stringImportPaths "tests/data" "nix" "source/cydo/agent/drivers/pi"
 	excludedSourceFiles "source/cydo/agent/protocol_codegen.d" "source/cydo/agent/codegen_only/*"
 	dflags "-lowmem" platform="ldc"
-	dependency "ae" version="~>0.0.4180"
-	dependency "ae:sqlite" version="~>0.0.4180"
+	dependency "ae" version="~>0.0.4189"
+	dependency "ae:sqlite" version="~>0.0.4189"
 	dependency "configy" path=".deps/configy"
 	dependency "djinja" repository="git+https://github.com/CyberShadow/djinja.git" version="~master"
 
@@ -103,7 +103,7 @@ subPackage {
 	importPaths "source"
 	sourceFiles "source/cydo/foundation/json.d" "source/cydo/protocol/package.d" "source/cydo/protocol/typescript.d" "source/cydo/agent/protocol_codegen.d"
 	dflags "-lowmem" platform="ldc"
-	dependency "ae" version="~>0.0.4180"
+	dependency "ae" version="~>0.0.4189"
 }
 
 subPackage {
@@ -114,5 +114,5 @@ subPackage {
 	sourcePaths "tools/reference-parity"
 	importPaths "source"
 	sourceFiles "source/cydo/foundation/json.d" "source/cydo/protocol/package.d" "source/cydo/protocol/references.d" "source/cydo/protocol/context_order.d" "source/cydo/protocol/ask_user_question.d"
-	dependency "ae" version="~>0.0.4180"
+	dependency "ae" version="~>0.0.4189"
 }
