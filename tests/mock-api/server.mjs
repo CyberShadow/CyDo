@@ -2851,14 +2851,18 @@ function mapGeminiToolCall(name, args, workspaceDir, declaredTools) {
     };
   }
   if (name.startsWith("mcp__")) {
-    if (!declaredTools.has("call_mcp_tool")) {
-      throw new Error(
-        `MCP tool ${name} requested, but call_mcp_tool was not declared (declared: ${JSON.stringify([...declaredTools])})`,
-      );
-    }
     const parts = name.split("__");
     if (parts.length !== 3 || !parts[1] || !parts[2]) {
       throw new Error(`Invalid MCP tool name: ${name}`);
+    }
+    const directName = `mcp_${parts[1]}_${parts[2]}`;
+    if (declaredTools.has(directName)) {
+      return { name: directName, args: { toolSummary: "Call MCP tool", ...args } };
+    }
+    if (!declaredTools.has("call_mcp_tool")) {
+      throw new Error(
+        `MCP tool ${name} requested, but neither ${directName} nor call_mcp_tool was declared (declared: ${JSON.stringify([...declaredTools])})`,
+      );
     }
     return {
       name: "call_mcp_tool",
@@ -2934,6 +2938,8 @@ function handleGeminiGenerateContent(req, res) {
           effort: variant?.effort ?? null,
           priorUserTextBlocks,
           contents,
+          requestId: envelope.requestId,
+          declaredTools: [...declaredTools],
           route: "cloud-code",
           routeModel: model,
         }) + "\n",

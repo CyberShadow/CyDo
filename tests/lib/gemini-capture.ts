@@ -6,6 +6,8 @@ type GeminiRequest = {
   userText: string | null;
   isToolOutput: boolean;
   priorUserTextBlocks: string[];
+  requestId?: string;
+  declaredTools: string[];
 };
 
 export function readGeminiRequests(): GeminiRequest[] {

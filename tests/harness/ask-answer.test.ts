@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "../../web/src/headless/locator";
 import type { HarnessClient } from "../../web/src/headless/client";
@@ -20,6 +20,7 @@ import {
   extractResultText,
 } from "../../web/src/toolResultFields";
 import { supportsMcpCallCorrelation } from "../lib/agent";
+import { readGeminiRequests } from "../lib/gemini-capture";
 import { queryLiveBackendDb } from "../lib/history";
 import { harnessTest } from "../lib/harness";
 import { killTask } from "../lib/session-lifecycle";
@@ -918,6 +919,13 @@ harnessTest(
   "Ask/Answer: held question reaches a busy child at idle as a system message",
   {},
   async ({ client, agentType, backend }) => {
+    const geminiOffset = agentType === "agy" ? readGeminiRequests().length : 0;
+    if (agentType === "agy") {
+      // Force agy's eager MCP fallback by blocking the lazy cache rename.
+      mkdirSync(join(backend.env.ANTIGRAVITY_APP_DATA_DIR!, "mcp/cydo/Task.json"), {
+        recursive: true,
+      });
+    }
     const releasePath = join(backend.wsDir, `held-question-${randomUUID()}`);
     try {
       const parent = await client.createTask(
@@ -1032,6 +1040,24 @@ harnessTest(
       });
       assert.match(match.message ?? "", /^non-direct-answer/);
       assert.equal(match.qid, qid);
+      if (agentType === "agy") {
+        const requests = readGeminiRequests()
+          .slice(geminiOffset)
+          .filter(({ requestId }) => requestId?.startsWith("agent/"));
+        assert.ok(requests.length, "Expected Gemini agent requests");
+        for (const { requestId, declaredTools } of requests) {
+          assert.ok(
+            !declaredTools.includes("call_mcp_tool"),
+            `${requestId} declared the lazy MCP wrapper`,
+          );
+          for (const tool of ["Task", "Ask", "Answer"]) {
+            assert.ok(
+              declaredTools.includes(`mcp_cydo_${tool}`),
+              `${requestId} did not declare direct MCP tool ${tool}`,
+            );
+          }
+        }
+      }
     } finally {
       rmSync(releasePath, { force: true });
     }
