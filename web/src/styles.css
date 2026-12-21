@@ -5981,28 +5981,6 @@ a.task-link:hover,
   overflow-wrap: anywhere;
 }
 
-.git-commit-card .git-commit-expansion {
-  margin: 0;
-  border: 0;
-  border-left: 2px solid var(--border);
-}
-
-.git-commit-card .git-commit-expansion > .local-file-expansion-caption {
-  padding-block: 2px;
-  background: none;
-  border: 0;
-  color: var(--text-dim);
-}
-
-.git-commit-card .git-commit-expansion > .local-file-expansion-body {
-  padding-top: 2px;
-}
-
-.git-commit-card .git-commit-expansion .git-commit-subject {
-  font-size: 0.95em;
-  color: var(--text-dim);
-}
-
 .markdown-task-reference-label {
   color: var(--text-dim);
 }
