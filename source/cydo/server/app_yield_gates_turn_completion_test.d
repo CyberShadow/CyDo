@@ -1976,6 +1976,86 @@ unittest
 	assert(childRow.createdAt == app.tasks[childTid].createdAt && childRow.lastActive == app.tasks[childTid].lastActive);
 }
 
+@("Live child discovery refills an indexed grandparent from its own sidecar")
+unittest
+{
+	import std.algorithm : find;
+	import std.datetime : SysTime;
+
+	auto scratch = TestDir("grandparent-sidecar-refill");
+	auto root = scratch.path;
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	fixture.configureInitialSubmission(root);
+	enum sessionId = "b2da1062-38b2-432a-8b54-f39ce9259971";
+	enum grandparentId = "ac71a97331973ae4";
+	enum parentId = "b1d9b13e52d65fce9";
+	enum childId = "b3663792fbd53334f";
+	app.projectRepos.admitBeforeLoop([root]);
+	app.tasks[owner].projectPath = root;
+	app.tasks[owner].agentName = "claude";
+	app.tasks[owner].agentSessionId = sessionId;
+	auto agent = new ResourceSnapshotPathTestAgent;
+	app.runtimeState.testAgentsByName["claude"] = agent;
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+	));
+	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent,
+		NativeHistoryProfile(AgentDriver.claude, root));
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		sendTo: &app.clientHub.sendTo,
+		clientConnected: &app.clientHub.isConnected,
+		subscribers: (int) => cast(Client[]) null,
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		publishTaskSnapshot: &app.taskList.broadcastTaskUpdate,
+		sendToSubscribed: &app.clientHub.sendToSubscribed,
+	));
+
+	auto grandparent = claudeResourceDiscovery(grandparentId, title: "Grandparent");
+	auto parent = claudeResourceDiscovery(parentId, title: "Parent");
+	parent.parentId = grandparentId;
+	parent.createdAt = 100;
+	parent.lastActive = 200;
+	auto indexed = app.taskResources.allocate(owner, [grandparent, parent]);
+	const grandparentTid = indexed[0], parentTid = indexed[1];
+	assert(app.tasks[grandparentTid].createdAt == 0 && app.tasks[grandparentTid].lastActive == 0);
+	assert(app.tasks[parentTid].parentTid == grandparentTid);
+
+	write(buildPath(root, sessionId ~ "-.jsonl"), "");
+	auto sidecars = buildPath(root, sessionId ~ "-", "subagents");
+	mkdirRecurse(sidecars);
+	enum started = "2026-11-29T10:00:00.000Z";
+	enum ended = "2026-11-29T10:02:00.000Z";
+	auto stem = buildPath(sidecars, "agent-" ~ grandparentId);
+	write(stem ~ ".meta.json",
+		`{"description":"Grandparent","agentType":"general-purpose","toolUseId":"` ~ grandparent.toolUseId ~ `"}`);
+	write(stem ~ ".jsonl",
+		`{"type":"user","timestamp":"` ~ started ~ `","message":{"role":"user","content":"grandparent"}}` ~ "\n"
+		~ `{"type":"assistant","timestamp":"` ~ ended ~ `","message":{"role":"assistant","content":"done"}}` ~ "\n");
+	write(buildPath(sidecars, "agent-" ~ childId ~ ".meta.json"),
+		`{"parentAgentId":"` ~ parentId ~ `","description":"Child","toolUseId":"child-launch"}`);
+
+	auto live = ResourceDiscovery(
+		resource: TaskResource(TaskResourceKind.claude_subagent, childId),
+		runState: ResourceRunState.running,
+		runId: "child-run",
+	);
+	assert(app.taskResources.discoverLive(owner, live));
+	const childTid = app.taskResources.testIndex[owner][live.resource];
+	assert(app.tasks[childTid].parentTid == parentTid);
+	assert(app.tasks[parentTid].parentTid == grandparentTid);
+	assert(app.tasks[parentTid].createdAt == 100 && app.tasks[parentTid].lastActive == 200);
+	const expectedStart = SysTime.fromISOExtString(started).stdTime;
+	const expectedEnd = SysTime.fromISOExtString(ended).stdTime;
+	assert(app.tasks[grandparentTid].createdAt == expectedStart && app.tasks[grandparentTid].lastActive == expectedEnd);
+	auto row = app.persistence.loadTasks().find!(row => row.tid == grandparentTid)[0];
+	assert(row.createdAt == expectedStart && row.lastActive == expectedEnd);
+}
+
 @("Live sidecar scan refills a migrated 0/0 triggering subagent from its transcript")
 unittest
 {
@@ -2052,6 +2132,69 @@ unittest
 	assert(app.tasks[subTid].parentTid == owner);
 	assert(app.tasks[subTid].createdAt == expectedStart && app.tasks[subTid].lastActive == expectedEnd);
 	assert(row.createdAt == expectedStart && row.lastActive == expectedEnd);
+}
+
+@("Live Claude discovery skips unrelated sibling transcripts")
+unittest
+{
+	auto scratch = TestDir("live-sidecar-lookup");
+	auto root = scratch.path;
+	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	fixture.configureInitialSubmission(root);
+	enum sessionId = "c2da1062-38b2-432a-8b54-f39ce9259971";
+	app.projectRepos.admitBeforeLoop([root]);
+	app.tasks[owner].projectPath = root;
+	app.tasks[owner].agentName = "claude";
+	app.tasks[owner].agentSessionId = sessionId;
+	auto profile = NativeHistoryProfile(AgentDriver.claude, root);
+	static final class SidecarScanProbe : ClaudeCodeAgent
+	{
+		size_t scans;
+
+		override ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content)
+		{
+			++scans;
+			return super.discoverResources(owner, content);
+		}
+	}
+	auto agent = new SidecarScanProbe;
+	app.runtimeState.testAgentsByName["claude"] = agent;
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+	));
+	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent, profile);
+
+	auto projectDir = buildPath(root, "projects", "test-project");
+	auto ownerPath = buildPath(projectDir, sessionId ~ ".jsonl");
+	auto sidecarDir = buildPath(projectDir, sessionId, "subagents");
+	mkdirRecurse(sidecarDir);
+	write(ownerPath, "");
+	prepareHistoryIndexForTest(agent, profile);
+	agent.registerHistoryPath(sessionId, ownerPath, profile);
+	foreach (i; 0 .. 64)
+	{
+		auto stem = buildPath(sidecarDir, format!"agent-b%02x"(i));
+		write(stem ~ ".meta.json", format!`{"agentType":"Explore","toolUseId":"sibling-%d"}`(i));
+	}
+	// A full sidecar scan would open this transcript and fail.
+	mkdirRecurse(buildPath(sidecarDir, "agent-b00.jsonl"));
+
+	enum target = TaskResource(TaskResourceKind.claude_subagent, "a1");
+	write(buildPath(sidecarDir, "agent-a1.meta.json"),
+		`{"description":"Target","agentType":"Explore","toolUseId":"target-launch"}`);
+	auto live = ResourceDiscovery(resource: target, runState: ResourceRunState.running, runId: "target-run");
+	auto discovered = app.taskResources.discoverLive(owner, live);
+	assert(agent.scans == 0, "Live discovery must not start a full sidecar scan");
+	assert(discovered);
+	assert(live.title == "Target" && live.toolUseId == "target-launch");
+	auto indexed = app.taskResources.testIndex[owner];
+	assert(indexed.length == 1);
+	auto created = &app.tasks[indexed[target]];
+	assert(created.parentTid == owner && created.resourceToolUseId == "target-launch");
 }
 
 @("Nested Claude transcript rows wait for allocation and preserve native order")

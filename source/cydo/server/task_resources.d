@@ -5,6 +5,7 @@ import std.exception : enforce;
 
 import cydo.agent.contract : ResourceDiscovery, ResourceRunState, TaskHistoryResolution,
 	TaskHistoryResolutionKind, TaskResource;
+import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.session : NativeRunOutcome, NativeRunView;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.tasks.model : ProcessState, TaskData, TaskProcessQueue, ownerTid, runStateFromOwnerHost, resourceIdentity;
@@ -148,28 +149,41 @@ final class TaskResources
 			return null;
 		}
 
-		bool scanned;
-		string scanError;
-		ResourceDiscovery[] sidecarDiscoveries;
-		void scanSidecars()
+		import std.typecons : Nullable;
+
+		struct SidecarLookup
 		{
-			scanned = true;
+			Nullable!ResourceDiscovery discovery;
+			string error;
+		}
+
+		SidecarLookup[TaskResource] sidecars;
+		ResourceDiscovery[] sidecarDiscoveries;
+		Nullable!string ownerPath;
+		SidecarLookup lookupSidecar(TaskResource resource)
+		{
+			if (auto cached = resource in sidecars)
+				return *cached;
+			SidecarLookup result;
 			try
 			{
-				auto resolution = host.resolveTaskHistory(owner);
-				if (resolution.kind == TaskHistoryResolutionKind.access)
+				if (ownerPath.isNull)
 				{
-					auto access = resolution.requireAccess();
-					foreach (ancestor; access.agent.discoverResources(access, null))
-					{
-						sidecarDiscoveries ~= ancestor;
-						if (ancestor.resource !in candidates || !candidates[ancestor.resource].toolUseId.length)
-							candidates[ancestor.resource] = ancestor;
-					}
+					auto resolution = host.resolveTaskHistory(owner);
+					ownerPath = resolution.kind == TaskHistoryResolutionKind.access
+						? resolution.requireAccess().path : null;
+				}
+				if (ownerPath.get.length)
+				{
+					result.discovery = ClaudeCodeAgent.subagentSidecar(ownerPath.get, resource.id);
+					if (!result.discovery.isNull)
+						sidecarDiscoveries ~= result.discovery.get;
 				}
 			}
 			catch (Exception failure)
-				scanError = failure.msg;
+				result.error = failure.msg;
+			sidecars[resource] = result;
+			return result;
 		}
 
 		ResourceDiscovery[] batch;
@@ -179,19 +193,18 @@ final class TaskResources
 			if (discovery.resource in accepted)
 				continue;
 			auto current = discovery;
-			auto scanClaudeSidecars = origin == ResourceDiscoveryOrigin.live
+			auto lookupClaudeSidecars = origin == ResourceDiscoveryOrigin.live
 				&& current.resource.kind == TaskResourceKind.claude_subagent;
-			if (scanClaudeSidecars && !current.toolUseId.length)
+			if (lookupClaudeSidecars && !current.toolUseId.length)
 			{
-				if (!scanned)
-					scanSidecars();
-				auto identity = candidates[current.resource];
-				if (!identity.toolUseId.length)
+				auto sidecar = lookupSidecar(current.resource);
+				if (sidecar.discovery.isNull || !sidecar.discovery.get.toolUseId.length)
 				{
 					reportDiscoveryFailure(owner, discovery,
-						scanError is null ? "Could not resolve launch metadata." : scanError, origin);
+						sidecar.error is null ? "Could not resolve launch metadata." : sidecar.error, origin);
 					continue;
 				}
+				auto identity = sidecar.discovery.get;
 				current.title = identity.title;
 				current.parentId = identity.parentId;
 				current.toolUseId = identity.toolUseId;
@@ -216,20 +229,38 @@ final class TaskResources
 					break;
 				seen[current.resource] = true;
 				auto parent = TaskResource(current.resource.kind, current.parentId);
-				if ((indexed !is null && parent in *indexed) || parent in accepted)
+				if (indexed !is null)
+					if (auto parentTid = parent in *indexed)
+					{
+						if (lookupClaudeSidecars)
+							for (auto ancestorTid = *parentTid; ancestorTid != owner;)
+							{
+								auto ancestor = &this.task(ancestorTid);
+								if (ancestor.createdAt == 0 || ancestor.lastActive == 0)
+									lookupSidecar(ancestor.resource);
+								ancestorTid = ancestor.parentTid;
+							}
+						break;
+					}
+				if (parent in accepted)
 					break;
 				if (parent in seen)
 				{
 					error = "Cycle in resource discoveries.";
 					break;
 				}
-				if (scanClaudeSidecars && parent !in candidates && !scanned)
-					scanSidecars();
+				string lookupError;
+				if (lookupClaudeSidecars && parent !in candidates)
+				{
+					auto sidecar = lookupSidecar(parent);
+					if (!sidecar.discovery.isNull)
+						candidates[parent] = sidecar.discovery.get;
+					lookupError = sidecar.error;
+				}
 				auto ancestor = parent in candidates;
 				if (ancestor is null)
 				{
-					error = scanClaudeSidecars && scanError !is null
-						? scanError : "Could not resolve ancestor " ~ parent.id ~ ".";
+					error = lookupError is null ? "Could not resolve ancestor " ~ parent.id ~ "." : lookupError;
 					break;
 				}
 				current = *ancestor;
@@ -246,13 +277,10 @@ final class TaskResources
 			}
 		}
 		TimestampRefill[] timestampRefills;
-		if (scanned && indexed !is null)
+		if (indexed !is null)
 		{
-			bool[TaskResource] refilled;
 			foreach (sidecar; sidecarDiscoveries)
 			{
-				if (sidecar.resource in refilled)
-					continue;
 				auto existingTid = sidecar.resource in *indexed;
 				if (existingTid is null)
 					continue;
@@ -261,7 +289,6 @@ final class TaskResources
 					|| (existing.lastActive == 0 && sidecar.lastActive != 0);
 				if (!needsRefill || checkIdentity(sidecar) !is null)
 					continue;
-				refilled[sidecar.resource] = true;
 				if (sidecar.resource in accepted)
 				{
 					foreach (ref entry; batch)

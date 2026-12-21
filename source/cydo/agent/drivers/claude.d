@@ -1228,7 +1228,7 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		const(ClaudeRewindMarker)[] markers)
 	{
 		import std.algorithm.sorting : multiSort;
-		import std.file : dirEntries, readText, SpanMode;
+		import std.file : dirEntries, SpanMode;
 		import cydo.foundation.platform.fs : exists = pathExists;
 		import std.path : baseName, buildPath, stripExtension;
 
@@ -1248,20 +1248,66 @@ class ClaudeCodeAgent : ShutdownToolResultRepair
 		ResourceDiscovery[] subagentDiscoveries;
 		foreach (entry; dirEntries(subagents, "agent-*.meta.json", SpanMode.shallow))
 		{
-			auto source = readText(entry.name);
-			auto metadata = jsonParse!ClaudeSubagentMetadata(source);
 			auto filename = baseName(entry.name);
 			auto id = filename["agent-".length .. $ - ".meta.json".length];
-			auto span = transcriptWorkSpan(entry.name[0 .. $ - ".meta.json".length] ~ ".jsonl");
-			auto discovery = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, id),
-				runState: metadata.finished ? ResourceRunState.finished : ResourceRunState.unknown,
-				discoverySource: source, createdAt: span[0], lastActive: span[1]);
-			metadata.identify(discovery);
-			subagentDiscoveries ~= discovery;
+			auto discovery = subagentSidecar(owner.path, id);
+			if (!discovery.isNull)
+				subagentDiscoveries ~= discovery.get;
 		}
 		multiSort!("a.createdAt < b.createdAt", "a.resource.id < b.resource.id")(subagentDiscoveries);
 		discoveries ~= subagentDiscoveries;
 		return discoveries;
+	}
+
+	package(cydo) static Nullable!ResourceDiscovery subagentSidecar(string ownerPath, string id)
+	{
+		import std.algorithm : canFind;
+		import std.exception : enforce;
+		import std.file : readText;
+		import cydo.foundation.platform.fs : exists = pathExists;
+		import std.path : buildPath, stripExtension;
+
+		enforce(!id.canFind('/') && !id.canFind('\\'), "Invalid Claude subagent ID");
+		auto stem = buildPath(ownerPath.stripExtension, "subagents", "agent-" ~ id);
+		auto path = stem ~ ".meta.json";
+		if (!exists(path))
+			return Nullable!ResourceDiscovery.init;
+		auto source = readText(path);
+		auto metadata = jsonParse!ClaudeSubagentMetadata(source);
+		auto span = transcriptWorkSpan(stem ~ ".jsonl");
+		auto discovery = ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, id),
+			runState: metadata.finished ? ResourceRunState.finished : ResourceRunState.unknown,
+			discoverySource: source, createdAt: span[0], lastActive: span[1]);
+		metadata.identify(discovery);
+		return Nullable!ResourceDiscovery(discovery);
+	}
+
+	@("Claude subagent sidecar lookup distinguishes present, absent, and invalid metadata")
+	unittest
+	{
+		import std.exception : assertThrown;
+		import std.file : mkdirRecurse, write;
+		import std.path : buildPath;
+
+		auto scratch = TestDir("claude-sidecar");
+		auto ownerPath = buildPath(scratch.path, "session.jsonl");
+		auto directory = buildPath(scratch.path, "session", "subagents");
+		mkdirRecurse(directory);
+		enum metadata = `{"agentType":"Explore","parentAgentId":"a0","toolUseId":"launch","finished":true}`;
+		write(buildPath(directory, "agent-a1.meta.json"), metadata);
+		write(buildPath(directory, "agent-a2.meta.json"), `{"agentType":"Explore"}`);
+
+		auto found = subagentSidecar(ownerPath, "a1");
+		assert(!found.isNull);
+		assert(found.get.resource == TaskResource(TaskResourceKind.claude_subagent, "a1"));
+		assert(found.get.parentId == "a0");
+		assert(found.get.title == "Explore");
+		assert(found.get.toolUseId == "launch");
+		assert(found.get.runState == ResourceRunState.finished);
+		assert(found.get.discoverySource == metadata);
+
+		assert(subagentSidecar(ownerPath, "a3").isNull);
+		assertThrown(subagentSidecar(ownerPath, "a2"));
 	}
 
 	@("Claude subagent history discovery uses sidecar parent IDs")
