@@ -1023,6 +1023,15 @@ unittest
     assert(chmod(metadata.toStringz, 0) == 0);
     scope (exit) assert(chmod(metadata.toStringz, 448) == 0);
     assert(measureDiskUsage(input) == withoutIndex);
+
+    input.optionalRoots = true;
+    auto absent = measureDiskUsage(input, (string dir) {
+        if (dir == task)
+            rmdirRecurse(dir);
+        return listDirectory(dir);
+    });
+    assert(absent.absentRoots == [DiskCategory.task]);
+    assert(absent.taskBytes == 0 && absent.totalBytes == 0);
 }
 
 // Task-owned worktree metadata is measured by the walk alone.
@@ -1058,4 +1067,74 @@ unittest
     assert(result.unmeasured.length == 1);
     assert(result.unmeasured[0].category == DiskCategory.task);
     assert(result.unmeasured[0].relativePath == "primary/.git/worktrees/fork");
+}
+
+// Inspection treats each missing owned root as empty. Gate scans still reject it.
+unittest
+{
+    import std.exception : collectException;
+
+    auto fixture = TestDir("du");
+    auto input = DiskScanInput(taskDir: buildPath(fixture.path, "task"),
+        temporaryDir: buildPath(fixture.path, "tmp"));
+    foreach (missing; [DiskCategory.task, DiskCategory.temporary])
+    {
+        auto taskMissing = missing == DiskCategory.task;
+        auto presentRoot = taskMissing ? input.temporaryDir : input.taskDir;
+        auto missingRoot = taskMissing ? input.taskDir : input.temporaryDir;
+        mkdirRecurse(presentRoot);
+        scope (exit) rmdirRecurse(presentRoot);
+        write(buildPath(presentRoot, "payload"), "12345");
+
+        input.optionalRoots = true;
+        auto usage = measureDiskUsage(input);
+        assert(usage.absentRoots == [missing]);
+        assert(usage.taskBytes == (taskMissing ? 0 : 5));
+        assert(usage.temporaryBytes == (taskMissing ? 5 : 0));
+        assert(usage.totalBytes == 5);
+
+        input.optionalRoots = false;
+        auto error = collectException(measureDiskUsage(input));
+        assert(error && error.msg == "Disk usage root does not exist: " ~ missingRoot);
+    }
+}
+
+@("A root removed before listing is absent only for inspection scans")
+unittest
+{
+    import std.exception : collectException;
+    import std.file : rmdir;
+
+    auto fixture = TestDir("du");
+    auto input = DiskScanInput(taskDir: buildPath(fixture.path, "task"),
+        temporaryDir: buildPath(fixture.path, "tmp"));
+    foreach (missing; [DiskCategory.task, DiskCategory.temporary])
+    {
+        const taskMissing = missing == DiskCategory.task;
+        auto presentRoot = taskMissing ? input.temporaryDir : input.taskDir;
+        auto disappearingRoot = taskMissing ? input.taskDir : input.temporaryDir;
+        mkdirRecurse(presentRoot);
+        scope (exit) rmdirRecurse(presentRoot);
+        write(buildPath(presentRoot, "payload"), "12345");
+
+        string[] list(string dir)
+        {
+            if (dir == disappearingRoot)
+                rmdir(dir);
+            return listDirectory(dir);
+        }
+
+        mkdirRecurse(disappearingRoot);
+        input.optionalRoots = true;
+        auto usage = measureDiskUsage(input, &list);
+        assert(usage.absentRoots == [missing]);
+        assert(usage.taskBytes == (taskMissing ? 0 : 5));
+        assert(usage.temporaryBytes == (taskMissing ? 5 : 0));
+        assert(usage.totalBytes == 5);
+
+        mkdirRecurse(disappearingRoot);
+        input.optionalRoots = false;
+        auto error = collectException(measureDiskUsage(input, &list));
+        assert(error && error.msg.canFind("Cannot read disk usage directory " ~ disappearingRoot));
+    }
 }

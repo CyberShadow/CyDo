@@ -117,7 +117,7 @@ import cydo.domain.storage.persistence : Durability, OutboxItem, Persistence, lo
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.server.draft_images : DraftImageService;
 import cydo.server.environment : consumeServerEnvironment;
-import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, selectRuntimeDirBase, taskTemporaryParent;
+import cydo.runtime.launch.sandbox : cleanup, sharedTmpBaseDir, sharedTmpBasePath, selectRuntimeDirBase, taskTemporaryParent;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : copyTaskTypeDefinition, DjinjaTemplate, TaskTypeDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	formatCompactSingletonToolSummary, PromptTemplate, parsePromptTemplateText,
@@ -914,7 +914,7 @@ class App
 			permissionSettings: &permissionSettings,
 			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
 			reportMcpToolDescriptionLimit: &notices.reportMcpToolDescriptionLimit,
-			resolveSharedTmpPath: &resolveSharedTmpPath,
+			resolveSharedTmpPath: tid => resolveSharedTmpPath(tid), inspectionSharedTmpPath: tid => resolveSharedTmpPath(tid, false),
 			mcpSocketPath: () => transport.mcpSocketPath,
 			agentForTask: &agentForTask,
 			taskAgent: &taskAgent,
@@ -3036,15 +3036,15 @@ class App
 
 	/// Resolve the shared /tmp host path for a task.
 	/// All tasks in a tree share the same directory, keyed by root task ID.
-	/// Creates the directory on first access.
-	package(cydo.server) string resolveSharedTmpPath(int tid)
+	/// Materializes the directory only when requested.
+	package(cydo.server) string resolveSharedTmpPath(int tid, bool materialize = true)
 	{
 		import std.conv : to;
 		import std.file : mkdirRecurse, exists;
 
 		int rootTid = findRootTid(tid);
-		auto path = buildPath(sharedTmpBaseDir(sharedTmpBase), "tmp-" ~ rootTid.to!string);
-		if (!exists(path))
+		auto path = buildPath(materialize ? sharedTmpBaseDir(sharedTmpBase) : sharedTmpBasePath(sharedTmpBase), "tmp-" ~ rootTid.to!string);
+		if (materialize && !exists(path))
 			mkdirRecurse(path);
 		return path;
 	}

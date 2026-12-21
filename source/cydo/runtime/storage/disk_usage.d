@@ -6,7 +6,7 @@ import core.stdc.errno : EACCES, ENOENT, EPERM, errno;
 import cydo.foundation.platform.fs : canSearchDirectory, inspectPathNoFollow, inspectPathWithBirthTime,
 	readLink, isMissingPathError, BirthFileMetadata, FileKind, PathMetadata;
 public import cydo.foundation.platform.directory : listDirectory = listChildPaths;
-import std.algorithm : any, sort, startsWith;
+import std.algorithm : any, canFind, sort, startsWith;
 import std.conv : to;
 import std.exception : enforce;
 import std.file : FileException;
@@ -50,6 +50,7 @@ struct DiskScanInput
 	string forkRepository;
 	string sharedTmpDir;
 	immutable(SharedTmpBaseline) sharedBaseline;
+	bool optionalRoots;
 }
 
 struct DiskEntry
@@ -97,6 +98,7 @@ struct DiskUsageResult
 	long remainingFileBytes;
 	DiskSymlink[] symlinks;
 	DiskUnmeasured[] unmeasured;
+	DiskCategory[] absentRoots;
 }
 
 private long checkedAdd(long a, long b)
@@ -319,12 +321,23 @@ immutable(SharedTmpBaseline) snapshotSharedTmp(string sharedTmpDir)
 }
 
 private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entries,
-	ref DiskUnmeasured[] unmeasured, string[] delegate(string dir) list,
+	ref DiskUnmeasured[] unmeasured, ref DiskCategory[] absentRoots,
+	string[] delegate(string dir) list, bool optionalRoot,
 	immutable(SharedTmpBaseline) sharedBaseline = null)
 {
 	void recordUnmeasured(string path, string error)
 	{
 		unmeasured ~= DiskUnmeasured(category, path[root.length + 1 .. $], error);
+	}
+
+	bool skipMissingPath(bool isRoot)
+	{
+		if (!isRoot)
+			return true;
+		if (!optionalRoot)
+			return false;
+		absentRoots ~= category;
+		return true;
 	}
 
 	string runtimeName;
@@ -358,8 +371,11 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 			if (inspectPathNoFollow(path, info) != 0)
 			{
 				auto error = errno;
-				if (error == ENOENT && !isRoot) return;
-				if (error == ENOENT) throw new Exception("Disk usage root does not exist: " ~ root);
+				if (error == ENOENT)
+				{
+					if (skipMissingPath(isRoot)) return;
+					throw new Exception("Disk usage root does not exist: " ~ root);
+				}
 				throw new Exception("Cannot inspect disk usage path: " ~ path);
 			}
 			kind = info.kind;
@@ -378,7 +394,7 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 			if (!canSearchDirectory(path, nativeError))
 			{
 				auto error = errno;
-				if (error == ENOENT && !isRoot) return;
+				if (error == ENOENT && skipMissingPath(isRoot)) return;
 				auto failure = new FileException(path, nativeError);
 				if (!isRoot && permissionDenied(error))
 				{
@@ -404,7 +420,7 @@ private void walkRoot(string root, DiskCategory category, ref DiskEntry[] entrie
 					bool missing = e.errno == ENOENT;
 					bool denied = permissionDenied(e.errno);
 				}
-				if (missing && !isRoot) return;
+				if (missing && skipMissingPath(isRoot)) return;
 				if (!isRoot && denied)
 				{
 					recordUnmeasured(path, e.msg);
@@ -476,17 +492,19 @@ DiskUsageResult measureDiskUsage(DiskScanInput input,
 	}
 	DiskEntry[] entries;
 	DiskUnmeasured[] unmeasured;
-	walkRoot(input.taskDir, DiskCategory.task, entries, unmeasured, list);
-	walkRoot(input.temporaryDir, DiskCategory.temporary, entries, unmeasured, list);
+	DiskCategory[] absentRoots;
+	walkRoot(input.taskDir, DiskCategory.task, entries, unmeasured, absentRoots, list, input.optionalRoots);
+	walkRoot(input.temporaryDir, DiskCategory.temporary, entries, unmeasured, absentRoots, list, input.optionalRoots);
 	if (input.sharedTmpDir.length > 0)
-		walkRoot(input.sharedTmpDir, DiskCategory.sharedTemporary, entries, unmeasured, list,
-			input.sharedBaseline);
+		walkRoot(input.sharedTmpDir, DiskCategory.sharedTemporary, entries, unmeasured, absentRoots, list,
+			false, input.sharedBaseline);
+	const taskRootPresent = !absentRoots.canFind(DiskCategory.task);
 	const(string)[] trackedPaths;
 	const(string)[]* trackedIndex;
 	// A blocked fork root has no candidates. If Git cannot read its index,
 	// the scan still accounts for usage but cannot identify cleanable fork paths.
 	// Pin the Git directory so discovery cannot select an enclosing checkout.
-	if (input.forkWorktree.length > 0 &&
+	if (taskRootPresent && input.forkWorktree.length > 0 &&
 		!unmeasured.any!(path => path.category == DiskCategory.task &&
 			path.relativePath == input.forkWorktree[input.taskDir.length + 1 .. $]))
 	{
@@ -502,5 +520,7 @@ DiskUsageResult measureDiskUsage(DiskScanInput input,
 			trackedIndex = &trackedPaths;
 		}
 	}
-	return aggregateDiskUsage(input, entries, baseline, trackedIndex, unmeasured);
+	auto result = aggregateDiskUsage(input, entries, taskRootPresent ? baseline : null, trackedIndex, unmeasured);
+	result.absentRoots = absentRoots;
+	return result;
 }

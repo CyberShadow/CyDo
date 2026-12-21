@@ -1572,7 +1572,8 @@ unittest
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => tid in app.tasks,
 		taskDir: &app.taskPathResolver.taskDir,
-		resolveSharedTmpPath: &app.resolveSharedTmpPath,
+		resolveSharedTmpPath: tid => app.resolveSharedTmpPath(tid),
+		inspectionSharedTmpPath: tid => app.resolveSharedTmpPath(tid, false),
 		snapshotTaskIds: () => app.tasks.keys,
 	));
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
@@ -1596,6 +1597,28 @@ unittest
 	assert(childScan.forkWorktree.length == 0);
 	assert(childScan.forkBasePath.length == 0);
 	assert(childScan.forkRepository.length == 0);
+	// Archiving removes the shared tree. An inspection may read its former path
+	// but must leave both the tree and its per-task temporary directory absent.
+	import std.algorithm : canFind;
+	import std.path : dirName;
+	import std.file : rmdirRecurse;
+	import cydo.runtime.storage.disk_usage : DiskCategory, measureDiskUsage;
+
+	app.tasks[rootTid].archived = true;
+	auto sharedPath = app.resolveSharedTmpPath(rootTid);
+	rmdirRecurse(sharedPath);
+	auto inspection = app.taskSessionRunner.inspectionScanInput(rootTid);
+	assert(dirName(inspection.temporaryDir) == sharedPath);
+	auto reading = measureDiskUsage(inspection);
+	assert(reading.absentRoots.canFind(DiskCategory.temporary));
+	assert(!exists(sharedPath));
+
+	// A reboot may remove the base directory too.
+	rmdirRecurse(dirName(sharedPath));
+	reading = measureDiskUsage(app.taskSessionRunner.inspectionScanInput(rootTid));
+	assert(reading.absentRoots.canFind(DiskCategory.temporary));
+	assert(!exists(dirName(sharedPath)));
+
 }
 
 version (unittest)

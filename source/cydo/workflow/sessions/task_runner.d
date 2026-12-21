@@ -608,6 +608,7 @@ struct TaskSessionRunnerHost
 	void delegate(string projectPath, string taskType,
 		ToolDescriptionViolation[] violations) reportMcpToolDescriptionLimit;
 	string delegate(int tid) resolveSharedTmpPath;
+	string delegate(int tid) inspectionSharedTmpPath;
 	string delegate() mcpSocketPath;
 	Agent delegate(int tid) agentForTask;
 	TaskAgent delegate(const TaskData*) taskAgent;
@@ -3641,7 +3642,7 @@ public:
 		return forkPath.length == 0 ? td.projectPath : forkPath;
 	}
 
-	DiskScanInput diskScanInput(int tid, immutable(SharedTmpBaseline) baseline)
+	DiskScanInput diskScanInput(int tid, immutable(SharedTmpBaseline) baseline, bool optionalRoots = false)
 	{
 		import std.algorithm : any;
 
@@ -3654,13 +3655,26 @@ public:
 			&& exists(worktreePath);
 		return buildDiskScanInput(tid, DiskUsageHost(
 			taskDir: (int taskTid) => taskDir,
-			sharedTmpPath: host_.resolveSharedTmpPath,
+			sharedTmpPath: optionalRoots ? host_.inspectionSharedTmpPath : host_.resolveSharedTmpPath,
 			sharedTmpBaseline: (int taskTid) => baseline,
 			hostsWorktree: (int taskTid) => hostsWorktree,
 			worktreePath: (int taskTid) => worktreePath,
 			forkBasePath: (int taskTid) => worktreeForkBasePath(td),
 			forkRepository: (int taskTid) => repoOf(td).repoPath,
-		));
+		), optionalRoots);
+	}
+
+	DiskScanInput inspectionScanInput(int tid)
+	{
+		auto baseline = sessionForTask(tid) is null ? null : sharedTmpBaseline(tid);
+		return diskScanInput(tid, baseline, true);
+	}
+
+	Nullable!SharedTmpExclusivity liveSharedTmpExclusivity(int tid)
+	{
+		return sessionForTask(tid) is null
+			? Nullable!SharedTmpExclusivity.init
+			: Nullable!SharedTmpExclusivity(sharedTmpRuns_.exclusivity(host_.inspectionSharedTmpPath(tid), tid));
 	}
 
 	package(cydo) YieldProbeInput yieldProbeInput(int tid)

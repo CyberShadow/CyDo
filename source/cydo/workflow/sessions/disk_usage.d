@@ -29,11 +29,14 @@ struct DiskUsageHost
 	string delegate(int tid) forkRepository;
 }
 
-DiskScanInput buildDiskScanInput(int tid, DiskUsageHost host)
+DiskScanInput buildDiskScanInput(int tid, DiskUsageHost host, bool optionalRoots = false)
 {
+	auto sharedTmpPath = host.sharedTmpPath(tid);
+	auto baseline = host.sharedTmpBaseline(tid);
 	auto input = DiskScanInput(taskDir: host.taskDir(tid),
-		sharedTmpDir: host.sharedTmpPath(tid), sharedBaseline: host.sharedTmpBaseline(tid));
-	input.temporaryDir = taskTmpHostPath(input.sharedTmpDir, tid);
+		temporaryDir: taskTmpHostPath(sharedTmpPath, tid),
+		sharedTmpDir: baseline is null ? "" : sharedTmpPath,
+		sharedBaseline: baseline, optionalRoots: optionalRoots);
 	if (host.hostsWorktree(tid))
 	{
 		input.forkWorktree = host.worktreePath(tid);
@@ -207,4 +210,34 @@ unittest
 	}).ignoreResult();
 	socketManager.loop();
 	assert(rejected);
+}
+
+unittest
+{
+	import std.file : mkdirRecurse, write;
+	import std.path : buildPath;
+
+	auto fixture = TestDir("du");
+	auto task = buildPath(fixture.path, "task");
+	auto sharedRoot = buildPath(fixture.path, "shared");
+	auto temporary = taskTmpHostPath(sharedRoot, 12);
+	mkdirRecurse(task);
+	mkdirRecurse(temporary);
+	write(buildPath(task, "output"), "12345");
+	write(buildPath(temporary, "scratch"), "123");
+	write(buildPath(sharedRoot, "unattributed"), "1234567");
+
+	auto host = DiskUsageHost(
+		taskDir: (int tid) => task,
+		sharedTmpPath: (int tid) => sharedRoot,
+		sharedTmpBaseline: (int tid) => null,
+		hostsWorktree: (int tid) => false,
+	);
+	auto input = buildDiskScanInput(12, host);
+	assert(input.sharedTmpDir.length == 0);
+	auto usage = measureDiskUsage(input);
+	assert(usage.taskBytes == 5);
+	assert(usage.temporaryBytes == 3);
+	assert(usage.sharedTemporaryBytes == 0);
+	assert(usage.totalBytes == 8);
 }
