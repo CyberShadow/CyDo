@@ -172,8 +172,8 @@ export function walkHeight(
               classes[name] && (ctx.measureInline || !classes[name].flowOnly),
           ))
       ) {
-        if (props.dangerouslySetInnerHTML && !names.includes("todo-status"))
-          run += "■";
+        if (names.includes("todo-status")) return;
+        if (props.dangerouslySetInnerHTML) run += "■";
         visit(children);
         return;
       }

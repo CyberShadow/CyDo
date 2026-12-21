@@ -315,8 +315,8 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     derived: {
       "todos.0.status": (value) =>
         value === "completed"
-          ? { selector: ".todo-status.todo-completed", text: "✓" }
-          : undefined, // U1: the completed status glyph.
+          ? { selector: '.todo-status.todo-completed [aria-label="Completed"]' }
+          : undefined, // U1: the completed status icon.
     },
   },
   "claude/AskUserQuestion": {
@@ -687,7 +687,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     derived: {
       "steps.0.status": (value) =>
         value === "done"
-          ? { selector: ".todo-status.todo-completed", text: "✓" }
+          ? { selector: '.todo-status.todo-completed [aria-label="Completed"]' }
           : undefined,
     },
   },

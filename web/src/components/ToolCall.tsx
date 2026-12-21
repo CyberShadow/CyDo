@@ -96,6 +96,11 @@ import { useTidProjection } from "../useTaskStore";
 import { ContextDisclosure } from "./ContextDisclosure";
 import { CodePre, CopyButton } from "./CopyButton";
 import checkIcon from "../icons/check.svg?raw";
+import check14Icon from "../icons/check-14.svg?raw";
+import close14Icon from "../icons/close-14.svg?raw";
+import play14Icon from "../icons/play-14.svg?raw";
+import todoPendingIcon from "../icons/todo-pending.svg?raw";
+import todoSkippedIcon from "../icons/todo-skipped.svg?raw";
 import fileViewerIcon from "../icons/file-viewer.svg?raw";
 import errorIcon from "../icons/error.svg?raw";
 import pauseIcon from "../icons/pause.svg?raw";
@@ -770,18 +775,25 @@ type TaskStatus = NonNullable<ReturnType<typeof taskStatus>>;
 
 type TodoStatus = TaskStatus | "skipped" | "failed";
 
-const TASK_STATUS_GLYPH: Record<TodoStatus, string> = {
-  completed: "\u2713",
-  in_progress: "\u25B6",
-  pending: "\u25CB",
-  skipped: "\u2013",
-  failed: "\u2717",
+const TASK_STATUS_ICON: Record<TodoStatus, { icon: string; label: string }> = {
+  completed: { icon: check14Icon, label: "Completed" },
+  in_progress: { icon: play14Icon, label: "In progress" },
+  pending: { icon: todoPendingIcon, label: "Pending" },
+  skipped: { icon: todoSkippedIcon, label: "Skipped" },
+  failed: { icon: close14Icon, label: "Failed" },
 };
 
 function renderTaskStatusGlyph(status: TodoStatus): h.JSX.Element {
+  const { icon, label } = TASK_STATUS_ICON[status];
   return (
     <span class={`todo-status todo-${status}`}>
-      {TASK_STATUS_GLYPH[status]}
+      <span
+        class="action-icon"
+        role="img"
+        aria-label={label}
+        title={label}
+        dangerouslySetInnerHTML={iconHtml(icon)}
+      />
     </span>
   );
 }

@@ -4137,8 +4137,8 @@ dialog.modal::backdrop {
 .todo-status {
   flex-shrink: 0;
   width: 16px;
-  text-align: center;
-  font-size: 12px;
+  display: flex;
+  justify-content: center;
 }
 
 .todo-completed .todo-status {

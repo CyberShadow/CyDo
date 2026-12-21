@@ -156,6 +156,7 @@ it("tracks height-sensitive CSS on subjects visited by the fixture walks", () =>
       ".diff-view { white-space: pre-wrap }",
       ".write-content { white-space: pre-wrap }",
       ".todo-item { display: flex }",
+      ".todo-status { display: flex }",
       ".ask-options { display: flex }",
       ".agent-dialog-form .ask-option-label { white-space: break-spaces }",
       ".cydo-task-spec-header { display: flex }",

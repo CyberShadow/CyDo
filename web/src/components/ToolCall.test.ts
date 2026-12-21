@@ -42,6 +42,11 @@ import {
 import * as shellParser from "../lib/shellParser";
 import type { ParseResult } from "../lib/shellParser";
 import styles from "../styles.css?raw";
+import check14Icon from "../icons/check-14.svg?raw";
+import close14Icon from "../icons/close-14.svg?raw";
+import play14Icon from "../icons/play-14.svg?raw";
+import todoPendingIcon from "../icons/todo-pending.svg?raw";
+import todoSkippedIcon from "../icons/todo-skipped.svg?raw";
 import disclosureClosed from "../icons/disclosure-closed.svg?raw";
 import disclosureOpen from "../icons/disclosure-open.svg?raw";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
@@ -3117,19 +3122,20 @@ describe("tool input views", () => {
   });
 
   it.each([
-    { status: "pending", glyph: "○" },
-    { status: "in_progress", glyph: "▶" },
-    { status: "completed", glyph: "✓" },
+    { status: "pending", label: "Pending" },
+    { status: "in_progress", label: "In progress" },
+    { status: "completed", label: "Completed" },
   ])(
-    "shows the $status glyph in TodoWrite and keeps TaskUpdate status in the subtitle",
-    ({ status, glyph }) => {
+    "labels the $status icon in TodoWrite and keeps TaskUpdate status in the subtitle",
+    ({ status, label }) => {
       const root = roots.create();
       renderInput(root, toolInputFixtures["claude/TodoWrite"]!, {
         todos: [{ content: "sample task", status }],
       });
-      expect(
-        root.querySelector(`.todo-status.todo-${status}`)?.textContent,
-      ).toBe(glyph);
+      const icon = root.querySelector(
+        `.todo-status.todo-${status} [role="img"]`,
+      );
+      expect(icon?.getAttribute("aria-label")).toBe(label);
       expect(fieldLabels(root)).not.toContain("status:");
       const view = renderInput(root, toolInputFixtures["claude/TaskUpdate"]!, {
         status,
@@ -6819,22 +6825,46 @@ describe("Antigravity native tool views", () => {
 
   it("renders all five step statuses and preserves TodoWrite markup", () => {
     const statuses = [
-      { status: "pending", css: "pending", glyph: "○" },
-      { status: "in_progress", css: "in_progress", glyph: "▶" },
-      { status: "done", css: "completed", glyph: "✓" },
-      { status: "skipped", css: "skipped", glyph: "–" },
-      { status: "failed", css: "failed", glyph: "✗" },
+      {
+        status: "pending",
+        css: "pending",
+        label: "Pending",
+        asset: todoPendingIcon,
+      },
+      {
+        status: "in_progress",
+        css: "in_progress",
+        label: "In progress",
+        asset: play14Icon,
+      },
+      {
+        status: "done",
+        css: "completed",
+        label: "Completed",
+        asset: check14Icon,
+      },
+      {
+        status: "skipped",
+        css: "skipped",
+        label: "Skipped",
+        asset: todoSkippedIcon,
+      },
+      { status: "failed", css: "failed", label: "Failed", asset: close14Icon },
     ];
     const root = renderTool("update_steps", {
       steps: statuses.map(({ status }) => ({ title: status, status })),
     });
     const items = root.querySelectorAll(".todo-list > div > .todo-item");
     expect(items).toHaveLength(5);
-    statuses.forEach(({ status, css, glyph }, i) => {
+    statuses.forEach(({ status, css, label, asset }, i) => {
       expect(items[i]?.classList.contains(`todo-${css}`)).toBe(true);
-      expect(
-        items[i]?.querySelector(`.todo-status.todo-${css}`)?.textContent,
-      ).toBe(glyph);
+      const icon = items[i]?.querySelector(
+        `.todo-status.todo-${css} [role="img"]`,
+      );
+      expect(icon?.getAttribute("aria-label")).toBe(label);
+      const expected = document.createElement("template");
+      expected.innerHTML = asset.trim();
+      expect(icon?.innerHTML).toBe(expected.innerHTML);
       expect(items[i]?.querySelector(".todo-content")?.textContent).toBe(
         status,
       );
@@ -6862,13 +6892,19 @@ describe("Antigravity native tool views", () => {
     expect(
       Array.from(todoItems).map((el) => ({
         cls: el.className,
-        glyph: el.querySelector(".todo-status")?.textContent,
+        label: el
+          .querySelector('.todo-status [role="img"]')
+          ?.getAttribute("aria-label"),
         content: el.querySelector(".todo-content")?.textContent,
       })),
     ).toEqual([
-      { cls: "todo-item todo-pending", glyph: "○", content: "One" },
-      { cls: "todo-item todo-in_progress", glyph: "▶", content: "Two" },
-      { cls: "todo-item todo-completed", glyph: "✓", content: "Three" },
+      { cls: "todo-item todo-pending", label: "Pending", content: "One" },
+      {
+        cls: "todo-item todo-in_progress",
+        label: "In progress",
+        content: "Two",
+      },
+      { cls: "todo-item todo-completed", label: "Completed", content: "Three" },
     ]);
   });
 
