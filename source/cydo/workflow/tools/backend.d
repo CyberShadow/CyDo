@@ -6979,6 +6979,7 @@ unittest
 			projectRepo: path => ProjectRepoResolution(path, false),
 			getTask: (int tid) => tid in f.tasks,
 			workspaces: () => [WorkspaceConfig(name: "local", root: scratch.path)],
+			dataDir: () => buildPath(scratch.path, "data"),
 			taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
 			entryPointsForProject: (string path) => f.entryPointsByProject[path],
 		));
@@ -6999,7 +7000,7 @@ unittest
 		drainNextTicks();
 		assert(!presented.isError);
 		assert(parseMailboxIncomingEvent!QuestionResult(presented).message
-			== buildPath(scratch.path, ".cydo", "tasks", "1", "worktree"));
+			== buildPath(scratch.path, "data", "tasks", "local", "1", "worktree"));
 	}
 
 	// Unknown and unoffered targets are rejected before starting a singleton.

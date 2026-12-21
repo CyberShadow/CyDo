@@ -884,6 +884,7 @@ unittest
 		projectRepo: path => app.projectRepos.lookup(path),
 		getTask: (int tid) => tid in app.tasks,
 		workspaces: () => app.config.workspaces,
+		dataDir: () => buildPath(root, "data"),
 		taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
 		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 	));
@@ -902,7 +903,7 @@ unittest
 	task.agentName = "claude";
 	task.entryPoint = "start";
 	task.worktreeTid = tid;
-	auto checkout = buildPath(root, ".cydo", "tasks", "1", "worktree");
+	auto checkout = buildPath(root, "data", "tasks", "local", "1", "worktree");
 	assert(app.taskPathResolver.effectiveCwd(task) == checkout);
 	app.seedCatalog();
 
@@ -1240,6 +1241,7 @@ unittest
 			return td is null ? null : &app.tasks[tid];
 		},
 		workspaces: () => [WorkspaceConfig(name: "local", root: workspaceRoot)],
+		dataDir: () => buildPath(tmp, "data"),
 		taskDirTemplate: () => app.taskDirTemplate,
 	));
 	app.runtimeState.testAgentsByName["codex"] = new TestCodexPromptAgent();
@@ -1568,6 +1570,7 @@ unittest
 			return td is null ? null : &tasks[tid];
 		},
 		workspaces: () => [WorkspaceConfig(name: "local", root: workspaceRoot)],
+		dataDir: () => buildPath(tmp, "data"),
 		taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/.cydo/tasks/{{ tid }}"),
 	));
 

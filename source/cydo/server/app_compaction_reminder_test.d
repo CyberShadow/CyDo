@@ -53,6 +53,7 @@ private final class ReminderFixture
 		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 			projectRepo: path => app.projectRepos.lookup(path),
 			workspaces: () => [WorkspaceConfig(name: "local", root: root)],
+			dataDir: () => app.dataDir,
 			taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}"),
 		));
 		app.taskSessionRunner = new GatedSubmissionRunner(app, session);

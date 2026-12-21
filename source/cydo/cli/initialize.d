@@ -215,9 +215,13 @@ private void reportInitConfiguration(string configDir, DetectedWorkspace[] works
 /// Detect and install the initial user configuration without starting the app.
 void initializeUserConfiguration(string configDir)
 {
+	import cydo.foundation.platform.fs : userStateDir;
+	import cydo.foundation.platform.path : canonicalProjectPath;
 	import std.file : tempDir;
 
-	auto workspaces = detectInitWorkspaces(configDir, tempDir());
+	auto tasksRoot = buildPath(userStateDir(), "tasks");
+	auto workspaces = detectInitWorkspaces(configDir, tempDir(),
+		tasksRoot.exists ? canonicalProjectPath(tasksRoot) : "");
 	initializeUserConfiguration(configDir, workspaces, (string line) { writeln(line); });
 }
 
@@ -753,8 +757,9 @@ unittest // The complete examples and documented edits load through the runtime.
 		"Bash", "{}", false, true) == "ask");
 	assert(evaluatePermissionPolicy(globalPolicy.policy, globalPolicy.autoMode,
 		"Read", "{}", false, true) == "allow");
-	assert(resolveTaskDir(7, workspaceName, "/workspace", "/workspace", "/workspace",
-		parsePromptTemplateText(config.task_dir)) == "/workspace/.cydo/tasks/7");
+	auto dataDir = buildPath(homeScratch.path, "data");
+	assert(resolveTaskDir(7, workspaceName, "/workspace", dataDir, "/workspace", "/workspace",
+		parsePromptTemplateText(config.task_dir)) == buildPath(dataDir, "tasks", workspaceName, "7"));
 
 	auto rootScratch = TestDir("in");
 	auto root = buildPath(rootScratch.path, "cydo-init-template-examples");

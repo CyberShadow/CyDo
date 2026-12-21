@@ -8364,6 +8364,109 @@ unittest
 		});
 }
 
+@("Default task directories expose task files and Git metadata without mounting the data directory")
+unittest
+{
+	assertDefaultTaskDirectoryLaunch(false);
+}
+
+@("A migrated tasks root mounts its target and recreates the data-directory symlink")
+unittest
+{
+	assertDefaultTaskDirectoryLaunch(true);
+}
+
+version (unittest) private void assertDefaultTaskDirectoryLaunch(bool migrated)
+{
+	import configy.attributes : SetInfo;
+	import std.algorithm : canFind, startsWith;
+	import std.file : exists, mkdirRecurse, remove, symlink, write;
+	import cydo.domain.task_types.definition : WorktreeMode, parsePromptTemplateText;
+	import cydo.domain.tasks.model : defaultTaskDirTemplate, resolveTaskDir;
+	import cydo.workflow.workspace.tree_turns : TreeTurns;
+	import cydo.workflow.workspace.worktree : addWorktree;
+	import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-default-task-paths",
+		(GitMetadataLaunchFixture fixture) {
+			auto dataDir = buildPath(fixture.root, "data");
+			auto tasksRoot = buildPath(dataDir, "tasks", "local");
+			auto expectedTaskDir = buildPath(tasksRoot, "1");
+			auto expectedWorktree = buildPath(expectedTaskDir, "worktree");
+			auto physicalTasksRoot = buildPath(fixture.root, "vol", "tasks");
+			auto legacyTasksRoot = buildPath(fixture.workspaceRoot, ".cydo", "tasks");
+			if (migrated)
+			{
+				mkdirRecurse(physicalTasksRoot);
+				mkdirRecurse(dirName(tasksRoot));
+				mkdirRecurse(dirName(legacyTasksRoot));
+				symlink(physicalTasksRoot, tasksRoot);
+				symlink(physicalTasksRoot, legacyTasksRoot);
+			}
+
+			auto catalog = gitMetadataTaskCatalog(fixture,
+				"task_types:\n"
+				~ "  writable:\n"
+				~ "    model_class: large\n");
+			auto typeDef = catalog.getTaskTypesForProject(fixture.primaryRepo).byName("writable");
+			assert(typeDef !is null);
+			TaskTable tasks;
+			tasks[1] = TaskData(1, "local", fixture.primaryRepo);
+			tasks[1].taskType = "writable";
+			tasks[1].agentName = "claude";
+
+			auto template_ = parsePromptTemplateText(defaultTaskDirTemplate);
+			auto allocator = new WorktreeAllocator(WorktreeAllocatorHost(
+				findRootTid: (int tid) => tid,
+				taskDirFor: (int tid, string workspace, string project) =>
+					resolveTaskDir(tid, workspace, fixture.workspaceRoot, dataDir, project, project, template_),
+			), new TreeTurns);
+			auto plan = allocator.plan(0, 1, "local", fixture.primaryRepo, WorktreeMode.require);
+			mkdirRecurse(plan.taskDir);
+			addWorktree(plan.repoDir, plan.ownerTid, plan.path);
+			tasks[1].worktreeTid = plan.ownerTid;
+			assert(exists(buildPath(expectedWorktree, ".git")));
+			auto worktreeGitDir = checkedTestGit(["-C", expectedWorktree, "rev-parse",
+				"--path-format=absolute", "--git-dir"]).strip;
+			assert(worktreeGitDir.startsWith(buildPath(fixture.commonGitDir, "worktrees") ~ "/"),
+				worktreeGitDir);
+
+			auto fakeBwrap = buildPath(fixture.root, "bwrap");
+			write(fakeBwrap, "");
+			auto workspaceSandbox = unrestrictedLaunchTestSandbox();
+			workspaceSandbox.isolate_filesystem = SetInfo!bool(true);
+			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+				workspaceSandbox, plan.path, plan.path, "", plan.taskDir,
+				bwrapCandidates: Nullable!(string[])([fakeBwrap]));
+			auto launch = runner.prepareTaskSessionLaunch(1,
+				new LinkedWorktreeSandboxTestAgent(), typeDef);
+			scope (exit)
+				foreach (tempFile; launch.processLaunch.sandbox.tempFiles)
+					if (exists(tempFile))
+						remove(tempFile);
+
+			auto paths = launch.processLaunch.sandbox.paths;
+			assert(paths.exact(expectedTaskDir).get.requirement.get.access == PathAccess.rw);
+			assert(paths.exact(tasksRoot).get.requirement.get.access == PathAccess.ro);
+			assert(paths.exact(worktreeGitDir).get.requirement.get.access == PathAccess.rw);
+			assert(paths.exact(dataDir).isNull);
+			assert(paths.exact(buildPath(dataDir, "cydo.db")).isNull);
+			assert(launch.sessionConfig.tasksDir == tasksRoot);
+
+			if (migrated)
+			{
+				auto cmd = launch.processLaunch.cmdPrefix;
+				auto physicalTaskDir = buildPath(physicalTasksRoot, "1");
+				assert(cmd.canFind(["--ro-bind", physicalTasksRoot, physicalTasksRoot]));
+				assert(cmd.canFind(["--bind", physicalTaskDir, physicalTaskDir]));
+				assert(cmd.canFind(["--symlink", physicalTasksRoot, tasksRoot]));
+				assert(paths.exact(fixture.workspaceRoot).get.effectiveMode == PathMode.ro);
+				assert(!cmd.canFind(legacyTasksRoot));
+			}
+		});
+}
+
 unittest
 {
 	auto gitEnv = testGitEnvironment();

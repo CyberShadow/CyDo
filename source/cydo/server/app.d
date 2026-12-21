@@ -177,7 +177,7 @@ class App
 	package(cydo.server) TaskLifecycle taskLifecycle;
 	package(cydo.server) RuntimeState runtimeState;
 	package(cydo.server) ref const(CydoConfig) config() const return => runtimeState.config;
-	package(cydo.server) PromptTemplate taskDirTemplate;
+	package(cydo.server) { PromptTemplate taskDirTemplate; string dataDir; }
 	package(cydo.server) DiscoveryService discoveryService;
 	package(cydo.server) ImportableScanRecord[int] importableScanRecords_;
 	package(cydo.server) TaskList taskList;
@@ -389,7 +389,7 @@ class App
 			projectRepo: path => projectRepos.lookup(path),
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			workspaces: () => config.workspaces,
-			taskDirTemplate: () => taskDirTemplate,
+			taskDirTemplate: () => taskDirTemplate, dataDir: () => dataDir,
 			entryPointsForProject: (string projectPath) => taskTypeCatalog.getEntryPointsForProject(projectPath),
 		));
 		taskStatusFiles = new TaskStatusFiles(TaskStatusFilesHost(clientHub, (int tid) {
@@ -512,8 +512,8 @@ class App
 		else
 			notices.reportAuthDisabled();
 		runtimeState.loadConfig();
-		import cydo.server.config_resolution : parseRuntimeTaskDir;
-		taskDirTemplate = parseRuntimeTaskDir(configDir, config);
+		import cydo.server.config_resolution : parseRuntimeTaskDir; import cydo.foundation.platform.fs : userStateDir;
+		taskDirTemplate = parseRuntimeTaskDir(configDir, config); dataDir = userStateDir();
 		auto pools = runtimeState.preparePools(runtimeState.config);
 		runtimeState.poolAllocator.commit(pools);
 		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));

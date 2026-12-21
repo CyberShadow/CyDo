@@ -1566,6 +1566,7 @@ unittest
 		projectRepo: path => app.projectRepos.lookup(path),
 		getTask: (int tid) => tid in app.tasks,
 		workspaces: () => app.config.workspaces,
+		dataDir: () => buildPath(scratch.path, "data"),
 		taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}"),
 	));
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(

@@ -2,11 +2,11 @@ module cydo.cli.init_detection;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir, initTestRepo, testGitEnvironment;
 
-import std.algorithm : sort;
+import std.algorithm : any, sort;
 import std.array : array;
 import std.conv : to;
 import std.exception : ErrnoException, enforce;
-import std.file : FileException, exists, getcwd, isDir, tempDir;
+import std.file : FileException, SpanMode, dirEntries, exists, getcwd, isDir, tempDir;
 import std.path : baseName, isAbsolute;
 import std.process : ProcessException;
 import std.string : split;
@@ -31,7 +31,7 @@ struct DetectedWorkspace
 
 /// Detect Git workspaces from the invocation directory and native histories.
 DetectedWorkspace[] detectInitWorkspaces(string configDir, string systemTempDir,
-	Platform platform = currentPlatform)
+	string canonicalTasksRoot, Platform platform = currentPlatform)
 {
 	auto sandbox = ResolvedSandbox.init;
 	auto homeValue = effectiveChildEnvValue(sandbox, "HOME");
@@ -60,7 +60,7 @@ DetectedWorkspace[] detectInitWorkspaces(string configDir, string systemTempDir,
 
 	auto candidates = [getcwd()];
 	candidates ~= collectNativeHistoryCandidatePaths(profiles);
-	return selectDetectedWorkspaces(candidates, home, systemTemp);
+	return selectDetectedWorkspaces(candidates, home, systemTemp, canonicalTasksRoot);
 }
 
 /// Read all native session CWDs using the concrete driver for each profile.
@@ -82,23 +82,41 @@ string[] collectNativeHistoryCandidatePaths(NativeHistoryProfile[] profiles)
 
 /// Select canonical Git roots from candidate directories.
 DetectedWorkspace[] selectDetectedWorkspaces(string[] candidates, string canonicalHome,
-	string canonicalTemp)
+	string canonicalTemp, string canonicalTasksRoot)
 {
-	return selectDetectedWorkspaces(candidates, canonicalHome, canonicalTemp,
+	return selectDetectedWorkspaces(candidates, canonicalHome, canonicalTemp, canonicalTasksRoot,
 		delegate ProjectRepoResolution(string path) { return probeProjectRepo(path); });
 }
 
 /// Select canonical Git roots using a typed test seam for the Git probe.
 DetectedWorkspace[] selectDetectedWorkspaces(string[] candidates, string canonicalHome,
-	string canonicalTemp, ProjectRepoResolution delegate(string) probe)
+	string canonicalTemp, string canonicalTasksRoot, ProjectRepoResolution delegate(string) probe)
 {
+	string[] taskRoots;
+	if (canonicalTasksRoot.length)
+	{
+		taskRoots ~= canonicalTasksRoot;
+		foreach (entry; dirEntries(canonicalTasksRoot, SpanMode.shallow))
+		{
+			auto root = canonicalExistingDirectory(entry.name);
+			if (root.length)
+				taskRoots ~= root;
+		}
+	}
+
+	bool isExcluded(string path)
+	{
+		return isTaskWorktreePath(path) || pathIsUnderRoot(path, canonicalTemp)
+			|| taskRoots.any!(root => pathIsUnderRoot(path, root));
+	}
+
 	bool[string] canonicalCandidates;
 	foreach (candidate; candidates)
 	{
 		auto canonical = canonicalExistingDirectory(candidate);
 		if (canonical.length == 0)
 			continue;
-		if (!isTaskWorktreePath(canonical) && !pathIsUnderRoot(canonical, canonicalTemp))
+		if (!isExcluded(canonical))
 			canonicalCandidates[canonical] = true;
 	}
 
@@ -115,8 +133,7 @@ DetectedWorkspace[] selectDetectedWorkspaces(string[] candidates, string canonic
 		auto root = canonicalExistingDirectory(result.repoPath);
 		if (root.length == 0)
 			continue;
-		if (!isTaskWorktreePath(root) && !pathIsUnderRoot(root, canonicalTemp)
-			&& root != canonicalHome)
+		if (!isExcluded(root) && root != canonicalHome)
 			roots ~= root;
 	}
 	return consolidateDetectedWorkspaceRoots(roots);
@@ -331,6 +348,8 @@ version (unittest)
 		auto firstWork = buildPath(root, "one", "work");
 		auto secondWork = buildPath(root, "two", "work");
 		auto taskWorktree = buildPath(root, ".cydo", "tasks", "1", "worktree");
+		auto tasksRoot = buildPath(root, "data", "tasks");
+		auto dataWorktree = buildPath(tasksRoot, "local", "1", "worktree");
 		auto tasksOld = buildPath(root, ".cydo", "tasks-old");
 		auto nonGit = buildPath(root, "not-a-repo");
 		auto regularFile = buildPath(root, "file");
@@ -342,6 +361,7 @@ version (unittest)
 		initInitDetectionTestRepo(gitEnv, firstWork);
 		initInitDetectionTestRepo(gitEnv, secondWork);
 		initInitDetectionTestRepo(gitEnv, taskWorktree);
+		initInitDetectionTestRepo(gitEnv, dataWorktree);
 		initInitDetectionTestRepo(gitEnv, tasksOld);
 		mkdirRecurse(nonGit);
 		write(regularFile, "not a directory");
@@ -354,9 +374,9 @@ version (unittest)
 		scope (exit) if (exists(tempSibling)) rmdirRecurse(tempSibling);
 
 		auto selected = selectDetectedWorkspaces(
-			[parent, nested, firstWork, secondWork, taskWorktree, tasksOld, tempWorktree, tempSibling,
+			[parent, nested, firstWork, secondWork, taskWorktree, dataWorktree, tasksOld, tempWorktree, tempSibling,
 				buildPath(root, "stale"), regularFile, nonGit],
-			buildPath(root, "home"), excludedTempRoot);
+			buildPath(root, "home"), excludedTempRoot, tasksRoot);
 		assert(selected == [
 			DetectedWorkspace("cydo-init-detection-excluded-temp-sibling", tempSibling),
 			DetectedWorkspace("tasks-old", tasksOld),
@@ -365,13 +385,42 @@ version (unittest)
 			DetectedWorkspace("work-2", secondWork),
 		]);
 
-		assert(selectDetectedWorkspaces([firstWork], buildPath(root, "home"), excludedTempRoot,
+		assert(selectDetectedWorkspaces([firstWork], buildPath(root, "home"), excludedTempRoot, tasksRoot,
 			delegate ProjectRepoResolution(string path) { return failInitDetectionGitProbe(path); }).length == 0);
 
 		auto parentLink = buildPath(root, "parent-alias");
 		symlink(parent, parentLink);
 		assert(selectDetectedWorkspaces([parent, nested, parentLink], buildPath(root, "home"),
-			excludedTempRoot) == [DetectedWorkspace("parent", parent)]);
+			excludedTempRoot, tasksRoot) == [DetectedWorkspace("parent", parent)]);
+	}
+
+	@("Init skips linked worktrees under a migrated workspace task root")
+	unittest
+	{
+		import cydo.foundation.testing : checkedTestGit;
+
+		auto gitEnv = testGitEnvironment();
+		auto scratch = TestDir("id");
+		auto root = scratch.path;
+		auto repo = buildPath(root, "project");
+		initInitDetectionTestRepo(gitEnv, repo);
+		checkedTestGit(["-C", repo, "commit", "-qm", "seed", "--allow-empty"]);
+		auto tasks = buildPath(root, "data", "tasks");
+		auto volume = buildPath(root, "volume");
+		mkdirRecurse(tasks);
+		mkdirRecurse(buildPath(volume, "1"));
+		auto workspaceTasks = buildPath(tasks, "local");
+		symlink(volume, workspaceTasks);
+		auto checkout = buildPath(workspaceTasks, "1", "worktree");
+		checkedTestGit(["-C", repo, "worktree", "add", "--detach", checkout]);
+		auto physicalCheckout = canonicalProjectPath(checkout);
+
+		auto home = buildPath(root, "home");
+		auto temp = buildPath(root, "temp");
+		assert(selectDetectedWorkspaces([repo, checkout, physicalCheckout], home, temp, tasks)
+			== [DetectedWorkspace("project", repo)]);
+		assert(selectDetectedWorkspaces([repo], home, temp, tasks,
+			(string) => ProjectRepoResolution(physicalCheckout, true)).length == 0);
 	}
 
 	unittest
@@ -437,27 +486,27 @@ version (unittest)
 			auto result = path in results;
 			return result is null ? ProjectRepoResolution("", false) : *result;
 		};
-		assert(selectDetectedWorkspaces([candidate], home, temp,
+		assert(selectDetectedWorkspaces([candidate], home, temp, "",
 			probe) == [DetectedWorkspace("valid", valid)]);
 		results[candidate] = ProjectRepoResolution(validLink, true);
-		assert(selectDetectedWorkspaces([candidate], home, temp,
+		assert(selectDetectedWorkspaces([candidate], home, temp, "",
 			probe) == [DetectedWorkspace("valid", valid)]);
 		results[taskSource] = ProjectRepoResolution(valid, true);
-		assert(selectDetectedWorkspaces([taskSource], home, temp, probe).length == 0);
-		assert(selectDetectedWorkspaces([temp, tempChild, tempAlias], home, temp, probe).length == 0);
+		assert(selectDetectedWorkspaces([taskSource], home, temp, "", probe).length == 0);
+		assert(selectDetectedWorkspaces([temp, tempChild, tempAlias], home, temp, "", probe).length == 0);
 		results[candidate] = ProjectRepoResolution(temp, true);
-		assert(selectDetectedWorkspaces([candidate], home, temp, probe).length == 0);
+		assert(selectDetectedWorkspaces([candidate], home, temp, "", probe).length == 0);
 		results[candidate] = ProjectRepoResolution(tempChild, true);
-		assert(selectDetectedWorkspaces([candidate], home, temp, probe).length == 0);
+		assert(selectDetectedWorkspaces([candidate], home, temp, "", probe).length == 0);
 		results[candidate] = ProjectRepoResolution(tempAlias, true);
-		assert(selectDetectedWorkspaces([candidate], home, temp, probe).length == 0);
+		assert(selectDetectedWorkspaces([candidate], home, temp, "", probe).length == 0);
 		results[candidate] = ProjectRepoResolution(underHome, true);
-		assert(selectDetectedWorkspaces([candidate], home, temp,
+		assert(selectDetectedWorkspaces([candidate], home, temp, "",
 			probe) == [DetectedWorkspace("project", underHome)]);
 		results[candidate] = ProjectRepoResolution("", true);
-		assert(selectDetectedWorkspaces([candidate], home, temp, probe).length == 0);
+		assert(selectDetectedWorkspaces([candidate], home, temp, "", probe).length == 0);
 		results[candidate] = ProjectRepoResolution(valid, false);
-		assert(selectDetectedWorkspaces([candidate], home, temp, probe).length == 0);
+		assert(selectDetectedWorkspaces([candidate], home, temp, "", probe).length == 0);
 
 		int probes;
 		auto countingProbe = delegate ProjectRepoResolution(string path)
@@ -465,19 +514,19 @@ version (unittest)
 			++probes;
 			return ProjectRepoResolution(valid, true);
 		};
-		assert(selectDetectedWorkspaces([candidate, candidate], home, temp, countingProbe).length == 1);
+		assert(selectDetectedWorkspaces([candidate, candidate], home, temp, "", countingProbe).length == 1);
 		assert(probes == 1);
 		results[candidate] = ProjectRepoResolution("relative", true);
-		assert(selectDetectedWorkspaces([candidate], home, temp,
+		assert(selectDetectedWorkspaces([candidate], home, temp, "",
 			probe).length == 0);
 		results[candidate] = ProjectRepoResolution(missing, true);
-		assert(selectDetectedWorkspaces([candidate], home, temp,
+		assert(selectDetectedWorkspaces([candidate], home, temp, "",
 			probe).length == 0);
 		results[candidate] = ProjectRepoResolution(home, true);
-		assert(selectDetectedWorkspaces([candidate], home, temp,
+		assert(selectDetectedWorkspaces([candidate], home, temp, "",
 			probe).length == 0);
 		results[candidate] = ProjectRepoResolution(task, true);
-		assert(selectDetectedWorkspaces([candidate], home, temp,
+		assert(selectDetectedWorkspaces([candidate], home, temp, "",
 			probe).length == 0);
 	}
 
@@ -542,13 +591,13 @@ version (unittest)
 		environment.remove("CODEX_HOME");
 		environment.remove("COPILOT_HOME");
 		chdir(invocationRepo);
-		assert(detectInitWorkspaces(buildPath(root, "config"), systemTemp) == [
+		assert(detectInitWorkspaces(buildPath(root, "config"), systemTemp, "") == [
 			DetectedWorkspace("claude-default", claudeRepo),
 			DetectedWorkspace("codex-default", codexRepo),
 			DetectedWorkspace("copilot-default", copilotRepo),
 			DetectedWorkspace("invocation", invocationRepo),
 		]);
-		assert(detectInitWorkspaces(buildPath(root, "config"), systemTemp, Platform.windows) == [
+		assert(detectInitWorkspaces(buildPath(root, "config"), systemTemp, "", Platform.windows) == [
 			DetectedWorkspace("codex-default", codexRepo),
 			DetectedWorkspace("invocation", invocationRepo),
 		]);
@@ -560,7 +609,7 @@ version (unittest)
 		environment["CLAUDE_CONFIG_DIR"] = claudeHome;
 		environment["CODEX_HOME"] = codexHome;
 		environment["COPILOT_HOME"] = copilotHome;
-		assert(detectInitWorkspaces(buildPath(root, "config"), systemTemp) == [
+		assert(detectInitWorkspaces(buildPath(root, "config"), systemTemp, "") == [
 			DetectedWorkspace("claude-override", claudeOverrideRepo),
 			DetectedWorkspace("codex-override", codexOverrideRepo),
 			DetectedWorkspace("copilot-override", copilotOverrideRepo),

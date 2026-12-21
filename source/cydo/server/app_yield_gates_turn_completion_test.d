@@ -910,6 +910,7 @@ unittest
 			app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 				projectRepo: path => app.projectRepos.lookup(path),
 				workspaces: () => app.runtimeState.testConfig.workspaces,
+				dataDir: () => app.dataDir,
 				taskDirTemplate: delegate PromptTemplate() { throw new Exception(reason); },
 				entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 			));

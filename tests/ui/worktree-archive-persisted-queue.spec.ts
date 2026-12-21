@@ -1,5 +1,5 @@
 import type { TaskCreatedMessage, TaskCatalogRow } from "../../web/src/protocol";
-import { withBackendProcess } from "../lib/backend";
+import { taskDirPath, tasksRootForWorkDir, withBackendProcess } from "../lib/backend";
 import { test as base, expect } from "../playwright-fixtures";
 import type { Page } from "@playwright/test";
 
@@ -118,8 +118,9 @@ test(
             taskUpdatedEvents,
           );
 
-          const wtDirA = `/tmp/cydo-test-workspace/.cydo/tasks/${spikeTidA}/worktree`;
-          const wtDirB = `/tmp/cydo-test-workspace/.cydo/tasks/${spikeTidB}/worktree`;
+          const tasksRoot = tasksRootForWorkDir(workDir);
+          const wtDirA = `${taskDirPath(spikeTidA, tasksRoot)}/worktree`;
+          const wtDirB = `${taskDirPath(spikeTidB, tasksRoot)}/worktree`;
           expect(existsSync(wtDirA)).toBe(true);
           expect(existsSync(wtDirB)).toBe(true);
 

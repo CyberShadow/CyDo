@@ -1,6 +1,7 @@
 import type { TaskCreatedMessage, TaskCatalogRow } from "../../web/src/protocol";
 import { existsSync } from "fs";
 import { execFileSync, execSync, spawnSync } from "child_process";
+import { taskDirPath } from "../lib/backend";
 import {
   test,
   expect,
@@ -92,7 +93,7 @@ test("archive and unarchive a spike task's worktree", { tag: "@no-codex" }, asyn
   }).toPass();
 
   // Verify worktree directory exists before archiving.
-  const wtDir = `${backend.wsDir}/.cydo/tasks/${spikeTid}/worktree`;
+  const wtDir = `${taskDirPath(spikeTid)}/worktree`;
   expect(existsSync(wtDir)).toBe(true);
   const branchRef = `refs/heads/cydo/${spikeTid}`;
   expect(

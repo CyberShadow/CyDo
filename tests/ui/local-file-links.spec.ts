@@ -2,6 +2,7 @@ import { serverEndpoints } from "../../web/src/serverEndpoints";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { FrameLocator, Request } from "@playwright/test";
+import { taskDirPath } from "../lib/backend";
 import {
   assistantText,
   enterSession,
@@ -352,7 +353,6 @@ galleryTest(
 
 test("A parent expands a relative file link in a child worktree report", async ({
   page,
-  backend,
 }) => {
   await enterSession(page);
   await sendMessage(page, 'reply with "Parent ready"');
@@ -376,14 +376,7 @@ test("A parent expands a relative file link in a child worktree report", async (
   );
 
   // The linked file exists only in the child's checkout.
-  const path = join(
-    backend.wsDir,
-    ".cydo",
-    "tasks",
-    String(childTid),
-    "worktree",
-    "findings.md",
-  );
+  const path = join(taskDirPath(childTid), "worktree", "findings.md");
   writeFileSync(path, "# Findings from the child checkout\n");
 
   await page.locator(`.sidebar-item[data-tid="${parentTid}"]`).click();

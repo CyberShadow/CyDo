@@ -1274,6 +1274,7 @@ unittest
 			return task is null ? null : task;
 		},
 		workspaces: () => fixture.app.runtimeState.testConfig.workspaces,
+		dataDir: () => fixture.app.dataDir,
 		taskDirTemplate: () {
 			taskDirReads++;
 			return fixture.app.taskDirTemplate;

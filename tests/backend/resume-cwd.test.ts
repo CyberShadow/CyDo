@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
+import { taskDirPath } from "../lib/backend";
 import { commandResults, harnessTest } from "../lib/harness";
 import { endTask } from "../lib/session-lifecycle";
 
@@ -52,14 +53,7 @@ harnessTest(
     );
     await checkResumeCwd(client, tid, backend.wsDir, async () => {
       client.sendMessage(tid, "call create worktree");
-      const gitFile = join(
-        backend.wsDir,
-        ".cydo",
-        "tasks",
-        String(tid),
-        "worktree",
-        ".git",
-      );
+      const gitFile = join(taskDirPath(tid), "worktree", ".git");
       await client.waitFor("the top-level task worktree is created", () =>
         existsSync(gitFile),
       );
@@ -71,19 +65,13 @@ harnessTest(
 harnessTest(
   "resume keeps the checkout cwd of a worktree entry point",
   {},
-  async ({ client, backend, agentType }) => {
+  async ({ client, agentType }) => {
     const tid = await client.createTask(
       agentType,
       "run command pwd",
       "isolated",
     );
-    const checkout = join(
-      backend.wsDir,
-      ".cydo",
-      "tasks",
-      String(tid),
-      "worktree",
-    );
+    const checkout = join(taskDirPath(tid), "worktree");
     await checkResumeCwd(client, tid, checkout);
   },
 );

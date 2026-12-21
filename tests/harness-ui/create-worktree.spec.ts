@@ -1,4 +1,5 @@
 import { statSync } from "fs";
+import { taskDirPath } from "../lib/backend";
 import {
   assistantText,
   enterSession,
@@ -33,11 +34,11 @@ test("CreateWorktree creates a worktree without changing the session cwd", async
   const activeTask = page.locator(".sidebar-item.top-level.active[data-tid]");
   await expect(activeTask).toHaveAttribute("data-tid", /^\d+$/);
   const tid = await activeTask.getAttribute("data-tid");
-  const worktreeSuffix = `/.cydo/tasks/${tid}/worktree`;
+  const worktreeSuffix = `/tasks/local/${tid}/worktree`;
   const result = createWorktree.locator(".tool-result");
   await expect(result).toContainText(worktreeSuffix);
   await expect(result).toContainText(new RegExp(`\\bcydo/${tid}\\b`));
-  expect(statSync(`${backend.wsDir}${worktreeSuffix}`).isDirectory()).toBe(
+  expect(statSync(`${taskDirPath(tid!)}/worktree`).isDirectory()).toBe(
     true,
   );
 

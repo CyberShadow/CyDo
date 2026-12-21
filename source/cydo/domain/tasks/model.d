@@ -41,7 +41,7 @@ import std.path : buildPath, isAbsolute;
 import cydo.foundation.platform.path : expandTilde;
 import std.typecons : Nullable, Tuple;
 
-enum defaultTaskDirTemplate = "{{ workspace_root }}/.cydo/tasks/{{ tid }}";
+enum defaultTaskDirTemplate = "{{ data_dir }}/tasks/{{ workspace }}/{{ tid }}";
 
 TaskStatus parseTaskStatus(string value)
 {
@@ -60,16 +60,22 @@ TaskStatus parseTaskStatus(string value)
 	assert(0);
 }
 
-string resolveTaskDir(int tid, string workspace, string workspaceRoot, string projectPath,
-	string repoPath, const PromptTemplate taskDirTemplate)
+string resolveTaskDir(int tid, string workspace, string workspaceRoot, string dataDir,
+	string projectPath, string repoPath, const PromptTemplate taskDirTemplate)
 {
+	import std.algorithm : endsWith, startsWith;
+	import std.path : buildNormalizedPath, dirName, dirSeparator;
+
 	enforce(tid > 0, "Task id must be positive");
+	enforce!PromptConfigException(workspace.length > 0, "workspace must not be empty");
+	enforce!PromptConfigException(dataDir.isAbsolute, "data_dir must be an absolute path");
 	enforce(workspaceRoot.length > 0, "workspace_root must not be empty");
 	enforce(taskDirTemplate.text.length > 0, "task_dir template must not be empty");
 	string[string] vars = [
 		"tid": format!"%d"(tid),
 		"workspace": workspace,
 		"workspace_root": workspaceRoot,
+		"data_dir": dataDir,
 		"project_path": projectPath,
 		"repo_path": repoPath,
 	];
@@ -77,7 +83,31 @@ string resolveTaskDir(int tid, string workspace, string workspaceRoot, string pr
 	auto path = expandTilde(renderPromptTemplate(taskDirTemplate, vars));
 	enforce!PromptConfigException(path.isAbsolute,
 		format!"task_dir must render an absolute path; got '%s' from template '%s'"(path, taskDirTemplate.text));
+	auto taskRoot = dirName(buildNormalizedPath(path));
+	auto normalizedDataDir = buildNormalizedPath(dataDir);
+	auto rootPrefix = taskRoot.endsWith(dirSeparator) ? taskRoot : taskRoot ~ dirSeparator;
+	enforce!PromptConfigException(normalizedDataDir != taskRoot && !normalizedDataDir.startsWith(rootPrefix),
+		format!"task_dir task root '%s' must not contain data_dir '%s'"(taskRoot, normalizedDataDir));
 	return path;
+}
+
+@("Task directory templates can render paths under the data directory")
+unittest
+{
+	auto scratch = TestDir("td");
+	auto home = ScopedEnv(["HOME": scratch.path]);
+	auto dataDir = buildPath(scratch.path, "data");
+
+	string render(string template_)
+	{
+		return resolveTaskDir(7, "local", scratch.path, dataDir, "", "",
+			parsePromptTemplateText(template_));
+	}
+
+	assert(render(defaultTaskDirTemplate) == buildPath(dataDir, "tasks", "local", "7"));
+	assert(render("{{ data_dir }}/x/{{ tid }}") == buildPath(dataDir, "x", "7"));
+	assert(render("{{ data_dir }}/tasks/{{ tid }}") == buildPath(dataDir, "tasks", "7"));
+	assert(render("~/t/{{ tid }}") == buildPath(scratch.path, "t", "7"));
 }
 
 @("Task directory output must be absolute, failure rows 11–12")
@@ -87,13 +117,52 @@ unittest
 
 	auto scratch = TestDir("td");
 	auto home = ScopedEnv(["HOME": scratch.path]);
+	auto dataDir = buildPath(scratch.path, "data");
 	foreach (template_; ["{% if false %}x{% endif %}", "tasks/{{ tid }}", "~cydo-no-such-user/{{ tid }}"])
-		assertThrown!PromptConfigException(resolveTaskDir(7, "local", scratch.path, "", "", parsePromptTemplateText(template_)));
+		assertThrown!PromptConfigException(resolveTaskDir(7, "local", scratch.path, dataDir, "", "",
+			parsePromptTemplateText(template_)));
+}
 
-	assert(resolveTaskDir(7, "local", scratch.path, "", "", parsePromptTemplateText(defaultTaskDirTemplate))
-		== buildPath(scratch.path, ".cydo", "tasks", "7"));
-	assert(resolveTaskDir(7, "local", scratch.path, "", "", parsePromptTemplateText("~/t/{{ tid }}"))
-		== buildPath(scratch.path, "t", "7"));
+@("Task directory resolution requires a workspace and an absolute data directory")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+
+	auto scratch = TestDir("td");
+	auto home = ScopedEnv(["HOME": scratch.path]);
+	auto template_ = parsePromptTemplateText(defaultTaskDirTemplate);
+	foreach (dataDir; ["", "relative"])
+	{
+		auto error = collectException!PromptConfigException(
+			resolveTaskDir(7, "local", scratch.path, dataDir, "", "", template_));
+		assert(error !is null);
+		assert(error.msg.canFind("data_dir"), error.msg);
+	}
+
+	auto error = collectException!PromptConfigException(
+		resolveTaskDir(7, "", scratch.path, buildPath(scratch.path, "data"), "", "", template_));
+	assert(error !is null);
+	assert(error.msg.canFind("workspace"), error.msg);
+}
+
+@("Task directory parents must not contain the data directory")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+
+	auto scratch = TestDir("td");
+	auto home = ScopedEnv(["HOME": scratch.path]);
+	auto dataDir = buildPath(scratch.path, "data");
+	foreach (template_; ["{{ data_dir }}/{{ tid }}", "{{ data_dir }}/../{{ tid }}",
+		"{{ data_dir }}/tasks/../{{ tid }}"])
+	{
+		auto error = collectException!PromptConfigException(
+			resolveTaskDir(7, "local", scratch.path, dataDir, "", "", parsePromptTemplateText(template_)));
+		assert(error !is null, template_);
+		assert(error.msg.canFind("data_dir"), error.msg);
+	}
 }
 
 string outputPathForTaskDir(string taskDir)
@@ -3972,26 +4041,13 @@ unittest
 		== 1_700_000_000_250);
 }
 
-unittest
-{
-	auto dir = resolveTaskDir(
-		42,
-		"main",
-		"/tmp/ws",
-		"/tmp/ws/project",
-		"/tmp/ws/project",
-		parsePromptTemplateText(defaultTaskDirTemplate),
-	);
-	assert(dir == buildPath("/tmp/ws", ".cydo", "tasks", "42"));
-}
-
 @("One parsed task directory template renders distinct task IDs")
 unittest
 {
 	const template_ = parsePromptTemplateText("{{ workspace_root }}/runs/{{ tid }}");
-	assert(resolveTaskDir(7, "main", "/tmp/ws", "/tmp/ws/project", "/tmp/ws/project", template_)
+	assert(resolveTaskDir(7, "main", "/tmp/ws", "/tmp/data", "/tmp/ws/project", "/tmp/ws/project", template_)
 		== buildPath("/tmp/ws", "runs", "7"));
-	assert(resolveTaskDir(42, "main", "/tmp/ws", "/tmp/ws/project", "/tmp/ws/project", template_)
+	assert(resolveTaskDir(42, "main", "/tmp/ws", "/tmp/data", "/tmp/ws/project", "/tmp/ws/project", template_)
 		== buildPath("/tmp/ws", "runs", "42"));
 }
 
@@ -4001,15 +4057,18 @@ unittest
 	import std.file : write;
 
 	auto scratch = TestDir("td");
+	auto dataDir = buildPath(scratch.path, "data");
 	auto file = buildPath(scratch.path, "task-root");
 	auto firstRoot = buildPath(scratch.path, "first");
 	auto secondRoot = buildPath(scratch.path, "second");
 	write(file, firstRoot);
 	const template_ = parsePromptTemplateText(`{{ read_file("` ~ file ~ `") }}/{{ tid }}`);
-	assert(resolveTaskDir(7, "local", scratch.path, "", "", template_) == buildPath(firstRoot, "7"));
+	assert(resolveTaskDir(7, "local", scratch.path, dataDir, "", "", template_)
+		== buildPath(firstRoot, "7"));
 
 	write(file, secondRoot);
-	assert(resolveTaskDir(7, "local", scratch.path, "", "", template_) == buildPath(secondRoot, "7"));
+	assert(resolveTaskDir(7, "local", scratch.path, dataDir, "", "", template_)
+		== buildPath(secondRoot, "7"));
 }
 
 unittest

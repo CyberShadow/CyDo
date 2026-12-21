@@ -22,7 +22,14 @@ struct TaskPathResolverHost
 	TaskData* delegate(int tid) getTask;
 	const(WorkspaceConfig)[] delegate() workspaces;
 	PromptTemplate delegate() taskDirTemplate;
+	string delegate() dataDir;
 	const(UserEntryPointDef)[] delegate(string projectPath) entryPointsForProject;
+}
+
+struct ResolvedWorkspace
+{
+	string name;
+	string root;
 }
 
 class TaskPathResolver
@@ -43,7 +50,7 @@ class TaskPathResolver
 		return "";
 	}
 
-	string workspaceRootForTask(int tid, string workspace, string projectPath)
+	ResolvedWorkspace workspaceForTask(int tid, string workspace, string projectPath)
 	{
 		if (workspace.length > 0)
 		{
@@ -51,40 +58,40 @@ class TaskPathResolver
 			if (wsRoot.length == 0)
 				throw new PromptConfigException(format!"Cannot resolve task_dir for task %d: unknown workspace '%s'"(
 					tid, workspace));
-			return wsRoot;
+			return ResolvedWorkspace(workspace, wsRoot);
 		}
 
-		string matchedRoot;
+		ResolvedWorkspace matched;
 		if (projectPath.length > 0)
 			foreach (ref ws; host_.workspaces())
 				if (pathIsUnderRoot(projectPath, ws.root))
 				{
-					if (matchedRoot.length > 0 && matchedRoot != ws.root)
-						throw new PromptConfigException(format!"Cannot resolve task_dir for task %d: project path '%s' matches multiple workspace roots ('%s' and '%s')"(
-							tid, projectPath, matchedRoot, ws.root));
-					matchedRoot = ws.root;
+					if (matched.name.length > 0 && matched.name != ws.name)
+						throw new PromptConfigException(format!"Cannot resolve task_dir for task %d: project path '%s' matches multiple workspace roots ('%s' at '%s' and '%s' at '%s')"(
+							tid, projectPath, matched.name, matched.root, ws.name, ws.root));
+					matched = ResolvedWorkspace(ws.name, ws.root);
 				}
-		if (matchedRoot.length > 0)
-			return matchedRoot;
+		if (matched.name.length > 0)
+			return matched;
 
 		throw new PromptConfigException(format!"Cannot resolve task_dir for task %d: missing workspace_root"(tid));
 	}
 
 	string delegate(int) captureTaskDir(const TaskData* task)
 	{
-		auto workspace = task.workspace;
 		auto projectPath = task.projectPath;
-		auto root = workspaceRootForTask(task.tid, workspace, projectPath);
+		auto workspace = workspaceForTask(task.tid, task.workspace, projectPath);
 		auto repoPath = host_.projectRepo(projectPath).repoPath;
 		auto taskDirTemplate = host_.taskDirTemplate();
-		return (int tid) => resolveTaskDir(tid, workspace, root, projectPath, repoPath, taskDirTemplate);
+		auto dataDir = host_.dataDir();
+		return (int tid) => resolveTaskDir(tid, workspace.name, workspace.root, dataDir, projectPath, repoPath, taskDirTemplate);
 	}
 
 	string resolveTaskDirForTask(int tid, string workspace, string projectPath)
 	{
-		auto root = workspaceRootForTask(tid, workspace, projectPath);
+		auto resolved = workspaceForTask(tid, workspace, projectPath);
 		auto repoPath = host_.projectRepo(projectPath).repoPath;
-		return resolveTaskDir(tid, workspace, root, projectPath, repoPath,
+		return resolveTaskDir(tid, resolved.name, resolved.root, host_.dataDir(), projectPath, repoPath,
 			host_.taskDirTemplate());
 	}
 
@@ -225,6 +232,7 @@ unittest
 			WorkspaceConfig(name: "inner", root: inner),
 		],
 		taskDirTemplate: () => taskDirTemplate,
+		dataDir: () => buildPath(scratch.path, "data"),
 		entryPointsForProject: (string) => [UserEntryPointDef(name: "isolated", worktree: WorktreeMode.require)],
 	));
 
@@ -240,7 +248,7 @@ unittest
 		Failure(missingInput, "outer", "", missingFile),
 		Failure("tasks/{{ tid }}", "outer", "", "must render an absolute path"),
 		Failure(defaultTaskDirTemplate, "unknown", "", "unknown workspace 'unknown'"),
-		Failure(defaultTaskDirTemplate, "", inner, "matches multiple workspace roots"),
+		Failure(defaultTaskDirTemplate, "", inner, "multiple workspace"),
 		Failure(defaultTaskDirTemplate, "", "/elsewhere", "missing workspace_root"),
 	];
 	string delegate()[] strictResolvers = [
@@ -283,6 +291,40 @@ unittest
 	}
 }
 
+@("Task directories derive a missing workspace name from the project")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+	import std.path : buildPath;
+	import cydo.domain.tasks.model : defaultTaskDirTemplate;
+	import cydo.foundation.testing : TestDir;
+
+	auto scratch = TestDir("wp");
+	auto root = buildPath(scratch.path, "workspace");
+	auto project = buildPath(root, "project");
+	auto dataDir = buildPath(scratch.path, "data");
+	auto workspaces = [WorkspaceConfig(name: "inferred", root: root)];
+	auto task = TaskData(7, "", project);
+	auto resolver = new TaskPathResolver(TaskPathResolverHost(
+		projectRepo: path => ProjectRepoResolution(path, false),
+		workspaces: () => workspaces,
+		taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
+		dataDir: () => dataDir,
+	));
+
+	auto expected = buildPath(dataDir, "tasks", "inferred", "7");
+	assert(resolver.taskDir(&task) == expected);
+	assert(resolver.captureTaskDir(&task)(7) == expected);
+
+	// Equal roots still leave the directory name ambiguous.
+	workspaces ~= WorkspaceConfig(name: "alias", root: root);
+	auto error = collectException!PromptConfigException(resolver.taskDir(&task));
+	assert(error !is null);
+	foreach (fragment; ["inferred", "alias", root])
+		assert(error.msg.canFind(fragment), error.msg);
+}
+
 @("Launch cwd follows placement at the history origin")
 unittest
 {
@@ -316,6 +358,7 @@ unittest
 		getTask: (int tid) => tid in tasks,
 		workspaces: () => [WorkspaceConfig(name: "local", root: scratch.path)],
 		taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
+		dataDir: () => buildPath(scratch.path, "data"),
 		entryPointsForProject: (string path) {
 			assert(path == project);
 			entryPointLookups++;
@@ -367,7 +410,7 @@ unittest
 		const placementWorktreeTid = row.kind == TaskResourceKind.whole_session
 			? row.worktreeTid : tasks[row.parentTid].worktreeTid;
 		auto expected = row.checkout
-			? buildPath(scratch.path, ".cydo", "tasks", placementWorktreeTid.to!string, "worktree",
+			? buildPath(scratch.path, "data", "tasks", "local", placementWorktreeTid.to!string, "worktree",
 				"nested", "project")
 			: project;
 		entryPointLookups = 0;

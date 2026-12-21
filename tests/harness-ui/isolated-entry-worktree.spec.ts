@@ -1,4 +1,5 @@
 import { existsSync, rmSync } from "fs";
+import { taskDirPath } from "../lib/backend";
 import {
   test,
   expect,
@@ -73,7 +74,7 @@ test(
     const tid = taskUpdatedEvents.find(
       (e) => e.entry_point === "isolated" || e.task_type === "isolated",
     )!.tid;
-    const worktreeDir = `${backend.wsDir}/.cydo/tasks/${tid}/worktree`;
+    const worktreeDir = `${taskDirPath(tid)}/worktree`;
     const worktreeMarker = `${worktreeDir}/${markerName}`;
 
     await expect(assistantText(page, "Done.")).toBeVisible({

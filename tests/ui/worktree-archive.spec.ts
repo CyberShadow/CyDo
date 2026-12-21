@@ -1,5 +1,6 @@
 import type { TaskCreatedMessage, TaskCatalogRow } from "../../web/src/protocol";
 import { existsSync } from "fs";
+import { taskDirPath } from "../lib/backend";
 import {
   test,
   expect,
@@ -102,7 +103,6 @@ test("cannot archive parent with alive descendant", async ({
 test("archiving parent task archives spike's worktree", async ({
   page,
   agentType,
-  backend,
 }) => {
 
   const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid" | "relation_type">> = [];
@@ -189,7 +189,7 @@ test("archiving parent task archives spike's worktree", async ({
   );
 
   // Verify spike's worktree exists before archiving parent.
-  const wtDir = `${backend.wsDir}/.cydo/tasks/${spikeTid}/worktree`;
+  const wtDir = `${taskDirPath(spikeTid)}/worktree`;
   expect(existsSync(wtDir)).toBe(true);
 
   // 8. Archive the parent conversation task.

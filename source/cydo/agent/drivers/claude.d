@@ -2872,8 +2872,8 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 
 		// A task writes its notes and output to its task directory and reads
 		// other tasks' directories (its children's plans and outputs), all
-		// under the tasks directory, which may be reached through a symlink
-		// (`.cydo/tasks` on another volume). The CLI has a person confirm any
+		// under the tasks directory. By default it is under CyDo's data directory
+		// outside the project, and it may be reached through a symlink. The CLI has a person confirm any
 		// write whose target, as spelled or fully resolved, lies outside its
 		// working directories, and a hook "allow" does not override that. A
 		// shell command counts as a write for all its paths, so `cp` from a

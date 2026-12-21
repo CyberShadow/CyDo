@@ -1,5 +1,5 @@
 import type { TaskCreatedMessage } from "../../web/src/protocol";
-import { withBackendProcess } from "../lib/backend";
+import { taskDirPath, tasksRootForWorkDir, withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
 import { test, expect, type AgentType } from "../playwright-fixtures";
 import { execFileSync } from "child_process";
@@ -38,6 +38,8 @@ function initGitRepo(dir: string): void {
   execFileSync("git", ["-C", dir, "config", "user.name", "Test"]);
 }
 
+const workspaceName = "mono";
+
 function setupMonorepo(
   workerHome: string,
   wsRoot: string,
@@ -62,7 +64,7 @@ function setupMonorepo(
     [
       `default_agent: ${agentType}`,
       "workspaces:",
-      "  mono:",
+      `  ${workspaceName}:`,
       `    root: ${wsRoot}`,
       "    project_discovery:",
       "      is_project: \"{{ relative_path == 'monorepo/project' }}\"",
@@ -151,7 +153,7 @@ test(
           );
           await page.locator(".btn-send:visible").first().click();
 
-          const tasksDir = `${wsRoot}/.cydo/tasks`;
+          const tasksDir = tasksRootForWorkDir(workDir, workspaceName);
           let spikeTid: number | null = null;
           await expect(async () => {
             spikeTid = taskCreatedEvents.find(
@@ -163,15 +165,15 @@ test(
             expect(spikeTid).not.toBeNull();
           }).toPass();
 
-          const workspaceScopedWorktree = `${wsRoot}/.cydo/tasks/${spikeTid!}/worktree`;
-          const repoScopedWorktree = `${repoDir}/.cydo/tasks/${spikeTid!}/worktree`;
+          const worktree = `${taskDirPath(spikeTid!, tasksDir)}/worktree`;
 
           await expect
-            .poll(() => existsSync(workspaceScopedWorktree))
+            .poll(() => existsSync(worktree))
             .toBe(true);
-          expect(existsSync(repoScopedWorktree)).toBe(false);
+          expect(existsSync(`${wsRoot}/.cydo/tasks`)).toBe(false);
+          expect(existsSync(`${repoDir}/.cydo/tasks`)).toBe(false);
 
-          const expectedCwd = `${workspaceScopedWorktree}/project`;
+          const expectedCwd = `${worktree}/project`;
 
           const expectedHistoryDir = `${claudeDir}/projects/${mangleClaudePath(expectedCwd)}`;
           await expect

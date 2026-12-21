@@ -492,6 +492,7 @@ unittest // A deferred first submission uses the override after its type and ent
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		projectRepo: path => app.projectRepos.lookup(path),
 		workspaces: () => app.runtimeState.testConfig.workspaces,
+		dataDir: () => app.dataDir,
 		taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/cydo-prompt-override/{{ tid }}"),
 	));
 	app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);

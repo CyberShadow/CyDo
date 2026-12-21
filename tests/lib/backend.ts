@@ -7,6 +7,18 @@ import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { writeTestConfig } from "./config";
 import { setTimeout as delay } from "node:timers/promises";
 
+const testWorkDir = "/tmp/cydo-backend";
+
+export function tasksRootForWorkDir(workDir: string, workspace = "local"): string {
+  return join(workDir, "data", "cydo", "tasks", workspace);
+}
+
+export const testTasksRoot = tasksRootForWorkDir(testWorkDir);
+
+export function taskDirPath(tid: number | string, tasksRoot = testTasksRoot): string {
+  return join(tasksRoot, String(tid));
+}
+
 export interface TestBackend {
   port: number;
   baseURL: string;
@@ -185,7 +197,7 @@ export async function withBackend<T>(
     readinessRequest?: { path: "/_/ws"; connection: "close" };
   } = {},
 ): Promise<T> {
-  const workDir = "/tmp/cydo-backend";
+  const workDir = testWorkDir;
   const wsDir = "/tmp/cydo-test-workspace";
   const port = 3940;
   const baseURL = `http://localhost:${port}`;

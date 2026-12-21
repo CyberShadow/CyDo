@@ -672,6 +672,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		bool deliverHistoryToSocket = false)
 	{
 		app = new App(buildPath(root, "config"));
+		app.dataDir = buildPath(root, "data");
 		app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
@@ -1232,6 +1233,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			return task is null ? null : task;
 		},
 		workspaces: () => fixture.app.config.workspaces,
+		dataDir: () => fixture.app.dataDir,
 		taskDirTemplate: () => fixture.app.taskDirTemplate,
 	));
 	int yieldProbes, diskScans;
@@ -1492,7 +1494,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		taskTypeCatalog: fixture.app.taskTypeCatalog,
 	), scenario == "manual resume loses workspace" ? (int tid) {
 		auto current = &fixture.app.tasks[tid];
-		fixture.app.taskPathResolver.workspaceRootForTask(tid, current.workspace, current.projectPath);
+		fixture.app.taskPathResolver.workspaceForTask(tid, current.workspace, current.projectPath);
 	} : null);
 	fixture.app.taskSessionRunner = runner;
 	fixture.app.taskList.catalogChanged(fixture.tid);
@@ -4095,6 +4097,7 @@ version (unittest) package(cydo.server) App setupProjectConfigReloadTest(string 
 	import cydo.runtime.image.converter : UnavailableHeicConverter;
 
 	auto app = new App(configDir);
+	app.dataDir = buildPath(root, "data");
 	app.runtimeState.testConfig = loadRuntimeConfig(configDir);
 	app.configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost(
 		onConfigChanged: () {}, onProjectConfigChanged: (string path) {}));
@@ -4207,6 +4210,7 @@ version (unittest) package(cydo.server) struct TaskTypeLoadNoticeFixture
 			~ "user_entry_points:\n  start:\n    task_type: worker\n    description: Start work\n"
 			~ "    prompt_template: prompts/blank.md\n");
 		app = new App(configDir);
+		app.dataDir = buildPath(root, "data");
 		app.projectRepos.admitBeforeLoop([project]);
 		app.runtimeState.testConfig.workspaces = [WorkspaceConfig(name: "local", root: root)];
 		app.runtimeState.testConfig.default_agent = "claude";
@@ -5052,6 +5056,7 @@ version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure()
 		projectRepo: path => app.projectRepos.lookup(path),
 		getTask: (int tid) => tid in app.tasks,
 		workspaces: () => app.config.workspaces,
+		dataDir: () => buildPath(scratch.path, "data"),
 		taskDirTemplate: () {
 			if (failPreparation)
 				throw new Exception(reason);
@@ -5111,6 +5116,7 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 		projectRepo: path => app.projectRepos.lookup(path),
 		getTask: &app.lookupTask,
 		workspaces: () => app.config.workspaces,
+		dataDir: () => buildPath(configDir, "data"),
 		taskDirTemplate: () => app.taskDirTemplate,
 	));
 	app.initializeDraftImageService();

@@ -1197,6 +1197,7 @@ unittest
 		projectRepo: path => app.projectRepos.lookup(path),
 		getTask: (int tid) => tid in app.tasks,
 		workspaces: () => app.config.workspaces,
+		dataDir: () => buildPath(defsScratch.path, "data"),
 		taskDirTemplate: () => app.taskDirTemplate,
 	));
 	app.persistence = Persistence(":memory:", Durability.fast);

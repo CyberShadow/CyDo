@@ -50,9 +50,10 @@
 ## path to override one.
 ##
 ## Of those directories, init keeps the Git roots that still exist. It
-## skips the system temporary directory, .cydo/tasks worktrees, and a root
-## equal to HOME. If init detects a parent and a nested Git root, it keeps
-## only the parent entry. Default discovery stops at the parent repo.
+## skips the system temporary directory, task worktrees (CyDo's tasks
+## directory and .cydo/tasks), and a root equal to HOME. If init detects a
+## parent and a nested Git root, it keeps only the parent entry. Default
+## discovery stops at the parent repo.
 ## Add the nested root explicitly or change recursion to show it separately.
 ## Init does not search for other projects.
 
@@ -1140,12 +1141,17 @@ workspaces: {}
 ## Purpose: Determines where CyDo stores each task.
 ## CyDo shows a STATUS.md file in this directory at the bottom of the task view.
 ## Type: Djinja path string.
-## Default: {{ workspace_root }}/.cydo/tasks/{{ tid }}. Restart after changing
-##   it.
+## Default: {{ data_dir }}/tasks/{{ workspace }}/{{ tid }}. Restart after
+##   changing it.
 ## Accepted values: The context provides tid, workspace, workspace_root,
-##   project_path, and repo_path.
+##   data_dir, project_path, and repo_path.
 ## Notes: tid is text. CyDo expands a leading tilde in the rendered path.
-# task_dir: "{{ workspace_root }}/.cydo/tasks/{{ tid }}"
+##   data_dir is $XDG_DATA_HOME/cydo (usually ~/.local/share/cydo) or
+##   %LOCALAPPDATA%\cydo on Windows. Workspace names must be valid directory
+##   names. The rendered path's parent is mounted read-only into every task
+##   of the workspace and must not contain the data directory.
+##   To keep the old layout, set "{{ workspace_root }}/.cydo/tasks/{{ tid }}".
+# task_dir: "{{ data_dir }}/tasks/{{ workspace }}/{{ tid }}"
 
 ## default_agent
 ## Purpose: Selects the default agent when a workspace supplies none.
@@ -1210,8 +1216,9 @@ workspaces: {}
 ## Adds the cydo-config workspace at the configuration directory. Enable
 ## this only for agents you trust with live write access to sandbox policy.
 ## Disabling it leaves configure tasks browse-only when their workspace is
-## removed. The global task_dir still applies, with the default placing
-## task directories under .cydo/tasks in the configuration directory.
+## removed. The global task_dir still applies. By default the cydo-config
+## workspace's task directories go under the data directory, outside the
+## configuration directory.
 ## CyDo writes AGENTS.md and CLAUDE.md there on startup and rewrites them
 ## as needed after successful reloads. Put personal notes in AGENTS.local.md.
 ## Files linked into /nix/store by home-manager are readable when the task
@@ -1333,7 +1340,7 @@ workspaces: {}
 ## ---------------------------------------------------------------------------
 
 ## cydo-init: complete-example begin
-# task_dir: "{{ workspace_root }}/.cydo/tasks/{{ tid }}"
+# task_dir: "{{ data_dir }}/tasks/{{ workspace }}/{{ tid }}"
 # default_agent: claude
 # default_task_type: direct
 # suggestions: false

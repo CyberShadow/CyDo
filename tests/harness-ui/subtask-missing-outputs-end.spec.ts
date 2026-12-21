@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { taskDirPath } from "../lib/backend";
 import { test, expect, enterSession, sendMessage } from "./fixtures";
 
 test("subtask auto-ends after satisfying missing-outputs retry", async ({ page }) => {
@@ -73,7 +74,6 @@ test("subtask auto-ends after satisfying missing-outputs retry", async ({ page }
 
 // Codex End during resume startup leaves the task alive (exitCode=1) and reinitializes before completed/resumable: the 02:54:09.305 initialize, .335 exit, .386 reinitialize trace.
 test("a resumed subtask stays open until End runs output enforcement", { tag: "@no-codex" }, async ({
-  backend,
   page,
 }) => {
   let childTid: number | null = null;
@@ -99,8 +99,8 @@ test("a resumed subtask stays open until End runs output enforcement", { tag: "@
   await sendMessage(
     page,
     "call task test_wt_child run command" +
-      " mkdir -p /tmp/cydo-test-workspace/.cydo/tasks/2 &&" +
-      " printf initial-report > /tmp/cydo-test-workspace/.cydo/tasks/2/output.md",
+      ` mkdir -p ${taskDirPath(2)} &&` +
+      ` printf initial-report > ${taskDirPath(2)}/output.md`,
   );
 
   await expect
@@ -116,7 +116,7 @@ test("a resumed subtask stays open until End runs output enforcement", { tag: "@
   const resume = subtaskView.getByRole("button", { name: "Resume", exact: true });
   const end = subtaskView.getByRole("button", { name: "End", exact: true });
   const missingOutputs = subtaskMessages.getByText("Missing required outputs");
-  const outputPath = `${backend.wsDir}/.cydo/tasks/${childTid}/output.md`;
+  const outputPath = `${taskDirPath(childTid!)}/output.md`;
 
   // Wait for batch delivery to settle before reopening the child.
   await expect.poll(() => returnFocusSources.has(childTid!)).toBe(true);
