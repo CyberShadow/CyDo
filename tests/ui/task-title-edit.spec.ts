@@ -33,6 +33,7 @@ test(
     await secondTab.goto(taskUrl);
     await expectTaskTitle(secondTab, generated);
 
+    const titleEditor = page.locator("form.task-panel-title");
     const input = page.getByRole("textbox", { name: "Title", exact: true });
     const editButton = page.getByRole("button", {
       name: "Edit title",
@@ -59,9 +60,8 @@ test(
     );
     await error.getByRole("button", { name: "Dismiss" }).click();
     await expect(input).toHaveValue("");
-
     await input.fill(edited);
-    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await titleEditor.getByRole("button", { name: "Save", exact: true }).click();
 
     await expect(input).toBeHidden();
     await expect(editButton).toBeVisible();
@@ -113,12 +113,13 @@ test(
       },
     );
 
+    const titleEditor = page.locator("form.task-panel-title");
     const input = page.getByRole("textbox", { name: "Title", exact: true });
     await page
       .getByRole("button", { name: `Edit title: ${generated}` })
       .click();
     await input.fill(edited);
-    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await titleEditor.getByRole("button", { name: "Save", exact: true }).click();
     await expect.poll(() => release !== undefined).toBe(true);
     await expectTaskTitle(page, edited);
     await input.press("Enter");
@@ -127,7 +128,7 @@ test(
     await expect(input).toHaveValue(edited);
 
     await input.fill("Second save while the first receipt is held");
-    const save = page.getByRole("button", { name: /^(Save|Saving…)$/ });
+    const save = titleEditor.getByRole("button", { name: /^(Save|Saving…)$/ });
     await expect(save).toHaveText("Saving…");
     await expect(save).toBeDisabled();
     await input.press("Enter");
@@ -142,7 +143,10 @@ test(
     await peer
       .getByRole("textbox", { name: "Title", exact: true })
       .fill(peerTitle);
-    await peer.getByRole("button", { name: "Save", exact: true }).click();
+    await peer
+      .locator("form.task-panel-title")
+      .getByRole("button", { name: "Save", exact: true })
+      .click();
     await expectTaskTitle(page, peerTitle);
     await expect(input).toBeVisible();
     await expect(save).toBeEnabled();

@@ -33,6 +33,7 @@ import {
   canTaskActivateSuggestion,
   ordinaryDraftIndicatorPresent,
   sidebarRow,
+  taskComposerSendBlock,
 } from "./taskProjections";
 import type { TaskTypeChangeChoice } from "./protocol";
 import type { WorkspaceInfo } from "./generated/protocol";
@@ -115,7 +116,12 @@ import {
   createOrdinaryDraftStore,
   type OrdinaryDraftStore,
 } from "./ordinaryDraftStore";
-import type { HistoryRequestKind, TaskState, UndoPending } from "./types";
+import type {
+  ComposerSendBlock,
+  HistoryRequestKind,
+  TaskState,
+  UndoPending,
+} from "./types";
 import { makeTaskState } from "./types";
 import {
   applyAgentUsage,
@@ -230,6 +236,7 @@ export interface UnresolvedDraftView extends DraftViewBase {
 export interface DraftViewSnapshot extends DraftViewBase {
   kind: "resolved";
   imageInputUnavailable?: string;
+  submitBlock?: ComposerSendBlock | null;
   title: string;
   overrides: TaskOverrides;
   settingsLocked: boolean;
@@ -542,7 +549,7 @@ function makeDraftViewSnapshot(
   submit: (editorId: EditorId, images: readonly DraftImage[]) => void,
   preview: Pick<
     DraftViewSnapshot,
-    "prompts" | "requestPrompts" | "imageInputUnavailable"
+    "prompts" | "requestPrompts" | "imageInputUnavailable" | "submitBlock"
   >,
 ): DraftViewSnapshot {
   const form =
@@ -724,7 +731,7 @@ function replayComposerFields(live: TaskState) {
     serverDraft: live.serverDraft,
     serverDraftImages: live.serverDraftImages,
     imageInputUnavailable: live.imageInputUnavailable,
-    composerSendBlocked: live.composerSendBlocked,
+    composerSendBlock: live.composerSendBlock,
     ending: live.ending,
     actionRefusals: live.actionRefusals,
     inputState: live.inputState,
@@ -734,6 +741,7 @@ function replayComposerFields(live: TaskState) {
     pendingSeals: live.pendingSeals,
     publishedReplay: {
       canCompose: canCompose(live),
+      composerSendBlock: taskComposerSendBlock(live),
       draftIndicatorPresent: ordinaryDraftIndicatorPresent(live),
       suggestionSendAllowed: canTaskActivateSuggestion(live),
     },
@@ -837,7 +845,7 @@ function useTaskPublication() {
           published.serverDraft !== draft.serverDraft ||
           published.serverDraftImages !== draft.serverDraftImages ||
           published.imageInputUnavailable !== draft.imageInputUnavailable ||
-          published.composerSendBlocked !== draft.composerSendBlocked ||
+          published.composerSendBlock !== draft.composerSendBlock ||
           published.ending !== draft.ending ||
           published.actionRefusals !== draft.actionRefusals ||
           published.inputState !== draft.inputState ||
@@ -847,6 +855,10 @@ function useTaskPublication() {
           published.pendingSeals !== draft.pendingSeals ||
           (published.publishedReplay?.canCompose ?? canCompose(published)) !==
             draft.publishedReplay.canCompose ||
+          (published.publishedReplay
+            ? published.publishedReplay.composerSendBlock
+            : taskComposerSendBlock(published)) !==
+            draft.publishedReplay.composerSendBlock ||
           (published.publishedReplay
             ? published.publishedReplay.draftIndicatorPresent
             : ordinaryDraftIndicatorPresent(published)) !==
@@ -1902,19 +1914,6 @@ export function useTaskManager(
     },
     [commitTask, sendPromptDraft],
   );
-  const composerWritePending = useCallback(
-    (tid: number) =>
-      [...writeOwnersRef.current.values()].some(
-        (owner) =>
-          owner.tid === tid &&
-          (owner.kind === "draft" ||
-            owner.kind === "panel-settings" ||
-            owner.kind === "panel-title" ||
-            owner.kind === "recall"),
-      ),
-    [],
-  );
-
   const composerConnected = useCallback(
     (key: EditorId | number) =>
       isCurrentOpenEpoch(openConnectionEpochRef.current) &&
@@ -1924,23 +1923,40 @@ export function useTaskManager(
     [catalogSync, isCurrentOpenEpoch, reconnectingComposers],
   );
 
-  const composerSendBlocked = useCallback(
+  const composerSendBlock = useCallback(
     (
       tid: number,
       model = composers.current.get(tid)?.model,
       connected = composerConnected(tid),
-    ) => !composerAcceptsPress(model, connected) || composerWritePending(tid),
-    [composerConnected, composerWritePending],
+    ): ComposerSendBlock | null => {
+      if (!composerAcceptsPress(model, connected)) {
+        if (connected && model?.op)
+          return model.op.kind === "seal" ? "submitting" : "saving";
+        return "unavailable";
+      }
+      for (const owner of writeOwnersRef.current.values()) {
+        if (owner.tid !== tid) continue;
+        if (owner.kind === "recall") return "returning";
+        if (
+          owner.kind === "draft" ||
+          owner.kind === "panel-settings" ||
+          owner.kind === "panel-title"
+        )
+          return "saving";
+      }
+      return null;
+    },
+    [composerConnected],
   );
 
   const publishComposerReadiness = useCallback(
     (tid: number) => {
       const task = findByTid(tid);
-      const blocked = composerSendBlocked(tid);
-      if (task && task.composerSendBlocked !== blocked)
-        commitTask(task.uuid, { ...task, composerSendBlocked: blocked });
+      const blocked = composerSendBlock(tid);
+      if (task && task.composerSendBlock !== blocked)
+        commitTask(task.uuid, { ...task, composerSendBlock: blocked });
     },
-    [commitTask, composerSendBlocked],
+    [commitTask, composerSendBlock],
   );
 
   const ensureComposer = useCallback(
@@ -1994,7 +2010,7 @@ export function useTaskManager(
         const task = findByTid(key);
         if (task) {
           const pending = pendingSeals(model, task.pendingSeals);
-          const blocked = composerSendBlocked(key, model, connected);
+          const blocked = composerSendBlock(key, model, connected);
           const owner = controlledOwnerByTidRef.current.get(key);
           const editor = owner && draftStore.state.editors[owner.editorId];
           const controlled =
@@ -2011,7 +2027,7 @@ export function useTaskManager(
           if (task.title !== title) rememberDraftCatalog(task);
           if (
             task.pendingSeals !== pending ||
-            task.composerSendBlocked !== blocked ||
+            task.composerSendBlock !== blocked ||
             (event.type === "press" && task.draftReturn !== undefined) ||
             task.title !== title ||
             !!task.ordinaryDraftPresent !== ordinaryDraftPresent
@@ -2019,7 +2035,7 @@ export function useTaskManager(
             commitTask(task.uuid, {
               ...task,
               pendingSeals: pending,
-              composerSendBlocked: blocked,
+              composerSendBlock: blocked,
               ordinaryDraftPresent,
               draftReturn:
                 event.type === "press" ? undefined : task.draftReturn,
@@ -2036,7 +2052,7 @@ export function useTaskManager(
     },
     [
       commitTask,
-      composerSendBlocked,
+      composerSendBlock,
       draftStore,
       composerConnected,
       reconnectingComposers,
@@ -2107,7 +2123,7 @@ export function useTaskManager(
         !isCurrentOpenEpoch(openConnectionEpochRef.current) ||
         !admits(task, "send") ||
         task.ending ||
-        composerSendBlocked(task.tid)
+        composerSendBlock(task.tid)
       )
         return false;
       const attachments = taskAttachmentView(task.tid);
@@ -2124,7 +2140,7 @@ export function useTaskManager(
       return true;
     },
     [
-      composerSendBlocked,
+      composerSendBlock,
       dispatchComposer,
       isCurrentOpenEpoch,
       requestTaskHistory,
@@ -2336,7 +2352,7 @@ export function useTaskManager(
         detailsLoaded: false,
         agentName,
         actionRefusals,
-        composerSendBlocked: true,
+        composerSendBlock: "unavailable",
       };
       bindTaskUuid(tid, task.uuid);
       commitTask(task.uuid, task);
@@ -2512,7 +2528,7 @@ export function useTaskManager(
         ...updated,
         title,
         pendingSeals: pendingSeals(model, task.pendingSeals),
-        composerSendBlocked: composerSendBlocked(msg.tid, model),
+        composerSendBlock: composerSendBlock(msg.tid, model),
         ordinaryDraftPresent: !controlled && model.local !== "",
       });
       if (model.local !== previous?.local)
@@ -2523,7 +2539,7 @@ export function useTaskManager(
     },
     [
       commitTask,
-      composerSendBlocked,
+      composerSendBlock,
       dispatchComposer,
       draftStore,
       ordinaryDraftStore,
@@ -2610,7 +2626,7 @@ export function useTaskManager(
           },
         });
         updated.pendingSeals = noPendingSeals;
-        updated.composerSendBlocked = false;
+        updated.composerSendBlock = null;
         updated.ordinaryDraftPresent = local !== "";
         return { updated, effects: noDraftEffects, firstInsert: true };
       }
@@ -2675,7 +2691,7 @@ export function useTaskManager(
         retainedComposer &&
         composerIsClean(retainedComposer) &&
         composerMatchesTask(retainedComposer.base, updated) &&
-        !updated.composerSendBlocked &&
+        !updated.composerSendBlock &&
         updated.ordinaryDraftPresent === (retainedComposer.local !== "") &&
         !reconnectingComposers.has(tid) &&
         !controlledOwnerByTidRef.current.has(tid) &&
@@ -2755,7 +2771,7 @@ export function useTaskManager(
       const seeded = {
         ...(stash ? seedRetainedTask(updated, stash) : updated),
         pendingSeals: pendingSeals(model, updated.pendingSeals),
-        composerSendBlocked: composerSendBlocked(
+        composerSendBlock: composerSendBlock(
           tid,
           model,
           !!row || composerConnected(tid),
@@ -2774,7 +2790,7 @@ export function useTaskManager(
       bindTaskUuid,
       commitTask,
       ensureHistory,
-      composerSendBlocked,
+      composerSendBlock,
       composerConnected,
       ensureComposer,
       dispatchComposer,
@@ -3130,7 +3146,7 @@ export function useTaskManager(
             setSettingsCreatePending(false);
           }
           bindTaskUuid(tid, t.uuid);
-          commitTask(t.uuid, { ...t, composerSendBlocked: true });
+          commitTask(t.uuid, { ...t, composerSendBlock: "unavailable" });
           if (
             relationType === "fork" &&
             parentTid !== undefined &&
@@ -3247,16 +3263,16 @@ export function useTaskManager(
                     false,
                   )
                 : entry.model;
-              const blocked = composerSendBlocked(tid, model, true);
+              const blocked = composerSendBlock(tid, model, true);
               const ordinary =
                 !controlledOwnerByTidRef.current.has(tid) && model.local !== "";
               if (
-                blocked !== updated.composerSendBlocked ||
+                blocked !== updated.composerSendBlock ||
                 ordinary !== updated.ordinaryDraftPresent
               )
                 updated = {
                   ...updated,
-                  composerSendBlocked: blocked,
+                  composerSendBlock: blocked,
                   ordinaryDraftPresent: ordinary,
                 };
               const stash = stashedHistoryRef.current.get(tid);
@@ -3710,7 +3726,7 @@ export function useTaskManager(
       projectedCatalog,
       hiddenDeleteTids,
       reconnectingComposers,
-      composerSendBlocked,
+      composerSendBlock,
       endUnsendDelivery,
       settleUnsend,
       draftImageUploads,
@@ -4069,7 +4085,7 @@ export function useTaskManager(
         for (const tid of unsendRequestsRef.current.keys())
           endUnsendDelivery(tid);
         for (const owner of writeOwnersRef.current.values()) {
-          if (findByTid(owner.tid)?.composerSendBlocked)
+          if (findByTid(owner.tid)?.composerSendBlock)
             reconnectingComposers.add(owner.tid);
           if (owner.kind === "mcp" || owner.kind === "disk_cleanup")
             owner.onResult("Connection closed");
@@ -5572,6 +5588,7 @@ export function useTaskManager(
     let previousManageAllowed = false;
     let previousConfigureAllowed = false;
     let previousSendAllowed = false;
+    let previousSubmitBlock: ComposerSendBlock | null | undefined;
     let previousImageInputUnavailable: string | undefined;
     let view: DraftViewSnapshot | null = null;
     return {
@@ -5602,11 +5619,8 @@ export function useTaskManager(
         const textAllowed = local || admits(task, "draft");
         const manageAllowed = local || admits(task, "manage");
         const configureAllowed = local || admits(task, "configure");
-        const sendAllowed =
-          !!task &&
-          admits(task, "send") &&
-          !task.ending &&
-          task.composerSendBlocked === false;
+        const submitBlock = task && taskComposerSendBlock(task);
+        const sendAllowed = submitBlock === null;
         if (
           state === previousState &&
           composer === previousComposer &&
@@ -5614,6 +5628,7 @@ export function useTaskManager(
           manageAllowed === previousManageAllowed &&
           configureAllowed === previousConfigureAllowed &&
           sendAllowed === previousSendAllowed &&
+          submitBlock === previousSubmitBlock &&
           imageInputUnavailable === previousImageInputUnavailable
         )
           return view;
@@ -5623,6 +5638,7 @@ export function useTaskManager(
         previousManageAllowed = manageAllowed;
         previousConfigureAllowed = configureAllowed;
         previousSendAllowed = sendAllowed;
+        previousSubmitBlock = submitBlock;
         previousImageInputUnavailable = imageInputUnavailable;
         // A qualifying route can render before its layout effect opens it.
         if (openPersistedEvent && !state.editors[editorId])
@@ -5650,6 +5666,7 @@ export function useTaskManager(
           submitDraft,
           {
             imageInputUnavailable,
+            submitBlock,
             prompts: remoteTid === null ? undefined : taskPrompts[remoteTid],
             requestPrompts: () => {
               if (remoteTid !== null && editor.desired.kind !== "none")

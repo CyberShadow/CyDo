@@ -15,6 +15,7 @@ interface Props {
   tid: number;
   disabled?: boolean;
   supportsSteering?: boolean;
+  showSessionLoading?: boolean;
   heicConversion: HeicConversionStatus;
   getHeicConversion: () => HeicConversionStatus;
   ordinaryDraftStore: OrdinaryDraftStore;
@@ -38,6 +39,7 @@ export function TaskInputBox({
   tid,
   disabled = false,
   supportsSteering,
+  showSessionLoading,
   heicConversion,
   getHeicConversion,
   ordinaryDraftStore,
@@ -78,7 +80,12 @@ export function TaskInputBox({
       heicConversion={heicConversion}
       getHeicConversion={getHeicConversion}
       onSend={handleSend}
-      submitDisabled={task.composerSendBlocked}
+      submitDisabled={!!task.composerSendBlock}
+      submitBlock={
+        showSessionLoading && task.composerSendBlock === "loading"
+          ? "unavailable"
+          : task.composerSendBlock
+      }
       suggestionSendAllowed={suggestionsActive && task.suggestionSendAllowed}
       canActivateSuggestion={
         canActivateSuggestion

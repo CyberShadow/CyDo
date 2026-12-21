@@ -420,6 +420,18 @@ export interface HistoryCheckpoint {
 
 export type RecoveredDraft = { readonly seq: number; readonly text: string };
 
+export type ComposerSendBlock =
+  | "unavailable"
+  | "loading"
+  | "saving"
+  | "submitting"
+  | "returning"
+  | "ending"
+  | "paused"
+  | "archiving"
+  | "unarchiving"
+  | "archived";
+
 export interface TaskState {
   actionRefusals?: TaskActionRefusals;
   usageAgent?: string;
@@ -564,10 +576,11 @@ export interface TaskState {
   draftReturn?: { reason?: string };
   outbox: OutboxEntry[];
   pendingSeals: readonly PendingSeal[];
-  composerSendBlocked?: boolean;
+  composerSendBlock?: ComposerSendBlock | null;
   ordinaryDraftPresent?: boolean;
   publishedReplay?: {
     canCompose: boolean;
+    composerSendBlock: ComposerSendBlock | null | undefined;
     draftIndicatorPresent: boolean;
     suggestionSendAllowed: boolean;
   };

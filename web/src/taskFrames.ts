@@ -291,7 +291,7 @@ const nonCatalogFields = fieldsOfClass(
   (field) =>
     field !== "uuid" &&
     field !== "ordinaryDraftPresent" &&
-    field !== "composerSendBlocked",
+    field !== "composerSendBlock",
 );
 const catalogFields = fieldsOfClass("catalog");
 
@@ -307,7 +307,7 @@ export function catalogOnlyState(task: TaskState): TaskState {
     ...catalog,
     uuid: task.uuid,
     ordinaryDraftPresent: task.ordinaryDraftPresent,
-    composerSendBlocked: task.composerSendBlocked,
+    composerSendBlock: task.composerSendBlock,
   };
 }
 

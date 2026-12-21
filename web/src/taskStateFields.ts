@@ -108,7 +108,7 @@ export const taskStateFieldClasses = {
   draftReturn: "connection",
   outbox: "catalog",
   pendingSeals: "connection",
-  composerSendBlocked: "connection",
+  composerSendBlock: "connection",
   ordinaryDraftPresent: "connection",
   publishedReplay: "connection",
   serverDraftImages: "catalog",

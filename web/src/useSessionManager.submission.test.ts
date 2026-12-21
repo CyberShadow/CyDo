@@ -21,6 +21,7 @@ import {
   draftBannerMetadata,
   sessionChrome,
   sidebarRow,
+  taskComposerSendBlock,
 } from "./taskProjections";
 import { projectSidebarTasks } from "./sidebarLayout";
 import { TaskStore } from "./taskStore";
@@ -1279,7 +1280,7 @@ describe("submission acknowledgement routing", () => {
           title: after.title,
           outbox: [],
           serverDraftImages: after.draft_images,
-          composerSendBlocked: false,
+          composerSendBlock: null,
         });
         expect(connection.writeComposer).toHaveBeenCalledTimes(
           change === "own draft save" || change === "sent seal" ? 1 : 0,
@@ -1316,12 +1317,12 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(tasksList([row]));
       manager!.setTaskTitle(tid, "Title awaiting confirmation", vi.fn());
     });
-    expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(true);
+    expect(manager!.getByTid(tid)?.composerSendBlock).toBeTruthy();
     await act(() => {
       connection.onStatusChange?.("disconnected");
       reconnectCatalog(connection, [row], false);
     });
-    expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(false);
+    expect(manager!.getByTid(tid)?.composerSendBlock).toBeNull();
   });
 
   it("holds an offline edit through the reopened socket until the resume confirms it", async () => {
@@ -1630,7 +1631,7 @@ describe("submission acknowledgement routing", () => {
         ordinaryDraftPresent: true,
         serverDraftImages: row.draft_images,
         outbox: [queued],
-        composerSendBlocked: false,
+        composerSendBlock: null,
       },
     });
     expect(direct.tasks[1]?.local).toBe("");
@@ -2925,7 +2926,7 @@ describe("submission acknowledgement routing", () => {
         manager!.recallOutboxItem(tid, "queued-item");
       });
       const recall = connection.recallOutboxItem.mock.lastCall![0];
-      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(true);
+      expect(manager!.getByTid(tid)?.composerSendBlock).toBe("returning");
       expect(manager!.send(task.uuid, "saved", [])).toBe(false);
       if (!error) {
         await act(() => {
@@ -2940,7 +2941,7 @@ describe("submission acknowledgement routing", () => {
             outbox: [],
           });
         });
-        expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(true);
+        expect(manager!.getByTid(tid)?.composerSendBlock).toBe("returning");
       }
       await act(() => {
         connection.onControlMessage?.({
@@ -2950,7 +2951,7 @@ describe("submission acknowledgement routing", () => {
           error,
         });
       });
-      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(false);
+      expect(manager!.getByTid(tid)?.composerSendBlock).toBeNull();
       expect(sealRequests(connection)).toEqual([]);
     },
   );
@@ -3028,6 +3029,7 @@ describe("submission acknowledgement routing", () => {
         }),
       );
     });
+    expect(composer(manager!.getByTid(tid)!).composerSendBlock).toBe("paused");
     await act(() => {
       manager!.send(task.uuid, prompt, []);
     });
@@ -3049,7 +3051,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       manager!.setTaskTitle(42, "Waiting title", vi.fn());
     });
-    expect(manager!.getByTid(42)?.composerSendBlocked).toBe(true);
+    expect(manager!.getByTid(42)?.composerSendBlock).toBe("saving");
     expect(manager!.send(task.uuid, "prompt", [])).toBe(false);
     const id = requireWriteId(connection.setTaskTitle.mock.lastCall?.[2]);
     await act(() => {
@@ -3069,7 +3071,7 @@ describe("submission acknowledgement routing", () => {
         correlation_id: id,
       });
     });
-    expect(manager!.getByTid(42)?.composerSendBlocked).toBe(false);
+    expect(manager!.getByTid(42)?.composerSendBlock).toBeNull();
     await act(() => {
       expect(manager!.send(task.uuid, "edited while settings wait", [])).toBe(
         true,
@@ -3084,7 +3086,7 @@ describe("submission acknowledgement routing", () => {
         composer: "",
       },
     ]);
-    expect(manager!.getByTid(42)?.composerSendBlocked).toBe(true);
+    expect(manager!.getByTid(42)?.composerSendBlock).toBe("submitting");
   });
 
   describe("ordinary Send queued behind a draft save", () => {
@@ -3112,7 +3114,7 @@ describe("submission acknowledgement routing", () => {
       expect(manager!.getByTid(tid)?.pendingSeals).toMatchObject([
         { text: prompt },
       ]);
-      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(true);
+      expect(manager!.getByTid(tid)?.composerSendBlock).toBe("saving");
       await act(() => {
         manager!.ordinaryDraftStore.edit(task.uuid, later);
         expect(manager!.send(task.uuid, later, [])).toBe(false);
@@ -7454,9 +7456,9 @@ describe("submission acknowledgement routing", () => {
         manager!.ordinaryDraftStore.edit(uuid, "save during expansion");
         manager!.saveDraft(tid, "edit");
       });
-      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(false);
+      expect(manager!.getByTid(tid)?.composerSendBlock).toBeNull();
       await acknowledgeComposerSave(connection);
-      expect(manager!.getByTid(tid)?.composerSendBlocked).toBe(false);
+      expect(manager!.getByTid(tid)?.composerSendBlock).toBeNull();
 
       await act(() => {
         connection.onControlMessage?.(
@@ -7472,11 +7474,13 @@ describe("submission acknowledgement routing", () => {
           }),
         );
       });
-      expect(composer(manager!.getByTid(tid)!).composerSendBlocked).toBe(true);
+      expect(composer(manager!.getByTid(tid)!).composerSendBlock).toBe(
+        "paused",
+      );
       await act(() => {
         connection.onControlMessage?.(taskUpdateFixture(task));
       });
-      expect(composer(manager!.getByTid(tid)!).composerSendBlocked).toBe(false);
+      expect(composer(manager!.getByTid(tid)!).composerSendBlock).toBeNull();
 
       await act(() => {
         connection.onControlMessage?.(
@@ -8352,6 +8356,7 @@ describe("submission acknowledgement routing", () => {
             historyReceived: offset + chunk.length,
             publishedReplay: {
               canCompose: true,
+              composerSendBlock: taskComposerSendBlock(firstPublication),
               draftIndicatorPresent: false,
               suggestionSendAllowed: !start.everLoaded,
             },

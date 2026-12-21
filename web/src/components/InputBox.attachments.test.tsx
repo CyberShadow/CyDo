@@ -2,13 +2,24 @@
 import { options, render, type VNode } from "preact";
 import { act } from "preact/test-utils";
 import { actStep, actWaitFor } from "../test-support/preactAct";
-import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import {
   createControlledImageStore,
   resetControlledImageStore,
   retireControlledImage,
 } from "../controlledImageStore";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
+import { composer } from "../taskProjections";
+import { testTaskActionRefusals } from "../testFixtures/taskActionRefusals";
+import { makeTaskState } from "../types";
 import {
   createDraftImageUploads,
   type DraftImageUploader,
@@ -28,7 +39,7 @@ import type {
   HeicConversionStatus,
 } from "../protocol";
 import { interruptControl } from "../taskBarSlots";
-import { InputBox } from "./InputBox";
+import { InputBox, type InputBoxProps } from "./InputBox";
 
 vi.hoisted(() => vi.stubGlobal("CSS", { supports: () => false }));
 
@@ -95,8 +106,11 @@ function mount(
     onRemoveAttachment?: (id: string) => void;
     imageInputUnavailable?: string;
     isProcessing?: boolean;
+    supportsSteering?: boolean;
     ending?: boolean;
     submitDisabled?: boolean;
+    submitBlock?: InputBoxProps["submitBlock"];
+    sendRefusal?: string;
     unbound?: boolean;
     composerResetToken?: number;
     imageKey?: string;
@@ -522,35 +536,139 @@ it.each(["ordinary", "controlled"] as const)(
   },
 );
 
-it("shows the connecting placeholder in a disconnected ordinary composer", () => {
-  mount("ordinary", { disabled: true });
+describe.each(modes)("%s composer Send readiness", (mode) => {
+  const ordinaryPlaceholder =
+    mode === "ordinary" ? "Type a steering message..." : "Type a message...";
 
-  const textarea = container.querySelector<HTMLTextAreaElement>("textarea")!;
-  expect(textarea.placeholder).toBe("Connecting...");
-});
+  describe.each([
+    { content: "empty", value: "" },
+    { content: "populated", value: "Keep this draft" },
+  ])("$content editor", ({ value }) => {
+    type MountOptions = NonNullable<Parameters<typeof mount>[1]>;
 
-it.each(["ordinary", "controlled"] as const)(
-  "gates the %s Send button on connection, task, content and composer readiness",
-  (mode) => {
-    const ready = {
-      controlledTid: tid,
-      serverDraftImages: { images: [draftImage], seq: 1 },
-    };
-    mount(mode, ready);
-    expect(sendButton().disabled).toBe(false);
-
-    for (const blocked of [
-      { disabled: true },
-      { ending: true },
-      { submitDisabled: true },
-      { unbound: true, controlledTid: undefined, serverDraftImages: undefined },
-      { serverDraftImages: { images: [], seq: 2 } },
-    ]) {
-      mount(mode, { ...ready, ...blocked });
-      expect(sendButton().disabled).toBe(true);
+    async function mountEditor(props: MountOptions = {}) {
+      mount(mode, {
+        controlledTid: tid,
+        isProcessing: true,
+        supportsSteering: true,
+        value,
+        ...props,
+      });
+      if (mode === "ordinary" && value) await enterText(value);
+      expect(container.querySelector("textarea")?.value).toBe(value);
     }
-  },
-);
+
+    function expectSend(label: string, placeholder: string, disabled = true) {
+      expect(sendButton().textContent).toBe(label);
+      expect(sendButton().disabled).toBe(disabled);
+      expect(container.querySelector("textarea")?.placeholder).toBe(
+        placeholder,
+      );
+    }
+
+    it("requires text or a settled image when ready", async () => {
+      await mountEditor();
+      expectSend("Send", ordinaryPlaceholder, value === "");
+
+      await mountEditor({
+        serverDraftImages: { images: [draftImage], seq: 1 },
+      });
+      expectSend("Send", ordinaryPlaceholder, false);
+    });
+
+    it.each([
+      ["loading", "Loading session…"],
+      ["submitting", "Submitting…"],
+      ["saving", "Saving…"],
+      ["returning", "Returning…"],
+      ["archiving", "Archiving…"],
+      ["unarchiving", "Unarchiving…"],
+      ["archived", "Archived"],
+    ] as const)("shows %s on disabled Send", async (submitBlock, label) => {
+      await mountEditor({ submitDisabled: true, submitBlock });
+      expectSend(label, "Type a message...");
+    });
+
+    it("shows Ending… with a neutral placeholder", async () => {
+      await mountEditor({ ending: true });
+      expectSend("Ending…", "Type a message...");
+    });
+
+    it.each([false, true])(
+      "shows Paused with condition wait=%s",
+      async (hasConditionWait) => {
+        const { composerSendBlock } = composer({
+          ...makeTaskState(),
+          paused: true,
+          actionRefusals: { ...testTaskActionRefusals, send: "Task is paused" },
+          conditionWait: hasConditionWait
+            ? {
+                description: "Ready marker",
+                command: "test -e ready",
+                interval_seconds: 300,
+                started_at: 1,
+                checking: false,
+                check_count: 0,
+                consecutive_errors: 0,
+              }
+            : undefined,
+        });
+        await mountEditor({
+          submitDisabled: true,
+          submitBlock: composerSendBlock,
+          sendRefusal: "Task is paused",
+        });
+        expectSend("Paused", "Type a message...");
+        expect(sendButton().title).toBe("Task is paused");
+      },
+    );
+
+    it("shows Connecting... while disconnected", async () => {
+      await mountEditor({ disabled: true });
+      expectSend("Send", "Connecting...");
+    });
+
+    it("keeps plain Send when admission is unavailable", async () => {
+      await mountEditor({ submitDisabled: true, submitBlock: "unavailable" });
+      expectSend("Send", ordinaryPlaceholder);
+    });
+
+    it("keeps plain Send when the composer has no task yet", async () => {
+      await mountEditor({ unbound: true, controlledTid: undefined });
+      expectSend("Send", ordinaryPlaceholder);
+    });
+
+    it("shows upload progress on the preview and keeps plain Send", async () => {
+      await mountEditor();
+      await act(() => {
+        draftImageUploads.start(tid, [
+          {
+            id: "pending",
+            name: "photo.png",
+            mediaType: "image/png",
+            dataURL: "data:image/png;base64,aW1hZ2U=",
+            file: png(),
+          },
+        ]);
+      });
+      expect(container.querySelector(".image-preview-label")?.textContent).toBe(
+        "Uploading…",
+      );
+      expectSend("Send", ordinaryPlaceholder);
+    });
+
+    it("shows the attachment refusal and keeps plain Send", async () => {
+      await mountEditor({
+        serverDraftImages: { images: [draftImage], seq: 1 },
+        imageInputUnavailable: unsupportedModel,
+      });
+      expect(container.querySelector(".attach-error")?.textContent).toBe(
+        imageRefusal,
+      );
+      expectSend("Send", ordinaryPlaceholder);
+    });
+  });
+});
 
 it.each([
   { mode: "ordinary", reason: "ending", blocked: { ending: true } },

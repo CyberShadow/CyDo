@@ -470,6 +470,42 @@ it("keeps a paused task's draft editable and blocks Send until unpause", async (
   );
 });
 
+it.each([
+  { retained: false, paused: false, label: "Send" },
+  { retained: true, paused: false, label: "Loading session…" },
+  { retained: false, paused: true, label: "Paused" },
+  { retained: true, paused: true, label: "Paused" },
+])(
+  "shows $label during replay with retained history=$retained and paused=$paused",
+  ({ retained, paused, label }) => {
+    const root = roots.create();
+    roots.render(
+      session({
+        alive: true,
+        paused,
+        actionRefusals: {
+          ...testTaskActionRefusals,
+          send: paused ? "Task is paused" : null,
+        },
+        everLoaded: true,
+        historyLoaded: false,
+        historyRequests: ["replace"],
+        messages: retained
+          ? [{ id: "prior", type: "user", content: [], seq: 1 }]
+          : [],
+      }),
+      root,
+    );
+
+    expect(root.querySelector(".session-loading")?.textContent).toBe(
+      retained ? undefined : "Loading session…",
+    );
+    const send = root.querySelector<HTMLButtonElement>(".btn-send")!;
+    expect(send.disabled).toBe(true);
+    expect(send.textContent).toBe(label);
+  },
+);
+
 it("keeps Send available during a Copilot turn", async () => {
   const root = roots.create();
   roots.render(

@@ -34,6 +34,8 @@ import {
 import { type OrdinaryDraftStore } from "../ordinaryDraftStore";
 import { normalizeTextareaValue, trimStartD } from "../composerModel";
 
+import type { ComposerSendBlock } from "../types";
+
 const supportsFieldSizing = CSS.supports("field-sizing", "content");
 
 interface CommonProps {
@@ -47,6 +49,7 @@ interface CommonProps {
   ending?: boolean;
   disabled: boolean;
   submitDisabled?: boolean;
+  submitBlock?: ComposerSendBlock | null;
   inputRef?: RefObject<HTMLTextAreaElement>;
   insertTextRef?: RefObject<((text: string) => void) | null>;
   pasteTextRef?: RefObject<((text: string) => void) | null>;
@@ -85,6 +88,44 @@ interface ControlledProps extends CommonProps {
 }
 
 export type InputBoxProps = OrdinaryProps | ControlledProps;
+
+const submitLabels: Partial<Record<ComposerSendBlock, string>> = {
+  loading: "Loading session…",
+  saving: "Saving…",
+  submitting: "Submitting…",
+  returning: "Returning…",
+  ending: "Ending…",
+  paused: "Paused",
+  archiving: "Archiving…",
+  unarchiving: "Unarchiving…",
+  archived: "Archived",
+};
+
+function SendButton({
+  label,
+  title,
+  disabled,
+  onClick,
+}: {
+  label: string | undefined;
+  title: string | undefined;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      class="btn btn-send"
+      title={title}
+      onMouseDown={(event) => {
+        event.preventDefault();
+      }}
+      onClick={onClick}
+      disabled={disabled}
+    >
+      {label ?? "Send"}
+    </button>
+  );
+}
 
 const SUPPORTED_IMAGE_TYPES = new Set([
   "image/jpeg",
@@ -516,17 +557,16 @@ function ImagePreviews({
 }
 
 function inputPlaceholder({
-  ending,
+  submitLabel,
   disabled,
   steering = false,
-}: Pick<CommonProps, "ending" | "disabled"> & { steering?: boolean }) {
-  return ending
-    ? "Session ending..."
-    : disabled
-      ? "Connecting..."
-      : steering
-        ? "Type a steering message..."
-        : "Type a message...";
+}: Pick<CommonProps, "disabled"> & {
+  submitLabel?: string;
+  steering?: boolean;
+}) {
+  if (submitLabel) return "Type a message...";
+  if (disabled) return "Connecting...";
+  return steering ? "Type a steering message..." : "Type a message...";
 }
 
 export function InputBox(props: InputBoxProps) {
@@ -589,6 +629,7 @@ function useComposerImages(
 function OrdinaryInputBox({
   onSend,
   submitDisabled = false,
+  submitBlock,
   suggestionSendAllowed = false,
   canActivateSuggestion,
   onInterrupt,
@@ -614,6 +655,8 @@ function OrdinaryInputBox({
   pasteTextRef,
   onEscape,
 }: OrdinaryProps) {
+  const block = ending ? "ending" : submitBlock;
+  const submitLabel = block ? submitLabels[block] : undefined;
   const [text, setText] = useState(
     () => ordinaryDraftStore.read(sessionId) ?? serverDraft ?? "",
   );
@@ -929,7 +972,7 @@ function OrdinaryInputBox({
         onKeyDown={handleKeyDown}
         onPaste={onPaste}
         placeholder={inputPlaceholder({
-          ending,
+          submitLabel,
           disabled,
           steering: isProcessing && supportsSteering,
         })}
@@ -959,21 +1002,16 @@ function OrdinaryInputBox({
           Interrupt
         </button>
       )}
-      <button
+      <SendButton
         key="send"
-        class="btn btn-send"
+        label={submitLabel}
         title={sendRefusal}
-        onMouseDown={(event) => {
-          event.preventDefault();
-        }}
         onClick={send}
         disabled={
           composerBlocked(images.length, pending) ||
           (text === "" && images.length === 0)
         }
-      >
-        Send
-      </button>
+      />
     </div>
   );
 }
@@ -992,6 +1030,7 @@ function ControlledInputBox({
   onBlur,
   onSubmit,
   submitDisabled = false,
+  submitBlock,
   composerResetToken,
   imageStore,
   imageKey,
@@ -1004,6 +1043,8 @@ function ControlledInputBox({
   pasteTextRef,
   onEscape,
 }: ControlledProps) {
+  const block = ending ? "ending" : submitBlock;
+  const submitLabel = block ? submitLabels[block] : undefined;
   const {
     images: staged,
     attachmentsBusy,
@@ -1193,7 +1234,7 @@ function ControlledInputBox({
         onBlur={onBlur}
         onKeyDown={handleKeyDown}
         onPaste={onPaste}
-        placeholder={inputPlaceholder({ ending, disabled })}
+        placeholder={inputPlaceholder({ submitLabel, disabled })}
         disabled={disabled}
         rows={1}
       />
@@ -1215,21 +1256,16 @@ function ControlledInputBox({
           Interrupt
         </button>
       )}
-      <button
+      <SendButton
         key="send"
-        class="btn btn-send"
+        label={submitLabel}
         title={sendRefusal}
-        onMouseDown={(event) => {
-          event.preventDefault();
-        }}
         onClick={submit}
         disabled={
           sendBlocked(images.length + staged.length, pending) ||
           (value === "" && images.length === 0 && staged.length === 0)
         }
-      >
-        Send
-      </button>
+      />
     </div>
   );
 }

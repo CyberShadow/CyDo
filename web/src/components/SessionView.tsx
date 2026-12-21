@@ -393,6 +393,11 @@ function SessionViewInner({
   );
 
   const { items: pendingOutbox } = usePendingOutbox(tid);
+  const showSessionLoading =
+    task.historyBusy &&
+    !task.historyLoaded &&
+    !task.hasRetainedMessages &&
+    pendingOutbox.length === 0;
   const canConfigure =
     task.detailsLoaded &&
     task.resourceKind === undefined &&
@@ -1015,10 +1020,7 @@ function SessionViewInner({
         />
       )}
       <div class="session-body">
-        {task.historyBusy &&
-        !task.historyLoaded &&
-        !task.hasRetainedMessages &&
-        pendingOutbox.length === 0 ? (
+        {showSessionLoading ? (
           <SessionLoading
             received={task.historyReceived}
             total={task.historyTotal}
@@ -1106,6 +1108,7 @@ function SessionViewInner({
       )}
       <QuoteSelectionButton isActive={isActive} onQuote={quoteSelection} />
       <ComposerArea
+        showSessionLoading={showSessionLoading}
         supportsSteering={settingsAgent?.supports_steering}
         draftImageUploads={draftImageUploads}
         uuid={uuid}
@@ -1613,6 +1616,7 @@ type ComposerAreaProps = Pick<
 > & {
   tid: number;
   supportsSteering?: boolean;
+  showSessionLoading: boolean;
   insertTextRef: RefObject<((text: string) => void) | null>;
   quoteSelection: (event?: KeyboardEvent) => boolean;
 };
@@ -1620,6 +1624,7 @@ type ComposerAreaProps = Pick<
 const ComposerArea = memo(function ComposerArea({
   uuid,
   supportsSteering,
+  showSessionLoading,
   isActive,
   exportMode,
   connectionStatus,
@@ -1835,6 +1840,7 @@ const ComposerArea = memo(function ComposerArea({
           suggestionsActive={isActive}
           canActivateSuggestion={canActivateSuggestion}
           supportsSteering={supportsSteering}
+          showSessionLoading={showSessionLoading}
           disabled={connectionStatus !== "connected"}
           inputRef={inputRef}
           insertTextRef={insertTextRef}
@@ -2517,6 +2523,9 @@ export function DraftSessionView({
             onSubmit={submit}
             submitDisabled={!draftView.submitReady}
             sendRefusal={sendRefusal}
+            submitBlock={
+              draftView.kind === "resolved" ? draftView.submitBlock : undefined
+            }
             composerResetToken={draftView.composerResetToken}
             imageStore={imageStore}
             tid={draftView.remoteTid ?? undefined}

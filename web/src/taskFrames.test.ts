@@ -50,18 +50,25 @@ import { fieldsOfClass } from "./taskStateFields";
 import { testTaskActionRefusals } from "./testFixtures/taskActionRefusals";
 
 it.each([
-  ["normal", {}, true, true],
-  ["paused", { paused: true }, true, false],
-  ["archived", { archived: true }, true, false],
-  ["archiving", { archiving: true }, true, false],
-  ["no draft capability", {}, false, false],
+  ["normal", {}, true, true, null],
+  ["paused", { paused: true }, true, false, "paused"],
+  ["archived", { archived: true }, true, false, "archived"],
+  ["archiving", { archiving: true, archived: true }, true, false, "archiving"],
+  [
+    "unarchiving",
+    { archiving: true, archived: false },
+    true,
+    false,
+    "unarchiving",
+  ],
+  ["no draft capability", {}, false, false, "unavailable"],
 ] as const)(
   "%s composer uses separate edit and Send capabilities",
-  (_state, flags, draft, send) => {
+  (_state, flags, draft, send, sendBlock) => {
     const projection = composer({
       ...makeTaskState(),
       ...flags,
-      composerSendBlocked: false,
+      composerSendBlock: null,
       actionRefusals: {
         ...testTaskActionRefusals,
         draft: draft ? null : "Drafts are unavailable",
@@ -69,10 +76,66 @@ it.each([
       },
     });
     expect(projection.canCompose).toBe(draft);
-    expect(projection.composerSendBlocked).toBe(!send);
+    expect(projection.composerSendBlock).toBe(sendBlock);
     expect(projection.suggestionSendAllowed).toBe(send);
   },
 );
+
+it.each([
+  ["loading", {}, null, true],
+  ["paused", { paused: true }, null, false],
+  ["ending", { ending: true }, null, false],
+  ["archived", { archived: true }, null, false],
+  ["archiving", { archived: true, archiving: true }, null, false],
+  ["unarchiving", { archived: false, archiving: true }, null, false],
+  ["submitting", {}, "submitting", true],
+  ["saving", {}, "saving", true],
+  ["returning", {}, "returning", true],
+] as const)(
+  "projects %s while history is replayed",
+  (label, flags, blocked, send) => {
+    const projection = composer({
+      ...makeTaskState(),
+      ...flags,
+      everLoaded: true,
+      historyLoaded: false,
+      historyRequests: ["replace"],
+      composerSendBlock: blocked,
+      actionRefusals: {
+        ...testTaskActionRefusals,
+        send: send ? null : "Sending is unavailable",
+      },
+    });
+    expect(projection.composerSendBlock).toBe(label);
+  },
+);
+
+it.each([
+  [{ paused: true }, "Task is paused", "paused"],
+  [{ archived: true }, "Task is archived", "archived"],
+  [{ archiving: true, archived: true }, "Task is being archived", "archiving"],
+  [{ archiving: true, archived: false }, "Task is archived", "unarchiving"],
+  [
+    { paused: true, archiving: true, archived: true },
+    "Task is paused",
+    "paused",
+  ],
+  [{}, "The owning task is paused", "unavailable"],
+] as const)("projects Send with server refusal %s", (flags, reason, block) => {
+  const task = { ...makeTaskState(), ...flags, composerSendBlock: null };
+  const admitted = composer({
+    ...task,
+    actionRefusals: testTaskActionRefusals,
+  });
+  expect(admitted.composerSendBlock).toBeNull();
+  expect(admitted.sendRefusal).toBeUndefined();
+  const refused = composer({
+    ...task,
+    actionRefusals: { ...testTaskActionRefusals, send: reason },
+  });
+  expect(refused.composerSendBlock).toBe(block);
+  expect(refused.sendRefusal).toBe(reason);
+});
 
 it("acknowledges recoveries through a sequence without reusing it", () => {
   const first = appendRecoveredDraft(makeTaskState(), "First");

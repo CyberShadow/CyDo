@@ -8,7 +8,7 @@ import {
   noChildren,
   type TimelineChildren,
 } from "./lib/timeline";
-import type { DisplayMessage, TaskState } from "./types";
+import type { ComposerSendBlock, DisplayMessage, TaskState } from "./types";
 
 export type TaskProjector<Value> = (task: TaskState, previous?: Value) => Value;
 
@@ -515,8 +515,27 @@ export function transcriptFrame(task: TaskState) {
   };
 }
 
+export function taskComposerSendBlock(
+  task: TaskState,
+): ComposerSendBlock | null | undefined {
+  if (task.ending) return "ending";
+  if (!admits(task, "send")) {
+    if (refusal(task, "send") !== undefined) {
+      if (task.paused) return "paused";
+      if (task.archiving) return task.archived ? "archiving" : "unarchiving";
+      if (task.archived) return "archived";
+    }
+    return "unavailable";
+  }
+  return task.composerSendBlock;
+}
+
 export function composer(task: TaskState) {
   const refreshing = historyRefreshing(task);
+  const replayBlock = historyBusy(task) ? "loading" : "unavailable";
+  const sendBlock = task.publishedReplay
+    ? task.publishedReplay.composerSendBlock
+    : taskComposerSendBlock(task);
   const ask = admits(task, "respond") ? task.pendingAskUser : undefined;
   const permission = admits(task, "respond")
     ? task.pendingPermission
@@ -549,8 +568,10 @@ export function composer(task: TaskState) {
     serverDraft: task.serverDraft,
     serverDraftImages: task.serverDraftImages,
     pendingSeals: task.pendingSeals,
-    composerSendBlocked:
-      refreshing || !admits(task, "send") || task.composerSendBlocked,
+    composerSendBlock:
+      refreshing && (!sendBlock || sendBlock === "unavailable")
+        ? replayBlock
+        : sendBlock,
     status: task.status,
     uuid: task.uuid,
     agentDialog: admits(task, "respond") ? task.pendingAgentDialog : undefined,
