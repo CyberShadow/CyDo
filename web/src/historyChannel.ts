@@ -143,6 +143,10 @@ export class HistoryChannel {
     return entry.subscriptionCovers && entry.subscriptionScope === workspace;
   }
 
+  tids(): IterableIterator<number> {
+    return this.entries.keys();
+  }
+
   subscribed(tid: number): boolean {
     return this.workspace(tid) !== undefined;
   }

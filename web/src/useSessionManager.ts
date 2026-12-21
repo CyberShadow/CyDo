@@ -3470,13 +3470,13 @@ export function useTaskManager(
       if (!retained) return;
       const channel = historyChannelRef.current;
       for (const tid of tids) {
+        if (!channel.subscribed(tid)) continue;
         const task = findByTid(tid);
         if (
           task &&
           !retained.has(tid) &&
           String(tid) !== activeTaskIdRef.current &&
           String(tid) !== getActiveTaskId() &&
-          channel.subscribed(tid) &&
           !channel.inFlight(tid) &&
           // task_updated can request history while an outbox seal is pending.
           !task.pendingSeals.length &&
@@ -3573,7 +3573,7 @@ export function useTaskManager(
     reconcileHistoryRef.current = () => {
       cancelPendingFlush();
       flush();
-      detachUnretained(tidToUuid.keys());
+      detachUnretained(historyChannelRef.current.tids());
     };
 
     const scheduleFlush = () => {
