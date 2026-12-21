@@ -53,7 +53,7 @@ import cydo.workflow.history.native_history : unavailableHistoryBody;
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
 import cydo.workflow.history.file_load : FileHistoryJob, FileHistoryRead, runFileHistoryJob;
-import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, loadTaskHistoryContent;
+import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, StagedHistory, loadTaskHistoryContent, toLoadedHistory;
 
 import cydo.workflow.history.operations : HistoryBoundaryEvent,
 	UnjournaledHistoryRecovery, unjournaledHistoryRecovery;
@@ -1150,13 +1150,13 @@ class HistoryEventPipeline
 		}
 	}
 
-	private void retainRewindMarker(int tid, ref LoadedHistory loaded, const ref ClaudeRewindMarker marker,
+	private void retainRewindMarker(int tid, ref StagedHistory loaded, const ref ClaudeRewindMarker marker,
 		ref Nullable!PersistedHistoryBoundary[] boundaries)
 	{
 		import std.datetime : Clock;
 
 		size_t host = size_t.max;
-		size_t insertion = loaded.history.length;
+		size_t insertion = loaded.envelopes.length;
 		int latestLine;
 		foreach (i, line; loaded.sourceLine)
 		{
@@ -1167,10 +1167,7 @@ class HistoryEventPipeline
 			}
 			if (line <= latestLine || line > marker.retainedLine || !loaded.rawSource[i].length)
 				continue;
-			HistoryBoundaryEvent event;
-			loaded.history[i].enter((scope const(ubyte)[] data) {
-				event = parseTaskEnvelope!HistoryBoundaryEvent(data.as!(const(char)[])).event;
-			});
+			auto event = parseTaskEnvelope!HistoryBoundaryEvent(loaded.envelopes[i]).event;
 			if (event.isConversationUser || (event.type == "turn/stop"
 				&& !event.is_sidechain && !event.parent_tool_use_id.length))
 			{
@@ -1192,11 +1189,7 @@ class HistoryEventPipeline
 		auto notice = TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.info,
 			subject: "Conversation rewound", body: marker.title);
 		auto envelope = toJson(TaskEventEnvelope(tid, Clock.currStdTime, JSONFragment(toJson(notice))));
-		typeof(loaded.history) events;
-		events ~= loaded.history[][0 .. insertion];
-		events ~= Data(envelope.representation);
-		events ~= loaded.history[][insertion .. $];
-		loaded.history = move(events);
+		loaded.envelopes = loaded.envelopes[0 .. insertion] ~ envelope ~ loaded.envelopes[insertion .. $];
 		boundaries = boundaries[0 .. insertion] ~ Nullable!PersistedHistoryBoundary.init ~ boundaries[insertion .. $];
 		auto source = toJson(RawHistorySource(cydo_attached: [JSONFragment(marker.source)]));
 		loaded.rawSource = loaded.rawSource[0 .. insertion] ~ source ~ loaded.rawSource[insertion .. $];
@@ -1425,10 +1418,7 @@ class HistoryEventPipeline
 				if (boundaries.length != 1)
 					continue;
 				auto boundary = boundaries[0];
-				TaskEnvelope!HistoryBoundaryEvent view;
-				loaded.history[i].enter((scope const(ubyte)[] bytes) {
-					view = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
-				});
+				auto view = parseTaskEnvelope!HistoryBoundaryEvent(loaded.envelopes[i]);
 				if (view.isUnconfirmed)
 					continue;
 				auto probe = view.event;
@@ -1465,9 +1455,9 @@ class HistoryEventPipeline
 							scratch.lastUserAnchorAmbiguous = ambiguous;
 						if (ambiguous)
 						{
-							auto rawView = readHistoryEnvelope(loaded.history[i]);
+							auto rawView = parseRawTaskEnvelope(loaded.envelopes[i]);
 							auto event = markAmbiguousClaudePrompt(rawView.event, probe);
-							loaded.history[i] = Data(toJson(TaskEventEnvelope(tid, rawView.ts, event)).representation);
+							loaded.envelopes[i] = toJson(TaskEventEnvelope(tid, rawView.ts, event));
 							continue;
 						}
 					}
@@ -1481,7 +1471,7 @@ class HistoryEventPipeline
 				}
 				persistedBoundaries[i] = boundary;
 			}
-			return move(loaded);
+			return loaded;
 		};
 		JsonlTracker.ClaudePromptSeed seedClaudePromptVerdict;
 		if (resourceLoad is null && scratch is null && ta !is null)
@@ -1497,7 +1487,7 @@ class HistoryEventPipeline
 			auto loaded = replayContent(result.content, result.claudeVerdictContent);
 			foreach (ref marker; result.markers)
 				retainRewindMarker(tid, loaded, marker, persistedBoundaries);
-			return move(loaded);
+			return toLoadedHistory(loaded);
 		};
 		string historyLoadError;
 		auto result = completedRead;

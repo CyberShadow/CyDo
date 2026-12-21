@@ -91,14 +91,31 @@ LoadedHistory loadTaskHistory(int tid, string jsonlPath,
 	auto content = cast(string) read(jsonlPath, cast(size_t) maxBytes);
 	if (maxBytes != ulong.max)
 		content = completeJsonlPrefix(content);
-	return loadTaskHistoryContent(tid, content, translateLine, finishReplay);
+	return toLoadedHistory(loadTaskHistoryContent(tid, content, translateLine, finishReplay));
 }
 
-package(cydo) LoadedHistory loadTaskHistoryContent(int tid, string content,
+package(cydo) struct StagedHistory
+{
+	string[] envelopes;
+	string[] rawSource;
+	int[] sourceLine;
+}
+
+package(cydo) LoadedHistory toLoadedHistory(StagedHistory staged)
+{
+	LoadedHistory result;
+	foreach (envelope; staged.envelopes)
+		result.history ~= Data(envelope.representation);
+	result.rawSource = staged.rawSource;
+	result.sourceLine = staged.sourceLine;
+	return move(result);
+}
+
+package(cydo) StagedHistory loadTaskHistoryContent(int tid, string content,
 	TranslatedEvent[] delegate(string, int) translateLine,
 	TranslatedEvent[] delegate() finishReplay = null)
 {
-	LoadedHistory result;
+	StagedHistory result;
 	ContextOrder contextOrder;
 	int lineNum = 0;
 	void appendTranslated(TranslatedEvent[] translated, int sourceLine)
@@ -107,7 +124,7 @@ package(cydo) LoadedHistory loadTaskHistoryContent(int tid, string content,
 		{
 			auto injected = toJson(TaskEventEnvelope(tid, t.ts.stdTime,
 				JSONFragment(t.translated)));
-			result.history ~= Data(injected.representation);
+			result.envelopes ~= injected;
 			result.rawSource ~= t.raw;
 			result.sourceLine ~= t.raw is null
 				? noSourceLine
@@ -130,7 +147,7 @@ package(cydo) LoadedHistory loadTaskHistoryContent(int tid, string content,
 				"Deferred history events must carry their source line");
 		appendTranslated(flushed, noSourceLine);
 	}
-	return move(result);
+	return result;
 }
 
 @("Stored Claude capture context follows its owner and setup anchor")
@@ -154,9 +171,9 @@ unittest
 		auto driver = new ClaudeCodeAgent;
 		auto replay = driver.createHistoryReplay();
 		auto inactive = driver.inactiveHistoryLines(capture);
-		auto loaded = loadTaskHistoryContent(1, capture,
+		auto loaded = toLoadedHistory(loadTaskHistoryContent(1, capture,
 			(string row, int line) => line in inactive ? null : replay.translateHistoryLine(row, line),
-			replay.finishHistoryReplay);
+			replay.finishHistoryReplay));
 		bool[ContextTarget] established;
 		int records;
 		foreach (ref frame; loaded.history)
@@ -191,9 +208,9 @@ unittest
 	enum capture = import("pi/aborted-tool.jsonl");
 	auto inactive = inactiveLines(capture);
 	auto replay = createHistoryReplay();
-	auto loaded = loadTaskHistoryContent(1, capture,
+	auto loaded = toLoadedHistory(loadTaskHistoryContent(1, capture,
 		(string row, int line) => inactive.canFind(line) ? null : replay.translateHistoryLine(row, line),
-		replay.finishHistoryReplay);
+		replay.finishHistoryReplay));
 
 	assert(loaded.history.length > 0);
 	string[] lifecycle;

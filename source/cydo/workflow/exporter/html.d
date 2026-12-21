@@ -20,7 +20,7 @@ import cydo.protocol.references : ReferenceIndex;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.tasks.model : TaskData, TaskTable, parseRawTaskEnvelope, stdTimeToUnixMillis;
 import cydo.foundation.text.jsonl : readCompleteJsonl;
-import cydo.workflow.history.jsonl_store : loadTaskHistoryContent;
+import cydo.workflow.history.jsonl_store : loadTaskHistoryContent, toLoadedHistory;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, HistoryIndexTarget, ResolvedNativeHistoryContext, prepareHistoryIndexesNow, resolveNativeHistoryContext;
 import cydo.agent.contract : HistoryAccess;
 
@@ -211,12 +211,12 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 		auto inactiveLines = agent.inactiveHistoryLines(content, jsonlPath);
 
 		auto replay = agent.createHistoryReplay();
-		auto loaded = loadTaskHistoryContent(t.tid, content,
+		auto loaded = toLoadedHistory(loadTaskHistoryContent(t.tid, content,
 			delegate TranslatedEvent[](string line, int lineNum) {
 				if (lineNum in inactiveLines)
 					return [];
 				return replay.translateHistoryLine(line, lineNum);
-			}, replay.finishHistoryReplay);
+			}, replay.finishHistoryReplay));
 
 		string[] evList;
 		auto references = ReferenceIndex(to!string(agent.driver));
