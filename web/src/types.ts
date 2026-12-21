@@ -593,6 +593,8 @@ export interface TaskState {
 
 let nextTaskKey = 0;
 
+const noMcpRowWrites: TaskState["mcpRowWrites"] = new Map();
+
 export function makeTaskState(
   tid: number | null = null,
   alive: boolean = false,
@@ -639,7 +641,7 @@ export function makeTaskState(
     diskCleanup: null,
     diskUsage: null,
     mcpStatus: null,
-    mcpRowWrites: new Map(),
+    mcpRowWrites: noMcpRowWrites,
     agent_session_id: "",
     sessionStatus: null,
     statusFile: null,

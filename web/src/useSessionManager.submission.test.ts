@@ -23,6 +23,7 @@ import {
   sidebarRow,
 } from "./taskProjections";
 import { projectSidebarTasks } from "./sidebarLayout";
+import { TaskStore } from "./taskStore";
 import { TaskStoreContext, useTidProjection } from "./useTaskStore";
 
 import {
@@ -898,7 +899,7 @@ function historyError(socket: MockSocket, tid: number) {
 }
 
 describe("submission acknowledgement routing", () => {
-  beforeEach(() => {
+  function resetFixture() {
     sessionStorage.clear();
     testState.route.workspace = "source";
     testState.route.project = "project";
@@ -923,7 +924,9 @@ describe("submission acknowledgement routing", () => {
     draftImageUploads = createDraftImageUploads(
       vi.fn<DraftImageUploader>(() => new Promise(() => {})),
     );
-  });
+  }
+
+  beforeEach(resetFixture);
 
   afterEach(async () => {
     await act(() => {
@@ -932,6 +935,164 @@ describe("submission acknowledgement routing", () => {
     vi.useRealTimers();
     testState.hidden = true;
     testState.animationFrames.clear();
+  });
+
+  function catalogTask(tid: number) {
+    const current = manager!;
+    const task = current.getByTid(tid)!;
+    const model = current.readComposerForTest!(tid);
+    expect(model).toBeDefined();
+    return {
+      task: { ...task, uuid: "<task uuid>" },
+      model,
+      local: current.ordinaryDraftStore.read(task.uuid),
+    };
+  }
+
+  function forceOrdinaryCatalog(connection: MockSocket, tid: number) {
+    connection.onControlMessage?.({
+      type: "task_prompts",
+      tid,
+      first_message: { outcome: "none" },
+      system_prompt: { outcome: "none" },
+      first_message_template: "",
+      system_prompt_template: null,
+    });
+  }
+
+  async function compareCatalogPaths<T>(
+    receive: (forceOrdinary: boolean) => Promise<T>,
+  ) {
+    const normal = await receive(false);
+    await act(() => {
+      render(null, root);
+    });
+    // Give each run the same route, empty stores and generated ID sequence.
+    resetFixture();
+    const ordinary = await receive(true);
+    expect(normal).toStrictEqual(ordinary);
+    return normal;
+  }
+
+  it("initializes the same fresh catalog tasks and composers on both publication paths", async () => {
+    const queued = {
+      id: "queued",
+      state: "queued",
+      text: "Earlier prompt",
+      images: [],
+    } as const;
+    const row = {
+      ...activeSnapshot(42),
+      draft: "Saved draft",
+      draft_rev: 7,
+      draft_images: { seq: 3, images: [storedDraftImage] },
+      outbox: [{ ...queued, images: [] }],
+    };
+    const packets = [
+      tasksList([row], false),
+      tasksList([activeSnapshot(43)], true),
+    ];
+
+    async function receiveCatalog(ordinary: boolean) {
+      await bootstrapProject();
+      const current = manager!;
+      const connection = testState.connection!;
+      const insert = vi.spyOn(current.store as TaskStore, "insertCatalog");
+      await act(() => {
+        if (ordinary) forceOrdinaryCatalog(connection, row.tid);
+        for (const packet of packets) connection.onControlMessage?.(packet);
+      });
+      expect(insert).toHaveBeenCalledTimes(ordinary ? 0 : packets.length);
+      const tasks = [row.tid, 43].map(catalogTask);
+      await act(() => {
+        current.saveDraft(row.tid, "edit");
+      });
+      const writesBeforeEdit = connection.writeComposer.mock.calls.length;
+      await act(() => {
+        current.ordinaryDraftStore.edit(
+          current.getByTid(row.tid)!.uuid,
+          "Edited draft",
+        );
+        current.saveDraft(row.tid, "edit");
+      });
+      const writes = connection.writeComposer.mock.calls.map(
+        ([{ correlation_id: _correlation, ...write }]) => write,
+      );
+      return { tasks, writesBeforeEdit, writes };
+    }
+
+    const direct = await compareCatalogPaths(receiveCatalog);
+    expect(direct.tasks[0]).toMatchObject({
+      local: row.draft,
+      task: {
+        serverDraft: row.draft,
+        ordinaryDraftPresent: true,
+        serverDraftImages: row.draft_images,
+        outbox: [queued],
+        composerSendBlocked: false,
+      },
+    });
+    expect(direct.tasks[1]?.local).toBe("");
+    expect(direct.writesBeforeEdit).toBe(0);
+    expect(direct.writes).toMatchObject([
+      {
+        type: "set_draft",
+        tid: row.tid,
+        base_rev: row.draft_rev,
+        content: "Edited draft",
+      },
+    ]);
+  });
+
+  it("reconciles catalog rows while a browser write is pending", async () => {
+    await compareCatalogPaths(async (ordinary) => {
+      await bootstrapProject();
+      const current = manager!;
+      const connection = testState.connection!;
+      const row = { ...activeSnapshot(42), draft: "Saved draft", draft_rev: 4 };
+      await act(() => {
+        connection.onControlMessage?.(taskUpdateFixture(row));
+      });
+      const { uuid } = current.getByTid(row.tid)!;
+      await act(() => {
+        current.ordinaryDraftStore.edit(uuid, "In-flight draft");
+        current.saveDraft(row.tid, "edit");
+      });
+      expect(connection.writeComposer).toHaveBeenCalledOnce();
+      const insert = vi.spyOn(current.store as TaskStore, "insertCatalog");
+      await act(() => {
+        if (ordinary) forceOrdinaryCatalog(connection, 43);
+        connection.onControlMessage?.(tasksList([activeSnapshot(43)], false));
+        connection.onControlMessage?.(tasksList([row], true));
+      });
+      expect(insert).not.toHaveBeenCalled();
+      expect(current.getByTid(43)).toBeDefined();
+      expect(current.getByTid(row.tid)?.uuid).toBe(uuid);
+      expect(current.ordinaryDraftStore.read(uuid)).toBe("In-flight draft");
+
+      const tasks = [row.tid, 43].map(catalogTask);
+      const write = connection.writeComposer.mock.calls[0]![0];
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "draft_updated",
+          tid: row.tid,
+          rev: row.draft_rev + 1,
+          op: "set",
+          text: "In-flight draft",
+          correlation_id: write.correlation_id,
+        });
+        current.ordinaryDraftStore.edit(uuid, "Next edit");
+        current.saveDraft(row.tid, "edit");
+      });
+      expect(connection.writeComposer).toHaveBeenCalledTimes(2);
+      expect(connection.writeComposer).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          base_rev: row.draft_rev + 1,
+          content: "Next edit",
+        }),
+      );
+      return tasks;
+    });
   });
 
   async function bootstrapSettings() {
@@ -1592,7 +1753,13 @@ describe("submission acknowledgement routing", () => {
         await act(() => {
           connection.onStatusChange?.("connected");
           receive(serverStatus());
-          receive(tasksList([activeSnapshot(1), activeSnapshot(2)]));
+          receive(
+            tasksList([
+              activeSnapshot(1),
+              activeSnapshot(2),
+              activeSnapshot(3),
+            ]),
+          );
         });
         await flushAnimationFrames();
       }
@@ -1634,8 +1801,11 @@ describe("submission acknowledgement routing", () => {
         const { connection, receive, beforeUuid, checkpoint } =
           await seedAdoptedTask(2);
 
+        const insert = vi.spyOn(manager!.store as TaskStore, "insertCatalog");
         await closeAndReconnect(connection, receive);
 
+        expect(insert).not.toHaveBeenCalled();
+        expect(manager!.getByTid(3)).toBeDefined();
         expect(manager!.getByTid(2)?.uuid).toBe(beforeUuid);
         expect(manager!.getByTid(2)?.resume?.phase).toBe("awaiting");
         expect(connection.requestHistory.mock.calls).toEqual([
@@ -1818,6 +1988,45 @@ describe("submission acknowledgement routing", () => {
     await flushAnimationFrames();
     return { connection, receive, beforeUuid, checkpoint };
   }
+
+  it("reconciles a stashed task when its catalog row arrives", async () => {
+    await compareCatalogPaths(async (ordinary) => {
+      const tid = 2;
+      const { connection, receive, beforeUuid } =
+        await seedStashedReconnect(tid);
+      await act(() => {
+        if (ordinary) forceOrdinaryCatalog(connection, tid);
+        receive(
+          tasksList([{ ...activeSnapshot(tid), draft: "Reconnected draft" }]),
+        );
+      });
+      await flushAnimationFrames();
+
+      const restored = catalogTask(tid);
+      expect(manager!.getByTid(tid)?.uuid).toBe(beforeUuid);
+      const resume = restored.task.resume;
+      if (resume?.phase !== "awaiting")
+        throw new Error("Expected retained history");
+      expect(resume.candidate.carried.uuid).toBe(beforeUuid);
+      expect(restored.local).toBe("Reconnected draft\n\nSeed history");
+      return {
+        ...restored,
+        task: {
+          ...restored.task,
+          resume: {
+            ...resume,
+            candidate: {
+              ...resume.candidate,
+              carried: {
+                ...resume.candidate.carried,
+                uuid: restored.task.uuid,
+              },
+            },
+          },
+        },
+      };
+    });
+  });
 
   it("consumes a stashed task once when task_updated precedes its list row", async () => {
     const { connection, receive, beforeUuid } = await seedStashedReconnect(2);
@@ -8006,6 +8215,30 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
   });
 
+  it("reconciles a catalog row for a controlled task with a local edit", async () => {
+    await compareCatalogPaths(async (ordinary) => {
+      const tid = 71;
+      const view = await prepareEditableDraft();
+      const connection = testState.connection!;
+      const { draftRev } = manager!.getByTid(tid)!;
+      await act(() => {
+        view.onTextChange("Unsaved controlled edit");
+        if (ordinary) forceOrdinaryCatalog(connection, tid);
+        connection.onControlMessage?.(
+          tasksList([
+            { ...persistedSnapshot(tid, view.text), draft_rev: draftRev },
+          ]),
+        );
+      });
+
+      const controlled = catalogTask(tid);
+      expect(manager!.draftView?.text).toBe("Unsaved controlled edit");
+      expect(controlled.local).toBe("Unsaved controlled edit");
+      expect(controlled.task.ordinaryDraftPresent).toBeFalsy();
+      return controlled;
+    });
+  });
+
   it("preserves the shared composer when a snapshot keeps the same controlled task", async () => {
     const view = await prepareEditableDraft();
     const task = manager!.getByTid(71)!;
@@ -8705,7 +8938,7 @@ describe("submission acknowledgement routing", () => {
       catalogWithoutEntry,
       taskUpdateFixture(snapshot),
       projectTaskTypes("entry", "blank"),
-      tasksList([snapshot]),
+      tasksList([snapshot, activeSnapshot(96)]),
       catalogWithoutEntry,
     ] satisfies ControlMessage[];
     let submitReady = false;
@@ -8716,6 +8949,8 @@ describe("submission acknowledgement routing", () => {
         current.onTextChange(text);
         connection.onControlMessage?.(frame);
       });
+      if (frame.type === "tasks_list")
+        expect(manager!.getByTid(96)).toBeDefined();
       if (frame.type === "project_task_types_list")
         submitReady = frame.entry_points.some(({ name }) => name === "entry");
       const controlled = await renderManager();

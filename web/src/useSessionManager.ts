@@ -309,6 +309,7 @@ export interface TaskPanelSettings {
 
 export interface TaskManager {
   dispatchDraftIntentForTest?: (event: DraftEvent) => void;
+  readComposerForTest?: (tid: number) => ComposerModel | undefined;
   taskSettings: ReadonlyMap<number, TaskPanelSettings>;
   taskPrompts: Readonly<Record<number, TaskPromptsMessage>>;
   requestTaskSettings: (tid: number) => void;
@@ -472,6 +473,7 @@ function mintCompositionId(): CompositionId {
 
 type ComposerStoreEntry = { model: ComposerModel };
 
+const noDraftEffects: readonly DraftEffect[] = [];
 const noPendingSeals: readonly PendingSeal[] = [];
 function pendingSeals(model: ComposerModel, previous: readonly PendingSeal[]) {
   const item = pendingSeal(model);
@@ -805,16 +807,21 @@ function useTaskPublication() {
       store.publish([[uuid, publishState(next)]], publication);
     };
 
-    const commitTasks = (entries: Map<string, TaskState>) => {
+    const commitTasks = (
+      entries: Map<string, TaskState>,
+      firstInsert: boolean,
+    ) => {
       for (const [uuid, state] of entries) {
         assertHistorySync(state);
         liveStates.set(uuid, state);
         sealTask(uuid);
       }
-      store.publish(
-        Array.from(entries, ([uuid, state]) => [uuid, publishState(state)]),
-        "always",
+      const published = Array.from(
+        entries,
+        ([uuid, state]): [string, TaskState] => [uuid, publishState(state)],
       );
+      if (firstInsert) store.insertCatalog(published);
+      else store.publish(published, "always");
     };
 
     const publishDirtyTasks = (dirty: Set<string>) => {
@@ -2384,6 +2391,7 @@ export function useTaskManager(
     Record<number, TaskPromptsMessage>
   >({});
 
+  const receivedTaskPrompts = useRef(false);
   const invalidateTaskPrompts = useCallback(
     (matches: (tid: number) => boolean) => {
       setTaskPrompts((prompts) => {
@@ -2426,7 +2434,41 @@ export function useTaskManager(
       row: TaskCatalogRow | undefined,
       details: TaskDetails | undefined,
       draftImagesSeq: number,
+      initialCatalog = false,
     ) => {
+      if (
+        initialCatalog &&
+        row &&
+        !tidToUuid.has(tid) &&
+        !stashedHistoryRef.current.has(tid) &&
+        !tombstoneTidToEditorRef.current.has(tid) &&
+        !controlledOwnerByTidRef.current.has(tid) &&
+        !taskSettingsRef.current.has(tid) &&
+        !composers.current.has(tid) &&
+        !composerListeners.current.has(tid) &&
+        !writeOwnersRef.current.size &&
+        !receivedTaskPrompts.current
+      ) {
+        const updated = taskStateFromCatalogRow(
+          row,
+          undefined,
+          undefined,
+          draftImagesSeq,
+        );
+        bindTaskUuid(tid, updated.uuid);
+        const local = updated.serverDraft ?? "";
+        composers.current.set(tid, {
+          model: {
+            ...makeComposer(true, tid),
+            local,
+            base: serverComposer(updated),
+          },
+        });
+        updated.pendingSeals = noPendingSeals;
+        updated.composerSendBlocked = false;
+        updated.ordinaryDraftPresent = hasDraftText(local);
+        return { updated, effects: noDraftEffects, firstInsert: true };
+      }
       const existing = findByTid(tid);
       const observation = taskObservationFromEntry(
         tid,
@@ -2533,6 +2575,7 @@ export function useTaskManager(
       return {
         updated: stash ? (ensureHistory(seeded, "") ?? seeded) : seeded,
         effects,
+        firstInsert: false,
       };
     },
     [
@@ -2949,13 +2992,16 @@ export function useTaskManager(
 
           const updates = new Map<string, TaskState>();
           const effects: DraftEffect[] = [];
+          let firstInsert = true;
           for (const entry of msg.tasks) {
             const result = applyTaskSnapshotEntry(
               entry.tid,
               entry,
               undefined,
               msg.draft_images_seq,
+              true,
             );
+            firstInsert &&= result?.firstInsert === true;
             if (!result) continue;
             let updated = result.updated;
             if (entry.tid === msg.history_tid) {
@@ -2971,7 +3017,7 @@ export function useTaskManager(
             updates.set(updated.uuid, updated);
             effects.push(...result.effects);
           }
-          commitTasks(updates);
+          commitTasks(updates, firstInsert);
           executeDraftEffects(effects);
           if (msg.complete) {
             stashedHistoryRef.current.clear();
@@ -3126,6 +3172,7 @@ export function useTaskManager(
           break;
         }
         case "task_prompts":
+          receivedTaskPrompts.current = true;
           setTaskPrompts((previous) => ({ ...previous, [msg.tid]: msg }));
           break;
         case "title_update": {
@@ -3771,6 +3818,7 @@ export function useTaskManager(
         requestedProjectTypesRef.current.clear();
         workspacesRef.current = [];
         setWorkspaces([]);
+        receivedTaskPrompts.current = false;
         setTaskPrompts({});
         setProjectTypeInfo(new Map());
         setTasksListEpoch(null);
@@ -5273,6 +5321,10 @@ export function useTaskManager(
   return {
     dispatchDraftIntentForTest:
       import.meta.env.MODE === "test" ? dispatchDraftIntent : undefined,
+    readComposerForTest:
+      import.meta.env.MODE === "test"
+        ? (tid) => composers.current.get(tid)?.model
+        : undefined,
     store,
     ordinaryDraftStore,
     paneRetention,

@@ -82,10 +82,10 @@ class TaskIndex<Key> {
 
   constructor(private readonly key: (task: TaskState) => Key | undefined) {}
 
-  install(uuid: string, task: TaskState): boolean {
+  install(uuid: string, task: TaskState, firstInsert: boolean): boolean {
     const key = this.key(task);
-    if (key === undefined) return this.remove(uuid);
-    if (shallowEqual(this.keys.get(uuid), key)) return false;
+    if (key === undefined) return !firstInsert && this.remove(uuid);
+    if (!firstInsert && shallowEqual(this.keys.get(uuid), key)) return false;
     this.keys.set(uuid, key);
     return true;
   }
@@ -260,7 +260,20 @@ export class TaskStore implements TaskReader {
     }
 
     for (const uuid of updates.keys()) this.removeTid(uuid);
+    this.installRows(updates, false);
+  }
+
+  /** The caller supplies fresh UUIDs and unique, unbound tids. */
+  insertCatalog(updates: readonly [string, TaskState][]): void {
+    if (updates.length) this.installRows(updates, true);
+  }
+
+  private installRows(
+    updates: Iterable<[string, TaskState]>,
+    firstInsert: boolean,
+  ): void {
     const changedIndexes = new Set<TaskIndex<unknown>>();
+    const indexes = Object.values(this.indexes);
     for (const [uuid, task] of updates) {
       this.table.set(uuid, task);
       this.queue(this.taskChannels.get(uuid));
@@ -268,8 +281,8 @@ export class TaskStore implements TaskReader {
         this.byTid.set(task.tid, uuid);
         this.queue(this.tidChannels.get(task.tid));
       }
-      for (const index of Object.values(this.indexes)) {
-        if (index.install(uuid, task)) changedIndexes.add(index);
+      for (const index of indexes) {
+        if (index.install(uuid, task, firstInsert)) changedIndexes.add(index);
       }
     }
     for (const index of changedIndexes) {

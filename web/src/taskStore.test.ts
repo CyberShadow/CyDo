@@ -1,11 +1,69 @@
 import { expect, it, vi } from "vitest";
-import { composer } from "./taskProjections";
-import { TaskStore } from "./taskStore";
+import { composer, taskIndexKeys } from "./taskProjections";
+import { TaskStore, type TaskIndexName } from "./taskStore";
 import { makeTaskState, type TaskState } from "./types";
 
 function entry(task: TaskState): [string, TaskState] {
   return [task.uuid, task];
 }
+
+it("inserts new catalog rows with the same snapshots and notifications as publish", () => {
+  const existing = makeTaskState(1);
+  const rows = [
+    { ...makeTaskState(2, true), needsAttention: true },
+    { ...makeTaskState(3), parentTid: 2, archived: true },
+  ];
+  const entries = rows.map(entry);
+  const indexes = Object.keys(taskIndexKeys) as TaskIndexName[];
+
+  function observe(store: TaskStore) {
+    store.publish([entry(existing)], "always");
+    const before = indexes.map((name) => store.index(name));
+    const snapshot = () => {
+      const table: [string, TaskState][] = [];
+      store.forEachTask((task, uuid) => table.push([uuid, task]));
+      return {
+        table,
+        version: store.version,
+        byTid: rows.map((row) => store.getByTid(row.tid!)),
+        byUuid: rows.map((row) => store.getTask(row.uuid)),
+        indexes: indexes.map((name) => store.index(name)),
+      };
+    };
+    const byTid = vi.fn(snapshot);
+    const byUuid = vi.fn(snapshot);
+    store.subscribeTid(2)(byTid);
+    store.subscribeTask(rows[0]!.uuid)(byUuid);
+    const indexListeners = indexes.map((name) => {
+      const listener = vi.fn(snapshot);
+      store.subscribeIndex(name)(listener);
+      return listener;
+    });
+    return { before, snapshot, byTid, byUuid, indexListeners };
+  }
+
+  const published = new TaskStore();
+  const inserted = new TaskStore();
+  const expected = observe(published);
+  const actual = observe(inserted);
+  published.publish(entries, "always");
+  inserted.insertCatalog(entries);
+
+  const result = actual.snapshot();
+  expect(result).toEqual(expected.snapshot());
+  expect(result.table).toEqual([entry(existing), ...entries]);
+  for (const listener of [actual.byTid, actual.byUuid]) {
+    expect(listener).toHaveBeenCalledOnce();
+    expect(listener).toHaveReturnedWith(result);
+  }
+  for (const [i, index] of result.indexes.entries()) {
+    expect(actual.before[i]?.has(rows[0]!.uuid)).toBe(false);
+    expect(actual.snapshot().indexes[i]).toBe(index);
+    expect(actual.indexListeners[i]?.mock.results).toEqual(
+      expected.indexListeners[i]?.mock.results,
+    );
+  }
+});
 
 it("publishes all three snapshots before notifying each affected listener once", () => {
   const store = new TaskStore();
