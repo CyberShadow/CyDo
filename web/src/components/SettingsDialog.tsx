@@ -380,24 +380,18 @@ function SettingsContent({
           <p class="task-settings-note">
             Ask an agent to change CyDo’s configuration.
           </p>
-          <div class="task-panel-row task-settings-field">
-            <label class="task-settings-label" for="settings-agent">
-              Agent
-            </label>
-            <AgentPicker
-              id="settings-agent"
-              className="text-input"
-              agents={agents.filter(({ name }) =>
-                allowedAgents?.includes(name),
-              )}
-              selected={agent ?? ""}
-              onChange={(name) => {
-                retargetAttempt.current = null;
-                clearSettingsCreateError();
-                onAgentChoice(name);
-              }}
-            />
-          </div>
+          <AgentPicker
+            id="settings-agent"
+            ariaLabel="Agent"
+            className="text-input"
+            agents={agents.filter(({ name }) => allowedAgents?.includes(name))}
+            selected={agent ?? ""}
+            onChange={(name) => {
+              retargetAttempt.current = null;
+              clearSettingsCreateError();
+              onAgentChoice(name);
+            }}
+          />
           {target && (
             <TaskInputBox
               key={target.uuid}

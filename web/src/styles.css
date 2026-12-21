@@ -4354,11 +4354,6 @@ dialog.modal::backdrop {
   box-shadow: 0 6px 16px var(--overlay-dark);
 }
 
-:is(.task-panel, .settings-dialog) {
-  --task-panel-row-min-height: 36px;
-  --task-panel-field-gap: 12px;
-}
-
 /* Task-bar popovers sit above the transcript and its action menus. */
 .kill-menu,
 .task-panel {
@@ -4366,6 +4361,8 @@ dialog.modal::backdrop {
 }
 
 .task-panel {
+  --task-panel-row-min-height: 36px;
+  --task-panel-field-gap: 12px;
   --task-panel-section-inset: 12px;
   /* Fit Unsandboxed commands, Modified and reset on one line. */
   --task-panel-label-width: calc(22ch + 5rem);
@@ -6800,8 +6797,6 @@ a.task-link:hover,
 }
 
 .settings-dialog {
-  --task-panel-label-width: max-content;
-
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-auto-rows: max-content;
@@ -6816,14 +6811,30 @@ a.task-link:hover,
 }
 
 .settings-dialog .code-pre-wrap:has(> pre) > :is(.btn-copy, .edit-btn) {
-  margin-top: var(--copy-button-top);
-  margin-bottom: 0;
+  position: absolute;
+  top: var(--copy-button-top);
+  margin: 0;
+}
+
+/* Leave the vertical scrollbar clear of the overlay controls. */
+.settings-dialog .code-pre-wrap:has(> pre) > .btn-copy {
+  right: 12px;
+}
+
+.settings-dialog .code-pre-wrap:has(> pre) > .edit-btn {
+  right: 36px;
 }
 
 .settings-dialog pre {
   padding: 8px 12px;
+  min-height: calc(22px + 2 * var(--copy-button-top));
   max-height: 45vh;
   overflow: auto;
+  white-space: pre;
+}
+
+.settings-dialog pre::-webkit-scrollbar-corner {
+  background: var(--bg);
 }
 
 .settings-dialog > .input-box {

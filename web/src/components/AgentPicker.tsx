@@ -73,6 +73,7 @@ interface Props {
   disabled?: boolean;
   id?: string;
   className?: string;
+  ariaLabel?: string;
   describedBy?: string;
   showConfiguredName?: boolean;
   unlistedSelection?: string;
@@ -86,6 +87,7 @@ export function AgentPicker({
   disabled = false,
   id,
   className = "agent-picker",
+  ariaLabel,
   describedBy,
   showConfiguredName = false,
   unlistedSelection,
@@ -125,6 +127,7 @@ export function AgentPicker({
       <select
         class={className}
         id={id}
+        aria-label={ariaLabel}
         aria-describedby={describedBy}
         title={
           selectedPool && agentOptionLabel(selectedPool, showConfiguredName)
