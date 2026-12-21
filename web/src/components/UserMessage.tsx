@@ -24,7 +24,6 @@ import { Markdown } from "./Markdown";
 interface Props {
   message: DisplayMessage;
   tid?: number;
-  onRecall?: (tid: number, id: string) => void;
 }
 
 export function UserImage({
@@ -45,7 +44,7 @@ export function UserImage({
   );
 }
 
-export function UserMessage({ message, tid, onRecall }: Props) {
+export function UserMessage({ message, tid }: Props) {
   const devMode = useDevMode();
   const { textParts, imageBlocks, isMultipart, usesMarkdown, height } =
     useMemo(() => {
@@ -126,17 +125,6 @@ export function UserMessage({ message, tid, onRecall }: Props) {
         <>
           <div class="message-badges">
             <span>{message.outboxRow.label}</span>
-            {onRecall && message.outboxRow.recallable && (
-              <button
-                type="button"
-                class="btn"
-                onClick={() => {
-                  onRecall(tid!, message.nonce!);
-                }}
-              >
-                Return to composer
-              </button>
-            )}
           </div>
           {tid !== undefined && message.outboxRow.images.length > 0 && (
             <div class="user-images">

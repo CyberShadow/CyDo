@@ -62,6 +62,10 @@ function startingRow(page: Page, text: string) {
   return userRow(page, text).filter({ hasText: "Starting…" });
 }
 
+function recallButton(row: ReturnType<typeof userRow>) {
+  return row.locator("..").getByRole("button", { name: "Return to composer" });
+}
+
 function observeSends(page: Page) {
   const sends: string[] = [];
   page.on("websocket", (socket) => {
@@ -179,12 +183,21 @@ startingTest(
     const prompt = 'Please reply with "recalled-outbox-prompt"';
     await enterSession(page);
     await sendMessage(page, prompt);
-    await expect(startingRow(page, prompt)).toBeVisible();
+    await page.mouse.move(0, 0);
+    const senderRow = startingRow(page, prompt);
+    await expect(senderRow).toBeVisible();
+    const toolbar = senderRow.locator("..").locator(".message-actions");
+    await expect(
+      toolbar.getByRole("button", { name: "Return to composer" }),
+    ).toHaveCount(1);
+    await expect(toolbar).toHaveCSS("opacity", "0");
+    await senderRow.hover();
+    await expect(toolbar).toHaveCSS("opacity", "1");
 
     const peer = await openPendingInPeer(page, prompt);
     const pending = startingRow(peer, prompt);
     await pending.hover();
-    await pending.getByRole("button", { name: "Return to composer" }).click();
+    await recallButton(pending).click();
 
     for (const tab of [page, peer]) {
       await expect(composer(tab)).toHaveValue(prompt);
@@ -618,7 +631,7 @@ startingTest(
     await expect.poll(() => savedEcho).toBe(true);
     cutRecall = true;
     await row.hover();
-    await row.getByRole("button", { name: "Return to composer" }).click();
+    await recallButton(row).click();
     await expect.poll(() => recall).toBe(item + "\n\nold composer");
     releaseAgent();
     await composer(page).fill(newer);
@@ -765,7 +778,7 @@ startingTest(
       await expect.poll(() => setCommitted).toBe(true);
       await expect(send).toBeEnabled();
       await pending.hover();
-      await pending.getByRole("button", { name: "Return to composer" }).click();
+      await recallButton(pending).click();
       await expect.poll(() => returnCommitted).toBe(item + "\n\n" + inFlight);
       releaseAgent();
       await composer(page).fill(newest);
@@ -838,7 +851,7 @@ startingTest(
       await expect.poll(() => saved, { timeout: 5000 }).toBe(true);
       await expect(send).toBeEnabled({ timeout: 5000 });
       await pending.hover();
-      await pending.getByRole("button", { name: "Return to composer" }).click();
+      await recallButton(pending).click();
       await expect.poll(() => recallEcho, { timeout: 5000 }).toBe(true);
       await flushRendering(page);
       expect(await send.isDisabled()).toBe(true);
@@ -944,7 +957,7 @@ startingTest(
       await expect.poll(() => committed.at(-1)?.text).toBe(interrupted);
       await expect(send).toBeEnabled();
       await pending.hover();
-      await pending.getByRole("button", { name: "Return to composer" }).click();
+      await recallButton(pending).click();
       await expect
         .poll(() => committed.at(-1)?.text)
         .toBe(item + "\n\n" + interrupted);

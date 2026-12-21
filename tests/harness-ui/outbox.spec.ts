@@ -213,7 +213,9 @@ test(
       const olderRow = page.locator(".user-message:visible", { hasText: older });
       await olderRow.hover();
       await expect(
-        olderRow.getByRole("button", { name: "Return to composer" }),
+        olderRow
+          .locator("..")
+          .getByRole("button", { name: "Return to composer" }),
       ).toBeVisible();
 
       const input = page.locator(".input-textarea:visible");

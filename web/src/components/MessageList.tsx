@@ -1043,7 +1043,7 @@ const MessageView = memo(
         inner = msg.cydoMetas ? (
           <SystemUserMessage message={msg} />
         ) : (
-          <UserMessage message={msg} tid={tid} onRecall={onRecall} />
+          <UserMessage message={msg} tid={tid} />
         );
         const badges = messageBadges(msg);
         badgeRow = (
@@ -1166,6 +1166,22 @@ const MessageView = memo(
               <span
                 class="action-icon"
                 dangerouslySetInnerHTML={{ __html: viewSourceIcon }}
+              />
+            </button>
+          )}
+          {onRecall && msg.outboxRow?.recallable && (
+            <button
+              type="button"
+              class="msg-action-btn"
+              aria-label="Return to composer"
+              title="Return to composer"
+              onClick={() => {
+                onRecall(tid, msg.nonce!);
+              }}
+            >
+              <span
+                class="action-icon"
+                dangerouslySetInnerHTML={{ __html: undoIcon }}
               />
             </button>
           )}

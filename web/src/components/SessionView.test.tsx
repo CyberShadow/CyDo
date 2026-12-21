@@ -1568,12 +1568,12 @@ it("recalls a queued outbox item by task and item ID", async () => {
     );
   });
 
-  const recall = Array.from(
-    root.querySelectorAll(".user-message button"),
-  ).filter((button) => button.textContent.trim() === "Return to composer");
+  const recall = root.querySelectorAll<HTMLButtonElement>(
+    '.message-actions button[aria-label="Return to composer"]',
+  );
   expect(recall).toHaveLength(1);
   await act(() => {
-    (recall[0] as HTMLButtonElement).click();
+    recall[0]!.click();
   });
   expect(onRecall).toHaveBeenCalledExactlyOnceWith(7, "queued-item");
 });
