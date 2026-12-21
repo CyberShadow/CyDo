@@ -1,4 +1,4 @@
-import { hasDraftText, trimD, trimEndD } from "../composerModel";
+import { hasNonblankText, trimD, trimEndD } from "../composerModel";
 import { SuggestionChipContext } from "./SuggestionChip";
 import closeIcon from "../icons/close-14.svg?raw";
 import { debounce } from "../debounce";
@@ -730,7 +730,9 @@ function OrdinaryInputBox({
     insertTextRef.current = (quoted: string) => {
       const previous = textRef.current;
       changeDraft.current(
-        hasDraftText(previous) ? `${trimEndD(previous)}\n\n${quoted}` : quoted,
+        hasNonblankText(previous)
+          ? `${trimEndD(previous)}\n\n${quoted}`
+          : quoted,
       );
       textareaRef.current?.focus();
       requestAnimationFrame(() => {
@@ -809,7 +811,7 @@ function OrdinaryInputBox({
   const emptyAvailableDraft = (
     draft: string,
     pending: readonly PendingImage[],
-  ) => !hasDraftText(draft) && !attachmentsBusy(pending);
+  ) => draft === "" && !attachmentsBusy(pending);
   const inlineEnabled =
     suggestionSendAllowed &&
     !disabled &&
@@ -938,7 +940,7 @@ function OrdinaryInputBox({
         onClick={send}
         disabled={
           composerBlocked(pending) ||
-          (!hasDraftText(text) && images.length === 0)
+          (!hasNonblankText(text) && images.length === 0)
         }
       >
         Send
@@ -1036,7 +1038,9 @@ function ControlledInputBox({
     insertTextRef.current = (quoted: string) => {
       const previous = valueRef.current;
       change(
-        hasDraftText(previous) ? `${trimEndD(previous)}\n\n${quoted}` : quoted,
+        hasNonblankText(previous)
+          ? `${trimEndD(previous)}\n\n${quoted}`
+          : quoted,
       );
       textareaRef.current?.focus();
       requestAnimationFrame(() => {
@@ -1088,7 +1092,9 @@ function ControlledInputBox({
     const { persisted, pending } = imageView();
     if (
       sendBlocked(pending) ||
-      (!hasDraftText(valueRef.current) && !persisted.length && !staged.length)
+      (!hasNonblankText(valueRef.current) &&
+        !persisted.length &&
+        !staged.length)
     )
       return;
     onSubmit(persisted);
@@ -1183,7 +1189,9 @@ function ControlledInputBox({
         onClick={submit}
         disabled={
           sendBlocked(pending) ||
-          (!hasDraftText(value) && images.length === 0 && staged.length === 0)
+          (!hasNonblankText(value) &&
+            images.length === 0 &&
+            staged.length === 0)
         }
       >
         Send

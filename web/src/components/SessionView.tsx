@@ -1,4 +1,3 @@
-import { hasDraftText } from "../composerModel";
 import type {
   KillScope,
   QuestionEventLocationMessage,
@@ -2128,7 +2127,7 @@ export function DraftSessionView({
 
   useLayoutEffect(() => {
     const target =
-      hasDraftText(draftView.text) || configurationDisabled
+      draftView.text !== "" || configurationDisabled
         ? inputRef.current
         : entryPointPickerRef.current;
     focus(target, !disabled);

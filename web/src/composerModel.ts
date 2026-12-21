@@ -84,7 +84,7 @@ function skipLeadingWhitespace(text: string) {
   return index;
 }
 
-export const hasDraftText = (text: string) =>
+export const hasNonblankText = (text: string) =>
   skipLeadingWhitespace(text) < text.length;
 
 export const trimStartD = (text: string) =>
@@ -130,7 +130,7 @@ export function pendingSeal(
 // `from` to produce `to`, or undefined if they cannot have produced it.
 function prependedTo(from: string, to: string) {
   if (to === from) return "";
-  if (!hasDraftText(from)) return to;
+  if (!hasNonblankText(from)) return to;
   const suffix = "\n\n" + trimStartD(from);
   if (!to.endsWith(suffix)) return undefined;
   const prefix = to.slice(0, -suffix.length);

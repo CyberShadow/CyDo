@@ -1279,20 +1279,67 @@ describe("submission acknowledgement routing", () => {
     }
   });
 
-  it("retires a composition cleared before its creation timer", async () => {
+  it("creates and saves a whitespace-only New Task draft verbatim", async () => {
     await bootstrapProject();
     const initial = (await renderManager()).draftView;
     if (initial?.kind !== "resolved") throw new Error("Missing editor");
+    const connection = testState.connection!;
+    const text = "  \n ";
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 
     await act(() => {
-      initial.onTextChange("discard before the create timer");
-      initial.onTextChange("");
+      initial.onTextChange(text);
+      vi.advanceTimersByTime(CREATE_DELAY_MS);
     });
-    const successor = (await renderManager()).draftView;
-    expect(successor).toMatchObject({ text: "", remoteTid: null });
-    expect(successor?.viewKey).not.toBe(initial.viewKey);
-    expect(testState.connection!.createTask).not.toHaveBeenCalled();
-    expect(testState.connection!.writeComposer).not.toHaveBeenCalled();
+    expect(connection.createTask).toHaveBeenCalledOnce();
+
+    await act(() => {
+      acknowledgeSubmission(71);
+    });
+    testState.route.tid = "71";
+    expect((await renderManager()).draftView).toMatchObject({
+      remoteTid: 71,
+      text,
+    });
+    expect(connection.writeComposer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: "set_draft", tid: 71, content: text }),
+    );
+  });
+
+  it.each(["discard before the create timer", "  \n "])(
+    "retires a composition cleared before its creation timer (draft=%j)",
+    async (text) => {
+      await bootstrapProject();
+      const initial = (await renderManager()).draftView;
+      if (initial?.kind !== "resolved") throw new Error("Missing editor");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+      await act(() => {
+        initial.onTextChange(text);
+        initial.onTextChange("");
+        vi.advanceTimersByTime(CREATE_DELAY_MS);
+      });
+      const successor = (await renderManager()).draftView;
+      expect(successor).toMatchObject({ text: "", remoteTid: null });
+      expect(successor?.viewKey).not.toBe(initial.viewKey);
+      expect(testState.connection!.createTask).not.toHaveBeenCalled();
+      expect(testState.connection!.writeComposer).not.toHaveBeenCalled();
+    },
+  );
+
+  it("deletes a persisted whitespace-only pending draft when cleared", async () => {
+    const draft = await seedPreCatalogPersistedDraft(
+      persistedSnapshot(71, "  "),
+    );
+    expect(draft.text).toBe("  ");
+
+    await act(() => {
+      draft.onTextChange("");
+    });
+
+    expect(testState.connection!.deleteTask).toHaveBeenCalledExactlyOnceWith(
+      71,
+    );
   });
 
   it("keeps project catalog lookups bounded while typing a new-task draft", async () => {
@@ -2997,6 +3044,14 @@ describe("submission acknowledgement routing", () => {
     expect(manager).toBe(afterFirstWrite);
     expect(manager!.store.projectTid(42, sidebarRow)).toBe(inputDraftRow);
     expect(readInputDraft(42)).toBe("ab");
+
+    await act(() => {
+      ordinaryDraftStore.edit(task.uuid, "  ");
+    });
+    expect(manager!.store.projectTid(42, sidebarRow)?.hasOrdinaryDraft).toBe(
+      true,
+    );
+    expect(manager!.store.getByTid(42)?.ordinaryDraftPresent).toBe(true);
 
     await act(() => {
       ordinaryDraftStore.edit(task.uuid, "");
@@ -4786,6 +4841,33 @@ describe("submission acknowledgement routing", () => {
       expect(testState.connection!.createTask).not.toHaveBeenCalled();
     },
   );
+
+  it("restores a whitespace-only pending draft with its sidebar status and composer focus", async () => {
+    await bootstrapProject();
+    const text = "  \n ";
+    testState.route.tid = "95";
+    showDraftComposer = true;
+    document.body.append(root);
+    try {
+      await renderManager();
+      await act(() => {
+        deliverTaskList(testState.connection!.onControlMessage, [
+          persistedSnapshot(95, text),
+        ]);
+      });
+
+      const restored = await renderManager();
+      expect(restored.draftView).toMatchObject({ remoteTid: 95, text });
+      expect(restored.store.projectTid(95, sidebarRow)?.statusClass).toBe(
+        "draft",
+      );
+      const textarea = root.querySelector("textarea");
+      expect(textarea?.value).toBe(text);
+      expect(document.activeElement).toBe(textarea);
+    } finally {
+      root.remove();
+    }
+  });
 
   it("keeps a pending task with messages on the ordinary path", async () => {
     await bootstrapProject();
@@ -9476,7 +9558,7 @@ describe("submission acknowledgement routing", () => {
     const a = manager!.draftView;
     if (a?.kind !== "resolved") throw new Error("A did not open");
     await act(() => {
-      a.onTextChange(" \t");
+      a.onTextChange("");
       connection.onControlMessage?.({
         type: "task_deleted",
         catalog_rev: 1,

@@ -443,6 +443,7 @@ export function WelcomePage({
 
   function handleFilterKeyDown(e: KeyboardEvent) {
     if (e.key === "Enter") {
+      e.preventDefault();
       const firstWorkspace = filteredWorkspaces.find(
         ({ projects }) => projects.length > 0,
       );

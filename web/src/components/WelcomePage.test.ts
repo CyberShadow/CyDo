@@ -260,10 +260,16 @@ describe("WelcomePage", () => {
       const input = container.querySelector<HTMLInputElement>(
         ".welcome-filter-input",
       )!;
-      const pressEnter = () => {
-        input.dispatchEvent(
-          new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
-        );
+      const pressEnter = async () => {
+        const event = new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+        });
+        await act(() => {
+          input.dispatchEvent(event);
+        });
+        return event;
       };
       const groupTitles = () =>
         Array.from(
@@ -277,7 +283,7 @@ describe("WelcomePage", () => {
         "Empty",
         "Workspace",
       ]);
-      await act(pressEnter);
+      await pressEnter();
       expect(navigateToProject).toHaveBeenCalledExactlyOnceWith(
         "Workspace",
         "Project",
@@ -290,11 +296,12 @@ describe("WelcomePage", () => {
       });
 
       expect(groupTitles()).toEqual(["Workspace"]);
-      await act(pressEnter);
+      const event = await pressEnter();
       expect(navigateToProject).toHaveBeenCalledExactlyOnceWith(
         "Workspace",
         "Project",
       );
+      expect(event.defaultPrevented).toBe(true);
     } finally {
       window.history.replaceState(previousState, "");
     }

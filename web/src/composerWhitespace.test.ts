@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { hasDraftText, prepend, trimD } from "./composerModel";
+import { hasNonblankText, prepend, trimD } from "./composerModel";
 import table from "./testing/composer-whitespace.json";
 
 it("matches the D server whitespace table for prepends and returned items", () => {
@@ -24,7 +24,7 @@ it("scans long whitespace runs without backtracking", () => {
 
   expect(trimD(whitespace + "x")).toBe("x");
   expect(trimD(text)).toBe(text);
-  expect(hasDraftText(whitespace + "x")).toBe(true);
-  expect(hasDraftText(whitespace)).toBe(false);
+  expect(hasNonblankText(whitespace + "x")).toBe(true);
+  expect(hasNonblankText(whitespace)).toBe(false);
   expect(performance.now() - start).toBeLessThan(1_000);
 });

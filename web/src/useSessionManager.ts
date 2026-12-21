@@ -2,7 +2,7 @@ import { configureEntryPoint } from "./settingsTarget";
 import {
   composerAcceptsPress,
   pendingSeal,
-  hasDraftText,
+  hasNonblankText,
   trimD,
   makeComposer,
   normalizeTextareaValue,
@@ -1883,7 +1883,7 @@ export function useTaskManager(
               ? editor.desired.title
               : projectedTitle(model.local)
             : task.title;
-          const ordinaryDraftPresent = !controlled && hasDraftText(model.local);
+          const ordinaryDraftPresent = !controlled && model.local !== "";
           if (
             task.pendingSeals !== pending ||
             task.composerSendBlocked !== blocked ||
@@ -1997,7 +1997,7 @@ export function useTaskManager(
       const attachments = taskAttachmentView(task.tid);
       if (attachments.pending.length) return false;
       const settled = images ?? [];
-      if (!hasDraftText(text) && !settled.length) return false;
+      if (!hasNonblankText(text) && !settled.length) return false;
       dispatchComposer(task.tid, {
         type: "press",
         item: { id: crypto.randomUUID(), text: trimD(text), images: settled },
@@ -2388,7 +2388,7 @@ export function useTaskManager(
         title,
         pendingSeals: pendingSeals(model, task.pendingSeals),
         composerSendBlocked: composerSendBlocked(msg.tid, model),
-        ordinaryDraftPresent: !controlled && hasDraftText(model.local),
+        ordinaryDraftPresent: !controlled && model.local !== "",
       });
       if (model.local !== previous?.local)
         ordinaryDraftStore.publish(
@@ -2490,7 +2490,7 @@ export function useTaskManager(
         });
         updated.pendingSeals = noPendingSeals;
         updated.composerSendBlocked = false;
-        updated.ordinaryDraftPresent = hasDraftText(local);
+        updated.ordinaryDraftPresent = local !== "";
         return { updated, effects: noDraftEffects, firstInsert: true };
       }
       const existing = findByTid(tid);
@@ -2593,8 +2593,7 @@ export function useTaskManager(
         pendingSeals: pendingSeals(model, updated.pendingSeals),
         composerSendBlocked: composerSendBlocked(tid, model),
         ordinaryDraftPresent:
-          !controlledOwnerByTidRef.current.has(tid) &&
-          hasDraftText(model.local),
+          !controlledOwnerByTidRef.current.has(tid) && model.local !== "",
       };
       return {
         updated: stash ? (ensureHistory(seeded, "") ?? seeded) : seeded,
@@ -2679,7 +2678,7 @@ export function useTaskManager(
                   editorId,
                   reason: msg.error,
                   errorField: msg.error_field,
-                  hasText: model && hasDraftText(model.local),
+                  hasText: model && model.local !== "",
                 }).effects,
               );
             }
@@ -4291,9 +4290,7 @@ export function useTaskManager(
         ...snapshot,
         attachmentCount: persisted.length + pending.length,
       },
-      hasText: hasDraftText(
-        composers.current.get(snapshot.tid)?.model.local ?? "",
-      ),
+      hasText: (composers.current.get(snapshot.tid)?.model.local ?? "") !== "",
     };
   }, [selectedDraft, taskAttachmentView]);
 
@@ -4332,7 +4329,7 @@ export function useTaskManager(
           type: "attach-new-task",
           project: { workspace, projectPath },
           editorId,
-          hasText: hasDraftText(model.local),
+          hasText: model.local !== "",
         });
       }
     } else if (openPersistedEvent) {
@@ -4359,7 +4356,7 @@ export function useTaskManager(
       dispatchDraftIntent({ type: "set-attachment-count", editorId, count });
       ensureComposer(key);
       const model = dispatchComposer(key, { type: "edit", text });
-      const hasText = hasDraftText(model.local);
+      const hasText = model.local !== "";
       const hasPending = Boolean(
         pendingSeal(model) || model.base?.outboxIds.length,
       );
@@ -4426,7 +4423,7 @@ export function useTaskManager(
       if (desired.kind !== "editing")
         throw new Error("Only an editing draft can remove attachments");
       const model = composers.current.get(editorKey(editorId))?.model;
-      const hasText = hasDraftText(model?.local ?? "");
+      const hasText = (model?.local ?? "") !== "";
       const hasPending = Boolean(
         pendingSeal(model) || model?.base?.outboxIds.length,
       );

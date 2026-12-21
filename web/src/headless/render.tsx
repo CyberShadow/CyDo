@@ -1,7 +1,6 @@
 import { ConversationOutline } from "../components/ConversationOutline";
 import { conversationOutline, wholeTaskOutline } from "../conversationOutline";
 import type { TaskState } from "../types";
-import { hasDraftText } from "../composerModel";
 import { createDraftImageUploads } from "../draftImageUploads";
 import { TaskStore } from "../taskStore";
 import { taskUuid } from "../taskProjections";
@@ -172,8 +171,7 @@ function taskMarkup(
         uuid,
         {
           ...task,
-          ordinaryDraftPresent:
-            draft === undefined ? undefined : hasDraftText(draft),
+          ordinaryDraftPresent: draft === undefined ? undefined : draft !== "",
         },
       ];
     }),
@@ -380,8 +378,7 @@ function welcomeMarkup(
         uuid,
         {
           ...task,
-          ordinaryDraftPresent:
-            draft === undefined ? undefined : hasDraftText(draft),
+          ordinaryDraftPresent: draft === undefined ? undefined : draft !== "",
         },
       ];
     }),

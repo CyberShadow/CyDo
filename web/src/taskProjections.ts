@@ -1,5 +1,4 @@
 import { settingsTask } from "./settingsTarget";
-import { hasDraftText } from "./composerModel";
 import { historyBusy, stagesHistoryReplay } from "./taskFrames";
 import { historyRefreshing } from "./historyReplayReset";
 import { computeStatusClass } from "./taskStatus";
@@ -85,7 +84,7 @@ export function ordinaryDraftIndicatorPresent(task: TaskState) {
   return (
     task.tid !== null &&
     taskStatusClass(task, startingDraft(task)) !== "draft" &&
-    (task.ordinaryDraftPresent ?? hasDraftText(task.serverDraft ?? ""))
+    (task.ordinaryDraftPresent ?? (task.serverDraft ?? "") !== "")
   );
 }
 
