@@ -1,3 +1,4 @@
+import { DisclosureIcon } from "./DisclosureIcon";
 import { CydoLogo } from "./CydoLogo";
 import { diffLines } from "diff";
 import { splitChangeLines } from "./diff/DiffView";
@@ -5398,7 +5399,8 @@ export const ToolCall = memo(
                 setResultOpenOverride(!resultOpen);
               }}
             >
-              {resultOpen ? "\u25BC" : "\u25B6"} Result
+              <DisclosureIcon open={resultOpen} />
+              Result
             </div>
             {resultOpen && resultView.body}
           </div>

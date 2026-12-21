@@ -89,9 +89,10 @@ describe("ContextDisclosure", () => {
       /^\s*max-height:\s*min\(45dvh, 360px\);/m,
     );
     expect(declarations(body)).toMatch(/^\s*overflow:\s*auto;/m);
-    expect(declarations(summary.firstElementChild!)).toMatch(
-      /^\s*text-overflow:\s*ellipsis;/m,
-    );
+    expect(summary.querySelector(".disclosure-icon > svg")).not.toBeNull();
+    expect(
+      declarations(summary.querySelector(".context-disclosure-names")!),
+    ).toMatch(/^\s*text-overflow:\s*ellipsis;/m);
   });
 
   it("mounts ordered sections with literal model text only while open", async () => {

@@ -42,6 +42,8 @@ import {
 import * as shellParser from "../lib/shellParser";
 import type { ParseResult } from "../lib/shellParser";
 import styles from "../styles.css?raw";
+import disclosureClosed from "../icons/disclosure-closed.svg?raw";
+import disclosureOpen from "../icons/disclosure-open.svg?raw";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { warmHighlighting } from "../test-support/highlightWarmup";
@@ -844,6 +846,10 @@ describe("default visibility", () => {
     await act(() => {
       result.click();
     });
+    expect(result.textContent).toBe("Result");
+    expect(result.querySelector(".disclosure-icon")?.innerHTML).toBe(
+      disclosureOpen.trim(),
+    );
     expect(root.querySelector(".tool-result-container")).not.toBeNull();
     expect(input.getAttribute("aria-expanded")).toBe("true");
     await act(() => {
@@ -7267,9 +7273,11 @@ describe("Antigravity native tool views", () => {
       if (expandedResultTools.has(name)) {
         expect(container?.textContent).toContain("ok");
       } else {
-        expect(
-          resultSection?.querySelector(".tool-result-header")?.textContent,
-        ).toContain("▶ Result");
+        const header = resultSection?.querySelector(".tool-result-header");
+        expect(header?.textContent).toBe("Result");
+        expect(header?.querySelector(".disclosure-icon")?.innerHTML).toBe(
+          disclosureClosed.trim(),
+        );
         expect(container).toBeNull();
       }
     });

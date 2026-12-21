@@ -17,6 +17,7 @@ import {
   TaskAttentionIcon,
 } from "../taskAttention";
 import { isInteractiveTarget, relativeTime } from "../utils";
+import { DisclosureIcon } from "./DisclosureIcon";
 import { NoticeBar } from "./NoticeBar";
 import { LogoBanner } from "./LogoBanner";
 import { RefreshWorkspacesButton } from "./RefreshWorkspacesButton";
@@ -82,23 +83,6 @@ export function sortFilteredWorkspaceGroups(
   });
 }
 
-function Chevron({ open }: { open: boolean }) {
-  return (
-    <svg
-      class="workspace-group-chevron"
-      width="12"
-      height="12"
-      viewBox="0 0 12 12"
-    >
-      {open ? (
-        <path d="M2 4L6 9L10 4" fill="currentColor" />
-      ) : (
-        <path d="M4 2L9 6L4 10" fill="currentColor" />
-      )}
-    </svg>
-  );
-}
-
 type WelcomeFilterHistoryState = {
   cydoWelcomeFilter?: unknown;
 } & Record<string, unknown>;
@@ -150,7 +134,7 @@ function ActiveSessionsSection({
   return (
     <section class="workspace-group">
       <h2 class="workspace-group-title" onClick={onToggleCollapsed}>
-        <Chevron open={!collapsed} />
+        <DisclosureIcon class="workspace-group-chevron" open={!collapsed} />
         {title} ({activeTasks.length})
       </h2>
       {!collapsed && (
@@ -562,7 +546,10 @@ export function WelcomePage({
                 toggleCollapsed(ws.name);
               }}
             >
-              <Chevron open={!isCollapsed} />
+              <DisclosureIcon
+                class="workspace-group-chevron"
+                open={!isCollapsed}
+              />
               {ws.name || "Other locations"}
             </h2>
             {!isCollapsed && (
@@ -685,7 +672,10 @@ export function WelcomePage({
               toggleCollapsed(ungroupedKey);
             }}
           >
-            <Chevron open={!collapsed.has(ungroupedKey)} />
+            <DisclosureIcon
+              class="workspace-group-chevron"
+              open={!collapsed.has(ungroupedKey)}
+            />
             Ungrouped
           </h2>
           {!collapsed.has(ungroupedKey) && (

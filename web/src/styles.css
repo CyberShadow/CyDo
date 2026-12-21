@@ -1749,12 +1749,9 @@ button.task-bar-title {
   gap: 4px;
 }
 
-.context-disclosure-setup > summary::before {
-  content: "▸";
-}
-
-.context-disclosure-setup[open] > summary::before {
-  content: "▾";
+.context-disclosure-setup > summary > .disclosure-icon {
+  align-self: center;
+  flex: none;
 }
 
 .context-disclosure-names {
@@ -3335,7 +3332,8 @@ dialog.modal::backdrop {
 }
 
 .source-event-chevron {
-  width: 10px;
+  width: 12px;
+  align-self: center;
   flex-shrink: 0;
   color: var(--text-dim);
 }
@@ -4690,10 +4688,23 @@ div.task-panel-title .task-panel-title-control {
   user-select: none;
 }
 
+.disclosure-icon {
+  display: inline-block;
+  vertical-align: -1px;
+}
+
+.disclosure-icon > svg {
+  display: block;
+}
+
+.file-tree-item.directory > .disclosure-icon,
+.tool-result-header > .disclosure-icon {
+  margin-right: 2px;
+}
+
 .workspace-group-chevron {
   margin-right: 6px;
   flex-shrink: 0;
-  vertical-align: -1px;
 }
 
 .refresh-workspaces-btn {

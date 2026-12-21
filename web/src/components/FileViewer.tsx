@@ -1,3 +1,4 @@
+import { DisclosureIcon } from "./DisclosureIcon";
 import { applyClaudeEdit } from "../lib/claudeEdit";
 import * as preact from "preact";
 import { Fragment } from "preact";
@@ -549,7 +550,8 @@ function FileTreeNode({
           setExpanded(!expanded);
         }}
       >
-        {expanded ? "\u25BE" : "\u25B8"} {node.label}
+        <DisclosureIcon open={expanded} />
+        {node.label}
       </div>
       {expanded &&
         node.children.map((child, i) => (

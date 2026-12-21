@@ -1,3 +1,4 @@
+import { DisclosureIcon } from "./DisclosureIcon";
 import { useState } from "preact/hooks";
 import type { AgentContextEvent } from "../protocol";
 
@@ -35,6 +36,7 @@ export function ContextDisclosure({
       <summary title={names}>
         {variant === "setup" ? (
           <>
+            <DisclosureIcon open={open} />
             <span class="context-disclosure-names">
               Session context: {names}
             </span>

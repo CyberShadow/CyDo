@@ -1,3 +1,4 @@
+import { DisclosureIcon } from "./DisclosureIcon";
 import type { RawHistorySource } from "../generated/protocol";
 import { usePaneHold } from "../mountedPanes";
 import { serverEndpoints } from "../serverEndpoints";
@@ -217,9 +218,7 @@ function EventItem({
   return (
     <div class="source-event">
       <div class="source-event-header" onClick={handleToggle}>
-        <span class="source-event-chevron">
-          {expanded ? "\u25BE" : "\u25B8"}
-        </span>
+        <DisclosureIcon class="source-event-chevron" open={expanded} />
         <span class="source-event-seq">{seq}</span>
         <span class="source-event-type">{label}</span>
         {detail && <span class="source-event-detail">{detail}</span>}
