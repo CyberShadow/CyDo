@@ -389,6 +389,8 @@ describe("CyDo task result helpers", () => {
     ],
     [{ message: "other text", summary: "expected marker" }, "other text"],
     [{ summary: "expected marker", result: "fallback" }, "expected marker"],
+    [{ summary: "", note: "Read the output file." }, "Read the output file."],
+    [{ summary: null, note: "Read the output file." }, "Read the output file."],
   ])("selects the displayed Task result text from %j", (fields, text) => {
     expect(formatCydoTaskResultItem(fields).text).toBe(text);
   });

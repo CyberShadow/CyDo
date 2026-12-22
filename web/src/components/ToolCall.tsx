@@ -1295,7 +1295,7 @@ export function formatCydoTaskResultItem(item: Record<string, unknown>): {
       ? item.error
       : typeof item.message === "string"
         ? item.message
-        : typeof item.summary === "string"
+        : typeof item.summary === "string" && item.summary
           ? item.summary
           : typeof item.result === "string"
             ? item.result
