@@ -3897,6 +3897,7 @@ unittest
 {
 	import std.algorithm : canFind;
 	import cydo.domain.tasks.model : ConditionWaitSpec, PendingContinuation;
+	import cydo.domain.tasks.model : assertNoTaskDiagnostic;
 	import cydo.workflow.sessions.condition_waits : ConditionWaits;
 
 	auto scratch = TestDir("waituntil-acceptance");
@@ -3930,6 +3931,8 @@ unittest
 	drainNextTicks();
 	assert(td.pendingContinuation is next);
 	assert(f.session.sendCalls == 2 && td.acceptedSubmissionCount == 2);
+	// Cancelling an armed wait adds no banner.
+	assertNoTaskDiagnostic(*td);
 }
 
 @("Archive treats a wait pending at process reap as running")

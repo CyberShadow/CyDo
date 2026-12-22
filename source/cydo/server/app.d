@@ -290,7 +290,6 @@ class App
 			acquireOperationLaunch: tid => taskSessionRunner.acquireOperationLaunch(tid),
 			wakeFromConditionWait: (tid, body) => taskSessionRunner.wakeFromConditionWait(tid, body),
 			renderWakeMessage: (tid, vars) => taskPrompts.readPromptFile("prompts/wait_until_wake.md", tasks[tid].projectPath, vars),
-			appendTaskDiagnostic: (tid, subject, body) => historyPipeline.appendTaskDiagnostic(tid, subject, body),
 			queueWaitEndedNotice: (tid, target, notice) => sessionSteering.queueWaitEndedNotice(tid, target, notice),
 			conditionWakeFailed: (tid, body) { taskSessionRunner.settleRecoveryWakeFailure(tid);
 				historyPipeline.appendTaskDiagnostic(tid, "Wait ended, but the agent could not be resumed", body); },

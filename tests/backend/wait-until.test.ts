@@ -213,8 +213,7 @@ agents:
           (frame) =>
             "event" in frame &&
             frame.tid === tid &&
-            frame.event.type === "cydo/task_diagnostic" &&
-            frame.event.subject.includes("notice could not be delivered"),
+            frame.event.type === "cydo/task_diagnostic",
         ),
       );
       const notices = client.systemMessages(tid, "Wait ended");
@@ -224,17 +223,6 @@ agents:
     const deliveredNotice = assertNoticeDelivery();
     const notice = messages.indexOf(deliveredNotice);
     assert.ok(incoming >= 0 && incoming < notice);
-    assert.ok(
-      client.frames
-        .slice(after)
-        .some(
-          (frame) =>
-            "event" in frame &&
-            frame.tid === tid &&
-            frame.event.type === "cydo/task_diagnostic" &&
-            frame.event.subject === "Wait cancelled",
-        ),
-    );
     if (agentType === "codex") {
       await client.waitForTurnIdle(tid);
       await endTask(client, tid);
@@ -299,6 +287,29 @@ for (const [action, status] of [
               frame.event.type === "turn/working",
           ),
       );
+      if (action === "End") {
+        // The replay follows everything End sent, live or retained.
+        const history = await client.reloadHistory(tid);
+        assert.ok(
+          history.messages.some(
+            (message) =>
+              message.type === "user" &&
+              canonicalUserTextFromDisplayMessage(message).includes(
+                "call waituntil",
+              ),
+          ),
+        );
+        assert.ok(
+          !client.frames
+            .slice(after)
+            .some(
+              (frame) =>
+                "event" in frame &&
+                frame.tid === tid &&
+                frame.event.type === "cydo/task_diagnostic",
+            ),
+        );
+      }
     },
   );
 

@@ -3139,7 +3139,6 @@ public:
 		host_.transitionTaskFrom(tid, [TaskStatus.active, TaskStatus.alive, TaskStatus.sleeping],
 			TaskStatus.completed, TaskNotificationChange.preserve);
 		host_.recordChildTerminal(tid);
-		host_.appendTaskDiagnostic(tid, "Wait ended", "Ended by the user");
 	}
 
 	void endTask(int tid)
@@ -15018,7 +15017,6 @@ version (unittest) package(cydo) final class SleepingExitFixture
 					throw new Exception("undefined wake variable");
 				return vars["reason"] ~ " " ~ vars["description"] ~ " " ~ vars["output"];
 			},
-			appendTaskDiagnostic: (id, subject, body) => runner.host_.appendTaskDiagnostic(id, subject, body),
 			queueWaitEndedNotice: (id, target, notice) {
 				notices ~= notice;
 				if (forwardNotice !is null)
@@ -15164,7 +15162,7 @@ unittest
 		if (!kill)
 		{
 			assert(f.terminalResults == ["last result"]);
-			assert(f.diagnostics == ["Wait ended\nEnded by the user"]);
+			assert(f.diagnostics.length == 0);
 		}
 	}
 }
@@ -15432,7 +15430,7 @@ unittest
 		});
 		drainNextTicks();
 		assert(f.notices == ["cancelled_by_message marker previous output"]);
-		assert(f.diagnostics.length == 1 && f.diagnostics[0].canFind("Wait cancelled"));
+		assert(f.diagnostics.length == 0);
 	}
 }
 
@@ -15485,7 +15483,7 @@ unittest
 				assert(f.runner.sessionForTask(1) is null && !f.waits.waking(1));
 				if (terminal == "End")
 				{
-					assert(f.diagnostics == ["Wait ended\nEnded by the user"]);
+					assert(f.diagnostics.length == 0);
 					assert(target.endModes == [EndMode.terminate]);
 				}
 				else

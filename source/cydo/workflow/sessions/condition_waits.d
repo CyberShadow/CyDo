@@ -45,7 +45,6 @@ struct ConditionWaitsHost
 	Promise!LaunchLease delegate(int) acquireOperationLaunch;
 	void delegate(int, string) wakeFromConditionWait;
 	string delegate(int, string[string]) renderWakeMessage;
-	void delegate(int, string, string) appendTaskDiagnostic;
 	void delegate(int, AgentSession, string) queueWaitEndedNotice;
 	void delegate(int, string) conditionWakeFailed;
 	void delegate(int) parkMailbox;
@@ -417,7 +416,6 @@ final class ConditionWaits
 		host.catalogChanged(tid);
 		if (attempt.origin == WakeOrigin.message)
 		{
-			host.appendTaskDiagnostic(tid, "Wait cancelled", "A message woke the task before its condition was met.");
 			host.queueWaitEndedNotice(tid, target, attempt.text);
 		}
 	}
@@ -494,7 +492,6 @@ version (unittest) private final class ConditionWaitFixture
 	int launches;
 	bool pumped;
 	string woke;
-	string[] diagnostics;
 	string[] notices;
 	long jitterLimit;
 	void delegate() publish;
@@ -530,10 +527,6 @@ version (unittest) private final class ConditionWaitFixture
 				woke = body;
 			},
 			renderWakeMessage: (id, vars) => vars["reason"] ~ " " ~ vars["description"] ~ " " ~ vars["output"],
-			appendTaskDiagnostic: (int id, string subject, string body) {
-				assert(id == tid);
-				diagnostics ~= subject;
-			},
 			queueWaitEndedNotice: (int id, AgentSession target, string text) {
 				assert(id == tid);
 				notices ~= text;
@@ -575,7 +568,7 @@ unittest
 	f.waits.beginWake(f.tid, WakeOrigin.message, "notice");
 	assert(published == 2 && f.waits.waking(f.tid));
 	f.waits.commitWake(f.tid, null);
-	assert(published == 3 && f.diagnostics == ["Wait cancelled"] && f.notices == ["notice"]);
+	assert(published == 3 && f.notices == ["notice"]);
 }
 
 @("Restored condition waits use bounded startup jitter and respect their deadline")

@@ -258,7 +258,6 @@ final class SessionSteering
 		auto notice = task.dropPendingWait();
 		if (notice is null)
 			return;
-		host.appendTaskDiagnostic(tid, "Wait cancelled", "A message reached the task before it went to sleep.");
 		queueWaitEndedNotice(tid, target, notice);
 	}
 
