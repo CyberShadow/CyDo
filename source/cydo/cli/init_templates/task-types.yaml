@@ -14,7 +14,8 @@
 ## They use the current Git checkout root unless --project <path> selects
 ## an existing directory. Outside Git, they skip project layers by default.
 ##
-## The root keys are task_types, user_entry_points, and singletons.
+## The root keys are task_type_defaults, task_types, user_entry_points,
+## and singletons.
 ## There is no version key.
 
 ## How the layers merge
@@ -102,6 +103,31 @@ task_types: {}
 #   research_console:
 #     description: Discuss a research question.
 #     prompt_template: prompts/my_task.md
+
+## ===========================================================================
+## Task type defaults
+## ===========================================================================
+
+## task_type_defaults
+## Purpose: Sets values for every task type that does not set its own,
+##   including shipped types, blank, and types added later.
+## Type: Mapping. Accepts allow_wait_until, status_file and memory, described
+##   under "Task type fields".
+## Default: Empty.
+## Notes: The blocks from all layers merge first. A value on a type, from any
+##   layer, then takes precedence over the merged defaults. A null value
+##   inherits, so write a value to cancel a default. The shipped verify type
+##   sets memory: true itself.
+## This example turns off WaitUntil for every type that does not set it:
+# task_type_defaults:
+#   allow_wait_until: false
+
+## cydo-init: complete-example begin
+# task_type_defaults:
+#   allow_wait_until: false
+#   status_file: "{{ 'yes' if singleton else 'no' }}"
+#   memory: false
+## cydo-init: complete-example end
 
 ## ===========================================================================
 ## Task types

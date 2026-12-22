@@ -82,7 +82,9 @@ instead of a blank block.
 
 In the production config, only the `verify` task type opts into memory
 injection. Other types are kept lean by default; add `memory: true` to a
-type's definition if it benefits from project context.
+type's definition if it benefits from project context, or set
+`task_type_defaults: {memory: true}` to turn injection on for every type
+that does not set `memory` itself.
 
 ## Tracking under git
 

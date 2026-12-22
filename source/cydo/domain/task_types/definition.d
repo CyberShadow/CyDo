@@ -17,7 +17,7 @@ version (unittest) import cydo.foundation.testing : TestDir;
 
 import configy.attributes : Key, Name, Optional, SetInfo;
 import configy.read : ConfigParser;
-import cydo.domain.task_types.status_file : defaultStatusFileExpr;
+import cydo.domain.task_types.status_file : defaultStatusFileExpr, evaluateStatusFile;
 import cydo.domain.policy.unsandboxed_command : defaultUnsandboxedCommandExecutionExpr,
 	evaluateUnsandboxedCommandExecution;
 
@@ -32,6 +32,7 @@ import std.conv : to;
 import std.exception : enforce;
 import std.format : format;
 import std.string : lineSplitter, strip;
+import std.traits : FieldNameTuple;
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -210,6 +211,54 @@ struct TaskTypeDef
 	@Optional bool enabled = true;
 }
 
+/// Values every enabled task type inherits unless it sets its own.
+struct TaskTypeDefaults
+{
+	@Optional SetInfo!bool allow_wait_until;
+	string status_file = defaultStatusFileExpr;
+	@Optional bool memory;
+}
+
+/// The TaskTypeDef fields `task_type_defaults` does not accept, and why.
+private enum string[string] taskTypeDefaultExclusions = [
+	"name": "identifies one type",
+	"icon": "identifies one type",
+	"agent_description": "identifies one type",
+	"tool_guidance": "identifies one type",
+	"enabled": "identifies one type",
+	"system_prompt_template": "defines one role",
+	"output_type": "defines one role",
+	"read_only": "defines one role",
+	"creatable_tasks": "defines the task graph",
+	"creatable_entry_points": "defines the task graph",
+	"continuations": "defines the task graph",
+	"on_yield": "defines the task graph",
+	"model_class": "every shipped type sets it, so a default would do nothing",
+	"agent": "a default would stop sub-tasks following their parent's agent",
+	"allowed_agents": "reads as a restriction, but a type's own list replaces it",
+	"unsandboxed_command_execution": "config.yaml has the global switch",
+	"allow_native_subagents": "a default of true invalidates types with creatable_tasks",
+	"max_turns": "not enforced at runtime",
+];
+
+static foreach (field; FieldNameTuple!TaskTypeDef)
+	static assert(__traits(hasMember, TaskTypeDefaults, field) != !!(field in taskTypeDefaultExclusions),
+		"TaskTypeDef." ~ field ~ ": pick one: accept it in TaskTypeDefaults, or list it in "
+		~ "taskTypeDefaultExclusions with a reason");
+
+static foreach (field; taskTypeDefaultExclusions.keys)
+	static assert(__traits(hasMember, TaskTypeDef, field),
+		"taskTypeDefaultExclusions lists '" ~ field ~ "', which is not a TaskTypeDef field");
+
+/// Each default must be a TaskTypeDef field of the same type and initial value,
+/// so an absent block changes nothing.
+static foreach (field; FieldNameTuple!TaskTypeDefaults)
+{
+	static assert(is(typeof(__traits(getMember, TaskTypeDefaults.init, field))
+		== typeof(__traits(getMember, TaskTypeDef.init, field))));
+	static assert(__traits(getMember, TaskTypeDefaults.init, field) == __traits(getMember, TaskTypeDef.init, field));
+}
+
 TaskTypeDef copyTaskTypeDefinition(ref const TaskTypeDef source) pure
 {
 	import std.traits : isAssociativeArray, isDynamicArray;
@@ -237,6 +286,7 @@ TaskTypeDef copyTaskTypeDefinition(ref const TaskTypeDef source) pure
 // Top-level wrapper struct for YAML parsing (configy requires a struct).
 struct TaskTypesFile
 {
+	@Optional TaskTypeDefaults task_type_defaults;
 	@Key("name") TaskTypeDef[] task_types;
 	@Optional @Key("name") UserEntryPointDef[] user_entry_points;
 	@Optional @Key("name") SingletonDef[] singletons;
@@ -771,9 +821,14 @@ package(cydo) Node mergeTaskTypeLayers(TaskTypeLayerSource[] sources, Node root 
 
 package(cydo) TaskTypeConfig parseTaskTypeRoot(Node root, string paths, Platform platform = currentPlatform)
 {
+	// Bind the root as written first, so each error is reported once at its source.
 	auto result = parseConfigNode!TaskTypesFile(root, paths);
 	try
 	{
+		auto defaults = result.task_type_defaults;
+		checkTaskTypeDefaults(defaults, root, platform);
+		if ("task_type_defaults" in root)
+			result = parseConfigNode!TaskTypesFile(expandTaskTypeDefaults(root, result.task_types), paths);
 		removeDisabled(result, root);
 		foreach (ref def; result.task_types)
 		{
@@ -793,6 +848,8 @@ package(cydo) TaskTypeConfig parseTaskTypeRoot(Node root, string paths, Platform
 			blank.icon = "blank";
 			blank.model_class = DjinjaTemplate("large");
 			blank.allow_native_subagents = true;
+			static foreach (field; FieldNameTuple!TaskTypeDefaults)
+				__traits(getMember, blank, field) = __traits(getMember, defaults, field);
 			result.task_types = blank ~ result.task_types;
 		}
 		if (result.user_entry_points.byName("blank") is null)
@@ -1603,6 +1660,41 @@ private void restoreDisabledNames(E)(E[] entries, Node mapping)
 		else
 			entry.name = key;
 	}
+}
+
+/// Report bad defaults at the block, before every type inherits them.
+private void checkTaskTypeDefaults(const TaskTypeDefaults defaults, Node root, Platform platform)
+{
+	if (defaults.allow_wait_until.set && defaults.allow_wait_until.value)
+		requireFeature(Feature.terminal, "task_type_defaults.allow_wait_until (WaitUntil)", platform);
+	try
+		foreach (interactive; [false, true])
+			foreach (singleton; [false, true])
+				evaluateStatusFile(defaults.status_file, "task_type_defaults", "blank", interactive, singleton);
+	catch (Exception e)
+		throw new Exception(atYamlNode(root["task_type_defaults"]["status_file"], e.msg));
+}
+
+/// Copy `root` with the defaults merged under each enabled type. `types` is the
+/// binding of `root["task_types"]`, in mapping order. A disabled type's other
+/// fields are not validated, so they may not be mergeable.
+private Node expandTaskTypeDefaults(Node root, const TaskTypeDef[] types)
+{
+	auto defaults = root["task_type_defaults"];
+	// Node.Pair[] is a reference into the caller's node.
+	auto rootPairs = root.get!(Node.Pair[]).dup;
+	foreach (ref rootPair; rootPairs)
+	{
+		if (rootPair.key.as!string != "task_types")
+			continue;
+		auto typePairs = rootPair.value.get!(Node.Pair[]).dup;
+		assert(typePairs.length == types.length);
+		foreach (i, ref pair; typePairs)
+			if (types[i].enabled)
+				pair.value = deepMerge(defaults, pair.value, "task_types." ~ pair.key.as!string);
+		rootPair.value = Node(typePairs);
+	}
+	return Node(rootPairs);
 }
 
 /// Remove disabled definitions and every route that targets a disabled type.

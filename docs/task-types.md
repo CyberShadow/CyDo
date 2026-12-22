@@ -60,6 +60,25 @@ root contains the project. The backend selects the workspace by discovery,
 which honors exclusions and workspace order. Pass `--agent <name>` to preview
 a configured agent in either case.
 
+### Defaults for all types
+
+`task_type_defaults` sets `allow_wait_until`, `status_file` or `memory` for
+every type that does not set its own value. CyDo merges the block across the
+layers above, then applies the result under each type. A type's own value
+always wins, even when it comes from a lower layer than the default.
+
+```yaml
+task_type_defaults:
+  allow_wait_until: false
+task_types:
+  spike:
+    allow_wait_until: true
+```
+
+Null inherits, so cancel a default with an explicit value such as
+`allow_wait_until: true`. Shipped types set few of these fields, but where
+they do, a default does not change them: `verify` keeps `memory: true`.
+
 ### Automatic reload
 
 CyDo watches the user `config.yaml`, `task-types.yaml`, and `packs/`.
