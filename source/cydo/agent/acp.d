@@ -186,12 +186,32 @@ struct AcpSessionLoadParams
 	@JSONOptional JSONFragment _meta;
 }
 
+struct AcpForkCut
+{
+	string messageId;
+}
+
+struct AcpForkAirMeta
+{
+	AcpForkCut fork;
+}
+
+struct AcpForkJetBrainsMeta
+{
+	AcpForkAirMeta air;
+}
+
+struct AcpSessionForkMeta
+{
+	AcpForkJetBrainsMeta jetbrains;
+}
+
 struct AcpSessionForkParams
 {
 	string sessionId;
 	string cwd;
 	AcpMcpServerStdio[] mcpServers;
-	@JSONOptional JSONFragment _meta;
+	AcpSessionForkMeta _meta;
 }
 
 struct AcpSessionCloseParams
@@ -905,9 +925,9 @@ class AcpProcess
 			loadingId_ = null;
 		if (pending.provisionalLoad && reply.kind == AcpReply.Kind.error)
 			boundId_ = null;
-		if (pending.method == "session/new")
+		if (pending.method == "session/new" || pending.method == "session/fork")
 		{
-			completeSessionNew(reply);
+			completeSessionOpen(pending.method, reply);
 			if (retirement_ == Retirement.protocolBroken)
 				return; // Opening-frame dispatch already settled the request.
 		}
@@ -917,7 +937,7 @@ class AcpProcess
 		pending.onReply(reply);
 	}
 
-	private void completeSessionNew(ref AcpReply reply)
+	private void completeSessionOpen(string method, ref AcpReply reply)
 	{
 		auto frames = openingFrames_.get;
 		openingFrames_.nullify();
@@ -930,7 +950,7 @@ class AcpProcess
 		else
 		{
 			if (frames.length > 0)
-				handler_.protocolFailure("Antigravity sent frames for a failed session/new: " ~ reply.error.get.message,
+				handler_.protocolFailure("Antigravity sent frames for a failed " ~ method ~ ": " ~ reply.error.get.message,
 					frames[0].raw);
 			foreach (ref frame; frames)
 				if (!frame.request.isNotification)
@@ -1092,7 +1112,7 @@ class AcpProcess
 		bool provisionalLoad;
 		bool rootOpening;
 		string loadSessionId;
-		if (method == "session/new")
+		if (method == "session/new" || method == "session/fork")
 		{
 			enforce(boundId_.length == 0 && !rootOpening_, "ACP worker is already opening or bound");
 			openingFrames_ = (OpeningFrame[]).init;
@@ -1794,6 +1814,83 @@ unittest
 		socketManager.loop();
 		assert(failures == 2 && handler.exits == [1] && handler.reaps == 1);
 	}
+}
+
+@("ACP binds a fork before replaying its opening frames and delivering its reply")
+unittest
+{
+	auto conn = new FakeAcpConnection;
+	scope (exit) conn.assertWriteComplete();
+	auto handler = new TestAcpSessionHandler;
+	auto server = makeTestAcpProcess(conn, handler);
+	string[] observed;
+	handler.onUpdate = (const ref AcpSessionUpdate update) {
+		assert(server.boundSessionId == "forked");
+		observed ~= update.sessionUpdate;
+	};
+	server.request("session/fork", "{}", (AcpReply reply) {
+		assert(reply.kind == AcpReply.Kind.result && server.boundSessionId == "forked");
+		observed ~= "reply";
+	});
+	conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"forked","update":{"sessionUpdate":"usage_update","used":42}}}`);
+	conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"forked","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"forked output"}}}}`);
+	assert(!handler.updates.length && !observed.length && server.boundSessionId.length == 0);
+
+	conn.feed(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"forked"}}`);
+	assert(observed == ["usage_update", "agent_message_chunk", "reply"]);
+	assert(handler.protocolFailureMessages.length == 0);
+	server.shutdown();
+	socketManager.loop();
+}
+
+@("ACP refuses a fork while opening or bound")
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto conn = new FakeAcpConnection;
+	scope (exit) conn.assertWriteComplete();
+	auto server = makeTestAcpProcess(conn, new TestAcpSessionHandler);
+	server.request("session/new", "{}", (AcpReply reply) { assert(reply.kind == AcpReply.Kind.result); });
+	auto fork = () => server.request("session/fork", "{}", (AcpReply) { assert(false); });
+	assertThrown(fork());
+	assert(conn.sent.length == 1);
+
+	conn.feed(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"existing"}}`);
+	assert(server.boundSessionId == "existing");
+	assertThrown(fork());
+	assert(conn.sent.length == 1);
+	server.shutdown();
+	socketManager.loop();
+}
+
+@("ACP leaves a failed fork unbound and permits the next open")
+unittest
+{
+	auto conn = new FakeAcpConnection;
+	scope (exit) conn.assertWriteComplete();
+	auto handler = new TestAcpSessionHandler;
+	auto server = makeTestAcpProcess(conn, handler);
+	bool rejected;
+	server.request("session/fork", "{}", (AcpReply reply) {
+		assert(reply.kind == AcpReply.Kind.error && server.boundSessionId.length == 0);
+		rejected = true;
+	});
+	conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"discarded","update":{"sessionUpdate":"usage_update","used":42}}}`);
+	assert(handler.protocolFailureMessages.length == 0);
+	conn.feed(`{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unknown cut"}}`);
+	assert(rejected && !server.protocolBroken && handler.updates.length == 0);
+	assert(handler.protocolFailureMessages == ["Antigravity sent frames for a failed session/fork: unknown cut"]);
+
+	bool opened;
+	server.request("session/new", "{}", (AcpReply reply) {
+		assert(reply.kind == AcpReply.Kind.result && server.boundSessionId == "fresh");
+		opened = true;
+	});
+	conn.feed(`{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fresh"}}`);
+	assert(opened);
+	server.shutdown();
+	socketManager.loop();
 }
 
 @("ACP preserves the provisional load ID when the matching reply is malformed")

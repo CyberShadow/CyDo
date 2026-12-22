@@ -2440,6 +2440,28 @@ private final class AgySessionListHandler : AgyPassiveSessionHandler
 	}
 }
 
+private final class AgyHistoryForkHandler : AgyPassiveSessionHandler
+{
+	void finishFork() @async
+	{
+		if (!server.protocolBroken)
+		{
+			finish();
+			return;
+		}
+		// Keep the protocol error if cleanup also fails.
+		try
+			server.whenExited().await;
+		catch (Exception) {}
+	}
+
+	override void handleSessionUpdate(const ref AcpSessionUpdate update, string raw)
+	{
+		if (!isAgyMetadata(update.sessionUpdate))
+			protocolFailure("Antigravity produced session output while forking history", raw);
+	}
+}
+
 private final class AgyHistoryLoadHandler : AgyPassiveSessionHandler
 {
 	AgyUpdateTranslator translator;
@@ -2842,6 +2864,45 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 				{ sink.promptPending = false; });
 
 			return strip(sink.textBuf);
+		});
+	}
+
+	package(cydo) Promise!string coldForkHistory(string sessionId, HistoryBoundary boundary, ProcessLaunch launch)
+	{
+		return async({
+			string prefix;
+			final switch (boundary.kind)
+			{
+			case HistoryBoundaryKind.user: prefix = "before:"; break;
+			case HistoryBoundaryKind.agent_turn: prefix = "through:"; break;
+			case HistoryBoundaryKind.provisional_user:
+				throw new Exception("Invalid Antigravity fork boundary kind");
+			}
+			enforce(boundary.anchor.startsWith(prefix) && boundary.anchor.length > prefix.length,
+				"Invalid Antigravity fork anchor: " ~ boundary.anchor);
+
+			auto sink = new AgyHistoryForkHandler;
+			version (unittest)
+				if (spawnWorkerForTest_ !is null)
+					sink.server = spawnWorkerForTest_(sink);
+			if (sink.server is null)
+				sink.server = spawnAgyAcp(launch, sink, "agy-fork", "Antigravity ACP (history fork)", "{}");
+			scope (exit) sink.finishFork();
+
+			try
+				sink.server.ready().await;
+			catch (AcpAuthenticateFailed e)
+				throw agyStartupError(e);
+
+			AcpSessionForkParams params;
+			params.sessionId = sessionId;
+			params.cwd = launch.workDir;
+			params._meta.jetbrains.air.fork.messageId = boundary.anchor[prefix.length .. $];
+			sink.invoke!AcpSessionResult("session/fork", toJson(params));
+			auto forkedId = sink.server.boundSessionId;
+			enforce(forkedId.length > 0 && forkedId != sessionId,
+				"Antigravity fork did not return a new session ID");
+			return forkedId;
 		});
 	}
 
@@ -4110,8 +4171,8 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 
 	ProcessLaunch launch;
 	AgyAgent agent;
-	FakeAcpConnection conn, historyConn, oneShotConn;
-	AcpProcess server, historyServer, oneShotServer;
+	FakeAcpConnection conn, historyConn, oneShotConn, forkConn;
+	AcpProcess server, historyServer, oneShotServer, forkServer;
 	AgentSession session;
 	int[] exits;
 	EndingCause[] endings;
@@ -4141,6 +4202,12 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 				oneShotConn = peer;
 				oneShotServer = process;
 			}
+			else if (cast(AgyHistoryForkHandler) handler)
+			{
+				spawns ~= typeid(AgyHistoryForkHandler);
+				forkConn = peer;
+				forkServer = process;
+			}
 			else
 			{
 				assert(cast(AgyHistoryLoadHandler) handler !is null);
@@ -4154,7 +4221,7 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 
 	void assertWritesComplete()
 	{
-		foreach (peer; [conn, historyConn, oneShotConn])
+		foreach (peer; [conn, historyConn, oneShotConn, forkConn])
 			if (peer !is null)
 				peer.assertWriteComplete();
 	}
@@ -4302,6 +4369,120 @@ version (unittest) package(cydo) final class AgyLifecycleFixture
 		return agent.loadHistory("R", launch.nativeHistoryProfile, owner, &turnIds,
 			() => resolve(new DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, SessionConfig.init)));
 	}
+}
+
+@("Antigravity rejects invalid fork anchors before spawning a worker")
+unittest
+{
+	auto dir = TestDir("agy-fork-invalid-anchor");
+	auto f = new AgyLifecycleFixture(dir.path);
+	foreach (boundary; [
+		HistoryBoundary("before:", HistoryBoundaryKind.user),
+		HistoryBoundary("through:", HistoryBoundaryKind.agent_turn),
+		HistoryBoundary("step-7", HistoryBoundaryKind.user),
+		HistoryBoundary("through:step-7", HistoryBoundaryKind.user),
+		HistoryBoundary("before:step-7", HistoryBoundaryKind.agent_turn),
+		HistoryBoundary("before:step-7", HistoryBoundaryKind.provisional_user),
+	])
+	{
+		Exception failure;
+		f.agent.coldForkHistory("source", boundary, f.launch).then(
+			(string) { assert(false, "Unexpected fork"); },
+			(Exception error) { failure = error; }).ignoreResult();
+		socketManager.loop();
+		assert(failure !is null && failure.msg.startsWith("Invalid Antigravity fork"), boundary.anchor);
+		assert(f.spawns.length == 0, "Invalid anchor spawned a worker: " ~ boundary.anchor);
+	}
+}
+
+@("Antigravity forks at either boundary while the task lock is held and waits for reap")
+unittest
+{
+	import core.sys.posix.unistd : close;
+	import std.json : JSONValue, parseJSON;
+
+	foreach (boundary; [
+		HistoryBoundary("before:step-7", HistoryBoundaryKind.user),
+		HistoryBoundary("through:step-7", HistoryBoundaryKind.agent_turn),
+	])
+	{
+		auto dir = TestDir("agy-fork-lock");
+		auto f = new AgyLifecycleFixture(dir.path, exitOnRetire: false);
+		scope (exit) f.assertWritesComplete();
+		auto lock = f.takeLock();
+		assert(lock >= 0);
+		scope (exit) close(lock);
+
+		string forked;
+		f.agent.coldForkHistory("source", boundary, f.launch).then(
+			(string id) { forked = id; },
+			(Exception error) { assert(false, error.msg); }).ignoreResult();
+		socketManager.loop();
+		assert(f.spawns == [typeid(AgyHistoryForkHandler)]);
+		assert(f.methods(f.forkConn) == ["session/fork"]);
+		auto params = parseJSON(f.forkConn.sent[0])["params"];
+		auto expected = parseJSON(`{"sessionId":"source","cwd":"","mcpServers":[],"_meta":{"jetbrains":{"air":{"fork":{"messageId":"step-7"}}}}}`);
+		expected["cwd"] = JSONValue(f.launch.workDir);
+		assert(params == expected, params.toString());
+
+		f.reply(`{"sessionId":"forked"}`, f.forkConn);
+		assert(forked is null && f.forkServer.state == AcpProcess.State.retiring);
+		f.forkServer.confirmedExit(0);
+		socketManager.loop();
+		assert(forked == "forked" && f.forkServer.state == AcpProcess.State.dead);
+		assert(f.takeLock() == -1);
+	}
+}
+
+@("Antigravity rejects a same-ID or failed fork reply after the worker is reaped")
+unittest
+{
+	import std.algorithm : endsWith;
+
+	foreach (rpcError; [false, true])
+	{
+		auto dir = TestDir("agy-fork-failed-reply");
+		auto f = new AgyLifecycleFixture(dir.path, exitOnRetire: false);
+		scope (exit) f.assertWritesComplete();
+		Exception failure;
+		f.agent.coldForkHistory("source", HistoryBoundary("through:step-7", HistoryBoundaryKind.agent_turn),
+			f.launch).then((string) { assert(false, "Unexpected fork"); },
+			(Exception error) { failure = error; }).ignoreResult();
+		socketManager.loop();
+
+		f.reply(rpcError ? `{"code":-32602,"message":"unknown cut"}` : `{"sessionId":"source"}`,
+			f.forkConn, error: rpcError);
+		assert(failure is null && f.forkServer.state == AcpProcess.State.retiring);
+		f.forkServer.confirmedExit(0);
+		socketManager.loop();
+		assert(failure !is null && f.forkServer.state == AcpProcess.State.dead);
+		if (rpcError)
+			assert(failure.msg.endsWith("unknown cut"));
+		else
+			assert(failure.msg == "Antigravity fork did not return a new session ID");
+	}
+}
+
+@("Antigravity waits for reap and preserves the empty fork ID protocol error when cleanup fails")
+unittest
+{
+	auto dir = TestDir("agy-fork-empty-id");
+	auto f = new AgyLifecycleFixture(dir.path, exitOnRetire: false);
+	scope (exit) f.assertWritesComplete();
+	Exception failure;
+	f.agent.coldForkHistory("source", HistoryBoundary("through:step-7", HistoryBoundaryKind.agent_turn),
+		f.launch).then((string) { assert(false, "Unexpected fork"); },
+		(Exception error) { failure = error; }).ignoreResult();
+	socketManager.loop();
+
+	f.reply(`{"sessionId":""}`, f.forkConn);
+	assert(f.forkServer.protocolBroken && f.forkServer.state == AcpProcess.State.retiring);
+	assert(failure is null, "Fork rejected before confirmed exit");
+	auto cleanupError = new Exception("Test cleanup failed");
+	f.forkServer.confirmedExit(1, cleanupError);
+	socketManager.loop();
+	assert(f.forkServer.state == AcpProcess.State.dead);
+	assert(cast(AcpProtocolFailure) failure !is null && failure.msg == "Cannot bind ACP worker to session ");
 }
 
 version (unittest) package(cydo) void withAgyResumeForTest(
