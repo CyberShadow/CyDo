@@ -68,8 +68,9 @@ function seal(base_rev: number, queued: PendingSeal, composer: string) {
   });
 }
 
-function editor(initial: ComposerModel = makeComposer(true)) {
+function editor(initial: ComposerModel = makeComposer()) {
   let model = initial;
+  let connected = true;
   let sequence = 0;
   let lastWrite: ComposerRequest | undefined;
   const dispatch = (
@@ -77,7 +78,9 @@ function editor(initial: ComposerModel = makeComposer(true)) {
     expected: readonly ExpectedEffect[] = [],
   ) => {
     const correlation_id = String(++sequence);
-    const result = reduceComposer(model, event, correlation_id);
+    if (event.type === "disconnect") connected = false;
+    else if (event.type === "recover") connected = true;
+    const result = reduceComposer(model, event, correlation_id, connected);
     expect(result.effects).toEqual(
       expected.map((effect) =>
         effect.type === "write"
@@ -94,6 +97,9 @@ function editor(initial: ComposerModel = makeComposer(true)) {
     dispatch,
     get model() {
       return model;
+    },
+    acceptsPress() {
+      return composerAcceptsPress(model, connected);
     },
     edit(text: string) {
       dispatch({ type: "edit", text });
@@ -129,36 +135,44 @@ function editor(initial: ComposerModel = makeComposer(true)) {
 }
 
 function bound(base: ServerComposer = server(1, "")) {
-  return editor({ ...makeComposer(true, tid), base, local: base.text });
+  return editor({ ...makeComposer(tid), base, local: base.text });
 }
 
 describe("composer transitions", () => {
   it("seals immediately, clears local and retains one pending item until its echo", () => {
     const view = bound(server(1, "prompt", [], [image.id]));
     const pressed = item("send", "prompt", { images: [image] });
-    expect(composerAcceptsPress(view.model)).toBe(true);
+    expect(view.acceptsPress()).toBe(true);
     view.press(pressed, [seal(1, pressed, "")]);
     expect(view.model.local).toBe("");
     expect(view.model.op).toMatchObject({ kind: "seal", item: pressed });
-    expect(composerAcceptsPress(view.model)).toBe(false);
+    expect(view.acceptsPress()).toBe(false);
     view.edit("after press");
     view.flush();
     view.echo(2, [set(2, "after press")]);
-    expect(composerAcceptsPress(view.model)).toBe(true);
+    expect(view.acceptsPress()).toBe(true);
     view.echo(3);
-    expect(composerAcceptsPress(view.model)).toBe(true);
+    expect(view.acceptsPress()).toBe(true);
   });
 
   it.each([
-    makeComposer(true),
-    makeComposer(true, tid),
-    makeComposer(false, tid),
-  ])("requires a connected task with an authoritative entry", (model) => {
-    expect(composerAcceptsPress(model)).toBe(false);
-    expect(() =>
-      reduceComposer(model, { type: "press", item: item("send") }, "press"),
-    ).toThrow("Cannot accept Send before the composer is ready");
-  });
+    { model: makeComposer(), connected: true },
+    { model: makeComposer(tid), connected: true },
+    { model: { ...makeComposer(tid), base: server(1, "") }, connected: false },
+  ])(
+    "requires a connected task with an authoritative entry",
+    ({ model, connected }) => {
+      expect(composerAcceptsPress(model, connected)).toBe(false);
+      expect(() =>
+        reduceComposer(
+          model,
+          { type: "press", item: item("send") },
+          "press",
+          connected,
+        ),
+      ).toThrow("Cannot accept Send before the composer is ready");
+    },
+  );
 
   it("saves A after the receipt for an intervening B write", () => {
     const view = bound(server(1, "A"));
@@ -312,11 +326,11 @@ describe("composer transitions", () => {
     view.flush([set(1, "typed")]);
     view.refuse("paused", [{ type: "toast", reason: "paused" }]);
     expect(view.model.local).toBe("typed");
-    expect(composerAcceptsPress(view.model)).toBe(true);
+    expect(view.acceptsPress()).toBe(true);
   });
 
   it("rejects a draft frame before the task entry", () => {
-    const view = editor(makeComposer(true, tid));
+    const view = editor(makeComposer(tid));
     expect(() =>
       view.dispatch(frame({ op: "set", rev: 1, text: "early" })),
     ).toThrow("Composer frame before task entry");
@@ -335,11 +349,11 @@ describe("Send behind an outstanding save", () => {
 
   it("accepts one press and waits for the matching save echo", () => {
     const view = saving();
-    expect(composerAcceptsPress(view.model)).toBe(true);
+    expect(view.acceptsPress()).toBe(true);
     view.press(pressed);
     expect(view.model.local).toBe("");
     expect(pendingSeal(view.model)).toEqual(pressed);
-    expect(composerAcceptsPress(view.model)).toBe(false);
+    expect(view.acceptsPress()).toBe(false);
     view.echo(2, [seal(2, pressed, "")]);
     view.echo(3);
     expect(pendingSeal(view.model)).toBeUndefined();
@@ -444,8 +458,15 @@ describe("composer recovery", () => {
     expect(view.model.local).toBe(local);
   }
 
-  it("keeps both texts when a clean composer cannot explain the snapshot", () => {
-    reconnect(bound(server(1, "old")), server(2, "peer"), "peer\n\nold");
+  it.each(["peer", "", "old extended", "returned\n\nold"])(
+    "adopts server text %j without writing from a clean composer",
+    (text) => {
+      reconnect(bound(server(1, "old")), server(2, text), text);
+    },
+  );
+
+  it("adopts a saved whitespace draft when no local text was entered", () => {
+    reconnect(editor(makeComposer(tid)), server(2, "  "), "  ");
   });
 
   it("prepends the returned prefix to unsaved local edits", () => {
@@ -692,6 +713,7 @@ describe("composer recovery", () => {
         view.model,
         { type: "recover", snapshot: server(3, "draft") },
         "x",
+        true,
       ),
     ).toThrow("Draft revision went backwards");
   });

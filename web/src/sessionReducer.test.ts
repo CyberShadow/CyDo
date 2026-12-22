@@ -74,7 +74,7 @@ it("copies shared transcript collections when a fresh task starts an item", () =
 });
 
 describe("session/status reducer", () => {
-  it("stores configured agent name separately from runtime driver on session/init", () => {
+  it("preserves the configured agent while bootstrapping the runtime driver", () => {
     const next = reduceMessage(makeState(), {
       type: "session/init",
       model: "codex-mini-latest",
@@ -87,7 +87,7 @@ describe("session/status reducer", () => {
       agent_name: "work-codex",
     });
 
-    expect(next.agentName).toBe("work-codex");
+    expect(next.agentName).toBeUndefined();
     expect(next.driver).toBe("codex");
     expect(next.sessionInfo?.agent_name).toBe("work-codex");
     expect(next.sessionInfo?.agent).toBe("codex");
@@ -218,7 +218,7 @@ describe("turn activity band", () => {
     );
   }
 
-  it("shows starting until the agent begins work and returns to idle on result", () => {
+  it("shows starting until the agent begins work and returns to idle on the catalog update", () => {
     const starting = { ...makeState(), alive: true, isProcessing: true };
     expect(band(starting)).toBe("starting");
 
@@ -241,7 +241,14 @@ describe("turn activity band", () => {
       { rowBase: null },
     );
     expect(finished.turnWorking).toBe(false);
-    expect(band(finished)).toBe("idle");
+    expect(finished.isProcessing).toBe(true);
+    const idle = taskStateFromCatalogRow(
+      { tid: 1, child_count: 0, status: "active", alive: true },
+      finished,
+      finished.uuid,
+      0,
+    );
+    expect(band(idle)).toBe("idle");
   });
 
   it("returns to working when compaction ends during an active turn", () => {
@@ -646,13 +653,18 @@ describe("session init and metadata reducers", () => {
       agent_name: "reviewer",
     };
     const initialized = reduceMessage(
-      { ...makeTaskState(1), sessionStatus: "compacting", turnWorking: true },
+      {
+        ...makeTaskState(1),
+        agentName: "configured",
+        sessionStatus: "compacting",
+        turnWorking: true,
+      },
       init,
       10,
     );
 
     expect(initialized.driver).toBe("codex");
-    expect(initialized.agentName).toBe("reviewer");
+    expect(initialized.agentName).toBe("configured");
     expect(initialized.sessionStatus).toBeNull();
     expect(initialized.turnWorking).toBe(false);
     expect(initialized.model).toBe("codex-mini");

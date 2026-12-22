@@ -1839,7 +1839,10 @@ describe("submission acknowledgement routing", () => {
           tid: 2,
         });
 
-        expect(manager!.getByTid(2)?.uuid).not.toBe(beforeUuid);
+        if (flushBeforeClose)
+          expect(manager!.getByTid(2)?.uuid).not.toBe(beforeUuid);
+        expect(manager!.getByTid(2)?.historyCheckpoint).toBeUndefined();
+        expect(manager!.getByTid(2)?.messages).toEqual([]);
         expect(manager!.getByTid(2)?.resume).toBeUndefined();
         expect(connection.requestHistory).not.toHaveBeenCalled();
       });
@@ -2164,12 +2167,12 @@ describe("submission acknowledgement routing", () => {
         { label: "row then task_reload", frames: [partialRow, reload] },
         { label: "task_reload then row", frames: [reload, partialRow] },
       ])("drops the stash on $label", async ({ frames }) => {
-        const { connection, receive, beforeUuid } =
-          await seedStashedReconnect(2);
+        const { connection, receive } = await seedStashedReconnect(2);
 
         await receiveAndReconnect(connection, receive, frames);
 
-        expect(manager!.getByTid(2)?.uuid).not.toBe(beforeUuid);
+        expect(manager!.getByTid(2)?.historyCheckpoint).toBeUndefined();
+        expect(manager!.getByTid(2)?.messages).toEqual([]);
         expect(manager!.getByTid(2)?.resume).toBeUndefined();
         expect(connection.requestHistory).not.toHaveBeenCalled();
       });
@@ -6598,7 +6601,10 @@ describe("submission acknowledgement routing", () => {
     it("keeps an in-flight upload pending through reconnect", async () => {
       const { connection, signal } = await startUpload();
       await act(() => connection.onStatusChange?.("disconnected"));
-      expect(manager!.getByTid(tid)).toBeUndefined();
+      expect(manager!.getByTid(tid)).toMatchObject({
+        tid,
+        detailsLoaded: false,
+      });
       expect(signal.aborted).toBe(false);
 
       await act(() => {
@@ -8250,7 +8256,7 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe("local");
   });
 
-  it("retires ordinary scalars on UUID replacement, definitive deletion, and disconnect", async () => {
+  it("retires ordinary scalars on replacement and deletion, and recovers them on reconnect", async () => {
     const { connection, task } = await seedOrdinaryTask();
     manager!.ordinaryDraftStore.edit(task.uuid, "local A");
 
@@ -8294,8 +8300,13 @@ describe("submission acknowledgement routing", () => {
       if (!fresh) throw new Error("Expected fresh ordinary task");
       manager!.ordinaryDraftStore.edit(fresh.uuid, "local C");
       connection.onStatusChange?.("disconnected");
-      expect(manager!.ordinaryDraftStore.read(fresh.uuid)).toBeUndefined();
+      expect(manager!.ordinaryDraftStore.read(fresh.uuid)).toBe("local C");
+      connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(workspaceCatalog());
+      deliverTaskList(connection.onControlMessage, [activeSnapshot(43)]);
     });
+    const recovered = manager!.getByTid(43)!;
+    expect(manager!.ordinaryDraftStore.read(recovered.uuid)).toBe("local C");
   });
 
   it("retires an ordinary scalar when controlled ownership takes its task", async () => {

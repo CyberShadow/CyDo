@@ -126,6 +126,7 @@ const liveManager = vi.hoisted(() => ({
   manager: null as TaskManager | null,
   receive: null as ((message: ControlMessage) => void) | null,
   receiveTaskMessage: null as Connection["onTaskMessage"],
+  setStatus: null as Connection["onStatusChange"],
   route: vi.fn(),
   undoTask: vi.fn(),
   createTask: vi.fn<Connection["createTask"]>(),
@@ -145,6 +146,7 @@ vi.mock("./connection", () => ({
 
     connect() {
       this.onStatusChange?.("connected");
+      liveManager.setStatus = (status) => this.onStatusChange?.(status);
       liveManager.receive = (message) => {
         this.onControlMessage?.(message);
       };
@@ -232,6 +234,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
             }
           : state.setActiveTaskId,
         connected: state.connected,
+        isCatalogTaskConfirmed: () => true,
         signedOut: state.signedOut,
         connectionStatus:
           state.connectionStatus ??
@@ -2692,6 +2695,52 @@ describe("project routes", () => {
     expect(composer()).toBeNull();
     expect(resume()?.disabled).toBe(true);
     expect(location.pathname).toBe("/task/7");
+  });
+
+  it("shows retained task titles while the pane waits for the reconnect row", async () => {
+    state.realSidebar = true;
+    const root = mountRoute("/task/7");
+    const receive = liveManager.receive!;
+    const task = { ...stoppedTask, title: "Kept on reconnect" };
+    await actStep(() => {
+      receive({ type: "workspaces_list", workspaces: [] });
+      deliverTaskList(receive, [task]);
+    });
+    await actPoll({
+      description: "task pane before disconnect",
+      ready: () => root.querySelector(".session-body") !== null,
+    });
+
+    await actStep(() => {
+      liveManager.setStatus!("disconnected");
+    });
+    expect(root.querySelector(".sidebar-list")?.textContent).toContain(
+      task.title,
+    );
+    await actStep(() => {
+      liveManager.setStatus!("connected");
+      receive({ type: "workspaces_list", workspaces: [] });
+    });
+    await actPoll({
+      description: "workspaces applied before any catalog frame",
+      ready: () => liveManager.manager?.connected === true,
+    });
+    expect(root.querySelector(".sidebar-list")?.textContent).toContain(
+      task.title,
+    );
+    expect(root.textContent).toContain("Loading…");
+    expect(root.querySelector(".session-empty")).not.toBeNull();
+    expect(root.querySelector(".session-body")).toBeNull();
+
+    await actStep(() => {
+      deliverTaskList(receive, [task], false);
+    });
+    await actPoll({
+      description: "first reconnect packet confirms the task",
+      ready: () => root.querySelector(".session-body") !== null,
+    });
+    expect(root.textContent).not.toContain("Loading task…");
+    expect(liveManager.manager?.tasksLoaded).toBe(false);
   });
 
   it("shows a never-accepted task with a sealed item as starting", async () => {

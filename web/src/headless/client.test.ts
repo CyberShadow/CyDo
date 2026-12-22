@@ -1006,7 +1006,7 @@ it("does not request history when an observed root task reloads", () => {
   expect(socket.sentFrames()).toEqual([]);
 });
 
-it("resets known inactive tasks without requesting history", () => {
+it("resets known inactive task history while preserving catalog state", () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
   socket.receive(
@@ -1023,8 +1023,9 @@ it("resets known inactive tasks without requesting history", () => {
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
   expect(socket.sentFrames()).toEqual([]);
   expect(client.tasks.get(1)).toMatchObject({
-    alive: false,
-    isProcessing: false,
+    alive: true,
+    isProcessing: true,
+    historyLoaded: false,
   });
 });
 

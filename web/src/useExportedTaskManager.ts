@@ -252,6 +252,7 @@ export function useExportedTaskManager(): TaskManager {
     connectionStatus: "disconnected",
     signedOut: false,
     tasksLoaded: true,
+    isCatalogTaskConfirmed: () => true,
     canActivateSuggestion: () => false,
     send: () => false,
     interrupt: noop,

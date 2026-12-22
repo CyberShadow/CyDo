@@ -289,10 +289,8 @@ function reduceSessionInitBootstrap(
   msg: SystemInitMessage,
 ): SessionState {
   const t = b.object(s);
-  // Preserve the configured agent key separately from the runtime driver so
-  // pre-task_updated blocks still get the correct driver identity.
+  // The runtime driver can differ from the task catalog configuration.
   t.driver = msg.agent ?? t.driver;
-  t.agentName = msg.agent_name ?? t.agentName;
   t.model = msg.model;
   t.sessionInfo = b.adopt({
     version: msg.agent_version,

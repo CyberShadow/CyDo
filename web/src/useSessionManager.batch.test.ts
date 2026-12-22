@@ -123,6 +123,15 @@ function Probe() {
   return null;
 }
 
+async function mountColdManager() {
+  await act(() => {
+    render(null, root);
+  });
+  await act(() => {
+    render(h(Probe, {}), root);
+  });
+}
+
 type ReplayEvent = Extract<ReplayOperation, { kind: "event" }>;
 
 function deliver({ event, seq, ts, refs }: ReplayEvent) {
@@ -298,10 +307,7 @@ describe("task event batches", () => {
   it.each(["completion", "disconnect"] as const)(
     "publishes the first catalog packet immediately and batches later packets until %s",
     async (end) => {
-      await act(() => {
-        connection.onStatusChange("disconnected");
-        connection.onStatusChange("connected");
-      });
+      await mountColdManager();
       const { store } = manager;
       const sidebar = vi.fn(() =>
         [...store.index("sidebar").values()].map((row) => row.tid),
@@ -349,6 +355,53 @@ describe("task event batches", () => {
       } finally {
         stopSidebar();
         stopTid();
+      }
+    },
+  );
+
+  it.each(["complete", "disconnect"] as const)(
+    "releases held sidebar notifications for retained rows at %s",
+    async (end) => {
+      await mountColdManager();
+      await flush(() => {
+        connection.onControlMessage(tasksListFixture([listedTask()], true));
+      });
+      const row = currentTask();
+      await act(() => {
+        connection.onStatusChange("disconnected");
+        connection.onStatusChange("connected");
+      });
+      expect(currentTask()).toBe(row);
+
+      const sidebar = vi.fn(() =>
+        [...manager.store.index("sidebar").values()].map(({ tid }) => tid),
+      );
+      const stop = manager.store.subscribeIndex("sidebar")(sidebar);
+      try {
+        await flush(() => {
+          connection.onControlMessage(tasksListFixture([listedTask()], false));
+        });
+        expect(currentTask()).toBe(row);
+        await flush(() => {
+          deliverTaskList(
+            connection.onControlMessage,
+            [{ ...listedTask(), tid: tid + 1 }],
+            false,
+          );
+        });
+        expect(sidebar).not.toHaveBeenCalled();
+        if (end === "complete")
+          await flush(() => {
+            deliverTaskList(connection.onControlMessage, []);
+          });
+        else
+          await act(() => {
+            connection.onStatusChange("disconnected");
+          });
+        expect(sidebar).toHaveBeenCalledExactlyOnceWith();
+        expect(sidebar).toHaveReturnedWith([tid, tid + 1]);
+      } finally {
+        stop();
       }
     },
   );
@@ -972,10 +1025,7 @@ describe("task event batches", () => {
     let stopSidebar: () => void;
 
     beforeEach(async () => {
-      await act(() => {
-        connection.onStatusChange("disconnected");
-        connection.onStatusChange("connected");
-      });
+      await mountColdManager();
       sidebar.mockClear();
       stopSidebar = manager.store.subscribeIndex("sidebar")(sidebar);
       await flush(() => {

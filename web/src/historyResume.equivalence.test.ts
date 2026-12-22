@@ -632,10 +632,14 @@ it.each([
   });
   const expected = {
     driver: stored.agent ?? catalog.runtime_driver,
-    agentName: stored.agent_name ?? catalog.agent_name,
+    agentName: catalog.agent_name,
   };
   const fresh = bundle(seeded, rows, rows.length);
   expect(identity(fresh)).toEqual(expected);
+  expect(fresh.historyIdentity).toEqual({
+    driver: stored.agent,
+    agentName: stored.agent_name,
+  });
   for (let cut = 0; cut <= rows.length; cut++) {
     const prefix = bundle(seeded, rows.slice(0, cut), cut);
     const continuous = applyRows(prefix, rows.slice(cut));

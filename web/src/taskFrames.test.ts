@@ -1047,8 +1047,8 @@ it("resets the transcript on reload and restores omitted prompts when the last F
     reason: "exit",
   });
   expect(reload).toMatchObject({
-    alive: false,
-    isProcessing: false,
+    alive: true,
+    isProcessing: true,
     historyLoaded: false,
     messages: [],
     preReloadDrafts: [{ text: "Check replay" }],
@@ -2424,7 +2424,7 @@ it.each([
     });
     expect(
       reduceTaskEvent(completed, event, 1, undefined, refs).isProcessing,
-    ).toBe(false);
+    ).toBe(true);
   },
 );
 

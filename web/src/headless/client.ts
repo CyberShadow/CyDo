@@ -56,7 +56,7 @@ interface ConnectOptions {
   focusHistory?: boolean;
 }
 export class HarnessClient {
-  private model = new TaskModel();
+  private readonly model = new TaskModel();
   private catalogRevision = new CatalogRevision();
   private readonly priorDiagnostics = new Set<string>();
 
@@ -1038,7 +1038,7 @@ export class HarnessClient {
     this.assertHealthy();
     for (const diagnostic of this.model.unknownAgentData())
       this.priorDiagnostics.add(diagnostic);
-    this.model = new TaskModel(this.model.stashHistory());
+    this.model.disconnect();
     this.catalogRevision = new CatalogRevision();
     this.historyRequests = this.createHistoryRequests();
     this.ready = false;

@@ -61,6 +61,8 @@ export class Connection {
   private socketGeneration = 0;
   private teardownRawFrameGate: (() => void) | null = null;
 
+  onFrameFailure: (() => void) | null = null;
+
   onTaskMessage:
     | ((
         tid: number,
@@ -267,12 +269,14 @@ export class Connection {
             onTaskMessage: this.onTaskMessage,
             onUnconfirmedUserMessage: this.onUnconfirmedUserMessage,
             reportClientError: (message, detail) => {
+              this.onFrameFailure?.();
               this.reportClientError(message, detail);
             },
           },
           protocolGate,
         );
       } catch (e) {
+        this.onFrameFailure?.();
         protocolGate.accept(null);
         if (frameState.armedGate) clearPausedGate();
         if (!text)

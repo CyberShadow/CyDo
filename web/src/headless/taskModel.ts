@@ -1,3 +1,4 @@
+import { CatalogSync } from "../catalogSync";
 import {
   detachTaskHistory,
   seedRetainedTask,
@@ -28,6 +29,7 @@ import {
   settleHistoryRequestError,
   taskStateFromCreated,
   taskStateFromCatalogRow,
+  catalogOnlyState,
 } from "../taskFrames";
 import {
   makeTaskState,
@@ -46,16 +48,26 @@ export class TaskModel {
   devMode: boolean | undefined;
   private readonly findings = new Set<string>();
 
-  constructor(
-    private readonly stashedHistory = new Map<number, StashedHistory>(),
-  ) {}
+  readonly catalogSync = new CatalogSync();
+  private readonly stashedHistory = new Map<number, StashedHistory>();
 
-  stashHistory() {
+  disconnect() {
     for (const [tid, task] of this.tasks) {
       const stash = stashOf(task);
       if (stash) this.stashedHistory.set(tid, stash);
+      if (this.catalogSync.checkpoint) this.set(tid, catalogOnlyState(task));
     }
-    return this.stashedHistory;
+    if (!this.catalogSync.checkpoint) {
+      this.tasks.clear();
+      this.tidByUuid.clear();
+    }
+    this.catalogSync.resetConnection();
+    this.draftStore.clear();
+    this.diskCleanupWrites.clear();
+    this.initialHistoryBudget = undefined;
+    this.agentUsage = {};
+    this.devMode = undefined;
+    this.findings.clear();
   }
 
   childTids(parentTid: number, relationType: string) {
@@ -196,6 +208,14 @@ export class TaskModel {
     this.set(entry.tid, stash ? seedRetainedTask(seeded, stash) : seeded);
   }
 
+  private removeTask(tid: number) {
+    const task = this.tasks.get(tid);
+    if (!task) return;
+    this.draftStore.retire(task.uuid);
+    this.tidByUuid.delete(task.uuid);
+    this.tasks.delete(tid);
+  }
+
   private initialHistoryBudget?: number;
 
   detachHistory(tid: number) {
@@ -210,6 +230,7 @@ export class TaskModel {
       this.stashedHistory.delete(invalidatedTid);
     switch (msg.type) {
       case "tasks_list":
+        this.catalogSync.list(msg.tasks.map(({ tid }) => tid));
         msg.tasks.forEach((entry) => {
           this.snapshot(entry, msg.draft_images_seq);
           if (entry.tid === msg.history_tid) {
@@ -222,7 +243,15 @@ export class TaskModel {
             );
           }
         });
-        if (msg.complete) this.stashedHistory.clear();
+        if (msg.complete) {
+          for (const tid of this.catalogSync.completeList(
+            msg.catalog_epoch!,
+            msg.catalog_rev!,
+            this.tasks.keys(),
+          ))
+            this.removeTask(tid);
+          this.stashedHistory.clear();
+        }
         break;
       case "task_catalog_updated":
         this.snapshot(msg.task, msg.draft_images_seq);
@@ -233,16 +262,10 @@ export class TaskModel {
       case "task_created":
         this.set(msg.tid, taskStateFromCreated(msg));
         break;
-      case "task_deleted": {
+      case "task_deleted":
         this.diskCleanupWrites.delete(msg.tid);
-        const task = this.tasks.get(msg.tid);
-        if (task) {
-          this.draftStore.retire(task.uuid);
-          this.tidByUuid.delete(task.uuid);
-        }
-        this.tasks.delete(msg.tid);
+        this.removeTask(msg.tid);
         break;
-      }
       case "task_reload": {
         const task = this.tasks.get(msg.tid);
         if (task) this.set(msg.tid, applyTaskControl(task, msg));
@@ -321,5 +344,6 @@ export class TaskModel {
       default:
         assertNever(msg);
     }
+    this.catalogSync.applied(msg);
   }
 }

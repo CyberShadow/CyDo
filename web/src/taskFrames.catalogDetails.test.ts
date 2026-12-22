@@ -5,7 +5,11 @@ import {
 } from "./historyReplayReset";
 import { expect, it } from "vitest";
 import type { TaskCatalogRow, TaskDetails } from "./generated/protocol";
-import { applyTaskDetails, taskStateFromCatalogRow } from "./taskFrames";
+import {
+  applyTaskDetails,
+  catalogOnlyState,
+  taskStateFromCatalogRow,
+} from "./taskFrames";
 import { composer } from "./taskProjections";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import type { TaskState } from "./types";
@@ -141,6 +145,12 @@ it("fills details and marks them loaded for a catalog-only task", () => {
   });
 });
 
+it("keeps an unchanged catalog-only task by identity", () => {
+  const task = taskStateFromCatalogRow(catalogRow, undefined, "task", 0);
+
+  expect(catalogOnlyState(task)).toBe(task);
+});
+
 it("clears omitted details except the creator", () => {
   const task = taskStateFromCatalogRow(catalogRow, undefined, undefined, 0);
   const loaded = applyTaskDetails(task, details);
@@ -244,6 +254,6 @@ it("stashes replay identity but leaves task details on the old socket", () => {
     detailsLoaded: true,
     configuredDriver: "codex",
     driver: "pi",
-    agentName: "recorded",
+    agentName: catalogRow.agent_name,
   });
 });

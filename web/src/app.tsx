@@ -271,6 +271,7 @@ function TaskPaneHost({
   activeTaskId,
   browserTaskId,
   retainHistory,
+  isCatalogTaskConfirmed,
   draftTid,
   ui,
   retention,
@@ -280,6 +281,7 @@ function TaskPaneHost({
   activeTaskId: string | null;
   browserTaskId: string | null;
   retainHistory: TaskManager["retainHistory"];
+  isCatalogTaskConfirmed: TaskManager["isCatalogTaskConfirmed"];
   draftTid: number | null;
   ui: TaskManager["ui"];
   retention: PaneRetention;
@@ -294,6 +296,8 @@ function TaskPaneHost({
     const pane = panes.get(uuid);
     return (
       pane !== undefined &&
+      pane.tid !== null &&
+      isCatalogTaskConfirmed(pane.tid) &&
       !pane.resourceMissing &&
       (draftTid === null || pane.tid !== draftTid) &&
       !pane.pendingEmpty &&
@@ -565,6 +569,8 @@ function AppContent() {
     null;
   const activeTaskPaneRenderable =
     active !== null &&
+    active.tid !== null &&
+    manager.isCatalogTaskConfirmed(active.tid) &&
     !active.resourceMissing &&
     !active.pendingEmpty &&
     !(draftRoute?.kind === "resolved" && draftRoute.remoteTid === active.tid);
@@ -1031,6 +1037,7 @@ function AppContent() {
                     activeTaskId={activeTaskId}
                     browserTaskId={browserTaskId}
                     retainHistory={retainHistory}
+                    isCatalogTaskConfirmed={manager.isCatalogTaskConfirmed}
                     draftTid={draftTid}
                     ui={ui}
                     retention={paneRetention}

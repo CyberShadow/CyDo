@@ -94,7 +94,6 @@ export const taskStateFieldClasses = {
   statusFile: "snapshot",
   taskType: "catalog",
   entryPoint: "catalog",
-  // Stored init values override these detail defaults at a validated graft.
   agentName: "catalog",
   driver: "connection",
   archived: "catalog",

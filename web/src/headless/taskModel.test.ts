@@ -831,34 +831,42 @@ describe("TaskModel stashed history for an adopted task", () => {
       base: null,
     });
     initial.applyControl({ type: "task_history_end", tid });
-    const stashed = initial.stashHistory();
-    const original = stashed.get(tid)!;
-    const model = new TaskModel(stashed);
+    const previous = initial.tasks.get(tid)!;
+    initial.disconnect();
+    const model = initial;
     model.applyControl(
       tasksListFixture([taskListEntry({ tid, title: "Adopted row" })], true),
     );
-    return { model, original };
+    return { model, previous };
   }
 
   it("drops the stash on task_reload", () => {
     const { model } = adoptStashedTask(2);
     model.applyControl({ type: "task_reload", tid: 2, reason: "exit" });
-    expect(model.stashHistory().has(2)).toBe(false);
+    model.disconnect();
+    expect(model.hasStashedHistory(2)).toBe(false);
   });
 
   it("drops the stash on task_deleted", () => {
     const { model } = adoptStashedTask(2);
     model.applyControl({ type: "task_deleted", catalog_rev: 1, tid: 2 });
-    expect(model.stashHistory().has(2)).toBe(false);
+    model.disconnect();
+    expect(model.hasStashedHistory(2)).toBe(false);
   });
 
-  it("preserves uuid and checkpoint across stashHistory without invalidation", () => {
-    const { model, original } = adoptStashedTask(2);
-    const restashed = model.stashHistory().get(2);
-    expect(restashed?.carried.uuid).toBe(original.carried.uuid);
-    expect(restashed?.history.historyCheckpoint).toEqual(
-      original.history.historyCheckpoint,
+  it("preserves uuid and checkpoint across disconnect without invalidation", () => {
+    const { model, previous } = adoptStashedTask(2);
+    model.disconnect();
+    expect(model.hasStashedHistory(2)).toBe(true);
+    model.applyControl(
+      tasksListFixture([taskListEntry({ tid: 2, title: "Next row" })], true),
     );
+    const adopted = model.tasks.get(2);
+    expect(adopted?.uuid).toBe(previous.uuid);
+    expect(adopted?.resume).toMatchObject({
+      phase: "awaiting",
+      candidate: { history: { historyCheckpoint: previous.historyCheckpoint } },
+    });
   });
 });
 
@@ -888,12 +896,12 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
     });
     model.applyControl({ type: "task_history_end", tid });
     const uuid = model.tasks.get(tid)!.uuid;
-    return { uuid, stashed: model.stashHistory() };
+    model.disconnect();
+    return { uuid, reconnected: model };
   }
 
   it("consumes the stash once when task_updated precedes the task's list row", () => {
-    const { uuid, stashed } = stashTask(2);
-    const reconnected = new TaskModel(stashed);
+    const { uuid, reconnected } = stashTask(2);
     reconnected.applyControl(
       tasksListFixture([taskListEntry({ tid: 1, title: "Root" })], false),
     );
@@ -918,8 +926,7 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
   });
 
   it("drops the stash when task_deleted precedes the task's list row", () => {
-    const { uuid, stashed } = stashTask(2);
-    const reconnected = new TaskModel(stashed);
+    const { uuid, reconnected } = stashTask(2);
     reconnected.applyControl(
       tasksListFixture([taskListEntry({ tid: 1, title: "Root" })], false),
     );
@@ -933,8 +940,7 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
   });
 
   it("drops the stash when task_reload precedes the task's list row", () => {
-    const { uuid, stashed } = stashTask(2);
-    const reconnected = new TaskModel(stashed);
+    const { uuid, reconnected } = stashTask(2);
     reconnected.applyControl(
       tasksListFixture([taskListEntry({ tid: 1, title: "Root" })], false),
     );
@@ -946,13 +952,12 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
         true,
       ),
     );
-    expect(reconnected.tasks.get(2)?.uuid).not.toBe(uuid);
+    expect(reconnected.tasks.get(2)?.uuid).toBe(uuid);
     expect(reconnected.tasks.get(2)?.resume).toBeUndefined();
   });
 
-  it("gives a fresh uuid after task_updated adoption is followed by task_reload and reconnect", () => {
-    const { uuid, stashed } = stashTask(2);
-    const reconnected = new TaskModel(stashed);
+  it("discards history after task_updated adoption is followed by task_reload and reconnect", () => {
+    const { uuid, reconnected } = stashTask(2);
     reconnected.applyControl(
       tasksListFixture([taskListEntry({ tid: 1, title: "Root" })], false),
     );
@@ -962,13 +967,13 @@ describe("TaskModel stashed history during deferred task-list bootstrap", () => 
     );
     expect(reconnected.tasks.get(2)?.uuid).toBe(uuid);
     reconnected.applyControl({ type: "task_reload", tid: 2, reason: "exit" });
-    expect(reconnected.stashHistory().has(2)).toBe(false);
+    reconnected.disconnect();
+    expect(reconnected.hasStashedHistory(2)).toBe(false);
 
-    const nextConnection = new TaskModel(reconnected.stashHistory());
-    nextConnection.applyControl(
+    reconnected.applyControl(
       tasksListFixture([taskListEntry({ tid: 2, title: "Fresh row" })], true),
     );
-    expect(nextConnection.tasks.get(2)?.uuid).not.toBe(uuid);
-    expect(nextConnection.tasks.get(2)?.resume).toBeUndefined();
+    expect(reconnected.tasks.get(2)?.uuid).toBe(uuid);
+    expect(reconnected.tasks.get(2)?.resume).toBeUndefined();
   });
 });

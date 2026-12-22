@@ -40,7 +40,6 @@ export type ComposerModel = {
   local: string;
   op?: Op;
   saveTrigger?: DraftSaveTrigger;
-  connected: boolean;
   interrupted?: Interrupted;
 };
 
@@ -67,8 +66,12 @@ export type ComposerEvent =
   | { type: "recover"; snapshot: ServerComposer }
   | { type: "disconnect" };
 
-export function makeComposer(connected: boolean, tid?: number): ComposerModel {
-  return { tid, local: "", connected };
+export function makeComposer(tid?: number): ComposerModel {
+  return { tid, local: "" };
+}
+
+export function composerIsClean(model: ComposerModel) {
+  return clean(model) && !model.interrupted && !model.saveTrigger;
 }
 
 export const normalizeTextareaValue = (text: string) =>
@@ -111,10 +114,13 @@ function clean(model: ComposerModel) {
   return model.op === undefined && model.local === model.base?.text;
 }
 
-export function composerAcceptsPress(model: ComposerModel | undefined) {
+export function composerAcceptsPress(
+  model: ComposerModel | undefined,
+  connected: boolean,
+) {
   return (
-    !!model?.connected &&
-    model.tid !== undefined &&
+    connected &&
+    model?.tid !== undefined &&
     !!model.base &&
     (!model.op || (model.op.kind === "set" && !model.op.queued))
   );
@@ -149,10 +155,18 @@ function recover(
   const { base, interrupted } = model;
   let local = model.local;
   if (!base) {
-    local = prepend(snapshot.text, local);
+    local = local === "" ? snapshot.text : prepend(snapshot.text, local);
   } else {
     const writes = snapshot.rev - base.rev;
     if (writes < 0) throw new Error("Draft revision went backwards");
+    if (clean(model) && !interrupted)
+      return {
+        ...model,
+        base: snapshot,
+        local: snapshot.text,
+        saveTrigger: undefined,
+      };
+
     // Our write carried base.rev, so if it landed it was the first write.
     let landedPrefix: string | undefined;
     if (interrupted) {
@@ -177,7 +191,6 @@ function recover(
     local,
     base: snapshot,
     op: undefined,
-    connected: true,
     interrupted: undefined,
     saveTrigger: "recovery",
   };
@@ -187,6 +200,7 @@ export function reduceComposer(
   model: ComposerModel,
   event: ComposerEvent,
   correlation: string,
+  connected: boolean,
 ): {
   model: ComposerModel;
   effects: readonly ComposerEffect[];
@@ -231,7 +245,7 @@ export function reduceComposer(
       model = { ...model, saveTrigger: event.trigger };
       break;
     case "press":
-      if (!composerAcceptsPress(model))
+      if (!composerAcceptsPress(model, connected))
         throw new Error("Cannot accept Send before the composer is ready");
       model = { ...model, local: "" };
       if (model.op?.kind === "set") {
@@ -361,17 +375,16 @@ export function reduceComposer(
       model = recover(model, event.snapshot);
       break;
     case "disconnect": {
-      if (!model.connected) break;
       const { op } = model;
-      const queued = op?.kind === "set" ? op.queued : undefined;
+      if (!op) break;
+      const queued = op.kind === "set" ? op.queued : undefined;
       model = {
         ...model,
         interrupted:
-          op?.kind === "set"
+          op.kind === "set"
             ? { result: op.content }
-            : op && { result: op.composer, sealed: op.item.text },
+            : { result: op.composer, sealed: op.item.text },
         local: queued ? prepend(queued.text, model.local) : model.local,
-        connected: false,
         op: undefined,
       };
       break;
@@ -379,7 +392,7 @@ export function reduceComposer(
   }
 
   const { base, tid, local, saveTrigger, op } = model;
-  if (!model.connected || tid === undefined || !base || op)
+  if (!connected || tid === undefined || !base || op)
     return { model, effects, prepended };
   const identity = { tid, base_rev: base.rev, correlation_id: correlation };
   if (saveTrigger && local !== base.text) {

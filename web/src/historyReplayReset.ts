@@ -188,17 +188,6 @@ export function reconcileInputDraft(task: TaskState): string | undefined {
   return remaining.map((draft) => draft.text).join("\n\n");
 }
 
-type TaskResetLifecycle = Pick<
-  TaskState,
-  | "alive"
-  | "isProcessing"
-  | "ending"
-  | "canKill"
-  | "killScope"
-  | "needsAttention"
-  | "hasPendingQuestion"
->;
-
 type HistoryFields<C extends "history" | "window" | "carried" | "snapshot"> = {
   [K in FieldsOf<C>]-?: TaskState[K];
 };
@@ -316,14 +305,10 @@ export function graftHistory(
     ...task,
     ...candidate.history,
     driver: candidate.history.historyIdentity?.driver ?? task.driver,
-    agentName: candidate.history.historyIdentity?.agentName ?? task.agentName,
   };
 }
 
-function resetTaskTimeline(
-  task: TaskState,
-  lifecycle: TaskResetLifecycle,
-): TaskState {
+function resetTaskTimeline(task: TaskState): TaskState {
   return {
     ...task,
     ...emptyHistoryProjection(),
@@ -335,7 +320,6 @@ function resetTaskTimeline(
     historyTotal: undefined,
     historyReceived: undefined,
     undoPending: undefined,
-    ...lifecycle,
   };
 }
 
@@ -348,15 +332,7 @@ export function resetTaskForHistoryReplay(
   task: TaskState,
   total: number,
 ): TaskState {
-  const reset = resetTaskTimeline(task, {
-    alive: task.alive,
-    isProcessing: task.isProcessing,
-    ending: task.ending,
-    canKill: task.canKill,
-    killScope: task.killScope,
-    needsAttention: task.needsAttention,
-    hasPendingQuestion: task.hasPendingQuestion,
-  });
+  const reset = resetTaskTimeline(task);
 
   return {
     ...reset,
@@ -380,15 +356,8 @@ export function resetTaskForReload(
   // An undo arriving before an exit replay can lose the suffix cleared here.
   // Recovery in that order is deferred to the server-side submission ledger.
   return {
-    ...resetTaskTimeline(task, {
-      alive: false,
-      isProcessing: false,
-      ending: false,
-      canKill: false,
-      killScope: undefined,
-      needsAttention: false,
-      hasPendingQuestion: false,
-    }),
+    ...resetTaskTimeline(task),
+    killScope: undefined,
     // A rewritten history can assign an old sequence to a different event.
     messageIdEpoch: task.messageIdEpoch + 1,
     historyRowLineage: undefined,

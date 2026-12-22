@@ -1,3 +1,4 @@
+import { fieldsOfClass, type FieldsOf } from "./taskStateFields";
 import type { AssistantContentBlock } from "./types";
 import type { ItemStartedEvent } from "./protocol";
 import { matchesHistoryReceipt } from "./historyReferenceTargets";
@@ -178,6 +179,7 @@ export function taskStateFromCatalogRow(
   existing: TaskState | undefined,
   existingUuid: string | undefined,
   draftImagesSeq: number,
+  reuseExisting = false,
 ): TaskState {
   const base = existing ?? makeTaskState(entry.tid);
   const alive = entry.alive ?? false;
@@ -199,7 +201,7 @@ export function taskStateFromCatalogRow(
     base.serverDraftImages.images === images
       ? base.serverDraftImages
       : { images, seq: draftImagesSeq };
-  return {
+  const updated: TaskState = {
     ...base,
     uuid: existingUuid ?? base.uuid,
     detailsLoaded: existing?.detailsLoaded ?? false,
@@ -246,6 +248,58 @@ export function taskStateFromCatalogRow(
     serverDraft: entry.draft || undefined,
     draftRev: entry.draft_rev ?? 0,
     outbox: entry.outbox ?? sharedEmptyArray,
+  };
+  if (
+    reuseExisting &&
+    existing &&
+    updated.uuid === existing.uuid &&
+    updated.historyLoaded === existing.historyLoaded &&
+    catalogFields.every((field) => {
+      const previous = existing[field];
+      const next = updated[field];
+      return (
+        previous === next ||
+        (typeof previous === "object" &&
+          previous !== null &&
+          typeof next === "object" &&
+          next !== null &&
+          JSON.stringify(previous) === JSON.stringify(next))
+      );
+    })
+  )
+    return existing;
+  return updated;
+}
+
+const catalogDefaults = { ...makeTaskState(), detailsLoaded: false };
+const nonCatalogFields = fieldsOfClass(
+  "carried",
+  "connection",
+  "history",
+  "snapshot",
+  "sync",
+  "window",
+).filter(
+  (field) =>
+    field !== "uuid" &&
+    field !== "ordinaryDraftPresent" &&
+    field !== "composerSendBlocked",
+);
+const catalogFields = fieldsOfClass("catalog");
+
+export function catalogOnlyState(task: TaskState): TaskState {
+  if (nonCatalogFields.every((field) => task[field] === catalogDefaults[field]))
+    return task;
+
+  const catalog = Object.fromEntries(
+    catalogFields.map((field) => [field, task[field]]),
+  ) as Pick<TaskState, FieldsOf<"catalog">>;
+  return {
+    ...catalogDefaults,
+    ...catalog,
+    uuid: task.uuid,
+    ordinaryDraftPresent: task.ordinaryDraftPresent,
+    composerSendBlocked: task.composerSendBlocked,
   };
 }
 
@@ -403,7 +457,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
     case "task_details":
       return applyTaskDetails(task, msg.details);
     case "title_update":
-      return { ...task, title: msg.title };
+      return { ...task, title: msg.title || undefined };
     case "draft_images_updated":
       if (msg.draft_images.seq < task.serverDraftImages.seq)
         throw new Error("Draft image sequence went backwards");
@@ -768,13 +822,6 @@ export function reduceTaskEventIn(
       updated = batch.object(updated);
       updated.preReloadDrafts = drafts;
     }
-  }
-  if (
-    origin === "live" &&
-    (msg.type === "turn/result" || msg.type === "process/exit")
-  ) {
-    updated = batch.object(updated);
-    updated.isProcessing = false;
   }
   return updated;
 }

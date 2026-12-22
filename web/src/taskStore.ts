@@ -306,16 +306,23 @@ export class TaskStore implements TaskReader {
   }
 
   unpublish(uuid: string): void {
-    if (!this.table.has(uuid)) return;
-    this.removeTid(uuid);
-    this.table.delete(uuid);
-    this.projections.delete(uuid);
-    this.queue(this.taskChannels.get(uuid));
-    for (const index of Object.values(this.indexes)) {
-      if (index.remove(uuid)) {
-        index.invalidate();
-        this.queueIndex(index.channel);
-      }
+    this.unpublishAll([uuid]);
+  }
+
+  unpublishAll(uuids: Iterable<string>): void {
+    const changedIndexes = new Set<TaskIndex<unknown>>();
+    for (const uuid of uuids) {
+      if (!this.table.has(uuid)) continue;
+      this.removeTid(uuid);
+      this.table.delete(uuid);
+      this.projections.delete(uuid);
+      this.queue(this.taskChannels.get(uuid));
+      for (const index of Object.values(this.indexes))
+        if (index.remove(uuid)) changedIndexes.add(index);
+    }
+    for (const index of changedIndexes) {
+      index.invalidate();
+      this.queueIndex(index.channel);
     }
     this.notify();
   }
