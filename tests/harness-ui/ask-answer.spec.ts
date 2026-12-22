@@ -124,7 +124,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
         "[SYSTEM: Follow-up question from parent task (qid=",
       ) &&
       eventText(event).includes("any follow-up?"),
-    { sinceIndex: parentAskStarted.index + 1 },
+    { sinceIndex: followUpStart },
   );
   const childFollowUpText = eventText(childFollowUp.event);
   const qid = childFollowUpText.match(/qid=(\d+)/)?.[1];
@@ -150,7 +150,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
       tid === 1 &&
       event.type === "item/result" &&
       event.item_id === parentAskItemId,
-    { sinceIndex: childAnswerStarted.index + 1 },
+    { sinceIndex: parentAskStarted.index + 1 },
   );
   expect(eventText(parentAskResult.event)).toMatch(/"incoming_event"\s*:/);
   expect(parseTaskResultItems(parentAskResult.event)).toEqual(

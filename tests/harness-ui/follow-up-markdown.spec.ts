@@ -49,7 +49,7 @@ test("Follow-up from parent renders body as Markdown (live and after reload)", a
   );
   await waitForEvent(
     events,
-    askStarted.index + 1,
+    askStart,
     ({ tid, event }) =>
       tid === 2 &&
       event.type === "item/started" &&

@@ -130,6 +130,8 @@ export function observeTaskStatuses(page: Page, tid: number): string[] {
   return statuses;
 }
 
+// Events from different tasks have no fixed order. Anchor on the same task
+// or on a mark taken before the action.
 export async function waitForTaskEvent(
   observed: ObservedTaskEvent[],
   predicate: (event: ObservedTaskEvent) => boolean,

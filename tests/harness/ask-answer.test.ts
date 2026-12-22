@@ -148,6 +148,8 @@ function waitForFrame(
   });
 }
 
+// Events from different tasks have no fixed order. Anchor on the same task
+// or on a mark taken before the action.
 function waitForStart(
   client: HarnessClient,
   tid: number,
@@ -267,7 +269,7 @@ harnessTest(
     const followUp = await waitForStart(
       client,
       child,
-      ask.index + 1,
+      start,
       (event) =>
         event.item_type === "user_message" &&
         (agentType === "claude" || !event.is_replay) &&
@@ -295,7 +297,7 @@ harnessTest(
       client,
       parent,
       ask.event.item_id,
-      answer.index + 1,
+      ask.index + 1,
     );
     const answerResult = await waitForResultFrame(
       client,
