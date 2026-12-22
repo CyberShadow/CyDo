@@ -13,14 +13,14 @@ import {
   waitForUserHistoryAnchor,
 } from "./history-actions";
 
-// Codex does not support undo at an assistant boundary (15d7792c).
-// Pi and Antigravity lack conversation undo.
+// Codex and Antigravity have no undo at an assistant boundary (15d7792c).
+// Pi lacks conversation undo.
 harnessTest(
   "offline assistant undo retains its prompt",
   {
     except: ["codex", "pi", "agy"],
     because:
-      "Codex has no undo at an assistant boundary. Pi and Antigravity have no conversation undo.",
+      "Codex and Antigravity have no undo at an assistant boundary. Pi lacks conversation undo.",
   },
   async ({ client, agentType }) => {
     const prompt = "ASSISTANT_UNDO_PROMPT";
@@ -87,12 +87,12 @@ harnessTest(
   },
 );
 
-// Pi and Antigravity do not support conversation undo.
+// Pi does not support conversation undo.
 harnessTest(
   "refuses a stale undo preview and accepts a fresh scope",
   {
-    except: ["pi", "agy"],
-    because: "Pi and Antigravity do not support conversation undo.",
+    except: ["pi"],
+    because: "Pi does not support conversation undo.",
   },
   async ({ client, agentType }) => {
     const first = "UNDO_SCOPE_FIRST";

@@ -1,6 +1,7 @@
 module cydo.server.history_lineage;
 
 import core.time : MonoTime, minutes;
+import std.exception : enforce;
 import std.logger : infof;
 
 import ae.sys.timing : mainTimer, Timer, TimerTask;
@@ -9,6 +10,7 @@ import cydo.agent.contract : TaskHistoryResolution, TaskHistoryResolutionKind, U
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.domain.tasks.model : historyWatermark, TaskData, Watermark;
 import cydo.protocol : TaskReloadReason;
+import cydo.server.app : App;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher;
 import cydo.web.client_hub : ClientHub;
 import cydo.workflow.history.jsonl_tracker : JsonlTracker;
@@ -17,6 +19,25 @@ import cydo.workflow.history.pipeline : HistoryEventPipeline;
 import cydo.workflow.sessions.task_runner : HistoryOwner, TaskSessionRunner;
 
 package(cydo):
+
+void rebindUndoneSession(App app, int tid, int childTid, string oldSid, string newSid, ref bool committed)
+{
+	auto task = app.lookupTask(tid);
+	enforce(task !is null, "Task not found");
+	auto child = app.lookupTask(childTid);
+	assert(child !is null && child.agentSessionId.length == 0);
+	enforce(task.agentSessionId == oldSid, "Task history changed before undo completed");
+	app.withTaskMutationTransaction({
+		app.persistence.setAgentSessionId(childTid, oldSid);
+		app.persistence.setAgentSessionId(tid, newSid);
+	});
+	committed = true;
+	TaskData.rebindSessionIds(*task, *child, newSid, oldSid);
+	app.publishImportOwnershipChange(oldSid);
+	app.publishImportOwnershipChange(newSid);
+	app.taskList.catalogChanged(childTid);
+	app.taskList.catalogChanged(tid);
+}
 
 struct HistoryLineageHost
 {

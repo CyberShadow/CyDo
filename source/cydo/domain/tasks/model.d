@@ -3286,6 +3286,14 @@ struct TaskData
 	private string agentSessionId_;
 	@property string agentSessionId() const { return agentSessionId_; }
 	@property void agentSessionId(string value) { agentSessionId_ = value; catalogChanged(); }
+
+	package(cydo) static void rebindSessionIds(ref TaskData source, ref TaskData backup,
+		string sourceId, string backupId) nothrow
+	{
+		source.agentSessionId_ = sourceId;
+		backup.agentSessionId_ = backupId;
+	}
+
 	bool isRunning(bool sessionAlive) const pure
 	{
 		if (runStateFromOwnerHost(resource.kind))

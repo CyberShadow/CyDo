@@ -132,6 +132,7 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 			result.fork.user = HistoryOperationMechanism.agy_native;
 			result.fork.agent_turn = HistoryOperationMechanism.agy_native;
 		}
+		result.undo.user = HistoryOperationMechanism.agy_native;
 		return result;
 
 	case AgentDriver.codex:
@@ -174,6 +175,7 @@ package(cydo) struct HistoryBoundaryEvent
 	@JSONOptional bool is_sidechain;
 	@JSONOptional bool pending;
 	@JSONOptional string parent_tool_use_id;
+	@JSONOptional bool ends_root_turn;
 	@JSONOptional HistoryBoundary history_boundary;
 	@JSONOptional bool native_uuid_ambiguous;
 	@JSONOptional bool isCompactSummary;
@@ -417,6 +419,7 @@ unittest
 			expected.fork.user = HistoryOperationMechanism.agy_native;
 			expected.fork.agent_turn = HistoryOperationMechanism.agy_native;
 		}
+		expected.undo.user = HistoryOperationMechanism.agy_native;
 		assert(selectHistoryOperations(AgentDriver.agy, state, 0) == expected);
 	}
 	assert(!hasPersistedBoundaryOperations(AgentDriver.agy));

@@ -2713,7 +2713,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 		assert(kind == TaskResourceKind.whole_session);
 		return TaskCapabilities(
 			send: true, interrupt: true, stop: true, resume: true, draft: true,
-			configure: true, respond: true, manage: true, ask_target: true, fork: true,
+			configure: true, respond: true, manage: true, ask_target: true, fork: true, undo: true,
 		);
 	}
 

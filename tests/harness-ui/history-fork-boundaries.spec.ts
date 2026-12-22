@@ -133,9 +133,9 @@ async function assertChild(
 
 // Codex native fork boundaries are covered separately (40647c8e).
 // Copilot native user forks cut before the selected prompt and restore it as a draft.
-// Pi and agy do not support conversation forks.
-// The user-fork assertion for OpenCode would need to expect a draft, as it
-// does for Copilot. OpenCode cuts before the selected prompt.
+// Pi does not support conversation forks.
+// Antigravity and OpenCode seed a draft when cutting before a prompt.
+// This case only checks draft recovery for Copilot.
 test(
   "non-Codex fork boundaries retain the expected prefix and isolate parents",
   { tag: ["@no-codex", "@no-pi", "@no-agy", "@no-opencode"] },
@@ -261,10 +261,8 @@ test(
   },
 );
 
-// Antigravity does not support history forks at a selected message.
 test(
   "earlier assistant reply follows fork capabilities during a stalled turn",
-  { tag: "@no-agy" },
   async ({ page, agentType }) => {
     const earlierReply = "FORK_BEFORE_STALL";
     await enterSession(page);
@@ -291,11 +289,12 @@ test(
     await expect(statusBand).toHaveAttribute("data-status", "working");
     await earlierAssistant.hover();
 
-    // Native Codex, Copilot, and OpenCode forks are unavailable during a running turn.
+    // Native Codex, Copilot, OpenCode, and Antigravity forks are unavailable during a running turn.
     if (
       agentType === "codex" ||
       agentType === "copilot" ||
       agentType === "opencode" ||
+      agentType === "agy" ||
       !supportsFork
     ) {
       await expect(forkButton).toHaveCount(0);

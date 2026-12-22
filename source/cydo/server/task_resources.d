@@ -637,7 +637,8 @@ final class TaskResources
 		if (auto resources = owner in byOwner)
 			foreach (resource, child; *resources)
 				if (resource.kind == TaskResourceKind.claude_pre_undo
-					|| (ownerTruncated && resource.kind == TaskResourceKind.copilot_subagent))
+					|| (ownerTruncated && (resource.kind == TaskResourceKind.copilot_subagent
+						|| resource.kind == TaskResourceKind.agy_subagent)))
 					host.historyPipeline().resolveResource(child, invalidate: true);
 	}
 

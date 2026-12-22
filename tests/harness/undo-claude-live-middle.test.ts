@@ -61,10 +61,10 @@ function userPrompt(turn: string) {
   return `Please reply with "${turn}"`;
 }
 
-// Pi and Antigravity do not support conversation undo.
+// Pi does not support conversation undo.
 harnessTest(
   "all agents publish canonical boundary patches without duplicate transcript messages",
-  { except: ["pi", "agy"], because: "Pi and Antigravity do not support conversation undo." },
+  { except: ["pi"], because: "Pi does not support conversation undo." },
   async ({ client, agentType }) => {
     const bootstrap = "boundary-bootstrap";
     // master undo-claude-live-middle.spec.ts:197
@@ -82,7 +82,7 @@ harnessTest(
     client.sendMessage(tid, targetPrompt);
     // master undo-claude-live-middle.spec.ts:206
     await expect(assistantText(view, turn)).toBeVisible();
-    if (agentType === "opencode") await client.waitForTurnIdle(tid);
+    if (agentType === "opencode" || agentType === "agy") await client.waitForTurnIdle(tid);
     if (agentType === "claude") {
       const liveUser = await waitForUserHistoryAnchor(client, tid, turn);
       const liveReply = await assistantUndoAnchor(client, tid, view, turn);
@@ -104,10 +104,10 @@ harnessTest(
       }
     }
     const frames = client.rawFrames as readonly any[];
-    // Codex and Copilot publish user boundaries with the emitted row. End can
-    // replay the same message in a new history generation.
+    // Codex, Copilot, and Antigravity publish user boundaries with the row.
+    // End can replay the same message in a new history generation.
     const userBoundaryAtEmission =
-      agentType === "codex" || agentType === "copilot";
+      agentType === "codex" || agentType === "copilot" || agentType === "agy";
     const liveFrames = userBoundaryAtEmission ? frames.slice() : null;
     // master undo-claude-live-middle.spec.ts:213
     await endTask(client, tid);
@@ -123,7 +123,7 @@ harnessTest(
             typeof patch.event.boundary?.anchor === "string",
         );
         // master undo-claude-live-middle.spec.ts:221
-        assert.ok(replacements.length > 0);
+        if (agentType !== "agy") assert.ok(replacements.length > 0);
         // master undo-claude-live-middle.spec.ts:222
         assert.equal(
           new Set(replacements.map(({ patch }) => patch.base)).size,
@@ -135,7 +135,11 @@ harnessTest(
             replacements.map(({ patch }) => patch.event.boundary?.kind),
           ),
           new Set(
-            userBoundaryAtEmission ? ["agent_turn"] : ["user", "agent_turn"],
+            agentType === "agy"
+              ? []
+              : userBoundaryAtEmission
+                ? ["agent_turn"]
+                : ["user", "agent_turn"],
           ),
         );
         const targetUsers = (liveFrames ?? frames).filter(
@@ -173,6 +177,18 @@ harnessTest(
       },
     );
 
+    const liveReplyAnchor =
+      agentType === "agy"
+        ? liveFrames
+            ?.filter(
+              (frame) =>
+                frame.event?.type === "turn/stop" &&
+                frame.event.history_boundary?.kind === "agent_turn",
+            )
+            .pop()?.event.history_boundary.anchor
+        : undefined;
+    if (agentType === "agy") assert.ok(liveReplyAnchor);
+
     const reconnectStart = frames.length;
     client.disconnect();
     await client.reconnect();
@@ -199,6 +215,16 @@ harnessTest(
     });
     // strengthen: S3 master undo-claude-live-middle.spec.ts:292
     assert.ok(replayPayload(taskFrames(client, tid, replayStart), -1));
+    if (agentType === "agy") {
+      assert.equal(await waitForReplyBoundary(client, tid, view, turn), liveReplyAnchor);
+      assert.equal(
+        await waitForUserHistoryAnchor(client, tid, turn),
+        liveFrames!.find((frame) =>
+          frame.event?.history_boundary?.kind === "user" &&
+          frame.event.content?.[0]?.text === targetPrompt,
+        )?.event.history_boundary.anchor,
+      );
+    }
   },
 );
 
@@ -266,7 +292,7 @@ async function assertTurnPresence(
 }
 
 // Codex does not support undo at an assistant boundary (40647c8e).
-// Pi and Antigravity do not support conversation undo.
+// Pi does not support conversation undo.
 harnessTest(
   "non-Codex live idle undo removes selected user or assistant history",
   {

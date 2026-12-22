@@ -415,12 +415,12 @@ harnessTest(
   },
 );
 
-// Pi and Antigravity do not support conversation undo.
+// Pi does not support conversation undo.
 harnessTest(
   "replays a new generation after another client undoes while disconnected",
   {
-    except: ["pi", "agy"],
-    because: "Pi and Antigravity do not support conversation undo.",
+    except: ["pi"],
+    because: "Pi does not support conversation undo.",
   },
   async ({ client, agentType }) => {
     const tid = await seed(client, agentType);
@@ -451,12 +451,12 @@ harnessTest(
   },
 );
 
-// Pi and Antigravity do not support conversation undo.
+// Pi does not support conversation undo.
 harnessTest(
   "restores history when a peer reloads before the resume header",
   {
-    except: ["pi", "agy"],
-    because: "Pi and Antigravity do not support conversation undo.",
+    except: ["pi"],
+    because: "Pi does not support conversation undo.",
   },
   async ({ client, agentType }) => {
     const tid = await seed(client, agentType);
@@ -1041,13 +1041,13 @@ for (const detached of [false, true]) {
 }
 
 for (const detach of [true, false]) {
-  // Pi, Antigravity, and OpenCode expose no Undo history operation.
+  // Pi lacks conversation undo. OpenCode remains excluded from the peer replay cases.
   harnessTest(
     detach
       ? "revisits a detached task after a peer undoes a missed turn"
       : "revisits a subscribed task after a peer undoes a new turn",
     {
-      except: ["pi", "agy", "opencode"],
+      except: ["pi", "opencode"],
       because: "Requires conversation Undo.",
     },
     async ({ client, agentType }) => {

@@ -8,14 +8,12 @@ import {
   waitForUserHistoryAnchor,
 } from "./history-actions";
 
-// Codex excluded: the assertion targets queue-operation history, while
-// Codex uses a different steering protocol (1e61bd05).
-// Pi and Antigravity lack undo. OpenCode does not give mid-turn steers undo boundaries.
+// This check needs queue-operation history from steering. Pi lacks undo.
 harnessTest(
   "undo removes preceding queue-operation lines from steering message",
   {
     except: ["codex", "pi", "agy", "opencode"],
-    because: "Requires queue-operation history and an undo boundary on a mid-turn steer. OpenCode has neither.",
+    because: "Requires queue-operation history for the mid-turn steer.",
   },
   async ({ client, agentType }) => {
     // master undo-steering.spec.ts:15

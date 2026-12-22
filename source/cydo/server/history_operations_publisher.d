@@ -3,6 +3,7 @@ module cydo.server.history_operations_publisher;
 import ae.net.asockets : onNextTick, socketManager;
 
 import cydo.agent.contract : TaskHistoryResolution, TaskHistoryResolutionKind;
+import cydo.agent.drivers.agy : AgySession;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.agent.drivers.copilot : CopilotSession;
@@ -174,7 +175,8 @@ final class HistoryOperationsPublisher
 	/// is held still receives the transition when that same turn can be named again.
 	void publishUndoTurnChange(int tid)
 	{
-		publish(tid, cast(CopilotSession) host.taskSessionRunner().sessionForTask(tid) !is null);
+		auto session = host.taskSessionRunner().sessionForTask(tid);
+		publish(tid, cast(CopilotSession) session !is null || cast(AgySession) session !is null);
 	}
 
 	private void publish(int tid, bool undoHistoryAppended)

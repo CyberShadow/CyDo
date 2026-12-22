@@ -39,7 +39,7 @@ import cydo.server.task_creation : TaskCreation, TaskCreationHost, outsideWorksp
 	taskCreationRefusal, unresolvedProjectRefusal;
 import cydo.server.session_steering;
 import cydo.server.session_mcp : SessionMcp, SessionMcpHost;
-import cydo.server.history_lineage : HistoryLineage, HistoryLineageHost;
+import cydo.server.history_lineage : HistoryLineage, HistoryLineageHost, rebindUndoneSession;
 import cydo.server.task_status_files : TaskStatusFiles, TaskStatusFilesHost;
 import cydo.server.history_operations_publisher : HistoryOperationsPublisher, HistoryOperationsPublisherHost;
 import cydo.server.task_resources : TaskResources, TaskResourcesHost;
@@ -1047,10 +1047,9 @@ class App
 				persistence.setAgentSessionId(tid, agentSessionId);
 				publishImportOwnershipChange(agentSessionId);
 			},
+			rebindUndoneSession: (int tid, int childTid, string oldSid, string newSid, ref bool committed) => rebindUndoneSession(this, tid, childTid, oldSid, newSid, committed),
 			setRelationType: &persistence.setRelationType,
-			setTitle: (int tid, string title) {
-				persistence.setTitle(tid, title);
-			},
+			setTitle: &persistence.setTitle,
 			transitionTask: &transitionTask,
 			transitionTaskFrom: &transitionTask,
 			normalizeHistoryUserMessage: &systemMessageNormalizer.normalizeKnownSystemMessageMeta,

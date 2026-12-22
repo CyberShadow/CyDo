@@ -67,10 +67,10 @@ function appendedRewindMarker(path: string, before: Buffer) {
   expect(markers).toHaveLength(1);
   return markers[0];
 }
-// Pi and agy do not support conversation undo.
+// Pi does not support conversation undo.
 test(
   "undo moves user message text to input box",
-  { tag: ["@no-pi", "@no-agy"] },
+  { tag: "@no-pi" },
   async ({ page, agentType }) => {
     const taskCreatedEvents: Array<Pick<TaskCreatedMessage, "tid"> & Partial<Pick<TaskCreatedMessage, "parent_tid" | "relation_type">>> = [];
     const taskUpdates: TaskUpdatedMessage[] = [];
@@ -286,8 +286,8 @@ test(
   }
 );
 
-// Codex does not support undo at an assistant boundary (15d7792c).
-// Pi and agy do not support conversation undo.
+// Codex and Antigravity lack assistant-boundary undo.
+// Pi does not support conversation undo.
 // The follow-up is sent as soon as reply text appears. OpenCode can deliver
 // both prompts in one execution, leaving the follow-up without an undo boundary.
 test(

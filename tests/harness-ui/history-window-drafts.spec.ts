@@ -89,10 +89,10 @@ test(
   },
 );
 
-// Pi and agy do not support conversation undo.
+// Pi does not support conversation undo.
 test(
   "bounded undo recovers only the removed prompt",
-  { tag: ["@no-pi", "@no-agy"] },
+  { tag: "@no-pi" },
   async ({ page, agentType }) => {
     const timeout = responseTimeout(agentType);
     const kept = "run command echo kept-before-undo";

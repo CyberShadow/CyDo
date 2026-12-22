@@ -536,8 +536,7 @@ test(
   },
 );
 
-// Codex does not support assistant-boundary undo (40647c8e).
-// Pi and agy do not support conversation undo.
+// Codex and Antigravity lack assistant-boundary undo. Pi lacks conversation undo.
 // Follow-ups are sent as soon as reply text appears. OpenCode can deliver
 // both prompts in one execution, leaving the follow-up without an undo boundary.
 test(

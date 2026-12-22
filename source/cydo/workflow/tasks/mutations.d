@@ -135,6 +135,7 @@ struct TaskMutationServiceHost
 	Persistence* delegate() persistence;
 	void delegate(int tid) deleteTask;
 	void delegate(int tid, string agentSessionId) setAgentSessionId;
+	void delegate(int tid, int childTid, string oldSid, string newSid, ref bool committed) rebindUndoneSession;
 	void delegate(int tid, string relationType) setRelationType;
 	void delegate(int tid, string title) setTitle;
 	void delegate(int tid, TaskStatus expectedFrom, TaskStatus to,
@@ -992,6 +993,7 @@ private:
 		bool backsUpEveryUndo;
 		NativeFileRevertPlan function(ref HistoryStore, size_t, HistoryBoundary) filePlan;
 		bool filesRequireConversation;
+		bool rebindsSource;
 	}
 
 	private static immutable NativeHistoryMutation[AgentDriver] nativeHistoryMutations = [
@@ -1065,13 +1067,13 @@ private:
 		AgentDriver.agy: NativeHistoryMutation(
 			HistoryOperationMechanism.agy_native, "Antigravity", "session", UndoCountUnit.history_entries,
 			(AgentSession owner) => cast(AgySession) owner,
-			null, null, null, null, null,
+			null, null, null, &agyUndoScope, null,
 			(Agent agent, string sessionId, HistoryBoundary boundary, ProcessLaunch launch,
 				void delegate(string) completed, void delegate(string) failed) {
 				(cast(AgyAgent) agent).coldForkHistory(sessionId, boundary, launch)
 					.then(completed, (Exception error) { failed(error.msg); }).ignoreResult();
 			},
-			true, false,
+			true, false, false, null, false, true,
 		),
 	];
 
@@ -1181,6 +1183,34 @@ private:
 		return nativeAnchorUndoScope(history, matchedSeq, count);
 	}
 
+	private static string agyUndoScope(ref HistoryStore history, size_t matchedSeq,
+		AgentSession owner, out int count, out bool bound)
+	{
+		import ae.utils.array : as;
+
+		auto live = cast(AgySession) owner;
+		bound = live is null || live.nativeUndoScopeBound;
+		string[] rows;
+		for (auto seq = matchedSeq; seq < history.length; seq++)
+		{
+			TaskEnvelope!HistoryBoundaryEvent entry;
+			history[seq].enter((scope const(ubyte)[] bytes) {
+				entry = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+			});
+			if (entry.isUnconfirmed)
+				continue;
+			auto row = entry.event;
+			const reply = row.type == "turn/stop" && row.ends_root_turn;
+			if (reply || (row.type == "item/started" && row.item_type == "user_message"))
+			{
+				rows ~= row.uuid.length > 0 ? row.uuid : (reply ? "<reply>" : "<user>");
+				if (!row.is_synthetic)
+					++count;
+			}
+		}
+		return undoScope(count, rows);
+	}
+
 	private static string nativeAnchorUndoScope(ref HistoryStore history, size_t matchedSeq, out int count)
 	{
 		import ae.utils.array : as;
@@ -1228,6 +1258,7 @@ private:
 		string relationType;
 		string failurePrefix;
 		string draft;
+		void delegate(int childTid, string forkedId, ref bool committed) bind;
 	}
 
 	private alias NativeHistoryChildMaterialized =
@@ -1284,6 +1315,7 @@ private:
 		import std.datetime : Clock;
 
 		int childTid = -1;
+		bool bindingCommitted;
 		ProcessLaunch childLaunch;
 		bool ownsChildLaunch;
 		bool settled;
@@ -1302,7 +1334,7 @@ private:
 				if (closeOwner)
 					closeOwner();
 			cleanupChildLaunch();
-			if (childTid >= 0)
+			if (childTid >= 0 && !bindingCommitted)
 			{
 				host_.deleteTask(childTid);
 				childTid = -1;
@@ -1418,8 +1450,13 @@ private:
 					auto currentChild = host_.getTask(childTid);
 					assert(currentChild !is null,
 						"Fork child task must exist until fork completion");
-					currentChild.agentSessionId = sessionId;
-					host_.setAgentSessionId(childTid, sessionId);
+					if (childSpec.bind)
+						childSpec.bind(childTid, sessionId, bindingCommitted);
+					else
+					{
+						currentChild.agentSessionId = sessionId;
+						host_.setAgentSessionId(childTid, sessionId);
+					}
 					currentChild.installProcessQueue(new TaskProcessQueue(
 						host_.makeProcessQueueSF(childTid), ProcessState.Dead));
 					// The child's history is driver-served, like its parent's.
@@ -1460,6 +1497,48 @@ private:
 		catch (Exception e)
 		{
 			fail(e.msg);
+		}
+	}
+
+	private void rebindNativeUndo(MutationReplySocket ws, int tid, HistoryAccess source,
+		HistoryBoundary boundary, const(NativeHistoryMutation)* mutation, AgentSession mapped,
+		HistoryOperationLaunchContext destination)
+	{
+		auto undo = new NativeHistoryRevert(ws, tid, boundary.anchor);
+		undo.reloadsOnFailure_ = true;
+		Promise!void rebind()
+		{
+			auto done = new Promise!void;
+			NativeHistoryChildSpec childSpec;
+			childSpec.titleSuffix = " (pre-undo)";
+			childSpec.emptyTitle = "(pre-undo)";
+			childSpec.relationType = "undo-backup";
+			childSpec.failurePrefix = "Undo failed: pre-undo backup";
+			childSpec.bind = (int childTid, string forkedId, ref bool committed) {
+				host_.rebindUndoneSession(tid, childTid, source.sessionId, forkedId, committed);
+			};
+			materializeNativeHistoryChild(ws, tid, source, boundary, mutation, null, null, childSpec, destination,
+				(int childTid, string workspace, string projectPath) {
+					host_.broadcastTaskCreated(TaskCreatedMessage("task_created", childTid,
+						workspace, projectPath, tid, "undo-backup"));
+					host_.getTask(childTid).catalogPending = false;
+					done.fulfill();
+				}, (Exception error) { done.reject(error); });
+			return done.then(() {
+				undo.backedUp();
+				undo.revertDispatched_ = true;
+				undo.settle(null);
+			}, &undo.settle);
+		}
+		if (mapped !is null)
+			undo.stop(&rebind);
+		else
+		{
+			try
+				host_.holdTaskDead(tid, &rebind, EndMode.cancelTurn)
+					.except(&undo.settle).except(&failFastNativeUndo).ignoreResult();
+			catch (Exception error)
+				undo.settle(error);
 		}
 	}
 
@@ -1952,11 +2031,13 @@ private:
 							auto launchTid = td.resource.isVirtual ? ownerTid(*td, host_.getTask) : tid;
 							host_.captureHistoryOperationLaunch(launchTid, access, destination, true, &probes.grant);
 							// Capture the mapped owner's launch context before waiting for its exit.
-							if (!mutation.backsUpEveryUndo || session is null)
+							if (!mutation.rebindsSource && (!mutation.backsUpEveryUndo || session is null))
 								sourceLaunch = host_.captureNativeHistorySource(launchTid, access, destination, &probes.grant);
 						}
 						catch (Exception e)
 							return fail(e.msg);
+						if (mutation.rebindsSource)
+							return rebindNativeUndo(ws, tid, access, boundary, mutation, mapped, destination);
 						auto undo = new NativeHistoryRevert(ws, tid, boundary.anchor, mutation.wakesAfterStoppedUndo);
 						const tookStop = mapped !is null && (session is null || mutation.stopsBeforeBackup);
 						void revert()
@@ -2051,7 +2132,7 @@ private:
 		private bool revertDispatched_;
 		private AgentSession live_;
 		private bool wakesAfterStoppedUndo_;
-		private bool copilot_;
+		private bool reloadsOnFailure_;
 		private string anchor_;
 		private void delegate() closeOwner_;
 		private Promise!void closeSettled_;
@@ -2082,15 +2163,18 @@ private:
 			task.beginConfirmedNativeUndo(host_.historyOperationsChanged);
 		}
 
-		void stop(void delegate() granted)
+		void stop(Grant)(Grant granted)
 		{
 			try
 			{
 				claimStop();
 				if (auto live = host_.sessionForTask(tid))
 					live.invalidatePendingSubmittedMessages();
-				host_.requestTaskDead(tid, granted, EndMode.cancelTurn)
-					.except(&settle).except(&failFastNativeUndo).ignoreResult();
+				static if (is(Grant == Promise!void delegate()))
+					auto stopped = host_.holdTaskDead(tid, granted, EndMode.cancelTurn);
+				else
+					auto stopped = host_.requestTaskDead(tid, granted, EndMode.cancelTurn);
+				stopped.except(&settle).except(&failFastNativeUndo).ignoreResult();
 			}
 			catch (Exception e)
 				settle(e);
@@ -2208,7 +2292,7 @@ private:
 				try
 				{
 					enforce(task !is null, "Task not found");
-					if (revertDispatched_ || (copilot_ && !refusedBeforeDispatch && !cast(TaskAgentUnavailable) failure))
+					if (revertDispatched_ || (reloadsOnFailure_ && !refusedBeforeDispatch && !cast(TaskAgentUnavailable) failure))
 					{
 						auto anchor = failure is null ? anchor_ : null;
 						if (task.resource.isVirtual)
@@ -2258,7 +2342,7 @@ private:
 		const(NativeHistoryMutation)* mutation, NativeHistorySource sourceLaunch,
 		RevertRequest sendRequest)
 	{
-		revert.copilot_ = mutation.mechanism == HistoryOperationMechanism.copilot_native;
+		revert.reloadsOnFailure_ = mutation.mechanism == HistoryOperationMechanism.copilot_native;
 		NativeHistoryOwner operation;
 		try
 		{
@@ -3437,6 +3521,67 @@ unittest
 	auto scopeAfterFailure = TaskMutationService.codexUndoScope(history, matchedSeq, null, count, bound);
 	assert(bound && count == 1);
 	assert(scopeAfterFailure == TaskMutationService.undoScope(1, ["t1", "compact", "failed"]));
+}
+
+@("Antigravity undo scope counts each user row and root reply once")
+unittest
+{
+	import cydo.foundation.json : JSONFragment;
+	import cydo.protocol : TaskEventEnvelope;
+
+	HistoryStore history;
+	history.reset(Watermark.none());
+	void append(string row)
+	{
+		history.appendLive(Data(toJson(TaskEventEnvelope(1, 0, JSONFragment(row))).representation), null);
+	}
+
+	int count;
+	bool bound;
+	string previous;
+	// Appends a row and checks whether it changes what Undo would remove.
+	void expect(bool counted, string row)
+	{
+		const before = count;
+		append(row);
+		auto current = TaskMutationService.agyUndoScope(history, 0, null, count, bound);
+		assert(bound);
+		assert(count == before + counted, row);
+		assert((current != previous) == counted, row);
+		previous = current;
+	}
+
+	enum toolStarted = `{"type":"item/started","item_type":"tool_use","item_id":"tool"}`;
+	enum intermediateStop = `{"type":"turn/stop"}`;
+	enum toolResult = `{"type":"item/result","item_id":"tool"}`;
+	// Rows after a native subagent launch and tool-only turns carry no ID.
+	enum rootReply = `{"type":"turn/stop","ends_root_turn":true}`;
+	enum user = `{"type":"item/started","item_type":"user_message"}`;
+
+	// Native subagent launch: its root reply has no history boundary.
+	expect(true, `{"type":"item/started","item_type":"user_message","uuid":"before:step-1",`
+		~ `"history_boundary":{"anchor":"before:step-1","kind":"user"}}`);
+	expect(false, toolStarted);
+	expect(false, intermediateStop);
+	expect(false, toolResult);
+	expect(true, rootReply);
+	// Two tool-only turns without IDs.
+	foreach (turn; 0 .. 2)
+	{
+		expect(true, user);
+		expect(false, toolStarted);
+		expect(false, intermediateStop);
+		expect(true, rootReply);
+	}
+	// A steer followed by cancellation.
+	expect(true, user);
+	expect(false, intermediateStop);
+	expect(true, user);
+	expect(true, rootReply);
+	// A reply that does have a fork boundary is still one message.
+	expect(true, user);
+	expect(true, `{"type":"turn/stop","ends_root_turn":true,"uuid":"through:step-9",`
+		~ `"history_boundary":{"anchor":"through:step-9","kind":"agent_turn"}}`);
 }
 
 // Codex fork and undo address the boundaries of the task's loaded history.
@@ -5055,7 +5200,7 @@ unittest
 	));
 	auto transaction = service.new CodexRevert(MutationReplySocket.init, 1, null);
 	transaction.backedUp();
-	transaction.stop(() { assert(false, "stop unexpectedly completed"); });
+	transaction.stop(delegate void() { assert(false, "stop unexpectedly completed"); });
 	drainNextTicksAndDueTimers();
 	assert(task.undoStopInProgress && cast(SubmissionHistoryCancelled) rejection);
 	deliverCodexUserEchoForTest(session, "pending before undo");

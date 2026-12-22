@@ -92,19 +92,21 @@ test("tool result with Bash output renders correctly", async ({
   }
 });
 
-// Pi and agy do not support conversation forks.
-// OpenCode does not support conversation forks.
+// Pi does not support conversation forks.
+// The focus assertion for OpenCode needs its own native fork mechanism.
 test(
   "fork stays focused on forked session",
-  { tag: ["@no-pi", "@no-agy", "@no-opencode"] },
+  { tag: ["@no-pi", "@no-opencode"] },
   async ({ page, agentType }) => {
-    const nativeFork = agentType === "codex" || agentType === "copilot";
+    const nativeFork = agentType === "codex" || agentType === "copilot" || agentType === "agy";
     const forkMechanism =
       agentType === "codex"
         ? "codex_native"
         : agentType === "copilot"
           ? "copilot_native"
-          : "jsonl";
+          : agentType === "agy"
+            ? "agy_native"
+            : "jsonl";
     const frames: any[] = [];
     let postReloadFrameStart = 0;
     page.on("websocket", (ws) => {
@@ -190,10 +192,8 @@ test(
     });
     await expect(userMsg).toHaveCount(1);
     await expect(async () => {
-      // Codex names a turn when it accepts the message that starts it, so the
-      // live message arrives with its boundary; the other agents' is read from
-      // their history file afterwards. (The replay after the reload carries
-      // every agent's boundaries.)
+      // Native fork drivers emit the user boundary with the live row.
+      // Claude publishes it after reading its history file.
       const liveFrames =
         nativeFork ? frames.slice(0, preStopFrameEnd) : frames;
       const targetUsers = liveFrames.filter(

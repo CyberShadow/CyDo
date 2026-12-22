@@ -150,3 +150,33 @@ unittest
 	assert(diagnostics == ["child: Launch identity changed."]);
 	assert(tasks[2].resourceToolUseId == "tool-child");
 }
+
+@("Antigravity subagent views are invalidated only when the owner history is truncated")
+unittest
+{
+	import cydo.agent.contract : TaskHistoryResolution;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+
+	TaskTable tasks;
+	tasks[1] = TaskData(1, "local", "/repo");
+	tasks[2] = loadedSubagent(2, 1, "child");
+	tasks[2].resource = TaskResource(TaskResourceKind.agy_subagent, "child");
+	int[] resolved;
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: tid => tid in tasks,
+		resolveTaskHistory: (int tid) {
+			resolved ~= tid;
+			return TaskHistoryResolution.missingResource();
+		},
+	));
+	auto resources = new TaskResources(TaskResourcesHost(
+		getTask: tid => tid in tasks,
+		historyPipeline: () => pipeline,
+	));
+	resources.testIndex()[1][tasks[2].resource] = 2;
+
+	resources.invalidateOwnerHistoryViews(1, false);
+	assert(!tasks[2].resourceMissing && resolved.length == 0);
+	resources.invalidateOwnerHistoryViews(1, true);
+	assert(tasks[2].resourceMissing && resolved == [2]);
+}
