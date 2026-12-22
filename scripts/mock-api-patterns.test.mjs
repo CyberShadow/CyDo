@@ -47,3 +47,13 @@ test("the OpenCode first-message wrapper preserves title matching", () => {
   const request = `Here is the first message of the conversation:\n\n<message>\n${titlePrompt}\n</message>\n\nReply with only the title.`;
   assert.deepEqual(matchAuxiliaryPattern(request), titleIntent);
 });
+
+test("native OpenCode title requests bypass the conversation's tool fixture", () => {
+  const request = "Here is the first message of the conversation:\n\n<message>\ncall switchmode plan title-switch-overlap-fixture\n</message>\n\nReply with only the title.";
+  assert.deepEqual(matchPattern(request), { type: "text", text: "Test Task" });
+});
+
+test("a wrapped CyDo title keeps the title overlap fixture", () => {
+  const request = `Here is the first message of the conversation:\n\n<message>\n${titlePrompt} title-switch-overlap-fixture\n</message>\n\nReply with only the title.`;
+  assert.deepEqual(matchPattern(request), { type: "held_title", text: "Overlapping Title Survived" });
+});

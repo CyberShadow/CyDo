@@ -161,12 +161,14 @@ function parseContextChecks(text) {
 // Title requests quote conversation text and take precedence over fixtures.
 export function matchAuxiliaryPattern(userText) {
   const prompt = userText.replace(copilotDatetime, "");
-  const openCodeTitle = /^Here is the first message of the conversation:\n\n<message>\nGenerate a concise title[\s\S]*\n<\/message>\n\nReply with only the title\.$/.test(prompt);
-  if (prompt.startsWith("Generate a concise title") || openCodeTitle) {
-    if (userText.includes("title-switch-overlap-fixture")) {
+  const wrapped = /^Here is the first message of the conversation:\n\n<message>\n([\s\S]*)\n<\/message>\n\nReply with only the title\.$/.exec(prompt);
+  const titlePrompt = wrapped?.[1] ?? prompt;
+  const cydoTitle = titlePrompt.startsWith("Generate a concise title");
+  if (wrapped || cydoTitle) {
+    if (cydoTitle && titlePrompt.includes("title-switch-overlap-fixture")) {
       return { type: "held_title", text: "Overlapping Title Survived" };
     }
-    const innerMatch = userText.match(/reply with "([^"]*)"/i);
+    const innerMatch = titlePrompt.match(/reply with "([^"]*)"/i);
     return { type: "text", text: innerMatch ? innerMatch[1] : "Test Task" };
   }
 }
