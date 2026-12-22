@@ -3,22 +3,37 @@ import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import http from "node:http";
 import net from "node:net";
-import { open } from "node:fs/promises";
+import { cp, mkdtemp, open, rm } from "node:fs/promises";
+import { loadavg, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { constants, createDeflateRaw, createInflateRaw } from "node:zlib";
 
-export async function launchChromium() {
+const launchOptions = () => ({
+  executablePath: process.env.BENCH_CHROMIUM || undefined,
+  args: [
+    "--disable-background-networking",
+    "--no-proxy-server",
+    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+  ],
+});
+
+async function loadChromium() {
   const { chromium } = await import(
     pathToFileURL(join(process.env.CYDO_PLAYWRIGHT_CORE, "index.mjs"))
   );
-  return chromium.launch({
-    executablePath: process.env.BENCH_CHROMIUM || undefined,
-    args: [
-      "--disable-background-networking",
-      "--no-proxy-server",
-      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-    ],
+  return chromium;
+}
+
+export async function launchChromium() {
+  return (await loadChromium()).launch(launchOptions());
+}
+
+/** A browser whose IndexedDB lives in `directory` and survives it. */
+export async function launchChromiumProfile(directory, options) {
+  return (await loadChromium()).launchPersistentContext(directory, {
+    ...launchOptions(),
+    ...options,
   });
 }
 
@@ -618,7 +633,7 @@ function summarizeWire(
   };
 }
 
-function observeDom({ sessionSelector }) {
+export function observeDom({ sessionSelector }) {
   const points = {};
   window.cydoBenchDom = points;
   const selectors = {
@@ -643,6 +658,144 @@ function observeDom({ sessionSelector }) {
       observer.disconnect();
   });
   observer.observe(document, { childList: true, subtree: true });
+}
+
+/** Mark two frames after the catalog completes, as a paint proxy. */
+function observeCompletePaint() {
+  new PerformanceObserver((list) => {
+    for (const { name } of list.getEntries()) {
+      if (!/^cydo:tasks-(list|resume):complete$/.test(name)) continue;
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          window.cydoBenchPainted = performance.now();
+        }),
+      );
+    }
+  }).observe({ type: "mark" });
+}
+
+/**
+ * Load `url` in a browser profile and time it from navigation. The HTTP cache
+ * is off, so a seeded profile differs from an empty one only in its database.
+ */
+export async function loadProfilePage(
+  directory,
+  url,
+  { cpu, sessionSelector, ready = () => {} },
+) {
+  const context = await launchChromiumProfile(directory, {
+    viewport: { width: 1440, height: 900 },
+    serviceWorkers: "allow",
+  });
+  try {
+    await context.addInitScript(observeDom, { sessionSelector });
+    await context.addInitScript(observeCompletePaint);
+    const page = context.pages()[0] ?? (await context.newPage());
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("console", (message) => {
+      if (message.type() === "error") errors.push(message.text().slice(0, 400));
+    });
+    const cdp = await context.newCDPSession(page);
+    await cdp.send("Network.enable");
+    await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
+    await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpu });
+    await ready(page);
+    await page.goto(url, { waitUntil: "commit", timeout: 90_000 });
+    return {
+      context,
+      page,
+      errors,
+      async metrics() {
+        await page.waitForFunction(
+          () =>
+            window.cydoBenchPainted !== undefined &&
+            window.cydoBenchDom.firstTaskRow?.afterFrameMs !== undefined,
+          null,
+          { timeout: 180_000 },
+        );
+        // The cache read can end after a full list that did not need it.
+        await until(page, () =>
+          page.evaluate(
+            async () =>
+              performance.getEntriesByName("cydo:catalog-cache:read").length >
+                0 ||
+              // A build without the cache never opens its database.
+              !(await indexedDB.databases()).some(
+                ({ name }) => name === "cydo-catalog",
+              ),
+          ),
+        );
+        return page.evaluate(() => {
+          const entries = (name) => performance.getEntriesByName(name);
+          const total = (name) =>
+            entries(name).length
+              ? entries(name).reduce((ms, { duration }) => ms + duration, 0)
+              : undefined;
+          const kind = entries("cydo:tasks-resume:complete").length
+            ? "resume"
+            : "list";
+          return {
+            reply: `tasks_${kind}`,
+            cacheReadMs: total("cydo:catalog-cache:read"),
+            rootsMs: total("cydo:catalog-cache:roots"),
+            decodeMs: total("cydo:catalog-cache:decode"),
+            heldMs: total("cydo:catalog-cache:held"),
+            ingestMs: total(`cydo:tasks-${kind}:ingest`),
+            firstRowPaintMs: window.cydoBenchDom.firstTaskRow.afterFrameMs,
+            sessionPaintMs: window.cydoBenchDom.session?.afterFrameMs,
+            completeMs: entries(`cydo:tasks-${kind}:complete`)[0].startTime,
+            completePaintMs: window.cydoBenchPainted,
+          };
+        });
+      },
+    };
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
+
+// page.waitForFunction cannot poll a predicate that returns a promise: the
+// promise itself is truthy.
+async function until(page, check) {
+  const deadline = Date.now() + 180_000;
+  for (;;) {
+    const result = await check();
+    if (result) return result;
+    assert(Date.now() < deadline, "timed out waiting for the browser cache");
+    await page.waitForTimeout(100);
+  }
+}
+
+/** Wait until the page has stored its catalog cache at `rev`. */
+export async function catalogCached(page, rev) {
+  return until(page, () =>
+    page.evaluate(
+      (rev) =>
+        new Promise((resolve) => {
+          const request = indexedDB.open("cydo-catalog");
+          request.onerror = () => resolve(false);
+          request.onsuccess = () => {
+            const db = request.result;
+            if (!db.objectStoreNames.contains("manifest")) {
+              db.close();
+              resolve(false);
+              return;
+            }
+            const get = db
+              .transaction("manifest")
+              .objectStore("manifest")
+              .get("manifest");
+            get.onsuccess = () => {
+              db.close();
+              resolve(get.result?.rev === rev && get.result);
+            };
+          };
+        }),
+      rev,
+    ),
+  );
 }
 
 function summarizeTrace(events, processed) {
@@ -705,6 +858,78 @@ function summarizeTrace(events, processed) {
   };
 }
 
+/**
+ * Pair a cold load in an empty browser profile with a warm load in a copy of a
+ * seeded one. Seeding also primes the server, so neither pays for that.
+ */
+async function measureWarmCache(url, captures, { runs, sessionSelector, cpu }) {
+  const scratch = await mkdtemp(join(tmpdir(), "cydo-warm-bench-"));
+  const seed = join(scratch, "seed");
+  const load = async (directory, ready) => {
+    captures.connections.length = 0;
+    const loaded = await loadProfilePage(directory, url, {
+      cpu,
+      sessionSelector,
+      ready,
+    });
+    try {
+      const metrics = await loaded.metrics();
+      await loaded.page.waitForFunction(
+        () => window.cydoBenchDom.session?.afterFrameMs !== undefined,
+        null,
+        { timeout: 90_000 },
+      );
+      metrics.sessionPaintMs = await loaded.page.evaluate(
+        () => window.cydoBenchDom.session.afterFrameMs,
+      );
+      const main = captures.connections.find(({ kind }) => kind === "main");
+      metrics.wireBytes = (await catalogWire(main, captures.events)).reduce(
+        (sum, { wireBytes }) => sum + wireBytes,
+        0,
+      );
+      assert(!loaded.errors.length, JSON.stringify(loaded.errors));
+      return { loaded, metrics };
+    } catch (error) {
+      await loaded.context.close();
+      throw error;
+    }
+  };
+  try {
+    let revision;
+    const { loaded } = await load(seed, (page) =>
+      page.on("websocket", (socket) =>
+        socket.on("framereceived", ({ payload }) => {
+          const message = JSON.parse(payload.toString());
+          if (message.type === "tasks_list" && message.complete)
+            revision = message.catalog_rev;
+        }),
+      ),
+    );
+    await catalogCached(loaded.page, revision);
+    await loaded.context.close();
+    for (let run = 1; run <= runs; run++) {
+      const order = run % 2 ? ["cold", "warm"] : ["warm", "cold"];
+      for (const scenario of order) {
+        const directory = join(scratch, `${scenario}-${run}`);
+        if (scenario === "warm") await cp(seed, directory, { recursive: true });
+        const loadBefore = loadavg();
+        const { loaded, metrics } = await load(directory);
+        await loaded.context.close();
+        await rm(directory, { recursive: true, force: true });
+        assert.equal(
+          metrics.reply,
+          scenario === "warm" ? "tasks_resume" : "tasks_list",
+        );
+        process.stdout.write(
+          JSON.stringify({ run, scenario, cpu, loadBefore, ...metrics }) + "\n",
+        );
+      }
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const [target, route, iterations = "5"] = process.argv.slice(2);
   assert(
@@ -727,6 +952,18 @@ async function main() {
   const captures = { connections: [], events: new EventEmitter() };
   const proxy = await makeProxy(upstream, captures);
   const url = `http://127.0.0.1:${proxy.address().port}${route}`;
+  if (process.env.BENCH_WARM_CACHE === "1") {
+    try {
+      await measureWarmCache(url, captures, {
+        runs: Number(iterations),
+        sessionSelector,
+        cpu: Number(process.env.BENCH_CPU ?? 1),
+      });
+    } finally {
+      proxy.close();
+    }
+    return;
+  }
   const browser = await launchChromium();
   const log = await open(serverLog);
   const lines = [];
@@ -734,7 +971,7 @@ async function main() {
     if (process.env.BENCH_WARM_FOCUS === "1") {
       const tid = /^\/task\/([1-9]\d*)$/.exec(route)?.[1];
       assert(tid, "BENCH_WARM_FOCUS requires /task/TID");
-      const context = await browser.newContext({ serviceWorkers: "block" });
+      const context = await browser.newContext({ serviceWorkers: "allow" });
       try {
         const page = await context.newPage();
         const historyEnd = page

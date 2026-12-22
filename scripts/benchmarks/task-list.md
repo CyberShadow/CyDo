@@ -235,3 +235,54 @@ With the real-server runner, `BENCH_RECONNECT=1` drops the proxied app socket
 after the cold catalog is loaded. It records the next catalog's wire bytes
 and ingest time, and matches the reply against the server's
 `task-list-resume` log line.
+
+## Warm load
+
+A warm load is a new page whose browser profile already holds the encrypted
+catalog cache. Both runners keep the profile on disk, turn the HTTP cache off
+and time from navigation, so a warm and a cold load differ only in the
+database. CPU throttling slows the page's main thread only, not WebCrypto,
+gzip or the cache worker.
+
+Each result has, in milliseconds:
+
+- `cacheReadMs`, from opening the database to the end of the read;
+- `rootsMs`, without a focused task only, decrypting and unpacking the roots
+  record and the journal before the top-level tasks are shown;
+- `decodeMs`, decrypting, unpacking and folding the snapshot and journal;
+- `heldMs`, how long live frames waited for the cache;
+- `ingestMs`, the synchronous catalog ingest;
+- `firstRowPaintMs`, `completeMs` and `completePaintMs`, from navigation to the
+  first sidebar row, the complete mark and two frames after it.
+
+`wireBytes` counts the task-list frames.
+
+Without a focused task the first sidebar row is a top-level task from the roots
+record, painted before the snapshot is decoded. With one it is the focus group.
+Run the synthetic runner with and without a task in `BENCH_ROUTE`, such as
+`/platform/frontend` and `/platform/frontend/task/120`, to time both.
+
+```sh
+nix develop -ic env BENCH_WARM=1 BENCH_CPU=4 \
+  node scripts/benchmarks/catalog.mjs tmp/bench/catalog-warm-4 5
+```
+
+The synthetic runner seeds one profile with a snapshot and another with a full
+journal behind it: 63 entries of 10 rows, because the 64th compacts it. Each
+trial loads a copy. The scenarios are a cold load, an empty delta, 50 changed
+rows, 50 changed plus 500 deleted, the journal, and a base the server refuses.
+Each resume is followed by one live update. Set `BENCH_BASELINE_DIST` to add a
+cold load of another build to every round. Results are in `warm.json`.
+
+With the real server, `BENCH_WARM_CACHE=1` pairs a cold load in an empty profile
+with a warm one in a seeded copy, and adds `sessionPaintMs`, the paint of
+`BENCH_SESSION_SELECTOR`. Use the transcript fixture above to time the focused
+task's transcript. Seeding primes the server, so both sides read a cached
+transcript.
+
+```sh
+selector="body:has(.sidebar-item.active[data-tid=\"$TID\"]) .message.user-message"
+nix develop -ic env BENCH_WARM_CACHE=1 BENCH_CPU=1 \
+  BENCH_SESSION_SELECTOR="$selector" BENCH_SERVER_LOG="$server_log" \
+  node scripts/benchmarks/task-list.mjs http://127.0.0.1:13940 "/task/$TID" 5
+```

@@ -3809,6 +3809,7 @@ export function useTaskManager(
     let writer: CatalogWriter | undefined;
     let catalogKeyId: string | undefined;
     let warm: WarmLoad<BufferedMsg> | undefined;
+    let heldSince: number | undefined;
     // Whether the replay that the last tasks_resume pushed is outstanding.
     let pushedReplay: (() => boolean) | undefined;
     const conn = new Connection(
@@ -3906,6 +3907,8 @@ export function useTaskManager(
       const { epoch } = item;
       const finish = ({ complete, resume }: WarmResult): BufferedMsg[] => {
         warm = undefined;
+        if (heldSince !== undefined)
+          performance.measure("cydo:catalog-cache:held", { start: heldSince });
         const { manifest } = cached!;
         writer!.restore(manifest.epoch, manifest.rev);
         setLoadingOtherTasks(false);
@@ -3940,6 +3943,7 @@ export function useTaskManager(
         }
         if (!isHeldDuringWarmLoad(msg)) return;
       } else if (item.kind !== "draftUpdated") return;
+      if (!load.held.length) heldSince = performance.now();
       load.held.push(item);
       return [];
     };
@@ -4401,6 +4405,7 @@ export function useTaskManager(
         catalogSync.resetConnection();
         writer?.beginConnection();
         warm = cached ? new WarmLoad() : undefined;
+        heldSince = undefined;
         decodeGateRef.current = warm
           ? new DecodeGate(
               conn.focusTid,
@@ -4497,23 +4502,32 @@ export function useTaskManager(
       if (!load || cached!.manifest.keyId !== message.key_id) return;
       const { read } = cached!;
       const db = database!;
+      let decodeStart = 0;
       const gate = decodeGateRef.current!;
       void Promise.all([read, key])
         .then(async ([records, cryptoKey]) => {
           // Nothing is decrypted for a connection or session that ended.
           if (warm !== load) return;
           if (!conn.focusTid) {
+            const rootsStart = performance.now();
             const roots = await decodeRoots(cryptoKey, records);
+            performance.measure("cydo:catalog-cache:roots", {
+              start: rootsStart,
+            });
             if (warm !== load) return;
             enqueue({ kind: "roots", roots, load });
           }
           await gate.open;
           if (warm !== load) return;
+          decodeStart = performance.now();
           return decodeCatalog(cryptoKey, records);
         })
         .then(
           (rows) => {
             if (!rows) return;
+            performance.measure("cydo:catalog-cache:decode", {
+              start: decodeStart,
+            });
             if (warm === load) enqueue({ kind: "cache", rows });
           },
           async (error: unknown) => {
@@ -4538,6 +4552,7 @@ export function useTaskManager(
     if (typeof indexedDB === "undefined") conn.connect();
     else {
       conn.awaitSavedCatalog();
+      const readStart = performance.now();
       void openCatalogDatabase().then((db) => {
         if (disposed) return;
         if (!db) {
@@ -4560,10 +4575,17 @@ export function useTaskManager(
           }
           dial();
         });
-        read.catch((error: unknown) => {
-          console.warn("Failed to read the catalog cache", error);
-          dial();
-        });
+        read.then(
+          () => {
+            performance.measure("cydo:catalog-cache:read", {
+              start: readStart,
+            });
+          },
+          (error: unknown) => {
+            console.warn("Failed to read the catalog cache", error);
+            dial();
+          },
+        );
       });
     }
     return () => {

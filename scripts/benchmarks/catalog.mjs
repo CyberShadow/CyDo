@@ -1,10 +1,10 @@
 import { EventEmitter, once } from "node:events";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { loadavg } from "node:os";
-import { resolve } from "node:path";
-import { setImmediate } from "node:timers/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { loadavg, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setImmediate, setTimeout } from "node:timers/promises";
 
 import { preview } from "../../web/node_modules/vite/dist/node/index.js";
 import { WebSocketServer } from "../../web/node_modules/ws/wrapper.mjs";
@@ -12,9 +12,11 @@ import { WebSocketServer } from "../../web/node_modules/ws/wrapper.mjs";
 import config from "./catalog.config.mjs";
 import { makeCatalogFixture } from "./catalog-fixture.mjs";
 import {
+  catalogCached,
   catalogIngest,
   catalogWire,
   launchChromium,
+  loadProfilePage,
   makeProxy,
   networkOptions,
 } from "./task-list.mjs";
@@ -30,14 +32,13 @@ assert(output, "Specify an output directory");
 assert(!existsSync(output), "output must be a new path");
 const runs = Number(runCount);
 assert(Number.isSafeInteger(runs) && runs >= 0);
-const fingerprint = (
-  await readFile("web/src/generated/protocol.ts", "utf8")
-).match(/PROTOCOL_FINGERPRINT = "([^"]+)"/)[1];
-
 const { packets, rowsByTid, workspaces } = makeCatalogFixture();
-const hello = JSON.stringify({
+/** Each build handshakes with the protocol it was generated from. */
+const hello = async (dist) => ({
   type: "server_status",
-  protocol_fingerprint: fingerprint,
+  protocol_fingerprint: (
+    await readFile(resolve(dist, "../src/generated/protocol.ts"), "utf8")
+  ).match(/PROTOCOL_FINGERPRINT = "([^"]+)"/)[1],
   build_id: "",
   auth_enabled: false,
   dev_mode: false,
@@ -66,6 +67,8 @@ if (baselineDist)
   );
 
 async function serve(dist) {
+  const handshake = await hello(dist);
+  const status = JSON.stringify(handshake);
   const server = await preview({
     ...config,
     build: { outDir: dist },
@@ -76,7 +79,9 @@ async function serve(dist) {
   const captures = { connections: [], events: new EventEmitter() };
   const proxy = await makeProxy(
     upstream,
-    process.env.BENCH_RECONNECT === "1" ? captures : undefined,
+    process.env.BENCH_RECONNECT === "1" || process.env.BENCH_WARM === "1"
+      ? captures
+      : undefined,
     network,
   );
   const proxyOrigin = `http://127.0.0.1:${proxy.address().port}`;
@@ -93,7 +98,7 @@ async function serve(dist) {
       socket.send(
         JSON.stringify({
           type: "attention_snapshot",
-          protocol_fingerprint: fingerprint,
+          protocol_fingerprint: handshake.protocol_fingerprint,
           tasks: [],
         }),
       );
@@ -122,7 +127,7 @@ async function serve(dist) {
       );
       socket.send(JSON.stringify({ type: "task_history_end", tid }));
     });
-    socket.send(hello);
+    socket.send(status);
     socket.send(workspaces);
     connections.emit("app", socket, Number(query.get("focus")), query);
   });
@@ -298,6 +303,51 @@ async function sample({ proxyOrigin, connections }, profile = false) {
   }
 }
 
+const changedRow = (tid) => ({
+  ...rowsByTid.get(tid),
+  title: rowsByTid.get(tid).title + " (changed)",
+  child_count: 0,
+});
+
+/** `updates` changed rows and `removals` deleted ones since `base`. */
+function resume(focus, base, updates, removals) {
+  const tasks = new Map();
+  for (let tid = 2_000; tid < 2_000 + updates; tid++)
+    tasks.set(tid, changedRow(tid));
+  if (rowsByTid.has(focus)) {
+    for (
+      let row = rowsByTid.get(focus);
+      row;
+      row = rowsByTid.get(row.parent_tid)
+    )
+      if (!tasks.has(row.tid)) tasks.set(row.tid, { ...row, child_count: 0 });
+    for (const row of rowsByTid.values())
+      if (row.parent_tid === focus && !tasks.has(row.tid))
+        tasks.set(row.tid, { ...row, child_count: 0 });
+  }
+  const deleted = Array.from(
+    { length: removals },
+    (_, index) => 35_000 + index,
+  );
+  for (const tid of deleted) tasks.delete(tid);
+  return JSON.stringify({
+    type: "tasks_resume",
+    catalog_epoch: "synthetic",
+    base_rev: base,
+    catalog_rev: base + updates + removals,
+    draft_images_seq: 0,
+    tasks: [...tasks.values()],
+    deleted,
+  });
+}
+
+async function send(socket, payloads) {
+  for (const payload of payloads) {
+    socket.send(payload, { binary: true });
+    await setImmediate();
+  }
+}
+
 const resumeScenarios = [
   { name: "empty", updates: 0, removals: 0 },
   { name: "50 changed", updates: 50, removals: 0 },
@@ -310,7 +360,7 @@ async function sampleReconnect({ name, updates, removals, fallback }) {
   captures.connections.length = 0;
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
-    serviceWorkers: "block",
+    serviceWorkers: "allow",
   });
   const errors = [];
   try {
@@ -333,12 +383,6 @@ async function sampleReconnect({ name, updates, removals, fallback }) {
       list.reduce((sum, { count }) => sum + count, 0),
       60_000,
     );
-    const send = async (socket, payloads) => {
-      for (const payload of payloads) {
-        socket.send(payload, { binary: true });
-        await setImmediate();
-      }
-    };
     await send(
       first,
       list.map(({ payload }) => payload),
@@ -376,43 +420,7 @@ async function sampleReconnect({ name, updates, removals, fallback }) {
         ),
       );
     } else {
-      const tasks = new Map();
-      for (let tid = 2_000; tid < 2_000 + updates; tid++) {
-        const row = rowsByTid.get(tid);
-        tasks.set(tid, {
-          ...row,
-          title: row.title + " (changed)",
-          child_count: 0,
-        });
-      }
-      if (rowsByTid.has(focus)) {
-        for (
-          let row = rowsByTid.get(focus);
-          row;
-          row = rowsByTid.get(row.parent_tid)
-        )
-          if (!tasks.has(row.tid))
-            tasks.set(row.tid, { ...row, child_count: 0 });
-        for (const row of rowsByTid.values())
-          if (row.parent_tid === focus && !tasks.has(row.tid))
-            tasks.set(row.tid, { ...row, child_count: 0 });
-      }
-      const deleted = Array.from(
-        { length: removals },
-        (_, index) => 35_000 + index,
-      );
-      for (const tid of deleted) tasks.delete(tid);
-      await send(socket, [
-        JSON.stringify({
-          type: "tasks_resume",
-          catalog_epoch: "synthetic",
-          base_rev: 0,
-          catalog_rev: updates + removals,
-          draft_images_seq: 0,
-          tasks: [...tasks.values()],
-          deleted,
-        }),
-      ]);
+      await send(socket, [resume(focus, 0, updates, removals)]);
     }
     const ingestMs = await catalogIngest(page, fallback ? "list" : "resume");
     const disconnectMs = await page.evaluate(
@@ -444,8 +452,200 @@ async function sampleReconnect({ name, updates, removals, fallback }) {
   }
 }
 
+// The journal is compacted when it reaches 64 entries, so 63 is the longest.
+const JOURNAL_ENTRIES = 63;
+const JOURNAL_ROWS = 10;
+
+const catalogKey = (keyId) =>
+  JSON.stringify({
+    type: "catalog_key",
+    key_id: keyId,
+    key: Buffer.alloc(32, keyId).toString("base64"),
+  });
+const KEY_ID = "0123456789abcdef";
+
+const warmScenarios = [
+  { name: "cold" },
+  ...(baseline ? [{ name: "cold (baseline build)" }] : []),
+  { name: "empty delta", updates: 0, removals: 0 },
+  { name: "50 changed", updates: 50, removals: 0 },
+  { name: "50 changed, 500 deleted", updates: 50, removals: 500 },
+  { name: "63-entry journal", updates: 0, removals: 0, journal: true },
+  { name: "refused base", refused: true },
+];
+
+/**
+ * Load the page in the browser profile `directory` and answer its socket with
+ * what `scenario` says.
+ */
+async function loadWarm(server, directory, scenario) {
+  const { connections, captures, proxyOrigin } = server;
+  captures.connections.length = 0;
+  const admitted = once(connections, "app", {
+    signal: AbortSignal.timeout(90_000),
+  });
+  const loaded = await loadProfilePage(directory, proxyOrigin + route, {
+    cpu,
+    sessionSelector: ".sidebar-item[data-tid]",
+  });
+  try {
+    const [socket, focus, query] = await admitted;
+    const base = Number(query.get("catalog_rev"));
+    const offered = query.get("catalog_key");
+    const list = () => [...packets(focus)].map(({ payload }) => payload);
+    // A baseline build knows no catalog key.
+    const key = scenario.name === "cold (baseline build)" ? [] : [KEY_ID];
+    if (scenario.updates !== undefined) {
+      assert.equal(query.get("catalog_epoch"), "synthetic");
+      assert.equal(offered, KEY_ID);
+      const reply = resume(focus, base, scenario.updates, scenario.removals);
+      // A live change arriving behind the resume, held until the cache is in.
+      const live = JSON.stringify({
+        type: "task_updated",
+        task: changedRow(3_000),
+        catalog_rev: JSON.parse(reply).catalog_rev + 1,
+        draft_images_seq: 0,
+      });
+      await send(socket, [
+        catalogKey(KEY_ID),
+        reply,
+        ...(scenario.quiet ? [] : [live]),
+      ]);
+    } else if (scenario.refused) {
+      assert.equal(offered, KEY_ID);
+      await send(socket, [
+        catalogKey("fedcba9876543210"),
+        ...list().map((payload) =>
+          payload.replace(
+            '"catalog_epoch":"synthetic"',
+            '"catalog_epoch":"replacement"',
+          ),
+        ),
+      ]);
+    } else {
+      assert.equal(offered, null);
+      await send(socket, [...key.map(catalogKey), ...list()]);
+    }
+    return { loaded, socket };
+  } catch (error) {
+    await loaded.context.close();
+    throw error;
+  }
+}
+
+/** Fill the journal one append at a time, as hiding the page does. */
+async function fillJournal(loaded, socket) {
+  const { page } = loaded;
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { get: () => true });
+  });
+  let received = 0;
+  const client = await page.context().newCDPSession(page);
+  await client.send("Network.enable");
+  client.on("Network.webSocketFrameReceived", () => received++);
+  for (let entry = 0; entry < JOURNAL_ENTRIES; entry++) {
+    const before = received;
+    await send(
+      socket,
+      Array.from({ length: JOURNAL_ROWS }, (_, index) => {
+        const rev = entry * JOURNAL_ROWS + index + 1;
+        return JSON.stringify({
+          type: "task_updated",
+          task: changedRow(4_000 + rev),
+          catalog_rev: rev,
+          draft_images_seq: 0,
+        });
+      }),
+    );
+    while (received < before + JOURNAL_ROWS) await setTimeout(10);
+    await page.evaluate(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await catalogCached(page, (entry + 1) * JOURNAL_ROWS);
+  }
+  // A compaction would fold the entries into a later snapshot.
+  const manifest = await catalogCached(page, JOURNAL_ENTRIES * JOURNAL_ROWS);
+  assert.equal(manifest.journalEntries, JOURNAL_ENTRIES);
+  assert.equal(manifest.snapshotRev, 0);
+}
+
+async function measureWarm() {
+  const scratch = await mkdtemp(join(tmpdir(), "cydo-catalog-bench-"));
+  try {
+    // A snapshot alone, and one with a full journal behind it.
+    const snapshot = join(scratch, "snapshot");
+    const seeded = await loadWarm(variant, snapshot, { name: "cold" });
+    await catalogCached(seeded.loaded.page, 0);
+    await seeded.loaded.context.close();
+    const journal = join(scratch, "journal");
+    await cp(snapshot, journal, { recursive: true });
+    const filling = await loadWarm(variant, journal, {
+      updates: 0,
+      removals: 0,
+      quiet: true,
+    });
+    await filling.loaded.metrics();
+    await fillJournal(filling.loaded, filling.socket);
+    await filling.loaded.context.close();
+
+    const trials = [];
+    for (let round = 0; round < runs; round++) {
+      const order =
+        round % 2 ? [...warmScenarios].reverse() : [...warmScenarios];
+      for (const scenario of order) {
+        const directory = join(scratch, "trial");
+        const cold = scenario.name.startsWith("cold");
+        if (!cold)
+          await cp(scenario.journal ? journal : snapshot, directory, {
+            recursive: true,
+          });
+        const server =
+          scenario.name === "cold (baseline build)" ? baseline : variant;
+        const loadBefore = loadavg();
+        const { loaded } = await loadWarm(server, directory, scenario);
+        let metrics;
+        try {
+          metrics = await loaded.metrics();
+          const main = server.captures.connections.find(
+            ({ kind }) => kind === "main",
+          );
+          metrics.wireBytes = (
+            await catalogWire(main, server.captures.events)
+          ).reduce((sum, { wireBytes }) => sum + wireBytes, 0);
+          assert(!loaded.errors.length, JSON.stringify(loaded.errors));
+        } finally {
+          await loaded.context.close();
+        }
+        await rm(directory, { recursive: true, force: true });
+        assert.equal(
+          metrics.reply,
+          scenario.updates === undefined ? "tasks_list" : "tasks_resume",
+        );
+        delete metrics.sessionPaintMs;
+        trials.push({
+          round: round + 1,
+          scenario: scenario.name,
+          loadBefore,
+          ...metrics,
+        });
+        process.stdout.write(JSON.stringify(trials.at(-1)) + "\n");
+      }
+    }
+    await mkdir(output, { recursive: true });
+    await writeFile(
+      resolve(output, "warm.json"),
+      JSON.stringify({ route, network, cpu, runs, trials }, null, 2) + "\n",
+    );
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 try {
-  if (process.env.BENCH_RECONNECT === "1") {
+  if (process.env.BENCH_WARM === "1") {
+    assert(runs > 0, "warm benchmark requires a timed round");
+    await measureWarm();
+  } else if (process.env.BENCH_RECONNECT === "1") {
     assert(!baseline, "reconnect pairs each scenario with its cold load");
     assert(runs > 0, "reconnect benchmark requires a timed round");
     const trials = [];
