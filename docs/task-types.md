@@ -249,11 +249,11 @@ templates. Placing an empty file at a higher-priority layer removes that
 section, and writing `{{ default }}` inside a section override extends the
 lower-priority section.
 
-The master and its sections receive `task_type`, `role_prompt`,
-`generated_guidance`, `interactive`, and `suggestions`, plus `output_file` and
-`output_dir` when set. Role templates also receive
-`task_type`. To exclude a section for a single task type, gate `{{ default }}`
-on `task_type` in a section override:
+The master and its sections receive `task_type`, `tid` (the task ID),
+`role_prompt`, `generated_guidance`, `interactive`, and `suggestions`, plus
+`output_file` and `output_dir` when set. Role templates also receive
+`task_type` and `tid`. To exclude a section for a single task type, gate
+`{{ default }}` on `task_type` in a section override:
 
 ```jinja
 {% if task_type != "blank" %}{{ default }}{% endif %}

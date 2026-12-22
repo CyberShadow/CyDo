@@ -602,6 +602,7 @@ version (unittest)
 		import std.path : dirName;
 
 		enum description = "Example request";
+		enum tid = "7";
 		enum result = "Example predecessor result";
 		auto outputFile = buildPath(parentDirectory, "child-task", "output.md");
 		auto outputDir = dirName(outputFile);
@@ -611,8 +612,8 @@ version (unittest)
 		{
 			auto source = promptTemplateSource(dirs, path);
 			string[string] vars = ["task_description": description,
-				"output_file": outputFile, "output_dir": outputDir];
-			string[string] extra;
+				"output_file": outputFile, "output_dir": outputDir, "tid": tid];
+			auto extra = ["tid": tid];
 			foreach (k, v; extraVars)
 				extra[k] = vars[k] = v;
 			if (handoff)
@@ -627,7 +628,7 @@ version (unittest)
 				return;
 			if (edge.keep_context)
 			{
-				auto vars = ["result_text": result, "output_dir": parentDirectory];
+				auto vars = ["result_text": result, "output_dir": parentDirectory, "tid": tid];
 				assert(renderContinuationPrompt(edge, "Continue", dirs, vars)
 					== renderStrictExample(promptTemplateSource(dirs, edge.prompt_template), vars),
 					edge.prompt_template);
@@ -643,7 +644,8 @@ version (unittest)
 			auto statusFile = statusFilePromptVar(role, userFacing,
 				catalog.singletons.any!(s => s.task_type == name), outputFile);
 			auto vars = buildTaskGuidancePromptVars(catalog.types, name, catalog.singletons,
-				userFacing, suggestions, dirs, outputFile, statusFile: statusFile);
+				userFacing, suggestions, dirs, outputFile, ["tid": tid], statusFile: statusFile);
+			vars["tid"] = tid;
 			vars["task_type"] = name;
 			vars["output_file"] = outputFile;
 			vars["output_dir"] = outputDir;
@@ -652,7 +654,7 @@ version (unittest)
 				: "";
 			auto rendered = loadTaskTypeSystemPrompt(role, catalog.types, name, dirs,
 				userFacing, suggestions, outputFile,
-				null, catalog.singletons, statusFile: statusFile);
+				["tid": tid], catalog.singletons, statusFile: statusFile);
 			assert(rendered == renderSystemPromptMaster(name, dirs, vars), name);
 			auto firstText = vars["role_prompt"].strip;
 			if (role.system_prompt_template.length == 0)

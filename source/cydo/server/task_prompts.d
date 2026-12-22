@@ -3,6 +3,7 @@ module cydo.server.task_prompts;
 import cydo.workflow.workspace.project_repos : ProjectRepoResolution;
 
 import cydo.domain.tasks.model : TaskTable;
+import std.conv : to;
 import std.exception : enforce;
 import std.file : FileException;
 import std.string : representation, strip;
@@ -163,7 +164,7 @@ final class TaskPrompts
 			epTemplate, td.overrides.prompt_template);
 		if (templateText !is null && source.text !is null)
 			*templateText = source.text;
-		string[string] extraVars;
+		auto extraVars = ["tid": td.tid.to!string];
 		if (auto singleton = singletonOf(*td, host.singletonsForProject(td.projectPath)))
 		{
 			extraVars["singleton"] = singleton.name;
@@ -249,7 +250,7 @@ final class TaskPrompts
 		return loadTaskTypeSystemPrompt(def, taskTypes, def.name,
 			host.promptSearchPath(td.projectPath), audience == TaskAudience.userFacing,
 			config.suggestions, outputFile,
-			singletons: singletons, sourceOverride: sourceOverride,
+			extraVars: ["tid": td.tid.to!string], singletons: singletons, sourceOverride: sourceOverride,
 			sourceUsed: sourceUsed, statusFile: statusFile);
 	}
 
@@ -614,10 +615,12 @@ unittest // Without a role source, prompt rendering needs no agent or session.
 	assert(prompts.taskSystemPromptForMessage(&task, null, Nullable!string.init) is null);
 }
 
-unittest // Singleton startup renders singleton and steward_domain into prompts/steward.md.
+unittest // Singleton startup renders the task ID and steward variables into the first message.
 {
 	import std.algorithm : canFind;
-	import std.path : dirName;
+	import std.file : readText, write;
+	import std.path : buildPath, dirName;
+	import cydo.foundation.testing : TestDir;
 	import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState;
 	import cydo.domain.task_types.definition : SingletonAudience, packagedTaskTypesPath;
 	import cydo.runtime.config : AgentConfig;
@@ -625,6 +628,9 @@ unittest // Singleton startup renders singleton and steward_domain into prompts/
 	import cydo.server.task_settings : TaskSettingsHost;
 
 	auto defsDir = dirName(packagedTaskTypesPath());
+	auto scratch = TestDir("steward-prompt");
+	write(buildPath(scratch.path, "steward.md"),
+		readText(buildPath(defsDir, "prompts/steward.md")) ~ "\nTask {{ tid }}");
 	auto stewardType = TaskTypeDef(name: "steward");
 	auto docsSteward = SingletonDef("docs_steward", "steward", "prompts/steward.md",
 		"Documentation steward", SingletonAudience(SingletonAudience.Kind.types, ["plan_mode", "oversee"]),
@@ -640,7 +646,7 @@ unittest // Singleton startup renders singleton and steward_domain into prompts/
 		projectRepo: path => ProjectRepoResolution(path, false),
 		runtimeState: runtime,
 		taskSettings: settings,
-		promptSearchPath: (string) => [defsDir],
+		promptSearchPath: (string) => [scratch.path, defsDir],
 		singletonsForProject: (string) => [docsSteward],
 		outputPath: (const TaskData*) => "/tmp/out/output.md",
 	));
@@ -648,8 +654,9 @@ unittest // Singleton startup renders singleton and steward_domain into prompts/
 	auto td = TaskData(7, "local", "/tmp/project");
 	td.taskType = "steward";
 	td.entryPoint = "docs_steward";
-	auto rendered = prompts.renderFirstMessageTemplate(&td, &stewardType, "Start up.", "prompts/steward.md");
+	auto rendered = prompts.renderFirstMessageTemplate(&td, &stewardType, "Start up.", "steward.md");
 	assert(rendered.canFind("`docs_steward` steward"), rendered);
 	assert(rendered.canFind("User-facing documentation."), rendered);
 	assert(rendered.canFind("Start up."), rendered);
+	assert(rendered.canFind("Task 7"), rendered);
 }

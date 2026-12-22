@@ -60,9 +60,10 @@ task_types: {}
 ##    the complete example starts with the shipped prompts/blank.md.
 ## 2. To customize that prompt, create ~/.config/cydo/defs/prompts/my_task.md
 ##    and refer to prompts/my_task.md from its user_entry_points entry. For
-##    example, write "Discuss this request: {{ task_description }}". An
-##    autonomous task can use {{ output_file }} and {{ output_dir }} where
-##    applicable to tell the agent where to write a result.
+##    example, write "Discuss this request: {{ task_description }}". The
+##    task ID is available as {{ tid }}. An autonomous task can use
+##    {{ output_file }} and {{ output_dir }} where applicable to tell the
+##    agent where to write a result.
 ## 3. To customize the startup prompt, create
 ##    ~/.config/cydo/defs/system_prompts/my_task.md and set
 ##    system_prompt_template to system_prompts/my_task.md. For example,
@@ -166,8 +167,9 @@ task_types: {}
 ## Purpose: Supplies the role prompt.
 ## Type: Path string relative to defs.
 ## Default: No custom role prompt. The system prompt master still applies.
-## Notes: The role template receives task_type and generated_guidance, plus
-##   output_file and output_dir when supplied. The master template also
+## Notes: The role template receives task_type, tid (task ID), and
+##   generated_guidance, plus output_file and output_dir when supplied. The
+##   master template also
 ##   receives role_prompt and assembles overridable, blankable sections from
 ##   system_prompts/master/*.md (see docs/task-types.md). Claude, Copilot, Pi
 ##   and Antigravity receive the rendered prompt at launch. Codex gets it in
@@ -403,8 +405,8 @@ task_types: {}
 ## Purpose: Wraps the task description for the child.
 ## Type: Path string relative to defs.
 ## Default: Required.
-## Notes: Receives task_description, and output_file and output_dir when an
-##   output path is supplied.
+## Notes: Receives task_description and tid (task ID), plus output_file and
+##   output_dir when an output path is supplied.
 # task_types:
 #   coordinator:
 #     creatable_tasks:
@@ -494,9 +496,10 @@ task_types: {}
 ## Purpose: Wraps the successor’s input.
 ## Type: Path string relative to defs.
 ## Default: Required.
-## Notes: Fresh handoffs and on_yield get result_text alongside the normal
-##   task prompt variables. An in-place switch gets result_text and the
-##   existing task’s output_dir.
+## Notes: For both named transitions and on_yield, keep_context: false
+##   supplies result_text and the normal task prompt variables, including
+##   the successor’s tid (task ID). With keep_context: true, the template
+##   receives result_text and the existing task’s output_dir and tid.
 # task_types:
 #   coordinator:
 #     continuations:
@@ -672,8 +675,8 @@ task_types: {}
 ## Purpose: Wraps the first message when this entry starts.
 ## Type: Path string relative to defs.
 ## Default: Required for every entry, including system entries.
-## Notes: Receives task_description, and output_file and output_dir when an
-##   output path is supplied.
+## Notes: Receives task_description and tid (task ID), plus output_file and
+##   output_dir when an output path is supplied.
 # user_entry_points:
 #   start_research:
 #     prompt_template: prompts/blank.md

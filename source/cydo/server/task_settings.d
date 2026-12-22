@@ -124,6 +124,8 @@ final class TaskSettings
 		string description, string* errorField, ModelSpec* resolvedModel = null,
 		bool renderFirstPrompt = true)
 	{
+		import std.conv : to;
+
 		validateSettingsWorkspace(td.workspace);
 		auto entryPoints = host.entryPointsForProject(td.projectPath);
 		auto types = host.taskTypesForProject(td.projectPath);
@@ -142,7 +144,7 @@ final class TaskSettings
 						ep is null ? null : ep.prompt_template, replacement.prompt_template);
 					if (renderFirstPrompt)
 					{
-						string[string] extraVars;
+						auto extraVars = ["tid": td.tid.to!string];
 						if (auto singleton = singletonOf(*td, host.singletonsForProject(td.projectPath)))
 						{
 							extraVars["singleton"] = singleton.name;
@@ -161,7 +163,8 @@ final class TaskSettings
 						audience == TaskAudience.singleton, output);
 					loadTaskTypeSystemPrompt(def, types, td.taskType, dirs,
 						audience == TaskAudience.userFacing, config.suggestions, output,
-						singletons: singletons, sourceOverride: replacement.system_prompt_template,
+						extraVars: ["tid": td.tid.to!string], singletons: singletons,
+						sourceOverride: replacement.system_prompt_template,
 						statusFile: statusFile);
 				}
 			}, errorField, !hasTaskSystemPrompt(typeDef, replacement.system_prompt_template)

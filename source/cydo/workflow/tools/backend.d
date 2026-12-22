@@ -4010,7 +4010,10 @@ private:
 	string frameChildPrompt(int tid, TaskData* td, const(TaskTypeDef)* typeDef,
 		string prompt, string edgeTemplate, string[string] vars = null)
 	{
+		import std.conv : to;
+
 		auto searchPath = host_.promptSearchPath(td.projectPath);
+		vars["tid"] = tid.to!string;
 		auto renderedPrompt = renderPrompt(*typeDef, prompt, searchPath,
 			host_.outputPath(td), edgeTemplate, vars);
 		return prependTaskFraming(renderedPrompt,
@@ -4023,10 +4026,13 @@ private:
 		Nullable!string roleOverride,
 		out string abortedToolCallCorrection)
 	{
+		import std.conv : to;
+
 		auto searchPath = host_.promptSearchPath(td.projectPath);
 		auto prompt = renderContinuationPrompt(contDef,
 			"Continue from where you left off.", searchPath,
-			["result_text": td.resultText, "output_dir": host_.taskDir(td.tid, td.workspace, td.projectPath)]);
+			["result_text": td.resultText, "output_dir": host_.taskDir(td.tid, td.workspace, td.projectPath),
+				"tid": tid.to!string]);
 		auto message = prependTaskFraming(
 			"`SwitchMode` to `" ~ edgeName ~ "` successful.\n\n" ~ prompt,
 			host_.taskSystemPromptForMessage(td, typeDef, roleOverride),
@@ -13244,6 +13250,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 	auto scratch = TestDir("wb");
 	auto root = scratch.path;
 	write(buildPath(root, "prompt.md"), "Destination default");
+	write(buildPath(root, "continuation.md"), "Continue working on task {{ tid }}.");
 	import cydo.runtime.launch.sandbox : cleanup;
 	import cydo.workflow.sessions.task_runner : GitMetadataLaunchFixture, withGitMetadataLaunchFixture,
 		gitMetadataTaskCatalog, gitMetadataTestRunner, LinkedWorktreeSandboxTestAgent;
@@ -13261,6 +13268,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		const dropOverrides = scenario == "drops";
 		const selfEdge = scenario == "self edge";
+		f.taskTypes[0].continuations[mode].prompt_template = "continuation.md";
 		if (selfEdge)
 			f.taskTypes[0].continuations[mode].task_type = "parent";
 		f.tasks[tid].entryPoint = "start";
@@ -13366,7 +13374,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		assert(f.tasks[tid].turns.turnOpen);
 		assert(messages.length == 1);
 		assert(messages[0].startsWith("[SYSTEM: " ~ subject ~ "]"));
-		assert(messages[0].canFind("Continue from where you left off."));
+		assert(messages[0].canFind("Continue working on task 1."));
 		auto replay = normalizer.normalizeKnownSystemMessageMeta(
 			toJson(ItemStartedEvent(item_type: "user_message", text: messages[0])), tid);
 		assert(replay.canFind(`"meta":` ~ toJson([liveMeta])));

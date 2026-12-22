@@ -3462,7 +3462,8 @@ public:
 				sessionConfig.appendSystemPrompt = loadTaskTypeSystemPrompt(patched, taskTypes,
 					td.taskType, host_.taskTypeCatalog.promptSearchPath(td.projectPath),
 					audience == TaskAudience.userFacing,
-					host_.currentConfig().suggestions, outputFile, singletons: singletons,
+					host_.currentConfig().suggestions, outputFile,
+					extraVars: ["tid": td.tid.to!string], singletons: singletons,
 					sourceOverride: td.overrides.system_prompt_template, statusFile: statusFile);
 			}
 		}
