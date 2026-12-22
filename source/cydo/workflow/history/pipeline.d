@@ -76,7 +76,6 @@ struct HistoryBroadcastPlan
 }
 
 enum LocalUserProvenance { ordinary, registeredLocal }
-enum HistoryEventRetention { inferred, task, generation }
 
 alias HistoryLoaded = void delegate();
 alias FileHistoryDone = void delegate(FileHistoryRead, Exception);
@@ -1860,7 +1859,8 @@ class HistoryEventPipeline
 
 		if (ev.ts == AbsTime.init)
 			ev.ts = AbsTime(Clock.currStdTime);
-		appendAndBroadcastTaskEvent(tid, ev, retention: HistoryEventRetention.task);
+		ev.retainAcrossReload = true;
+		appendAndBroadcastTaskEvent(tid, ev);
 	}
 
 	void appendTaskDiagnostic(int tid, string subject, string body)
@@ -1870,29 +1870,30 @@ class HistoryEventPipeline
 
 	void appendTaskDiagnosticWithSource(int tid, string subject, string body, string raw)
 	{
-		appendDiagnostic(tid, subject, body, HistoryEventRetention.task, raw: raw);
+		appendDiagnostic(tid, subject, body, true, raw: raw);
 	}
 
 	void retainTaskDiagnostic(int tid, string subject, string body)
 	{
-		appendDiagnostic(tid, subject, body, HistoryEventRetention.task, false);
+		appendDiagnostic(tid, subject, body, true, false);
 	}
 
 	void appendLoadDiagnostic(int tid, string subject, string body)
 	{
-		appendDiagnostic(tid, subject, body, HistoryEventRetention.generation);
+		appendDiagnostic(tid, subject, body, false);
 	}
 
-	private void appendDiagnostic(int tid, string subject, string body, HistoryEventRetention retention, bool publish = true, string raw = null)
+	private void appendDiagnostic(int tid, string subject, string body, bool retain, bool publish = true, string raw = null)
 	{
 		import std.datetime : Clock;
 
 		if (host_.getTask(tid) is null)
 			return;
-		appendAndBroadcastTaskEvent(tid, TranslatedEvent(
+		auto event = TranslatedEvent(
 			toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
-				subject: subject, body: body)), raw, AbsTime(Clock.currStdTime)),
-			retention: retention, publish: publish);
+				subject: subject, body: body)), raw, AbsTime(Clock.currStdTime));
+		event.retainAcrossReload = retain;
+		appendAndBroadcastTaskEvent(tid, event, publish: publish);
 	}
 
 	private static bool isSessionInit(const(char)[] event)
@@ -2150,7 +2151,7 @@ class HistoryEventPipeline
 
 	size_t appendAndBroadcastTaskEvent(int tid, TranslatedEvent ev,
 		LocalUserProvenance localUserProvenance = LocalUserProvenance.ordinary,
-		HistoryEventRetention retention = HistoryEventRetention.inferred, bool publish = true)
+		bool publish = true)
 	{
 		auto td = host_.getTask(tid);
 		if (td is null)
@@ -2194,9 +2195,7 @@ class HistoryEventPipeline
 		auto generation = td.history.generation;
 		auto seq = merged
 			? (td.history.isLoaded ? td.history.length - 1 : cast(size_t) -1)
-			: td.history.appendLive(historyData, ev.raw,
-				retained: retention == HistoryEventRetention.task
-					|| (retention == HistoryEventRetention.inferred && event.type == "cydo/task_diagnostic"));
+			: td.history.appendLive(historyData, ev.raw, retained: ev.retainAcrossReload);
 
 		if (seq != cast(size_t) -1)
 		{
@@ -4940,7 +4939,10 @@ unittest
 	enum raw = `{"sessionUpdate":"agent_message_chunk"}`;
 	enum diagnostic = `{"type":"cydo/task_diagnostic","severity":"error","subject":"Antigravity session failed","body":"Unexpected turn output"}`;
 	f.pipeline.appendAndBroadcastTaskEvent(f.tid, TranslatedEvent(`{"type":"process/stderr","text":"old output"}`, null));
-	f.pipeline.appendAndBroadcastTaskEvent(f.tid, TranslatedEvent(diagnostic, raw, AbsTime(4243)));
+	auto failure = TranslatedEvent(diagnostic, raw, AbsTime(4243));
+	failure.retainAcrossReload = true;
+	f.pipeline.appendAndBroadcastTaskEvent(f.tid, failure);
+	f.pipeline.appendAndBroadcastTaskEvent(f.tid, TranslatedEvent(`{"type":"process/exit","code":1}`, null));
 
 	f.task.history.reload(Watermark.driverServed());
 	f.task.history.reload(Watermark.driverServed());
@@ -4953,6 +4955,46 @@ unittest
 
 	f.task.history.reset(Watermark.none());
 	assert(f.task.history.length == 0);
+}
+
+@("An unflagged diagnostic drops at a history reload")
+unittest
+{
+	enum diagnostic = `{"type":"cydo/task_diagnostic","severity":"error","subject":"Agent error","body":"Request failed"}`;
+	enum marker = `{"type":"turn/stop","uuid":"restored"}`;
+
+	// Whether native history holds the same diagnostic.
+	foreach (durable; [false, true])
+	{
+		auto f = new DriverHistoryPipelineFixture;
+		f.pipeline.host_.planBroadcast = (int, TranslatedEvent ev) => HistoryBroadcastPlan(currentEvent: ev);
+		f.pipeline.whenHistoryLoaded(f.tid, () {});
+		f.reads[0].fulfill(DriverHistory.init);
+		drainNextTicks();
+
+		string[] events()
+		{
+			string[] result;
+			foreach (seq; 0 .. f.task.history.length)
+				result ~= jsonParse!TaskEventEnvelope(cast(string) f.task.history[seq].toGC()).event.json.idup;
+			return result;
+		}
+
+		f.pipeline.broadcastTask(f.tid, TranslatedEvent(diagnostic, null));
+		assert(events() == [diagnostic]);
+
+		f.task.history.reload(Watermark.driverServed());
+		bool loaded;
+		f.pipeline.whenHistoryLoaded(f.tid, () { loaded = true; });
+		assert(f.reads.length == 2 && !loaded);
+		f.reads[1].fulfill(DriverHistory(durable
+			? [TranslatedEvent(diagnostic, null), TranslatedEvent(marker, null)]
+			: [TranslatedEvent(marker, null)]));
+		drainNextTicks();
+
+		assert(loaded && f.task.history.isLoaded);
+		assert(events() == (durable ? [diagnostic, marker] : [marker]), toJson(events()));
+	}
 }
 
 @("Buffered acceptance survives a superseding history reset")

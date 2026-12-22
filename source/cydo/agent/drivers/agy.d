@@ -2048,7 +2048,9 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		diagnostic.subject = "Antigravity subagent discovery failed";
 		diagnostic.body = "No launch message matched invoke_subagent call " ~ update.toolCallId
 			~ " in conversation " ~ parent;
-		output_.publish(TranslatedEvent(toJson(diagnostic), raw));
+		auto row = TranslatedEvent(toJson(diagnostic), raw);
+		row.retainAcrossReload = true;
+		output_.publish(row);
 	}
 
 	private void discoverSubagentTree()
@@ -2267,7 +2269,9 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		failure.severity = TaskDiagnosticSeverity.error;
 		failure.subject = "Antigravity session failed";
 		failure.body = message;
-		output_.publish(TranslatedEvent(toJson(failure), raw));
+		auto row = TranslatedEvent(toJson(failure), raw);
+		row.retainAcrossReload = true;
+		output_.publish(row);
 		if (ending_.begin(EndingCause.lost))
 			ending_.notify(message);
 		applyEnd(error);
@@ -8561,7 +8565,9 @@ unittest
 	auto diagnostics = f.published("cydo/task_diagnostic");
 	assert(diagnostics.length == 1);
 	auto diagnostic = translatedEventAs!TaskDiagnosticEvent(diagnostics[0].translated);
+	assert(diagnostic.subject == "Antigravity session failed");
 	assert(diagnostic.body.canFind("sent session/update for session " ~ unknown ~ " while bound to " ~ depthRoot));
+	assert(diagnostics[0].retainAcrossReload);
 	f.assertLeaseFree();
 	fixture.assertDetached();
 }
@@ -8979,6 +8985,7 @@ unittest
 				assert(diagnostic.subject == "Antigravity subagent discovery failed");
 				assert(diagnostic.body == "No launch message matched invoke_subagent call " ~ call
 					~ " in conversation " ~ parent);
+				assert(diagnostics[0].retainAcrossReload);
 			}
 		}
 		assert(f.session.alive);

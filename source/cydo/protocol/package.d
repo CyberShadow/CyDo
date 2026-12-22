@@ -1119,7 +1119,7 @@ enum TaskDiagnosticSeverity : string
 	error = "error",
 }
 
-@WireSemantics("Persisted task diagnostic. Pi emits an error diagnostic before ending the session when a user extension rewrites a CyDo message, queues a user message during a run, replaces the session, or navigates the session tree.")
+@WireSemantics("Task diagnostic from CyDo or a driver. A diagnostic that native history cannot reproduce is replayed after a history reload only while no later prompt or agent output follows it. Pi emits an error diagnostic before ending the session when a user extension rewrites a CyDo message, queues a user message during a run, replaces the session, or navigates the session tree.")
 struct TaskDiagnosticEvent
 {
 	string type = "cydo/task_diagnostic";
@@ -1706,6 +1706,9 @@ struct TranslatedEvent
 	bool isContextBootstrap; // internal submission provenance, never sent on the wire
 	TurnActivity turnActivity; // internal work classification, never sent on the wire
 	string turnUsageModel; // internal usage attribution, never sent on the wire
+	/// No native history reproduces this event, so the task keeps it across history
+	/// reloads until the conversation moves past it. Never sent on the wire.
+	bool retainAcrossReload;
 	/// On a turn/result whose agent knows it: the boundary at the end of the
 	/// turn, which belongs on the turn's last turn/stop. Never sent on the wire.
 	HistoryBoundary turnBoundary;

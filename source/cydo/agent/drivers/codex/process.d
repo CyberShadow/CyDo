@@ -1490,6 +1490,7 @@ unittest
 		assert(event.type == "cydo/task_diagnostic");
 		assert(event.severity == TaskDiagnosticSeverity.error);
 		assert(event.subject == agentMessageHandlingFailedSubject);
+		assert(events[0].retainAcrossReload);
 		return event;
 	}
 

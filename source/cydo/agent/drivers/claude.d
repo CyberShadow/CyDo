@@ -3282,7 +3282,9 @@ class ClaudeCodeSession : McpStatusSession, PlanUsageSource, PermissionPromptSes
 		ev.severity = TaskDiagnosticSeverity.error;
 		ev.subject = "CyDo error";
 		ev.body = "Failed to process agent " ~ source ~ ": " ~ e.msg;
-		emitEvent(TranslatedEvent(toJson(ev), null));
+		auto row = TranslatedEvent(toJson(ev), null);
+		row.retainAcrossReload = true;
+		emitEvent(row);
 	}
 
 	/// Send a user message formatted as Claude stream-json input.
@@ -8882,7 +8884,10 @@ unittest
 	session.onNativeSessionStarted = (string) { started = true; };
 	session.onOutput = (TranslatedEvent event) {
 		if (parseJSON(event.translated)["type"].str == TaskDiagnosticEvent.init.type)
+		{
+			assert(event.retainAcrossReload);
 			diagnostics ~= jsonParse!TaskDiagnosticEvent(event.translated).body;
+		}
 	};
 	socketManager.loop();
 	assert(!started);
@@ -8969,6 +8974,7 @@ unittest
 	assert(live.subject == "Agent error");
 	assert(live.body == "API Error: 400 forced test error");
 	assert(liveEvents[0].raw == liveRaw);
+	assert(!liveEvents[0].retainAcrossReload);
 
 	auto historyRaw =
 		`{"type":"assistant","isApiErrorMessage":true,"message":{"id":"history-error","content":[{"type":"thinking","thinking":"history reasoning"},{"type":"text","text":"history error"}]}}`;
@@ -13193,6 +13199,7 @@ unittest
 	assert(diagnostic.body == "Switched to Sonnet 5.5 due to high demand for Opus 5.5");
 	assert(reported == ["claude-opus-5-5"] && refusals == [NativeModelRefusal.init]);
 	assert(events[0].raw == overload && events[0].turnUsageModel == "claude-sonnet-5-5");
+	assert(!events[0].retainAcrossReload);
 
 	enum refusal = `{"type":"system","subtype":"model_refusal_fallback","trigger":"refusal",`
 		~ `"direction":"retry","original_model":"claude-fable-5-2","fallback_model":"claude-opus-4-8",`
@@ -13209,6 +13216,7 @@ unittest
 		auto retraction = translatedEventAs!TurnRetractedEvent(events[0].translated);
 		assert(retraction.type == "turn/retracted" && retraction.uuids == ["refused"]);
 		assert(retraction.notice.subject == "Model refused; switched");
+		assert(!events[0].retainAcrossReload);
 		if (!local)
 			assertMetadata("claude-opus-4-8");
 		if (scopeField == `,"scope":"session"`)
@@ -13227,8 +13235,17 @@ unittest
 		~ `"fallback_model":"claude-sonnet-5-5","content":"Switched to Sonnet"}`);
 	drainNextTicks();
 	assert(events.length == 2);
+	assert(translatedEventAs!TaskDiagnosticEvent(events[0].translated).subject == "Model switched");
+	assert(!events[0].retainAcrossReload);
 	assertMetadata("claude-sonnet-5-5");
 	assert(reported == ["claude-opus-5-5", "claude-opus-4-8"]);
+
+	events = [];
+	session.translateLiveLine(`{"type":"system","subtype":"api_retry","attempt":1,`
+		~ `"max_retries":10,"error_status":null,"error":"unknown"}`);
+	assert(events.length == 1);
+	assert(translatedEventAs!TaskDiagnosticEvent(events[0].translated).subject == "Agent error (retrying)");
+	assert(!events[0].retainAcrossReload);
 }
 
 @("Claude preserves the latest native fallback across a held model switch reply")

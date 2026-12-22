@@ -269,6 +269,7 @@ unittest
 		assert(diagnostic.type == "cydo/task_diagnostic");
 		assert(diagnostic.severity.to!string == test[1]);
 		assert(diagnostic.subject == test[2] && diagnostic.body == test[3]);
+		assert(!threadEvents[0].retainAcrossReload);
 		// The final three diagnostics are broadcast to both routes.
 		if (i >= 5)
 		{
@@ -811,5 +812,7 @@ package TranslatedEvent makeDispatchFailureEvent(JsonRpcRequest request, JsonRpc
 		~ "): " ~ markdownLiteral(error.message);
 	if (!request.isNotification)
 		event.body ~= "\n\n" ~ requestOutcome;
-	return TranslatedEvent(toJson(event), request.source);
+	auto row = TranslatedEvent(toJson(event), request.source);
+	row.retainAcrossReload = true;
+	return row;
 }

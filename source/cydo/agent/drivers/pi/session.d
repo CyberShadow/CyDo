@@ -1712,8 +1712,10 @@ final class PiSession : AgentSession, AbortedToolCallCorrection, ExtensionDialog
 	private void failUserSetup(PiUserSetupFailure failure)
 	{
 		userSetupFailure = failure;
-		output.publish(TranslatedEvent(toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
-			subject: failure.subject, body: failure.msg)), failure.raw));
+		auto row = TranslatedEvent(toJson(TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.error,
+			subject: failure.subject, body: failure.msg)), failure.raw);
+		row.retainAcrossReload = true;
+		output.publish(row);
 		if (phase == Phase.starting)
 		{
 			phase = Phase.retired;
@@ -2672,6 +2674,7 @@ version (unittest)
 		assert(diagnostic.severity == TaskDiagnosticSeverity.error && diagnostic.subject == "Pi rewrote a CyDo message"
 			&& diagnostic.body == body);
 		assert(test.countEvents("agent/unrecognized") == 0 && test.closes == 1);
+		assert(diagnostics[0].retainAcrossReload);
 	}
 
 	@("Pi ends and registers a fresh journal when stock RPC rewrites the opener")
@@ -5979,6 +5982,7 @@ PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
 		auto diagnostic = jsonParse!TaskDiagnosticEvent(diagnostics[0].translated);
 		assert(diagnostic.severity == TaskDiagnosticSeverity.error);
 		assert(diagnostic.subject == subject && diagnostic.body == body);
+		assert(diagnostics[0].retainAcrossReload);
 	}
 
 	private enum replacedSubject = "Pi extension replaced the session";

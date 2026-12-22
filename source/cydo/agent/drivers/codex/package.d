@@ -3182,6 +3182,7 @@ class CodexSession : NativeHistoryMutationSession, AbortedToolCallCorrection, Pl
 		diagnostic.subject = agentMessageHandlingFailedSubject;
 		diagnostic.body = message;
 		auto event = TranslatedEvent(toJson(diagnostic), response.source.idup);
+		event.retainAcrossReload = true;
 		sequencer_.push(TurnFrameKind.other, turnId, () => output_.publish(event));
 	}
 
@@ -11221,10 +11222,13 @@ unittest
 		bool[] availability;
 		int[] exits;
 		TurnResultEvent[] results;
+		TranslatedEvent[] diagnostics;
 		@JSONPartial static struct EventType { string type; }
 		session.onOutput = (TranslatedEvent event) {
 			auto type = jsonParse!EventType(event.translated).type;
 			order ~= type;
+			if (type == "cydo/task_diagnostic")
+				diagnostics ~= event;
 			if (type == "turn/result")
 				results ~= jsonParse!TurnResultEvent(event.translated);
 		};
@@ -11295,6 +11299,9 @@ unittest
 			refuse();
 			drainNextTicks();
 			assert(order == ["accept", "turn/working", "cydo/task_diagnostic"] && rejections.length == 0);
+			assert(jsonParse!TaskDiagnosticEvent(diagnostics[0].translated).subject
+				== agentMessageHandlingFailedSubject);
+			assert(diagnostics[0].retainAcrossReload);
 			continue;
 		case Input.refusedWithQueue:
 			session.sendMessage([ContentBlock("text", "queued during refusal")]).ignoreResult();
