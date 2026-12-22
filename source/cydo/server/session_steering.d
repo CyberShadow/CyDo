@@ -526,7 +526,7 @@ final class SessionSteering
 		else if (auto copilot = cast(CopilotSession) target)
 		{
 			assert(operation.mechanism == CompactionMechanism.copilot_native);
-			acceptNativeCompaction(tid, copilot, claim, copilot.compact(json.instructions), &refuse);
+			acceptNativeCompaction(tid, copilot, claim, copilot.compact(json.instructions), refuseAsync);
 		}
 		else
 		{

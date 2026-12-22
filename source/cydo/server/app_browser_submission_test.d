@@ -725,6 +725,64 @@ unittest
 	assert(task.turns.quiescent && app.historyOperationsPublisher.forTask(tid).compact.ready);
 }
 
+@("A Copilot compaction refusal releases the turn after the requester disconnects")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
+	import copilot = cydo.agent.drivers.copilot;
+	import sdk = cydo.agent.sdk;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	enum sessionId = "compact-session";
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto socket = fixture.socket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.status = TaskStatus.alive;
+	task.agentName = "copilot";
+	task.agentSessionId = sessionId;
+
+	auto connection = new __traits(getMember, copilot, "TestCopilotConnection");
+	auto server = __traits(getMember, sdk, "makeTestSdkProcess")(connection);
+	auto session = new copilot.CopilotSession(server, sessionId, "model", scratch.path);
+	__traits(getMember, session, "currentModel_") = "model";
+	__traits(getMember, session, "visionModels_") = ["model": true];
+	server.registerSession(sessionId, session);
+	auto agent = new copilot.CopilotAgent;
+	auto profile = NativeHistoryProfile(AgentDriver.copilot, scratch.path);
+	auto host = TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		currentConfig: () => &app.runtimeState.testConfig(),
+		taskTypeCatalog: app.taskTypeCatalog,
+		pump: (int) => false,
+		hasLiveBatchOwner: (int) => false,
+		hasOutstandingWork: (int) => false,
+	);
+	configureControllableSessionHost(host, agent);
+	auto runner = makeTestTaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	runner.installControllableSession(tid, session, agent, profile, sessionId);
+	session.onSessionStarted("model", scratch.path);
+	drainNextTicks();
+
+	assert(app.historyOperationsPublisher.forTask(tid).compact.ready);
+	app.handleWsMessage(socket.client, toJson(WsMessage(type: WsRequestType.compact_task, tid: tid)));
+	auto request = connection.takeRequest("session.history.compact");
+	assert(!task.turns.quiescent);
+	socket.disconnect("requester left", DisconnectType.requested);
+	assert(!app.clientHub.isConnected(socket.client));
+
+	JsonRpcResponse response;
+	response.error = JsonRpcError.fromCode(JsonRpcErrorCode.internalError, "Compaction refused");
+	connection.respond(request, response);
+	drainNextTicks();
+	assert(task.turns.quiescent && app.historyOperationsPublisher.forTask(tid).compact.ready);
+}
+
 @("Codex compaction accepts native work while ending and releases an unstarted claim")
 unittest
 {
