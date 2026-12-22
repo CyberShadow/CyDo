@@ -2935,11 +2935,13 @@ struct TaskStateMessage
 	string type = "task_state";
 	int tid;
 	@TSType("SessionStatusEvent | null") JSONFragment session_status = JSONFragment("null");
+	@WireSemantics(`In 100 ns units. JavaScript rounds the value to a multiple of 128 units (12.8 µs).`)
 	Nullable!long session_status_ts;
 	Nullable!McpStatusSnapshot mcp_status;
 	@WireSemantics(`The latest live permission mode for the session, independent
 of transient session status. Null uses the permission mode from session/init.`)
 	Nullable!string permission_mode;
+	@WireSemantics(`In 100 ns units. JavaScript rounds the value to a multiple of 128 units (12.8 µs).`)
 	Nullable!long turn_working_ts;
 	Nullable!AskUserQuestionPayload ask_user_question;
 	Nullable!PermissionPromptPayload permission_prompt;
@@ -3082,6 +3084,7 @@ enum PoolStrategy { round_robin, least_recently_used, score }
 struct TaskEventEnvelope
 {
 	int tid;
+	@WireSemantics(`In 100 ns units. JavaScript rounds the value to a multiple of 128 units (12.8 µs).`)
 	@WireSemantics(`AbsTime.stdTime; 0 = not available`)
 	long ts;
 	@TSType("AgnosticEvent") JSONFragment event;
@@ -3184,6 +3187,7 @@ struct TaskEventSeqEnvelope
 {
 	int tid;
 	int seq;
+	@WireSemantics(`In 100 ns units. JavaScript rounds the value to a multiple of 128 units (12.8 µs).`)
 	@WireSemantics(`AbsTime.stdTime; 0 = not available`)
 	long ts;
 	@TSType("AgnosticEvent") JSONFragment event;
