@@ -475,7 +475,7 @@ test("semantic shell: sed/printf sections keep delimiter anchors", async ({
     return navigator.clipboard.readText();
   });
   expect(probe).toBe("__cydo_clipboard_probe__");
-  await copyButton.click({ force: true });
+  await copyButton.click();
   const expectedClipboard =
     agentType === "claude"
       ? "import {\n\n--- section ---\nimport {"
