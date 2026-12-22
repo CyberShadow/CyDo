@@ -1,6 +1,9 @@
 module cydo.agent.terminal;
 
 import cydo.foundation.platform.features : Feature, requireFeature;
+import cydo.agent.process : ExecFailure;
+import cydo.runtime.launch.invocation : SpawnInvocation;
+import std.typecons : Nullable;
 
 version (Windows)
 {
@@ -22,6 +25,14 @@ version (Windows)
 		{
 			throw unsupported();
 		}
+
+		this(SpawnInvocation launch, size_t outputByteLimit, bool ownProcessGroup = false,
+			bool killGroupOnLeaderExit = false)
+		{
+			throw unsupported();
+		}
+
+		@property Nullable!ExecFailure execFailure() { throw unsupported(); }
 
 		string output() { throw unsupported(); }
 		@property bool truncated() { throw unsupported(); }
@@ -52,7 +63,11 @@ import core.sys.posix.sys.types : pid_t;
 import std.exception : errnoEnforce;
 import std.process : Pid, wait, killProcess = kill;
 version (unittest) import std.process : spawnProcess;
-import cydo.foundation.process : F_DUPFD_CLOEXEC, prepareProcessStdio, ProcessSpec, ProcessStream, spawnDetached;
+import cydo.foundation.process : F_DUPFD_CLOEXEC, inheritReportPipes, prepareProcessStdio,
+	ProcessSpec, ProcessStream, spawnDetached;
+import cydo.agent.process : readExecStatus, takeFd;
+import cydo.runtime.launch.invocation : LoweredInvocation, SetupPhase, lowerInvocation;
+import cydo.runtime.launch.types : LaunchLease;
 
 import ae.net.asockets : DisconnectType, FileConnection;
 import ae.sys.data : Data;
@@ -108,6 +123,9 @@ class TerminalProcess
 	private bool exited;
 	private int exitStatus_;
 	private bool outputEOF;
+	private bool execStatusSettled = true;
+	private Nullable!ExecFailure execFailure_;
+	private LaunchLease launchLease;
 	private bool truncated_;
 	private ubyte[] outputBuf;
 	private size_t outputByteLimit_;
@@ -126,15 +144,38 @@ class TerminalProcess
 	this(ProcessSpec launch, size_t outputByteLimit, bool ownProcessGroup = false,
 		bool killGroupOnLeaderExit = false)
 	{
+		launch.stdin = ProcessStream.discard;
+		launch.stdout = ProcessStream.pipe;
+		launch.stderr = ProcessStream.otherOutput;
+		auto lowered = LoweredInvocation(process: launch);
+		initialize(lowered, outputByteLimit, ownProcessGroup, killGroupOnLeaderExit);
+	}
+
+	this(SpawnInvocation launch, size_t outputByteLimit, bool ownProcessGroup = false,
+		bool killGroupOnLeaderExit = false)
+	{
+		launchLease = launch.holdLaunch();
+		scope (failure)
+			if (launchLease !is null)
+				launchLease.release();
+		SetupPhase phase;
+		auto lowered = lowerInvocation(launch, ProcessStream.discard, ProcessStream.pipe,
+			ProcessStream.otherOutput, phase);
+		scope (exit) lowered.closeReportPipes();
+		assert(lowered.bwrapInfoFd < 0, "Terminals signal their process group");
+		initialize(lowered, outputByteLimit, ownProcessGroup, killGroupOnLeaderExit);
+	}
+
+	private void initialize(ref LoweredInvocation lowered, size_t outputByteLimit,
+		bool ownProcessGroup, bool killGroupOnLeaderExit)
+	{
 		requireFeature(Feature.terminal, "terminal");
 		assert(!killGroupOnLeaderExit || ownProcessGroup);
 		this.ownProcessGroup = ownProcessGroup;
 		this.killGroupOnLeaderExit = killGroupOnLeaderExit;
 		outputByteLimit_ = outputByteLimit;
 		auto reservation = prepareAsyncWait();
-		launch.stdin = ProcessStream.discard;
-		launch.stdout = ProcessStream.pipe;
-		launch.stderr = ProcessStream.otherOutput;
+		auto launch = lowered.process;
 		auto io = prepareProcessStdio(launch);
 
 		auto outFd = fcntl(io.parentStdout.fileno, F_DUPFD_CLOEXEC, 0);
@@ -167,8 +208,23 @@ class TerminalProcess
 			if (launchFaultForTest !is null)
 				launchFaultForTest(io.outputWriter());
 
+		FileConnection execStatusConn;
+		if (lowered.execStatusFd >= 0)
+		{
+			execStatusSettled = false;
+			execStatusConn = readExecStatus(takeFd(lowered.execStatusFd), lowered.executable, (failure) {
+				execFailure_ = failure;
+				execStatusSettled = true;
+				tryFireExit();
+			});
+		}
+		scope (failure)
+			if (execStatusConn !is null)
+				execStatusConn.disconnect("Terminal launch failed", DisconnectType.error);
+
 		launch.cwd = launch.cwd.length > 0 ? launch.cwd : null;
-		pid = spawnDetached(launch, io);
+		inheritReportPipes(lowered.childFds);
+		pid = spawnDetached(launch, io, lowered.config);
 		scope (failure) abortLaunch(pid, ownProcessGroup);
 
 		if (ownProcessGroup)
@@ -211,7 +267,9 @@ class TerminalProcess
 	@property bool alive() { return !exited; }
 
 	/// Whether the process has fully exited and all output has been drained.
-	@property bool done() { return exited && outputEOF; }
+	@property bool done() { return exited && outputEOF && execStatusSettled; }
+
+	@property Nullable!ExecFailure execFailure() { return execFailure_; }
 
 	/// Normal exit code (0 if killed by signal).
 	int exitCode() { return exitStatus_ >= 0 ? exitStatus_ : 0; }
@@ -292,7 +350,7 @@ class TerminalProcess
 
 	private void tryFireExit()
 	{
-		if (exited && outputEOF)
+		if (done)
 		{
 			if (ownProcessGroup)
 			{
@@ -300,6 +358,11 @@ class TerminalProcess
 					signalGroup(SIGKILL);
 				else
 					closeGroupFd();
+			}
+			if (launchLease !is null)
+			{
+				launchLease.release();
+				launchLease = null;
 			}
 			if (onExit)
 				onExit();
@@ -833,8 +896,8 @@ unittest
 
 	TerminalProcess terminal;
 	assertSpawnPath({
-		terminal = new TerminalProcess(["/bin/sh", "-c", "exec sleep infinity"],
-			null, "", 1024, ownProcessGroup: true);
+		terminal = new TerminalProcess(SpawnInvocation.forUnsandboxedCommand(
+			["/bin/sh", "-c", "exec sleep infinity"], ""), 1024, ownProcessGroup: true);
 	});
 	auto guard = HangGuard("signal terminal process group immediately", { terminal.forceKill(); });
 	scope (exit) guard.cancel();
@@ -854,11 +917,10 @@ unittest
 	import std.conv : to;
 	import cydo.foundation.process : withRaisedTestOpenFileLimit;
 	import cydo.foundation.testing : HangGuard;
-	import cydo.runtime.launch.sandbox_renderer : SandboxInitArgs, sandboxInitArgs;
 
 	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
-		auto args = sandboxInitArgs(SandboxInitArgs.init) ~ ["/bin/sh", "-c", "ulimit -n"];
-		auto terminal = new TerminalProcess(args, null, "", 1024, ownProcessGroup: true);
+		auto invocation = SpawnInvocation.forUnsandboxedCommand(["/bin/sh", "-c", "ulimit -n"], "");
+		auto terminal = new TerminalProcess(invocation, 1024, ownProcessGroup: true);
 		auto guard = HangGuard("terminal open file limit", { terminal.forceKill(); });
 		scope (exit) guard.cancel();
 		terminal.onExit = &guard.cancel;
@@ -868,4 +930,153 @@ unittest
 		assert(terminal.exitCode() == 0 && terminal.exitSignal() is null);
 		assert(terminal.output() == inherited.to!string ~ "\n", terminal.output());
 	});
+}
+
+version (linux)
+@("The terminal wrapper sees the inherited open file limit")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.conv : to;
+	import cydo.foundation.process : withRaisedTestOpenFileLimit;
+	import cydo.foundation.testing : HangGuard;
+
+	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
+		auto invocation = SpawnInvocation.wrappedForTest(
+			["/bin/sh", "-c", `ulimit -n; exec "$@"`, "wrapper"], ["/bin/sh", "-c", "exit 0"]);
+		auto terminal = new TerminalProcess(invocation, 1024);
+		auto guard = HangGuard("terminal wrapper open file limit", { terminal.forceKill(); });
+		scope (exit) guard.cancel();
+		terminal.onExit = &guard.cancel;
+		socketManager.loop();
+		guard.assertNotFired();
+
+		assert(terminal.exitCode() == 0 && terminal.exitSignal() is null);
+		assert(terminal.output() == inherited.to!string ~ "\n", terminal.output());
+	});
+}
+
+version (linux)
+@("A missing absolute terminal wrapper fails during construction")
+unittest
+{
+	import std.exception : collectException;
+	import std.process : ProcessException;
+
+	enum missing = "/nonexistent/cydo-missing-launch-wrapper";
+	auto invocation = SpawnInvocation.wrappedForTest([missing], ["/bin/sh", "-c", "exit 0"]);
+	auto failure = collectException!ProcessException(new TerminalProcess(invocation, 1024));
+	assert(failure !is null && failure.msg == "Executable file not found: " ~ missing);
+}
+
+version (linux)
+@("Terminal exit reports distinguish exec failure from exit 127")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import core.stdc.errno : ENOENT;
+	import cydo.foundation.testing : HangGuard, TestDir;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("terminal-exec");
+	auto missing = buildPath(scratch.path, "missing");
+	foreach (command; [[missing], ["/bin/sh", "-c", "exit 127"]])
+	{
+		auto terminal = new TerminalProcess(SpawnInvocation.forUnsandboxedCommand(command, ""), 1024);
+		auto guard = HangGuard("terminal exit status", { terminal.forceKill(); });
+		scope (exit) guard.cancel();
+		int exits;
+		terminal.onExit = {
+			++exits;
+			guard.cancel();
+			assert(terminal.exitCode() == 127 && terminal.exitSignal() is null);
+			auto failure = terminal.execFailure;
+			if (command[0] == missing)
+				assert(failure == Nullable!ExecFailure(ExecFailure(missing, ENOENT)));
+			else
+				assert(failure.isNull);
+		};
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(exits == 1);
+	}
+}
+
+version (linux)
+@("The terminal command inherits only standard descriptors")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import core.sys.posix.unistd : pipe;
+	import cydo.foundation.testing : HangGuard;
+
+	int[2] unrelated;
+	errnoEnforce(pipe(unrelated) == 0, "Create unrelated inheritable pipe");
+	scope (exit)
+	{
+		close(unrelated[0]);
+		close(unrelated[1]);
+	}
+
+	// The shell closes its glob scan descriptor before the loop body runs.
+	auto invocation = SpawnInvocation.forUnsandboxedCommand([
+		"/bin/sh", "-c", `
+			for fd in /proc/self/fd/*; do
+				case "$fd" in
+					*/0|*/1|*/2) ;;
+					*) if [ -e "$fd" ]; then printf '%s\n' "$fd"; fi ;;
+				esac
+			done
+		`,
+	], "");
+	auto terminal = new TerminalProcess(invocation, 1024);
+	auto guard = HangGuard("terminal descriptor report", { terminal.forceKill(); });
+	scope (exit) guard.cancel();
+	terminal.onExit = &guard.cancel;
+	socketManager.loop();
+	guard.assertNotFired();
+
+	assert(terminal.exitCode() == 0 && terminal.exitSignal() is null);
+	assert(terminal.output().length == 0, "Unexpected terminal descriptors: " ~ terminal.output());
+}
+
+version (linux)
+@("A task terminal keeps launch files until its exit callback")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : FixtureReleaseGate, HangGuard, TestDir;
+	import cydo.runtime.launch.types : ProcessLaunch;
+	import std.file : exists, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("terminal-lease");
+	auto gate = new FixtureReleaseGate(buildPath(scratch.path, "release"));
+	scope (exit) gate.dispose();
+	auto path = buildPath(scratch.path, "launch-file");
+	write(path, "");
+	ProcessLaunch launch;
+	launch.testWrapper = ["/bin/sh", "-c", `exec "$@"`, "wrapper"];
+	auto taskLease = launch.ownArtifacts();
+	scope (failure) if (taskLease !is null) taskLease.release();
+	launch.artifacts.adopt(path);
+	auto invocation = SpawnInvocation.forTask(launch, [
+		"/bin/sh", "-c", `read -r release < "$1" && test -f "$2"`, "command", gate.path, path,
+	]);
+	auto terminal = new TerminalProcess(invocation, 1024);
+	auto guard = HangGuard("task terminal launch lease", { terminal.forceKill(); });
+	scope (exit) guard.cancel();
+
+	taskLease.release();
+	taskLease = null;
+	auto retained = exists(path);
+	gate.release();
+	terminal.onExit = {
+		guard.cancel();
+		assert(!exists(path), "The terminal must release launch files before onExit");
+	};
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(retained, "The terminal must keep launch files after the task releases its lease");
+	assert(terminal.exitCode() == 0 && terminal.exitSignal() is null);
 }

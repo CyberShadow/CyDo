@@ -1257,9 +1257,9 @@ public:
 		if (td is null)
 			return resolve(McpResult("Task not found", true));
 
-		import cydo.runtime.launch.sandbox_renderer : renderCommand, resolvedProcessSpec;
+		import cydo.runtime.launch.invocation : SpawnInvocation, TaskSpawnOptions;
 
-		enforce(td.launch.prepared, "Task is missing its Bash launch");
+		enforce(td.launch.artifacts !is null, "Task is missing its Bash launch");
 
 		TerminalProcess terminal;
 		try
@@ -1267,8 +1267,9 @@ public:
 			requireFeature(Feature.bash, "Bash");
 			requireFeature(Feature.terminal, "Bash");
 			auto launch = td.copyLaunch();
-			auto commandSpec = resolvedProcessSpec(launch, ["/bin/sh", "-c", command]);
-			terminal = new TerminalProcess(renderCommand(launch, commandSpec), 1024 * 1024);
+			auto invocation = SpawnInvocation.forTask(launch, ["/bin/sh", "-c", command],
+				TaskSpawnOptions(reportBwrapChild: false));
+			terminal = new TerminalProcess(invocation, 1024 * 1024);
 		}
 		catch (Exception e)
 			return resolve(McpResult("Failed to start command: " ~ e.msg, true));
@@ -1278,8 +1279,11 @@ public:
 		auto promise = new Promise!McpResult;
 		terminal.onExit = () {
 			activeTerminals_.remove((TerminalProcess t) => t is terminal);
-			auto output = terminal.output();
-			promise.fulfill(McpResult(output, terminal.exitCode() != 0));
+			auto failure = terminal.execFailure;
+			if (!failure.isNull)
+				promise.fulfill(McpResult("Failed to start command: " ~ failure.get.description, true));
+			else
+				promise.fulfill(McpResult(terminal.output(), terminal.exitCode() != 0));
 		};
 		return promise;
 	}
@@ -1430,13 +1434,10 @@ public:
 		{
 			try
 			{
-				import cydo.foundation.platform.process : ProcessSpec;
-				import cydo.runtime.launch.sandbox_renderer : SandboxInitArgs, sandboxInitArgs;
+				import cydo.runtime.launch.invocation : SpawnInvocation;
 
-				auto launch = ProcessSpec([shell, "-c", command], cwd: cwd);
-				launch.argv = sandboxInitArgs(SandboxInitArgs.init) ~ launch.argv;
-				terminal = new TerminalProcess(launch,
-					1024 * 1024, ownProcessGroup: true);
+				auto invocation = SpawnInvocation.forUnsandboxedCommand([shell, "-c", command], cwd);
+				terminal = new TerminalProcess(invocation, 1024 * 1024, ownProcessGroup: true);
 			}
 			catch (Exception e)
 			{
@@ -1449,8 +1450,12 @@ public:
 				if (settled)
 					return;
 				timer.cancel();
-				finish(McpResult(terminal.output(),
-					terminal.exitCode() != 0 || terminal.exitSignal() !is null));
+				auto failure = terminal.execFailure;
+				if (!failure.isNull)
+					finish(McpResult("UnsandboxedCommand: " ~ failure.get.description, true));
+				else
+					finish(McpResult(terminal.output(),
+						terminal.exitCode() != 0 || terminal.exitSignal() !is null));
 			};
 			timer = setTimeout(() => killGroup(format("timed out after %s s", timeout)),
 				timeout.seconds);

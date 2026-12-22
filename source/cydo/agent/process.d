@@ -135,6 +135,34 @@ struct ExecFailure
 {
 	string executable;
 	int errorNumber;
+
+	string description() const
+	{
+		import core.stdc.string : strerror;
+		import std.string : fromStringz;
+
+		return executable ~ ": " ~ strerror(errorNumber).fromStringz.idup;
+	}
+}
+
+version (Posix) package(cydo.agent) FileConnection readExecStatus(
+	int fd, string executable, void delegate(Nullable!ExecFailure) settled)
+{
+	int errorNumber;
+	size_t received;
+	auto connection = new FileConnection(fd);
+	connection.handleReadData = (Data data) {
+		auto bytes = data.toGC();
+		enforce(bytes.length <= int.sizeof - received, "Invalid exec status size");
+		errorNumber.asBytes[received .. received + bytes.length] = bytes[];
+		received += bytes.length;
+	};
+	connection.handleDisconnect = (string, DisconnectType) {
+		enforce(received == 0 || received == int.sizeof, "Invalid exec status size");
+		settled(received == 0 ? Nullable!ExecFailure.init
+			: Nullable!ExecFailure(ExecFailure(executable, errorNumber)));
+	};
+	return connection;
 }
 
 private struct AgentRegistration
@@ -164,7 +192,7 @@ struct LiveAgentProcess
 	}
 }
 
-version (Posix) private int takeFd(ref int fd) nothrow
+version (Posix) package(cydo.agent) int takeFd(ref int fd) nothrow
 {
 	auto owned = fd;
 	fd = -1;
@@ -921,7 +949,13 @@ class AgentProcess
 			}
 			if (execStatusFd >= 0)
 			{
-				execStatusConn = readExecStatus(takeFd(execStatusFd), executable);
+				execStatusSettled = false;
+				execStatusConn = readExecStatus(takeFd(execStatusFd), executable, (failure) {
+					execFailure_ = failure;
+					execStatusSettled = true;
+					settleLaunch();
+					tryFireExit();
+				});
 				advanceSetupPhase(phase, SetupPhase.execStatusReader);
 			}
 			version (linux)
@@ -1043,28 +1077,6 @@ class AgentProcess
 			duplex.writer.forceClose("child exited");
 	}
 
-	version (Posix) private FileConnection readExecStatus(int fd, string executable)
-	{
-		execStatusSettled = false;
-		int errorNumber;
-		size_t received;
-		auto connection = new FileConnection(fd);
-		connection.handleReadData = (Data data) {
-			auto bytes = data.toGC();
-			enforce(bytes.length <= int.sizeof - received, "Invalid exec status size");
-			errorNumber.asBytes[received .. received + bytes.length] = bytes[];
-			received += bytes.length;
-		};
-		connection.handleDisconnect = (string, DisconnectType) {
-			enforce(received == 0 || received == int.sizeof, "Invalid exec status size");
-			if (received != 0)
-				execFailure_ = ExecFailure(executable, errorNumber);
-			execStatusSettled = true;
-			settleLaunch();
-			tryFireExit();
-		};
-		return connection;
-	}
 
 	version (linux)
 	private static int parseBwrapChildPid(string report)
@@ -2263,10 +2275,12 @@ version (linux)
 		import std.exception : collectException;
 		import std.process : ProcessException;
 
-		enum missing = "cydo-missing-launch-wrapper";
-		auto error = collectException!ProcessException(
-			new AgentProcess(SpawnInvocation.wrappedForTest([missing], ["/bin/true"])));
-		assert(error !is null && error.msg == "Executable file not found: " ~ missing);
+		foreach (missing; ["cydo-missing-launch-wrapper", "/nonexistent/cydo-missing-launch-wrapper"])
+		{
+			auto error = collectException!ProcessException(
+				new AgentProcess(SpawnInvocation.wrappedForTest([missing], ["/bin/true"])));
+			assert(error !is null && error.msg == "Executable file not found: " ~ missing);
+		}
 
 		auto launch = SpawnInvocation.wrappedForTest(["sh", "-c", `exec "$@"`, "wrapper"], ["/bin/sh", "-c", "exit 0"]);
 		launch = launch.withLauncherForTest(["PATH": "/nonexistent/cydo-child-path"], null);
@@ -3948,14 +3962,17 @@ SH", "test", written]);
 }
 
 version (linux)
-@("Agent launch restores the inherited open file limit")
+@("Agent launch restores the inherited open file limit for the wrapper and command")
 unittest
 {
 	import std.conv : to;
 	import cydo.foundation.process : withRaisedTestOpenFileLimit;
 
 	withRaisedTestOpenFileLimit((ulong inherited, ulong raised) {
-		auto child = new AgentProcess(SpawnInvocation.wrappedForTest([], ["/bin/sh", "-c", "ulimit -n"]));
+		auto invocation = SpawnInvocation.wrappedForTest(
+			["/bin/sh", "-c", `printf 'wrapper '; ulimit -n; exec "$@"`, "wrapper"],
+			["/bin/sh", "-c", "printf 'command '; ulimit -n"]);
+		auto child = new AgentProcess(invocation);
 		auto fixture = new FixtureProcessCleanup(child);
 		auto guard = HangGuard("agent open file limit", &fixture.kill);
 		scope (exit) guard.cancel();
@@ -3967,6 +3984,7 @@ unittest
 		guard.assertNotFired();
 
 		assert(statuses == [0]);
-		assert(output == [inherited.to!string], to!string(output));
+		assert(output == ["wrapper " ~ inherited.to!string, "command " ~ inherited.to!string],
+			to!string(output));
 	});
 }

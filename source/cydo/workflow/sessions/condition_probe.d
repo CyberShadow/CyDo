@@ -11,7 +11,7 @@ import ae.sys.timing : Timer, TimerTask, mainTimer, setTimeout;
 
 import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.tasks.model : stdTimeToUnixMillis;
-import cydo.runtime.launch.sandbox_renderer : renderCommand, resolvedProcessSpec;
+import cydo.runtime.launch.invocation : SpawnInvocation, TaskSpawnOptions;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol : ConditionCheck, ConditionCheckOutcome;
 
@@ -95,8 +95,9 @@ final class ConditionProbe
 		}
 		try
 		{
-			auto spec = resolvedProcessSpec(launch, ["/bin/sh", "-c", command]);
-			proc = new TerminalProcess(renderCommand(launch, spec, false), maxOutputBytes,
+			auto invocation = SpawnInvocation.forTask(launch, ["/bin/sh", "-c", command],
+				TaskSpawnOptions(reportBwrapChild: false, scoped: false));
+			proc = new TerminalProcess(invocation, maxOutputBytes,
 				ownProcessGroup: true, killGroupOnLeaderExit: true);
 		}
 		catch (Exception e)
@@ -153,17 +154,19 @@ final class ConditionProbe
 		settled = true;
 		auto sig = proc.exitSignal();
 		const timedOut = timeoutKillSent && sig == "SIGKILL";
-		const code = sig.length > 0 ? -1 : proc.exitCode();
+		auto failure = proc.execFailure;
+		const code = sig.length > 0 || !failure.isNull ? -1 : proc.exitCode();
 		bool truncated;
 		auto output = capSanitizedOutput(proc.output(), maxOutputBytes, proc.truncated, truncated);
 		auto check = ConditionCheck(
-			outcome: classify(code, sig, timedOut, false),
+			outcome: classify(code, sig, timedOut, !failure.isNull),
 			finished_at: stdTimeToUnixMillis(Clock.currStdTime),
 			exit_code: code,
 			signal: sig,
 			timed_out: timedOut,
 			output: output,
 			truncated: truncated,
+			launch_error: failure.isNull ? null : failure.get.description,
 		);
 		if (done !is null)
 			done(ProbeResult(check));

@@ -6,7 +6,8 @@ import cydo.runtime.launch.sandbox_renderer : ProcessResourceLimits, renderWrapp
 import cydo.runtime.launch.types : LaunchLease, LinuxLaunchRecipe, ProcessLaunch;
 import std.process : Config;
 import std.typecons : Nullable;
-version (linux) import cydo.foundation.platform.process : closeProcessFd, createReportPipe, resolveSpawnExecutable;
+version (linux) import cydo.foundation.platform.process : closeProcessFd, createReportPipe,
+	isExecutableFile, resolveSpawnExecutable;
 version (linux) import cydo.runtime.launch.sandbox_renderer : SandboxInitArgs, sandboxInitArgs;
 
 struct TaskSpawnOptions
@@ -79,7 +80,7 @@ final class SpawnInvocation
 				if (options.reportBwrapChild && recipe.bwrapArgs.length)
 					invocation.bwrapIndex = recipe.scopeArgs.length;
 				version (unittest)
-					invocation.wrapper = launch.testWrapper;
+					invocation.wrapper = options.scoped ? launch.testWrapper : launch.testUnscopedCommand;
 				if (options.useChildEnvForLauncher)
 				{
 					invocation.launcherEnv = core.env.dup;
@@ -259,6 +260,17 @@ package(cydo) LoweredInvocation lowerInvocation(SpawnInvocation launch, ProcessS
 	version (linux)
 	{
 		import std.conv : to;
+		import std.path : buildPath, isAbsolute;
+		import std.process : ProcessException;
+
+		if (wrapper.length)
+		{
+			auto executable = resolveSpawnExecutable(wrapper[0]);
+			auto checkedPath = isAbsolute(executable) ? executable : buildPath(launch.launcherCwd, executable);
+			if (!isExecutableFile(checkedPath))
+				throw new ProcessException("Executable file not found: " ~ wrapper[0]);
+			wrapper = [executable] ~ wrapper[1 .. $];
+		}
 
 		result.memoryScopeSlice = launch.memoryScopeSlice;
 		advanceSetupPhase(phase, SetupPhase.execStatusPipe);
@@ -277,7 +289,8 @@ package(cydo) LoweredInvocation lowerInvocation(SpawnInvocation launch, ProcessS
 		auto command = wrapper
 			~ sandboxInitArgs(SandboxInitArgs(Nullable!int(execFds[1]), launch.requireNonInitParent))
 			~ core.argv;
-		command[0] = resolveSpawnExecutable(command[0]);
+		if (!wrapper.length)
+			command[0] = resolveSpawnExecutable(command[0]);
 		wrapper = sandboxInitArgs(SandboxInitArgs(keepFds: result.childFds,
 			resourceLimits: launch.resourceLimits)) ~ command;
 		result.config = Config.inheritFDs;
