@@ -114,9 +114,13 @@ passwordTest(
   async ({ page, context, baseURL }) => {
     const target = projectPath + "?auth-test=1";
     await page.emulateMedia({ colorScheme: "dark" });
-    await page.goto(target);
+    const login = await page.goto(target);
     await expect(page).toHaveURL(
       baseURL + "/_/auth/login?next=" + encodeURIComponent(target),
+    );
+    await expect(page.getByLabel("Password")).toBeFocused();
+    expect(login!.headers()["content-security-policy"].split("; ")).toEqual(
+      expect.arrayContaining(["script-src 'self'", "connect-src 'self'"]),
     );
 
     await expectLoginPwaAssets(page);
@@ -132,13 +136,15 @@ passwordTest(
     ).toHaveAttribute("src", "/logo-banner.svg");
     for (const [path, contentType] of [
       ["/login.css", "text/css"],
+      ["/login.js", "javascript"],
       ["/logo-banner.svg", "image/svg+xml"],
     ]) {
       const response = await page.request.get(path);
       expect(response.status(), path).toBe(200);
       expect(response.headers()["content-type"], path).toContain(contentType);
     }
-    await expect(page.locator("script")).toHaveCount(0);
+    await expect(page.locator("script")).toHaveCount(1);
+    await expect(page.locator('head > script[src="/login.js"]')).toHaveCount(1);
     await submitPassword(page, "wrong-password");
     await expect(page.getByRole("alert")).toHaveText("Incorrect password.");
     expect(await context.cookies()).toEqual([]);
@@ -153,6 +159,75 @@ passwordTest(
         secure: false,
       }),
     ]);
+  },
+);
+
+passwordTest(
+  "cross-site visits resume the same signed-in session on repeated navigation",
+  async ({ page, context, baseURL }) => {
+    await page.goto("/");
+    await page.getByLabel("Keep me signed in").check();
+    await submitPassword(page);
+    await expect(accountTrigger(page)).toBeVisible();
+    const cookies = await sessionCookies(context);
+    expect(cookies).toEqual([expect.objectContaining({ sameSite: "Strict" })]);
+    expect(cookies[0].expires).toBeGreaterThan(Date.now() / 1000);
+
+    const target = projectPath + "?auth-test=cross-site";
+    const appURL = baseURL + target;
+    const loginURL =
+      baseURL + "/_/auth/login?next=" + encodeURIComponent(target);
+    const otherSite = "http://127.0.0.1:9555/link";
+    await page.route(otherSite, (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: `<a href="${appURL}">Open CyDo</a>`,
+      }),
+    );
+
+    for (let visit = 1; visit <= 2; visit++) {
+      await test.step(`Cross-site visit ${visit}`, async () => {
+        await page.goto(otherSite);
+        const [login] = await Promise.all([
+          page.waitForResponse(
+            (response) =>
+              response.url() === loginURL &&
+              response.request().isNavigationRequest(),
+            { timeout: 5000 },
+          ),
+          page.getByRole("link", { name: "Open CyDo" }).click(),
+        ]);
+        expect(login.status()).toBe(200);
+        expect(login.request().redirectedFrom()?.url()).toBe(appURL);
+        await expect(page).toHaveURL(appURL, { timeout: 5000 });
+        await expect(newTask(page)).toBeVisible();
+        expect(await sessionCookies(context)).toEqual([
+          expect.objectContaining({
+            name: cookies[0].name,
+            value: cookies[0].value,
+            sameSite: "Strict",
+          }),
+        ]);
+      });
+    }
+  },
+);
+
+passwordTest(
+  "password sign-in works when the login script cannot load",
+  async ({ page, baseURL }) => {
+    await page.route("**/login.js", (route) => route.abort());
+    await Promise.all([
+      page.waitForEvent("requestfailed", {
+        predicate: (request) => new URL(request.url()).pathname === "/login.js",
+        timeout: 5000,
+      }),
+      page.goto(projectPath),
+    ]);
+    await expect(page.getByLabel("Password")).toBeVisible();
+    await submitPassword(page);
+    await expect(page).toHaveURL(baseURL + projectPath);
+    await expect(newTask(page)).toBeVisible();
   },
 );
 

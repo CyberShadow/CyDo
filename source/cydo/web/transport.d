@@ -2935,6 +2935,7 @@ unittest // Public PWA and login assets are available without a session, even wh
 		foreach (pub; pwaPublicFiles)
 			assert(auth.get("/" ~ pub).status == HttpStatusCode.OK, pub);
 		assert(auth.get("/login.css").status == HttpStatusCode.OK);
+		assert(auth.get("/login.js").status == HttpStatusCode.OK);
 		assert(auth.get("/logo-banner.svg").status == HttpStatusCode.OK);
 		assert(auth.get("/_/assets/app.js").status == HttpStatusCode.Unauthorized);
 	}
@@ -3073,7 +3074,12 @@ unittest // Locked submissions neither invoke verification nor use the peer's lo
 	assert(body.canFind(`<code class="inline-code">cydo passwd</code>`));
 	assert(body.canFind(`<code class="inline-code">cydo open</code>`));
 	assert(body.canFind(`href="/login.css"`) && body.canFind(`src="/logo-banner.svg"`));
-	assert(locked.headers.get("Content-Security-Policy", "").canFind("style-src 'self';"));
+	assert(body.canFind(`<script src="/login.js"></script>`));
+	assert(locked.headers.get("Content-Security-Policy", "") ==
+		"default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; " ~
+		"img-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+	auto destination = auth.get("/_/auth/login?next=%2Fproject%3Fa%3D%22%26b%3D2");
+	assert(responseBody(destination).canFind(`data-next="/project?a=&quot;&amp;b=2"`));
 	assert(!body.canFind("<form") && !body.canFind(`type="password"`));
 
 	foreach (attempt; 0 .. 20)

@@ -8,6 +8,8 @@ import { loadParsedShellDocument, preloadShellParser } from "./lib/shellParser";
 import { configureTreeSitterAssets } from "./lib/treeSitterRuntime";
 import { treeSitterAssets } from "./treeSitterAssets";
 
+sessionStorage.removeItem("cydo-login-continuation");
+
 configureTreeSitterAssets(treeSitterAssets);
 preloadShellParser();
 startHighlighter();

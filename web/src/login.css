@@ -29,6 +29,10 @@ form {
   gap: 12px;
 }
 
+.login-checking form {
+  visibility: hidden;
+}
+
 .keep-signed-in {
   display: flex;
   align-items: center;

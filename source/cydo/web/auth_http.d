@@ -449,16 +449,18 @@ final class AuthGate
 <label class="keep-signed-in"><input class="checkbox" name="persistent" type="checkbox"%s>Keep me signed in</label>
 <button class="btn" type="submit">Log in</button>
 </form>`;
+		auto encodedNext = encodeEntities(next);
 		auto content = credential.isNull
 			? "<p>" ~ lockedText ~ "</p>"
-			: form.format(encodeEntities(next), persistent ? " checked" : "");
+			: form.format(encodedNext, persistent ? " checked" : "");
 		auto response = new HttpResponseEx;
 		response.setStatus(status);
 		response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; "
-			~ "img-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+			~ "script-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 		response.headers["Cache-Control"] = "no-store";
 		response.headers["Referrer-Policy"] = "same-origin";
 		return response.serveData(import("login.html").format(
+			encodedNext, error.length ? " data-login-error" : "",
 			error.length ? "<p role=\"alert\">" ~ encodeEntities(error) ~ "</p>" : "", content));
 	}
 }

@@ -24,13 +24,14 @@ const https: ServerOptions | undefined =
 export default defineConfig({
   worker: { format: "es" },
   plugins: [
-    preact(),
+    preact({ exclude: [/node_modules/, /\/src\/login\.ts$/] }),
     {
-      name: "cydo-login-stylesheet",
+      name: "cydo-login-assets",
       configureServer(server) {
         server.middlewares.use((request, _response, next) => {
           if (request.url === "/login.css")
             request.url = "/src/login.css?direct";
+          if (request.url === "/login.js") request.url = "/src/login.ts";
           next();
         });
       },
@@ -62,8 +63,12 @@ export default defineConfig({
     assetsDir,
     sourcemap: true,
     rollupOptions: {
-      input: ["index.html", "src/login.css"],
+      input: ["index.html", "src/login.css", "src/login.ts"],
       output: {
+        entryFileNames: (entry) =>
+          entry.facadeModuleId?.endsWith("/src/login.ts")
+            ? "login.js"
+            : `${assetsDir}/[name]-[hash].js`,
         assetFileNames: (asset) =>
           asset.names.includes("login.css")
             ? "login.css"

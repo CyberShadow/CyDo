@@ -17,6 +17,7 @@ immutable pwaPublicFiles = [
 	"favicon.svg",
 	"logo-banner.svg",
 	"login.css",
+	"login.js",
 ];
 
 enum EndpointKind
