@@ -3,6 +3,7 @@ import {
   expect,
   enterSession,
   sendMessage,
+  steerMessage,
   killSession,
   openUndoMenu,
   chooseUndo,
@@ -23,7 +24,7 @@ test("undo removes preceding queue-operation lines from steering message", { tag
 
   // 2. While the agent is busy, send a steering message.
   //    This creates queue-operation enqueue/dequeue in the JSONL.
-  await sendMessage(page, 'reply with "steered-reply"');
+  await steerMessage(page, 'reply with "steered-reply"');
 
   // 3. Wait for the steering message to be confirmed (non-pending user echo visible).
   //    This happens after queue-operation dequeue — the tool finished and Claude

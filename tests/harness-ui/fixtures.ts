@@ -60,12 +60,26 @@ export function taskPane(page: Page, tid: number): Locator {
   return page.locator(`div[data-tid="${tid}"]`);
 }
 
-/** Send a message from the visible input within the supplied scope. */
-export async function sendMessage(scope: Page | Locator, text: string) {
+/** Wait for the composer to finish processing before sending a new turn. */
+export function sendMessage(scope: Page | Locator, text: string) {
+  return submitMessage(scope, text, true);
+}
+
+/** Send through the composer while the current turn is still active. */
+export function steerMessage(scope: Page | Locator, text: string) {
+  return submitMessage(scope, text, false);
+}
+
+async function submitMessage(
+  scope: Page | Locator,
+  text: string,
+  waitForIdle: boolean,
+) {
   const input = scope.locator(".input-textarea:visible").first();
   const inputBox = input.locator(
     "xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' input-box ')]",
   );
+  if (waitForIdle) await expect(inputBox.locator(".btn-stop")).toHaveCount(0);
   await expect(input).toBeEnabled();
   await input.click();
   await input.fill(text);

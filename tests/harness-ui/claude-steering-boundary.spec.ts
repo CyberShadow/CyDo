@@ -7,6 +7,7 @@ import {
   openUndoMenu,
   chooseUndo,
   sendMessage,
+  steerMessage,
   endSession,
   killSession,
   responseTimeout,
@@ -221,7 +222,7 @@ test(
       timeout: responseTimeout(agentType),
     });
     const busyFrameStart = frames.length;
-    await sendMessage(page, prompt);
+    await steerMessage(page, prompt);
     await expect
       .poll(() =>
         lines(historyPath).some(

@@ -15,6 +15,7 @@ import {
   enterSession,
   queryLiveBackendDb,
   sendMessage,
+  steerMessage,
 } from "./fixtures";
 import { readBackendLog } from "../lib/backend";
 
@@ -95,7 +96,7 @@ delayedSubmissionTest(
       .poll(() => captured().some(({ userText }) => userText === carrier))
       .toBe(true);
     await expect(fork).toHaveCount(0);
-    await sendMessage(page, followUp);
+    await steerMessage(page, followUp);
 
     const composer = page.locator(".input-textarea:visible").first();
     const transcript = page.locator(".message-list:visible").first();

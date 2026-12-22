@@ -8,6 +8,7 @@ import {
   expect,
   enterSession,
   sendMessage,
+  steerMessage,
   assistantText,
   responseTimeout,
 } from "./fixtures";
@@ -35,7 +36,7 @@ test(
     const row = page.locator(".user-message:visible", { hasText: prompt });
     const queued = row.filter({ hasText: "Queued" });
     try {
-      await sendMessage(page, prompt);
+      await steerMessage(page, prompt);
       await expect(queued).toBeVisible();
 
       // A fresh tab can only render this item after the server has sealed it.
@@ -208,7 +209,7 @@ test(
       await expect.poll(() => existsSync(gate.started)).toBe(true);
       tid = Number(new URL(page.url()).pathname.split("/").at(-1));
 
-      await sendMessage(page, older);
+      await steerMessage(page, older);
       const olderRow = page.locator(".user-message:visible", { hasText: older });
       await olderRow.hover();
       await expect(

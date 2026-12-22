@@ -15,14 +15,12 @@ import {
 
 // Codex does not support undo at an assistant boundary (15d7792c).
 // Pi and Antigravity lack conversation undo.
-// The follow-up is sent as soon as reply text appears. OpenCode can deliver
-// both prompts in one execution, leaving the follow-up without an undo boundary.
 harnessTest(
   "offline assistant undo retains its prompt",
   {
-    except: ["codex", "pi", "agy", "opencode"],
+    except: ["codex", "pi", "agy"],
     because:
-      "OpenCode can deliver the follow-up in the same execution when it is sent as soon as reply text appears, leaving it without an undo boundary.",
+      "Codex has no undo at an assistant boundary. Pi and Antigravity have no conversation undo.",
   },
   async ({ client, agentType }) => {
     const prompt = "ASSISTANT_UNDO_PROMPT";
@@ -38,6 +36,7 @@ harnessTest(
     let view = await messageListView(client, tid);
     // master undo.spec.ts:169
     await expect(assistantText(view, selected)).toBeVisible();
+    await client.waitForTurnIdle(tid);
     // master undo.spec.ts:170
     client.sendMessage(tid, `reply with "${later}"`);
     // master undo.spec.ts:171

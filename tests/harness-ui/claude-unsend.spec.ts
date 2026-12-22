@@ -3,6 +3,7 @@ import {
   expect,
   enterSession,
   sendMessage,
+  steerMessage,
   killSession,
   responseTimeout,
   currentTaskTid,
@@ -39,8 +40,8 @@ test(
       page.locator(".tool-call", { hasText: "sleep 15" }),
     ).toBeVisible({ timeout: responseTimeout(agentType) });
 
-    await sendMessage(page, steer);
-    await sendMessage(page, kept);
+    await steerMessage(page, steer);
+    await steerMessage(page, kept);
     const historyPath = historyPathForTask(currentTaskTid(page));
     type QueueRecord = {
       type: string;

@@ -7,6 +7,7 @@ import {
   enterSession,
   taskPane,
   sendMessage,
+  steerMessage,
   assistantText,
   anthropicPromptRequest,
   currentTaskTid,
@@ -234,7 +235,7 @@ test(
       page.locator(".tool-call", { hasText: "sleep 20" }),
     ).toBeVisible();
 
-    await sendMessage(page, "this should be recovered");
+    await steerMessage(page, "this should be recovered");
     if (agentType === "opencode") {
       await expect(
         page.locator(".user-message:not(.pending)", {

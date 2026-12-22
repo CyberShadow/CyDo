@@ -3,6 +3,7 @@ import {
   expect,
   enterSession,
   sendMessage,
+  steerMessage,
   killSession,
   responseTimeout,
   assistantText,
@@ -78,7 +79,7 @@ test(
     await expect(
       page.locator(".tool-call", { hasText: "sleep 15" }),
     ).toBeVisible({ timeout });
-    await sendMessage(page, prompt);
+    await steerMessage(page, prompt);
     await expect(
       page.locator(".user-message.ack-2", { hasText: prompt }),
     ).toBeVisible({ timeout });

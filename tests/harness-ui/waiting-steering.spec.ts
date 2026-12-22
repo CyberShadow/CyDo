@@ -8,6 +8,7 @@ import {
   assistantText,
   enterSession,
   sendMessage,
+  steerMessage,
 } from "./fixtures";
 
 // Copilot excluded: Copilot does not steer an active turn.
@@ -111,7 +112,7 @@ async function expectWaitingAfterSteering(
   const beforeSteer = statuses.length;
   const marker = `waiting-steering-consumed-${randomUUID()}`;
   const steer = `reply with "${marker}"`;
-  await sendMessage(page, steer);
+  await steerMessage(page, steer);
   const row = page.locator(".user-message:visible:not(.ack-4)", {
     hasText: steer,
   });

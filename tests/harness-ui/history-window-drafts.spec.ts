@@ -5,6 +5,7 @@ import {
   enterSession,
   currentTaskTid,
   sendMessage,
+  steerMessage,
   killSession,
   responseTimeout,
   assistantText,
@@ -57,7 +58,7 @@ test(
       await sendMessage(page, "Claude joined Undo fixture");
       await expect(page.locator(".btn-stop:visible")).toBeVisible({ timeout });
       const tid = currentTaskTid(page);
-      for (const prompt of prompts) await sendMessage(page, prompt);
+      for (const prompt of prompts) await steerMessage(page, prompt);
       await expect
         .poll(() => claudeHasEnqueued(tid, ...prompts), { timeout })
         .toBe(true);

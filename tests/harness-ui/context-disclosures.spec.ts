@@ -5,6 +5,7 @@ import {
   expect,
   enterSession,
   sendMessage,
+  steerMessage,
   taskDetailsToggle,
   endSession,
   lastAssistantText,
@@ -263,7 +264,7 @@ test(
       const slowBash = page.locator(".tool-call", { hasText: slowCommand });
       await expect(slowBash).toBeVisible({ timeout });
       await expect(slowBash.locator(".tool-result-header")).toHaveCount(0);
-      await sendMessage(page, queued);
+      await steerMessage(page, queued);
       const tid = currentTaskTid(page);
       await expect
         .poll(() => claudeHasEnqueued(tid, queued), { timeout })

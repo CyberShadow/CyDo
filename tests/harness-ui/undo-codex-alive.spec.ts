@@ -19,6 +19,7 @@ import {
   chooseUndo,
   expectReturnedPrompts,
   sendMessage,
+  steerMessage,
   assistantText,
   killSession,
   responseTimeout,
@@ -745,7 +746,7 @@ test(
       page.locator(".tool-call", { hasText: "sleep 5" }).first(),
     ).toBeVisible();
 
-    await sendMessage(page, 'Also please reply with "steer-marker"');
+    await steerMessage(page, 'Also please reply with "steer-marker"');
 
     await expect(
       page.locator(
@@ -1161,7 +1162,7 @@ test(
     await expect(
       page.locator(".tool-call", { hasText: "sleep 5" }).first(),
     ).toBeVisible();
-    await sendMessage(page, 'Also please reply with "FIRST_STEER"');
+    await steerMessage(page, 'Also please reply with "FIRST_STEER"');
     const steer = page
       .locator(".message-wrapper:visible", {
         has: page.locator(".user-message:visible:not(.pending)", {
